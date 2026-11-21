@@ -25,14 +25,17 @@ export class StatsRepo {
     const now = entry.createdAt ?? Date.now();
     const { dayKey, hourKey } = beijingDateParts(now);
     const ok = entry.statusCode >= 200 && entry.statusCode < 300 ? 1 : 0;
+    const isTest = entry.isTest ? 1 : 0;
 
     this.db.transaction(() => {
       this.db
         .prepare(
           `INSERT INTO channel_request_logs
            (channel_id, account_id, proxy_id, proxy_label, model, upstream_model, route_source,
-            status_code, input_tokens, output_tokens, cached_tokens, latency_ms, disguise_report, error_msg, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            status_code, input_tokens, output_tokens, cached_tokens, latency_ms,
+            ttft_ms, api_key_id, api_key_name, is_test, trace_json,
+            disguise_report, error_msg, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           entry.channelId,
@@ -47,54 +50,62 @@ export class StatsRepo {
           entry.outputTokens,
           entry.cachedTokens,
           entry.latencyMs,
+          entry.ttftMs ?? null,
+          entry.apiKeyId ?? null,
+          entry.apiKeyName ?? null,
+          isTest,
+          entry.trace && entry.trace.length ? JSON.stringify(entry.trace) : null,
           entry.disguiseReport,
           entry.errorMsg,
           now
         );
 
-      this.db
-        .prepare(
-          `INSERT INTO channel_hourly_stats
-           (channel_id, hour_key, requests, success_requests, input_tokens, output_tokens, cached_tokens, total_latency_ms)
-           VALUES (?, ?, 1, ?, ?, ?, ?, ?)
-           ON CONFLICT(channel_id, hour_key) DO UPDATE SET
-             requests = requests + 1,
-             success_requests = success_requests + excluded.success_requests,
-             input_tokens = input_tokens + excluded.input_tokens,
-             output_tokens = output_tokens + excluded.output_tokens,
-             cached_tokens = cached_tokens + excluded.cached_tokens,
-             total_latency_ms = total_latency_ms + excluded.total_latency_ms`
-        )
-        .run(
-          entry.channelId,
-          hourKey,
-          ok,
-          entry.inputTokens,
-          entry.outputTokens,
-          entry.cachedTokens,
-          entry.latencyMs
-        );
+      // Exclude interactive Playground/model-tester runs from production billing/analytics rollups
+      if (isTest === 0) {
+        this.db
+          .prepare(
+            `INSERT INTO channel_hourly_stats
+             (channel_id, hour_key, requests, success_requests, input_tokens, output_tokens, cached_tokens, total_latency_ms)
+             VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+             ON CONFLICT(channel_id, hour_key) DO UPDATE SET
+               requests = requests + 1,
+               success_requests = success_requests + excluded.success_requests,
+               input_tokens = input_tokens + excluded.input_tokens,
+               output_tokens = output_tokens + excluded.output_tokens,
+               cached_tokens = cached_tokens + excluded.cached_tokens,
+               total_latency_ms = total_latency_ms + excluded.total_latency_ms`
+          )
+          .run(
+            entry.channelId,
+            hourKey,
+            ok,
+            entry.inputTokens,
+            entry.outputTokens,
+            entry.cachedTokens,
+            entry.latencyMs
+          );
 
-      this.db
-        .prepare(
-          `INSERT INTO channel_daily_stats
-           (channel_id, day_key, requests, success_requests, input_tokens, output_tokens, cached_tokens)
-           VALUES (?, ?, 1, ?, ?, ?, ?)
-           ON CONFLICT(channel_id, day_key) DO UPDATE SET
-             requests = requests + 1,
-             success_requests = success_requests + excluded.success_requests,
-             input_tokens = input_tokens + excluded.input_tokens,
-             output_tokens = output_tokens + excluded.output_tokens,
-             cached_tokens = cached_tokens + excluded.cached_tokens`
-        )
-        .run(
-          entry.channelId,
-          dayKey,
-          ok,
-          entry.inputTokens,
-          entry.outputTokens,
-          entry.cachedTokens
-        );
+        this.db
+          .prepare(
+            `INSERT INTO channel_daily_stats
+             (channel_id, day_key, requests, success_requests, input_tokens, output_tokens, cached_tokens)
+             VALUES (?, ?, 1, ?, ?, ?, ?)
+             ON CONFLICT(channel_id, day_key) DO UPDATE SET
+               requests = requests + 1,
+               success_requests = success_requests + excluded.success_requests,
+               input_tokens = input_tokens + excluded.input_tokens,
+               output_tokens = output_tokens + excluded.output_tokens,
+               cached_tokens = cached_tokens + excluded.cached_tokens`
+          )
+          .run(
+            entry.channelId,
+            dayKey,
+            ok,
+            entry.inputTokens,
+            entry.outputTokens,
+            entry.cachedTokens
+          );
+      }
     });
   }
 
@@ -166,7 +177,7 @@ export class StatsRepo {
           COALESCE(SUM(output_tokens), 0) as output_tokens,
           COALESCE(SUM(cached_tokens), 0) as cached_tokens,
           COALESCE(AVG(latency_ms), 0) as avg_latency_ms
-         FROM channel_request_logs`
+         FROM channel_request_logs WHERE is_test = 0`
       )
       .get() as Record<string, unknown>;
 
@@ -262,7 +273,25 @@ export class StatsRepo {
                 COALESCE(SUM(cached_tokens), 0) as cached_tokens,
                 COALESCE(AVG(latency_ms), 0) as avg_latency_ms
          FROM channel_request_logs
+         WHERE is_test = 0
          GROUP BY channel_id`
+      )
+      .all();
+
+    const byApiKeyRows = this.db
+      .prepare(
+        `SELECT COALESCE(api_key_name, '公开 / 环境变量密钥') as key_name,
+                COUNT(*) as requests,
+                SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_cnt,
+                COALESCE(SUM(input_tokens), 0) as input_tokens,
+                COALESCE(SUM(output_tokens), 0) as output_tokens,
+                COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+                MAX(created_at) as last_used_at
+         FROM channel_request_logs
+         WHERE is_test = 0
+         GROUP BY COALESCE(api_key_name, '公开 / 环境变量密钥')
+         ORDER BY (input_tokens + output_tokens) DESC, requests DESC
+         LIMIT 20`
       )
       .all();
     const perChannelMap: Record<string, any> = {};
@@ -297,6 +326,21 @@ export class StatsRepo {
       hourly24h,
       daily30d,
       perChannel: perChannelMap,
+      byApiKey: byApiKeyRows.map((r) => {
+        const reqs = Number(r.requests ?? 0);
+        const inTok = Number(r.input_tokens ?? 0);
+        const outTok = Number(r.output_tokens ?? 0);
+        const cacheTok = Number(r.cached_tokens ?? 0);
+        return {
+          keyName: String(r.key_name),
+          requests: reqs,
+          successRate: reqs > 0 ? Number(r.ok_cnt ?? 0) / reqs : 1,
+          totalTokens: inTok + outTok,
+          cachedTokens: cacheTok,
+          cacheHitRate: inTok > 0 ? Math.min(1, cacheTok / inTok) : 0,
+          lastUsedAt: r.last_used_at != null ? Number(r.last_used_at) : null,
+        };
+      }),
     };
   }
 
@@ -314,7 +358,7 @@ export class StatsRepo {
           COALESCE(SUM(output_tokens), 0) as output_tokens,
           COALESCE(SUM(cached_tokens), 0) as cached_tokens,
           COALESCE(AVG(latency_ms), 0) as avg_latency_ms
-         FROM channel_request_logs WHERE channel_id = ?`
+         FROM channel_request_logs WHERE channel_id = ? AND is_test = 0`
       )
       .get(channelId) as Record<string, unknown>;
 

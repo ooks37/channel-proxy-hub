@@ -1,38 +1,72 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { apiFetch } from '../api/client';
 import Icon from './Icon.vue';
+import ModelPlayground from './ModelPlayground.vue';
 
-const props = defineProps<{ channelMeta: any; models: any[]; channelApiKey: string }>();
+const props = defineProps<{ channelMeta: any; models: any[]; accounts: any[] }>();
 const emit = defineEmits<{ (e: 'refresh'): void; (e: 'notify', msg: string): void }>();
 
-const newModel = ref({ modelId: '', upstreamId: '', displayName: '', aliases: '' });
-const testingModel = ref('');
-const testPrompt = ref('你好，请用一句话回复你是什么模型');
-const testOutput = ref<{
-  model: string;
-  ok: boolean;
-  latencyMs: number;
-  account: string;
-  sticky: string;
-  content: string;
-} | null>(null);
+const searchQuery = ref('');
+const selectedModelId = ref<string>(props.models[0]?.modelId || '');
+const showModelModal = ref(false);
+const editingModel = ref({ modelId: '', upstreamId: '', displayName: '', aliasesText: '', enabled: true });
+const testStatusMap = ref<Record<string, { ok: boolean; latencyMs: number; status: number }>>({});
 
-async function addModel() {
-  if (!newModel.value.modelId.trim()) return;
+watch(
+  () => props.models,
+  (list) => {
+    if (!selectedModelId.value && list.length > 0) {
+      selectedModelId.value = list[0].modelId;
+    }
+  },
+  { immediate: true }
+);
+
+const filteredModels = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  if (!q) return props.models;
+  return props.models.filter(
+    (m) =>
+      String(m.modelId || '').toLowerCase().includes(q) ||
+      String(m.upstreamId || '').toLowerCase().includes(q) ||
+      (m.aliases || []).some((a: string) => a.toLowerCase().includes(q))
+  );
+});
+
+function openCreateModal() {
+  editingModel.value = { modelId: '', upstreamId: '', displayName: '', aliasesText: '', enabled: true };
+  showModelModal.value = true;
+}
+
+function openEditModal(m: any) {
+  editingModel.value = {
+    modelId: m.modelId,
+    upstreamId: m.upstreamId,
+    displayName: m.displayName || m.modelId,
+    aliasesText: (m.aliases || []).join(', '),
+    enabled: Boolean(m.enabled),
+  };
+  showModelModal.value = true;
+}
+
+async function saveModel() {
+  const id = editingModel.value.modelId.trim();
+  if (!id) return;
   try {
     await apiFetch(`/api/channels/${props.channelMeta.id}/models`, {
       method: 'POST',
       body: JSON.stringify({
-        modelId: newModel.value.modelId.trim(),
-        upstreamId: newModel.value.upstreamId.trim() || newModel.value.modelId.trim(),
-        displayName: newModel.value.displayName.trim() || newModel.value.modelId.trim(),
-        aliases: newModel.value.aliases.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
-        enabled: true,
+        modelId: id,
+        upstreamId: editingModel.value.upstreamId.trim() || id,
+        displayName: editingModel.value.displayName.trim() || id,
+        aliases: editingModel.value.aliasesText.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+        enabled: editingModel.value.enabled,
       }),
     });
-    newModel.value = { modelId: '', upstreamId: '', displayName: '', aliases: '' };
-    emit('notify', '模型已保存到本专区');
+    showModelModal.value = false;
+    selectedModelId.value = id;
+    emit('notify', `模型 ${id} 已保存`);
     emit('refresh');
   } catch (err: any) {
     emit('notify', err.message);
@@ -52,10 +86,14 @@ async function toggleModel(m: any) {
 }
 
 async function deleteModel(m: any) {
+  if (!confirm(`确认从本专区删除模型 ${m.modelId}？`)) return;
   try {
     await apiFetch(`/api/channels/${props.channelMeta.id}/models/${encodeURIComponent(m.modelId)}`, {
       method: 'DELETE',
     });
+    if (selectedModelId.value === m.modelId) {
+      selectedModelId.value = props.models.find((x) => x.modelId !== m.modelId)?.modelId || '';
+    }
     emit('notify', '模型已删除');
     emit('refresh');
   } catch (err: any) {
@@ -63,140 +101,122 @@ async function deleteModel(m: any) {
   }
 }
 
-async function testModelLive(m: any) {
-  testingModel.value = m.modelId;
-  testOutput.value = null;
-  const start = Date.now();
-  try {
-    const res = await fetch(`/${props.channelMeta.id}/v1/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${props.channelApiKey}`,
-      },
-      body: JSON.stringify({
-        model: m.modelId,
-        stream: false,
-        messages: [{ role: 'user', content: testPrompt.value || 'ping' }],
-      }),
-    });
-    const latencyMs = Date.now() - start;
-    const text = await res.text();
-    let parsed: any = null;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      // plain text
-    }
-    const content =
-      parsed?.choices?.[0]?.message?.content ??
-      parsed?.content?.[0]?.text ??
-      parsed?.error?.message ??
-      text.slice(0, 400);
-
-    testOutput.value = {
-      model: m.modelId,
-      ok: res.ok,
-      latencyMs,
-      account: res.headers.get('X-CPH-Account') || '—',
-      sticky: res.headers.get('X-CPH-Sticky') || '—',
-      content: String(content),
-    };
-  } catch (err: any) {
-    testOutput.value = {
-      model: m.modelId,
-      ok: false,
-      latencyMs: Date.now() - start,
-      account: '—',
-      sticky: '—',
-      content: err.message,
-    };
-  } finally {
-    testingModel.value = '';
-  }
+function onTested(info: { modelId: string; ok: boolean; latencyMs: number; status: number }) {
+  testStatusMap.value[info.modelId] = { ok: info.ok, latencyMs: info.latencyMs, status: info.status };
 }
 </script>
 
 <template>
-  <section class="panel">
-    <div class="panel-header">
-      <div>
-        <div class="panel-title">{{ channelMeta.name }} 模型目录与实时实测</div>
-        <div class="panel-subtitle">维护本专区对外模型 ID 与上游真实模型映射，支持一键发起实测</div>
-      </div>
-      <div class="row">
-        <input v-model="newModel.modelId" class="input mono" style="width: 165px; height: 32px" placeholder="对外模型 ID" />
-        <input v-model="newModel.upstreamId" class="input mono" style="width: 175px; height: 32px" placeholder="上游真实模型 ID" />
-        <input v-model="newModel.aliases" class="input mono" style="width: 155px; height: 32px" placeholder="别名 (逗号分隔)" />
-        <button class="btn primary sm" style="height: 32px" @click="addModel">
+  <div class="split-workbench">
+    <!-- Left Column: Clean Model Directory -->
+    <section class="panel" style="margin-bottom: 0">
+      <div class="panel-header" style="padding: 12px 16px">
+        <div>
+          <div class="panel-title">模型目录 ({{ models.length }})</div>
+          <div class="panel-subtitle">点选任意模型立即在右侧实测（支持测试未启用模型）</div>
+        </div>
+        <button class="btn primary sm" @click="openCreateModal">
           <Icon name="plus" :size="13" />
           添加模型
         </button>
       </div>
-    </div>
 
-    <div class="toolbar">
-      <div class="row" style="flex: 1; min-width: 260px">
-        <span style="font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap">实测提示词</span>
-        <input v-model="testPrompt" class="input" style="flex: 1; height: 32px" />
-      </div>
-    </div>
-
-    <div
-      v-if="testOutput"
-      style="padding: 14px 18px; background: var(--surface-subtle); border-bottom: 1px solid var(--border)"
-    >
-      <div class="row" style="justify-content: space-between; margin-bottom: 8px">
-        <div class="row">
-          <span class="pill" :class="testOutput.ok ? 'green' : 'red'">
-            {{ testOutput.ok ? '实测通过' : '实测失败' }}
-          </span>
-          <strong class="mono">{{ testOutput.model }}</strong>
-          <span class="pill blue">命中账号：{{ testOutput.account }}</span>
-          <span class="pill amber">粘性：{{ testOutput.sticky }}</span>
-          <span class="pill tabular">{{ testOutput.latencyMs }}ms</span>
+      <div class="toolbar" style="padding: 10px 14px">
+        <div class="search-box" style="width: 100%">
+          <Icon name="search" :size="14" class="search-icon" />
+          <input v-model="searchQuery" class="input" placeholder="搜索模型 ID、上游模型名或别名..." />
         </div>
-        <button class="btn ghost sm" @click="testOutput = null">关闭</button>
       </div>
-      <div class="code-block">{{ testOutput.content }}</div>
-    </div>
 
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>对外模型 ID</th>
-            <th>上游真实模型名</th>
-            <th>兼容别名</th>
-            <th>状态</th>
-            <th style="width: 200px">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="m in models" :key="m.modelId">
-            <td class="mono" style="font-weight: 600; color: var(--ink)">{{ m.modelId }}</td>
-            <td class="mono text-emerald" style="font-weight: 500">{{ m.upstreamId }}</td>
-            <td class="mono text-muted">{{ (m.aliases || []).join(', ') || '—' }}</td>
-            <td>
-              <span class="pill" :class="m.enabled ? 'green' : 'red'">{{ m.enabled ? '启用' : '关闭' }}</span>
-            </td>
-            <td>
-              <div class="row" style="gap: 6px">
-                <button
-                  class="btn success sm"
-                  :disabled="!m.enabled || testingModel !== ''"
-                  @click="testModelLive(m)"
-                >
-                  <Icon name="zap" :size="12" />
-                  {{ testingModel === m.modelId ? '请求中...' : '实测' }}
-                </button>
-                <button class="btn sm" @click="toggleModel(m)">{{ m.enabled ? '禁用' : '启用' }}</button>
-                <button class="btn sm danger" @click="deleteModel(m)">删</button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="model-list">
+        <div v-if="!filteredModels.length" class="empty-state" style="padding: 32px 16px">
+          <div class="empty-icon"><Icon name="cpu" :size="18" /></div>
+          <div class="empty-title">暂无匹配模型</div>
+          <button class="btn sm" @click="openCreateModal">添加模型</button>
+        </div>
+
+        <div
+          v-for="m in filteredModels"
+          :key="m.modelId"
+          class="model-row-item"
+          :class="{ selected: selectedModelId === m.modelId }"
+          @click="selectedModelId = m.modelId"
+        >
+          <div style="min-width: 0; flex: 1">
+            <div class="row" style="gap: 6px; margin-bottom: 3px">
+              <strong class="mono" style="font-size: 13px; color: var(--ink)">{{ m.modelId }}</strong>
+              <span class="pill" :class="m.enabled ? 'green' : 'red'">
+                {{ m.enabled ? '启用' : '停用' }}
+              </span>
+              <span
+                v-if="testStatusMap[m.modelId]"
+                class="pill tabular"
+                :class="testStatusMap[m.modelId].ok ? 'blue' : 'amber'"
+              >
+                {{ testStatusMap[m.modelId].ok ? `✓ ${testStatusMap[m.modelId].latencyMs}ms` : `✗ ${testStatusMap[m.modelId].status || 'ERR'}` }}
+              </span>
+            </div>
+            <div class="mono text-muted" style="font-size: 11px">
+              上游：<span class="text-emerald">{{ m.upstreamId }}</span>
+            </div>
+            <div v-if="m.aliases?.length" class="mono text-muted" style="font-size: 11px; margin-top: 2px">
+              别名：{{ m.aliases.join(', ') }}
+            </div>
+          </div>
+
+          <div class="row" style="gap: 4px; flex-shrink: 0" @click.stop>
+            <button class="btn sm" :title="m.enabled ? '点击禁用' : '点击启用'" @click="toggleModel(m)">
+              {{ m.enabled ? '禁用' : '启用' }}
+            </button>
+            <button class="btn ghost sm" title="编辑模型" @click="openEditModal(m)">
+              <Icon name="edit" :size="13" />
+            </button>
+            <button class="btn ghost sm" title="删除模型" @click="deleteModel(m)">
+              <Icon name="trash" :size="13" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Live Streaming Playground -->
+    <ModelPlayground
+      :model-id="selectedModelId"
+      :channel-id="channelMeta.id"
+      :accounts="accounts"
+      @tested="onTested"
+    />
+
+    <!-- Add / Edit Model Modal -->
+    <div v-if="showModelModal" class="modal-mask" @click.self="showModelModal = false">
+      <div class="modal-box" style="max-width: 480px">
+        <div class="modal-header">
+          <div class="modal-title">保存 {{ channelMeta.name }} 模型映射</div>
+          <button class="btn ghost icon-only" aria-label="关闭" @click="showModelModal = false">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
+        <div class="field">
+          <label>对外模型 ID</label>
+          <input v-model="editingModel.modelId" class="input mono" placeholder="如 deepseek-v4.1-flash" />
+        </div>
+        <div class="field">
+          <label>上游真实模型 ID（留空则与对外 ID 相同）</label>
+          <input v-model="editingModel.upstreamId" class="input mono" placeholder="如 sn-deepseek-v4-1-flash-1017" />
+        </div>
+        <div class="field">
+          <label>兼容别名（逗号分隔）</label>
+          <input v-model="editingModel.aliasesText" class="input mono" placeholder="如 deepseek-flash, ds-flash" />
+        </div>
+        <label class="row" style="cursor: pointer; font-size: 13px; margin-bottom: 14px">
+          <input v-model="editingModel.enabled" type="checkbox" />
+          <span>启用该模型对外提供服务</span>
+        </label>
+        <div class="row" style="justify-content: flex-end">
+          <button class="btn" @click="showModelModal = false">取消</button>
+          <button class="btn primary" @click="saveModel">保存模型</button>
+        </div>
+      </div>
     </div>
-  </section>
+  </div>
 </template>

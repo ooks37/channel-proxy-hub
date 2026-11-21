@@ -15,6 +15,7 @@ const emit = defineEmits<{
   (e: 'refresh-sidebar'): void;
   (e: 'open-global-proxies'): void;
   (e: 'open-global-import'): void;
+  (e: 'open-global-settings'): void;
   (e: 'back'): void;
 }>();
 
@@ -23,28 +24,14 @@ const config = ref<any>({ ...props.initialConfig });
 const accounts = ref<any[]>([]);
 const globalProxies = ref<any[]>([]);
 const models = ref<any[]>([]);
-const showSnippetModal = ref(false);
-const copiedKey = ref<'' | 'endpoint' | 'apiKey'>('');
+const copiedEndpoint = ref(false);
 
 const origin = typeof window !== 'undefined' ? window.location.origin : '';
-const podPath = computed(() => `/${props.channelMeta.id}/v1`);
-const podEndpoint = computed(() => `${origin}${podPath.value}`);
+const globalEndpoint = `${origin}/v1`;
 const brand = computed(() => getChannelBrand(props.channelMeta.id));
 const enabledAccountCount = computed(() => accounts.value.filter((a) => a.enabled).length);
 const boundProxyCount = computed(() => accounts.value.filter((a) => a.proxyMode === 'bound').length);
 const enabledModelCount = computed(() => models.value.filter((m) => m.enabled).length);
-const sampleModel = computed(() => models.value.find((m) => m.enabled)?.modelId || 'deepseek-v4.1-flash');
-
-const curlSnippet = computed(() => {
-  return `curl -X POST "${podEndpoint.value}/chat/completions" \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${config.value.apiKey || 'sk-your-key'}" \\
-  -d '{
-    "model": "${sampleModel.value}",
-    "stream": true,
-    "messages": [{"role": "user", "content": "你好，测试连通性"}]
-  }'`;
-});
 
 async function refreshPodData() {
   try {
@@ -64,13 +51,13 @@ async function refreshPodData() {
   }
 }
 
-async function copyField(text: string, label: string, tag?: 'endpoint' | 'apiKey') {
-  const ok = await copyToClipboard(text);
-  emit('notify', ok ? `已复制 ${label}` : '复制失败，请手动选中复制');
-  if (ok && tag) {
-    copiedKey.value = tag;
+async function copyGlobalGateway() {
+  const ok = await copyToClipboard(globalEndpoint);
+  emit('notify', ok ? '已复制全局统一入口 /v1（密钥请在「系统设置」管理）' : '复制失败');
+  if (ok) {
+    copiedEndpoint.value = true;
     setTimeout(() => {
-      if (copiedKey.value === tag) copiedKey.value = '';
+      copiedEndpoint.value = false;
     }, 1800);
   }
 }
@@ -113,30 +100,23 @@ onMounted(refreshPodData);
             <button
               type="button"
               class="endpoint-pill mono"
-              :class="{ copied: copiedKey === 'endpoint' }"
-              :title="`点击复制完整入口：${podEndpoint}`"
-              @click="copyField(podEndpoint, '本专区反代地址', 'endpoint')"
+              :class="{ copied: copiedEndpoint }"
+              :title="`全站对外统一调用入口：${globalEndpoint}`"
+              @click="copyGlobalGateway"
             >
-              <span class="ep-label">Base URL</span>
-              <span class="ep-val">{{ podPath }}</span>
-              <Icon :name="copiedKey === 'endpoint' ? 'check' : 'copy'" :size="13" />
+              <span class="ep-label">统一入口</span>
+              <span class="ep-val">/v1</span>
+              <Icon :name="copiedEndpoint ? 'check' : 'copy'" :size="13" />
             </button>
 
             <button
               type="button"
-              class="endpoint-pill mono"
-              :class="{ copied: copiedKey === 'apiKey' }"
-              title="点击复制本专区 API Key"
-              @click="copyField(config.apiKey || '', '本专区 API Key', 'apiKey')"
+              class="btn sm"
+              style="height: 32px"
+              @click="emit('open-global-settings')"
             >
               <Icon name="key" :size="13" />
-              <span class="ep-val">{{ (config.apiKey || '').slice(0, 12) }}...</span>
-              <Icon :name="copiedKey === 'apiKey' ? 'check' : 'copy'" :size="13" />
-            </button>
-
-            <button type="button" class="btn sm" style="height: 32px" @click="showSnippetModal = true">
-              <Icon name="code" :size="14" />
-              接入示例
+              API Keys 与接入
             </button>
           </div>
         </div>
@@ -195,7 +175,7 @@ onMounted(refreshPodData);
     </header>
 
     <div class="workspace-body">
-      <div v-if="activeTab !== 'reports'" class="kpi-grid">
+      <div v-if="activeTab !== 'reports' && activeTab !== 'models'" class="kpi-grid">
         <div class="kpi-card">
           <div class="kpi-label">
             <span>活跃账号</span>
@@ -229,7 +209,7 @@ onMounted(refreshPodData);
         <div class="kpi-card">
           <div class="kpi-label">
             <span>可用模型目录</span>
-            <span class="pill blue">独立反代</span>
+            <span class="pill blue">统一 /v1 路由</span>
           </div>
           <div class="kpi-value">
             <span class="text-accent">{{ enabledModelCount }}</span>
@@ -239,11 +219,11 @@ onMounted(refreshPodData);
 
         <div class="kpi-card">
           <div class="kpi-label">
-            <span>并发与签到</span>
+            <span>签到排程</span>
             <span class="pill amber">北京时间</span>
           </div>
           <div class="kpi-value" style="font-size: 18px">
-            <span>{{ config.defaultMaxConcurrency }} 并发</span>
+            <span>{{ config.autoCheckinEnabled ? '自动开启' : '手动触发' }}</span>
             <span class="kpi-sub mono">{{ config.checkinCron }}</span>
           </div>
         </div>
@@ -271,7 +251,7 @@ onMounted(refreshPodData);
         v-else-if="activeTab === 'models'"
         :channel-meta="channelMeta"
         :models="models"
-        :channel-api-key="config.apiKey || ''"
+        :accounts="accounts"
         @refresh="refreshPodData"
         @notify="(m) => emit('notify', m)"
       />
@@ -285,28 +265,6 @@ onMounted(refreshPodData);
         :channel-id="channelMeta.id"
         @notify="(m) => emit('notify', m)"
       />
-    </div>
-
-    <div v-if="showSnippetModal" class="modal-mask" @click.self="showSnippetModal = false">
-      <div class="modal-box">
-        <div class="modal-header">
-          <div class="modal-title">{{ channelMeta.name }} 独立反代接入示例</div>
-          <button class="btn ghost icon-only" aria-label="关闭" @click="showSnippetModal = false">
-            <Icon name="close" :size="16" />
-          </button>
-        </div>
-        <p style="font-size: 13px; color: var(--muted); margin-bottom: 12px">
-          此入口仅调度 <strong>{{ channelMeta.name }}</strong> 本专区账号，与其余 7 个专区账号完全隔离。
-        </p>
-        <div class="code-block">{{ curlSnippet }}</div>
-        <div class="row" style="justify-content: flex-end; margin-top: 16px">
-          <button class="btn" @click="showSnippetModal = false">关闭</button>
-          <button class="btn primary" @click="copyField(curlSnippet, 'cURL 调用命令')">
-            <Icon name="copy" :size="14" />
-            复制命令
-          </button>
-        </div>
-      </div>
     </div>
   </div>
 </template>

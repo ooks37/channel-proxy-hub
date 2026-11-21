@@ -306,6 +306,42 @@ onUnmounted(() => {
       <section class="panel">
         <div class="panel-header">
           <div>
+            <div class="panel-title">按 API Key 消耗归因</div>
+            <div class="panel-subtitle">统计各把全局密钥的请求量、成功率、Prompt 缓存命中率与累计 Tokens</div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>API Key 名称</th>
+                <th>请求数</th>
+                <th>成功率</th>
+                <th>缓存命中率</th>
+                <th>累计 Tokens</th>
+                <th>最近调用</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="!data.byApiKey?.length">
+                <td colspan="6" class="text-muted" style="text-align: center; padding: 22px">暂无 API Key 调用统计</td>
+              </tr>
+              <tr v-for="k in data.byApiKey" :key="k.keyName">
+                <td style="font-weight: 600">{{ k.keyName }}</td>
+                <td class="tabular">{{ k.requests }}</td>
+                <td class="tabular text-emerald" style="font-weight: 600">{{ Math.round(k.successRate * 100) }}%</td>
+                <td class="tabular">{{ Math.round(k.cacheHitRate * 100) }}%</td>
+                <td class="mono tabular">{{ formatNumber(k.totalTokens) }}</td>
+                <td class="mono text-muted" style="font-size: 11px">{{ k.lastUsedAt ? fmtTime(k.lastUsedAt) : '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <div>
             <div class="panel-title">全站最近反代请求流水</div>
             <div class="panel-subtitle">按专区筛选或统一追踪代理出口与延迟</div>
           </div>

@@ -5,6 +5,7 @@ import type { ProxyRepo } from '../db/repos/proxy-repo.js';
 import type { ModelRepo } from '../db/repos/model-repo.js';
 import type { ConfigRepo } from '../db/repos/config-repo.js';
 import type { StatsRepo } from '../db/repos/stats-repo.js';
+import type { ApiKeyRepo, GlobalSettingsRepo } from '../db/repos/api-key-repo.js';
 import type { AccountTransport } from '../core/egress/account-transport.js';
 import { importLegacyAccountsAutoDispatch } from '../core/importer/legacy-importer.js';
 
@@ -15,6 +16,8 @@ export interface AdminGlobalResourceDeps {
   modelRepo: ModelRepo;
   configRepo: ConfigRepo;
   statsRepo: StatsRepo;
+  apiKeyRepo: ApiKeyRepo;
+  globalSettingsRepo: GlobalSettingsRepo;
   transport: AccountTransport;
 }
 
@@ -189,10 +192,86 @@ export function registerAdminGlobalResourceRoutes(
       overview: report.overview,
       hourly24h: report.hourly24h,
       daily30d: report.daily30d,
+      byApiKey: report.byApiKey,
       totalProxies,
       channels,
       recentLogs,
     };
+  });
+
+  // ── 3. Scoped Multi-API-Key Management (/api/keys) ──────────────────
+  app.get('/api/keys', async () => {
+    return { keys: deps.apiKeyRepo.listAll() };
+  });
+
+  app.post('/api/keys', async (req, reply) => {
+    const body = (req.body as Record<string, any>) || {};
+    try {
+      const key = deps.apiKeyRepo.create({
+        name: String(body.name || '').trim() || '新建全局密钥',
+        keyValue: typeof body.keyValue === 'string' ? body.keyValue : undefined,
+        enabled: body.enabled !== false,
+        allowedChannels: Array.isArray(body.allowedChannels) ? body.allowedChannels : [],
+        allowedModels: Array.isArray(body.allowedModels) ? body.allowedModels : [],
+      });
+      return { key };
+    } catch (err: any) {
+      return reply.code(400).send({ error: err?.message || '创建 API Key 失败（可能密钥值重复）' });
+    }
+  });
+
+  app.patch('/api/keys/:keyId', async (req, reply) => {
+    const keyId = String((req.params as Record<string, string>).keyId);
+    const body = (req.body as Record<string, any>) || {};
+    try {
+      const updated = deps.apiKeyRepo.update(keyId, {
+        name: typeof body.name === 'string' ? body.name : undefined,
+        keyValue: typeof body.keyValue === 'string' ? body.keyValue : undefined,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        allowedChannels: Array.isArray(body.allowedChannels) ? body.allowedChannels : undefined,
+        allowedModels: Array.isArray(body.allowedModels) ? body.allowedModels : undefined,
+      });
+      if (!updated) return reply.code(404).send({ error: 'API Key 不存在' });
+      return { key: updated };
+    } catch (err: any) {
+      return reply.code(400).send({ error: err?.message || '更新 API Key 失败' });
+    }
+  });
+
+  app.delete('/api/keys/:keyId', async (req) => {
+    const keyId = String((req.params as Record<string, string>).keyId);
+    return { deleted: deps.apiKeyRepo.delete(keyId) };
+  });
+
+  // ── 4. Unified Global Gateway Settings (/api/settings) ──────────────
+  app.get('/api/settings', async () => {
+    return {
+      settings: deps.globalSettingsRepo.get(),
+      envGatewayKeySet: Boolean((process.env.GLOBAL_GATEWAY_KEY || '').trim()),
+    };
+  });
+
+  app.patch('/api/settings', async (req) => {
+    const body = (req.body as Record<string, any>) || {};
+    const settings = deps.globalSettingsRepo.update({
+      requireApiKey: typeof body.requireApiKey === 'boolean' ? body.requireApiKey : undefined,
+      defaultMaxConcurrency:
+        body.defaultMaxConcurrency != null ? Number(body.defaultMaxConcurrency) : undefined,
+      defaultStickyTtlSec:
+        body.defaultStickyTtlSec != null ? Number(body.defaultStickyTtlSec) : undefined,
+      defaultQueueTimeoutMs:
+        body.defaultQueueTimeoutMs != null ? Number(body.defaultQueueTimeoutMs) : undefined,
+      defaultStrategy: body.defaultStrategy,
+    });
+    if (body.applyToAllChannels) {
+      for (const cid of CHANNEL_IDS) {
+        deps.configRepo.update(cid, {
+          defaultMaxConcurrency: settings.defaultMaxConcurrency,
+          sessionAffinityTtlSec: settings.defaultStickyTtlSec,
+        });
+      }
+    }
+    return { settings };
   });
 
   app.post('/api/global/import-legacy', async (req, reply) => {

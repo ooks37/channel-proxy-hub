@@ -218,6 +218,20 @@ CREATE TABLE IF NOT EXISTS channel_daily_stats (
   PRIMARY KEY (channel_id, day_key)
 );
 
+CREATE TABLE IF NOT EXISTS gateway_api_keys (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  key_value TEXT NOT NULL UNIQUE,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  allowed_channels_json TEXT NOT NULL DEFAULT '[]',
+  allowed_models_json TEXT NOT NULL DEFAULT '[]',
+  request_count INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  last_used_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS channel_activity_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   channel_id TEXT NOT NULL,
@@ -244,5 +258,26 @@ export function createDatabase(dbPath: string): SqliteDatabase {
   }
   const db = openSqliteEngine(dbPath);
   db.exec(SCHEMA_SQL);
+
+  // Idempotent additive migrations for existing SQLite databases
+  const reqCols = new Set(
+    db
+      .prepare('PRAGMA table_info(channel_request_logs)')
+      .all()
+      .map((c) => String(c.name))
+  );
+  const migrations: Array<[string, string]> = [
+    ['ttft_ms', 'ALTER TABLE channel_request_logs ADD COLUMN ttft_ms INTEGER'],
+    ['api_key_id', 'ALTER TABLE channel_request_logs ADD COLUMN api_key_id TEXT'],
+    ['api_key_name', 'ALTER TABLE channel_request_logs ADD COLUMN api_key_name TEXT'],
+    ['is_test', 'ALTER TABLE channel_request_logs ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0'],
+    ['trace_json', 'ALTER TABLE channel_request_logs ADD COLUMN trace_json TEXT'],
+  ];
+  for (const [col, sql] of migrations) {
+    if (!reqCols.has(col)) {
+      db.exec(sql);
+    }
+  }
+
   return db;
 }

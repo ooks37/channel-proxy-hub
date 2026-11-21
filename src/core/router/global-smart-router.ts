@@ -12,6 +12,13 @@ export interface RouteRequestContext {
   messages?: unknown[];
   system?: unknown;
   excludeAccountIds?: Set<string>;
+  allowedChannels?: Set<ChannelId>;
+  fallbackTargets?: GlobalRouteTarget[];
+  fallbackDefaults?: {
+    strategy?: GlobalModelRouteRecord['strategy'];
+    stickyTtlSec?: number;
+    queueTimeoutMs?: number;
+  };
   queueTimeoutMsOverride?: number;
 }
 
@@ -173,14 +180,67 @@ export class GlobalSmartRouter {
     requestedModel: string,
     context: RouteRequestContext = {}
   ): Promise<RouteLease> {
-    const route = this.deps.findRoute(requestedModel);
+    let route = this.deps.findRoute(requestedModel);
+    if (!route && context.fallbackTargets && context.fallbackTargets.length > 0) {
+      route = {
+        id: `auto-${requestedModel}`,
+        unifiedModel: requestedModel,
+        displayName: requestedModel,
+        aliases: [],
+        strategy: context.fallbackDefaults?.strategy ?? 'channel-then-expiry',
+        stickyTtlSec: context.fallbackDefaults?.stickyTtlSec ?? 1800,
+        queueTimeoutMs: context.fallbackDefaults?.queueTimeoutMs ?? 3000,
+        enabled: true,
+        targets: context.fallbackTargets,
+        createdAt: 0,
+        updatedAt: 0,
+      };
+    }
     if (!route) {
       throw new NoAvailableAccountError(
-        `全局路由未配置模型 "${requestedModel}"，请先在「全局智能路由」中绑定目标渠道`,
+        `全局路由未找到模型 "${requestedModel}"，请在「全局路由」配置规则或在对应反代专区启用该模型`,
         404
       );
     }
+    if (context.allowedChannels && context.allowedChannels.size > 0) {
+      const scopedTargets = route.targets.filter((t) => context.allowedChannels!.has(t.channelId));
+      if (scopedTargets.length === 0) {
+        throw new NoAvailableAccountError(
+          `当前 API Key 未授权访问模型 "${requestedModel}" 所属的反代专区`,
+          403
+        );
+      }
+      route = { ...route, targets: scopedTargets };
+    }
     return this.acquireForRoute(route, context, `global:${route.unifiedModel}`);
+  }
+
+  /** Direct pinned lease for real-pipeline model testing on a specific account */
+  acquirePinnedLease(channelId: ChannelId, upstreamModel: string, accountId: string): RouteLease {
+    const acc = this.deps.listChannelAccounts(channelId).find((a) => a.id === accountId);
+    if (!acc) {
+      throw new NoAvailableAccountError(`指定的测试账号 (${accountId}) 不存在于专区 ${channelId}`, 404);
+    }
+    const syntheticRoute: GlobalModelRouteRecord = {
+      id: `test-${channelId}`,
+      unifiedModel: upstreamModel,
+      displayName: upstreamModel,
+      aliases: [],
+      strategy: 'channel-then-expiry',
+      stickyTtlSec: 0,
+      queueTimeoutMs: 0,
+      enabled: true,
+      targets: [{ channelId, upstreamModel, priority: 1, enabled: true }],
+      createdAt: 0,
+      updatedAt: 0,
+    };
+    return this.reserveSlot(
+      syntheticRoute,
+      `test:${channelId}:${upstreamModel}`,
+      syntheticRoute.targets[0],
+      acc,
+      false
+    );
   }
 
   private async acquireForRoute(

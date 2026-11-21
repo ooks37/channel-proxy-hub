@@ -161,6 +161,18 @@ export interface GlobalModelRouteRecord {
   updatedAt: number;
 }
 
+export interface RequestAttemptTrace {
+  attempt: number;
+  channelId: ChannelId;
+  accountId: string;
+  accountName: string;
+  proxyLabel: string;
+  statusCode: number;
+  latencyMs: number;
+  error?: string | null;
+  stickyHit?: boolean;
+}
+
 export interface RequestLogInsert {
   channelId: ChannelId;
   accountId: string;
@@ -168,15 +180,42 @@ export interface RequestLogInsert {
   proxyLabel?: string | null;
   model: string;
   upstreamModel?: string | null;
-  routeSource?: 'channel' | 'global';
+  routeSource?: 'channel' | 'global' | 'test';
   statusCode: number;
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
   latencyMs: number;
+  ttftMs?: number | null;
+  apiKeyId?: string | null;
+  apiKeyName?: string | null;
+  isTest?: boolean;
+  trace?: RequestAttemptTrace[];
   disguiseReport: string | null;
   errorMsg: string | null;
   createdAt?: number;
+}
+
+export interface GatewayApiKeyRecord {
+  id: string;
+  name: string;
+  keyValue: string;
+  enabled: boolean;
+  allowedChannels: ChannelId[];
+  allowedModels: string[];
+  requestCount: number;
+  totalTokens: number;
+  lastUsedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface GlobalSettingsRecord {
+  requireApiKey: boolean;
+  defaultMaxConcurrency: number;
+  defaultStickyTtlSec: number;
+  defaultQueueTimeoutMs: number;
+  defaultStrategy: GlobalRouteStrategy;
 }
 
 export interface ActivityLogInsert {

@@ -313,6 +313,7 @@ onUnmounted(() => {
           @refresh-sidebar="loadChannels"
           @open-global-proxies="goSection('proxies')"
           @open-global-import="goSection('settings')"
+          @open-global-settings="goSection('settings')"
           @back="selectedPodId = null"
         />
         <PodsDirectoryView

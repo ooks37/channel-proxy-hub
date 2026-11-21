@@ -256,7 +256,9 @@ const intlCount = computed(() => props.channels.filter((c) => c.meta.region === 
             <span v-if="ch.config?.autoCheckinEnabled" class="text-emerald" style="font-weight: 600">
               <Icon name="clock" :size="11" /> 自动签到 {{ ch.config.checkinCron }}
             </span>
-            <span v-else class="mono">/{{ ch.meta.id }}/v1</span>
+            <span v-else class="text-muted">
+              代理强绑 {{ ch.stats.boundProxyCount || 0 }} 号
+            </span>
             <span class="pod-tile-enter">
               进入 <Icon name="arrow-right" :size="12" />
             </span>

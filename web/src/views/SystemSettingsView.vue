@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue';
+import { ref, computed, onMounted } from 'vue';
 import { apiFetch } from '../api/client';
-import { getChannelBrand, copyToClipboard } from '../utils/clipboard';
+import { getChannelBrand, copyToClipboard, formatNumber } from '../utils/clipboard';
 import Icon from '../components/Icon.vue';
 
 const props = defineProps<{ initialChannels?: any[] }>();
@@ -12,36 +12,127 @@ const emit = defineEmits<{
   (e: 'open-pod', channelId: string): void;
 }>();
 
-function toEditableRows(list: any[]) {
-  return (list || []).map((c: any) => ({
-    ...c,
-    editApiKey: c.config?.apiKey || '',
-    editConcurrency: c.config?.defaultMaxConcurrency || 2,
-    editStickyMin: Math.round((c.config?.sessionAffinityTtlSec || 1800) / 60),
-  }));
-}
-
-const activeTab = ref<'endpoints' | 'import' | 'system'>('endpoints');
-const channels = ref<any[]>(toEditableRows(props.initialChannels || []));
-const health = ref<any>(null);
-const authStatus = ref<any>(null);
+const activeTab = ref<'keys' | 'defaults' | 'import' | 'system'>('keys');
+const channels = ref<any[]>(props.initialChannels || []);
+const apiKeys = ref<any[]>([]);
+const revealedKeys = ref<Record<string, boolean>>({});
 const copiedId = ref('');
-const savingChannelId = ref('');
 
+// Dynamic client integration snippet selector (agent2api #4)
+const snippetClient = ref<'curl-openai' | 'curl-anthropic' | 'claude-code' | 'cursor' | 'python'>('curl-openai');
+const snippetKeyId = ref('');
+const snippetModel = ref('deepseek-v4.1-flash');
+
+// Create/Edit API Key Modal
+const showKeyModal = ref(false);
+const keyForm = ref({
+  id: '' as string | undefined,
+  name: '',
+  keyValue: '',
+  enabled: true,
+  allowedChannels: [] as string[],
+  allowedModelsText: '',
+});
+
+// Unified Global Settings
+const settings = ref({
+  requireApiKey: false,
+  defaultMaxConcurrency: 2,
+  defaultStickyTtlSec: 1800,
+  defaultQueueTimeoutMs: 3000,
+  defaultStrategy: 'channel-then-expiry',
+});
+const applyToAllChannels = ref(true);
+const envGatewayKeySet = ref(false);
+const savingSettings = ref(false);
+
+// Legacy Import & System Health
 const importJsonText = ref('');
 const importing = ref(false);
 const importResult = ref<any>(null);
+const health = ref<any>(null);
+const authStatus = ref<any>(null);
 
 const origin = typeof window !== 'undefined' ? window.location.origin : '';
+const gatewayUrl = `${origin}/v1`;
 
-async function loadSettingsData() {
+const selectedSnippetKey = computed(() => {
+  const found = apiKeys.value.find((k) => k.id === snippetKeyId.value) || apiKeys.value[0];
+  return found?.keyValue || 'sk-cph-your-api-key';
+});
+
+const integrationSnippet = computed(() => {
+  const key = selectedSnippetKey.value;
+  const model = snippetModel.value.trim() || 'deepseek-v4.1-flash';
+  if (snippetClient.value === 'curl-openai') {
+    return `curl -X POST "${gatewayUrl}/chat/completions" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${key}" \\
+  -d '{
+    "model": "${model}",
+    "stream": true,
+    "messages": [{"role": "user", "content": "你好，介绍一下你自己"}]
+  }'`;
+  }
+  if (snippetClient.value === 'curl-anthropic') {
+    return `curl -X POST "${gatewayUrl}/messages" \\
+  -H "Content-Type: application/json" \\
+  -H "x-api-key: ${key}" \\
+  -H "anthropic-version: 2023-06-01" \\
+  -d '{
+    "model": "${model}",
+    "max_tokens": 1024,
+    "stream": true,
+    "messages": [{"role": "user", "content": "你好"}]
+  }'`;
+  }
+  if (snippetClient.value === 'claude-code') {
+    return `# Claude Code 环境变量配置（OpenAI/Anthropic 统一走全局 /v1 路由）
+export ANTHROPIC_BASE_URL="${origin}"
+export ANTHROPIC_AUTH_TOKEN="${key}"
+export ANTHROPIC_MODEL="${model}"
+claude`;
+  }
+  if (snippetClient.value === 'cursor') {
+    return `# Cursor / Cherry Studio / OpenAI 兼容客户端配置
+Base URL : ${gatewayUrl}
+API Key  : ${key}
+Model ID : ${model}
+# 获取可用模型列表: GET ${gatewayUrl}/models`;
+  }
+  return `from openai import OpenAI
+
+client = OpenAI(
+    base_url="${gatewayUrl}",
+    api_key="${key}",
+)
+
+resp = client.chat.completions.create(
+    model="${model}",
+    messages=[{"role": "user", "content": "你好"}],
+    stream=True,
+)
+for chunk in resp:
+    if chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="", flush=True)`;
+});
+
+async function loadAll() {
   try {
-    const [chRes, hRes, aRes] = await Promise.all([
+    const [keysRes, setRes, chRes, hRes, aRes] = await Promise.all([
+      apiFetch('/api/keys'),
+      apiFetch('/api/settings'),
       apiFetch('/api/channels'),
       fetch('/health').then((r) => r.json()).catch(() => null),
       apiFetch('/api/auth/status').catch(() => null),
     ]);
-    channels.value = toEditableRows(chRes.channels || []);
+    apiKeys.value = keysRes.keys || [];
+    if (!snippetKeyId.value && apiKeys.value.length > 0) {
+      snippetKeyId.value = apiKeys.value[0].id;
+    }
+    if (setRes.settings) settings.value = setRes.settings;
+    envGatewayKeySet.value = Boolean(setRes.envGatewayKeySet);
+    channels.value = chRes.channels || channels.value;
     health.value = hRes;
     authStatus.value = aRes;
   } catch (err: any) {
@@ -49,42 +140,111 @@ async function loadSettingsData() {
   }
 }
 
-async function saveChannelConfig(ch: any) {
-  savingChannelId.value = ch.meta.id;
+function openCreateKey() {
+  keyForm.value = {
+    id: undefined,
+    name: '',
+    keyValue: '',
+    enabled: true,
+    allowedChannels: [],
+    allowedModelsText: '',
+  };
+  showKeyModal.value = true;
+}
+
+function openEditKey(k: any) {
+  keyForm.value = {
+    id: k.id,
+    name: k.name,
+    keyValue: k.keyValue,
+    enabled: Boolean(k.enabled),
+    allowedChannels: [...(k.allowedChannels || [])],
+    allowedModelsText: (k.allowedModels || []).join(', '),
+  };
+  showKeyModal.value = true;
+}
+
+function toggleFormChannel(cid: string) {
+  const idx = keyForm.value.allowedChannels.indexOf(cid);
+  if (idx >= 0) keyForm.value.allowedChannels.splice(idx, 1);
+  else keyForm.value.allowedChannels.push(cid);
+}
+
+function randomKeyValue() {
+  const bytes = new Uint8Array(18);
+  crypto.getRandomValues(bytes);
+  keyForm.value.keyValue = `sk-cph-${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+async function saveKey() {
+  const payload = {
+    name: keyForm.value.name.trim() || '全局密钥',
+    keyValue: keyForm.value.keyValue.trim() || undefined,
+    enabled: keyForm.value.enabled,
+    allowedChannels: keyForm.value.allowedChannels,
+    allowedModels: keyForm.value.allowedModelsText
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  };
   try {
-    await apiFetch(`/api/channels/${ch.meta.id}/config`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        apiKey: ch.editApiKey.trim() || undefined,
-        defaultMaxConcurrency: Math.max(1, Number(ch.editConcurrency || 2)),
-        sessionAffinityTtlSec: Math.max(60, Number(ch.editStickyMin || 30) * 60),
-      }),
-    });
-    emit('notify', `${ch.meta.name} 密钥与默认参数已保存`);
-    emit('refresh-sidebar');
-    await loadSettingsData();
+    if (keyForm.value.id) {
+      await apiFetch(`/api/keys/${keyForm.value.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+      emit('notify', '全局 API Key 已更新');
+    } else {
+      await apiFetch('/api/keys', { method: 'POST', body: JSON.stringify(payload) });
+      emit('notify', '新全局 API Key 已创建');
+    }
+    showKeyModal.value = false;
+    await loadAll();
   } catch (err: any) {
     emit('notify', err.message);
-  } finally {
-    savingChannelId.value = '';
   }
 }
 
-function regenerateKey(ch: any) {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  ch.editApiKey = `sk-${ch.meta.id}-${hex}`;
+async function toggleKeyEnabled(k: any) {
+  try {
+    await apiFetch(`/api/keys/${k.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: !k.enabled }),
+    });
+    await loadAll();
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
 }
 
-async function copyField(text: string, key: string, label: string) {
-  const ok = await copyToClipboard(text);
-  emit('notify', ok ? `已复制 ${label}` : '复制失败');
-  if (ok) {
-    copiedId.value = key;
-    setTimeout(() => {
-      if (copiedId.value === key) copiedId.value = '';
-    }, 1600);
+async function deleteKey(k: any) {
+  if (!confirm(`确定删除 API Key「${k.name}」？使用该密钥的客户端将立即失去访问权限。`)) return;
+  try {
+    await apiFetch(`/api/keys/${k.id}`, { method: 'DELETE' });
+    emit('notify', 'API Key 已删除');
+    await loadAll();
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
+}
+
+async function saveGlobalSettings() {
+  savingSettings.value = true;
+  try {
+    const res = await apiFetch('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        ...settings.value,
+        applyToAllChannels: applyToAllChannels.value,
+      }),
+    });
+    settings.value = res.settings;
+    emit(
+      'notify',
+      applyToAllChannels.value ? '全局默认参数已保存并同步至全部 8 个反代专区' : '全局默认参数已保存'
+    );
+    emit('refresh-sidebar');
+  } catch (err: any) {
+    emit('notify', err.message);
+  } finally {
+    savingSettings.value = false;
   }
 }
 
@@ -101,12 +261,9 @@ async function runAutoImport() {
     });
     importResult.value = res;
     importJsonText.value = '';
-    emit(
-      'notify',
-      `一键分舱导入完成：共导入 ${res.importedCount} 个账号，代理池新增 ${res.proxiesCreated} 节点`
-    );
+    emit('notify', `一键分舱导入完成：共导入 ${res.importedCount} 个账号，代理池新增 ${res.proxiesCreated} 节点`);
     emit('refresh-sidebar');
-    await loadSettingsData();
+    await loadAll();
   } catch (err: any) {
     emit('notify', `导入失败：${err.message}`);
   } finally {
@@ -114,7 +271,38 @@ async function runAutoImport() {
   }
 }
 
-onMounted(loadSettingsData);
+function maskKey(k: string) {
+  if (k.length <= 14) return k;
+  return `${k.slice(0, 10)}••••••${k.slice(-4)}`;
+}
+
+function scopeSummary(k: any) {
+  const chLen = k.allowedChannels?.length || 0;
+  const mLen = k.allowedModels?.length || 0;
+  if (!chLen && !mLen) return { text: '不限制（全专区/全模型）', limited: false };
+  const parts: string[] = [];
+  if (chLen) parts.push(`限 ${chLen} 专区`);
+  if (mLen) parts.push(`限 ${mLen} 模型`);
+  return { text: parts.join(' · '), limited: true };
+}
+
+function fmtTime(ms: number | null) {
+  if (!ms) return '从未使用';
+  return new Date(ms).toLocaleString('zh-CN', { hour12: false });
+}
+
+async function copyField(text: string, key: string, label: string) {
+  const ok = await copyToClipboard(text);
+  emit('notify', ok ? `已复制 ${label}` : '复制失败');
+  if (ok) {
+    copiedId.value = key;
+    setTimeout(() => {
+      if (copiedId.value === key) copiedId.value = '';
+    }, 1600);
+  }
+}
+
+onMounted(loadAll);
 </script>
 
 <template>
@@ -123,28 +311,30 @@ onMounted(loadSettingsData);
       <div class="page-header-inner">
         <div class="page-header-top">
           <div class="page-identity">
-            <div
-              class="ch-badge lg"
-              style="background: #f1f5f9; color: #334155; border-color: #cbd5e1"
-            >
+            <div class="ch-badge lg" style="background: #f1f5f9; color: #334155; border-color: #cbd5e1">
               <Icon name="settings" :size="18" />
             </div>
             <div style="min-width: 0; flex: 1">
               <div class="page-title-row">
                 <h1 class="page-title">系统设置</h1>
-                <span class="pill">入口密钥管理</span>
-                <span class="pill blue">旧版一键分舱导入</span>
-                <span class="pill green">安全与运行状态</span>
+                <span class="pill blue">统一全局入口 /v1</span>
+                <span class="pill green">多 API Key 作用域隔离</span>
               </div>
               <p class="page-desc">
-                统一管理各反代专区 API Key、默认并发与会话粘性参数、旧版账号一键自动分舱导入以及服务运行状态。
+                全站对外统一走全局路由 /v1，在这里集中管理多把 API Key（可限渠道/限模型）、全局默认并发与粘性参数、旧版一键导入与安全状态。
               </p>
             </div>
           </div>
           <div class="header-actions">
-            <button class="btn sm" style="height: 32px" @click="loadSettingsData">
-              <Icon name="refresh" :size="14" />
-              刷新状态
+            <button
+              type="button"
+              class="endpoint-pill mono"
+              :class="{ copied: copiedId === 'hdr-v1' }"
+              @click="copyField(gatewayUrl, 'hdr-v1', '全局入口 /v1')"
+            >
+              <span class="ep-label">Base URL</span>
+              <span class="ep-val">{{ gatewayUrl }}</span>
+              <Icon :name="copiedId === 'hdr-v1' ? 'check' : 'copy'" :size="13" />
             </button>
           </div>
         </div>
@@ -153,11 +343,21 @@ onMounted(loadSettingsData);
           <button
             type="button"
             class="tab-btn"
-            :class="{ active: activeTab === 'endpoints' }"
-            @click="activeTab = 'endpoints'"
+            :class="{ active: activeTab === 'keys' }"
+            @click="activeTab = 'keys'"
           >
             <Icon name="key" :size="14" />
-            <span>入口与默认参数</span>
+            <span>全局 API Keys 与接入</span>
+            <span class="tab-count">{{ apiKeys.length }}</span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            :class="{ active: activeTab === 'defaults' }"
+            @click="activeTab = 'defaults'"
+          >
+            <Icon name="settings" :size="14" />
+            <span>全局默认参数</span>
           </button>
           <button
             type="button"
@@ -182,118 +382,194 @@ onMounted(loadSettingsData);
     </header>
 
     <div class="workspace-body">
-      <!-- Tab 1: All Endpoints, Keys & Default Params -->
-      <section v-if="activeTab === 'endpoints'" class="panel">
+      <!-- Tab 1: Unified Multi-API-Key Management + Dynamic Multi-Client Integration Docs -->
+      <template v-if="activeTab === 'keys'">
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">全局路由 API Keys（多密钥独立统计与权限限制）</div>
+              <div class="panel-subtitle">
+                所有外部客户端统一接入 <code class="mono">{{ gatewayUrl }}</code>，可按用途分发多把密钥并限定可用专区或模型
+              </div>
+            </div>
+            <button class="btn primary sm" @click="openCreateKey">
+              <Icon name="plus" :size="13" />
+              新建 API Key
+            </button>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>密钥名称</th>
+                  <th>API Key</th>
+                  <th>允许范围（专区 / 模型）</th>
+                  <th>累计调用 / Tokens</th>
+                  <th>最近使用</th>
+                  <th>状态</th>
+                  <th style="width: 190px">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="!apiKeys.length">
+                  <td colspan="7" class="text-muted" style="text-align: center; padding: 28px">
+                    暂无全局 API Key，点击右上角「新建 API Key」创建
+                  </td>
+                </tr>
+                <tr v-for="k in apiKeys" :key="k.id">
+                  <td style="font-weight: 600; color: var(--ink)">{{ k.name }}</td>
+                  <td class="mono">
+                    <div class="row" style="gap: 6px; flex-wrap: nowrap">
+                      <span>{{ revealedKeys[k.id] ? k.keyValue : maskKey(k.keyValue) }}</span>
+                      <button
+                        class="btn ghost sm"
+                        style="height: 22px; padding: 0 6px"
+                        @click="revealedKeys[k.id] = !revealedKeys[k.id]"
+                      >
+                        {{ revealedKeys[k.id] ? '隐' : '显' }}
+                      </button>
+                      <button
+                        class="btn ghost sm"
+                        style="height: 22px; padding: 0 6px"
+                        @click="copyField(k.keyValue, `k-${k.id}`, `密钥 ${k.name}`)"
+                      >
+                        <Icon :name="copiedId === `k-${k.id}` ? 'check' : 'copy'" :size="12" />
+                      </button>
+                    </div>
+                  </td>
+                  <td :title="`专区: ${(k.allowedChannels || []).join(', ') || '全部'} | 模型: ${(k.allowedModels || []).join(', ') || '全部'}`">
+                    <span class="pill" :class="scopeSummary(k).limited ? 'amber' : 'green'">
+                      {{ scopeSummary(k).text }}
+                    </span>
+                  </td>
+                  <td class="tabular">
+                    <strong>{{ k.requestCount }}</strong> 次 ·
+                    <span class="mono text-muted">{{ formatNumber(k.totalTokens) }}</span>
+                  </td>
+                  <td class="mono text-muted" style="font-size: 11px">{{ fmtTime(k.lastUsedAt) }}</td>
+                  <td>
+                    <span class="pill" :class="k.enabled ? 'green' : 'red'">
+                      {{ k.enabled ? '启用' : '停用' }}
+                    </span>
+                  </td>
+                  <td>
+                    <div class="row" style="gap: 5px">
+                      <button class="btn sm" @click="openEditKey(k)">权限</button>
+                      <button class="btn sm" @click="toggleKeyEnabled(k)">{{ k.enabled ? '停用' : '启用' }}</button>
+                      <button class="btn sm danger" @click="deleteKey(k)">删</button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Dynamic Client Integration Snippets (inspired by agent2api #4) -->
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">主流客户端一键接入代码（自动注入当前域名与密钥）</div>
+              <div class="panel-subtitle">选择任意一把密钥与模型，直接复制即可接入 Claude Code / Cursor / Cherry Studio / OpenAI SDK</div>
+            </div>
+            <div class="row">
+              <select v-model="snippetKeyId" class="select" style="width: 170px; padding: 5px 8px; font-size: 12px">
+                <option v-for="k in apiKeys" :key="k.id" :value="k.id">{{ k.name }}</option>
+              </select>
+              <input v-model="snippetModel" class="input mono" style="width: 185px; padding: 5px 8px" placeholder="模型名" />
+              <button class="btn primary sm" @click="copyField(integrationSnippet, 'snippet', '接入配置代码')">
+                <Icon :name="copiedId === 'snippet' ? 'check' : 'copy'" :size="13" />
+                复制代码
+              </button>
+            </div>
+          </div>
+          <div class="toolbar">
+            <div class="segmented">
+              <button type="button" class="seg-btn" :class="{ active: snippetClient === 'curl-openai' }" @click="snippetClient = 'curl-openai'">
+                OpenAI cURL
+              </button>
+              <button type="button" class="seg-btn" :class="{ active: snippetClient === 'curl-anthropic' }" @click="snippetClient = 'curl-anthropic'">
+                Anthropic /v1/messages
+              </button>
+              <button type="button" class="seg-btn" :class="{ active: snippetClient === 'claude-code' }" @click="snippetClient = 'claude-code'">
+                Claude Code
+              </button>
+              <button type="button" class="seg-btn" :class="{ active: snippetClient === 'cursor' }" @click="snippetClient = 'cursor'">
+                Cursor / Cherry Studio
+              </button>
+              <button type="button" class="seg-btn" :class="{ active: snippetClient === 'python' }" @click="snippetClient = 'python'">
+                Python SDK
+              </button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="code-block">{{ integrationSnippet }}</div>
+          </div>
+        </section>
+      </template>
+
+      <!-- Tab 2: Unified Global Default Parameters -->
+      <section v-else-if="activeTab === 'defaults'" class="panel">
         <div class="panel-header">
           <div>
-            <div class="panel-title">全站反代入口、API Key 与默认并发参数</div>
-            <div class="panel-subtitle">统一复制或重置各专区调用密钥，并调整默认并发数与粘性时长</div>
+            <div class="panel-title">全局网关统一默认参数</div>
+            <div class="panel-subtitle">一处配置默认并发、会话粘性、排队缓冲与路由鉴权，不再逐个客户端重复设置</div>
           </div>
-          <button
-            class="btn sm"
-            @click="copyField(`${origin}/v1`, 'global-v1', '全局路由入口 /v1')"
-          >
-            <Icon :name="copiedId === 'global-v1' ? 'check' : 'copy'" :size="13" />
-            复制全局入口 {{ origin }}/v1
+          <button class="btn primary sm" :disabled="savingSettings" @click="saveGlobalSettings">
+            {{ savingSettings ? '保存中...' : '保存全局配置' }}
           </button>
         </div>
 
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>反代专区</th>
-                <th>专区独立入口</th>
-                <th>专区 API Key（可自定义/重置）</th>
-                <th style="width: 100px">默认并发</th>
-                <th style="width: 110px">粘性(分钟)</th>
-                <th style="width: 195px">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="ch in channels" :key="ch.meta.id">
-                <td style="white-space: nowrap">
-                  <button
-                    type="button"
-                    class="row"
-                    style="background: none; border: none; cursor: pointer; padding: 0; gap: 8px"
-                    @click="emit('open-pod', ch.meta.id)"
-                  >
-                    <span
-                      class="ch-badge"
-                      style="width: 24px; height: 24px; font-size: 10px"
-                      :style="{
-                        background: getChannelBrand(ch.meta.id).bg,
-                        color: getChannelBrand(ch.meta.id).color,
-                        borderColor: getChannelBrand(ch.meta.id).border,
-                      }"
-                    >
-                      {{ getChannelBrand(ch.meta.id).icon }}
-                    </span>
-                    <strong style="color: var(--ink)">{{ ch.meta.name }}</strong>
-                  </button>
-                </td>
-                <td class="mono" style="white-space: nowrap">
-                  <button
-                    type="button"
-                    class="endpoint-pill mono"
-                    style="height: 26px; padding: 2px 8px"
-                    :class="{ copied: copiedId === `u-${ch.meta.id}` }"
-                    @click="copyField(`${origin}/${ch.meta.id}/v1`, `u-${ch.meta.id}`, `${ch.meta.name} Base URL`)"
-                  >
-                    <span>/{{ ch.meta.id }}/v1</span>
-                    <Icon :name="copiedId === `u-${ch.meta.id}` ? 'check' : 'copy'" :size="11" />
-                  </button>
-                </td>
-                <td style="min-width: 240px">
-                  <input v-model="ch.editApiKey" class="input mono" style="padding: 5px 8px" />
-                </td>
-                <td>
-                  <input
-                    v-model.number="ch.editConcurrency"
-                    type="number"
-                    min="1"
-                    max="50"
-                    class="input tabular"
-                    style="padding: 5px 8px; text-align: center"
-                  />
-                </td>
-                <td>
-                  <input
-                    v-model.number="ch.editStickyMin"
-                    type="number"
-                    min="1"
-                    max="1440"
-                    class="input tabular"
-                    style="padding: 5px 8px; text-align: center"
-                  />
-                </td>
-                <td>
-                  <div class="row" style="gap: 5px">
-                    <button
-                      class="btn sm"
-                      title="复制当前 Key"
-                      @click="copyField(ch.editApiKey, `k-${ch.meta.id}`, `${ch.meta.name} Key`)"
-                    >
-                      <Icon :name="copiedId === `k-${ch.meta.id}` ? 'check' : 'copy'" :size="12" />
-                    </button>
-                    <button class="btn sm" title="生成随机 Key" @click="regenerateKey(ch)">随机</button>
-                    <button
-                      class="btn primary sm"
-                      :disabled="savingChannelId === ch.meta.id"
-                      @click="saveChannelConfig(ch)"
-                    >
-                      {{ savingChannelId === ch.meta.id ? '...' : '保存' }}
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        <div class="panel-body">
+          <div class="sub-card" style="margin-bottom: 16px">
+            <div class="row" style="justify-content: space-between">
+              <div>
+                <strong style="color: var(--ink)">开启 `/v1/*` 接口 API Key 强制鉴权</strong>
+                <div style="font-size: 12px; color: var(--muted); margin-top: 2px">
+                  开启后，所有外部调用 `/v1/chat/completions`、`/v1/messages`、`/v1/models` 必须携带有效全局 API Key
+                  <span v-if="envGatewayKeySet" class="pill blue" style="margin-left: 6px">已检测到环境变量 GLOBAL_GATEWAY_KEY</span>
+                </div>
+              </div>
+              <label class="row" style="cursor: pointer; font-weight: 600">
+                <input v-model="settings.requireApiKey" type="checkbox" />
+                <span>{{ settings.requireApiKey ? '已强制开启' : '未强制（开发模式）' }}</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label>全局默认单号并发上限 (maxConcurrency)</label>
+              <input v-model.number="settings.defaultMaxConcurrency" type="number" min="1" max="50" class="input tabular" />
+            </div>
+            <div class="field">
+              <label>默认会话粘性 TTL（秒，用于命中 Prompt Cache）</label>
+              <input v-model.number="settings.defaultStickyTtlSec" type="number" min="60" max="86400" class="input tabular" />
+            </div>
+            <div class="field">
+              <label>并发满载排队等待上限（毫秒）</label>
+              <input v-model.number="settings.defaultQueueTimeoutMs" type="number" min="0" max="60000" class="input tabular" />
+            </div>
+            <div class="field">
+              <label>全局默认耗号与选号策略</label>
+              <select v-model="settings.defaultStrategy" class="select">
+                <option value="channel-then-expiry">先按渠道顺位，同渠道内快过期积分优先 (FEFO)</option>
+                <option value="global-expiry-first">跨渠道全局快过期积分优先 (FEFO)</option>
+                <option value="balance-first">剩余额度最多优先</option>
+                <option value="weighted-rr">加权均衡轮询</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="row" style="cursor: pointer; font-size: 13px; color: var(--ink-secondary); margin-top: 6px">
+            <input v-model="applyToAllChannels" type="checkbox" />
+            <span>保存时同时将「默认并发」与「粘性 TTL」同步更新到全部 8 个反代专区配置</span>
+          </label>
         </div>
       </section>
 
-      <!-- Tab 2: One-click Legacy Auto-Dispatch Import -->
+      <!-- Tab 3: One-click Legacy Auto-Dispatch Import -->
       <section v-else-if="activeTab === 'import'" class="panel">
         <div class="panel-header">
           <div>
@@ -324,13 +600,7 @@ onMounted(loadSettingsData);
 
           <div
             v-if="importResult"
-            style="
-              margin-top: 16px;
-              padding: 14px 16px;
-              background: var(--surface-subtle);
-              border: 1px solid var(--border);
-              border-radius: 10px;
-            "
+            style="margin-top: 16px; padding: 14px 16px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 10px"
           >
             <div class="row" style="margin-bottom: 10px">
               <span class="pill green">导入账号 {{ importResult.importedCount }} 个</span>
@@ -358,7 +628,7 @@ onMounted(loadSettingsData);
         </div>
       </section>
 
-      <!-- Tab 3: Security & Runtime Info -->
+      <!-- Tab 4: Security & Runtime Info -->
       <div v-else class="grid-2">
         <section class="panel" style="margin-bottom: 0">
           <div class="panel-header">
@@ -381,14 +651,13 @@ onMounted(loadSettingsData);
                 <strong>{{ health?.uptimeSec != null ? `${health.uptimeSec} 秒` : '—' }}</strong>
               </div>
             </div>
-
             <div class="sub-card">
               <div class="row" style="justify-content: space-between">
                 <span class="text-muted">出站代理安全策略</span>
                 <span class="pill green">Fail-Closed 强熔断</span>
               </div>
               <p style="font-size: 12px; color: var(--muted)">
-                任意已绑定代理的账号，其对话、SSE 流、每日签到、活动领取、余额刷新与远程登录均严格走绑定代理（支持 socks5h 远端 DNS），代理异常时立即熔断报错，绝不回退服务器直连 IP。
+                任意已绑定代理的账号，其对话、SSE 流、每日签到、活动领取、余额刷新与远程登录均严格走绑定代理（支持 socks5h 远端 DNS），断连即熔断，绝不回退本机 IP。
               </p>
             </div>
           </div>
@@ -396,7 +665,7 @@ onMounted(loadSettingsData);
 
         <section class="panel" style="margin-bottom: 0">
           <div class="panel-header">
-            <div class="panel-title">访问鉴权与部署环境变量</div>
+            <div class="panel-title">控制台登录保护</div>
           </div>
           <div class="panel-body">
             <div class="sub-card" style="margin-bottom: 10px">
@@ -407,15 +676,74 @@ onMounted(loadSettingsData);
                 </span>
               </div>
               <p style="font-size: 12px; color: var(--muted)">
-                建议公网部署时在服务器环境变量中配置 <code class="mono">ADMIN_PASSWORD</code> 与
-                <code class="mono">GLOBAL_GATEWAY_KEY</code> 以同时保护管理后台和对外 <code class="mono">/v1</code> 接口。
+                公网部署建议设置 <code class="mono">ADMIN_PASSWORD</code> 保护控制台；对外 <code class="mono">/v1</code> 密钥可直接在本页「全局 API Keys」中动态创建与吊销。
               </p>
             </div>
-            <div class="code-block">ADMIN_PASSWORD=your-strong-password
-GLOBAL_GATEWAY_KEY=sk-global-your-key
-REQUIRE_CHANNEL_API_KEY=true</div>
+            <div class="code-block">ADMIN_PASSWORD=your-strong-password</div>
           </div>
         </section>
+      </div>
+    </div>
+
+    <!-- Create / Edit API Key Modal -->
+    <div v-if="showKeyModal" class="modal-mask" @click.self="showKeyModal = false">
+      <div class="modal-box" style="max-width: 560px">
+        <div class="modal-header">
+          <div class="modal-title">{{ keyForm.id ? '编辑全局 API Key 权限' : '新建全局 API Key' }}</div>
+          <button class="btn ghost icon-only" aria-label="关闭" @click="showKeyModal = false">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
+        <div class="field">
+          <label>密钥名称 / 用途备注</label>
+          <input v-model="keyForm.name" class="input" placeholder="如 Claude Code 主力 / Cursor 专用 / 分享测试" />
+        </div>
+        <div class="field">
+          <label>密钥值（留空自动生成 sk-cph-...）</label>
+          <div class="row" style="flex-wrap: nowrap">
+            <input v-model="keyForm.keyValue" class="input mono" placeholder="留空自动生成安全随机密钥" />
+            <button class="btn sm" @click="randomKeyValue">随机生成</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>允许调用的反代专区（不勾选表示不限制，全部 8 专区可用）</label>
+          <div class="row" style="gap: 6px; padding: 8px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px">
+            <label
+              v-for="ch in channels"
+              :key="ch.meta.id"
+              class="pill"
+              style="cursor: pointer"
+              :style="
+                keyForm.allowedChannels.includes(ch.meta.id)
+                  ? {
+                      background: getChannelBrand(ch.meta.id).bg,
+                      color: getChannelBrand(ch.meta.id).color,
+                      borderColor: getChannelBrand(ch.meta.id).border,
+                    }
+                  : {}
+              "
+            >
+              <input
+                type="checkbox"
+                :checked="keyForm.allowedChannels.includes(ch.meta.id)"
+                @change="toggleFormChannel(ch.meta.id)"
+              />
+              <span>{{ ch.meta.name }}</span>
+            </label>
+          </div>
+        </div>
+        <div class="field">
+          <label>允许调用的模型白名单（逗号分隔，留空表示不限制）</label>
+          <input
+            v-model="keyForm.allowedModelsText"
+            class="input mono"
+            placeholder="如 deepseek-v4.1-flash, glm-5.2"
+          />
+        </div>
+        <div class="row" style="justify-content: flex-end; margin-top: 16px">
+          <button class="btn" @click="showKeyModal = false">取消</button>
+          <button class="btn primary" @click="saveKey">保存密钥</button>
+        </div>
       </div>
     </div>
   </div>

@@ -12,6 +12,7 @@ import { ModelRepo } from './db/repos/model-repo.js';
 import { ConfigRepo } from './db/repos/config-repo.js';
 import { RouterRepo } from './db/repos/router-repo.js';
 import { StatsRepo } from './db/repos/stats-repo.js';
+import { ApiKeyRepo, GlobalSettingsRepo } from './db/repos/api-key-repo.js';
 import { AccountTransport } from './core/egress/account-transport.js';
 import { GlobalSmartRouter } from './core/router/global-smart-router.js';
 import { SingleFlightRefreshMutex } from './core/router/single-flight-refresh.js';
@@ -42,6 +43,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const configRepo = new ConfigRepo(db);
   const routerRepo = new RouterRepo(db);
   const statsRepo = new StatsRepo(db);
+  const apiKeyRepo = new ApiKeyRepo(db);
+  const globalSettingsRepo = new GlobalSettingsRepo(db);
+  apiKeyRepo.ensureDefaultKey();
 
   const transport =
     options.transportOverride ??
@@ -126,7 +130,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       url.startsWith('/api/channels') ||
       url.startsWith('/api/global-router') ||
       url.startsWith('/api/proxies') ||
-      url.startsWith('/api/global')
+      url.startsWith('/api/global') ||
+      url.startsWith('/api/keys') ||
+      url.startsWith('/api/settings') ||
+      url.startsWith('/api/test-model')
     ) {
       if (!verifyAdminRequest(req)) {
         return reply.code(401).send({ error: '请先登录管理后台' });
@@ -141,6 +148,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     modelRepo,
     configRepo,
     statsRepo,
+    apiKeyRepo,
+    globalSettingsRepo,
     transport,
   });
 
@@ -172,6 +181,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     configRepo,
     routerRepo,
     statsRepo,
+    apiKeyRepo,
+    globalSettingsRepo,
     transport,
     router,
     refreshMutex,

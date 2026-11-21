@@ -289,4 +289,111 @@ describe('Audit Regression Suite (Critical & Important Findings)', () => {
 
     await app.close();
   });
+
+  it('G2: Scoped Multi-API-Key enforcement, Global Settings sync, and Real-Pipeline /api/test-model (isTest excluded from billing)', async () => {
+    const app = await buildApp({
+      dbPath: ':memory:',
+      disableScheduler: true,
+      transportOverride: {
+        requestJson: vi.fn(async () => ({
+          status: 200,
+          headers: {},
+          data: {
+            choices: [{ message: { role: 'assistant', content: 'pong-ok' } }],
+            usage: { prompt_tokens: 20, completion_tokens: 10 },
+          },
+          rawText: '{}',
+        })),
+        requestStream: vi.fn(),
+        requestWithExplicitProxy: vi.fn(),
+        agentFactory: { evictAccount: vi.fn(), evictAll: vi.fn() },
+      } as any,
+    });
+
+    // Enable strict API Key enforcement + global defaults synced to all 8 channels
+    const setRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/settings',
+      payload: { requireApiKey: true, defaultMaxConcurrency: 5, applyToAllChannels: true },
+    });
+    expect(setRes.statusCode).toBe(200);
+    expect(setRes.json().settings.requireApiKey).toBe(true);
+
+    // Create a scoped key limited ONLY to workbuddy-cn + deepseek-v4.1-flash
+    const keyRes = (await app.inject({
+      method: 'POST',
+      url: '/api/keys',
+      payload: {
+        name: 'Scoped-WB-Key',
+        allowedChannels: ['workbuddy-cn'],
+        allowedModels: ['deepseek-v4.1-flash'],
+      },
+    })).json();
+    const scopedKey = keyRes.key.keyValue;
+
+    // Add 1 account to workbuddy-cn
+    const accRes = (await app.inject({
+      method: 'POST',
+      url: '/api/channels/workbuddy-cn/accounts',
+      payload: { name: 'wb-main', proxyMode: 'direct', credentials: { accessToken: 'tok' } },
+    })).json();
+    const accId = accRes.account.id;
+
+    // 1. Missing key -> 401
+    const noKeyRes = await app.inject({
+      method: 'POST',
+      url: '/v1/chat/completions',
+      payload: { model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    expect(noKeyRes.statusCode).toBe(401);
+
+    // 2. Disallowed model on scoped key -> 403
+    const forbiddenModelRes = await app.inject({
+      method: 'POST',
+      url: '/v1/chat/completions',
+      headers: { Authorization: `Bearer ${scopedKey}` },
+      payload: { model: 'glm-5.2', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    expect(forbiddenModelRes.statusCode).toBe(403);
+
+    // 3. Allowed model -> 200 and attributed to Scoped-WB-Key
+    const okRes = await app.inject({
+      method: 'POST',
+      url: '/v1/chat/completions',
+      headers: { Authorization: `Bearer ${scopedKey}` },
+      payload: { model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.headers['x-cph-channel']).toBe('workbuddy-cn');
+
+    // 4. Disable hy3, then test it via /api/test-model (ignoreModelGate + pinnedAccountId + isTest=true)
+    await app.inject({
+      method: 'POST',
+      url: '/api/channels/workbuddy-cn/models',
+      payload: { modelId: 'hy3', upstreamId: 'hy3', displayName: 'HY3', enabled: false },
+    });
+    const testRes = await app.inject({
+      method: 'POST',
+      url: '/api/test-model',
+      payload: {
+        channelId: 'workbuddy-cn',
+        accountId: accId,
+        model: 'hy3',
+        stream: false,
+        messages: [{ role: 'user', content: 'ping' }],
+      },
+    });
+    expect(testRes.statusCode).toBe(200);
+
+    // Verify production overview counts ONLY the 1 real request (NOT the isTest run) and attributes it to Scoped-WB-Key
+    const ov = (await app.inject({ method: 'GET', url: '/api/global/overview' })).json();
+    expect(ov.overview.totalRequests).toBe(1);
+    expect(ov.byApiKey.some((k: any) => k.keyName === 'Scoped-WB-Key' && k.requests === 1)).toBe(true);
+
+    // Verify the test request IS visible in request logs for debugging
+    const logs = (await app.inject({ method: 'GET', url: '/api/channels/workbuddy-cn/logs' })).json();
+    expect(logs.requestLogs.some((l: any) => l.model === 'hy3' && l.is_test === 1)).toBe(true);
+
+    await app.close();
+  });
 });

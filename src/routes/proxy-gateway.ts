@@ -1,11 +1,20 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { isChannelId, type ChannelId, type ChannelPod } from '../types/channel.js';
+import {
+  CHANNEL_IDS,
+  isChannelId,
+  type ChannelId,
+  type ChannelPod,
+  type GatewayApiKeyRecord,
+  type GlobalRouteTarget,
+  type RequestAttemptTrace,
+} from '../types/channel.js';
 import type { AccountRepo } from '../db/repos/account-repo.js';
 import type { ProxyRepo } from '../db/repos/proxy-repo.js';
 import type { ModelRepo } from '../db/repos/model-repo.js';
 import type { ConfigRepo } from '../db/repos/config-repo.js';
 import type { RouterRepo } from '../db/repos/router-repo.js';
 import type { StatsRepo } from '../db/repos/stats-repo.js';
+import type { ApiKeyRepo, GlobalSettingsRepo } from '../db/repos/api-key-repo.js';
 import type { AccountTransport } from '../core/egress/account-transport.js';
 import {
   GlobalSmartRouter,
@@ -23,9 +32,17 @@ export interface ProxyGatewayDeps {
   configRepo: ConfigRepo;
   routerRepo: RouterRepo;
   statsRepo: StatsRepo;
+  apiKeyRepo: ApiKeyRepo;
+  globalSettingsRepo: GlobalSettingsRepo;
   transport: AccountTransport;
   router: GlobalSmartRouter;
   refreshMutex: SingleFlightRefreshMutex;
+}
+
+interface AuthContext {
+  ok: boolean;
+  apiKey: GatewayApiKeyRecord | null;
+  keyLabel: string | null;
 }
 
 function extractGatewayKey(req: FastifyRequest): string {
@@ -94,7 +111,6 @@ class SseUsageAccumulator {
       const obj = JSON.parse(jsonPart);
       const u = obj?.usage ? extractUsageTokens(obj) : obj?.message?.usage ? extractUsageTokens(obj.message) : null;
       if (u) {
-        // Merge non-zero values so Anthropic message_delta never zeroes input_tokens from message_start
         if (u.input > 0) this.usage.input = u.input;
         if (u.output > 0) this.usage.output = u.output;
         if (u.cached > 0) this.usage.cached = u.cached;
@@ -106,59 +122,114 @@ class SseUsageAccumulator {
 }
 
 export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGatewayDeps): void {
-  const safeRecordRequest = (entry: Parameters<StatsRepo['recordRequest']>[0]) => {
+  const safeRecordRequest = (
+    entry: Parameters<StatsRepo['recordRequest']>[0],
+    apiKey: GatewayApiKeyRecord | null
+  ) => {
     try {
       deps.statsRepo.recordRequest(entry);
+      if (apiKey && !entry.isTest) {
+        deps.apiKeyRepo.recordUsage(apiKey.id, entry.inputTokens + entry.outputTokens);
+      }
     } catch {
       // Never let SQLite write error skip releasing concurrency lease
     }
   };
 
-  const enforceGlobalKey = (req: FastifyRequest, reply: FastifyReply): boolean => {
-    const required = (process.env.GLOBAL_GATEWAY_KEY || '').trim();
-    if (required) {
-      const got = extractGatewayKey(req);
-      if (!got || !timingSafeEqualStr(got, required)) {
-        reply.code(401).send({ error: { message: '全局网关 API Key 无效', type: 'authentication_error' } });
-        return false;
+  /** Unified Global Gateway Key Auth: accepts DB managed multi-keys OR GLOBAL_GATEWAY_KEY env var */
+  const authenticateGlobalGateway = (req: FastifyRequest, reply: FastifyReply): AuthContext => {
+    const got = extractGatewayKey(req);
+    const envRequired = (process.env.GLOBAL_GATEWAY_KEY || '').trim();
+    const settings = deps.globalSettingsRepo.get();
+
+    // 1. Check DB-managed multi-keys first (gives per-key attribution & channel/model scoping)
+    if (got) {
+      const matchedDbKey = deps.apiKeyRepo.findMatchingEnabledKey(got);
+      if (matchedDbKey) {
+        return { ok: true, apiKey: matchedDbKey, keyLabel: matchedDbKey.name };
       }
-      return true;
+      if (envRequired && timingSafeEqualStr(got, envRequired)) {
+        return { ok: true, apiKey: null, keyLabel: 'GLOBAL_GATEWAY_KEY' };
+      }
     }
-    // On public Linux deployments where ADMIN_PASSWORD is set, fail-safe unless ALLOW_PUBLIC_GATEWAY=true
-    if (getAdminPassword() && process.env.ALLOW_PUBLIC_GATEWAY !== 'true') {
+
+    // 2. Determine whether authentication is strictly required
+    const strictRequired =
+      Boolean(envRequired) ||
+      settings.requireApiKey ||
+      (Boolean(getAdminPassword()) && process.env.ALLOW_PUBLIC_GATEWAY !== 'true');
+
+    if (strictRequired) {
       reply.code(401).send({
         error: {
-          message: '服务器已启用安全模式，请设置 GLOBAL_GATEWAY_KEY（或显式设置 ALLOW_PUBLIC_GATEWAY=true）',
+          message: '全局网关 API Key 无效或未提供，请在「系统设置 → 全局 API Keys」中创建/复制密钥',
           type: 'authentication_error',
         },
       });
-      return false;
+      return { ok: false, apiKey: null, keyLabel: null };
     }
-    return true;
+
+    return { ok: true, apiKey: null, keyLabel: null };
   };
 
-  const enforceChannelKey = (channelId: ChannelId, req: FastifyRequest, reply: FastifyReply): boolean => {
+  const enforceChannelKey = (channelId: ChannelId, req: FastifyRequest, reply: FastifyReply): AuthContext => {
+    const got = extractGatewayKey(req);
+    if (got) {
+      const matchedDbKey = deps.apiKeyRepo.findMatchingEnabledKey(got);
+      if (matchedDbKey) return { ok: true, apiKey: matchedDbKey, keyLabel: matchedDbKey.name };
+    }
     const requireAuth =
       process.env.REQUIRE_CHANNEL_API_KEY === 'true' ||
+      deps.globalSettingsRepo.get().requireApiKey ||
       (Boolean(getAdminPassword()) && process.env.ALLOW_PUBLIC_GATEWAY !== 'true');
-    if (!requireAuth) return true;
-    const cfg = deps.configRepo.getOrCreate(channelId);
-    const got = extractGatewayKey(req);
-    if (!got || !timingSafeEqualStr(got, cfg.apiKey)) {
-      reply.code(401).send({ error: { message: `专区 [${channelId}] API Key 无效`, type: 'authentication_error' } });
-      return false;
+    if (!requireAuth) return { ok: true, apiKey: null, keyLabel: null };
+
+    const envRequired = (process.env.GLOBAL_GATEWAY_KEY || '').trim();
+    if (envRequired && got && timingSafeEqualStr(got, envRequired)) {
+      return { ok: true, apiKey: null, keyLabel: 'GLOBAL_GATEWAY_KEY' };
     }
-    return true;
+    const cfg = deps.configRepo.getOrCreate(channelId);
+    if (!got || !timingSafeEqualStr(got, cfg.apiKey)) {
+      reply.code(401).send({ error: { message: `API Key 无效`, type: 'authentication_error' } });
+      return { ok: false, apiKey: null, keyLabel: null };
+    }
+    return { ok: true, apiKey: null, keyLabel: `channel:${channelId}` };
+  };
+
+  const buildFallbackTargetsForModel = (requestedModel: string): GlobalRouteTarget[] => {
+    const targets: GlobalRouteTarget[] = [];
+    let prio = 1;
+    for (const cid of CHANNEL_IDS) {
+      const m = deps.modelRepo.findAnyByModelOrAlias(cid, requestedModel);
+      if (m && m.enabled) {
+        targets.push({ channelId: cid, upstreamModel: m.upstreamId, priority: prio++, enabled: true });
+      }
+    }
+    return targets;
   };
 
   async function dispatchRequest(params: {
     req: FastifyRequest;
     reply: FastifyReply;
-    routeSource: 'channel' | 'global';
+    routeSource: 'channel' | 'global' | 'test';
     forcedChannelId?: ChannelId;
+    pinnedAccountId?: string;
+    ignoreModelGate?: boolean;
+    isTest?: boolean;
     protocol: 'openai' | 'anthropic' | 'images';
+    auth?: AuthContext;
   }): Promise<void> {
-    const { req, reply, routeSource, forcedChannelId, protocol } = params;
+    const {
+      req,
+      reply,
+      routeSource,
+      forcedChannelId,
+      pinnedAccountId,
+      ignoreModelGate,
+      isTest,
+      protocol,
+      auth,
+    } = params;
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const requestedModel = String(body.model || '').trim();
     if (!requestedModel) {
@@ -166,11 +237,37 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       return;
     }
 
-    // If channel direct endpoint, enforce disabled model checks cleanly
+    // Enforce API Key model allowlist scope
+    const apiKey = auth?.apiKey ?? null;
+    if (apiKey && apiKey.allowedModels.length > 0) {
+      const lower = requestedModel.toLowerCase();
+      const allowed = apiKey.allowedModels.some((m) => m.toLowerCase() === lower);
+      if (!allowed) {
+        reply.code(403).send({
+          error: {
+            message: `当前 API Key (${apiKey.name}) 未授权调用模型 "${requestedModel}"`,
+            type: 'permission_error',
+          },
+        });
+        return;
+      }
+    }
+    const allowedChannels =
+      apiKey && apiKey.allowedChannels.length > 0 ? new Set<ChannelId>(apiKey.allowedChannels) : undefined;
+    if (forcedChannelId && allowedChannels && !allowedChannels.has(forcedChannelId)) {
+      reply.code(403).send({
+        error: {
+          message: `当前 API Key (${apiKey?.name}) 未授权访问专区 "${forcedChannelId}"`,
+          type: 'permission_error',
+        },
+      });
+      return;
+    }
+
     let forcedUpstreamModel = requestedModel;
     if (forcedChannelId) {
       const anyMatch = deps.modelRepo.findAnyByModelOrAlias(forcedChannelId, requestedModel);
-      if (anyMatch && !anyMatch.enabled) {
+      if (anyMatch && !anyMatch.enabled && !ignoreModelGate) {
         reply.code(404).send({
           error: { message: `模型 "${requestedModel}" 在专区 [${forcedChannelId}] 中已被禁用`, type: 'not_found_error' },
         });
@@ -179,22 +276,27 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       if (anyMatch) forcedUpstreamModel = anyMatch.upstreamId;
     }
 
+    const globalSettings = deps.globalSettingsRepo.get();
     const stream = protocol === 'images' ? false : Boolean(body.stream);
     const sessionKey = extractSessionKey(req, body);
     const excludedAccountIds = new Set<string>();
     const refreshedAccountIds = new Set<string>();
-    const maxAttempts = 4;
+    const attemptsTrace: RequestAttemptTrace[] = [];
+    const maxAttempts = pinnedAccountId ? 1 : 4;
     let lastErrorStatus = 502;
     let lastErrorBody: unknown = { error: { message: '无可用上游账号' } };
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       let lease: RouteLease;
       try {
-        if (forcedChannelId) {
+        if (forcedChannelId && pinnedAccountId) {
+          lease = deps.router.acquirePinnedLease(forcedChannelId, forcedUpstreamModel, pinnedAccountId);
+        } else if (forcedChannelId) {
           const cfg = deps.configRepo.getOrCreate(forcedChannelId);
           lease = await deps.router.acquireChannelLease(forcedChannelId, forcedUpstreamModel, {
             strategy: cfg.loadBalanceStrategy,
-            stickyTtlSec: cfg.sessionAffinityTtlSec,
+            stickyTtlSec: globalSettings.defaultStickyTtlSec || cfg.sessionAffinityTtlSec,
+            queueTimeoutMs: globalSettings.defaultQueueTimeoutMs,
             sessionKey,
             messages: Array.isArray(body.messages) ? body.messages : undefined,
             system: body.system,
@@ -202,11 +304,19 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             queueTimeoutMsOverride: attempt > 0 ? 0 : undefined,
           });
         } else {
+          const fallbackTargets = buildFallbackTargetsForModel(requestedModel);
           lease = await deps.router.acquireRouteLease(requestedModel, {
             sessionKey,
             messages: Array.isArray(body.messages) ? body.messages : undefined,
             system: body.system,
             excludeAccountIds: excludedAccountIds,
+            allowedChannels,
+            fallbackTargets,
+            fallbackDefaults: {
+              strategy: globalSettings.defaultStrategy,
+              stickyTtlSec: globalSettings.defaultStickyTtlSec,
+              queueTimeoutMs: globalSettings.defaultQueueTimeoutMs,
+            },
             queueTimeoutMsOverride: attempt > 0 ? 0 : undefined,
           });
         }
@@ -227,6 +337,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
         lease.account.proxyMode === 'bound' && lease.account.proxyId
           ? deps.proxyRepo.getById(lease.account.proxyId)
           : null;
+      const proxyLabel = proxy ? `${proxy.label} (${proxy.protocol})` : 'direct';
       const startMs = Date.now();
       let leaseTransferredToStream = false;
       let releaseOutcome: { rateLimited?: boolean; cooldownMs?: number; breakSticky?: boolean } | undefined;
@@ -280,7 +391,6 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             }
             const errKind = pod.classifyUpstreamError(upstreamRes.status, parsedErr);
 
-            // Auto WAF neutral system retry on same account
             if (errKind === 'content_blocked') {
               prepared = buildPrepared(true);
               upstreamRes = await deps.transport.requestStream(lease.account, {
@@ -291,7 +401,6 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
                 signal: abortController.signal,
               });
             } else if (errKind === 'token_expired' && (await tryRefreshToken())) {
-              // Retry SAME account once immediately with refreshed token
               prepared = buildPrepared(false);
               upstreamRes = await deps.transport.requestStream(lease.account, {
                 method: prepared.method,
@@ -304,22 +413,41 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
 
             if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
               req.raw.off('close', onClientClose);
-              safeRecordRequest({
+              const errSnippet = String(upstreamRes.rawErrorText || '').slice(0, 300);
+              attemptsTrace.push({
+                attempt: attempt + 1,
                 channelId: lease.channelId,
                 accountId: lease.account.id,
-                proxyId: lease.account.proxyId,
-                proxyLabel: proxy?.label ?? 'direct',
-                model: requestedModel,
-                upstreamModel: lease.upstreamModel,
-                routeSource,
+                accountName: lease.account.name,
+                proxyLabel,
                 statusCode: upstreamRes.status,
-                inputTokens: 0,
-                outputTokens: 0,
-                cachedTokens: 0,
                 latencyMs: Date.now() - startMs,
-                disguiseReport: prepared.disguiseReport,
-                errorMsg: String(upstreamRes.rawErrorText || '').slice(0, 300),
+                error: errSnippet,
+                stickyHit: lease.stickyHit,
               });
+              safeRecordRequest(
+                {
+                  channelId: lease.channelId,
+                  accountId: lease.account.id,
+                  proxyId: lease.account.proxyId,
+                  proxyLabel,
+                  model: requestedModel,
+                  upstreamModel: lease.upstreamModel,
+                  routeSource,
+                  statusCode: upstreamRes.status,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  cachedTokens: 0,
+                  latencyMs: Date.now() - startMs,
+                  apiKeyId: apiKey?.id ?? null,
+                  apiKeyName: auth?.keyLabel ?? null,
+                  isTest,
+                  trace: [...attemptsTrace],
+                  disguiseReport: prepared.disguiseReport,
+                  errorMsg: errSnippet,
+                },
+                apiKey
+              );
               excludedAccountIds.add(lease.account.id);
               lastErrorStatus = upstreamRes.status || 502;
               lastErrorBody = parsedErr;
@@ -340,11 +468,15 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             abortController,
             onClientClose,
             lease,
-            proxy,
+            proxyLabel,
             requestedModel,
             routeSource,
             disguiseReport: prepared.disguiseReport,
             startMs,
+            apiKey,
+            keyLabel: auth?.keyLabel ?? null,
+            isTest: Boolean(isTest),
+            priorAttempts: attemptsTrace,
           });
           return;
         }
@@ -378,22 +510,41 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           }
 
           if (res.status < 200 || res.status >= 300) {
-            safeRecordRequest({
+            const errSnippet = res.rawText.slice(0, 300);
+            attemptsTrace.push({
+              attempt: attempt + 1,
               channelId: lease.channelId,
               accountId: lease.account.id,
-              proxyId: lease.account.proxyId,
-              proxyLabel: proxy?.label ?? 'direct',
-              model: requestedModel,
-              upstreamModel: lease.upstreamModel,
-              routeSource,
+              accountName: lease.account.name,
+              proxyLabel,
               statusCode: res.status,
-              inputTokens: 0,
-              outputTokens: 0,
-              cachedTokens: 0,
               latencyMs: Date.now() - startMs,
-              disguiseReport: prepared.disguiseReport,
-              errorMsg: res.rawText.slice(0, 300),
+              error: errSnippet,
+              stickyHit: lease.stickyHit,
             });
+            safeRecordRequest(
+              {
+                channelId: lease.channelId,
+                accountId: lease.account.id,
+                proxyId: lease.account.proxyId,
+                proxyLabel,
+                model: requestedModel,
+                upstreamModel: lease.upstreamModel,
+                routeSource,
+                statusCode: res.status,
+                inputTokens: 0,
+                outputTokens: 0,
+                cachedTokens: 0,
+                latencyMs: Date.now() - startMs,
+                apiKeyId: apiKey?.id ?? null,
+                apiKeyName: auth?.keyLabel ?? null,
+                isTest,
+                trace: [...attemptsTrace],
+                disguiseReport: prepared.disguiseReport,
+                errorMsg: errSnippet,
+              },
+              apiKey
+            );
             excludedAccountIds.add(lease.account.id);
             lastErrorStatus = res.status || 502;
             lastErrorBody = res.data ?? { error: { message: res.rawText } };
@@ -406,50 +557,92 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           }
         }
 
+        const latencyMs = Date.now() - startMs;
         const usage = extractUsageTokens(res.data);
-        safeRecordRequest({
+        attemptsTrace.push({
+          attempt: attempt + 1,
           channelId: lease.channelId,
           accountId: lease.account.id,
-          proxyId: lease.account.proxyId,
-          proxyLabel: proxy?.label ?? 'direct',
-          model: requestedModel,
-          upstreamModel: lease.upstreamModel,
-          routeSource,
+          accountName: lease.account.name,
+          proxyLabel,
           statusCode: res.status,
-          inputTokens: usage.input,
-          outputTokens: usage.output,
-          cachedTokens: usage.cached,
-          latencyMs: Date.now() - startMs,
-          disguiseReport: prepared.disguiseReport,
-          errorMsg: null,
+          latencyMs,
+          stickyHit: lease.stickyHit,
         });
+        safeRecordRequest(
+          {
+            channelId: lease.channelId,
+            accountId: lease.account.id,
+            proxyId: lease.account.proxyId,
+            proxyLabel,
+            model: requestedModel,
+            upstreamModel: lease.upstreamModel,
+            routeSource,
+            statusCode: res.status,
+            inputTokens: usage.input,
+            outputTokens: usage.output,
+            cachedTokens: usage.cached,
+            latencyMs,
+            ttftMs: latencyMs,
+            apiKeyId: apiKey?.id ?? null,
+            apiKeyName: auth?.keyLabel ?? null,
+            isTest,
+            trace: [...attemptsTrace],
+            disguiseReport: prepared.disguiseReport,
+            errorMsg: null,
+          },
+          apiKey
+        );
         reply
           .code(res.status)
           .header('X-CPH-Channel', lease.channelId)
-          .header('X-CPH-Account', lease.account.name)
+          .header('X-CPH-Account', encodeURIComponent(lease.account.name))
+          .header('X-CPH-Proxy', encodeURIComponent(proxyLabel))
+          .header('X-CPH-Upstream-Model', lease.upstreamModel)
           .header('X-CPH-Sticky', lease.stickyHit ? 'hit' : 'miss')
+          .header('X-CPH-Attempts', String(attemptsTrace.length))
+          .header('Access-Control-Expose-Headers', 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts')
           .send(res.data ?? res.rawText);
         return;
       } catch (err: any) {
-        safeRecordRequest({
+        const msg = err?.message || String(err);
+        attemptsTrace.push({
+          attempt: attempt + 1,
           channelId: lease.channelId,
           accountId: lease.account.id,
-          proxyId: lease.account.proxyId,
-          proxyLabel: proxy?.label ?? 'direct',
-          model: requestedModel,
-          upstreamModel: lease.upstreamModel,
-          routeSource,
+          accountName: lease.account.name,
+          proxyLabel,
           statusCode: 502,
-          inputTokens: 0,
-          outputTokens: 0,
-          cachedTokens: 0,
           latencyMs: Date.now() - startMs,
-          disguiseReport: null,
-          errorMsg: err?.message || String(err),
+          error: msg,
+          stickyHit: lease.stickyHit,
         });
+        safeRecordRequest(
+          {
+            channelId: lease.channelId,
+            accountId: lease.account.id,
+            proxyId: lease.account.proxyId,
+            proxyLabel,
+            model: requestedModel,
+            upstreamModel: lease.upstreamModel,
+            routeSource,
+            statusCode: 502,
+            inputTokens: 0,
+            outputTokens: 0,
+            cachedTokens: 0,
+            latencyMs: Date.now() - startMs,
+            apiKeyId: apiKey?.id ?? null,
+            apiKeyName: auth?.keyLabel ?? null,
+            isTest,
+            trace: [...attemptsTrace],
+            disguiseReport: null,
+            errorMsg: msg,
+          },
+          apiKey
+        );
         excludedAccountIds.add(lease.account.id);
         lastErrorStatus = 502;
-        lastErrorBody = { error: { message: err?.message || '上游或代理连接失败' } };
+        lastErrorBody = { error: { message: msg || '上游或代理连接失败' } };
         releaseOutcome = {
           rateLimited: err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError',
           cooldownMs: 30_000,
@@ -472,11 +665,15 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     abortController: AbortController;
     onClientClose: () => void;
     lease: RouteLease;
-    proxy: { label: string } | null;
+    proxyLabel: string;
     requestedModel: string;
-    routeSource: 'channel' | 'global';
+    routeSource: 'channel' | 'global' | 'test';
     disguiseReport: string;
     startMs: number;
+    apiKey: GatewayApiKeyRecord | null;
+    keyLabel: string | null;
+    isTest: boolean;
+    priorAttempts: RequestAttemptTrace[];
   }): Promise<void> {
     const {
       stream,
@@ -485,11 +682,15 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       abortController,
       onClientClose,
       lease,
-      proxy,
+      proxyLabel,
       requestedModel,
       routeSource,
       disguiseReport,
       startMs,
+      apiKey,
+      keyLabel,
+      isTest,
+      priorAttempts,
     } = ctx;
 
     const origin = String(req.headers.origin || '*');
@@ -501,9 +702,14 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       'X-Accel-Buffering': 'no',
       'Access-Control-Allow-Origin': origin,
       'Access-Control-Allow-Credentials': 'true',
+      'Access-Control-Expose-Headers':
+        'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts',
       'X-CPH-Channel': lease.channelId,
-      'X-CPH-Account': lease.account.name,
+      'X-CPH-Account': encodeURIComponent(lease.account.name),
+      'X-CPH-Proxy': encodeURIComponent(proxyLabel),
+      'X-CPH-Upstream-Model': lease.upstreamModel,
       'X-CPH-Sticky': lease.stickyHit ? 'hit' : 'miss',
+      'X-CPH-Attempts': String(priorAttempts.length + 1),
     });
 
     const onReplyClose = () => abortController.abort();
@@ -511,10 +717,14 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
 
     const acc = new SseUsageAccumulator();
     let streamErr: string | null = null;
+    let ttftMs: number | null = null;
 
     try {
       for await (const chunk of stream) {
         if (reply.raw.destroyed || abortController.signal.aborted) break;
+        if (ttftMs === null && chunk.trim().length > 0) {
+          ttftMs = Date.now() - startMs;
+        }
         reply.raw.write(chunk);
         acc.feed(chunk);
       }
@@ -533,62 +743,145 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       } catch {
         // ignore close race
       }
+      const totalLatency = Date.now() - startMs;
+      const finalTrace: RequestAttemptTrace[] = [
+        ...priorAttempts,
+        {
+          attempt: priorAttempts.length + 1,
+          channelId: lease.channelId,
+          accountId: lease.account.id,
+          accountName: lease.account.name,
+          proxyLabel,
+          statusCode: streamErr ? 502 : 200,
+          latencyMs: totalLatency,
+          error: streamErr,
+          stickyHit: lease.stickyHit,
+        },
+      ];
       // ALWAYS release lease FIRST before recording stats so DB failure can NEVER leak inFlight
       deps.router.releaseLease(lease);
-      safeRecordRequest({
-        channelId: lease.channelId,
-        accountId: lease.account.id,
-        proxyId: lease.account.proxyId,
-        proxyLabel: proxy?.label ?? 'direct',
-        model: requestedModel,
-        upstreamModel: lease.upstreamModel,
-        routeSource,
-        statusCode: streamErr ? 502 : 200,
-        inputTokens: acc.usage.input,
-        outputTokens: acc.usage.output,
-        cachedTokens: acc.usage.cached,
-        latencyMs: Date.now() - startMs,
-        disguiseReport,
-        errorMsg: streamErr,
-      });
+      safeRecordRequest(
+        {
+          channelId: lease.channelId,
+          accountId: lease.account.id,
+          proxyId: lease.account.proxyId,
+          proxyLabel,
+          model: requestedModel,
+          upstreamModel: lease.upstreamModel,
+          routeSource,
+          statusCode: streamErr ? 502 : 200,
+          inputTokens: acc.usage.input,
+          outputTokens: acc.usage.output,
+          cachedTokens: acc.usage.cached,
+          latencyMs: totalLatency,
+          ttftMs: ttftMs ?? totalLatency,
+          apiKeyId: apiKey?.id ?? null,
+          apiKeyName: keyLabel,
+          isTest,
+          trace: finalTrace,
+          disguiseReport,
+          errorMsg: streamErr,
+        },
+        apiKey
+      );
     }
   }
 
-  // ── 1. Global Smart Router Unified Endpoints (/v1/*) ────────────────
+  // ── 1. Unified Global Smart Router Gateway (/v1/*) ──────────────────
   app.get('/v1/models', async (req, reply) => {
-    if (!enforceGlobalKey(req, reply)) return;
-    const routes = deps.routerRepo.listAll().filter((r) => r.enabled);
-    return {
-      object: 'list',
-      data: routes.map((r) => ({
-        id: r.unifiedModel,
-        object: 'model',
-        created: Math.floor(r.createdAt / 1000),
-        owned_by: 'channel-proxy-hub',
-      })),
-    };
+    const auth = authenticateGlobalGateway(req, reply);
+    if (!auth.ok) return;
+
+    const seen = new Set<string>();
+    const list: Array<{ id: string; object: 'model'; created: number; owned_by: string }> = [];
+    const allowedCh =
+      auth.apiKey && auth.apiKey.allowedChannels.length > 0 ? new Set(auth.apiKey.allowedChannels) : null;
+    const allowedMod =
+      auth.apiKey && auth.apiKey.allowedModels.length > 0
+        ? new Set(auth.apiKey.allowedModels.map((m) => m.toLowerCase()))
+        : null;
+
+    for (const r of deps.routerRepo.listAll()) {
+      if (!r.enabled) continue;
+      if (allowedCh && !r.targets.some((t) => t.enabled && allowedCh.has(t.channelId))) continue;
+      if (allowedMod && !allowedMod.has(r.unifiedModel.toLowerCase())) continue;
+      if (!seen.has(r.unifiedModel)) {
+        seen.add(r.unifiedModel);
+        list.push({
+          id: r.unifiedModel,
+          object: 'model',
+          created: Math.floor(r.createdAt / 1000),
+          owned_by: 'channel-proxy-hub',
+        });
+      }
+    }
+
+    for (const cid of CHANNEL_IDS) {
+      if (allowedCh && !allowedCh.has(cid)) continue;
+      for (const m of deps.modelRepo.listByChannel(cid)) {
+        if (!m.enabled) continue;
+        if (allowedMod && !allowedMod.has(m.modelId.toLowerCase())) continue;
+        if (!seen.has(m.modelId)) {
+          seen.add(m.modelId);
+          list.push({
+            id: m.modelId,
+            object: 'model',
+            created: Math.floor(Date.now() / 1000),
+            owned_by: cid,
+          });
+        }
+      }
+    }
+
+    return { object: 'list', data: list };
   });
 
   app.post('/v1/chat/completions', async (req, reply) => {
-    if (!enforceGlobalKey(req, reply)) return;
-    await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'openai' });
+    const auth = authenticateGlobalGateway(req, reply);
+    if (!auth.ok) return;
+    await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'openai', auth });
   });
 
   app.post('/v1/messages', async (req, reply) => {
-    if (!enforceGlobalKey(req, reply)) return;
-    await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'anthropic' });
+    const auth = authenticateGlobalGateway(req, reply);
+    if (!auth.ok) return;
+    await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'anthropic', auth });
   });
 
   app.post('/v1/images/generations', async (req, reply) => {
-    if (!enforceGlobalKey(req, reply)) return;
-    await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'images' });
+    const auth = authenticateGlobalGateway(req, reply);
+    if (!auth.ok) return;
+    await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'images', auth });
   });
 
-  // ── 2. Isolated Per-Channel Reverse-Proxy Endpoints (/:channelId/v1/*) ──
+  // ── 2. Real-Pipeline Interactive Model Tester (Admin Console API) ───
+  // Goes through full production forwarding, disguise & bound proxy with isTest=true + optional account pin
+  app.post('/api/test-model', async (req, reply) => {
+    const body = (req.body as Record<string, any>) || {};
+    const rawChannel = body.channelId ? String(body.channelId).trim() : '';
+    const forcedChannelId = rawChannel && isChannelId(rawChannel) ? rawChannel : undefined;
+    const pinnedAccountId = body.accountId ? String(body.accountId).trim() : undefined;
+    const protocol: 'openai' | 'anthropic' = body.protocol === 'anthropic' ? 'anthropic' : 'openai';
+
+    await dispatchRequest({
+      req,
+      reply,
+      routeSource: 'test',
+      forcedChannelId,
+      pinnedAccountId,
+      ignoreModelGate: true,
+      isTest: true,
+      protocol,
+      auth: { ok: true, apiKey: null, keyLabel: '控制台实测' },
+    });
+  });
+
+  // ── 3. Backward-Compatible Channel Routes (/:channelId/v1/*) ────────
   app.get('/:channelId/v1/models', async (req, reply) => {
     const cid = String((req.params as Record<string, string>).channelId || '');
     if (!isChannelId(cid)) return reply.code(404).send({ error: `未知专区: ${cid}` });
-    if (!enforceChannelKey(cid, req, reply)) return;
+    const auth = enforceChannelKey(cid, req, reply);
+    if (!auth.ok) return;
     const models = deps.modelRepo.listByChannel(cid).filter((m) => m.enabled);
     return {
       object: 'list',
@@ -603,21 +896,24 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
   app.post('/:channelId/v1/chat/completions', async (req, reply) => {
     const cid = String((req.params as Record<string, string>).channelId || '');
     if (!isChannelId(cid)) return reply.code(404).send({ error: `未知专区: ${cid}` });
-    if (!enforceChannelKey(cid, req, reply)) return;
-    await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'openai' });
+    const auth = enforceChannelKey(cid, req, reply);
+    if (!auth.ok) return;
+    await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'openai', auth });
   });
 
   app.post('/:channelId/v1/messages', async (req, reply) => {
     const cid = String((req.params as Record<string, string>).channelId || '');
     if (!isChannelId(cid)) return reply.code(404).send({ error: `未知专区: ${cid}` });
-    if (!enforceChannelKey(cid, req, reply)) return;
-    await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'anthropic' });
+    const auth = enforceChannelKey(cid, req, reply);
+    if (!auth.ok) return;
+    await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'anthropic', auth });
   });
 
   app.post('/:channelId/v1/images/generations', async (req, reply) => {
     const cid = String((req.params as Record<string, string>).channelId || '');
     if (!isChannelId(cid)) return reply.code(404).send({ error: `未知专区: ${cid}` });
-    if (!enforceChannelKey(cid, req, reply)) return;
-    await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'images' });
+    const auth = enforceChannelKey(cid, req, reply);
+    if (!auth.ok) return;
+    await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'images', auth });
   });
 }
