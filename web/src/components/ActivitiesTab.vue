@@ -8,6 +8,7 @@ const emit = defineEmits<{ (e: 'refresh'): void; (e: 'notify', msg: string): voi
 const selectedAccountId = ref<string>('');
 const runningId = ref<string>('');
 const lastResults = ref<any[]>([]);
+
 const initParams: Record<string, Record<string, string>> = {};
 for (const act of props.channelMeta.activities || []) {
   initParams[act.id] = {};
@@ -16,6 +17,7 @@ for (const act of props.channelMeta.activities || []) {
   }
 }
 const paramValues = ref<Record<string, Record<string, string>>>(initParams);
+
 const scheduleForm = ref({
   autoCheckinEnabled: Boolean(props.config.autoCheckinEnabled),
   checkinCron: props.config.checkinCron || props.channelMeta.defaultCheckinCron,
@@ -37,6 +39,14 @@ watch(
   { deep: true }
 );
 
+const categoryLabel: Record<string, { label: string; cls: string }> = {
+  checkin: { label: '每日签到', cls: 'green' },
+  claim: { label: '套餐领取', cls: 'amber' },
+  growth: { label: '活动任务', cls: 'purple' },
+  quota: { label: '余额配额', cls: 'blue' },
+  maintenance: { label: '辅助工具', cls: '' },
+};
+
 async function runActivity(act: any, batchAll: boolean) {
   runningId.value = `${act.id}-${batchAll ? 'all' : 'one'}`;
   try {
@@ -57,7 +67,13 @@ async function runActivity(act: any, batchAll: boolean) {
       const okCnt = lastResults.value.filter((r: any) => r.success).length;
       emit('notify', `${act.name} 批量执行完成：成功 ${okCnt}/${lastResults.value.length}`);
     } else {
-      lastResults.value = [{ accountId, accountName: props.accounts.find((a) => a.id === accountId)?.name || accountId, ...res.result }];
+      lastResults.value = [
+        {
+          accountId,
+          accountName: props.accounts.find((a) => a.id === accountId)?.name || accountId,
+          ...res.result,
+        },
+      ];
       emit('notify', `${act.name}: ${res.result?.message || '已完成'}`);
     }
     emit('refresh');
@@ -87,38 +103,55 @@ async function saveSchedule() {
     <div class="card">
       <div class="card-header">
         <div>
-          <div class="card-title">⏰ {{ channelMeta.name }} 独立定时自动签到 / 领取排程</div>
+          <div class="card-title">⏰ {{ channelMeta.name }} 独立定时排程（北京时间 Asia/Shanghai）</div>
           <div style="font-size: 12px; color: var(--muted)">
-            仅对本专区账号生效，且每个账号自动走其各自绑定的代理节点（北京时间 Asia/Shanghai）
+            每个账号定时执行时 100% 走其各自绑定的代理节点（含 socks5h），绝不串渠道、绝不漏本机 IP
           </div>
         </div>
         <button class="btn primary sm" @click="saveSchedule">保存定时配置</button>
       </div>
       <div class="grid-2">
-        <div class="row" style="background: var(--bg); padding: 10px; border-radius: 8px; border: 1px solid var(--border)">
-          <label class="row" style="cursor: pointer">
-            <input type="checkbox" v-model="scheduleForm.autoCheckinEnabled" />
-            <span>开启自动签到</span>
-          </label>
-          <input v-model="scheduleForm.checkinCron" class="input mono" style="width: 150px" placeholder="5 9 * * *" />
+        <div style="background: var(--bg); padding: 12px; border-radius: 10px; border: 1px solid var(--border)">
+          <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+            <label class="row" style="cursor: pointer; font-weight: 600">
+              <input type="checkbox" v-model="scheduleForm.autoCheckinEnabled" />
+              <span>开启本专区自动签到</span>
+            </label>
+            <input v-model="scheduleForm.checkinCron" class="input mono" style="width: 140px; padding: 5px 8px" />
+          </div>
+          <div class="row">
+            <span style="font-size: 11px; color: var(--muted)">快捷预设：</span>
+            <button class="btn ghost sm" @click="scheduleForm.checkinCron = '5 9 * * *'">09:05</button>
+            <button class="btn ghost sm" @click="scheduleForm.checkinCron = '1 19 * * *'">19:01</button>
+            <button class="btn ghost sm" @click="scheduleForm.checkinCron = '5 0 * * *'">00:05</button>
+          </div>
         </div>
-        <div class="row" style="background: var(--bg); padding: 10px; border-radius: 8px; border: 1px solid var(--border)">
-          <label class="row" style="cursor: pointer">
-            <input type="checkbox" v-model="scheduleForm.autoClaimEnabled" />
-            <span>开启自动每日/活动领取</span>
-          </label>
-          <input v-model="scheduleForm.claimCron" class="input mono" style="width: 150px" placeholder="10 9 * * *" />
+
+        <div style="background: var(--bg); padding: 12px; border-radius: 10px; border: 1px solid var(--border)">
+          <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+            <label class="row" style="cursor: pointer; font-weight: 600">
+              <input type="checkbox" v-model="scheduleForm.autoClaimEnabled" />
+              <span>开启本专区自动每日/活动领取</span>
+            </label>
+            <input v-model="scheduleForm.claimCron" class="input mono" style="width: 140px; padding: 5px 8px" />
+          </div>
+          <div class="row">
+            <span style="font-size: 11px; color: var(--muted)">快捷预设：</span>
+            <button class="btn ghost sm" @click="scheduleForm.claimCron = '10 9 * * *'">09:10</button>
+            <button class="btn ghost sm" @click="scheduleForm.claimCron = '5 19 * * *'">19:05</button>
+            <button class="btn ghost sm" @click="scheduleForm.claimCron = '0 */12 * * *'">每12h</button>
+          </div>
         </div>
       </div>
     </div>
 
     <div class="card">
       <div class="card-header">
-        <div class="card-title">🎁 {{ channelMeta.name }} 专属活动与签到面板（零别家杂项）</div>
+        <div class="card-title">🎁 {{ channelMeta.name }} 专属签到与活动中心（仅本专区功能）</div>
         <div class="row">
-          <span style="font-size: 12px; color: var(--muted)">单号测试目标：</span>
+          <span style="font-size: 12px; color: var(--muted)">单号执行目标：</span>
           <select v-model="selectedAccountId" class="select" style="width: 220px">
-            <option value="">默认第一个账号</option>
+            <option value="">默认第一个启用账号</option>
             <option v-for="acc in accounts" :key="acc.id" :value="acc.id">{{ acc.name }}</option>
           </select>
         </div>
@@ -128,13 +161,15 @@ async function saveSchedule() {
         <div
           v-for="act in channelMeta.activities"
           :key="act.id"
-          style="background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 14px"
+          style="background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 15px"
         >
           <div class="row" style="justify-content: space-between; margin-bottom: 6px">
-            <strong>{{ act.name }}</strong>
-            <span class="pill blue">{{ act.category }}</span>
+            <strong style="font-size: 14px">{{ act.name }}</strong>
+            <span class="pill" :class="categoryLabel[act.category]?.cls || 'blue'">
+              {{ categoryLabel[act.category]?.label || act.category }}
+            </span>
           </div>
-          <p style="font-size: 12px; color: var(--muted); margin-bottom: 10px">{{ act.description }}</p>
+          <p style="font-size: 12px; color: var(--muted); margin-bottom: 12px">{{ act.description }}</p>
 
           <div v-if="act.parameters?.length" style="margin-bottom: 10px">
             <div v-for="p in act.parameters" :key="p.key" class="field" style="margin-bottom: 6px">
@@ -153,7 +188,7 @@ async function saveSchedule() {
               :disabled="runningId !== ''"
               @click="runActivity(act, false)"
             >
-              {{ runningId === `${act.id}-one` ? '走代理执行中...' : '单号执行' }}
+              {{ runningId === `${act.id}-one` ? '走代理执行中...' : '▶ 单号执行' }}
             </button>
             <button
               v-if="act.supportsBatch"
@@ -161,23 +196,23 @@ async function saveSchedule() {
               :disabled="runningId !== ''"
               @click="runActivity(act, true)"
             >
-              {{ runningId === `${act.id}-all` ? '全号批跑中...' : '本专区全号一键执行' }}
+              {{ runningId === `${act.id}-all` ? '全号批跑中...' : '⚡ 本专区全号一键执行' }}
             </button>
           </div>
         </div>
       </div>
 
       <div v-if="lastResults.length > 0" style="margin-top: 16px">
-        <div style="font-size: 13px; font-weight: 600; margin-bottom: 8px">最近执行回执</div>
+        <div style="font-size: 13px; font-weight: 700; margin-bottom: 8px">最近一次执行回执</div>
         <div
           v-for="(r, idx) in lastResults"
           :key="idx"
           class="row"
-          style="padding: 8px 10px; background: var(--bg); border-radius: 6px; margin-bottom: 6px; border: 1px solid var(--border)"
+          style="padding: 9px 12px; background: var(--bg); border-radius: 8px; margin-bottom: 6px; border: 1px solid var(--border)"
         >
           <span class="pill" :class="r.success ? 'green' : 'red'">{{ r.success ? '成功' : '失败' }}</span>
           <strong>{{ r.accountName }}</strong>
-          <span style="color: var(--muted)">{{ r.message }}</span>
+          <span style="color: var(--muted); flex: 1">{{ r.message }}</span>
           <span v-if="r.rewardSummary" class="pill amber">{{ r.rewardSummary }}</span>
         </div>
       </div>

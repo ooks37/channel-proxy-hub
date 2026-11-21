@@ -2,11 +2,13 @@
 import { ref, onMounted, onUnmounted, nextTick } from 'vue';
 import * as echarts from 'echarts';
 import { apiFetch } from '../api/client';
+import { formatNumber } from '../utils/clipboard';
 
 const props = defineProps<{ channelId: string }>();
 const emit = defineEmits<{ (e: 'notify', msg: string): void }>();
 
 const report = ref<any>(null);
+const loading = ref(false);
 const trendEl = ref<HTMLElement | null>(null);
 const dailyEl = ref<HTMLElement | null>(null);
 const heatEl = ref<HTMLElement | null>(null);
@@ -22,13 +24,22 @@ function disposeCharts() {
   trendChart = dailyChart = heatChart = null;
 }
 
+function handleResize() {
+  trendChart?.resize();
+  dailyChart?.resize();
+  heatChart?.resize();
+}
+
 async function loadReport() {
+  loading.value = true;
   try {
     report.value = await apiFetch(`/api/channels/${props.channelId}/reports`);
     await nextTick();
     renderCharts();
   } catch (err: any) {
     emit('notify', err.message);
+  } finally {
+    loading.value = false;
   }
 }
 
@@ -42,16 +53,16 @@ function renderCharts() {
     trendChart.setOption({
       backgroundColor: 'transparent',
       tooltip: { trigger: 'axis' },
-      legend: { textStyle: { color: '#8b9bb8' }, top: 0 },
-      grid: { left: 56, right: 56, top: 36, bottom: 28 },
+      legend: { textStyle: { color: '#8a9bb8' }, top: 0 },
+      grid: { left: 56, right: 56, top: 38, bottom: 28 },
       xAxis: {
         type: 'category',
         data: h.map((x: any) => x.hourKey.slice(11)),
-        axisLabel: { color: '#8b9bb8' },
+        axisLabel: { color: '#8a9bb8' },
       },
       yAxis: [
-        { type: 'value', name: 'Tokens', axisLabel: { color: '#8b9bb8' }, splitLine: { lineStyle: { color: '#25314a' } } },
-        { type: 'value', name: '缓存命中%', max: 100, axisLabel: { color: '#8b9bb8', formatter: '{value}%' }, splitLine: { show: false } },
+        { type: 'value', name: 'Tokens', axisLabel: { color: '#8a9bb8' }, splitLine: { lineStyle: { color: '#22304a' } } },
+        { type: 'value', name: '缓存命中%', max: 100, axisLabel: { color: '#8a9bb8', formatter: '{value}%' }, splitLine: { show: false } },
       ],
       series: [
         {
@@ -84,14 +95,14 @@ function renderCharts() {
       xAxis: {
         type: 'category',
         data: d.map((x: any) => x.dayKey.slice(5)),
-        axisLabel: { color: '#8b9bb8' },
+        axisLabel: { color: '#8a9bb8' },
       },
-      yAxis: { type: 'value', axisLabel: { color: '#8b9bb8' }, splitLine: { lineStyle: { color: '#25314a' } } },
+      yAxis: { type: 'value', axisLabel: { color: '#8a9bb8' }, splitLine: { lineStyle: { color: '#22304a' } } },
       series: [
         {
           name: '每日总 Token',
           type: 'bar',
-          itemStyle: { color: '#8b5cf6', borderRadius: [4, 4, 0, 0] },
+          itemStyle: { color: '#8b5cf6', borderRadius: [5, 5, 0, 0] },
           data: d.map((x: any) => x.totalTokens),
         },
       ],
@@ -100,7 +111,9 @@ function renderCharts() {
 
   if (heatEl.value) {
     heatChart = echarts.init(heatEl.value);
-    const year = new Date().getFullYear();
+    const now = new Date();
+    const start = new Date(now.getTime() - 364 * 86400_000);
+    const fmt = (dt: Date) => dt.toISOString().slice(0, 10);
     const heatData = (report.value.heatmap365d || []).map((x: any) => [x.dayKey, x.requests]);
     heatChart.setOption({
       backgroundColor: 'transparent',
@@ -109,17 +122,17 @@ function renderCharts() {
         min: 0,
         max: Math.max(10, ...heatData.map((x: any) => x[1])),
         show: false,
-        inRange: { color: ['#192235', '#1d4ed8', '#3b82f6', '#10b981'] },
+        inRange: { color: ['#162033', '#1d4ed8', '#3b82f6', '#10b981'] },
       },
       calendar: {
-        range: String(year),
+        range: [fmt(start), fmt(now)],
         cellSize: ['auto', 14],
         left: 36,
         right: 16,
         top: 26,
-        itemStyle: { borderWidth: 2, borderColor: '#121826', color: '#192235' },
-        dayLabel: { color: '#8b9bb8' },
-        monthLabel: { color: '#8b9bb8' },
+        itemStyle: { borderWidth: 2, borderColor: '#0f1625', color: '#162033' },
+        dayLabel: { color: '#8a9bb8' },
+        monthLabel: { color: '#8a9bb8' },
         yearLabel: { show: false },
       },
       series: [{ type: 'heatmap', coordinateSystem: 'calendar', data: heatData }],
@@ -127,23 +140,37 @@ function renderCharts() {
   }
 }
 
-onMounted(loadReport);
-onUnmounted(disposeCharts);
+onMounted(() => {
+  window.addEventListener('resize', handleResize);
+  void loadReport();
+});
+onUnmounted(() => {
+  window.removeEventListener('resize', handleResize);
+  disposeCharts();
+});
 </script>
 
 <template>
   <div v-if="report">
+    <div class="row" style="justify-content: flex-end; margin-bottom: 10px">
+      <button class="btn sm" :disabled="loading" @click="loadReport">
+        {{ loading ? '刷新中...' : '🔄 刷新本专区报表' }}
+      </button>
+    </div>
+
     <div class="grid-4" style="margin-bottom: 16px">
       <div class="stat-card">
         <div class="label">本专区总请求 / 成功率</div>
         <div class="value">
-          {{ report.overview.totalRequests }}
+          {{ formatNumber(report.overview.totalRequests) }}
           <span style="font-size: 13px; color: #34d399">({{ Math.round(report.overview.successRate * 100) }}%)</span>
         </div>
       </div>
       <div class="stat-card">
-        <div class="label">总消耗 Tokens</div>
-        <div class="value" style="color: #60a5fa">{{ report.overview.totalTokens.toLocaleString() }}</div>
+        <div class="label">本专区总消耗 Tokens</div>
+        <div class="value" style="color: #60a5fa" :title="String(report.overview.totalTokens)">
+          {{ formatNumber(report.overview.totalTokens) }}
+        </div>
       </div>
       <div class="stat-card">
         <div class="label">Prompt 缓存命中率</div>
@@ -160,17 +187,17 @@ onUnmounted(disposeCharts);
     <div class="grid-2">
       <div class="card">
         <div class="card-title" style="margin-bottom: 8px">24 小时趋势（Token 消耗 + 缓存命中率双轴）</div>
-        <div ref="trendEl" style="height: 250px; width: 100%"></div>
+        <div ref="trendEl" style="height: 260px; width: 100%"></div>
       </div>
       <div class="card">
         <div class="card-title" style="margin-bottom: 8px">近 30 天每日 Token 消耗柱状图</div>
-        <div ref="dailyEl" style="height: 250px; width: 100%"></div>
+        <div ref="dailyEl" style="height: 260px; width: 100%"></div>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-title" style="margin-bottom: 8px">365 天活跃度热力图</div>
-      <div ref="heatEl" style="height: 155px; width: 100%"></div>
+      <div class="card-title" style="margin-bottom: 8px">365 天活跃度热力图（滚动近一年）</div>
+      <div ref="heatEl" style="height: 160px; width: 100%"></div>
     </div>
 
     <div class="grid-2">
