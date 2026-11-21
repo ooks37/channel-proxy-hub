@@ -15,6 +15,7 @@ const emit = defineEmits<{
   (e: 'refresh-sidebar'): void;
   (e: 'open-global-proxies'): void;
   (e: 'open-global-import'): void;
+  (e: 'back'): void;
 }>();
 
 const activeTab = ref<'accounts' | 'activities' | 'models' | 'reports' | 'logs'>('accounts');
@@ -81,6 +82,11 @@ onMounted(refreshPodData);
   <div :style="{ '--pod-accent': brand.color, '--pod-tint': brand.bg }">
     <header class="page-header">
       <div class="page-header-inner">
+        <button type="button" class="back-btn" @click="emit('back')">
+          <Icon name="arrow-left" :size="13" />
+          <span>返回反代专区</span>
+        </button>
+
         <div class="page-header-top">
           <div class="page-identity">
             <div

@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed } from 'vue';
 import { apiFetch } from './api/client';
-import { getChannelBrand } from './utils/clipboard';
 import Icon from './components/Icon.vue';
+import PodsDirectoryView from './views/PodsDirectoryView.vue';
+import ChannelPodView from './views/ChannelPodView.vue';
 import GlobalRouterView from './views/GlobalRouterView.vue';
 import GlobalProxiesView from './views/GlobalProxiesView.vue';
 import GlobalOverviewView from './views/GlobalOverviewView.vue';
-import ChannelPodView from './views/ChannelPodView.vue';
+import SystemSettingsView from './views/SystemSettingsView.vue';
+
+type NavSection = 'pods' | 'router' | 'proxies' | 'overview' | 'settings';
 
 const channels = ref<any[]>([]);
 const globalProxyCount = ref<number>(0);
-const activeView = ref<string>('workbuddy-cn');
+const activeSection = ref<NavSection>('pods');
+const selectedPodId = ref<string | null>(null);
 const mobileNavOpen = ref(false);
 const toastMsg = ref('');
 const authState = ref({ passwordEnabled: false, authenticated: true });
@@ -69,13 +73,22 @@ async function loadChannels() {
   globalProxyCount.value = Number(res.globalProxyCount ?? 0);
 }
 
-function selectView(viewId: string) {
-  activeView.value = viewId;
+function goSection(sec: NavSection) {
+  activeSection.value = sec;
+  if (sec === 'pods') {
+    selectedPodId.value = null;
+  }
   mobileNavOpen.value = false;
 }
 
-const currentChannel = computed(
-  () => channels.value.find((c) => c.meta.id === activeView.value) || null
+function openPod(channelId: string) {
+  activeSection.value = 'pods';
+  selectedPodId.value = channelId;
+  mobileNavOpen.value = false;
+}
+
+const currentChannel = computed(() =>
+  selectedPodId.value ? channels.value.find((c) => c.meta.id === selectedPodId.value) || null : null
 );
 
 const totalEnabledAccounts = computed(() =>
@@ -83,10 +96,17 @@ const totalEnabledAccounts = computed(() =>
 );
 
 const currentViewTitle = computed(() => {
-  if (activeView.value === 'global-router') return '全局智能路由';
-  if (activeView.value === 'global-proxies') return '全局代理池';
-  if (activeView.value === 'global-overview') return '全局总览与工具';
-  return currentChannel.value?.meta?.name || 'Channel Proxy Hub';
+  if (activeSection.value === 'pods') {
+    return currentChannel.value?.meta?.name || '反代专区';
+  }
+  const map: Record<NavSection, string> = {
+    pods: '反代专区',
+    router: '全局路由',
+    proxies: '代理池',
+    overview: '数据总览',
+    settings: '系统设置',
+  };
+  return map[activeSection.value];
 });
 
 function onUnauthorized() {
@@ -109,7 +129,7 @@ onUnmounted(() => {
         <div class="brand-logo">CP</div>
         <div>
           <div class="brand-title" style="font-size: 16px">Channel Proxy Hub</div>
-          <div class="brand-sub">8 大独立反代分舱 · 安全控制台</div>
+          <div class="brand-sub">独立反代分舱 · 安全控制台</div>
         </div>
       </div>
       <div class="field">
@@ -147,6 +167,7 @@ onUnmounted(() => {
       @click="mobileNavOpen = false"
     ></div>
 
+    <!-- Dedicated clean system navigation rail -->
     <aside class="sidebar" :class="{ open: mobileNavOpen }">
       <div class="sidebar-brand">
         <div class="brand-mark-wrap">
@@ -155,7 +176,7 @@ onUnmounted(() => {
             <div class="brand-title">Channel Proxy Hub</div>
             <div class="brand-sub">
               <span class="status-dot"></span>
-              <span class="tabular">8 专区隔离 · {{ totalEnabledAccounts }} 活跃号</span>
+              <span class="tabular">{{ channels.length }} 专区 · {{ totalEnabledAccounts }} 活跃号</span>
             </div>
           </div>
         </div>
@@ -170,24 +191,40 @@ onUnmounted(() => {
       </div>
 
       <div class="sidebar-scroll">
-        <div class="nav-group-label">全局中枢 · 公共资源</div>
+        <div class="nav-group-label">控制台导航</div>
 
         <button
           type="button"
           class="nav-item"
-          :class="{ active: activeView === 'global-router' }"
+          :class="{ active: activeSection === 'pods' }"
           :style="{ '--item-accent': '#1D4ED8' }"
-          @click="selectView('global-router')"
+          @click="goSection('pods')"
         >
           <div class="nav-left">
-            <div
-              class="ch-badge"
-              style="background: #dbeafe; color: #1d4ed8; border-color: #bfdbfe"
-            >
+            <div class="ch-badge" style="background: #dbeafe; color: #1d4ed8; border-color: #bfdbfe">
+              <Icon name="grid" :size="14" />
+            </div>
+            <div class="nav-meta">
+              <div class="nav-name">反代专区</div>
+              <span class="nav-sub">8 大独立客户端分舱</span>
+            </div>
+          </div>
+          <span class="nav-count">{{ channels.length }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="nav-item"
+          :class="{ active: activeSection === 'router' }"
+          :style="{ '--item-accent': '#0284C7' }"
+          @click="goSection('router')"
+        >
+          <div class="nav-left">
+            <div class="ch-badge" style="background: #e0f2fe; color: #0369a1; border-color: #bae6fd">
               <Icon name="route" :size="14" />
             </div>
             <div class="nav-meta">
-              <div class="nav-name">全局智能路由</div>
+              <div class="nav-name">全局路由</div>
               <span class="nav-sub">异名映射 · 快过期先耗</span>
             </div>
           </div>
@@ -197,20 +234,17 @@ onUnmounted(() => {
         <button
           type="button"
           class="nav-item"
-          :class="{ active: activeView === 'global-proxies' }"
+          :class="{ active: activeSection === 'proxies' }"
           :style="{ '--item-accent': '#047857' }"
-          @click="selectView('global-proxies')"
+          @click="goSection('proxies')"
         >
           <div class="nav-left">
-            <div
-              class="ch-badge"
-              style="background: #d1fae5; color: #047857; border-color: #a7f3d0"
-            >
+            <div class="ch-badge" style="background: #d1fae5; color: #047857; border-color: #a7f3d0">
               <Icon name="shield" :size="14" />
             </div>
             <div class="nav-meta">
-              <div class="nav-name">全局代理池</div>
-              <span class="nav-sub">socks5h · 8 舱统一调用</span>
+              <div class="nav-name">代理池</div>
+              <span class="nav-sub">socks5h · 全舱共享</span>
             </div>
           </div>
           <span class="nav-count" :class="{ live: globalProxyCount > 0 }">
@@ -221,61 +255,39 @@ onUnmounted(() => {
         <button
           type="button"
           class="nav-item"
-          :class="{ active: activeView === 'global-overview' }"
+          :class="{ active: activeSection === 'overview' }"
           :style="{ '--item-accent': '#6D28D9' }"
-          @click="selectView('global-overview')"
+          @click="goSection('overview')"
         >
           <div class="nav-left">
-            <div
-              class="ch-badge"
-              style="background: #ede9fe; color: #6d28d9; border-color: #ddd6fe"
-            >
+            <div class="ch-badge" style="background: #ede9fe; color: #6d28d9; border-color: #ddd6fe">
               <Icon name="chart" :size="14" />
             </div>
             <div class="nav-meta">
-              <div class="nav-name">全局总览与导入</div>
-              <span class="nav-sub">全站报表 · 密钥 · 一键导入</span>
+              <div class="nav-name">数据总览</div>
+              <span class="nav-sub">全站报表 · 请求流水</span>
             </div>
           </div>
         </button>
 
-        <div class="nav-group-label">
-          <span>独立反代专区</span>
-          <span class="tabular">{{ channels.length }}</span>
-        </div>
+        <div class="nav-group-label" style="margin-top: 8px">系统管理</div>
 
         <button
-          v-for="ch in channels"
-          :key="ch.meta.id"
           type="button"
           class="nav-item"
-          :class="{ active: activeView === ch.meta.id }"
-          :style="{ '--item-accent': getChannelBrand(ch.meta.id).color }"
-          @click="selectView(ch.meta.id)"
+          :class="{ active: activeSection === 'settings' }"
+          :style="{ '--item-accent': '#334155' }"
+          @click="goSection('settings')"
         >
           <div class="nav-left">
-            <div
-              class="ch-badge"
-              :style="{
-                background: getChannelBrand(ch.meta.id).bg,
-                color: getChannelBrand(ch.meta.id).color,
-                borderColor: getChannelBrand(ch.meta.id).border,
-              }"
-            >
-              {{ getChannelBrand(ch.meta.id).icon }}
+            <div class="ch-badge" style="background: #f1f5f9; color: #334155; border-color: #cbd5e1">
+              <Icon name="settings" :size="14" />
             </div>
             <div class="nav-meta">
-              <div class="nav-name">{{ ch.meta.name }}</div>
-              <span class="nav-sub">{{ ch.meta.badge }}</span>
+              <div class="nav-name">系统设置</div>
+              <span class="nav-sub">密钥 · 导入 · 安全状态</span>
             </div>
           </div>
-          <span
-            class="nav-count"
-            :class="{ live: ch.stats.enabledAccountCount > 0 }"
-            :title="`启用账号 ${ch.stats.enabledAccountCount} 个`"
-          >
-            {{ ch.stats.enabledAccountCount }}
-          </span>
         </button>
       </div>
 
@@ -291,32 +303,51 @@ onUnmounted(() => {
     </aside>
 
     <main class="main-viewport">
+      <template v-if="activeSection === 'pods'">
+        <ChannelPodView
+          v-if="currentChannel"
+          :key="currentChannel.meta.id"
+          :channel-meta="currentChannel.meta"
+          :initial-config="currentChannel.config"
+          @notify="notify"
+          @refresh-sidebar="loadChannels"
+          @open-global-proxies="goSection('proxies')"
+          @open-global-import="goSection('settings')"
+          @back="selectedPodId = null"
+        />
+        <PodsDirectoryView
+          v-else
+          :channels="channels"
+          :global-proxy-count="globalProxyCount"
+          @select-pod="openPod"
+          @open-proxies="goSection('proxies')"
+          @open-router="goSection('router')"
+          @refresh="loadChannels"
+        />
+      </template>
+
       <GlobalRouterView
-        v-if="activeView === 'global-router'"
+        v-else-if="activeSection === 'router'"
         :channels="channels"
         @notify="notify"
       />
       <GlobalProxiesView
-        v-else-if="activeView === 'global-proxies'"
+        v-else-if="activeSection === 'proxies'"
         @notify="notify"
         @refresh-sidebar="loadChannels"
-        @open-channel="selectView"
+        @open-channel="openPod"
       />
       <GlobalOverviewView
-        v-else-if="activeView === 'global-overview'"
+        v-else-if="activeSection === 'overview'"
         @notify="notify"
-        @refresh-sidebar="loadChannels"
-        @open-channel="selectView"
+        @open-channel="openPod"
       />
-      <ChannelPodView
-        v-else-if="currentChannel"
-        :key="currentChannel.meta.id"
-        :channel-meta="currentChannel.meta"
-        :initial-config="currentChannel.config"
+      <SystemSettingsView
+        v-else-if="activeSection === 'settings'"
         @notify="notify"
         @refresh-sidebar="loadChannels"
-        @open-global-proxies="selectView('global-proxies')"
-        @open-global-import="selectView('global-overview')"
+        @open-proxies="goSection('proxies')"
+        @open-pod="openPod"
       />
     </main>
 
