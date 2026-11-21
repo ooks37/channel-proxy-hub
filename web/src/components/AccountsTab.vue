@@ -2,6 +2,7 @@
 import { ref, computed, onUnmounted } from 'vue';
 import { apiFetch } from '../api/client';
 import { copyToClipboard, formatExpiryCountdown, formatNumber } from '../utils/clipboard';
+import Icon from './Icon.vue';
 
 const props = defineProps<{ channelMeta: any; accounts: any[]; proxies: any[] }>();
 const emit = defineEmits<{ (e: 'refresh'): void; (e: 'notify', msg: string): void }>();
@@ -127,7 +128,7 @@ async function startRemoteLogin() {
     });
     activeLoginSession.value = res;
     if (res.status === 'completed') {
-      emit('notify', '远程登录成功，账号已绑定代理入库！');
+      emit('notify', '远程登录成功，账号已绑定代理入库');
       showRemoteLogin.value = false;
       emit('refresh');
       return;
@@ -139,7 +140,7 @@ async function startRemoteLogin() {
           activeLoginSession.value = st.session;
           if (st.session.status === 'completed') {
             stopPolling();
-            emit('notify', '远程云端轮询登录成功，账号已入库！');
+            emit('notify', '远程云端轮询登录成功，账号已入库');
             showRemoteLogin.value = false;
             emit('refresh');
           } else if (st.session.status === 'failed' || st.session.status === 'canceled') {
@@ -169,7 +170,7 @@ async function submitPastedCallback() {
         callbackUrl: pastedCallbackUrl.value.trim(),
       }),
     });
-    emit('notify', '回调链接换证成功，账号已绑定代理入库！');
+    emit('notify', '回调链接换证成功，账号已绑定代理入库');
     showRemoteLogin.value = false;
     emit('refresh');
   } catch (err: any) {
@@ -201,7 +202,7 @@ async function onChangeProxyBinding(acc: any, value: string) {
       method: 'PATCH',
       body: JSON.stringify({ proxyMode, proxyId }),
     });
-    emit('notify', `账号 ${acc.name} 全链路代理出口已更新（对话/签到/活动均生效）`);
+    emit('notify', `账号 ${acc.name} 全链路代理出口已更新`);
     emit('refresh');
   } catch (err: any) {
     emit('notify', err.message);
@@ -283,116 +284,175 @@ async function copyUrl(url: string) {
 </script>
 
 <template>
-  <div class="card">
-    <div class="card-header">
+  <section class="panel">
+    <div class="panel-header">
       <div>
-        <div class="card-title">{{ channelMeta.name }} 专属账号池与全链路代理绑定</div>
-        <div style="font-size: 12px; color: var(--muted)">
-          账号绑定代理（支持 socks5h 远端 DNS）后，对话、签到、领取与所有活动 100% 走该代理，断连熔断绝不回退直连
+        <div class="panel-title">{{ channelMeta.name }} 账号池与全链路代理绑定</div>
+        <div class="panel-subtitle">
+          绑定代理（含 socks5h 远端 DNS）后，对话、签到、领取与活动均严格走该出口，断连熔断不回退直连
         </div>
       </div>
       <div class="row">
-        <button class="btn primary" @click="openRemoteLogin">🌐 Linux 远程登录上号</button>
-        <button class="btn" @click="openManualAdd">+ 手动录入凭证</button>
-        <button class="btn" @click="showImportModal = true">📥 按专区导入旧版</button>
+        <button class="btn sm" @click="showImportModal = true">
+          <Icon name="upload" :size="13" />
+          导入旧版
+        </button>
+        <button class="btn sm" @click="openManualAdd">
+          <Icon name="plus" :size="13" />
+          手动录入
+        </button>
+        <button class="btn primary sm" @click="openRemoteLogin">
+          <Icon name="globe" :size="13" />
+          Linux 远程登录
+        </button>
       </div>
     </div>
 
-    <div class="row" style="justify-content: space-between; margin-bottom: 12px">
-      <div class="row">
-        <button class="btn sm" :class="{ primary: statusFilter === 'all' }" @click="statusFilter = 'all'">
-          全部 ({{ accounts.length }})
+    <div class="toolbar">
+      <div class="segmented" role="tablist" aria-label="账号筛选">
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: statusFilter === 'all' }"
+          @click="statusFilter = 'all'"
+        >
+          <span>全部</span>
+          <span class="seg-count">{{ accounts.length }}</span>
         </button>
-        <button class="btn sm" :class="{ primary: statusFilter === 'bound' }" @click="statusFilter = 'bound'">
-          🛡️ 已绑代理 ({{ accounts.filter((a) => a.proxyMode === 'bound').length }})
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: statusFilter === 'bound' }"
+          @click="statusFilter = 'bound'"
+        >
+          <span>已绑代理</span>
+          <span class="seg-count">{{ accounts.filter((a) => a.proxyMode === 'bound').length }}</span>
         </button>
-        <button class="btn sm" :class="{ primary: statusFilter === 'direct' }" @click="statusFilter = 'direct'">
-          ⚡ 直连 ({{ accounts.filter((a) => a.proxyMode === 'direct').length }})
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: statusFilter === 'direct' }"
+          @click="statusFilter = 'direct'"
+        >
+          <span>直连</span>
+          <span class="seg-count">{{ accounts.filter((a) => a.proxyMode === 'direct').length }}</span>
         </button>
-        <button class="btn sm" :class="{ primary: statusFilter === 'enabled' }" @click="statusFilter = 'enabled'">
-          启用中 ({{ accounts.filter((a) => a.enabled).length }})
+        <button
+          type="button"
+          class="seg-btn"
+          :class="{ active: statusFilter === 'enabled' }"
+          @click="statusFilter = 'enabled'"
+        >
+          <span>启用中</span>
+          <span class="seg-count">{{ accounts.filter((a) => a.enabled).length }}</span>
         </button>
       </div>
-      <input
-        v-model="searchQuery"
-        class="input"
-        style="width: 240px; padding: 6px 10px"
-        placeholder="搜索本专区账号名或 ID..."
-      />
+
+      <div class="search-box">
+        <Icon name="search" :size="14" class="search-icon" />
+        <input
+          v-model="searchQuery"
+          class="input"
+          placeholder="搜索账号名称或 ID..."
+        />
+      </div>
     </div>
 
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>账号名称 / 固化设备指纹</th>
-            <th>全链路绑定代理（对话+签到+活动）</th>
-            <th>余额 / 最近到期 (FEFO)</th>
-            <th>并发水位</th>
+            <th>账号 / 固化指纹</th>
+            <th>全链路绑定代理</th>
+            <th>剩余额度 / 到期 (FEFO)</th>
+            <th>并发上限</th>
             <th>状态</th>
-            <th>快捷操作</th>
+            <th style="width: 220px">操作</th>
           </tr>
         </thead>
         <tbody>
           <tr v-if="filteredAccounts.length === 0">
-            <td colspan="6" style="text-align: center; color: var(--muted); padding: 32px">
-              {{ accounts.length === 0 ? '本专区还没有账号，点击右上角「Linux 远程登录上号」或「手动录入凭证」添加。' : '当前筛选条件下无匹配账号' }}
+            <td colspan="6">
+              <div class="empty-state">
+                <div class="empty-icon"><Icon name="users" :size="20" /></div>
+                <div class="empty-title">
+                  {{ accounts.length === 0 ? `${channelMeta.name} 专区尚未添加账号` : '当前筛选条件下无匹配账号' }}
+                </div>
+                <div class="empty-desc">
+                  {{
+                    accounts.length === 0
+                      ? '支持在远程无桌面 Linux 上先绑好 socks5h 代理再完成授权登录，或直接录入凭证。'
+                      : '尝试清除搜索关键词或切换筛选标签。'
+                  }}
+                </div>
+                <div v-if="accounts.length === 0" class="row" style="margin-top: 8px">
+                  <button class="btn primary sm" @click="openRemoteLogin">
+                    <Icon name="globe" :size="13" />
+                    Linux 远程登录
+                  </button>
+                  <button class="btn sm" @click="openManualAdd">
+                    <Icon name="plus" :size="13" />
+                    手动录入凭证
+                  </button>
+                </div>
+              </div>
             </td>
           </tr>
           <tr v-for="acc in filteredAccounts" :key="acc.id">
             <td>
-              <div style="font-weight: 700; color: #fff">{{ acc.name }}</div>
-              <div class="mono" style="font-size: 11px; color: var(--muted)">{{ acc.id }}</div>
+              <div style="font-weight: 600; color: var(--ink)">{{ acc.name }}</div>
+              <div class="mono text-muted" style="font-size: 11px">{{ acc.id }}</div>
               <div
                 v-if="acc.fingerprint?.deviceMid || acc.fingerprint?.deviceId"
-                class="mono"
-                style="font-size: 11px; color: #60a5fa; margin-top: 2px"
+                class="mono text-accent"
+                style="font-size: 11px; margin-top: 2px"
               >
-                🔒 指纹: {{ (acc.fingerprint.deviceMid || acc.fingerprint.deviceId).slice(0, 14) }}...
+                指纹 {{ (acc.fingerprint.deviceMid || acc.fingerprint.deviceId).slice(0, 14) }}...
               </div>
             </td>
-            <td style="min-width: 235px">
+            <td style="min-width: 240px">
               <select
                 class="select"
+                style="padding: 5px 8px; font-size: 12px"
                 :value="acc.proxyMode === 'bound' && acc.proxyId ? acc.proxyId : '__direct__'"
                 @change="onChangeProxyBinding(acc, ($event.target as HTMLSelectElement).value)"
               >
-                <option value="__direct__">⚡ 本机/服务器直连 (Direct)</option>
+                <option value="__direct__">服务器直连 (Direct)</option>
                 <option
                   v-if="acc.proxyMode === 'bound' && acc.proxyId && !proxies.some((p) => p.id === acc.proxyId)"
                   :value="acc.proxyId"
                 >
-                  ⚠️ 已删除代理 ({{ acc.proxyId }}) — Fail-Closed 阻断中
+                  已删除代理 ({{ acc.proxyId }}) — Fail-Closed 阻断中
                 </option>
                 <option v-for="px in proxies" :key="px.id" :value="px.id">
-                  🛡️ [{{ px.protocol }}] {{ px.label }} ({{ px.host }}:{{ px.port }})
+                  [{{ px.protocol }}] {{ px.label }} ({{ px.host }}:{{ px.port }})
                 </option>
               </select>
               <div
                 style="font-size: 11px; margin-top: 4px"
-                :style="{ color: acc.proxyMode === 'bound' ? '#34d399' : '#fbbf24' }"
+                :class="acc.proxyMode === 'bound' ? 'text-emerald' : 'text-amber'"
               >
-                {{ acc.proxyMode === 'bound' ? '✓ 全链路强绑已开启（绝不回退直连）' : '⚠ 当前直连，建议在「本专区代理库」添加 socks5h 节点绑定' }}
+                {{ acc.proxyMode === 'bound' ? '全链路强绑已生效，绝不回退直连' : '当前为直连出口，建议在代理节点库添加 socks5h 节点' }}
               </div>
             </td>
-            <td>
-              <div style="font-weight: 700; font-size: 14px">{{ formatNumber(acc.remainCredits) }}</div>
+            <td class="tabular">
+              <div style="font-weight: 700; color: var(--ink)">{{ formatNumber(acc.remainCredits) }}</div>
               <div
                 style="font-size: 11px; margin-top: 2px"
-                :style="{ color: formatExpiryCountdown(acc.nearestExpiryAt).urgent ? '#fbbf24' : 'var(--muted)' }"
+                :class="formatExpiryCountdown(acc.nearestExpiryAt).urgent ? 'text-amber' : 'text-muted'"
               >
                 {{ formatExpiryCountdown(acc.nearestExpiryAt).text }}
               </div>
             </td>
             <td>
-              <div class="row" style="gap: 5px">
+              <div class="row tabular" style="gap: 6px; flex-wrap: nowrap">
                 <span class="pill blue">{{ acc.inFlight || 0 }} /</span>
                 <input
                   type="number"
                   min="1"
                   max="50"
-                  class="input"
-                  style="width: 58px; padding: 4px 6px"
+                  class="input tabular"
+                  style="width: 58px; padding: 4px 6px; text-align: center"
                   :value="acc.maxConcurrency"
                   @change="onChangeMaxConcurrency(acc, Number(($event.target as HTMLInputElement).value))"
                 />
@@ -402,7 +462,7 @@ async function copyUrl(url: string) {
               <span class="pill" :class="acc.enabled ? 'green' : 'red'">
                 {{ acc.enabled ? '运行中' : '已停用' }}
               </span>
-              <div v-if="acc.lastError" style="font-size: 11px; color: var(--red); max-width: 190px; margin-top: 4px">
+              <div v-if="acc.lastError" class="text-rose" style="font-size: 11px; max-width: 190px; margin-top: 4px">
                 {{ acc.lastError.slice(0, 56) }}
               </div>
             </td>
@@ -438,11 +498,16 @@ async function copyUrl(url: string) {
     <!-- Remote Headless Linux Login Modal -->
     <div v-if="showRemoteLogin" class="modal-mask" @click.self="closeRemoteLogin">
       <div class="modal-box">
-        <h3 style="margin-bottom: 8px">🌐 {{ channelMeta.name }} — 远程 Linux 无桌面登录</h3>
+        <div class="modal-header">
+          <div class="modal-title">{{ channelMeta.name }} — 远程 Linux 无桌面登录</div>
+          <button class="btn ghost icon-only" aria-label="关闭" @click="closeRemoteLogin">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
         <div class="step-bar">
-          <div class="step-item" :class="{ active: !activeLoginSession }">① 先选定绑定代理</div>
-          <div class="step-item" :class="{ active: Boolean(activeLoginSession) }">② 本地浏览器授权 / 账密</div>
-          <div class="step-item">③ Linux 走代理换证入库</div>
+          <div class="step-item" :class="{ active: !activeLoginSession }">1. 绑定代理出口</div>
+          <div class="step-item" :class="{ active: Boolean(activeLoginSession) }">2. 本地浏览器授权 / 账密</div>
+          <div class="step-item">3. 服务器走代理换证</div>
         </div>
 
         <div class="field">
@@ -456,7 +521,7 @@ async function copyUrl(url: string) {
 
         <div class="grid-2">
           <div class="field">
-            <label>全程绑定代理节点（登录第 0 步起强制走此代理）</label>
+            <label>全程绑定代理节点（登录第 0 步起强制生效）</label>
             <select
               class="select"
               :disabled="Boolean(activeLoginSession)"
@@ -466,9 +531,9 @@ async function copyUrl(url: string) {
                 else { loginForm.proxyMode = 'bound'; loginForm.proxyId = e.target.value; }
               }"
             >
-              <option value="__direct__">⚡ 直连 (无代理)</option>
+              <option value="__direct__">服务器直连 (无代理)</option>
               <option v-for="px in proxies" :key="px.id" :value="px.id">
-                🛡️ [{{ px.protocol }}] {{ px.label }} ({{ px.host }}:{{ px.port }})
+                [{{ px.protocol }}] {{ px.label }} ({{ px.host }}:{{ px.port }})
               </option>
             </select>
           </div>
@@ -498,43 +563,58 @@ async function copyUrl(url: string) {
           <input v-model="loginForm.accessToken" type="password" class="input mono" placeholder="粘贴令牌走代理探活入库" />
         </div>
 
-        <div v-if="!activeLoginSession" class="row" style="justify-content: flex-end; margin-top: 12px">
+        <div v-if="!activeLoginSession" class="row" style="justify-content: flex-end; margin-top: 16px">
           <button class="btn" @click="closeRemoteLogin">取消</button>
           <button class="btn primary" :disabled="loginBusy" @click="startRemoteLogin">
             {{ loginBusy ? '正在通过代理发起...' : '开始远程登录' }}
           </button>
         </div>
 
-        <div v-else style="margin-top: 14px; padding: 14px; background: var(--bg); border-radius: 10px; border: 1px solid var(--border-strong)">
-          <div style="font-size: 13px; color: #93c5fd; margin-bottom: 10px">
+        <div
+          v-else
+          style="
+            margin-top: 14px;
+            padding: 14px 16px;
+            background: var(--accent-soft);
+            border-radius: 10px;
+            border: 1px solid var(--accent-border);
+          "
+        >
+          <div style="font-size: 13px; color: var(--accent); font-weight: 500; margin-bottom: 10px">
             {{ activeLoginSession.hint }}
           </div>
           <div v-if="activeLoginSession.authUrl" class="field">
             <label>官方授权链接（请在本地电脑浏览器点开完成登录）</label>
             <div class="row">
-              <a :href="activeLoginSession.authUrl" target="_blank" class="btn primary sm">🔗 打开官方登录页</a>
-              <button class="btn sm" @click="copyUrl(activeLoginSession.authUrl)">📋 复制链接</button>
+              <a :href="activeLoginSession.authUrl" target="_blank" class="btn primary sm">
+                <Icon name="external" :size="13" />
+                打开登录页
+              </a>
+              <button class="btn sm" @click="copyUrl(activeLoginSession.authUrl)">
+                <Icon name="copy" :size="13" />
+                复制链接
+              </button>
               <input :value="activeLoginSession.authUrl" readonly class="input mono" style="flex: 1" />
             </div>
           </div>
 
-          <div v-if="activeLoginSession.mode === 'paste_callback'" class="field" style="margin-top: 12px">
+          <div v-if="activeLoginSession.mode === 'paste_callback'" class="field" style="margin-top: 12px; margin-bottom: 0">
             <label>粘贴本地浏览器跳转后的完整回调网址 (http://127.0.0.1:... 或 office-raccoon://...)</label>
             <input
               v-model="pastedCallbackUrl"
               class="input mono"
               placeholder="把浏览器地址栏里的整串回调 URL 粘到这里"
             />
-            <div class="row" style="justify-content: flex-end; margin-top: 10px">
+            <div class="row" style="justify-content: flex-end; margin-top: 12px">
               <button class="btn" @click="closeRemoteLogin">关闭</button>
-              <button class="btn success" :disabled="loginBusy" @click="submitPastedCallback">
+              <button class="btn primary" :disabled="loginBusy" @click="submitPastedCallback">
                 {{ loginBusy ? '走代理换证中...' : '提交回调并完成登录' }}
               </button>
             </div>
           </div>
 
           <div v-else class="row" style="justify-content: space-between; margin-top: 10px">
-            <span class="pill amber">状态: {{ activeLoginSession.status }}（Linux 后端正走代理轮询…）</span>
+            <span class="pill amber">状态：{{ activeLoginSession.status }}（Linux 后端正走代理轮询…）</span>
             <button class="btn sm" @click="closeRemoteLogin">取消本次登录</button>
           </div>
         </div>
@@ -544,7 +624,12 @@ async function copyUrl(url: string) {
     <!-- Manual Credential Modal -->
     <div v-if="showManualAdd" class="modal-mask" @click.self="showManualAdd = false">
       <div class="modal-box">
-        <h3 style="margin-bottom: 12px">手动录入 {{ channelMeta.name }} 账号凭证</h3>
+        <div class="modal-header">
+          <div class="modal-title">手动录入 {{ channelMeta.name }} 账号凭证</div>
+          <button class="btn ghost icon-only" aria-label="关闭" @click="showManualAdd = false">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
         <div class="grid-2">
           <div class="field">
             <label>账号名称</label>
@@ -552,11 +637,11 @@ async function copyUrl(url: string) {
           </div>
           <div class="field">
             <label>最大并发流数 (maxConcurrency)</label>
-            <input v-model.number="manualForm.maxConcurrency" type="number" min="1" class="input" />
+            <input v-model.number="manualForm.maxConcurrency" type="number" min="1" class="input tabular" />
           </div>
         </div>
         <div class="field">
-          <label>绑定代理节点（对话/签到/活动全链路强制生效）</label>
+          <label>绑定代理节点（对话 / 签到 / 活动全链路强制生效）</label>
           <select
             class="select"
             :value="manualForm.proxyMode === 'bound' ? manualForm.proxyId : '__direct__'"
@@ -565,9 +650,9 @@ async function copyUrl(url: string) {
               else { manualForm.proxyMode = 'bound'; manualForm.proxyId = e.target.value; }
             }"
           >
-            <option value="__direct__">⚡ 直连</option>
+            <option value="__direct__">服务器直连</option>
             <option v-for="px in proxies" :key="px.id" :value="px.id">
-              🛡️ [{{ px.protocol }}] {{ px.label }} ({{ px.host }}:{{ px.port }})
+              [{{ px.protocol }}] {{ px.label }} ({{ px.host }}:{{ px.port }})
             </option>
           </select>
         </div>
@@ -584,7 +669,7 @@ async function copyUrl(url: string) {
             :placeholder="f.placeholder || ''"
           />
         </div>
-        <div class="row" style="justify-content: flex-end; margin-top: 12px">
+        <div class="row" style="justify-content: flex-end; margin-top: 16px">
           <button class="btn" @click="showManualAdd = false">取消</button>
           <button class="btn primary" @click="createManualAccount">保存账号</button>
         </div>
@@ -594,16 +679,21 @@ async function copyUrl(url: string) {
     <!-- Legacy Filtered Import Modal -->
     <div v-if="showImportModal" class="modal-mask" @click.self="showImportModal = false">
       <div class="modal-box">
-        <h3 style="margin-bottom: 8px">从旧版 Agent2API / Omni 导入（仅限 {{ channelMeta.name }}）</h3>
-        <p style="font-size: 12px; color: var(--muted); margin-bottom: 10px">
-          粘贴旧版 accounts.json，系统会自动过滤，**只导入属于 {{ channelMeta.name }} 的账号**；若原账号绑了代理但代理格式异常会自动跳过防漏真实 IP。
+        <div class="modal-header">
+          <div class="modal-title">导入旧版账号（仅限 {{ channelMeta.name }}）</div>
+          <button class="btn ghost icon-only" aria-label="关闭" @click="showImportModal = false">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
+        <p style="font-size: 13px; color: var(--muted); margin-bottom: 12px">
+          粘贴旧版 accounts.json，系统会自动过滤，仅导入属于 <strong>{{ channelMeta.name }}</strong> 的账号；若原账号代理格式异常将跳过以防泄漏本机 IP。
         </p>
         <textarea v-model="importJsonText" rows="8" class="textarea mono" placeholder='[{"name":"...","provider":"..."}]'></textarea>
-        <div class="row" style="justify-content: flex-end; margin-top: 12px">
+        <div class="row" style="justify-content: flex-end; margin-top: 16px">
           <button class="btn" @click="showImportModal = false">取消</button>
           <button class="btn primary" @click="importLegacyJson">开始过滤导入</button>
         </div>
       </div>
     </div>
-  </div>
+  </section>
 </template>

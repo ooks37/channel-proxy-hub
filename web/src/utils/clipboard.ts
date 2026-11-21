@@ -38,7 +38,7 @@ export function formatExpiryCountdown(ts: number | null | undefined): {
   urgent: boolean;
   expired: boolean;
 } {
-  if (!ts) return { text: '无期限 / 未同步', urgent: false, expired: false };
+  if (!ts) return { text: '未同步 / 长期', urgent: false, expired: false };
   const diffMs = ts - Date.now();
   if (diffMs <= 0) return { text: '已过期', urgent: true, expired: true };
   const mins = Math.ceil(diffMs / 60_000);
@@ -49,16 +49,81 @@ export function formatExpiryCountdown(ts: number | null | undefined): {
   return { text: `${days} 天后过期`, urgent: days <= 3, expired: false };
 }
 
-export const CHANNEL_BRAND: Record<
-  string,
-  { icon: string; color: string; bg: string; regionTag: string }
-> = {
-  'workbuddy-cn': { icon: 'WB', color: '#38bdf8', bg: 'rgba(56,189,248,0.16)', regionTag: '国内' },
-  'workbuddy-intl': { icon: 'WB', color: '#818cf8', bg: 'rgba(129,140,248,0.16)', regionTag: '国际' },
-  'zcode-cn': { icon: 'ZC', color: '#34d399', bg: 'rgba(52,211,153,0.16)', regionTag: '国内' },
-  'zcode-intl': { icon: 'ZC', color: '#2dd4bf', bg: 'rgba(45,212,191,0.16)', regionTag: '国际' },
-  raccoon: { icon: '🦝', color: '#fb923c', bg: 'rgba(251,146,60,0.16)', regionTag: '国内' },
-  trae: { icon: 'TR', color: '#f472b6', bg: 'rgba(244,114,182,0.16)', regionTag: 'SOLO' },
-  'modelscope-cn': { icon: 'MS', color: '#a78bfa', bg: 'rgba(167,139,250,0.16)', regionTag: '国内' },
-  'modelscope-intl': { icon: 'MS', color: '#c084fc', bg: 'rgba(192,132,252,0.16)', regionTag: '国际' },
+export interface ChannelBrandStyle {
+  icon: string;
+  color: string;
+  bg: string;
+  border: string;
+  regionTag: string;
+}
+
+export const CHANNEL_BRAND: Record<string, ChannelBrandStyle> = {
+  'workbuddy-cn': {
+    icon: 'WB',
+    color: '#0369A1',
+    bg: '#E0F2FE',
+    border: '#BAE6FD',
+    regionTag: '国内',
+  },
+  'workbuddy-intl': {
+    icon: 'WB',
+    color: '#4338CA',
+    bg: '#E0E7FF',
+    border: '#C7D2FE',
+    regionTag: '国际',
+  },
+  'zcode-cn': {
+    icon: 'ZC',
+    color: '#047857',
+    bg: '#D1FAE5',
+    border: '#A7F3D0',
+    regionTag: '国内',
+  },
+  'zcode-intl': {
+    icon: 'ZC',
+    color: '#0F766E',
+    bg: '#CCFBF1',
+    border: '#99F6E4',
+    regionTag: '国际',
+  },
+  raccoon: {
+    icon: 'RC',
+    color: '#C2410C',
+    bg: '#FFEDD5',
+    border: '#FED7AA',
+    regionTag: '国内',
+  },
+  trae: {
+    icon: 'TR',
+    color: '#BE123C',
+    bg: '#FFE4E6',
+    border: '#FECDD3',
+    regionTag: 'SOLO',
+  },
+  'modelscope-cn': {
+    icon: 'MS',
+    color: '#6D28D9',
+    bg: '#EDE9FE',
+    border: '#DDD6FE',
+    regionTag: '国内',
+  },
+  'modelscope-intl': {
+    icon: 'MS',
+    color: '#7E22CE',
+    bg: '#F3E8FF',
+    border: '#E9D5FF',
+    regionTag: '国际',
+  },
 };
+
+export function getChannelBrand(id: string): ChannelBrandStyle {
+  return (
+    CHANNEL_BRAND[id] || {
+      icon: 'AI',
+      color: '#1D4ED8',
+      bg: '#DBEAFE',
+      border: '#BFDBFE',
+      regionTag: '独立',
+    }
+  );
+}

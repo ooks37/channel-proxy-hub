@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue';
 import { apiFetch } from '../api/client';
-import { CHANNEL_BRAND, copyToClipboard } from '../utils/clipboard';
+import { getChannelBrand, copyToClipboard } from '../utils/clipboard';
+import Icon from '../components/Icon.vue';
 import AccountsTab from '../components/AccountsTab.vue';
 import ActivitiesTab from '../components/ActivitiesTab.vue';
 import ModelsTab from '../components/ModelsTab.vue';
@@ -21,17 +22,19 @@ const accounts = ref<any[]>([]);
 const proxies = ref<any[]>([]);
 const models = ref<any[]>([]);
 const showSnippetModal = ref(false);
+const copiedKey = ref<'' | 'endpoint' | 'apiKey'>('');
 
-const podEndpoint = `${window.location.origin}/${props.channelMeta.id}/v1`;
-const brand = computed(
-  () => CHANNEL_BRAND[props.channelMeta.id] || { icon: 'AI', color: '#60a5fa', bg: 'rgba(59,130,246,0.16)', regionTag: '' }
-);
+const origin = typeof window !== 'undefined' ? window.location.origin : '';
+const podPath = computed(() => `/${props.channelMeta.id}/v1`);
+const podEndpoint = computed(() => `${origin}${podPath.value}`);
+const brand = computed(() => getChannelBrand(props.channelMeta.id));
+const enabledAccountCount = computed(() => accounts.value.filter((a) => a.enabled).length);
 const boundProxyCount = computed(() => accounts.value.filter((a) => a.proxyMode === 'bound').length);
 const enabledModelCount = computed(() => models.value.filter((m) => m.enabled).length);
 const sampleModel = computed(() => models.value.find((m) => m.enabled)?.modelId || 'deepseek-v4.1-flash');
 
 const curlSnippet = computed(() => {
-  return `curl -X POST "${podEndpoint}/chat/completions" \\
+  return `curl -X POST "${podEndpoint.value}/chat/completions" \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${config.value.apiKey || 'sk-your-key'}" \\
   -d '{
@@ -59,155 +62,251 @@ async function refreshPodData() {
   }
 }
 
-async function copyText(text: string, label: string) {
+async function copyField(text: string, label: string, tag?: 'endpoint' | 'apiKey') {
   const ok = await copyToClipboard(text);
   emit('notify', ok ? `已复制 ${label}` : '复制失败，请手动选中复制');
+  if (ok && tag) {
+    copiedKey.value = tag;
+    setTimeout(() => {
+      if (copiedKey.value === tag) copiedKey.value = '';
+    }, 1800);
+  }
 }
 
 onMounted(refreshPodData);
 </script>
 
 <template>
-  <div>
-    <div class="card card-hero">
-      <div class="card-header" style="margin-bottom: 12px">
-        <div class="row" style="gap: 12px; align-items: flex-start">
-          <div class="ch-avatar lg" :style="{ background: brand.bg, color: brand.color }">
-            {{ brand.icon }}
-          </div>
-          <div>
-            <div class="row">
-              <h2 style="font-size: 20px; font-weight: 700">{{ channelMeta.name }}</h2>
-              <span class="pill blue">{{ channelMeta.badge }}</span>
-              <span class="pill purple">{{ brand.regionTag }}独立舱</span>
-              <span v-if="config.autoCheckinEnabled" class="pill green">⏰ 自动签到已开</span>
+  <div :style="{ '--pod-accent': brand.color, '--pod-tint': brand.bg }">
+    <!-- Sticky flush white workspace header -->
+    <header class="page-header">
+      <div class="page-header-inner">
+        <div class="page-header-top">
+          <div class="page-identity">
+            <div
+              class="ch-badge lg"
+              :style="{ background: brand.bg, color: brand.color, borderColor: brand.border }"
+            >
+              {{ brand.icon }}
             </div>
-            <p style="color: var(--muted); font-size: 13px; margin-top: 4px; max-width: 780px">
-              {{ channelMeta.description }}
-            </p>
+            <div style="min-width: 0; flex: 1">
+              <div class="page-title-row">
+                <h1 class="page-title">{{ channelMeta.name }}</h1>
+                <span class="pill blue mono">{{ channelMeta.badge }}</span>
+                <span class="pill">{{ brand.regionTag }}独立舱</span>
+                <span v-if="config.autoCheckinEnabled" class="pill green">
+                  <Icon name="clock" :size="11" />
+                  自动签到已开
+                </span>
+              </div>
+              <p class="page-desc" :title="channelMeta.description">{{ channelMeta.description }}</p>
+            </div>
+          </div>
+
+          <div class="header-actions">
+            <button
+              type="button"
+              class="endpoint-pill mono"
+              :class="{ copied: copiedKey === 'endpoint' }"
+              :title="`点击复制完整入口：${podEndpoint}`"
+              @click="copyField(podEndpoint, '本专区反代地址', 'endpoint')"
+            >
+              <span class="ep-label">Base URL</span>
+              <span class="ep-val">{{ podPath }}</span>
+              <Icon :name="copiedKey === 'endpoint' ? 'check' : 'copy'" :size="13" />
+            </button>
+
+            <button
+              type="button"
+              class="endpoint-pill mono"
+              :class="{ copied: copiedKey === 'apiKey' }"
+              title="点击复制本专区 API Key"
+              @click="copyField(config.apiKey || '', '本专区 API Key', 'apiKey')"
+            >
+              <Icon name="key" :size="13" />
+              <span class="ep-val">{{ (config.apiKey || '').slice(0, 12) }}...</span>
+              <Icon :name="copiedKey === 'apiKey' ? 'check' : 'copy'" :size="13" />
+            </button>
+
+            <button type="button" class="btn sm" style="height: 32px" @click="showSnippetModal = true">
+              <Icon name="code" :size="14" />
+              接入示例
+            </button>
           </div>
         </div>
 
-        <div class="row">
-          <div class="endpoint-chip mono" @click="copyText(podEndpoint, '本专区反代地址')">
-            <span style="color: var(--muted)">Base URL:</span>
-            <span style="color: #93c5fd">{{ podEndpoint }}</span>
-            <span>📋</span>
+        <nav class="tabs-bar" aria-label="专区功能导航">
+          <button
+            type="button"
+            class="tab-btn"
+            :class="{ active: activeTab === 'accounts' }"
+            @click="activeTab = 'accounts'"
+          >
+            <Icon name="users" :size="14" />
+            <span>账号与代理</span>
+            <span class="tab-count">{{ accounts.length }}</span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            :class="{ active: activeTab === 'activities' }"
+            @click="activeTab = 'activities'"
+          >
+            <Icon name="gift" :size="14" />
+            <span>签到与活动</span>
+            <span class="tab-count">{{ channelMeta.activities.length }}</span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            :class="{ active: activeTab === 'models' }"
+            @click="activeTab = 'models'"
+          >
+            <Icon name="cpu" :size="14" />
+            <span>模型与实测</span>
+            <span class="tab-count">{{ models.length }}</span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            :class="{ active: activeTab === 'proxies' }"
+            @click="activeTab = 'proxies'"
+          >
+            <Icon name="shield" :size="14" />
+            <span>代理节点库</span>
+            <span class="tab-count">{{ proxies.length }}</span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            :class="{ active: activeTab === 'reports' }"
+            @click="activeTab = 'reports'"
+          >
+            <Icon name="chart" :size="14" />
+            <span>数据报表</span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            :class="{ active: activeTab === 'logs' }"
+            @click="activeTab = 'logs'"
+          >
+            <Icon name="log" :size="14" />
+            <span>运行日志</span>
+          </button>
+        </nav>
+      </div>
+    </header>
+
+    <!-- Main canvas body -->
+    <div class="workspace-body">
+      <div v-if="activeTab !== 'reports'" class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">
+            <span>活跃账号</span>
+            <span class="pill">启用 / 总数</span>
           </div>
-          <div class="endpoint-chip mono" @click="copyText(config.apiKey || '', '专区 API Key')">
-            <span style="color: var(--muted)">Key:</span>
-            <span style="color: #fbbf24">{{ (config.apiKey || '').slice(0, 12) }}...</span>
-            <span>🔑</span>
+          <div class="kpi-value">
+            <span>{{ enabledAccountCount }}</span>
+            <span class="kpi-sub">/ {{ accounts.length }} 个账号</span>
           </div>
-          <button class="btn sm" @click="showSnippetModal = true">⚡ 接入代码</button>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label">
+            <span>全链路代理覆盖</span>
+            <span class="pill green">socks5h</span>
+          </div>
+          <div class="kpi-value">
+            <span class="text-emerald">{{ boundProxyCount }}</span>
+            <span class="kpi-sub">号已强绑 · 库内 {{ proxies.length }} 节点</span>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label">
+            <span>可用模型目录</span>
+            <span class="pill blue">独立反代</span>
+          </div>
+          <div class="kpi-value">
+            <span class="text-accent">{{ enabledModelCount }}</span>
+            <span class="kpi-sub">/ {{ models.length }} 个已启用</span>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label">
+            <span>并发与签到</span>
+            <span class="pill amber">北京时间</span>
+          </div>
+          <div class="kpi-value" style="font-size: 18px">
+            <span>{{ config.defaultMaxConcurrency }} 并发</span>
+            <span class="kpi-sub mono">{{ config.checkinCron }}</span>
+          </div>
         </div>
       </div>
 
-      <div class="grid-4" style="margin-top: 8px">
-        <div class="stat-card" style="padding: 10px 14px">
-          <div class="label">本专区账号（启用/总数）</div>
-          <div class="value" style="font-size: 18px">
-            {{ accounts.filter((a) => a.enabled).length }}
-            <span style="font-size: 13px; color: var(--muted)">/ {{ accounts.length }}</span>
-          </div>
-        </div>
-        <div class="stat-card" style="padding: 10px 14px">
-          <div class="label">全链路代理绑定覆盖</div>
-          <div class="value" style="font-size: 18px; color: #34d399">
-            {{ boundProxyCount }}
-            <span style="font-size: 12px; color: var(--muted)">号强绑 (共 {{ proxies.length }} 节点)</span>
-          </div>
-        </div>
-        <div class="stat-card" style="padding: 10px 14px">
-          <div class="label">本专区已启用模型</div>
-          <div class="value" style="font-size: 18px; color: #60a5fa">
-            {{ enabledModelCount }}
-            <span style="font-size: 13px; color: var(--muted)">/ {{ models.length }}</span>
-          </div>
-        </div>
-        <div class="stat-card" style="padding: 10px 14px">
-          <div class="label">默认单号并发 / 定时排程</div>
-          <div class="value" style="font-size: 16px; color: #fbbf24">
-            {{ config.defaultMaxConcurrency }} 并发
-            <span style="font-size: 11px; color: var(--muted)" class="mono">· {{ config.checkinCron }}</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="tabs">
-        <button class="tab-btn" :class="{ active: activeTab === 'accounts' }" @click="activeTab = 'accounts'">
-          👤 账号与代理绑定 ({{ accounts.length }})
-        </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'activities' }" @click="activeTab = 'activities'">
-          🎁 签到与专属活动 ({{ channelMeta.activities.length }})
-        </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'models' }" @click="activeTab = 'models'">
-          🤖 本专区模型与测试 ({{ models.length }})
-        </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'proxies' }" @click="activeTab = 'proxies'">
-          🛡️ 本专区代理库 ({{ proxies.length }})
-        </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'reports' }" @click="activeTab = 'reports'">
-          📊 本专区数据报表
-        </button>
-        <button class="tab-btn" :class="{ active: activeTab === 'logs' }" @click="activeTab = 'logs'">
-          📜 请求与活动日志
-        </button>
-      </div>
+      <AccountsTab
+        v-if="activeTab === 'accounts'"
+        :channel-meta="channelMeta"
+        :accounts="accounts"
+        :proxies="proxies"
+        @refresh="refreshPodData"
+        @notify="(m) => emit('notify', m)"
+      />
+      <ActivitiesTab
+        v-else-if="activeTab === 'activities'"
+        :channel-meta="channelMeta"
+        :accounts="accounts"
+        :config="config"
+        @refresh="refreshPodData"
+        @notify="(m) => emit('notify', m)"
+      />
+      <ModelsTab
+        v-else-if="activeTab === 'models'"
+        :channel-meta="channelMeta"
+        :models="models"
+        :channel-api-key="config.apiKey || ''"
+        @refresh="refreshPodData"
+        @notify="(m) => emit('notify', m)"
+      />
+      <ProxiesTab
+        v-else-if="activeTab === 'proxies'"
+        :channel-meta="channelMeta"
+        :proxies="proxies"
+        @refresh="refreshPodData"
+        @notify="(m) => emit('notify', m)"
+      />
+      <ReportsTab
+        v-else-if="activeTab === 'reports'"
+        :channel-id="channelMeta.id"
+        @notify="(m) => emit('notify', m)"
+      />
+      <LogsTab
+        v-else-if="activeTab === 'logs'"
+        :channel-id="channelMeta.id"
+        @notify="(m) => emit('notify', m)"
+      />
     </div>
-
-    <AccountsTab
-      v-if="activeTab === 'accounts'"
-      :channel-meta="channelMeta"
-      :accounts="accounts"
-      :proxies="proxies"
-      @refresh="refreshPodData"
-      @notify="(m) => emit('notify', m)"
-    />
-    <ActivitiesTab
-      v-else-if="activeTab === 'activities'"
-      :channel-meta="channelMeta"
-      :accounts="accounts"
-      :config="config"
-      @refresh="refreshPodData"
-      @notify="(m) => emit('notify', m)"
-    />
-    <ModelsTab
-      v-else-if="activeTab === 'models'"
-      :channel-meta="channelMeta"
-      :models="models"
-      :channel-api-key="config.apiKey || ''"
-      @refresh="refreshPodData"
-      @notify="(m) => emit('notify', m)"
-    />
-    <ProxiesTab
-      v-else-if="activeTab === 'proxies'"
-      :channel-meta="channelMeta"
-      :proxies="proxies"
-      @refresh="refreshPodData"
-      @notify="(m) => emit('notify', m)"
-    />
-    <ReportsTab
-      v-else-if="activeTab === 'reports'"
-      :channel-id="channelMeta.id"
-      @notify="(m) => emit('notify', m)"
-    />
-    <LogsTab
-      v-else-if="activeTab === 'logs'"
-      :channel-id="channelMeta.id"
-      @notify="(m) => emit('notify', m)"
-    />
 
     <div v-if="showSnippetModal" class="modal-mask" @click.self="showSnippetModal = false">
       <div class="modal-box">
-        <h3 style="margin-bottom: 8px">⚡ {{ channelMeta.name }} 独立反代接入示例</h3>
-        <p style="font-size: 12px; color: var(--muted); margin-bottom: 12px">
-          调用此入口仅走 <strong>{{ channelMeta.name }}</strong> 自己的账号池与代理，完全不触碰其他 7 个专区。
+        <div class="modal-header">
+          <div class="modal-title">{{ channelMeta.name }} 独立反代接入示例</div>
+          <button class="btn ghost icon-only" aria-label="关闭" @click="showSnippetModal = false">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
+        <p style="font-size: 13px; color: var(--muted); margin-bottom: 12px">
+          此入口仅调度 <strong>{{ channelMeta.name }}</strong> 本专区账号与代理，与其余 7 个专区完全隔离。
         </p>
         <div class="code-block">{{ curlSnippet }}</div>
-        <div class="row" style="justify-content: flex-end; margin-top: 14px">
+        <div class="row" style="justify-content: flex-end; margin-top: 16px">
           <button class="btn" @click="showSnippetModal = false">关闭</button>
-          <button class="btn primary" @click="copyText(curlSnippet, 'cURL 调用命令')">📋 复制命令</button>
+          <button class="btn primary" @click="copyField(curlSnippet, 'cURL 调用命令')">
+            <Icon name="copy" :size="14" />
+            复制命令
+          </button>
         </div>
       </div>
     </div>

@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted, nextTick } from 'vue';
 import * as echarts from 'echarts';
 import { apiFetch } from '../api/client';
 import { formatNumber } from '../utils/clipboard';
+import Icon from './Icon.vue';
 
 const props = defineProps<{ channelId: string }>();
 const emit = defineEmits<{ (e: 'notify', msg: string): void }>();
@@ -47,30 +48,61 @@ function renderCharts() {
   if (!report.value) return;
   disposeCharts();
 
+  const lightTooltip = {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#E2E8F0',
+    borderWidth: 1,
+    textStyle: { color: '#0F172A', fontSize: 12 },
+    extraCssText: 'box-shadow: 0 8px 24px -6px rgba(15,23,42,0.12); border-radius: 8px;',
+  };
+
   if (trendEl.value) {
     trendChart = echarts.init(trendEl.value);
     const h = report.value.hourly24h || [];
     trendChart.setOption({
       backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis' },
-      legend: { textStyle: { color: '#8a9bb8' }, top: 0 },
-      grid: { left: 56, right: 56, top: 38, bottom: 28 },
+      tooltip: { trigger: 'axis', ...lightTooltip },
+      legend: { textStyle: { color: '#475569', fontSize: 12 }, top: 0, left: 'center', itemGap: 20 },
+      grid: { left: 52, right: 56, top: 52, bottom: 26 },
       xAxis: {
         type: 'category',
         data: h.map((x: any) => x.hourKey.slice(11)),
-        axisLabel: { color: '#8a9bb8' },
+        axisLine: { lineStyle: { color: '#E2E8F0' } },
+        axisLabel: { color: '#64748B', fontSize: 11 },
       },
       yAxis: [
-        { type: 'value', name: 'Tokens', axisLabel: { color: '#8a9bb8' }, splitLine: { lineStyle: { color: '#22304a' } } },
-        { type: 'value', name: '缓存命中%', max: 100, axisLabel: { color: '#8a9bb8', formatter: '{value}%' }, splitLine: { show: false } },
+        {
+          type: 'value',
+          name: 'Tokens',
+          nameGap: 14,
+          nameTextStyle: { color: '#64748B', fontSize: 11 },
+          axisLabel: { color: '#64748B', fontSize: 11 },
+          splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } },
+        },
+        {
+          type: 'value',
+          name: '缓存命中%',
+          nameGap: 14,
+          max: 100,
+          nameTextStyle: { color: '#64748B', fontSize: 11 },
+          axisLabel: { color: '#64748B', fontSize: 11, formatter: '{value}%' },
+          splitLine: { show: false },
+        },
       ],
       series: [
         {
           name: 'Token 消耗',
           type: 'line',
           smooth: true,
-          areaStyle: { color: 'rgba(59,130,246,0.22)' },
-          itemStyle: { color: '#3b82f6' },
+          symbolSize: 5,
+          areaStyle: {
+            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+              { offset: 0, color: 'rgba(37, 99, 235, 0.18)' },
+              { offset: 1, color: 'rgba(37, 99, 235, 0.01)' },
+            ]),
+          },
+          itemStyle: { color: '#2563EB' },
+          lineStyle: { width: 2.2 },
           data: h.map((x: any) => x.totalTokens),
         },
         {
@@ -78,7 +110,9 @@ function renderCharts() {
           type: 'line',
           yAxisIndex: 1,
           smooth: true,
-          itemStyle: { color: '#10b981' },
+          symbolSize: 5,
+          itemStyle: { color: '#059669' },
+          lineStyle: { width: 2 },
           data: h.map((x: any) => Math.round((x.cacheHitRate || 0) * 100)),
         },
       ],
@@ -90,19 +124,25 @@ function renderCharts() {
     const d = report.value.daily30d || [];
     dailyChart.setOption({
       backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis' },
-      grid: { left: 56, right: 20, top: 20, bottom: 28 },
+      tooltip: { trigger: 'axis', ...lightTooltip },
+      grid: { left: 52, right: 16, top: 20, bottom: 26 },
       xAxis: {
         type: 'category',
         data: d.map((x: any) => x.dayKey.slice(5)),
-        axisLabel: { color: '#8a9bb8' },
+        axisLine: { lineStyle: { color: '#E2E8F0' } },
+        axisLabel: { color: '#64748B', fontSize: 11 },
       },
-      yAxis: { type: 'value', axisLabel: { color: '#8a9bb8' }, splitLine: { lineStyle: { color: '#22304a' } } },
+      yAxis: {
+        type: 'value',
+        axisLabel: { color: '#64748B', fontSize: 11 },
+        splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } },
+      },
       series: [
         {
           name: '每日总 Token',
           type: 'bar',
-          itemStyle: { color: '#8b5cf6', borderRadius: [5, 5, 0, 0] },
+          barMaxWidth: 26,
+          itemStyle: { color: '#6D28D9', borderRadius: [4, 4, 0, 0] },
           data: d.map((x: any) => x.totalTokens),
         },
       ],
@@ -117,22 +157,28 @@ function renderCharts() {
     const heatData = (report.value.heatmap365d || []).map((x: any) => [x.dayKey, x.requests]);
     heatChart.setOption({
       backgroundColor: 'transparent',
-      tooltip: { position: 'top', formatter: (p: any) => `${p.data[0]}：${p.data[1]} 次请求` },
+      tooltip: {
+        position: 'top',
+        ...lightTooltip,
+        formatter: (p: any) => `${p.data[0]}：<strong>${p.data[1]}</strong> 次请求`,
+      },
       visualMap: {
         min: 0,
         max: Math.max(10, ...heatData.map((x: any) => x[1])),
         show: false,
-        inRange: { color: ['#162033', '#1d4ed8', '#3b82f6', '#10b981'] },
+        inRange: { color: ['#F1F5F9', '#DBEAFE', '#60A5FA', '#2563EB', '#059669'] },
       },
       calendar: {
         range: [fmt(start), fmt(now)],
-        cellSize: ['auto', 14],
+        cellSize: ['auto', 16],
         left: 36,
         right: 16,
-        top: 26,
-        itemStyle: { borderWidth: 2, borderColor: '#0f1625', color: '#162033' },
-        dayLabel: { color: '#8a9bb8' },
-        monthLabel: { color: '#8a9bb8' },
+        top: 28,
+        bottom: 12,
+        splitLine: { show: true, lineStyle: { color: '#E2E8F0', width: 1 } },
+        itemStyle: { borderWidth: 2.5, borderColor: '#FFFFFF', color: '#F1F5F9' },
+        dayLabel: { color: '#64748B', fontSize: 11 },
+        monthLabel: { color: '#64748B', fontSize: 11 },
         yearLabel: { show: false },
       },
       series: [{ type: 'heatmap', coordinateSystem: 'calendar', data: heatData }],
@@ -152,103 +198,126 @@ onUnmounted(() => {
 
 <template>
   <div v-if="report">
-    <div class="row" style="justify-content: flex-end; margin-bottom: 10px">
+    <div class="row" style="justify-content: space-between; margin-bottom: 14px">
+      <div style="font-size: 13px; color: var(--muted)">仅统计当前独立专区的请求、Token 与签到记录</div>
       <button class="btn sm" :disabled="loading" @click="loadReport">
-        {{ loading ? '刷新中...' : '🔄 刷新本专区报表' }}
+        <Icon name="refresh" :size="13" />
+        {{ loading ? '刷新中...' : '刷新报表' }}
       </button>
     </div>
 
-    <div class="grid-4" style="margin-bottom: 16px">
-      <div class="stat-card">
-        <div class="label">本专区总请求 / 成功率</div>
-        <div class="value">
-          {{ formatNumber(report.overview.totalRequests) }}
-          <span style="font-size: 13px; color: #34d399">({{ Math.round(report.overview.successRate * 100) }}%)</span>
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">总请求数 / 成功率</div>
+        <div class="kpi-value">
+          <span>{{ formatNumber(report.overview.totalRequests) }}</span>
+          <span class="kpi-sub text-emerald">{{ Math.round(report.overview.successRate * 100) }}%</span>
         </div>
       </div>
-      <div class="stat-card">
-        <div class="label">本专区总消耗 Tokens</div>
-        <div class="value" style="color: #60a5fa" :title="String(report.overview.totalTokens)">
+      <div class="kpi-card">
+        <div class="kpi-label">累计消耗 Tokens</div>
+        <div class="kpi-value text-accent" :title="String(report.overview.totalTokens)">
           {{ formatNumber(report.overview.totalTokens) }}
         </div>
       </div>
-      <div class="stat-card">
-        <div class="label">Prompt 缓存命中率</div>
-        <div class="value" style="color: #34d399">{{ Math.round(report.overview.cacheHitRate * 100) }}%</div>
+      <div class="kpi-card">
+        <div class="kpi-label">Prompt 缓存命中率</div>
+        <div class="kpi-value text-emerald">{{ Math.round(report.overview.cacheHitRate * 100) }}%</div>
       </div>
-      <div class="stat-card">
-        <div class="label">今日签到成功 / 活动总次</div>
-        <div class="value" style="color: #fbbf24">
+      <div class="kpi-card">
+        <div class="kpi-label">今日签到成功 / 活动总次</div>
+        <div class="kpi-value text-amber">
           {{ report.overview.checkinSuccessToday }} / {{ report.overview.activityCountToday }}
         </div>
       </div>
     </div>
 
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-title" style="margin-bottom: 8px">24 小时趋势（Token 消耗 + 缓存命中率双轴）</div>
-        <div ref="trendEl" style="height: 260px; width: 100%"></div>
-      </div>
-      <div class="card">
-        <div class="card-title" style="margin-bottom: 8px">近 30 天每日 Token 消耗柱状图</div>
-        <div ref="dailyEl" style="height: 260px; width: 100%"></div>
-      </div>
+    <div class="grid-2" style="margin-bottom: 16px">
+      <section class="panel" style="margin-bottom: 0">
+        <div class="panel-header">
+          <div class="panel-title">24 小时趋势（Token 消耗 + 缓存命中率）</div>
+        </div>
+        <div class="panel-body">
+          <div ref="trendEl" style="height: 250px; width: 100%"></div>
+        </div>
+      </section>
+      <section class="panel" style="margin-bottom: 0">
+        <div class="panel-header">
+          <div class="panel-title">近 30 天每日 Token 消耗</div>
+        </div>
+        <div class="panel-body">
+          <div ref="dailyEl" style="height: 250px; width: 100%"></div>
+        </div>
+      </section>
     </div>
 
-    <div class="card">
-      <div class="card-title" style="margin-bottom: 8px">365 天活跃度热力图（滚动近一年）</div>
-      <div ref="heatEl" style="height: 160px; width: 100%"></div>
-    </div>
+    <section class="panel">
+      <div class="panel-header">
+        <div class="panel-title">365 天活跃度热力图（滚动近一年）</div>
+      </div>
+      <div class="panel-body">
+        <div ref="heatEl" style="height: 185px; width: 100%"></div>
+      </div>
+    </section>
 
     <div class="grid-2">
-      <div class="card">
-        <div class="card-title" style="margin-bottom: 10px">本专区单账号消耗排行</div>
-        <table>
-          <thead>
-            <tr>
-              <th>账号</th>
-              <th>请求数</th>
-              <th>成功率</th>
-              <th>总 Tokens</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="!report.topAccounts.length">
-              <td colspan="4" style="text-align: center; color: var(--muted)">暂无调用数据</td>
-            </tr>
-            <tr v-for="a in report.topAccounts" :key="a.accountId">
-              <td>{{ a.accountName }}</td>
-              <td>{{ a.requests }}</td>
-              <td style="color: #34d399">{{ Math.round(a.successRate * 100) }}%</td>
-              <td class="mono">{{ a.totalTokens.toLocaleString() }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="card">
-        <div class="card-title" style="margin-bottom: 10px">本专区单模型消耗排行</div>
-        <table>
-          <thead>
-            <tr>
-              <th>模型</th>
-              <th>请求数</th>
-              <th>平均延迟</th>
-              <th>总 Tokens</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="!report.topModels.length">
-              <td colspan="4" style="text-align: center; color: var(--muted)">暂无调用数据</td>
-            </tr>
-            <tr v-for="m in report.topModels" :key="m.model">
-              <td class="mono">{{ m.model }}</td>
-              <td>{{ m.requests }}</td>
-              <td>{{ m.avgLatencyMs }}ms</td>
-              <td class="mono">{{ m.totalTokens.toLocaleString() }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <section class="panel" style="margin-bottom: 0">
+        <div class="panel-header">
+          <div class="panel-title">单账号消耗排行</div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>账号</th>
+                <th>请求数</th>
+                <th>成功率</th>
+                <th>总 Tokens</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="!report.topAccounts.length">
+                <td colspan="4" class="text-muted" style="text-align: center; padding: 24px">暂无调用数据</td>
+              </tr>
+              <tr v-for="a in report.topAccounts" :key="a.accountId">
+                <td style="font-weight: 600">{{ a.accountName }}</td>
+                <td class="tabular">{{ a.requests }}</td>
+                <td class="tabular text-emerald" style="font-weight: 600">{{ Math.round(a.successRate * 100) }}%</td>
+                <td class="mono tabular">{{ a.totalTokens.toLocaleString() }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" style="margin-bottom: 0">
+        <div class="panel-header">
+          <div class="panel-title">单模型消耗排行</div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>模型</th>
+                <th>请求数</th>
+                <th>平均延迟</th>
+                <th>总 Tokens</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="!report.topModels.length">
+                <td colspan="4" class="text-muted" style="text-align: center; padding: 24px">暂无调用数据</td>
+              </tr>
+              <tr v-for="m in report.topModels" :key="m.model">
+                <td class="mono" style="font-weight: 600">{{ m.model }}</td>
+                <td class="tabular">{{ m.requests }}</td>
+                <td class="tabular">{{ m.avgLatencyMs }}ms</td>
+                <td class="mono tabular">{{ m.totalTokens.toLocaleString() }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
     </div>
   </div>
 </template>

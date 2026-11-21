@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue';
 import { apiFetch } from '../api/client';
+import Icon from './Icon.vue';
 
 const props = defineProps<{ channelMeta: any; models: any[]; channelApiKey: string }>();
 const emit = defineEmits<{ (e: 'refresh'): void; (e: 'notify', msg: string): void }>();
@@ -117,73 +118,85 @@ async function testModelLive(m: any) {
 </script>
 
 <template>
-  <div>
-    <div class="card">
-      <div class="card-header">
-        <div class="card-title">🤖 {{ channelMeta.name }} 专属模型目录与实测沙箱</div>
-        <div class="row">
-          <input v-model="newModel.modelId" class="input mono" style="width: 170px" placeholder="对外模型 ID" />
-          <input v-model="newModel.upstreamId" class="input mono" style="width: 190px" placeholder="上游真实模型 ID" />
-          <input v-model="newModel.aliases" class="input mono" style="width: 170px" placeholder="别名 (逗号分隔)" />
-          <button class="btn primary sm" @click="addModel">+ 添加</button>
-        </div>
+  <section class="panel">
+    <div class="panel-header">
+      <div>
+        <div class="panel-title">{{ channelMeta.name }} 模型目录与实时实测</div>
+        <div class="panel-subtitle">维护本专区对外模型 ID 与上游真实模型映射，支持一键发起实测</div>
       </div>
-
-      <div class="row" style="margin-bottom: 12px; background: var(--bg); padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border)">
-        <span style="font-size: 12px; color: var(--muted)">⚡ 实测提示词：</span>
-        <input v-model="testPrompt" class="input" style="flex: 1; padding: 5px 9px" />
-      </div>
-
-      <div v-if="testOutput" class="card" style="background: var(--bg); margin-bottom: 14px; border-color: var(--border-strong)">
-        <div class="row" style="justify-content: space-between; margin-bottom: 8px">
-          <div class="row">
-            <span class="pill" :class="testOutput.ok ? 'green' : 'red'">{{ testOutput.ok ? '实测通过' : '实测失败' }}</span>
-            <strong class="mono">{{ testOutput.model }}</strong>
-            <span class="pill blue">命中账号: {{ testOutput.account }}</span>
-            <span class="pill amber">粘性: {{ testOutput.sticky }}</span>
-            <span class="pill">{{ testOutput.latencyMs }}ms</span>
-          </div>
-          <button class="btn ghost sm" @click="testOutput = null">关闭</button>
-        </div>
-        <div class="code-block">{{ testOutput.content }}</div>
-      </div>
-
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>模型 ID</th>
-              <th>上游真实模型名</th>
-              <th>别名</th>
-              <th>状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="m in models" :key="m.modelId">
-              <td class="mono" style="font-weight: 600">{{ m.modelId }}</td>
-              <td class="mono" style="color: #34d399">{{ m.upstreamId }}</td>
-              <td class="mono" style="color: var(--muted)">{{ (m.aliases || []).join(', ') || '—' }}</td>
-              <td>
-                <span class="pill" :class="m.enabled ? 'green' : 'red'">{{ m.enabled ? '启用' : '关闭' }}</span>
-              </td>
-              <td>
-                <div class="row">
-                  <button
-                    class="btn success sm"
-                    :disabled="!m.enabled || testingModel !== ''"
-                    @click="testModelLive(m)"
-                  >
-                    {{ testingModel === m.modelId ? '请求中...' : '⚡ 实测' }}
-                  </button>
-                  <button class="btn sm" @click="toggleModel(m)">{{ m.enabled ? '禁用' : '启用' }}</button>
-                  <button class="btn sm danger" @click="deleteModel(m)">删</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+      <div class="row">
+        <input v-model="newModel.modelId" class="input mono" style="width: 165px; height: 32px" placeholder="对外模型 ID" />
+        <input v-model="newModel.upstreamId" class="input mono" style="width: 175px; height: 32px" placeholder="上游真实模型 ID" />
+        <input v-model="newModel.aliases" class="input mono" style="width: 155px; height: 32px" placeholder="别名 (逗号分隔)" />
+        <button class="btn primary sm" style="height: 32px" @click="addModel">
+          <Icon name="plus" :size="13" />
+          添加模型
+        </button>
       </div>
     </div>
-  </div>
+
+    <div class="toolbar">
+      <div class="row" style="flex: 1; min-width: 260px">
+        <span style="font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap">实测提示词</span>
+        <input v-model="testPrompt" class="input" style="flex: 1; height: 32px" />
+      </div>
+    </div>
+
+    <div
+      v-if="testOutput"
+      style="padding: 14px 18px; background: var(--surface-subtle); border-bottom: 1px solid var(--border)"
+    >
+      <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+        <div class="row">
+          <span class="pill" :class="testOutput.ok ? 'green' : 'red'">
+            {{ testOutput.ok ? '实测通过' : '实测失败' }}
+          </span>
+          <strong class="mono">{{ testOutput.model }}</strong>
+          <span class="pill blue">命中账号：{{ testOutput.account }}</span>
+          <span class="pill amber">粘性：{{ testOutput.sticky }}</span>
+          <span class="pill tabular">{{ testOutput.latencyMs }}ms</span>
+        </div>
+        <button class="btn ghost sm" @click="testOutput = null">关闭</button>
+      </div>
+      <div class="code-block">{{ testOutput.content }}</div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>对外模型 ID</th>
+            <th>上游真实模型名</th>
+            <th>兼容别名</th>
+            <th>状态</th>
+            <th style="width: 200px">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="m in models" :key="m.modelId">
+            <td class="mono" style="font-weight: 600; color: var(--ink)">{{ m.modelId }}</td>
+            <td class="mono text-emerald" style="font-weight: 500">{{ m.upstreamId }}</td>
+            <td class="mono text-muted">{{ (m.aliases || []).join(', ') || '—' }}</td>
+            <td>
+              <span class="pill" :class="m.enabled ? 'green' : 'red'">{{ m.enabled ? '启用' : '关闭' }}</span>
+            </td>
+            <td>
+              <div class="row" style="gap: 6px">
+                <button
+                  class="btn success sm"
+                  :disabled="!m.enabled || testingModel !== ''"
+                  @click="testModelLive(m)"
+                >
+                  <Icon name="zap" :size="12" />
+                  {{ testingModel === m.modelId ? '请求中...' : '实测' }}
+                </button>
+                <button class="btn sm" @click="toggleModel(m)">{{ m.enabled ? '禁用' : '启用' }}</button>
+                <button class="btn sm danger" @click="deleteModel(m)">删</button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
 </template>

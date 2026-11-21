@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue';
 import { apiFetch } from '../api/client';
-import { CHANNEL_BRAND, copyToClipboard, formatExpiryCountdown } from '../utils/clipboard';
+import { getChannelBrand, copyToClipboard, formatExpiryCountdown } from '../utils/clipboard';
+import Icon from '../components/Icon.vue';
 
 const props = defineProps<{ channels: any[] }>();
 const emit = defineEmits<{ (e: 'notify', msg: string): void }>();
@@ -11,6 +12,7 @@ const runtime = ref<any>({ inFlightByAccount: {}, activeStickySessions: 0, queue
 const channelPools = ref<any[]>([]);
 const showModal = ref(false);
 const showSnippet = ref(false);
+const copiedGateway = ref(false);
 
 const form = ref({
   id: '' as string | undefined,
@@ -23,7 +25,8 @@ const form = ref({
   targets: [] as Array<{ channelId: string; upstreamModel: string; priority: number; enabled: boolean }>,
 });
 
-const gatewayBaseUrl = `${window.location.origin}/v1`;
+const origin = typeof window !== 'undefined' ? window.location.origin : '';
+const gatewayBaseUrl = `${origin}/v1`;
 const totalInFlight = computed(() =>
   Object.values(runtime.value.inFlightByAccount || {}).reduce((a: number, b: any) => a + Number(b), 0)
 );
@@ -137,23 +140,25 @@ function channelName(cid: string) {
   return props.channels.find((c) => c.meta.id === cid)?.meta.name || cid;
 }
 
-function brandOf(cid: string) {
-  return CHANNEL_BRAND[cid] || { icon: 'AI', color: '#60a5fa', bg: 'rgba(59,130,246,0.16)', regionTag: '' };
-}
-
 function strategyLabel(s: string) {
   const map: Record<string, string> = {
     'channel-then-expiry': '顺位渠道 + 快过期先耗 (FEFO)',
-    'global-expiry-first': '跨渠道全局快过期先耗 (FEFO)',
-    'balance-first': '剩余余额最多优先',
+    'global-expiry-first': '跨渠道快过期优先 (FEFO)',
+    'balance-first': '余额最多优先',
     'weighted-rr': '加权均衡轮询',
   };
   return map[s] || s;
 }
 
-async function copyText(text: string, label: string) {
+async function copyText(text: string, label: string, markGateway = false) {
   const ok = await copyToClipboard(text);
   emit('notify', ok ? `已复制 ${label}` : '复制失败');
+  if (ok && markGateway) {
+    copiedGateway.value = true;
+    setTimeout(() => {
+      copiedGateway.value = false;
+    }, 1800);
+  }
 }
 
 const globalCurlExample = computed(
@@ -171,141 +176,222 @@ onMounted(loadData);
 </script>
 
 <template>
-  <div>
-    <div class="card card-hero">
-      <div class="card-header">
-        <div>
-          <div class="row">
-            <h2 style="font-size: 20px; font-weight: 700">🧭 全局智能路由中枢</h2>
-            <span class="pill blue">异名同模映射</span>
-            <span class="pill amber">FEFO 快过期优先</span>
-            <span class="pill green">会话粘性 + 并发溢出</span>
-          </div>
-          <p style="color: var(--muted); font-size: 13px; margin-top: 4px">
-            日常账号/代理/签到/活动在左侧 8 个专区彻底隔离；这里负责把不同客户端的异名模型统一对外，按顺位优先消耗快过期免费积分并防并发撞车。
-          </p>
-        </div>
-        <div class="row">
-          <div class="endpoint-chip mono" @click="copyText(gatewayBaseUrl, '全局统一路由地址')">
-            <span style="color: var(--muted)">统一 /v1:</span>
-            <span style="color: #93c5fd">{{ gatewayBaseUrl }}</span>
-            <span>📋</span>
-          </div>
-          <button class="btn sm" @click="showSnippet = true">⚡ 调用示例</button>
-          <button class="btn primary" @click="openCreate">+ 新增统一模型路由</button>
-          <button class="btn" @click="loadData">🔄 刷新水位</button>
-        </div>
-      </div>
-
-      <div class="grid-4">
-        <div class="stat-card">
-          <div class="label">统一模型路由组</div>
-          <div class="value">{{ routes.length }}</div>
-        </div>
-        <div class="stat-card">
-          <div class="label">活跃粘性会话 (Prompt Cache 锁定)</div>
-          <div class="value" style="color: #60a5fa">{{ runtime.activeStickySessions }}</div>
-        </div>
-        <div class="stat-card">
-          <div class="label">当前进行中并发流</div>
-          <div class="value" style="color: #34d399">{{ totalInFlight }}</div>
-        </div>
-        <div class="stat-card">
-          <div class="label">满载排队缓冲中</div>
-          <div class="value" style="color: #fbbf24">{{ runtime.queuedRequests }}</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-header">
-        <div class="card-title">统一模型异名映射与客户端消耗顺位流</div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>对外统一模型 / 别名</th>
-              <th>调度策略与粘性</th>
-              <th>客户端消耗瀑布流（前一个满载/耗尽自动无缝切下一个）</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="r in routes" :key="r.id">
-              <td style="min-width: 190px">
-                <div class="mono" style="font-weight: 700; color: #fff; font-size: 13px">{{ r.unifiedModel }}</div>
-                <div style="font-size: 11px; color: var(--muted); margin-top: 3px">
-                  别名: {{ (r.aliases || []).join(', ') || '无' }}
-                </div>
-              </td>
-              <td style="min-width: 210px">
-                <div class="pill amber" style="display: inline-block; margin-bottom: 4px">
-                  {{ strategyLabel(r.strategy) }}
-                </div>
-                <div style="font-size: 12px; color: var(--muted)">
-                  粘性 {{ Math.round(r.stickyTtlSec / 60) }} 分钟 · 排队 {{ r.queueTimeoutMs }}ms
-                </div>
-              </td>
-              <td>
-                <div class="flow-chain">
-                  <template v-for="(t, i) in r.targets" :key="i">
-                    <div class="flow-node">
-                      <span class="pill blue" style="padding: 1px 6px">#{{ i + 1 }}</span>
-                      <span :style="{ color: brandOf(t.channelId).color, fontWeight: 700 }">
-                        {{ channelName(t.channelId) }}
-                      </span>
-                      <span class="mono" style="color: #94a3b8">({{ t.upstreamModel }})</span>
-                    </div>
-                    <span v-if="i < r.targets.length - 1" class="flow-arrow">➔</span>
-                  </template>
-                </div>
-              </td>
-              <td>
-                <div class="row">
-                  <button class="btn sm" @click="openEdit(r)">编排</button>
-                  <button class="btn sm danger" @click="deleteRoute(r.id)">删除</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-header">
-        <div class="card-title">8 大反代专区实时并发水位与快过期预警</div>
-      </div>
-      <div class="grid-4">
-        <div v-for="p in channelPools" :key="p.channelId" class="stat-card">
-          <div class="row" style="justify-content: space-between; margin-bottom: 6px">
-            <strong style="font-size: 13px">{{ p.channelName }}</strong>
-            <span class="pill" :class="p.enabledAccounts > 0 ? 'green' : ''">{{ p.enabledAccounts }} 号</span>
-          </div>
-          <div style="font-size: 12px; color: var(--muted)">
-            并发占用:
-            <strong style="color: #34d399">{{ p.inFlightTotal }}</strong> / {{ p.maxCapTotal }}
-          </div>
-          <div class="progress-track">
+  <div style="--pod-accent: #1d4ed8; --pod-tint: #eff6ff">
+    <header class="page-header" style="padding-bottom: 16px">
+      <div class="page-header-inner">
+        <div class="page-header-top">
+          <div class="page-identity">
             <div
-              class="progress-fill"
-              :style="{ width: `${p.maxCapTotal > 0 ? Math.min(100, Math.round((p.inFlightTotal / p.maxCapTotal) * 100)) : 0}%` }"
-            ></div>
+              class="ch-badge lg"
+              style="background: #dbeafe; color: #1d4ed8; border-color: #bfdbfe"
+            >
+              <Icon name="route" :size="18" />
+            </div>
+            <div style="min-width: 0; flex: 1">
+              <div class="page-title-row">
+                <h1 class="page-title">全局智能路由中枢</h1>
+                <span class="pill blue">异名同模映射</span>
+                <span class="pill amber">FEFO 快过期优先</span>
+                <span class="pill green">会话粘性 + 并发溢出</span>
+              </div>
+              <p class="page-desc">
+                统一对外提供 OpenAI 兼容入口，按顺位优先消耗即将过期的积分额度并防止单号并发碰撞。
+              </p>
+            </div>
           </div>
-          <div
-            style="font-size: 11px; margin-top: 7px"
-            :style="{ color: formatExpiryCountdown(p.soonestExpiry).urgent ? '#fbbf24' : 'var(--muted)' }"
-          >
-            最近到期: {{ formatExpiryCountdown(p.soonestExpiry).text }}
+
+          <div class="header-actions">
+            <button
+              type="button"
+              class="endpoint-pill mono"
+              :class="{ copied: copiedGateway }"
+              :title="`点击复制全局入口：${gatewayBaseUrl}`"
+              @click="copyText(gatewayBaseUrl, '全局统一路由地址', true)"
+            >
+              <span class="ep-label">Gateway</span>
+              <span class="ep-val">/v1</span>
+              <Icon :name="copiedGateway ? 'check' : 'copy'" :size="13" />
+            </button>
+            <button type="button" class="btn sm" style="height: 32px" @click="showSnippet = true">
+              <Icon name="code" :size="14" />
+              调用示例
+            </button>
+            <button type="button" class="btn sm" style="height: 32px" @click="loadData">
+              <Icon name="refresh" :size="14" />
+              刷新水位
+            </button>
+            <button type="button" class="btn primary sm" style="height: 32px" @click="openCreate">
+              <Icon name="plus" :size="14" />
+              新增模型路由
+            </button>
           </div>
         </div>
       </div>
+    </header>
+
+    <div class="workspace-body">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">统一模型路由组</div>
+          <div class="kpi-value">{{ routes.length }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">活跃粘性会话 (Prompt Cache)</div>
+          <div class="kpi-value text-accent">{{ runtime.activeStickySessions }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">当前进行中并发流</div>
+          <div class="kpi-value text-emerald">{{ totalInFlight }}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">满载排队缓冲</div>
+          <div class="kpi-value text-amber">{{ runtime.queuedRequests }}</div>
+        </div>
+      </div>
+
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <div class="panel-title">统一模型异名映射与消耗瀑布流</div>
+            <div class="panel-subtitle">上游客户端满载或额度耗尽时，首字节前自动无缝切至下一顺位</div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>对外统一模型 / 别名</th>
+                <th>调度策略与粘性</th>
+                <th>客户端消耗顺位</th>
+                <th style="width: 140px">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="!routes.length">
+                <td colspan="4">
+                  <div class="empty-state">
+                    <div class="empty-icon"><Icon name="route" :size="20" /></div>
+                    <div class="empty-title">暂无全局路由规则</div>
+                    <div class="empty-desc">创建统一模型名并编排多个客户端渠道的上游模型顺位。</div>
+                    <button class="btn primary sm" style="margin-top: 6px" @click="openCreate">
+                      <Icon name="plus" :size="14" />
+                      新增模型路由
+                    </button>
+                  </div>
+                </td>
+              </tr>
+              <tr v-for="r in routes" :key="r.id">
+                <td style="min-width: 190px">
+                  <div class="mono" style="font-weight: 700; color: var(--ink); font-size: 13px">
+                    {{ r.unifiedModel }}
+                  </div>
+                  <div style="font-size: 11px; color: var(--muted); margin-top: 3px">
+                    别名：{{ (r.aliases || []).join(', ') || '无' }}
+                  </div>
+                </td>
+                <td style="min-width: 220px">
+                  <span class="pill amber" style="margin-bottom: 4px">
+                    {{ strategyLabel(r.strategy) }}
+                  </span>
+                  <div class="tabular" style="font-size: 12px; color: var(--muted)">
+                    粘性 {{ Math.round(r.stickyTtlSec / 60) }} 分钟 · 排队上限 {{ r.queueTimeoutMs }}ms
+                  </div>
+                </td>
+                <td>
+                  <div class="flow-chain">
+                    <template v-for="(t, i) in r.targets" :key="i">
+                      <div class="flow-node">
+                        <span class="flow-step">#{{ i + 1 }}</span>
+                        <span :style="{ color: getChannelBrand(t.channelId).color, fontWeight: 700 }">
+                          {{ channelName(t.channelId) }}
+                        </span>
+                        <span class="mono" style="color: var(--muted)">{{ t.upstreamModel }}</span>
+                      </div>
+                      <span v-if="i < r.targets.length - 1" class="flow-arrow">
+                        <Icon name="arrow-right" :size="13" />
+                      </span>
+                    </template>
+                  </div>
+                </td>
+                <td>
+                  <div class="row">
+                    <button class="btn sm" @click="openEdit(r)">编排</button>
+                    <button class="btn sm danger" @click="deleteRoute(r.id)">删除</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <div class="panel-title">8 大反代专区实时并发水位与过期预警</div>
+            <div class="panel-subtitle">各专区账号与代理严格隔离，此处仅汇聚实时容量指标</div>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="grid-4">
+            <div v-for="p in channelPools" :key="p.channelId" class="sub-card">
+              <div class="row" style="justify-content: space-between">
+                <div class="row" style="gap: 8px">
+                  <span
+                    class="ch-badge"
+                    style="width: 24px; height: 24px; font-size: 10px"
+                    :style="{
+                      background: getChannelBrand(p.channelId).bg,
+                      color: getChannelBrand(p.channelId).color,
+                      borderColor: getChannelBrand(p.channelId).border,
+                    }"
+                  >
+                    {{ getChannelBrand(p.channelId).icon }}
+                  </span>
+                  <strong style="font-size: 13px; color: var(--ink)">{{ p.channelName }}</strong>
+                </div>
+                <span class="pill" :class="p.enabledAccounts > 0 ? 'green' : ''">
+                  {{ p.enabledAccounts }} 号
+                </span>
+              </div>
+              <div>
+                <div class="row tabular" style="justify-content: space-between; font-size: 12px; color: var(--muted)">
+                  <span>并发占用</span>
+                  <span>
+                    <strong class="text-emerald">{{ p.inFlightTotal }}</strong> / {{ p.maxCapTotal }}
+                  </span>
+                </div>
+                <div class="progress-track">
+                  <div
+                    class="progress-fill"
+                    :style="{
+                      width: `${p.maxCapTotal > 0 ? Math.min(100, Math.round((p.inFlightTotal / p.maxCapTotal) * 100)) : 0}%`,
+                      background: getChannelBrand(p.channelId).color,
+                    }"
+                  ></div>
+                </div>
+              </div>
+              <div
+                style="font-size: 11px"
+                :class="formatExpiryCountdown(p.soonestExpiry).urgent ? 'text-amber' : 'text-muted'"
+              >
+                最近到期：{{ formatExpiryCountdown(p.soonestExpiry).text }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
 
     <div v-if="showModal" class="modal-mask" @click.self="showModal = false">
       <div class="modal-box" style="max-width: 700px">
-        <h3 style="margin-bottom: 14px">编排全局统一模型路由</h3>
+        <div class="modal-header">
+          <div class="modal-title">编排全局统一模型路由</div>
+          <button class="btn ghost icon-only" aria-label="关闭" @click="showModal = false">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
         <div class="grid-2">
           <div class="field">
             <label>对外统一模型名 (客户端调用的 model)</label>
@@ -327,30 +413,39 @@ onMounted(loadData);
               <option value="weighted-rr">加权均衡轮询</option>
             </select>
           </div>
-          <div class="grid-2">
+          <div class="grid-2" style="gap: 10px">
             <div class="field">
               <label>会话粘性 TTL (秒)</label>
-              <input v-model.number="form.stickyTtlSec" type="number" class="input" />
+              <input v-model.number="form.stickyTtlSec" type="number" class="input tabular" />
             </div>
             <div class="field">
               <label>满载排队上限 (ms)</label>
-              <input v-model.number="form.queueTimeoutMs" type="number" class="input" />
+              <input v-model.number="form.queueTimeoutMs" type="number" class="input tabular" />
             </div>
           </div>
         </div>
 
         <div class="field">
-          <div class="row" style="justify-content: space-between; margin-bottom: 6px">
-            <label style="margin: 0">目标客户端消耗先后顺位（序号越小越先消耗）</label>
-            <button class="btn sm primary" @click="addTarget">+ 添加目标渠道</button>
+          <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+            <label style="margin: 0">目标客户端消耗顺位（序号越小越优先消耗）</label>
+            <button class="btn sm" @click="addTarget">
+              <Icon name="plus" :size="13" />
+              添加目标渠道
+            </button>
           </div>
           <div
             v-for="(t, idx) in form.targets"
             :key="idx"
             class="row"
-            style="margin-bottom: 8px; background: var(--bg); padding: 8px; border-radius: 8px; border: 1px solid var(--border)"
+            style="
+              margin-bottom: 8px;
+              background: var(--surface-subtle);
+              padding: 8px 10px;
+              border-radius: 8px;
+              border: 1px solid var(--border);
+            "
           >
-            <span class="pill blue">#{{ idx + 1 }}</span>
+            <span class="pill blue tabular">#{{ idx + 1 }}</span>
             <select v-model="t.channelId" class="select" style="width: 175px">
               <option v-for="ch in channels" :key="ch.meta.id" :value="ch.meta.id">
                 {{ ch.meta.name }}
@@ -362,13 +457,13 @@ onMounted(loadData);
               style="flex: 1"
               placeholder="该客户端上游真实模型 ID"
             />
-            <button class="btn sm" @click="moveTarget(idx, -1)">↑</button>
-            <button class="btn sm" @click="moveTarget(idx, 1)">↓</button>
+            <button class="btn sm" title="上移" @click="moveTarget(idx, -1)">↑</button>
+            <button class="btn sm" title="下移" @click="moveTarget(idx, 1)">↓</button>
             <button class="btn sm danger" @click="removeTarget(idx)">删</button>
           </div>
         </div>
 
-        <div class="row" style="justify-content: flex-end; margin-top: 14px">
+        <div class="row" style="justify-content: flex-end; margin-top: 16px">
           <button class="btn" @click="showModal = false">取消</button>
           <button class="btn primary" @click="saveRoute">保存路由规则</button>
         </div>
@@ -377,11 +472,19 @@ onMounted(loadData);
 
     <div v-if="showSnippet" class="modal-mask" @click.self="showSnippet = false">
       <div class="modal-box">
-        <h3 style="margin-bottom: 8px">⚡ 全局智能路由调用示例</h3>
+        <div class="modal-header">
+          <div class="modal-title">全局智能路由调用示例</div>
+          <button class="btn ghost icon-only" aria-label="关闭" @click="showSnippet = false">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
         <div class="code-block">{{ globalCurlExample }}</div>
-        <div class="row" style="justify-content: flex-end; margin-top: 14px">
+        <div class="row" style="justify-content: flex-end; margin-top: 16px">
           <button class="btn" @click="showSnippet = false">关闭</button>
-          <button class="btn primary" @click="copyText(globalCurlExample, '调用示例')">📋 复制命令</button>
+          <button class="btn primary" @click="copyText(globalCurlExample, '调用示例')">
+            <Icon name="copy" :size="14" />
+            复制命令
+          </button>
         </div>
       </div>
     </div>

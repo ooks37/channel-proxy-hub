@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed } from 'vue';
 import { apiFetch } from './api/client';
-import { CHANNEL_BRAND } from './utils/clipboard';
+import { getChannelBrand } from './utils/clipboard';
+import Icon from './components/Icon.vue';
 import GlobalRouterView from './views/GlobalRouterView.vue';
 import ChannelPodView from './views/ChannelPodView.vue';
 
 const channels = ref<any[]>([]);
 const activeView = ref<string>('workbuddy-cn');
+const mobileNavOpen = ref(false);
 const toastMsg = ref('');
 const authState = ref({ passwordEnabled: false, authenticated: true });
 const loginPwd = ref('');
 const loginErr = ref('');
+
+const currentHost = typeof window !== 'undefined' ? window.location.host : '';
 
 function notify(msg: string) {
   toastMsg.value = msg;
@@ -61,7 +65,11 @@ async function loadChannels() {
   channels.value = res.channels || [];
 }
 
-const currentHost = typeof window !== 'undefined' ? window.location.host : '';
+function selectView(viewId: string) {
+  activeView.value = viewId;
+  mobileNavOpen.value = false;
+}
+
 const currentChannel = computed(
   () => channels.value.find((c) => c.meta.id === activeView.value) || null
 );
@@ -70,9 +78,10 @@ const totalEnabledAccounts = computed(() =>
   channels.value.reduce((s, c) => s + Number(c.stats?.enabledAccountCount || 0), 0)
 );
 
-function brandOf(id: string) {
-  return CHANNEL_BRAND[id] || { icon: 'AI', color: '#60a5fa', bg: 'rgba(59,130,246,0.16)', regionTag: '' };
-}
+const currentViewTitle = computed(() => {
+  if (activeView.value === 'global-router') return '全局智能路由';
+  return currentChannel.value?.meta?.name || 'Channel Proxy Hub';
+});
 
 function onUnauthorized() {
   authState.value = { passwordEnabled: true, authenticated: false };
@@ -89,12 +98,12 @@ onUnmounted(() => {
 
 <template>
   <div v-if="authState.passwordEnabled && !authState.authenticated" class="modal-mask">
-    <div class="modal-box" style="max-width: 400px">
-      <div class="brand-top" style="margin-bottom: 14px">
+    <div class="modal-box" style="max-width: 390px">
+      <div class="brand-mark-wrap" style="margin-bottom: 18px">
         <div class="brand-logo">CP</div>
         <div>
-          <h2 style="font-size: 18px">Channel Proxy Hub</h2>
-          <p style="font-size: 12px; color: var(--muted)">8 大独立反代分舱 · 远程安全控制台</p>
+          <div class="brand-title" style="font-size: 16px">Channel Proxy Hub</div>
+          <div class="brand-sub">8 大独立反代分舱 · 安全控制台</div>
         </div>
       </div>
       <div class="field">
@@ -107,75 +116,130 @@ onUnmounted(() => {
           @keyup.enter="submitAdminLogin"
         />
       </div>
-      <div v-if="loginErr" style="color: var(--red); font-size: 12px; margin-bottom: 10px">
+      <div v-if="loginErr" class="text-rose" style="font-size: 12px; margin-bottom: 12px">
         {{ loginErr }}
       </div>
-      <button class="btn primary" style="width: 100%; justify-content: center" @click="submitAdminLogin">
+      <button class="btn primary" style="width: 100%" @click="submitAdminLogin">
+        <Icon name="lock" :size="14" />
         验证并进入控制台
       </button>
     </div>
   </div>
 
-  <div v-else class="layout">
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-top">
+  <div v-else class="app-shell">
+    <!-- Mobile top header -->
+    <header class="mobile-topbar">
+      <button class="btn icon-only" aria-label="打开导航" @click="mobileNavOpen = true">
+        <Icon name="menu" :size="16" />
+      </button>
+      <strong style="font-size: 14px; color: var(--ink)">{{ currentViewTitle }}</strong>
+      <span class="pill blue mono">/v1</span>
+    </header>
+
+    <div
+      class="sidebar-backdrop"
+      :class="{ open: mobileNavOpen }"
+      @click="mobileNavOpen = false"
+    ></div>
+
+    <aside class="sidebar" :class="{ open: mobileNavOpen }">
+      <div class="sidebar-brand">
+        <div class="brand-mark-wrap">
           <div class="brand-logo">CP</div>
           <div>
-            <h1>Channel Proxy Hub</h1>
-            <p><span class="pulse-dot"></span>8 专区隔离 · {{ totalEnabledAccounts }} 活跃号</p>
+            <div class="brand-title">Channel Proxy Hub</div>
+            <div class="brand-sub">
+              <span class="status-dot"></span>
+              <span class="tabular">8 专区隔离 · {{ totalEnabledAccounts }} 活跃号</span>
+            </div>
           </div>
         </div>
+        <button
+          v-if="mobileNavOpen"
+          class="btn ghost icon-only"
+          aria-label="关闭导航"
+          @click="mobileNavOpen = false"
+        >
+          <Icon name="close" :size="15" />
+        </button>
       </div>
 
-      <div class="nav-section-title">对外统一模型消费调度</div>
-      <div
-        class="nav-item"
-        :class="{ active: activeView === 'global-router' }"
-        @click="activeView = 'global-router'"
-      >
-        <div class="nav-left">
-          <div class="ch-avatar" style="background: rgba(59,130,246,0.18); color: #60a5fa">🧭</div>
-          <div style="min-width: 0">
-            <div class="nav-name">全局智能路由</div>
-            <span class="sub">异名映射 · 快过期先耗 · 粘性</span>
+      <div class="sidebar-scroll">
+        <div class="nav-group-label">统一消费调度</div>
+        <button
+          type="button"
+          class="nav-item"
+          :class="{ active: activeView === 'global-router' }"
+          :style="{ '--item-accent': '#1D4ED8' }"
+          @click="selectView('global-router')"
+        >
+          <div class="nav-left">
+            <div
+              class="ch-badge"
+              style="background: #dbeafe; color: #1d4ed8; border-color: #bfdbfe"
+            >
+              <Icon name="route" :size="14" />
+            </div>
+            <div class="nav-meta">
+              <div class="nav-name">全局智能路由</div>
+              <span class="nav-sub">异名映射 · 快过期先耗</span>
+            </div>
           </div>
-        </div>
-        <span class="pill blue">/v1</span>
-      </div>
+          <span class="nav-count accent mono">/v1</span>
+        </button>
 
-      <div class="nav-section-title">8 大独立反代专区（彻底零聚合）</div>
-      <div
-        v-for="ch in channels"
-        :key="ch.meta.id"
-        class="nav-item"
-        :class="{ active: activeView === ch.meta.id }"
-        @click="activeView = ch.meta.id"
-      >
-        <div class="nav-left">
-          <div
-            class="ch-avatar"
-            :style="{ background: brandOf(ch.meta.id).bg, color: brandOf(ch.meta.id).color }"
+        <div class="nav-group-label">
+          <span>独立反代专区</span>
+          <span class="tabular">{{ channels.length }}</span>
+        </div>
+
+        <button
+          v-for="ch in channels"
+          :key="ch.meta.id"
+          type="button"
+          class="nav-item"
+          :class="{ active: activeView === ch.meta.id }"
+          :style="{ '--item-accent': getChannelBrand(ch.meta.id).color }"
+          @click="selectView(ch.meta.id)"
+        >
+          <div class="nav-left">
+            <div
+              class="ch-badge"
+              :style="{
+                background: getChannelBrand(ch.meta.id).bg,
+                color: getChannelBrand(ch.meta.id).color,
+                borderColor: getChannelBrand(ch.meta.id).border,
+              }"
+            >
+              {{ getChannelBrand(ch.meta.id).icon }}
+            </div>
+            <div class="nav-meta">
+              <div class="nav-name">{{ ch.meta.name }}</div>
+              <span class="nav-sub">{{ ch.meta.badge }}</span>
+            </div>
+          </div>
+          <span
+            class="nav-count"
+            :class="{ live: ch.stats.enabledAccountCount > 0 }"
+            :title="`启用账号 ${ch.stats.enabledAccountCount} / 代理节点 ${ch.stats.proxyCount}`"
           >
-            {{ brandOf(ch.meta.id).icon }}
-          </div>
-          <div style="min-width: 0">
-            <div class="nav-name">{{ ch.meta.name }}</div>
-            <span class="sub">{{ ch.meta.badge }} · {{ ch.stats.proxyCount }} 代理</span>
-          </div>
-        </div>
-        <span class="pill" :class="ch.stats.enabledAccountCount > 0 ? 'green' : ''">
-          {{ ch.stats.enabledAccountCount }}
-        </span>
+            {{ ch.stats.enabledAccountCount }}
+          </span>
+        </button>
       </div>
 
       <div class="sidebar-footer">
-        <span class="mono">{{ currentHost }}</span>
-        <button v-if="authState.passwordEnabled" class="btn ghost sm" @click="logoutAdmin">退出</button>
+        <span class="host-chip mono">
+          <span class="status-dot"></span>
+          {{ currentHost }}
+        </span>
+        <button v-if="authState.passwordEnabled" class="btn ghost sm" @click="logoutAdmin">
+          退出
+        </button>
       </div>
     </aside>
 
-    <main class="main">
+    <main class="main-viewport">
       <GlobalRouterView
         v-if="activeView === 'global-router'"
         :channels="channels"
@@ -191,6 +255,9 @@ onUnmounted(() => {
       />
     </main>
 
-    <div v-if="toastMsg" class="toast">{{ toastMsg }}</div>
+    <div v-if="toastMsg" class="toast">
+      <Icon name="check" :size="14" />
+      <span>{{ toastMsg }}</span>
+    </div>
   </div>
 </template>
