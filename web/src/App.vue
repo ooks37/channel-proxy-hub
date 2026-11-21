@@ -61,6 +61,7 @@ async function loadChannels() {
   channels.value = res.channels || [];
 }
 
+const currentHost = typeof window !== 'undefined' ? window.location.host : '';
 const currentChannel = computed(
   () => channels.value.find((c) => c.meta.id === activeView.value) || null
 );
@@ -169,7 +170,7 @@ onUnmounted(() => {
       </div>
 
       <div class="sidebar-footer">
-        <span class="mono">{{ window.location.host }}</span>
+        <span class="mono">{{ currentHost }}</span>
         <button v-if="authState.passwordEnabled" class="btn ghost sm" @click="logoutAdmin">退出</button>
       </div>
     </aside>
