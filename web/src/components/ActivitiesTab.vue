@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { ref, watch } from 'vue';
 import { apiFetch } from '../api/client';
 
 const props = defineProps<{ channelMeta: any; accounts: any[]; config: any }>();
@@ -8,7 +8,14 @@ const emit = defineEmits<{ (e: 'refresh'): void; (e: 'notify', msg: string): voi
 const selectedAccountId = ref<string>('');
 const runningId = ref<string>('');
 const lastResults = ref<any[]>([]);
-const paramValues = ref<Record<string, Record<string, string>>>({});
+const initParams: Record<string, Record<string, string>> = {};
+for (const act of props.channelMeta.activities || []) {
+  initParams[act.id] = {};
+  for (const p of act.parameters || []) {
+    initParams[act.id][p.key] = p.default != null ? String(p.default) : '';
+  }
+}
+const paramValues = ref<Record<string, Record<string, string>>>(initParams);
 const scheduleForm = ref({
   autoCheckinEnabled: Boolean(props.config.autoCheckinEnabled),
   checkinCron: props.config.checkinCron || props.channelMeta.defaultCheckinCron,
@@ -16,10 +23,19 @@ const scheduleForm = ref({
   claimCron: props.config.claimCron || props.channelMeta.defaultClaimCron,
 });
 
-function getParamObj(actId: string) {
-  if (!paramValues.value[actId]) paramValues.value[actId] = {};
-  return paramValues.value[actId];
-}
+watch(
+  () => props.config,
+  (cfg) => {
+    if (!cfg) return;
+    scheduleForm.value = {
+      autoCheckinEnabled: Boolean(cfg.autoCheckinEnabled),
+      checkinCron: cfg.checkinCron || props.channelMeta.defaultCheckinCron,
+      autoClaimEnabled: Boolean(cfg.autoClaimEnabled),
+      claimCron: cfg.claimCron || props.channelMeta.defaultClaimCron,
+    };
+  },
+  { deep: true }
+);
 
 async function runActivity(act: any, batchAll: boolean) {
   runningId.value = `${act.id}-${batchAll ? 'all' : 'one'}`;
@@ -124,7 +140,7 @@ async function saveSchedule() {
             <div v-for="p in act.parameters" :key="p.key" class="field" style="margin-bottom: 6px">
               <label>{{ p.label }}</label>
               <input
-                v-model="getParamObj(act.id)[p.key]"
+                v-model="paramValues[act.id][p.key]"
                 class="input mono"
                 :placeholder="p.placeholder || ''"
               />

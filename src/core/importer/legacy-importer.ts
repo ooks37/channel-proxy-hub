@@ -43,8 +43,9 @@ export function importLegacyAccountsForChannel(
   rawAccounts: unknown[],
   accountRepo: AccountRepo,
   proxyRepo: ProxyRepo
-): { importedCount: number; skippedCount: number; accounts: AccountRecord[] } {
+): { importedCount: number; skippedCount: number; errors: string[]; accounts: AccountRecord[] } {
   const imported: AccountRecord[] = [];
+  const errors: string[] = [];
   let skippedCount = 0;
   const existingProxies = new Map<string, string>();
   for (const px of proxyRepo.listByChannel(channelId)) {
@@ -65,22 +66,28 @@ export function importLegacyAccountsForChannel(
 
     let proxyMode: 'bound' | 'direct' = 'direct';
     let proxyId: string | null = null;
-    const rawProxy = typeof raw.proxy === 'string' ? raw.proxy.trim() : '';
-    if (rawProxy) {
+    if (raw.proxy !== undefined && raw.proxy !== null && raw.proxy !== '') {
+      const rawProxy = typeof raw.proxy === 'string' ? raw.proxy.trim() : '';
+      if (!rawProxy) {
+        errors.push(`账号 [${raw.name || '?'}] 的 proxy 字段格式非字符串，为防真实 IP 泄漏已拒绝导入`);
+        skippedCount++;
+        continue;
+      }
       let existingId = existingProxies.get(rawProxy);
       if (!existingId) {
         try {
           const created = proxyRepo.create(channelId, { url: rawProxy });
           existingId = created.id;
           existingProxies.set(created.url, created.id);
-        } catch {
-          // ignore malformed legacy proxy url
+        } catch (err: any) {
+          // Fail-Closed: NEVER silently downgrade an account with a broken proxy to direct!
+          errors.push(`账号 [${raw.name || '?'}] 代理无效 (${err?.message || rawProxy})，为防直连漏 IP 已跳过`);
+          skippedCount++;
+          continue;
         }
       }
-      if (existingId) {
-        proxyMode = 'bound';
-        proxyId = existingId;
-      }
+      proxyMode = 'bound';
+      proxyId = existingId;
     }
 
     const credentials: Record<string, unknown> = {};
@@ -128,5 +135,5 @@ export function importLegacyAccountsForChannel(
     imported.push(acc);
   }
 
-  return { importedCount: imported.length, skippedCount, accounts: imported };
+  return { importedCount: imported.length, skippedCount, errors, accounts: imported };
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue';
+import { ref, onMounted, onUnmounted, computed } from 'vue';
 import { apiFetch } from './api/client';
 import GlobalRouterView from './views/GlobalRouterView.vue';
 import ChannelPodView from './views/ChannelPodView.vue';
@@ -54,7 +54,17 @@ const currentChannel = computed(() =>
   channels.value.find((c) => c.meta.id === activeView.value) || null
 );
 
-onMounted(checkAuthAndLoad);
+function onUnauthorized() {
+  authState.value = { passwordEnabled: true, authenticated: false };
+}
+
+onMounted(() => {
+  window.addEventListener('cph:unauthorized', onUnauthorized);
+  void checkAuthAndLoad();
+});
+onUnmounted(() => {
+  window.removeEventListener('cph:unauthorized', onUnauthorized);
+});
 </script>
 
 <template>

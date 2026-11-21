@@ -89,7 +89,18 @@ function sendRawHttp(
         timeout: options.timeoutMs ?? 60_000,
         signal: options.signal,
       },
-      (res) => resolve(res)
+      (res) => {
+        if (isBoundProxy && res.statusCode === 407) {
+          res.resume();
+          reject(
+            new EgressProxyUnreachableError(
+              `绑定代理 [${proxyLabel}] 返回 407 Proxy Authentication Required，请检查代理账号密码（已阻断）`
+            )
+          );
+          return;
+        }
+        resolve(res);
+      }
     );
 
     req.on('timeout', () => {

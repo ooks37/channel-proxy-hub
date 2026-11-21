@@ -10,7 +10,9 @@ import { isAccountEligible, sortEligibleAccounts } from './account-selector.js';
 export interface RouteRequestContext {
   sessionKey?: string;
   messages?: unknown[];
+  system?: unknown;
   excludeAccountIds?: Set<string>;
+  queueTimeoutMsOverride?: number;
 }
 
 export interface RouteLease {
@@ -18,6 +20,7 @@ export interface RouteLease {
   channelId: ChannelId;
   upstreamModel: string;
   unifiedModel: string;
+  stickyScope: string;
   account: AccountRecord;
   stickyHit: boolean;
   sessionKey?: string;
@@ -66,20 +69,26 @@ export class GlobalSmartRouter {
 
   constructor(private readonly deps: GlobalSmartRouterDeps) {}
 
-  computeImplicitSessionKey(model: string, messages?: unknown[]): string | undefined {
-    if (!Array.isArray(messages) || messages.length === 0) return undefined;
-    let sysText = '';
+  computeImplicitSessionKey(model: string, messages?: unknown[], topSystem?: unknown): string | undefined {
+    let sysText =
+      typeof topSystem === 'string'
+        ? topSystem.slice(0, 512)
+        : topSystem
+        ? JSON.stringify(topSystem).slice(0, 512)
+        : '';
     let firstUser = '';
-    for (const m of messages) {
-      if (!m || typeof m !== 'object') continue;
-      const obj = m as Record<string, unknown>;
-      const role = String(obj.role || '');
-      const text = typeof obj.content === 'string' ? obj.content : JSON.stringify(obj.content ?? '');
-      if ((role === 'system' || role === 'developer') && !sysText) {
-        sysText = text.slice(0, 512);
-      } else if (role === 'user' && !firstUser) {
-        firstUser = text.slice(0, 512);
-        break;
+    if (Array.isArray(messages)) {
+      for (const m of messages) {
+        if (!m || typeof m !== 'object') continue;
+        const obj = m as Record<string, unknown>;
+        const role = String(obj.role || '');
+        const text = typeof obj.content === 'string' ? obj.content : JSON.stringify(obj.content ?? '');
+        if ((role === 'system' || role === 'developer') && !sysText) {
+          sysText = text.slice(0, 512);
+        } else if (role === 'user' && !firstUser) {
+          firstUser = text.slice(0, 512);
+          break;
+        }
       }
     }
     if (!sysText && !firstUser) return undefined;
@@ -123,7 +132,9 @@ export class GlobalSmartRouter {
       queueTimeoutMs?: number;
       sessionKey?: string;
       messages?: unknown[];
+      system?: unknown;
       excludeAccountIds?: Set<string>;
+      queueTimeoutMsOverride?: number;
     } = {}
   ): Promise<RouteLease> {
     const syntheticRoute: GlobalModelRouteRecord = {
@@ -144,11 +155,18 @@ export class GlobalSmartRouter {
       createdAt: 0,
       updatedAt: 0,
     };
-    return this.acquireForRoute(syntheticRoute, {
-      sessionKey: options.sessionKey,
-      messages: options.messages,
-      excludeAccountIds: options.excludeAccountIds,
-    });
+    return this.acquireForRoute(
+      syntheticRoute,
+      {
+        sessionKey: options.sessionKey,
+        messages: options.messages,
+        system: options.system,
+        excludeAccountIds: options.excludeAccountIds,
+        queueTimeoutMsOverride: options.queueTimeoutMsOverride,
+      },
+      `channel:${channelId}:${upstreamModel}`,
+      options.strategy
+    );
   }
 
   async acquireRouteLease(
@@ -162,20 +180,32 @@ export class GlobalSmartRouter {
         404
       );
     }
-    return this.acquireForRoute(route, context);
+    return this.acquireForRoute(route, context, `global:${route.unifiedModel}`);
   }
 
   private async acquireForRoute(
     route: GlobalModelRouteRecord,
-    context: RouteRequestContext
+    context: RouteRequestContext,
+    stickyScope: string,
+    directInnerStrategy?: 'expiry-first' | 'balance-first' | 'round-robin' | 'priority'
   ): Promise<RouteLease> {
     const sessionKey =
       context.sessionKey?.trim() ||
-      this.computeImplicitSessionKey(route.unifiedModel, context.messages);
-    const deadline = Date.now() + Math.max(0, route.queueTimeoutMs);
+      this.computeImplicitSessionKey(route.unifiedModel, context.messages, context.system);
+    const waitMs =
+      context.queueTimeoutMsOverride !== undefined
+        ? context.queueTimeoutMsOverride
+        : route.queueTimeoutMs;
+    const deadline = Date.now() + Math.max(0, waitMs);
 
     while (true) {
-      const lease = this.tryAcquireSync(route, sessionKey, context.excludeAccountIds);
+      const lease = this.tryAcquireSync(
+        route,
+        stickyScope,
+        sessionKey,
+        context.excludeAccountIds,
+        directInnerStrategy
+      );
       if (lease) return lease;
 
       const remaining = deadline - Date.now();
@@ -192,8 +222,10 @@ export class GlobalSmartRouter {
 
   private tryAcquireSync(
     route: GlobalModelRouteRecord,
+    stickyScope: string,
     sessionKey: string | undefined,
-    excludeAccountIds?: Set<string>
+    excludeAccountIds?: Set<string>,
+    directInnerStrategy?: 'expiry-first' | 'balance-first' | 'round-robin' | 'priority'
   ): RouteLease | null {
     const now = Date.now();
     const enabledTargets = route.targets
@@ -201,9 +233,9 @@ export class GlobalSmartRouter {
       .sort((a, b) => a.priority - b.priority);
     if (enabledTargets.length === 0) return null;
 
-    // 1. Check Sticky Session Affinity first
+    // 1. Check Sticky Session Affinity first (strictly scoped per channel vs global)
     if (sessionKey && route.stickyTtlSec > 0) {
-      const stickyKey = `${route.unifiedModel}::${sessionKey}`;
+      const stickyKey = `${stickyScope}::${sessionKey}`;
       const sticky = this.stickyMap.get(stickyKey);
       if (sticky && sticky.expiresAt > now) {
         const target = enabledTargets.find((t) => t.channelId === sticky.channelId);
@@ -212,7 +244,7 @@ export class GlobalSmartRouter {
           const acc = accounts.find((a) => a.id === sticky.accountId);
           if (acc && isAccountEligible(acc, this.getInFlightCount(acc.id), now, excludeAccountIds)) {
             sticky.expiresAt = now + route.stickyTtlSec * 1000;
-            return this.reserveSlot(route, target, acc, true, sessionKey);
+            return this.reserveSlot(route, stickyScope, target, acc, true, sessionKey);
           }
         }
       } else if (sticky) {
@@ -243,28 +275,51 @@ export class GlobalSmartRouter {
             : Number.MAX_SAFE_INTEGER;
         if (aExp !== bExp) return aExp - bExp;
         if (a.target.priority !== b.target.priority) return a.target.priority - b.target.priority;
-        return (b.account.remainCredits ?? 0) - (a.account.remainCredits ?? 0);
+        return (b.account.remainCredits ?? Number.MAX_SAFE_INTEGER) - (a.account.remainCredits ?? Number.MAX_SAFE_INTEGER);
       });
       const chosen = candidates[0];
-      return this.reserveSlot(route, chosen.target, chosen.account, false, sessionKey);
+      return this.reserveSlot(route, stickyScope, chosen.target, chosen.account, false, sessionKey);
     }
 
-    // 3. Priority-cascaded per-channel selection (channel-then-expiry | balance-first | weighted-rr)
+    // 3. Priority-cascaded per-channel selection (or weighted round-robin across targets)
     const innerStrategy =
-      route.strategy === 'balance-first'
+      directInnerStrategy ??
+      (route.strategy === 'balance-first'
         ? 'balance-first'
         : route.strategy === 'weighted-rr'
         ? 'round-robin'
-        : 'expiry-first';
+        : 'expiry-first');
 
-    for (const target of enabledTargets) {
+    const orderedTargets =
+      route.strategy === 'weighted-rr' && enabledTargets.length > 1
+        ? (() => {
+            const expanded: GlobalRouteTarget[] = [];
+            for (const t of enabledTargets) {
+              const w = Math.max(1, Math.min(20, Math.round(t.weight ?? 1)));
+              for (let i = 0; i < w; i++) expanded.push(t);
+            }
+            const start = this.rrCounter % expanded.length;
+            const rotated = [...expanded.slice(start), ...expanded.slice(0, start)];
+            const dedup: GlobalRouteTarget[] = [];
+            const seen = new Set<string>();
+            for (const t of rotated) {
+              if (!seen.has(t.channelId)) {
+                seen.add(t.channelId);
+                dedup.push(t);
+              }
+            }
+            return dedup;
+          })()
+        : enabledTargets;
+
+    for (const target of orderedTargets) {
       const accs = this.deps
         .listChannelAccounts(target.channelId)
         .filter((a) => isAccountEligible(a, this.getInFlightCount(a.id), now, excludeAccountIds));
       if (accs.length === 0) continue;
 
       const sorted = sortEligibleAccounts(accs, innerStrategy, this.inFlight, this.rrCounter++, now);
-      return this.reserveSlot(route, target, sorted[0], false, sessionKey);
+      return this.reserveSlot(route, stickyScope, target, sorted[0], false, sessionKey);
     }
 
     return null;
@@ -272,6 +327,7 @@ export class GlobalSmartRouter {
 
   private reserveSlot(
     route: GlobalModelRouteRecord,
+    stickyScope: string,
     target: GlobalRouteTarget,
     account: AccountRecord,
     stickyHit: boolean,
@@ -283,12 +339,22 @@ export class GlobalSmartRouter {
     this.activeLeases.add(leaseId);
 
     if (sessionKey && route.stickyTtlSec > 0) {
-      const stickyKey = `${route.unifiedModel}::${sessionKey}`;
+      const now = Date.now();
+      if (this.stickyMap.size >= 4096) {
+        for (const [k, v] of this.stickyMap.entries()) {
+          if (v.expiresAt <= now) this.stickyMap.delete(k);
+        }
+        if (this.stickyMap.size >= 4096) {
+          const oldest = this.stickyMap.keys().next().value;
+          if (oldest) this.stickyMap.delete(oldest);
+        }
+      }
+      const stickyKey = `${stickyScope}::${sessionKey}`;
       this.stickyMap.set(stickyKey, {
         channelId: target.channelId,
         accountId: account.id,
         upstreamModel: target.upstreamModel,
-        expiresAt: Date.now() + route.stickyTtlSec * 1000,
+        expiresAt: now + route.stickyTtlSec * 1000,
       });
     }
 
@@ -297,6 +363,7 @@ export class GlobalSmartRouter {
       channelId: target.channelId,
       upstreamModel: target.upstreamModel,
       unifiedModel: route.unifiedModel,
+      stickyScope,
       account,
       stickyHit,
       sessionKey,
@@ -322,7 +389,7 @@ export class GlobalSmartRouter {
     }
 
     if ((outcome?.breakSticky || outcome?.rateLimited) && lease.sessionKey) {
-      const stickyKey = `${lease.unifiedModel}::${lease.sessionKey}`;
+      const stickyKey = `${lease.stickyScope}::${lease.sessionKey}`;
       const existing = this.stickyMap.get(stickyKey);
       if (existing && existing.accountId === lease.account.id) {
         this.stickyMap.delete(stickyKey);

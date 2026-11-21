@@ -56,7 +56,26 @@ export interface RemoteLoginSession {
     callbackUrl?: string;
     endpoint?: string;
     timer?: ReturnType<typeof setInterval>;
+    polling?: boolean;
   };
+}
+
+function isAllowedTraeLoginHost(rawHost: string): boolean {
+  try {
+    const u = new URL(rawHost);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return (
+      host === 'trae.cn' ||
+      host.endsWith('.trae.cn') ||
+      host === 'trae.com.cn' ||
+      host.endsWith('.trae.com.cn') ||
+      host === 'trae.ai' ||
+      host.endsWith('.trae.ai')
+    );
+  } catch {
+    return false;
+  }
 }
 
 function generatePkcePair(): { verifier: string; challenge: string } {
@@ -260,11 +279,14 @@ export class RemoteLoginManager {
           }
         );
         const host = guidanceRes.data?.data?.loginHost || guidanceRes.data?.loginHost;
-        if (typeof host === 'string' && host.startsWith('http')) {
+        if (typeof host === 'string' && isAllowedTraeLoginHost(host)) {
           loginHost = host.replace(/\/+$/, '');
         }
-      } catch {
-        // Fallback to default CN login host as documented in reference
+      } catch (err: any) {
+        if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+          throw err; // Fail-Closed: never silently ignore a dead/missing bound proxy!
+        }
+        // Fallback to default CN login host when upstream guidance endpoint itself is temporarily unavailable
       }
 
       // Build Trae authorization URL keeping auth_callback_url unencoded for official frontend regex
@@ -422,20 +444,36 @@ export class RemoteLoginManager {
           timeoutMs: 20_000,
         }
       );
-      if (probeRes.status === 401 || probeRes.status === 403) {
-        throw new Error(`ms- 令牌探活被拒绝 (HTTP ${probeRes.status})，请检查令牌是否属于 ${site.badge}`);
+      const probeBizFailed =
+        probeRes.data?.Success === false ||
+        probeRes.data?.success === false ||
+        (probeRes.data?.Code !== undefined && Number(probeRes.data.Code) !== 0 && Number(probeRes.data.Code) !== 200);
+      if (probeRes.status === 401 || probeRes.status === 403 || probeBizFailed) {
+        throw new Error(
+          `ms- 令牌探活被拒绝 (HTTP ${probeRes.status}): ${probeRes.data?.Message || '请检查令牌是否属于 ' + site.badge}`
+        );
       }
       const info = probeRes.data?.Data ?? probeRes.data?.data ?? {};
       const havanaId = String(info.HavanaId ?? info.Id ?? '');
       const moli = info.MoliBalance ?? info.Points ?? null;
-      const account = this.accountRepo.create(input.channelId, {
-        id: havanaId ? `${input.channelId}-${havanaId}` : undefined,
-        name: (input.accountName || '').trim() || String(info.Name || defaultName),
-        proxyMode: input.proxyMode,
-        proxyId: input.proxyId,
-        remainCredits: moli !== null ? Number(moli) : null,
-        credentials: { accessToken: token, userId: havanaId },
-      });
+      const targetId = havanaId ? `${input.channelId}-${havanaId}` : undefined;
+      const existingAcc = targetId ? this.accountRepo.getById(input.channelId, targetId) : null;
+      const account = existingAcc
+        ? this.accountRepo.update(input.channelId, existingAcc.id, {
+            name: (input.accountName || '').trim() || String(info.Name || existingAcc.name),
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            remainCredits: moli !== null ? Number(moli) : existingAcc.remainCredits,
+            credentials: { ...existingAcc.credentials, accessToken: token, userId: havanaId },
+          })!
+        : this.accountRepo.create(input.channelId, {
+            id: targetId,
+            name: (input.accountName || '').trim() || String(info.Name || defaultName),
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            remainCredits: moli !== null ? Number(moli) : null,
+            credentials: { accessToken: token, userId: havanaId },
+          });
       const session: RemoteLoginSession = {
         loginId,
         channelId: input.channelId,
@@ -469,6 +507,13 @@ export class RemoteLoginManager {
     if (session.status !== 'pending') {
       throw new Error(`当前登录会话状态为 ${session.status}，无法重复提交回调`);
     }
+    if (Date.now() > session.expiresAt) {
+      this.stopTimer(session);
+      session.status = 'failed';
+      session.error = '登录会话已过期，请重新发起登录';
+      session._internal = undefined;
+      throw new Error(session.error);
+    }
     const proxy = this.resolveProxyStrict(channelId, session.proxyMode, session.proxyId);
     const trimmed = rawCallbackUrl.trim();
 
@@ -484,11 +529,16 @@ export class RemoteLoginManager {
       if (errParam) {
         session.status = 'failed';
         session.error = errParam;
+        session._internal = undefined;
         throw new Error(`Trae 上游返回登录错误: ${errParam}`);
       }
       const authCode = (queryParams.get('authCode') || queryParams.get('code') || '').trim();
       const directRefresh = (queryParams.get('refreshToken') || '').trim();
-      const loginHost = (queryParams.get('loginHost') || session._internal?.loginHost || 'https://api.trae.cn').replace(/\/+$/, '');
+      const rawLoginHost = (queryParams.get('loginHost') || '').trim();
+      if (rawLoginHost && !isAllowedTraeLoginHost(rawLoginHost)) {
+        throw new Error(`回调参数中的 loginHost 不受信任 (${rawLoginHost})，已拦截潜在 SSRF`);
+      }
+      const loginHost = (rawLoginHost || session._internal?.loginHost || 'https://api.trae.cn').replace(/\/+$/, '');
       if (!authCode && !directRefresh) {
         throw new Error('粘贴的回调地址中既没有 authCode 也没有 refreshToken');
       }
@@ -551,6 +601,7 @@ export class RemoteLoginManager {
       });
       session.status = 'completed';
       session.accountId = account.id;
+      session._internal = undefined;
       return { session: this.publicSession(session), account };
     }
 
@@ -616,14 +667,17 @@ export class RemoteLoginManager {
   private startWorkBuddyPolling(session: RemoteLoginSession, proxy: ProxyRecord | null): void {
     const endpoint = session._internal!.endpoint!;
     const timer = setInterval(async () => {
+      if (session._internal?.polling) return;
       if (session.status !== 'pending' || Date.now() > session.expiresAt) {
         this.stopTimer(session);
         if (session.status === 'pending') {
           session.status = 'failed';
           session.error = 'WorkBuddy 远程登录超时';
         }
+        session._internal = undefined;
         return;
       }
+      session._internal!.polling = true;
       try {
         const pollRes = await this.transport.requestWithExplicitProxy<Record<string, any>>(
           session.proxyMode,
@@ -635,11 +689,13 @@ export class RemoteLoginManager {
             timeoutMs: 15_000,
           }
         );
+        if (session.status !== 'pending') return;
         const d = pollRes.data?.data ?? pollRes.data ?? {};
         const accessToken = String(d.accessToken || d.access_token || '');
         if (!accessToken) return; // Still pending
 
         this.stopTimer(session);
+        session.status = 'completed';
         const account = this.accountRepo.create(session.channelId, {
           name: session.accountName,
           proxyMode: session.proxyMode,
@@ -652,14 +708,17 @@ export class RemoteLoginManager {
             endpoint,
           },
         });
-        session.status = 'completed';
         session.accountId = account.id;
+        session._internal = undefined;
       } catch (err: any) {
         if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
           this.stopTimer(session);
           session.status = 'failed';
           session.error = err.message;
+          session._internal = undefined;
         }
+      } finally {
+        if (session._internal) session._internal.polling = false;
       }
     }, 3000);
     session._internal!.timer = timer;
@@ -676,14 +735,17 @@ export class RemoteLoginManager {
     const pollToken = session._internal!.pollToken!;
 
     const timer = setInterval(async () => {
+      if (session._internal?.polling) return;
       if (session.status !== 'pending' || Date.now() > session.expiresAt) {
         this.stopTimer(session);
         if (session.status === 'pending') {
           session.status = 'failed';
           session.error = 'ZCode 远程登录超时';
         }
+        session._internal = undefined;
         return;
       }
+      session._internal!.polling = true;
       try {
         const pollRes = await this.transport.requestWithExplicitProxy<Record<string, any>>(
           session.proxyMode,
@@ -695,10 +757,12 @@ export class RemoteLoginManager {
             timeoutMs: 15_000,
           }
         );
+        if (session.status !== 'pending') return;
         if (pollRes.status >= 400 && pollRes.status < 500 && pollRes.status !== 408 && pollRes.status !== 429) {
           this.stopTimer(session);
           session.status = 'failed';
           session.error = `ZCode 轮询被拒绝 (HTTP ${pollRes.status})`;
+          session._internal = undefined;
           return;
         }
         const d = pollRes.data?.data ?? {};
@@ -707,9 +771,34 @@ export class RemoteLoginManager {
         this.stopTimer(session);
         const jwt = String(d.token || d.jwt || '');
         const providerBlock = d[cfg.upstreamProvider] ?? {};
-        const apiKey = String(providerBlock.access_token || d.api_key || jwt);
-        const userId = String(d.user?.id || decodeJwtUserId(jwt) || '');
+        const oauthAccessToken = String(providerBlock.access_token || '');
+        let apiKey = String(d.api_key || oauthAccessToken || '');
 
+        // Exchange OAuth access_token for coding-plan API Key strictly via bound proxy
+        if (oauthAccessToken) {
+          try {
+            const keyRes = await this.transport.requestWithExplicitProxy<Record<string, any>>(
+              session.proxyMode,
+              proxy,
+              {
+                method: 'GET',
+                url: `${cfg.oauthBase}/api-keys`,
+                headers: { Authorization: `Bearer ${oauthAccessToken}`, Accept: 'application/json' },
+                timeoutMs: 15_000,
+              }
+            );
+            const list = keyRes.data?.data?.list ?? keyRes.data?.data ?? [];
+            if (Array.isArray(list) && list.length > 0) {
+              const firstKey = String(list[0].api_key || list[0].apiKey || list[0].key || '').trim();
+              if (firstKey) apiKey = firstKey;
+            }
+          } catch {
+            // Keep existing apiKey/oauthAccessToken if key list endpoint unavailable
+          }
+        }
+
+        const userId = String(d.user?.id || decodeJwtUserId(jwt) || '');
+        session.status = 'completed';
         const account = this.accountRepo.create(session.channelId, {
           name: session.accountName,
           proxyMode: session.proxyMode,
@@ -719,18 +808,21 @@ export class RemoteLoginManager {
             apiKey,
             jwt,
             userId,
-            zcodePlan: 'coding-plan',
+            zcodePlan: apiKey ? 'coding-plan' : 'start-plan',
           },
           fingerprint: { deviceMid: crypto.randomUUID() },
         });
-        session.status = 'completed';
         session.accountId = account.id;
+        session._internal = undefined;
       } catch (err: any) {
         if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
           this.stopTimer(session);
           session.status = 'failed';
           session.error = err.message;
+          session._internal = undefined;
         }
+      } finally {
+        if (session._internal) session._internal.polling = false;
       }
     }, intervalMs);
     session._internal!.timer = timer;

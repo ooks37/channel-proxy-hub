@@ -72,6 +72,27 @@ export class AccountRepo {
     const proxyMode: ProxyMode =
       input.proxyMode ?? (input.proxyId ? 'bound' : 'direct');
     const proxyId = proxyMode === 'bound' ? input.proxyId ?? null : null;
+    const creds = input.credentials ?? {};
+    const fp: AccountFingerprint = {
+      ...(input.fingerprint ?? {}),
+      deviceId:
+        (typeof input.fingerprint?.deviceId === 'string' && input.fingerprint.deviceId.trim()) ||
+        (typeof creds.deviceId === 'string' && creds.deviceId.trim()) ||
+        (typeof creds.device_id === 'string' && creds.device_id.trim()) ||
+        crypto.randomUUID(),
+      machineId:
+        (typeof input.fingerprint?.machineId === 'string' && input.fingerprint.machineId.trim()) ||
+        (typeof creds.machineId === 'string' && creds.machineId.trim()) ||
+        crypto.randomUUID(),
+      deviceMid:
+        (typeof input.fingerprint?.deviceMid === 'string' && input.fingerprint.deviceMid.trim()) ||
+        (typeof creds.device_mid === 'string' && creds.device_mid.trim()) ||
+        (typeof creds.deviceMid === 'string' && creds.deviceMid.trim()) ||
+        crypto.randomUUID(),
+      installationId:
+        (typeof input.fingerprint?.installationId === 'string' && input.fingerprint.installationId.trim()) ||
+        crypto.randomUUID(),
+    };
 
     this.db
       .prepare(
@@ -92,8 +113,8 @@ export class AccountRepo {
         Number(input.priority ?? 100),
         input.remainCredits ?? null,
         input.nearestExpiryAt ?? null,
-        JSON.stringify(input.credentials ?? {}),
-        JSON.stringify(input.fingerprint ?? {}),
+        JSON.stringify(creds),
+        JSON.stringify(fp),
         input.quotaDetail ? JSON.stringify(input.quotaDetail) : null,
         '{}',
         now,

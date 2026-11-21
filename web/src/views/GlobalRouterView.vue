@@ -11,6 +11,7 @@ const channelPools = ref<any[]>([]);
 const showModal = ref(false);
 
 const form = ref({
+  id: '' as string | undefined,
   unifiedModel: '',
   displayName: '',
   aliasesText: '',
@@ -33,6 +34,7 @@ async function loadData() {
 
 function openCreate() {
   form.value = {
+    id: undefined,
     unifiedModel: '',
     displayName: '',
     aliasesText: '',
@@ -49,6 +51,7 @@ function openCreate() {
 
 function openEdit(r: any) {
   form.value = {
+    id: r.id,
     unifiedModel: r.unifiedModel,
     displayName: r.displayName,
     aliasesText: (r.aliases || []).join(', '),
@@ -94,6 +97,7 @@ async function saveRoute() {
     await apiFetch('/api/global-router/routes', {
       method: 'POST',
       body: JSON.stringify({
+        id: form.value.id,
         unifiedModel: form.value.unifiedModel.trim(),
         displayName: form.value.displayName.trim() || form.value.unifiedModel.trim(),
         aliases: form.value.aliasesText.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
@@ -113,9 +117,13 @@ async function saveRoute() {
 
 async function deleteRoute(id: string) {
   if (!confirm('确认删除这条全局路由规则？')) return;
-  await apiFetch(`/api/global-router/routes/${id}`, { method: 'DELETE' });
-  emit('notify', '路由规则已删除');
-  await loadData();
+  try {
+    await apiFetch(`/api/global-router/routes/${id}`, { method: 'DELETE' });
+    emit('notify', '路由规则已删除');
+    await loadData();
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
 }
 
 function channelName(cid: string) {

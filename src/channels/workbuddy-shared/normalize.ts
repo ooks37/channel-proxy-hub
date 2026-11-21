@@ -126,14 +126,16 @@ export function normalizeWorkBuddyOutbound(
     next.stream_options = { ...existingOpt, include_usage: true };
   }
 
-  // 8. Inject account-UID isolated prompt_cache_key
+  // 8. Inject account-UID isolated prompt_cache_key based on original conversation prefix (system + first user msg)
   const uid = String(account.credentials?.uid || account.credentials?.userId || '').trim();
+  const rawMsgs = Array.isArray(rawBody.messages) ? (rawBody.messages as Record<string, unknown>[]) : [];
+  const prefixSeed = rawMsgs.slice(0, 2);
   const baseKey =
     typeof next.prompt_cache_key === 'string' && next.prompt_cache_key.trim()
       ? next.prompt_cache_key.trim()
       : crypto
           .createHash('sha256')
-          .update(String(next.model || 'wb') + JSON.stringify((next.messages as any[])?.[0] ?? ''))
+          .update(String(next.model || 'wb') + '|' + JSON.stringify(prefixSeed))
           .digest('hex')
           .slice(0, 16);
   if (uid) {

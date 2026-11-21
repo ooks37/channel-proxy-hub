@@ -159,6 +159,19 @@ export function buildZCodeStartPlanRequest(
     },
   ];
 
+  // Append top-level Anthropic system prompt if provided
+  if (typeof rawBody.system === 'string' && rawBody.system.trim()) {
+    systemBlocks.push({ type: 'text', text: rawBody.system });
+  } else if (Array.isArray(rawBody.system)) {
+    for (const blk of rawBody.system) {
+      if (blk && typeof blk === 'object') {
+        systemBlocks.push(blk as Record<string, unknown>);
+      } else if (typeof blk === 'string') {
+        systemBlocks.push({ type: 'text', text: blk });
+      }
+    }
+  }
+
   // Extract any user system messages & wrap first user message with <system-reminder>
   const inputMessages = Array.isArray(rawBody.messages) ? (rawBody.messages as Record<string, unknown>[]) : [];
   const anthropicMessages: Record<string, unknown>[] = [];
@@ -202,6 +215,12 @@ export function buildZCodeStartPlanRequest(
       user_id: fp.deviceMid!,
     },
   };
+
+  for (const passthroughKey of ['tools', 'tool_choice', 'temperature', 'top_p', 'top_k', 'thinking', 'stop_sequences']) {
+    if (rawBody[passthroughKey] !== undefined) {
+      payload[passthroughKey] = rawBody[passthroughKey];
+    }
+  }
 
   return { headers, payload };
 }

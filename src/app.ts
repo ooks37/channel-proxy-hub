@@ -17,7 +17,7 @@ import { GlobalSmartRouter } from './core/router/global-smart-router.js';
 import { SingleFlightRefreshMutex } from './core/router/single-flight-refresh.js';
 import { ChannelScheduler } from './core/scheduler/channel-scheduler.js';
 import { RemoteLoginManager } from './core/auth/remote-login-manager.js';
-import { registerAdminAuthRoutes, verifyAdminRequest } from './core/auth/admin-auth.js';
+import { initAdminAuthSalt, registerAdminAuthRoutes, verifyAdminRequest } from './core/auth/admin-auth.js';
 import { createChannelRegistry } from './channels/registry.js';
 import { registerAdminChannelRoutes } from './routes/admin-channels.js';
 import { registerAdminGlobalRouterRoutes } from './routes/admin-global-router.js';
@@ -34,6 +34,7 @@ export interface BuildAppOptions {
 export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
   const dbPath = options.dbPath ?? process.env.DB_PATH ?? path.resolve(process.cwd(), 'data', 'hub.db');
   const db = createDatabase(dbPath);
+  initAdminAuthSalt(db);
   const accountRepo = new AccountRepo(db);
   const proxyRepo = new ProxyRepo(db);
   const modelRepo = new ModelRepo(db);

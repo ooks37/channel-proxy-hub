@@ -51,11 +51,10 @@ export class ModelRepo {
     return mapRow(row);
   }
 
-  resolveUpstreamModel(channelId: ChannelId, requestedModel: string): ChannelModelRecord | null {
+  findAnyByModelOrAlias(channelId: ChannelId, requestedModel: string): ChannelModelRecord | null {
     const target = requestedModel.trim().toLowerCase();
     const models = this.listByChannel(channelId);
     for (const m of models) {
-      if (!m.enabled) continue;
       if (m.modelId.toLowerCase() === target || m.upstreamId.toLowerCase() === target) {
         return m;
       }
@@ -64,6 +63,11 @@ export class ModelRepo {
       }
     }
     return null;
+  }
+
+  resolveUpstreamModel(channelId: ChannelId, requestedModel: string): ChannelModelRecord | null {
+    const found = this.findAnyByModelOrAlias(channelId, requestedModel);
+    return found && found.enabled ? found : null;
   }
 
   delete(channelId: ChannelId, modelId: string): boolean {

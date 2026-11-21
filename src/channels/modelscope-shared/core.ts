@@ -115,7 +115,12 @@ export function createModelScopeChannel(
         if (already) {
           return { success: true, alreadyCompleted: true, message: `${site.name}今日已签到` };
         }
-        if (res.status >= 200 && res.status < 300 && (res.data?.Success !== false && res.data?.Code !== 401)) {
+        const bizFailed =
+          res.data?.Success === false ||
+          res.data?.success === false ||
+          (res.data?.Code !== undefined && Number(res.data.Code) !== 0 && Number(res.data.Code) !== 200) ||
+          (res.data?.code !== undefined && Number(res.data.code) !== 0 && Number(res.data.code) !== 200);
+        if (res.status >= 200 && res.status < 300 && !bizFailed) {
           return {
             success: true,
             message: `${site.name}魔粒签到成功`,

@@ -1,3 +1,4 @@
+import cron from 'node-cron';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { CHANNEL_IDS, isChannelId, type ChannelId, type ChannelPod } from '../types/channel.js';
 import type { AccountRepo } from '../db/repos/account-repo.js';
@@ -78,6 +79,12 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     const channelId = assertChannelId(req, reply);
     if (!channelId) return;
     const body = (req.body as Record<string, any>) || {};
+    if (typeof body.checkinCron === 'string' && !cron.validate(body.checkinCron.trim())) {
+      return reply.code(400).send({ error: `无效的签到 Cron 表达式: ${body.checkinCron}` });
+    }
+    if (typeof body.claimCron === 'string' && !cron.validate(body.claimCron.trim())) {
+      return reply.code(400).send({ error: `无效的领取 Cron 表达式: ${body.claimCron}` });
+    }
     const config = deps.configRepo.update(channelId, {
       apiKey: typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : undefined,
       autoCheckinEnabled: typeof body.autoCheckinEnabled === 'boolean' ? body.autoCheckinEnabled : undefined,
@@ -317,6 +324,12 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     const channelId = assertChannelId(req, reply);
     if (!channelId) return;
     const proxyId = String((req.params as Record<string, string>).proxyId);
+    // Evict pooled agents for any account bound to this deleted proxy so Fail-Closed engages immediately
+    for (const acc of deps.accountRepo.listByChannel(channelId)) {
+      if (acc.proxyId === proxyId) {
+        deps.transport.agentFactory.evictAccount(acc.id);
+      }
+    }
     const deleted = deps.proxyRepo.delete(channelId, proxyId);
     return { deleted };
   });
@@ -372,6 +385,16 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
           lastError: res.success ? null : res.message,
         });
       }
+      if (activityId.includes('checkin')) {
+        deps.accountRepo.update(channelId, account.id, {
+          checkinState: {
+            ...account.checkinState,
+            lastRunAt: Date.now(),
+            lastSuccess: res.success,
+            lastMessage: res.message,
+          },
+        });
+      }
       deps.statsRepo.recordActivity({
         channelId,
         accountId: account.id,
@@ -390,6 +413,16 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     } catch (err: any) {
       const message = err?.message || String(err);
       deps.accountRepo.update(channelId, account.id, { lastError: message });
+      if (activityId.includes('checkin')) {
+        deps.accountRepo.update(channelId, account.id, {
+          checkinState: {
+            ...account.checkinState,
+            lastRunAt: Date.now(),
+            lastSuccess: false,
+            lastMessage: message,
+          },
+        });
+      }
       deps.statsRepo.recordActivity({
         channelId,
         accountId: account.id,

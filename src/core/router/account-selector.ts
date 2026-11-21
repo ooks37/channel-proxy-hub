@@ -41,12 +41,13 @@ export function sortEligibleAccounts(
       const aExp = a.nearestExpiryAt && a.nearestExpiryAt > now ? a.nearestExpiryAt : Number.MAX_SAFE_INTEGER;
       const bExp = b.nearestExpiryAt && b.nearestExpiryAt > now ? b.nearestExpiryAt : Number.MAX_SAFE_INTEGER;
       if (aExp !== bExp) return aExp - bExp;
-      const aBal = a.remainCredits ?? 0;
-      const bBal = b.remainCredits ?? 0;
+      // Treat unknown/unlimited (null) as high capacity rather than 0
+      const aBal = a.remainCredits ?? Number.MAX_SAFE_INTEGER;
+      const bBal = b.remainCredits ?? Number.MAX_SAFE_INTEGER;
       if (aBal !== bBal) return bBal - aBal;
     } else if (strategy === 'balance-first') {
-      const aBal = a.remainCredits ?? 0;
-      const bBal = b.remainCredits ?? 0;
+      const aBal = a.remainCredits ?? Number.MAX_SAFE_INTEGER;
+      const bBal = b.remainCredits ?? Number.MAX_SAFE_INTEGER;
       if (aBal !== bBal) return bBal - aBal;
     }
 

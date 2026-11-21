@@ -168,27 +168,53 @@ async function onChangeProxyBinding(acc: any, value: string) {
   }
 }
 
+async function closeRemoteLogin() {
+  stopPolling();
+  const lid = activeLoginSession.value?.loginId;
+  if (lid && activeLoginSession.value?.status === 'pending') {
+    try {
+      await apiFetch(`/api/channels/${props.channelMeta.id}/login/cancel/${lid}`, { method: 'POST', body: '{}' });
+    } catch {
+      // ignore
+    }
+  }
+  activeLoginSession.value = null;
+  showRemoteLogin.value = false;
+}
+
 async function onChangeMaxConcurrency(acc: any, val: number) {
-  await apiFetch(`/api/channels/${props.channelMeta.id}/accounts/${acc.id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ maxConcurrency: Math.max(1, val) }),
-  });
-  emit('refresh');
+  try {
+    await apiFetch(`/api/channels/${props.channelMeta.id}/accounts/${acc.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ maxConcurrency: Math.max(1, val) }),
+    });
+    emit('refresh');
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
 }
 
 async function toggleEnabled(acc: any) {
-  await apiFetch(`/api/channels/${props.channelMeta.id}/accounts/${acc.id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ enabled: !acc.enabled }),
-  });
-  emit('refresh');
+  try {
+    await apiFetch(`/api/channels/${props.channelMeta.id}/accounts/${acc.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: !acc.enabled }),
+    });
+    emit('refresh');
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
 }
 
 async function deleteAccount(acc: any) {
   if (!confirm(`确定删除账号 ${acc.name}？`)) return;
-  await apiFetch(`/api/channels/${props.channelMeta.id}/accounts/${acc.id}`, { method: 'DELETE' });
-  emit('notify', '账号已删除');
-  emit('refresh');
+  try {
+    await apiFetch(`/api/channels/${props.channelMeta.id}/accounts/${acc.id}`, { method: 'DELETE' });
+    emit('notify', '账号已删除');
+    emit('refresh');
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
 }
 
 async function importLegacyJson() {
@@ -268,6 +294,12 @@ function formatExpiry(ts: number | null) {
                 @change="onChangeProxyBinding(acc, ($event.target as HTMLSelectElement).value)"
               >
                 <option value="__direct__">⚡ 本机/服务器直连 (Direct)</option>
+                <option
+                  v-if="acc.proxyMode === 'bound' && acc.proxyId && !proxies.some((p) => p.id === acc.proxyId)"
+                  :value="acc.proxyId"
+                >
+                  ⚠️ 已删除代理 ({{ acc.proxyId }}) — Fail-Closed 阻断中
+                </option>
                 <option v-for="px in proxies" :key="px.id" :value="px.id">
                   🛡️ [{{ px.protocol }}] {{ px.label }} ({{ px.host }}:{{ px.port }})
                 </option>
@@ -320,7 +352,7 @@ function formatExpiry(ts: number | null) {
     </div>
 
     <!-- Remote Headless Linux Login Modal -->
-    <div v-if="showRemoteLogin" class="modal-mask" @click.self="showRemoteLogin = false">
+    <div v-if="showRemoteLogin" class="modal-mask" @click.self="closeRemoteLogin">
       <div class="modal-box">
         <h3 style="margin-bottom: 6px">🌐 {{ channelMeta.name }} — Linux 服务器远程登录</h3>
         <p style="font-size: 12px; color: var(--muted); margin-bottom: 14px">
@@ -411,7 +443,7 @@ function formatExpiry(ts: number | null) {
 
           <div v-else class="row" style="justify-content: space-between; margin-top: 10px">
             <span class="pill amber">状态: {{ activeLoginSession.status }}（自动轮询中…）</span>
-            <button class="btn sm" @click="stopPolling(); showRemoteLogin = false">取消</button>
+            <button class="btn sm" @click="closeRemoteLogin">取消</button>
           </div>
         </div>
       </div>

@@ -89,7 +89,13 @@ function openSqliteEngine(dbPath: string): SqliteDatabase {
 
 const SCHEMA_SQL = `
 PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS app_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS channel_configs (
   channel_id TEXT PRIMARY KEY,

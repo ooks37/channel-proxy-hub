@@ -9,34 +9,47 @@ const newModel = ref({ modelId: '', upstreamId: '', displayName: '', aliases: ''
 
 async function addModel() {
   if (!newModel.value.modelId.trim()) return;
-  await apiFetch(`/api/channels/${props.channelMeta.id}/models`, {
-    method: 'POST',
-    body: JSON.stringify({
-      modelId: newModel.value.modelId.trim(),
-      upstreamId: newModel.value.upstreamId.trim() || newModel.value.modelId.trim(),
-      displayName: newModel.value.displayName.trim() || newModel.value.modelId.trim(),
-      aliases: newModel.value.aliases.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
-      enabled: true,
-    }),
-  });
-  newModel.value = { modelId: '', upstreamId: '', displayName: '', aliases: '' };
-  emit('notify', '模型已保存到本专区');
-  emit('refresh');
+  try {
+    await apiFetch(`/api/channels/${props.channelMeta.id}/models`, {
+      method: 'POST',
+      body: JSON.stringify({
+        modelId: newModel.value.modelId.trim(),
+        upstreamId: newModel.value.upstreamId.trim() || newModel.value.modelId.trim(),
+        displayName: newModel.value.displayName.trim() || newModel.value.modelId.trim(),
+        aliases: newModel.value.aliases.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+        enabled: true,
+      }),
+    });
+    newModel.value = { modelId: '', upstreamId: '', displayName: '', aliases: '' };
+    emit('notify', '模型已保存到本专区');
+    emit('refresh');
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
 }
 
 async function toggleModel(m: any) {
-  await apiFetch(`/api/channels/${props.channelMeta.id}/models`, {
-    method: 'POST',
-    body: JSON.stringify({ ...m, enabled: !m.enabled }),
-  });
-  emit('refresh');
+  try {
+    await apiFetch(`/api/channels/${props.channelMeta.id}/models`, {
+      method: 'POST',
+      body: JSON.stringify({ ...m, enabled: !m.enabled }),
+    });
+    emit('refresh');
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
 }
 
 async function deleteModel(m: any) {
-  await apiFetch(`/api/channels/${props.channelMeta.id}/models/${encodeURIComponent(m.modelId)}`, {
-    method: 'DELETE',
-  });
-  emit('refresh');
+  try {
+    await apiFetch(`/api/channels/${props.channelMeta.id}/models/${encodeURIComponent(m.modelId)}`, {
+      method: 'DELETE',
+    });
+    emit('notify', '模型已删除');
+    emit('refresh');
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
 }
 </script>
 

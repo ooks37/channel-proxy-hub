@@ -94,7 +94,16 @@ export function createRaccoonChannel(transport: AccountTransport): ChannelPod {
         canonicalModel = 'sn-deepseek-v4-1-flash-1017';
       }
       const body: Record<string, unknown> = { ...req.body, model: canonicalModel, stream: req.stream };
-      for (const drop of ['user_id', 'upstream_model', 'channel', 'account_id']) {
+      for (const drop of [
+        'user_id',
+        'upstream_model',
+        'channel',
+        'account_id',
+        'metadata',
+        'prompt_cache_key',
+        'max_completion_tokens',
+        'reasoning_effort',
+      ]) {
         delete body[drop];
       }
       const base = String(account.credentials.endpoint || RACCOON_CHAT_ENDPOINT).replace(/\/+$/, '');

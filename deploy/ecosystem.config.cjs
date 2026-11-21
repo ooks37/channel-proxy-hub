@@ -13,8 +13,10 @@ module.exports = {
         HOST: '0.0.0.0',
         PORT: 3070,
         DB_PATH: './data/hub.db',
-        // Set ADMIN_PASSWORD in production Linux servers to lock the web panel:
+        // 公网 Linux 部署建议同时设置管理员密码与全局网关 Key（设置 ADMIN_PASSWORD 后默认强制校验 Key）：
         // ADMIN_PASSWORD: 'change-me-strong-password',
+        // GLOBAL_GATEWAY_KEY: 'sk-global-change-me',
+        // REQUIRE_CHANNEL_API_KEY: 'true',
       },
     },
   ],

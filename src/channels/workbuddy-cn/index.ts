@@ -261,31 +261,42 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
         });
         const st = statusRes.data?.data ?? {};
         const actions: string[] = [];
-        if (st.canClaim || st.status === 'arrived') {
+        let ok = statusRes.status >= 200 && statusRes.status < 300;
+        if (ok && (st.canClaim || st.status === 'arrived')) {
           await sleep(GROWTH_WRITE_GAP_MS);
-          await transport.requestJson(account, {
+          const claimRes = await transport.requestJson<Record<string, any>>(account, {
             method: 'POST',
             url: `${WB_CN_CHAT_ORIGIN}/activity/growth/buddy/claim`,
             headers: cliHeaders,
             body: {},
             timeoutMs: 20_000,
           });
-          actions.push('已领取旅行奖励');
+          if (claimRes.status >= 200 && claimRes.status < 300 && (claimRes.data?.code === 0 || claimRes.data?.code === undefined)) {
+            actions.push('已领取旅行奖励');
+          } else {
+            ok = false;
+            actions.push(`领奖失败 (HTTP ${claimRes.status})`);
+          }
         }
-        if (st.canDepart || st.status === 'idle' || actions.length > 0) {
+        if (ok && (st.canDepart || st.status === 'idle' || actions.length > 0)) {
           await sleep(GROWTH_WRITE_GAP_MS);
-          await transport.requestJson(account, {
+          const depRes = await transport.requestJson<Record<string, any>>(account, {
             method: 'POST',
             url: `${WB_CN_CHAT_ORIGIN}/activity/growth/buddy/depart`,
             headers: cliHeaders,
             body: {},
             timeoutMs: 20_000,
           });
-          actions.push('已派出新一轮旅行');
+          if (depRes.status >= 200 && depRes.status < 300 && (depRes.data?.code === 0 || depRes.data?.code === undefined)) {
+            actions.push('已派出新一轮旅行');
+          } else {
+            ok = false;
+            actions.push(`出发失败 (HTTP ${depRes.status})`);
+          }
         }
         return {
-          success: statusRes.status >= 200 && statusRes.status < 300,
-          message: actions.length > 0 ? `猫猫旅行：${actions.join('，')}` : '猫猫正在旅行途中',
+          success: ok,
+          message: actions.length > 0 ? `猫猫旅行：${actions.join('，')}` : ok ? '猫猫正在旅行途中' : `猫猫旅行查询失败 (HTTP ${statusRes.status})`,
           data: st,
         };
       }

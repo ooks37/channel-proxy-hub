@@ -61,14 +61,41 @@ export class RouterRepo {
     targets: GlobalRouteTarget[];
   }): GlobalModelRouteRecord {
     const now = Date.now();
-    const existing = this.db
+    const existingById = input.id
+      ? this.db.prepare('SELECT id, created_at FROM global_model_routes WHERE id = ?').get(input.id)
+      : null;
+    const existingByModel = this.db
       .prepare('SELECT id, created_at FROM global_model_routes WHERE unified_model = ?')
       .get(input.unifiedModel.trim());
+    const existing = existingById || existingByModel;
     const id = existing
       ? String(existing.id)
       : input.id || `gr-${crypto.randomBytes(6).toString('hex')}`;
     const createdAt = existing ? Number(existing.created_at) : now;
     const sortedTargets = [...input.targets].sort((a, b) => a.priority - b.priority);
+
+    if (existingById) {
+      this.db
+        .prepare(
+          `UPDATE global_model_routes SET
+            unified_model = ?, display_name = ?, aliases_json = ?, strategy = ?,
+            sticky_ttl_sec = ?, queue_timeout_ms = ?, enabled = ?, targets_json = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          input.unifiedModel.trim(),
+          (input.displayName || input.unifiedModel).trim(),
+          JSON.stringify(input.aliases ?? []),
+          input.strategy ?? 'channel-then-expiry',
+          Number(input.stickyTtlSec ?? 1800),
+          Number(input.queueTimeoutMs ?? 3000),
+          input.enabled === false ? 0 : 1,
+          JSON.stringify(sortedTargets),
+          now,
+          id
+        );
+      return this.getById(id)!;
+    }
 
     this.db
       .prepare(

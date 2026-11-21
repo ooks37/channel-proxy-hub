@@ -182,6 +182,12 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
         if (code1 === 1001 || status1.status === 401) {
           return { success: false, message: '服务端已作废该 JWT (code=1001)，请先刷新令牌或重新登录' };
         }
+        if (status1.status < 200 || status1.status >= 300 || (status1.data?.code !== undefined && code1 !== 0)) {
+          return {
+            success: false,
+            message: `签到状态探测失败 (HTTP ${status1.status}, code=${code1})，为防风控已中止领取`,
+          };
+        }
         const already1 = Boolean(status1.data?.data?.checked_in || status1.data?.data?.did_checked_in);
         if (already1) {
           return { success: true, alreadyCompleted: true, message: 'Trae SOLO 今日已签到' };

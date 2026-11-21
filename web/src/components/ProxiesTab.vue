@@ -59,8 +59,13 @@ async function testProxy(px: any) {
 
 async function delProxy(px: any) {
   if (!confirm(`删除代理 ${px.label}？（注意：已绑定此代理的账号会触发 Fail-Closed 熔断，不会泄露本机 IP）`)) return;
-  await apiFetch(`/api/channels/${props.channelMeta.id}/proxies/${px.id}`, { method: 'DELETE' });
-  emit('refresh');
+  try {
+    await apiFetch(`/api/channels/${props.channelMeta.id}/proxies/${px.id}`, { method: 'DELETE' });
+    emit('notify', '代理节点已删除');
+    emit('refresh');
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
 }
 </script>
 
