@@ -1,0 +1,23 @@
+import type { ChannelId, ChannelPod } from '../types/channel.js';
+import type { AccountTransport } from '../core/egress/account-transport.js';
+import { createWorkBuddyCnChannel } from './workbuddy-cn/index.js';
+import { createWorkBuddyIntlChannel } from './workbuddy-intl/index.js';
+import { createZCodeCnChannel } from './zcode-cn/index.js';
+import { createZCodeIntlChannel } from './zcode-intl/index.js';
+import { createRaccoonChannel } from './raccoon/index.js';
+import { createTraeChannel } from './trae/index.js';
+import { createModelScopeCnChannel } from './modelscope-cn/index.js';
+import { createModelScopeIntlChannel } from './modelscope-intl/index.js';
+
+export function createChannelRegistry(transport: AccountTransport): Record<ChannelId, ChannelPod> {
+  return {
+    'workbuddy-cn': createWorkBuddyCnChannel(transport),
+    'workbuddy-intl': createWorkBuddyIntlChannel(transport),
+    'zcode-cn': createZCodeCnChannel(transport),
+    'zcode-intl': createZCodeIntlChannel(transport),
+    raccoon: createRaccoonChannel(transport),
+    trae: createTraeChannel(transport),
+    'modelscope-cn': createModelScopeCnChannel(transport),
+    'modelscope-intl': createModelScopeIntlChannel(transport),
+  };
+}

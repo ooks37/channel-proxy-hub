@@ -1,0 +1,147 @@
+import crypto from 'node:crypto';
+import type { AccountRecord } from '../../types/channel.js';
+import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+
+export const DEFAULT_SYSTEM_PROMPT = '你是一个得力助手';
+export const NEUTRAL_SYSTEM_PROMPT = 'You are a helpful assistant.';
+
+export interface WorkBuddyNormalizeResult {
+  body: Record<string, unknown>;
+  report: string;
+}
+
+export function normalizeWorkBuddyOutbound(
+  rawBody: Record<string, unknown>,
+  account: Pick<AccountRecord, 'id' | 'credentials'>,
+  degraded = false
+): WorkBuddyNormalizeResult {
+  const next: Record<string, unknown> = { ...rawBody };
+  const notes: string[] = [];
+
+  // 1. History tool pairing & orphan cleanup
+  if (Array.isArray(next.messages)) {
+    const sanitized = sanitizeToolHistory(next.messages);
+    next.messages = sanitized.messages;
+    if (sanitized.repairedCount > 0) {
+      notes.push(`tool 历史修复 ${sanitized.repairedCount} 处`);
+    }
+  }
+
+  // 2. Normalize developer -> system (prevent HTTP 400 code=11128)
+  let rolesNormalized = 0;
+  if (Array.isArray(next.messages)) {
+    next.messages = (next.messages as Record<string, unknown>[]).map((msg) => {
+      const role = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
+      if (role === 'developer') {
+        rolesNormalized++;
+        return { ...msg, role: 'system' };
+      }
+      return { ...msg };
+    });
+  }
+  if (rolesNormalized > 0) {
+    notes.push(`developer→system ${rolesNormalized} 条`);
+  }
+
+  // 3. Ensure leading system message (and apply neutral system prompt on WAF degraded retry)
+  if (Array.isArray(next.messages)) {
+    const msgs = next.messages as Record<string, unknown>[];
+    if (msgs.length === 0 || msgs[0].role !== 'system') {
+      msgs.unshift({ role: 'system', content: DEFAULT_SYSTEM_PROMPT });
+    }
+    if (degraded) {
+      for (const m of msgs) {
+        if (m.role === 'system') {
+          m.content = NEUTRAL_SYSTEM_PROMPT;
+        }
+      }
+      notes.push('WAF 降级：system 已换中性副本');
+    }
+  }
+
+  // 4. Normalize tool_choice object -> string (prevent Go struct unmarshal 400 code=11101)
+  if (next.tool_choice !== undefined) {
+    const tc = next.tool_choice;
+    if (tc === 'none' || (typeof tc === 'object' && tc !== null && (tc as any).type === 'none')) {
+      delete next.tool_choice;
+      delete next.tools;
+      delete next.functions;
+      notes.push('tool_choice=none 已同步移除 tools');
+    } else if (typeof tc === 'object' && tc !== null) {
+      const obj = tc as Record<string, unknown>;
+      if (obj.type === 'auto' || obj.type === 'required') {
+        next.tool_choice = obj.type;
+        notes.push('tool_choice 归一为字符串');
+      } else if (
+        obj.type === 'function' &&
+        typeof obj.function === 'object' &&
+        obj.function !== null &&
+        typeof (obj.function as any).name === 'string'
+      ) {
+        next.tool_choice = (obj.function as any).name;
+        notes.push('tool_choice 归一为函数名字符串');
+      }
+    }
+  }
+
+  // 5. Wrap string image_url into { url: ... } object form
+  let imageWrapped = 0;
+  if (Array.isArray(next.messages)) {
+    for (const msg of next.messages as Record<string, unknown>[]) {
+      if (Array.isArray(msg.content)) {
+        msg.content = (msg.content as unknown[]).map((part) => {
+          if (
+            part &&
+            typeof part === 'object' &&
+            (part as any).type === 'image_url' &&
+            typeof (part as any).image_url === 'string'
+          ) {
+            imageWrapped++;
+            return { ...(part as any), image_url: { url: (part as any).image_url } };
+          }
+          return part;
+        });
+      }
+    }
+  }
+  if (imageWrapped > 0) {
+    notes.push(`image_url 补对象形态 ${imageWrapped} 处`);
+  }
+
+  // 6. Translate max_completion_tokens -> max_tokens
+  if (next.max_completion_tokens !== undefined) {
+    if (next.max_tokens === undefined) {
+      next.max_tokens = next.max_completion_tokens;
+    }
+    delete next.max_completion_tokens;
+    notes.push('max_completion_tokens→max_tokens');
+  }
+
+  // 7. Ensure stream_options.include_usage when streaming
+  if (next.stream === true) {
+    const existingOpt =
+      next.stream_options && typeof next.stream_options === 'object'
+        ? (next.stream_options as Record<string, unknown>)
+        : {};
+    next.stream_options = { ...existingOpt, include_usage: true };
+  }
+
+  // 8. Inject account-UID isolated prompt_cache_key
+  const uid = String(account.credentials?.uid || account.credentials?.userId || '').trim();
+  const baseKey =
+    typeof next.prompt_cache_key === 'string' && next.prompt_cache_key.trim()
+      ? next.prompt_cache_key.trim()
+      : crypto
+          .createHash('sha256')
+          .update(String(next.model || 'wb') + JSON.stringify((next.messages as any[])?.[0] ?? ''))
+          .digest('hex')
+          .slice(0, 16);
+  if (uid) {
+    next.prompt_cache_key = `${uid}:${baseKey}`;
+  } else {
+    next.prompt_cache_key = baseKey;
+    notes.push('警告：缓存键缺少账号 UID 隔离段');
+  }
+
+  return { body: next, report: notes.join('；') };
+}
