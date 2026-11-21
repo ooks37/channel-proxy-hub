@@ -65,20 +65,29 @@ export function createModelScopeChannel(
     prepareChatRequest(account, req) {
       const token = String(account.credentials.accessToken || account.credentials.apiKey || '').trim();
       const base = String(account.credentials.endpoint || site.inferenceBase).replace(/\/+$/, '');
-      const pathSuffix = req.protocol === 'images' ? '/images/generations' : '/chat/completions';
+      const pathSuffix =
+        req.protocol === 'images'
+          ? '/images/generations'
+          : req.protocol === 'images-edits'
+          ? '/images/edits'
+          : '/chat/completions';
+      const isImg = req.protocol === 'images' || req.protocol === 'images-edits';
       return {
         url: `${base}${pathSuffix}`,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Accept: req.stream ? 'text/event-stream' : 'application/json',
+          Accept: !isImg && req.stream ? 'text/event-stream' : 'application/json',
           Authorization: `Bearer ${token}`,
           'User-Agent': 'OpenAI/JS 4.77.0 ModelScope-SDK/1.23.0',
           Origin: site.webOrigin,
           Referer: `${site.webOrigin}/`,
         },
-        body: { ...req.body, model: req.upstreamModel, stream: req.protocol === 'images' ? false : req.stream },
+        body: isImg
+          ? { ...req.body, model: req.upstreamModel }
+          : { ...req.body, model: req.upstreamModel, stream: req.stream },
         disguiseReport: `${site.name} SDK 原生伪装 (${site.badge})`,
+        upstreamProtocol: 'openai-chat',
       };
     },
 

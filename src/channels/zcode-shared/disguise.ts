@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { AccountRecord } from '../../types/channel.js';
 import { ensureAccountFingerprint } from '../../core/disguise/fingerprint-store.js';
+import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
 
 export const ZCODE_APP_VERSION = '3.14.0';
 export const ZCODE_CLIENT_PLATFORM = 'win32-x64';
@@ -128,7 +129,22 @@ export function buildZCodeStartPlanRequest(
   region: 'cn' | 'intl'
 ): { headers: Record<string, string>; payload: Record<string, unknown> } {
   const fp = ensureAccountFingerprint(account);
-  const model = String(rawBody.model || 'glm-5.1');
+  // Normalize OpenAI-shaped chat payloads (tool_calls, role=tool, OpenAI function tools, image_url) into Anthropic format
+  const rawMsgs = Array.isArray(rawBody.messages) ? (rawBody.messages as Record<string, unknown>[]) : [];
+  const rawTools = Array.isArray(rawBody.tools) ? (rawBody.tools as Record<string, unknown>[]) : [];
+  const looksOpenAi =
+    rawMsgs.some(
+      (m) =>
+        m.role === 'tool' ||
+        m.role === 'developer' ||
+        Array.isArray(m.tool_calls) ||
+        (Array.isArray(m.content) && m.content.some((p: any) => p?.type === 'image_url'))
+    ) ||
+    rawTools.some((t) => t.type === 'function' && t.function && typeof t.function === 'object') ||
+    rawBody.reasoning_effort !== undefined;
+  const normalizedBody = looksOpenAi ? openAiChatToAnthropicBody(rawBody) : rawBody;
+
+  const model = String(normalizedBody.model || 'glm-5.1');
   const providerId = ZCODE_REGIONS[region].providerModelId;
   const todayStr = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
 
@@ -160,10 +176,10 @@ export function buildZCodeStartPlanRequest(
   ];
 
   // Append top-level Anthropic system prompt if provided
-  if (typeof rawBody.system === 'string' && rawBody.system.trim()) {
-    systemBlocks.push({ type: 'text', text: rawBody.system });
-  } else if (Array.isArray(rawBody.system)) {
-    for (const blk of rawBody.system) {
+  if (typeof normalizedBody.system === 'string' && normalizedBody.system.trim()) {
+    systemBlocks.push({ type: 'text', text: normalizedBody.system });
+  } else if (Array.isArray(normalizedBody.system)) {
+    for (const blk of normalizedBody.system) {
       if (blk && typeof blk === 'object') {
         systemBlocks.push(blk as Record<string, unknown>);
       } else if (typeof blk === 'string') {
@@ -173,7 +189,9 @@ export function buildZCodeStartPlanRequest(
   }
 
   // Extract any user system messages & wrap first user message with <system-reminder>
-  const inputMessages = Array.isArray(rawBody.messages) ? (rawBody.messages as Record<string, unknown>[]) : [];
+  const inputMessages = Array.isArray(normalizedBody.messages)
+    ? (normalizedBody.messages as Record<string, unknown>[])
+    : [];
   const anthropicMessages: Record<string, unknown>[] = [];
   let wrappedFirstUser = false;
 
@@ -207,8 +225,8 @@ export function buildZCodeStartPlanRequest(
 
   const payload: Record<string, unknown> = {
     model,
-    max_tokens: Number(rawBody.max_tokens ?? rawBody.max_completion_tokens ?? 8192),
-    stream: Boolean(rawBody.stream ?? true),
+    max_tokens: Number(normalizedBody.max_tokens ?? normalizedBody.max_completion_tokens ?? 8192),
+    stream: Boolean(normalizedBody.stream ?? true),
     system: systemBlocks,
     messages: anthropicMessages,
     metadata: {
@@ -217,8 +235,8 @@ export function buildZCodeStartPlanRequest(
   };
 
   for (const passthroughKey of ['tools', 'tool_choice', 'temperature', 'top_p', 'top_k', 'thinking', 'stop_sequences']) {
-    if (rawBody[passthroughKey] !== undefined) {
-      payload[passthroughKey] = rawBody[passthroughKey];
+    if (normalizedBody[passthroughKey] !== undefined) {
+      payload[passthroughKey] = normalizedBody[passthroughKey];
     }
   }
 

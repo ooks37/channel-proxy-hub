@@ -19,7 +19,7 @@ const revealedKeys = ref<Record<string, boolean>>({});
 const copiedId = ref('');
 
 // Dynamic client integration snippet selector (agent2api #4)
-const snippetClient = ref<'curl-openai' | 'curl-anthropic' | 'claude-code' | 'cursor' | 'python'>('curl-openai');
+const snippetClient = ref<'curl-openai' | 'curl-anthropic' | 'codex-responses' | 'claude-code' | 'cursor' | 'python'>('curl-openai');
 const snippetKeyId = ref('');
 const snippetModel = ref('deepseek-v4.1-flash');
 
@@ -85,6 +85,21 @@ const integrationSnippet = computed(() => {
     "stream": true,
     "messages": [{"role": "user", "content": "你好"}]
   }'`;
+  }
+  if (snippetClient.value === 'codex-responses') {
+    return `# OpenAI Codex CLI / Responses API (/v1/responses 全协议互转)
+curl -X POST "${gatewayUrl}/responses" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${key}" \\
+  -d '{
+    "model": "${model}",
+    "stream": true,
+    "input": "你好，介绍一下你自己"
+  }'
+
+# Codex CLI (~/.codex/config.toml):
+# base_url = "${gatewayUrl}"
+# env_key = "OPENAI_API_KEY"`;
   }
   if (snippetClient.value === 'claude-code') {
     return `# Claude Code 环境变量配置（OpenAI/Anthropic 统一走全局 /v1 路由）
@@ -491,6 +506,9 @@ onMounted(loadAll);
               </button>
               <button type="button" class="seg-btn" :class="{ active: snippetClient === 'curl-anthropic' }" @click="snippetClient = 'curl-anthropic'">
                 Anthropic /v1/messages
+              </button>
+              <button type="button" class="seg-btn" :class="{ active: snippetClient === 'codex-responses' }" @click="snippetClient = 'codex-responses'">
+                Codex /v1/responses
               </button>
               <button type="button" class="seg-btn" :class="{ active: snippetClient === 'claude-code' }" @click="snippetClient = 'claude-code'">
                 Claude Code

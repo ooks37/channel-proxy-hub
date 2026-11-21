@@ -65,9 +65,9 @@ export function createZCodeIntlChannel(transport: AccountTransport): ChannelPod 
 
     prepareChatRequest(account, req) {
       const plan = String(account.credentials.zcodePlan || account.credentials.zcode_plan || 'coding-plan');
-      if (plan === 'start-plan' || req.protocol === 'anthropic') {
+      if (plan === 'start-plan') {
         const { headers, payload } = buildZCodeStartPlanRequest(
-          { ...req.body, model: req.upstreamModel, stream: req.stream },
+          { ...req.body, model: req.upstreamModel, stream: true },
           account,
           'intl'
         );
@@ -76,7 +76,9 @@ export function createZCodeIntlChannel(transport: AccountTransport): ChannelPod 
           method: 'POST',
           headers,
           body: payload,
-          disguiseReport: 'ZCode Intl start-plan (zai-api 3-block system + device_mid)',
+          disguiseReport: 'ZCode Intl start-plan (zai-api Anthropic Messages + device_mid)',
+          upstreamProtocol: 'anthropic-messages',
+          forceUpstreamStream: true,
         };
       }
 

@@ -4,9 +4,11 @@ import {
   isChannelId,
   type ChannelId,
   type ChannelPod,
+  type ClientProtocol,
   type GatewayApiKeyRecord,
   type GlobalRouteTarget,
   type RequestAttemptTrace,
+  type UpstreamProtocol,
 } from '../types/channel.js';
 import type { AccountRepo } from '../db/repos/account-repo.js';
 import type { ProxyRepo } from '../db/repos/proxy-repo.js';
@@ -23,6 +25,22 @@ import {
 } from '../core/router/global-smart-router.js';
 import { SingleFlightRefreshMutex } from '../core/router/single-flight-refresh.js';
 import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js';
+import {
+  estimateAnthropicInputTokens,
+  normalizeInboundToCanonicalChat,
+} from '../core/protocol/canonical.js';
+import {
+  aggregateCanonicalStreamToJson,
+  formatCanonicalStreamForClient,
+  openGatedCanonicalStream,
+  parseUpstreamStreamToCanonical,
+  UpstreamStreamError,
+  withIdleStallGuard,
+} from '../core/protocol/stream-translator.js';
+import {
+  executeModelScopeAsyncImage,
+  UncertainImageChargeError,
+} from '../core/protocol/modelscope-images.js';
 
 export interface ProxyGatewayDeps {
   registry: Record<ChannelId, ChannelPod>;
@@ -45,6 +63,8 @@ interface AuthContext {
   keyLabel: string | null;
 }
 
+const STREAM_IDLE_STALL_MS = 60_000;
+
 function extractGatewayKey(req: FastifyRequest): string {
   const auth = String(req.headers.authorization || '').trim();
   if (auth.toLowerCase().startsWith('bearer ')) return auth.slice(7).trim();
@@ -54,7 +74,13 @@ function extractGatewayKey(req: FastifyRequest): string {
 }
 
 function extractSessionKey(req: FastifyRequest, body: Record<string, unknown>): string | undefined {
-  for (const h of ['x-session-id', 'x-conversation-id', 'x-client-session-id']) {
+  for (const h of [
+    'x-session-id',
+    'x-conversation-id',
+    'x-client-session-id',
+    'session_id',
+    'x-opencode-session',
+  ]) {
     const val = req.headers[h];
     if (typeof val === 'string' && val.trim()) return val.trim();
   }
@@ -82,43 +108,11 @@ function extractUsageTokens(data: any): { input: number; output: number; cached:
   return { input, output, cached };
 }
 
-class SseUsageAccumulator {
-  private lineBuf = '';
-  usage = { input: 0, output: 0, cached: 0 };
-
-  feed(chunk: string): void {
-    this.lineBuf += chunk;
-    const lines = this.lineBuf.split('\n');
-    this.lineBuf = lines.pop() ?? '';
-    for (const line of lines) {
-      this.processLine(line);
-    }
+function formatProtocolError(protocol: ClientProtocol, message: string, type = 'api_error') {
+  if (protocol === 'anthropic') {
+    return { type: 'error', error: { type, message } };
   }
-
-  flush(): void {
-    if (this.lineBuf.trim()) {
-      this.processLine(this.lineBuf);
-      this.lineBuf = '';
-    }
-  }
-
-  private processLine(line: string): void {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) return;
-    const jsonPart = trimmed.slice(5).trim();
-    if (!jsonPart || jsonPart === '[DONE]') return;
-    try {
-      const obj = JSON.parse(jsonPart);
-      const u = obj?.usage ? extractUsageTokens(obj) : obj?.message?.usage ? extractUsageTokens(obj.message) : null;
-      if (u) {
-        if (u.input > 0) this.usage.input = u.input;
-        if (u.output > 0) this.usage.output = u.output;
-        if (u.cached > 0) this.usage.cached = u.cached;
-      }
-    } catch {
-      // ignore non-JSON data line
-    }
-  }
+  return { error: { message, type } };
 }
 
 export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGatewayDeps): void {
@@ -142,7 +136,6 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     const envRequired = (process.env.GLOBAL_GATEWAY_KEY || '').trim();
     const settings = deps.globalSettingsRepo.get();
 
-    // 1. Check DB-managed multi-keys first (gives per-key attribution & channel/model scoping)
     if (got) {
       const matchedDbKey = deps.apiKeyRepo.findMatchingEnabledKey(got);
       if (matchedDbKey) {
@@ -153,7 +146,6 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       }
     }
 
-    // 2. Determine whether authentication is strictly required
     const strictRequired =
       Boolean(envRequired) ||
       settings.requireApiKey ||
@@ -190,7 +182,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     }
     const cfg = deps.configRepo.getOrCreate(channelId);
     if (!got || !timingSafeEqualStr(got, cfg.apiKey)) {
-      reply.code(401).send({ error: { message: `API Key 无效`, type: 'authentication_error' } });
+      reply.code(401).send({ error: { message: 'API Key 无效', type: 'authentication_error' } });
       return { ok: false, apiKey: null, keyLabel: null };
     }
     return { ok: true, apiKey: null, keyLabel: `channel:${channelId}` };
@@ -216,7 +208,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     pinnedAccountId?: string;
     ignoreModelGate?: boolean;
     isTest?: boolean;
-    protocol: 'openai' | 'anthropic' | 'images';
+    protocol: ClientProtocol;
     auth?: AuthContext;
   }): Promise<void> {
     const {
@@ -230,12 +222,17 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       protocol,
       auth,
     } = params;
-    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-    const requestedModel = String(body.model || '').trim();
+    const rawBody = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const requestedModel = String(rawBody.model || '').trim();
     if (!requestedModel) {
-      reply.code(400).send({ error: { message: '请求体缺少 model 字段', type: 'invalid_request_error' } });
+      reply.code(400).send(formatProtocolError(protocol, '请求体缺少 model 字段', 'invalid_request_error'));
       return;
     }
+
+    const isImageReq = protocol === 'images' || protocol === 'images-edits';
+    const canonicalBody = isImageReq
+      ? rawBody
+      : normalizeInboundToCanonicalChat(protocol, rawBody);
 
     // Enforce API Key model allowlist scope
     const apiKey = auth?.apiKey ?? null;
@@ -243,24 +240,30 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       const lower = requestedModel.toLowerCase();
       const allowed = apiKey.allowedModels.some((m) => m.toLowerCase() === lower);
       if (!allowed) {
-        reply.code(403).send({
-          error: {
-            message: `当前 API Key (${apiKey.name}) 未授权调用模型 "${requestedModel}"`,
-            type: 'permission_error',
-          },
-        });
+        reply
+          .code(403)
+          .send(
+            formatProtocolError(
+              protocol,
+              `当前 API Key (${apiKey.name}) 未授权调用模型 "${requestedModel}"`,
+              'permission_error'
+            )
+          );
         return;
       }
     }
     const allowedChannels =
       apiKey && apiKey.allowedChannels.length > 0 ? new Set<ChannelId>(apiKey.allowedChannels) : undefined;
     if (forcedChannelId && allowedChannels && !allowedChannels.has(forcedChannelId)) {
-      reply.code(403).send({
-        error: {
-          message: `当前 API Key (${apiKey?.name}) 未授权访问专区 "${forcedChannelId}"`,
-          type: 'permission_error',
-        },
-      });
+      reply
+        .code(403)
+        .send(
+          formatProtocolError(
+            protocol,
+            `当前 API Key (${apiKey?.name}) 未授权访问专区 "${forcedChannelId}"`,
+            'permission_error'
+          )
+        );
       return;
     }
 
@@ -268,23 +271,29 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     if (forcedChannelId) {
       const anyMatch = deps.modelRepo.findAnyByModelOrAlias(forcedChannelId, requestedModel);
       if (anyMatch && !anyMatch.enabled && !ignoreModelGate) {
-        reply.code(404).send({
-          error: { message: `模型 "${requestedModel}" 在专区 [${forcedChannelId}] 中已被禁用`, type: 'not_found_error' },
-        });
+        reply
+          .code(404)
+          .send(
+            formatProtocolError(
+              protocol,
+              `模型 "${requestedModel}" 在专区 [${forcedChannelId}] 中已被禁用`,
+              'not_found_error'
+            )
+          );
         return;
       }
       if (anyMatch) forcedUpstreamModel = anyMatch.upstreamId;
     }
 
     const globalSettings = deps.globalSettingsRepo.get();
-    const stream = protocol === 'images' ? false : Boolean(body.stream);
-    const sessionKey = extractSessionKey(req, body);
+    const clientWantsStream = isImageReq ? false : Boolean(rawBody.stream);
+    const sessionKey = extractSessionKey(req, rawBody);
     const excludedAccountIds = new Set<string>();
     const refreshedAccountIds = new Set<string>();
     const attemptsTrace: RequestAttemptTrace[] = [];
     const maxAttempts = pinnedAccountId ? 1 : 4;
     let lastErrorStatus = 502;
-    let lastErrorBody: unknown = { error: { message: '无可用上游账号' } };
+    let lastErrorBody: unknown = formatProtocolError(protocol, '无可用上游账号');
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       let lease: RouteLease;
@@ -298,8 +307,8 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             stickyTtlSec: globalSettings.defaultStickyTtlSec || cfg.sessionAffinityTtlSec,
             queueTimeoutMs: globalSettings.defaultQueueTimeoutMs,
             sessionKey,
-            messages: Array.isArray(body.messages) ? body.messages : undefined,
-            system: body.system,
+            messages: Array.isArray(canonicalBody.messages) ? canonicalBody.messages : undefined,
+            system: rawBody.system,
             excludeAccountIds: excludedAccountIds,
             queueTimeoutMsOverride: attempt > 0 ? 0 : undefined,
           });
@@ -307,8 +316,8 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           const fallbackTargets = buildFallbackTargetsForModel(requestedModel);
           lease = await deps.router.acquireRouteLease(requestedModel, {
             sessionKey,
-            messages: Array.isArray(body.messages) ? body.messages : undefined,
-            system: body.system,
+            messages: Array.isArray(canonicalBody.messages) ? canonicalBody.messages : undefined,
+            system: rawBody.system,
             excludeAccountIds: excludedAccountIds,
             allowedChannels,
             fallbackTargets,
@@ -322,11 +331,13 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
         }
       } catch (err: any) {
         if (err instanceof NoAvailableAccountError) {
-          reply.code(attempt > 0 ? lastErrorStatus : err.statusCode).send(
-            attempt > 0
-              ? lastErrorBody
-              : { error: { message: err.message, type: 'rate_limit_or_unavailable' } }
-          );
+          reply
+            .code(attempt > 0 ? lastErrorStatus : err.statusCode)
+            .send(
+              attempt > 0
+                ? lastErrorBody
+                : formatProtocolError(protocol, err.message, 'rate_limit_or_unavailable')
+            );
           return;
         }
         throw err;
@@ -342,12 +353,16 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       let leaseTransferredToStream = false;
       let releaseOutcome: { rateLimited?: boolean; cooldownMs?: number; breakSticky?: boolean } | undefined;
 
+      const abortController = new AbortController();
+      const onClientClose = () => abortController.abort();
+      req.raw.once('close', onClientClose);
+
       const buildPrepared = (degradedMode: boolean) =>
         pod.prepareChatRequest(lease.account, {
           model: requestedModel,
           upstreamModel: lease.upstreamModel,
-          body,
-          stream,
+          body: canonicalBody,
+          stream: clientWantsStream,
           protocol,
           degraded: degradedMode,
         });
@@ -366,13 +381,106 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
         return false;
       };
 
+      const exposeHeaders = (r: FastifyReply, attemptsCount: number) =>
+        r
+          .header('X-CPH-Channel', lease.channelId)
+          .header('X-CPH-Account', encodeURIComponent(lease.account.name))
+          .header('X-CPH-Proxy', encodeURIComponent(proxyLabel))
+          .header('X-CPH-Upstream-Model', lease.upstreamModel)
+          .header('X-CPH-Sticky', lease.stickyHit ? 'hit' : 'miss')
+          .header('X-CPH-Attempts', String(attemptsCount))
+          .header(
+            'Access-Control-Expose-Headers',
+            'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts'
+          );
+
       try {
         let prepared = buildPrepared(false);
+        const upstreamProto: UpstreamProtocol = prepared.upstreamProtocol ?? 'openai-chat';
 
-        if (stream) {
-          const abortController = new AbortController();
-          const onClientClose = () => abortController.abort();
-          req.raw.once('close', onClientClose);
+        // ── Path A: ModelScope Official Async Image Generation / Edit ──────────
+        if (isImageReq && (lease.channelId === 'modelscope-cn' || lease.channelId === 'modelscope-intl')) {
+          const base = prepared.url.replace(/\/images\/(generations|edits)$/, '');
+          const ep: '/images/generations' | '/images/edits' =
+            protocol === 'images-edits' ? '/images/edits' : '/images/generations';
+          const imgRes = await executeModelScopeAsyncImage({
+            transport: deps.transport,
+            account: lease.account,
+            baseUrl: base,
+            endpointPath: ep,
+            headers: prepared.headers,
+            body: prepared.body,
+            signal: abortController.signal,
+          });
+          const latencyMs = Date.now() - startMs;
+          attemptsTrace.push({
+            attempt: attempt + 1,
+            channelId: lease.channelId,
+            accountId: lease.account.id,
+            accountName: lease.account.name,
+            proxyLabel,
+            statusCode: imgRes.status,
+            latencyMs,
+            error: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
+            stickyHit: lease.stickyHit,
+          });
+          safeRecordRequest(
+            {
+              channelId: lease.channelId,
+              accountId: lease.account.id,
+              proxyId: lease.account.proxyId,
+              proxyLabel,
+              model: requestedModel,
+              upstreamModel: lease.upstreamModel,
+              routeSource,
+              statusCode: imgRes.status,
+              inputTokens: 0,
+              outputTokens: 0,
+              cachedTokens: 0,
+              latencyMs,
+              ttftMs: latencyMs,
+              apiKeyId: apiKey?.id ?? null,
+              apiKeyName: auth?.keyLabel ?? null,
+              isTest,
+              trace: [...attemptsTrace],
+              disguiseReport: `${prepared.disguiseReport} [Async Image Poll]`,
+              errorMsg: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
+            },
+            apiKey
+          );
+          if (imgRes.status >= 200 && imgRes.status < 300) {
+            exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
+            return;
+          }
+          // Non-uncertain submit error (e.g. 429/401) can rotate; 400 returns immediately
+          if (imgRes.status >= 400 && imgRes.status < 500 && imgRes.status !== 401 && imgRes.status !== 403 && imgRes.status !== 429) {
+            reply.code(imgRes.status).send(imgRes.data);
+            return;
+          }
+          excludedAccountIds.add(lease.account.id);
+          lastErrorStatus = imgRes.status;
+          lastErrorBody = imgRes.data;
+          releaseOutcome = { rateLimited: imgRes.status === 429, cooldownMs: 60_000, breakSticky: true };
+          continue;
+        }
+
+        // ── Path B: Unified Streaming / Translated / Stream-Aggregated Pipeline ─
+        const needsCrossProtocolTranslation =
+          !isImageReq &&
+          ((protocol === 'anthropic' && upstreamProto !== 'anthropic-messages') ||
+            (protocol === 'openai' && upstreamProto !== 'openai-chat') ||
+            protocol === 'responses');
+        const useStreamPipeline =
+          !isImageReq &&
+          (clientWantsStream || Boolean(prepared.forceUpstreamStream) || needsCrossProtocolTranslation);
+
+        if (useStreamPipeline) {
+          // Ensure upstream body requests stream:true when streaming pipeline is active
+          const streamPrepared = (p: ReturnType<typeof buildPrepared>) => ({
+            ...p,
+            body: { ...p.body, stream: true },
+          });
+          prepared = streamPrepared(prepared);
 
           let upstreamRes = await deps.transport.requestStream(lease.account, {
             method: prepared.method,
@@ -392,7 +500,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             const errKind = pod.classifyUpstreamError(upstreamRes.status, parsedErr);
 
             if (errKind === 'content_blocked') {
-              prepared = buildPrepared(true);
+              prepared = streamPrepared(buildPrepared(true));
               upstreamRes = await deps.transport.requestStream(lease.account, {
                 method: prepared.method,
                 url: prepared.url,
@@ -401,7 +509,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
                 signal: abortController.signal,
               });
             } else if (errKind === 'token_expired' && (await tryRefreshToken())) {
-              prepared = buildPrepared(false);
+              prepared = streamPrepared(buildPrepared(false));
               upstreamRes = await deps.transport.requestStream(lease.account, {
                 method: prepared.method,
                 url: prepared.url,
@@ -412,7 +520,6 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             }
 
             if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
-              req.raw.off('close', onClientClose);
               const errSnippet = String(upstreamRes.rawErrorText || '').slice(0, 300);
               attemptsTrace.push({
                 attempt: attempt + 1,
@@ -448,9 +555,22 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
                 },
                 apiKey
               );
+              // Do NOT blindly retry 4 accounts on fatal client 400/404/422 errors
+              if (
+                errKind === 'fatal' &&
+                upstreamRes.status >= 400 &&
+                upstreamRes.status < 500 &&
+                upstreamRes.status !== 408 &&
+                upstreamRes.status !== 429
+              ) {
+                reply
+                  .code(upstreamRes.status)
+                  .send(typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet));
+                return;
+              }
               excludedAccountIds.add(lease.account.id);
               lastErrorStatus = upstreamRes.status || 502;
-              lastErrorBody = parsedErr;
+              lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
               releaseOutcome = {
                 rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
                 cooldownMs: errKind === 'quota_limited' ? 60_000 : 30_000,
@@ -460,9 +580,75 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             }
           }
 
+          // Parse upstream wire SSE into canonical events + Idle Stall Guard + First-Chunk Gate!
+          const guardedChunks = withIdleStallGuard(upstreamRes.stream, STREAM_IDLE_STALL_MS, () =>
+            abortController.abort()
+          );
+          const canonicalEvents = parseUpstreamStreamToCanonical(upstreamProto, guardedChunks);
+          const gated = await openGatedCanonicalStream(canonicalEvents);
+          const ttftMs = Date.now() - startMs;
+
+          if (!clientWantsStream) {
+            // Non-streaming client: aggregate canonical stream cleanly into OpenAI / Anthropic / Responses JSON
+            const { payload, usage } = await aggregateCanonicalStreamToJson(
+              protocol,
+              gated.stream,
+              requestedModel
+            );
+            const latencyMs = Date.now() - startMs;
+            attemptsTrace.push({
+              attempt: attempt + 1,
+              channelId: lease.channelId,
+              accountId: lease.account.id,
+              accountName: lease.account.name,
+              proxyLabel,
+              statusCode: 200,
+              latencyMs,
+              stickyHit: lease.stickyHit,
+            });
+            safeRecordRequest(
+              {
+                channelId: lease.channelId,
+                accountId: lease.account.id,
+                proxyId: lease.account.proxyId,
+                proxyLabel,
+                model: requestedModel,
+                upstreamModel: lease.upstreamModel,
+                routeSource,
+                statusCode: 200,
+                inputTokens: usage.input,
+                outputTokens: usage.output,
+                cachedTokens: usage.cached,
+                latencyMs,
+                ttftMs,
+                apiKeyId: apiKey?.id ?? null,
+                apiKeyName: auth?.keyLabel ?? null,
+                isTest,
+                trace: [...attemptsTrace],
+                disguiseReport: prepared.disguiseReport,
+                errorMsg: null,
+              },
+              apiKey
+            );
+            exposeHeaders(reply.code(200), attemptsTrace.length).send(payload);
+            return;
+          }
+
+          // Streaming client: now that First-Chunk Gate passed, commit HTTP 200 SSE headers & stream translated frames
           leaseTransferredToStream = true;
-          await pipeStreamToReply({
-            stream: upstreamRes.stream,
+          const usageState = { input: 0, output: 0, cached: 0 };
+          const formattedOut = formatCanonicalStreamForClient(
+            protocol,
+            gated.stream,
+            requestedModel,
+            (u) => {
+              usageState.input = u.input;
+              usageState.output = u.output;
+              usageState.cached = u.cached;
+            }
+          );
+          await pipeFormattedStreamToReply({
+            stream: formattedOut,
             req,
             reply,
             abortController,
@@ -473,6 +659,8 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             routeSource,
             disguiseReport: prepared.disguiseReport,
             startMs,
+            ttftMs,
+            usageState,
             apiKey,
             keyLabel: auth?.keyLabel ?? null,
             isTest: Boolean(isTest),
@@ -481,12 +669,13 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           return;
         }
 
-        // Non-streaming JSON mode
+        // ── Path C: Direct Non-Streaming Same-Protocol JSON ──────────────────
         let res = await deps.transport.requestJson<any>(lease.account, {
           method: prepared.method,
           url: prepared.url,
           headers: prepared.headers,
           body: prepared.body,
+          signal: abortController.signal,
         });
 
         if (res.status < 200 || res.status >= 300) {
@@ -498,6 +687,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
               url: prepared.url,
               headers: prepared.headers,
               body: prepared.body,
+              signal: abortController.signal,
             });
           } else if (errKind === 'token_expired' && (await tryRefreshToken())) {
             prepared = buildPrepared(false);
@@ -506,6 +696,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
               url: prepared.url,
               headers: prepared.headers,
               body: prepared.body,
+              signal: abortController.signal,
             });
           }
 
@@ -545,9 +736,19 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
               },
               apiKey
             );
+            if (
+              errKind === 'fatal' &&
+              res.status >= 400 &&
+              res.status < 500 &&
+              res.status !== 408 &&
+              res.status !== 429
+            ) {
+              reply.code(res.status).send(res.data ?? formatProtocolError(protocol, errSnippet));
+              return;
+            }
             excludedAccountIds.add(lease.account.id);
             lastErrorStatus = res.status || 502;
-            lastErrorBody = res.data ?? { error: { message: res.rawText } };
+            lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
             releaseOutcome = {
               rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
               cooldownMs: errKind === 'quota_limited' ? 60_000 : 30_000,
@@ -559,6 +760,11 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
 
         const latencyMs = Date.now() - startMs;
         const usage = extractUsageTokens(res.data);
+        const outPayload =
+          res.data && typeof res.data === 'object' && !Array.isArray(res.data) && !isImageReq
+            ? { ...res.data, model: requestedModel }
+            : res.data ?? res.rawText;
+
         attemptsTrace.push({
           attempt: attempt + 1,
           channelId: lease.channelId,
@@ -593,26 +799,21 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           },
           apiKey
         );
-        reply
-          .code(res.status)
-          .header('X-CPH-Channel', lease.channelId)
-          .header('X-CPH-Account', encodeURIComponent(lease.account.name))
-          .header('X-CPH-Proxy', encodeURIComponent(proxyLabel))
-          .header('X-CPH-Upstream-Model', lease.upstreamModel)
-          .header('X-CPH-Sticky', lease.stickyHit ? 'hit' : 'miss')
-          .header('X-CPH-Attempts', String(attemptsTrace.length))
-          .header('Access-Control-Expose-Headers', 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts')
-          .send(res.data ?? res.rawText);
+        exposeHeaders(reply.code(res.status), attemptsTrace.length).send(outPayload);
         return;
       } catch (err: any) {
         const msg = err?.message || String(err);
+        const statusCode =
+          err instanceof UpstreamStreamError || err instanceof UncertainImageChargeError
+            ? err.statusCode
+            : 502;
         attemptsTrace.push({
           attempt: attempt + 1,
           channelId: lease.channelId,
           accountId: lease.account.id,
           accountName: lease.account.name,
           proxyLabel,
-          statusCode: 502,
+          statusCode,
           latencyMs: Date.now() - startMs,
           error: msg,
           stickyHit: lease.stickyHit,
@@ -626,7 +827,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             model: requestedModel,
             upstreamModel: lease.upstreamModel,
             routeSource,
-            statusCode: 502,
+            statusCode,
             inputTokens: 0,
             outputTokens: 0,
             cachedTokens: 0,
@@ -640,9 +841,14 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           },
           apiKey
         );
+        // Anti-double-charge guard: NEVER retry an uncertain image generation/edit task!
+        if (err instanceof UncertainImageChargeError) {
+          reply.code(502).send(formatProtocolError(protocol, msg));
+          return;
+        }
         excludedAccountIds.add(lease.account.id);
-        lastErrorStatus = 502;
-        lastErrorBody = { error: { message: msg || '上游或代理连接失败' } };
+        lastErrorStatus = statusCode;
+        lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
         releaseOutcome = {
           rateLimited: err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError',
           cooldownMs: 30_000,
@@ -650,6 +856,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
         };
       } finally {
         if (!leaseTransferredToStream) {
+          req.raw.off('close', onClientClose);
           deps.router.releaseLease(lease, releaseOutcome);
         }
       }
@@ -658,7 +865,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     reply.code(lastErrorStatus).send(lastErrorBody);
   }
 
-  async function pipeStreamToReply(ctx: {
+  async function pipeFormattedStreamToReply(ctx: {
     stream: AsyncIterable<string>;
     req: FastifyRequest;
     reply: FastifyReply;
@@ -670,6 +877,8 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     routeSource: 'channel' | 'global' | 'test';
     disguiseReport: string;
     startMs: number;
+    ttftMs: number;
+    usageState: { input: number; output: number; cached: number };
     apiKey: GatewayApiKeyRecord | null;
     keyLabel: string | null;
     isTest: boolean;
@@ -687,6 +896,8 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       routeSource,
       disguiseReport,
       startMs,
+      ttftMs,
+      usageState,
       apiKey,
       keyLabel,
       isTest,
@@ -715,20 +926,13 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     const onReplyClose = () => abortController.abort();
     reply.raw.once('close', onReplyClose);
 
-    const acc = new SseUsageAccumulator();
     let streamErr: string | null = null;
-    let ttftMs: number | null = null;
 
     try {
       for await (const chunk of stream) {
         if (reply.raw.destroyed || abortController.signal.aborted) break;
-        if (ttftMs === null && chunk.trim().length > 0) {
-          ttftMs = Date.now() - startMs;
-        }
         reply.raw.write(chunk);
-        acc.feed(chunk);
       }
-      acc.flush();
     } catch (err: any) {
       if (!abortController.signal.aborted) {
         streamErr = err?.message || String(err);
@@ -758,7 +962,6 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           stickyHit: lease.stickyHit,
         },
       ];
-      // ALWAYS release lease FIRST before recording stats so DB failure can NEVER leak inFlight
       deps.router.releaseLease(lease);
       safeRecordRequest(
         {
@@ -770,11 +973,11 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           upstreamModel: lease.upstreamModel,
           routeSource,
           statusCode: streamErr ? 502 : 200,
-          inputTokens: acc.usage.input,
-          outputTokens: acc.usage.output,
-          cachedTokens: acc.usage.cached,
+          inputTokens: usageState.input,
+          outputTokens: usageState.output,
+          cachedTokens: usageState.cached,
           latencyMs: totalLatency,
-          ttftMs: ttftMs ?? totalLatency,
+          ttftMs,
           apiKeyId: apiKey?.id ?? null,
           apiKeyName: keyLabel,
           isTest,
@@ -848,20 +1051,45 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'anthropic', auth });
   });
 
+  app.post('/v1/messages/count_tokens', async (req, reply) => {
+    const auth = authenticateGlobalGateway(req, reply);
+    if (!auth.ok) return;
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    return { input_tokens: estimateAnthropicInputTokens(body) };
+  });
+
+  app.post('/v1/responses', async (req, reply) => {
+    const auth = authenticateGlobalGateway(req, reply);
+    if (!auth.ok) return;
+    await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'responses', auth });
+  });
+
   app.post('/v1/images/generations', async (req, reply) => {
     const auth = authenticateGlobalGateway(req, reply);
     if (!auth.ok) return;
     await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'images', auth });
   });
 
+  app.post('/v1/images/edits', async (req, reply) => {
+    const auth = authenticateGlobalGateway(req, reply);
+    if (!auth.ok) return;
+    await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'images-edits', auth });
+  });
+
   // ── 2. Real-Pipeline Interactive Model Tester (Admin Console API) ───
-  // Goes through full production forwarding, disguise & bound proxy with isTest=true + optional account pin
   app.post('/api/test-model', async (req, reply) => {
     const body = (req.body as Record<string, any>) || {};
     const rawChannel = body.channelId ? String(body.channelId).trim() : '';
     const forcedChannelId = rawChannel && isChannelId(rawChannel) ? rawChannel : undefined;
     const pinnedAccountId = body.accountId ? String(body.accountId).trim() : undefined;
-    const protocol: 'openai' | 'anthropic' = body.protocol === 'anthropic' ? 'anthropic' : 'openai';
+    const protocol: ClientProtocol =
+      body.protocol === 'anthropic'
+        ? 'anthropic'
+        : body.protocol === 'responses'
+        ? 'responses'
+        : body.protocol === 'images'
+        ? 'images'
+        : 'openai';
 
     await dispatchRequest({
       req,
@@ -909,11 +1137,36 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'anthropic', auth });
   });
 
+  app.post('/:channelId/v1/messages/count_tokens', async (req, reply) => {
+    const cid = String((req.params as Record<string, string>).channelId || '');
+    if (!isChannelId(cid)) return reply.code(404).send({ error: `未知专区: ${cid}` });
+    const auth = enforceChannelKey(cid, req, reply);
+    if (!auth.ok) return;
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    return { input_tokens: estimateAnthropicInputTokens(body) };
+  });
+
+  app.post('/:channelId/v1/responses', async (req, reply) => {
+    const cid = String((req.params as Record<string, string>).channelId || '');
+    if (!isChannelId(cid)) return reply.code(404).send({ error: `未知专区: ${cid}` });
+    const auth = enforceChannelKey(cid, req, reply);
+    if (!auth.ok) return;
+    await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'responses', auth });
+  });
+
   app.post('/:channelId/v1/images/generations', async (req, reply) => {
     const cid = String((req.params as Record<string, string>).channelId || '');
     if (!isChannelId(cid)) return reply.code(404).send({ error: `未知专区: ${cid}` });
     const auth = enforceChannelKey(cid, req, reply);
     if (!auth.ok) return;
     await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'images', auth });
+  });
+
+  app.post('/:channelId/v1/images/edits', async (req, reply) => {
+    const cid = String((req.params as Record<string, string>).channelId || '');
+    if (!isChannelId(cid)) return reply.code(404).send({ error: `未知专区: ${cid}` });
+    const auth = enforceChannelKey(cid, req, reply);
+    if (!auth.ok) return;
+    await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'images-edits', auth });
   });
 }

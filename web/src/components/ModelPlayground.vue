@@ -45,7 +45,7 @@ watch(
   }
 );
 
-const protocol = ref<'openai' | 'anthropic'>('openai');
+const protocol = ref<'openai' | 'anthropic' | 'responses'>('openai');
 const useStream = ref(true);
 const pinnedAccountId = ref('');
 const showSystemPrompt = ref(false);
@@ -175,6 +175,16 @@ async function sendMessage(presetText?: string) {
     if (protocol.value === 'anthropic' && systemPrompt.value.trim()) {
       payload.system = systemPrompt.value.trim();
       payload.messages = historyMsgs.filter((m) => m.role !== 'system');
+    } else if (protocol.value === 'responses') {
+      if (systemPrompt.value.trim()) payload.instructions = systemPrompt.value.trim();
+      payload.input = historyMsgs
+        .filter((m) => m.role !== 'system')
+        .map((m) => ({
+          type: 'message',
+          role: m.role,
+          content: [{ type: m.role === 'assistant' ? 'output_text' : 'input_text', text: m.content }],
+        }));
+      delete payload.messages;
     }
 
     const res = await fetch('/api/test-model', {
@@ -250,10 +260,16 @@ async function sendMessage(presetText?: string) {
           try {
             const obj = JSON.parse(dataStr);
             const delta = obj?.choices?.[0]?.delta;
-            const reasoningDelta = delta?.reasoning_content ?? delta?.reasoning ?? obj?.delta?.thinking ?? '';
+            const reasoningDelta =
+              delta?.reasoning_content ??
+              delta?.reasoning ??
+              obj?.delta?.thinking ??
+              (obj?.type === 'response.reasoning_summary_text.delta' ? obj?.delta : '') ??
+              '';
             const textDelta =
               delta?.content ??
               obj?.delta?.text ??
+              (obj?.type === 'response.output_text.delta' ? obj?.delta : '') ??
               obj?.choices?.[0]?.message?.content ??
               '';
             if ((textDelta || reasoningDelta) && ttftMs === null) {
@@ -261,7 +277,7 @@ async function sendMessage(presetText?: string) {
             }
             if (reasoningDelta) assistantItem.reasoning = (assistantItem.reasoning || '') + String(reasoningDelta);
             if (textDelta) assistantItem.content += String(textDelta);
-            const u = obj?.usage || obj?.message?.usage;
+            const u = obj?.usage || obj?.message?.usage || obj?.response?.usage;
             if (u) {
               if (u.prompt_tokens || u.input_tokens) inputTokens = Number(u.prompt_tokens ?? u.input_tokens);
               if (u.completion_tokens || u.output_tokens) outputTokens = Number(u.completion_tokens ?? u.output_tokens);
@@ -282,6 +298,8 @@ async function sendMessage(presetText?: string) {
         const parsed = JSON.parse(text);
         assistantItem.content = String(
           parsed?.choices?.[0]?.message?.content ??
+            parsed?.output_text ??
+            parsed?.output?.find((o: any) => o.type === 'message')?.content?.[0]?.text ??
             parsed?.content?.find((b: any) => b.type === 'text')?.text ??
             parsed?.content?.[0]?.text ??
             text.slice(0, 800)
@@ -393,6 +411,15 @@ function onKeydown(e: KeyboardEvent) {
             @click="protocol = 'anthropic'"
           >
             Anthropic
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            style="padding: 2px 8px; font-size: 11px"
+            :class="{ active: protocol === 'responses' }"
+            @click="protocol = 'responses'"
+          >
+            Responses
           </button>
         </div>
 

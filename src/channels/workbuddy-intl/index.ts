@@ -49,17 +49,19 @@ export function createWorkBuddyIntlChannel(transport: AccountTransport): Channel
     prepareChatRequest(account, req) {
       const headers = buildWorkBuddyChatHeaders(account, 'intl');
       const { body, report } = normalizeWorkBuddyOutbound(
-        { ...req.body, model: req.upstreamModel, stream: req.stream },
+        { ...req.body, model: req.upstreamModel, stream: true },
         account,
         req.degraded
       );
       const base = String(account.credentials.endpoint || WB_INTL_ORIGIN).replace(/\/+$/, '');
       return {
-        url: `${base}/v1/chat/completions`,
+        url: `${base}/v2/chat/completions`,
         method: 'POST',
         headers,
         body,
         disguiseReport: report || 'WorkBuddy Intl 原生伪装',
+        upstreamProtocol: 'openai-chat',
+        forceUpstreamStream: true,
       };
     },
 

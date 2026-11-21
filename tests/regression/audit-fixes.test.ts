@@ -208,7 +208,14 @@ describe('Audit Regression Suite (Critical & Important Findings)', () => {
           rawText: '{}',
         })),
         requestJson: vi.fn(),
-        requestStream: vi.fn(),
+        requestStream: vi.fn(async () => {
+          async function* okStream() {
+            yield 'data: {"choices":[{"delta":{"content":"pong-ok"}}]}\n\n';
+            yield 'data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":10}}\n\n';
+            yield 'data: [DONE]\n\n';
+          }
+          return { status: 200, headers: { 'content-type': 'text/event-stream' }, stream: okStream() };
+        }),
         agentFactory: { evictAccount: vi.fn(), evictAll: vi.fn() },
       } as any,
     });
@@ -304,7 +311,14 @@ describe('Audit Regression Suite (Critical & Important Findings)', () => {
           },
           rawText: '{}',
         })),
-        requestStream: vi.fn(),
+        requestStream: vi.fn(async () => {
+          async function* okStream() {
+            yield 'data: {"choices":[{"delta":{"content":"pong-ok"}}]}\n\n';
+            yield 'data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":10}}\n\n';
+            yield 'data: [DONE]\n\n';
+          }
+          return { status: 200, headers: { 'content-type': 'text/event-stream' }, stream: okStream() };
+        }),
         requestWithExplicitProxy: vi.fn(),
         agentFactory: { evictAccount: vi.fn(), evictAll: vi.fn() },
       } as any,

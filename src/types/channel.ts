@@ -341,12 +341,16 @@ export interface ChannelMetadata {
   }>;
 }
 
+export type ClientProtocol = 'openai' | 'anthropic' | 'responses' | 'images' | 'images-edits';
+export type UpstreamProtocol = 'openai-chat' | 'anthropic-messages' | 'trae-native';
+
 export interface ChannelChatRequest {
   model: string;
   upstreamModel: string;
+  /** Canonical OpenAI-style body (already translated from Anthropic / Responses if needed) */
   body: Record<string, unknown>;
   stream: boolean;
-  protocol: 'openai' | 'anthropic' | 'images';
+  protocol: ClientProtocol;
   degraded?: boolean;
   clientHeaders?: Record<string, string>;
 }
@@ -357,6 +361,10 @@ export interface ChannelPreparedRequest {
   headers: Record<string, string>;
   body: Record<string, unknown>;
   disguiseReport: string;
+  /** Wire protocol spoken by the upstream endpoint (defaults to 'openai-chat') */
+  upstreamProtocol?: UpstreamProtocol;
+  /** When true, gateway ALWAYS streams upstream and aggregates for non-stream clients */
+  forceUpstreamStream?: boolean;
 }
 
 export interface ChannelActivityResult {

@@ -115,7 +115,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
     prepareChatRequest(account, req) {
       const headers = buildWorkBuddyChatHeaders(account, 'cn');
       const { body, report } = normalizeWorkBuddyOutbound(
-        { ...req.body, model: req.upstreamModel, stream: req.stream },
+        { ...req.body, model: req.upstreamModel, stream: true },
         account,
         req.degraded
       );
@@ -126,6 +126,8 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
         headers,
         body,
         disguiseReport: report || 'WorkBuddy/5.5.4 原生伪装',
+        upstreamProtocol: 'openai-chat',
+        forceUpstreamStream: true,
       };
     },
 
