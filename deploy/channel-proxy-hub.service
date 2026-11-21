@@ -1,0 +1,17 @@
+[Unit]
+Description=Channel Proxy Hub (8-Channel Isolated Node.js Reverse Proxy)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/channel-proxy-hub
+ExecStart=/usr/bin/node /opt/channel-proxy-hub/dist/index.js
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+Environment=HOST=0.0.0.0
+Environment=PORT=3070
+Environment=DB_PATH=/opt/channel-proxy-hub/data/hub.db
+
+[Install]
+WantedBy=multi-user.target

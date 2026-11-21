@@ -1,0 +1,454 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { CHANNEL_IDS, isChannelId, type ChannelId, type ChannelPod } from '../types/channel.js';
+import type { AccountRepo } from '../db/repos/account-repo.js';
+import type { ProxyRepo } from '../db/repos/proxy-repo.js';
+import type { ModelRepo } from '../db/repos/model-repo.js';
+import type { ConfigRepo } from '../db/repos/config-repo.js';
+import type { StatsRepo } from '../db/repos/stats-repo.js';
+import type { AccountTransport } from '../core/egress/account-transport.js';
+import type { ChannelScheduler } from '../core/scheduler/channel-scheduler.js';
+import type { RemoteLoginManager } from '../core/auth/remote-login-manager.js';
+import type { GlobalSmartRouter } from '../core/router/global-smart-router.js';
+import { importLegacyAccountsForChannel } from '../core/importer/legacy-importer.js';
+import { ensureAccountFingerprint } from '../core/disguise/fingerprint-store.js';
+
+export interface AdminChannelDeps {
+  registry: Record<ChannelId, ChannelPod>;
+  accountRepo: AccountRepo;
+  proxyRepo: ProxyRepo;
+  modelRepo: ModelRepo;
+  configRepo: ConfigRepo;
+  statsRepo: StatsRepo;
+  transport: AccountTransport;
+  scheduler: ChannelScheduler;
+  loginManager: RemoteLoginManager;
+  router: GlobalSmartRouter;
+}
+
+function assertChannelId(req: FastifyRequest, reply: FastifyReply): ChannelId | null {
+  const raw = String((req.params as Record<string, string>).channelId || '');
+  if (!isChannelId(raw)) {
+    reply.code(404).send({ error: `未知反代专区: ${raw}` });
+    return null;
+  }
+  return raw;
+}
+
+export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChannelDeps): void {
+  // Top-level list of the 8 isolated pods (pure navigation metadata + per-pod summary badges)
+  app.get('/api/channels', async () => {
+    const channels = CHANNEL_IDS.map((cid) => {
+      const pod = deps.registry[cid];
+      const accounts = deps.accountRepo.listByChannel(cid);
+      const proxies = deps.proxyRepo.listByChannel(cid);
+      const models = deps.modelRepo.listByChannel(cid);
+      const config = deps.configRepo.getOrCreate(cid, {
+        checkinCron: pod.meta.defaultCheckinCron,
+        claimCron: pod.meta.defaultClaimCron,
+        defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+      });
+      return {
+        meta: pod.meta,
+        stats: {
+          accountCount: accounts.length,
+          enabledAccountCount: accounts.filter((a) => a.enabled).length,
+          proxyCount: proxies.length,
+          modelCount: models.filter((m) => m.enabled).length,
+        },
+        config,
+      };
+    });
+    return { channels };
+  });
+
+  // Single channel overview + config
+  app.get('/api/channels/:channelId', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const pod = deps.registry[channelId];
+    const config = deps.configRepo.getOrCreate(channelId, {
+      checkinCron: pod.meta.defaultCheckinCron,
+      claimCron: pod.meta.defaultClaimCron,
+      defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+    });
+    return { meta: pod.meta, config };
+  });
+
+  app.patch('/api/channels/:channelId/config', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const body = (req.body as Record<string, any>) || {};
+    const config = deps.configRepo.update(channelId, {
+      apiKey: typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : undefined,
+      autoCheckinEnabled: typeof body.autoCheckinEnabled === 'boolean' ? body.autoCheckinEnabled : undefined,
+      checkinCron: typeof body.checkinCron === 'string' ? body.checkinCron.trim() : undefined,
+      autoClaimEnabled: typeof body.autoClaimEnabled === 'boolean' ? body.autoClaimEnabled : undefined,
+      claimCron: typeof body.claimCron === 'string' ? body.claimCron.trim() : undefined,
+      defaultMaxConcurrency: body.defaultMaxConcurrency != null ? Number(body.defaultMaxConcurrency) : undefined,
+      loadBalanceStrategy: body.loadBalanceStrategy,
+      sessionAffinityTtlSec: body.sessionAffinityTtlSec != null ? Number(body.sessionAffinityTtlSec) : undefined,
+    });
+    deps.scheduler.reloadChannel(channelId);
+    return { config };
+  });
+
+  // ── Accounts (strictly isolated by :channelId) ──────────────────────
+  app.get('/api/channels/:channelId/accounts', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const accounts = deps.accountRepo.listByChannel(channelId).map((acc) => ({
+      ...deps.accountRepo.toPublicAccount(acc),
+      inFlight: deps.router.getInFlightCount(acc.id),
+    }));
+    return { channelId, accounts };
+  });
+
+  app.post('/api/channels/:channelId/accounts', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const body = (req.body as Record<string, any>) || {};
+    const pod = deps.registry[channelId];
+    const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
+    const proxyId = proxyMode === 'bound' ? String(body.proxyId || '') || null : null;
+    if (proxyMode === 'bound' && (!proxyId || !deps.proxyRepo.getById(channelId, proxyId))) {
+      return reply.code(400).send({ error: '所选代理节点不存在于当前专区' });
+    }
+    const created = deps.accountRepo.create(channelId, {
+      name: String(body.name || `${pod.meta.shortName}-${Date.now().toString().slice(-4)}`),
+      enabled: body.enabled !== false,
+      proxyMode,
+      proxyId,
+      maxConcurrency: Number(body.maxConcurrency ?? pod.meta.defaultMaxConcurrency),
+      priority: Number(body.priority ?? 100),
+      remainCredits: body.remainCredits != null ? Number(body.remainCredits) : null,
+      nearestExpiryAt: body.nearestExpiryAt != null ? Number(body.nearestExpiryAt) : null,
+      credentials: (body.credentials && typeof body.credentials === 'object' ? body.credentials : {}) as Record<string, unknown>,
+      fingerprint: body.fingerprint && typeof body.fingerprint === 'object' ? body.fingerprint : {},
+    });
+    // Ensure persistent hardware fingerprint right on creation
+    const fp = ensureAccountFingerprint(created);
+    const updated = deps.accountRepo.update(channelId, created.id, { fingerprint: fp })!;
+    return { account: deps.accountRepo.toPublicAccount(updated) };
+  });
+
+  app.patch('/api/channels/:channelId/accounts/:accountId', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const accountId = String((req.params as Record<string, string>).accountId);
+    const body = (req.body as Record<string, any>) || {};
+    if (body.proxyMode === 'bound' && body.proxyId && !deps.proxyRepo.getById(channelId, String(body.proxyId))) {
+      return reply.code(400).send({ error: '绑定的代理节点不属于当前专区' });
+    }
+    const existing = deps.accountRepo.getById(channelId, accountId);
+    if (!existing) return reply.code(404).send({ error: '账号不存在' });
+
+    const nextCreds =
+      body.credentials && typeof body.credentials === 'object'
+        ? { ...existing.credentials, ...body.credentials }
+        : undefined;
+
+    const updated = deps.accountRepo.update(channelId, accountId, {
+      name: typeof body.name === 'string' ? body.name : undefined,
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+      proxyMode: body.proxyMode,
+      proxyId: body.proxyId !== undefined ? (body.proxyId || null) : undefined,
+      maxConcurrency: body.maxConcurrency != null ? Number(body.maxConcurrency) : undefined,
+      priority: body.priority != null ? Number(body.priority) : undefined,
+      remainCredits: body.remainCredits !== undefined ? (body.remainCredits === null ? null : Number(body.remainCredits)) : undefined,
+      nearestExpiryAt: body.nearestExpiryAt !== undefined ? (body.nearestExpiryAt === null ? null : Number(body.nearestExpiryAt)) : undefined,
+      credentials: nextCreds,
+    });
+    if (body.proxyMode !== undefined || body.proxyId !== undefined) {
+      deps.transport.agentFactory.evictAccount(accountId);
+    }
+    return { account: deps.accountRepo.toPublicAccount(updated!) };
+  });
+
+  app.delete('/api/channels/:channelId/accounts/:accountId', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const accountId = String((req.params as Record<string, string>).accountId);
+    deps.transport.agentFactory.evictAccount(accountId);
+    const deleted = deps.accountRepo.delete(channelId, accountId);
+    return { deleted };
+  });
+
+  app.post('/api/channels/:channelId/accounts/import-legacy', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const body = (req.body as Record<string, any>) || {};
+    const list = Array.isArray(body.accounts) ? body.accounts : Array.isArray(body) ? body : [];
+    const res = importLegacyAccountsForChannel(channelId, list, deps.accountRepo, deps.proxyRepo);
+    return {
+      channelId,
+      importedCount: res.importedCount,
+      skippedCount: res.skippedCount,
+      accounts: res.accounts.map((a) => deps.accountRepo.toPublicAccount(a)),
+    };
+  });
+
+  // ── Remote Headless Linux Login (Pre-Login Proxy Binding) ───────────
+  app.post('/api/channels/:channelId/login/start', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const body = (req.body as Record<string, any>) || {};
+    try {
+      const result = await deps.loginManager.start({
+        channelId,
+        mode: body.mode,
+        proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
+        proxyId: body.proxyId ? String(body.proxyId) : null,
+        accountName: body.accountName ? String(body.accountName) : undefined,
+        phone: body.phone ? String(body.phone) : undefined,
+        password: body.password ? String(body.password) : undefined,
+        smsCode: body.smsCode ? String(body.smsCode) : undefined,
+        accessToken: body.accessToken ? String(body.accessToken) : undefined,
+      });
+      return {
+        ...result,
+        account: result.account ? deps.accountRepo.toPublicAccount(result.account) : undefined,
+      };
+    } catch (err: any) {
+      return reply.code(400).send({ error: err?.message || '发起远程登录失败' });
+    }
+  });
+
+  app.post('/api/channels/:channelId/login/submit-callback', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const body = (req.body as Record<string, any>) || {};
+    try {
+      const res = await deps.loginManager.submitCallback(
+        channelId,
+        String(body.loginId || ''),
+        String(body.callbackUrl || '')
+      );
+      return {
+        session: res.session,
+        account: deps.accountRepo.toPublicAccount(res.account),
+      };
+    } catch (err: any) {
+      return reply.code(400).send({ error: err?.message || '提交回调换证失败' });
+    }
+  });
+
+  app.get('/api/channels/:channelId/login/status/:loginId', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const loginId = String((req.params as Record<string, string>).loginId);
+    const status = deps.loginManager.getStatus(loginId);
+    if (!status || status.channelId !== channelId) {
+      return reply.code(404).send({ error: '登录任务不存在' });
+    }
+    return { session: status };
+  });
+
+  app.post('/api/channels/:channelId/login/cancel/:loginId', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const loginId = String((req.params as Record<string, string>).loginId);
+    return { canceled: deps.loginManager.cancel(loginId) };
+  });
+
+  // ── Proxies (supports socks5h:// remote DNS, batch import, exit-IP test) ──
+  app.get('/api/channels/:channelId/proxies', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    return { channelId, proxies: deps.proxyRepo.listByChannel(channelId) };
+  });
+
+  app.post('/api/channels/:channelId/proxies', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const body = (req.body as Record<string, any>) || {};
+    try {
+      if (typeof body.batchText === 'string') {
+        const lines = body.batchText
+          .split(/\r?\n/)
+          .map((l: string) => l.trim())
+          .filter((l: string) => l && !l.startsWith('#'));
+        const created = lines.map((line: string, idx: number) => {
+          const [urlPart, labelPart] = line.split(/\s+/);
+          return deps.proxyRepo.create(channelId, {
+            url: urlPart,
+            label: labelPart || `节点-${idx + 1}`,
+          });
+        });
+        return { count: created.length, proxies: created };
+      }
+      const proxy = deps.proxyRepo.create(channelId, {
+        label: body.label,
+        url: String(body.url || ''),
+      });
+      return { proxy };
+    } catch (err: any) {
+      return reply.code(400).send({ error: err?.message || '添加代理失败' });
+    }
+  });
+
+  app.post('/api/channels/:channelId/proxies/:proxyId/test', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const proxyId = String((req.params as Record<string, string>).proxyId);
+    const proxy = deps.proxyRepo.getById(channelId, proxyId);
+    if (!proxy) return reply.code(404).send({ error: '代理不存在' });
+
+    const start = Date.now();
+    try {
+      const res = await deps.transport.requestWithExplicitProxy<Record<string, any>>('bound', proxy, {
+        method: 'GET',
+        url: 'https://api.ipify.org?format=json',
+        timeoutMs: 12_000,
+      });
+      const latencyMs = Date.now() - start;
+      const exitIp = String(res.data?.ip || '').trim() || null;
+      deps.proxyRepo.updateCheckResult(channelId, proxyId, {
+        exitIp,
+        exitRegion: proxy.protocol === 'socks5h' ? 'socks5h 远端DNS通过' : '连通正常',
+        latencyMs,
+      });
+      return { ok: true, exitIp, latencyMs, protocol: proxy.protocol };
+    } catch (err: any) {
+      return reply.code(502).send({ ok: false, error: err?.message || '代理连通性测试失败' });
+    }
+  });
+
+  app.delete('/api/channels/:channelId/proxies/:proxyId', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const proxyId = String((req.params as Record<string, string>).proxyId);
+    const deleted = deps.proxyRepo.delete(channelId, proxyId);
+    return { deleted };
+  });
+
+  // ── Channel-Exclusive Activities & Check-in ─────────────────────────
+  app.get('/api/channels/:channelId/activities', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const pod = deps.registry[channelId];
+    return {
+      channelId,
+      activities: pod.meta.activities,
+      recentLogs: deps.statsRepo.listActivityLogs(channelId, 50),
+    };
+  });
+
+  app.post('/api/channels/:channelId/activities/:activityId/run', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const activityId = String((req.params as Record<string, string>).activityId);
+    const body = (req.body as Record<string, any>) || {};
+    const accountId = body.accountId ? String(body.accountId) : null;
+    const params = body.params && typeof body.params === 'object' ? body.params : {};
+
+    if (!accountId) {
+      const results = await deps.scheduler.runBatchActivity(channelId, activityId, params);
+      return { channelId, activityId, batch: true, results };
+    }
+
+    const account = deps.accountRepo.getById(channelId, accountId);
+    if (!account) return reply.code(404).send({ error: '账号不存在于当前专区' });
+    const pod = deps.registry[channelId];
+    const actSpec = pod.meta.activities.find((a) => a.id === activityId);
+    const proxy = account.proxyMode === 'bound' && account.proxyId ? deps.proxyRepo.getById(channelId, account.proxyId) : null;
+
+    try {
+      const res = await pod.executeActivity(activityId, account, params);
+      if (res.quotaUpdate) {
+        deps.accountRepo.update(channelId, account.id, {
+          remainCredits: res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : account.remainCredits,
+          nearestExpiryAt: res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : account.nearestExpiryAt,
+          quotaDetail: {
+            remain: res.quotaUpdate.remain ?? account.quotaDetail?.remain ?? null,
+            remainKnown: res.quotaUpdate.remainKnown ?? account.quotaDetail?.remainKnown ?? false,
+            unlimited: res.quotaUpdate.unlimited ?? account.quotaDetail?.unlimited,
+            total: res.quotaUpdate.total ?? account.quotaDetail?.total ?? null,
+            used: res.quotaUpdate.used ?? account.quotaDetail?.used ?? null,
+            nearestExpiryAt: res.quotaUpdate.nearestExpiryAt ?? account.quotaDetail?.nearestExpiryAt ?? null,
+            expiringRemain: res.quotaUpdate.expiringRemain ?? account.quotaDetail?.expiringRemain ?? 0,
+            packages: res.quotaUpdate.packages ?? account.quotaDetail?.packages ?? [],
+            updatedAt: Date.now(),
+          },
+          lastError: res.success ? null : res.message,
+        });
+      }
+      deps.statsRepo.recordActivity({
+        channelId,
+        accountId: account.id,
+        accountName: account.name,
+        proxyId: account.proxyId,
+        proxyUrl: proxy?.url ?? null,
+        activityId,
+        activityName: actSpec?.name ?? activityId,
+        success: res.success,
+        alreadyCompleted: res.alreadyCompleted,
+        rewardSummary: res.rewardSummary ?? null,
+        message: res.message,
+        rawDetail: res.data ?? null,
+      });
+      return { channelId, activityId, accountId, result: res };
+    } catch (err: any) {
+      const message = err?.message || String(err);
+      deps.accountRepo.update(channelId, account.id, { lastError: message });
+      deps.statsRepo.recordActivity({
+        channelId,
+        accountId: account.id,
+        accountName: account.name,
+        proxyId: account.proxyId,
+        proxyUrl: proxy?.url ?? null,
+        activityId,
+        activityName: actSpec?.name ?? activityId,
+        success: false,
+        message,
+      });
+      return reply.code(502).send({ channelId, activityId, accountId, result: { success: false, message } });
+    }
+  });
+
+  // ── Channel Models ──────────────────────────────────────────────────
+  app.get('/api/channels/:channelId/models', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    return { channelId, models: deps.modelRepo.listByChannel(channelId) };
+  });
+
+  app.post('/api/channels/:channelId/models', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const body = (req.body as Record<string, any>) || {};
+    const model = deps.modelRepo.upsert(channelId, {
+      modelId: String(body.modelId || '').trim(),
+      upstreamId: String(body.upstreamId || body.modelId || '').trim(),
+      displayName: String(body.displayName || body.modelId || '').trim(),
+      aliases: Array.isArray(body.aliases) ? body.aliases.map(String) : [],
+      enabled: body.enabled !== false,
+      capabilities: body.capabilities && typeof body.capabilities === 'object' ? body.capabilities : {},
+    });
+    return { model };
+  });
+
+  app.delete('/api/channels/:channelId/models/:modelId', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const modelId = decodeURIComponent(String((req.params as Record<string, string>).modelId));
+    return { deleted: deps.modelRepo.delete(channelId, modelId) };
+  });
+
+  // ── Channel-Isolated Reports & Live Audit Logs ──────────────────────
+  app.get('/api/channels/:channelId/reports', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    return deps.statsRepo.getChannelReport(channelId);
+  });
+
+  app.get('/api/channels/:channelId/logs', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const limit = Number((req.query as Record<string, string>).limit || 100);
+    return {
+      channelId,
+      requestLogs: deps.statsRepo.listRequestLogs(channelId, limit),
+      activityLogs: deps.statsRepo.listActivityLogs(channelId, limit),
+    };
+  });
+}
