@@ -15,7 +15,7 @@ describe('Task 1: 8-Channel Storage Isolation & Repositories', () => {
     const routerRepo = new RouterRepo(db);
     const statsRepo = new StatsRepo(db);
 
-    const pCn = proxyRepo.create('workbuddy-cn', {
+    const pCn = proxyRepo.create({
       label: 'CN-Socks5h',
       url: 'socks5h://user:pass@127.0.0.1:1080',
     });
@@ -23,7 +23,11 @@ describe('Task 1: 8-Channel Storage Isolation & Repositories', () => {
     expect(pCn.host).toBe('127.0.0.1');
     expect(pCn.port).toBe(1080);
     expect(pCn.username).toBe('user');
-    expect(proxyRepo.listByChannel('workbuddy-intl')).toHaveLength(0);
+    // Shared global proxy pool deduplicates identical URLs and is visible to all 8 pods
+    const dup = proxyRepo.createOrReuse({ url: 'socks5h://user:pass@127.0.0.1:1080' });
+    expect(dup.reused).toBe(true);
+    expect(dup.proxy.id).toBe(pCn.id);
+    expect(proxyRepo.listAll()).toHaveLength(1);
 
     const accCn = accountRepo.create('workbuddy-cn', {
       name: 'wb-user-1',

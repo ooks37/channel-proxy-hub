@@ -38,10 +38,10 @@ function assertChannelId(req: FastifyRequest, reply: FastifyReply): ChannelId | 
 export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChannelDeps): void {
   // Top-level list of the 8 isolated pods (pure navigation metadata + per-pod summary badges)
   app.get('/api/channels', async () => {
+    const globalProxyCount = deps.proxyRepo.listAll().length;
     const channels = CHANNEL_IDS.map((cid) => {
       const pod = deps.registry[cid];
       const accounts = deps.accountRepo.listByChannel(cid);
-      const proxies = deps.proxyRepo.listByChannel(cid);
       const models = deps.modelRepo.listByChannel(cid);
       const config = deps.configRepo.getOrCreate(cid, {
         checkinCron: pod.meta.defaultCheckinCron,
@@ -53,13 +53,14 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
         stats: {
           accountCount: accounts.length,
           enabledAccountCount: accounts.filter((a) => a.enabled).length,
-          proxyCount: proxies.length,
+          boundProxyCount: accounts.filter((a) => a.proxyMode === 'bound').length,
+          proxyCount: globalProxyCount,
           modelCount: models.filter((m) => m.enabled).length,
         },
         config,
       };
     });
-    return { channels };
+    return { channels, globalProxyCount };
   });
 
   // Single channel overview + config
@@ -117,8 +118,8 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     const pod = deps.registry[channelId];
     const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
     const proxyId = proxyMode === 'bound' ? String(body.proxyId || '') || null : null;
-    if (proxyMode === 'bound' && (!proxyId || !deps.proxyRepo.getById(channelId, proxyId))) {
-      return reply.code(400).send({ error: '所选代理节点不存在于当前专区' });
+    if (proxyMode === 'bound' && (!proxyId || !deps.proxyRepo.getById(proxyId))) {
+      return reply.code(400).send({ error: '所选代理节点不存在于全局代理池' });
     }
     const created = deps.accountRepo.create(channelId, {
       name: String(body.name || `${pod.meta.shortName}-${Date.now().toString().slice(-4)}`),
@@ -143,8 +144,8 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     if (!channelId) return;
     const accountId = String((req.params as Record<string, string>).accountId);
     const body = (req.body as Record<string, any>) || {};
-    if (body.proxyMode === 'bound' && body.proxyId && !deps.proxyRepo.getById(channelId, String(body.proxyId))) {
-      return reply.code(400).send({ error: '绑定的代理节点不属于当前专区' });
+    if (body.proxyMode === 'bound' && body.proxyId && !deps.proxyRepo.getById(String(body.proxyId))) {
+      return reply.code(400).send({ error: '绑定的代理节点不存在于全局代理池' });
     }
     const existing = deps.accountRepo.getById(channelId, accountId);
     if (!existing) return reply.code(404).send({ error: '账号不存在' });
@@ -257,11 +258,11 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     return { canceled: deps.loginManager.cancel(loginId) };
   });
 
-  // ── Proxies (supports socks5h:// remote DNS, batch import, exit-IP test) ──
+  // ── Proxies (backward-compatible aliases delegating to unified Global Proxy Pool) ──
   app.get('/api/channels/:channelId/proxies', async (req, reply) => {
     const channelId = assertChannelId(req, reply);
     if (!channelId) return;
-    return { channelId, proxies: deps.proxyRepo.listByChannel(channelId) };
+    return { channelId, proxies: deps.proxyRepo.listAll() };
   });
 
   app.post('/api/channels/:channelId/proxies', async (req, reply) => {
@@ -276,18 +277,18 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
           .filter((l: string) => l && !l.startsWith('#'));
         const created = lines.map((line: string, idx: number) => {
           const [urlPart, labelPart] = line.split(/\s+/);
-          return deps.proxyRepo.create(channelId, {
-            url: urlPart,
-            label: labelPart || `节点-${idx + 1}`,
-          });
+          return deps.proxyRepo.createOrReuse(
+            { url: urlPart, label: labelPart || `节点-${idx + 1}` },
+            'global'
+          ).proxy;
         });
         return { count: created.length, proxies: created };
       }
-      const proxy = deps.proxyRepo.create(channelId, {
-        label: body.label,
-        url: String(body.url || ''),
-      });
-      return { proxy };
+      const res = deps.proxyRepo.createOrReuse(
+        { label: body.label, url: String(body.url || '') },
+        'global'
+      );
+      return { proxy: res.proxy, reused: res.reused };
     } catch (err: any) {
       return reply.code(400).send({ error: err?.message || '添加代理失败' });
     }
@@ -297,7 +298,7 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     const channelId = assertChannelId(req, reply);
     if (!channelId) return;
     const proxyId = String((req.params as Record<string, string>).proxyId);
-    const proxy = deps.proxyRepo.getById(channelId, proxyId);
+    const proxy = deps.proxyRepo.getById(proxyId);
     if (!proxy) return reply.code(404).send({ error: '代理不存在' });
 
     const start = Date.now();
@@ -309,7 +310,7 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
       });
       const latencyMs = Date.now() - start;
       const exitIp = String(res.data?.ip || '').trim() || null;
-      deps.proxyRepo.updateCheckResult(channelId, proxyId, {
+      deps.proxyRepo.updateCheckResult(proxyId, {
         exitIp,
         exitRegion: proxy.protocol === 'socks5h' ? 'socks5h 远端DNS通过' : '连通正常',
         latencyMs,
@@ -324,13 +325,14 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     const channelId = assertChannelId(req, reply);
     if (!channelId) return;
     const proxyId = String((req.params as Record<string, string>).proxyId);
-    // Evict pooled agents for any account bound to this deleted proxy so Fail-Closed engages immediately
-    for (const acc of deps.accountRepo.listByChannel(channelId)) {
-      if (acc.proxyId === proxyId) {
-        deps.transport.agentFactory.evictAccount(acc.id);
+    for (const cid of CHANNEL_IDS) {
+      for (const acc of deps.accountRepo.listByChannel(cid)) {
+        if (acc.proxyId === proxyId) {
+          deps.transport.agentFactory.evictAccount(acc.id);
+        }
       }
     }
-    const deleted = deps.proxyRepo.delete(channelId, proxyId);
+    const deleted = deps.proxyRepo.delete(proxyId);
     return { deleted };
   });
 
@@ -363,7 +365,7 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     if (!account) return reply.code(404).send({ error: '账号不存在于当前专区' });
     const pod = deps.registry[channelId];
     const actSpec = pod.meta.activities.find((a) => a.id === activityId);
-    const proxy = account.proxyMode === 'bound' && account.proxyId ? deps.proxyRepo.getById(channelId, account.proxyId) : null;
+    const proxy = account.proxyMode === 'bound' && account.proxyId ? deps.proxyRepo.getById(account.proxyId) : null;
 
     try {
       const res = await pod.executeActivity(activityId, account, params);

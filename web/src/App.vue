@@ -4,9 +4,12 @@ import { apiFetch } from './api/client';
 import { getChannelBrand } from './utils/clipboard';
 import Icon from './components/Icon.vue';
 import GlobalRouterView from './views/GlobalRouterView.vue';
+import GlobalProxiesView from './views/GlobalProxiesView.vue';
+import GlobalOverviewView from './views/GlobalOverviewView.vue';
 import ChannelPodView from './views/ChannelPodView.vue';
 
 const channels = ref<any[]>([]);
+const globalProxyCount = ref<number>(0);
 const activeView = ref<string>('workbuddy-cn');
 const mobileNavOpen = ref(false);
 const toastMsg = ref('');
@@ -63,6 +66,7 @@ async function logoutAdmin() {
 async function loadChannels() {
   const res = await apiFetch('/api/channels');
   channels.value = res.channels || [];
+  globalProxyCount.value = Number(res.globalProxyCount ?? 0);
 }
 
 function selectView(viewId: string) {
@@ -80,6 +84,8 @@ const totalEnabledAccounts = computed(() =>
 
 const currentViewTitle = computed(() => {
   if (activeView.value === 'global-router') return '全局智能路由';
+  if (activeView.value === 'global-proxies') return '全局代理池';
+  if (activeView.value === 'global-overview') return '全局总览与工具';
   return currentChannel.value?.meta?.name || 'Channel Proxy Hub';
 });
 
@@ -127,7 +133,6 @@ onUnmounted(() => {
   </div>
 
   <div v-else class="app-shell">
-    <!-- Mobile top header -->
     <header class="mobile-topbar">
       <button class="btn icon-only" aria-label="打开导航" @click="mobileNavOpen = true">
         <Icon name="menu" :size="16" />
@@ -165,7 +170,8 @@ onUnmounted(() => {
       </div>
 
       <div class="sidebar-scroll">
-        <div class="nav-group-label">统一消费调度</div>
+        <div class="nav-group-label">全局中枢 · 公共资源</div>
+
         <button
           type="button"
           class="nav-item"
@@ -186,6 +192,51 @@ onUnmounted(() => {
             </div>
           </div>
           <span class="nav-count accent mono">/v1</span>
+        </button>
+
+        <button
+          type="button"
+          class="nav-item"
+          :class="{ active: activeView === 'global-proxies' }"
+          :style="{ '--item-accent': '#047857' }"
+          @click="selectView('global-proxies')"
+        >
+          <div class="nav-left">
+            <div
+              class="ch-badge"
+              style="background: #d1fae5; color: #047857; border-color: #a7f3d0"
+            >
+              <Icon name="shield" :size="14" />
+            </div>
+            <div class="nav-meta">
+              <div class="nav-name">全局代理池</div>
+              <span class="nav-sub">socks5h · 8 舱统一调用</span>
+            </div>
+          </div>
+          <span class="nav-count" :class="{ live: globalProxyCount > 0 }">
+            {{ globalProxyCount }}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          class="nav-item"
+          :class="{ active: activeView === 'global-overview' }"
+          :style="{ '--item-accent': '#6D28D9' }"
+          @click="selectView('global-overview')"
+        >
+          <div class="nav-left">
+            <div
+              class="ch-badge"
+              style="background: #ede9fe; color: #6d28d9; border-color: #ddd6fe"
+            >
+              <Icon name="chart" :size="14" />
+            </div>
+            <div class="nav-meta">
+              <div class="nav-name">全局总览与导入</div>
+              <span class="nav-sub">全站报表 · 密钥 · 一键导入</span>
+            </div>
+          </div>
         </button>
 
         <div class="nav-group-label">
@@ -221,7 +272,7 @@ onUnmounted(() => {
           <span
             class="nav-count"
             :class="{ live: ch.stats.enabledAccountCount > 0 }"
-            :title="`启用账号 ${ch.stats.enabledAccountCount} / 代理节点 ${ch.stats.proxyCount}`"
+            :title="`启用账号 ${ch.stats.enabledAccountCount} 个`"
           >
             {{ ch.stats.enabledAccountCount }}
           </span>
@@ -245,6 +296,18 @@ onUnmounted(() => {
         :channels="channels"
         @notify="notify"
       />
+      <GlobalProxiesView
+        v-else-if="activeView === 'global-proxies'"
+        @notify="notify"
+        @refresh-sidebar="loadChannels"
+        @open-channel="selectView"
+      />
+      <GlobalOverviewView
+        v-else-if="activeView === 'global-overview'"
+        @notify="notify"
+        @refresh-sidebar="loadChannels"
+        @open-channel="selectView"
+      />
       <ChannelPodView
         v-else-if="currentChannel"
         :key="currentChannel.meta.id"
@@ -252,6 +315,8 @@ onUnmounted(() => {
         :initial-config="currentChannel.config"
         @notify="notify"
         @refresh-sidebar="loadChannels"
+        @open-global-proxies="selectView('global-proxies')"
+        @open-global-import="selectView('global-overview')"
       />
     </main>
 

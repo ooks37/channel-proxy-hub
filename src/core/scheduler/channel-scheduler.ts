@@ -71,7 +71,7 @@ export class ChannelScheduler {
     const results: Array<{ accountId: string; accountName: string; success: boolean; message: string; rewardSummary?: string }> = [];
 
     for (const acc of accounts) {
-      const proxy = acc.proxyMode === 'bound' && acc.proxyId ? this.proxyRepo.getById(channelId, acc.proxyId) : null;
+      const proxy = acc.proxyMode === 'bound' && acc.proxyId ? this.proxyRepo.getById(acc.proxyId) : null;
       try {
         const res = await pod.executeActivity(activityId, acc, params);
         if (res.quotaUpdate) {

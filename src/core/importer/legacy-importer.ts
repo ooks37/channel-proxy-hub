@@ -2,7 +2,7 @@ import type { AccountRecord, ChannelId } from '../../types/channel.js';
 import type { AccountRepo } from '../../db/repos/account-repo.js';
 import type { ProxyRepo } from '../../db/repos/proxy-repo.js';
 
-function classifyLegacyAccountChannel(raw: Record<string, any>): ChannelId | null {
+export function classifyLegacyAccountChannel(raw: Record<string, any>): ChannelId | null {
   const provider = String(raw.provider || raw.type || '').trim().toLowerCase();
   const endpoint = String(raw.endpoint || raw.baseUrl || raw.base_url || '').trim().toLowerCase();
   const domain = String(raw.domain || '').trim().toLowerCase();
@@ -38,6 +38,78 @@ function classifyLegacyAccountChannel(raw: Record<string, any>): ChannelId | nul
   return null;
 }
 
+function importSingleRecord(
+  targetChannel: ChannelId,
+  raw: Record<string, any>,
+  index: number,
+  accountRepo: AccountRepo,
+  proxyRepo: ProxyRepo
+): { account?: AccountRecord; proxyCreated?: boolean; error?: string } {
+  let proxyMode: 'bound' | 'direct' = 'direct';
+  let proxyId: string | null = null;
+  let proxyCreated = false;
+
+  if (raw.proxy !== undefined && raw.proxy !== null && raw.proxy !== '') {
+    const rawProxy = typeof raw.proxy === 'string' ? raw.proxy.trim() : '';
+    if (!rawProxy) {
+      return { error: `账号 [${raw.name || '?'}] 的 proxy 字段格式非字符串，为防真实 IP 泄漏已拒绝导入` };
+    }
+    try {
+      const res = proxyRepo.createOrReuse({ url: rawProxy }, 'global');
+      proxyId = res.proxy.id;
+      proxyMode = 'bound';
+      proxyCreated = !res.reused;
+    } catch (err: any) {
+      // Fail-Closed: NEVER silently downgrade an account with a broken proxy to direct!
+      return { error: `账号 [${raw.name || '?'}] 代理无效 (${err?.message || rawProxy})，为防直连漏 IP 已跳过` };
+    }
+  }
+
+  const credentials: Record<string, unknown> = {};
+  for (const k of [
+    'accessToken',
+    'access_token',
+    'refreshToken',
+    'refresh_token',
+    'apiKey',
+    'jwt',
+    'uid',
+    'userId',
+    'domain',
+    'enterpriseId',
+    'endpoint',
+    'zcodePlan',
+    'zcode_plan',
+    'phone',
+    'machineId',
+    'deviceId',
+  ]) {
+    if (raw[k] !== undefined && raw[k] !== null && raw[k] !== '') {
+      credentials[k] = raw[k];
+    }
+  }
+  if (credentials.access_token && !credentials.accessToken) {
+    credentials.accessToken = credentials.access_token;
+  }
+  if (credentials.refresh_token && !credentials.refreshToken) {
+    credentials.refreshToken = credentials.refresh_token;
+  }
+
+  const acc = accountRepo.create(targetChannel, {
+    name: String(raw.name || raw.nickname || raw.email || `${targetChannel}-imported-${index + 1}`),
+    enabled: raw.enabled !== false,
+    proxyMode,
+    proxyId,
+    credentials,
+    fingerprint: {
+      deviceId: raw.deviceId || raw.device_id || undefined,
+      machineId: raw.machineId || raw.machine_id || undefined,
+      deviceMid: raw.device_mid || raw.deviceMid || undefined,
+    },
+  });
+  return { account: acc, proxyCreated };
+}
+
 export function importLegacyAccountsForChannel(
   channelId: ChannelId,
   rawAccounts: unknown[],
@@ -47,10 +119,6 @@ export function importLegacyAccountsForChannel(
   const imported: AccountRecord[] = [];
   const errors: string[] = [];
   let skippedCount = 0;
-  const existingProxies = new Map<string, string>();
-  for (const px of proxyRepo.listByChannel(channelId)) {
-    existingProxies.set(px.url, px.id);
-  }
 
   for (const item of rawAccounts) {
     if (!item || typeof item !== 'object') {
@@ -58,82 +126,70 @@ export function importLegacyAccountsForChannel(
       continue;
     }
     const raw = item as Record<string, any>;
-    const matchedChannel = classifyLegacyAccountChannel(raw);
-    if (matchedChannel !== channelId) {
+    if (classifyLegacyAccountChannel(raw) !== channelId) {
       skippedCount++;
       continue;
     }
-
-    let proxyMode: 'bound' | 'direct' = 'direct';
-    let proxyId: string | null = null;
-    if (raw.proxy !== undefined && raw.proxy !== null && raw.proxy !== '') {
-      const rawProxy = typeof raw.proxy === 'string' ? raw.proxy.trim() : '';
-      if (!rawProxy) {
-        errors.push(`账号 [${raw.name || '?'}] 的 proxy 字段格式非字符串，为防真实 IP 泄漏已拒绝导入`);
-        skippedCount++;
-        continue;
-      }
-      let existingId = existingProxies.get(rawProxy);
-      if (!existingId) {
-        try {
-          const created = proxyRepo.create(channelId, { url: rawProxy });
-          existingId = created.id;
-          existingProxies.set(created.url, created.id);
-        } catch (err: any) {
-          // Fail-Closed: NEVER silently downgrade an account with a broken proxy to direct!
-          errors.push(`账号 [${raw.name || '?'}] 代理无效 (${err?.message || rawProxy})，为防直连漏 IP 已跳过`);
-          skippedCount++;
-          continue;
-        }
-      }
-      proxyMode = 'bound';
-      proxyId = existingId;
+    const res = importSingleRecord(channelId, raw, imported.length, accountRepo, proxyRepo);
+    if (res.error || !res.account) {
+      if (res.error) errors.push(res.error);
+      skippedCount++;
+      continue;
     }
-
-    const credentials: Record<string, unknown> = {};
-    for (const k of [
-      'accessToken',
-      'access_token',
-      'refreshToken',
-      'refresh_token',
-      'apiKey',
-      'jwt',
-      'uid',
-      'userId',
-      'domain',
-      'enterpriseId',
-      'endpoint',
-      'zcodePlan',
-      'zcode_plan',
-      'phone',
-      'machineId',
-      'deviceId',
-    ]) {
-      if (raw[k] !== undefined && raw[k] !== null && raw[k] !== '') {
-        credentials[k] = raw[k];
-      }
-    }
-    if (credentials.access_token && !credentials.accessToken) {
-      credentials.accessToken = credentials.access_token;
-    }
-    if (credentials.refresh_token && !credentials.refreshToken) {
-      credentials.refreshToken = credentials.refresh_token;
-    }
-
-    const acc = accountRepo.create(channelId, {
-      name: String(raw.name || raw.nickname || raw.email || `${channelId}-imported-${imported.length + 1}`),
-      enabled: raw.enabled !== false,
-      proxyMode,
-      proxyId,
-      credentials,
-      fingerprint: {
-        deviceId: raw.deviceId || raw.device_id || undefined,
-        machineId: raw.machineId || raw.machine_id || undefined,
-        deviceMid: raw.device_mid || raw.deviceMid || undefined,
-      },
-    });
-    imported.push(acc);
+    imported.push(res.account);
   }
 
   return { importedCount: imported.length, skippedCount, errors, accounts: imported };
+}
+
+/** One-click auto-dispatch import: classifies every account into its exact isolated pod AND deduplicates proxies into Global Proxy Pool */
+export function importLegacyAccountsAutoDispatch(
+  rawAccounts: unknown[],
+  accountRepo: AccountRepo,
+  proxyRepo: ProxyRepo
+): {
+  importedCount: number;
+  skippedCount: number;
+  proxiesCreated: number;
+  byChannel: Record<string, number>;
+  errors: string[];
+  accounts: AccountRecord[];
+} {
+  const imported: AccountRecord[] = [];
+  const errors: string[] = [];
+  const byChannel: Record<string, number> = {};
+  let skippedCount = 0;
+  let proxiesCreated = 0;
+
+  for (const item of rawAccounts) {
+    if (!item || typeof item !== 'object') {
+      skippedCount++;
+      continue;
+    }
+    const raw = item as Record<string, any>;
+    const matched = classifyLegacyAccountChannel(raw);
+    if (!matched) {
+      errors.push(`账号 [${raw.name || '?'}] 无法识别所属反代渠道 (provider=${raw.provider || '空'})，已跳过`);
+      skippedCount++;
+      continue;
+    }
+    const res = importSingleRecord(matched, raw, imported.length, accountRepo, proxyRepo);
+    if (res.error || !res.account) {
+      if (res.error) errors.push(res.error);
+      skippedCount++;
+      continue;
+    }
+    if (res.proxyCreated) proxiesCreated++;
+    byChannel[matched] = (byChannel[matched] || 0) + 1;
+    imported.push(res.account);
+  }
+
+  return {
+    importedCount: imported.length,
+    skippedCount,
+    proxiesCreated,
+    byChannel,
+    errors,
+    accounts: imported,
+  };
 }

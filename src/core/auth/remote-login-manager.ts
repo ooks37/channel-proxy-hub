@@ -116,14 +116,14 @@ export class RemoteLoginManager {
     private readonly proxyRepo: ProxyRepo
   ) {}
 
-  private resolveProxyStrict(channelId: ChannelId, proxyMode: ProxyMode, proxyId: string | null): ProxyRecord | null {
+  private resolveProxyStrict(_channelId: ChannelId, proxyMode: ProxyMode, proxyId: string | null): ProxyRecord | null {
     if (proxyMode === 'direct') return null;
     if (!proxyId) {
       throw new Error('已选择代理模式，请先在登录弹窗中指定一个代理节点（禁止裸连）');
     }
-    const px = this.proxyRepo.getById(channelId, proxyId);
+    const px = this.proxyRepo.getById(proxyId);
     if (!px) {
-      throw new Error(`本专区找不到指定的代理节点 (${proxyId})，已阻断远程登录`);
+      throw new Error(`全局代理池中找不到指定的代理节点 (${proxyId})，已阻断远程登录`);
     }
     return px;
   }

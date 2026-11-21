@@ -20,7 +20,7 @@ export type ProxyMode = 'bound' | 'direct';
 
 export interface ProxyRecord {
   id: string;
-  channelId: ChannelId;
+  channelId: ChannelId | 'global';
   label: string;
   protocol: ProxyProtocol;
   url: string;

@@ -225,7 +225,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       const pod = deps.registry[lease.channelId];
       const proxy =
         lease.account.proxyMode === 'bound' && lease.account.proxyId
-          ? deps.proxyRepo.getById(lease.channelId, lease.account.proxyId)
+          ? deps.proxyRepo.getById(lease.account.proxyId)
           : null;
       const startMs = Date.now();
       let leaseTransferredToStream = false;

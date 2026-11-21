@@ -6,7 +6,6 @@ import Icon from '../components/Icon.vue';
 import AccountsTab from '../components/AccountsTab.vue';
 import ActivitiesTab from '../components/ActivitiesTab.vue';
 import ModelsTab from '../components/ModelsTab.vue';
-import ProxiesTab from '../components/ProxiesTab.vue';
 import ReportsTab from '../components/ReportsTab.vue';
 import LogsTab from '../components/LogsTab.vue';
 
@@ -14,12 +13,14 @@ const props = defineProps<{ channelMeta: any; initialConfig: any }>();
 const emit = defineEmits<{
   (e: 'notify', msg: string): void;
   (e: 'refresh-sidebar'): void;
+  (e: 'open-global-proxies'): void;
+  (e: 'open-global-import'): void;
 }>();
 
-const activeTab = ref<'accounts' | 'activities' | 'models' | 'proxies' | 'reports' | 'logs'>('accounts');
+const activeTab = ref<'accounts' | 'activities' | 'models' | 'reports' | 'logs'>('accounts');
 const config = ref<any>({ ...props.initialConfig });
 const accounts = ref<any[]>([]);
-const proxies = ref<any[]>([]);
+const globalProxies = ref<any[]>([]);
 const models = ref<any[]>([]);
 const showSnippetModal = ref(false);
 const copiedKey = ref<'' | 'endpoint' | 'apiKey'>('');
@@ -48,12 +49,12 @@ async function refreshPodData() {
   try {
     const [accRes, pxRes, modRes, cfgRes] = await Promise.all([
       apiFetch(`/api/channels/${props.channelMeta.id}/accounts`),
-      apiFetch(`/api/channels/${props.channelMeta.id}/proxies`),
+      apiFetch('/api/proxies'),
       apiFetch(`/api/channels/${props.channelMeta.id}/models`),
       apiFetch(`/api/channels/${props.channelMeta.id}`),
     ]);
     accounts.value = accRes.accounts || [];
-    proxies.value = pxRes.proxies || [];
+    globalProxies.value = pxRes.proxies || [];
     models.value = modRes.models || [];
     config.value = cfgRes.config || config.value;
     emit('refresh-sidebar');
@@ -78,7 +79,6 @@ onMounted(refreshPodData);
 
 <template>
   <div :style="{ '--pod-accent': brand.color, '--pod-tint': brand.bg }">
-    <!-- Sticky flush white workspace header -->
     <header class="page-header">
       <div class="page-header-inner">
         <div class="page-header-top">
@@ -169,16 +169,6 @@ onMounted(refreshPodData);
           <button
             type="button"
             class="tab-btn"
-            :class="{ active: activeTab === 'proxies' }"
-            @click="activeTab = 'proxies'"
-          >
-            <Icon name="shield" :size="14" />
-            <span>代理节点库</span>
-            <span class="tab-count">{{ proxies.length }}</span>
-          </button>
-          <button
-            type="button"
-            class="tab-btn"
             :class="{ active: activeTab === 'reports' }"
             @click="activeTab = 'reports'"
           >
@@ -198,7 +188,6 @@ onMounted(refreshPodData);
       </div>
     </header>
 
-    <!-- Main canvas body -->
     <div class="workspace-body">
       <div v-if="activeTab !== 'reports'" class="kpi-grid">
         <div class="kpi-card">
@@ -214,12 +203,20 @@ onMounted(refreshPodData);
 
         <div class="kpi-card">
           <div class="kpi-label">
-            <span>全链路代理覆盖</span>
-            <span class="pill green">socks5h</span>
+            <span>调用全局代理池</span>
+            <button
+              type="button"
+              class="pill green"
+              style="cursor: pointer"
+              title="前往全局代理池统一管理节点"
+              @click="emit('open-global-proxies')"
+            >
+              管理 {{ globalProxies.length }} 节点 →
+            </button>
           </div>
           <div class="kpi-value">
             <span class="text-emerald">{{ boundProxyCount }}</span>
-            <span class="kpi-sub">号已强绑 · 库内 {{ proxies.length }} 节点</span>
+            <span class="kpi-sub">号已强绑出口</span>
           </div>
         </div>
 
@@ -250,9 +247,11 @@ onMounted(refreshPodData);
         v-if="activeTab === 'accounts'"
         :channel-meta="channelMeta"
         :accounts="accounts"
-        :proxies="proxies"
+        :proxies="globalProxies"
         @refresh="refreshPodData"
         @notify="(m) => emit('notify', m)"
+        @open-global-proxies="emit('open-global-proxies')"
+        @open-global-import="emit('open-global-import')"
       />
       <ActivitiesTab
         v-else-if="activeTab === 'activities'"
@@ -267,13 +266,6 @@ onMounted(refreshPodData);
         :channel-meta="channelMeta"
         :models="models"
         :channel-api-key="config.apiKey || ''"
-        @refresh="refreshPodData"
-        @notify="(m) => emit('notify', m)"
-      />
-      <ProxiesTab
-        v-else-if="activeTab === 'proxies'"
-        :channel-meta="channelMeta"
-        :proxies="proxies"
         @refresh="refreshPodData"
         @notify="(m) => emit('notify', m)"
       />
@@ -298,7 +290,7 @@ onMounted(refreshPodData);
           </button>
         </div>
         <p style="font-size: 13px; color: var(--muted); margin-bottom: 12px">
-          此入口仅调度 <strong>{{ channelMeta.name }}</strong> 本专区账号与代理，与其余 7 个专区完全隔离。
+          此入口仅调度 <strong>{{ channelMeta.name }}</strong> 本专区账号，与其余 7 个专区账号完全隔离。
         </p>
         <div class="code-block">{{ curlSnippet }}</div>
         <div class="row" style="justify-content: flex-end; margin-top: 16px">

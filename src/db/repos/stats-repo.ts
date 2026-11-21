@@ -140,6 +140,166 @@ export class StatsRepo {
       .all(channelId, Math.min(500, Math.max(1, limit)));
   }
 
+  listGlobalRequestLogs(limit = 60, channelId?: ChannelId): Array<Record<string, unknown>> {
+    const lim = Math.min(500, Math.max(1, limit));
+    if (channelId) {
+      return this.db
+        .prepare('SELECT * FROM channel_request_logs WHERE channel_id = ? ORDER BY created_at DESC LIMIT ?')
+        .all(channelId, lim);
+    }
+    return this.db
+      .prepare('SELECT * FROM channel_request_logs ORDER BY created_at DESC LIMIT ?')
+      .all(lim);
+  }
+
+  getGlobalReport() {
+    const now = Date.now();
+    const { dayKey: todayKey } = beijingDateParts(now);
+    const todayStartMs = new Date(`${todayKey}T00:00:00+08:00`).getTime();
+
+    const agg = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) as total_requests,
+          SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as success_requests,
+          COALESCE(SUM(input_tokens), 0) as input_tokens,
+          COALESCE(SUM(output_tokens), 0) as output_tokens,
+          COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+          COALESCE(AVG(latency_ms), 0) as avg_latency_ms
+         FROM channel_request_logs`
+      )
+      .get() as Record<string, unknown>;
+
+    const totalRequests = Number(agg?.total_requests ?? 0);
+    const successRequests = Number(agg?.success_requests ?? 0);
+    const totalInputTokens = Number(agg?.input_tokens ?? 0);
+    const totalOutputTokens = Number(agg?.output_tokens ?? 0);
+    const totalCachedTokens = Number(agg?.cached_tokens ?? 0);
+
+    const actToday = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) as total_cnt,
+          SUM(CASE WHEN success = 1 AND activity_id LIKE '%checkin%' THEN 1 ELSE 0 END) as checkin_ok
+         FROM channel_activity_logs
+         WHERE created_at >= ?`
+      )
+      .get(todayStartMs) as Record<string, unknown>;
+
+    const hourRows = this.db
+      .prepare(
+        `SELECT hour_key,
+                SUM(requests) as requests,
+                SUM(success_requests) as success_requests,
+                SUM(input_tokens) as input_tokens,
+                SUM(output_tokens) as output_tokens,
+                SUM(cached_tokens) as cached_tokens
+         FROM channel_hourly_stats
+         GROUP BY hour_key
+         ORDER BY hour_key DESC
+         LIMIT 48`
+      )
+      .all();
+    const hourMap = new Map<string, Record<string, unknown>>();
+    for (const r of hourRows) hourMap.set(String(r.hour_key), r);
+
+    const hourly24h = [];
+    for (let i = 23; i >= 0; i--) {
+      const { hourKey } = beijingDateParts(now - i * 3600_000);
+      const row = hourMap.get(hourKey);
+      const inTok = Number(row?.input_tokens ?? 0);
+      const outTok = Number(row?.output_tokens ?? 0);
+      const cacheTok = Number(row?.cached_tokens ?? 0);
+      hourly24h.push({
+        hourKey,
+        requests: Number(row?.requests ?? 0),
+        successRequests: Number(row?.success_requests ?? 0),
+        totalTokens: inTok + outTok,
+        cachedTokens: cacheTok,
+        cacheHitRate: inTok > 0 ? Math.min(1, cacheTok / inTok) : 0,
+      });
+    }
+
+    const dayRows = this.db
+      .prepare(
+        `SELECT day_key,
+                SUM(requests) as requests,
+                SUM(input_tokens) as input_tokens,
+                SUM(output_tokens) as output_tokens,
+                SUM(cached_tokens) as cached_tokens
+         FROM channel_daily_stats
+         GROUP BY day_key
+         ORDER BY day_key DESC
+         LIMIT 30`
+      )
+      .all();
+    const dayMap = new Map<string, Record<string, unknown>>();
+    for (const r of dayRows) dayMap.set(String(r.day_key), r);
+
+    const daily30d = [];
+    for (let i = 29; i >= 0; i--) {
+      const { dayKey } = beijingDateParts(now - i * 86400_000);
+      const row = dayMap.get(dayKey);
+      const inTok = Number(row?.input_tokens ?? 0);
+      const outTok = Number(row?.output_tokens ?? 0);
+      daily30d.push({
+        dayKey,
+        requests: Number(row?.requests ?? 0),
+        inputTokens: inTok,
+        outputTokens: outTok,
+        cachedTokens: Number(row?.cached_tokens ?? 0),
+        totalTokens: inTok + outTok,
+      });
+    }
+
+    const perChannelRows = this.db
+      .prepare(
+        `SELECT channel_id,
+                COUNT(*) as requests,
+                SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_cnt,
+                COALESCE(SUM(input_tokens), 0) as input_tokens,
+                COALESCE(SUM(output_tokens), 0) as output_tokens,
+                COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+                COALESCE(AVG(latency_ms), 0) as avg_latency_ms
+         FROM channel_request_logs
+         GROUP BY channel_id`
+      )
+      .all();
+    const perChannelMap: Record<string, any> = {};
+    for (const r of perChannelRows) {
+      const reqs = Number(r.requests ?? 0);
+      const inTok = Number(r.input_tokens ?? 0);
+      const outTok = Number(r.output_tokens ?? 0);
+      const cacheTok = Number(r.cached_tokens ?? 0);
+      perChannelMap[String(r.channel_id)] = {
+        requests: reqs,
+        successRate: reqs > 0 ? Number(r.ok_cnt ?? 0) / reqs : 1,
+        totalTokens: inTok + outTok,
+        cacheHitRate: inTok > 0 ? Math.min(1, cacheTok / inTok) : 0,
+        avgLatencyMs: Math.round(Number(r.avg_latency_ms ?? 0)),
+      };
+    }
+
+    return {
+      overview: {
+        totalRequests,
+        successRequests,
+        successRate: totalRequests > 0 ? successRequests / totalRequests : 1,
+        totalInputTokens,
+        totalOutputTokens,
+        totalCachedTokens,
+        totalTokens: totalInputTokens + totalOutputTokens,
+        cacheHitRate: totalInputTokens > 0 ? Math.min(1, totalCachedTokens / totalInputTokens) : 0,
+        avgLatencyMs: Math.round(Number(agg?.avg_latency_ms ?? 0)),
+        checkinSuccessToday: Number(actToday?.checkin_ok ?? 0),
+        activityCountToday: Number(actToday?.total_cnt ?? 0),
+      },
+      hourly24h,
+      daily30d,
+      perChannel: perChannelMap,
+    };
+  }
+
   getChannelReport(channelId: ChannelId): ChannelReportSummary {
     const now = Date.now();
     const { dayKey: todayKey } = beijingDateParts(now);

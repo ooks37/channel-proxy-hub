@@ -21,6 +21,7 @@ import { initAdminAuthSalt, registerAdminAuthRoutes, verifyAdminRequest } from '
 import { createChannelRegistry } from './channels/registry.js';
 import { registerAdminChannelRoutes } from './routes/admin-channels.js';
 import { registerAdminGlobalRouterRoutes } from './routes/admin-global-router.js';
+import { registerAdminGlobalResourceRoutes } from './routes/admin-global-resources.js';
 import { registerProxyGatewayRoutes } from './routes/proxy-gateway.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -47,7 +48,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     new AccountTransport({
       resolveProxy: (acc) =>
         acc.proxyMode === 'bound' && acc.proxyId
-          ? proxyRepo.getById(acc.channelId, acc.proxyId)
+          ? proxyRepo.getById(acc.proxyId)
           : null,
     });
 
@@ -118,14 +119,29 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   registerAdminAuthRoutes(app);
 
-  // Protect /api/channels/* and /api/global-router/* when ADMIN_PASSWORD is set
+  // Protect all admin APIs when ADMIN_PASSWORD is set
   app.addHook('onRequest', async (req, reply) => {
     const url = req.url || '';
-    if (url.startsWith('/api/channels') || url.startsWith('/api/global-router')) {
+    if (
+      url.startsWith('/api/channels') ||
+      url.startsWith('/api/global-router') ||
+      url.startsWith('/api/proxies') ||
+      url.startsWith('/api/global')
+    ) {
       if (!verifyAdminRequest(req)) {
         return reply.code(401).send({ error: '请先登录管理后台' });
       }
     }
+  });
+
+  registerAdminGlobalResourceRoutes(app, {
+    registry,
+    accountRepo,
+    proxyRepo,
+    modelRepo,
+    configRepo,
+    statsRepo,
+    transport,
   });
 
   registerAdminChannelRoutes(app, {

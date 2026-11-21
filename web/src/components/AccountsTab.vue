@@ -5,14 +5,17 @@ import { copyToClipboard, formatExpiryCountdown, formatNumber } from '../utils/c
 import Icon from './Icon.vue';
 
 const props = defineProps<{ channelMeta: any; accounts: any[]; proxies: any[] }>();
-const emit = defineEmits<{ (e: 'refresh'): void; (e: 'notify', msg: string): void }>();
+const emit = defineEmits<{
+  (e: 'refresh'): void;
+  (e: 'notify', msg: string): void;
+  (e: 'open-global-proxies'): void;
+  (e: 'open-global-import'): void;
+}>();
 
 const searchQuery = ref('');
 const statusFilter = ref<'all' | 'enabled' | 'bound' | 'direct'>('all');
 const showRemoteLogin = ref(false);
 const showManualAdd = ref(false);
-const showImportModal = ref(false);
-const importJsonText = ref('');
 const rowBusyId = ref('');
 
 const loginForm = ref({
@@ -260,23 +263,6 @@ async function deleteAccount(acc: any) {
   }
 }
 
-async function importLegacyJson() {
-  try {
-    const parsed = JSON.parse(importJsonText.value);
-    const list = Array.isArray(parsed) ? parsed : parsed.accounts || [];
-    const res = await apiFetch(`/api/channels/${props.channelMeta.id}/accounts/import-legacy`, {
-      method: 'POST',
-      body: JSON.stringify({ accounts: list }),
-    });
-    showImportModal.value = false;
-    importJsonText.value = '';
-    emit('notify', `仅导入属于 ${props.channelMeta.name} 的账号 ${res.importedCount} 个（跳过 ${res.skippedCount} 个）`);
-    emit('refresh');
-  } catch (err: any) {
-    emit('notify', `JSON 解析或导入失败: ${err.message}`);
-  }
-}
-
 async function copyUrl(url: string) {
   const ok = await copyToClipboard(url);
   emit('notify', ok ? '已复制授权链接' : '复制失败');
@@ -287,15 +273,15 @@ async function copyUrl(url: string) {
   <section class="panel">
     <div class="panel-header">
       <div>
-        <div class="panel-title">{{ channelMeta.name }} 账号池与全链路代理绑定</div>
+        <div class="panel-title">{{ channelMeta.name }} 账号池与代理绑定</div>
         <div class="panel-subtitle">
-          绑定代理（含 socks5h 远端 DNS）后，对话、签到、领取与活动均严格走该出口，断连熔断不回退直连
+          直接从「全局代理池」选择出口节点（无需重复录入），对话、签到与活动均严格走该代理，断连熔断不回退直连
         </div>
       </div>
       <div class="row">
-        <button class="btn sm" @click="showImportModal = true">
-          <Icon name="upload" :size="13" />
-          导入旧版
+        <button class="btn sm" @click="emit('open-global-proxies')">
+          <Icon name="shield" :size="13" />
+          全局代理池 ({{ proxies.length }})
         </button>
         <button class="btn sm" @click="openManualAdd">
           <Icon name="plus" :size="13" />
@@ -432,7 +418,7 @@ async function copyUrl(url: string) {
                 style="font-size: 11px; margin-top: 4px"
                 :class="acc.proxyMode === 'bound' ? 'text-emerald' : 'text-amber'"
               >
-                {{ acc.proxyMode === 'bound' ? '全链路强绑已生效，绝不回退直连' : '当前为直连出口，建议在代理节点库添加 socks5h 节点' }}
+                {{ acc.proxyMode === 'bound' ? '全链路强绑已生效，绝不回退直连' : '当前为直连出口，可在「全局代理池」统一添加后直接绑定' }}
               </div>
             </td>
             <td class="tabular">
@@ -672,26 +658,6 @@ async function copyUrl(url: string) {
         <div class="row" style="justify-content: flex-end; margin-top: 16px">
           <button class="btn" @click="showManualAdd = false">取消</button>
           <button class="btn primary" @click="createManualAccount">保存账号</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Legacy Filtered Import Modal -->
-    <div v-if="showImportModal" class="modal-mask" @click.self="showImportModal = false">
-      <div class="modal-box">
-        <div class="modal-header">
-          <div class="modal-title">导入旧版账号（仅限 {{ channelMeta.name }}）</div>
-          <button class="btn ghost icon-only" aria-label="关闭" @click="showImportModal = false">
-            <Icon name="close" :size="16" />
-          </button>
-        </div>
-        <p style="font-size: 13px; color: var(--muted); margin-bottom: 12px">
-          粘贴旧版 accounts.json，系统会自动过滤，仅导入属于 <strong>{{ channelMeta.name }}</strong> 的账号；若原账号代理格式异常将跳过以防泄漏本机 IP。
-        </p>
-        <textarea v-model="importJsonText" rows="8" class="textarea mono" placeholder='[{"name":"...","provider":"..."}]'></textarea>
-        <div class="row" style="justify-content: flex-end; margin-top: 16px">
-          <button class="btn" @click="showImportModal = false">取消</button>
-          <button class="btn primary" @click="importLegacyJson">开始过滤导入</button>
         </div>
       </div>
     </div>

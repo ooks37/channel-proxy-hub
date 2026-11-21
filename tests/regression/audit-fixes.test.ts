@@ -229,4 +229,64 @@ describe('Audit Regression Suite (Critical & Important Findings)', () => {
     expect(evilCb.statusCode).toBe(400);
     await app.close();
   });
+
+  it('G1: Global Shared Proxy Pool deduplicates proxies, allows cross-pod binding, and Global Legacy Import auto-dispatches', async () => {
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+
+    // Add proxy once to Global Proxy Pool; re-adding same URL must deduplicate instead of duplicating
+    const p1 = (await app.inject({
+      method: 'POST',
+      url: '/api/proxies',
+      payload: { label: 'HK-Shared', url: 'socks5h://u:p@1.2.3.4:1080' },
+    })).json();
+    const p2 = (await app.inject({
+      method: 'POST',
+      url: '/api/proxies',
+      payload: { label: 'HK-Shared', url: 'socks5h://u:p@1.2.3.4:1080' },
+    })).json();
+    expect(p2.reused).toBe(true);
+    expect(p2.proxy.id).toBe(p1.proxy.id);
+
+    // Two different pods (workbuddy-cn & zcode-cn) directly bind the SAME shared proxy node
+    const a1 = await app.inject({
+      method: 'POST',
+      url: '/api/channels/workbuddy-cn/accounts',
+      payload: { name: 'wb-1', proxyMode: 'bound', proxyId: p1.proxy.id, credentials: { accessToken: 't1' } },
+    });
+    const a2 = await app.inject({
+      method: 'POST',
+      url: '/api/channels/zcode-cn/accounts',
+      payload: { name: 'zc-1', proxyMode: 'bound', proxyId: p1.proxy.id, credentials: { apiKey: 'k1', jwt: 'j1' } },
+    });
+    expect(a1.statusCode).toBe(200);
+    expect(a2.statusCode).toBe(200);
+
+    // Global proxy list tracks cross-pod bindings cleanly
+    const pool = (await app.inject({ method: 'GET', url: '/api/proxies' })).json();
+    expect(pool.proxies).toHaveLength(1);
+    expect(pool.proxies[0].boundCount).toBe(2);
+    expect(pool.proxies[0].boundAccounts.map((b: any) => b.channelId).sort()).toEqual(['workbuddy-cn', 'zcode-cn']);
+
+    // One-click Global Legacy Import auto-dispatches to isolated pods AND deduplicates proxy into Global Pool
+    const imp = (await app.inject({
+      method: 'POST',
+      url: '/api/global/import-legacy',
+      payload: {
+        accounts: [
+          { name: 'wb-imp', provider: 'workbuddy', endpoint: 'https://www.codebuddy.cn', accessToken: 't', proxy: 'socks5h://u:p@1.2.3.4:1080' },
+          { name: 'rac-imp', provider: 'raccoon', accessToken: 'rt', proxy: 'socks5h://u2:p2@5.6.7.8:1080' },
+        ],
+      },
+    })).json();
+    expect(imp.importedCount).toBe(2);
+    expect(imp.proxiesCreated).toBe(1); // 1.2.3.4 reused, 5.6.7.8 newly added!
+    expect(imp.byChannel).toEqual({ 'workbuddy-cn': 1, raccoon: 1 });
+
+    // Global overview reports across all 8 pods
+    const ov = (await app.inject({ method: 'GET', url: '/api/global/overview' })).json();
+    expect(ov.totalProxies).toBe(2);
+    expect(ov.channels).toHaveLength(8);
+
+    await app.close();
+  });
 });

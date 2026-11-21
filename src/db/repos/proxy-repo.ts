@@ -51,7 +51,7 @@ export function parseProxyUrl(rawUrl: string): {
 function mapRow(row: Record<string, unknown>): ProxyRecord {
   return {
     id: String(row.id),
-    channelId: row.channel_id as ChannelId,
+    channelId: (row.channel_id as ChannelId | 'global') || 'global',
     label: String(row.label),
     protocol: row.protocol as ProxyProtocol,
     url: String(row.url),
@@ -70,23 +70,54 @@ function mapRow(row: Record<string, unknown>): ProxyRecord {
 export class ProxyRepo {
   constructor(private readonly db: SqliteDatabase) {}
 
-  listByChannel(channelId: ChannelId): ProxyRecord[] {
+  /** Global shared proxy pool: all proxy nodes are managed once and referenced by any of the 8 pods */
+  listAll(): ProxyRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM channel_proxies WHERE channel_id = ? ORDER BY created_at DESC')
-      .all(channelId);
+      .prepare('SELECT * FROM channel_proxies ORDER BY created_at DESC')
+      .all();
     return rows.map(mapRow);
   }
 
-  getById(channelId: ChannelId, proxyId: string): ProxyRecord | null {
+  /** Backward-compatible alias returning the unified global pool */
+  listByChannel(_channelId?: ChannelId): ProxyRecord[] {
+    return this.listAll();
+  }
+
+  getById(proxyId: string): ProxyRecord | null {
     const row = this.db
-      .prepare('SELECT * FROM channel_proxies WHERE channel_id = ? AND id = ?')
-      .get(channelId, proxyId);
+      .prepare('SELECT * FROM channel_proxies WHERE id = ?')
+      .get(proxyId);
     return row ? mapRow(row) : null;
   }
 
-  create(channelId: ChannelId, input: CreateProxyInput): ProxyRecord {
+  findByUrl(rawUrl: string): ProxyRecord | null {
+    const parsed = parseProxyUrl(rawUrl);
+    const row = this.db
+      .prepare('SELECT * FROM channel_proxies WHERE url = ? LIMIT 1')
+      .get(parsed.url);
+    return row ? mapRow(row) : null;
+  }
+
+  /** Deduplicated creation: if the exact proxy URL already exists in the global pool, reuse it instead of duplicating */
+  createOrReuse(input: CreateProxyInput, scope: ChannelId | 'global' = 'global'): {
+    proxy: ProxyRecord;
+    reused: boolean;
+  } {
     const parsed = parseProxyUrl(input.url);
-    const id = `px-${channelId}-${crypto.randomBytes(6).toString('hex')}`;
+    const existing = this.db
+      .prepare('SELECT * FROM channel_proxies WHERE url = ? LIMIT 1')
+      .get(parsed.url);
+    if (existing) {
+      const existingRec = mapRow(existing);
+      const customLabel = (input.label || '').trim();
+      if (customLabel && customLabel !== existingRec.label && !/^节点-\d+$/.test(customLabel)) {
+        this.db.prepare('UPDATE channel_proxies SET label = ? WHERE id = ?').run(customLabel, existingRec.id);
+        return { proxy: this.getById(existingRec.id)!, reused: true };
+      }
+      return { proxy: existingRec, reused: true };
+    }
+
+    const id = `px-${crypto.randomBytes(6).toString('hex')}`;
     const label = (input.label || '').trim() || `${parsed.protocol}://${parsed.host}:${parsed.port}`;
     const now = Date.now();
     this.db
@@ -97,7 +128,7 @@ export class ProxyRepo {
       )
       .run(
         id,
-        channelId,
+        scope,
         label,
         parsed.protocol,
         parsed.url,
@@ -107,11 +138,17 @@ export class ProxyRepo {
         parsed.password,
         now
       );
-    return this.getById(channelId, id)!;
+    return { proxy: this.getById(id)!, reused: false };
+  }
+
+  create(inputOrChannel: CreateProxyInput | ChannelId, maybeInput?: CreateProxyInput): ProxyRecord {
+    if (typeof inputOrChannel === 'string') {
+      return this.createOrReuse(maybeInput!, inputOrChannel).proxy;
+    }
+    return this.createOrReuse(inputOrChannel, 'global').proxy;
   }
 
   updateCheckResult(
-    channelId: ChannelId,
     proxyId: string,
     result: { exitIp: string | null; exitRegion: string | null; latencyMs: number | null }
   ): void {
@@ -119,15 +156,15 @@ export class ProxyRepo {
       .prepare(
         `UPDATE channel_proxies
          SET exit_ip = ?, exit_region = ?, latency_ms = ?, last_checked_at = ?
-         WHERE channel_id = ? AND id = ?`
+         WHERE id = ?`
       )
-      .run(result.exitIp, result.exitRegion, result.latencyMs, Date.now(), channelId, proxyId);
+      .run(result.exitIp, result.exitRegion, result.latencyMs, Date.now(), proxyId);
   }
 
-  delete(channelId: ChannelId, proxyId: string): boolean {
+  delete(proxyId: string): boolean {
     const res = this.db
-      .prepare('DELETE FROM channel_proxies WHERE channel_id = ? AND id = ?')
-      .run(channelId, proxyId);
+      .prepare('DELETE FROM channel_proxies WHERE id = ?')
+      .run(proxyId);
     return Number(res.changes) > 0;
   }
 }
