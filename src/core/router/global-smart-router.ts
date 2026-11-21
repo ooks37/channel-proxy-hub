@@ -1,0 +1,353 @@
+import crypto from 'node:crypto';
+import type {
+  AccountRecord,
+  ChannelId,
+  GlobalModelRouteRecord,
+  GlobalRouteTarget,
+} from '../../types/channel.js';
+import { isAccountEligible, sortEligibleAccounts } from './account-selector.js';
+
+export interface RouteRequestContext {
+  sessionKey?: string;
+  messages?: unknown[];
+  excludeAccountIds?: Set<string>;
+}
+
+export interface RouteLease {
+  leaseId: string;
+  channelId: ChannelId;
+  upstreamModel: string;
+  unifiedModel: string;
+  account: AccountRecord;
+  stickyHit: boolean;
+  sessionKey?: string;
+  acquiredAt: number;
+}
+
+export interface RouteOutcome {
+  rateLimited?: boolean;
+  cooldownMs?: number;
+  breakSticky?: boolean;
+}
+
+interface StickyEntry {
+  channelId: ChannelId;
+  accountId: string;
+  upstreamModel: string;
+  expiresAt: number;
+}
+
+interface Waiter {
+  resolve: () => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export interface GlobalSmartRouterDeps {
+  findRoute: (requestedModel: string) => GlobalModelRouteRecord | null;
+  listChannelAccounts: (channelId: ChannelId) => AccountRecord[];
+  onCooldownAccount?: (channelId: ChannelId, accountId: string, cooldownUntil: number) => void;
+}
+
+export class NoAvailableAccountError extends Error {
+  readonly statusCode: number;
+  constructor(message: string, statusCode = 503) {
+    super(message);
+    this.name = 'NoAvailableAccountError';
+    this.statusCode = statusCode;
+  }
+}
+
+export class GlobalSmartRouter {
+  private readonly inFlight = new Map<string, number>();
+  private readonly stickyMap = new Map<string, StickyEntry>();
+  private readonly waiters: Waiter[] = [];
+  private readonly activeLeases = new Set<string>();
+  private rrCounter = 0;
+
+  constructor(private readonly deps: GlobalSmartRouterDeps) {}
+
+  computeImplicitSessionKey(model: string, messages?: unknown[]): string | undefined {
+    if (!Array.isArray(messages) || messages.length === 0) return undefined;
+    let sysText = '';
+    let firstUser = '';
+    for (const m of messages) {
+      if (!m || typeof m !== 'object') continue;
+      const obj = m as Record<string, unknown>;
+      const role = String(obj.role || '');
+      const text = typeof obj.content === 'string' ? obj.content : JSON.stringify(obj.content ?? '');
+      if ((role === 'system' || role === 'developer') && !sysText) {
+        sysText = text.slice(0, 512);
+      } else if (role === 'user' && !firstUser) {
+        firstUser = text.slice(0, 512);
+        break;
+      }
+    }
+    if (!sysText && !firstUser) return undefined;
+    return crypto
+      .createHash('sha256')
+      .update(`${model.toLowerCase()}|${sysText}|${firstUser}`)
+      .digest('hex')
+      .slice(0, 24);
+  }
+
+  getInFlightCount(accountId: string): number {
+    return this.inFlight.get(accountId) ?? 0;
+  }
+
+  getRuntimeSnapshot(): {
+    inFlightByAccount: Record<string, number>;
+    activeStickySessions: number;
+    queuedRequests: number;
+  } {
+    const now = Date.now();
+    for (const [k, v] of this.stickyMap.entries()) {
+      if (v.expiresAt <= now) this.stickyMap.delete(k);
+    }
+    const mapObj: Record<string, number> = {};
+    for (const [accId, cnt] of this.inFlight.entries()) {
+      if (cnt > 0) mapObj[accId] = cnt;
+    }
+    return {
+      inFlightByAccount: mapObj,
+      activeStickySessions: this.stickyMap.size,
+      queuedRequests: this.waiters.length,
+    };
+  }
+
+  async acquireChannelLease(
+    channelId: ChannelId,
+    upstreamModel: string,
+    options: {
+      strategy?: 'expiry-first' | 'balance-first' | 'round-robin' | 'priority';
+      stickyTtlSec?: number;
+      queueTimeoutMs?: number;
+      sessionKey?: string;
+      messages?: unknown[];
+      excludeAccountIds?: Set<string>;
+    } = {}
+  ): Promise<RouteLease> {
+    const syntheticRoute: GlobalModelRouteRecord = {
+      id: `direct-${channelId}`,
+      unifiedModel: upstreamModel,
+      displayName: upstreamModel,
+      aliases: [],
+      strategy:
+        options.strategy === 'balance-first'
+          ? 'balance-first'
+          : options.strategy === 'round-robin'
+          ? 'weighted-rr'
+          : 'channel-then-expiry',
+      stickyTtlSec: options.stickyTtlSec ?? 1800,
+      queueTimeoutMs: options.queueTimeoutMs ?? 3000,
+      enabled: true,
+      targets: [{ channelId, upstreamModel, priority: 1, enabled: true }],
+      createdAt: 0,
+      updatedAt: 0,
+    };
+    return this.acquireForRoute(syntheticRoute, {
+      sessionKey: options.sessionKey,
+      messages: options.messages,
+      excludeAccountIds: options.excludeAccountIds,
+    });
+  }
+
+  async acquireRouteLease(
+    requestedModel: string,
+    context: RouteRequestContext = {}
+  ): Promise<RouteLease> {
+    const route = this.deps.findRoute(requestedModel);
+    if (!route) {
+      throw new NoAvailableAccountError(
+        `全局路由未配置模型 "${requestedModel}"，请先在「全局智能路由」中绑定目标渠道`,
+        404
+      );
+    }
+    return this.acquireForRoute(route, context);
+  }
+
+  private async acquireForRoute(
+    route: GlobalModelRouteRecord,
+    context: RouteRequestContext
+  ): Promise<RouteLease> {
+    const sessionKey =
+      context.sessionKey?.trim() ||
+      this.computeImplicitSessionKey(route.unifiedModel, context.messages);
+    const deadline = Date.now() + Math.max(0, route.queueTimeoutMs);
+
+    while (true) {
+      const lease = this.tryAcquireSync(route, sessionKey, context.excludeAccountIds);
+      if (lease) return lease;
+
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new NoAvailableAccountError(
+          `模型 "${route.unifiedModel}" 所有顺位渠道账号均不可用或已达并发上限`,
+          429
+        );
+      }
+
+      await this.waitForSlot(Math.min(remaining, 250));
+    }
+  }
+
+  private tryAcquireSync(
+    route: GlobalModelRouteRecord,
+    sessionKey: string | undefined,
+    excludeAccountIds?: Set<string>
+  ): RouteLease | null {
+    const now = Date.now();
+    const enabledTargets = route.targets
+      .filter((t) => t.enabled)
+      .sort((a, b) => a.priority - b.priority);
+    if (enabledTargets.length === 0) return null;
+
+    // 1. Check Sticky Session Affinity first
+    if (sessionKey && route.stickyTtlSec > 0) {
+      const stickyKey = `${route.unifiedModel}::${sessionKey}`;
+      const sticky = this.stickyMap.get(stickyKey);
+      if (sticky && sticky.expiresAt > now) {
+        const target = enabledTargets.find((t) => t.channelId === sticky.channelId);
+        if (target) {
+          const accounts = this.deps.listChannelAccounts(sticky.channelId);
+          const acc = accounts.find((a) => a.id === sticky.accountId);
+          if (acc && isAccountEligible(acc, this.getInFlightCount(acc.id), now, excludeAccountIds)) {
+            sticky.expiresAt = now + route.stickyTtlSec * 1000;
+            return this.reserveSlot(route, target, acc, true, sessionKey);
+          }
+        }
+      } else if (sticky) {
+        this.stickyMap.delete(stickyKey);
+      }
+    }
+
+    // 2. Global FEFO across all targets if strategy === 'global-expiry-first'
+    if (route.strategy === 'global-expiry-first') {
+      const candidates: Array<{ target: GlobalRouteTarget; account: AccountRecord }> = [];
+      for (const target of enabledTargets) {
+        const accs = this.deps.listChannelAccounts(target.channelId);
+        for (const acc of accs) {
+          if (isAccountEligible(acc, this.getInFlightCount(acc.id), now, excludeAccountIds)) {
+            candidates.push({ target, account: acc });
+          }
+        }
+      }
+      if (candidates.length === 0) return null;
+      candidates.sort((a, b) => {
+        const aExp =
+          a.account.nearestExpiryAt && a.account.nearestExpiryAt > now
+            ? a.account.nearestExpiryAt
+            : Number.MAX_SAFE_INTEGER;
+        const bExp =
+          b.account.nearestExpiryAt && b.account.nearestExpiryAt > now
+            ? b.account.nearestExpiryAt
+            : Number.MAX_SAFE_INTEGER;
+        if (aExp !== bExp) return aExp - bExp;
+        if (a.target.priority !== b.target.priority) return a.target.priority - b.target.priority;
+        return (b.account.remainCredits ?? 0) - (a.account.remainCredits ?? 0);
+      });
+      const chosen = candidates[0];
+      return this.reserveSlot(route, chosen.target, chosen.account, false, sessionKey);
+    }
+
+    // 3. Priority-cascaded per-channel selection (channel-then-expiry | balance-first | weighted-rr)
+    const innerStrategy =
+      route.strategy === 'balance-first'
+        ? 'balance-first'
+        : route.strategy === 'weighted-rr'
+        ? 'round-robin'
+        : 'expiry-first';
+
+    for (const target of enabledTargets) {
+      const accs = this.deps
+        .listChannelAccounts(target.channelId)
+        .filter((a) => isAccountEligible(a, this.getInFlightCount(a.id), now, excludeAccountIds));
+      if (accs.length === 0) continue;
+
+      const sorted = sortEligibleAccounts(accs, innerStrategy, this.inFlight, this.rrCounter++, now);
+      return this.reserveSlot(route, target, sorted[0], false, sessionKey);
+    }
+
+    return null;
+  }
+
+  private reserveSlot(
+    route: GlobalModelRouteRecord,
+    target: GlobalRouteTarget,
+    account: AccountRecord,
+    stickyHit: boolean,
+    sessionKey?: string
+  ): RouteLease {
+    const cur = this.inFlight.get(account.id) ?? 0;
+    this.inFlight.set(account.id, cur + 1);
+    const leaseId = crypto.randomBytes(8).toString('hex');
+    this.activeLeases.add(leaseId);
+
+    if (sessionKey && route.stickyTtlSec > 0) {
+      const stickyKey = `${route.unifiedModel}::${sessionKey}`;
+      this.stickyMap.set(stickyKey, {
+        channelId: target.channelId,
+        accountId: account.id,
+        upstreamModel: target.upstreamModel,
+        expiresAt: Date.now() + route.stickyTtlSec * 1000,
+      });
+    }
+
+    return {
+      leaseId,
+      channelId: target.channelId,
+      upstreamModel: target.upstreamModel,
+      unifiedModel: route.unifiedModel,
+      account,
+      stickyHit,
+      sessionKey,
+      acquiredAt: Date.now(),
+    };
+  }
+
+  releaseLease(lease: RouteLease, outcome?: RouteOutcome): void {
+    if (!this.activeLeases.delete(lease.leaseId)) {
+      return; // Idempotent release guard
+    }
+    const cur = this.inFlight.get(lease.account.id) ?? 0;
+    if (cur <= 1) {
+      this.inFlight.delete(lease.account.id);
+    } else {
+      this.inFlight.set(lease.account.id, cur - 1);
+    }
+
+    if (outcome?.rateLimited) {
+      const cooldownUntil = Date.now() + (outcome.cooldownMs ?? 60_000);
+      lease.account.cooldownUntil = cooldownUntil;
+      this.deps.onCooldownAccount?.(lease.channelId, lease.account.id, cooldownUntil);
+    }
+
+    if ((outcome?.breakSticky || outcome?.rateLimited) && lease.sessionKey) {
+      const stickyKey = `${lease.unifiedModel}::${lease.sessionKey}`;
+      const existing = this.stickyMap.get(stickyKey);
+      if (existing && existing.accountId === lease.account.id) {
+        this.stickyMap.delete(stickyKey);
+      }
+    }
+
+    // Wake up waiting requests
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift()!;
+      clearTimeout(w.timer);
+      w.resolve();
+    }
+  }
+
+  private waitForSlot(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const waiter: Waiter = {
+        resolve,
+        timer: setTimeout(() => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          resolve();
+        }, ms),
+      };
+      this.waiters.push(waiter);
+    });
+  }
+}
