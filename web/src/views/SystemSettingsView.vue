@@ -4,6 +4,7 @@ import { apiFetch } from '../api/client';
 import { getChannelBrand, copyToClipboard } from '../utils/clipboard';
 import Icon from '../components/Icon.vue';
 
+const props = defineProps<{ initialChannels?: any[] }>();
 const emit = defineEmits<{
   (e: 'notify', msg: string): void;
   (e: 'refresh-sidebar'): void;
@@ -11,8 +12,17 @@ const emit = defineEmits<{
   (e: 'open-pod', channelId: string): void;
 }>();
 
+function toEditableRows(list: any[]) {
+  return (list || []).map((c: any) => ({
+    ...c,
+    editApiKey: c.config?.apiKey || '',
+    editConcurrency: c.config?.defaultMaxConcurrency || 2,
+    editStickyMin: Math.round((c.config?.sessionAffinityTtlSec || 1800) / 60),
+  }));
+}
+
 const activeTab = ref<'endpoints' | 'import' | 'system'>('endpoints');
-const channels = ref<any[]>([]);
+const channels = ref<any[]>(toEditableRows(props.initialChannels || []));
 const health = ref<any>(null);
 const authStatus = ref<any>(null);
 const copiedId = ref('');
@@ -31,12 +41,7 @@ async function loadSettingsData() {
       fetch('/health').then((r) => r.json()).catch(() => null),
       apiFetch('/api/auth/status').catch(() => null),
     ]);
-    channels.value = (chRes.channels || []).map((c: any) => ({
-      ...c,
-      editApiKey: c.config?.apiKey || '',
-      editConcurrency: c.config?.defaultMaxConcurrency || 2,
-      editStickyMin: Math.round((c.config?.sessionAffinityTtlSec || 1800) / 60),
-    }));
+    channels.value = toEditableRows(chRes.channels || []);
     health.value = hRes;
     authStatus.value = aRes;
   } catch (err: any) {

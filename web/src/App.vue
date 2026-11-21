@@ -344,6 +344,7 @@ onUnmounted(() => {
       />
       <SystemSettingsView
         v-else-if="activeSection === 'settings'"
+        :initial-channels="channels"
         @notify="notify"
         @refresh-sidebar="loadChannels"
         @open-proxies="goSection('proxies')"

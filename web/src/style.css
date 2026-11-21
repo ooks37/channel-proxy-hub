@@ -1180,16 +1180,16 @@ tbody tr:hover {
   border: 1px solid var(--border);
   border-top: 3px solid var(--tile-accent, var(--accent));
   border-radius: 12px;
-  padding: 15px 16px 13px;
+  padding: 14px 14px 12px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 12px;
+  gap: 11px;
   cursor: pointer;
   text-align: left;
   transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
   box-shadow: var(--shadow-xs);
-  min-height: 176px;
+  min-height: 172px;
 }
 
 .pod-tile:hover {
@@ -1203,21 +1203,21 @@ tbody tr:hover {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px;
 }
 
 .pod-tile-id {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
 }
 
 .pod-tile-name {
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 700;
   color: var(--ink);
-  letter-spacing: -0.015em;
+  letter-spacing: -0.02em;
   line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
