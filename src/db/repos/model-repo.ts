@@ -23,32 +23,57 @@ export class ModelRepo {
     return rows.map(mapRow);
   }
 
-  upsert(channelId: ChannelId, model: Omit<ChannelModelRecord, 'channelId'>): ChannelModelRecord {
-    this.db
-      .prepare(
-        `INSERT INTO channel_models
-         (channel_id, model_id, upstream_id, display_name, aliases_json, enabled, capabilities_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(channel_id, model_id) DO UPDATE SET
-           upstream_id = excluded.upstream_id,
-           display_name = excluded.display_name,
-           aliases_json = excluded.aliases_json,
-           enabled = excluded.enabled,
-           capabilities_json = excluded.capabilities_json`
-      )
-      .run(
-        channelId,
-        model.modelId,
-        model.upstreamId,
-        model.displayName,
-        JSON.stringify(model.aliases ?? []),
-        model.enabled ? 1 : 0,
-        JSON.stringify(model.capabilities ?? {})
-      );
+  getById(channelId: ChannelId, modelId: string): ChannelModelRecord | null {
     const row = this.db
       .prepare('SELECT * FROM channel_models WHERE channel_id = ? AND model_id = ?')
-      .get(channelId, model.modelId)!;
-    return mapRow(row);
+      .get(channelId, modelId);
+    return row ? mapRow(row) : null;
+  }
+
+  upsert(
+    channelId: ChannelId,
+    model: Omit<ChannelModelRecord, 'channelId'>,
+    originalModelId?: string
+  ): ChannelModelRecord {
+    return this.db.transaction(() => {
+      const prevId = (originalModelId || '').trim();
+      const prevRow = prevId ? this.getById(channelId, prevId) : this.getById(channelId, model.modelId);
+      if (prevId && prevId !== model.modelId) {
+        this.delete(channelId, prevId);
+      }
+      const mergedCaps =
+        model.capabilities && Object.keys(model.capabilities).length > 0
+          ? { ...(prevRow?.capabilities || {}), ...model.capabilities }
+          : prevRow?.capabilities && Object.keys(prevRow.capabilities).length > 0
+          ? prevRow.capabilities
+          : { chat: true };
+
+      this.db
+        .prepare(
+          `INSERT INTO channel_models
+           (channel_id, model_id, upstream_id, display_name, aliases_json, enabled, capabilities_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(channel_id, model_id) DO UPDATE SET
+             upstream_id = excluded.upstream_id,
+             display_name = excluded.display_name,
+             aliases_json = excluded.aliases_json,
+             enabled = excluded.enabled,
+             capabilities_json = excluded.capabilities_json`
+        )
+        .run(
+          channelId,
+          model.modelId,
+          model.upstreamId,
+          model.displayName,
+          JSON.stringify(model.aliases ?? []),
+          model.enabled ? 1 : 0,
+          JSON.stringify(mergedCaps)
+        );
+      const row = this.db
+        .prepare('SELECT * FROM channel_models WHERE channel_id = ? AND model_id = ?')
+        .get(channelId, model.modelId)!;
+      return mapRow(row);
+    });
   }
 
   findAnyByModelOrAlias(channelId: ChannelId, requestedModel: string): ChannelModelRecord | null {

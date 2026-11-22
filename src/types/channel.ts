@@ -22,21 +22,26 @@ export interface ProxyRecord {
   id: string;
   channelId: ChannelId | 'global';
   label: string;
+  groupTag?: string;
   protocol: ProxyProtocol;
   url: string;
   host: string;
   port: number;
   username: string | null;
   password: string | null;
+  hasAuth?: boolean;
   exitIp: string | null;
   exitRegion: string | null;
   latencyMs: number | null;
+  probeOk: boolean | null;
+  lastError: string | null;
   lastCheckedAt: number | null;
   createdAt: number;
 }
 
 export interface CreateProxyInput {
   label?: string;
+  groupTag?: string;
   url: string;
 }
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { apiFetch } from '../api/client';
-import { getChannelBrand } from '../utils/clipboard';
+import { getChannelBrand, copyToClipboard } from '../utils/clipboard';
 import Icon from '../components/Icon.vue';
 
 const emit = defineEmits<{
@@ -13,32 +13,94 @@ const emit = defineEmits<{
 const proxies = ref<any[]>([]);
 const singleUrl = ref('');
 const singleLabel = ref('');
+const singleGroup = ref('');
 const batchText = ref('');
 const testingId = ref('');
 const testingAll = ref(false);
 const searchQuery = ref('');
-const protoFilter = ref<'all' | 'socks5h' | 'socks5' | 'http'>('all');
+const protoFilter = ref<'all' | 'socks5h' | 'socks5' | 'socks4' | 'http' | 'failed'>('all');
+const selectedIds = ref<Set<string>>(new Set());
+const autoProbeEnabled = ref(false);
+let autoProbeTimer: ReturnType<typeof setInterval> | null = null;
+
+// Online edit proxy modal
+const showEditModal = ref(false);
+const editForm = ref({
+  id: '',
+  label: '',
+  groupTag: '',
+  protocol: 'socks5h',
+  host: '',
+  port: 1080,
+  username: '',
+  password: '',
+});
 
 const filteredProxies = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
   return proxies.value.filter((px) => {
     if (protoFilter.value === 'socks5h' && px.protocol !== 'socks5h') return false;
     if (protoFilter.value === 'socks5' && px.protocol !== 'socks5') return false;
+    if (protoFilter.value === 'socks4' && px.protocol !== 'socks4') return false;
     if (protoFilter.value === 'http' && px.protocol !== 'http' && px.protocol !== 'https') return false;
+    if (protoFilter.value === 'failed' && px.probeOk !== false) return false;
     if (!q) return true;
     return (
       String(px.label || '').toLowerCase().includes(q) ||
+      String(px.groupTag || '').toLowerCase().includes(q) ||
       String(px.host || '').toLowerCase().includes(q) ||
-      String(px.exitIp || '').toLowerCase().includes(q)
+      String(px.exitIp || '').toLowerCase().includes(q) ||
+      String(px.exitRegion || '').toLowerCase().includes(q)
     );
   });
 });
 
 const socks5hCount = computed(() => proxies.value.filter((p) => p.protocol === 'socks5h').length);
-const testedCount = computed(() => proxies.value.filter((p) => Boolean(p.exitIp)).length);
+const testedCount = computed(() => proxies.value.filter((p) => p.probeOk === true).length);
+const failedCount = computed(() => proxies.value.filter((p) => p.probeOk === false).length);
 const totalBoundAccounts = computed(() =>
   proxies.value.reduce((s, p) => s + Number(p.boundCount || 0), 0)
 );
+
+const allFilteredSelected = computed(
+  () =>
+    filteredProxies.value.length > 0 &&
+    filteredProxies.value.every((p) => selectedIds.value.has(p.id))
+);
+
+function toggleSelectAll() {
+  const next = new Set(selectedIds.value);
+  if (allFilteredSelected.value) {
+    for (const p of filteredProxies.value) next.delete(p.id);
+  } else {
+    for (const p of filteredProxies.value) next.add(p.id);
+  }
+  selectedIds.value = next;
+}
+
+function toggleSelectOne(id: string) {
+  const next = new Set(selectedIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  selectedIds.value = next;
+}
+
+function toggleAutoProbe() {
+  if (autoProbeTimer) {
+    clearInterval(autoProbeTimer);
+    autoProbeTimer = null;
+  }
+  if (autoProbeEnabled.value) {
+    autoProbeTimer = setInterval(() => {
+      void testAllProxies();
+    }, 10 * 60_000);
+    emit('notify', '已开启每 10 分钟定时代理测速巡检');
+  }
+}
+
+onUnmounted(() => {
+  if (autoProbeTimer) clearInterval(autoProbeTimer);
+});
 
 async function loadProxies() {
   try {
@@ -55,7 +117,11 @@ async function addSingle() {
   try {
     const res = await apiFetch('/api/proxies', {
       method: 'POST',
-      body: JSON.stringify({ url: singleUrl.value.trim(), label: singleLabel.value.trim() }),
+      body: JSON.stringify({
+        url: singleUrl.value.trim(),
+        label: singleLabel.value.trim(),
+        groupTag: singleGroup.value.trim(),
+      }),
     });
     singleUrl.value = '';
     singleLabel.value = '';
@@ -71,13 +137,46 @@ async function addBatch() {
   try {
     const res = await apiFetch('/api/proxies', {
       method: 'POST',
-      body: JSON.stringify({ batchText: batchText.value }),
+      body: JSON.stringify({ batchText: batchText.value, groupTag: singleGroup.value.trim() }),
     });
     batchText.value = '';
-    emit(
-      'notify',
-      `导入完成：新增 ${res.createdCount} 条，自动去重复用 ${res.reusedCount} 条`
-    );
+    emit('notify', `导入完成：新增 ${res.createdCount} 条，自动去重复用 ${res.reusedCount} 条`);
+    await loadProxies();
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
+}
+
+function openEditProxy(px: any) {
+  editForm.value = {
+    id: px.id,
+    label: px.label,
+    groupTag: px.groupTag || '',
+    protocol: px.protocol,
+    host: px.host,
+    port: px.port,
+    username: px.username || '',
+    password: px.password || '',
+  };
+  showEditModal.value = true;
+}
+
+async function saveEditedProxy() {
+  try {
+    await apiFetch(`/api/proxies/${editForm.value.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        label: editForm.value.label.trim(),
+        groupTag: editForm.value.groupTag.trim(),
+        protocol: editForm.value.protocol,
+        host: editForm.value.host.trim(),
+        port: Number(editForm.value.port),
+        username: editForm.value.username.trim() || null,
+        password: editForm.value.password || null,
+      }),
+    });
+    showEditModal.value = false;
+    emit('notify', '代理节点已在线更新（已自动热驱逐旧连接池，不断开已绑账号）');
     await loadProxies();
   } catch (err: any) {
     emit('notify', err.message);
@@ -88,12 +187,12 @@ async function testProxy(px: any) {
   testingId.value = px.id;
   try {
     const res = await apiFetch(`/api/proxies/${px.id}/test`, { method: 'POST', body: '{}' });
-    emit('notify', `连通通过！出口 IP: ${res.exitIp || '未知'} (${res.latencyMs}ms · ${res.protocol})`);
-    await loadProxies();
+    emit('notify', `连通通过！出口 IP: ${res.exitIp || '未知'} (${res.exitRegion || ''} · ${res.latencyMs}ms)`);
   } catch (err: any) {
     emit('notify', `节点不通: ${err.message}`);
   } finally {
     testingId.value = '';
+    await loadProxies();
   }
 }
 
@@ -102,12 +201,37 @@ async function testAllProxies() {
   testingAll.value = true;
   try {
     const res = await apiFetch('/api/proxies/test-all', { method: 'POST', body: '{}' });
-    emit('notify', `全池测速完成：连通 ${res.okCount} / ${res.total} 个节点`);
+    const fails = (res.results || []).filter((r: any) => !r.ok);
+    const failHint = fails.length ? `（失败 ${fails.length} 个：${fails[0].label} - ${fails[0].error}）` : '';
+    emit('notify', `全池测速完成：连通 ${res.okCount} / ${res.total} 个节点${failHint}`);
     await loadProxies();
   } catch (err: any) {
     emit('notify', err.message);
   } finally {
     testingAll.value = false;
+  }
+}
+
+async function batchDeleteSelected(onlyFailed = false) {
+  if (onlyFailed) {
+    if (!failedCount.value) return;
+    if (!confirm(`确认一键清理 ${failedCount.value} 个测速失败节点？`)) return;
+  } else {
+    if (!selectedIds.value.size) return;
+    if (!confirm(`确认批量删除已勾选的 ${selectedIds.value.size} 个代理节点？`)) return;
+  }
+  try {
+    const res = await apiFetch('/api/proxies/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify(
+        onlyFailed ? { onlyFailed: true } : { proxyIds: Array.from(selectedIds.value) }
+      ),
+    });
+    selectedIds.value = new Set();
+    emit('notify', `已清理 ${res.deletedCount} 个代理节点`);
+    await loadProxies();
+  } catch (err: any) {
+    emit('notify', err.message);
   }
 }
 
@@ -124,6 +248,23 @@ async function delProxy(px: any) {
   } catch (err: any) {
     emit('notify', err.message);
   }
+}
+
+async function copyProxyUrl(px: any) {
+  const ok = await copyToClipboard(px.url);
+  emit('notify', ok ? `已复制代理地址 ${px.label}` : '复制失败');
+}
+
+function latencyTierClass(ms?: number | null): string {
+  if (ms == null) return 'text-muted';
+  if (ms < 300) return 'text-emerald';
+  if (ms < 1000) return 'text-amber';
+  return 'text-rose';
+}
+
+function fmtCheckedTime(ms?: number | null): string {
+  if (!ms) return '未测速';
+  return new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
 }
 
 onMounted(loadProxies);
@@ -145,15 +286,22 @@ onMounted(loadProxies);
               <div class="page-title-row">
                 <h1 class="page-title">全局代理池</h1>
                 <span class="pill green">一次添加 · 8 舱共享调用</span>
-                <span class="pill blue">原生 socks5h 远端 DNS</span>
+                <span class="pill blue">真实 GeoIP 归属地</span>
               </div>
               <p class="page-desc">
-                统一维护所有代理节点并自动去重；各反代专区账号直接选择绑定，对话、签到与活动全链路走该代理并支持断连 Fail-Closed 熔断。
+                统一维护所有代理节点并自动去重；支持在线改节点参数而不解绑账号、GeoIP 出口地区识别及测速失败落库告警。
               </p>
             </div>
           </div>
 
           <div class="header-actions">
+            <label class="row" style="font-size: 12px; color: var(--muted); cursor: pointer">
+              <input v-model="autoProbeEnabled" type="checkbox" @change="toggleAutoProbe" />
+              <span>后台定时巡检(10m)</span>
+            </label>
+            <button v-if="failedCount > 0" class="btn danger sm" style="height: 32px" @click="batchDeleteSelected(true)">
+              清理失效节点 ({{ failedCount }})
+            </button>
             <button class="btn sm" style="height: 32px" @click="loadProxies">
               <Icon name="refresh" :size="14" />
               刷新列表
@@ -190,12 +338,12 @@ onMounted(loadProxies);
         </div>
         <div class="kpi-card">
           <div class="kpi-label">
-            <span>已测速连通节点</span>
-            <span class="pill blue">出口 IP 核验</span>
+            <span>连通 / 失效节点</span>
+            <span class="pill blue">GeoIP 核验</span>
           </div>
           <div class="kpi-value text-accent">
-            <span>{{ testedCount }}</span>
-            <span class="kpi-sub">/ {{ proxies.length }}</span>
+            <span class="text-emerald">{{ testedCount }}</span>
+            <span class="kpi-sub">/ <span class="text-rose">{{ failedCount }} 失效</span></span>
           </div>
         </div>
         <div class="kpi-card">
@@ -216,9 +364,15 @@ onMounted(loadProxies);
             </div>
           </div>
           <div class="panel-body">
-            <div class="field">
-              <label>节点备注名</label>
-              <input v-model="singleLabel" class="input" placeholder="如 HK-住宅ISP-01" />
+            <div class="grid-2">
+              <div class="field">
+                <label>节点备注名</label>
+                <input v-model="singleLabel" class="input" placeholder="如 HK-住宅ISP-01" />
+              </div>
+              <div class="field">
+                <label>分组标签 (可选)</label>
+                <input v-model="singleGroup" class="input" placeholder="如 香港住宅 / 国内静态" />
+              </div>
             </div>
             <div class="field">
               <label>代理地址（强烈推荐 socks5h://user:pass@host:port）</label>
@@ -256,49 +410,42 @@ onMounted(loadProxies);
       </div>
 
       <section class="panel">
-        <div class="toolbar">
+        <div class="toolbar" style="flex-wrap: wrap; gap: 8px">
           <div class="segmented" role="tablist">
-            <button
-              type="button"
-              class="seg-btn"
-              :class="{ active: protoFilter === 'all' }"
-              @click="protoFilter = 'all'"
-            >
+            <button type="button" class="seg-btn" :class="{ active: protoFilter === 'all' }" @click="protoFilter = 'all'">
               <span>全部</span>
               <span class="seg-count">{{ proxies.length }}</span>
             </button>
-            <button
-              type="button"
-              class="seg-btn"
-              :class="{ active: protoFilter === 'socks5h' }"
-              @click="protoFilter = 'socks5h'"
-            >
+            <button type="button" class="seg-btn" :class="{ active: protoFilter === 'socks5h' }" @click="protoFilter = 'socks5h'">
               <span>socks5h</span>
               <span class="seg-count">{{ socks5hCount }}</span>
             </button>
-            <button
-              type="button"
-              class="seg-btn"
-              :class="{ active: protoFilter === 'socks5' }"
-              @click="protoFilter = 'socks5'"
-            >
+            <button type="button" class="seg-btn" :class="{ active: protoFilter === 'socks5' }" @click="protoFilter = 'socks5'">
               <span>socks5</span>
               <span class="seg-count">{{ proxies.filter((p) => p.protocol === 'socks5').length }}</span>
             </button>
-            <button
-              type="button"
-              class="seg-btn"
-              :class="{ active: protoFilter === 'http' }"
-              @click="protoFilter = 'http'"
-            >
+            <button type="button" class="seg-btn" :class="{ active: protoFilter === 'socks4' }" @click="protoFilter = 'socks4'">
+              <span>socks4</span>
+              <span class="seg-count">{{ proxies.filter((p) => p.protocol === 'socks4').length }}</span>
+            </button>
+            <button type="button" class="seg-btn" :class="{ active: protoFilter === 'http' }" @click="protoFilter = 'http'">
               <span>http(s)</span>
               <span class="seg-count">{{ proxies.filter((p) => p.protocol === 'http' || p.protocol === 'https').length }}</span>
             </button>
+            <button type="button" class="seg-btn" :class="{ active: protoFilter === 'failed' }" @click="protoFilter = 'failed'">
+              <span>测速失败</span>
+              <span class="seg-count">{{ failedCount }}</span>
+            </button>
           </div>
 
-          <div class="search-box">
-            <Icon name="search" :size="14" class="search-icon" />
-            <input v-model="searchQuery" class="input" placeholder="搜索备注、主机或出口 IP..." />
+          <div class="row" style="gap: 8px">
+            <button v-if="selectedIds.size > 0" class="btn danger sm" @click="batchDeleteSelected(false)">
+              批量删除选中 ({{ selectedIds.size }})
+            </button>
+            <div class="search-box">
+              <Icon name="search" :size="14" class="search-icon" />
+              <input v-model="searchQuery" class="input" placeholder="搜索备注、分组、主机、地区或出口 IP..." />
+            </div>
           </div>
         </div>
 
@@ -306,16 +453,19 @@ onMounted(loadProxies);
           <table>
             <thead>
               <tr>
-                <th>备注 / 协议</th>
+                <th style="width: 34px">
+                  <input type="checkbox" :checked="allFilteredSelected" @change="toggleSelectAll" />
+                </th>
+                <th>备注 / 协议 / 分组</th>
                 <th>代理主机与端口</th>
-                <th>出口 IP / 延迟</th>
+                <th>出口 IP / GeoIP 归属地 / 延迟</th>
                 <th>已绑定调用方（跨专区实时追踪）</th>
-                <th style="width: 175px">操作</th>
+                <th style="width: 225px">操作</th>
               </tr>
             </thead>
             <tbody>
               <tr v-if="!filteredProxies.length">
-                <td colspan="5">
+                <td colspan="6">
                   <div class="empty-state">
                     <div class="empty-icon"><Icon name="shield" :size="20" /></div>
                     <div class="empty-title">
@@ -329,18 +479,37 @@ onMounted(loadProxies);
               </tr>
               <tr v-for="px in filteredProxies" :key="px.id">
                 <td>
-                  <div class="row" style="gap: 8px">
+                  <input type="checkbox" :checked="selectedIds.has(px.id)" @change="toggleSelectOne(px.id)" />
+                </td>
+                <td>
+                  <div class="row" style="gap: 6px; flex-wrap: wrap">
                     <strong style="color: var(--ink)">{{ px.label }}</strong>
                     <span class="pill" :class="px.protocol === 'socks5h' ? 'green' : 'blue'">
                       {{ px.protocol }}
                     </span>
+                    <span v-if="px.groupTag" class="pill purple">{{ px.groupTag }}</span>
+                    <span v-if="px.hasAuth" class="pill" title="已配置账号密码鉴权">🔒账密</span>
                   </div>
                 </td>
                 <td class="mono tabular">{{ px.host }}:{{ px.port }}</td>
                 <td class="tabular">
-                  <span v-if="px.exitIp" class="mono text-emerald" style="font-weight: 600">
-                    {{ px.exitIp }} ({{ px.latencyMs }}ms)
-                  </span>
+                  <template v-if="px.probeOk === false">
+                    <span class="pill red">测速失败</span>
+                    <div class="text-rose" style="font-size: 11px; margin-top: 3px" :title="px.lastError">
+                      {{ (px.lastError || '连接失败').slice(0, 46) }} · {{ fmtCheckedTime(px.lastCheckedAt) }}
+                    </div>
+                  </template>
+                  <template v-else-if="px.exitIp">
+                    <div class="row" style="gap: 6px">
+                      <span class="mono" style="font-weight: 700; color: var(--ink)">{{ px.exitIp }}</span>
+                      <span class="mono" :class="latencyTierClass(px.latencyMs)" style="font-weight: 700">
+                        {{ px.latencyMs }}ms
+                      </span>
+                    </div>
+                    <div class="text-muted" style="font-size: 11px; margin-top: 2px">
+                      {{ px.exitRegion || '连通正常' }} · {{ fmtCheckedTime(px.lastCheckedAt) }}
+                    </div>
+                  </template>
                   <span v-else class="text-muted">未测速</span>
                 </td>
                 <td>
@@ -365,11 +534,15 @@ onMounted(loadProxies);
                   <span v-else class="text-muted" style="font-size: 12px">空闲未绑定</span>
                 </td>
                 <td>
-                  <div class="row" style="gap: 6px">
+                  <div class="row" style="gap: 5px; flex-wrap: nowrap">
                     <button class="btn sm" :disabled="testingId === px.id" @click="testProxy(px)">
-                      {{ testingId === px.id ? '探测中...' : '测出口 IP' }}
+                      {{ testingId === px.id ? '探测中...' : '测速' }}
                     </button>
-                    <button class="btn sm danger" @click="delProxy(px)">删除</button>
+                    <button class="btn sm" @click="openEditProxy(px)">编辑</button>
+                    <button class="btn ghost sm" title="复制完整代理 URL" @click="copyProxyUrl(px)">
+                      <Icon name="copy" :size="12" />
+                    </button>
+                    <button class="btn sm danger" @click="delProxy(px)">删</button>
                   </div>
                 </td>
               </tr>
@@ -377,6 +550,62 @@ onMounted(loadProxies);
           </table>
         </div>
       </section>
+    </div>
+
+    <!-- Online Edit Proxy Modal -->
+    <div v-if="showEditModal" class="modal-mask" @click.self="showEditModal = false">
+      <div class="modal-box" style="max-width: 520px">
+        <div class="modal-header">
+          <div class="modal-title">在线编辑代理节点（保持已绑定账号不断开）</div>
+          <button class="btn ghost icon-only" aria-label="关闭" @click="showEditModal = false">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label>备注名称</label>
+            <input v-model="editForm.label" class="input" />
+          </div>
+          <div class="field">
+            <label>分组标签 (可选)</label>
+            <input v-model="editForm.groupTag" class="input" placeholder="如 香港住宅" />
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label>协议</label>
+            <select v-model="editForm.protocol" class="select">
+              <option value="socks5h">socks5h (远端 DNS)</option>
+              <option value="socks5">socks5</option>
+              <option value="socks4">socks4</option>
+              <option value="http">http</option>
+              <option value="https">https</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>端口</label>
+            <input v-model.number="editForm.port" type="number" min="1" max="65535" class="input tabular" />
+          </div>
+        </div>
+        <div class="field">
+          <label>主机地址 (Host / IP)</label>
+          <input v-model="editForm.host" class="input mono" />
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label>用户名 (可选，留空无鉴权)</label>
+            <input v-model="editForm.username" class="input mono" />
+          </div>
+          <div class="field">
+            <label>密码 (可选)</label>
+            <input v-model="editForm.password" type="password" class="input mono" />
+          </div>
+        </div>
+        <div class="row" style="justify-content: flex-end; margin-top: 12px">
+          <button class="btn" @click="showEditModal = false">取消</button>
+          <button class="btn primary" @click="saveEditedProxy">保存并热更新连接池</button>
+        </div>
+      </div>
     </div>
   </div>
 </template>

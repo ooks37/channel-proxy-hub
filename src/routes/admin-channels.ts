@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import cron from 'node-cron';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { CHANNEL_IDS, isChannelId, type ChannelId, type ChannelPod } from '../types/channel.js';
@@ -12,8 +13,9 @@ import type { RemoteLoginManager } from '../core/auth/remote-login-manager.js';
 import type { GlobalSmartRouter } from '../core/router/global-smart-router.js';
 import type { CooldownRepo } from '../db/repos/cooldown-repo.js';
 import type { AccountLimiter } from '../core/router/account-limiter.js';
+import type { SingleFlightRefreshMutex } from '../core/router/single-flight-refresh.js';
 import { importLegacyAccountsForChannel } from '../core/importer/legacy-importer.js';
-import { ensureAccountFingerprint } from '../core/disguise/fingerprint-store.js';
+import { ensureAccountFingerprint, randomDigits } from '../core/disguise/fingerprint-store.js';
 import { zcodeCaptchaPool } from '../channels/zcode-shared/captcha-pool.js';
 
 export interface AdminChannelDeps {
@@ -29,6 +31,7 @@ export interface AdminChannelDeps {
   router: GlobalSmartRouter;
   cooldownRepo?: CooldownRepo;
   accountLimiter?: AccountLimiter;
+  refreshMutex?: SingleFlightRefreshMutex;
 }
 
 function assertChannelId(req: FastifyRequest, reply: FastifyReply): ChannelId | null {
@@ -194,10 +197,24 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     const existing = deps.accountRepo.getById(channelId, accountId);
     if (!existing) return reply.code(404).send({ error: '账号不存在' });
 
-    const nextCreds =
-      body.credentials && typeof body.credentials === 'object'
-        ? { ...existing.credentials, ...body.credentials }
-        : undefined;
+    let nextCreds: Record<string, unknown> | undefined;
+    if (body.credentials && typeof body.credentials === 'object') {
+      nextCreds = { ...existing.credentials };
+      for (const [k, v] of Object.entries(body.credentials as Record<string, unknown>)) {
+        if (v === null || v === '__CLEAR__') {
+          delete nextCreds[k];
+        } else if (typeof v === 'string') {
+          // If explicit clearFields includes k or replaceCredentials is true, allow clearing with ''
+          if (v === '' && (body.replaceCredentials || (Array.isArray(body.clearCredentialKeys) && body.clearCredentialKeys.includes(k)))) {
+            delete nextCreds[k];
+          } else if (v !== '') {
+            nextCreds[k] = v;
+          }
+        } else if (v !== undefined) {
+          nextCreds[k] = v;
+        }
+      }
+    }
 
     const updated = deps.accountRepo.update(channelId, accountId, {
       name: typeof body.name === 'string' ? body.name : undefined,
@@ -206,14 +223,107 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
       proxyId: body.proxyId !== undefined ? (body.proxyId || null) : undefined,
       maxConcurrency: body.maxConcurrency != null ? Number(body.maxConcurrency) : undefined,
       priority: body.priority != null ? Number(body.priority) : undefined,
-      remainCredits: body.remainCredits !== undefined ? (body.remainCredits === null ? null : Number(body.remainCredits)) : undefined,
-      nearestExpiryAt: body.nearestExpiryAt !== undefined ? (body.nearestExpiryAt === null ? null : Number(body.nearestExpiryAt)) : undefined,
+      remainCredits: body.remainCredits !== undefined ? (body.remainCredits === null || body.remainCredits === '' ? null : Number(body.remainCredits)) : undefined,
+      nearestExpiryAt: body.nearestExpiryAt !== undefined ? (body.nearestExpiryAt === null || body.nearestExpiryAt === '' ? null : Number(body.nearestExpiryAt)) : undefined,
       credentials: nextCreds,
+      lastError: body.lastError !== undefined ? body.lastError : undefined,
     });
     if (body.proxyMode !== undefined || body.proxyId !== undefined) {
       deps.transport.agentFactory.evictAccount(accountId);
     }
     return { account: deps.accountRepo.toPublicAccount(updated!) };
+  });
+
+  app.post('/api/channels/:channelId/accounts/:accountId/refresh-token', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const accountId = String((req.params as Record<string, string>).accountId);
+    const acc = deps.accountRepo.getById(channelId, accountId);
+    if (!acc) return reply.code(404).send({ error: '账号不存在' });
+    const pod = deps.registry[channelId];
+    if (!pod.refreshCredentials) {
+      return reply.code(400).send({ error: `${pod.meta.name} 不支持在线刷新令牌（请直接重新登录或更新凭证）` });
+    }
+    try {
+      const doRefresh = () => pod.refreshCredentials!(acc);
+      const res = deps.refreshMutex
+        ? await deps.refreshMutex.runExclusive(acc.id, doRefresh)
+        : await doRefresh();
+      if (!res?.credentials) {
+        return reply.code(400).send({ error: '刷新令牌失败（可能缺少 refreshToken 或上游已吊销该会话）' });
+      }
+      const updated = deps.accountRepo.update(channelId, accountId, {
+        credentials: res.credentials,
+        lastError: null,
+      })!;
+      return { ok: true, account: deps.accountRepo.toPublicAccount(updated) };
+    } catch (err: any) {
+      return reply.code(502).send({ error: `刷新令牌失败: ${err?.message || String(err)}` });
+    }
+  });
+
+  app.post('/api/channels/:channelId/accounts/:accountId/rotate-fingerprint', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const accountId = String((req.params as Record<string, string>).accountId);
+    const acc = deps.accountRepo.getById(channelId, accountId);
+    if (!acc) return reply.code(404).send({ error: '账号不存在' });
+    const nextFp = {
+      ...acc.fingerprint,
+      deviceId: channelId === 'trae' ? randomDigits(16) : crypto.randomUUID(),
+      machineId: crypto.randomUUID(),
+      deviceMid: crypto.randomUUID(),
+      installationId: crypto.randomUUID(),
+    };
+    const nextCreds = { ...acc.credentials };
+    if ('deviceId' in nextCreds) nextCreds.deviceId = nextFp.deviceId;
+    if ('machineId' in nextCreds) nextCreds.machineId = nextFp.machineId;
+    const updated = deps.accountRepo.update(channelId, accountId, {
+      fingerprint: nextFp,
+      credentials: nextCreds,
+    })!;
+    return { ok: true, account: deps.accountRepo.toPublicAccount(updated) };
+  });
+
+  app.post('/api/channels/:channelId/accounts/batch', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const body = (req.body as Record<string, any>) || {};
+    const accountIds: string[] = Array.isArray(body.accountIds) ? body.accountIds.map(String) : [];
+    const action = String(body.action || '');
+    if (accountIds.length === 0) {
+      return reply.code(400).send({ error: '请先勾选至少一个账号' });
+    }
+    let affected = 0;
+    for (const id of accountIds) {
+      const acc = deps.accountRepo.getById(channelId, id);
+      if (!acc) continue;
+      if (action === 'enable' || action === 'disable') {
+        deps.accountRepo.update(channelId, id, { enabled: action === 'enable' });
+        affected++;
+      } else if (action === 'bind-proxy') {
+        const proxyMode = body.proxyMode === 'bound' && body.proxyId ? 'bound' : 'direct';
+        const proxyId = proxyMode === 'bound' ? String(body.proxyId) : null;
+        deps.accountRepo.update(channelId, id, { proxyMode, proxyId });
+        deps.transport.agentFactory.evictAccount(id);
+        affected++;
+      } else if (action === 'set-concurrency') {
+        deps.accountRepo.update(channelId, id, { maxConcurrency: Math.max(1, Number(body.maxConcurrency || 2)) });
+        affected++;
+      } else if (action === 'set-priority') {
+        deps.accountRepo.update(channelId, id, { priority: Number(body.priority ?? 100) });
+        affected++;
+      } else if (action === 'clear-cooldown') {
+        deps.cooldownRepo?.clearAccountCooldowns(id);
+        deps.accountRepo.update(channelId, id, { cooldownUntil: null, lastError: null });
+        affected++;
+      } else if (action === 'delete') {
+        deps.transport.agentFactory.evictAccount(id);
+        deps.cooldownRepo?.clearAccountCooldowns(id);
+        if (deps.accountRepo.delete(channelId, id)) affected++;
+      }
+    }
+    return { ok: true, action, affected };
   });
 
   app.delete('/api/channels/:channelId/accounts/:accountId', async (req, reply) => {
@@ -499,14 +609,27 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     const channelId = assertChannelId(req, reply);
     if (!channelId) return;
     const body = (req.body as Record<string, any>) || {};
-    const model = deps.modelRepo.upsert(channelId, {
-      modelId: String(body.modelId || '').trim(),
-      upstreamId: String(body.upstreamId || body.modelId || '').trim(),
-      displayName: String(body.displayName || body.modelId || '').trim(),
-      aliases: Array.isArray(body.aliases) ? body.aliases.map(String) : [],
-      enabled: body.enabled !== false,
-      capabilities: body.capabilities && typeof body.capabilities === 'object' ? body.capabilities : {},
-    });
+    const modelId = String(body.modelId || '').trim();
+    if (!modelId) {
+      return reply.code(400).send({ error: 'modelId 不能为空' });
+    }
+    const originalModelId =
+      typeof body.originalModelId === 'string' && body.originalModelId.trim()
+        ? body.originalModelId.trim()
+        : undefined;
+    const model = deps.modelRepo.upsert(
+      channelId,
+      {
+        modelId,
+        upstreamId: String(body.upstreamId || modelId).trim(),
+        displayName: String(body.displayName || modelId).trim(),
+        aliases: Array.isArray(body.aliases) ? body.aliases.map(String) : [],
+        enabled: body.enabled !== false,
+        capabilities:
+          body.capabilities && typeof body.capabilities === 'object' ? body.capabilities : {},
+      },
+      originalModelId
+    );
     return { model };
   });
 

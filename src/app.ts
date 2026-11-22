@@ -183,11 +183,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     router,
     cooldownRepo,
     accountLimiter,
+    refreshMutex,
   });
 
   registerAdminGlobalRouterRoutes(app, {
     routerRepo,
     accountRepo,
+    modelRepo,
     registry,
     router,
   });

@@ -31,23 +31,76 @@ export function registerAdminGlobalResourceRoutes(
   app: FastifyInstance,
   deps: AdminGlobalResourceDeps
 ): void {
+  const evictProxyBoundAccounts = (proxyId: string) => {
+    for (const cid of CHANNEL_IDS) {
+      for (const acc of deps.accountRepo.listByChannel(cid)) {
+        if (acc.proxyId === proxyId) {
+          deps.transport.agentFactory.evictAccount(acc.id);
+        }
+      }
+    }
+  };
+
   const probeProxy = async (proxyId: string) => {
     const proxy = deps.proxyRepo.getById(proxyId);
     if (!proxy) return null;
     const start = Date.now();
-    const res = await deps.transport.requestWithExplicitProxy<Record<string, any>>('bound', proxy, {
-      method: 'GET',
-      url: 'https://api.ipify.org?format=json',
-      timeoutMs: 12_000,
-    });
-    const latencyMs = Date.now() - start;
-    const exitIp = String(res.data?.ip || '').trim() || null;
-    deps.proxyRepo.updateCheckResult(proxyId, {
-      exitIp,
-      exitRegion: proxy.protocol === 'socks5h' ? 'socks5h 远端DNS通过' : '连通正常',
-      latencyMs,
-    });
-    return { ok: true, id: proxyId, label: proxy.label, exitIp, latencyMs, protocol: proxy.protocol };
+    try {
+      // 1. Try ipwho.is for GeoIP country/city + ASN through the bound proxy
+      let exitIp: string | null = null;
+      let exitRegion: string | null = null;
+      try {
+        const geoRes = await deps.transport.requestWithExplicitProxy<Record<string, any>>('bound', proxy, {
+          method: 'GET',
+          url: 'https://ipwho.is/',
+          timeoutMs: 10_000,
+        });
+        if (geoRes.status >= 200 && geoRes.status < 300 && geoRes.data?.ip && geoRes.data?.success !== false) {
+          exitIp = String(geoRes.data.ip).trim();
+          const country = String(geoRes.data.country_code || geoRes.data.country || '').trim();
+          const city = String(geoRes.data.city || geoRes.data.region || '').trim();
+          const asn = geoRes.data.connection?.asn ? `AS${geoRes.data.connection.asn}` : '';
+          const org = String(geoRes.data.connection?.isp || geoRes.data.connection?.org || '').trim();
+          exitRegion = [country, city, asn || org].filter(Boolean).join(' · ') || '连通正常';
+        }
+      } catch {
+        // Fallback to api.ipify.org if ipwho.is is rate-limited
+      }
+
+      if (!exitIp) {
+        const res = await deps.transport.requestWithExplicitProxy<Record<string, any>>('bound', proxy, {
+          method: 'GET',
+          url: 'https://api.ipify.org?format=json',
+          timeoutMs: 10_000,
+        });
+        exitIp = String(res.data?.ip || '').trim() || null;
+        if (!exitIp) {
+          throw new Error(`探针未返回有效出口 IP (HTTP ${res.status})`);
+        }
+        exitRegion = proxy.protocol === 'socks5h' ? 'socks5h 远端DNS通过' : '连通正常';
+      }
+
+      const latencyMs = Date.now() - start;
+      deps.proxyRepo.updateCheckResult(proxyId, {
+        probeOk: true,
+        exitIp,
+        exitRegion,
+        latencyMs,
+        lastError: null,
+      });
+      return { ok: true, id: proxyId, label: proxy.label, exitIp, exitRegion, latencyMs, protocol: proxy.protocol };
+    } catch (err: any) {
+      const errMsg = err?.message || '代理连通性测试失败';
+      // Persist probe failure & clear stale green exitIp!
+      deps.proxyRepo.updateCheckResult(proxyId, {
+        probeOk: false,
+        exitIp: null,
+        exitRegion: null,
+        latencyMs: null,
+        lastError: errMsg,
+      });
+      throw new Error(errMsg);
+    }
   };
 
   // ── 1. Unified Global Shared Proxy Pool (Managed Once, Referenced by All 8 Pods) ──
@@ -90,7 +143,7 @@ export function registerAdminGlobalResourceRoutes(
           const [urlPart, ...rest] = line.split(/\s+/);
           const labelPart = rest.join(' ').trim();
           const res = deps.proxyRepo.createOrReuse(
-            { url: urlPart, label: labelPart || `节点-${idx + 1}` },
+            { url: urlPart, label: labelPart || `节点-${idx + 1}`, groupTag: body.groupTag },
             'global'
           );
           if (res.reused) reusedCount++;
@@ -100,13 +153,53 @@ export function registerAdminGlobalResourceRoutes(
         return { count: proxies.length, createdCount, reusedCount, proxies };
       }
       const res = deps.proxyRepo.createOrReuse(
-        { label: body.label, url: String(body.url || '') },
+        { label: body.label, groupTag: body.groupTag, url: String(body.url || '') },
         'global'
       );
       return { proxy: res.proxy, reused: res.reused };
     } catch (err: any) {
       return reply.code(400).send({ error: err?.message || '添加代理失败' });
     }
+  });
+
+  app.patch('/api/proxies/:proxyId', async (req, reply) => {
+    const proxyId = String((req.params as Record<string, string>).proxyId);
+    const body = (req.body as Record<string, any>) || {};
+    try {
+      const updated = deps.proxyRepo.update(proxyId, {
+        label: body.label,
+        groupTag: body.groupTag,
+        url: body.url,
+        protocol: body.protocol,
+        host: body.host,
+        port: body.port != null ? Number(body.port) : undefined,
+        username: body.username !== undefined ? (body.username || null) : undefined,
+        password: body.password !== undefined ? (body.password || null) : undefined,
+      });
+      if (!updated) return reply.code(404).send({ error: '代理节点不存在' });
+      // Hot-evict pooled connections for all bound accounts without unbinding them
+      evictProxyBoundAccounts(proxyId);
+      return { proxy: updated };
+    } catch (err: any) {
+      return reply.code(400).send({ error: err?.message || '更新代理节点失败' });
+    }
+  });
+
+  app.post('/api/proxies/batch-delete', async (req) => {
+    const body = (req.body as Record<string, any>) || {};
+    let ids: string[] = Array.isArray(body.proxyIds) ? body.proxyIds.map(String) : [];
+    if (body.onlyFailed) {
+      ids = deps.proxyRepo
+        .listAll()
+        .filter((p) => p.probeOk === false)
+        .map((p) => p.id);
+    }
+    let deletedCount = 0;
+    for (const id of ids) {
+      evictProxyBoundAccounts(id);
+      if (deps.proxyRepo.delete(id)) deletedCount++;
+    }
+    return { ok: true, deletedCount };
   });
 
   app.post('/api/proxies/:proxyId/test', async (req, reply) => {

@@ -18,6 +18,7 @@ interface ChatItem {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  imageUrls?: string[];
   reasoning?: string;
   isError?: boolean;
   hint?: string;
@@ -42,10 +43,13 @@ watch(
   () => props.modelId,
   (v) => {
     if (v) activeModel.value = v;
+    if (v && v.toLowerCase().includes('image')) {
+      protocol.value = 'images';
+    }
   }
 );
 
-const protocol = ref<'openai' | 'anthropic' | 'responses'>('openai');
+const protocol = ref<'openai' | 'anthropic' | 'responses' | 'images'>('openai');
 const useStream = ref(true);
 const pinnedAccountId = ref('');
 const showSystemPrompt = ref(false);
@@ -172,7 +176,11 @@ async function sendMessage(presetText?: string) {
     };
     if (props.channelId) payload.channelId = props.channelId;
     if (pinnedAccountId.value) payload.accountId = pinnedAccountId.value;
-    if (protocol.value === 'anthropic' && systemPrompt.value.trim()) {
+    if (protocol.value === 'images') {
+      payload.prompt = prompt;
+      payload.stream = false;
+      delete payload.messages;
+    } else if (protocol.value === 'anthropic' && systemPrompt.value.trim()) {
       payload.system = systemPrompt.value.trim();
       payload.messages = historyMsgs.filter((m) => m.role !== 'system');
     } else if (protocol.value === 'responses') {
@@ -296,14 +304,21 @@ async function sendMessage(presetText?: string) {
       ttftMs = Date.now() - startMs;
       try {
         const parsed = JSON.parse(text);
-        assistantItem.content = String(
-          parsed?.choices?.[0]?.message?.content ??
-            parsed?.output_text ??
-            parsed?.output?.find((o: any) => o.type === 'message')?.content?.[0]?.text ??
-            parsed?.content?.find((b: any) => b.type === 'text')?.text ??
-            parsed?.content?.[0]?.text ??
-            text.slice(0, 800)
-        );
+        if (Array.isArray(parsed?.data) && parsed.data.some((d: any) => d?.url || d?.b64_json)) {
+          assistantItem.imageUrls = parsed.data
+            .map((d: any) => (d.url ? String(d.url) : d.b64_json ? `data:image/png;base64,${d.b64_json}` : ''))
+            .filter(Boolean);
+          assistantItem.content = `已生成 ${assistantItem.imageUrls.length} 张图片`;
+        } else {
+          assistantItem.content = String(
+            parsed?.choices?.[0]?.message?.content ??
+              parsed?.output_text ??
+              parsed?.output?.find((o: any) => o.type === 'message')?.content?.[0]?.text ??
+              parsed?.content?.find((b: any) => b.type === 'text')?.text ??
+              parsed?.content?.[0]?.text ??
+              text.slice(0, 800)
+          );
+        }
         const r = parsed?.choices?.[0]?.message?.reasoning_content;
         if (r) assistantItem.reasoning = String(r);
         const u = parsed?.usage;
@@ -421,6 +436,15 @@ function onKeydown(e: KeyboardEvent) {
           >
             Responses
           </button>
+          <button
+            type="button"
+            class="seg-btn"
+            style="padding: 2px 8px; font-size: 11px"
+            :class="{ active: protocol === 'images' }"
+            @click="protocol = 'images'"
+          >
+            生图
+          </button>
         </div>
 
         <label class="row" style="font-size: 12px; color: var(--muted); cursor: pointer; gap: 4px">
@@ -483,6 +507,11 @@ function onKeydown(e: KeyboardEvent) {
             <div style="margin-top: 6px; white-space: pre-wrap">{{ msg.reasoning }}</div>
           </details>
           <span v-if="msg.content">{{ msg.content }}</span>
+          <div v-if="msg.imageUrls?.length" class="row" style="margin-top: 8px; gap: 10px; flex-wrap: wrap">
+            <a v-for="(imgUrl, i) in msg.imageUrls" :key="i" :href="imgUrl" target="_blank">
+              <img :src="imgUrl" alt="Generated image" style="max-width: 260px; border-radius: 8px; border: 1px solid var(--border)" />
+            </a>
+          </div>
           <span v-else-if="running && msg.role === 'assistant'" class="text-muted tabular">
             正在通过代理等待首字响应... ({{ elapsedSec.toFixed(1) }}s)
           </span>

@@ -331,6 +331,7 @@ onUnmounted(() => {
         v-else-if="activeSection === 'router'"
         :channels="channels"
         @notify="notify"
+        @open-channel="openPod"
       />
       <GlobalProxiesView
         v-else-if="activeSection === 'proxies'"

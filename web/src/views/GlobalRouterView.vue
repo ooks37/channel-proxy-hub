@@ -6,15 +6,21 @@ import Icon from '../components/Icon.vue';
 import ModelPlayground from '../components/ModelPlayground.vue';
 
 const props = defineProps<{ channels: any[] }>();
-const emit = defineEmits<{ (e: 'notify', msg: string): void }>();
+const emit = defineEmits<{
+  (e: 'notify', msg: string): void;
+  (e: 'open-channel', channelId: string): void;
+}>();
 
 const activeTab = ref<'routes' | 'playground'>('routes');
 const routes = ref<any[]>([]);
 const runtime = ref<any>({ inFlightByAccount: {}, activeStickySessions: 0, queuedRequests: 0 });
 const channelPools = ref<any[]>([]);
+const channelModels = ref<Record<string, any[]>>({});
+const stickySessions = ref<any[]>([]);
 const playgroundModel = ref('deepseek-v4.1-flash');
 const showModal = ref(false);
 const showSnippet = ref(false);
+const showStickyModal = ref(false);
 const copiedGateway = ref(false);
 
 const form = ref({
@@ -25,7 +31,14 @@ const form = ref({
   strategy: 'channel-then-expiry',
   stickyTtlSec: 1800,
   queueTimeoutMs: 3000,
-  targets: [] as Array<{ channelId: string; upstreamModel: string; priority: number; enabled: boolean }>,
+  enabled: true,
+  targets: [] as Array<{
+    channelId: string;
+    upstreamModel: string;
+    priority: number;
+    weight: number;
+    enabled: boolean;
+  }>,
 });
 
 const origin = typeof window !== 'undefined' ? window.location.origin : '';
@@ -34,17 +47,32 @@ const totalInFlight = computed(() =>
   Object.values(runtime.value.inFlightByAccount || {}).reduce((a: number, b: any) => a + Number(b), 0)
 );
 
+function enabledAccountsForChannel(cid: string): number {
+  const pool = channelPools.value.find((p) => p.channelId === cid);
+  return Number(pool?.enabledAccounts ?? 0);
+}
+
+function modelsForChannel(cid: string): any[] {
+  return channelModels.value[cid] || props.channels.find((c) => c.meta.id === cid)?.meta?.defaultModels || [];
+}
+
 const playgroundModelOptions = computed(() => {
   const seen = new Set<string>();
   const opts: Array<{ id: string; label: string }> = [];
   for (const r of routes.value) {
     if (!seen.has(r.unifiedModel)) {
       seen.add(r.unifiedModel);
-      opts.push({ id: r.unifiedModel, label: `${r.unifiedModel}（全局路由 · ${r.targets?.length || 0} 顺位）` });
+      opts.push({
+        id: r.unifiedModel,
+        label: `${r.unifiedModel}（全局路由 · ${r.displayName || ''} · ${r.targets?.length || 0} 顺位）`,
+      });
     }
   }
   for (const ch of props.channels || []) {
-    for (const m of ch.meta?.defaultModels || []) {
+    const cid = ch.meta?.id;
+    const list = modelsForChannel(cid);
+    for (const m of list) {
+      if (m.enabled === false) continue;
       if (!seen.has(m.modelId)) {
         seen.add(m.modelId);
         opts.push({ id: m.modelId, label: `${m.modelId}（${ch.meta.name}）` });
@@ -60,9 +88,22 @@ async function loadData() {
     routes.value = res.routes || [];
     runtime.value = res.runtime || { inFlightByAccount: {}, activeStickySessions: 0, queuedRequests: 0 };
     channelPools.value = res.channelPools || [];
+    channelModels.value = res.channelModels || {};
+    stickySessions.value = res.stickySessions || [];
     if (routes.value.length > 0 && !playgroundModel.value) {
       playgroundModel.value = routes.value[0].unifiedModel;
     }
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
+}
+
+async function clearStickySessions() {
+  try {
+    const res = await apiFetch('/api/global-router/sticky', { method: 'DELETE' });
+    emit('notify', `已清空 ${res.cleared} 条活跃粘性会话`);
+    showStickyModal.value = false;
+    await loadData();
   } catch (err: any) {
     emit('notify', err.message);
   }
@@ -77,9 +118,10 @@ function openCreate() {
     strategy: 'channel-then-expiry',
     stickyTtlSec: 1800,
     queueTimeoutMs: 3000,
+    enabled: true,
     targets: [
-      { channelId: 'raccoon', upstreamModel: 'sn-deepseek-v4-1-flash-1017', priority: 1, enabled: true },
-      { channelId: 'workbuddy-cn', upstreamModel: 'deepseek-v4.1-flash', priority: 2, enabled: true },
+      { channelId: 'raccoon', upstreamModel: 'sn-deepseek-v4-1-flash-1017', priority: 1, weight: 1, enabled: true },
+      { channelId: 'workbuddy-cn', upstreamModel: 'deepseek-v4.1-flash', priority: 2, weight: 1, enabled: true },
     ],
   };
   showModal.value = true;
@@ -89,19 +131,36 @@ function openEdit(r: any) {
   form.value = {
     id: r.id,
     unifiedModel: r.unifiedModel,
-    displayName: r.displayName,
+    displayName: r.displayName || r.unifiedModel,
     aliasesText: (r.aliases || []).join(', '),
     strategy: r.strategy,
     stickyTtlSec: r.stickyTtlSec,
     queueTimeoutMs: r.queueTimeoutMs,
+    enabled: r.enabled !== false,
     targets: (r.targets || []).map((t: any, i: number) => ({
       channelId: t.channelId,
       upstreamModel: t.upstreamModel,
       priority: t.priority ?? i + 1,
+      weight: t.weight != null ? Number(t.weight) : 1,
       enabled: t.enabled !== false,
     })),
   };
   showModal.value = true;
+}
+
+async function toggleRouteEnabled(r: any) {
+  try {
+    await apiFetch('/api/global-router/routes', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...r,
+        enabled: !r.enabled,
+      }),
+    });
+    await loadData();
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
 }
 
 function testRouteInPlayground(modelId: string) {
@@ -110,12 +169,21 @@ function testRouteInPlayground(modelId: string) {
 }
 
 function addTarget() {
+  const defaultMod = modelsForChannel('workbuddy-cn')[0]?.upstreamId || form.value.unifiedModel || '';
   form.value.targets.push({
     channelId: 'workbuddy-cn',
-    upstreamModel: form.value.unifiedModel || '',
+    upstreamModel: defaultMod,
     priority: form.value.targets.length + 1,
+    weight: 1,
     enabled: true,
   });
+}
+
+function onTargetChannelChange(t: any) {
+  const list = modelsForChannel(t.channelId);
+  if (list.length > 0 && !list.some((m) => m.upstreamId === t.upstreamModel || m.modelId === t.upstreamModel)) {
+    t.upstreamModel = list[0].upstreamId || list[0].modelId;
+  }
 }
 
 function moveTarget(idx: number, delta: number) {
@@ -145,7 +213,12 @@ async function saveRoute() {
         strategy: form.value.strategy,
         stickyTtlSec: Number(form.value.stickyTtlSec),
         queueTimeoutMs: Number(form.value.queueTimeoutMs),
-        targets: form.value.targets.map((t, idx) => ({ ...t, priority: idx + 1 })),
+        enabled: form.value.enabled,
+        targets: form.value.targets.map((t, idx) => ({
+          ...t,
+          priority: idx + 1,
+          weight: Math.max(1, Number(t.weight || 1)),
+        })),
       }),
     });
     showModal.value = false;
@@ -223,7 +296,7 @@ onMounted(loadData);
                 <span class="pill green">会话粘性 + 并发溢出</span>
               </div>
               <p class="page-desc">
-                统一对外提供 OpenAI / Anthropic 兼容接口，按顺位优先消耗快过期积分，未配置专门规则的已启用模型也会自动发现并调度。
+                统一对外提供 OpenAI / Anthropic / Responses 兼容接口，按顺位优先消耗快过期积分，支持目标级启停、权重调节与粘性会话管理。
               </p>
             </div>
           </div>
@@ -239,6 +312,9 @@ onMounted(loadData);
               <span class="ep-label">Gateway</span>
               <span class="ep-val">/v1</span>
               <Icon :name="copiedGateway ? 'check' : 'copy'" :size="13" />
+            </button>
+            <button type="button" class="btn sm" style="height: 32px" @click="showStickyModal = true">
+              粘性会话 ({{ runtime.activeStickySessions }})
             </button>
             <button type="button" class="btn sm" style="height: 32px" @click="showSnippet = true">
               <Icon name="code" :size="14" />
@@ -282,8 +358,11 @@ onMounted(loadData);
             <div class="kpi-label">统一模型路由组</div>
             <div class="kpi-value">{{ routes.length }}</div>
           </div>
-          <div class="kpi-card">
-            <div class="kpi-label">活跃粘性会话 (Prompt Cache)</div>
+          <div class="kpi-card" style="cursor: pointer" title="点击查看或清空粘性会话" @click="showStickyModal = true">
+            <div class="kpi-label">
+              <span>活跃粘性会话 (Prompt Cache)</span>
+              <span class="pill blue">管理 →</span>
+            </div>
             <div class="kpi-value text-accent">{{ runtime.activeStickySessions }}</div>
           </div>
           <div class="kpi-card">
@@ -312,10 +391,10 @@ onMounted(loadData);
             <table>
               <thead>
                 <tr>
-                  <th>对外统一模型 / 别名</th>
-                  <th>调度策略与粘性</th>
-                  <th>客户端消耗顺位</th>
-                  <th style="width: 190px">操作</th>
+                  <th>对外统一模型 / 展示名 / 别名</th>
+                  <th>调度策略与状态</th>
+                  <th>客户端消耗顺位（0 号专区自动标红预警）</th>
+                  <th style="width: 220px">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -333,11 +412,19 @@ onMounted(loadData);
                   </td>
                 </tr>
                 <tr v-for="r in routes" :key="r.id">
-                  <td style="min-width: 185px">
-                    <div class="mono" style="font-weight: 700; color: var(--ink); font-size: 13px">
-                      {{ r.unifiedModel }}
+                  <td style="min-width: 195px">
+                    <div class="row" style="gap: 6px">
+                      <span class="mono" style="font-weight: 700; color: var(--ink); font-size: 13px">
+                        {{ r.unifiedModel }}
+                      </span>
+                      <span class="pill" :class="r.enabled !== false ? 'green' : 'red'">
+                        {{ r.enabled !== false ? '启用' : '停用' }}
+                      </span>
                     </div>
-                    <div style="font-size: 11px; color: var(--muted); margin-top: 3px">
+                    <div v-if="r.displayName && r.displayName !== r.unifiedModel" style="font-size: 12px; color: var(--ink-secondary); margin-top: 2px">
+                      {{ r.displayName }}
+                    </div>
+                    <div style="font-size: 11px; color: var(--muted); margin-top: 2px">
                       别名：{{ (r.aliases || []).join(', ') || '无' }}
                     </div>
                   </td>
@@ -352,12 +439,30 @@ onMounted(loadData);
                   <td>
                     <div class="flow-chain">
                       <template v-for="(t, i) in r.targets" :key="i">
-                        <div class="flow-node">
+                        <div
+                          class="flow-node"
+                          :style="
+                            t.enabled === false
+                              ? { opacity: 0.45, textDecoration: 'line-through' }
+                              : enabledAccountsForChannel(t.channelId) === 0
+                              ? { borderColor: '#fecdd3', background: '#fff1f2' }
+                              : {}
+                          "
+                        >
                           <span class="flow-step">#{{ i + 1 }}</span>
                           <span :style="{ color: getChannelBrand(t.channelId).color, fontWeight: 700 }">
                             {{ channelName(t.channelId) }}
                           </span>
                           <span class="mono" style="color: var(--muted)">{{ t.upstreamModel }}</span>
+                          <span v-if="(t.weight || 1) > 1" class="pill blue" style="font-size: 10px">×{{ t.weight }}</span>
+                          <span
+                            v-if="t.enabled !== false && enabledAccountsForChannel(t.channelId) === 0"
+                            class="pill red"
+                            style="font-size: 10px"
+                            title="该目标专区当前无启用账号"
+                          >
+                            0号
+                          </span>
                         </div>
                         <span v-if="i < r.targets.length - 1" class="flow-arrow">
                           <Icon name="arrow-right" :size="13" />
@@ -372,6 +477,9 @@ onMounted(loadData);
                         实测
                       </button>
                       <button class="btn sm" @click="openEdit(r)">编排</button>
+                      <button class="btn sm" @click="toggleRouteEnabled(r)">
+                        {{ r.enabled !== false ? '停用' : '启用' }}
+                      </button>
                       <button class="btn sm danger" @click="deleteRoute(r.id)">删</button>
                     </div>
                   </td>
@@ -384,13 +492,21 @@ onMounted(loadData);
         <section class="panel">
           <div class="panel-header">
             <div>
-              <div class="panel-title">8 大反代专区实时并发水位与过期预警</div>
+              <div class="panel-title">8 大反代专区实时并发水位与过期预警（点击卡片直达对应专区）</div>
               <div class="panel-subtitle">各专区账号与专属活动保持独立，此处实时汇聚容量与过期倒计时</div>
             </div>
           </div>
           <div class="panel-body">
             <div class="grid-4">
-              <div v-for="p in channelPools" :key="p.channelId" class="sub-card">
+              <div
+                v-for="p in channelPools"
+                :key="p.channelId"
+                class="sub-card"
+                style="cursor: pointer"
+                :style="p.enabledAccounts === 0 ? { borderColor: '#fecdd3' } : {}"
+                title="点击进入该反代专区"
+                @click="emit('open-channel', p.channelId)"
+              >
                 <div class="row" style="justify-content: space-between">
                   <div class="row" style="gap: 8px">
                     <span
@@ -406,7 +522,7 @@ onMounted(loadData);
                     </span>
                     <strong style="font-size: 13px; color: var(--ink)">{{ p.channelName }}</strong>
                   </div>
-                  <span class="pill" :class="p.enabledAccounts > 0 ? 'green' : ''">
+                  <span class="pill" :class="p.enabledAccounts > 0 ? 'green' : 'red'">
                     {{ p.enabledAccounts }} 号
                   </span>
                 </div>
@@ -447,8 +563,9 @@ onMounted(loadData);
       />
     </div>
 
+    <!-- Edit Route Modal -->
     <div v-if="showModal" class="modal-mask" @click.self="showModal = false">
-      <div class="modal-box" style="max-width: 700px">
+      <div class="modal-box" style="max-width: 760px">
         <div class="modal-header">
           <div class="modal-title">编排全局统一模型路由</div>
           <button class="btn ghost icon-only" aria-label="关闭" @click="showModal = false">
@@ -461,21 +578,28 @@ onMounted(loadData);
             <input v-model="form.unifiedModel" class="input mono" placeholder="如 deepseek-v4.1-flash" />
           </div>
           <div class="field">
-            <label>兼容别名 (逗号分隔)</label>
-            <input v-model="form.aliasesText" class="input mono" placeholder="deepseek-flash, deepseek-v4-flash" />
+            <label>展示名称 (displayName)</label>
+            <input v-model="form.displayName" class="input" placeholder="如 DeepSeek V4.1 Flash 跨区路由" />
           </div>
         </div>
 
         <div class="grid-2">
+          <div class="field">
+            <label>兼容别名 (逗号分隔)</label>
+            <input v-model="form.aliasesText" class="input mono" placeholder="deepseek-flash, deepseek-v4-flash" />
+          </div>
           <div class="field">
             <label>选号与耗号策略</label>
             <select v-model="form.strategy" class="select">
               <option value="channel-then-expiry">先按渠道顺位，同渠道内快过期积分优先 (FEFO)</option>
               <option value="global-expiry-first">跨渠道全局快过期积分优先 (FEFO)</option>
               <option value="balance-first">先按渠道顺位，余额最多优先</option>
-              <option value="weighted-rr">加权均衡轮询</option>
+              <option value="weighted-rr">加权均衡轮询 (按目标权重分配)</option>
             </select>
           </div>
+        </div>
+
+        <div class="grid-2">
           <div class="grid-2" style="gap: 10px">
             <div class="field">
               <label>会话粘性 TTL (秒)</label>
@@ -486,11 +610,17 @@ onMounted(loadData);
               <input v-model.number="form.queueTimeoutMs" type="number" class="input tabular" />
             </div>
           </div>
+          <div class="field" style="display: flex; align-items: center; padding-top: 18px">
+            <label class="row" style="cursor: pointer; font-weight: 600">
+              <input v-model="form.enabled" type="checkbox" />
+              <span>启用该全局路由规则</span>
+            </label>
+          </div>
         </div>
 
         <div class="field">
           <div class="row" style="justify-content: space-between; margin-bottom: 8px">
-            <label style="margin: 0">目标客户端消耗顺位（序号越小越优先消耗）</label>
+            <label style="margin: 0">目标客户端消耗顺位（支持勾选启停、下拉选择真实模型与设置权重）</label>
             <button class="btn sm" @click="addTarget">
               <Icon name="plus" :size="13" />
               添加目标渠道
@@ -500,15 +630,36 @@ onMounted(loadData);
             v-for="(t, idx) in form.targets"
             :key="idx"
             class="row"
-            style="margin-bottom: 8px; background: var(--surface-subtle); padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border)"
+            style="margin-bottom: 8px; background: var(--surface-subtle); padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); gap: 6px; flex-wrap: nowrap"
           >
+            <input v-model="t.enabled" type="checkbox" title="启用/停用该顺位目标" />
             <span class="pill blue tabular">#{{ idx + 1 }}</span>
-            <select v-model="t.channelId" class="select" style="width: 175px">
+            <select v-model="t.channelId" class="select" style="width: 155px" @change="onTargetChannelChange(t)">
               <option v-for="ch in channels" :key="ch.meta.id" :value="ch.meta.id">
-                {{ ch.meta.name }}
+                {{ ch.meta.name }} ({{ enabledAccountsForChannel(ch.meta.id) }}号)
               </option>
             </select>
-            <input v-model="t.upstreamModel" class="input mono" style="flex: 1" placeholder="该客户端上游真实模型 ID" />
+            <input
+              v-model="t.upstreamModel"
+              :list="`models-list-${idx}`"
+              class="input mono"
+              style="flex: 1"
+              placeholder="选择或输入上游模型 ID"
+            />
+            <datalist :id="`models-list-${idx}`">
+              <option v-for="m in modelsForChannel(t.channelId)" :key="m.modelId" :value="m.upstreamId">
+                {{ m.displayName || m.modelId }}
+              </option>
+            </datalist>
+            <input
+              v-model.number="t.weight"
+              type="number"
+              min="1"
+              max="20"
+              class="input tabular"
+              style="width: 60px"
+              title="加权轮询权重 (1-20)"
+            />
             <button class="btn sm" title="上移" @click="moveTarget(idx, -1)">↑</button>
             <button class="btn sm" title="下移" @click="moveTarget(idx, 1)">↓</button>
             <button class="btn sm danger" @click="removeTarget(idx)">删</button>
@@ -518,6 +669,52 @@ onMounted(loadData);
         <div class="row" style="justify-content: flex-end; margin-top: 16px">
           <button class="btn" @click="showModal = false">取消</button>
           <button class="btn primary" @click="saveRoute">保存路由规则</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Sticky Sessions Inspector & Clear Modal -->
+    <div v-if="showStickyModal" class="modal-mask" @click.self="showStickyModal = false">
+      <div class="modal-box" style="max-width: 620px">
+        <div class="modal-header">
+          <div class="modal-title">当前活跃粘性会话 ({{ stickySessions.length }})</div>
+          <button class="btn ghost icon-only" aria-label="关闭" @click="showStickyModal = false">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
+        <div v-if="!stickySessions.length" class="text-muted" style="padding: 20px 0; text-align: center">
+          当前无活跃粘性会话
+        </div>
+        <div v-else class="table-wrap" style="max-height: 300px; overflow-y: auto">
+          <table>
+            <thead>
+              <tr>
+                <th>会话键 (Scope::Session)</th>
+                <th>绑定专区 / 账号</th>
+                <th>上游模型</th>
+                <th>剩余有效</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="s in stickySessions" :key="s.stickyKey">
+                <td class="mono" style="font-size: 11px">{{ s.stickyKey.slice(0, 32) }}</td>
+                <td>
+                  <span class="pill blue">{{ s.channelId }}</span>
+                  <span class="mono" style="font-size: 11px; margin-left: 4px">{{ s.accountId }}</span>
+                </td>
+                <td class="mono" style="font-size: 11px">{{ s.upstreamModel }}</td>
+                <td class="tabular text-muted" style="font-size: 11px">
+                  {{ Math.max(1, Math.round((s.expiresAt - Date.now()) / 1000)) }}s
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="row" style="justify-content: space-between; margin-top: 14px">
+          <button class="btn danger sm" :disabled="!stickySessions.length" @click="clearStickySessions">
+            一键清空全部粘性会话
+          </button>
+          <button class="btn" @click="showStickyModal = false">关闭</button>
         </div>
       </div>
     </div>

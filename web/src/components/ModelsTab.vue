@@ -11,7 +11,18 @@ const searchQuery = ref('');
 const selectedModelId = ref<string>(props.models[0]?.modelId || '');
 const showModelModal = ref(false);
 const syncingModels = ref(false);
-const editingModel = ref({ modelId: '', upstreamId: '', displayName: '', aliasesText: '', enabled: true });
+const editingModel = ref({
+  originalModelId: '',
+  modelId: '',
+  upstreamId: '',
+  displayName: '',
+  aliasesText: '',
+  enabled: true,
+  isImage: false,
+  isVision: false,
+  isReasoning: false,
+  rawCapabilities: {} as Record<string, unknown>,
+});
 const testStatusMap = ref<Record<string, { ok: boolean; latencyMs: number; status: number }>>({});
 
 watch(
@@ -30,23 +41,41 @@ const filteredModels = computed(() => {
   return props.models.filter(
     (m) =>
       String(m.modelId || '').toLowerCase().includes(q) ||
+      String(m.displayName || '').toLowerCase().includes(q) ||
       String(m.upstreamId || '').toLowerCase().includes(q) ||
       (m.aliases || []).some((a: string) => a.toLowerCase().includes(q))
   );
 });
 
 function openCreateModal() {
-  editingModel.value = { modelId: '', upstreamId: '', displayName: '', aliasesText: '', enabled: true };
+  editingModel.value = {
+    originalModelId: '',
+    modelId: '',
+    upstreamId: '',
+    displayName: '',
+    aliasesText: '',
+    enabled: true,
+    isImage: false,
+    isVision: false,
+    isReasoning: false,
+    rawCapabilities: { chat: true },
+  };
   showModelModal.value = true;
 }
 
 function openEditModal(m: any) {
+  const caps = m.capabilities && typeof m.capabilities === 'object' ? { ...m.capabilities } : {};
   editingModel.value = {
+    originalModelId: m.modelId,
     modelId: m.modelId,
     upstreamId: m.upstreamId,
     displayName: m.displayName || m.modelId,
     aliasesText: (m.aliases || []).join(', '),
     enabled: Boolean(m.enabled),
+    isImage: Boolean(caps.image || caps.imageGeneration || caps.imageEditing),
+    isVision: Boolean(caps.vision),
+    isReasoning: Boolean(caps.reasoning),
+    rawCapabilities: caps,
   };
   showModelModal.value = true;
 }
@@ -55,14 +84,23 @@ async function saveModel() {
   const id = editingModel.value.modelId.trim();
   if (!id) return;
   try {
+    const capabilities: Record<string, unknown> = {
+      ...editingModel.value.rawCapabilities,
+      chat: !editingModel.value.isImage,
+      image: editingModel.value.isImage,
+      vision: editingModel.value.isVision,
+      reasoning: editingModel.value.isReasoning,
+    };
     await apiFetch(`/api/channels/${props.channelMeta.id}/models`, {
       method: 'POST',
       body: JSON.stringify({
+        originalModelId: editingModel.value.originalModelId || undefined,
         modelId: id,
         upstreamId: editingModel.value.upstreamId.trim() || id,
         displayName: editingModel.value.displayName.trim() || id,
         aliases: editingModel.value.aliasesText.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
         enabled: editingModel.value.enabled,
+        capabilities,
       }),
     });
     showModelModal.value = false;
@@ -133,7 +171,7 @@ async function syncRemoteModels() {
       <div class="panel-header" style="padding: 12px 16px">
         <div>
           <div class="panel-title">模型目录 ({{ models.length }})</div>
-          <div class="panel-subtitle">点选任意模型立即在右侧实测（支持测试未启用模型）</div>
+          <div class="panel-subtitle">点选任意模型立即在右侧实测（支持测试未启用模型及生图模型）</div>
         </div>
         <div class="row" style="gap: 6px">
           <button class="btn sm" :disabled="syncingModels" @click="syncRemoteModels">
@@ -150,7 +188,7 @@ async function syncRemoteModels() {
       <div class="toolbar" style="padding: 10px 14px">
         <div class="search-box" style="width: 100%">
           <Icon name="search" :size="14" class="search-icon" />
-          <input v-model="searchQuery" class="input" placeholder="搜索模型 ID、上游模型名或别名..." />
+          <input v-model="searchQuery" class="input" placeholder="搜索模型 ID、展示名、上游模型名或别名..." />
         </div>
       </div>
 
@@ -174,6 +212,7 @@ async function syncRemoteModels() {
               <span class="pill" :class="m.enabled ? 'green' : 'red'">
                 {{ m.enabled ? '启用' : '停用' }}
               </span>
+              <span v-if="m.capabilities?.image" class="pill purple">生图</span>
               <span
                 v-if="testStatusMap[m.modelId]"
                 class="pill tabular"
@@ -183,6 +222,7 @@ async function syncRemoteModels() {
               </span>
             </div>
             <div class="mono text-muted" style="font-size: 11px">
+              <span v-if="m.displayName && m.displayName !== m.modelId">{{ m.displayName }} · </span>
               上游：<span class="text-emerald">{{ m.upstreamId }}</span>
             </div>
             <div v-if="m.aliases?.length" class="mono text-muted" style="font-size: 11px; margin-top: 2px">
@@ -215,7 +255,7 @@ async function syncRemoteModels() {
 
     <!-- Add / Edit Model Modal -->
     <div v-if="showModelModal" class="modal-mask" @click.self="showModelModal = false">
-      <div class="modal-box" style="max-width: 480px">
+      <div class="modal-box" style="max-width: 500px">
         <div class="modal-header">
           <div class="modal-title">保存 {{ channelMeta.name }} 模型映射</div>
           <button class="btn ghost icon-only" aria-label="关闭" @click="showModelModal = false">
@@ -227,12 +267,30 @@ async function syncRemoteModels() {
           <input v-model="editingModel.modelId" class="input mono" placeholder="如 deepseek-v4.1-flash" />
         </div>
         <div class="field">
+          <label>展示名称 (displayName)</label>
+          <input v-model="editingModel.displayName" class="input" placeholder="如 DeepSeek V4.1 Flash" />
+        </div>
+        <div class="field">
           <label>上游真实模型 ID（留空则与对外 ID 相同）</label>
           <input v-model="editingModel.upstreamId" class="input mono" placeholder="如 sn-deepseek-v4-1-flash-1017" />
         </div>
         <div class="field">
           <label>兼容别名（逗号分隔）</label>
           <input v-model="editingModel.aliasesText" class="input mono" placeholder="如 deepseek-flash, ds-flash" />
+        </div>
+        <div class="row" style="gap: 14px; margin-bottom: 12px">
+          <label class="row" style="cursor: pointer; font-size: 12px">
+            <input v-model="editingModel.isImage" type="checkbox" />
+            <span>生图模型 (Images)</span>
+          </label>
+          <label class="row" style="cursor: pointer; font-size: 12px">
+            <input v-model="editingModel.isVision" type="checkbox" />
+            <span>多模态视觉 (Vision)</span>
+          </label>
+          <label class="row" style="cursor: pointer; font-size: 12px">
+            <input v-model="editingModel.isReasoning" type="checkbox" />
+            <span>深度思考 (Reasoning)</span>
+          </label>
         </div>
         <label class="row" style="cursor: pointer; font-size: 13px; margin-bottom: 14px">
           <input v-model="editingModel.enabled" type="checkbox" />

@@ -300,5 +300,22 @@ export function createDatabase(dbPath: string): SqliteDatabase {
     db.exec("ALTER TABLE channel_configs ADD COLUMN extra_schedules_json TEXT NOT NULL DEFAULT '[]'");
   }
 
+  const pxCols = new Set(
+    db
+      .prepare('PRAGMA table_info(channel_proxies)')
+      .all()
+      .map((c) => String(c.name))
+  );
+  const pxMigrations: Array<[string, string]> = [
+    ['probe_ok', 'ALTER TABLE channel_proxies ADD COLUMN probe_ok INTEGER'],
+    ['last_error', 'ALTER TABLE channel_proxies ADD COLUMN last_error TEXT'],
+    ['group_tag', "ALTER TABLE channel_proxies ADD COLUMN group_tag TEXT NOT NULL DEFAULT ''"],
+  ];
+  for (const [col, sql] of pxMigrations) {
+    if (!pxCols.has(col)) {
+      db.exec(sql);
+    }
+  }
+
   return db;
 }
