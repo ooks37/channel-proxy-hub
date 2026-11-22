@@ -18,6 +18,30 @@ function beijingDateParts(tsMs: number): { dayKey: string; hourKey: string } {
   };
 }
 
+export interface RequestLogQueryFilters {
+  channelId?: ChannelId;
+  statusGroup?: '2xx' | '4xx' | '5xx' | string;
+  onlyErrors?: boolean;
+  onlyFailover?: boolean;
+  isTest?: '0' | '1' | 'all' | string;
+  model?: string;
+  accountId?: string;
+  apiKeyId?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ActivityLogQueryFilters {
+  channelId?: ChannelId;
+  success?: '0' | '1' | 'all' | string;
+  accountId?: string;
+  activityId?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
 export class StatsRepo {
   constructor(private readonly db: SqliteDatabase) {}
 
@@ -34,8 +58,8 @@ export class StatsRepo {
            (channel_id, account_id, proxy_id, proxy_label, model, upstream_model, route_source,
             status_code, input_tokens, output_tokens, cached_tokens, latency_ms,
             ttft_ms, api_key_id, api_key_name, is_test, trace_json,
-            disguise_report, error_msg, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            disguise_report, error_msg, debug_req_json, debug_res_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           entry.channelId,
@@ -57,6 +81,8 @@ export class StatsRepo {
           entry.trace && entry.trace.length ? JSON.stringify(entry.trace) : null,
           entry.disguiseReport,
           entry.errorMsg,
+          entry.debugReqJson ?? null,
+          entry.debugResJson ?? null,
           now
         );
 
@@ -135,32 +161,205 @@ export class StatsRepo {
       );
   }
 
-  listRequestLogs(channelId: ChannelId, limit = 100): Array<Record<string, unknown>> {
-    return this.db
+  private buildRequestLogWhere(filters: RequestLogQueryFilters): { whereSql: string; params: unknown[] } {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filters.channelId) {
+      clauses.push('l.channel_id = ?');
+      params.push(filters.channelId);
+    }
+    if (filters.statusGroup === '2xx') {
+      clauses.push('l.status_code >= 200 AND l.status_code < 300');
+    } else if (filters.statusGroup === '4xx') {
+      clauses.push('l.status_code >= 400 AND l.status_code < 500');
+    } else if (filters.statusGroup === '5xx') {
+      clauses.push('l.status_code >= 500');
+    }
+    if (filters.onlyErrors) {
+      clauses.push('(l.status_code < 200 OR l.status_code >= 300 OR l.error_msg IS NOT NULL)');
+    }
+    if (filters.onlyFailover) {
+      clauses.push("l.trace_json LIKE '%\"attempt\":2%'");
+    }
+    if (filters.isTest === '0' || filters.isTest === '1') {
+      clauses.push('l.is_test = ?');
+      params.push(Number(filters.isTest));
+    }
+    if (filters.model && filters.model.trim()) {
+      clauses.push('(l.model LIKE ? OR l.upstream_model LIKE ?)');
+      const pat = `%${filters.model.trim()}%`;
+      params.push(pat, pat);
+    }
+    if (filters.accountId && filters.accountId.trim()) {
+      clauses.push('l.account_id = ?');
+      params.push(filters.accountId.trim());
+    }
+    if (filters.apiKeyId && filters.apiKeyId.trim()) {
+      clauses.push('(l.api_key_id = ? OR l.api_key_name = ?)');
+      params.push(filters.apiKeyId.trim(), filters.apiKeyId.trim());
+    }
+    if (filters.q && filters.q.trim()) {
+      clauses.push(
+        '(l.model LIKE ? OR l.upstream_model LIKE ? OR COALESCE(a.name, l.account_id) LIKE ? OR COALESCE(l.error_msg, \'\') LIKE ? OR COALESCE(l.proxy_label, \'\') LIKE ?)'
+      );
+      const pat = `%${filters.q.trim()}%`;
+      params.push(pat, pat, pat, pat, pat);
+    }
+    return {
+      whereSql: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
+      params,
+    };
+  }
+
+  queryRequestLogs(filters: RequestLogQueryFilters = {}): {
+    items: Array<Record<string, unknown>>;
+    total: number;
+    limit: number;
+    offset: number;
+  } {
+    const limit = Math.min(500, Math.max(1, Number(filters.limit || 100)));
+    const offset = Math.max(0, Number(filters.offset || 0));
+    const { whereSql, params } = this.buildRequestLogWhere(filters);
+    const totalRow = this.db
       .prepare(
-        'SELECT * FROM channel_request_logs WHERE channel_id = ? ORDER BY created_at DESC LIMIT ?'
+        `SELECT COUNT(*) as cnt
+         FROM channel_request_logs l
+         LEFT JOIN channel_accounts a ON a.id = l.account_id AND a.channel_id = l.channel_id
+         ${whereSql}`
       )
-      .all(channelId, Math.min(500, Math.max(1, limit)));
+      .get(...params) as Record<string, unknown> | undefined;
+    const items = this.db
+      .prepare(
+        `SELECT l.*, COALESCE(a.name, l.account_id) AS account_name
+         FROM channel_request_logs l
+         LEFT JOIN channel_accounts a ON a.id = l.account_id AND a.channel_id = l.channel_id
+         ${whereSql}
+         ORDER BY l.created_at DESC, l.id DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset);
+    return {
+      items,
+      total: Number(totalRow?.cnt ?? 0),
+      limit,
+      offset,
+    };
+  }
+
+  queryActivityLogs(filters: ActivityLogQueryFilters = {}): {
+    items: Array<Record<string, unknown>>;
+    total: number;
+    limit: number;
+    offset: number;
+  } {
+    const limit = Math.min(500, Math.max(1, Number(filters.limit || 100)));
+    const offset = Math.max(0, Number(filters.offset || 0));
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filters.channelId) {
+      clauses.push('l.channel_id = ?');
+      params.push(filters.channelId);
+    }
+    if (filters.success === '0' || filters.success === '1') {
+      clauses.push('l.success = ?');
+      params.push(Number(filters.success));
+    }
+    if (filters.accountId && filters.accountId.trim()) {
+      clauses.push('l.account_id = ?');
+      params.push(filters.accountId.trim());
+    }
+    if (filters.activityId && filters.activityId.trim()) {
+      clauses.push('l.activity_id = ?');
+      params.push(filters.activityId.trim());
+    }
+    if (filters.q && filters.q.trim()) {
+      clauses.push(
+        '(l.account_name LIKE ? OR l.activity_name LIKE ? OR l.message LIKE ? OR COALESCE(l.reward_summary, \'\') LIKE ?)'
+      );
+      const pat = `%${filters.q.trim()}%`;
+      params.push(pat, pat, pat, pat);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) as cnt FROM channel_activity_logs l ${whereSql}`)
+      .get(...params) as Record<string, unknown> | undefined;
+    const items = this.db
+      .prepare(
+        `SELECT l.*, p.label AS proxy_label, p.protocol AS proxy_protocol
+         FROM channel_activity_logs l
+         LEFT JOIN channel_proxies p ON p.id = l.proxy_id
+         ${whereSql}
+         ORDER BY l.created_at DESC, l.id DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset);
+    return {
+      items,
+      total: Number(totalRow?.cnt ?? 0),
+      limit,
+      offset,
+    };
+  }
+
+  clearLogs(options: {
+    channelId?: ChannelId;
+    type?: 'requests' | 'activities' | 'all';
+    olderThanDays?: number;
+  } = {}): { deletedRequests: number; deletedActivities: number } {
+    const type = options.type || 'all';
+    const cutoffMs =
+      options.olderThanDays != null && options.olderThanDays > 0
+        ? Date.now() - options.olderThanDays * 86400_000
+        : null;
+
+    let deletedRequests = 0;
+    let deletedActivities = 0;
+
+    if (type === 'requests' || type === 'all') {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (options.channelId) {
+        clauses.push('channel_id = ?');
+        params.push(options.channelId);
+      }
+      if (cutoffMs != null) {
+        clauses.push('created_at < ?');
+        params.push(cutoffMs);
+      }
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const res = this.db.prepare(`DELETE FROM channel_request_logs ${whereSql}`).run(...params);
+      deletedRequests = Number(res.changes);
+    }
+
+    if (type === 'activities' || type === 'all') {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (options.channelId) {
+        clauses.push('channel_id = ?');
+        params.push(options.channelId);
+      }
+      if (cutoffMs != null) {
+        clauses.push('created_at < ?');
+        params.push(cutoffMs);
+      }
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const res = this.db.prepare(`DELETE FROM channel_activity_logs ${whereSql}`).run(...params);
+      deletedActivities = Number(res.changes);
+    }
+
+    return { deletedRequests, deletedActivities };
+  }
+
+  listRequestLogs(channelId: ChannelId, limit = 100): Array<Record<string, unknown>> {
+    return this.queryRequestLogs({ channelId, limit }).items;
   }
 
   listActivityLogs(channelId: ChannelId, limit = 100): Array<Record<string, unknown>> {
-    return this.db
-      .prepare(
-        'SELECT * FROM channel_activity_logs WHERE channel_id = ? ORDER BY created_at DESC LIMIT ?'
-      )
-      .all(channelId, Math.min(500, Math.max(1, limit)));
+    return this.queryActivityLogs({ channelId, limit }).items;
   }
 
   listGlobalRequestLogs(limit = 60, channelId?: ChannelId): Array<Record<string, unknown>> {
-    const lim = Math.min(500, Math.max(1, limit));
-    if (channelId) {
-      return this.db
-        .prepare('SELECT * FROM channel_request_logs WHERE channel_id = ? ORDER BY created_at DESC LIMIT ?')
-        .all(channelId, lim);
-    }
-    return this.db
-      .prepare('SELECT * FROM channel_request_logs ORDER BY created_at DESC LIMIT ?')
-      .all(lim);
+    return this.queryRequestLogs({ channelId, limit }).items;
   }
 
   getGlobalReport() {
@@ -446,7 +645,7 @@ export class StatsRepo {
           COALESCE(SUM(l.input_tokens + l.output_tokens), 0) as total_tokens
          FROM channel_request_logs l
          LEFT JOIN channel_accounts a ON a.id = l.account_id AND a.channel_id = l.channel_id
-         WHERE l.channel_id = ?
+         WHERE l.channel_id = ? AND l.is_test = 0
          GROUP BY l.account_id
          ORDER BY total_tokens DESC, requests DESC
          LIMIT 15`
@@ -461,7 +660,7 @@ export class StatsRepo {
           COALESCE(SUM(input_tokens + output_tokens), 0) as total_tokens,
           COALESCE(AVG(latency_ms), 0) as avg_latency_ms
          FROM channel_request_logs
-         WHERE channel_id = ?
+         WHERE channel_id = ? AND is_test = 0
          GROUP BY model
          ORDER BY total_tokens DESC, requests DESC
          LIMIT 15`

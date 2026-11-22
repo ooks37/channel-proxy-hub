@@ -9,17 +9,27 @@ import ModelsTab from '../components/ModelsTab.vue';
 import ReportsTab from '../components/ReportsTab.vue';
 import LogsTab from '../components/LogsTab.vue';
 
-const props = defineProps<{ channelMeta: any; initialConfig: any }>();
+const props = defineProps<{ channelMeta: any; initialConfig: any; initialTab?: string }>();
 const emit = defineEmits<{
   (e: 'notify', msg: string): void;
   (e: 'refresh-sidebar'): void;
   (e: 'open-global-proxies'): void;
   (e: 'open-global-import'): void;
   (e: 'open-global-settings'): void;
+  (e: 'tab-change', tab: string): void;
   (e: 'back'): void;
 }>();
 
-const activeTab = ref<'accounts' | 'activities' | 'models' | 'reports' | 'logs'>('accounts');
+type PodTab = 'accounts' | 'activities' | 'models' | 'reports' | 'logs';
+const VALID_TABS: PodTab[] = ['accounts', 'activities', 'models', 'reports', 'logs'];
+const activeTab = ref<PodTab>(
+  VALID_TABS.includes(props.initialTab as PodTab) ? (props.initialTab as PodTab) : 'accounts'
+);
+
+function selectTab(t: PodTab) {
+  activeTab.value = t;
+  emit('tab-change', t);
+}
 const config = ref<any>({ ...props.initialConfig });
 const accounts = ref<any[]>([]);
 const globalProxies = ref<any[]>([]);
@@ -126,7 +136,7 @@ onMounted(refreshPodData);
             type="button"
             class="tab-btn"
             :class="{ active: activeTab === 'accounts' }"
-            @click="activeTab = 'accounts'"
+            @click="selectTab('accounts')"
           >
             <Icon name="users" :size="14" />
             <span>账号与代理</span>
@@ -136,7 +146,7 @@ onMounted(refreshPodData);
             type="button"
             class="tab-btn"
             :class="{ active: activeTab === 'activities' }"
-            @click="activeTab = 'activities'"
+            @click="selectTab('activities')"
           >
             <Icon name="gift" :size="14" />
             <span>签到与活动</span>
@@ -146,7 +156,7 @@ onMounted(refreshPodData);
             type="button"
             class="tab-btn"
             :class="{ active: activeTab === 'models' }"
-            @click="activeTab = 'models'"
+            @click="selectTab('models')"
           >
             <Icon name="cpu" :size="14" />
             <span>模型与实测</span>
@@ -156,7 +166,7 @@ onMounted(refreshPodData);
             type="button"
             class="tab-btn"
             :class="{ active: activeTab === 'reports' }"
-            @click="activeTab = 'reports'"
+            @click="selectTab('reports')"
           >
             <Icon name="chart" :size="14" />
             <span>数据报表</span>
@@ -165,7 +175,7 @@ onMounted(refreshPodData);
             type="button"
             class="tab-btn"
             :class="{ active: activeTab === 'logs' }"
-            @click="activeTab = 'logs'"
+            @click="selectTab('logs')"
           >
             <Icon name="log" :size="14" />
             <span>运行日志</span>

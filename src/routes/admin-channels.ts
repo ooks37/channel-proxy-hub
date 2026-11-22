@@ -730,11 +730,50 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
   app.get('/api/channels/:channelId/logs', async (req, reply) => {
     const channelId = assertChannelId(req, reply);
     if (!channelId) return;
-    const limit = Number((req.query as Record<string, string>).limit || 100);
+    const q = (req.query as Record<string, string>) || {};
+    const limit = Number(q.limit || 100);
+    const offset = Number(q.offset || 0);
+    const reqRes = deps.statsRepo.queryRequestLogs({
+      channelId,
+      statusGroup: q.statusGroup || q.status,
+      onlyErrors: q.onlyErrors === 'true' || q.onlyErrors === '1',
+      onlyFailover: q.onlyFailover === 'true' || q.onlyFailover === '1',
+      isTest: q.isTest,
+      model: q.model,
+      accountId: q.accountId,
+      apiKeyId: q.apiKeyId,
+      q: q.q,
+      limit,
+      offset,
+    });
+    const actRes = deps.statsRepo.queryActivityLogs({
+      channelId,
+      success: q.success,
+      accountId: q.accountId,
+      activityId: q.activityId,
+      q: q.q,
+      limit,
+      offset,
+    });
     return {
       channelId,
-      requestLogs: deps.statsRepo.listRequestLogs(channelId, limit),
-      activityLogs: deps.statsRepo.listActivityLogs(channelId, limit),
+      requestLogs: reqRes.items,
+      requestTotal: reqRes.total,
+      activityLogs: actRes.items,
+      activityTotal: actRes.total,
+      limit: reqRes.limit,
+      offset: reqRes.offset,
     };
+  });
+
+  app.delete('/api/channels/:channelId/logs', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const q = (req.query as Record<string, string>) || {};
+    const type =
+      q.type === 'requests' || q.type === 'activities' ? q.type : 'all';
+    const olderThanDays = q.olderThanDays != null ? Number(q.olderThanDays) : undefined;
+    const res = deps.statsRepo.clearLogs({ channelId, type, olderThanDays });
+    return { ok: true, channelId, ...res };
   });
 }

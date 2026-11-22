@@ -12,7 +12,14 @@ const emit = defineEmits<{
 
 const data = ref<any>(null);
 const loading = ref(false);
+const loadErr = ref('');
 const logFilterChannel = ref('');
+const logStatusGroup = ref('');
+const logOnlyErrors = ref(false);
+const logOnlyFailover = ref(false);
+const logKeyword = ref('');
+const detailLog = ref<any>(null);
+const inFlightRequests = ref<any[]>([]);
 
 const trendEl = ref<HTMLElement | null>(null);
 const dailyEl = ref<HTMLElement | null>(null);
@@ -32,15 +39,47 @@ function handleResize() {
 
 async function loadOverview() {
   loading.value = true;
+  loadErr.value = '';
   try {
-    const q = logFilterChannel.value ? `?channelId=${encodeURIComponent(logFilterChannel.value)}` : '';
-    data.value = await apiFetch(`/api/global/overview${q}`);
+    const params = new URLSearchParams();
+    if (logFilterChannel.value) params.set('channelId', logFilterChannel.value);
+    if (logStatusGroup.value) params.set('statusGroup', logStatusGroup.value);
+    if (logOnlyErrors.value) params.set('onlyErrors', '1');
+    if (logOnlyFailover.value) params.set('onlyFailover', '1');
+    if (logKeyword.value.trim()) params.set('q', logKeyword.value.trim());
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    data.value = await apiFetch(`/api/global/overview${qs}`);
+    inFlightRequests.value = data.value.inFlightRequests || [];
     await nextTick();
     renderCharts();
   } catch (err: any) {
+    loadErr.value = err.message || '加载总览数据失败';
     emit('notify', err.message);
   } finally {
     loading.value = false;
+  }
+}
+
+async function abortInFlight(id: string) {
+  try {
+    await apiFetch(`/api/global/in-flight/${encodeURIComponent(id)}/abort`, {
+      method: 'POST',
+      body: '{}',
+    });
+    emit('notify', `已强制中止在途请求 ${id}`);
+    await loadOverview();
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
+}
+
+function parseTrace(raw: string | null | undefined): any[] {
+  if (!raw) return [];
+  try {
+    const p = JSON.parse(raw);
+    return Array.isArray(p) ? p : [];
+  } catch {
+    return [];
   }
 }
 
@@ -197,7 +236,17 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <div v-if="data" class="workspace-body">
+    <div v-if="!data" class="workspace-body">
+      <section class="panel" style="padding: 36px; text-align: center">
+        <div v-if="loading" class="text-muted">正在加载全站总览报表...</div>
+        <div v-else>
+          <div class="text-rose" style="margin-bottom: 10px">{{ loadErr || '暂无全站统计数据' }}</div>
+          <button class="btn sm primary" @click="loadOverview">重试加载</button>
+        </div>
+      </section>
+    </div>
+
+    <div v-else class="workspace-body">
       <div class="kpi-grid">
         <div class="kpi-card">
           <div class="kpi-label">全站总请求 / 成功率</div>
@@ -339,40 +388,114 @@ onUnmounted(() => {
         </div>
       </section>
 
+      <!-- Real-Time In-Flight Request Monitor & Force-Abort -->
       <section class="panel">
         <div class="panel-header">
           <div>
-            <div class="panel-title">全站最近反代请求流水</div>
-            <div class="panel-subtitle">按专区筛选或统一追踪代理出口与延迟</div>
+            <div class="panel-title">实时在途请求监控 (In-Flight Requests)</div>
+            <div class="panel-subtitle">
+              实时追踪当前正在生成的上游请求、绑定代理与耗时，支持一键强制中止卡死连接并立即释放账号并发槽位
+            </div>
           </div>
-          <select
-            v-model="logFilterChannel"
-            class="select"
-            style="width: 190px; padding: 5px 8px"
-            @change="loadOverview"
-          >
-            <option value="">全部 8 个专区</option>
-            <option v-for="ch in data.channels" :key="ch.channelId" :value="ch.channelId">
-              {{ ch.name }}
-            </option>
-          </select>
+          <span class="pill" :class="inFlightRequests.length ? 'blue' : 'green'">
+            当前在途 {{ inFlightRequests.length }} 个
+          </span>
+        </div>
+        <div v-if="inFlightRequests.length" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>请求 ID</th>
+                <th>专区 / 账号</th>
+                <th>模型 → 上游</th>
+                <th>代理出口</th>
+                <th>已耗时</th>
+                <th style="width: 110px">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="req in inFlightRequests" :key="req.id">
+                <td class="mono text-muted" style="font-size: 11px">{{ req.id }}</td>
+                <td>
+                  <span class="pill">{{ req.channelId }}</span>
+                  <strong style="margin-left: 6px">{{ req.accountName }}</strong>
+                </td>
+                <td class="mono">{{ req.model }} → {{ req.upstreamModel }}</td>
+                <td class="mono">{{ req.proxyLabel }}</td>
+                <td class="tabular">{{ req.elapsedMs }}ms</td>
+                <td>
+                  <button class="btn sm danger" @click="abortInFlight(req.id)">强杀中止</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header" style="flex-wrap: wrap; gap: 8px">
+          <div>
+            <div class="panel-title">全站最近反代请求流水 ({{ data.recentLogsTotal ?? data.recentLogs?.length ?? 0 }})</div>
+            <div class="panel-subtitle">支持 SQL 级多维检索，点击「详情」查看故障切换轨迹与脱敏抓包快照</div>
+          </div>
+          <div class="row" style="gap: 6px; flex-wrap: wrap">
+            <select
+              v-model="logFilterChannel"
+              class="select"
+              style="width: 155px; padding: 4px 8px"
+              @change="loadOverview"
+            >
+              <option value="">全部 8 个专区</option>
+              <option v-for="ch in data.channels" :key="ch.channelId" :value="ch.channelId">
+                {{ ch.name }}
+              </option>
+            </select>
+            <select
+              v-model="logStatusGroup"
+              class="select"
+              style="width: 105px; padding: 4px 8px"
+              @change="loadOverview"
+            >
+              <option value="">全部状态</option>
+              <option value="2xx">2xx 成功</option>
+              <option value="4xx">4xx 错误</option>
+              <option value="5xx">5xx 错误</option>
+            </select>
+            <label class="row" style="font-size: 12px; cursor: pointer">
+              <input v-model="logOnlyErrors" type="checkbox" @change="loadOverview" />
+              <span>仅报错</span>
+            </label>
+            <label class="row" style="font-size: 12px; cursor: pointer">
+              <input v-model="logOnlyFailover" type="checkbox" @change="loadOverview" />
+              <span>仅切换</span>
+            </label>
+            <input
+              v-model="logKeyword"
+              class="input"
+              style="width: 155px; padding: 4px 8px"
+              placeholder="搜模型/账号/错误..."
+              @keyup.enter="loadOverview"
+            />
+            <button class="btn sm" @click="loadOverview">查询</button>
+          </div>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>时间</th>
-                <th>专区</th>
+                <th>专区 / 账号</th>
                 <th>模型 / 来源</th>
                 <th>状态 / 延迟</th>
                 <th>Tokens (入/出/缓存)</th>
                 <th>代理出口</th>
+                <th style="width: 80px">详情</th>
               </tr>
             </thead>
             <tbody>
               <tr v-if="!data.recentLogs?.length">
-                <td colspan="6" class="text-muted" style="text-align: center; padding: 26px">
-                  暂无全站反代请求记录
+                <td colspan="7" class="text-muted" style="text-align: center; padding: 26px">
+                  暂无匹配的全站反代请求记录
                 </td>
               </tr>
               <tr v-for="l in data.recentLogs" :key="l.id">
@@ -388,10 +511,15 @@ onUnmounted(() => {
                   >
                     {{ l.channel_id }}
                   </span>
+                  <span style="margin-left: 6px; font-weight: 600">{{ l.account_name || l.account_id }}</span>
                 </td>
                 <td>
                   <span class="mono" style="font-weight: 600">{{ l.model }}</span>
-                  <span class="pill blue" style="margin-left: 6px">{{ l.route_source }}</span>
+                  <span v-if="l.is_test" class="pill purple" style="margin-left: 6px">实测</span>
+                  <span v-else class="pill blue" style="margin-left: 6px">{{ l.route_source }}</span>
+                  <span v-if="parseTrace(l.trace_json).length > 1" class="pill amber" style="margin-left: 4px">
+                    切换 {{ parseTrace(l.trace_json).length - 1 }} 次
+                  </span>
                 </td>
                 <td class="tabular">
                   <span class="pill" :class="l.status_code >= 200 && l.status_code < 300 ? 'green' : 'red'">
@@ -401,11 +529,87 @@ onUnmounted(() => {
                 </td>
                 <td class="mono tabular">{{ l.input_tokens }} / {{ l.output_tokens }} / {{ l.cached_tokens }}</td>
                 <td class="mono">{{ l.proxy_label || 'direct' }}</td>
+                <td>
+                  <button class="btn sm" @click="detailLog = l">详情</button>
+                </td>
               </tr>
             </tbody>
           </table>
         </div>
       </section>
+    </div>
+
+    <!-- Global Request Detail & Failover Trace Modal -->
+    <div v-if="detailLog" class="modal-mask" @click.self="detailLog = null">
+      <div class="modal-box" style="max-width: 680px">
+        <div class="modal-header">
+          <div class="modal-title">全站请求追踪与故障切换回放</div>
+          <button class="btn ghost icon-only" aria-label="关闭" @click="detailLog = null">
+            <Icon name="close" :size="16" />
+          </button>
+        </div>
+
+        <div class="grid-2" style="margin-bottom: 14px">
+          <div class="sub-card">
+            <div style="font-size: 11px; color: var(--muted)">专区 / 账号 / 模型</div>
+            <div class="mono" style="font-weight: 700">
+              [{{ detailLog.channel_id }}] {{ detailLog.account_name || detailLog.account_id }}
+            </div>
+            <div class="mono" style="font-size: 12px">{{ detailLog.model }} → {{ detailLog.upstream_model || detailLog.model }}</div>
+          </div>
+          <div class="sub-card">
+            <div style="font-size: 11px; color: var(--muted)">代理出口 / API Key</div>
+            <div class="mono" style="font-weight: 600">{{ detailLog.proxy_label || 'direct' }}</div>
+            <div style="font-size: 11px; color: var(--muted)">
+              密钥：{{ detailLog.api_key_name || '公开 / 默认' }} · {{ fmtTime(detailLog.created_at) }}
+            </div>
+          </div>
+        </div>
+
+        <div v-if="detailLog.disguise_report" class="field">
+          <label>1:1 客户端伪装报告</label>
+          <div class="code-block">{{ detailLog.disguise_report }}</div>
+        </div>
+
+        <div v-if="detailLog.error_msg" class="field">
+          <label>错误详情</label>
+          <div class="code-block" style="color: var(--rose)">{{ detailLog.error_msg }}</div>
+        </div>
+
+        <div v-if="detailLog.debug_req_json" class="field">
+          <label>脱敏上游请求快照 (Debug Capture Request)</label>
+          <div class="code-block" style="max-height: 180px; overflow: auto">{{ detailLog.debug_req_json }}</div>
+        </div>
+
+        <div v-if="detailLog.debug_res_json" class="field">
+          <label>脱敏上游响应快照 (Debug Capture Response)</label>
+          <div class="code-block" style="max-height: 180px; overflow: auto">{{ detailLog.debug_res_json }}</div>
+        </div>
+
+        <div v-if="parseTrace(detailLog.trace_json).length" class="field">
+          <label>路由尝试与故障切换轨迹 ({{ parseTrace(detailLog.trace_json).length }} 步)</label>
+          <div class="trace-list">
+            <div v-for="(step, i) in parseTrace(detailLog.trace_json)" :key="i" class="trace-step">
+              <div>
+                <div class="row" style="gap: 6px">
+                  <span class="pill blue">#{{ step.attempt }}</span>
+                  <strong>{{ step.channelId }}</strong>
+                  <span class="mono">{{ step.accountName }}</span>
+                  <span v-if="step.stickyHit" class="pill green">粘性命中</span>
+                </div>
+                <div class="mono text-muted" style="font-size: 11px; margin-top: 4px">出口：{{ step.proxyLabel }}</div>
+                <div v-if="step.error" class="text-rose" style="font-size: 11px; margin-top: 3px">{{ step.error }}</div>
+              </div>
+              <div class="row tabular" style="flex-shrink: 0">
+                <span class="pill" :class="step.statusCode >= 200 && step.statusCode < 300 ? 'green' : 'red'">
+                  {{ step.statusCode }}
+                </span>
+                <span class="text-muted">{{ step.latencyMs }}ms</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </template>

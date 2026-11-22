@@ -69,6 +69,60 @@ interface AuthContext {
 }
 
 const STREAM_IDLE_STALL_MS = 60_000;
+const SENSITIVE_HEADER_RE = /^(authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|proxy-authorization)$/i;
+const JWT_TOKEN_RE = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
+
+function redactSecretsInText(raw: string, maxLen = 16384): string {
+  const scrubbed = raw
+    .replace(JWT_TOKEN_RE, 'eyJ***REDACTED_JWT***')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***REDACTED***')
+    .replace(/(sk-cph-|ms-)[A-Za-z0-9_-]{6,}/g, '$1***REDACTED***');
+  return scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen)}... [truncated]` : scrubbed;
+}
+
+function buildRedactedDebugReq(prepared: {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+}): string {
+  const safeHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(prepared.headers || {})) {
+    if (SENSITIVE_HEADER_RE.test(k)) {
+      safeHeaders[k] = v ? `${String(v).slice(0, 10)}***REDACTED***` : '';
+    } else {
+      safeHeaders[k] = redactSecretsInText(String(v), 512);
+    }
+  }
+  return redactSecretsInText(
+    JSON.stringify(
+      {
+        method: prepared.method,
+        url: prepared.url,
+        headers: safeHeaders,
+        body: prepared.body,
+      },
+      null,
+      2
+    )
+  );
+}
+
+function buildRedactedDebugRes(statusCode: number, payload: unknown): string {
+  const bodyStr =
+    typeof payload === 'string'
+      ? payload
+      : (() => {
+          try {
+            return JSON.stringify(payload, null, 2);
+          } catch {
+            return String(payload);
+          }
+        })();
+  return redactSecretsInText(
+    JSON.stringify({ statusCode, body: bodyStr.length > 12000 ? bodyStr.slice(0, 12000) : payload }, null, 2)
+  );
+}
 
 function extractGatewayKey(req: FastifyRequest): string {
   const auth = String(req.headers.authorization || '').trim();
@@ -375,6 +429,22 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       const abortController = new AbortController();
       const onClientClose = () => abortController.abort();
       req.raw.once('close', onClientClose);
+      const inFlightId = deps.router.registerInFlightRequest({
+        leaseId: lease.leaseId,
+        channelId: lease.channelId,
+        accountId: lease.account.id,
+        accountName: lease.account.name,
+        proxyLabel,
+        model: requestedModel,
+        upstreamModel: lease.upstreamModel,
+        routeSource,
+        protocol,
+        startedAt: startMs,
+        abort: () => abortController.abort(),
+      });
+      const captureMode = globalSettings.debugCaptureMode ?? 'errors-only';
+      const shouldCaptureDebug = (isErr: boolean) =>
+        captureMode === 'all' || (captureMode === 'errors-only' && isErr);
 
       const sanitized =
         !isImageReq && deps.promptSanitizer
@@ -585,6 +655,10 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
                   trace: [...attemptsTrace],
                   disguiseReport: prepared.disguiseReport,
                   errorMsg: errSnippet,
+                  debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared) : null,
+                  debugResJson: shouldCaptureDebug(true)
+                    ? buildRedactedDebugRes(upstreamRes.status, parsedErr)
+                    : null,
                 },
                 apiKey
               );
@@ -667,6 +741,8 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
                 trace: [...attemptsTrace],
                 disguiseReport: prepared.disguiseReport,
                 errorMsg: null,
+                debugReqJson: shouldCaptureDebug(false) ? buildRedactedDebugReq(prepared) : null,
+                debugResJson: shouldCaptureDebug(false) ? buildRedactedDebugRes(200, payload) : null,
               },
               apiKey
             );
@@ -773,6 +849,10 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
                 trace: [...attemptsTrace],
                 disguiseReport: prepared.disguiseReport,
                 errorMsg: errSnippet,
+                debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared) : null,
+                debugResJson: shouldCaptureDebug(true)
+                  ? buildRedactedDebugRes(res.status, res.data ?? res.rawText)
+                  : null,
               },
               apiKey
             );
@@ -839,6 +919,8 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             trace: [...attemptsTrace],
             disguiseReport: prepared.disguiseReport,
             errorMsg: null,
+            debugReqJson: shouldCaptureDebug(false) ? buildRedactedDebugReq(prepared) : null,
+            debugResJson: shouldCaptureDebug(false) ? buildRedactedDebugRes(res.status, outPayload) : null,
           },
           apiKey
         );
@@ -899,6 +981,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
         };
       } finally {
         if (!leaseTransferredToStream) {
+          deps.router.unregisterInFlightRequest(inFlightId);
           req.raw.off('close', onClientClose);
           deps.router.releaseLease(lease, releaseOutcome);
         }

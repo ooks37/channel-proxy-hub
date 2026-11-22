@@ -1,27 +1,36 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { CHANNEL_IDS, isChannelId, type ChannelId, type ChannelPod } from '../types/channel.js';
+import type { SqliteDatabase } from '../db/index.js';
 import type { AccountRepo } from '../db/repos/account-repo.js';
 import type { ProxyRepo } from '../db/repos/proxy-repo.js';
 import type { ModelRepo } from '../db/repos/model-repo.js';
 import type { ConfigRepo } from '../db/repos/config-repo.js';
+import type { RouterRepo } from '../db/repos/router-repo.js';
 import type { StatsRepo } from '../db/repos/stats-repo.js';
 import type { ApiKeyRepo, GlobalSettingsRepo } from '../db/repos/api-key-repo.js';
 import type { AccountTransport } from '../core/egress/account-transport.js';
+import type { GlobalSmartRouter } from '../core/router/global-smart-router.js';
 import type { PromptSanitizer } from '../core/disguise/prompt-sanitizer.js';
 import type { AccountLimiter } from '../core/router/account-limiter.js';
 import type { ChannelScheduler } from '../core/scheduler/channel-scheduler.js';
 import { importLegacyAccountsAutoDispatch } from '../core/importer/legacy-importer.js';
 
 export interface AdminGlobalResourceDeps {
+  db?: SqliteDatabase;
   registry: Record<ChannelId, ChannelPod>;
   accountRepo: AccountRepo;
   proxyRepo: ProxyRepo;
   modelRepo: ModelRepo;
   configRepo: ConfigRepo;
+  routerRepo?: RouterRepo;
   statsRepo: StatsRepo;
   apiKeyRepo: ApiKeyRepo;
   globalSettingsRepo: GlobalSettingsRepo;
   transport: AccountTransport;
+  router?: GlobalSmartRouter;
   promptSanitizer?: PromptSanitizer;
   accountLimiter?: AccountLimiter;
   scheduler?: ChannelScheduler;
@@ -250,10 +259,23 @@ export function registerAdminGlobalResourceRoutes(
 
   // ── 2. Global Overview (Cross-Pod Analytics, Directory & Unified Legacy Import) ──
   app.get('/api/global/overview', async (req) => {
-    const rawFilter = String((req.query as Record<string, string>).channelId || '').trim();
+    const q = (req.query as Record<string, string>) || {};
+    const rawFilter = String(q.channelId || '').trim();
     const filterChannel = isChannelId(rawFilter) ? rawFilter : undefined;
     const report = deps.statsRepo.getGlobalReport();
-    const recentLogs = deps.statsRepo.listGlobalRequestLogs(60, filterChannel);
+    const logQuery = deps.statsRepo.queryRequestLogs({
+      channelId: filterChannel,
+      statusGroup: q.statusGroup || q.status,
+      onlyErrors: q.onlyErrors === 'true' || q.onlyErrors === '1',
+      onlyFailover: q.onlyFailover === 'true' || q.onlyFailover === '1',
+      isTest: q.isTest,
+      model: q.model,
+      accountId: q.accountId,
+      apiKeyId: q.apiKeyId,
+      q: q.q,
+      limit: Number(q.limit || 60),
+      offset: Number(q.offset || 0),
+    });
     const totalProxies = deps.proxyRepo.listAll().length;
 
     const channels = CHANNEL_IDS.map((cid) => {
@@ -294,8 +316,36 @@ export function registerAdminGlobalResourceRoutes(
       byApiKey: report.byApiKey,
       totalProxies,
       channels,
-      recentLogs,
+      recentLogs: logQuery.items,
+      recentLogsTotal: logQuery.total,
+      inFlightRequests: deps.router?.listInFlightRequests() ?? [],
     };
+  });
+
+  app.get('/api/global/in-flight', async () => {
+    return {
+      inFlightRequests: deps.router?.listInFlightRequests() ?? [],
+      runtime: deps.router?.getRuntimeSnapshot(),
+    };
+  });
+
+  app.post('/api/global/in-flight/:id/abort', async (req, reply) => {
+    const id = String((req.params as Record<string, string>).id || '');
+    const aborted = deps.router?.abortInFlightRequest(id) ?? false;
+    if (!aborted) {
+      return reply.code(404).send({ error: '该请求已结束或不存在' });
+    }
+    return { ok: true, id, aborted: true };
+  });
+
+  app.delete('/api/logs', async (req) => {
+    const q = (req.query as Record<string, string>) || {};
+    const rawCid = String(q.channelId || '').trim();
+    const channelId = isChannelId(rawCid) ? rawCid : undefined;
+    const type = q.type === 'requests' || q.type === 'activities' ? q.type : 'all';
+    const olderThanDays = q.olderThanDays != null ? Number(q.olderThanDays) : undefined;
+    const res = deps.statsRepo.clearLogs({ channelId, type, olderThanDays });
+    return { ok: true, ...res };
   });
 
   // ── 3. Scoped Multi-API-Key Management (/api/keys) ──────────────────
@@ -361,7 +411,13 @@ export function registerAdminGlobalResourceRoutes(
       defaultQueueTimeoutMs:
         body.defaultQueueTimeoutMs != null ? Number(body.defaultQueueTimeoutMs) : undefined,
       defaultStrategy: body.defaultStrategy,
+      debugCaptureMode: body.debugCaptureMode,
+      logRetentionDays:
+        body.logRetentionDays != null ? Number(body.logRetentionDays) : undefined,
     });
+    if (settings.logRetentionDays && settings.logRetentionDays > 0) {
+      deps.statsRepo.clearLogs({ olderThanDays: settings.logRetentionDays });
+    }
     if (body.applyToAllChannels) {
       for (const cid of CHANNEL_IDS) {
         deps.configRepo.update(cid, {
@@ -442,5 +498,199 @@ export function registerAdminGlobalResourceRoutes(
   app.post('/api/settings/proactive-refresh/run', async () => {
     if (!deps.scheduler) return { checked: 0, refreshed: 0, failed: 0 };
     return deps.scheduler.runProactiveTokenRefreshPass();
+  });
+
+  // ── 6. Full Config JSON Export/Import & Online SQLite Snapshot Backup (Milestone 5) ──
+  app.get('/api/backup/export-json', async () => {
+    const channels: Record<string, any> = {};
+    for (const cid of CHANNEL_IDS) {
+      channels[cid] = {
+        config: deps.configRepo.getOrCreate(cid),
+        accounts: deps.accountRepo.listByChannel(cid),
+        models: deps.modelRepo.listByChannel(cid),
+      };
+    }
+    return {
+      version: '1.0.0',
+      exportedAt: Date.now(),
+      globalSettings: deps.globalSettingsRepo.get(),
+      apiKeys: deps.apiKeyRepo.listAll(),
+      proxies: deps.proxyRepo.listAll(),
+      globalRoutes: deps.routerRepo?.listAll() ?? [],
+      promptSanitizerRules: deps.promptSanitizer?.listRules() ?? [],
+      accountLimiterRules: deps.accountLimiter?.listRules() ?? [],
+      channels,
+    };
+  });
+
+  app.post('/api/backup/import-json', async (req, reply) => {
+    const body = (req.body as Record<string, any>) || {};
+    if (!body || typeof body !== 'object' || (!body.channels && !body.proxies && !body.globalSettings)) {
+      return reply.code(400).send({ error: '无效的全量备份 JSON 格式' });
+    }
+    let proxiesImported = 0;
+    let accountsImported = 0;
+    let routesImported = 0;
+    let keysImported = 0;
+    const proxyIdMap = new Map<string, string>();
+
+    if (body.globalSettings && typeof body.globalSettings === 'object') {
+      deps.globalSettingsRepo.update(body.globalSettings);
+    }
+
+    if (Array.isArray(body.proxies)) {
+      for (const p of body.proxies) {
+        if (!p?.url) continue;
+        try {
+          const created = deps.proxyRepo.createOrReuse(
+            { label: p.label, groupTag: p.groupTag, url: p.url },
+            'global'
+          );
+          if (p.id) proxyIdMap.set(String(p.id), created.proxy.id);
+          if (!created.reused) proxiesImported++;
+        } catch {
+          // skip invalid proxy
+        }
+      }
+    }
+
+    if (Array.isArray(body.apiKeys)) {
+      const existingKeys = new Set(deps.apiKeyRepo.listAll().map((k) => k.keyValue));
+      for (const k of body.apiKeys) {
+        if (!k?.keyValue || existingKeys.has(String(k.keyValue))) continue;
+        try {
+          deps.apiKeyRepo.create({
+            name: k.name || '导入密钥',
+            keyValue: k.keyValue,
+            enabled: k.enabled !== false,
+            allowedChannels: k.allowedChannels,
+            allowedModels: k.allowedModels,
+          });
+          existingKeys.add(String(k.keyValue));
+          keysImported++;
+        } catch {
+          // ignore duplicate
+        }
+      }
+    }
+
+    if (Array.isArray(body.globalRoutes) && deps.routerRepo) {
+      for (const r of body.globalRoutes) {
+        if (!r?.unifiedModel) continue;
+        deps.routerRepo.upsert({
+          unifiedModel: r.unifiedModel,
+          displayName: r.displayName || r.unifiedModel,
+          aliases: Array.isArray(r.aliases) ? r.aliases : [],
+          strategy: r.strategy,
+          stickyTtlSec: r.stickyTtlSec,
+          queueTimeoutMs: r.queueTimeoutMs,
+          enabled: r.enabled !== false,
+          targets: Array.isArray(r.targets) ? r.targets : [],
+        });
+        routesImported++;
+      }
+    }
+
+    if (Array.isArray(body.promptSanitizerRules) && deps.promptSanitizer) {
+      deps.promptSanitizer.saveRules(body.promptSanitizerRules);
+    }
+
+    if (Array.isArray(body.accountLimiterRules) && deps.accountLimiter) {
+      deps.accountLimiter.saveRules(body.accountLimiterRules);
+    }
+
+    if (body.channels && typeof body.channels === 'object') {
+      for (const cid of CHANNEL_IDS) {
+        const chData = body.channels[cid];
+        if (!chData || typeof chData !== 'object') continue;
+        if (chData.config && typeof chData.config === 'object') {
+          deps.configRepo.update(cid, chData.config);
+          deps.scheduler?.reloadChannel(cid);
+        }
+        if (Array.isArray(chData.models)) {
+          for (const m of chData.models) {
+            if (!m?.modelId) continue;
+            deps.modelRepo.upsert(cid, {
+              modelId: m.modelId,
+              upstreamId: m.upstreamId || m.modelId,
+              displayName: m.displayName || m.modelId,
+              aliases: Array.isArray(m.aliases) ? m.aliases : [],
+              enabled: m.enabled !== false,
+              capabilities: m.capabilities || {},
+            });
+          }
+        }
+        if (Array.isArray(chData.accounts)) {
+          const existingNames = new Set(
+            deps.accountRepo.listByChannel(cid).map((a) => `${a.name}::${JSON.stringify(a.credentials)}`)
+          );
+          for (const a of chData.accounts) {
+            if (!a?.credentials) continue;
+            const sig = `${a.name}::${JSON.stringify(a.credentials)}`;
+            if (existingNames.has(sig)) continue;
+            const mappedProxyId =
+              a.proxyId && proxyIdMap.has(String(a.proxyId))
+                ? proxyIdMap.get(String(a.proxyId))!
+                : a.proxyId && deps.proxyRepo.getById(String(a.proxyId))
+                ? String(a.proxyId)
+                : null;
+            const createdAcc = deps.accountRepo.create(cid, {
+              name: a.name || `${cid}-imported`,
+              enabled: a.enabled !== false,
+              proxyMode: a.proxyMode === 'bound' && mappedProxyId ? 'bound' : 'direct',
+              proxyId: mappedProxyId,
+              maxConcurrency: a.maxConcurrency,
+              priority: a.priority,
+              remainCredits: a.remainCredits,
+              nearestExpiryAt: a.nearestExpiryAt,
+              credentials: a.credentials,
+              fingerprint: a.fingerprint,
+              quotaDetail: a.quotaDetail,
+            });
+            if (a.checkinState) {
+              deps.accountRepo.update(cid, createdAcc.id, {
+                checkinState: a.checkinState,
+              });
+            }
+            existingNames.add(sig);
+            accountsImported++;
+          }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      proxiesImported,
+      accountsImported,
+      routesImported,
+      keysImported,
+    };
+  });
+
+  app.get('/api/backup/sqlite', async (_req, reply) => {
+    if (!deps.db) {
+      return reply.code(500).send({ error: 'SQLite 数据库实例不可用' });
+    }
+    const tmpFile = path.join(
+      os.tmpdir(),
+      `cph-backup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.db`
+    );
+    try {
+      const escaped = tmpFile.replace(/'/g, "''");
+      deps.db.exec(`VACUUM INTO '${escaped}'`);
+      const buf = fs.readFileSync(tmpFile);
+      const dateStr = new Date().toISOString().slice(0, 10);
+      return reply
+        .header('Content-Type', 'application/x-sqlite3')
+        .header('Content-Disposition', `attachment; filename="channel-proxy-hub-${dateStr}.db"`)
+        .send(buf);
+    } finally {
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // ignore cleanup error
+      }
+    }
   });
 }

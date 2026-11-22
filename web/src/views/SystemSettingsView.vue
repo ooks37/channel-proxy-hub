@@ -55,17 +55,23 @@ const settings = ref({
   defaultStickyTtlSec: 1800,
   defaultQueueTimeoutMs: 3000,
   defaultStrategy: 'channel-then-expiry',
+  debugCaptureMode: 'errors-only',
+  logRetentionDays: 30,
 });
 const applyToAllChannels = ref(true);
 const envGatewayKeySet = ref(false);
 const savingSettings = ref(false);
 
-// Legacy Import & System Health
+// Legacy Import, Full Backup & System Health
 const importJsonText = ref('');
 const importing = ref(false);
 const importResult = ref<any>(null);
+const backupJsonText = ref('');
+const restoringBackup = ref(false);
 const health = ref<any>(null);
 const authStatus = ref<any>(null);
+const newAdminPwd = ref('');
+const savingAdminPwd = ref(false);
 
 const origin = typeof window !== 'undefined' ? window.location.origin : '';
 const gatewayUrl = `${origin}/v1`;
@@ -458,6 +464,69 @@ async function copyField(text: string, key: string, label: string) {
   }
 }
 
+async function exportFullBackupJson() {
+  try {
+    const res = await apiFetch('/api/backup/export-json');
+    const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `channel-proxy-hub-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    emit('notify', '全站配置与账号代理 JSON 备份已下载');
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
+}
+
+async function importFullBackupJson() {
+  if (!backupJsonText.value.trim()) return;
+  restoringBackup.value = true;
+  try {
+    const parsed = JSON.parse(backupJsonText.value);
+    const res = await apiFetch('/api/backup/import-json', {
+      method: 'POST',
+      body: JSON.stringify(parsed),
+    });
+    backupJsonText.value = '';
+    emit(
+      'notify',
+      `全量恢复完成：账号 +${res.accountsImported}，代理 +${res.proxiesImported}，路由 +${res.routesImported}，密钥 +${res.keysImported}`
+    );
+    emit('refresh-sidebar');
+    await loadAll();
+  } catch (err: any) {
+    emit('notify', `恢复失败：${err.message}`);
+  } finally {
+    restoringBackup.value = false;
+  }
+}
+
+function downloadSqliteSnapshot() {
+  window.open('/api/backup/sqlite', '_blank');
+  emit('notify', '正在流式下载 SQLite 在线一致性快照 (.db)');
+}
+
+async function saveAdminPassword(clear = false) {
+  savingAdminPwd.value = true;
+  try {
+    const res = await apiFetch('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ newPassword: clear ? '' : newAdminPwd.value.trim() }),
+    });
+    if (res.token) localStorage.setItem('cph_admin_token', res.token);
+    else if (clear) localStorage.removeItem('cph_admin_token');
+    newAdminPwd.value = '';
+    authStatus.value = await apiFetch('/api/auth/status');
+    emit('notify', clear ? '已关闭控制台密码保护（切换为开放模式）' : '控制台管理员密码已加密更新');
+  } catch (err: any) {
+    emit('notify', err.message);
+  } finally {
+    savingAdminPwd.value = false;
+  }
+}
+
 onMounted(loadAll);
 </script>
 
@@ -729,6 +798,18 @@ onMounted(loadAll);
                 <option value="weighted-rr">加权均衡轮询</option>
               </select>
             </div>
+            <div class="field">
+              <label>脱敏上游报文抓包策略 (Debug Capture)</label>
+              <select v-model="settings.debugCaptureMode" class="select">
+                <option value="errors-only">仅失败/报错请求自动抓包（推荐，自动脱敏密钥）</option>
+                <option value="all">全部请求抓包（调试排障模式，上限 16KB/条）</option>
+                <option value="off">关闭报文抓包</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>请求与活动日志保留天数（保存时自动清理过期流水）</label>
+              <input v-model.number="settings.logRetentionDays" type="number" min="1" max="365" class="input tabular" />
+            </div>
           </div>
 
           <label class="row" style="cursor: pointer; font-size: 13px; color: var(--ink-secondary); margin-top: 6px">
@@ -963,21 +1044,85 @@ onMounted(loadAll);
 
         <section class="panel" style="margin-bottom: 0">
           <div class="panel-header">
-            <div class="panel-title">控制台登录保护</div>
+            <div class="panel-title">控制台登录保护与全站备份</div>
           </div>
           <div class="panel-body">
             <div class="sub-card" style="margin-bottom: 10px">
               <div class="row" style="justify-content: space-between">
-                <span class="text-muted">控制台密码保护 (ADMIN_PASSWORD)</span>
+                <span class="text-muted">控制台密码保护</span>
                 <span class="pill" :class="authStatus?.passwordEnabled ? 'green' : 'amber'">
-                  {{ authStatus?.passwordEnabled ? '已启用密码登录' : '未设置（开放模式）' }}
+                  {{
+                    authStatus?.passwordEnabled
+                      ? authStatus?.passwordSource === 'env'
+                        ? '已启用 (环境变量 ADMIN_PASSWORD)'
+                        : '已启用 (数据库 scrypt 加密)'
+                      : '未设置（开放模式）'
+                  }}
                 </span>
               </div>
-              <p style="font-size: 12px; color: var(--muted)">
-                公网部署建议设置 <code class="mono">ADMIN_PASSWORD</code> 保护控制台；对外 <code class="mono">/v1</code> 密钥可直接在本页「全局 API Keys」中动态创建与吊销。
-              </p>
+              <div class="row" style="justify-content: space-between; font-size: 12px; margin-top: 6px">
+                <span class="text-muted">对外 `/v1` 接口实际鉴权状态</span>
+                <span
+                  class="pill"
+                  :class="settings.requireApiKey || envGatewayKeySet || authStatus?.passwordEnabled ? 'green' : 'amber'"
+                >
+                  {{
+                    settings.requireApiKey || envGatewayKeySet || authStatus?.passwordEnabled
+                      ? '已强制校验 API Key'
+                      : '开发开放模式'
+                  }}
+                </span>
+              </div>
+              <div v-if="authStatus?.passwordSource !== 'env'" class="row" style="gap: 8px; margin-top: 10px">
+                <input
+                  v-model="newAdminPwd"
+                  type="password"
+                  class="input"
+                  style="flex: 1"
+                  placeholder="输入新管理员密码（至少 4 位）"
+                />
+                <button
+                  class="btn primary sm"
+                  :disabled="savingAdminPwd || !newAdminPwd.trim()"
+                  @click="saveAdminPassword(false)"
+                >
+                  {{ authStatus?.passwordEnabled ? '修改密码' : '开启密码保护' }}
+                </button>
+                <button
+                  v-if="authStatus?.passwordEnabled"
+                  class="btn sm danger"
+                  :disabled="savingAdminPwd"
+                  @click="saveAdminPassword(true)"
+                >
+                  关闭密码
+                </button>
+              </div>
             </div>
-            <div class="code-block">ADMIN_PASSWORD=your-strong-password</div>
+
+            <div class="sub-card">
+              <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+                <strong style="font-size: 13px">全站配置 JSON 导出/恢复 & SQLite 在线快照备份</strong>
+                <div class="row" style="gap: 6px">
+                  <button class="btn sm primary" @click="exportFullBackupJson">导出全量 JSON</button>
+                  <button class="btn sm" @click="downloadSqliteSnapshot">下载 SQLite (.db) 快照</button>
+                </div>
+              </div>
+              <textarea
+                v-model="backupJsonText"
+                rows="3"
+                class="textarea mono"
+                placeholder="粘贴导出的全站备份 JSON，一键无损恢复 8 专区账号、代理池、全局路由、密钥与限额规则..."
+              ></textarea>
+              <div class="row" style="justify-content: flex-end; margin-top: 8px">
+                <button
+                  class="btn sm"
+                  :disabled="restoringBackup || !backupJsonText.trim()"
+                  @click="importFullBackupJson"
+                >
+                  {{ restoringBackup ? '恢复中...' : '从备份 JSON 恢复全站数据' }}
+                </button>
+              </div>
+            </div>
           </div>
         </section>
       </div>

@@ -54,6 +54,25 @@ export interface StickySessionSnapshot {
   expiresAt: number;
 }
 
+export interface InFlightRequestSnapshot {
+  id: string;
+  leaseId: string;
+  channelId: ChannelId;
+  accountId: string;
+  accountName: string;
+  proxyLabel: string;
+  model: string;
+  upstreamModel: string;
+  routeSource: string;
+  protocol: string;
+  startedAt: number;
+  elapsedMs: number;
+}
+
+interface InFlightRequestInternal extends Omit<InFlightRequestSnapshot, 'elapsedMs'> {
+  abort: () => void;
+}
+
 interface StickyEntry {
   channelId: ChannelId;
   accountId: string;
@@ -85,12 +104,83 @@ export class NoAvailableAccountError extends Error {
 
 export class GlobalSmartRouter {
   private readonly inFlight = new Map<string, number>();
+  private readonly inFlightRequests = new Map<string, InFlightRequestInternal>();
   private readonly stickyMap = new Map<string, StickyEntry>();
   private readonly waiters: Waiter[] = [];
   private readonly activeLeases = new Set<string>();
   private rrCounter = 0;
 
   constructor(private readonly deps: GlobalSmartRouterDeps) {}
+
+  registerInFlightRequest(entry: {
+    id?: string;
+    leaseId: string;
+    channelId: ChannelId;
+    accountId: string;
+    accountName: string;
+    proxyLabel: string;
+    model: string;
+    upstreamModel: string;
+    routeSource: string;
+    protocol: string;
+    startedAt?: number;
+    abort: () => void;
+  }): string {
+    const id = entry.id || `req-${entry.leaseId}`;
+    this.inFlightRequests.set(id, {
+      id,
+      leaseId: entry.leaseId,
+      channelId: entry.channelId,
+      accountId: entry.accountId,
+      accountName: entry.accountName,
+      proxyLabel: entry.proxyLabel,
+      model: entry.model,
+      upstreamModel: entry.upstreamModel,
+      routeSource: entry.routeSource,
+      protocol: entry.protocol,
+      startedAt: entry.startedAt ?? Date.now(),
+      abort: entry.abort,
+    });
+    return id;
+  }
+
+  unregisterInFlightRequest(id: string): void {
+    this.inFlightRequests.delete(id);
+  }
+
+  listInFlightRequests(): InFlightRequestSnapshot[] {
+    const now = Date.now();
+    const list: InFlightRequestSnapshot[] = [];
+    for (const r of this.inFlightRequests.values()) {
+      list.push({
+        id: r.id,
+        leaseId: r.leaseId,
+        channelId: r.channelId,
+        accountId: r.accountId,
+        accountName: r.accountName,
+        proxyLabel: r.proxyLabel,
+        model: r.model,
+        upstreamModel: r.upstreamModel,
+        routeSource: r.routeSource,
+        protocol: r.protocol,
+        startedAt: r.startedAt,
+        elapsedMs: Math.max(0, now - r.startedAt),
+      });
+    }
+    return list.sort((a, b) => a.startedAt - b.startedAt);
+  }
+
+  abortInFlightRequest(id: string): boolean {
+    const entry = this.inFlightRequests.get(id);
+    if (!entry) return false;
+    this.inFlightRequests.delete(id);
+    try {
+      entry.abort();
+    } catch {
+      // ignore
+    }
+    return true;
+  }
 
   computeImplicitSessionKey(model: string, messages?: unknown[], topSystem?: unknown): string | undefined {
     let sysText =
@@ -510,6 +600,7 @@ export class GlobalSmartRouter {
   }
 
   releaseLease(lease: RouteLease, outcome?: RouteOutcome): void {
+    this.inFlightRequests.delete(`req-${lease.leaseId}`);
     if (!this.activeLeases.delete(lease.leaseId)) {
       return;
     }

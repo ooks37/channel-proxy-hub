@@ -205,6 +205,8 @@ export interface RequestLogInsert {
   trace?: RequestAttemptTrace[];
   disguiseReport: string | null;
   errorMsg: string | null;
+  debugReqJson?: string | null;
+  debugResJson?: string | null;
   createdAt?: number;
 }
 
@@ -222,12 +224,16 @@ export interface GatewayApiKeyRecord {
   updatedAt: number;
 }
 
+export type DebugCaptureMode = 'off' | 'errors-only' | 'all';
+
 export interface GlobalSettingsRecord {
   requireApiKey: boolean;
   defaultMaxConcurrency: number;
   defaultStickyTtlSec: number;
   defaultQueueTimeoutMs: number;
   defaultStrategy: GlobalRouteStrategy;
+  debugCaptureMode?: DebugCaptureMode;
+  logRetentionDays?: number;
 }
 
 export interface ActivityLogInsert {

@@ -147,7 +147,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       url.startsWith('/api/keys') ||
       url.startsWith('/api/settings') ||
       url.startsWith('/api/test-model') ||
-      url.startsWith('/api/zcode')
+      url.startsWith('/api/zcode') ||
+      url.startsWith('/api/backup') ||
+      url.startsWith('/api/logs')
     ) {
       if (!verifyAdminRequest(req)) {
         return reply.code(401).send({ error: '请先登录管理后台' });
@@ -156,15 +158,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   });
 
   registerAdminGlobalResourceRoutes(app, {
+    db,
     registry,
     accountRepo,
     proxyRepo,
     modelRepo,
     configRepo,
+    routerRepo,
     statsRepo,
     apiKeyRepo,
     globalSettingsRepo,
     transport,
+    router,
     promptSanitizer,
     accountLimiter,
     scheduler,

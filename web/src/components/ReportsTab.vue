@@ -10,6 +10,7 @@ const emit = defineEmits<{ (e: 'notify', msg: string): void }>();
 
 const report = ref<any>(null);
 const loading = ref(false);
+const loadErr = ref('');
 const trendEl = ref<HTMLElement | null>(null);
 const dailyEl = ref<HTMLElement | null>(null);
 const heatEl = ref<HTMLElement | null>(null);
@@ -33,11 +34,13 @@ function handleResize() {
 
 async function loadReport() {
   loading.value = true;
+  loadErr.value = '';
   try {
     report.value = await apiFetch(`/api/channels/${props.channelId}/reports`);
     await nextTick();
     renderCharts();
   } catch (err: any) {
+    loadErr.value = err.message || '加载报表失败';
     emit('notify', err.message);
   } finally {
     loading.value = false;
@@ -153,7 +156,8 @@ function renderCharts() {
     heatChart = echarts.init(heatEl.value);
     const now = new Date();
     const start = new Date(now.getTime() - 364 * 86400_000);
-    const fmt = (dt: Date) => dt.toISOString().slice(0, 10);
+    // Align calendar range with Beijing time (UTC+8) used by backend dayKey
+    const fmt = (dt: Date) => new Date(dt.getTime() + 8 * 3600_000).toISOString().slice(0, 10);
     const heatData = (report.value.heatmap365d || []).map((x: any) => [x.dayKey, x.requests]);
     heatChart.setOption({
       backgroundColor: 'transparent',
@@ -197,7 +201,14 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="report">
+  <div v-if="!report" class="panel" style="padding: 36px; text-align: center">
+    <div v-if="loading" class="text-muted">正在加载专区统计报表...</div>
+    <div v-else>
+      <div class="text-rose" style="margin-bottom: 10px">{{ loadErr || '暂无报表数据' }}</div>
+      <button class="btn sm primary" @click="loadReport">重试加载</button>
+    </div>
+  </div>
+  <div v-else>
     <div class="row" style="justify-content: space-between; margin-bottom: 14px">
       <div style="font-size: 13px; color: var(--muted)">仅统计当前独立专区的请求、Token 与签到记录</div>
       <button class="btn sm" :disabled="loading" @click="loadReport">

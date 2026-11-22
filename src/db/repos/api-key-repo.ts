@@ -168,6 +168,8 @@ const DEFAULT_GLOBAL_SETTINGS: GlobalSettingsRecord = {
   defaultStickyTtlSec: 1800,
   defaultQueueTimeoutMs: 3000,
   defaultStrategy: 'channel-then-expiry',
+  debugCaptureMode: 'errors-only',
+  logRetentionDays: 30,
 };
 
 const VALID_STRATEGIES = new Set<GlobalRouteStrategy>([
@@ -176,6 +178,8 @@ const VALID_STRATEGIES = new Set<GlobalRouteStrategy>([
   'balance-first',
   'weighted-rr',
 ]);
+
+const VALID_DEBUG_MODES = new Set(['off', 'errors-only', 'all']);
 
 export class GlobalSettingsRepo {
   constructor(private readonly db: SqliteDatabase) {}
@@ -195,6 +199,13 @@ export class GlobalSettingsRepo {
         defaultStrategy: VALID_STRATEGIES.has(parsed.defaultStrategy)
           ? parsed.defaultStrategy
           : DEFAULT_GLOBAL_SETTINGS.defaultStrategy,
+        debugCaptureMode: VALID_DEBUG_MODES.has(parsed.debugCaptureMode)
+          ? parsed.debugCaptureMode
+          : DEFAULT_GLOBAL_SETTINGS.debugCaptureMode,
+        logRetentionDays: Math.min(
+          365,
+          Math.max(1, Number(parsed.logRetentionDays || DEFAULT_GLOBAL_SETTINGS.logRetentionDays))
+        ),
       };
     } catch {
       return { ...DEFAULT_GLOBAL_SETTINGS };
@@ -206,21 +217,29 @@ export class GlobalSettingsRepo {
     const next: GlobalSettingsRecord = {
       requireApiKey: patch.requireApiKey !== undefined ? Boolean(patch.requireApiKey) : cur.requireApiKey,
       defaultMaxConcurrency:
-        patch.defaultMaxConcurrency != null
+        patch.defaultMaxConcurrency != null && !Number.isNaN(Number(patch.defaultMaxConcurrency))
           ? Math.min(50, Math.max(1, Number(patch.defaultMaxConcurrency)))
           : cur.defaultMaxConcurrency,
       defaultStickyTtlSec:
-        patch.defaultStickyTtlSec != null
+        patch.defaultStickyTtlSec != null && !Number.isNaN(Number(patch.defaultStickyTtlSec))
           ? Math.min(86400, Math.max(60, Number(patch.defaultStickyTtlSec)))
           : cur.defaultStickyTtlSec,
       defaultQueueTimeoutMs:
-        patch.defaultQueueTimeoutMs != null
+        patch.defaultQueueTimeoutMs != null && !Number.isNaN(Number(patch.defaultQueueTimeoutMs))
           ? Math.min(60_000, Math.max(0, Number(patch.defaultQueueTimeoutMs)))
           : cur.defaultQueueTimeoutMs,
       defaultStrategy:
         patch.defaultStrategy && VALID_STRATEGIES.has(patch.defaultStrategy)
           ? patch.defaultStrategy
           : cur.defaultStrategy,
+      debugCaptureMode:
+        patch.debugCaptureMode && VALID_DEBUG_MODES.has(patch.debugCaptureMode)
+          ? patch.debugCaptureMode
+          : cur.debugCaptureMode ?? 'errors-only',
+      logRetentionDays:
+        patch.logRetentionDays != null && !Number.isNaN(Number(patch.logRetentionDays))
+          ? Math.min(365, Math.max(1, Number(patch.logRetentionDays)))
+          : cur.logRetentionDays ?? 30,
     };
     this.db
       .prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('global_settings', ?)")

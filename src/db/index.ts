@@ -283,6 +283,8 @@ export function createDatabase(dbPath: string): SqliteDatabase {
     ['api_key_name', 'ALTER TABLE channel_request_logs ADD COLUMN api_key_name TEXT'],
     ['is_test', 'ALTER TABLE channel_request_logs ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0'],
     ['trace_json', 'ALTER TABLE channel_request_logs ADD COLUMN trace_json TEXT'],
+    ['debug_req_json', 'ALTER TABLE channel_request_logs ADD COLUMN debug_req_json TEXT'],
+    ['debug_res_json', 'ALTER TABLE channel_request_logs ADD COLUMN debug_res_json TEXT'],
   ];
   for (const [col, sql] of migrations) {
     if (!reqCols.has(col)) {

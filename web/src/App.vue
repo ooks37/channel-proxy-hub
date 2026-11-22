@@ -15,19 +15,58 @@ const channels = ref<any[]>([]);
 const globalProxyCount = ref<number>(0);
 const activeSection = ref<NavSection>('pods');
 const selectedPodId = ref<string | null>(null);
+const selectedPodTab = ref<string>('accounts');
 const mobileNavOpen = ref(false);
-const toastMsg = ref('');
+const toasts = ref<Array<{ id: number; msg: string; level: 'success' | 'warn' | 'error' }>>([]);
+let toastSeq = 1;
 const authState = ref({ passwordEnabled: false, authenticated: true });
 const loginPwd = ref('');
 const loginErr = ref('');
 
 const currentHost = typeof window !== 'undefined' ? window.location.host : '';
 
-function notify(msg: string) {
-  toastMsg.value = msg;
+function notify(msg: string, explicitLevel?: 'success' | 'warn' | 'error') {
+  const level =
+    explicitLevel ||
+    (/失败|错误|异常|拒绝|无法|超时|无效/.test(msg)
+      ? 'error'
+      : /跳过|警告|冷却|已满/.test(msg)
+      ? 'warn'
+      : 'success');
+  const id = toastSeq++;
+  toasts.value.push({ id, msg, level });
+  if (toasts.value.length > 4) toasts.value.shift();
   setTimeout(() => {
-    if (toastMsg.value === msg) toastMsg.value = '';
-  }, 3600);
+    toasts.value = toasts.value.filter((t) => t.id !== id);
+  }, 4000);
+}
+
+function syncHashToUrl() {
+  if (typeof window === 'undefined') return;
+  let nextHash = `#${activeSection.value}`;
+  if (activeSection.value === 'pods' && selectedPodId.value) {
+    nextHash = `#pods/${selectedPodId.value}/${selectedPodTab.value || 'accounts'}`;
+  }
+  if (window.location.hash !== nextHash) {
+    window.history.replaceState(null, '', nextHash);
+  }
+}
+
+function restoreFromUrlHash() {
+  if (typeof window === 'undefined') return;
+  const raw = window.location.hash.replace(/^#\/?/, '').trim();
+  if (!raw) return;
+  const parts = raw.split('/');
+  const sec = parts[0] as NavSection;
+  if (['pods', 'router', 'proxies', 'overview', 'settings'].includes(sec)) {
+    activeSection.value = sec;
+    if (sec === 'pods' && parts[1]) {
+      selectedPodId.value = parts[1];
+      selectedPodTab.value = parts[2] || 'accounts';
+    } else if (sec === 'pods') {
+      selectedPodId.value = null;
+    }
+  }
 }
 
 async function checkAuthAndLoad() {
@@ -79,12 +118,25 @@ function goSection(sec: NavSection) {
     selectedPodId.value = null;
   }
   mobileNavOpen.value = false;
+  syncHashToUrl();
 }
 
-function openPod(channelId: string) {
+function openPod(channelId: string, tab = 'accounts') {
   activeSection.value = 'pods';
   selectedPodId.value = channelId;
+  selectedPodTab.value = tab;
   mobileNavOpen.value = false;
+  syncHashToUrl();
+}
+
+function onPodTabChange(tab: string) {
+  selectedPodTab.value = tab;
+  syncHashToUrl();
+}
+
+function closePod() {
+  selectedPodId.value = null;
+  syncHashToUrl();
 }
 
 const currentChannel = computed(() =>
@@ -114,10 +166,13 @@ function onUnauthorized() {
 }
 
 onMounted(() => {
+  restoreFromUrlHash();
+  window.addEventListener('hashchange', restoreFromUrlHash);
   window.addEventListener('cph:unauthorized', onUnauthorized);
   void checkAuthAndLoad();
 });
 onUnmounted(() => {
+  window.removeEventListener('hashchange', restoreFromUrlHash);
   window.removeEventListener('cph:unauthorized', onUnauthorized);
 });
 </script>
@@ -309,12 +364,14 @@ onUnmounted(() => {
           :key="currentChannel.meta.id"
           :channel-meta="currentChannel.meta"
           :initial-config="currentChannel.config"
+          :initial-tab="selectedPodTab"
           @notify="notify"
           @refresh-sidebar="loadChannels"
           @open-global-proxies="goSection('proxies')"
           @open-global-import="goSection('settings')"
           @open-global-settings="goSection('settings')"
-          @back="selectedPodId = null"
+          @tab-change="onPodTabChange"
+          @back="closePod"
         />
         <PodsDirectoryView
           v-else
@@ -354,9 +411,23 @@ onUnmounted(() => {
       />
     </main>
 
-    <div v-if="toastMsg" class="toast">
-      <Icon name="check" :size="14" />
-      <span>{{ toastMsg }}</span>
+    <div v-if="toasts.length" style="position: fixed; right: 20px; bottom: 20px; z-index: 9999; display: flex; flex-direction: column; gap: 8px">
+      <div
+        v-for="t in toasts"
+        :key="t.id"
+        class="toast"
+        style="position: static"
+        :style="
+          t.level === 'error'
+            ? { background: '#991b1b', borderColor: '#dc2626' }
+            : t.level === 'warn'
+            ? { background: '#92400e', borderColor: '#d97706' }
+            : {}
+        "
+      >
+        <Icon :name="t.level === 'error' ? 'close' : 'check'" :size="14" />
+        <span>{{ t.msg }}</span>
+      </div>
     </div>
   </div>
 </template>
