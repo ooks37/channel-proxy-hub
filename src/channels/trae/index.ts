@@ -1,17 +1,32 @@
-import type { AccountRecord, ChannelActivityResult, ChannelPod, QuotaPackageItem } from '../../types/channel.js';
+import type {
+  AccountRecord,
+  ChannelActivityResult,
+  ChannelPod,
+  QuotaPackageItem,
+  RemoteModelCatalogItem,
+} from '../../types/channel.js';
 import type { AccountTransport } from '../../core/egress/account-transport.js';
 import { randomDigits } from '../../core/disguise/fingerprint-store.js';
 
 export const TRAE_IDE_VERSION = '0.1.61';
 export const TRAE_IDE_VERSION_CODE = '20260820';
+export const TRAE_PLUGIN_VERSION = '1.0.0';
 export const TRAE_APP_ID = '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8';
 export const TRAE_DEVICE_BRAND = '83DG';
+export const TRAE_DEVICE_NAME = 'DESKTOP-CPASOLO';
 export const TRAE_OS_VERSION = 'Windows 11 Pro';
 export const TRAE_CLIENT_UA = 'Trae/0.1.61';
 export const TRAE_CHAT_HOST = 'https://trae-api-cn.mchost.guru';
 export const TRAE_UG_HOST = 'https://api.trae.cn';
 export const TRAE_SOLO_CLIENT_ID = 'en1oxy7wnw8j9n';
 export const TRAE_IDE_CLIENT_ID = 'ono9krqynydwx5';
+
+const DEAD_SOLO_AGENT_MODELS = new Set([
+  'agnes-2.0-flash',
+  'agnes-agent-x',
+  'deepseek-v4-flash',
+  'deepseek-v4-pro',
+]);
 
 export interface TraeHeaderIdentity {
   accessToken: string;
@@ -21,7 +36,7 @@ export interface TraeHeaderIdentity {
 }
 
 /**
- * Exact 20260820 capture vector headers for Trae SOLO chat:
+ * Exact 20260820 capture vector headers for Trae SOLO chat & model catalog:
  * - Same accessToken carried in 3 headers (Authorization: Cloud-IDE-JWT, X-Cloudide-Token, X-Ide-Token)
  * - X-Uid / X-Machine-Id / X-Device-Id OMITTED when empty (never send blank values)
  */
@@ -59,6 +74,180 @@ export function buildTraeSoloHeaders(
   return headers;
 }
 
+export function sanitizeTraeModelName(rawModel: string): string {
+  let m = rawModel.trim();
+  if (m.toLowerCase().endsWith('-solo')) {
+    m = m.slice(0, -5);
+  }
+  if (m.toLowerCase().endsWith('-intl')) {
+    m = m.slice(0, -5);
+  }
+  m = m.trim();
+  return m || 'glm-5.2';
+}
+
+/**
+ * Exact 1:1 Trae SOLO strict whitelist payload builder (prevents 4001 & 4023 "model is unknown"):
+ * - Reconstructs object with ONLY whitelisted keys
+ * - Transforms developer -> system, string content -> text blocks, tool_calls[].function -> function_call,
+ *   drops orphan tool messages, serializes tools[].function.parameters -> JSON string, normalizes tool_choice -> bare string.
+ */
+export function buildTraeSoloBody(
+  rawBody: Record<string, unknown>,
+  upstreamModel: string
+): Record<string, unknown> {
+  const configName = sanitizeTraeModelName(upstreamModel || String(rawBody.model || ''));
+
+  // 1-4. Normalize messages
+  const rawMsgs = Array.isArray(rawBody.messages) ? (rawBody.messages as Record<string, unknown>[]) : [];
+  const step1Msgs: Record<string, unknown>[] = [];
+  const validToolCallIds = new Set<string>();
+
+  for (const rawMsg of rawMsgs) {
+    if (!rawMsg || typeof rawMsg !== 'object') continue;
+    const msg: Record<string, unknown> = { ...rawMsg };
+    const role = String(msg.role || '').trim().toLowerCase();
+    msg.role = role === 'developer' ? 'system' : role;
+
+    // String content -> text block array (leave absent if undefined)
+    if (typeof msg.content === 'string') {
+      msg.content = [{ type: 'text', text: msg.content }];
+    }
+
+    // Assistant tool_calls[].function -> function_call
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+      const convertedCalls: Record<string, unknown>[] = [];
+      for (const rawTc of msg.tool_calls as Record<string, unknown>[]) {
+        if (!rawTc || typeof rawTc !== 'object') continue;
+        const fnObj = (rawTc.function_call ?? rawTc.function) as Record<string, unknown> | undefined;
+        const fnName = typeof fnObj?.name === 'string' ? fnObj.name.trim() : '';
+        if (!fnName) continue;
+        const tcCopy: Record<string, unknown> = { ...rawTc };
+        delete tcCopy.function;
+        tcCopy.function_call = {
+          name: fnName,
+          arguments:
+            typeof fnObj?.arguments === 'string'
+              ? fnObj.arguments
+              : JSON.stringify(fnObj?.arguments ?? {}),
+        };
+        if (typeof tcCopy.id === 'string' && tcCopy.id.trim()) {
+          validToolCallIds.add(tcCopy.id.trim());
+        }
+        convertedCalls.push(tcCopy);
+      }
+      if (convertedCalls.length > 0) {
+        msg.tool_calls = convertedCalls;
+      } else {
+        delete msg.tool_calls;
+        if (msg.content === undefined || msg.content === null) {
+          continue; // Drop empty tool-only assistant message
+        }
+      }
+    }
+
+    step1Msgs.push(msg);
+  }
+
+  // Drop orphan role === 'tool' messages whose tool_call_id is not present in surviving assistant.tool_calls
+  const normalizedMessages = step1Msgs.filter((m) => {
+    if (m.role !== 'tool') return true;
+    const tcid = typeof m.tool_call_id === 'string' ? m.tool_call_id.trim() : '';
+    return Boolean(tcid && validToolCallIds.has(tcid));
+  });
+
+  // 5-6. Normalize tool_choice & tools
+  let stripTools = false;
+  let normalizedToolChoice: string | undefined;
+  const rawChoice = rawBody.tool_choice;
+  if (typeof rawChoice === 'string') {
+    const trimmed = rawChoice.trim();
+    if (trimmed.toLowerCase() === 'none') {
+      stripTools = true;
+    } else if (trimmed) {
+      normalizedToolChoice = trimmed;
+    }
+  } else if (rawChoice && typeof rawChoice === 'object') {
+    const obj = rawChoice as Record<string, unknown>;
+    const t = String(obj.type || '').trim().toLowerCase();
+    if (t === 'none') {
+      stripTools = true;
+    } else if (t === 'auto' || t === 'required') {
+      normalizedToolChoice = t;
+    } else if (t === 'function') {
+      const fnName = String((obj.function as any)?.name || obj.name || '').trim();
+      normalizedToolChoice = fnName || 'auto';
+    }
+  }
+
+  let normalizedTools: Record<string, unknown>[] | undefined;
+  if (!stripTools && Array.isArray(rawBody.tools)) {
+    const validTools: Record<string, unknown>[] = [];
+    for (const rawTool of rawBody.tools as Record<string, unknown>[]) {
+      if (!rawTool || typeof rawTool !== 'object') continue;
+      if (!rawTool.function || typeof rawTool.function !== 'object') continue;
+      const fn = { ...(rawTool.function as Record<string, unknown>) };
+      if (fn.parameters && typeof fn.parameters === 'object') {
+        fn.parameters = JSON.stringify(fn.parameters);
+      }
+      validTools.push({
+        type: rawTool.type || 'function',
+        function: fn,
+      });
+    }
+    if (validTools.length > 0) {
+      normalizedTools = validTools;
+    }
+  }
+
+  // Reconstruct strictly whitelisted payload
+  const out: Record<string, unknown> = {
+    function: 'solo_work_lite',
+    stream: true,
+    config_name: configName,
+    model: configName,
+    messages: normalizedMessages,
+  };
+
+  if (normalizedTools) {
+    out.tools = normalizedTools;
+  }
+  if (normalizedToolChoice) {
+    out.tool_choice = normalizedToolChoice;
+  }
+
+  for (const numKey of [
+    'temperature',
+    'top_p',
+    'max_tokens',
+    'presence_penalty',
+    'frequency_penalty',
+    'seed',
+    'n',
+  ]) {
+    const val = rawBody[numKey];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      out[numKey] = val;
+    }
+  }
+  if (out.max_tokens === undefined) {
+    const mct = rawBody.max_completion_tokens;
+    out.max_tokens = typeof mct === 'number' && Number.isFinite(mct) ? mct : 1_000_000;
+  }
+
+  if (typeof rawBody.reasoning_effort === 'string') {
+    const eff = rawBody.reasoning_effort.trim();
+    if (eff && !['auto', 'none', 'off'].includes(eff.toLowerCase())) {
+      out.reasoning_effort = eff;
+    }
+  }
+  if (typeof rawBody.stop === 'string' || Array.isArray(rawBody.stop)) {
+    out.stop = rawBody.stop;
+  }
+
+  return out;
+}
+
 /**
  * Generates a fresh 16-digit uniform numeric device ID per check-in round
  * (rejection-sampled < 250 mod 10). Never reuse login hex32 deviceId or previous rounds.
@@ -94,6 +283,39 @@ export function buildTraeUgHeaders(
   return headers;
 }
 
+export function parseTraeExchangeResult(raw: any): {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt?: number;
+  authClientId?: string;
+} {
+  const r = raw?.Result ?? raw?.result ?? raw?.data?.Result ?? raw?.data?.result ?? raw?.data ?? raw ?? {};
+  const accessToken = String(r.Token || r.token || r.AccessToken || r.accessToken || r.access_token || '').trim();
+  const refreshToken = String(r.RefreshToken || r.refreshToken || r.refresh_token || '').trim();
+  const rawExp = r.TokenExpireAt ?? r.tokenExpireAt ?? r.ExpiresAt ?? r.expiresAt;
+  let expiresAt: number | undefined;
+  if (rawExp != null && String(rawExp).trim() !== '') {
+    const num = Number(rawExp);
+    if (Number.isFinite(num) && num > 0) {
+      expiresAt = num < 1e11 ? Math.trunc(num * 1000) : Math.trunc(num);
+    }
+  }
+  if (!expiresAt && accessToken) {
+    const parts = accessToken.split('.');
+    if (parts.length >= 2) {
+      try {
+        const p = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8')) as Record<string, unknown>;
+        const exp = Number(p.exp ?? 0);
+        if (exp > 0) expiresAt = exp < 1e11 ? exp * 1000 : exp;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  const authClientId = String(r.ClientID || r.clientId || r.client_id || '').trim() || undefined;
+  return { accessToken, refreshToken, expiresAt, authClientId };
+}
+
 export function createTraeChannel(transport: AccountTransport): ChannelPod {
   return {
     meta: {
@@ -102,13 +324,13 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
       shortName: 'Trae',
       region: 'cn',
       badge: 'trae.cn',
-      description: 'Trae SOLO 独立专区：20260820 向量级三头 JWT 伪装、UG 域一次性 16 位数字设备号三步防封签到、双接口权益包到期读数与远程回调粘贴登录',
+      description: 'Trae SOLO 独立专区：真实 /api/agent/v3/llm_utils_chat 白名单载荷、trae-native SSE、20260820 三头 JWT 伪装、RefreshToken 单次轮换续期与防封三步签到',
       defaultEndpoint: TRAE_CHAT_HOST,
       defaultMaxConcurrency: 8,
       defaultCheckinCron: '20 9 * * *',
       defaultClaimCron: '25 9 * * *',
       loginModes: [
-        { id: 'paste_callback', label: '远程网页 PKCE 授权 + 回调网址粘贴（推荐）', description: 'Linux 后端生成 EC P-256 密钥与 PKCE 链接，你在本地浏览器授权后复制地址栏 http://127.0.0.1:... 粘回面板由后端走代理换证' },
+        { id: 'paste_callback', label: '远程网页 PKCE 授权 + 回调网址粘贴（推荐）', description: 'Linux 后端生成 EC P-256 密钥与 22 参 PKCE 链接，本地浏览器授权后复制地址栏 http://127.0.0.1:... 粘回面板由后端走代理换证' },
         { id: 'token', label: '手动粘贴 Session / Access Token', description: '直接录入 accessToken / refreshToken / uid / machineId' },
       ],
       authFields: [
@@ -123,10 +345,10 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
         { id: 'usage', name: '双接口额度与积分包到期查询', description: '合并读取 ide_user_ent_usage (含 expire_time) 与 ide_user_pay_status 并同步至全局 FEFO 路由', category: 'quota', supportsBatch: true },
       ],
       defaultModels: [
-        { modelId: 'trae-claude-3-7-sonnet', upstreamId: 'claude-3-7-sonnet', displayName: 'Trae Claude 3.7 Sonnet', aliases: ['claude-3-7-sonnet'] },
-        { modelId: 'trae-deepseek-v4.1-flash', upstreamId: 'deepseek-v4.1-flash', displayName: 'Trae DeepSeek V4.1 Flash', aliases: ['deepseek-v4.1-flash'] },
-        { modelId: 'trae-glm-5.3', upstreamId: 'glm-5.3', displayName: 'Trae GLM-5.3', aliases: ['glm-5.3'] },
-        { modelId: 'trae-gpt-4o', upstreamId: 'gpt-4o', displayName: 'Trae GPT-4o', aliases: [] },
+        { modelId: 'glm-5.2-solo', upstreamId: 'glm-5.2', displayName: 'Trae GLM-5.2 SOLO', aliases: ['trae-glm-5.2', 'glm-5.2'] },
+        { modelId: 'glm-5.3-solo', upstreamId: 'glm-5.3', displayName: 'Trae GLM-5.3 SOLO', aliases: ['trae-glm-5.3', 'glm-5.3'] },
+        { modelId: 'deepseek-v4.1-flash-solo', upstreamId: 'deepseek-v4.1-flash', displayName: 'Trae DeepSeek V4.1 Flash', aliases: ['trae-deepseek-v4.1-flash', 'deepseek-v4.1-flash'] },
+        { modelId: 'claude-3-7-sonnet-solo', upstreamId: 'claude-3-7-sonnet', displayName: 'Trae Claude 3.7 Sonnet', aliases: ['trae-claude-3-7-sonnet', 'claude-3-7-sonnet'] },
       ],
     },
 
@@ -139,21 +361,24 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
           machineId: String(account.credentials.machineId || ''),
           deviceId: String(account.credentials.deviceId || ''),
         },
-        req.stream
+        true
       );
-      const base = String(account.credentials.apiHost || TRAE_CHAT_HOST).replace(/\/+$/, '');
+      const base = TRAE_CHAT_HOST;
+      const body = buildTraeSoloBody(req.body, req.upstreamModel);
       return {
-        url: `${base}/v1/chat/completions`,
+        url: `${base}/api/agent/v3/llm_utils_chat`,
         method: 'POST',
         headers,
-        body: { ...req.body, model: req.upstreamModel, stream: req.stream },
-        disguiseReport: `Trae/${TRAE_IDE_VERSION} (${TRAE_IDE_VERSION_CODE}) 三头 JWT 原生伪装`,
+        body,
+        disguiseReport: `Trae/${TRAE_IDE_VERSION} (${TRAE_IDE_VERSION_CODE}) llm_utils_chat 白名单原生伪装`,
+        upstreamProtocol: 'trae-native',
+        forceUpstreamStream: true,
       };
     },
 
     classifyUpstreamError(status, body) {
       const code = Number((body as any)?.code ?? 0);
-      if (status === 429) return 'quota_limited';
+      if (status === 429 || code === 1005 || code === 4008) return 'quota_limited';
       if (status === 401 || status === 403 || code === 1001) return 'token_expired';
       if (status === 451) return 'content_blocked';
       return 'fatal';
@@ -164,7 +389,6 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
       if (!token) return { success: false, message: '账号缺少 accessToken' };
 
       if (activityId === 'checkin') {
-        // Fresh 16-digit numeric device ID used consistently across status -> claim -> re-check status
         const roundDeviceId = generateTraeCheckinDeviceId();
         const ugHeaders = buildTraeUgHeaders(token, 'jwt', roundDeviceId);
 
@@ -193,7 +417,6 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
           return { success: true, alreadyCompleted: true, message: 'Trae SOLO 今日已签到' };
         }
 
-        // Step 2: Claim (body strictly {})
         const claimRes = await transport.requestJson<Record<string, any>>(account, {
           method: 'POST',
           url: `${TRAE_UG_HOST}/trae/api/v2/ug/checkin_credits/claim`,
@@ -206,7 +429,6 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
           return { success: false, message: '领取时触发上游 9074，按防封策略立即止损' };
         }
 
-        // Step 3: Re-check status with the SAME 16-digit deviceId to defeat false-positive code:0 trap
         const status2 = await transport.requestJson<Record<string, any>>(account, {
           method: 'POST',
           url: `${TRAE_UG_HOST}/trae/api/v2/ug/checkin_credits/status`,
@@ -241,7 +463,6 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
           body: {},
           timeoutMs: 20_000,
         });
-        // Best-effort pay_status read
         let payStatus: Record<string, any> | null = null;
         try {
           const payRes = await transport.requestJson<Record<string, any>>(account, {
@@ -274,7 +495,12 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
           const rawLimit = p.entitlement_base_info?.quota?.credits_limit ?? p.quota?.credits_limit;
           const rawUsed = p.usage?.credits_usage ?? 0;
           const expireRaw = p.entitlement_base_info?.expire_time ?? p.expire_time;
-          const expiresAt = typeof expireRaw === 'number' && expireRaw > 0 ? (expireRaw < 1e12 ? expireRaw * 1000 : expireRaw) : null;
+          const expiresAt =
+            typeof expireRaw === 'number' && expireRaw > 0
+              ? expireRaw < 1e12
+                ? expireRaw * 1000
+                : expireRaw
+              : null;
           if (rawLimit !== undefined && rawLimit !== null) {
             const limitNum = Math.trunc(Number(rawLimit));
             if (limitNum === -1) {
@@ -327,6 +553,165 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
       }
 
       return { success: false, message: `Trae 不支持动作: ${activityId}` };
+    },
+
+    /**
+     * Exact 1:1 /cloudide/api/v3/trae/oauth/ExchangeToken refresh flow:
+     * - Single-use rotating RefreshToken + ClientSecret: "-"
+     * - Retries alternate ClientID ONLY on HTTP 400 containing "10101" / "not matched to the client"
+     */
+    async refreshCredentials(account) {
+      const refreshToken = String(account.credentials.refreshToken || '').trim();
+      if (!refreshToken) return null;
+
+      const rawHost = String(account.credentials.apiHost || '').trim();
+      const normalizedHost = rawHost
+        ? (rawHost.startsWith('http://') || rawHost.startsWith('https://') ? rawHost : `https://${rawHost}`).replace(/\/+$/, '')
+        : '';
+      const candidateHosts = Array.from(
+        new Set([normalizedHost, 'https://api.trae.cn', 'https://api.trae.com.cn'].filter(Boolean))
+      );
+
+      const storedClientId = String(account.credentials.authClientId || '').trim();
+      const clientIds = Array.from(
+        new Set([storedClientId, TRAE_SOLO_CLIENT_ID, TRAE_IDE_CLIENT_ID].filter(Boolean))
+      );
+
+      for (const clientId of clientIds) {
+        let clientMismatch = false;
+        for (const host of candidateHosts) {
+          const res = await transport.requestJson<Record<string, any>>(account, {
+            method: 'POST',
+            url: `${host}/cloudide/api/v3/trae/oauth/ExchangeToken`,
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'User-Agent': TRAE_CLIENT_UA,
+            },
+            body: {
+              ClientID: clientId,
+              ClientSecret: '-',
+              RefreshToken: refreshToken,
+              UserID: '',
+            },
+            timeoutMs: 20_000,
+          });
+          if (res.status >= 200 && res.status < 300) {
+            const parsed = parseTraeExchangeResult(res.data);
+            if (parsed.accessToken) {
+              return {
+                credentials: {
+                  ...account.credentials,
+                  accessToken: parsed.accessToken,
+                  refreshToken: parsed.refreshToken || refreshToken,
+                  authClientId: parsed.authClientId || clientId,
+                  ...(parsed.expiresAt ? { expiresAt: parsed.expiresAt } : {}),
+                  refreshedAt: Date.now(),
+                },
+                expiresAt: parsed.expiresAt,
+              };
+            }
+          }
+          if (
+            res.status === 400 &&
+            (res.rawText.includes('10101') || res.rawText.toLowerCase().includes('not matched to the client'))
+          ) {
+            clientMismatch = true;
+            break;
+          }
+          if (res.status === 401 || res.rawText.includes('20101')) {
+            return null; // Hard unauthorized — do NOT retry alternate clientId
+          }
+        }
+        if (!clientMismatch) break;
+      }
+      return null;
+    },
+
+    /** Exact 1:1 POST https://trae-api-cn.mchost.guru/api/ide/v1/get_detail_param */
+    async syncModels(account): Promise<RemoteModelCatalogItem[]> {
+      const token = String(account.credentials.accessToken || account.credentials.apiKey || '').trim();
+      if (!token) throw new Error('Trae 账号缺少 accessToken，无法同步模型目录');
+      const headers = buildTraeSoloHeaders(
+        {
+          accessToken: token,
+          uid: String(account.credentials.uid || ''),
+          machineId: String(account.credentials.machineId || ''),
+          deviceId: String(account.credentials.deviceId || ''),
+        },
+        false
+      );
+      const res = await transport.requestJson<Record<string, any>>(account, {
+        method: 'POST',
+        url: `${TRAE_CHAT_HOST}/api/ide/v1/get_detail_param`,
+        headers,
+        body: {
+          function: 'solo_work_lite',
+          config_names: null,
+          need_prompt: false,
+          current_config_info: null,
+          poly_prompt: true,
+          mode_type: null,
+          agent_type: null,
+        },
+        timeoutMs: 20_000,
+      });
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`同步 Trae 模型目录失败 (HTTP ${res.status})`);
+      }
+      const list: Record<string, any>[] = Array.isArray(res.data?.config_info_list)
+        ? res.data.config_info_list
+        : Array.isArray(res.data?.data?.config_info_list)
+        ? res.data.data.config_info_list
+        : [];
+      const seen = new Set<string>();
+      const out: RemoteModelCatalogItem[] = [];
+
+      for (const item of list) {
+        const cfgName = String(item?.config_name || '').trim();
+        if (!cfgName) continue;
+        const lower = cfgName.toLowerCase();
+        if (seen.has(lower)) continue;
+        if (item.config_switch === false) continue;
+        if (item.is_invisible_to_user === true) continue;
+        const displayName = String(item?.display_config?.display_name || '').trim();
+        if (!displayName) continue;
+        if (DEAD_SOLO_AGENT_MODELS.has(lower)) continue;
+
+        seen.add(lower);
+        const cap = String(item?.display_config?.model_capability || '');
+        const detailList: Record<string, any>[] = Array.isArray(item.model_detail_list) ? item.model_detail_list : [];
+        const maxOutVals = detailList
+          .map((d) => Number(d?.max_tokens ?? 0))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        const maxInputTokens = Number(item?.context_window_tokens?.dev ?? 0) || undefined;
+        let supportsToolCall = true;
+        if (typeof item.extra_config === 'string' && item.extra_config.trim()) {
+          try {
+            const parsed = JSON.parse(item.extra_config);
+            if (typeof parsed.native_function_call === 'boolean') {
+              supportsToolCall = parsed.native_function_call;
+            }
+          } catch {
+            // default true
+          }
+        }
+        out.push({
+          modelId: `${cfgName}-solo`,
+          upstreamId: cfgName,
+          displayName,
+          aliases: [cfgName],
+          capabilities: {
+            chat: true,
+            reasoning: cap === 'reasoning_model' ? true : cap === 'chat_model' ? false : undefined,
+            vision: typeof item?.display_config?.multimodal === 'boolean' ? item.display_config.multimodal : undefined,
+            tools: supportsToolCall,
+            maxInputTokens,
+            maxOutputTokens: maxOutVals.length ? Math.min(...maxOutVals) : undefined,
+          },
+        });
+      }
+      return out;
     },
   };
 }

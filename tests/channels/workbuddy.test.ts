@@ -4,8 +4,8 @@ import { buildWorkBuddyChatHeaders } from '../../src/channels/workbuddy-shared/d
 import { createWorkBuddyCnChannel } from '../../src/channels/workbuddy-cn/index.js';
 import { createWorkBuddyIntlChannel } from '../../src/channels/workbuddy-intl/index.js';
 
-describe('Task 4: WorkBuddy CN & Intl Pods (1:1 Disguise, Go-Struct Normalization & Activities)', () => {
-  it('replicates exact WorkBuddy/5.5.4 CLI/2.137.1 headers and X-IDE-* fingerprint for CN and Intl', () => {
+describe('Task 4 / M2: WorkBuddy CN & Intl Pods (5.5.4/5.8.4 Disguise, Real Billing, Refresh & Growth)', () => {
+  it('replicates exact CN 5.5.4 and Intl 5.8.4 headers including workbuddy-ai CLI/2.161.0', () => {
     const cnAcc: any = {
       id: 'workbuddy-cn-1',
       channelId: 'workbuddy-cn',
@@ -27,6 +27,8 @@ describe('Task 4: WorkBuddy CN & Intl Pods (1:1 Disguise, Go-Struct Normalizatio
       fingerprint: {},
     };
     const intlHeaders = buildWorkBuddyChatHeaders(intlAcc, 'intl');
+    expect(intlHeaders['User-Agent']).toBe('WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0');
+    expect(intlHeaders['X-IDE-Version']).toBe('5.8.4');
     expect(intlHeaders['Origin']).toBe('https://www.workbuddy.ai');
     expect(intlHeaders['X-Domain']).toBe('www.workbuddy.ai');
   });
@@ -55,39 +57,56 @@ describe('Task 4: WorkBuddy CN & Intl Pods (1:1 Disguise, Go-Struct Normalizatio
     expect(String(body.prompt_cache_key)).toContain('uid-abc');
     expect(report).toContain('developer→system 1 条');
 
-    // WAF degraded mode replaces system content with neutral prompt
     const degraded = normalizeWorkBuddyOutbound(rawBody, acc, true);
     expect((degraded.body.messages as any[])[0].content).toBe('You are a helpful assistant.');
   });
 
-  it('sends all CN and Intl check-in, growth, and quota requests strictly through AccountTransport', async () => {
-    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+  it('uses real /v2/billing/meter/get-user-resource, X-Refresh-Token header refresh, Intl /v2 checkin & web keepalive', async () => {
+    const calls: Array<{ url: string; headers: Record<string, string>; body: any }> = [];
     const mockTransport: any = {
       requestJson: vi.fn(async (_acc: any, opts: any) => {
-        calls.push({ url: opts.url, headers: opts.headers || {} });
-        if (opts.url.includes('get-user-resource-summary')) {
+        calls.push({ url: opts.url, headers: opts.headers || {}, body: opts.body });
+        if (opts.url.includes('get-user-resource')) {
           return {
             status: 200,
             data: {
               code: 0,
               data: {
-                Packages: [
-                  {
-                    PackageId: 'pkg-1',
-                    PackageName: '每日签到积分',
-                    TotalQuantity: 200,
-                    RemainingQuantity: 150,
-                    UsedQuantity: 50,
-                    ExpiresAt: Date.now() + 86400_000,
-                    IsPaid: false,
+                Response: {
+                  Data: {
+                    Accounts: [
+                      {
+                        ResourceId: 'res-1',
+                        PackageCode: '007_nzdH5h4Nl0',
+                        PackageName: '活动赠送积分',
+                        CycleCapacitySizePrecise: 200,
+                        CycleCapacityRemainPrecise: 150,
+                        DeductionEndTime: Date.now() + 86400_000,
+                      },
+                    ],
                   },
-                ],
+                },
               },
             },
           };
         }
+        if (opts.url.includes('/auth/token/refresh')) {
+          return {
+            status: 200,
+            data: { code: 0, data: { accessToken: 'new-tok', refreshToken: 'new-ref', expiresIn: 3600 } },
+          };
+        }
+        if (opts.url.includes('/console/as/conversations/')) {
+          return { status: 200, data: { code: 0, data: { id: 'conv-intl-123' } } };
+        }
         return { status: 200, data: { code: 0, data: { streak_days: 5, reward: 100 } } };
       }),
+      requestStream: vi.fn(async () => ({
+        status: 200,
+        stream: (async function* () {
+          yield 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n';
+        })(),
+      })),
     };
 
     const cnPod = createWorkBuddyCnChannel(mockTransport);
@@ -98,7 +117,7 @@ describe('Task 4: WorkBuddy CN & Intl Pods (1:1 Disguise, Go-Struct Normalizatio
       channelId: 'workbuddy-cn',
       proxyMode: 'bound',
       proxyId: 'px-1',
-      credentials: { accessToken: 't1', uid: 'u1' },
+      credentials: { accessToken: 't1', refreshToken: 'ref-1', uid: 'u1' },
       fingerprint: {},
     };
     const intlAcc: any = {
@@ -106,7 +125,7 @@ describe('Task 4: WorkBuddy CN & Intl Pods (1:1 Disguise, Go-Struct Normalizatio
       channelId: 'workbuddy-intl',
       proxyMode: 'bound',
       proxyId: 'px-2',
-      credentials: { accessToken: 't2', uid: 'u2' },
+      credentials: { accessToken: 't2', refreshToken: 'ref-2', uid: 'u2' },
       fingerprint: {},
     };
 
@@ -116,13 +135,22 @@ describe('Task 4: WorkBuddy CN & Intl Pods (1:1 Disguise, Go-Struct Normalizatio
     expect(cnQuota.quotaUpdate?.remainCredits).toBe(150);
     expect(cnQuota.quotaUpdate?.nearestExpiryAt).toBeGreaterThan(Date.now());
     await cnPod.executeActivity('growth_daily', cnAcc);
+    const refreshed = await cnPod.refreshCredentials!(cnAcc);
+    expect(refreshed?.credentials.accessToken).toBe('new-tok');
     await intlPod.executeActivity('checkin', intlAcc);
 
-    expect(calls[0].url).toBe('https://www.codebuddy.cn/v2/billing/meter/daily-checkin');
+    expect(calls.some((c) => c.url === 'https://copilot.tencent.com/v2/billing/meter/daily-checkin')).toBe(true);
+    expect(calls.some((c) => c.url === 'https://copilot.tencent.com/v2/billing/meter/get-user-resource')).toBe(true);
     expect(calls.some((c) => c.url === 'https://www.codebuddy.cn/v2/report')).toBe(true);
-    expect(calls.some((c) => c.url === 'https://www.workbuddy.ai/billing/meter/daily-checkin')).toBe(true);
-    // Confirm CN and Intl activity lists are completely separate
+    const refreshCall = calls.find((c) => c.url.includes('/v2/plugin/auth/token/refresh'))!;
+    expect(refreshCall.headers['X-Refresh-Token']).toBe('ref-1');
+    expect(refreshCall.headers['X-Auth-Refresh-Source']).toBe('plugin');
+    expect(refreshCall.body).toEqual({});
+    expect(calls.some((c) => c.url === 'https://www.workbuddy.ai/v2/billing/meter/daily-checkin')).toBe(true);
+    expect(calls.some((c) => c.url === 'https://www.workbuddy.ai/console/as/conversations/')).toBe(true);
+
     expect(cnPod.meta.activities.map((a) => a.id)).toContain('cat_travel');
+    expect(cnPod.meta.activities.map((a) => a.id)).toContain('streak_manager');
     expect(intlPod.meta.activities.map((a) => a.id)).not.toContain('cat_travel');
   });
 });

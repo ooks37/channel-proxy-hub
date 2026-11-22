@@ -12,6 +12,7 @@ import type { RemoteLoginManager } from '../core/auth/remote-login-manager.js';
 import type { GlobalSmartRouter } from '../core/router/global-smart-router.js';
 import { importLegacyAccountsForChannel } from '../core/importer/legacy-importer.js';
 import { ensureAccountFingerprint } from '../core/disguise/fingerprint-store.js';
+import { zcodeCaptchaPool } from '../channels/zcode-shared/captcha-pool.js';
 
 export interface AdminChannelDeps {
   registry: Record<ChannelId, ChannelPod>;
@@ -209,12 +210,16 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
         accountName: body.accountName ? String(body.accountName) : undefined,
         phone: body.phone ? String(body.phone) : undefined,
         password: body.password ? String(body.password) : undefined,
-        smsCode: body.smsCode ? String(body.smsCode) : undefined,
         accessToken: body.accessToken ? String(body.accessToken) : undefined,
+        refreshToken: body.refreshToken ? String(body.refreshToken) : undefined,
+        jwt: body.jwt ? String(body.jwt) : undefined,
+        apiKey: body.apiKey ? String(body.apiKey) : undefined,
+        uid: body.uid ? String(body.uid) : undefined,
       });
       return {
         ...result,
         account: result.account ? deps.accountRepo.toPublicAccount(result.account) : undefined,
+        accounts: result.accounts ? result.accounts.map((a) => deps.accountRepo.toPublicAccount(a)) : undefined,
       };
     } catch (err: any) {
       return reply.code(400).send({ error: err?.message || '发起远程登录失败' });
@@ -462,11 +467,91 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     return { model };
   });
 
+  app.post('/api/channels/:channelId/models/sync', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const pod = deps.registry[channelId];
+    if (!pod.syncModels) {
+      return reply.code(400).send({ error: `专区 ${pod.meta.name} 暂不支持远端模型同步` });
+    }
+    const body = (req.body as Record<string, any>) || {};
+    const accounts = deps.accountRepo.listByChannel(channelId);
+    const chosen = body.accountId
+      ? accounts.find((a) => a.id === String(body.accountId))
+      : accounts.find((a) => a.enabled) || accounts[0];
+    if (!chosen) {
+      return reply.code(400).send({ error: `请先在 ${pod.meta.name} 中添加至少一个账号后再同步远端模型目录` });
+    }
+    try {
+      const remoteModels = await pod.syncModels(chosen);
+      const existing = deps.modelRepo.listByChannel(channelId);
+      const existingMap = new Map(existing.map((m) => [m.modelId.toLowerCase(), m]));
+      let addedCount = 0;
+      let updatedCount = 0;
+
+      for (const rm of remoteModels) {
+        const key = rm.modelId.toLowerCase();
+        const prev = existingMap.get(key);
+        if (prev) {
+          // Incremental merge: preserve user's enabled toggle & custom aliases
+          const mergedAliases = Array.from(new Set([...(prev.aliases || []), ...(rm.aliases || [])]));
+          deps.modelRepo.upsert(channelId, {
+            modelId: prev.modelId,
+            upstreamId: prev.upstreamId || rm.upstreamId,
+            displayName: prev.displayName || rm.displayName,
+            aliases: mergedAliases,
+            enabled: prev.enabled,
+            capabilities: { ...(rm.capabilities || {}), ...(prev.capabilities || {}) },
+          });
+          updatedCount++;
+        } else {
+          deps.modelRepo.upsert(channelId, {
+            modelId: rm.modelId,
+            upstreamId: rm.upstreamId,
+            displayName: rm.displayName,
+            aliases: rm.aliases || [],
+            enabled: true,
+            capabilities: rm.capabilities || { chat: true },
+          });
+          addedCount++;
+        }
+      }
+      return {
+        channelId,
+        fetchedCount: remoteModels.length,
+        addedCount,
+        updatedCount,
+        models: deps.modelRepo.listByChannel(channelId),
+      };
+    } catch (err: any) {
+      return reply.code(502).send({ error: err?.message || '同步远端模型目录失败' });
+    }
+  });
+
   app.delete('/api/channels/:channelId/models/:modelId', async (req, reply) => {
     const channelId = assertChannelId(req, reply);
     if (!channelId) return;
     const modelId = decodeURIComponent(String((req.params as Record<string, string>).modelId));
     return { deleted: deps.modelRepo.delete(channelId, modelId) };
+  });
+
+  // ── ZCode Shared Aliyun Captcha Token Pool ──────────────────────────
+  app.get('/api/zcode/captcha', async () => {
+    return zcodeCaptchaPool.getStats();
+  });
+
+  app.post('/api/zcode/captcha', async (req, reply) => {
+    const body = (req.body as Record<string, any>) || {};
+    const list = Array.isArray(body.tokens)
+      ? body.tokens
+      : body.param
+      ? [{ param: String(body.param), region: body.region ? String(body.region) : undefined }]
+      : [];
+    if (list.length === 0) {
+      return reply.code(400).send({ error: '缺少验证码参数 param 或 tokens[]' });
+    }
+    const accepted = zcodeCaptchaPool.push(list);
+    return { accepted, ...zcodeCaptchaPool.getStats() };
   });
 
   // ── Channel-Isolated Reports & Live Audit Logs ──────────────────────

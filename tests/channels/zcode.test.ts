@@ -3,12 +3,14 @@ import {
   buildZCodeCodingHeaders,
   buildZCodeStartPlanRequest,
   normalizeGlmReasoningEffort,
+  resolveZCodeCodingKey,
+  ZCODE_APP_VERSION,
 } from '../../src/channels/zcode-shared/disguise.js';
 import { createZCodeCnChannel } from '../../src/channels/zcode-cn/index.js';
 import { createZCodeIntlChannel } from '../../src/channels/zcode-intl/index.js';
 
-describe('Task 5: ZCode CN & Intl Pods (Dual-Channel Disguise, Daily/Weekly Claims & Captcha)', () => {
-  it('builds exact ZCode/3.14.0 headers and 3-block official system prompts with device_mid', () => {
+describe('Task 5 / M2: ZCode CN & Intl Pods (Unified zcode.z.ai Control Plane, 3-Block start-plan, coding_key & Captcha)', () => {
+  it('builds exact ZCode coding-plan & 3-block 4-breakpoint start-plan requests with JSON metadata.user_id and ai-sdk UA', () => {
     const acc: any = {
       id: 'zcode-cn-1',
       channelId: 'zcode-cn',
@@ -17,23 +19,48 @@ describe('Task 5: ZCode CN & Intl Pods (Dual-Channel Disguise, Daily/Weekly Clai
     };
 
     const codingHeaders = buildZCodeCodingHeaders(acc);
-    expect(codingHeaders['User-Agent']).toBe('ZCode/3.14.0');
+    expect(codingHeaders['User-Agent']).toBe(`ZCode/${ZCODE_APP_VERSION}`);
     expect(codingHeaders['X-Title']).toBe('Z Code@cli');
-    expect(codingHeaders['X-Device-Mid']).toBe('mid-fixed-uuid-001');
+    expect(codingHeaders['X-ZCode-Agent']).toBe('glm');
+    // Inference MUST NOT send X-Device-Mid header
+    expect('X-Device-Mid' in codingHeaders).toBe(false);
 
     const { headers, payload } = buildZCodeStartPlanRequest(
       {
         model: 'glm-5.1',
-        messages: [{ role: 'user', content: 'write code' }],
+        system: [{ type: 'text', text: 'client sys', cache_control: { type: 'ephemeral' } }],
+        tools: [{ name: 't1', input_schema: {}, cache_control: { type: 'ephemeral' } }],
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'write code', cache_control: { type: 'ephemeral' } }] },
+        ],
       },
       acc,
       'cn'
     );
-    expect(headers['X-Title']).toBe('Z Code@electron');
-    expect((payload.system as any[])).toHaveLength(3);
-    expect((payload.system as any[])[2].text).toContain('bigmodel-api/glm-5.1');
-    expect((payload.metadata as any).user_id).toBe('mid-fixed-uuid-001');
+    expect(headers['User-Agent']).toContain('ai-sdk/anthropic/3.0.81');
+    expect(headers['X-Title']).toBe('Z Code@cli');
+    expect('X-Device-Mid' in headers).toBe(false);
+
+    const sys = payload.system as any[];
+    expect(sys).toHaveLength(4);
+    expect(sys[0].cache_control).toEqual({ type: 'ephemeral' });
+    expect(sys[1].cache_control).toEqual({ type: 'ephemeral' });
+    expect(sys[2].cache_control).toEqual({ type: 'ephemeral' });
+    expect(sys[2].text).toContain('bigmodel-api/glm-5.1');
+    // Client system block must have cache_control stripped (<= 4 breakpoints total)
+    expect(sys[3].cache_control).toBeUndefined();
+    // Tools must have cache_control stripped
+    expect((payload.tools as any[])[0].cache_control).toBeUndefined();
+    // metadata.user_id must be serialized JSON string
+    expect(JSON.parse((payload.metadata as any).user_id)).toEqual({
+      account_uuid: '',
+      device_id: 'mid-fixed-uuid-001',
+      session_id: '',
+    });
+    // messages[0] is contextPrefix reminder; last non-system message has breakpoint 4
     expect((payload.messages as any[])[0].content[0].text).toContain('<system-reminder>');
+    const lastMsg = (payload.messages as any[])[(payload.messages as any[]).length - 1];
+    expect(lastMsg.content[lastMsg.content.length - 1].cache_control).toEqual({ type: 'ephemeral' });
   });
 
   it('normalizes GLM-5.3 and GLM-5.2 reasoning_effort accurately', () => {
@@ -42,7 +69,7 @@ describe('Task 5: ZCode CN & Intl Pods (Dual-Channel Disguise, Daily/Weekly Clai
     expect(normalizeGlmReasoningEffort('glm-5.2', 'none')).toBe('minimal');
   });
 
-  it('routes CN daily/weekly claims to open.bigmodel.cn and Intl claims to zcode.z.ai strictly via AccountTransport', async () => {
+  it('routes BOTH CN and Intl control plane (event/report, preview, claim) to https://zcode.z.ai and removes fake intlDailyCheckin', async () => {
     const urls: string[] = [];
     const mockTransport: any = {
       requestJson: vi.fn(async (_acc: any, opts: any) => {
@@ -73,7 +100,7 @@ describe('Task 5: ZCode CN & Intl Pods (Dual-Channel Disguise, Daily/Weekly Clai
             },
           };
         }
-        return { status: 200, data: { code: 0, msg: 'ok', data: { claimed: true } } };
+        return { status: 200, data: { code: 0, msg: 'ok', data: { plan: { ends_at: Date.now() + 3600_000 } } } };
       }),
     };
 
@@ -101,10 +128,42 @@ describe('Task 5: ZCode CN & Intl Pods (Dual-Channel Disguise, Daily/Weekly Clai
     const intlWeekly = await intlPod.executeActivity('weekly_claim', intlAcc);
     expect(intlWeekly.success).toBe(true);
 
-    expect(urls.some((u) => u.startsWith('https://open.bigmodel.cn/api/v1'))).toBe(true);
-    expect(urls.some((u) => u.startsWith('https://zcode.z.ai/api/v1'))).toBe(true);
-    expect(cnPod.meta.activities.map((a) => a.id)).toContain('daily_claim');
-    expect(cnPod.meta.activities.map((a) => a.id)).toContain('weekly_claim');
-    expect(intlPod.meta.activities.map((a) => a.id)).toContain('daily_checkin');
+    // ALL control-plane calls for BOTH CN and Intl must target https://zcode.z.ai
+    expect(urls.every((u) => u.startsWith('https://zcode.z.ai/api/v1'))).toBe(true);
+    expect(intlPod.meta.activities.map((a) => a.id)).not.toContain('daily_checkin');
+    expect(cnPod.meta.activities.map((a) => a.id)).toContain('get_balance');
+  });
+
+  it('resolves Intl coding_key via /api/auth/z/login -> getCustomerInfo -> zcode-api-key -> copy secret', async () => {
+    const mockTransport: any = {
+      requestWithExplicitProxy: vi.fn(async (_pm: any, _px: any, opts: any) => {
+        if (opts.url === 'https://api.z.ai/api/auth/z/login') {
+          return { status: 200, data: { code: 0, data: { access_token: 'biz-tok-1' } } };
+        }
+        if (opts.url === 'https://api.z.ai/api/biz/customer/getCustomerInfo') {
+          expect(opts.headers.Authorization).toBe('Bearer biz-tok-1');
+          return {
+            status: 200,
+            data: {
+              code: 0,
+              data: {
+                organizations: [
+                  { organizationId: 'org-1', organizationName: '默认机构', projects: [{ projectId: 'proj-1', projectName: '默认项目' }] },
+                ],
+              },
+            },
+          };
+        }
+        if (opts.url.endsWith('/api_keys')) {
+          return { status: 200, data: { code: 0, data: [{ name: 'zcode-api-key', apiKey: 'key123' }] } };
+        }
+        if (opts.url.includes('/api_keys/copy/key123')) {
+          return { status: 200, data: { code: 0, data: { secretKey: 'sec456' } } };
+        }
+        return { status: 404, data: {} };
+      }),
+    };
+    const key = await resolveZCodeCodingKey(mockTransport, 'intl', 'direct', null, 'oauth-raw');
+    expect(key).toBe('key123.sec456');
   });
 });

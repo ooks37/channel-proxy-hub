@@ -365,6 +365,10 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           stream: clientWantsStream,
           protocol,
           degraded: degradedMode,
+          clientHeaders:
+            typeof req.headers['anthropic-beta'] === 'string'
+              ? { 'anthropic-beta': req.headers['anthropic-beta'] }
+              : undefined,
         });
 
       const tryRefreshToken = async (): Promise<boolean> => {

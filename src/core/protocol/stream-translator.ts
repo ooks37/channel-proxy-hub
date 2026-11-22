@@ -346,13 +346,27 @@ export async function* parseTraeSseStream(chunks: AsyncIterable<string>): AsyncI
   let sawAnyData = false;
   let nonSseAccum = '';
 
+  const isTraeInputTooLarge = (msg: string) => {
+    const low = msg.toLowerCase();
+    return (
+      low.includes('context length') ||
+      low.includes('too long') ||
+      low.includes('too large') ||
+      low.includes('token limit') ||
+      low.includes('maximum context') ||
+      low.includes('exceeds the maximum') ||
+      low.includes('max_tokens') ||
+      low.includes('prompt is too long')
+    );
+  };
+
   const processLine = function* (rawLine: string): Generator<CanonicalStreamEvent> {
     const line = rawLine.replace(/\r$/, '');
     if (line === '') {
       currentEvent = '';
       return;
     }
-    if (line.startsWith(':')) return;
+    if (line.startsWith(':') || line.startsWith('id:')) return;
     if (line.startsWith('event:')) {
       currentEvent = line.slice(6).trim().toLowerCase();
       return;
@@ -365,6 +379,10 @@ export async function* parseTraeSseStream(chunks: AsyncIterable<string>): AsyncI
     const payload = line.slice(5).trim();
     if (!payload || payload === '[DONE]') return;
 
+    if (currentEvent === 'metadata' || currentEvent === 'timing_cost' || currentEvent === 'extra_info') {
+      return;
+    }
+
     let obj: any;
     try {
       obj = JSON.parse(payload);
@@ -373,19 +391,24 @@ export async function* parseTraeSseStream(chunks: AsyncIterable<string>): AsyncI
     }
 
     if (currentEvent === 'error' || obj?.error || (obj?.code != null && Number(obj.code) !== 0)) {
-      const msg = obj?.error?.message || obj?.message || obj?.msg || payload.slice(0, 300);
-      yield { type: 'error', message: String(msg), statusCode: 502 };
+      const code = Number(obj?.code ?? 0);
+      const msg = String(obj?.error?.message || obj?.message || obj?.msg || payload.slice(0, 300));
+      let statusCode = 502;
+      if (code === 1005 || code === 4008) statusCode = 429;
+      else if (isTraeInputTooLarge(msg)) statusCode = 413;
+      else if (code === 4001) statusCode = 404;
+      yield { type: 'error', message: code ? `Trae SOLO error code=${code}: ${msg}` : msg, statusCode };
       return;
     }
 
     if (currentEvent === 'token_usage' || obj?.prompt_tokens != null || obj?.completion_tokens != null) {
-      const u = extractUsage(obj?.usage ?? obj);
+      const u = extractUsage(obj?.usage?.usage ?? obj?.usage ?? obj?.token_usage ?? obj);
       if (u) yield { type: 'usage', ...u };
       if (currentEvent === 'token_usage') return;
     }
 
     if (currentEvent === 'done') {
-      yield { type: 'finish', reason: 'stop' };
+      yield { type: 'finish', reason: mapStopReasonToCanonical(obj?.finish_reason || 'stop') };
       return;
     }
 
@@ -398,22 +421,27 @@ export async function* parseTraeSseStream(chunks: AsyncIterable<string>): AsyncI
     if (typeof text === 'string' && text.length > 0) {
       yield { type: 'text', text };
     }
-    const tcs = obj?.tool_calls ?? obj?.choices?.[0]?.delta?.tool_calls;
-    if (Array.isArray(tcs)) {
+    const rawTcs = obj?.tool_calls ?? obj?.choices?.[0]?.delta?.tool_calls;
+    const tcs = Array.isArray(rawTcs) ? rawTcs : rawTcs && typeof rawTcs === 'object' ? [rawTcs] : null;
+    if (tcs) {
       for (let idx = 0; idx < tcs.length; idx++) {
         const tc = tcs[idx];
-        const fn = tc.function_call ?? tc.function ?? {};
+        const rawFn = tc.function_call ?? tc.function ?? {};
+        // Strip SOLO-only keys (`namespace`, `partial_arguments`) while emitting clean canonical tool_call
         yield {
           type: 'tool_call',
           index: Number(tc.index ?? idx),
           id: tc.id ? String(tc.id) : undefined,
-          name: fn.name ? String(fn.name) : undefined,
-          argumentsDelta: typeof fn.arguments === 'string' ? fn.arguments : undefined,
+          name: rawFn.name ? String(rawFn.name) : undefined,
+          argumentsDelta: typeof rawFn.arguments === 'string' ? rawFn.arguments : undefined,
         };
       }
     }
     if (obj?.finish_reason || obj?.choices?.[0]?.finish_reason) {
-      yield { type: 'finish', reason: mapStopReasonToCanonical(obj?.finish_reason ?? obj?.choices?.[0]?.finish_reason) };
+      yield {
+        type: 'finish',
+        reason: mapStopReasonToCanonical(obj?.finish_reason ?? obj?.choices?.[0]?.finish_reason),
+      };
     }
   };
 

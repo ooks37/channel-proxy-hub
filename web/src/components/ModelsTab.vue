@@ -10,6 +10,7 @@ const emit = defineEmits<{ (e: 'refresh'): void; (e: 'notify', msg: string): voi
 const searchQuery = ref('');
 const selectedModelId = ref<string>(props.models[0]?.modelId || '');
 const showModelModal = ref(false);
+const syncingModels = ref(false);
 const editingModel = ref({ modelId: '', upstreamId: '', displayName: '', aliasesText: '', enabled: true });
 const testStatusMap = ref<Record<string, { ok: boolean; latencyMs: number; status: number }>>({});
 
@@ -104,6 +105,25 @@ async function deleteModel(m: any) {
 function onTested(info: { modelId: string; ok: boolean; latencyMs: number; status: number }) {
   testStatusMap.value[info.modelId] = { ok: info.ok, latencyMs: info.latencyMs, status: info.status };
 }
+
+async function syncRemoteModels() {
+  syncingModels.value = true;
+  try {
+    const res = await apiFetch(`/api/channels/${props.channelMeta.id}/models/sync`, {
+      method: 'POST',
+      body: '{}',
+    });
+    emit(
+      'notify',
+      `远端同步完成：拉取 ${res.fetchedCount} 个模型（新增 ${res.addedCount}，增量更新 ${res.updatedCount}，保留原有开关与别名）`
+    );
+    emit('refresh');
+  } catch (err: any) {
+    emit('notify', `同步远端模型失败：${err.message}`);
+  } finally {
+    syncingModels.value = false;
+  }
+}
 </script>
 
 <template>
@@ -115,10 +135,16 @@ function onTested(info: { modelId: string; ok: boolean; latencyMs: number; statu
           <div class="panel-title">模型目录 ({{ models.length }})</div>
           <div class="panel-subtitle">点选任意模型立即在右侧实测（支持测试未启用模型）</div>
         </div>
-        <button class="btn primary sm" @click="openCreateModal">
-          <Icon name="plus" :size="13" />
-          添加模型
-        </button>
+        <div class="row" style="gap: 6px">
+          <button class="btn sm" :disabled="syncingModels" @click="syncRemoteModels">
+            <Icon name="refresh" :size="13" />
+            {{ syncingModels ? '同步中...' : '同步远端' }}
+          </button>
+          <button class="btn primary sm" @click="openCreateModal">
+            <Icon name="plus" :size="13" />
+            添加模型
+          </button>
+        </div>
       </div>
 
       <div class="toolbar" style="padding: 10px 14px">

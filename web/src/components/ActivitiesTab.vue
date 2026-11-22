@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { ref, computed, watch, onMounted } from 'vue';
 import { apiFetch } from '../api/client';
+import { triggerAliyunCaptcha, type AliyunCaptchaConfig } from '../utils/aliyun-captcha';
 import Icon from './Icon.vue';
 
 const props = defineProps<{ channelMeta: any; accounts: any[]; config: any }>();
@@ -9,6 +10,18 @@ const emit = defineEmits<{ (e: 'refresh'): void; (e: 'notify', msg: string): voi
 const selectedAccountId = ref<string>('');
 const runningId = ref<string>('');
 const lastResults = ref<any[]>([]);
+const captchaPoolStats = ref<any>(null);
+const captchaBusy = ref(false);
+
+const isZCode = computed(
+  () => props.channelMeta.id === 'zcode-cn' || props.channelMeta.id === 'zcode-intl'
+);
+const hasClaimActivity = computed(() =>
+  (props.channelMeta.activities || []).some((a: any) => a.category === 'claim')
+);
+const defaultEnabledAccount = computed(
+  () => props.accounts.find((a) => a.enabled) || props.accounts[0] || null
+);
 
 const initParams: Record<string, Record<string, string>> = {};
 for (const act of props.channelMeta.activities || []) {
@@ -48,21 +61,92 @@ const categoryLabel: Record<string, { label: string; cls: string }> = {
   maintenance: { label: '辅助工具', cls: '' },
 };
 
-async function runActivity(act: any, batchAll: boolean) {
+async function loadCaptchaPool() {
+  if (!isZCode.value) return;
+  try {
+    captchaPoolStats.value = await apiFetch('/api/zcode/captcha');
+  } catch {
+    // ignore
+  }
+}
+
+async function resolveCaptchaConfig(accountId?: string | null): Promise<AliyunCaptchaConfig> {
+  if (captchaPoolStats.value?.config?.prefix && captchaPoolStats.value?.config?.sceneId) {
+    return captchaPoolStats.value.config;
+  }
+  const aid = accountId || selectedAccountId.value || defaultEnabledAccount.value?.id;
+  if (!aid) {
+    throw new Error('请先在当前专区添加至少一个 ZCode 账号以拉取阿里云验证码配置');
+  }
+  const res = await apiFetch(`/api/channels/${props.channelMeta.id}/activities/get_captcha_config/run`, {
+    method: 'POST',
+    body: JSON.stringify({ accountId: aid }),
+  });
+  const d = res.result?.data || {};
+  if (!d.prefix || !d.sceneId) {
+    throw new Error('上游未返回有效的阿里云验证码 prefix/sceneId');
+  }
+  return { enabled: true, prefix: d.prefix, sceneId: d.sceneId, region: d.region || 'cn' };
+}
+
+async function mintCaptchaToPool() {
+  captchaBusy.value = true;
+  try {
+    const cfg = await resolveCaptchaConfig();
+    emit('notify', '正在拉起阿里云滑块验证码，请在弹窗中完成验证…');
+    const verified = await triggerAliyunCaptcha(cfg);
+    await apiFetch('/api/zcode/captcha', {
+      method: 'POST',
+      body: JSON.stringify({ param: verified.param, region: verified.region }),
+    });
+    await loadCaptchaPool();
+    emit('notify', '滑块验证通过！已写入 ZCode 验证码池（有效期 120 秒）');
+  } catch (err: any) {
+    emit('notify', `验证码获取失败：${err.message}`);
+  } finally {
+    captchaBusy.value = false;
+  }
+}
+
+async function runActivity(act: any, batchAll: boolean, overrideParams?: Record<string, string>) {
   runningId.value = `${act.id}-${batchAll ? 'all' : 'one'}`;
   try {
-    const accountId = batchAll ? null : selectedAccountId.value || props.accounts[0]?.id || null;
+    const accountId = batchAll ? null : selectedAccountId.value || defaultEnabledAccount.value?.id || null;
     if (!batchAll && !accountId) {
-      emit('notify', '请先在本专区添加账号');
+      emit('notify', '请先在本专区添加启用账号');
       return;
     }
+    const mergedParams = {
+      ...(paramValues.value[act.id] || {}),
+      ...(overrideParams || {}),
+    };
     const res = await apiFetch(`/api/channels/${props.channelMeta.id}/activities/${act.id}/run`, {
       method: 'POST',
       body: JSON.stringify({
         accountId,
-        params: paramValues.value[act.id] || {},
+        params: mergedParams,
       }),
     });
+
+    // Interactive Aliyun Captcha auto-popup & retry when ZCode returns code=3007
+    if (!res.batch && res.result?.data?.code === 3007 && isZCode.value && !overrideParams?.captchaVerifyParam) {
+      emit('notify', '上游返回 3007 需要阿里云滑块验证，正在自动弹出验证窗口…');
+      const cfg: AliyunCaptchaConfig = res.result.data.captchaConfig?.prefix
+        ? res.result.data.captchaConfig
+        : await resolveCaptchaConfig(accountId);
+      const verified = await triggerAliyunCaptcha(cfg);
+      if (paramValues.value[act.id]) {
+        paramValues.value[act.id].captchaVerifyParam = verified.param;
+        paramValues.value[act.id].captchaRegion = verified.region;
+      }
+      await runActivity(act, false, {
+        captchaVerifyParam: verified.param,
+        captchaRegion: verified.region,
+      });
+      await loadCaptchaPool();
+      return;
+    }
+
     if (res.batch) {
       lastResults.value = res.results || [];
       const okCnt = lastResults.value.filter((r: any) => r.success).length;
@@ -77,6 +161,7 @@ async function runActivity(act: any, batchAll: boolean) {
       ];
       emit('notify', `${act.name}: ${res.result?.message || '已完成'}`);
     }
+    if (isZCode.value) await loadCaptchaPool();
     emit('refresh');
   } catch (err: any) {
     emit('notify', err.message);
@@ -97,6 +182,8 @@ async function saveSchedule() {
     emit('notify', err.message);
   }
 }
+
+onMounted(loadCaptchaPool);
 </script>
 
 <template>
@@ -110,7 +197,7 @@ async function saveSchedule() {
         <button class="btn primary sm" @click="saveSchedule">保存定时配置</button>
       </div>
       <div class="panel-body">
-        <div class="grid-2">
+        <div :class="hasClaimActivity ? 'grid-2' : ''">
           <div class="sub-card">
             <div class="row" style="justify-content: space-between">
               <label class="row" style="cursor: pointer; font-weight: 600; color: var(--ink)">
@@ -131,7 +218,7 @@ async function saveSchedule() {
             </div>
           </div>
 
-          <div class="sub-card">
+          <div v-if="hasClaimActivity" class="sub-card">
             <div class="row" style="justify-content: space-between">
               <label class="row" style="cursor: pointer; font-weight: 600; color: var(--ink)">
                 <input type="checkbox" v-model="scheduleForm.autoClaimEnabled" />
@@ -154,6 +241,28 @@ async function saveSchedule() {
       </div>
     </section>
 
+    <!-- ZCode Aliyun Captcha Token Pool Banner -->
+    <section v-if="isZCode" class="panel">
+      <div class="panel-header">
+        <div>
+          <div class="panel-title">ZCode 阿里云滑块验证码池（CN / 国际通用，120s TTL）</div>
+          <div class="panel-subtitle">
+            领取套餐遇 3007 时自动拉起阿里云 V3 滑块并重试；也可提前补充令牌供 start-plan 通道或批量领取消费
+          </div>
+        </div>
+        <div class="row">
+          <span class="pill" :class="(captchaPoolStats?.ready || 0) > 0 ? 'green' : 'amber'">
+            就绪令牌：{{ captchaPoolStats?.ready ?? 0 }}
+          </span>
+          <span v-if="captchaPoolStats?.required" class="pill red">当前强制验签</span>
+          <button class="btn sm" @click="loadCaptchaPool">刷新状态</button>
+          <button class="btn primary sm" :disabled="captchaBusy" @click="mintCaptchaToPool">
+            {{ captchaBusy ? '拉起滑块中...' : '滑块补充 1 枚验证码' }}
+          </button>
+        </div>
+      </div>
+    </section>
+
     <section class="panel">
       <div class="panel-header">
         <div>
@@ -164,7 +273,9 @@ async function saveSchedule() {
           <span style="font-size: 12px; color: var(--muted)">单号目标：</span>
           <select v-model="selectedAccountId" class="select" style="width: 210px; padding: 5px 8px">
             <option value="">默认第一个启用账号</option>
-            <option v-for="acc in accounts" :key="acc.id" :value="acc.id">{{ acc.name }}</option>
+            <option v-for="acc in accounts" :key="acc.id" :value="acc.id">
+              {{ acc.name }}{{ acc.enabled ? '' : '（已停用）' }}
+            </option>
           </select>
         </div>
       </div>
@@ -222,19 +333,24 @@ async function saveSchedule() {
           <div
             v-for="(r, idx) in lastResults"
             :key="idx"
-            class="row"
             style="
-              padding: 9px 12px;
+              padding: 10px 12px;
               background: var(--surface-subtle);
               border-radius: 8px;
               margin-bottom: 6px;
               border: 1px solid var(--border);
             "
           >
-            <span class="pill" :class="r.success ? 'green' : 'red'">{{ r.success ? '成功' : '失败' }}</span>
-            <strong style="color: var(--ink)">{{ r.accountName }}</strong>
-            <span style="color: var(--muted); flex: 1">{{ r.message }}</span>
-            <span v-if="r.rewardSummary" class="pill amber">{{ r.rewardSummary }}</span>
+            <div class="row">
+              <span class="pill" :class="r.success ? 'green' : 'red'">{{ r.success ? '成功' : '失败' }}</span>
+              <strong style="color: var(--ink)">{{ r.accountName }}</strong>
+              <span style="color: var(--muted); flex: 1">{{ r.message }}</span>
+              <span v-if="r.rewardSummary" class="pill amber">{{ r.rewardSummary }}</span>
+            </div>
+            <details v-if="r.data" style="margin-top: 6px">
+              <summary style="font-size: 11px; color: var(--accent); cursor: pointer">查看原始回包 JSON</summary>
+              <pre class="code-block" style="margin-top: 6px; max-height: 220px; overflow: auto; font-size: 11px">{{ JSON.stringify(r.data, null, 2) }}</pre>
+            </details>
           </div>
         </div>
       </div>

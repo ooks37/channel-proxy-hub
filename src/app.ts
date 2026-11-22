@@ -133,7 +133,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       url.startsWith('/api/global') ||
       url.startsWith('/api/keys') ||
       url.startsWith('/api/settings') ||
-      url.startsWith('/api/test-model')
+      url.startsWith('/api/test-model') ||
+      url.startsWith('/api/zcode')
     ) {
       if (!verifyAdminRequest(req)) {
         return reply.code(401).send({ error: '请先登录管理后台' });

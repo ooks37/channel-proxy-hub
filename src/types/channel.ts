@@ -379,6 +379,14 @@ export interface ChannelActivityResult {
   data?: Record<string, unknown>;
 }
 
+export interface RemoteModelCatalogItem {
+  modelId: string;
+  upstreamId: string;
+  displayName: string;
+  aliases?: string[];
+  capabilities?: Record<string, unknown>;
+}
+
 export interface ChannelPod {
   meta: ChannelMetadata;
   prepareChatRequest(
@@ -397,4 +405,7 @@ export interface ChannelPod {
   refreshCredentials?(
     account: AccountRecord
   ): Promise<{ credentials: Record<string, unknown>; expiresAt?: number } | null>;
+  syncModels?(
+    account: AccountRecord
+  ): Promise<RemoteModelCatalogItem[]>;
 }

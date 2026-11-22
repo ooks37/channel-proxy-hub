@@ -25,13 +25,24 @@ const loginForm = ref({
   accountName: '',
   phone: '',
   password: '',
-  smsCode: '',
   accessToken: '',
+  refreshToken: '',
+  jwt: '',
+  apiKey: '',
+  uid: '',
 });
 const activeLoginSession = ref<any>(null);
+const batchTokenReport = ref<any[]>([]);
 const pastedCallbackUrl = ref('');
 const loginBusy = ref(false);
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+const isModelScopeChannel = computed(
+  () => props.channelMeta.id === 'modelscope-cn' || props.channelMeta.id === 'modelscope-intl'
+);
+const isZCodeChannel = computed(
+  () => props.channelMeta.id === 'zcode-cn' || props.channelMeta.id === 'zcode-intl'
+);
 
 const manualForm = ref({
   name: '',
@@ -74,6 +85,7 @@ onUnmounted(stopPolling);
 function openRemoteLogin() {
   stopPolling();
   activeLoginSession.value = null;
+  batchTokenReport.value = [];
   pastedCallbackUrl.value = '';
   const defaultProxy = props.proxies[0]?.id || '';
   loginForm.value = {
@@ -83,8 +95,11 @@ function openRemoteLogin() {
     accountName: '',
     phone: '',
     password: '',
-    smsCode: '',
     accessToken: '',
+    refreshToken: '',
+    jwt: '',
+    apiKey: '',
+    uid: '',
   };
   showRemoteLogin.value = true;
 }
@@ -131,7 +146,13 @@ async function startRemoteLogin() {
     });
     activeLoginSession.value = res;
     if (res.status === 'completed') {
-      emit('notify', '远程登录成功，账号已绑定代理入库');
+      if (Array.isArray(res.batchReport) && res.batchReport.length > 1) {
+        batchTokenReport.value = res.batchReport;
+        emit('notify', res.hint || '批量令牌探活入库完成');
+        emit('refresh');
+        return;
+      }
+      emit('notify', res.hint || '远程登录成功，账号已绑定代理入库');
       showRemoteLogin.value = false;
       emit('refresh');
       return;
@@ -535,18 +556,53 @@ async function copyUrl(url: string) {
             <input v-model="loginForm.phone" class="input" placeholder="138..." />
           </div>
           <div class="field">
-            <label>密码（或留空改填下方短信验证码）</label>
-            <input v-model="loginForm.password" type="password" class="input" placeholder="输入密码" />
-          </div>
-          <div class="field" style="grid-column: span 2">
-            <label>短信验证码 (可选，与密码二选一)</label>
-            <input v-model="loginForm.smsCode" class="input mono" placeholder="如走短信验证码登录请填此处" />
+            <label>登录密码</label>
+            <input v-model="loginForm.password" type="password" class="input" placeholder="输入账号密码" />
           </div>
         </div>
 
-        <div v-if="loginForm.mode === 'token'" class="field">
-          <label>令牌 (ms- / accessToken)</label>
-          <input v-model="loginForm.accessToken" type="password" class="input mono" placeholder="粘贴令牌走代理探活入库" />
+        <div v-if="loginForm.mode === 'token'">
+          <div v-if="isModelScopeChannel" class="field">
+            <label>ModelScope ms- 令牌（支持多行批量导入，逐条走所选代理探活并按 HavanaId 自动去重）</label>
+            <textarea
+              v-model="loginForm.accessToken"
+              rows="5"
+              class="textarea mono"
+              placeholder="每行一条 ms- 令牌：&#10;ms-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx&#10;ms-yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy"
+            ></textarea>
+          </div>
+          <div v-else-if="isZCodeChannel" class="grid-2">
+            <div class="field">
+              <label>API Key (coding-plan，可选)</label>
+              <input v-model="loginForm.apiKey" type="password" class="input mono" placeholder="编码套餐 apiKey.secret" />
+            </div>
+            <div class="field">
+              <label>JWT Token (start-plan / 领套餐，可选)</label>
+              <input v-model="loginForm.jwt" type="password" class="input mono" placeholder="eyJ..." />
+            </div>
+          </div>
+          <div v-else class="grid-2">
+            <div class="field">
+              <label>Access Token</label>
+              <input v-model="loginForm.accessToken" type="password" class="input mono" placeholder="粘贴访问令牌直接入库" />
+            </div>
+            <div class="field">
+              <label>Refresh Token（可选，用于自动续期）</label>
+              <input v-model="loginForm.refreshToken" type="password" class="input mono" placeholder="可选 refreshToken" />
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-if="batchTokenReport.length > 0"
+          style="margin-top: 12px; padding: 12px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; max-height: 200px; overflow-y: auto"
+        >
+          <div style="font-size: 12px; font-weight: 700; margin-bottom: 6px">批量探活逐条回执 ({{ batchTokenReport.length }} 条)</div>
+          <div v-for="(item, idx) in batchTokenReport" :key="idx" class="row" style="font-size: 12px; margin-bottom: 4px">
+            <span class="pill" :class="item.ok ? 'green' : 'red'">{{ item.ok ? '成功' : '失败' }}</span>
+            <span class="mono">{{ item.tokenMasked }}</span>
+            <span style="color: var(--muted)">{{ item.ok ? item.accountName : item.error }}</span>
+          </div>
         </div>
 
         <div v-if="!activeLoginSession" class="row" style="justify-content: flex-end; margin-top: 16px">
