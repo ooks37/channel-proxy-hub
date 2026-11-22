@@ -249,6 +249,17 @@ CREATE TABLE IF NOT EXISTS channel_activity_logs (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_act_logs_channel_time ON channel_activity_logs(channel_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS account_model_cooldowns (
+  account_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  cooldown_until INTEGER NOT NULL,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  last_429_at INTEGER,
+  reason TEXT,
+  PRIMARY KEY (account_id, model)
+);
+CREATE INDEX IF NOT EXISTS idx_cooldowns_account ON account_model_cooldowns(account_id);
 `;
 
 export function createDatabase(dbPath: string): SqliteDatabase {
@@ -277,6 +288,16 @@ export function createDatabase(dbPath: string): SqliteDatabase {
     if (!reqCols.has(col)) {
       db.exec(sql);
     }
+  }
+
+  const cfgCols = new Set(
+    db
+      .prepare('PRAGMA table_info(channel_configs)')
+      .all()
+      .map((c) => String(c.name))
+  );
+  if (!cfgCols.has('extra_schedules_json')) {
+    db.exec("ALTER TABLE channel_configs ADD COLUMN extra_schedules_json TEXT NOT NULL DEFAULT '[]'");
   }
 
   return db;

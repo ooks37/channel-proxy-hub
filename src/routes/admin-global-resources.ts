@@ -7,6 +7,9 @@ import type { ConfigRepo } from '../db/repos/config-repo.js';
 import type { StatsRepo } from '../db/repos/stats-repo.js';
 import type { ApiKeyRepo, GlobalSettingsRepo } from '../db/repos/api-key-repo.js';
 import type { AccountTransport } from '../core/egress/account-transport.js';
+import type { PromptSanitizer } from '../core/disguise/prompt-sanitizer.js';
+import type { AccountLimiter } from '../core/router/account-limiter.js';
+import type { ChannelScheduler } from '../core/scheduler/channel-scheduler.js';
 import { importLegacyAccountsAutoDispatch } from '../core/importer/legacy-importer.js';
 
 export interface AdminGlobalResourceDeps {
@@ -19,6 +22,9 @@ export interface AdminGlobalResourceDeps {
   apiKeyRepo: ApiKeyRepo;
   globalSettingsRepo: GlobalSettingsRepo;
   transport: AccountTransport;
+  promptSanitizer?: PromptSanitizer;
+  accountLimiter?: AccountLimiter;
+  scheduler?: ChannelScheduler;
 }
 
 export function registerAdminGlobalResourceRoutes(
@@ -288,5 +294,60 @@ export function registerAdminGlobalResourceRoutes(
       byChannel: res.byChannel,
       errors: res.errors,
     };
+  });
+
+  // ── 5. Outbound Prompt Sanitizer & Declarative Account Limiter (Milestone 3) ──
+  app.get('/api/settings/prompt-sanitizer', async () => {
+    return { rules: deps.promptSanitizer?.listRules() ?? [] };
+  });
+
+  app.put('/api/settings/prompt-sanitizer', async (req, reply) => {
+    const body = (req.body as Record<string, any>) || {};
+    const rules = Array.isArray(body.rules) ? body.rules : [];
+    try {
+      const saved = deps.promptSanitizer?.saveRules(rules) ?? [];
+      return { rules: saved };
+    } catch (err: any) {
+      return reply.code(400).send({ error: `保存脱敏规则失败: ${err?.message || String(err)}` });
+    }
+  });
+
+  app.post('/api/settings/prompt-sanitizer/test', async (req) => {
+    const body = (req.body as Record<string, any>) || {};
+    const channelId = isChannelId(String(body.channelId || ''))
+      ? (String(body.channelId) as ChannelId)
+      : 'workbuddy-cn';
+    const role = ['system', 'user', 'assistant', 'tool'].includes(String(body.role || ''))
+      ? String(body.role)
+      : 'user';
+    const sampleText = String(body.text || '');
+    const res = deps.promptSanitizer
+      ? deps.promptSanitizer.sanitizeChatBody(
+          { messages: [{ role, content: sampleText }] },
+          channelId
+        )
+      : { body: { messages: [{ role, content: sampleText }] }, hitCount: 0 };
+    const outText = String((res.body.messages as any[])?.[0]?.content ?? sampleText);
+    return { hitCount: res.hitCount, output: outText };
+  });
+
+  app.get('/api/settings/account-limiters', async () => {
+    return { rules: deps.accountLimiter?.listRules() ?? [] };
+  });
+
+  app.put('/api/settings/account-limiters', async (req, reply) => {
+    const body = (req.body as Record<string, any>) || {};
+    const rules = Array.isArray(body.rules) ? body.rules : [];
+    try {
+      const saved = deps.accountLimiter?.saveRules(rules) ?? [];
+      return { rules: saved };
+    } catch (err: any) {
+      return reply.code(400).send({ error: `保存限额规则失败: ${err?.message || String(err)}` });
+    }
+  });
+
+  app.post('/api/settings/proactive-refresh/run', async () => {
+    if (!deps.scheduler) return { checked: 0, refreshed: 0, failed: 0 };
+    return deps.scheduler.runProactiveTokenRefreshPass();
   });
 }

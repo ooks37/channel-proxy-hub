@@ -5,6 +5,8 @@ import type {
   GlobalModelRouteRecord,
   GlobalRouteTarget,
 } from '../../types/channel.js';
+import type { CooldownRepo } from '../../db/repos/cooldown-repo.js';
+import type { AccountLimiter } from './account-limiter.js';
 import { isAccountEligible, sortEligibleAccounts } from './account-selector.js';
 
 export interface RouteRequestContext {
@@ -35,9 +37,21 @@ export interface RouteLease {
 }
 
 export interface RouteOutcome {
+  success?: boolean;
   rateLimited?: boolean;
+  is429?: boolean;
+  failed?: boolean;
   cooldownMs?: number;
+  reason?: string;
   breakSticky?: boolean;
+}
+
+export interface StickySessionSnapshot {
+  stickyKey: string;
+  channelId: ChannelId;
+  accountId: string;
+  upstreamModel: string;
+  expiresAt: number;
 }
 
 interface StickyEntry {
@@ -56,6 +70,8 @@ export interface GlobalSmartRouterDeps {
   findRoute: (requestedModel: string) => GlobalModelRouteRecord | null;
   listChannelAccounts: (channelId: ChannelId) => AccountRecord[];
   onCooldownAccount?: (channelId: ChannelId, accountId: string, cooldownUntil: number) => void;
+  cooldownRepo?: CooldownRepo;
+  accountLimiter?: AccountLimiter;
 }
 
 export class NoAvailableAccountError extends Error {
@@ -110,6 +126,25 @@ export class GlobalSmartRouter {
     return this.inFlight.get(accountId) ?? 0;
   }
 
+  listStickySessions(): StickySessionSnapshot[] {
+    const now = Date.now();
+    const out: StickySessionSnapshot[] = [];
+    for (const [stickyKey, v] of this.stickyMap.entries()) {
+      if (v.expiresAt <= now) {
+        this.stickyMap.delete(stickyKey);
+      } else {
+        out.push({ stickyKey, ...v });
+      }
+    }
+    return out.sort((a, b) => a.expiresAt - b.expiresAt);
+  }
+
+  clearStickySessions(): number {
+    const count = this.stickyMap.size;
+    this.stickyMap.clear();
+    return count;
+  }
+
   getRuntimeSnapshot(): {
     inFlightByAccount: Record<string, number>;
     activeStickySessions: number;
@@ -128,6 +163,40 @@ export class GlobalSmartRouter {
       activeStickySessions: this.stickyMap.size,
       queuedRequests: this.waiters.length,
     };
+  }
+
+  private isEligibleForModel(
+    acc: AccountRecord,
+    upstreamModel: string,
+    now: number,
+    excludeAccountIds?: Set<string>
+  ): boolean {
+    if (!isAccountEligible(acc, this.getInFlightCount(acc.id), now, excludeAccountIds)) {
+      return false;
+    }
+    if (this.deps.cooldownRepo?.isBlocked(acc.id, upstreamModel, now)) {
+      return false;
+    }
+    if (this.deps.accountLimiter) {
+      const lim = this.deps.accountLimiter.evaluate(acc, true, now);
+      if (lim.limited) return false;
+    }
+    return true;
+  }
+
+  /** Deprioritizes accounts that hit 429 within the past 30 minutes (30m 429-Sink) below clean accounts */
+  private apply429SinkSort(accounts: AccountRecord[], upstreamModel: string, now: number): AccountRecord[] {
+    if (!this.deps.cooldownRepo || accounts.length <= 1) return accounts;
+    const clean: AccountRecord[] = [];
+    const sunk: AccountRecord[] = [];
+    for (const acc of accounts) {
+      if (this.deps.cooldownRepo.isIn429Sink(acc.id, upstreamModel, now)) {
+        sunk.push(acc);
+      } else {
+        clean.push(acc);
+      }
+    }
+    return clean.length > 0 && sunk.length > 0 ? [...clean, ...sunk] : accounts;
   }
 
   async acquireChannelLease(
@@ -215,7 +284,6 @@ export class GlobalSmartRouter {
     return this.acquireForRoute(route, context, `global:${route.unifiedModel}`);
   }
 
-  /** Direct pinned lease for real-pipeline model testing on a specific account */
   acquirePinnedLease(channelId: ChannelId, upstreamModel: string, accountId: string): RouteLease {
     const acc = this.deps.listChannelAccounts(channelId).find((a) => a.id === accountId);
     if (!acc) {
@@ -271,7 +339,7 @@ export class GlobalSmartRouter {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         throw new NoAvailableAccountError(
-          `模型 "${route.unifiedModel}" 所有顺位渠道账号均不可用或已达并发上限`,
+          `模型 "${route.unifiedModel}" 所有顺位渠道账号均不可用、冷却中或已达并发/限额上限`,
           429
         );
       }
@@ -293,7 +361,7 @@ export class GlobalSmartRouter {
       .sort((a, b) => a.priority - b.priority);
     if (enabledTargets.length === 0) return null;
 
-    // 1. Check Sticky Session Affinity first (strictly scoped per channel vs global)
+    // 1. Sticky Session Affinity
     if (sessionKey && route.stickyTtlSec > 0) {
       const stickyKey = `${stickyScope}::${sessionKey}`;
       const sticky = this.stickyMap.get(stickyKey);
@@ -302,7 +370,7 @@ export class GlobalSmartRouter {
         if (target) {
           const accounts = this.deps.listChannelAccounts(sticky.channelId);
           const acc = accounts.find((a) => a.id === sticky.accountId);
-          if (acc && isAccountEligible(acc, this.getInFlightCount(acc.id), now, excludeAccountIds)) {
+          if (acc && this.isEligibleForModel(acc, target.upstreamModel, now, excludeAccountIds)) {
             sticky.expiresAt = now + route.stickyTtlSec * 1000;
             return this.reserveSlot(route, stickyScope, target, acc, true, sessionKey);
           }
@@ -312,19 +380,24 @@ export class GlobalSmartRouter {
       }
     }
 
-    // 2. Global FEFO across all targets if strategy === 'global-expiry-first'
+    // 2. Global FEFO across all targets
     if (route.strategy === 'global-expiry-first') {
-      const candidates: Array<{ target: GlobalRouteTarget; account: AccountRecord }> = [];
+      const candidates: Array<{ target: GlobalRouteTarget; account: AccountRecord; sunk: boolean }> = [];
       for (const target of enabledTargets) {
         const accs = this.deps.listChannelAccounts(target.channelId);
         for (const acc of accs) {
-          if (isAccountEligible(acc, this.getInFlightCount(acc.id), now, excludeAccountIds)) {
-            candidates.push({ target, account: acc });
+          if (this.isEligibleForModel(acc, target.upstreamModel, now, excludeAccountIds)) {
+            candidates.push({
+              target,
+              account: acc,
+              sunk: Boolean(this.deps.cooldownRepo?.isIn429Sink(acc.id, target.upstreamModel, now)),
+            });
           }
         }
       }
       if (candidates.length === 0) return null;
       candidates.sort((a, b) => {
+        if (a.sunk !== b.sunk) return a.sunk ? 1 : -1;
         const aExp =
           a.account.nearestExpiryAt && a.account.nearestExpiryAt > now
             ? a.account.nearestExpiryAt
@@ -375,10 +448,14 @@ export class GlobalSmartRouter {
     for (const target of orderedTargets) {
       const accs = this.deps
         .listChannelAccounts(target.channelId)
-        .filter((a) => isAccountEligible(a, this.getInFlightCount(a.id), now, excludeAccountIds));
+        .filter((a) => this.isEligibleForModel(a, target.upstreamModel, now, excludeAccountIds));
       if (accs.length === 0) continue;
 
-      const sorted = sortEligibleAccounts(accs, innerStrategy, this.inFlight, this.rrCounter++, now);
+      const sorted = this.apply429SinkSort(
+        sortEligibleAccounts(accs, innerStrategy, this.inFlight, this.rrCounter++, now),
+        target.upstreamModel,
+        now
+      );
       return this.reserveSlot(route, stickyScope, target, sorted[0], false, sessionKey);
     }
 
@@ -397,6 +474,7 @@ export class GlobalSmartRouter {
     this.inFlight.set(account.id, cur + 1);
     const leaseId = crypto.randomBytes(8).toString('hex');
     this.activeLeases.add(leaseId);
+    this.deps.cooldownRepo?.beginAttempt(account.id, target.upstreamModel);
 
     if (sessionKey && route.stickyTtlSec > 0) {
       const now = Date.now();
@@ -433,7 +511,7 @@ export class GlobalSmartRouter {
 
   releaseLease(lease: RouteLease, outcome?: RouteOutcome): void {
     if (!this.activeLeases.delete(lease.leaseId)) {
-      return; // Idempotent release guard
+      return;
     }
     const cur = this.inFlight.get(lease.account.id) ?? 0;
     if (cur <= 1) {
@@ -442,13 +520,23 @@ export class GlobalSmartRouter {
       this.inFlight.set(lease.account.id, cur - 1);
     }
 
-    if (outcome?.rateLimited) {
-      const cooldownUntil = Date.now() + (outcome.cooldownMs ?? 60_000);
-      lease.account.cooldownUntil = cooldownUntil;
-      this.deps.onCooldownAccount?.(lease.channelId, lease.account.id, cooldownUntil);
+    if (outcome?.rateLimited || outcome?.failed) {
+      if (this.deps.cooldownRepo) {
+        this.deps.cooldownRepo.recordFailure(lease.account.id, lease.upstreamModel, {
+          is429: outcome.is429 ?? outcome.rateLimited,
+          cooldownMs: outcome.cooldownMs,
+          reason: outcome.reason,
+        });
+      } else {
+        const cooldownUntil = Date.now() + (outcome.cooldownMs ?? 60_000);
+        lease.account.cooldownUntil = cooldownUntil;
+        this.deps.onCooldownAccount?.(lease.channelId, lease.account.id, cooldownUntil);
+      }
+    } else if (!outcome || outcome.success !== false) {
+      this.deps.cooldownRepo?.recordSuccess(lease.account.id, lease.upstreamModel);
     }
 
-    if ((outcome?.breakSticky || outcome?.rateLimited) && lease.sessionKey) {
+    if ((outcome?.breakSticky || outcome?.rateLimited || outcome?.failed) && lease.sessionKey) {
       const stickyKey = `${lease.stickyScope}::${lease.sessionKey}`;
       const existing = this.stickyMap.get(stickyKey);
       if (existing && existing.accountId === lease.account.id) {
@@ -456,7 +544,6 @@ export class GlobalSmartRouter {
       }
     }
 
-    // Wake up waiting requests
     while (this.waiters.length > 0) {
       const w = this.waiters.shift()!;
       clearTimeout(w.timer);

@@ -10,6 +10,8 @@ import type { AccountTransport } from '../core/egress/account-transport.js';
 import type { ChannelScheduler } from '../core/scheduler/channel-scheduler.js';
 import type { RemoteLoginManager } from '../core/auth/remote-login-manager.js';
 import type { GlobalSmartRouter } from '../core/router/global-smart-router.js';
+import type { CooldownRepo } from '../db/repos/cooldown-repo.js';
+import type { AccountLimiter } from '../core/router/account-limiter.js';
 import { importLegacyAccountsForChannel } from '../core/importer/legacy-importer.js';
 import { ensureAccountFingerprint } from '../core/disguise/fingerprint-store.js';
 import { zcodeCaptchaPool } from '../channels/zcode-shared/captcha-pool.js';
@@ -25,6 +27,8 @@ export interface AdminChannelDeps {
   scheduler: ChannelScheduler;
   loginManager: RemoteLoginManager;
   router: GlobalSmartRouter;
+  cooldownRepo?: CooldownRepo;
+  accountLimiter?: AccountLimiter;
 }
 
 function assertChannelId(req: FastifyRequest, reply: FastifyReply): ChannelId | null {
@@ -87,6 +91,22 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
     if (typeof body.claimCron === 'string' && !cron.validate(body.claimCron.trim())) {
       return reply.code(400).send({ error: `无效的领取 Cron 表达式: ${body.claimCron}` });
     }
+    let extraSchedules: Array<{ activityId: string; cron: string; enabled: boolean }> | undefined;
+    if (Array.isArray(body.extraSchedules)) {
+      extraSchedules = [];
+      for (const item of body.extraSchedules) {
+        if (!item || typeof item.activityId !== 'string' || typeof item.cron !== 'string') continue;
+        const c = item.cron.trim();
+        if (!cron.validate(c)) {
+          return reply.code(400).send({ error: `无效的扩展任务 Cron 表达式 (${item.activityId}): ${c}` });
+        }
+        extraSchedules.push({
+          activityId: item.activityId.trim(),
+          cron: c,
+          enabled: item.enabled !== false,
+        });
+      }
+    }
     const config = deps.configRepo.update(channelId, {
       apiKey: typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : undefined,
       autoCheckinEnabled: typeof body.autoCheckinEnabled === 'boolean' ? body.autoCheckinEnabled : undefined,
@@ -96,6 +116,7 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
       defaultMaxConcurrency: body.defaultMaxConcurrency != null ? Number(body.defaultMaxConcurrency) : undefined,
       loadBalanceStrategy: body.loadBalanceStrategy,
       sessionAffinityTtlSec: body.sessionAffinityTtlSec != null ? Number(body.sessionAffinityTtlSec) : undefined,
+      extraSchedules,
     });
     deps.scheduler.reloadChannel(channelId);
     return { config };
@@ -105,11 +126,33 @@ export function registerAdminChannelRoutes(app: FastifyInstance, deps: AdminChan
   app.get('/api/channels/:channelId/accounts', async (req, reply) => {
     const channelId = assertChannelId(req, reply);
     if (!channelId) return;
+    const now = Date.now();
     const accounts = deps.accountRepo.listByChannel(channelId).map((acc) => ({
       ...deps.accountRepo.toPublicAccount(acc),
       inFlight: deps.router.getInFlightCount(acc.id),
+      modelCooldowns: deps.cooldownRepo?.listActiveForAccount(acc.id, now) ?? [],
+      limitStatus: deps.accountLimiter?.evaluate(acc, false, now) ?? {
+        limited: false,
+        todayTokens: 0,
+        todayRequests: 0,
+      },
     }));
     return { channelId, accounts };
+  });
+
+  app.post('/api/channels/:channelId/accounts/:accountId/clear-cooldown', async (req, reply) => {
+    const channelId = assertChannelId(req, reply);
+    if (!channelId) return;
+    const accountId = String((req.params as Record<string, string>).accountId);
+    const existing = deps.accountRepo.getById(channelId, accountId);
+    if (!existing) return reply.code(404).send({ error: '账号不存在' });
+    const body = (req.body as Record<string, any>) || {};
+    const targetModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+    const cleared = deps.cooldownRepo?.clearAccountCooldowns(accountId, targetModel) ?? 0;
+    if (!targetModel && existing.cooldownUntil) {
+      deps.accountRepo.update(channelId, accountId, { cooldownUntil: null });
+    }
+    return { ok: true, accountId, clearedModelCooldowns: cleared };
   });
 
   app.post('/api/channels/:channelId/accounts', async (req, reply) => {

@@ -22,8 +22,11 @@ import {
   GlobalSmartRouter,
   NoAvailableAccountError,
   type RouteLease,
+  type RouteOutcome,
 } from '../core/router/global-smart-router.js';
 import { SingleFlightRefreshMutex } from '../core/router/single-flight-refresh.js';
+import type { PromptSanitizer } from '../core/disguise/prompt-sanitizer.js';
+import type { AccountLimiter } from '../core/router/account-limiter.js';
 import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js';
 import {
   estimateAnthropicInputTokens,
@@ -55,6 +58,8 @@ export interface ProxyGatewayDeps {
   transport: AccountTransport;
   router: GlobalSmartRouter;
   refreshMutex: SingleFlightRefreshMutex;
+  promptSanitizer?: PromptSanitizer;
+  accountLimiter?: AccountLimiter;
 }
 
 interface AuthContext {
@@ -79,13 +84,26 @@ function extractSessionKey(req: FastifyRequest, body: Record<string, unknown>): 
     'x-conversation-id',
     'x-client-session-id',
     'session_id',
+    'session-id',
+    'x-codex-session-id',
+    'openai-conversation-id',
+    'x-axonhub-session-id',
+    'x-axonhub-conversation-id',
     'x-opencode-session',
+    'x-opencode-session-id',
+    'x-claude-code-session-id',
   ]) {
     const val = req.headers[h];
     if (typeof val === 'string' && val.trim()) return val.trim();
   }
   if (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim()) {
     return body.prompt_cache_key.trim();
+  }
+  if (typeof body.conversation === 'string' && body.conversation.trim()) {
+    return body.conversation.trim();
+  }
+  if (typeof body.previous_response_id === 'string' && body.previous_response_id.trim()) {
+    return body.previous_response_id.trim();
   }
   const meta = body.metadata as Record<string, unknown> | undefined;
   if (meta && typeof meta.user_id === 'string' && meta.user_id.trim()) {
@@ -116,12 +134,13 @@ function formatProtocolError(protocol: ClientProtocol, message: string, type = '
 }
 
 export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGatewayDeps): void {
-  const safeRecordRequest = (
+    const safeRecordRequest = (
     entry: Parameters<StatsRepo['recordRequest']>[0],
     apiKey: GatewayApiKeyRecord | null
   ) => {
     try {
       deps.statsRepo.recordRequest(entry);
+      deps.accountLimiter?.invalidateUsage(entry.accountId);
       if (apiKey && !entry.isTest) {
         deps.apiKeyRepo.recordUsage(apiKey.id, entry.inputTokens + entry.outputTokens);
       }
@@ -351,17 +370,22 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       const proxyLabel = proxy ? `${proxy.label} (${proxy.protocol})` : 'direct';
       const startMs = Date.now();
       let leaseTransferredToStream = false;
-      let releaseOutcome: { rateLimited?: boolean; cooldownMs?: number; breakSticky?: boolean } | undefined;
+      let releaseOutcome: RouteOutcome | undefined;
 
       const abortController = new AbortController();
       const onClientClose = () => abortController.abort();
       req.raw.once('close', onClientClose);
 
-      const buildPrepared = (degradedMode: boolean) =>
-        pod.prepareChatRequest(lease.account, {
+      const sanitized =
+        !isImageReq && deps.promptSanitizer
+          ? deps.promptSanitizer.sanitizeChatBody(canonicalBody, lease.channelId)
+          : { body: canonicalBody, hitCount: 0 };
+
+      const buildPrepared = (degradedMode: boolean) => {
+        const p = pod.prepareChatRequest(lease.account, {
           model: requestedModel,
           upstreamModel: lease.upstreamModel,
-          body: canonicalBody,
+          body: sanitized.body,
           stream: clientWantsStream,
           protocol,
           degraded: degradedMode,
@@ -370,6 +394,11 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
               ? { 'anthropic-beta': req.headers['anthropic-beta'] }
               : undefined,
         });
+        if (sanitized.hitCount > 0) {
+          p.disguiseReport = `${p.disguiseReport} [脱敏命中 ${sanitized.hitCount} 处]`;
+        }
+        return p;
+      };
 
       const tryRefreshToken = async (): Promise<boolean> => {
         if (!pod.refreshCredentials || refreshedAccountIds.has(lease.account.id)) return false;
@@ -577,7 +606,10 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
               lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
               releaseOutcome = {
                 rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
+                is429: upstreamRes.status === 429 || errKind === 'quota_limited',
+                failed: true,
                 cooldownMs: errKind === 'quota_limited' ? 60_000 : 30_000,
+                reason: errSnippet.slice(0, 120),
                 breakSticky: true,
               };
               continue;
@@ -588,7 +620,11 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           const guardedChunks = withIdleStallGuard(upstreamRes.stream, STREAM_IDLE_STALL_MS, () =>
             abortController.abort()
           );
-          const canonicalEvents = parseUpstreamStreamToCanonical(upstreamProto, guardedChunks);
+          const isWorkBuddy =
+            lease.channelId === 'workbuddy-cn' || lease.channelId === 'workbuddy-intl';
+          const canonicalEvents = parseUpstreamStreamToCanonical(upstreamProto, guardedChunks, {
+            filterLeadingNewlineHeartbeats: isWorkBuddy,
+          });
           const gated = await openGatedCanonicalStream(canonicalEvents);
           const ttftMs = Date.now() - startMs;
 
@@ -755,7 +791,10 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
             releaseOutcome = {
               rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
+              is429: res.status === 429 || errKind === 'quota_limited',
+              failed: true,
               cooldownMs: errKind === 'quota_limited' ? 60_000 : 30_000,
+              reason: errSnippet.slice(0, 120),
               breakSticky: true,
             };
             continue;

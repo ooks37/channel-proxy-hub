@@ -120,6 +120,12 @@ export interface ChannelModelRecord {
   capabilities: Record<string, unknown>;
 }
 
+export interface ExtraActivitySchedule {
+  activityId: string;
+  cron: string;
+  enabled: boolean;
+}
+
 export interface ChannelConfigRecord {
   channelId: ChannelId;
   apiKey: string;
@@ -130,6 +136,7 @@ export interface ChannelConfigRecord {
   defaultMaxConcurrency: number;
   loadBalanceStrategy: 'expiry-first' | 'balance-first' | 'round-robin' | 'priority';
   sessionAffinityTtlSec: number;
+  extraSchedules?: ExtraActivitySchedule[];
   updatedAt: number;
 }
 

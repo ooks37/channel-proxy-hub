@@ -288,6 +288,25 @@ async function copyUrl(url: string) {
   const ok = await copyToClipboard(url);
   emit('notify', ok ? '已复制授权链接' : '复制失败');
 }
+
+function fmtCooldownRemain(untilMs: number): string {
+  const diffSec = Math.max(1, Math.ceil((untilMs - Date.now()) / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
+  return `${Math.ceil(diffSec / 60)}m`;
+}
+
+async function clearAccountCooldown(acc: any, model?: string) {
+  try {
+    await apiFetch(`/api/channels/${props.channelMeta.id}/accounts/${acc.id}/clear-cooldown`, {
+      method: 'POST',
+      body: JSON.stringify(model ? { model } : {}),
+    });
+    emit('notify', model ? `已解冻 [${acc.name}] 模型 ${model}` : `已解冻 [${acc.name}] 全部冷却状态`);
+    emit('refresh');
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
+}
 </script>
 
 <template>
@@ -466,10 +485,46 @@ async function copyUrl(url: string) {
               </div>
             </td>
             <td>
-              <span class="pill" :class="acc.enabled ? 'green' : 'red'">
-                {{ acc.enabled ? '运行中' : '已停用' }}
-              </span>
-              <div v-if="acc.lastError" class="text-rose" style="font-size: 11px; max-width: 190px; margin-top: 4px">
+              <div class="row" style="gap: 4px; flex-wrap: wrap">
+                <span class="pill" :class="acc.enabled ? 'green' : 'red'">
+                  {{ acc.enabled ? '运行中' : '已停用' }}
+                </span>
+                <span
+                  v-if="acc.limitStatus?.limited"
+                  class="pill amber"
+                  :title="acc.limitStatus.reason"
+                >
+                  {{ acc.limitStatus.action === 'auto-disable' ? '限额停用' : '限额跳过' }}
+                </span>
+                <button
+                  v-for="cd in acc.modelCooldowns || []"
+                  :key="cd.model"
+                  type="button"
+                  class="pill amber mono"
+                  style="cursor: pointer"
+                  :title="`连续失败 ${cd.consecutiveFailures} 次${cd.reason ? ' · ' + cd.reason : ''}（点击立即解冻）`"
+                  @click="clearAccountCooldown(acc, cd.model)"
+                >
+                  ❄ {{ cd.model }} ({{ fmtCooldownRemain(cd.cooldownUntil) }}) ×
+                </button>
+                <button
+                  v-if="(acc.modelCooldowns?.length || 0) > 1 || (acc.cooldownUntil && acc.cooldownUntil > Date.now())"
+                  type="button"
+                  class="btn ghost sm"
+                  style="height: 20px; padding: 0 6px; font-size: 11px"
+                  @click="clearAccountCooldown(acc)"
+                >
+                  一键解冻
+                </button>
+              </div>
+              <div
+                v-if="acc.limitStatus?.todayRequests > 0"
+                class="mono text-muted"
+                style="font-size: 11px; margin-top: 3px"
+              >
+                今日 {{ acc.limitStatus.todayRequests }} 次 · {{ formatNumber(acc.limitStatus.todayTokens) }} tok
+              </div>
+              <div v-if="acc.lastError" class="text-rose" style="font-size: 11px; max-width: 190px; margin-top: 4px" :title="acc.lastError">
                 {{ acc.lastError.slice(0, 56) }}
               </div>
             </td>

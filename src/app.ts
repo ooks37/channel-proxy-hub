@@ -13,9 +13,12 @@ import { ConfigRepo } from './db/repos/config-repo.js';
 import { RouterRepo } from './db/repos/router-repo.js';
 import { StatsRepo } from './db/repos/stats-repo.js';
 import { ApiKeyRepo, GlobalSettingsRepo } from './db/repos/api-key-repo.js';
+import { CooldownRepo } from './db/repos/cooldown-repo.js';
 import { AccountTransport } from './core/egress/account-transport.js';
 import { GlobalSmartRouter } from './core/router/global-smart-router.js';
 import { SingleFlightRefreshMutex } from './core/router/single-flight-refresh.js';
+import { AccountLimiter } from './core/router/account-limiter.js';
+import { PromptSanitizer } from './core/disguise/prompt-sanitizer.js';
 import { ChannelScheduler } from './core/scheduler/channel-scheduler.js';
 import { RemoteLoginManager } from './core/auth/remote-login-manager.js';
 import { initAdminAuthSalt, registerAdminAuthRoutes, verifyAdminRequest } from './core/auth/admin-auth.js';
@@ -45,6 +48,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const statsRepo = new StatsRepo(db);
   const apiKeyRepo = new ApiKeyRepo(db);
   const globalSettingsRepo = new GlobalSettingsRepo(db);
+  const cooldownRepo = new CooldownRepo(db);
+  const promptSanitizer = new PromptSanitizer(db);
+  const accountLimiter = new AccountLimiter(db, (cid, accountId, reason) => {
+    accountRepo.update(cid, accountId, {
+      enabled: false,
+      lastError: `触发声明式限额自动停用: ${reason}`,
+    });
+  });
   apiKeyRepo.ensureDefaultKey();
 
   const transport =
@@ -105,10 +116,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     onCooldownAccount: (cid, accountId, cooldownUntil) => {
       accountRepo.update(cid, accountId, { cooldownUntil });
     },
+    cooldownRepo,
+    accountLimiter,
   });
 
   const refreshMutex = new SingleFlightRefreshMutex();
-  const scheduler = new ChannelScheduler(registry, accountRepo, configRepo, proxyRepo, statsRepo);
+  const scheduler = new ChannelScheduler(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex);
   const loginManager = new RemoteLoginManager(transport, accountRepo, proxyRepo);
 
   const app = Fastify({ logger: false, bodyLimit: 20 * 1024 * 1024 });
@@ -152,6 +165,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     apiKeyRepo,
     globalSettingsRepo,
     transport,
+    promptSanitizer,
+    accountLimiter,
+    scheduler,
   });
 
   registerAdminChannelRoutes(app, {
@@ -165,6 +181,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     scheduler,
     loginManager,
     router,
+    cooldownRepo,
+    accountLimiter,
   });
 
   registerAdminGlobalRouterRoutes(app, {
@@ -187,6 +205,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     transport,
     router,
     refreshMutex,
+    promptSanitizer,
+    accountLimiter,
   });
 
   // Serve built Vue 3 console if present

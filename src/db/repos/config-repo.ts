@@ -1,6 +1,16 @@
 import crypto from 'node:crypto';
 import type { SqliteDatabase } from '../index.js';
-import type { ChannelConfigRecord, ChannelId } from '../../types/channel.js';
+import type { ChannelConfigRecord, ChannelId, ExtraActivitySchedule } from '../../types/channel.js';
+
+function parseExtraSchedules(raw: unknown): ExtraActivitySchedule[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
 
 function mapRow(row: Record<string, unknown>): ChannelConfigRecord {
   return {
@@ -13,6 +23,7 @@ function mapRow(row: Record<string, unknown>): ChannelConfigRecord {
     defaultMaxConcurrency: Number(row.default_max_concurrency ?? 2),
     loadBalanceStrategy: row.load_balance_strategy as ChannelConfigRecord['loadBalanceStrategy'],
     sessionAffinityTtlSec: Number(row.session_affinity_ttl_sec ?? 1800),
+    extraSchedules: parseExtraSchedules(row.extra_schedules_json),
     updatedAt: Number(row.updated_at),
   };
 }
@@ -35,8 +46,8 @@ export class ConfigRepo {
       .prepare(
         `INSERT INTO channel_configs
          (channel_id, api_key, auto_checkin_enabled, checkin_cron, auto_claim_enabled, claim_cron,
-          default_max_concurrency, load_balance_strategy, session_affinity_ttl_sec, updated_at)
-         VALUES (?, ?, 0, ?, 0, ?, ?, 'expiry-first', 1800, ?)`
+          default_max_concurrency, load_balance_strategy, session_affinity_ttl_sec, extra_schedules_json, updated_at)
+         VALUES (?, ?, 0, ?, 0, ?, ?, 'expiry-first', 1800, '[]', ?)`
       )
       .run(
         channelId,
@@ -56,12 +67,13 @@ export class ConfigRepo {
     patch: Partial<Omit<ChannelConfigRecord, 'channelId' | 'updatedAt'>>
   ): ChannelConfigRecord {
     const cur = this.getOrCreate(channelId);
+    const nextExtra = patch.extraSchedules !== undefined ? patch.extraSchedules : cur.extraSchedules ?? [];
     this.db
       .prepare(
         `UPDATE channel_configs SET
           api_key = ?, auto_checkin_enabled = ?, checkin_cron = ?,
           auto_claim_enabled = ?, claim_cron = ?, default_max_concurrency = ?,
-          load_balance_strategy = ?, session_affinity_ttl_sec = ?, updated_at = ?
+          load_balance_strategy = ?, session_affinity_ttl_sec = ?, extra_schedules_json = ?, updated_at = ?
          WHERE channel_id = ?`
       )
       .run(
@@ -73,6 +85,7 @@ export class ConfigRepo {
         Math.max(1, Number(patch.defaultMaxConcurrency ?? cur.defaultMaxConcurrency)),
         patch.loadBalanceStrategy ?? cur.loadBalanceStrategy,
         Math.max(60, Number(patch.sessionAffinityTtlSec ?? cur.sessionAffinityTtlSec)),
+        JSON.stringify(nextExtra),
         Date.now(),
         channelId
       );

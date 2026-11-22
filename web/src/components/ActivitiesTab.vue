@@ -37,6 +37,9 @@ const scheduleForm = ref({
   checkinCron: props.config.checkinCron || props.channelMeta.defaultCheckinCron,
   autoClaimEnabled: Boolean(props.config.autoClaimEnabled),
   claimCron: props.config.claimCron || props.channelMeta.defaultClaimCron,
+  extraSchedules: Array.isArray(props.config.extraSchedules)
+    ? props.config.extraSchedules.map((x: any) => ({ ...x }))
+    : ([] as Array<{ activityId: string; cron: string; enabled: boolean }>),
 });
 
 watch(
@@ -48,10 +51,26 @@ watch(
       checkinCron: cfg.checkinCron || props.channelMeta.defaultCheckinCron,
       autoClaimEnabled: Boolean(cfg.autoClaimEnabled),
       claimCron: cfg.claimCron || props.channelMeta.defaultClaimCron,
+      extraSchedules: Array.isArray(cfg.extraSchedules)
+        ? cfg.extraSchedules.map((x: any) => ({ ...x }))
+        : [],
     };
   },
   { deep: true }
 );
+
+function addExtraSchedule() {
+  const firstAct = props.channelMeta.activities?.[0]?.id || '';
+  scheduleForm.value.extraSchedules.push({
+    activityId: firstAct,
+    cron: '15 9 * * *',
+    enabled: true,
+  });
+}
+
+function removeExtraSchedule(idx: number) {
+  scheduleForm.value.extraSchedules.splice(idx, 1);
+}
 
 const categoryLabel: Record<string, { label: string; cls: string }> = {
   checkin: { label: '每日签到', cls: 'green' },
@@ -236,6 +255,33 @@ onMounted(loadCaptchaPool);
               <button class="btn sm" @click="scheduleForm.claimCron = '5 19 * * *'">19:05</button>
               <button class="btn sm" @click="scheduleForm.claimCron = '0 */12 * * *'">每12h</button>
             </div>
+          </div>
+        </div>
+
+        <div style="margin-top: 12px">
+          <div class="row" style="justify-content: space-between; margin-bottom: 6px">
+            <span style="font-size: 12px; font-weight: 600; color: var(--ink-secondary)">
+              自定义扩展排程（支持猫猫旅行 / 成长任务 / 额度同步 / 保活等任意活动）
+            </span>
+            <button type="button" class="btn sm" @click="addExtraSchedule">
+              <Icon name="plus" :size="12" />
+              新增扩展定时任务
+            </button>
+          </div>
+          <div
+            v-for="(ex, idx) in scheduleForm.extraSchedules"
+            :key="idx"
+            class="row"
+            style="margin-bottom: 6px; padding: 6px 10px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px"
+          >
+            <input type="checkbox" v-model="ex.enabled" />
+            <select v-model="ex.activityId" class="select" style="width: 240px; padding: 4px 8px; font-size: 12px">
+              <option v-for="act in channelMeta.activities" :key="act.id" :value="act.id">
+                {{ act.name }} ({{ act.id }})
+              </option>
+            </select>
+            <input v-model="ex.cron" class="input mono" style="width: 145px; padding: 4px 8px" placeholder="15 9 * * *" />
+            <button type="button" class="btn sm danger" @click="removeExtraSchedule(idx)">删</button>
           </div>
         </div>
       </div>

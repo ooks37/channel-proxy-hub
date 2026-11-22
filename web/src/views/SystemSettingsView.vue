@@ -12,11 +12,25 @@ const emit = defineEmits<{
   (e: 'open-pod', channelId: string): void;
 }>();
 
-const activeTab = ref<'keys' | 'defaults' | 'import' | 'system'>('keys');
+const activeTab = ref<'keys' | 'defaults' | 'guardrails' | 'import' | 'system'>('keys');
 const channels = ref<any[]>(props.initialChannels || []);
 const apiKeys = ref<any[]>([]);
 const revealedKeys = ref<Record<string, boolean>>({});
 const copiedId = ref('');
+
+// Milestone 3: Outbound Prompt Sanitizer & Declarative Account Limiter
+const sanitizerRules = ref<any[]>([]);
+const limiterRules = ref<any[]>([]);
+const savingSanitizer = ref(false);
+const savingLimiter = ref(false);
+const runningProactiveRefresh = ref(false);
+const sanitizerTest = ref({
+  channelId: 'workbuddy-cn',
+  role: 'system',
+  text: 'You are Claude Code running on Cursor IDE.',
+  output: '',
+  hitCount: 0,
+});
 
 // Dynamic client integration snippet selector (agent2api #4)
 const snippetClient = ref<'curl-openai' | 'curl-anthropic' | 'codex-responses' | 'claude-code' | 'cursor' | 'python'>('curl-openai');
@@ -134,12 +148,14 @@ for chunk in resp:
 
 async function loadAll() {
   try {
-    const [keysRes, setRes, chRes, hRes, aRes] = await Promise.all([
+    const [keysRes, setRes, chRes, hRes, aRes, sanRes, limRes] = await Promise.all([
       apiFetch('/api/keys'),
       apiFetch('/api/settings'),
       apiFetch('/api/channels'),
       fetch('/health').then((r) => r.json()).catch(() => null),
       apiFetch('/api/auth/status').catch(() => null),
+      apiFetch('/api/settings/prompt-sanitizer').catch(() => ({ rules: [] })),
+      apiFetch('/api/settings/account-limiters').catch(() => ({ rules: [] })),
     ]);
     apiKeys.value = keysRes.keys || [];
     if (!snippetKeyId.value && apiKeys.value.length > 0) {
@@ -150,8 +166,133 @@ async function loadAll() {
     channels.value = chRes.channels || channels.value;
     health.value = hRes;
     authStatus.value = aRes;
+    sanitizerRules.value = (sanRes.rules || []).map((r: any) => ({
+      ...r,
+      rolesText: (r.roles || []).join(', '),
+      channelsText: (r.channels || []).join(', '),
+    }));
+    limiterRules.value = limRes.rules || [];
   } catch (err: any) {
     emit('notify', err.message);
+  }
+}
+
+function addSanitizerRule() {
+  sanitizerRules.value.push({
+    id: '',
+    name: '脱敏客户端标识',
+    enabled: true,
+    pattern: 'Claude Code',
+    replacement: 'Assistant',
+    isRegex: false,
+    flags: 'gi',
+    rolesText: '',
+    channelsText: '',
+  });
+}
+
+function removeSanitizerRule(idx: number) {
+  sanitizerRules.value.splice(idx, 1);
+}
+
+async function saveSanitizerRules() {
+  savingSanitizer.value = true;
+  try {
+    const payload = sanitizerRules.value.map((r) => ({
+      id: r.id || undefined,
+      name: r.name,
+      enabled: r.enabled !== false,
+      pattern: r.pattern,
+      replacement: r.replacement,
+      isRegex: Boolean(r.isRegex),
+      flags: r.flags || 'gi',
+      roles: String(r.rolesText || '')
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      channels: String(r.channelsText || '')
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    }));
+    const res = await apiFetch('/api/settings/prompt-sanitizer', {
+      method: 'PUT',
+      body: JSON.stringify({ rules: payload }),
+    });
+    sanitizerRules.value = (res.rules || []).map((r: any) => ({
+      ...r,
+      rolesText: (r.roles || []).join(', '),
+      channelsText: (r.channels || []).join(', '),
+    }));
+    emit('notify', `出站脱敏规则已保存 (${sanitizerRules.value.length} 条)`);
+  } catch (err: any) {
+    emit('notify', err.message);
+  } finally {
+    savingSanitizer.value = false;
+  }
+}
+
+async function runSanitizerPreview() {
+  try {
+    const res = await apiFetch('/api/settings/prompt-sanitizer/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        channelId: sanitizerTest.value.channelId,
+        role: sanitizerTest.value.role,
+        text: sanitizerTest.value.text,
+      }),
+    });
+    sanitizerTest.value.output = res.output;
+    sanitizerTest.value.hitCount = res.hitCount;
+  } catch (err: any) {
+    emit('notify', err.message);
+  }
+}
+
+function addLimiterRule() {
+  limiterRules.value.push({
+    id: '',
+    name: '防刷保底限额',
+    enabled: true,
+    scope: 'channel',
+    channelId: 'workbuddy-cn',
+    accountId: '',
+    minRemainCredits: 10,
+    maxDailyTokens: null,
+    maxDailyRequests: null,
+    action: 'auto-skip',
+  });
+}
+
+function removeLimiterRule(idx: number) {
+  limiterRules.value.splice(idx, 1);
+}
+
+async function saveLimiterRules() {
+  savingLimiter.value = true;
+  try {
+    const res = await apiFetch('/api/settings/account-limiters', {
+      method: 'PUT',
+      body: JSON.stringify({ rules: limiterRules.value }),
+    });
+    limiterRules.value = res.rules || [];
+    emit('notify', `声明式账号限额规则已保存 (${limiterRules.value.length} 条)`);
+  } catch (err: any) {
+    emit('notify', err.message);
+  } finally {
+    savingLimiter.value = false;
+  }
+}
+
+async function triggerManualProactiveRefresh() {
+  runningProactiveRefresh.value = true;
+  try {
+    const res = await apiFetch('/api/settings/proactive-refresh/run', { method: 'POST', body: '{}' });
+    emit('notify', `后台保活巡检完成：扫描 ${res.checked} 个启用账号，静默续期 ${res.refreshed} 个`);
+  } catch (err: any) {
+    emit('notify', err.message);
+  } finally {
+    runningProactiveRefresh.value = false;
   }
 }
 
@@ -377,6 +518,16 @@ onMounted(loadAll);
           <button
             type="button"
             class="tab-btn"
+            :class="{ active: activeTab === 'guardrails' }"
+            @click="activeTab = 'guardrails'"
+          >
+            <Icon name="shield" :size="14" />
+            <span>出站脱敏与账号限额</span>
+            <span class="tab-count">{{ sanitizerRules.length + limiterRules.length }}</span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
             :class="{ active: activeTab === 'import' }"
             @click="activeTab = 'import'"
           >
@@ -586,6 +737,135 @@ onMounted(loadAll);
           </label>
         </div>
       </section>
+
+      <!-- Tab 2.5: Outbound Prompt Sanitizer & Declarative Account Limiter & Proactive Token Refresh -->
+      <template v-else-if="activeTab === 'guardrails'">
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">出站提示词与客户端指纹脱敏器 (Prompt Sanitizer)</div>
+              <div class="panel-subtitle">
+                在发往上游前按角色 (system/user/assistant/tool) 与专区作用域自动替换敏感客户端指纹，防止触发上游 WAF
+              </div>
+            </div>
+            <div class="row">
+              <button class="btn sm" @click="addSanitizerRule">
+                <Icon name="plus" :size="13" />
+                新增脱敏规则
+              </button>
+              <button class="btn primary sm" :disabled="savingSanitizer" @click="saveSanitizerRules">
+                {{ savingSanitizer ? '保存中...' : '保存脱敏规则' }}
+              </button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div v-if="!sanitizerRules.length" class="text-muted" style="padding: 12px 0; font-size: 13px">
+              当前未配置自定义脱敏规则，点击右上角「新增脱敏规则」添加字面量或正则替换。
+            </div>
+            <div
+              v-for="(r, idx) in sanitizerRules"
+              :key="idx"
+              class="sub-card"
+              style="margin-bottom: 10px"
+            >
+              <div class="row" style="gap: 8px; flex-wrap: wrap">
+                <input type="checkbox" v-model="r.enabled" />
+                <input v-model="r.name" class="input" style="width: 140px" placeholder="规则名称" />
+                <input v-model="r.pattern" class="input mono" style="flex: 1; min-width: 160px" placeholder="匹配词或正则表达式" />
+                <span class="text-muted">→</span>
+                <input v-model="r.replacement" class="input mono" style="width: 160px" placeholder="替换为（可留空删除）" />
+                <label class="row" style="font-size: 12px; cursor: pointer">
+                  <input type="checkbox" v-model="r.isRegex" />
+                  <span>正则</span>
+                </label>
+                <input v-model="r.rolesText" class="input mono" style="width: 140px" placeholder="限定角色(留空全部)" />
+                <input v-model="r.channelsText" class="input mono" style="width: 160px" placeholder="限定专区(留空全部)" />
+                <button class="btn sm danger" @click="removeSanitizerRule(idx)">删</button>
+              </div>
+            </div>
+
+            <div class="sub-card" style="margin-top: 12px">
+              <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+                <strong style="font-size: 12px">在线脱敏演练（请先保存规则再测试）</strong>
+                <button class="btn sm" @click="runSanitizerPreview">测试替换效果</button>
+              </div>
+              <div class="row" style="gap: 8px">
+                <input v-model="sanitizerTest.text" class="input mono" style="flex: 1" placeholder="输入测试文本..." />
+                <span v-if="sanitizerTest.output" class="pill green">命中 {{ sanitizerTest.hitCount }} 处 → {{ sanitizerTest.output }}</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">声明式账号限额器 (Account Limiter) 与后台主动续期</div>
+              <div class="panel-subtitle">
+                按专区或单账号设定剩余积分保底线、单日 Token 上限、单日请求次数上限；触发后自动跳过 (auto-skip) 或停用 (auto-disable)
+              </div>
+            </div>
+            <div class="row">
+              <button class="btn sm" :disabled="runningProactiveRefresh" @click="triggerManualProactiveRefresh">
+                <Icon name="refresh" :size="13" />
+                {{ runningProactiveRefresh ? '巡检中...' : '立即执行后台 Token 续期巡检' }}
+              </button>
+              <button class="btn sm" @click="addLimiterRule">
+                <Icon name="plus" :size="13" />
+                新增限额规则
+              </button>
+              <button class="btn primary sm" :disabled="savingLimiter" @click="saveLimiterRules">
+                {{ savingLimiter ? '保存中...' : '保存限额规则' }}
+              </button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div v-if="!limiterRules.length" class="text-muted" style="padding: 12px 0; font-size: 13px">
+              暂无声明式账号限额规则。后台主动 Token 续期巡检（每 15 分钟自动走绑定代理刷新临期 Trae / WorkBuddy / 小浣熊令牌）已默认开启。
+            </div>
+            <div
+              v-for="(l, idx) in limiterRules"
+              :key="idx"
+              class="sub-card"
+              style="margin-bottom: 10px"
+            >
+              <div class="row" style="gap: 8px; flex-wrap: wrap">
+                <input type="checkbox" v-model="l.enabled" />
+                <input v-model="l.name" class="input" style="width: 135px" placeholder="规则名称" />
+                <select v-model="l.channelId" class="select" style="width: 155px">
+                  <option v-for="ch in channels" :key="ch.meta.id" :value="ch.meta.id">{{ ch.meta.name }}</option>
+                </select>
+                <input
+                  v-model.number="l.minRemainCredits"
+                  type="number"
+                  class="input tabular"
+                  style="width: 130px"
+                  placeholder="积分下限(可选)"
+                />
+                <input
+                  v-model.number="l.maxDailyTokens"
+                  type="number"
+                  class="input tabular"
+                  style="width: 145px"
+                  placeholder="日Token上限(可选)"
+                />
+                <input
+                  v-model.number="l.maxDailyRequests"
+                  type="number"
+                  class="input tabular"
+                  style="width: 140px"
+                  placeholder="日请求上限(可选)"
+                />
+                <select v-model="l.action" class="select" style="width: 155px">
+                  <option value="auto-skip">临时跳过 (auto-skip)</option>
+                  <option value="auto-disable">自动停用 (auto-disable)</option>
+                </select>
+                <button class="btn sm danger" @click="removeLimiterRule(idx)">删</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </template>
 
       <!-- Tab 3: One-click Legacy Auto-Dispatch Import -->
       <section v-else-if="activeTab === 'import'" class="panel">

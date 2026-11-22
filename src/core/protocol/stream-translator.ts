@@ -100,10 +100,14 @@ function extractUsage(u: any): { input: number; output: number; cached: number }
 }
 
 /** Parses OpenAI SSE streams into canonical events; detects HTTP 200 JSON business errors & in-stream error frames */
-export async function* parseOpenAiSseStream(chunks: AsyncIterable<string>): AsyncIterable<CanonicalStreamEvent> {
+export async function* parseOpenAiSseStream(
+  chunks: AsyncIterable<string>,
+  options: { filterLeadingNewlineHeartbeats?: boolean } = {}
+): AsyncIterable<CanonicalStreamEvent> {
   let buf = '';
   let currentEvent = '';
   let sawAnyDataLine = false;
+  let sawRealContent = false;
   let nonSseAccum = '';
 
   const processLine = function* (rawLine: string): Generator<CanonicalStreamEvent> {
@@ -154,10 +158,16 @@ export async function* parseOpenAiSseStream(chunks: AsyncIterable<string>): Asyn
 
     const reasoning = delta.reasoning_content ?? delta.reasoning;
     if (typeof reasoning === 'string' && reasoning.length > 0) {
+      sawRealContent = true;
       yield { type: 'reasoning', text: reasoning };
     }
 
     if (typeof delta.content === 'string' && delta.content.length > 0) {
+      // Filter WorkBuddy pure-newline heartbeat frames emitted before real output begins
+      if (options.filterLeadingNewlineHeartbeats && !sawRealContent && /^[\r\n]+$/.test(delta.content)) {
+        return;
+      }
+      sawRealContent = true;
       yield { type: 'text', text: delta.content };
     }
 
@@ -470,11 +480,12 @@ export async function* parseTraeSseStream(chunks: AsyncIterable<string>): AsyncI
 
 export function parseUpstreamStreamToCanonical(
   upstreamProtocol: UpstreamProtocol,
-  chunks: AsyncIterable<string>
+  chunks: AsyncIterable<string>,
+  options: { filterLeadingNewlineHeartbeats?: boolean } = {}
 ): AsyncIterable<CanonicalStreamEvent> {
   if (upstreamProtocol === 'anthropic-messages') return parseAnthropicSseStream(chunks);
   if (upstreamProtocol === 'trae-native') return parseTraeSseStream(chunks);
-  return parseOpenAiSseStream(chunks);
+  return parseOpenAiSseStream(chunks, options);
 }
 
 /**
