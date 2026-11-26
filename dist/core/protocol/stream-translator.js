@@ -415,8 +415,10 @@ export async function* parseAnthropicSseStream(chunks) {
     if (!sawAnyDataLine && nonSseAccum.trim()) {
         try {
             const obj = JSON.parse(nonSseAccum.trim());
-            if (obj?.error) {
-                const errMsg = String(obj.error.message || nonSseAccum.slice(0, 200));
+            if (obj?.error || (obj?.code != null && Number(obj.code) !== 0 && Number(obj.code) !== 200)) {
+                const errMsg = String(typeof obj?.error === 'string'
+                    ? obj.error
+                    : obj?.error?.message || obj?.msg || obj?.message || nonSseAccum.slice(0, 200));
                 yield { type: 'error', message: errMsg, statusCode: inferJsonErrorStatus(obj, errMsg), rawPayload: obj };
             }
             else if (Array.isArray(obj?.content)) {
