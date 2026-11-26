@@ -1,0 +1,299 @@
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
+import { SocksClient } from 'socks';
+import { buildAgentForProxyUrl } from '../egress/proxy-agent-factory.js';
+function formatAuthorityHost(host) {
+    return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+function connectViaHttpProxy(proxy, targetHost, targetPort, timeoutMs = 15_000) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const onHandshakeErr = (err) => finish(err);
+        const onHandshakeClose = () => finish(new Error(`上游代理 ${proxy.host}:${proxy.port} 在握手期间关闭连接`));
+        const onHandshakeEnd = () => finish(new Error(`上游代理 ${proxy.host}:${proxy.port} 在握手期间断开连接`));
+        const finish = (err, res) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            socket.off('error', onHandshakeErr);
+            socket.off('close', onHandshakeClose);
+            socket.off('end', onHandshakeEnd);
+            if (err) {
+                try {
+                    socket.destroy();
+                }
+                catch {
+                    // ignore
+                }
+                reject(err);
+            }
+            else {
+                resolve(res);
+            }
+        };
+        const cleanProxyHost = String(proxy.host || '').replace(/^\[|\]$/g, '');
+        const socket = proxy.protocol === 'https'
+            ? tls.connect({
+                host: cleanProxyHost,
+                port: proxy.port,
+                ...(net.isIP(cleanProxyHost) ? {} : { servername: cleanProxyHost }),
+            })
+            : net.connect({ host: cleanProxyHost, port: proxy.port });
+        const timer = setTimeout(() => {
+            finish(new Error(`上游代理 ${proxy.host}:${proxy.port} 握手超时`));
+        }, timeoutMs);
+        socket.once('error', onHandshakeErr);
+        socket.once('close', onHandshakeClose);
+        socket.once('end', onHandshakeEnd);
+        const connectEvent = proxy.protocol === 'https' ? 'secureConnect' : 'connect';
+        socket.once(connectEvent, () => {
+            const formattedTarget = `${formatAuthorityHost(targetHost)}:${targetPort}`;
+            const headers = [
+                `CONNECT ${formattedTarget} HTTP/1.1`,
+                `Host: ${formattedTarget}`,
+                'Proxy-Connection: keep-alive',
+            ];
+            if (proxy.username) {
+                const creds = Buffer.from(`${proxy.username}:${proxy.password ?? ''}`, 'utf-8').toString('base64');
+                headers.push(`Proxy-Authorization: Basic ${creds}`);
+            }
+            socket.write(`${headers.join('\r\n')}\r\n\r\n`);
+        });
+        let buf = Buffer.alloc(0);
+        const onData = (chunk) => {
+            buf = Buffer.concat([buf, chunk]);
+            const sepIdx = buf.indexOf('\r\n\r\n');
+            if (sepIdx === -1) {
+                if (buf.length > 16384) {
+                    socket.off('data', onData);
+                    finish(new Error('上游代理 CONNECT 响应头过长'));
+                }
+                return;
+            }
+            socket.pause();
+            socket.off('data', onData);
+            const headerText = buf.subarray(0, sepIdx).toString('latin1');
+            const statusLine = headerText.split('\r\n')[0] || '';
+            const match = statusLine.match(/^HTTP\/\d\.\d\s+(\d{3})/);
+            const code = match ? Number(match[1]) : 0;
+            if (code !== 200) {
+                finish(new Error(`上游代理拒绝 CONNECT (${statusLine || 'unknown'})`));
+                return;
+            }
+            const leftover = Buffer.from(buf.subarray(sepIdx + 4));
+            finish(null, { socket, leftover });
+        };
+        socket.on('data', onData);
+    });
+}
+async function openUpstreamTunnel(proxy, targetHost, targetPort) {
+    if (proxy.protocol === 'http' || proxy.protocol === 'https') {
+        return connectViaHttpProxy(proxy, targetHost, targetPort);
+    }
+    const type = proxy.protocol === 'socks4' ? 4 : 5;
+    // Pass hostname string directly to SocksClient (SOCKS5 ATYP=DOMAINNAME => remote DNS, zero local DNS leak)
+    const info = await SocksClient.createConnection({
+        proxy: {
+            host: proxy.host,
+            port: proxy.port,
+            type,
+            userId: proxy.username ?? undefined,
+            password: proxy.password ?? undefined,
+        },
+        command: 'connect',
+        destination: {
+            host: targetHost,
+            port: targetPort,
+        },
+        timeout: 15_000,
+    });
+    info.socket.setTimeout(0);
+    return { socket: info.socket, leftover: Buffer.alloc(0) };
+}
+/**
+ * Per-login-session local HTTP/CONNECT proxy bridge bound strictly to 127.0.0.1.
+ * Allows Chromium (which cannot natively accept socks5://user:pass@... or authenticated
+ * proxies via --proxy-server) to tunnel 100% of HTTP & HTTPS traffic through the EXACT same
+ * ProxyRecord (socks5h/socks5/socks4/http/https with auth & remote DNS), Fail-Closed.
+ */
+export async function startBrowserProxyBridge(proxy) {
+    const activeSockets = new Set();
+    const httpAgent = buildAgentForProxyUrl(proxy.url, 'http:');
+    const httpsAgent = buildAgentForProxyUrl(proxy.url, 'https:');
+    const server = http.createServer((clientReq, clientRes) => {
+        const rawUrl = clientReq.url || '';
+        if (!/^https?:\/\//i.test(rawUrl)) {
+            clientRes.writeHead(400, { 'Content-Type': 'text/plain' });
+            clientRes.end('Bad proxy request');
+            return;
+        }
+        const headers = { ...clientReq.headers };
+        delete headers['proxy-connection'];
+        delete headers['proxy-authorization'];
+        const isHttps = /^https:\/\//i.test(rawUrl);
+        let upReq;
+        try {
+            upReq = (isHttps ? https : http).request(rawUrl, {
+                method: clientReq.method,
+                headers,
+                agent: isHttps ? httpsAgent : httpAgent,
+                timeout: 20_000,
+            }, (upRes) => {
+                upRes.on('error', () => {
+                    if (!clientRes.destroyed)
+                        clientRes.destroy();
+                });
+                clientRes.writeHead(upRes.statusCode ?? 502, upRes.headers);
+                upRes.pipe(clientRes);
+            });
+        }
+        catch {
+            if (!clientRes.headersSent) {
+                clientRes.writeHead(400, { 'Content-Type': 'text/plain' });
+            }
+            clientRes.end('Invalid proxy target URL');
+            return;
+        }
+        upReq.on('timeout', () => upReq.destroy(new Error('proxy http timeout')));
+        upReq.on('error', () => {
+            if (!clientRes.headersSent) {
+                clientRes.writeHead(502, { 'Content-Type': 'text/plain' });
+                clientRes.end('Upstream proxy failed (Fail-Closed)');
+            }
+            else if (!clientRes.destroyed) {
+                clientRes.destroy();
+            }
+        });
+        const abortUp = () => {
+            if (!upReq.destroyed)
+                upReq.destroy();
+        };
+        clientReq.once('aborted', abortUp);
+        clientReq.once('error', abortUp);
+        clientRes.once('close', () => {
+            if (!clientRes.writableEnded)
+                abortUp();
+        });
+        clientReq.pipe(upReq);
+    });
+    server.on('connection', (sock) => {
+        activeSockets.add(sock);
+        sock.once('close', () => activeSockets.delete(sock));
+    });
+    server.on('connect', (req, clientSocket, head) => {
+        activeSockets.add(clientSocket);
+        clientSocket.once('close', () => activeSockets.delete(clientSocket));
+        clientSocket.on('error', () => {
+            if (!clientSocket.destroyed)
+                clientSocket.destroy();
+        });
+        const authority = String(req.url || '').trim();
+        let host = '';
+        let port = 443;
+        if (authority.startsWith('[')) {
+            const closeIdx = authority.indexOf(']');
+            if (closeIdx > 1) {
+                host = authority.slice(1, closeIdx);
+                if (authority[closeIdx + 1] === ':') {
+                    port = Number(authority.slice(closeIdx + 2)) || 443;
+                }
+            }
+        }
+        else {
+            const lastColon = authority.lastIndexOf(':');
+            host = (lastColon > 0 ? authority.slice(0, lastColon) : authority).replace(/^\[|\]$/g, '');
+            port = lastColon > 0 ? Number(authority.slice(lastColon + 1)) || 443 : 443;
+        }
+        if (!host || port < 1 || port > 65535) {
+            clientSocket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+            clientSocket.destroy();
+            return;
+        }
+        // Fail-Closed: NEVER fall back to direct local network!
+        void openUpstreamTunnel(proxy, host, port)
+            .then(({ socket: upstreamSocket, leftover }) => {
+            activeSockets.add(upstreamSocket);
+            upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+            const cleanup = () => {
+                if (!clientSocket.destroyed)
+                    clientSocket.destroy();
+                if (!upstreamSocket.destroyed)
+                    upstreamSocket.destroy();
+            };
+            upstreamSocket.on('error', cleanup);
+            if (clientSocket.destroyed) {
+                upstreamSocket.destroy();
+                return;
+            }
+            clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            if (leftover && leftover.length > 0) {
+                clientSocket.write(leftover);
+            }
+            if (head && head.length > 0) {
+                upstreamSocket.write(head);
+            }
+            if (upstreamSocket.readableEnded) {
+                clientSocket.end();
+            }
+            else {
+                upstreamSocket.pipe(clientSocket);
+                upstreamSocket.resume();
+            }
+            clientSocket.pipe(upstreamSocket);
+            upstreamSocket.once('close', cleanup);
+            clientSocket.once('close', cleanup);
+        })
+            .catch(() => {
+            if (!clientSocket.destroyed) {
+                try {
+                    clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+                }
+                catch {
+                    // ignore
+                }
+                clientSocket.destroy();
+            }
+        });
+    });
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+            server.off('error', reject);
+            resolve();
+        });
+    });
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    return {
+        port,
+        proxyUrl: `http://127.0.0.1:${port}`,
+        close: async () => {
+            for (const s of activeSockets) {
+                try {
+                    s.destroy();
+                }
+                catch {
+                    // ignore
+                }
+            }
+            activeSockets.clear();
+            try {
+                httpAgent.destroy();
+            }
+            catch {
+                // ignore
+            }
+            try {
+                httpsAgent.destroy();
+            }
+            catch {
+                // ignore
+            }
+            await new Promise((resolve) => server.close(() => resolve()));
+        },
+    };
+}
+//# sourceMappingURL=browser-proxy-bridge.js.map

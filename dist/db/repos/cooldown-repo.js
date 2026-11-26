@@ -1,0 +1,235 @@
+const BACKOFF_STEPS_MS = [60_000, 300_000, 900_000, 3_600_000]; // 1m -> 5m -> 15m -> 60m
+const SINK_429_WINDOW_MS = 30 * 60_000; // 30 minutes
+function normalizeModelKey(model) {
+    return model.trim().toLowerCase() || '*';
+}
+export class CooldownRepo {
+    db;
+    cache = new Map();
+    halfOpenInFlight = new Set();
+    constructor(db) {
+        this.db = db;
+        this.hydrateFromDb();
+    }
+    key(accountId, model) {
+        return `${accountId}::${normalizeModelKey(model)}`;
+    }
+    hydrateFromDb() {
+        const now = Date.now();
+        const rows = this.db
+            .prepare('SELECT * FROM account_model_cooldowns WHERE cooldown_until > ? OR (last_429_at IS NOT NULL AND last_429_at > ?)')
+            .all(now, now - SINK_429_WINDOW_MS);
+        for (const r of rows) {
+            const rec = {
+                accountId: String(r.account_id),
+                model: String(r.model),
+                cooldownUntil: Number(r.cooldown_until ?? 0),
+                consecutiveFailures: Number(r.consecutive_failures ?? 0),
+                last429At: r.last_429_at != null ? Number(r.last_429_at) : null,
+                reason: r.reason != null ? String(r.reason) : null,
+            };
+            this.cache.set(this.key(rec.accountId, rec.model), rec);
+        }
+    }
+    persist(rec) {
+        this.db
+            .prepare(`INSERT INTO account_model_cooldowns
+         (account_id, model, cooldown_until, consecutive_failures, last_429_at, reason)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id, model) DO UPDATE SET
+           cooldown_until = excluded.cooldown_until,
+           consecutive_failures = excluded.consecutive_failures,
+           last_429_at = excluded.last_429_at,
+           reason = excluded.reason`)
+            .run(rec.accountId, rec.model, rec.cooldownUntil, rec.consecutiveFailures, rec.last429At, rec.reason);
+    }
+    /**
+     * Checks whether (accountId, model) is blocked by active cooldown or an already-running half-open probe.
+     * When cooldown has just expired with consecutiveFailures > 0, allows ONE half-open probe at a time.
+     */
+    isBlocked(accountId, model, now = Date.now()) {
+        const k = this.key(accountId, model);
+        const wildcardKey = this.key(accountId, '*');
+        const modelRec = this.cache.get(k);
+        const wildRec = wildcardKey !== k ? this.cache.get(wildcardKey) : undefined;
+        if (wildRec) {
+            if (wildRec.cooldownUntil > now)
+                return true;
+            if (wildRec.consecutiveFailures > 0 && this.halfOpenInFlight.has(wildcardKey))
+                return true;
+        }
+        if (modelRec) {
+            if (modelRec.cooldownUntil > now)
+                return true;
+            if (modelRec.consecutiveFailures > 0 && this.halfOpenInFlight.has(k))
+                return true;
+        }
+        return false;
+    }
+    /** Marks half-open probe started if this (accountId, model) or wildcard just emerged from cooldown */
+    beginAttempt(accountId, model, now = Date.now()) {
+        const k = this.key(accountId, model);
+        const wildcardKey = this.key(accountId, '*');
+        let marked = false;
+        const rec = this.cache.get(k);
+        if (rec && rec.consecutiveFailures > 0 && rec.cooldownUntil <= now) {
+            this.halfOpenInFlight.add(k);
+            marked = true;
+        }
+        const wildRec = wildcardKey !== k ? this.cache.get(wildcardKey) : undefined;
+        if (wildRec && wildRec.consecutiveFailures > 0 && wildRec.cooldownUntil <= now) {
+            this.halfOpenInFlight.add(wildcardKey);
+            marked = true;
+        }
+        return marked;
+    }
+    /** Releases a half-open probe lock without recording either success or failure (e.g. client abort / 4xx / test) */
+    cancelAttempt(accountId, model) {
+        this.halfOpenInFlight.delete(this.key(accountId, model));
+        this.halfOpenInFlight.delete(this.key(accountId, '*'));
+    }
+    /** Returns true if (accountId, model) or account wildcard suffered a 429 within the last 30 minutes */
+    isIn429Sink(accountId, model, now = Date.now()) {
+        const k = this.key(accountId, model);
+        const wildcardKey = this.key(accountId, '*');
+        const rec = this.cache.get(k);
+        if (rec?.last429At && now - rec.last429At < SINK_429_WINDOW_MS)
+            return true;
+        const wildRec = wildcardKey !== k ? this.cache.get(wildcardKey) : undefined;
+        return Boolean(wildRec?.last429At && now - wildRec.last429At < SINK_429_WINDOW_MS);
+    }
+    /** Prunes expired cooldown records from memory and SQLite */
+    pruneExpired(now = Date.now()) {
+        const sinkCutoff = now - SINK_429_WINDOW_MS;
+        const staleFailCutoff = now - 6 * 3600_000;
+        for (const [k, rec] of this.cache.entries()) {
+            const noRecent429 = !rec.last429At || rec.last429At < sinkCutoff;
+            const staleFailed = rec.cooldownUntil > 0 && rec.cooldownUntil <= staleFailCutoff && noRecent429 && !this.halfOpenInFlight.has(k);
+            if ((rec.cooldownUntil <= now && rec.consecutiveFailures === 0 && noRecent429) || staleFailed) {
+                this.cache.delete(k);
+                this.halfOpenInFlight.delete(k);
+            }
+        }
+        const res = this.db
+            .prepare('DELETE FROM account_model_cooldowns WHERE (cooldown_until <= ? AND consecutive_failures = 0 AND (last_429_at IS NULL OR last_429_at < ?)) OR (cooldown_until > 0 AND cooldown_until <= ? AND (last_429_at IS NULL OR last_429_at < ?))')
+            .run(now, sinkCutoff, staleFailCutoff, sinkCutoff);
+        return Number(res.changes);
+    }
+    /** Exponential backoff: 1m -> 5m -> 15m -> 60m (or custom floor cooldownMs) */
+    recordFailure(accountId, model, opts = {}) {
+        const now = Date.now();
+        const normModel = normalizeModelKey(model);
+        const k = this.key(accountId, normModel);
+        const wk = this.key(accountId, '*');
+        const wasWildHalfOpen = wk !== k && this.halfOpenInFlight.has(wk);
+        this.halfOpenInFlight.delete(k);
+        this.halfOpenInFlight.delete(wk);
+        if (wasWildHalfOpen) {
+            const wPrev = this.cache.get(wk);
+            if (wPrev && wPrev.consecutiveFailures > 0) {
+                const wFails = wPrev.consecutiveFailures + 1;
+                const wStep = BACKOFF_STEPS_MS[Math.min(wFails - 1, BACKOFF_STEPS_MS.length - 1)];
+                const wDur = opts.cooldownMs != null ? Math.max(opts.cooldownMs, wStep) : wStep;
+                const wNext = {
+                    ...wPrev,
+                    cooldownUntil: now + wDur,
+                    consecutiveFailures: wFails,
+                    last429At: opts.is429 ? now : wPrev.last429At ?? null,
+                    reason: opts.reason ?? wPrev.reason ?? null,
+                };
+                this.cache.set(wk, wNext);
+                this.persist(wNext);
+            }
+        }
+        const prev = this.cache.get(k);
+        const failures = (prev?.consecutiveFailures ?? 0) + 1;
+        const stepMs = BACKOFF_STEPS_MS[Math.min(failures - 1, BACKOFF_STEPS_MS.length - 1)];
+        const durationMs = opts.cooldownMs != null ? Math.max(opts.cooldownMs, failures > 1 ? stepMs : opts.cooldownMs) : stepMs;
+        const rec = {
+            accountId,
+            model: normModel,
+            cooldownUntil: now + durationMs,
+            consecutiveFailures: failures,
+            last429At: opts.is429 ? now : prev?.last429At ?? null,
+            reason: opts.reason ?? prev?.reason ?? null,
+        };
+        this.cache.set(k, rec);
+        this.persist(rec);
+        return rec;
+    }
+    recordSuccess(accountId, model) {
+        const now = Date.now();
+        const normModel = normalizeModelKey(model);
+        const k = this.key(accountId, normModel);
+        const wk = this.key(accountId, '*');
+        this.halfOpenInFlight.delete(k);
+        this.halfOpenInFlight.delete(wk);
+        const resetOne = (cacheKey, dbModel) => {
+            const prev = this.cache.get(cacheKey);
+            if (!prev)
+                return;
+            // Reset failure counter & active cooldown; keep last429At history intact for 30m sink only if still recent
+            const next = {
+                ...prev,
+                cooldownUntil: 0,
+                consecutiveFailures: 0,
+                reason: null,
+            };
+            if (!next.last429At || now - next.last429At >= SINK_429_WINDOW_MS) {
+                this.cache.delete(cacheKey);
+                this.db
+                    .prepare('DELETE FROM account_model_cooldowns WHERE account_id = ? AND model = ?')
+                    .run(accountId, dbModel);
+            }
+            else {
+                this.cache.set(cacheKey, next);
+                this.persist(next);
+            }
+        };
+        resetOne(k, normModel);
+        if (wk !== k) {
+            resetOne(wk, '*');
+        }
+    }
+    clearAccountCooldowns(accountId, model) {
+        if (model && model.trim()) {
+            const norm = normalizeModelKey(model);
+            const k = this.key(accountId, norm);
+            this.halfOpenInFlight.delete(k);
+            this.cache.delete(k);
+            const res = this.db
+                .prepare('DELETE FROM account_model_cooldowns WHERE account_id = ? AND model = ?')
+                .run(accountId, norm);
+            return Number(res.changes);
+        }
+        for (const k of Array.from(this.cache.keys())) {
+            if (k.startsWith(`${accountId}::`)) {
+                this.cache.delete(k);
+                this.halfOpenInFlight.delete(k);
+            }
+        }
+        const res = this.db
+            .prepare('DELETE FROM account_model_cooldowns WHERE account_id = ?')
+            .run(accountId);
+        return Number(res.changes);
+    }
+    listActiveForAccount(accountId, now = Date.now()) {
+        const list = [];
+        for (const rec of this.cache.values()) {
+            if (rec.accountId === accountId && rec.cooldownUntil > now) {
+                list.push(rec);
+            }
+        }
+        return list.sort((a, b) => a.cooldownUntil - b.cooldownUntil);
+    }
+    listAllActive(now = Date.now()) {
+        const map = {};
+        for (const rec of this.cache.values()) {
+            if (rec.cooldownUntil > now) {
+                (map[rec.accountId] ??= []).push(rec);
+            }
+        }
+        return map;
+    }
+}
+//# sourceMappingURL=cooldown-repo.js.map

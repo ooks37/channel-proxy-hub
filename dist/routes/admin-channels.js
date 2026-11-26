@@ -1,0 +1,2304 @@
+import crypto from 'node:crypto';
+import cron from 'node-cron';
+import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
+import { importLegacyAccountsForChannel } from '../core/importer/legacy-importer.js';
+import { ensureAccountFingerprint, randomDigits } from '../core/disguise/fingerprint-store.js';
+import { zcodeCaptchaPool } from '../channels/zcode-shared/captcha-pool.js';
+import { redactProxyUrl, buildAgentForProxyUrl } from '../core/egress/proxy-agent-factory.js';
+import { normalizeFlexibleProxyLine } from '../db/repos/proxy-repo.js';
+import { tcpPingHost } from '../core/egress/account-transport.js';
+import {
+    parseCustomApiKeys,
+    getCustomApiKeyCount,
+    getCustomApiWeight,
+    getCustomApiLatencyMs,
+    getCustomApiLatencySnapshot,
+    clearCustomApiKeyCooldowns,
+    extractCustomApiSeedModels,
+} from '../channels/custom-api/index.js';
+const VALID_CHANNEL_STRATEGIES = new Set([
+    'expiry-first',
+    'round-robin',
+    'least-used',
+    'priority',
+    'weighted-rr',
+    'least-latency',
+]);
+function mergeQuotaDetail(prevDetail, quotaUpdate, now = Date.now()) {
+    const prev = prevDetail || {};
+    return {
+        remain: quotaUpdate.remain !== undefined ? quotaUpdate.remain : prev.remain ?? null,
+        remainKnown: quotaUpdate.remainKnown !== undefined ? quotaUpdate.remainKnown : prev.remainKnown ?? false,
+        unlimited: quotaUpdate.unlimited !== undefined ? quotaUpdate.unlimited : prev.unlimited,
+        total: quotaUpdate.total !== undefined ? quotaUpdate.total : prev.total ?? null,
+        used: quotaUpdate.used !== undefined ? quotaUpdate.used : prev.used ?? null,
+        planName: quotaUpdate.planName !== undefined ? quotaUpdate.planName : prev.planName,
+        nearestExpiryAt: quotaUpdate.nearestExpiryAt !== undefined ? quotaUpdate.nearestExpiryAt : prev.nearestExpiryAt ?? null,
+        expiringRemain: quotaUpdate.expiringRemain !== undefined ? quotaUpdate.expiringRemain : prev.expiringRemain ?? 0,
+        packages: quotaUpdate.packages !== undefined ? quotaUpdate.packages : prev.packages ?? [],
+        updatedAt: now,
+    };
+}
+function parseOptionalNumber(val) {
+    if (val === undefined || val === null)
+        return undefined;
+    const s = String(val).trim();
+    if (!s)
+        return null;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : undefined;
+}
+function assertChannelId(req, reply) {
+    const raw = String(req.params.channelId || '');
+    if (!isChannelId(raw)) {
+        reply.code(404).send({ error: `未知反代专区: ${raw}` });
+        return null;
+    }
+    return raw;
+}
+export function registerAdminChannelRoutes(app, deps) {
+    const pendingQuotaProbes = new Set();
+    const triggerBestEffortQuotaProbe = (channelId, accountId) => {
+        if (process.env.VITEST || process.env.NODE_ENV === 'test')
+            return;
+        const pod = deps.registry[channelId];
+        const quotaAct = pod?.meta?.activities?.find((a) => a.category === 'quota');
+        if (!quotaAct)
+            return;
+        const probeKey = `${channelId}:${accountId}`;
+        if (pendingQuotaProbes.has(probeKey))
+            return;
+        pendingQuotaProbes.add(probeKey);
+        const timer = setTimeout(() => {
+            void (async () => {
+                try {
+                    const account = deps.accountRepo.getById(channelId, accountId);
+                    if (!account || !account.enabled)
+                        return;
+                    const res = await pod.executeActivity(quotaAct.id, account, {});
+                    if (res.quotaUpdate) {
+                        const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : account.remainCredits;
+                        const nextDetail = mergeQuotaDetail(account.quotaDetail, res.quotaUpdate);
+                        deps.accountRepo.update(channelId, account.id, {
+                            remainCredits: nextRemain,
+                            nearestExpiryAt: res.quotaUpdate.nearestExpiryAt !== undefined
+                                ? res.quotaUpdate.nearestExpiryAt
+                                : account.nearestExpiryAt,
+                            quotaDetail: nextDetail,
+                            lastError: res.success ? null : account.lastError,
+                        });
+                        deps.statsRepo?.recordCreditSnapshot?.({
+                            channelId,
+                            accountId: account.id,
+                            remainCredits: nextRemain,
+                            usedCredits: res.quotaUpdate.used ?? nextDetail?.used ?? null,
+                        });
+                    }
+                }
+                catch {
+                    // best-effort background probe never surfaces noise
+                }
+                finally {
+                    pendingQuotaProbes.delete(probeKey);
+                }
+            })();
+        }, 300);
+        timer.unref?.();
+    };
+    const getAccountTokenFingerprint = (acc) => String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || '');
+    const refreshAccountLocked = async (channelId, pod, acc, opts) => {
+        if (!pod?.refreshCredentials)
+            return null;
+        const requireEnabled = Boolean(opts?.requireEnabled);
+        const staleTok = getAccountTokenFingerprint(acc);
+        const run = async () => {
+            const fresh = deps.accountRepo.getById(channelId, acc.id);
+            if (!fresh || (requireEnabled && !fresh.enabled))
+                return null;
+            const freshTok = getAccountTokenFingerprint(fresh);
+            if (staleTok && freshTok && freshTok !== staleTok) {
+                return { account: fresh, alreadyRotated: true };
+            }
+            const r = await pod.refreshCredentials(fresh);
+            if (r?.credentials) {
+                const updated = deps.accountRepo.update(channelId, acc.id, {
+                    credentials: r.credentials,
+                    cooldownUntil: null,
+                    lastError: null,
+                }) || { ...fresh, credentials: r.credentials };
+                deps.cooldownRepo?.clearAccountCooldowns(acc.id);
+                return { account: updated, alreadyRotated: false };
+            }
+            return null;
+        };
+        return deps.refreshMutex ? deps.refreshMutex.runExclusive(acc.id, run) : run();
+    };
+    const syncChannelRemoteModels = async (channelId, requestedAccountId) => {
+        const pod = deps.registry[channelId];
+        if (!pod.syncModels) {
+            throw new Error(`专区 ${pod.meta.name} 暂不支持远端模型同步`);
+        }
+        const accounts = deps.accountRepo.listByChannel(channelId);
+        const candidates = requestedAccountId
+            ? [accounts.find((a) => a.id === requestedAccountId)].filter(Boolean)
+            : [...accounts.filter((a) => a.enabled), ...accounts.filter((a) => !a.enabled)];
+        if (candidates.length === 0) {
+            throw new Error(`请先在 ${pod.meta.name} 中添加至少一个账号后再获取上游模型目录`);
+        }
+        let chosen = candidates[0];
+        let remoteModels = null;
+        let lastSyncErr = null;
+        let hasFailedTargets = false;
+        if (channelId === 'custom-api' && !requestedAccountId) {
+            const enabledOnes = candidates.filter((a) => a.enabled);
+            const syncTargets = enabledOnes.length > 0 ? enabledOnes : candidates;
+            const merged = new Map();
+            const okAccounts = [];
+            for (const cand of syncTargets) {
+                try {
+                    const list = await pod.syncModels(cand);
+                    okAccounts.push(cand);
+                    try {
+                        const disc = list.map((m) => String(m.modelId || '').trim()).filter(Boolean).slice(0, 500);
+                        deps.accountRepo.update('custom-api', cand.id, {
+                            credentials: { ...(cand.credentials || {}), _discoveredModels: disc },
+                        });
+                    } catch {}
+                    for (const rm of list) {
+                        const k = String(rm.modelId || '').toLowerCase();
+                        if (k && !merged.has(k)) {
+                            merged.set(k, rm);
+                        }
+                    }
+                }
+                catch (err) {
+                    hasFailedTargets = true;
+                    lastSyncErr = err;
+                }
+            }
+            if (okAccounts.length > 0) {
+                chosen = okAccounts.length > 1
+                    ? { id: okAccounts[0].id, name: `${okAccounts.length} 个端点聚合` }
+                    : okAccounts[0];
+                remoteModels = Array.from(merged.values());
+            }
+        }
+        else
+        for (const cand of candidates) {
+            try {
+                chosen = cand;
+                remoteModels = await pod.syncModels(cand);
+                if (channelId === 'custom-api') {
+                    try {
+                        const disc = remoteModels.map((m) => String(m.modelId || '').trim()).filter(Boolean).slice(0, 500);
+                        deps.accountRepo.update('custom-api', cand.id, {
+                            credentials: { ...(cand.credentials || {}), _discoveredModels: disc },
+                        });
+                    } catch {}
+                }
+                break;
+            }
+            catch (err) {
+                lastSyncErr = err;
+                const msg = String(err?.message || err);
+                if (/\b401\b|\b403\b|unauthorized|expired/i.test(msg) && pod.refreshCredentials) {
+                    try {
+                        const refreshedRes = await refreshAccountLocked(channelId, pod, cand);
+                        if (refreshedRes?.account) {
+                            chosen = refreshedRes.account;
+                            remoteModels = await pod.syncModels(refreshedRes.account);
+                            break;
+                        }
+                    }
+                    catch {
+                        // fall through to next candidate
+                    }
+                }
+            }
+        }
+        if (!remoteModels) {
+            throw lastSyncErr || new Error('同步上游模型目录失败');
+        }
+        const existing = deps.modelRepo.listByChannel(channelId);
+        const existingMap = new Map(existing.map((m) => [m.modelId.toLowerCase(), m]));
+        const remoteIdSet = new Set(remoteModels.map((m) => m.modelId.toLowerCase()));
+        let addedCount = 0;
+        let updatedCount = 0;
+        let prunedCount = 0;
+        for (const rm of remoteModels) {
+            const key = rm.modelId.toLowerCase();
+            const prev = existingMap.get(key);
+            if (prev) {
+                const mergedAliases = Array.from(new Set([...(prev.aliases || []), ...(rm.aliases || [])]));
+                const prevCaps = prev.capabilities || {};
+                const keepCustomCredits = Boolean(prevCaps.customCredits && prevCaps.credits);
+                const keepCustomCaps = Boolean(prevCaps.customCapabilities);
+                const prevReasoningEffort = typeof prevCaps.reasoningEffort === 'string' && prevCaps.reasoningEffort.trim()
+                    ? prevCaps.reasoningEffort.trim()
+                    : undefined;
+                const prevReasoningPolicy = typeof prevCaps.reasoningPolicy === 'string' && prevCaps.reasoningPolicy.trim()
+                    ? prevCaps.reasoningPolicy.trim()
+                    : undefined;
+                const mergedCaps = {
+                    ...prevCaps,
+                    ...(rm.capabilities || {}),
+                };
+                if (keepCustomCredits) {
+                    mergedCaps.credits = prevCaps.credits;
+                    mergedCaps.customCredits = true;
+                }
+                if (keepCustomCaps) {
+                    for (const k of ['chat', 'reasoning', 'vision', 'tools', 'image', 'imageGeneration', 'imageEditing', 'canDisableThinking']) {
+                        if (prevCaps[k] !== undefined) {
+                            mergedCaps[k] = prevCaps[k];
+                        }
+                    }
+                    mergedCaps.customCapabilities = true;
+                }
+                if (prevCaps.customLimits) {
+                    if (prevCaps.maxInputTokens !== undefined)
+                        mergedCaps.maxInputTokens = prevCaps.maxInputTokens;
+                    if (prevCaps.maxOutputTokens !== undefined)
+                        mergedCaps.maxOutputTokens = prevCaps.maxOutputTokens;
+                    mergedCaps.customLimits = true;
+                }
+                if (prevCaps.customDescription && prevCaps.description !== undefined) {
+                    mergedCaps.description = prevCaps.description;
+                    mergedCaps.customDescription = true;
+                }
+                if (prevReasoningEffort) {
+                    mergedCaps.reasoningEffort = prevReasoningEffort;
+                }
+                else {
+                    delete mergedCaps.reasoningEffort;
+                }
+                if (prevReasoningPolicy) {
+                    mergedCaps.reasoningPolicy = prevReasoningPolicy;
+                }
+                else {
+                    delete mergedCaps.reasoningPolicy;
+                }
+                deps.modelRepo.upsert(channelId, {
+                    modelId: prev.modelId,
+                    upstreamId: rm.upstreamId || prev.upstreamId,
+                    displayName: keepCustomCaps && prev.displayName ? prev.displayName : (rm.displayName || prev.displayName),
+                    aliases: mergedAliases,
+                    enabled: prev.enabled,
+                    capabilities: mergedCaps,
+                }, undefined, { replaceCapabilities: true });
+                updatedCount++;
+            }
+            else {
+                deps.modelRepo.upsert(channelId, {
+                    modelId: rm.modelId,
+                    upstreamId: rm.upstreamId,
+                    displayName: rm.displayName,
+                    aliases: rm.aliases || [],
+                    enabled: true,
+                    capabilities: rm.capabilities || { chat: true },
+                });
+                addedCount++;
+            }
+        }
+        // Prune legacy / retired upstream models that are no longer in the active catalog (keep user-manual entries)
+        // For custom-api, only prune when syncing ALL endpoints with 0 endpoint failures so partial sync never drops sibling models!
+        const safeToPrune = remoteModels.length > 0 && !(channelId === 'custom-api' && (requestedAccountId || hasFailedTargets));
+        if (safeToPrune) {
+            for (const prev of existing) {
+                if (!remoteIdSet.has(prev.modelId.toLowerCase()) && !prev.capabilities?.manual) {
+                    if (deps.modelRepo.delete(channelId, prev.modelId)) {
+                        prunedCount++;
+                    }
+                }
+            }
+        }
+        return {
+            channelId,
+            accountId: chosen.id,
+            accountName: chosen.name,
+            fetchedCount: remoteModels.length,
+            addedCount,
+            updatedCount,
+            prunedCount,
+            models: deps.modelRepo.listByChannel(channelId),
+        };
+    };
+    // Top-level list of all isolated pods (pure navigation metadata + per-pod summary badges)
+    app.get('/api/channels', async () => {
+        const now = Date.now();
+        const globalProxyCount = deps.proxyRepo.listAll().length;
+        const todayActs = deps.statsRepo?.getTodayActivitySummaryByChannel?.(now) || {};
+        const activeModelCooldowns = deps.cooldownRepo?.listAllActive?.(now) || {};
+        const channels = CHANNEL_IDS.map((cid) => {
+            const pod = deps.registry[cid];
+            const accounts = deps.accountRepo.listByChannel(cid);
+            const models = deps.modelRepo.listByChannel(cid);
+            const config = deps.configRepo.getOrCreate(cid, {
+                checkinCron: pod.meta.defaultCheckinCron,
+                claimCron: pod.meta.defaultClaimCron,
+                defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+            });
+            const probedAccounts = accounts.filter((a) => typeof a.remainCredits === 'number' && Number.isFinite(a.remainCredits));
+            const totalRemainCredits = probedAccounts.length > 0
+                ? Math.round(probedAccounts.reduce((s, a) => s + Number(a.remainCredits || 0), 0) * 100) / 100
+                : null;
+            return {
+                meta: pod.meta,
+                stats: {
+                    accountCount: accounts.length,
+                    enabledAccountCount: accounts.filter((a) => a.enabled).length,
+                    boundProxyCount: accounts.filter((a) => a.proxyMode === 'bound').length,
+                    proxyCount: globalProxyCount,
+                    modelCount: models.filter((m) => m.enabled).length,
+                    totalModelCount: models.length,
+                    probedAccountCount: probedAccounts.length,
+                    totalRemainCredits,
+                    supportsModelSync: Boolean(pod.syncModels),
+                    supportsAutoRefresh: Boolean(pod.refreshCredentials),
+                    hasCheckinActivity: Boolean(pod.meta.activities?.some((a) => a.category === 'checkin')),
+                    todayCheckinOk: todayActs[cid]?.checkinOk ?? 0,
+                    todayCheckinFail: todayActs[cid]?.checkinFail ?? 0,
+                    activeCooldownCount: accounts.reduce((sum, a) => {
+                        const mc = activeModelCooldowns[a.id]?.length ?? 0;
+                        return sum + (mc > 0 ? mc : (a.cooldownUntil && a.cooldownUntil > now ? 1 : 0));
+                    }, 0),
+                },
+                config,
+            };
+        });
+        return { channels, globalProxyCount };
+    });
+    // Single channel overview + config
+    app.get('/api/channels/:channelId', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const pod = deps.registry[channelId];
+        const config = deps.configRepo.getOrCreate(channelId, {
+            checkinCron: pod.meta.defaultCheckinCron,
+            claimCron: pod.meta.defaultClaimCron,
+            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+        });
+        return { meta: pod.meta, config };
+    });
+    app.patch('/api/channels/:channelId/config', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const body = req.body || {};
+        if (typeof body.checkinCron === 'string' && !cron.validate(body.checkinCron.trim())) {
+            return reply.code(400).send({ error: `无效的签到 Cron 表达式: ${body.checkinCron}` });
+        }
+        if (typeof body.claimCron === 'string' && !cron.validate(body.claimCron.trim())) {
+            return reply.code(400).send({ error: `无效的领取 Cron 表达式: ${body.claimCron}` });
+        }
+        let extraSchedules;
+        if (Array.isArray(body.extraSchedules)) {
+            extraSchedules = [];
+            for (const item of body.extraSchedules) {
+                if (!item || typeof item.activityId !== 'string' || typeof item.cron !== 'string')
+                    continue;
+                const c = item.cron.trim();
+                if (!cron.validate(c)) {
+                    return reply.code(400).send({ error: `无效的扩展任务 Cron 表达式 (${item.activityId}): ${c}` });
+                }
+                extraSchedules.push({
+                    activityId: item.activityId.trim(),
+                    cron: c,
+                    enabled: item.enabled !== false,
+                });
+            }
+        }
+        if (body.loadBalanceStrategy !== undefined && !VALID_CHANNEL_STRATEGIES.has(String(body.loadBalanceStrategy))) {
+            return reply.code(400).send({ error: `无效的负载均衡策略: ${body.loadBalanceStrategy}` });
+        }
+        const config = deps.configRepo.update(channelId, {
+            apiKey: typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : undefined,
+            autoCheckinEnabled: typeof body.autoCheckinEnabled === 'boolean' ? body.autoCheckinEnabled : undefined,
+            checkinCron: typeof body.checkinCron === 'string' ? body.checkinCron.trim() : undefined,
+            autoClaimEnabled: typeof body.autoClaimEnabled === 'boolean' ? body.autoClaimEnabled : undefined,
+            claimCron: typeof body.claimCron === 'string' ? body.claimCron.trim() : undefined,
+            defaultMaxConcurrency: body.defaultMaxConcurrency != null && String(body.defaultMaxConcurrency).trim() !== '' && Number.isFinite(Number(body.defaultMaxConcurrency)) ? Math.min(50, Math.max(1, Math.round(Number(body.defaultMaxConcurrency)))) : undefined,
+            loadBalanceStrategy: body.loadBalanceStrategy !== undefined ? String(body.loadBalanceStrategy) : undefined,
+            sessionAffinityTtlSec: body.sessionAffinityTtlSec != null && String(body.sessionAffinityTtlSec).trim() !== '' && Number.isFinite(Number(body.sessionAffinityTtlSec)) ? Math.min(86400, Math.max(0, Math.round(Number(body.sessionAffinityTtlSec)))) : undefined,
+            maxRetries: body.maxRetries === undefined ? undefined : (body.maxRetries === null || String(body.maxRetries).trim() === '' ? null : Number.isFinite(Number(body.maxRetries)) ? Math.min(15, Math.max(0, Math.round(Number(body.maxRetries)))) : undefined),
+            extraSchedules,
+        });
+        deps.scheduler.reloadChannel(channelId);
+        return { config };
+    });
+    // ── Accounts (strictly isolated by :channelId) ──────────────────────
+    app.get('/api/channels/:channelId/accounts', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const now = Date.now();
+        const accounts = deps.accountRepo.listByChannel(channelId).map((acc) => ({
+            ...deps.accountRepo.toPublicAccount(acc),
+            inFlight: deps.router.getInFlightCount(acc.id),
+            modelCooldowns: deps.cooldownRepo?.listActiveForAccount(acc.id, now) ?? [],
+            limitStatus: deps.accountLimiter?.evaluate(acc, false, now) ?? {
+                limited: false,
+                todayTokens: 0,
+                todayRequests: 0,
+            },
+            ...(channelId === 'custom-api' ? {
+                latencyMs: getCustomApiLatencyMs(acc.id),
+                latencyInfo: getCustomApiLatencySnapshot(acc.id),
+                keyCount: getCustomApiKeyCount(acc),
+                weight: getCustomApiWeight(acc),
+            } : {}),
+        }));
+        return { channelId, accounts };
+    });
+    app.post('/api/channels/:channelId/accounts/:accountId/clear-cooldown', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const accountId = String(req.params.accountId);
+        const existing = deps.accountRepo.getById(channelId, accountId);
+        if (!existing)
+            return reply.code(404).send({ error: '账号不存在' });
+        const body = req.body || {};
+        const targetModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+        const cleared = deps.cooldownRepo?.clearAccountCooldowns(accountId, targetModel) ?? 0;
+        if (!targetModel && existing.cooldownUntil) {
+            deps.accountRepo.update(channelId, accountId, { cooldownUntil: null });
+        }
+        if (channelId === 'custom-api') {
+            clearCustomApiKeyCooldowns(accountId);
+        }
+        return { ok: true, accountId, clearedModelCooldowns: cleared };
+    });
+    // ── Custom API Power-User Endpoints (Batch Import / Concurrent Probe / Pool Runtime) ──
+    app.get('/api/channels/custom-api/runtime', async () => {
+        const pod = deps.registry['custom-api'];
+        const config = deps.configRepo.getOrCreate('custom-api', {
+            checkinCron: pod.meta.defaultCheckinCron,
+            claimCron: pod.meta.defaultClaimCron,
+            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+            loadBalanceStrategy: 'round-robin',
+            sessionAffinityTtlSec: 0,
+        });
+        const accounts = deps.accountRepo.listByChannel('custom-api');
+        let totalKeys = 0;
+        const latencies = [];
+        const endpoints = accounts.map((acc) => {
+            const keyCount = getCustomApiKeyCount(acc);
+            const latencyMs = getCustomApiLatencyMs(acc.id);
+            const weight = getCustomApiWeight(acc);
+            totalKeys += Math.max(0, keyCount);
+            if (latencyMs != null)
+                latencies.push(latencyMs);
+            return {
+                id: acc.id,
+                name: acc.name,
+                enabled: acc.enabled,
+                priority: acc.priority,
+                weight,
+                keyCount,
+                inFlight: deps.router.getInFlightCount(acc.id),
+                maxConcurrency: acc.maxConcurrency,
+                latencyMs,
+                remainCredits: acc.remainCredits,
+                baseUrl: String(acc.credentials?.baseUrl || ''),
+                upstreamProtocol: String(acc.credentials?.upstreamProtocol || 'openai-chat'),
+                supportedModels: String(acc.credentials?.supportedModels || ''),
+                lastError: acc.lastError,
+                cooldownUntil: acc.cooldownUntil,
+            };
+        });
+        const avgLatencyMs = latencies.length > 0
+            ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
+            : null;
+        const linkedGlobalRoutes = (deps.routerRepo?.listAll?.() || [])
+            .filter((r) => Array.isArray(r.targets) && r.targets.some((t) => t.channelId === 'custom-api'))
+            .map((r) => ({
+                id: r.id,
+                unifiedModel: r.unifiedModel,
+                displayName: r.displayName,
+                enabled: r.enabled,
+                strategy: r.strategy,
+                targets: r.targets,
+            }));
+        return {
+            config,
+            totalEndpoints: accounts.length,
+            enabledEndpoints: accounts.filter((a) => a.enabled).length,
+            totalKeys,
+            probedLatencyCount: latencies.length,
+            avgLatencyMs,
+            endpoints: endpoints.map((ep, i) => ({
+                ...ep,
+                discoveredModels: Array.isArray(accounts[i]?.credentials?._discoveredModels) ? accounts[i].credentials._discoveredModels : [],
+            })),
+            linkedGlobalRoutes,
+        };
+    });
+    const runAccountBatchAction = (channelId, body, reply) => {
+        const accountIds = Array.isArray(body.accountIds) ? body.accountIds.map(String) : [];
+        const action = String(body.action || '').trim();
+        if (accountIds.length === 0) {
+            return reply.code(400).send({ error: '请先勾选至少一个账号' });
+        }
+        const VALID_BATCH_ACTIONS = new Set(['enable', 'disable', 'bind-proxy', 'set-concurrency', 'set-priority', 'clear-cooldown', 'delete']);
+        if (!VALID_BATCH_ACTIONS.has(action)) {
+            return reply.code(400).send({ error: `不支持的批量操作: ${action || '(空)'}` });
+        }
+        if (action === 'bind-proxy') {
+            if (body.proxyMode !== undefined && body.proxyMode !== 'bound' && body.proxyMode !== 'direct') {
+                return reply.code(400).send({ error: `无效的代理模式: ${body.proxyMode}` });
+            }
+            const wantBound = body.proxyMode === 'bound' || (body.proxyMode === undefined && Boolean(body.proxyId));
+            const pid = wantBound && body.proxyId ? String(body.proxyId) : null;
+            if (wantBound && (!pid || !deps.proxyRepo.getById(pid))) {
+                return reply.code(400).send({ error: '已选择代理模式，但所选代理节点不存在或已被删除（拒绝静默降级为直连）' });
+            }
+        }
+        if (action === 'set-concurrency' && (body.maxConcurrency == null || String(body.maxConcurrency).trim() === '' || !Number.isFinite(Number(body.maxConcurrency)))) {
+            return reply.code(400).send({ error: '并发上限必须为有效数字' });
+        }
+        if (action === 'set-priority' && (body.priority == null || String(body.priority).trim() === '' || !Number.isFinite(Number(body.priority)))) {
+            return reply.code(400).send({ error: '优先级必须为有效数字' });
+        }
+        let affected = 0;
+        for (const id of accountIds) {
+            const acc = deps.accountRepo.getById(channelId, id);
+            if (!acc)
+                continue;
+            if (action === 'enable' || action === 'disable') {
+                deps.accountRepo.update(channelId, id, { enabled: action === 'enable' });
+                affected++;
+            }
+            else if (action === 'bind-proxy') {
+                const wantBound = body.proxyMode === 'bound' || (body.proxyMode === undefined && Boolean(body.proxyId));
+                const proxyMode = wantBound ? 'bound' : 'direct';
+                const proxyId = wantBound ? String(body.proxyId) : null;
+                deps.accountRepo.update(channelId, id, { proxyMode, proxyId });
+                deps.transport.agentFactory.evictAccount(id);
+                affected++;
+            }
+            else if (action === 'set-concurrency') {
+                deps.accountRepo.update(channelId, id, { maxConcurrency: Math.min(50, Math.max(1, Math.round(Number(body.maxConcurrency)))) });
+                affected++;
+            }
+            else if (action === 'set-priority') {
+                deps.accountRepo.update(channelId, id, { priority: Number(body.priority) });
+                affected++;
+            }
+            else if (action === 'clear-cooldown') {
+                deps.cooldownRepo?.clearAccountCooldowns(id);
+                if (channelId === 'custom-api')
+                    clearCustomApiKeyCooldowns(id);
+                deps.accountRepo.update(channelId, id, { cooldownUntil: null, lastError: null });
+                affected++;
+            }
+            else if (action === 'delete') {
+                deps.transport.agentFactory.evictAccount(id);
+                deps.cooldownRepo?.clearAccountCooldowns(id);
+                if (channelId === 'custom-api')
+                    clearCustomApiKeyCooldowns(id, true);
+                deps.accountLimiter?.invalidateUsage(id);
+                if (deps.accountRepo.delete(channelId, id))
+                    affected++;
+            }
+        }
+        return { ok: true, action, affected };
+    };
+    app.post('/api/channels/custom-api/accounts/batch', async (req, reply) => {
+        const body = req.body || {};
+        // Support generic batch operations (enable/disable/bind-proxy/delete/clear-cooldown) without being shadowed!
+        if (Array.isArray(body.accountIds) && typeof body.action === 'string' && body.action.trim()) {
+            return runAccountBatchAction('custom-api', body, reply);
+        }
+        const mode = body.mode === 'merge' || body.mode === 'fleet' ? body.mode : 'split';
+        const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
+        const proxyId = proxyMode === 'bound' ? String(body.proxyId || '') || null : null;
+        if (proxyMode === 'bound' && (!proxyId || !deps.proxyRepo.getById(proxyId))) {
+            return reply.code(400).send({ error: '所选代理节点不存在于全局代理池' });
+        }
+        const maxConcurrency = Math.max(1, Number(body.maxConcurrency ?? 10));
+        const basePriority = Number(body.priority ?? 100);
+        const defaultWeight = String(Math.min(100, Math.max(1, Math.round(Number(body.weight ?? 10) || 10))));
+        const created = [];
+        const errors = [];
+        let skippedCount = 0;
+        if (mode === 'fleet') {
+            const lines = String(body.fleetText || '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+            if (lines.length === 0) {
+                return reply.code(400).send({ error: '请至少粘贴一行端点配置（格式：名称 | BaseURL | APIKey | 协议 | 模型 | 权重）' });
+            }
+            for (let i = 0; i < lines.length; i++) {
+                const cols = lines[i].split(/\s*[|\t]\s*/).map((c) => c.trim());
+                let name = '';
+                let baseUrl = '';
+                let apiKey = '';
+                let upstreamProtocol = 'openai-chat';
+                let supportedModels = '';
+                let weight = defaultWeight;
+                if (cols.length >= 3 && /^https?:\/\//i.test(cols[1])) {
+                    [name, baseUrl, apiKey] = cols;
+                    if (cols[3]) upstreamProtocol = cols[3];
+                    if (cols[4]) supportedModels = cols[4];
+                    if (cols[5] && Number.isFinite(Number(cols[5]))) weight = String(Math.min(100, Math.max(1, Math.round(Number(cols[5])))));
+                }
+                else if (cols.length >= 2 && /^https?:\/\//i.test(cols[0])) {
+                    baseUrl = cols[0];
+                    apiKey = cols[1];
+                    try { name = new URL(baseUrl.replace(/#$/, '')).hostname; } catch { name = `端点-${i + 1}`; }
+                    if (cols[2]) upstreamProtocol = cols[2];
+                    if (cols[3]) supportedModels = cols[3];
+                    if (cols[4] && Number.isFinite(Number(cols[4]))) weight = String(Math.min(100, Math.max(1, Math.round(Number(cols[4])))));
+                }
+                else {
+                    skippedCount++;
+                    errors.push(`第 ${i + 1} 行格式无法识别（需要包含 http(s):// 地址与 API Key）`);
+                    continue;
+                }
+                if (!['openai-chat', 'anthropic-messages', 'openai-responses'].includes(upstreamProtocol)) {
+                    upstreamProtocol = /anthropic/i.test(upstreamProtocol) ? 'anthropic-messages' : /response/i.test(upstreamProtocol) ? 'openai-responses' : 'openai-chat';
+                }
+                const acc = deps.accountRepo.create('custom-api', {
+                    name: name || `自定义端点-${i + 1}`,
+                    enabled: true,
+                    proxyMode,
+                    proxyId,
+                    maxConcurrency,
+                    priority: basePriority + i,
+                    credentials: {
+                        baseUrl,
+                        apiKey,
+                        upstreamProtocol,
+                        authStyle: 'auto',
+                        supportedModels,
+                        modelMapping: '',
+                        customHeaders: '',
+                        weight,
+                        balanceEndpoint: '',
+                    },
+                });
+                created.push(deps.accountRepo.toPublicAccount(acc));
+            }
+        }
+        else {
+            const baseUrl = String(body.baseUrl || '').trim();
+            if (!baseUrl) {
+                return reply.code(400).send({ error: '请填写 Base URL / 接口地址' });
+            }
+            const keys = parseCustomApiKeys(body.apiKeysText || body.apiKey || '');
+            if (keys.length === 0) {
+                return reply.code(400).send({ error: '请至少输入一个 API Key' });
+            }
+            const upstreamProtocol = ['openai-chat', 'anthropic-messages', 'openai-responses'].includes(body.upstreamProtocol)
+                ? body.upstreamProtocol
+                : 'openai-chat';
+            const authStyle = ['auto', 'bearer', 'x-api-key', 'raw'].includes(body.authStyle) ? body.authStyle : 'auto';
+            const supportedModels = String(body.supportedModels || '').trim();
+            const modelMapping = String(body.modelMapping || '').trim();
+            const customHeaders = String(body.customHeaders || '').trim();
+            const balanceEndpoint = String(body.balanceEndpoint || '').trim();
+            const prefix = String(body.namePrefix || body.name || '').trim() || '自定义API';
+            if (mode === 'merge') {
+                const acc = deps.accountRepo.create('custom-api', {
+                    name: `${prefix} (${keys.length} Keys 轮询)`,
+                    enabled: true,
+                    proxyMode,
+                    proxyId,
+                    maxConcurrency: Math.max(maxConcurrency, keys.length * 2),
+                    priority: basePriority,
+                    credentials: {
+                        baseUrl,
+                        apiKey: keys.join('\n'),
+                        upstreamProtocol,
+                        authStyle,
+                        supportedModels,
+                        modelMapping,
+                        customHeaders,
+                        weight: defaultWeight,
+                        balanceEndpoint,
+                    },
+                });
+                created.push(deps.accountRepo.toPublicAccount(acc));
+            }
+            else {
+                for (let i = 0; i < keys.length; i++) {
+                    const acc = deps.accountRepo.create('custom-api', {
+                        name: keys.length === 1 ? prefix : `${prefix}-#${i + 1}`,
+                        enabled: true,
+                        proxyMode,
+                        proxyId,
+                        maxConcurrency,
+                        priority: basePriority,
+                        credentials: {
+                            baseUrl,
+                            apiKey: keys[i],
+                            upstreamProtocol,
+                            authStyle,
+                            supportedModels,
+                            modelMapping,
+                            customHeaders,
+                            weight: defaultWeight,
+                            balanceEndpoint,
+                        },
+                    });
+                    created.push(deps.accountRepo.toPublicAccount(acc));
+                }
+            }
+        }
+        for (const pub of created) {
+            const fullAcc = deps.accountRepo.getById('custom-api', pub.id);
+            if (fullAcc) {
+                materializeCustomApiSeedModels(fullAcc);
+                triggerBestEffortCustomApiModelSync(fullAcc.id);
+            }
+        }
+        return {
+            ok: true,
+            mode,
+            createdCount: created.length,
+            skippedCount,
+            errors,
+            accounts: created,
+        };
+    });
+    app.post('/api/channels/custom-api/probe-all', async (req) => {
+        const body = req.body || {};
+        const pod = deps.registry['custom-api'];
+        const all = deps.accountRepo.listByChannel('custom-api');
+        const targets = body.includeDisabled ? all : all.filter((a) => a.enabled);
+        const results = [];
+        const concurrency = 5;
+        let idx = 0;
+        const worker = async () => {
+            while (idx < targets.length) {
+                const acc = targets[idx++];
+                try {
+                    const res = await pod.executeActivity('probe_balance', acc, {});
+                    if (res.quotaUpdate) {
+                        const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : acc.remainCredits;
+                        const nextDetail = mergeQuotaDetail(acc.quotaDetail, res.quotaUpdate);
+                        deps.accountRepo.update('custom-api', acc.id, {
+                            remainCredits: nextRemain,
+                            nearestExpiryAt: res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : acc.nearestExpiryAt,
+                            quotaDetail: nextDetail,
+                            lastError: res.success ? null : res.message,
+                        });
+                        deps.statsRepo?.recordCreditSnapshot?.({
+                            channelId: 'custom-api',
+                            accountId: acc.id,
+                            remainCredits: nextRemain,
+                            usedCredits: res.quotaUpdate.used ?? nextDetail?.used ?? null,
+                        });
+                    }
+                    else {
+                        deps.accountRepo.update('custom-api', acc.id, {
+                            lastError: res.success ? null : res.message,
+                        });
+                    }
+                    results.push({
+                        accountId: acc.id,
+                        name: acc.name,
+                        success: Boolean(res.success),
+                        latencyMs: res.data?.latencyMs ?? getCustomApiLatencyMs(acc.id),
+                        modelsCount: res.data?.modelsCount ?? null,
+                        remainCredits: res.quotaUpdate?.remainCredits ?? acc.remainCredits,
+                        message: res.message,
+                    });
+                }
+                catch (err) {
+                    const msg = err?.message || String(err);
+                    deps.accountRepo.update('custom-api', acc.id, { lastError: msg });
+                    results.push({
+                        accountId: acc.id,
+                        name: acc.name,
+                        success: false,
+                        latencyMs: null,
+                        modelsCount: null,
+                        remainCredits: acc.remainCredits,
+                        message: msg,
+                    });
+                }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, targets.length)) }, () => worker()));
+        const okResults = results.filter((r) => r.success);
+        const latList = okResults.map((r) => r.latencyMs).filter((x) => typeof x === 'number' && x > 0);
+        const avgLatencyMs = latList.length > 0 ? Math.round(latList.reduce((a, b) => a + b, 0) / latList.length) : null;
+        return {
+            ok: true,
+            total: targets.length,
+            okCount: okResults.length,
+            failCount: targets.length - okResults.length,
+            avgLatencyMs,
+            results,
+        };
+    });
+    app.post('/api/channels/custom-api/accounts/:accountId/sync-models', async (req, reply) => {
+        const accountId = String(req.params.accountId || '').trim();
+        const acc = deps.accountRepo.getById('custom-api', accountId);
+        if (!acc)
+            return reply.code(404).send({ error: '自定义 API 端点不存在' });
+        try {
+            const syncRes = await syncChannelRemoteModels('custom-api', accountId);
+            const freshAcc = deps.accountRepo.getById('custom-api', accountId) || acc;
+            return {
+                ok: true,
+                account: deps.accountRepo.toPublicAccount(freshAcc),
+                discoveredModels: Array.isArray(freshAcc.credentials?._discoveredModels) ? freshAcc.credentials._discoveredModels : [],
+                ...syncRes,
+            };
+        }
+        catch (err) {
+            return reply.code(502).send({ error: err?.message || '同步该端点模型失败' });
+        }
+    });
+    app.post('/api/channels/custom-api/accounts/:accountId/test-chat', async (req, reply) => {
+        const accountId = String(req.params.accountId || '').trim();
+        const acc = deps.accountRepo.getById('custom-api', accountId);
+        if (!acc)
+            return reply.code(404).send({ error: '自定义 API 端点不存在' });
+        const body = req.body || {};
+        const seedModels = extractCustomApiSeedModels(acc);
+        const discovered = Array.isArray(acc.credentials?._discoveredModels) ? acc.credentials._discoveredModels : [];
+        const chosenModel = String(body.model || '').trim() ||
+            seedModels[0]?.modelId ||
+            discovered[0] ||
+            deps.modelRepo.listByChannel('custom-api').find((m) => m.enabled)?.modelId ||
+            'gpt-4o-mini';
+        const promptText = String(body.prompt || 'Reply with OK in one word.').trim();
+        const t0 = Date.now();
+        const headers = { 'content-type': 'application/json' };
+        if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
+        if (req.headers.cookie) headers.cookie = String(req.headers.cookie);
+        const injectRes = await app.inject({
+            method: 'POST',
+            url: '/api/test-model',
+            headers,
+            payload: {
+                channelId: 'custom-api',
+                accountId,
+                model: chosenModel,
+                protocol: body.protocol === 'anthropic' || body.protocol === 'responses' ? body.protocol : 'openai',
+                stream: false,
+                max_tokens: 32,
+                messages: [{ role: 'user', content: promptText }],
+            },
+        });
+        const latencyMs = Math.max(1, Date.now() - t0);
+        let parsed = null;
+        try { parsed = JSON.parse(injectRes.body); } catch { parsed = injectRes.body; }
+        const ok = injectRes.statusCode >= 200 && injectRes.statusCode < 300;
+        let replyText = '';
+        if (ok && parsed && typeof parsed === 'object') {
+            replyText = String(parsed.choices?.[0]?.message?.content ?? parsed.content?.[0]?.text ?? parsed.output_text ?? '');
+        }
+        else if (parsed && typeof parsed === 'object') {
+            replyText = String(parsed.error?.message || parsed.error || parsed.message || injectRes.body).slice(0, 220);
+        }
+        return {
+            ok,
+            accountId,
+            accountName: acc.name,
+            model: chosenModel,
+            statusCode: injectRes.statusCode,
+            latencyMs,
+            replyPreview: replyText.slice(0, 200),
+        };
+    });
+    app.post('/api/channels/custom-api/publish-to-router', async (req, reply) => {
+        if (!deps.routerRepo) {
+            return reply.code(500).send({ error: 'Global Router Repo 未初始化' });
+        }
+        const body = req.body || {};
+        const items = Array.isArray(body.models) ? body.models : [];
+        if (items.length === 0) {
+            return reply.code(400).send({ error: '请先选择至少一个要发布到 /v1 全局路由的模型' });
+        }
+        const strategy = ['channel-then-expiry', 'global-expiry-first', 'balance-first', 'weighted-rr'].includes(body.strategy)
+            ? body.strategy
+            : 'channel-then-expiry';
+        const pinAccount = Boolean(body.pinAccount);
+        const defaultAccId = body.accountId ? String(body.accountId).trim() : '';
+        const mode = body.mode === 'create-only' ? 'create-only' : 'create-or-append';
+        const targetWeight = Math.max(1, Math.min(20, Math.round(Number(body.weight || 1) || 1)));
+        let createdCount = 0;
+        let appendedCount = 0;
+        let skippedCount = 0;
+        const touched = [];
+        for (const rawItem of items) {
+            const obj = typeof rawItem === 'string' ? { unifiedModel: rawItem, upstreamModel: rawItem } : (rawItem || {});
+            const unifiedModel = String(obj.unifiedModel || obj.modelId || obj.upstreamModel || '').trim();
+            const upstreamModel = String(obj.upstreamModel || obj.modelId || unifiedModel).trim();
+            if (!unifiedModel || !upstreamModel)
+                continue;
+            const targetAccId = (obj.accountId ? String(obj.accountId).trim() : (pinAccount ? defaultAccId : '')) || undefined;
+            if (!deps.modelRepo.getById('custom-api', upstreamModel)) {
+                deps.modelRepo.upsert('custom-api', {
+                    modelId: upstreamModel,
+                    upstreamId: upstreamModel,
+                    displayName: String(obj.displayName || upstreamModel),
+                    aliases: [],
+                    enabled: true,
+                    capabilities: { chat: true, tools: true },
+                });
+            }
+            const existing = deps.routerRepo.findByModelOrAlias(unifiedModel);
+            if (existing) {
+                if (mode === 'create-only') {
+                    skippedCount++;
+                    continue;
+                }
+                const dup = (existing.targets || []).some((t) => t.channelId === 'custom-api' && String(t.upstreamModel).toLowerCase() === upstreamModel.toLowerCase() && (t.accountId || '') === (targetAccId || ''));
+                if (dup) {
+                    skippedCount++;
+                    continue;
+                }
+                const maxPrio = (existing.targets || []).reduce((mx, t) => Math.max(mx, Number(t.priority || 1)), 0);
+                const nextTargets = [
+                    ...(existing.targets || []),
+                    { channelId: 'custom-api', ...(targetAccId ? { accountId: targetAccId } : {}), upstreamModel, priority: maxPrio + 1, weight: targetWeight, enabled: true },
+                ];
+                const saved = deps.routerRepo.upsert({ ...existing, targets: nextTargets });
+                appendedCount++;
+                touched.push(saved);
+            }
+            else {
+                const saved = deps.routerRepo.upsert({
+                    unifiedModel,
+                    displayName: String(obj.displayName || unifiedModel),
+                    aliases: Array.isArray(obj.aliases) ? obj.aliases.map(String).filter(Boolean) : [],
+                    strategy,
+                    stickyTtlSec: Number.isFinite(Number(body.stickyTtlSec)) ? Number(body.stickyTtlSec) : 0,
+                    queueTimeoutMs: Number.isFinite(Number(body.queueTimeoutMs)) ? Number(body.queueTimeoutMs) : 3000,
+                    enabled: true,
+                    targets: [{ channelId: 'custom-api', ...(targetAccId ? { accountId: targetAccId } : {}), upstreamModel, priority: 1, weight: targetWeight, enabled: true }],
+                });
+                createdCount++;
+                touched.push(saved);
+            }
+        }
+        return {
+            ok: true,
+            createdCount,
+            appendedCount,
+            skippedCount,
+            routes: deps.routerRepo.listAll(),
+            touched,
+        };
+    });
+    app.post('/api/channels/:channelId/accounts', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const body = req.body || {};
+        const pod = deps.registry[channelId];
+        const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
+        const proxyId = proxyMode === 'bound' ? String(body.proxyId || '') || null : null;
+        if (proxyMode === 'bound' && (!proxyId || !deps.proxyRepo.getById(proxyId))) {
+            return reply.code(400).send({ error: '所选代理节点不存在于全局代理池' });
+        }
+        const parsedMaxConc = parseOptionalNumber(body.maxConcurrency);
+        const parsedPrio = parseOptionalNumber(body.priority);
+        const parsedRemain = parseOptionalNumber(body.remainCredits);
+        const parsedExpiry = parseOptionalNumber(body.nearestExpiryAt);
+        const cleanName = typeof body.name === 'string' && body.name.trim()
+            ? body.name.trim()
+            : `${pod.meta.shortName}-${Date.now().toString().slice(-4)}`;
+        const created = deps.accountRepo.create(channelId, {
+            name: cleanName,
+            enabled: body.enabled !== false,
+            proxyMode,
+            proxyId,
+            maxConcurrency: typeof parsedMaxConc === 'number' ? Math.max(1, Math.round(parsedMaxConc)) : pod.meta.defaultMaxConcurrency,
+            priority: typeof parsedPrio === 'number' ? parsedPrio : 100,
+            remainCredits: typeof parsedRemain === 'number' ? parsedRemain : null,
+            nearestExpiryAt: typeof parsedExpiry === 'number' ? parsedExpiry : null,
+            credentials: (body.credentials && typeof body.credentials === 'object' ? body.credentials : {}),
+            fingerprint: body.fingerprint && typeof body.fingerprint === 'object' ? body.fingerprint : {},
+        });
+        // Ensure persistent hardware fingerprint right on creation
+        const fp = ensureAccountFingerprint(created);
+        const updated = deps.accountRepo.update(channelId, created.id, { fingerprint: fp });
+        if (channelId === 'custom-api') {
+            materializeCustomApiSeedModels(updated);
+            triggerBestEffortCustomApiModelSync(updated.id);
+        }
+        triggerBestEffortQuotaProbe(channelId, updated.id);
+        return { account: deps.accountRepo.toPublicAccount(updated) };
+    });
+    app.patch('/api/channels/:channelId/accounts/:accountId', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const accountId = String(req.params.accountId);
+        const body = req.body || {};
+        if (body.proxyMode !== undefined && body.proxyMode !== 'bound' && body.proxyMode !== 'direct') {
+            return reply.code(400).send({ error: `无效的代理模式: ${body.proxyMode}` });
+        }
+        const existing = deps.accountRepo.getById(channelId, accountId);
+        if (!existing)
+            return reply.code(404).send({ error: '账号不存在' });
+        // Fail-Closed proxy binding validation before persisting any change
+        const nextProxyMode = body.proxyMode ?? existing.proxyMode;
+        const nextProxyId = body.proxyId !== undefined
+            ? (body.proxyId ? String(body.proxyId) : null)
+            : nextProxyMode === 'direct'
+                ? null
+                : existing.proxyId;
+        if (nextProxyMode === 'bound' && (!nextProxyId || !deps.proxyRepo.getById(nextProxyId))) {
+            return reply.code(400).send({ error: '代理模式下必须选择全局代理池中存在的有效代理节点' });
+        }
+        let nextCreds;
+        if (body.credentials && typeof body.credentials === 'object') {
+            nextCreds = { ...existing.credentials };
+            for (const [k, v] of Object.entries(body.credentials)) {
+                if (v === null || v === '__CLEAR__') {
+                    delete nextCreds[k];
+                }
+                else if (typeof v === 'string') {
+                    // If explicit clearFields includes k or replaceCredentials is true, allow clearing with ''
+                    if (v === '' && (body.replaceCredentials || (Array.isArray(body.clearCredentialKeys) && body.clearCredentialKeys.includes(k)))) {
+                        delete nextCreds[k];
+                    }
+                    else if (v !== '') {
+                        nextCreds[k] = v;
+                    }
+                }
+                else if (v !== undefined) {
+                    nextCreds[k] = v;
+                }
+            }
+        }
+        if (channelId === 'custom-api' && nextCreds && (nextCreds.baseUrl !== existing.credentials?.baseUrl || nextCreds.apiKey !== existing.credentials?.apiKey)) {
+            delete nextCreds._discoveredModels;
+        }
+        const credsChanged = Boolean(nextCreds && JSON.stringify(nextCreds) !== JSON.stringify(existing.credentials));
+        const parsedMaxConc = parseOptionalNumber(body.maxConcurrency);
+        const parsedPrio = parseOptionalNumber(body.priority);
+        const parsedRemain = body.remainCredits !== undefined ? parseOptionalNumber(body.remainCredits) : undefined;
+        const parsedExpiry = body.nearestExpiryAt !== undefined ? parseOptionalNumber(body.nearestExpiryAt) : undefined;
+        const nextName = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined;
+        const updated = deps.accountRepo.update(channelId, accountId, {
+            name: nextName,
+            enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+            proxyMode: body.proxyMode,
+            proxyId: body.proxyId !== undefined ? (body.proxyId || null) : undefined,
+            maxConcurrency: typeof parsedMaxConc === 'number' ? Math.max(1, Math.round(parsedMaxConc)) : undefined,
+            priority: typeof parsedPrio === 'number' ? parsedPrio : undefined,
+            remainCredits: parsedRemain,
+            nearestExpiryAt: parsedExpiry,
+            credentials: nextCreds,
+            cooldownUntil: credsChanged ? null : undefined,
+            lastError: body.lastError !== undefined ? body.lastError : credsChanged ? null : undefined,
+        });
+        if (credsChanged) {
+            deps.cooldownRepo?.clearAccountCooldowns(accountId);
+            if (channelId === 'custom-api') {
+                clearCustomApiKeyCooldowns(accountId);
+                materializeCustomApiSeedModels(updated);
+            }
+        }
+        if (body.proxyMode !== undefined || body.proxyId !== undefined) {
+            deps.transport.agentFactory.evictAccount(accountId);
+        }
+        return { account: deps.accountRepo.toPublicAccount(updated) };
+    });
+    app.post('/api/channels/:channelId/accounts/:accountId/refresh-token', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const accountId = String(req.params.accountId);
+        const acc = deps.accountRepo.getById(channelId, accountId);
+        if (!acc)
+            return reply.code(404).send({ error: '账号不存在' });
+        const pod = deps.registry[channelId];
+        if (!pod.refreshCredentials) {
+            return reply.code(400).send({ error: `${pod.meta.name} 不支持在线刷新令牌（请直接重新登录或更新凭证）` });
+        }
+        try {
+            const res = await refreshAccountLocked(channelId, pod, acc);
+            if (!res?.account) {
+                return reply.code(400).send({ error: '刷新令牌失败（可能缺少 refreshToken 或上游已吊销该会话）' });
+            }
+            return { ok: true, account: deps.accountRepo.toPublicAccount(res.account) };
+        }
+        catch (err) {
+            return reply.code(502).send({ error: `刷新令牌失败: ${err?.message || String(err)}` });
+        }
+    });
+    app.post('/api/channels/:channelId/accounts/:accountId/rotate-fingerprint', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const accountId = String(req.params.accountId);
+        const acc = deps.accountRepo.getById(channelId, accountId);
+        if (!acc)
+            return reply.code(404).send({ error: '账号不存在' });
+        const nextFp = {
+            ...acc.fingerprint,
+            deviceId: channelId === 'trae' ? randomDigits(16) : crypto.randomUUID(),
+            machineId: crypto.randomUUID(),
+            deviceMid: crypto.randomUUID(),
+            installationId: crypto.randomUUID(),
+        };
+        const nextCreds = { ...acc.credentials };
+        if ('deviceId' in nextCreds)
+            nextCreds.deviceId = nextFp.deviceId;
+        if ('machineId' in nextCreds)
+            nextCreds.machineId = nextFp.machineId;
+        const updated = deps.accountRepo.update(channelId, accountId, {
+            fingerprint: nextFp,
+            credentials: nextCreds,
+        });
+        return { ok: true, account: deps.accountRepo.toPublicAccount(updated) };
+    });
+    app.post('/api/channels/:channelId/accounts/batch', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        return runAccountBatchAction(channelId, req.body || {}, reply);
+    });
+    app.delete('/api/channels/:channelId/accounts/:accountId', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const accountId = String(req.params.accountId);
+        deps.transport.agentFactory.evictAccount(accountId);
+        deps.cooldownRepo?.clearAccountCooldowns(accountId);
+        if (channelId === 'custom-api')
+            clearCustomApiKeyCooldowns(accountId, true);
+        deps.accountLimiter?.invalidateUsage(accountId);
+        const deleted = deps.accountRepo.delete(channelId, accountId);
+        return { deleted };
+    });
+    app.post('/api/channels/:channelId/accounts/import-legacy', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const body = req.body || {};
+        const list = Array.isArray(body.accounts) ? body.accounts : Array.isArray(body) ? body : [];
+        const res = importLegacyAccountsForChannel(channelId, list, deps.accountRepo, deps.proxyRepo);
+        for (const a of res.accounts) {
+            triggerBestEffortQuotaProbe(channelId, a.id);
+        }
+        return {
+            channelId,
+            importedCount: res.importedCount,
+            skippedCount: res.skippedCount,
+            errors: res.errors,
+            accounts: res.accounts.map((a) => deps.accountRepo.toPublicAccount(a)),
+        };
+    });
+    // ── Remote Headless Linux Login (Pre-Login Proxy Binding & Cloud Isolated Browser) ──
+    app.get('/api/channels/:channelId/login/capabilities', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        return {
+            channelId,
+            cloudBrowserAvailable: deps.loginManager.browserManager.isAvailable(),
+        };
+    });
+    app.post('/api/channels/:channelId/login/start', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const body = req.body || {};
+        try {
+            const result = await deps.loginManager.start({
+                channelId,
+                mode: body.mode,
+                proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
+                proxyId: body.proxyId ? String(body.proxyId) : null,
+                accountName: body.accountName ? String(body.accountName) : undefined,
+                useCloudBrowser: Boolean(body.useCloudBrowser),
+                oauthVendor: body.oauthVendor === 'google' ? 'google' : body.oauthVendor === 'zai' ? 'zai' : undefined,
+                captchaVerifyParam: body.captchaVerifyParam ? String(body.captchaVerifyParam) : undefined,
+                deviceId: body.deviceId ? String(body.deviceId) : undefined,
+                phone: body.phone ? String(body.phone) : undefined,
+                password: body.password ? String(body.password) : undefined,
+                accessToken: body.accessToken ? String(body.accessToken) : undefined,
+                refreshToken: body.refreshToken ? String(body.refreshToken) : undefined,
+                jwt: body.jwt ? String(body.jwt) : undefined,
+                apiKey: body.apiKey ? String(body.apiKey) : undefined,
+                uid: body.uid ? String(body.uid) : undefined,
+                domain: body.domain ? String(body.domain) : undefined,
+                enterpriseId: body.enterpriseId ? String(body.enterpriseId) : undefined,
+                endpoint: body.endpoint ? String(body.endpoint) : undefined,
+                machineId: body.machineId ? String(body.machineId) : undefined,
+                zcodePlan: body.zcodePlan ? String(body.zcodePlan) : undefined,
+                email: body.email ? String(body.email) : undefined,
+                baseUrl: body.baseUrl ? String(body.baseUrl) : undefined,
+                upstreamProtocol: body.upstreamProtocol ? String(body.upstreamProtocol) : undefined,
+                customHeaders: body.customHeaders ? String(body.customHeaders) : undefined,
+                supportedModels: body.supportedModels ? String(body.supportedModels) : undefined,
+            });
+            if (result.account) {
+                triggerBestEffortQuotaProbe(channelId, result.account.id);
+            }
+            if (Array.isArray(result.accounts)) {
+                for (const a of result.accounts) {
+                    triggerBestEffortQuotaProbe(channelId, a.id);
+                }
+            }
+            return {
+                ...result,
+                account: result.account ? deps.accountRepo.toPublicAccount(result.account) : undefined,
+                accounts: result.accounts ? result.accounts.map((a) => deps.accountRepo.toPublicAccount(a)) : undefined,
+            };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '发起远程登录失败' });
+        }
+    });
+    app.post('/api/channels/autoclaw-cn/login/sms/send', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            const res = await deps.loginManager.sendAutoClawSms({
+                proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
+                proxyId: body.proxyId ? String(body.proxyId) : null,
+                phone: String(body.phone || ''),
+                accountName: body.accountName ? String(body.accountName) : undefined,
+            });
+            return res;
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '发送短信验证码失败' });
+        }
+    });
+    app.post('/api/channels/autoclaw-cn/login/sms/verify', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            const res = await deps.loginManager.verifyAutoClawSms({
+                loginId: String(body.loginId || ''),
+                code: String(body.code || ''),
+                accountName: body.accountName ? String(body.accountName) : undefined,
+            });
+            triggerBestEffortQuotaProbe('autoclaw-cn', res.account.id);
+            return {
+                session: res.session,
+                account: deps.accountRepo.toPublicAccount(res.account),
+            };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '短信验证码登录失败' });
+        }
+    });
+    app.get('/api/channels/raccoon/login/captcha-config', async (req, reply) => {
+        const q = req.query || {};
+        const proxyMode = q.proxyMode === 'bound' || q.proxyId ? 'bound' : 'direct';
+        const proxyId = proxyMode === 'bound' && q.proxyId ? String(q.proxyId) : null;
+        try {
+            return await deps.loginManager.getRaccoonCaptchaConfig(proxyMode, proxyId);
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '拉取小浣熊滑块配置失败' });
+        }
+    });
+    app.post('/api/channels/raccoon/login/captcha-config', async (req, reply) => {
+        const body = req.body || {};
+        const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
+        const proxyId = proxyMode === 'bound' && body.proxyId ? String(body.proxyId) : null;
+        try {
+            return await deps.loginManager.getRaccoonCaptchaConfig(proxyMode, proxyId);
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '拉取小浣熊滑块配置失败' });
+        }
+    });
+    app.post('/api/channels/raccoon/login/sms/send', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            const res = await deps.loginManager.sendRaccoonSms({
+                proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
+                proxyId: body.proxyId ? String(body.proxyId) : null,
+                phone: String(body.phone || ''),
+                nationCode: body.nationCode ? String(body.nationCode) : undefined,
+                captchaVerifyParam: String(body.captchaVerifyParam || body.captcha_param || ''),
+                accountName: body.accountName ? String(body.accountName) : undefined,
+            });
+            return res;
+        }
+        catch (err) {
+            return reply.code(400).send({
+                error: err?.message || '发送小浣熊短信验证码失败',
+                captchaFailed: Boolean(err?.captchaFailed),
+            });
+        }
+    });
+    app.post('/api/channels/raccoon/login/sms/verify', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            const res = await deps.loginManager.verifyRaccoonSms({
+                loginId: String(body.loginId || ''),
+                code: String(body.code || ''),
+                accountName: body.accountName ? String(body.accountName) : undefined,
+            });
+            triggerBestEffortQuotaProbe('raccoon', res.account.id);
+            return {
+                session: res.session,
+                account: deps.accountRepo.toPublicAccount(res.account),
+            };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '小浣熊短信验证码登录失败' });
+        }
+    });
+    app.post('/api/channels/autoclaw-intl/login/oauth-captcha-config', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            const cfg = await deps.loginManager.getAutoClawOauthCaptchaConfig(body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct', body.proxyId ? String(body.proxyId) : null);
+            return cfg;
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '拉取 AutoClaw 国际版滑块配置失败' });
+        }
+    });
+    app.post('/api/channels/:channelId/login/:loginId/browser/open', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const loginId = String(req.params.loginId);
+        try {
+            const browser = await deps.loginManager.openCloudBrowser(channelId, loginId);
+            return {
+                ok: true,
+                session: deps.loginManager.getStatus(loginId),
+                browser: browser.getSnapshot(),
+            };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '启动云端隔离浏览器失败' });
+        }
+    });
+    app.get('/api/channels/:channelId/login/:loginId/browser/stream', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const loginId = String(req.params.loginId);
+        const status = deps.loginManager.getStatus(loginId);
+        if (!status || status.channelId !== channelId) {
+            return reply.code(404).send({ error: '登录任务不存在' });
+        }
+        const browser = deps.loginManager.browserManager.get(loginId);
+        if (!browser) {
+            return reply.code(404).send({ error: '云端浏览器会话未开启或已关闭' });
+        }
+        reply.hijack();
+        const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+        const sseHeaders = {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+        };
+        if (origin && deps.isAllowedAdminOrigin?.(req, origin)) {
+            sseHeaders['Access-Control-Allow-Origin'] = origin;
+            sseHeaders['Access-Control-Allow-Credentials'] = 'true';
+            sseHeaders.Vary = 'Origin';
+        }
+        reply.raw.writeHead(200, sseHeaders);
+        let closed = false;
+        const sendEvent = (event, data) => {
+            if (closed || reply.raw.destroyed || reply.raw.writableEnded)
+                return;
+            try {
+                reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+            }
+            catch {
+                // ignore write race
+            }
+        };
+        let unsubFrame = null;
+        let unsubClose = null;
+        let statusTimer = null;
+        let keepaliveTimer = null;
+        const cleanup = () => {
+            if (closed)
+                return;
+            closed = true;
+            if (unsubFrame) {
+                unsubFrame();
+                unsubFrame = null;
+            }
+            if (unsubClose) {
+                unsubClose();
+                unsubClose = null;
+            }
+            if (statusTimer) {
+                clearInterval(statusTimer);
+                statusTimer = null;
+            }
+            if (keepaliveTimer) {
+                clearInterval(keepaliveTimer);
+                keepaliveTimer = null;
+            }
+            try {
+                if (!reply.raw.writableEnded)
+                    reply.raw.end();
+            }
+            catch {
+                // ignore
+            }
+        };
+        req.raw.once('close', cleanup);
+        reply.raw.once('close', cleanup);
+        sendEvent('status', status);
+        const hadFrame = Boolean(browser.getLatestFrame());
+        unsubFrame = browser.onFrame((frame) => {
+            sendEvent('frame', frame);
+        });
+        if (!hadFrame) {
+            void browser.captureSingleFrame();
+        }
+        unsubClose = browser.onClose((reason) => {
+            const latestStatus = deps.loginManager.getStatus(loginId);
+            if (latestStatus)
+                sendEvent('status', latestStatus);
+            sendEvent('closed', { reason });
+            cleanup();
+        });
+        let lastStatusSig = `${status.status}|${status.hint}|${status.error || ''}`;
+        statusTimer = setInterval(() => {
+            const cur = deps.loginManager.getStatus(loginId);
+            if (!cur) {
+                sendEvent('closed', { reason: '会话已失效' });
+                cleanup();
+                return;
+            }
+            const sig = `${cur.status}|${cur.hint}|${cur.error || ''}`;
+            if (sig !== lastStatusSig) {
+                lastStatusSig = sig;
+                sendEvent('status', cur);
+            }
+            if (cur.status !== 'pending') {
+                sendEvent('closed', { reason: cur.status });
+                cleanup();
+            }
+        }, 1500);
+        keepaliveTimer = setInterval(() => {
+            if (closed || reply.raw.destroyed || reply.raw.writableEnded)
+                return;
+            try {
+                reply.raw.write(': keepalive\n\n');
+            }
+            catch {
+                cleanup();
+            }
+        }, 15_000);
+    });
+    app.post('/api/channels/:channelId/login/:loginId/browser/input', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const loginId = String(req.params.loginId);
+        const status = deps.loginManager.getStatus(loginId);
+        if (!status || status.channelId !== channelId) {
+            return reply.code(404).send({ error: '登录任务不存在' });
+        }
+        const browser = deps.loginManager.browserManager.get(loginId);
+        if (!browser) {
+            return reply.code(404).send({ error: '云端浏览器会话未开启或已关闭' });
+        }
+        const body = req.body || {};
+        if (!body.type) {
+            return reply.code(400).send({ error: '缺少输入指令 type' });
+        }
+        try {
+            await browser.dispatchInput(body);
+            return { ok: true };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '发送交互指令失败' });
+        }
+    });
+    app.post('/api/channels/:channelId/login/submit-callback', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const body = req.body || {};
+        try {
+            const res = await deps.loginManager.submitCallback(channelId, String(body.loginId || ''), String(body.callbackUrl || ''));
+            triggerBestEffortQuotaProbe(channelId, res.account.id);
+            return {
+                session: res.session,
+                account: deps.accountRepo.toPublicAccount(res.account),
+            };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '提交回调换证失败' });
+        }
+    });
+    app.get('/api/channels/:channelId/login/status/:loginId', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const loginId = String(req.params.loginId);
+        const status = deps.loginManager.getStatus(loginId);
+        if (!status || status.channelId !== channelId) {
+            return reply.code(404).send({ error: '登录任务不存在' });
+        }
+        return { session: status };
+    });
+    app.post('/api/channels/:channelId/login/cancel/:loginId', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const loginId = String(req.params.loginId);
+        return { canceled: deps.loginManager.cancel(loginId) };
+    });
+    // ── Proxies (backward-compatible aliases delegating to unified Global Proxy Pool) ──
+    app.get('/api/channels/:channelId/proxies', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        return { channelId, proxies: deps.proxyRepo.listAll() };
+    });
+    app.post('/api/channels/:channelId/proxies', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const body = req.body || {};
+        try {
+            if (typeof body.batchText === 'string') {
+                const defaultProtocol = String(body.defaultProtocol || 'socks5h').trim().toLowerCase() || 'socks5h';
+                const lines = body.batchText
+                    .split(/\r?\n/)
+                    .map((l) => l.trim())
+                    .filter((l) => l && !l.startsWith('#'));
+                const created = [];
+                const errors = [];
+                lines.forEach((line, idx) => {
+                    const [urlPart, ...rest] = line.split(/\s+/);
+                    const labelPart = rest.join(' ').trim();
+                    try {
+                        const normalizedUrl = normalizeFlexibleProxyLine(urlPart, defaultProtocol);
+                        created.push(deps.proxyRepo.createOrReuse({ url: normalizedUrl, label: labelPart || `节点-${idx + 1}` }, 'global').proxy);
+                    }
+                    catch (lineErr) {
+                        errors.push({ line, error: lineErr?.message || '格式无效' });
+                    }
+                });
+                if (created.length === 0 && errors.length > 0) {
+                    return reply.code(400).send({ error: `批量导入代理全部失败: ${errors[0].error}`, errors });
+                }
+                return { count: created.length, proxies: created, errors };
+            }
+            const res = deps.proxyRepo.createOrReuse({ label: body.label, url: String(body.url || '') }, 'global');
+            return { proxy: res.proxy, reused: res.reused };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '添加代理失败' });
+        }
+    });
+    app.post('/api/channels/:channelId/proxies/:proxyId/test', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const proxyId = String(req.params.proxyId);
+        const proxy = deps.proxyRepo.getById(proxyId);
+        if (!proxy)
+            return reply.code(404).send({ error: '代理不存在' });
+        let httpsAgent = null;
+        let httpAgent = null;
+        try {
+            const tcp = await tcpPingHost(proxy.host, proxy.port, 3500);
+            if (!tcp.ok)
+                throw new Error(`代理端口不可达 (${tcp.error})`);
+            httpsAgent = buildAgentForProxyUrl(proxy.url, 'https:');
+            httpAgent = (proxy.protocol === 'http' || proxy.protocol === 'https')
+                ? buildAgentForProxyUrl(proxy.url, 'http:')
+                : httpsAgent;
+            const raceAbort = new AbortController();
+            const runProbe = async (url, isHttp, parseFn) => {
+                const t0 = Date.now();
+                const res = await deps.transport.requestWithExplicitProxy('bound', proxy, {
+                    method: 'GET',
+                    url,
+                    headers: { 'User-Agent': 'curl/8.5' },
+                    timeoutMs: 5500,
+                    signal: raceAbort.signal,
+                    reuseAgent: isHttp ? httpAgent : httpsAgent,
+                });
+                if (res.status < 200 || res.status >= 300)
+                    throw new Error(`HTTP ${res.status}`);
+                const parsed = parseFn(res.data);
+                if (!parsed || !parsed.exitIp)
+                    throw new Error('empty geoip');
+                return { ...parsed, latencyMs: Math.max(1, Date.now() - t0) };
+            };
+            let winner;
+            try {
+                winner = await Promise.any([
+                    runProbe('http://myip.ipip.net/json', true, (d) => d?.ret === 'ok' && d?.data?.ip
+                        ? { exitIp: String(d.data.ip).trim(), exitRegion: Array.from(new Set((d.data.location || []).filter(Boolean))).slice(0, 3).join(' · ') || '连通正常' }
+                        : null),
+                    runProbe('http://ip-api.com/json/?fields=status,countryCode,regionName,city,as,isp,query', true, (d) => d?.status === 'success' && d?.query
+                        ? { exitIp: String(d.query).trim(), exitRegion: [d.countryCode, d.city || d.regionName, d.isp].filter(Boolean).join(' · ') || '连通正常' }
+                        : null),
+                    runProbe('https://ipinfo.io/json', false, (d) => d?.ip
+                        ? { exitIp: String(d.ip).trim(), exitRegion: [d.country, d.city || d.region].filter(Boolean).join(' · ') || '连通正常' }
+                        : null),
+                ]);
+            }
+            catch (aggErr) {
+                const firstErr = Array.isArray(aggErr?.errors) && aggErr.errors[0] ? aggErr.errors[0].message : aggErr?.message;
+                throw new Error(firstErr || '所有出口探针均超时或不可达');
+            }
+            finally {
+                raceAbort.abort();
+            }
+            const exitRegion = `${winner.exitRegion} · 握手 ${tcp.latencyMs}ms`;
+            deps.proxyRepo.updateCheckResult(proxyId, {
+                probeOk: true,
+                exitIp: winner.exitIp,
+                exitRegion,
+                latencyMs: winner.latencyMs,
+                lastError: null,
+            });
+            return { ok: true, exitIp: winner.exitIp, exitRegion, latencyMs: winner.latencyMs, tcpLatencyMs: tcp.latencyMs, protocol: proxy.protocol };
+        }
+        catch (err) {
+            const errMsg = err?.message || '代理连通性测试失败';
+            deps.proxyRepo.updateCheckResult(proxyId, {
+                probeOk: false,
+                exitIp: null,
+                exitRegion: null,
+                latencyMs: null,
+                lastError: errMsg,
+            });
+            return reply.code(502).send({ ok: false, error: errMsg });
+        }
+        finally {
+            try { httpsAgent?.destroy(); } catch {}
+            if (httpAgent && httpAgent !== httpsAgent) {
+                try { httpAgent.destroy(); } catch {}
+            }
+        }
+    });
+    app.delete('/api/channels/:channelId/proxies/:proxyId', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const proxyId = String(req.params.proxyId);
+        let disabledAccountCount = 0;
+        for (const cid of CHANNEL_IDS) {
+            for (const acc of deps.accountRepo.listByChannel(cid)) {
+                if (acc.proxyId === proxyId) {
+                    deps.transport.agentFactory.evictAccount(acc.id);
+                    if (acc.proxyMode === 'bound') {
+                        deps.accountRepo.update(cid, acc.id, {
+                            enabled: false,
+                            lastError: '绑定的代理节点已被删除，已自动停用并保持 Fail-Closed 防止直连泄漏',
+                        });
+                        disabledAccountCount++;
+                    }
+                }
+            }
+        }
+        const deleted = deps.proxyRepo.delete(proxyId);
+        return { deleted, disabledAccountCount };
+    });
+    // In-memory read-only activity eligibility preview cache: channelId -> accountId -> activityId -> preview
+    const activityPreviewCache = new Map();
+    const PREVIEW_TTL_MS = 15 * 60_000;
+    const bjDayOf = (ms) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 10);
+    const getFreshPreviews = (channelId) => {
+        const raw = activityPreviewCache.get(channelId);
+        if (!raw)
+            return {};
+        const now = Date.now();
+        const today = bjDayOf(now);
+        const out = {};
+        let dirty = false;
+        for (const [accId, actMap] of Object.entries(raw)) {
+            const cleanAct = {};
+            for (const [actId, item] of Object.entries(actMap || {})) {
+                const ts = Number(item?.checkedAt || 0);
+                if (ts > 0 && now - ts <= PREVIEW_TTL_MS && bjDayOf(ts) === today) {
+                    cleanAct[actId] = item;
+                }
+                else {
+                    dirty = true;
+                }
+            }
+            if (Object.keys(cleanAct).length > 0)
+                out[accId] = cleanAct;
+        }
+        if (dirty)
+            activityPreviewCache.set(channelId, out);
+        return out;
+    };
+    const isPreviewAuthError = (mapOrMsg) => {
+        const re = /\b401\b|\b403\b|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|登录.*过期|未登录|已失效|重新登录/i;
+        if (typeof mapOrMsg === 'string')
+            return re.test(mapOrMsg);
+        if (mapOrMsg && typeof mapOrMsg === 'object') {
+            return Object.values(mapOrMsg).some((v) => v?.status === 'error' && re.test(`${v.label || ''} ${v.detail || ''}`));
+        }
+        return false;
+    };
+    // ── Channel-Exclusive Activities & Check-in ─────────────────────────
+    app.get('/api/channels/:channelId/activities', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const pod = deps.registry[channelId];
+        return {
+            channelId,
+            activities: pod.meta.activities,
+            recentLogs: deps.statsRepo.listActivityLogs(channelId, 50),
+            latestByAccount: deps.statsRepo.getLatestActivitiesByChannel(channelId),
+            previewsByAccount: getFreshPreviews(channelId),
+            supportsPreview: Boolean(pod.previewActivities),
+        };
+    });
+    app.post('/api/channels/:channelId/activities/preview', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const pod = deps.registry[channelId];
+        const body = req.body || {};
+        const targetAccountId = body.accountId ? String(body.accountId) : null;
+        const accounts = targetAccountId
+            ? [deps.accountRepo.getById(channelId, targetAccountId)].filter(Boolean)
+            : deps.accountRepo.listByChannel(channelId).filter((a) => a.enabled);
+        const existingCache = { ...getFreshPreviews(channelId) };
+        const updatedForRequest = {};
+        const tryRefreshForPreview = async (acc) => {
+            try {
+                return (await refreshAccountLocked(channelId, pod, acc, { requireEnabled: true }))?.account ?? null;
+            }
+            catch {
+                return null;
+            }
+        };
+        for (let acc of accounts) {
+            if (!acc)
+                continue;
+            if (!pod.previewActivities) {
+                updatedForRequest[acc.id] = {};
+                continue;
+            }
+            try {
+                let map = await pod.previewActivities(acc);
+                if (isPreviewAuthError(map)) {
+                    const refreshed = await tryRefreshForPreview(acc);
+                    if (refreshed) {
+                        acc = refreshed;
+                        map = await pod.previewActivities(acc);
+                    }
+                }
+                existingCache[acc.id] = map;
+                updatedForRequest[acc.id] = map;
+            }
+            catch (err) {
+                const msg = err?.message || String(err);
+                if (isPreviewAuthError(msg)) {
+                    const refreshed = await tryRefreshForPreview(acc);
+                    if (refreshed) {
+                        try {
+                            const map = await pod.previewActivities(refreshed);
+                            existingCache[acc.id] = map;
+                            updatedForRequest[acc.id] = map;
+                            continue;
+                        }
+                        catch {
+                            // fall through to error map
+                        }
+                    }
+                }
+                const errMap = {};
+                for (const act of pod.meta.activities) {
+                    if (act.category !== 'quota' && act.category !== 'maintenance') {
+                        errMap[act.id] = {
+                            activityId: act.id,
+                            status: 'error',
+                            label: '探测失败',
+                            detail: msg,
+                            checkedAt: Date.now(),
+                        };
+                    }
+                }
+                existingCache[acc.id] = errMap;
+                updatedForRequest[acc.id] = errMap;
+            }
+        }
+        const mergedCache = { ...getFreshPreviews(channelId), ...updatedForRequest };
+        activityPreviewCache.set(channelId, mergedCache);
+        return {
+            channelId,
+            supportsPreview: Boolean(pod.previewActivities),
+            probedAccounts: accounts.length,
+            previewsByAccount: mergedCache,
+            updatedPreviews: updatedForRequest,
+        };
+    });
+    app.post('/api/channels/:channelId/activities/:activityId/run', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const activityId = String(req.params.activityId);
+        const pod = deps.registry[channelId];
+        const actSpec = pod.meta.activities.find((a) => a.id === activityId);
+        if (!actSpec) {
+            return reply.code(400).send({ error: `专区 ${pod.meta.name} 不支持该活动动作: ${activityId}` });
+        }
+        const body = req.body || {};
+        const accountId = body.accountId ? String(body.accountId) : null;
+        const params = body.params && typeof body.params === 'object' ? body.params : {};
+        if (!accountId) {
+            const results = await deps.scheduler.runBatchActivity(channelId, activityId, params);
+            activityPreviewCache.delete(channelId);
+            return { channelId, activityId, batch: true, results };
+        }
+        let account = deps.accountRepo.getById(channelId, accountId);
+        if (!account)
+            return reply.code(404).send({ error: '账号不存在于当前专区' });
+        const proxy = account.proxyMode === 'bound' && account.proxyId ? deps.proxyRepo.getById(account.proxyId) : null;
+        const isAuthFailure = (msg) => /\b401\b|\b403\b|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
+        const isTransientCheckin = (msg) => {
+            const s = String(msg || '');
+            if (/\b9074\b/.test(s))
+                return false;
+            return /\b50[0234]\b|HTTP 5\d\d|请稍后重试|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed/i.test(s);
+        };
+        const tryRefreshSingle = async () => {
+            try {
+                const refreshedRes = await refreshAccountLocked(channelId, pod, account, { requireEnabled: true });
+                if (refreshedRes?.account) {
+                    account = refreshedRes.account;
+                    return true;
+                }
+            }
+            catch {
+                // ignore refresh failure
+            }
+            return false;
+        };
+        try {
+            let res;
+            try {
+                res = await pod.executeActivity(activityId, account, params);
+            }
+            catch (firstErr) {
+                const firstMsg = firstErr?.message || String(firstErr);
+                if (isAuthFailure(firstMsg) && (await tryRefreshSingle())) {
+                    res = await pod.executeActivity(activityId, account, params);
+                }
+                else if (activityId.includes('checkin') && isTransientCheckin(firstMsg)) {
+                    await new Promise((r) => setTimeout(r, process.env.VITEST || process.env.NODE_ENV === 'test' ? 30 : 1500));
+                    res = await pod.executeActivity(activityId, account, params);
+                }
+                else {
+                    throw firstErr;
+                }
+            }
+            if (!res.success && isAuthFailure(res.message) && (await tryRefreshSingle())) {
+                res = await pod.executeActivity(activityId, account, params);
+            }
+            else if (!res.success && activityId.includes('checkin') && isTransientCheckin(res.message)) {
+                await new Promise((r) => setTimeout(r, process.env.VITEST || process.env.NODE_ENV === 'test' ? 30 : 1500));
+                res = await pod.executeActivity(activityId, account, params);
+            }
+            if (res.quotaUpdate) {
+                const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : account.remainCredits;
+                const nextDetail = mergeQuotaDetail(account.quotaDetail, res.quotaUpdate);
+                deps.accountRepo.update(channelId, account.id, {
+                    remainCredits: nextRemain,
+                    nearestExpiryAt: res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : account.nearestExpiryAt,
+                    quotaDetail: nextDetail,
+                    lastError: res.success ? null : res.message,
+                });
+                deps.statsRepo?.recordCreditSnapshot?.({
+                    channelId,
+                    accountId: account.id,
+                    remainCredits: nextRemain,
+                    usedCredits: res.quotaUpdate.used ?? nextDetail?.used ?? null,
+                });
+            }
+            else if (res.success && account.lastError) {
+                deps.accountRepo.update(channelId, account.id, { lastError: null });
+            }
+            if (actSpec?.category === 'checkin' || activityId.includes('checkin')) {
+                deps.accountRepo.update(channelId, account.id, {
+                    checkinState: {
+                        ...account.checkinState,
+                        lastRunAt: Date.now(),
+                        lastSuccess: res.success,
+                        lastMessage: res.message,
+                    },
+                });
+            }
+            const cachedChannelPreviews = activityPreviewCache.get(channelId);
+            if (cachedChannelPreviews && cachedChannelPreviews[account.id]) {
+                delete cachedChannelPreviews[account.id];
+            }
+            let refreshedQuota = null;
+            const quotaStaleOrMissing = account.remainCredits === null || (account.nearestExpiryAt != null && account.nearestExpiryAt <= Date.now());
+            if (res.success && !res.quotaUpdate && actSpec?.category !== 'quota' && actSpec?.category !== 'maintenance' && (!res.alreadyCompleted || Boolean(res.rewardSummary) || quotaStaleOrMissing)) {
+                const quotaAct = pod.meta.activities.find((a) => a.category === 'quota');
+                if (quotaAct) {
+                    let qTimer = null;
+                    try {
+                        const freshAcc = deps.accountRepo.getById(channelId, account.id) || account;
+                        const qRes = await Promise.race([
+                            pod.executeActivity(quotaAct.id, freshAcc, {}),
+                            new Promise((_, rej) => {
+                                qTimer = setTimeout(() => rej(new Error('quota refresh timeout')), 12_000);
+                            }),
+                        ]);
+                        if (qRes?.quotaUpdate) {
+                            refreshedQuota = qRes.quotaUpdate;
+                            const nextRemain = qRes.quotaUpdate.remainCredits !== undefined ? qRes.quotaUpdate.remainCredits : freshAcc.remainCredits;
+                            const nextDetail = mergeQuotaDetail(freshAcc.quotaDetail, qRes.quotaUpdate);
+                            deps.accountRepo.update(channelId, freshAcc.id, {
+                                remainCredits: nextRemain,
+                                nearestExpiryAt: qRes.quotaUpdate.nearestExpiryAt !== undefined ? qRes.quotaUpdate.nearestExpiryAt : freshAcc.nearestExpiryAt,
+                                quotaDetail: nextDetail,
+                            });
+                            deps.statsRepo?.recordCreditSnapshot?.({
+                                channelId,
+                                accountId: freshAcc.id,
+                                remainCredits: nextRemain,
+                                usedCredits: qRes.quotaUpdate.used ?? nextDetail?.used ?? null,
+                            });
+                        }
+                    }
+                    catch {
+                        // best-effort inline quota refresh never breaks activity success
+                    }
+                    finally {
+                        if (qTimer)
+                            clearTimeout(qTimer);
+                    }
+                }
+            }
+            deps.statsRepo.recordActivity({
+                channelId,
+                accountId: account.id,
+                accountName: account.name,
+                proxyId: account.proxyId,
+                proxyUrl: proxy?.url ? redactProxyUrl(proxy.url) : null,
+                activityId,
+                activityName: actSpec?.name ?? activityId,
+                success: res.success,
+                alreadyCompleted: res.alreadyCompleted,
+                rewardSummary: res.rewardSummary ?? null,
+                message: res.message,
+                rawDetail: res.data ?? null,
+            });
+            return { channelId, activityId, accountId, result: res, quotaRefreshed: Boolean(refreshedQuota || res.quotaUpdate) };
+        }
+        catch (err) {
+            const message = err?.message || String(err);
+            deps.accountRepo.update(channelId, account.id, { lastError: message });
+            if (actSpec?.category === 'checkin' || activityId.includes('checkin')) {
+                deps.accountRepo.update(channelId, account.id, {
+                    checkinState: {
+                        ...account.checkinState,
+                        lastRunAt: Date.now(),
+                        lastSuccess: false,
+                        lastMessage: message,
+                    },
+                });
+            }
+            deps.statsRepo.recordActivity({
+                channelId,
+                accountId: account.id,
+                accountName: account.name,
+                proxyId: account.proxyId,
+                proxyUrl: proxy?.url ? redactProxyUrl(proxy.url) : null,
+                activityId,
+                activityName: actSpec?.name ?? activityId,
+                success: false,
+                message,
+            });
+            return reply.code(502).send({ channelId, activityId, accountId, result: { success: false, message } });
+        }
+    });
+    // ── Channel Models ──────────────────────────────────────────────────
+    app.get('/api/channels/:channelId/models', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        return { channelId, models: deps.modelRepo.listByChannel(channelId) };
+    });
+    app.post('/api/channels/:channelId/models', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const body = req.body || {};
+        const modelId = String(body.modelId || '').trim();
+        if (!modelId) {
+            return reply.code(400).send({ error: 'modelId 不能为空' });
+        }
+        const originalModelId = typeof body.originalModelId === 'string' && body.originalModelId.trim()
+            ? body.originalModelId.trim()
+            : undefined;
+        const prev = deps.modelRepo.getById(channelId, originalModelId || modelId);
+        const hasCaps = Boolean(body.capabilities && typeof body.capabilities === 'object');
+        try {
+            const model = deps.modelRepo.upsert(channelId, {
+                modelId,
+                upstreamId: body.upstreamId !== undefined && String(body.upstreamId).trim()
+                    ? String(body.upstreamId).trim()
+                    : prev?.upstreamId || modelId,
+                displayName: body.displayName !== undefined && String(body.displayName).trim()
+                    ? String(body.displayName).trim()
+                    : prev?.displayName || modelId,
+                aliases: Array.isArray(body.aliases)
+                    ? body.aliases.map((a) => String(a).trim()).filter(Boolean)
+                    : prev?.aliases || [],
+                enabled: typeof body.enabled === 'boolean' ? body.enabled : prev ? prev.enabled : true,
+                capabilities: hasCaps ? body.capabilities : {},
+            }, originalModelId, { replaceCapabilities: hasCaps });
+            return { model };
+        }
+        catch (err) {
+            return reply.code(err?.statusCode === 409 ? 409 : 400).send({ error: err?.message || '保存模型配置失败' });
+        }
+    });
+    const materializeCustomApiSeedModels = (account) => {
+        if (!account || account.channelId !== 'custom-api')
+            return 0;
+        const seeds = extractCustomApiSeedModels(account);
+        let added = 0;
+        for (const s of seeds) {
+            const prev = deps.modelRepo.getById('custom-api', s.modelId);
+            if (!prev) {
+                deps.modelRepo.upsert('custom-api', {
+                    modelId: s.modelId,
+                    upstreamId: s.upstreamId,
+                    displayName: s.displayName,
+                    aliases: [],
+                    enabled: true,
+                    capabilities: s.capabilities || { chat: true },
+                });
+                added++;
+            }
+        }
+        return added;
+    };
+    const triggerBestEffortCustomApiModelSync = (accountId) => {
+        if (process.env.VITEST || process.env.NODE_ENV === 'test')
+            return;
+        const timer = setTimeout(() => {
+            void syncChannelRemoteModels('custom-api', accountId).catch(() => {});
+        }, 350);
+        timer.unref?.();
+    };
+    deps.loginManager.onAccountCreated = (cid, aid) => {
+        triggerBestEffortQuotaProbe(cid, aid);
+    };
+    app.post('/api/channels/:channelId/models/sync', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const body = req.body || {};
+        const requestedAccountId = body.accountId ? String(body.accountId) : undefined;
+        try {
+            return await syncChannelRemoteModels(channelId, requestedAccountId);
+        }
+        catch (err) {
+            const msg = err?.message || '同步远端模型目录失败';
+            const isUserErr = msg.includes('暂不支持') || msg.includes('添加至少一个账号');
+            return reply.code(isUserErr ? 400 : 502).send({ error: msg });
+        }
+    });
+    app.post('/api/channels/:channelId/models/batch-toggle', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const body = req.body || {};
+        if (typeof body.enabled !== 'boolean') {
+            return reply.code(400).send({ error: '批量切换模型状态必须明确传入 boolean 类型的 enabled 参数' });
+        }
+        const enabled = body.enabled;
+        const filterIds = Array.isArray(body.modelIds)
+            ? new Set(body.modelIds.map((x) => String(x)))
+            : null;
+        const models = deps.modelRepo.listByChannel(channelId);
+        let affected = 0;
+        for (const m of models) {
+            if (filterIds && !filterIds.has(m.modelId))
+                continue;
+            if (m.enabled !== enabled) {
+                deps.modelRepo.upsert(channelId, {
+                    modelId: m.modelId,
+                    upstreamId: m.upstreamId,
+                    displayName: m.displayName,
+                    aliases: m.aliases,
+                    enabled,
+                    capabilities: m.capabilities,
+                });
+                affected++;
+            }
+        }
+        return { ok: true, channelId, enabled, affected, models: deps.modelRepo.listByChannel(channelId) };
+    });
+    app.post('/api/models/sync-all', async () => {
+        const results = [];
+        for (const cid of CHANNEL_IDS) {
+            const pod = deps.registry[cid];
+            if (!pod.syncModels) {
+                results.push({
+                    channelId: cid,
+                    channelName: pod.meta.name,
+                    ok: true,
+                    skipped: true,
+                    fetchedCount: 0,
+                    addedCount: 0,
+                    updatedCount: 0,
+                    error: '无远端目录接口',
+                });
+                continue;
+            }
+            const accounts = deps.accountRepo.listByChannel(cid);
+            if (accounts.length === 0) {
+                results.push({
+                    channelId: cid,
+                    channelName: pod.meta.name,
+                    ok: true,
+                    skipped: true,
+                    fetchedCount: 0,
+                    addedCount: 0,
+                    updatedCount: 0,
+                    error: '暂无账号',
+                });
+                continue;
+            }
+            try {
+                const r = await syncChannelRemoteModels(cid);
+                results.push({
+                    channelId: cid,
+                    channelName: pod.meta.name,
+                    ok: true,
+                    fetchedCount: r.fetchedCount,
+                    addedCount: r.addedCount,
+                    updatedCount: r.updatedCount,
+                    accountName: r.accountName,
+                });
+            }
+            catch (err) {
+                results.push({
+                    channelId: cid,
+                    channelName: pod.meta.name,
+                    ok: false,
+                    fetchedCount: 0,
+                    addedCount: 0,
+                    updatedCount: 0,
+                    error: err?.message || '同步失败',
+                });
+            }
+        }
+        const totalFetched = results.reduce((s, r) => s + r.fetchedCount, 0);
+        const totalAdded = results.reduce((s, r) => s + r.addedCount, 0);
+        const totalUpdated = results.reduce((s, r) => s + r.updatedCount, 0);
+        return { results, totalFetched, totalAdded, totalUpdated };
+    });
+    app.delete('/api/channels/:channelId/models/*', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        let modelId = '';
+        try {
+            modelId = decodeURIComponent(String(req.params['*'] || '')).trim();
+        }
+        catch {
+            return reply.code(400).send({ error: '无效的模型 ID 编码' });
+        }
+        if (!modelId) {
+            return reply.code(400).send({ error: '模型 ID 不能为空' });
+        }
+        return { deleted: deps.modelRepo.delete(channelId, modelId) };
+    });
+    // ── ZCode Shared Aliyun Captcha Token Pool ──────────────────────────
+    app.get('/api/zcode/captcha', async (req) => {
+        const q = req.query || {};
+        const region = q.region === 'cn' || q.region === 'intl' ? q.region : undefined;
+        return zcodeCaptchaPool.getStats(region);
+    });
+    app.post('/api/zcode/captcha', async (req, reply) => {
+        const body = req.body || {};
+        const topBucket = body.bucket === 'cn' || body.bucket === 'intl' ? body.bucket : undefined;
+        const list = Array.isArray(body.tokens)
+            ? body.tokens.map((t) => ({
+                param: String(t?.param || ''),
+                region: t?.region ? String(t.region) : undefined,
+                bucket: t?.bucket === 'cn' || t?.bucket === 'intl' ? t.bucket : topBucket,
+            }))
+            : body.param
+                ? [{ param: String(body.param), region: body.region ? String(body.region) : undefined, bucket: topBucket }]
+                : [];
+        if (list.length === 0) {
+            return reply.code(400).send({ error: '缺少验证码参数 param 或 tokens[]' });
+        }
+        const accepted = zcodeCaptchaPool.push(list);
+        return { accepted, ...zcodeCaptchaPool.getStats(topBucket) };
+    });
+    // ── Channel-Isolated Reports & Live Audit Logs ──────────────────────
+    app.get('/api/channels/:channelId/reports', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        return deps.statsRepo.getChannelReport(channelId);
+    });
+    app.get('/api/channels/:channelId/logs', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const q = req.query || {};
+        const limit = Number(q.limit || 100);
+        const offset = Number(q.offset || 0);
+        const reqRes = deps.statsRepo.queryRequestLogs({
+            channelId,
+            statusGroup: q.statusGroup || q.status,
+            onlyErrors: q.onlyErrors === 'true' || q.onlyErrors === '1',
+            onlyFailover: q.onlyFailover === 'true' || q.onlyFailover === '1',
+            isTest: q.isTest,
+            model: q.model,
+            accountId: q.accountId,
+            apiKeyId: q.apiKeyId,
+            q: q.q,
+            limit,
+            offset,
+        });
+        const actRes = deps.statsRepo.queryActivityLogs({
+            channelId,
+            success: q.success,
+            accountId: q.accountId,
+            activityId: q.activityId,
+            q: q.q,
+            limit,
+            offset,
+        });
+        return {
+            channelId,
+            requestLogs: reqRes.items,
+            requestTotal: reqRes.total,
+            activityLogs: actRes.items,
+            activityTotal: actRes.total,
+            limit: reqRes.limit,
+            offset: reqRes.offset,
+        };
+    });
+    app.delete('/api/channels/:channelId/logs', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const q = req.query || {};
+        const type = q.type === 'requests' || q.type === 'activities' ? q.type : 'all';
+        let olderThanDays;
+        if (q.olderThanDays != null && String(q.olderThanDays).trim() !== '') {
+            const parsedDays = Number(q.olderThanDays);
+            if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
+                return reply.code(400).send({ error: 'olderThanDays 必须为正数' });
+            }
+            olderThanDays = parsedDays;
+        }
+        const res = deps.statsRepo.clearLogs({ channelId, type, olderThanDays });
+        return { ok: true, channelId, ...res };
+    });
+}
+//# sourceMappingURL=admin-channels.js.map

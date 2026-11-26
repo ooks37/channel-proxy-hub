@@ -1,0 +1,342 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import dns from 'node:dns';
+import net from 'node:net';
+try {
+    dns.setDefaultResultOrder('ipv4first');
+    if (typeof net.setDefaultAutoSelectFamily === 'function') {
+        net.setDefaultAutoSelectFamily(false);
+    }
+}
+catch {
+    // ignore
+}
+import { fileURLToPath } from 'node:url';
+import Fastify from 'fastify';
+import cors from '@fastify/cors';
+import fastifyStatic from '@fastify/static';
+import { CHANNEL_IDS } from './types/channel.js';
+import { createDatabase } from './db/index.js';
+import { AccountRepo } from './db/repos/account-repo.js';
+import { ProxyRepo } from './db/repos/proxy-repo.js';
+import { ModelRepo } from './db/repos/model-repo.js';
+import { ConfigRepo } from './db/repos/config-repo.js';
+import { RouterRepo } from './db/repos/router-repo.js';
+import { StatsRepo } from './db/repos/stats-repo.js';
+import { ApiKeyRepo, GlobalSettingsRepo } from './db/repos/api-key-repo.js';
+import { CooldownRepo } from './db/repos/cooldown-repo.js';
+import { AccountTransport } from './core/egress/account-transport.js';
+import { GlobalSmartRouter } from './core/router/global-smart-router.js';
+import { SingleFlightRefreshMutex } from './core/router/single-flight-refresh.js';
+import { AccountLimiter } from './core/router/account-limiter.js';
+import { PromptSanitizer } from './core/disguise/prompt-sanitizer.js';
+import { GatewayResponseCache } from './core/cache/response-cache.js';
+import { ChannelScheduler } from './core/scheduler/channel-scheduler.js';
+import { RemoteLoginManager } from './core/auth/remote-login-manager.js';
+import { initAdminAuthSalt, registerAdminAuthRoutes, verifyAdminRequest } from './core/auth/admin-auth.js';
+import { createChannelRegistry } from './channels/registry.js';
+import { registerAdminChannelRoutes } from './routes/admin-channels.js';
+import { registerAdminGlobalRouterRoutes } from './routes/admin-global-router.js';
+import { registerAdminGlobalResourceRoutes } from './routes/admin-global-resources.js';
+import { registerProxyGatewayRoutes } from './routes/proxy-gateway.js';
+import { registerMetricsRoutes } from './routes/metrics.js';
+import { WebhookNotifier } from './core/alerts/webhook-notifier.js';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export async function buildApp(options = {}) {
+    const dbPath = options.dbPath ?? process.env.DB_PATH ?? path.resolve(process.cwd(), 'data', 'hub.db');
+    const db = createDatabase(dbPath);
+    initAdminAuthSalt(db);
+    const accountRepo = new AccountRepo(db);
+    accountRepo.backfillMissingFingerprints();
+    const proxyRepo = new ProxyRepo(db);
+    const modelRepo = new ModelRepo(db);
+    const configRepo = new ConfigRepo(db);
+    const routerRepo = new RouterRepo(db);
+    const statsRepo = new StatsRepo(db);
+    const apiKeyRepo = new ApiKeyRepo(db);
+    const globalSettingsRepo = new GlobalSettingsRepo(db);
+    const cooldownRepo = new CooldownRepo(db);
+    const promptSanitizer = new PromptSanitizer(db);
+    const responseCache = new GatewayResponseCache();
+    const accountLimiter = new AccountLimiter(db, (cid, accountId, reason) => {
+        accountRepo.update(cid, accountId, {
+            enabled: false,
+            lastError: `触发声明式限额自动停用: ${reason}`,
+        });
+    });
+    apiKeyRepo.ensureDefaultKey();
+    const transport = options.transportOverride ??
+        new AccountTransport({
+            resolveProxy: (acc) => acc.proxyMode === 'bound' && acc.proxyId
+                ? proxyRepo.getById(acc.proxyId)
+                : null,
+        });
+    const registry = createChannelRegistry(transport);
+    // Seed default channel models and configs once per channel (strictly isolated; never resurrect intentionally deleted models/routes)
+    const hasMetaSentinel = (key) => Boolean(db.prepare('SELECT value FROM app_meta WHERE key = ?').get(key));
+    const setMetaSentinel = (key) => db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run(key, String(Date.now()));
+    for (const cid of CHANNEL_IDS) {
+        const pod = registry[cid];
+        configRepo.getOrCreate(cid, {
+            checkinCron: pod.meta.defaultCheckinCron,
+            claimCron: pod.meta.defaultClaimCron,
+            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+        });
+        const modelSeedKey = `initial_models_seeded_${cid}`;
+        if (!hasMetaSentinel(modelSeedKey)) {
+            if (modelRepo.listByChannel(cid).length === 0) {
+                for (const m of pod.meta.defaultModels) {
+                    modelRepo.upsert(cid, {
+                        modelId: m.modelId,
+                        upstreamId: m.upstreamId,
+                        displayName: m.displayName,
+                        aliases: m.aliases,
+                        enabled: true,
+                        capabilities: m.capabilities ?? { chat: true },
+                    });
+                }
+            }
+            setMetaSentinel(modelSeedKey);
+        }
+    }
+    // Seed a starter DeepSeek V4.1 Flash cross-channel route once on initial install
+    if (!hasMetaSentinel('initial_global_route_seeded')) {
+        if (routerRepo.listAll().length === 0) {
+            routerRepo.upsert({
+                unifiedModel: 'deepseek-v4.1-flash',
+                displayName: 'DeepSeek V4.1 Flash（跨渠道优先路由示例）',
+                aliases: ['deepseek-flash', 'deepseek-v4-flash'],
+                strategy: 'channel-then-expiry',
+                stickyTtlSec: 1800,
+                queueTimeoutMs: 3000,
+                enabled: true,
+                targets: [
+                    { channelId: 'raccoon', upstreamModel: 'sn-deepseek-v4-1-flash-1017', priority: 1, enabled: true },
+                    { channelId: 'workbuddy-cn', upstreamModel: 'deepseek-v4.1-flash', priority: 2, enabled: true },
+                    { channelId: 'workbuddy-intl', upstreamModel: 'deepseek-v4.1-flash', priority: 3, enabled: true },
+                    { channelId: 'modelscope-cn', upstreamModel: 'deepseek-ai/DeepSeek-V3.2', priority: 4, enabled: true },
+                ],
+            });
+        }
+        setMetaSentinel('initial_global_route_seeded');
+    }
+    const router = new GlobalSmartRouter({
+        findRoute: (model) => routerRepo.findByModelOrAlias(model),
+        listChannelAccounts: (cid) => accountRepo.listByChannel(cid),
+        getChannelConfig: (cid) => configRepo.getOrCreate(cid),
+        onCooldownAccount: (cid, accountId, cooldownUntil) => {
+            accountRepo.update(cid, accountId, { cooldownUntil });
+        },
+        getGlobalSettings: () => globalSettingsRepo.get(),
+        cooldownRepo,
+        accountLimiter,
+    });
+    const refreshMutex = new SingleFlightRefreshMutex();
+    const notifier = new WebhookNotifier({ getSettings: () => globalSettingsRepo.get() });
+    const scheduler = new ChannelScheduler(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier);
+    const loginManager = new RemoteLoginManager(transport, accountRepo, proxyRepo);
+    const app = Fastify({
+        logger: false,
+        trustProxy: ['127.0.0.1', '::1', '::ffff:127.0.0.1'],
+        bodyLimit: 20 * 1024 * 1024,
+        keepAliveTimeout: 65_000,
+    });
+    const explicitCorsOrigins = new Set(String(process.env.ADMIN_CORS_ORIGINS || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean));
+    const isAllowedAdminOrigin = (req, origin) => {
+        const clean = typeof origin === 'string' ? origin.trim() : '';
+        if (!clean)
+            return false;
+        if (explicitCorsOrigins.has(clean))
+            return true;
+        try {
+            const parsed = new URL(clean);
+            const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+            const reqHostname = reqHost.replace(/:\d+$/, '');
+            const isLocalServer = reqHostname === 'localhost' || reqHostname === '127.0.0.1';
+            return Boolean((reqHost && parsed.host.toLowerCase() === reqHost) ||
+                (isLocalServer && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')));
+        }
+        catch {
+            return false;
+        }
+    };
+    await app.register(cors, {
+        delegator: (req, callback) => {
+            const urlPath = (req.url || '').split('?')[0];
+            const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+            if (!urlPath.startsWith('/api/')) {
+                callback(null, { origin: true, credentials: false });
+                return;
+            }
+            if (!origin) {
+                callback(null, { origin: false, credentials: true });
+                return;
+            }
+            const allowed = isAllowedAdminOrigin(req, origin);
+            callback(null, { origin: allowed, credentials: allowed });
+        },
+    });
+    app.get('/health', async () => ({
+        ok: true,
+        service: 'channel-proxy-hub',
+        channels: CHANNEL_IDS.length,
+        uptimeSec: Math.round(process.uptime()),
+    }));
+    app.addHook('onSend', async (req, reply, payload) => {
+        reply.header('X-Content-Type-Options', 'nosniff');
+        reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+        const pathname = (req.url || '').split('?')[0];
+        if (pathname.startsWith('/api/')) {
+            reply.header('Cache-Control', 'no-store, private');
+            reply.header('Pragma', 'no-cache');
+        }
+        else if (!pathname.startsWith('/v1/') && !/^\/[^/]+\/v1(?:\/|$)/.test(pathname)) {
+            reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
+        }
+        return payload;
+    });
+    registerAdminAuthRoutes(app);
+    // Protect ALL /api/* admin endpoints via strict allowlist when admin password is enabled
+    const PUBLIC_ADMIN_PATHS = new Set(['/api/auth/status', '/api/auth/login', '/api/auth/logout']);
+    app.addHook('onRequest', async (req, reply) => {
+        const pathname = (req.url || '').split('?')[0];
+        if (pathname.startsWith('/api/') && !PUBLIC_ADMIN_PATHS.has(pathname)) {
+            if (!verifyAdminRequest(req)) {
+                return reply.code(401).send({ error: '请先登录管理后台' });
+            }
+        }
+    });
+    registerAdminGlobalResourceRoutes(app, {
+        db,
+        dbPath,
+        notifier,
+        registry,
+        accountRepo,
+        proxyRepo,
+        modelRepo,
+        configRepo,
+        routerRepo,
+        statsRepo,
+        apiKeyRepo,
+        globalSettingsRepo,
+        transport,
+        router,
+        promptSanitizer,
+        accountLimiter,
+        cooldownRepo,
+        scheduler,
+        responseCache,
+    });
+    registerAdminChannelRoutes(app, {
+        registry,
+        accountRepo,
+        routerRepo,
+        proxyRepo,
+        modelRepo,
+        configRepo,
+        statsRepo,
+        transport,
+        scheduler,
+        loginManager,
+        router,
+        cooldownRepo,
+        accountLimiter,
+        refreshMutex,
+        isAllowedAdminOrigin,
+    });
+    registerAdminGlobalRouterRoutes(app, {
+        routerRepo,
+        accountRepo,
+        modelRepo,
+        registry,
+        router,
+        cooldownRepo,
+        transport,
+        configRepo,
+    });
+    registerMetricsRoutes(app, {
+        dbPath,
+        router,
+        accountRepo,
+        proxyRepo,
+        statsRepo,
+        cooldownRepo,
+        responseCache,
+    });
+    registerProxyGatewayRoutes(app, {
+        notifier,
+        registry,
+        accountRepo,
+        proxyRepo,
+        modelRepo,
+        configRepo,
+        routerRepo,
+        statsRepo,
+        apiKeyRepo,
+        globalSettingsRepo,
+        transport,
+        router,
+        refreshMutex,
+        promptSanitizer,
+        accountLimiter,
+        responseCache,
+        isAllowedAdminOrigin,
+    });
+    // Serve built Vue 3 console if present
+    const webDistCandidates = [
+        path.resolve(__dirname, '..', 'dist', 'web'),
+        path.resolve(process.cwd(), 'dist', 'web'),
+    ];
+    const webDistDir = webDistCandidates.find((d) => fs.existsSync(path.join(d, 'index.html')));
+    const FAVICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#1d4ed8"/><stop offset="100%" stop-color="#0284c7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#g)"/><text x="32" y="42" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="28" fill="#fff">CP</text></svg>';
+    app.get('/favicon.svg', async (_req, reply) => reply
+        .header('Content-Type', 'image/svg+xml; charset=utf-8')
+        .header('Cache-Control', 'public, max-age=604800')
+        .send(FAVICON_SVG));
+    app.get('/favicon.ico', async (_req, reply) => reply
+        .header('Content-Type', 'image/svg+xml; charset=utf-8')
+        .header('Cache-Control', 'public, max-age=604800')
+        .send(FAVICON_SVG));
+    app.get('/apple-touch-icon.png', async (_req, reply) => reply.code(204).send());
+    app.get('/apple-touch-icon-precomposed.png', async (_req, reply) => reply.code(204).send());
+    if (webDistDir) {
+        await app.register(fastifyStatic, {
+            root: webDistDir,
+            prefix: '/',
+            wildcard: false,
+            cacheControl: false,
+            setHeaders: (res, filePath) => {
+                if (filePath.includes('/assets/')) {
+                    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                }
+                else if (filePath.endsWith('index.html')) {
+                    res.setHeader('Cache-Control', 'no-cache');
+                }
+            },
+        });
+        app.setNotFoundHandler(async (req, reply) => {
+            const urlPath = (req.url || '').split('?')[0];
+            if ((req.method !== 'GET' && req.method !== 'HEAD') ||
+                urlPath.startsWith('/api/') ||
+                urlPath.startsWith('/v1/') ||
+                /^\/[^/]+\/v1(?:\/|$)/.test(urlPath)) {
+                return reply.code(404).send({ error: 'Not Found' });
+            }
+            return reply.header('Cache-Control', 'no-cache').sendFile('index.html');
+        });
+    }
+    if (!options.disableScheduler) {
+        scheduler.startAll();
+    }
+    app.addHook('onClose', async () => {
+        scheduler.stopAll();
+        await loginManager.shutdown();
+        transport.agentFactory?.evictAll?.();
+        db.close();
+    });
+    return app;
+}
+//# sourceMappingURL=app.js.map

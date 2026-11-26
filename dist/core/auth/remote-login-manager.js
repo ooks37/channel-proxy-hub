@@ -1,0 +1,2133 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { randomDesktopDeviceName, randomDesktopModel, randomDigits, } from '../disguise/fingerprint-store.js';
+import { decodeWorkBuddyJwtMeta, WB_CN_CHAT_ORIGIN, WB_CN_CHAT_UA, WB_CN_IDE_VERSION, WB_INTL_CONFIG_UA, WB_INTL_IDE_VERSION, WB_INTL_ORIGIN, } from '../../channels/workbuddy-shared/disguise.js';
+import { decodeJwtUserId, resolveZCodeCodingKey, ZCODE_APP_VERSION, ZCODE_REGIONS, } from '../../channels/zcode-shared/disguise.js';
+import { decodeRaccoonJwtClaims, encryptRaccoonPhone, maskRaccoonPhone, normalizeRaccoonNationCode, normalizeRaccoonPhone, RACCOON_CAPTCHA_DEFAULT, RACCOON_CLIENT_VERSION, RACCOON_DESKTOP_UA, RACCOON_ORIGIN, RACCOON_PLATFORM, stripBearerPrefix, } from '../../channels/raccoon/index.js';
+import { buildTraeDeviceProof, parseTraeExchangeResult, TRAE_CLIENT_UA, TRAE_DEVICE_BRAND, TRAE_DEVICE_NAME, TRAE_IDE_VERSION, TRAE_OS_VERSION, TRAE_PLUGIN_VERSION, TRAE_SOLO_CLIENT_ID, } from '../../channels/trae/index.js';
+import { extractModelScopeIdentity, isModelScopeEnvelopeFailed, MODELSCOPE_SITES, MODELSCOPE_WEB_UA, probeModelScopeSdkToken, } from '../../channels/modelscope-shared/core.js';
+import { AUTOCLAW_CALLBACK_PORTS, buildAutoClawSignedHeaders, decodeAutoClawJwt, describeAutoClawUpstreamCode, fetchAutoClawUserProfile, generateAutoClawDeviceId, getAutoClawRegionConfig, maskPhoneShort, normalizeAutoClawPhone, stripAutoClawBearer, } from '../../channels/autoclaw-shared/core.js';
+import { RemoteBrowserManager, } from './remote-browser-session.js';
+function buildWorkBuddyLoginHeaders(channelId, domain, accessToken) {
+    const base = {
+        Accept: 'application/json',
+        'User-Agent': channelId === 'workbuddy-intl' ? WB_INTL_CONFIG_UA : WB_CN_CHAT_UA,
+        'X-Product': 'SaaS',
+        'X-Product-Version': channelId === 'workbuddy-intl' ? WB_INTL_IDE_VERSION : WB_CN_IDE_VERSION,
+        'X-Domain': domain,
+    };
+    if (accessToken) {
+        return {
+            ...base,
+            Authorization: `Bearer ${accessToken}`,
+        };
+    }
+    return {
+        ...base,
+        'Content-Type': 'application/json',
+        'X-No-Authorization': 'true',
+        'X-No-User-Id': 'true',
+        'X-No-Enterprise-Id': 'true',
+        'X-No-Department-Info': 'true',
+    };
+}
+function formatExitLabel(proxyMode, proxy) {
+    if (proxyMode === 'bound' && proxy) {
+        return `[${proxy.protocol}] ${proxy.label} (${proxy.exitIp || proxy.host})`;
+    }
+    return '服务器直连 (Direct)';
+}
+const TRAE_CN_DEFAULT_ORIGINS = [
+    'https://api.trae.cn',
+    'https://api.trae.com.cn',
+    'https://www.trae.cn',
+];
+function isAllowedTraeLoginHost(rawHost) {
+    try {
+        const normalized = /^https?:\/\//i.test(rawHost) ? rawHost : `https://${rawHost}`;
+        const u = new URL(normalized);
+        if (u.protocol !== 'https:')
+            return false;
+        const host = u.hostname.toLowerCase();
+        return (host === 'trae.cn' ||
+            host.endsWith('.trae.cn') ||
+            host === 'trae.com.cn' ||
+            host.endsWith('.trae.com.cn') ||
+            host === 'trae.ai' ||
+            host.endsWith('.trae.ai'));
+    }
+    catch {
+        return false;
+    }
+}
+function normalizeTraeHost(rawHost) {
+    const s = rawHost.trim().replace(/\/+$/, '');
+    return /^https?:\/\//i.test(s) ? s : `https://${s}`;
+}
+export function resolveTraeApiHost(rawHost) {
+    if (rawHost && isAllowedTraeLoginHost(rawHost)) {
+        const norm = normalizeTraeHost(rawHost);
+        try {
+            const u = new URL(norm);
+            if (u.hostname.toLowerCase().startsWith('www.')) {
+                return `${u.protocol}//api.${u.hostname.slice(4)}`.replace(/\/+$/, '');
+            }
+            return `${u.protocol}//${u.host}`.replace(/\/+$/, '');
+        }
+        catch {
+            // fall through
+        }
+    }
+    return 'https://api.trae.cn';
+}
+export function isTraeCallbackUrl(u) {
+    if (!/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/authorize/i.test(u))
+        return false;
+    return /[?&](authCodeInfo|auth_code_info|AuthCodeInfo|authCode|auth_code|AuthCode|authorization_code|code|refreshToken|refresh_token|RefreshToken|accessToken|access_token|isRedirect|error|error_code|errorCode|errorMsg)=/i.test(u);
+}
+export function buildTraeExchangeCandidateUrls(loginHost) {
+    const apiHost = resolveTraeApiHost(loginHost);
+    const origins = [apiHost, 'https://api.trae.cn', 'https://api.trae.com.cn', ...TRAE_CN_DEFAULT_ORIGINS];
+    const seen = new Set();
+    const cleanOrigins = [];
+    for (const o of origins) {
+        const clean = o.replace(/\/+$/, '');
+        try {
+            if (new URL(clean).hostname.toLowerCase().startsWith('www.'))
+                continue;
+        }
+        catch {
+            continue;
+        }
+        if (!seen.has(clean)) {
+            seen.add(clean);
+            cleanOrigins.push(clean);
+        }
+    }
+    const urls = [];
+    for (const clean of cleanOrigins) {
+        urls.push(`${clean}/trae/api/v3/oauth/ExchangeToken`);
+    }
+    for (const clean of cleanOrigins) {
+        urls.push(`${clean}/cloudide/api/v3/trae/oauth/ExchangeToken`);
+    }
+    return urls;
+}
+function generatePkcePair() {
+    const verifier = crypto.randomBytes(48).toString('base64url');
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    return { verifier, challenge };
+}
+function generateEcP256KeyPair() {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', {
+        namedCurve: 'prime256v1',
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    return { publicPem: publicKey, privatePem: privateKey };
+}
+function goQueryEscape(v) {
+    return encodeURIComponent(v)
+        .replace(/%20/g, '+')
+        .replace(/\*/g, '%2A');
+}
+function applyZCodeInterstitial(region, authorizeUrl) {
+    const zcodeOrigin = ZCODE_REGIONS[region].zcodeOrigin;
+    const interstitial = `${zcodeOrigin}/app/oauth/login?redirect=${encodeURIComponent('zcode://oauth/callback')}&app_version=${ZCODE_APP_VERSION}`;
+    const paramName = region === 'cn' ? 'redirect' : 'redirect_uri';
+    try {
+        const u = new URL(authorizeUrl);
+        u.searchParams.delete(paramName);
+        u.searchParams.set(paramName, interstitial);
+        return u.toString();
+    }
+    catch {
+        const sep = authorizeUrl.includes('?') ? '&' : '?';
+        return `${authorizeUrl}${sep}${paramName}=${encodeURIComponent(interstitial)}`;
+    }
+}
+function extractTraeHostFromGuidance(data) {
+    const layers = [
+        data,
+        data?.Result,
+        data?.result,
+        data?.data,
+        data?.data?.Result,
+        data?.data?.result,
+    ];
+    for (const layer of layers) {
+        if (!layer || typeof layer !== 'object')
+            continue;
+        for (const k of ['LoginHost', 'loginHost', 'LoginURL', 'loginUrl', 'login_url']) {
+            const v = layer[k];
+            if (typeof v === 'string' && v.trim() && isAllowedTraeLoginHost(v.trim())) {
+                return normalizeTraeHost(v.trim());
+            }
+        }
+    }
+    return null;
+}
+function findAuthCodeInObject(obj) {
+    if (!obj || typeof obj !== 'object')
+        return '';
+    const rec = obj;
+    for (const k of ['authCode', 'auth_code', 'AuthCode', 'AuthCodeToken', 'code', 'Code']) {
+        if (typeof rec[k] === 'string' && String(rec[k]).trim()) {
+            return String(rec[k]).trim();
+        }
+    }
+    for (const v of Object.values(rec)) {
+        if (v && typeof v === 'object') {
+            const nested = findAuthCodeInObject(v);
+            if (nested)
+                return nested;
+        }
+    }
+    return '';
+}
+function maskTokenShort(tok) {
+    return tok.length <= 10 ? '****' : `${tok.slice(0, 6)}...${tok.slice(-4)}`;
+}
+function parseWorkBuddyTime(raw) {
+    if (raw === null || raw === undefined || raw === '')
+        return undefined;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        return raw < 1e12 ? Math.trunc(raw * 1000) : Math.trunc(raw);
+    }
+    const s = String(raw).trim();
+    if (!s)
+        return undefined;
+    if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        if (Number.isFinite(n) && n > 0)
+            return n < 1e12 ? Math.trunc(n * 1000) : Math.trunc(n);
+        return undefined;
+    }
+    const ms = Date.parse(s);
+    return Number.isNaN(ms) || ms <= 0 ? undefined : ms;
+}
+export class RemoteLoginManager {
+    transport;
+    accountRepo;
+    proxyRepo;
+    sessions = new Map();
+    browserManager = new RemoteBrowserManager();
+    onAccountCreated;
+    raccoonCaptchaCache = null;
+    cleanupOrphanBrowserDirs(maxAgeMs = 15 * 60_000) {
+        if (process.env.VITEST || process.env.NODE_ENV === 'test')
+            return 0;
+        let removed = 0;
+        try {
+            const tmp = os.tmpdir();
+            const now = Date.now();
+            for (const name of fs.readdirSync(tmp)) {
+                if (!name.startsWith('cph-login-'))
+                    continue;
+                const full = path.join(tmp, name);
+                try {
+                    const st = fs.statSync(full);
+                    if (st.isDirectory() && now - st.mtimeMs > maxAgeMs) {
+                        fs.rmSync(full, { recursive: true, force: true });
+                        removed++;
+                    }
+                }
+                catch {
+                    // ignore locked or concurrent dir
+                }
+            }
+        }
+        catch {
+            // ignore readdir failure
+        }
+        return removed;
+    }
+    constructor(transport, accountRepo, proxyRepo) {
+        queueMicrotask(() => { this.cleanupOrphanBrowserDirs(); });
+        this.transport = transport;
+        this.accountRepo = accountRepo;
+        this.proxyRepo = proxyRepo;
+    }
+    pruneOldSessions() {
+        const now = Date.now();
+        const cutoff = now - 30 * 60_000;
+        for (const [id, s] of this.sessions.entries()) {
+            if (s.status === 'pending' && s.expiresAt && now > s.expiresAt) {
+                this.stopTimer(s);
+                s.status = 'failed';
+                s.error = '远程登录已超时，请重新发起';
+                s._internal = undefined;
+                void this.browserManager.close(id, '登录会话超时自动回收');
+            }
+            if (s.status !== 'pending' && s.createdAt < cutoff) {
+                this.sessions.delete(id);
+            }
+        }
+    }
+    resolveProxyStrict(_channelId, proxyMode, proxyId) {
+        if (proxyMode === 'direct')
+            return null;
+        if (!proxyId) {
+            throw new Error('已选择代理模式，请先在登录弹窗中指定一个代理节点（禁止裸连）');
+        }
+        const px = this.proxyRepo.getById(proxyId);
+        if (!px) {
+            throw new Error(`全局代理池中找不到指定的代理节点 (${proxyId})，已阻断远程登录`);
+        }
+        return px;
+    }
+    publicSession(s) {
+        const { _internal: _ignored, ...pub } = s;
+        const browser = this.browserManager.get(s.loginId);
+        return {
+            ...pub,
+            cloudBrowserActive: Boolean(browser && !browser.isClosed),
+            cloudBrowserAvailable: this.browserManager.isAvailable(),
+        };
+    }
+    getStatus(loginId) {
+        this.pruneOldSessions();
+        const s = this.sessions.get(loginId);
+        if (!s)
+            return null;
+        if (s.status === 'pending' && Date.now() > s.expiresAt) {
+            this.stopTimer(s);
+            s.status = 'failed';
+            s.error = '远程登录已超时，请重新发起';
+            s._internal = undefined;
+            void this.browserManager.close(loginId, '登录会话超时');
+        }
+        return this.publicSession(s);
+    }
+    cancel(loginId) {
+        const s = this.sessions.get(loginId);
+        if (!s)
+            return false;
+        this.stopTimer(s);
+        if (s.status === 'pending') {
+            s.status = 'canceled';
+        }
+        s._internal = undefined;
+        void this.browserManager.close(loginId, '用户已取消登录');
+        return true;
+    }
+    async openCloudBrowser(channelId, loginId) {
+        const session = this.sessions.get(loginId);
+        if (!session || session.channelId !== channelId) {
+            throw new Error('找不到对应的远程登录会话（可能已过期或取消）');
+        }
+        if (session.status !== 'pending') {
+            throw new Error(`当前登录会话状态为 ${session.status}，无法启动云端浏览器`);
+        }
+        if (!session.authUrl) {
+            throw new Error('当前登录方式没有可打开的网页授权链接');
+        }
+        if (!this.browserManager.isAvailable()) {
+            throw new Error('当前服务器未检测到可用的 Chromium 运行环境，无法启动云端隔离浏览器');
+        }
+        const proxy = this.resolveProxyStrict(channelId, session.proxyMode, session.proxyId);
+        const region = channelId === 'workbuddy-intl' ||
+            channelId === 'zcode-intl' ||
+            channelId === 'autoclaw-intl' ||
+            channelId === 'modelscope-intl'
+            ? 'intl'
+            : 'cn';
+        let callbackMatcher;
+        let onCallbackUrl;
+        if (channelId === 'trae') {
+            callbackMatcher = isTraeCallbackUrl;
+            onCallbackUrl = (caughtUrl) => {
+                if (session.status !== 'pending')
+                    return;
+                session.hint = '已自动拦截 Trae 授权回调，正在通过同出口代理完成 PKCE 换证…';
+                void this.submitCallback('trae', loginId, caughtUrl).catch((err) => {
+                    if (session.status === 'pending') {
+                        session.status = 'failed';
+                        session.error = err?.message || '自动拦截回调换证失败';
+                    }
+                    void this.browserManager.close(loginId, '回调换证失败');
+                });
+            };
+        }
+        else if (channelId === 'raccoon') {
+            callbackMatcher = (u) => /^office-raccoon:\/\/auth\/callback/i.test(u);
+            onCallbackUrl = (caughtUrl) => {
+                if (session.status !== 'pending')
+                    return;
+                session.hint = '已自动拦截小浣熊授权回调，正在通过同出口代理完成换证…';
+                void this.submitCallback('raccoon', loginId, caughtUrl).catch((err) => {
+                    if (session.status === 'pending') {
+                        session.status = 'failed';
+                        session.error = err?.message || '自动拦截小浣熊回调换证失败';
+                    }
+                    void this.browserManager.close(loginId, '回调换证失败');
+                });
+            };
+        }
+        else if (channelId === 'autoclaw-intl') {
+            callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/auth\/callback-(zai|google)/i.test(u);
+            onCallbackUrl = (caughtUrl) => {
+                if (session.status !== 'pending')
+                    return;
+                session.hint = '已自动拦截 AutoClaw 国际版 OAuth 回调，正在通过同出口代理完成换证…';
+                void this.submitCallback('autoclaw-intl', loginId, caughtUrl).catch((err) => {
+                    if (session.status === 'pending') {
+                        session.status = 'failed';
+                        session.error = err?.message || '自动拦截 AutoClaw 国际版回调换证失败';
+                    }
+                    void this.browserManager.close(loginId, '回调换证失败');
+                });
+            };
+        }
+        const browser = await this.browserManager.launch({
+            loginId,
+            channelId,
+            url: session.authUrl,
+            proxy,
+            region,
+            callbackMatcher,
+            onCallbackUrl,
+        });
+        session.cloudBrowserActive = true;
+        session.hint =
+            session.mode === 'paste_callback'
+                ? `云端隔离浏览器已通过 ${session.exitLabel || '所选出口'} 打开授权页，请在下方画面内完成登录（完成后将自动拦截回调并换证，无需手动复制）`
+                : `云端隔离浏览器已通过 ${session.exitLabel || '所选出口'} 打开授权页（100% 同 IP + 独立环境），请在下方画面内完成登录，成功后将自动入库…`;
+        browser.onClose(() => {
+            session.cloudBrowserActive = false;
+        });
+        return browser;
+    }
+    async maybeLaunchCloudBrowser(input, session) {
+        if (!input.useCloudBrowser || !session.authUrl || !this.browserManager.isAvailable())
+            return;
+        try {
+            await this.openCloudBrowser(session.channelId, session.loginId);
+        }
+        catch (err) {
+            session.cloudBrowserActive = false;
+            session.hint = `${session.hint}（云端浏览器启动失败：${err?.message || '未知错误'}，您仍可复制链接在本地无痕+同代理浏览器中打开）`;
+        }
+    }
+    stopTimer(s) {
+        if (s._internal?.timer) {
+            clearInterval(s._internal.timer);
+            s._internal.timer = undefined;
+        }
+    }
+    handleDirectTokenMode(input, loginId, defaultName, now, expiresAt) {
+        const rawToken = (input.accessToken || input.apiKey || input.jwt || '').trim();
+        if (!rawToken) {
+            throw new Error('请输入有效的访问令牌 / API Key / JWT');
+        }
+        let credentials = {};
+        let maxConcurrency = 2;
+        let derivedName = (input.accountName || '').trim() || defaultName;
+        if (input.channelId === 'workbuddy-cn' || input.channelId === 'workbuddy-intl') {
+            const cleanTok = stripBearerPrefix(rawToken);
+            const jwtMeta = decodeWorkBuddyJwtMeta(cleanTok);
+            const defaultEndpoint = input.channelId === 'workbuddy-cn' ? WB_CN_CHAT_ORIGIN : WB_INTL_ORIGIN;
+            const defaultDomain = input.channelId === 'workbuddy-cn' ? 'copilot.tencent.com' : 'www.workbuddy.ai';
+            const customDomain = String(input.domain || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+            credentials = {
+                accessToken: cleanTok,
+                refreshToken: (input.refreshToken || '').trim(),
+                uid: (input.uid || jwtMeta.uid || '').trim(),
+                endpoint: (input.endpoint || '').trim() || defaultEndpoint,
+                domain: customDomain || defaultDomain,
+                ...(String(input.enterpriseId || '').trim() ? { enterpriseId: String(input.enterpriseId).trim() } : {}),
+            };
+            if (!input.accountName?.trim() && jwtMeta.nickname) {
+                derivedName = jwtMeta.nickname;
+            }
+        }
+        else if (input.channelId === 'zcode-cn' || input.channelId === 'zcode-intl') {
+            const looksJwt = rawToken.split('.').length === 3;
+            const jwt = (input.jwt || (looksJwt ? rawToken : '')).trim();
+            const apiKey = (input.apiKey || (!looksJwt ? rawToken : '')).trim();
+            const userId = jwt ? decodeJwtUserId(jwt) || '' : '';
+            const explicitPlan = input.zcodePlan === 'coding-plan' || input.zcodePlan === 'start-plan' ? input.zcodePlan : '';
+            credentials = {
+                apiKey,
+                jwt,
+                userId,
+                zcodePlan: explicitPlan || (apiKey ? 'coding-plan' : 'start-plan'),
+            };
+            maxConcurrency = 3;
+        }
+        else if (input.channelId === 'trae') {
+            const cleanTok = rawToken.replace(/^Cloud-IDE-JWT\s+/i, '').trim();
+            credentials = {
+                accessToken: cleanTok,
+                refreshToken: (input.refreshToken || '').trim(),
+                uid: (input.uid || '').trim(),
+                ...(String(input.machineId || '').trim() ? { machineId: String(input.machineId).trim() } : {}),
+                ...(String(input.deviceId || '').trim() ? { deviceId: String(input.deviceId).trim() } : {}),
+                authClientId: TRAE_SOLO_CLIENT_ID,
+            };
+            maxConcurrency = 8;
+        }
+        else if (input.channelId === 'autoclaw-cn' || input.channelId === 'autoclaw-intl') {
+            const cleanTok = stripAutoClawBearer(rawToken);
+            const claims = decodeAutoClawJwt(cleanTok);
+            const deviceId = (input.deviceId || claims.deviceId || generateAutoClawDeviceId()).trim();
+            const regionCfg = getAutoClawRegionConfig(input.channelId === 'autoclaw-intl' ? 'intl' : 'cn');
+            credentials = {
+                accessToken: cleanTok,
+                refreshToken: stripAutoClawBearer(input.refreshToken || ''),
+                deviceId,
+                endpoint: regionCfg.upstreamBaseUrl,
+                ...(String(input.email || '').trim() ? { email: String(input.email).trim() } : {}),
+                ...(claims.userId ? { userId: claims.userId } : {}),
+                ...(claims.expiresAt ? { expiresAt: claims.expiresAt } : {}),
+            };
+            if (!input.accountName?.trim() && claims.userId) {
+                derivedName = `${regionCfg.shortName}-${claims.userId.slice(-6)}`;
+            }
+            maxConcurrency = 3;
+        }
+        else if (input.channelId === 'raccoon') {
+            const cleanTok = stripBearerPrefix(rawToken);
+            const claims = decodeRaccoonJwtClaims(cleanTok);
+            credentials = {
+                accessToken: cleanTok,
+                refreshToken: stripBearerPrefix(input.refreshToken || ''),
+                ...(String(input.phone || '').trim() ? { phone: String(input.phone).trim() } : {}),
+                ...(String(input.endpoint || '').trim() ? { endpoint: String(input.endpoint).trim() } : {}),
+                ...(claims.userId ? { userId: claims.userId } : {}),
+                ...(claims.expiresAt ? { expiresAt: claims.expiresAt } : {}),
+            };
+            if (!input.accountName?.trim() && claims.displayName) {
+                derivedName = claims.displayName;
+            }
+        }
+        else if (input.channelId === 'custom-api') {
+            const baseUrl = String(input.baseUrl || input.endpoint || '').trim();
+            if (!baseUrl) {
+                throw new Error('自定义 API 渠道必须填写上游 Base URL');
+            }
+            credentials = {
+                baseUrl,
+                apiKey: rawToken,
+                ...(input.upstreamProtocol ? { upstreamProtocol: String(input.upstreamProtocol).trim() } : {}),
+                ...(input.customHeaders ? { customHeaders: String(input.customHeaders) } : {}),
+                ...(input.supportedModels ? { supportedModels: String(input.supportedModels) } : {}),
+            };
+            maxConcurrency = 5;
+        }
+        else {
+            throw new Error(`渠道 ${input.channelId} 不支持手动令牌直录`);
+        }
+        const account = this.accountRepo.create(input.channelId, {
+            name: derivedName,
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            maxConcurrency,
+            credentials,
+        });
+        const session = {
+            loginId,
+            channelId: input.channelId,
+            mode: 'token',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: account.name,
+            status: 'completed',
+            state: loginId,
+            hint: '令牌凭证已绑定所选代理直接入库',
+            accountId: account.id,
+            createdAt: now,
+            expiresAt,
+        };
+        this.sessions.set(loginId, session);
+        this.onAccountCreated?.(input.channelId, account.id);
+        return { ...this.publicSession(session), account };
+    }
+    async start(input) {
+        this.pruneOldSessions();
+        const proxy = this.resolveProxyStrict(input.channelId, input.proxyMode, input.proxyId);
+        const exitLabel = formatExitLabel(input.proxyMode, proxy);
+        const loginId = `login-${input.channelId}-${crypto.randomBytes(6).toString('hex')}`;
+        const now = Date.now();
+        const expiresAt = now + 10 * 60_000;
+        const defaultName = (input.accountName || '').trim() || `${input.channelId}-${crypto.randomBytes(3).toString('hex')}`;
+        // 0. Fix P0 defect: honor mode === 'token' for ALL 6 non-ModelScope channels!
+        if (input.mode === 'token' &&
+            input.channelId !== 'modelscope-cn' &&
+            input.channelId !== 'modelscope-intl') {
+            return this.handleDirectTokenMode(input, loginId, defaultName, now, expiresAt);
+        }
+        // 1. WorkBuddy CN / Intl: Cloud OAuth State Polling (CN hits copilot.tencent.com + platform=workbuddy!)
+        if (input.channelId === 'workbuddy-cn' || input.channelId === 'workbuddy-intl') {
+            const endpoint = input.channelId === 'workbuddy-cn' ? WB_CN_CHAT_ORIGIN : WB_INTL_ORIGIN;
+            const domain = input.channelId === 'workbuddy-cn' ? 'copilot.tencent.com' : 'www.workbuddy.ai';
+            const platform = input.channelId === 'workbuddy-cn' ? 'workbuddy' : 'workbuddy-ai';
+            const initRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                method: 'POST',
+                url: `${endpoint}/v2/plugin/auth/state?platform=${platform}`,
+                headers: buildWorkBuddyLoginHeaders(input.channelId, domain),
+                body: {},
+                timeoutMs: 30_000,
+            });
+            const data = initRes.data?.data ?? initRes.data ?? {};
+            const state = String(data.state || data.authState || '');
+            const authUrl = String(data.authUrl || data.auth_url || '');
+            if (!state || !authUrl) {
+                throw new Error(`WorkBuddy 发起远程登录失败 (HTTP ${initRes.status}): ${initRes.rawText.slice(0, 160)}`);
+            }
+            const session = {
+                loginId,
+                channelId: input.channelId,
+                mode: 'poll',
+                proxyMode: input.proxyMode,
+                proxyId: input.proxyId,
+                accountName: defaultName,
+                status: 'pending',
+                authUrl,
+                state,
+                exitLabel,
+                hint: '请优先在云端同代理隔离浏览器中完成登录（若使用本地浏览器，请开启无痕模式并挂同一代理），服务器正通过所选代理轮询取证…',
+                createdAt: now,
+                expiresAt,
+                _internal: { endpoint },
+            };
+            this.sessions.set(loginId, session);
+            this.startWorkBuddyPolling(session, proxy);
+            await this.maybeLaunchCloudBrowser(input, session);
+            return this.publicSession(session);
+        }
+        // 2. ZCode CN / Intl: Cloud CLI OAuth Polling on https://zcode.z.ai
+        if (input.channelId === 'zcode-cn' || input.channelId === 'zcode-intl') {
+            const region = input.channelId === 'zcode-cn' ? 'cn' : 'intl';
+            const cfg = ZCODE_REGIONS[region];
+            const pollToken = crypto.randomBytes(32).toString('hex');
+            const initRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                method: 'POST',
+                url: `${cfg.zcodeOrigin}/api/v1/oauth/cli/init`,
+                headers: {
+                    Authorization: `Bearer ${pollToken}`,
+                    'Content-Type': 'application/json',
+                    'User-Agent': `ZCode/${ZCODE_APP_VERSION}`,
+                    'HTTP-Referer': cfg.zcodeOrigin,
+                },
+                body: { provider: cfg.upstreamProvider },
+                timeoutMs: 15_000,
+            });
+            const data = initRes.data?.data ?? {};
+            const flowId = String(data.flow_id || '');
+            const rawAuthUrl = String(data.authorize_url || '');
+            if (!flowId || !rawAuthUrl) {
+                throw new Error(`ZCode ${cfg.label}发起远程登录失败 (HTTP ${initRes.status}): ${initRes.rawText.slice(0, 160)}`);
+            }
+            const authUrl = applyZCodeInterstitial(region, rawAuthUrl);
+            const pollSec = Math.max(1, Number(data.poll_interval_sec || 3));
+            const session = {
+                loginId,
+                channelId: input.channelId,
+                mode: 'poll',
+                proxyMode: input.proxyMode,
+                proxyId: input.proxyId,
+                accountName: defaultName,
+                status: 'pending',
+                authUrl,
+                state: flowId,
+                exitLabel,
+                hint: '请优先在云端同代理隔离浏览器中完成授权（已自动补齐云端中转页），服务器正通过所选代理轮询换取 coding_key + JWT…',
+                createdAt: now,
+                expiresAt,
+                _internal: { pollToken, flowId },
+            };
+            this.sessions.set(loginId, session);
+            this.startZCodePolling(session, region, pollSec * 1000, proxy);
+            await this.maybeLaunchCloudBrowser(input, session);
+            return this.publicSession(session);
+        }
+        // 3. Trae: Exact 22-param PKCE Authorization URL + 3-origin GetLoginGuidance + EC P-256
+        if (input.channelId === 'trae') {
+            const pkce = generatePkcePair();
+            const keyPair = generateEcP256KeyPair();
+            const deviceId = randomDigits(16);
+            const machineId = crypto.randomUUID();
+            const deviceName = randomDesktopDeviceName();
+            const deviceModel = randomDesktopModel();
+            const virtualPort = 32000 + crypto.randomInt(0, 28000);
+            const callbackUrl = `http://127.0.0.1:${virtualPort}/authorize`;
+            let loginHost = 'https://api.trae.cn';
+            for (const origin of TRAE_CN_DEFAULT_ORIGINS) {
+                try {
+                    const guidanceRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                        method: 'POST',
+                        url: `${origin}/cloudide/api/v3/trae/GetLoginGuidance`,
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Accept: 'application/json',
+                            'User-Agent': TRAE_CLIENT_UA,
+                        },
+                        body: { loginTraceID: '', login_trace_id: '' },
+                        timeoutMs: 5_000,
+                    });
+                    const resolved = extractTraeHostFromGuidance(guidanceRes.data);
+                    if (resolved) {
+                        loginHost = resolved;
+                        break;
+                    }
+                }
+                catch (err) {
+                    if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                        throw err;
+                    }
+                }
+            }
+            const loginTraceId = crypto.randomUUID();
+            const qsParts = [
+                'login_version=1',
+                'auth_from=solo',
+                'login_channel=native_ide',
+                `plugin_version=${goQueryEscape(TRAE_PLUGIN_VERSION)}`,
+                'auth_type=local',
+                `client_id=${TRAE_SOLO_CLIENT_ID}`,
+                'redirect=0',
+                `login_trace_id=${goQueryEscape(loginTraceId)}`,
+                `auth_callback_url=${callbackUrl}`, // MUST stay unencoded for official frontend regex
+                `machine_id=${goQueryEscape(machineId)}`,
+                `device_id=${goQueryEscape(deviceId)}`,
+                `x_device_id=${goQueryEscape(deviceId)}`,
+                `x_machine_id=${goQueryEscape(machineId)}`,
+                `x_device_brand=${goQueryEscape(deviceModel || TRAE_DEVICE_BRAND)}`,
+                `x_device_type=${goQueryEscape('windows')}`,
+                `x_os_version=${goQueryEscape(TRAE_OS_VERSION)}`,
+                `x_env=${goQueryEscape('prod')}`,
+                `x_app_version=${goQueryEscape(TRAE_IDE_VERSION)}`,
+                `x_app_type=${goQueryEscape('trae')}`,
+                `code_challenge=${goQueryEscape(pkce.challenge)}`,
+                'code_challenge_method=S256',
+                'hide_saas_login=true',
+            ];
+            const authUrl = `${loginHost}/authorization?${qsParts.join('&')}`;
+            const session = {
+                loginId,
+                channelId: 'trae',
+                mode: 'paste_callback',
+                proxyMode: input.proxyMode,
+                proxyId: input.proxyId,
+                accountName: defaultName,
+                status: 'pending',
+                authUrl,
+                state: loginTraceId,
+                exitLabel,
+                hint: '在云端隔离浏览器中授权可自动拦截回调并换证；若使用本地浏览器，请开启无痕并挂同一代理，跳转至 127.0.0.1 后复制地址栏整串网址粘贴到下方即可。',
+                createdAt: now,
+                expiresAt: now + 15 * 60_000,
+                _internal: {
+                    codeVerifier: pkce.verifier,
+                    deviceId,
+                    machineId,
+                    deviceName,
+                    deviceModel,
+                    devicePublicKey: keyPair.publicPem,
+                    devicePrivateKey: keyPair.privatePem,
+                    loginHost,
+                    callbackUrl,
+                },
+            };
+            this.sessions.set(loginId, session);
+            await this.maybeLaunchCloudBrowser(input, session);
+            return this.publicSession(session);
+        }
+        // 4. Raccoon: Phone+Password AES-128-CFB Direct Login OR OAuth Callback Paste (fake SMS code removed)
+        if (input.channelId === 'raccoon') {
+            if (input.mode === 'sms') {
+                throw new Error('小浣熊短信验证码登录请使用 /api/channels/raccoon/login/sms/send 与 /verify 流程');
+            }
+            if (input.mode === 'phone') {
+                const nationCode = normalizeRaccoonNationCode('86');
+                const phone = normalizeRaccoonPhone(input.phone || '', nationCode);
+                const password = String(input.password ?? '').trim();
+                if (!password) {
+                    throw new Error('请输入小浣熊手机号与密码');
+                }
+                const encryptedPhone = encryptRaccoonPhone(phone);
+                const encryptedPassword = encryptRaccoonPhone(password);
+                const deviceId = crypto.randomUUID();
+                const loginRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                    method: 'POST',
+                    url: `${RACCOON_ORIGIN}/api/web/auth/v1/login_with_password`,
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Accept: 'application/json',
+                        'User-Agent': RACCOON_DESKTOP_UA,
+                        'x-device-id': deviceId,
+                        'x-client-version': RACCOON_CLIENT_VERSION,
+                        'x-platform': RACCOON_PLATFORM,
+                        'x-channel': 'official',
+                    },
+                    body: { nation_code: nationCode, phone: encryptedPhone, password: encryptedPassword },
+                    timeoutMs: 20_000,
+                });
+                const bizCode = Number(loginRes.data?.code ?? (loginRes.status >= 200 && loginRes.status < 300 ? 0 : loginRes.status));
+                const d = loginRes.data?.data ?? {};
+                const accessToken = stripBearerPrefix(String(d.access_token || d.accessToken || ''));
+                if (loginRes.status < 200 || loginRes.status >= 300 || bizCode !== 0 || !accessToken) {
+                    if (bizCode === 200004) {
+                        throw new Error('小浣熊手机号或密码错误（若账号未设置过密码，请切换为「手机号 + 短信验证码直登」）');
+                    }
+                    throw new Error(`小浣熊直登失败 (HTTP ${loginRes.status}, code=${bizCode}): ${loginRes.data?.details || loginRes.data?.msg || loginRes.data?.message || loginRes.rawText.slice(0, 160)}`);
+                }
+                const claims = decodeRaccoonJwtClaims(accessToken);
+                const account = this.accountRepo.create('raccoon', {
+                    name: (input.accountName || '').trim() || claims.displayName || `小浣熊-${phone.slice(-4)}`,
+                    proxyMode: input.proxyMode,
+                    proxyId: input.proxyId,
+                    credentials: {
+                        accessToken,
+                        refreshToken: stripBearerPrefix(String(d.refresh_token || d.refreshToken || '')),
+                        phone,
+                        userId: String(d.user_id || d.userId || claims.userId || ''),
+                        ...(claims.expiresAt ? { expiresAt: claims.expiresAt } : {}),
+                    },
+                    fingerprint: { deviceId },
+                });
+                const session = {
+                    loginId,
+                    channelId: 'raccoon',
+                    mode: 'phone',
+                    proxyMode: input.proxyMode,
+                    proxyId: input.proxyId,
+                    accountName: account.name,
+                    status: 'completed',
+                    state: loginId,
+                    exitLabel,
+                    hint: '手机号 AES-128-CFB 走代理直登成功',
+                    accountId: account.id,
+                    createdAt: now,
+                    expiresAt,
+                };
+                this.sessions.set(loginId, session);
+                this.onAccountCreated?.('raccoon', account.id);
+                return { ...this.publicSession(session), account };
+            }
+            const state = crypto.randomUUID();
+            const u = new URL('/code/authorize', RACCOON_ORIGIN);
+            u.searchParams.set('login_source', 'desktop');
+            u.searchParams.set('appname', '办公小浣熊客户端');
+            u.searchParams.set('state', state);
+            const session = {
+                loginId,
+                channelId: 'raccoon',
+                mode: 'paste_callback',
+                proxyMode: input.proxyMode,
+                proxyId: input.proxyId,
+                accountName: defaultName,
+                status: 'pending',
+                authUrl: u.toString(),
+                state,
+                exitLabel,
+                hint: '在云端隔离浏览器中登录可自动拦截 office-raccoon:// 回调换证；若使用本地浏览器，请复制回调链接粘贴到下方输入框。',
+                createdAt: now,
+                expiresAt,
+            };
+            this.sessions.set(loginId, session);
+            await this.maybeLaunchCloudBrowser(input, session);
+            return this.publicSession(session);
+        }
+        // 5. ModelScope CN / Intl: Batch multi-line ms- Token Probe via Cookie: m_session_id=<token>
+        if (input.channelId === 'modelscope-cn' || input.channelId === 'modelscope-intl') {
+            const region = input.channelId === 'modelscope-cn' ? 'cn' : 'intl';
+            const site = MODELSCOPE_SITES[region];
+            const rawTokens = (input.accessToken || '')
+                .split(/[\r\n,]+/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+            const uniqueTokens = Array.from(new Set(rawTokens));
+            if (uniqueTokens.length === 0) {
+                throw new Error(`请输入至少一条 ${site.name} 的 ms- 令牌`);
+            }
+            const batchReport = [];
+            const accounts = [];
+            for (let idx = 0; idx < uniqueTokens.length; idx++) {
+                const token = uniqueTokens[idx];
+                const masked = maskTokenShort(token);
+                try {
+                    const cookieHeaders = {
+                        Accept: 'application/json',
+                        'User-Agent': MODELSCOPE_WEB_UA,
+                        'Accept-Language': region === 'cn' ? 'zh-CN,zh;q=0.9,en;q=0.8' : 'en-US,en;q=0.9',
+                        Cookie: `m_session_id=${token}`,
+                        Origin: site.webOrigin,
+                        Referer: `${site.webOrigin}/`,
+                    };
+                    const probeRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                        method: 'GET',
+                        url: `${site.webOrigin}/api/v1/users/login/info`,
+                        headers: cookieHeaders,
+                        timeoutMs: 20_000,
+                    });
+                    let havanaId = '';
+                    let displayName = '';
+                    let authType = 'session';
+                    let moli = null;
+                    const sessionOk = probeRes.status >= 200 && probeRes.status < 300 && !isModelScopeEnvelopeFailed(probeRes.data);
+                    if (sessionOk) {
+                        const extracted = extractModelScopeIdentity(probeRes.data);
+                        havanaId = extracted.havanaId;
+                        displayName = extracted.displayName;
+                    }
+                    if (sessionOk && havanaId) {
+                        // Best-effort Magicubes balance read (only available for web m_session_id cookie)
+                        try {
+                            const bRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                                method: 'GET',
+                                url: `${site.webOrigin}/openapi/v1/magicubes/balance`,
+                                headers: cookieHeaders,
+                                timeoutMs: 12_000,
+                            });
+                            const bd = bRes.data?.Data ?? bRes.data?.data ?? {};
+                            if (bd.available_balance != null && Number.isFinite(Number(bd.available_balance))) {
+                                moli = Number(bd.available_balance);
+                            }
+                        }
+                        catch {
+                            // best effort
+                        }
+                    }
+                    else {
+                        // Fallback: verify as ModelScope SDK API Access Token (ms-...) via /v1/chat/completions auth gate
+                        const sdkProbe = await probeModelScopeSdkToken((req) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, req), site, token);
+                        if (!sdkProbe.ok) {
+                            const cookieErr = `Cookie 校验 HTTP ${probeRes.status}: ${probeRes.data?.Message || probeRes.data?.message || '拒绝访问'}`;
+                            const sdkErr = `SDK 令牌校验 HTTP ${sdkProbe.status}: ${sdkProbe.message}`;
+                            throw new Error(`${site.badge} 校验失败 (${cookieErr}；${sdkErr})`);
+                        }
+                        authType = 'api-token';
+                        const tokHash = crypto.createHash('sha256').update(token).digest('hex').slice(0, 12);
+                        havanaId = `sdk-${tokHash}`;
+                        displayName = `${site.shortName}-SDK-${tokHash.slice(-6)}`;
+                    }
+                    const targetId = `${input.channelId}-${havanaId}`;
+                    const existingAcc = this.accountRepo.getById(input.channelId, targetId);
+                    const baseCustomName = (input.accountName || '').trim();
+                    const finalName = baseCustomName && uniqueTokens.length === 1
+                        ? baseCustomName
+                        : baseCustomName
+                            ? `${baseCustomName}-${idx + 1}`
+                            : displayName || `${site.shortName}-${havanaId.slice(-6)}`;
+                    const account = existingAcc
+                        ? this.accountRepo.update(input.channelId, existingAcc.id, {
+                            name: baseCustomName ? finalName : displayName || existingAcc.name,
+                            proxyMode: input.proxyMode,
+                            proxyId: input.proxyId,
+                            remainCredits: moli !== null ? moli : existingAcc.remainCredits,
+                            cooldownUntil: null,
+                            lastError: null,
+                            credentials: { ...existingAcc.credentials, accessToken: token, userId: havanaId, authType },
+                        })
+                        : this.accountRepo.create(input.channelId, {
+                            id: targetId,
+                            name: finalName,
+                            proxyMode: input.proxyMode,
+                            proxyId: input.proxyId,
+                            remainCredits: moli,
+                            credentials: { accessToken: token, userId: havanaId, authType },
+                        });
+                    accounts.push(account);
+                    batchReport.push({
+                        tokenMasked: masked,
+                        ok: true,
+                        authType,
+                        accountId: account.id,
+                        accountName: account.name,
+                    });
+                }
+                catch (err) {
+                    if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                        throw err;
+                    }
+                    batchReport.push({
+                        tokenMasked: masked,
+                        ok: false,
+                        error: err?.message || String(err),
+                    });
+                }
+            }
+            if (accounts.length === 0) {
+                const firstErr = batchReport[0]?.error || '探活失败';
+                throw new Error(`ms- 令牌探活全部失败 (${batchReport.length} 条): ${firstErr}`);
+            }
+            const okCount = accounts.length;
+            const failCount = batchReport.length - okCount;
+            const session = {
+                loginId,
+                channelId: input.channelId,
+                mode: 'token',
+                proxyMode: input.proxyMode,
+                proxyId: input.proxyId,
+                accountName: accounts[0].name,
+                status: 'completed',
+                state: loginId,
+                hint: uniqueTokens.length > 1
+                    ? `批量探活完成：成功 ${okCount} 条${failCount > 0 ? `，失败 ${failCount} 条` : ''}（已自动识别 SDK 令牌 / Cookie 并去重）`
+                    : batchReport[0]?.authType === 'api-token'
+                        ? 'ModelScope SDK 推理令牌已走所选代理验证入库（注：魔粒签到与余额查询仅支持网页 Cookie m_session_id）'
+                        : 'm_session_id Cookie 已走所选代理探活入库',
+                accountId: accounts[0].id,
+                batchReport,
+                createdAt: now,
+                expiresAt,
+            };
+            this.sessions.set(loginId, session);
+            for (const acc of accounts) {
+                this.onAccountCreated?.(input.channelId, acc.id);
+            }
+            return { ...this.publicSession(session), account: accounts[0], accounts };
+        }
+        // 6. AutoClaw Intl: OAuth (Z.AI / Google) + Aliyun Captcha + Cloud Browser Auto-Callback
+        if (input.channelId === 'autoclaw-intl') {
+            const vendor = input.oauthVendor === 'google' ? 'google' : 'zai';
+            const captchaParam = String(input.captchaVerifyParam || '').trim();
+            if (!captchaParam) {
+                throw new Error('AutoClaw 国际版 OAuth 登录必须先完成阿里云滑块验证 (captchaVerifyParam)');
+            }
+            const cfg = getAutoClawRegionConfig('intl');
+            const deviceId = generateAutoClawDeviceId();
+            const navigateUri = `http://localhost:${AUTOCLAW_CALLBACK_PORTS[0]}/auth/callback-${vendor}`;
+            const oauthRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                method: 'POST',
+                url: `${cfg.userapiBaseUrl}/userapi/overseasv1/${vendor}-oauth-url`,
+                headers: buildAutoClawSignedHeaders(''),
+                body: {
+                    source_id: 'autoclaw',
+                    device_id: deviceId,
+                    navigate_uri: navigateUri,
+                    ali_captcha_verify_param: captchaParam,
+                },
+                timeoutMs: 15_000,
+            });
+            const code = Number(oauthRes.data?.code ?? (oauthRes.status >= 200 && oauthRes.status < 300 ? 0 : oauthRes.status));
+            const oauthUrl = String(oauthRes.data?.data?.oauth_url || '').trim();
+            if (oauthRes.status < 200 || oauthRes.status >= 300 || code !== 0 || !oauthUrl) {
+                throw new Error(`获取 AutoClaw 国际版授权链接失败: ${describeAutoClawUpstreamCode(code, String(oauthRes.data?.msg || oauthRes.data?.message || oauthRes.rawText.slice(0, 140)))}`);
+            }
+            let upstreamState = '';
+            try {
+                upstreamState = new URL(oauthUrl).searchParams.get('state')?.trim() || '';
+            }
+            catch {
+                upstreamState = '';
+            }
+            if (!upstreamState) {
+                throw new Error('上游返回的 OAuth 授权地址缺少 state 参数，已中止登录');
+            }
+            const session = {
+                loginId,
+                channelId: 'autoclaw-intl',
+                mode: 'paste_callback',
+                proxyMode: input.proxyMode,
+                proxyId: input.proxyId,
+                accountName: defaultName,
+                status: 'pending',
+                authUrl: oauthUrl,
+                state: upstreamState,
+                exitLabel,
+                hint: `在云端隔离浏览器中完成 ${vendor === 'google' ? 'Google' : 'Z.AI'} 登录可自动拦截回调并换证；若使用本地浏览器，请开启无痕并挂同一代理，跳转至 localhost:${AUTOCLAW_CALLBACK_PORTS[0]} 后复制完整地址栏 URL 粘贴到下方即可。`,
+                createdAt: now,
+                expiresAt: now + 10 * 60_000,
+                _internal: {
+                    deviceId,
+                    callbackUrl: navigateUri,
+                    oauthVendor: vendor,
+                },
+            };
+            this.sessions.set(loginId, session);
+            await this.maybeLaunchCloudBrowser(input, session);
+            return this.publicSession(session);
+        }
+        if (input.channelId === 'autoclaw-cn') {
+            throw new Error('AutoClaw 国内版请使用短信验证码登录 (/login/sms/send + /login/sms/verify) 或切换为手动粘贴 JWT');
+        }
+        throw new Error(`不支持远程登录的专区: ${input.channelId}`);
+    }
+    async getAutoClawOauthCaptchaConfig(proxyMode, proxyId) {
+        const proxy = this.resolveProxyStrict('autoclaw-intl', proxyMode, proxyId);
+        const cfg = getAutoClawRegionConfig('intl');
+        const res = await this.transport.requestWithExplicitProxy(proxyMode, proxy, {
+            method: 'POST',
+            url: `${cfg.userapiBaseUrl}/userapi/overseasv1/oauth-captcha-config`,
+            headers: buildAutoClawSignedHeaders(''),
+            body: {},
+            timeoutMs: 15_000,
+        });
+        const code = Number(res.data?.code ?? (res.status >= 200 && res.status < 300 ? 0 : res.status));
+        if (res.status < 200 || res.status >= 300 || code !== 0) {
+            throw new Error(`获取 AutoClaw 国际版风控滑块配置失败: ${describeAutoClawUpstreamCode(code, String(res.data?.msg || res.data?.message || `HTTP ${res.status}`))}`);
+        }
+        const d = res.data?.data ?? {};
+        return {
+            enabled: Boolean(d.enabled),
+            region: String(d.region || 'ga').trim() || 'ga',
+            prefix: String(d.prefix || '').trim(),
+            sceneId: String(d.scene_id || d.sceneId || '').trim(),
+            supplier: String(d.captcha_supplier || 'aliyun').trim(),
+        };
+    }
+    async sendAutoClawSms(input) {
+        this.pruneOldSessions();
+        const proxy = this.resolveProxyStrict('autoclaw-cn', input.proxyMode, input.proxyId);
+        const phone = normalizeAutoClawPhone(input.phone);
+        const deviceId = generateAutoClawDeviceId();
+        const cfg = getAutoClawRegionConfig('cn');
+        const res = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+            method: 'POST',
+            url: `${cfg.userapiBaseUrl}/userapi/v1/agent-send-code`,
+            headers: buildAutoClawSignedHeaders(''),
+            body: {
+                phone,
+                source_id: 'autoclaw',
+                device_id: deviceId,
+            },
+            timeoutMs: 20_000,
+        });
+        const code = Number(res.data?.code ?? (res.status >= 200 && res.status < 300 ? 0 : res.status));
+        if (res.status < 200 || res.status >= 300 || code !== 0 || res.data?.data?.result !== true) {
+            throw new Error(`发送短信验证码失败: ${describeAutoClawUpstreamCode(code, String(res.data?.msg || res.data?.message || res.rawText.slice(0, 140)))}`);
+        }
+        const loginId = `login-autoclaw-cn-${crypto.randomBytes(6).toString('hex')}`;
+        const now = Date.now();
+        const exitLabel = formatExitLabel(input.proxyMode, proxy);
+        const phoneMasked = maskPhoneShort(phone);
+        const session = {
+            loginId,
+            channelId: 'autoclaw-cn',
+            mode: 'sms',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: (input.accountName || '').trim() || `AutoClaw-${phoneMasked}`,
+            status: 'pending',
+            state: loginId,
+            exitLabel,
+            hint: `验证码已通过 ${exitLabel} 发送至 ${phoneMasked}，请输入 6 位短信验证码完成登录`,
+            createdAt: now,
+            expiresAt: now + 10 * 60_000,
+            _internal: { deviceId, phone },
+        };
+        this.sessions.set(loginId, session);
+        return { loginId, phoneMasked, deviceId, exitLabel };
+    }
+    async verifyAutoClawSms(input) {
+        const session = this.sessions.get(input.loginId);
+        if (!session || session.channelId !== 'autoclaw-cn' || session.mode !== 'sms') {
+            throw new Error('短信登录会话不存在或已失效，请重新获取验证码');
+        }
+        if (session.status !== 'pending' || Date.now() > session.expiresAt) {
+            session.status = 'failed';
+            session._internal = undefined;
+            throw new Error('短信登录会话已过期，请重新获取验证码');
+        }
+        if (session._internal?.submitting) {
+            throw new Error('正在校验短信验证码，请勿重复提交');
+        }
+        const cleanCode = String(input.code || '').trim();
+        if (!/^\d{6}$/.test(cleanCode)) {
+            throw new Error('请输入 6 位数字短信验证码');
+        }
+        session._internal = session._internal ?? {};
+        session._internal.submitting = true;
+        try {
+            const numericCode = Number.parseInt(cleanCode, 10);
+            const proxy = this.resolveProxyStrict('autoclaw-cn', session.proxyMode, session.proxyId);
+            const phone = session._internal?.phone || '';
+            const deviceId = session._internal?.deviceId || generateAutoClawDeviceId();
+            const cfg = getAutoClawRegionConfig('cn');
+            const res = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                method: 'POST',
+                url: `${cfg.userapiBaseUrl}/userapi/v1/agent-login`,
+                headers: buildAutoClawSignedHeaders(''),
+                body: {
+                    phone,
+                    code: numericCode,
+                    platform: 'web',
+                    source_id: 'autoclaw',
+                    device_id: deviceId,
+                },
+                timeoutMs: 20_000,
+            });
+            const bizCode = Number(res.data?.code ?? (res.status >= 200 && res.status < 300 ? 0 : res.status));
+            const d = res.data?.data ?? {};
+            const accessToken = stripAutoClawBearer(String(d.access_token || ''));
+            if (res.status < 200 || res.status >= 300 || bizCode !== 0 || !accessToken) {
+                throw new Error(`短信验证登录失败: ${describeAutoClawUpstreamCode(bizCode, String(res.data?.msg || res.data?.message || res.rawText.slice(0, 140)))}`);
+            }
+            const refreshToken = stripAutoClawBearer(String(d.refresh_token || ''));
+            const claims = decodeAutoClawJwt(accessToken);
+            const profile = await fetchAutoClawUserProfile(this.transport, session.proxyMode, proxy, 'cn', accessToken, deviceId);
+            if (session.status !== 'pending') {
+                throw new Error('短信登录会话已结束，请重新发起');
+            }
+            const finalName = (input.accountName || '').trim() ||
+                (session.accountName && !session.accountName.startsWith('AutoClaw-') ? session.accountName : '') ||
+                profile?.userName ||
+                maskPhoneShort(phone);
+            const account = this.accountRepo.create('autoclaw-cn', {
+                name: finalName,
+                proxyMode: session.proxyMode,
+                proxyId: session.proxyId,
+                maxConcurrency: 3,
+                credentials: {
+                    accessToken,
+                    refreshToken,
+                    deviceId,
+                    phone,
+                    endpoint: cfg.upstreamBaseUrl,
+                    ...(claims.userId || profile?.userId ? { userId: claims.userId || profile?.userId } : {}),
+                    ...(profile?.email ? { email: profile.email } : {}),
+                    ...(claims.expiresAt ? { expiresAt: claims.expiresAt } : {}),
+                },
+                fingerprint: { deviceId },
+            });
+            session.status = 'completed';
+            session.accountId = account.id;
+            session._internal = undefined;
+            this.onAccountCreated?.('autoclaw-cn', account.id);
+            return { session: this.publicSession(session), account };
+        }
+        finally {
+            if (session._internal)
+                session._internal.submitting = false;
+        }
+    }
+    async getRaccoonCaptchaConfig(proxyMode = 'direct', proxyId = null) {
+        const effMode = proxyMode === 'bound' || proxyId ? 'bound' : 'direct';
+        const proxy = this.resolveProxyStrict('raccoon', effMode, effMode === 'bound' ? proxyId : null);
+        const now = Date.now();
+        if (this.raccoonCaptchaCache && this.raccoonCaptchaCache.expiresAt > now) {
+            return this.raccoonCaptchaCache.value;
+        }
+        let cfg = { ...RACCOON_CAPTCHA_DEFAULT };
+        try {
+            const res = await this.transport.requestWithExplicitProxy(effMode, proxy, {
+                method: 'GET',
+                url: `${RACCOON_ORIGIN}/login`,
+                headers: {
+                    Accept: 'text/html',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+                },
+                timeoutMs: 6_000,
+            });
+            const html = res.rawText || '';
+            const m = html.match(/\\"captcha\\":\{\\"scene\\":\\"([^"\\]+)\\",\\"prefix\\":\\"([^"\\]+)\\",\\"region\\":\\"([^"\\]+)\\"\}/) ||
+                html.match(/"captcha":\{"scene":"([^"]+)","prefix":"([^"]+)","region":"([^"]+)"\}/);
+            if (m && m[1] && m[2]) {
+                cfg = { enabled: true, sceneId: m[1].trim(), prefix: m[2].trim(), region: (m[3] || 'cn').trim() || 'cn', supplier: 'aliyun' };
+            }
+        }
+        catch {
+            // fallback to verified official defaults
+        }
+        this.raccoonCaptchaCache = { value: cfg, expiresAt: now + 6 * 3600_000 };
+        return cfg;
+    }
+    async sendRaccoonSms(input) {
+        this.pruneOldSessions();
+        const proxy = this.resolveProxyStrict('raccoon', input.proxyMode, input.proxyId);
+        const nationCode = normalizeRaccoonNationCode(input.nationCode);
+        const phone = normalizeRaccoonPhone(input.phone, nationCode);
+        const captchaParam = String(input.captchaVerifyParam || '').trim();
+        if (!captchaParam) {
+            const err = new Error('请先在弹出的阿里云滑块中完成人机验证');
+            err.captchaFailed = true;
+            throw err;
+        }
+        const deviceId = crypto.randomUUID();
+        const res = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+            method: 'POST',
+            url: `${RACCOON_ORIGIN}/api/web/auth/v1/send_sms`,
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                'User-Agent': RACCOON_DESKTOP_UA,
+                'x-device-id': deviceId,
+                'x-client-version': RACCOON_CLIENT_VERSION,
+                'x-platform': RACCOON_PLATFORM,
+                'x-channel': 'official',
+            },
+            body: {
+                nation_code: nationCode,
+                phone: encryptRaccoonPhone(phone),
+                captcha_param: captchaParam,
+            },
+            timeoutMs: 20_000,
+        });
+        const bizCode = Number(res.data?.code ?? (res.status >= 200 && res.status < 300 ? 0 : res.status));
+        const detail = String(res.data?.details || res.data?.msg || res.data?.message || res.rawText.slice(0, 160));
+        const detailLow = detail.toLowerCase();
+        const isCaptchaErr = bizCode === 100006 || res.data?.data?.captcha_result === false || detailLow.includes('captcha');
+        if (res.status < 200 || res.status >= 300 || bizCode !== 0) {
+            if (isCaptchaErr) {
+                const err = new Error('人机滑块验证未通过，请在弹窗中重新滑动验证');
+                err.captchaFailed = true;
+                throw err;
+            }
+            if (detailLow.includes('nation_code')) {
+                throw new Error(`不支持的国际区号: +${nationCode}`);
+            }
+            if (res.status === 429 || detailLow.includes('limit') || detailLow.includes('frequent')) {
+                throw new Error(`短信发送过于频繁，请稍后再试 (${detail})`);
+            }
+            throw new Error(`发送小浣熊短信验证码失败 (HTTP ${res.status}, code=${bizCode}): ${detail}`);
+        }
+        const loginId = `login-raccoon-${crypto.randomBytes(6).toString('hex')}`;
+        const now = Date.now();
+        const exitLabel = formatExitLabel(input.proxyMode, proxy);
+        const phoneMasked = maskRaccoonPhone(phone);
+        const session = {
+            loginId,
+            channelId: 'raccoon',
+            mode: 'sms',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: (input.accountName || '').trim() || `小浣熊-${phone.slice(-4)}`,
+            status: 'pending',
+            state: loginId,
+            exitLabel,
+            hint: `验证码已通过 ${exitLabel} 发送至 ${phoneMasked}，请输入 6 位短信验证码完成登录`,
+            createdAt: now,
+            expiresAt: now + 10 * 60_000,
+            _internal: { deviceId, phone, nationCode, submitting: false },
+        };
+        this.sessions.set(loginId, session);
+        return { loginId, phoneMasked, deviceId, exitLabel };
+    }
+    async verifyRaccoonSms(input) {
+        const session = this.sessions.get(input.loginId);
+        if (!session || session.channelId !== 'raccoon' || session.mode !== 'sms') {
+            throw new Error('小浣熊短信登录会话不存在或已失效，请重新获取验证码');
+        }
+        if (session.status !== 'pending' || Date.now() > session.expiresAt) {
+            session.status = 'failed';
+            session._internal = undefined;
+            throw new Error('小浣熊短信登录会话已过期，请重新获取验证码');
+        }
+        if (session._internal?.submitting) {
+            throw new Error('验证码正在核验中，请勿重复提交');
+        }
+        const cleanCode = String(input.code || '').trim();
+        if (!/^\d{4,8}$/.test(cleanCode)) {
+            throw new Error('请输入有效的 6 位数字短信验证码');
+        }
+        session._internal.submitting = true;
+        try {
+            const proxy = this.resolveProxyStrict('raccoon', session.proxyMode, session.proxyId);
+            const phone = session._internal?.phone || '';
+            const nationCode = session._internal?.nationCode || '86';
+            const deviceId = session._internal?.deviceId || crypto.randomUUID();
+            const res = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                method: 'POST',
+                url: `${RACCOON_ORIGIN}/api/web/auth/v1/login_with_sms`,
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    'User-Agent': RACCOON_DESKTOP_UA,
+                    'x-device-id': deviceId,
+                    'x-client-version': RACCOON_CLIENT_VERSION,
+                    'x-platform': RACCOON_PLATFORM,
+                    'x-channel': 'official',
+                },
+                body: {
+                    nation_code: nationCode,
+                    phone: encryptRaccoonPhone(phone),
+                    sms_code: cleanCode,
+                    utm_source: '',
+                    inviter_user_id: '',
+                },
+                timeoutMs: 20_000,
+            });
+            const bizCode = Number(res.data?.code ?? (res.status >= 200 && res.status < 300 ? 0 : res.status));
+            const d = res.data?.data ?? {};
+            const accessToken = stripBearerPrefix(String(d.access_token || d.accessToken || ''));
+            if (res.status < 200 || res.status >= 300 || bizCode !== 0 || !accessToken) {
+                if (bizCode === 100007) {
+                    throw new Error('短信验证码错误或已过期，请检查后重试');
+                }
+                throw new Error(`小浣熊短信验证登录失败 (HTTP ${res.status}, code=${bizCode}): ${res.data?.details || res.data?.msg || res.data?.message || res.rawText.slice(0, 160)}`);
+            }
+            if (session.status !== 'pending') {
+                throw new Error('短信登录会话已结束，请重新发起');
+            }
+            const refreshToken = stripBearerPrefix(String(d.refresh_token || d.refreshToken || ''));
+            const claims = decodeRaccoonJwtClaims(accessToken);
+            const finalName = (input.accountName || '').trim() ||
+                (session.accountName && !session.accountName.startsWith('小浣熊-') ? session.accountName : '') ||
+                claims.displayName ||
+                `小浣熊-${phone.slice(-4)}`;
+            const account = this.accountRepo.create('raccoon', {
+                name: finalName,
+                proxyMode: session.proxyMode,
+                proxyId: session.proxyId,
+                credentials: {
+                    accessToken,
+                    refreshToken,
+                    phone,
+                    userId: String(d.user_id || d.userId || claims.userId || ''),
+                    ...(claims.expiresAt ? { expiresAt: claims.expiresAt } : {}),
+                },
+                fingerprint: { deviceId },
+            });
+            session.status = 'completed';
+            session.accountId = account.id;
+            session._internal = undefined;
+            this.onAccountCreated?.('raccoon', account.id);
+            return { session: this.publicSession(session), account };
+        }
+        finally {
+            if (session._internal)
+                session._internal.submitting = false;
+        }
+    }
+    async submitCallback(channelId, loginId, rawCallbackUrl) {
+        const session = this.sessions.get(loginId);
+        if (!session || session.channelId !== channelId) {
+            throw new Error('找不到对应的远程登录会话（可能已过期或取消），请重新发起登录');
+        }
+        if (session.status !== 'pending') {
+            throw new Error(`当前登录会话状态为 ${session.status}，无法重复提交回调`);
+        }
+        if (Date.now() > session.expiresAt) {
+            this.stopTimer(session);
+            session.status = 'failed';
+            session.error = '登录会话已过期，请重新发起登录';
+            session._internal = undefined;
+            throw new Error(session.error);
+        }
+        if (session._internal?.submitting) {
+            throw new Error('正在处理授权回调，请勿重复提交');
+        }
+        session._internal = session._internal ?? {};
+        session._internal.submitting = true;
+        try {
+            return await this._submitCallbackLocked(channelId, loginId, session, rawCallbackUrl);
+        }
+        finally {
+            if (session._internal)
+                session._internal.submitting = false;
+        }
+    }
+    async _submitCallbackLocked(channelId, loginId, session, rawCallbackUrl) {
+        const proxy = this.resolveProxyStrict(channelId, session.proxyMode, session.proxyId);
+        const trimmed = rawCallbackUrl.trim();
+        if (channelId === 'trae') {
+            let queryParams;
+            try {
+                const parsed = trimmed.includes('://')
+                    ? new URL(trimmed)
+                    : new URL(`http://127.0.0.1/authorize?${trimmed.replace(/^\?/, '')}`);
+                queryParams = parsed.searchParams;
+            }
+            catch {
+                throw new Error('Trae 回调地址格式无法解析，请粘贴包含 authCode=... 的完整网址');
+            }
+            const errParam = queryParams.get('error') ||
+                queryParams.get('error_code') ||
+                queryParams.get('err') ||
+                queryParams.get('errorCode') ||
+                queryParams.get('errorMsg') ||
+                '';
+            if (errParam || queryParams.get('isRedirect') === 'false') {
+                session.status = 'failed';
+                session.error = errParam || '上游拒绝重定向 (isRedirect=false)';
+                session._internal = undefined;
+                void this.browserManager.close(loginId, 'Trae 上游拒绝授权');
+                throw new Error(`Trae 上游返回登录错误: ${session.error}`);
+            }
+            let authCode = (queryParams.get('authCode') ||
+                queryParams.get('auth_code') ||
+                queryParams.get('AuthCode') ||
+                queryParams.get('authorization_code') ||
+                queryParams.get('code') ||
+                '').trim();
+            if (!authCode) {
+                const infoRaw = queryParams.get('authCodeInfo') ||
+                    queryParams.get('auth_code_info') ||
+                    queryParams.get('AuthCodeInfo') ||
+                    '';
+                if (infoRaw) {
+                    try {
+                        authCode = findAuthCodeInObject(JSON.parse(infoRaw));
+                    }
+                    catch {
+                        // ignore
+                    }
+                }
+            }
+            const directRefresh = (queryParams.get('refreshToken') ||
+                queryParams.get('refresh_token') ||
+                queryParams.get('RefreshToken') ||
+                queryParams.get('refresh-token') ||
+                '').trim();
+            const rawLoginHost = (queryParams.get('loginHost') ||
+                queryParams.get('login_host') ||
+                queryParams.get('LoginHost') ||
+                queryParams.get('host') ||
+                queryParams.get('consoleHost') ||
+                '').trim();
+            if (rawLoginHost && !isAllowedTraeLoginHost(rawLoginHost)) {
+                throw new Error(`回调参数中的 loginHost 不受信任 (${rawLoginHost})，已拦截潜在 SSRF`);
+            }
+            const loginHost = rawLoginHost
+                ? normalizeTraeHost(rawLoginHost)
+                : (session._internal?.loginHost || 'https://api.trae.cn').replace(/\/+$/, '');
+            const apiHost = resolveTraeApiHost(loginHost);
+            const directAccessToken = (queryParams.get('accessToken') ||
+                queryParams.get('access_token') ||
+                '')
+                .trim()
+                .replace(/^Cloud-IDE-JWT\s+/i, '')
+                .trim();
+            if (!authCode && !directRefresh && !directAccessToken) {
+                throw new Error('粘贴的回调地址中既没有 authCode，也没有 refreshToken 或 accessToken');
+            }
+            let accessToken = directAccessToken;
+            let refreshToken = directRefresh;
+            let expiresAt = directAccessToken
+                ? parseTraeExchangeResult({ Result: { Token: directAccessToken } }).expiresAt
+                : undefined;
+            let authClientId = TRAE_SOLO_CLIENT_ID;
+            let uid = '';
+            let screenName = '';
+            if (authCode) {
+                const candidateUrls = buildTraeExchangeCandidateUrls(loginHost);
+                let lastErr = '';
+                let exchanged = false;
+                for (const exUrl of candidateUrls) {
+                    try {
+                        const exRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                            method: 'POST',
+                            url: exUrl,
+                            headers: {
+                                'Content-Type': 'application/json',
+                                Accept: 'application/json',
+                                'x-cloudide-token': '',
+                                'User-Agent': TRAE_CLIENT_UA,
+                            },
+                            body: {
+                                ClientID: TRAE_SOLO_CLIENT_ID,
+                                AuthCode: authCode,
+                                CodeVerifier: session._internal?.codeVerifier || '',
+                                IDEVersion: TRAE_IDE_VERSION,
+                                DeviceInfo: {
+                                    DeviceID: session._internal?.deviceId || '',
+                                    MachineID: session._internal?.machineId || '',
+                                    PlatformCode: 'SOLO_PC',
+                                    DeviceType: 'PC',
+                                    DeviceName: session._internal?.deviceName || TRAE_DEVICE_NAME,
+                                    DeviceModel: session._internal?.deviceModel || TRAE_DEVICE_BRAND,
+                                    ClientVersion: TRAE_IDE_VERSION,
+                                    DevicePublicKey: session._internal?.devicePublicKey || '',
+                                    DeviceBrand: 'Microsoft',
+                                    DeviceCPU: '',
+                                    OSInfo: 'windows',
+                                    OSVersion: TRAE_OS_VERSION,
+                                },
+                            },
+                            timeoutMs: 20_000,
+                        });
+                        const parsed = parseTraeExchangeResult(exRes.data);
+                        if (exRes.status >= 200 && exRes.status < 300 && parsed.accessToken) {
+                            accessToken = parsed.accessToken;
+                            refreshToken = parsed.refreshToken || refreshToken;
+                            expiresAt = parsed.expiresAt;
+                            if (parsed.authClientId)
+                                authClientId = parsed.authClientId;
+                            exchanged = true;
+                            break;
+                        }
+                        lastErr = `HTTP ${exRes.status}: ${exRes.rawText.slice(0, 140)}`;
+                    }
+                    catch (err) {
+                        if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                            throw err;
+                        }
+                        lastErr = err?.message || String(err);
+                    }
+                }
+                if (!exchanged) {
+                    throw new Error(`Trae 三源回退换证均失败: ${lastErr}`);
+                }
+            }
+            else if (directRefresh && !accessToken) {
+                const refreshOrigins = Array.from(new Set([apiHost, 'https://api.trae.cn', 'https://api.trae.com.cn'].filter(Boolean)));
+                const privKey = String(session._internal?.devicePrivateKey || '').trim();
+                const pubKey = String(session._internal?.devicePublicKey || '').trim();
+                const modes = privKey ? [false, true] : [false];
+                let lastErr = '';
+                let exchanged = false;
+                for (const useProof of modes) {
+                    if (exchanged)
+                        break;
+                    for (const origin of refreshOrigins) {
+                        const path = useProof ? '/trae/api/v3/oauth/ExchangeToken' : '/cloudide/api/v3/trae/oauth/ExchangeToken';
+                        try {
+                            const exRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                                method: 'POST',
+                                url: `${origin.replace(/\/+$/, '')}${path}`,
+                                headers: {
+                                    'Content-Type': 'application/json',
+                                    Accept: 'application/json',
+                                    ...(useProof ? { 'x-cloudide-token': '' } : {}),
+                                    'User-Agent': TRAE_CLIENT_UA,
+                                },
+                                body: useProof
+                                    ? {
+                                        ClientID: TRAE_SOLO_CLIENT_ID,
+                                        ClientSecret: '',
+                                        RefreshToken: directRefresh,
+                                        IDEVersion: TRAE_IDE_VERSION,
+                                        DeviceInfo: {
+                                            DeviceID: session._internal?.deviceId || '',
+                                            MachineID: session._internal?.machineId || '',
+                                            PlatformCode: 'SOLO_PC',
+                                            DeviceType: 'PC',
+                                            DeviceName: session._internal?.deviceName || TRAE_DEVICE_NAME,
+                                            DeviceModel: session._internal?.deviceModel || TRAE_DEVICE_BRAND,
+                                            ClientVersion: TRAE_IDE_VERSION,
+                                            DevicePublicKey: pubKey,
+                                            DeviceBrand: 'Microsoft',
+                                            DeviceCPU: '',
+                                            OSInfo: 'windows',
+                                            OSVersion: TRAE_OS_VERSION,
+                                        },
+                                        DeviceProof: buildTraeDeviceProof(privKey, path, TRAE_SOLO_CLIENT_ID, directRefresh),
+                                    }
+                                    : {
+                                        ClientID: TRAE_SOLO_CLIENT_ID,
+                                        ClientSecret: '-',
+                                        RefreshToken: directRefresh,
+                                        UserID: '',
+                                    },
+                                timeoutMs: 20_000,
+                            });
+                            const parsed = parseTraeExchangeResult(exRes.data);
+                            if (exRes.status >= 200 && exRes.status < 300 && parsed.accessToken) {
+                                accessToken = parsed.accessToken;
+                                refreshToken = parsed.refreshToken || directRefresh;
+                                expiresAt = parsed.expiresAt;
+                                if (parsed.authClientId)
+                                    authClientId = parsed.authClientId;
+                                exchanged = true;
+                                break;
+                            }
+                            lastErr = `HTTP ${exRes.status}: ${exRes.rawText.slice(0, 140)}`;
+                        }
+                        catch (err) {
+                            if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                                throw err;
+                            }
+                            lastErr = err?.message || String(err);
+                        }
+                    }
+                }
+                if (!exchanged) {
+                    throw new Error(`Trae 通过 refreshToken 换取 accessToken 失败: ${lastErr}`);
+                }
+            }
+            if (accessToken) {
+                // Best-effort GetUserInfo to capture real UID & nickname (prefer api.trae.cn)
+                const uiOrigins = Array.from(new Set([apiHost, 'https://api.trae.cn'].filter(Boolean)));
+                for (const origin of uiOrigins) {
+                    try {
+                        const uiRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                            method: 'POST',
+                            url: `${origin.replace(/\/+$/, '')}/cloudide/api/v3/trae/GetUserInfo`,
+                            headers: {
+                                'Content-Type': 'application/json',
+                                Accept: 'application/json',
+                                'X-Cloudide-Token': accessToken,
+                                'User-Agent': TRAE_CLIENT_UA,
+                            },
+                            body: { ReqSource: 'IDE', IDEVersion: TRAE_IDE_VERSION },
+                            timeoutMs: 10_000,
+                        });
+                        const ur = uiRes.data?.Result ?? uiRes.data?.result ?? uiRes.data ?? {};
+                        uid = String(ur.UserID || ur.userId || ur.uid || '').trim();
+                        screenName = String(ur.ScreenName || ur.Nickname || ur.Username || ur.username || ur.Name || '').trim();
+                        if (uid || screenName)
+                            break;
+                    }
+                    catch {
+                        // best effort
+                    }
+                }
+            }
+            if (session.status !== 'pending') {
+                throw new Error('Trae 登录会话已结束，拒绝重复写入账号');
+            }
+            const account = this.accountRepo.create('trae', {
+                name: session.accountName.startsWith('trae-') && screenName ? screenName : session.accountName,
+                proxyMode: session.proxyMode,
+                proxyId: session.proxyId,
+                maxConcurrency: 8,
+                credentials: {
+                    accessToken,
+                    refreshToken,
+                    uid,
+                    authClientId,
+                    machineId: session._internal?.machineId || '',
+                    deviceId: session._internal?.deviceId || '',
+                    apiHost,
+                    ...(expiresAt ? { expiresAt } : {}),
+                },
+                fingerprint: {
+                    deviceId: session._internal?.deviceId,
+                    machineId: session._internal?.machineId,
+                    deviceName: session._internal?.deviceName,
+                    deviceModel: session._internal?.deviceModel,
+                    devicePublicKey: session._internal?.devicePublicKey,
+                    devicePrivateKey: session._internal?.devicePrivateKey,
+                },
+            });
+            session.status = 'completed';
+            session.accountId = account.id;
+            session._internal = undefined;
+            void this.browserManager.close(loginId, 'Trae 登录成功');
+            this.onAccountCreated?.('trae', account.id);
+            return { session: this.publicSession(session), account };
+        }
+        if (channelId === 'raccoon') {
+            let parsed;
+            try {
+                parsed = new URL(trimmed);
+            }
+            catch {
+                throw new Error('小浣熊回调地址无效，需要 office-raccoon://auth/callback?code=...&state=...');
+            }
+            if (parsed.protocol !== 'office-raccoon:' || parsed.hostname.toLowerCase() !== 'auth' || parsed.pathname !== '/callback') {
+                throw new Error('回调地址协议不匹配，必须是 office-raccoon://auth/callback');
+            }
+            const code = (parsed.searchParams.get('code') || '').trim();
+            const state = (parsed.searchParams.get('state') || '').trim();
+            if (!code)
+                throw new Error('回调地址缺少授权码 code');
+            if (state !== session.state) {
+                throw new Error('回调 state 校验不匹配，拒绝写入凭证（防止跨会话注入）');
+            }
+            const deviceId = crypto.randomUUID();
+            const exRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                method: 'POST',
+                url: `${RACCOON_ORIGIN}/api/web/auth/v1/login_with_authorization_code`,
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    'User-Agent': RACCOON_DESKTOP_UA,
+                    'x-device-id': deviceId,
+                    'x-client-version': RACCOON_CLIENT_VERSION,
+                    'x-platform': RACCOON_PLATFORM,
+                    'x-channel': 'official',
+                },
+                body: { authorization_code: code },
+                timeoutMs: 20_000,
+            });
+            if (Number(exRes.data?.code) === 200035) {
+                throw new Error('授权码已失效 (code=200035)，请重新发起小浣熊网页登录');
+            }
+            const d = exRes.data?.data ?? {};
+            const accessToken = stripBearerPrefix(String(d.access_token || d.accessToken || ''));
+            if (!accessToken) {
+                throw new Error(`小浣熊换证失败 (HTTP ${exRes.status}): ${exRes.rawText.slice(0, 160)}`);
+            }
+            const claims = decodeRaccoonJwtClaims(accessToken);
+            if (session.status !== 'pending') {
+                throw new Error('小浣熊登录会话已结束，拒绝重复写入账号');
+            }
+            const account = this.accountRepo.create('raccoon', {
+                name: session.accountName.startsWith('raccoon-') && claims.displayName ? claims.displayName : session.accountName,
+                proxyMode: session.proxyMode,
+                proxyId: session.proxyId,
+                credentials: {
+                    accessToken,
+                    refreshToken: stripBearerPrefix(String(d.refresh_token || d.refreshToken || '')),
+                    userId: String(d.user_id || d.userId || claims.userId || ''),
+                    ...(claims.expiresAt ? { expiresAt: claims.expiresAt } : {}),
+                },
+                fingerprint: { deviceId },
+            });
+            session.status = 'completed';
+            session.accountId = account.id;
+            session._internal = undefined;
+            void this.browserManager.close(loginId, '小浣熊登录成功');
+            this.onAccountCreated?.('raccoon', account.id);
+            return { session: this.publicSession(session), account };
+        }
+        if (channelId === 'autoclaw-intl') {
+            let parsed;
+            try {
+                parsed = trimmed.includes('://')
+                    ? new URL(trimmed)
+                    : new URL(`http://localhost:${AUTOCLAW_CALLBACK_PORTS[0]}/auth/callback-zai?${trimmed.replace(/^\?/, '')}`);
+            }
+            catch {
+                throw new Error('AutoClaw 国际版回调地址无效，请粘贴包含 code=...&state=... 的完整回调网址');
+            }
+            const errParam = (parsed.searchParams.get('error') || '').trim();
+            if (errParam) {
+                session.status = 'failed';
+                session.error = `OAuth 上游拒绝授权: ${errParam}`;
+                session._internal = undefined;
+                void this.browserManager.close(loginId, 'OAuth 授权拒绝');
+                throw new Error(session.error);
+            }
+            const code = (parsed.searchParams.get('code') || '').trim();
+            const cbState = (parsed.searchParams.get('state') || '').trim();
+            if (!code)
+                throw new Error('回调地址缺少授权码 code');
+            if (!cbState || cbState !== session.state) {
+                throw new Error('回调 state 校验不匹配，拒绝写入凭证（防止跨会话 CSRF 注入）');
+            }
+            const vendor = session._internal?.oauthVendor === 'google' ? 'google' : 'zai';
+            const deviceId = session._internal?.deviceId || generateAutoClawDeviceId();
+            const navigateUri = session._internal?.callbackUrl || `http://localhost:${AUTOCLAW_CALLBACK_PORTS[0]}/auth/callback-${vendor}`;
+            const cfg = getAutoClawRegionConfig('intl');
+            const exRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                method: 'POST',
+                url: `${cfg.userapiBaseUrl}/userapi/overseasv1/${vendor}-oauth-login`,
+                headers: buildAutoClawSignedHeaders(''),
+                body: {
+                    source_id: 'autoclaw',
+                    device_id: deviceId,
+                    code,
+                    state: cbState,
+                    navigate_uri: navigateUri,
+                },
+                timeoutMs: 20_000,
+            });
+            const bizCode = Number(exRes.data?.code ?? (exRes.status >= 200 && exRes.status < 300 ? 0 : exRes.status));
+            const d = exRes.data?.data ?? {};
+            const accessToken = stripAutoClawBearer(String(d.access_token || ''));
+            if (exRes.status < 200 || exRes.status >= 300 || bizCode !== 0 || !accessToken) {
+                throw new Error(`AutoClaw 国际版换证失败: ${describeAutoClawUpstreamCode(bizCode, String(exRes.data?.msg || exRes.data?.message || exRes.rawText.slice(0, 140)))}`);
+            }
+            const refreshToken = stripAutoClawBearer(String(d.refresh_token || ''));
+            const claims = decodeAutoClawJwt(accessToken);
+            const profile = await fetchAutoClawUserProfile(this.transport, session.proxyMode, proxy, 'intl', accessToken, deviceId);
+            const userId = String(d.user_id || claims.userId || profile?.userId || '').trim();
+            const displayName = String(d.user_name || profile?.userName || profile?.email || '').trim();
+            if (session.status !== 'pending') {
+                throw new Error('AutoClaw 国际版登录会话已结束，拒绝重复写入账号');
+            }
+            const account = this.accountRepo.create('autoclaw-intl', {
+                name: session.accountName.startsWith('autoclaw-intl-') && displayName
+                    ? displayName
+                    : session.accountName,
+                proxyMode: session.proxyMode,
+                proxyId: session.proxyId,
+                maxConcurrency: 3,
+                credentials: {
+                    accessToken,
+                    refreshToken,
+                    deviceId,
+                    endpoint: cfg.upstreamBaseUrl,
+                    ...(userId ? { userId } : {}),
+                    ...(profile?.email ? { email: profile.email } : {}),
+                    ...(claims.expiresAt ? { expiresAt: claims.expiresAt } : {}),
+                },
+                fingerprint: { deviceId },
+            });
+            session.status = 'completed';
+            session.accountId = account.id;
+            session._internal = undefined;
+            void this.browserManager.close(loginId, 'AutoClaw 国际版登录成功');
+            this.onAccountCreated?.('autoclaw-intl', account.id);
+            return { session: this.publicSession(session), account };
+        }
+        throw new Error(`专区 ${channelId} 不需要回调 URL 粘贴`);
+    }
+    startWorkBuddyPolling(session, proxy) {
+        const endpoint = session._internal.endpoint;
+        const wbChannelId = session.channelId;
+        const endpointHost = (() => {
+            try {
+                return new URL(endpoint).host;
+            }
+            catch {
+                return wbChannelId === 'workbuddy-intl' ? 'www.workbuddy.ai' : 'copilot.tencent.com';
+            }
+        })();
+        const timer = setInterval(async () => {
+            if (session._internal?.polling)
+                return;
+            if (session.status !== 'pending' || Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                if (session.status === 'pending') {
+                    session.status = 'failed';
+                    session.error = 'WorkBuddy 远程登录超时';
+                }
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, 'WorkBuddy 轮询结束');
+                return;
+            }
+            session._internal.polling = true;
+            let stopped = false;
+            try {
+                const pollRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                    method: 'GET',
+                    url: `${endpoint}/v2/plugin/auth/token?state=${encodeURIComponent(session.state)}`,
+                    headers: buildWorkBuddyLoginHeaders(wbChannelId, endpointHost),
+                    timeoutMs: 15_000,
+                });
+                if (session.status !== 'pending')
+                    return;
+                const code = Number(pollRes.data?.code ?? 0);
+                if (code === 11217)
+                    return; // RetryFetchToken
+                const d = pollRes.data?.data ?? pollRes.data ?? {};
+                const accessToken = String(d.accessToken || d.access_token || '').trim();
+                if (!accessToken)
+                    return;
+                this.stopTimer(session);
+                stopped = true;
+                const domain = String(d.domain || '').trim() || endpointHost;
+                let uid = String(d.uid || d.userId || '').trim();
+                let nickname = '';
+                let enterpriseId = '';
+                // 1. Primary: GET /v2/plugin/login/account?state=... (handles retryCode 12151 gracefully)
+                try {
+                    const accRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                        method: 'GET',
+                        url: `${endpoint}/v2/plugin/login/account?state=${encodeURIComponent(session.state)}`,
+                        headers: {
+                            ...buildWorkBuddyLoginHeaders(wbChannelId, domain, accessToken),
+                            'X-No-User-Id': 'true',
+                            'X-No-Enterprise-Id': 'true',
+                            'X-No-Department-Info': 'true',
+                        },
+                        timeoutMs: 15_000,
+                    });
+                    if (accRes.status >= 200 && accRes.status < 300 && Number(accRes.data?.code ?? 0) === 0) {
+                        const ad = accRes.data?.data ?? {};
+                        if (ad.uid)
+                            uid = String(ad.uid).trim();
+                        if (ad.nickname)
+                            nickname = String(ad.nickname).trim();
+                        if (ad.enterpriseId)
+                            enterpriseId = String(ad.enterpriseId).trim();
+                    }
+                }
+                catch {
+                    // Fall through to /accounts & JWT fallback
+                }
+                // 2. Secondary: GET /v2/plugin/accounts
+                if (!uid) {
+                    try {
+                        const listRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                            method: 'GET',
+                            url: `${endpoint}/v2/plugin/accounts`,
+                            headers: buildWorkBuddyLoginHeaders(wbChannelId, domain, accessToken),
+                            timeoutMs: 15_000,
+                        });
+                        const accs = Array.isArray(listRes.data?.data?.accounts)
+                            ? listRes.data.data.accounts
+                            : [];
+                        const chosen = accs.find((a) => a.lastLogin != null) ?? accs[0];
+                        if (chosen?.uid)
+                            uid = String(chosen.uid).trim();
+                        if (!nickname && chosen?.nickname)
+                            nickname = String(chosen.nickname).trim();
+                        if (!enterpriseId && chosen?.enterpriseId)
+                            enterpriseId = String(chosen.enterpriseId).trim();
+                    }
+                    catch {
+                        // Fall through to JWT offline decode
+                    }
+                }
+                // 3. Tertiary: offline JWT decode fallback
+                const jwtMeta = decodeWorkBuddyJwtMeta(accessToken);
+                if (!uid && jwtMeta.uid)
+                    uid = jwtMeta.uid;
+                if (!nickname && jwtMeta.nickname)
+                    nickname = jwtMeta.nickname;
+                const expiresAt = parseWorkBuddyTime(d.expiresAt ?? d.expires_at) ||
+                    (Number(d.expiresIn ?? d.expires_in ?? 0) > 0 ? Date.now() + Number(d.expiresIn ?? d.expires_in) * 1000 : undefined);
+                const refreshExpiresAt = parseWorkBuddyTime(d.refreshExpiresAt ?? d.refresh_expires_at) ||
+                    (Number(d.refreshExpiresIn ?? d.refresh_expires_in ?? 0) > 0 ? Date.now() + Number(d.refreshExpiresIn ?? d.refresh_expires_in) * 1000 : undefined);
+                if (session.status !== 'pending')
+                    return;
+                session.status = 'completed';
+                const account = this.accountRepo.create(session.channelId, {
+                    name: session.accountName.startsWith(session.channelId) && nickname ? nickname : session.accountName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    credentials: {
+                        accessToken,
+                        refreshToken: String(d.refreshToken || d.refresh_token || ''),
+                        uid,
+                        domain,
+                        endpoint,
+                        ...(enterpriseId ? { enterpriseId } : {}),
+                        ...(expiresAt ? { expiresAt } : {}),
+                        ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+                    },
+                });
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, 'WorkBuddy 登录成功');
+                this.onAccountCreated?.(session.channelId, account.id);
+            }
+            catch (err) {
+                if (stopped || err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                    this.stopTimer(session);
+                    if (session.status === 'pending') {
+                        session.status = 'failed';
+                        session.error = err?.message || String(err);
+                    }
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, stopped ? 'WorkBuddy 建号异常' : '代理不可达');
+                }
+            }
+            finally {
+                if (session._internal)
+                    session._internal.polling = false;
+            }
+        }, 3000);
+        session._internal.timer = timer;
+    }
+    startZCodePolling(session, region, intervalMs, proxy) {
+        const cfg = ZCODE_REGIONS[region];
+        const flowId = session._internal.flowId;
+        const pollToken = session._internal.pollToken;
+        const timer = setInterval(async () => {
+            if (session._internal?.polling)
+                return;
+            if (session.status !== 'pending' || Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                if (session.status === 'pending') {
+                    session.status = 'failed';
+                    session.error = 'ZCode 远程登录超时';
+                }
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, 'ZCode 轮询结束');
+                return;
+            }
+            session._internal.polling = true;
+            let stopped = false;
+            try {
+                const pollRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                    method: 'GET',
+                    url: `${cfg.zcodeOrigin}/api/v1/oauth/cli/poll/${encodeURIComponent(flowId)}`,
+                    headers: {
+                        Authorization: `Bearer ${pollToken}`,
+                        Accept: 'application/json',
+                        'User-Agent': `ZCode/${ZCODE_APP_VERSION}`,
+                        'HTTP-Referer': cfg.zcodeOrigin,
+                    },
+                    timeoutMs: 15_000,
+                });
+                if (session.status !== 'pending')
+                    return;
+                if (pollRes.status >= 400 && pollRes.status < 500 && pollRes.status !== 408 && pollRes.status !== 429) {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = `ZCode 轮询被拒绝 (HTTP ${pollRes.status})`;
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, 'ZCode 轮询被拒绝');
+                    return;
+                }
+                if (pollRes.data?.code !== undefined && Number(pollRes.data.code) !== 0) {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = String(pollRes.data?.msg || `code=${pollRes.data.code}`);
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, 'ZCode 返回错误');
+                    return;
+                }
+                const d = pollRes.data?.data ?? {};
+                if (d.status === 'failed') {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = String(d.error || 'ZCode 登录被取消或失败');
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, 'ZCode 登录失败');
+                    return;
+                }
+                if (d.status !== 'ready')
+                    return;
+                this.stopTimer(session);
+                stopped = true;
+                const jwt = String(d.token || d.jwt || '').trim();
+                const providerBlock = d[cfg.upstreamProvider] ?? {};
+                const oauthAccessToken = String(providerBlock.access_token || '').trim();
+                let apiKey = String(d.api_key || '').trim();
+                // Exact 1:1 coding_key.rs exchange (Intl: POST /api/auth/z/login -> org/proj -> zcode-api-key -> copy secret)
+                if (oauthAccessToken) {
+                    try {
+                        apiKey = await resolveZCodeCodingKey(this.transport, region, session.proxyMode, proxy, oauthAccessToken);
+                    }
+                    catch (err) {
+                        if (!jwt && !apiKey) {
+                            session.status = 'failed';
+                            session.error = err?.message || `换取 ZCode ${cfg.label} coding_key 失败`;
+                            session._internal = undefined;
+                            void this.browserManager.close(session.loginId, '换取 coding_key 失败');
+                            return;
+                        }
+                        // Leave apiKey empty so start-plan uses JWT rather than broken OAuth token as coding_key
+                    }
+                }
+                if (!apiKey && !jwt) {
+                    session.status = 'failed';
+                    session.error = 'ZCode 登录完成但未返回有效 JWT 或 coding_key';
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, '缺少有效凭证');
+                    return;
+                }
+                if (session.status !== 'pending')
+                    return;
+                const userId = String(d.user?.user_id || d.user?.id || decodeJwtUserId(jwt) || '').trim();
+                const account = this.accountRepo.create(session.channelId, {
+                    name: session.accountName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency: 3,
+                    credentials: {
+                        apiKey,
+                        jwt,
+                        userId,
+                        oauthAccessToken,
+                        zcodePlan: apiKey ? 'coding-plan' : 'start-plan',
+                    },
+                    fingerprint: {
+                        deviceMid: crypto.randomUUID(),
+                    },
+                });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, 'ZCode 登录成功');
+                this.onAccountCreated?.(session.channelId, account.id);
+            }
+            catch (err) {
+                if (stopped || err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                    this.stopTimer(session);
+                    if (session.status === 'pending') {
+                        session.status = 'failed';
+                        session.error = err?.message || String(err);
+                    }
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, stopped ? 'ZCode 建号异常' : '代理不可达');
+                }
+            }
+            finally {
+                if (session._internal)
+                    session._internal.polling = false;
+            }
+        }, Math.max(1500, intervalMs));
+        session._internal.timer = timer;
+    }
+    async shutdown() {
+        for (const session of this.sessions.values()) {
+            this.stopTimer(session);
+            session._internal = undefined;
+        }
+        this.sessions.clear();
+        await this.browserManager.shutdownAll();
+    }
+}
+//# sourceMappingURL=remote-login-manager.js.map

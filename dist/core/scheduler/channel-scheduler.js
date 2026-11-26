@@ -1,0 +1,696 @@
+import crypto from 'node:crypto';
+import cron from 'node-cron';
+import { CHANNEL_IDS } from '../../types/channel.js';
+import { redactProxyUrl } from '../egress/proxy-agent-factory.js';
+const TRAE_IAT_REFRESH_AGE_MS = 15 * 86400_000; // 15 days
+const TRAE_EXPIRY_LEAD_MS = 24 * 3600_000; // 24 hours
+const STANDARD_EXPIRY_LEAD_MS = 30 * 60_000; // 30 minutes
+const RETRY_DELAYS_MS = [10 * 60_000, 30 * 60_000, 90 * 60_000];
+const ONE_TIME_ACTIVITY_IDS = new Set(['claim_rewards', 'first_login_grant']);
+const DAILY_SUITE_ORDER = [
+    'growth_daily',
+    'growth_tasks',
+    'cat_travel',
+    'streak_manager',
+    'school_activity',
+    'keepalive',
+    'daily_claim',
+    'weekly_claim',
+    'promotion_probe',
+    'claim_rewards',
+    'first_login_grant',
+];
+function isTestEnv() {
+    return Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+}
+function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+}
+function getAccountTokenFingerprint(acc) {
+    return String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || '');
+}
+function isActivityAuthFailure(msg) {
+    return /\b401\b|\b403\b|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
+}
+function isTransientCheckinFailure(msg) {
+    const s = String(msg || '');
+    if (/\b9074\b/.test(s))
+        return false;
+    return /\b50[0234]\b|HTTP 5\d\d|请稍后重试|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed/i.test(s);
+}
+function isRetryableScheduledFailure(msg) {
+    const s = String(msg || '');
+    if (!s)
+        return false;
+    if (/\b9074\b|\b3007\b|验证码|captcha|每人限领|已领取|已达上限|未在开放期|活动已结束|企业账号不支持|缺少.*token|缺少.*jwt|缺少.*uid|不支持动作|防封/i.test(s)) {
+        return false;
+    }
+    return /\b5\d\d\b|\b429\b|HTTP 5\d\d|请稍后重试|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up|fetch failed|network|aborted|繁忙|稍后/i.test(s);
+}
+function getDailySuiteActivities(pod) {
+    const acts = (pod?.meta?.activities || []).filter((a) => a.category === 'claim' || a.category === 'growth');
+    return [...acts].sort((a, b) => {
+        const ia = DAILY_SUITE_ORDER.indexOf(a.id);
+        const ib = DAILY_SUITE_ORDER.indexOf(b.id);
+        return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    });
+}
+function shuffleInPlace(arr) {
+    for (let i = arr.length - 1; i > 0; i--) {
+        const j = crypto.randomInt(0, i + 1);
+        const tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+    }
+    return arr;
+}
+function decodeJwtIatAndExp(token) {
+    const parts = token.trim().split('.');
+    if (parts.length < 2)
+        return {};
+    try {
+        const p = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8'));
+        const iat = Number(p.iat ?? 0);
+        const exp = Number(p.exp ?? 0);
+        return {
+            iatMs: iat > 0 ? (iat < 1e11 ? iat * 1000 : iat) : undefined,
+            expMs: exp > 0 ? (exp < 1e11 ? exp * 1000 : exp) : undefined,
+        };
+    }
+    catch {
+        return {};
+    }
+}
+export function shouldProactivelyRefreshAccount(channelId, account, now = Date.now()) {
+    const refreshToken = String(account.credentials?.refreshToken || account.credentials?.refresh_token || '').trim();
+    if (!refreshToken)
+        return false;
+    const accessToken = String(account.credentials?.accessToken || account.credentials?.access_token || '').trim();
+    const jwtTimes = accessToken ? decodeJwtIatAndExp(accessToken) : {};
+    const rawExp = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
+    const expMs = rawExp > 0 ? (rawExp < 1e11 ? rawExp * 1000 : rawExp) : jwtTimes.expMs;
+    if (channelId === 'trae') {
+        if (expMs && expMs - now <= TRAE_EXPIRY_LEAD_MS)
+            return true;
+        const iatMs = jwtTimes.iatMs || Number(account.credentials?.refreshedAt || account.createdAt || 0);
+        if (iatMs > 0 && now - iatMs >= TRAE_IAT_REFRESH_AGE_MS)
+            return true;
+        return false;
+    }
+    // WorkBuddy CN/Intl & Raccoon
+    if (expMs && expMs - now <= STANDARD_EXPIRY_LEAD_MS)
+        return true;
+    return false;
+}
+function mergeQuotaDetail(prevDetail, quotaUpdate) {
+    return {
+        remain: quotaUpdate.remain !== undefined ? quotaUpdate.remain : (prevDetail?.remain ?? null),
+        remainKnown: quotaUpdate.remainKnown !== undefined ? quotaUpdate.remainKnown : (prevDetail?.remainKnown ?? false),
+        unlimited: quotaUpdate.unlimited !== undefined ? quotaUpdate.unlimited : prevDetail?.unlimited,
+        total: quotaUpdate.total !== undefined ? quotaUpdate.total : (prevDetail?.total ?? null),
+        used: quotaUpdate.used !== undefined ? quotaUpdate.used : (prevDetail?.used ?? null),
+        planName: quotaUpdate.planName !== undefined ? quotaUpdate.planName : prevDetail?.planName,
+        nearestExpiryAt: quotaUpdate.nearestExpiryAt !== undefined ? quotaUpdate.nearestExpiryAt : (prevDetail?.nearestExpiryAt ?? null),
+        expiringRemain: quotaUpdate.expiringRemain !== undefined ? quotaUpdate.expiringRemain : (prevDetail?.expiringRemain ?? 0),
+        packages: quotaUpdate.packages !== undefined ? quotaUpdate.packages : (prevDetail?.packages ?? []),
+        updatedAt: Date.now(),
+    };
+}
+export class ChannelScheduler {
+    registry;
+    accountRepo;
+    configRepo;
+    proxyRepo;
+    statsRepo;
+    refreshMutex;
+    globalSettingsRepo;
+    cooldownRepo;
+    notifier;
+    jobs = new Map();
+    retryTimers = new Map();
+    pendingRetryIds = new Map();
+    proactiveRefreshBackoffUntil = new Map();
+    runningActivities = new Set();
+    proactiveRefreshJob = null;
+    logRetentionJob = null;
+    proactiveRefreshRunning = false;
+    stopped = false;
+    constructor(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier) {
+        this.registry = registry;
+        this.accountRepo = accountRepo;
+        this.configRepo = configRepo;
+        this.proxyRepo = proxyRepo;
+        this.statsRepo = statsRepo;
+        this.refreshMutex = refreshMutex;
+        this.globalSettingsRepo = globalSettingsRepo;
+        this.cooldownRepo = cooldownRepo;
+        this.notifier = notifier;
+    }
+    startAll() {
+        this.stopped = false;
+        for (const channelId of CHANNEL_IDS) {
+            this.reloadChannel(channelId);
+        }
+        this.startProactiveRefreshKeepalive();
+        this.startLogRetentionCleanup();
+    }
+    /** Daily automatic log retention cleanup at 03:30 Asia/Shanghai */
+    startLogRetentionCleanup() {
+        if (this.logRetentionJob) {
+            this.logRetentionJob.stop();
+            this.logRetentionJob = null;
+        }
+        this.logRetentionJob = cron.schedule('30 3 * * *', () => {
+            try {
+                const days = this.globalSettingsRepo?.get().logRetentionDays ?? 30;
+                if (days > 0) {
+                    this.statsRepo.clearLogs({ olderThanDays: days });
+                }
+                const okDebugHours = this.globalSettingsRepo?.get().debugOkRetentionHours ?? 24;
+                this.statsRepo.runMaintenance?.({ okDebugRetentionHours: okDebugHours });
+                this.cooldownRepo?.pruneExpired?.();
+            }
+            catch {
+                // ignore retention cleanup error
+            }
+        }, { timezone: 'Asia/Shanghai' });
+    }
+    /** Background proactive token refresh keepalive (runs every 15 minutes via each account's bound proxy) */
+    startProactiveRefreshKeepalive() {
+        if (this.proactiveRefreshJob) {
+            this.proactiveRefreshJob.stop();
+            this.proactiveRefreshJob = null;
+        }
+        this.proactiveRefreshJob = cron.schedule('*/15 * * * *', () => {
+            void this.runProactiveTokenRefreshPass(true);
+        }, { timezone: 'Asia/Shanghai' });
+    }
+    async runProactiveTokenRefreshPass(isScheduled = false) {
+        if (this.proactiveRefreshRunning)
+            return { checked: 0, refreshed: 0, failed: 0 };
+        this.proactiveRefreshRunning = true;
+        let checked = 0;
+        let refreshed = 0;
+        let failed = 0;
+        const now = Date.now();
+        try {
+            for (const channelId of CHANNEL_IDS) {
+                if (this.stopped)
+                    break;
+                const pod = this.registry[channelId];
+                if (!pod.refreshCredentials)
+                    continue;
+                const accounts = shuffleInPlace(this.accountRepo.listByChannel(channelId).filter((a) => a.enabled));
+                for (const acc of accounts) {
+                    if (this.stopped)
+                        break;
+                    checked++;
+                    if (!shouldProactivelyRefreshAccount(channelId, acc, now))
+                        continue;
+                    const backoffUntil = this.proactiveRefreshBackoffUntil.get(acc.id) ?? 0;
+                    if (isScheduled && backoffUntil > now)
+                        continue;
+                    if (isScheduled && !isTestEnv()) {
+                        await sleep(1000 + crypto.randomInt(0, 2500));
+                    }
+                    try {
+                        const result = await this.refreshAccountLocked(channelId, pod, acc, { requireEnabled: true });
+                        if (result?.credentials) {
+                            refreshed++;
+                            this.proactiveRefreshBackoffUntil.delete(acc.id);
+                        }
+                        else {
+                            failed++;
+                            this.proactiveRefreshBackoffUntil.set(acc.id, Date.now() + 2 * 3600_000);
+                            this.accountRepo.update(channelId, acc.id, {
+                                lastError: '后台自动续期返回空令牌（刷新令牌可能已吊销，请重新登录，2 小时后重试）',
+                            });
+                            void this.notifier?.notify({
+                                event: 'token_refresh_failed',
+                                level: 'critical',
+                                targetId: acc.id,
+                                title: `[${channelId}] 自动续期失败，需要人工重登`,
+                                message: `账号 ${acc.name} (${acc.id}) 自动续期返回空令牌，请尽快前往面板重新登录。`,
+                                details: { channelId, accountId: acc.id, accountName: acc.name },
+                            });
+                        }
+                    }
+                    catch (err) {
+                        failed++;
+                        this.proactiveRefreshBackoffUntil.set(acc.id, Date.now() + 3600_000);
+                        this.accountRepo.update(channelId, acc.id, {
+                            lastError: `后台自动续期失败: ${err?.message || String(err)}`,
+                        });
+                        void this.notifier?.notify({
+                            event: 'token_refresh_failed',
+                            level: 'warn',
+                            targetId: acc.id,
+                            title: `[${channelId}] 自动续期异常`,
+                            message: `账号 ${acc.name}: ${err?.message || String(err)}`,
+                            details: { channelId, accountId: acc.id, accountName: acc.name },
+                        });
+                    }
+                }
+            }
+            return { checked, refreshed, failed };
+        }
+        finally {
+            try { this.cooldownRepo?.pruneExpired?.(); } catch {}
+            this.proactiveRefreshRunning = false;
+        }
+    }
+    scheduleDelayedRetry(channelId, activityId, failedAccountIds, retryRound, customDelayMs) {
+        if (this.stopped || !failedAccountIds.length)
+            return;
+        const delays = isTestEnv() ? [25, 50, 75] : RETRY_DELAYS_MS;
+        if (customDelayMs === undefined && retryRound >= delays.length)
+            return;
+        const retryKey = `${channelId}:${activityId}:retry`;
+        const merged = this.pendingRetryIds.get(retryKey) ?? new Set();
+        for (const id of failedAccountIds)
+            merged.add(id);
+        this.pendingRetryIds.set(retryKey, merged);
+        const prev = this.retryTimers.get(retryKey);
+        if (prev) {
+            clearTimeout(prev);
+            this.retryTimers.delete(retryKey);
+        }
+        const jitter = isTestEnv() ? 0 : crypto.randomInt(5_000, 30_000);
+        const waitMs = customDelayMs !== undefined ? customDelayMs : (delays[retryRound] + jitter);
+        const timer = setTimeout(() => {
+            this.retryTimers.delete(retryKey);
+            const targetIds = Array.from(this.pendingRetryIds.get(retryKey) ?? []);
+            this.pendingRetryIds.delete(retryKey);
+            if (this.stopped || targetIds.length === 0)
+                return;
+            void this.runBatchActivity(channelId, activityId, undefined, {
+                isScheduled: true,
+                onlyAccountIds: targetIds,
+                retryRound: customDelayMs !== undefined ? retryRound : retryRound + 1,
+            });
+        }, waitMs);
+        timer.unref?.();
+        this.retryTimers.set(retryKey, timer);
+    }
+    scheduleActivityCron(key, expr, channelId, activityId) {
+        const prev = this.jobs.get(key);
+        if (prev) {
+            prev.stop();
+            this.jobs.delete(key);
+        }
+        const task = cron.schedule(expr, () => {
+            void (async () => {
+                if (!isTestEnv()) {
+                    const jitterMs = crypto.randomInt(3_000, 90_000);
+                    await sleep(jitterMs);
+                }
+                if (this.stopped || this.jobs.get(key) !== task)
+                    return;
+                await this.runBatchActivity(channelId, activityId, undefined, { isScheduled: true, retryRound: 0 });
+            })();
+        }, { timezone: 'Asia/Shanghai' });
+        this.jobs.set(key, task);
+    }
+    scheduleDailySuiteCron(key, expr, channelId) {
+        const prev = this.jobs.get(key);
+        if (prev) {
+            prev.stop();
+            this.jobs.delete(key);
+        }
+        const task = cron.schedule(expr, () => {
+            void (async () => {
+                if (!isTestEnv()) {
+                    const jitterMs = crypto.randomInt(5_000, 90_000);
+                    await sleep(jitterMs);
+                }
+                if (this.stopped || this.jobs.get(key) !== task)
+                    return;
+                await this.runDailySuite(channelId, { isScheduled: true });
+            })();
+        }, { timezone: 'Asia/Shanghai' });
+        this.jobs.set(key, task);
+    }
+    reloadChannel(channelId) {
+        this.stopChannel(channelId);
+        const pod = this.registry[channelId];
+        const cfg = this.configRepo.getOrCreate(channelId, {
+            checkinCron: pod.meta.defaultCheckinCron,
+            claimCron: pod.meta.defaultClaimCron,
+            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+        });
+        if (cfg.autoCheckinEnabled && cron.validate(cfg.checkinCron)) {
+            const checkinActivity = pod.meta.activities.find((a) => a.category === 'checkin');
+            if (checkinActivity) {
+                this.scheduleActivityCron(`${channelId}:checkin`, cfg.checkinCron, channelId, checkinActivity.id);
+            }
+        }
+        if (cfg.autoClaimEnabled && cron.validate(cfg.claimCron)) {
+            const suiteActs = getDailySuiteActivities(pod);
+            if (suiteActs.length > 0) {
+                this.scheduleDailySuiteCron(`${channelId}:claim-suite`, cfg.claimCron, channelId);
+            }
+        }
+        // Expanded custom scheduled activities (unique key per index so same activityId can have multiple crons)
+        (cfg.extraSchedules || []).forEach((extra, idx) => {
+            if (!extra?.enabled || !extra.activityId || !cron.validate(extra.cron))
+                return;
+            if (!pod.meta.activities.some((a) => a.id === extra.activityId))
+                return;
+            this.scheduleActivityCron(`${channelId}:extra:${idx}:${extra.activityId}`, extra.cron, channelId, extra.activityId);
+        });
+    }
+    async runDailySuite(channelId, opts) {
+        const pod = this.registry[channelId];
+        const suiteActs = getDailySuiteActivities(pod);
+        const allResults = [];
+        for (let i = 0; i < suiteActs.length; i++) {
+            if (this.stopped && opts?.isScheduled)
+                break;
+            const act = suiteActs[i];
+            if (i > 0 && !isTestEnv()) {
+                await sleep(2_000 + crypto.randomInt(0, 3_000));
+            }
+            const res = await this.runBatchActivity(channelId, act.id, undefined, {
+                isScheduled: Boolean(opts?.isScheduled),
+                isSuiteStep: true,
+                retryRound: 0,
+            });
+            allResults.push({ activityId: act.id, activityName: act.name, results: res });
+        }
+        return allResults;
+    }
+    async refreshAccountLocked(channelId, pod, acc, opts) {
+        if (!pod?.refreshCredentials)
+            return null;
+        const requireEnabled = opts?.requireEnabled !== false;
+        const staleToken = getAccountTokenFingerprint(acc);
+        const doRefresh = async () => {
+            const fresh = this.accountRepo.getById(channelId, acc.id);
+            if (!fresh || (requireEnabled && !fresh.enabled))
+                return null;
+            const freshToken = getAccountTokenFingerprint(fresh);
+            if (staleToken && freshToken && freshToken !== staleToken) {
+                return { account: fresh, credentials: fresh.credentials, alreadyRotated: true };
+            }
+            const r = await pod.refreshCredentials(fresh);
+            if (r?.credentials) {
+                const updated = this.accountRepo.update(channelId, acc.id, {
+                    credentials: r.credentials,
+                    cooldownUntil: null,
+                    lastError: null,
+                }) || { ...fresh, credentials: r.credentials };
+                this.cooldownRepo?.clearAccountCooldowns(acc.id);
+                return { account: updated, credentials: updated.credentials, alreadyRotated: false };
+            }
+            return null;
+        };
+        return this.refreshMutex
+            ? this.refreshMutex.runExclusive(acc.id, doRefresh)
+            : doRefresh();
+    }
+    async refreshAccountQuotaBestEffort(channelId, pod, acc) {
+        const quotaAct = pod?.meta?.activities?.find((a) => a.category === 'quota');
+        if (!quotaAct)
+            return null;
+        try {
+            if (!isTestEnv())
+                await sleep(1500);
+            let fresh = this.accountRepo.getById(channelId, acc.id) || acc;
+            let qRes = await pod.executeActivity(quotaAct.id, fresh, {});
+            if (!qRes?.success && isActivityAuthFailure(qRes?.message) && pod.refreshCredentials) {
+                try {
+                    const refreshed = await this.refreshAccountLocked(channelId, pod, fresh, { requireEnabled: false });
+                    if (refreshed?.account) {
+                        fresh = refreshed.account;
+                        qRes = await pod.executeActivity(quotaAct.id, fresh, {});
+                    }
+                }
+                catch {
+                    // ignore refresh retry failure
+                }
+            }
+            else if (!qRes?.success && isRetryableScheduledFailure(qRes?.message)) {
+                if (!isTestEnv())
+                    await sleep(1500);
+                qRes = await pod.executeActivity(quotaAct.id, fresh, {});
+            }
+            if (qRes?.quotaUpdate) {
+                const nextRemain = qRes.quotaUpdate.remainCredits !== undefined ? qRes.quotaUpdate.remainCredits : fresh.remainCredits;
+                const nextDetail = mergeQuotaDetail(fresh.quotaDetail, qRes.quotaUpdate);
+                this.accountRepo.update(channelId, fresh.id, {
+                    remainCredits: nextRemain,
+                    nearestExpiryAt: qRes.quotaUpdate.nearestExpiryAt !== undefined ? qRes.quotaUpdate.nearestExpiryAt : fresh.nearestExpiryAt,
+                    quotaDetail: nextDetail,
+                });
+                this.statsRepo?.recordCreditSnapshot?.({
+                    channelId,
+                    accountId: fresh.id,
+                    remainCredits: nextRemain,
+                    usedCredits: qRes.quotaUpdate.used ?? nextDetail?.used ?? null,
+                });
+                const threshold = Number(this.globalSettingsRepo?.get?.().alertCreditThreshold || 0);
+                if (threshold > 0 && nextRemain !== null && Number.isFinite(Number(nextRemain)) && !nextDetail?.unlimited && Number(nextRemain) <= threshold) {
+                    void this.notifier?.notify({
+                        event: 'low_credits',
+                        level: 'warn',
+                        targetId: fresh.id,
+                        title: `[${channelId}] 账号积分低于阈值 (${threshold})`,
+                        message: `账号 ${fresh.name} 当前剩余积分 ${nextRemain}，已触及预警线 ${threshold}。`,
+                        details: { channelId, accountId: fresh.id, remainCredits: nextRemain, threshold },
+                    }, { dedupeMs: 6 * 3600_000 });
+                }
+                return qRes.quotaUpdate;
+            }
+        }
+        catch {
+            // best-effort post-reward quota refresh never breaks activity result
+        }
+        return null;
+    }
+    async runBatchActivity(channelId, activityId, params, opts) {
+        const lockKey = `${channelId}:${activityId}`;
+        if (this.runningActivities.has(lockKey)) {
+            if (opts?.isScheduled && Array.isArray(opts.onlyAccountIds) && opts.onlyAccountIds.length > 0) {
+                this.scheduleDelayedRetry(channelId, activityId, opts.onlyAccountIds, opts.retryRound ?? 0, isTestEnv() ? 40 : 60_000);
+            }
+            return [];
+        }
+        this.runningActivities.add(lockKey);
+        try {
+            const pod = this.registry[channelId];
+            const actSpec = pod.meta.activities.find((a) => a.id === activityId);
+            const filterIds = Array.isArray(opts?.onlyAccountIds) && opts.onlyAccountIds.length > 0
+                ? new Set(opts.onlyAccountIds)
+                : null;
+            const latestByAcc = opts?.isScheduled && this.statsRepo.getLatestActivitiesByChannel
+                ? this.statsRepo.getLatestActivitiesByChannel(channelId)
+                : {};
+            let accounts = this.accountRepo.listByChannel(channelId).filter((a) => a.enabled);
+            if (filterIds) {
+                accounts = accounts.filter((a) => filterIds.has(a.id));
+            }
+            if (opts?.isScheduled) {
+                accounts = accounts.filter((a) => {
+                    const last = latestByAcc?.[a.id]?.[activityId];
+                    if (!last)
+                        return true;
+                    // On delayed retries, skip accounts that already succeeded today
+                    if ((opts.retryRound ?? 0) > 0 && last.isToday && last.success)
+                        return false;
+                    // On recurring daily suite runs, skip permanently-claimed one-time newbie gifts
+                    if (opts.isSuiteStep && ONE_TIME_ACTIVITY_IDS.has(activityId) && last.success && last.alreadyCompleted) {
+                        return false;
+                    }
+                    return true;
+                });
+            }
+            if (opts?.isScheduled && accounts.length > 1) {
+                shuffleInPlace(accounts);
+            }
+            const results = [];
+            const retryableFailedIds = [];
+            for (let i = 0; i < accounts.length; i++) {
+                if (this.stopped && opts?.isScheduled)
+                    break;
+                if (i > 0 && opts?.isScheduled && !isTestEnv()) {
+                    await sleep(2_000 + crypto.randomInt(0, 4_000));
+                }
+                let acc = accounts[i];
+                const proxy = acc.proxyMode === 'bound' && acc.proxyId ? this.proxyRepo.getById(acc.proxyId) : null;
+                const safeProxyUrl = redactProxyUrl(proxy?.url);
+                const tryRefreshAcc = async () => {
+                    if (!pod.refreshCredentials)
+                        return false;
+                    try {
+                        const refreshed = await this.refreshAccountLocked(channelId, pod, acc, { requireEnabled: true });
+                        if (refreshed?.account) {
+                            acc = refreshed.account;
+                            return true;
+                        }
+                    }
+                    catch {
+                        // ignore refresh failure
+                    }
+                    return false;
+                };
+                try {
+                    let res;
+                    try {
+                        res = await pod.executeActivity(activityId, acc, params);
+                    }
+                    catch (firstErr) {
+                        const firstMsg = firstErr?.message || String(firstErr);
+                        if (isActivityAuthFailure(firstMsg) && (await tryRefreshAcc())) {
+                            res = await pod.executeActivity(activityId, acc, params);
+                        }
+                        else if (activityId.includes('checkin') && isTransientCheckinFailure(firstMsg)) {
+                            await sleep(isTestEnv() ? 30 : 1500 + crypto.randomInt(0, 1000));
+                            res = await pod.executeActivity(activityId, acc, params);
+                        }
+                        else {
+                            throw firstErr;
+                        }
+                    }
+                    if (!res.success && isActivityAuthFailure(res.message) && (await tryRefreshAcc())) {
+                        res = await pod.executeActivity(activityId, acc, params);
+                    }
+                    else if (!res.success && activityId.includes('checkin') && isTransientCheckinFailure(res.message)) {
+                        await sleep(isTestEnv() ? 30 : 1500 + crypto.randomInt(0, 1000));
+                        res = await pod.executeActivity(activityId, acc, params);
+                    }
+                    if (res.quotaUpdate) {
+                        const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : acc.remainCredits;
+                        const nextDetail = mergeQuotaDetail(acc.quotaDetail, res.quotaUpdate);
+                        this.accountRepo.update(channelId, acc.id, {
+                            remainCredits: nextRemain,
+                            nearestExpiryAt: res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : acc.nearestExpiryAt,
+                            quotaDetail: nextDetail,
+                            lastError: res.success ? null : res.message,
+                        });
+                        this.statsRepo?.recordCreditSnapshot?.({
+                            channelId,
+                            accountId: acc.id,
+                            remainCredits: nextRemain,
+                            usedCredits: res.quotaUpdate.used ?? nextDetail?.used ?? null,
+                        });
+                    }
+                    else if (res.success && acc.lastError) {
+                        this.accountRepo.update(channelId, acc.id, { lastError: null });
+                    }
+                    const isCheckinAct = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin');
+                    if (isCheckinAct) {
+                        this.accountRepo.update(channelId, acc.id, {
+                            checkinState: {
+                                ...acc.checkinState,
+                                lastRunAt: Date.now(),
+                                lastSuccess: res.success,
+                                lastMessage: res.message,
+                            },
+                        });
+                    }
+                    // Post-reward (or stale-expiry / unknown-balance) quota sync so remainCredits & expiry stay accurate
+                    const needsStaleQuotaSync = Boolean((acc.nearestExpiryAt && acc.nearestExpiryAt <= Date.now()) || (acc.remainCredits === null && !acc.quotaDetail?.unlimited));
+                    if (res.success && !res.quotaUpdate && actSpec?.category !== 'quota' && actSpec?.category !== 'maintenance' && (!res.alreadyCompleted || Boolean(res.rewardSummary) || needsStaleQuotaSync)) {
+                        await this.refreshAccountQuotaBestEffort(channelId, pod, acc);
+                    }
+                    this.statsRepo.recordActivity({
+                        channelId,
+                        accountId: acc.id,
+                        accountName: acc.name,
+                        proxyId: acc.proxyId,
+                        proxyUrl: safeProxyUrl,
+                        activityId,
+                        activityName: actSpec?.name ?? activityId,
+                        success: res.success,
+                        alreadyCompleted: res.alreadyCompleted,
+                        rewardSummary: res.rewardSummary ?? null,
+                        message: res.message,
+                        rawDetail: res.data ?? null,
+                    });
+                    if (!res.success && opts?.isScheduled && isRetryableScheduledFailure(res.message)) {
+                        retryableFailedIds.push(acc.id);
+                    }
+                    results.push({
+                        accountId: acc.id,
+                        accountName: acc.name,
+                        success: res.success,
+                        message: res.message,
+                        rewardSummary: res.rewardSummary,
+                        data: res.data,
+                    });
+                }
+                catch (err) {
+                    const message = err?.message || String(err);
+                    this.accountRepo.update(channelId, acc.id, { lastError: message });
+                    const isCheckinActErr = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin');
+                    if (isCheckinActErr) {
+                        this.accountRepo.update(channelId, acc.id, {
+                            checkinState: {
+                                ...acc.checkinState,
+                                lastRunAt: Date.now(),
+                                lastSuccess: false,
+                                lastMessage: message,
+                            },
+                        });
+                    }
+                    this.statsRepo.recordActivity({
+                        channelId,
+                        accountId: acc.id,
+                        accountName: acc.name,
+                        proxyId: acc.proxyId,
+                        proxyUrl: safeProxyUrl,
+                        activityId,
+                        activityName: actSpec?.name ?? activityId,
+                        success: false,
+                        message,
+                    });
+                    if (opts?.isScheduled && isRetryableScheduledFailure(message)) {
+                        retryableFailedIds.push(acc.id);
+                    }
+                    results.push({ accountId: acc.id, accountName: acc.name, success: false, message });
+                }
+            }
+            if (opts?.isScheduled && retryableFailedIds.length > 0) {
+                this.scheduleDelayedRetry(channelId, activityId, retryableFailedIds, opts.retryRound ?? 0);
+            }
+            return results;
+        }
+        finally {
+            this.runningActivities.delete(lockKey);
+        }
+    }
+    stopChannel(channelId) {
+        const prefix = `${channelId}:`;
+        for (const [key, job] of Array.from(this.jobs.entries())) {
+            if (key.startsWith(prefix)) {
+                job.stop();
+                this.jobs.delete(key);
+            }
+        }
+        for (const [key, timer] of Array.from(this.retryTimers.entries())) {
+            if (key.startsWith(prefix)) {
+                clearTimeout(timer);
+                this.retryTimers.delete(key);
+            }
+        }
+    }
+    stopAll() {
+        this.stopped = true;
+        if (this.proactiveRefreshJob) {
+            this.proactiveRefreshJob.stop();
+            this.proactiveRefreshJob = null;
+        }
+        if (this.logRetentionJob) {
+            this.logRetentionJob.stop();
+            this.logRetentionJob = null;
+        }
+        for (const job of this.jobs.values()) {
+            job.stop();
+        }
+        this.jobs.clear();
+        for (const timer of this.retryTimers.values()) {
+            clearTimeout(timer);
+        }
+        this.retryTimers.clear();
+    }
+}

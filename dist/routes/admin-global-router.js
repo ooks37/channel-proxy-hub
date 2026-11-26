@@ -1,0 +1,282 @@
+import { CHANNEL_IDS, isChannelId } from '../types/channel.js';
+import { getEffectiveNearestExpiryAt } from '../core/router/account-selector.js';
+import { getCustomApiKeyCount, getCustomApiWeight, getCustomApiLatencyMs } from '../channels/custom-api/index.js';
+export function registerAdminGlobalRouterRoutes(app, deps) {
+    const enrichStickySessions = (rawList) => {
+        const now = Date.now();
+        const accById = new Map();
+        for (const cid of CHANNEL_IDS) {
+            for (const a of deps.accountRepo.listByChannel(cid)) {
+                accById.set(a.id, a);
+            }
+        }
+        return rawList.map((s) => {
+            const acc = accById.get(s.accountId);
+            const inCooldown = Boolean((acc?.cooldownUntil && acc.cooldownUntil > now) || deps.cooldownRepo?.isBlocked?.(s.accountId, s.upstreamModel, now));
+            return {
+                ...s,
+                accountName: acc?.name || s.accountId,
+                channelName: deps.registry[s.channelId]?.meta?.name || s.channelId,
+                inFlight: deps.router.getInFlightCount(s.accountId),
+                maxConcurrency: acc?.maxConcurrency ?? null,
+                remainCredits: acc?.remainCredits ?? null,
+                inCooldown,
+            };
+        });
+    };
+    app.get('/api/global-router/routes', async () => {
+        const routes = deps.routerRepo.listAll();
+        const runtime = deps.router.getRuntimeSnapshot();
+        const now = Date.now();
+        const channelModels = {};
+        const activeModelCooldowns = deps.cooldownRepo?.listAllActive?.(now) ?? {};
+        const channelPools = CHANNEL_IDS.map((cid) => {
+            const accounts = deps.accountRepo.listByChannel(cid);
+            const enabled = accounts.filter((a) => a.enabled);
+            const inFlightTotal = enabled.reduce((s, a) => s + (runtime.inFlightByAccount[a.id] ?? 0), 0);
+            const maxCapTotal = enabled.reduce((s, a) => s + Math.max(1, a.maxConcurrency), 0);
+            const soonestExpiry = enabled
+                .map((a) => getEffectiveNearestExpiryAt(a, now))
+                .filter((v) => typeof v === 'number' && v > now)
+                .sort((a, b) => a - b)[0] ?? null;
+            const probed = accounts.filter((a) => typeof a.remainCredits === 'number' && Number.isFinite(a.remainCredits));
+            const totalRemainCredits = probed.length > 0
+                ? Math.round(probed.reduce((s, a) => s + Number(a.remainCredits || 0), 0) * 100) / 100
+                : null;
+            channelModels[cid] = deps.modelRepo
+                ? deps.modelRepo.listByChannel(cid)
+                : deps.registry[cid].meta.defaultModels;
+            let activeCooldownCount = 0;
+            for (const a of accounts) {
+                const mc = activeModelCooldowns[a.id]?.length ?? 0;
+                if (mc > 0)
+                    activeCooldownCount += mc;
+                else if (a.cooldownUntil && a.cooldownUntil > now)
+                    activeCooldownCount += 1;
+            }
+            return {
+                channelId: cid,
+                channelName: deps.registry[cid].meta.name,
+                enabledAccounts: enabled.length,
+                totalAccounts: accounts.length,
+                probedAccounts: probed.length,
+                totalRemainCredits,
+                inFlightTotal,
+                maxCapTotal,
+                soonestExpiry,
+                activeCooldownCount,
+            };
+        });
+        const customApiEndpoints = deps.accountRepo.listByChannel('custom-api').map((a) => ({
+            id: a.id,
+            name: a.name,
+            enabled: a.enabled,
+            priority: a.priority,
+            weight: getCustomApiWeight(a),
+            latencyMs: getCustomApiLatencyMs(a.id),
+            keyCount: getCustomApiKeyCount(a),
+            upstreamProtocol: String(a.credentials?.upstreamProtocol || 'openai-chat'),
+            baseUrl: String(a.credentials?.baseUrl || ''),
+            supportedModels: String(a.credentials?.supportedModels || ''),
+            modelMapping: String(a.credentials?.modelMapping || ''),
+            discoveredModels: Array.isArray(a.credentials?._discoveredModels) ? a.credentials._discoveredModels : [],
+        }));
+        return {
+            routes,
+            runtime,
+            channelPools,
+            channelModels,
+            customApiEndpoints,
+            stickySessions: enrichStickySessions(deps.router.listStickySessions()),
+        };
+    });
+    app.post('/api/global-router/routes', async (req, reply) => {
+        const body = req.body || {};
+        const unifiedModel = String(body.unifiedModel || '').trim();
+        if (!unifiedModel) {
+            return reply.code(400).send({ error: 'unifiedModel 不能为空' });
+        }
+        const rawTargets = Array.isArray(body.targets) ? body.targets : [];
+        const targets = [];
+        for (let idx = 0; idx < rawTargets.length; idx++) {
+            const t = rawTargets[idx];
+            const cid = String(t?.channelId || '').trim();
+            if (!isChannelId(cid)) {
+                return reply.code(400).send({ error: `无效的目标反代专区: ${cid || '(空)'}` });
+            }
+            const rawPrio = Number(t.priority ?? idx + 1);
+            const accId = typeof t?.accountId === 'string' && t.accountId.trim() ? t.accountId.trim() : undefined;
+            targets.push({
+                channelId: cid,
+                ...(accId ? { accountId: accId } : {}),
+                upstreamModel: String(t.upstreamModel || unifiedModel).trim() || unifiedModel,
+                priority: Number.isFinite(rawPrio) ? Math.round(rawPrio) : idx + 1,
+                weight: t.weight != null && Number.isFinite(Number(t.weight)) ? Math.max(1, Number(t.weight)) : 1,
+                enabled: t.enabled !== false,
+            });
+        }
+        const routeEnabled = body.enabled !== false;
+        if (routeEnabled && !targets.some((t) => t.enabled)) {
+            return reply.code(400).send({ error: '启用的全局路由至少需要配置一个启用状态的目标渠道' });
+        }
+        const VALID_ROUTE_STRATEGIES = new Set(['channel-then-expiry', 'global-expiry-first', 'balance-first', 'weighted-rr']);
+        const strategy = typeof body.strategy === 'string' && VALID_ROUTE_STRATEGIES.has(body.strategy)
+            ? body.strategy
+            : 'channel-then-expiry';
+        const rawTtl = body.stickyTtlSec != null ? Number(body.stickyTtlSec) : 1800;
+        const stickyTtlSec = Number.isFinite(rawTtl) ? Math.min(86400, Math.max(0, Math.round(rawTtl))) : 1800;
+        const rawQueue = body.queueTimeoutMs != null ? Number(body.queueTimeoutMs) : 3000;
+        const queueTimeoutMs = Number.isFinite(rawQueue) ? Math.min(60_000, Math.max(0, Math.round(rawQueue))) : 3000;
+        let maxRetries = null;
+        if (body.maxRetries !== undefined && body.maxRetries !== null && String(body.maxRetries).trim() !== '') {
+            const parsedRetries = Number(body.maxRetries);
+            if (Number.isFinite(parsedRetries)) {
+                maxRetries = Math.min(15, Math.max(0, Math.round(parsedRetries)));
+            }
+        }
+        const editingId = body.id ? String(body.id) : undefined;
+        const conflict = deps.routerRepo.listAll().find((r) => r.unifiedModel.toLowerCase() === unifiedModel.toLowerCase() && r.id !== editingId);
+        if (conflict) {
+            return reply.code(409).send({ error: `统一模型名 "${unifiedModel}" 与已有规则 "${conflict.unifiedModel}" 冲突，请修改名称或直接编辑已有规则` });
+        }
+        try {
+            const route = deps.routerRepo.upsert({
+                id: editingId,
+                unifiedModel,
+                displayName: body.displayName ? String(body.displayName).trim() : unifiedModel,
+                aliases: Array.isArray(body.aliases)
+                    ? Array.from(new Set(body.aliases.map((a) => String(a).trim()).filter(Boolean)))
+                    : [],
+                strategy,
+                stickyTtlSec,
+                queueTimeoutMs,
+                maxRetries,
+                enabled: body.enabled !== false,
+                targets,
+            });
+            return { route };
+        }
+        catch (err) {
+            const msg = err?.message || '保存全局模型路由失败';
+            const friendly = /UNIQUE/i.test(msg)
+                ? `统一模型名 "${unifiedModel}" 已存在，请修改或直接编辑已有规则`
+                : msg;
+            return reply.code(400).send({ error: friendly });
+        }
+    });
+    app.delete('/api/global-router/routes/:id', async (req) => {
+        const id = String(req.params.id);
+        return { deleted: deps.routerRepo.delete(id) };
+    });
+    app.post('/api/global-router/routes/:id/probe', async (req, reply) => {
+        const id = String(req.params.id);
+        const route = deps.routerRepo.getById(id);
+        if (!route)
+            return reply.code(404).send({ error: '全局路由规则不存在' });
+        const targets = (route.targets || []).filter((t) => t.enabled).sort((a, b) => a.priority - b.priority);
+        if (targets.length === 0)
+            return reply.code(400).send({ error: '该路由未启用任何上游目标渠道' });
+        const headers = { 'content-type': 'application/json' };
+        if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
+        if (req.headers.cookie) headers.cookie = String(req.headers.cookie);
+        const results = await Promise.all(targets.map(async (t) => {
+            const accs = deps.accountRepo.listByChannel(t.channelId).filter((a) => a.enabled && (!t.accountId || a.id === t.accountId));
+            if (accs.length === 0) {
+                return {
+                    channelId: t.channelId,
+                    channelName: deps.registry[t.channelId]?.meta?.name || t.channelId,
+                    accountId: t.accountId || null,
+                    accountName: t.accountId ? (deps.accountRepo.getById(t.channelId, t.accountId)?.name || t.accountId) : null,
+                    upstreamModel: t.upstreamModel,
+                    ok: false,
+                    statusCode: 0,
+                    latencyMs: 0,
+                    error: t.accountId ? '指定端点未启用或不存在' : '该专区暂无启用账号',
+                };
+            }
+            const t0 = Date.now();
+            try {
+                const res = await app.inject({
+                    method: 'POST',
+                    url: '/api/test-model',
+                    headers,
+                    payload: {
+                        channelId: t.channelId,
+                        ...(t.accountId ? { accountId: t.accountId } : {}),
+                        model: t.upstreamModel,
+                        protocol: 'openai',
+                        stream: false,
+                        max_tokens: 16,
+                        messages: [{ role: 'user', content: 'Hi, reply OK only.' }],
+                    },
+                });
+                const latencyMs = Math.max(1, Date.now() - t0);
+                let errText = null;
+                if (res.statusCode < 200 || res.statusCode >= 300) {
+                    try {
+                        const j = JSON.parse(res.body);
+                        errText = String(j.error?.message || j.error || j.message || res.body).slice(0, 160);
+                    } catch {
+                        errText = String(res.body || `HTTP ${res.statusCode}`).slice(0, 160);
+                    }
+                }
+                const accHdr = res.headers['x-cph-account'] ? decodeURIComponent(String(res.headers['x-cph-account'])) : null;
+                return {
+                    channelId: t.channelId,
+                    channelName: deps.registry[t.channelId]?.meta?.name || t.channelId,
+                    accountId: t.accountId || null,
+                    accountName: accHdr || accs[0]?.name || null,
+                    upstreamModel: t.upstreamModel,
+                    ok: res.statusCode >= 200 && res.statusCode < 300,
+                    statusCode: res.statusCode,
+                    latencyMs,
+                    error: errText,
+                };
+            }
+            catch (err) {
+                return {
+                    channelId: t.channelId,
+                    channelName: deps.registry[t.channelId]?.meta?.name || t.channelId,
+                    accountId: t.accountId || null,
+                    accountName: null,
+                    upstreamModel: t.upstreamModel,
+                    ok: false,
+                    statusCode: 502,
+                    latencyMs: Math.max(1, Date.now() - t0),
+                    error: err?.message || '探针异常',
+                };
+            }
+        }));
+        const okCount = results.filter((r) => r.ok).length;
+        return { ok: true, routeId: id, total: results.length, okCount, results };
+    });
+    app.get('/api/global-router/sticky', async () => {
+        return { stickySessions: enrichStickySessions(deps.router.listStickySessions()) };
+    });
+    const deleteSingleStickyKey = (rawKey) => {
+        let key = String(rawKey || '');
+        try {
+            key = decodeURIComponent(key);
+        }
+        catch {
+            // keep raw
+        }
+        const deleted = key ? Boolean(deps.router.deleteStickySession?.(key)) : false;
+        return { ok: true, deleted };
+    };
+    app.delete('/api/global-router/sticky/:stickyKey', async (req) => {
+        return deleteSingleStickyKey(req.params.stickyKey);
+    });
+    app.delete('/api/global-router/sticky/*', async (req) => {
+        return deleteSingleStickyKey(req.params['*']);
+    });
+    app.delete('/api/global-router/sticky', async (req) => {
+        const qKey = req.query?.stickyKey ?? req.body?.stickyKey;
+        if (qKey != null && String(qKey).trim()) {
+            return deleteSingleStickyKey(String(qKey));
+        }
+        const cleared = deps.router.clearStickySessions();
+        return { ok: true, cleared };
+    });
+}
+//# sourceMappingURL=admin-global-router.js.map
