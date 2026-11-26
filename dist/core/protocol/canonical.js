@@ -369,6 +369,7 @@ export function responsesBodyToOpenAiChat(body) {
     }
     else if (Array.isArray(input)) {
         let pendingAssistantToolCalls = [];
+        let pendingToolImages = [];
         const flushToolCalls = () => {
             if (pendingAssistantToolCalls.length > 0) {
                 const lastMsg = messages[messages.length - 1];
@@ -385,6 +386,18 @@ export function responsesBodyToOpenAiChat(body) {
                 pendingAssistantToolCalls = [];
             }
         };
+        const flushToolImages = () => {
+            if (pendingToolImages.length > 0) {
+                messages.push({
+                    role: 'user',
+                    content: [
+                        { type: 'text', text: '[Tool call returned the following image(s)]' },
+                        ...pendingToolImages,
+                    ],
+                });
+                pendingToolImages = [];
+            }
+        };
         for (const item of input) {
             if (!item || typeof item !== 'object')
                 continue;
@@ -394,6 +407,7 @@ export function responsesBodyToOpenAiChat(body) {
                 continue;
             if (item.type === 'compaction' || item.type === 'compaction_summary') {
                 flushToolCalls();
+                flushToolImages();
                 const decoded = decodeCompactionCapsule(item.encrypted_content);
                 if (decoded && decoded.trim()) {
                     messages.push({
@@ -432,6 +446,7 @@ export function responsesBodyToOpenAiChat(body) {
                 }
             }
             if (item.type === 'function_call') {
+                flushToolImages();
                 pendingAssistantToolCalls.push({
                     id: String(item.call_id || item.id || `call_${crypto.randomBytes(6).toString('hex')}`),
                     type: 'function',
@@ -446,13 +461,70 @@ export function responsesBodyToOpenAiChat(body) {
             }
             flushToolCalls();
             if (item.type === 'function_call_output') {
+                let toolContent;
+                if (typeof item.output === 'string') {
+                    toolContent = item.output;
+                }
+                else if (Array.isArray(item.output)) {
+                    const textParts = [];
+                    let imgCount = 0;
+                    for (const p of item.output) {
+                        if (typeof p === 'string') {
+                            textParts.push(p);
+                        }
+                        else if (p?.type === 'input_text' || p?.type === 'output_text' || p?.type === 'text') {
+                            textParts.push(String(p.text ?? ''));
+                        }
+                        else if ((p?.type === 'input_image' || p?.type === 'image_url') && p.image_url) {
+                            const url = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url;
+                            if (url) {
+                                imgCount++;
+                                const imgObj = { url: String(url) };
+                                if (typeof p.detail === 'string' && p.detail.trim())
+                                    imgObj.detail = p.detail.trim();
+                                pendingToolImages.push({ type: 'image_url', image_url: imgObj });
+                            }
+                        }
+                        else if (p?.type === 'image' && p.source) {
+                            if (p.source.type === 'base64' && p.source.data) {
+                                imgCount++;
+                                const mt = p.source.media_type || 'image/png';
+                                pendingToolImages.push({
+                                    type: 'image_url',
+                                    image_url: { url: `data:${mt};base64,${p.source.data}` },
+                                });
+                            }
+                            else if (p.source.type === 'url' && p.source.url) {
+                                imgCount++;
+                                pendingToolImages.push({
+                                    type: 'image_url',
+                                    image_url: { url: String(p.source.url) },
+                                });
+                            }
+                        }
+                        else if (p != null) {
+                            try {
+                                textParts.push(JSON.stringify(p));
+                            }
+                            catch {
+                                textParts.push(String(p));
+                            }
+                        }
+                    }
+                    const joined = textParts.filter(Boolean).join('\n');
+                    toolContent = joined || (imgCount > 0 ? '[Image attached in the following user message]' : '');
+                }
+                else {
+                    toolContent = JSON.stringify(item.output ?? '');
+                }
                 messages.push({
                     role: 'tool',
                     tool_call_id: String(item.call_id || ''),
-                    content: typeof item.output === 'string' ? item.output : JSON.stringify(item.output ?? ''),
+                    content: toolContent,
                 });
                 continue;
             }
+            flushToolImages();
             // Message item (type === 'message' or plain { role, content })
             const role = item.role === 'developer' ? 'system' : String(item.role || 'user');
             if (typeof item.content === 'string') {
@@ -487,6 +559,7 @@ export function responsesBodyToOpenAiChat(body) {
             }
         }
         flushToolCalls();
+        flushToolImages();
     }
     const finalMessages = isCompactionRequest
         ? normalizeFlattenedCompactionMessages([...messages, { role: 'user', content: COMPACTION_TRIGGER_PROMPT }])

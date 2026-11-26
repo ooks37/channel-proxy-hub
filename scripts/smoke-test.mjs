@@ -959,3 +959,34 @@ test('Codex remote compaction v2: unit + E2E streaming/non-streaming + compactio
         await new Promise((r) => mockSrv.close(r));
     }
 });
+
+
+test('Responses multimodal function_call_output extracts input_image without JSON.stringify token blowup', async () => {
+    const { responsesBodyToOpenAiChat } = await import('../dist/core/protocol/canonical.js');
+    const fakePng = 'data:image/png;base64,' + 'A'.repeat(20000);
+    const out = responsesBodyToOpenAiChat({
+        model: 'deepseek-v4.1-flash',
+        stream: true,
+        input: [
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Inspect screenshot and file' }] },
+            { type: 'function_call', call_id: 'call_img', name: 'view_image', arguments: '{"path":"a.png"}' },
+            { type: 'function_call', call_id: 'call_txt', name: 'read_file', arguments: '{"path":"a.txt"}' },
+            { type: 'function_call_output', call_id: 'call_img', output: [{ type: 'input_image', image_url: fakePng }] },
+            { type: 'function_call_output', call_id: 'call_txt', output: 'hello world' },
+        ],
+    });
+    // Order MUST be: user, assistant(2 tool_calls), tool(call_img), tool(call_txt), user(image_url)
+    assert.equal(out.messages.length, 5);
+    assert.equal(out.messages[1].role, 'assistant');
+    assert.equal(out.messages[1].tool_calls.length, 2);
+    assert.equal(out.messages[2].role, 'tool');
+    assert.equal(out.messages[2].tool_call_id, 'call_img');
+    assert.ok(!String(out.messages[2].content).includes('AAAA'), 'tool content must NOT contain raw base64 string');
+    assert.equal(out.messages[3].role, 'tool');
+    assert.equal(out.messages[3].tool_call_id, 'call_txt');
+    assert.equal(out.messages[3].content, 'hello world');
+    assert.equal(out.messages[4].role, 'user');
+    assert.ok(Array.isArray(out.messages[4].content));
+    const imgPart = out.messages[4].content.find((p) => p.type === 'image_url');
+    assert.ok(imgPart && imgPart.image_url?.url === fakePng);
+});
