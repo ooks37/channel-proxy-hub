@@ -990,3 +990,17 @@ test('Responses multimodal function_call_output extracts input_image without JSO
     const imgPart = out.messages[4].content.find((p) => p.type === 'image_url');
     assert.ok(imgPart && imgPart.image_url?.url === fakePng);
 });
+
+
+test('parseAnthropicSseStream detects HTTP 200 JSON code/msg business errors (e.g. ZCode 1005)', async () => {
+    const { parseAnthropicSseStream } = await import('../dist/core/protocol/stream-translator.js');
+    const evs = [];
+    for await (const ev of parseAnthropicSseStream(['{"code":1005,"msg":"exceed quota limit","logid":"abc"}'])) {
+        evs.push(ev);
+    }
+    assert.equal(evs.length, 1);
+    assert.equal(evs[0].type, 'error');
+    assert.equal(evs[0].message, 'exceed quota limit');
+    assert.equal(evs[0].statusCode, 429);
+    assert.equal(evs[0].rawPayload?.code, 1005);
+});
