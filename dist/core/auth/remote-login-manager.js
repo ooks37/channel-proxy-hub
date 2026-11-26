@@ -494,13 +494,15 @@ export class RemoteLoginManager {
             const region = input.channelId === 'qoder-intl' ? 'intl' : 'cn';
             const cfg = getQoderRegionConfig(region);
             const cleanTok = stripQoderBearer(rawToken);
-            const isPat = isQoderPatToken(cleanTok);
-            const patTok = stripQoderBearer(input.personalToken || (isPat ? cleanTok : ''));
-            const claims = isPat ? {} : decodeQoderJwt(cleanTok);
+            const rawRefresh = stripQoderBearer(input.refreshToken || '');
+            const isPat = isQoderPatToken(cleanTok) || isQoderPatToken(rawRefresh);
+            const patTok = stripQoderBearer(input.personalToken || (isQoderPatToken(cleanTok) ? cleanTok : '') || (isQoderPatToken(rawRefresh) ? rawRefresh : ''));
+            const safeRefresh = isQoderPatToken(rawRefresh) ? '' : rawRefresh;
+            const claims = isQoderPatToken(cleanTok) ? {} : decodeQoderJwt(cleanTok);
             credentials = {
-                authKind: isPat ? 'pat' : 'oauth',
+                authKind: isPat && !/^drt-/i.test(safeRefresh) ? 'pat' : 'oauth',
                 accessToken: cleanTok,
-                refreshToken: stripQoderBearer(input.refreshToken || ''),
+                refreshToken: safeRefresh,
                 ...(patTok ? { personalToken: patTok } : {}),
                 endpoint: (input.endpoint || '').trim() || cfg.gatewayBaseUrl,
                 openApiBaseUrl: cfg.openApiBaseUrl,

@@ -354,6 +354,61 @@ test('Qoder CN & Intl pods: isolation, 1:1 Responses disguise, OAuth/PAT refresh
         assert.equal(synced.length, 2);
         assert.equal(synced[1].modelId, 'ultimate');
 
+        // Deep audit regression 1: drt- prefix forces deviceToken/refresh even if personalToken exists, and pt- in refreshToken uses jobToken/exchange
+        const drtRefreshed = await intlPod.refreshCredentials({
+            id: 'qintl-drt',
+            credentials: { accessToken: 'old', refreshToken: 'drt-device-rt-1', personalToken: 'pt-stale' },
+        });
+        assert.equal(lastPath, '/api/v1/deviceToken/refresh');
+        assert.equal(lastBody.refresh_token, 'drt-device-rt-1');
+        assert.equal(drtRefreshed.credentials.authKind, 'oauth');
+
+        const patInRefresh = await cnPod.refreshCredentials({
+            id: 'qcn-pat-ref',
+            credentials: { accessToken: 'old-access', refreshToken: 'pt-pasted-in-refresh-field' },
+        });
+        assert.equal(lastPath, '/api/v1/jobToken/exchange');
+        assert.equal(lastBody.personal_token, 'pt-pasted-in-refresh-field');
+        assert.equal(patInRefresh.credentials.personalToken, 'pt-pasted-in-refresh-field');
+
+        // Deep audit regression 2: website endpoint normalizes to gatewayBaseUrl & tool role array unwraps cleanly
+        const siteNormReq = cnPod.prepareChatRequest(
+            { id: 'qcn-site', credentials: { accessToken: 'tok', endpoint: 'https://qoder.cn/' }, fingerprint: {} },
+            {
+                model: 'auto',
+                upstreamModel: 'auto',
+                stream: true,
+                body: {
+                    messages: [
+                        { role: 'user', content: 'run ping' },
+                        { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'ping', arguments: '{}' } }] },
+                        { role: 'tool', tool_call_id: 'c1', content: [{ type: 'text', text: 'pong-ok' }] },
+                    ],
+                    tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } }],
+                },
+            }
+        );
+        assert.equal(siteNormReq.url, 'https://gateway.qoder.com.cn/qsvr/api/v1/responses?AgentId=agent_common');
+        assert.equal(siteNormReq.body.input.find((i) => i.type === 'function_call_output')?.output, 'pong-ok');
+        assert.equal(siteNormReq.body.tools[0].strict, false);
+
+        // Deep audit regression 3: parseOpenAiResponsesSseStream handles output_item.done without deltas & refusal deltas
+        const { parseOpenAiResponsesSseStream } = await import('../dist/core/protocol/stream-translator.js');
+        const sseEvents = [];
+        for await (const ev of parseOpenAiResponsesSseStream([
+            'data: {"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"think-1"}]}}\n\n',
+            'data: {"type":"response.output_item.done","item":{"id":"msg_1","type":"message","content":[{"type":"output_text","text":"hello-done"}]}}\n\n',
+            `data: ${JSON.stringify({ type: 'response.output_item.done', item: { id: 'fc_1', type: 'function_call', call_id: 'call_abc', name: 'lookup', arguments: '{"q":1}' } })}\n\n`,
+            `data: ${JSON.stringify({ type: 'response.completed', response: { usage: { input_tokens: 10, output_tokens: 5 }, output: [{ type: 'function_call' }] } })}\n\n`,
+        ])) {
+            sseEvents.push(ev);
+        }
+        assert.equal(sseEvents.find((e) => e.type === 'reasoning')?.text, 'think-1');
+        assert.equal(sseEvents.find((e) => e.type === 'text')?.text, 'hello-done');
+        assert.equal(sseEvents.find((e) => e.type === 'tool_call' && e.name === 'lookup')?.id, 'call_abc');
+        assert.equal(sseEvents.find((e) => e.type === 'tool_call' && e.argumentsDelta)?.argumentsDelta, '{"q":1}');
+        assert.equal(sseEvents.find((e) => e.type === 'finish')?.reason, 'tool_calls');
+
         // Legacy importer classification
         assert.equal(classifyLegacyAccountChannel({ provider: 'qoder', region: 'cn' }), 'qoder-cn');
         assert.equal(classifyLegacyAccountChannel({ provider: 'qodercli', endpoint: 'https://gateway.qoder.com.cn/qsvr' }), 'qoder-cn');

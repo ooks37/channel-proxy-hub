@@ -352,14 +352,18 @@ export async function exchangeQoderPat(doRequest, region, personalToken, machine
 
 export async function refreshQoderToken(doRequest, region, credentials = {}, fingerprint = {}) {
     const cfg = getQoderRegionConfig(region);
-    const refreshToken = stripQoderBearer(credentials.refreshToken || credentials.refresh_token || '');
+    const rawRefresh = stripQoderBearer(credentials.refreshToken || credentials.refresh_token || '');
+    const refreshToken = isQoderPatToken(rawRefresh) ? '' : rawRefresh;
     const personalToken = stripQoderBearer(
         credentials.personalToken ||
         credentials.personal_token ||
-        (isQoderPatToken(credentials.accessToken) ? credentials.accessToken : '')
+        (isQoderPatToken(credentials.accessToken) ? credentials.accessToken : '') ||
+        (isQoderPatToken(rawRefresh) ? rawRefresh : '')
     );
     const machineId = String(credentials.machineId || credentials.machine_id || fingerprint?.machineId || '').trim();
-    const isJobKind = credentials.authKind === 'job' || credentials.authKind === 'pat' || Boolean(personalToken);
+    // Qoder device OAuth refresh tokens always carry the `drt-` prefix; honor that explicitly
+    const isDeviceRefresh = /^drt-/i.test(refreshToken);
+    const isJobKind = !isDeviceRefresh && (credentials.authKind === 'job' || credentials.authKind === 'pat' || Boolean(personalToken));
     const parseRefreshPayload = (d, fallbackRefresh) => {
         const nextAccess = stripQoderBearer(String(d?.device_token || d?.token || d?.access_token || ''));
         if (!nextAccess)
@@ -513,10 +517,36 @@ export function openAiChatToQoderResponsesBody(chatBody, model, degraded = false
             continue;
         }
         if (role === 'tool') {
+            let toolOut = '';
+            if (typeof m.content === 'string') {
+                toolOut = m.content;
+            }
+            else if (Array.isArray(m.content)) {
+                const textOnly = m.content.every((p) => p && typeof p === 'object' && (p.type === 'text' || p.type === 'input_text' || p.type === 'output_text'));
+                if (textOnly) {
+                    toolOut = m.content.map((p) => String(p.text ?? '')).join('\n');
+                }
+                else {
+                    toolOut = m.content.map((p) => {
+                        if (p && typeof p === 'object' && (p.type === 'text' || p.type === 'input_text' || p.type === 'output_text')) {
+                            return { type: 'input_text', text: String(p.text ?? '') };
+                        }
+                        if (p && typeof p === 'object' && (p.type === 'image_url' || p.type === 'input_image')) {
+                            const u = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url;
+                            if (u)
+                                return { type: 'input_image', image_url: String(u), detail: 'auto' };
+                        }
+                        return p;
+                    });
+                }
+            }
+            else {
+                toolOut = JSON.stringify(m.content ?? '');
+            }
             input.push({
                 type: 'function_call_output',
                 call_id: String(m.tool_call_id || `call_${crypto.randomBytes(4).toString('hex')}`),
-                output: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? ''),
+                output: toolOut,
             });
             continue;
         }
@@ -606,6 +636,13 @@ export function openAiChatToQoderResponsesBody(chatBody, model, degraded = false
                     name: t.function.name,
                     ...(t.function.description ? { description: t.function.description } : {}),
                     parameters: t.function.parameters || { type: 'object', properties: {} },
+                    strict: false,
+                };
+            }
+            if (t && typeof t === 'object' && t.type === 'function') {
+                return {
+                    ...t,
+                    parameters: t.parameters || { type: 'object', properties: {} },
                     strict: false,
                 };
             }
@@ -757,9 +794,11 @@ function getQoderGatewayBaseUrl(account, cfg) {
     const raw = String(account?.credentials?.endpoint || '').trim().replace(/\/+$/, '');
     if (!raw)
         return cfg.gatewayBaseUrl;
+    if (raw === cfg.websiteBaseUrl || raw === 'https://qoder.com' || raw === 'https://qoder.cn' || raw === 'https://qoder.com.cn')
+        return cfg.gatewayBaseUrl;
     if (raw.endsWith('/qsvr') || raw.includes('/qsvr/'))
         return raw;
-    if (raw === cfg.openApiBaseUrl)
+    if (raw === cfg.openApiBaseUrl || raw === 'https://api.qoder.sh' || raw === 'https://gateway.qoder.com.cn')
         return `${raw}/qsvr`;
     return raw;
 }

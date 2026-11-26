@@ -23,7 +23,7 @@ function redactSecretsInText(raw, maxLen = 65536) {
     const scrubbed = String(raw || '')
         .replace(JWT_TOKEN_RE, 'eyJ***REDACTED_JWT***')
         .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***REDACTED***')
-        .replace(/(sk-cph-|ms-)[A-Za-z0-9_-]{6,}/g, '$1***REDACTED***');
+        .replace(/(sk-cph-|ms-|pt-|drt-)[A-Za-z0-9_-]{6,}/g, '$1***REDACTED***');
     return scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen)}... [truncated]` : scrubbed;
 }
 function redactHeaders(headers) {

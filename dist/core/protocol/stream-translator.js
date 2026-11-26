@@ -593,6 +593,9 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
     let nonSseAccum = '';
     let toolIndex = -1;
     const itemIdToToolIdx = new Map();
+    const textStreamedItems = new Set();
+    const reasoningStreamedItems = new Set();
+    const toolArgsStreamedItems = new Set();
     const processLine = function* (rawLine) {
         const line = rawLine.replace(/\r$/, '');
         if (!line) {
@@ -622,7 +625,7 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             return;
         }
         const evType = String(obj?.type || currentEvent || '').toLowerCase();
-        if (evType === 'error' || evType === 'response.failed' || obj?.error) {
+        if (evType === 'error' || evType === 'response.failed' || obj?.error || obj?.response?.error || obj?.response?.status === 'failed') {
             const errObj = obj?.error || obj?.response?.error || {};
             const msg = errObj?.message || obj?.message || payload.slice(0, 300);
             const code = Number(errObj?.status ?? obj?.status ?? 0);
@@ -630,11 +633,15 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             yield { type: 'error', message: String(msg), statusCode, rawPayload: obj };
             return;
         }
-        if (evType === 'response.output_text.delta' && typeof obj?.delta === 'string') {
+        if ((evType === 'response.output_text.delta' || evType === 'response.refusal.delta') && typeof obj?.delta === 'string') {
+            if (obj?.item_id)
+                textStreamedItems.add(String(obj.item_id));
             yield { type: 'text', text: obj.delta };
             return;
         }
         if ((evType === 'response.reasoning_summary_text.delta' || evType === 'response.reasoning_text.delta') && typeof obj?.delta === 'string') {
+            if (obj?.item_id)
+                reasoningStreamedItems.add(String(obj.item_id));
             yield { type: 'reasoning', text: obj.delta };
             return;
         }
@@ -651,8 +658,58 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             return;
         }
         if (evType === 'response.function_call_arguments.delta' && typeof obj?.delta === 'string') {
-            const idx = itemIdToToolIdx.get(String(obj.item_id || '')) ?? Math.max(0, toolIndex);
+            const itemId = String(obj.item_id || '');
+            if (itemId)
+                toolArgsStreamedItems.add(itemId);
+            const idx = itemIdToToolIdx.get(itemId) ?? Math.max(0, toolIndex);
             yield { type: 'tool_call', index: idx, argumentsDelta: obj.delta };
+            return;
+        }
+        if (evType === 'response.output_item.done' && obj?.item && typeof obj.item === 'object') {
+            const item = obj.item;
+            const itemId = String(item.id || item.call_id || '');
+            if (item.type === 'message' && Array.isArray(item.content) && (!itemId || !textStreamedItems.has(itemId))) {
+                const txt = item.content.map((c) => (c?.type === 'refusal' ? String(c.refusal || '') : String(c?.text || ''))).join('');
+                if (txt) {
+                    if (itemId)
+                        textStreamedItems.add(itemId);
+                    yield { type: 'text', text: txt };
+                }
+            }
+            else if (item.type === 'reasoning' && (!itemId || !reasoningStreamedItems.has(itemId))) {
+                const parts = Array.isArray(item.summary) && item.summary.length > 0 ? item.summary : Array.isArray(item.content) ? item.content : [];
+                const txt = parts.map((p) => String(p?.text || '')).filter(Boolean).join('\n\n');
+                if (txt) {
+                    if (itemId)
+                        reasoningStreamedItems.add(itemId);
+                    yield { type: 'reasoning', text: txt };
+                }
+            }
+            else if (item.type === 'function_call') {
+                const key = String(item.id || item.call_id || '');
+                let idx = key ? itemIdToToolIdx.get(key) : undefined;
+                if (idx === undefined) {
+                    toolIndex++;
+                    idx = toolIndex;
+                    if (key)
+                        itemIdToToolIdx.set(key, idx);
+                    yield {
+                        type: 'tool_call',
+                        index: idx,
+                        id: String(item.call_id || item.id || `call_${crypto.randomBytes(6).toString('hex')}`),
+                        name: String(item.name || ''),
+                    };
+                }
+                const argKey = String(item.id || item.call_id || '');
+                if ((!argKey || !toolArgsStreamedItems.has(argKey)) && item.arguments) {
+                    const argsStr = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments);
+                    if (argsStr) {
+                        if (argKey)
+                            toolArgsStreamedItems.add(argKey);
+                        yield { type: 'tool_call', index: idx, argumentsDelta: argsStr };
+                    }
+                }
+            }
             return;
         }
         if (evType === 'response.completed' || evType === 'response.incomplete') {

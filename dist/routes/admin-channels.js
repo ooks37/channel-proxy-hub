@@ -72,9 +72,19 @@ export function registerAdminChannelRoutes(app, deps) {
         const timer = setTimeout(() => {
             void (async () => {
                 try {
-                    const account = deps.accountRepo.getById(channelId, accountId);
+                    let account = deps.accountRepo.getById(channelId, accountId);
                     if (!account || !account.enabled)
                         return;
+                    if ((channelId === 'qoder-cn' || channelId === 'qoder-intl') && pod.refreshCredentials) {
+                        const rawAcc = String(account.credentials?.accessToken || '').trim();
+                        const rawPat = String(account.credentials?.personalToken || '').trim();
+                        if (/^pt-/i.test(rawAcc) || (/^pt-/i.test(rawPat) && !rawAcc)) {
+                            const exRes = await refreshAccountLocked(channelId, pod, account, { requireEnabled: true }).catch(() => null);
+                            if (exRes?.account) {
+                                account = exRes.account;
+                            }
+                        }
+                    }
                     const res = await pod.executeActivity(quotaAct.id, account, {});
                     if (res.quotaUpdate) {
                         const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : account.remainCredits;
@@ -1072,6 +1082,21 @@ export function registerAdminChannelRoutes(app, deps) {
         if (channelId === 'custom-api' && nextCreds && (nextCreds.baseUrl !== existing.credentials?.baseUrl || nextCreds.apiKey !== existing.credentials?.apiKey)) {
             delete nextCreds._discoveredModels;
         }
+        if ((channelId === 'qoder-cn' || channelId === 'qoder-intl') && nextCreds && typeof body.credentials?.accessToken === 'string' && body.credentials.accessToken.trim()) {
+            const newTok = body.credentials.accessToken.trim();
+            if (/^pt-/i.test(newTok)) {
+                nextCreds.personalToken = newTok;
+                nextCreds.authKind = 'pat';
+                if (!body.credentials?.refreshToken)
+                    delete nextCreds.refreshToken;
+            }
+            else if (!body.credentials?.personalToken) {
+                delete nextCreds.personalToken;
+                if (nextCreds.authKind === 'job' || nextCreds.authKind === 'pat') {
+                    nextCreds.authKind = 'oauth';
+                }
+            }
+        }
         const credsChanged = Boolean(nextCreds && JSON.stringify(nextCreds) !== JSON.stringify(existing.credentials));
         const parsedMaxConc = parseOptionalNumber(body.maxConcurrency);
         const parsedPrio = parseOptionalNumber(body.priority);
@@ -1097,6 +1122,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 clearCustomApiKeyCooldowns(accountId);
                 materializeCustomApiSeedModels(updated);
             }
+            triggerBestEffortQuotaProbe(channelId, updated.id);
         }
         if (body.proxyMode !== undefined || body.proxyId !== undefined) {
             deps.transport.agentFactory.evictAccount(accountId);
