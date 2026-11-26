@@ -103,6 +103,12 @@ const creditChartEl = ref(null);
 const creditChartMode = ref('auto');
 const creditChannelFilter = ref('');
 const creditSort = ref('remain-desc');
+const selectedPeriod = ref('all');
+const analyticsChannelId = ref('');
+const intradayMode = ref('24h');
+const historyGranularity = ref('daily30');
+const rankingTab = ref('models');
+const channelTableScope = ref('follow');
 const autoRefreshSec = ref(0);
 const runningCheckins = ref(false);
 const togglingAutoCid = ref('');
@@ -195,6 +201,79 @@ async function triggerProactiveRefresh() {
   }
 }
 const ov = computed(() => data.value?.overview || {});
+const periodsInfo = computed(() => data.value?.periods || {});
+const pMeta = computed(() => periodsInfo.value.meta || {});
+const pToday = computed(() => periodsInfo.value.today || {});
+const pYesterday = computed(() => periodsInfo.value.yesterday || {});
+const pWeek = computed(() => periodsInfo.value.week || {});
+const pLast7d = computed(() => periodsInfo.value.last7d || {});
+const pPrev7d = computed(() => periodsInfo.value.prev7d || {});
+const pMonth = computed(() => periodsInfo.value.month || {});
+const pPrevMonth = computed(() => periodsInfo.value.prevMonth || {});
+const pPrevMonthSame = computed(() => periodsInfo.value.prevMonthSameDay || {});
+const scopedOv = computed(() => data.value?.scopedOverview || ov.value);
+const fmtTok = (n) => {
+  const v = Number(n || 0);
+  if (v >= 1e9) return (v / 1e9).toFixed(2).replace(/\.00$/, '') + 'B';
+  if (v >= 1e6) return (v / 1e6).toFixed(2).replace(/\.00$/, '') + 'M';
+  if (v >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
+  return String(Math.round(v));
+};
+const deltaBadge = (cur, prev, prefix = '') => {
+  const c = Number(cur || 0);
+  const p = Number(prev || 0);
+  if (c === 0 && p === 0) return { text: `${prefix}0%`, cls: 'flat' };
+  if (p <= 0 && c > 0) return { text: `${prefix}新增`, cls: 'up' };
+  const diffPct = Math.round(((c - p) / p) * 100);
+  if (diffPct > 0) return { text: `${prefix}+${diffPct}%`, cls: 'up' };
+  if (diffPct < 0) return { text: `${prefix}${diffPct}%`, cls: 'down' };
+  return { text: `${prefix}0%`, cls: 'flat' };
+};
+const monthDailyAvgTokens = computed(() => {
+  const elapsed = Math.max(1, Number(pMeta.value.daysElapsedInMonth || 1));
+  return Math.round(Number(pMonth.value.totalTokens || 0) / elapsed);
+});
+const monthProjectedTokens = computed(() => {
+  const totalDays = Math.max(28, Number(pMeta.value.daysInMonth || 30));
+  return monthDailyAvgTokens.value * totalDays;
+});
+const PERIOD_LABELS = { today: '今日', week: '本周', month: '本月', all: '全部累计' };
+const activePeriodLabel = computed(() => PERIOD_LABELS[selectedPeriod.value] || '全部累计');
+const setGlobalPeriod = (p) => {
+  if (!['today', 'week', 'month', 'all'].includes(p)) return;
+  if (selectedPeriod.value !== p) {
+    selectedPeriod.value = p;
+    if (p === 'today' && intradayMode.value !== 'today') intradayMode.value = 'today';
+    if (p === 'month' && historyGranularity.value === 'daily30') historyGranularity.value = 'monthDaily';
+    if (p === 'week' && historyGranularity.value === 'monthly12') historyGranularity.value = 'weekly12';
+  }
+};
+const effectiveChannelScope = computed(() => {
+  if (channelTableScope.value === 'follow') return selectedPeriod.value;
+  return channelTableScope.value;
+});
+const getChannelMetrics = (ch) => {
+  const sc = effectiveChannelScope.value;
+  if (sc === 'today' && ch?.periodStats?.today) return ch.periodStats.today;
+  if (sc === 'week' && ch?.periodStats?.week) return ch.periodStats.week;
+  if (sc === 'month' && ch?.periodStats?.month) return ch.periodStats.month;
+  return ch;
+};
+const sortedPeriodChannels = computed(() => {
+  const list = [...(data.value?.channels || [])];
+  return list.sort((a, b) => {
+    const ma = getChannelMetrics(a);
+    const mb = getChannelMetrics(b);
+    const tokDiff = Number(mb.totalTokens || 0) - Number(ma.totalTokens || 0);
+    if (tokDiff !== 0) return tokDiff;
+    const reqDiff = Number(mb.requests || 0) - Number(ma.requests || 0);
+    if (reqDiff !== 0) return reqDiff;
+    return Number(b.enabledAccountCount || 0) - Number(a.enabledAccountCount || 0);
+  });
+});
+const maxRankModelTok = computed(() => Math.max(1, ...modelList.value.map((m) => Number(m.totalTokens || 0))));
+const maxRankKeyTok = computed(() => Math.max(1, ...apiKeyList.value.map((k) => Number(k.totalTokens || 0))));
+const maxRankChTok = computed(() => Math.max(1, ...(data.value?.channels || []).map((c) => Number(getChannelMetrics(c)?.totalTokens || 0))));
 const channelsCount = computed(() => data.value?.channels?.length || 13);
 const stickyList = computed(() => data.value?.stickySessions || []);
 const cooldownList = computed(() => data.value?.activeCooldowns || []);
@@ -280,19 +359,45 @@ function renderCharts() {
   disposeCharts();
   const R = rt();
   const h24 = data.value.hourly24h || [];
+  const hToday = data.value.todayHourly || h24;
   const d30 = data.value.daily30d || [];
+  const mDaily = data.value.monthDaily || d30;
+  const w12 = data.value.weekly12w || [];
+  const m12 = data.value.monthly12m || [];
+
+  const compactYAxis = (v) => {
+    const n = Number(v || 0);
+    if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(0) + 'K';
+    return String(n);
+  };
 
   if (activeTab.value === 'summary') {
     if (trendEl.value) {
       trendChart = R.echartsInit(trendEl.value);
+      const pts = intradayMode.value === 'today' ? hToday : h24;
       trendChart.setOption({
         backgroundColor: 'transparent',
-        tooltip: { trigger: 'axis', ...CHART_TOOLTIP_STYLE },
-        legend: { textStyle: { color: '#475569', fontSize: 12 }, top: 2, left: 'center', itemGap: 16 },
-        grid: { left: 52, right: 56, top: 58, bottom: 24 },
+        tooltip: {
+          trigger: 'axis',
+          ...CHART_TOOLTIP_STYLE,
+          formatter: (params) => {
+            const idx = params?.[0]?.dataIndex ?? 0;
+            const p = pts[idx];
+            if (!p) return '';
+            const sr = Math.round((p.successRate ?? 1) * 1000) / 10;
+            const cr = Math.round((p.cacheHitRate ?? 0) * 1000) / 10;
+            return `<div style="font-weight:700;margin-bottom:4px">${p.hourKey}</div>` +
+              `<div>请求：${fmtNum(p.requests)} 次（成功 ${sr}% · 均响 ${p.avgLatencyMs || 0}ms）</div>` +
+              `<div>总 Tokens：<strong>${fmtNum(p.totalTokens)}</strong> · 预估积分 ${fmtCredits(p.creditsCost || 0)}</div>` +
+              `<div style="font-size:11px;color:#475569">净输入 ${fmtNum(p.uncachedInputTokens)} · 缓存节省 ${fmtNum(p.cachedTokens)} (${cr}%) · 输出 ${fmtNum(p.outputTokens)}</div>`;
+          },
+        },
+        legend: { textStyle: { color: '#475569', fontSize: 11.5 }, top: 2, left: 'center', itemGap: 12 },
+        grid: { left: 50, right: 48, top: 52, bottom: 24 },
         xAxis: {
           type: 'category',
-          data: h24.map((m) => m.hourKey.slice(11)),
+          data: pts.map((m) => String(m.hourKey || '').slice(11, 16)),
           axisLine: { lineStyle: { color: '#E2E8F0' } },
           axisLabel: { color: '#64748B', fontSize: 11 },
         },
@@ -300,12 +405,12 @@ function renderCharts() {
           {
             type: 'value',
             name: 'Tokens',
-            axisLabel: { color: '#64748B', fontSize: 11 },
+            axisLabel: { color: '#64748B', fontSize: 11, formatter: compactYAxis },
             splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } },
           },
           {
             type: 'value',
-            name: '命中率%',
+            name: '缓存%',
             max: 100,
             axisLabel: { color: '#64748B', fontSize: 11, formatter: '{value}%' },
             splitLine: { show: false },
@@ -313,67 +418,116 @@ function renderCharts() {
         ],
         series: [
           {
-            name: '全站总 Tokens',
-            type: 'line',
-            smooth: true,
-            symbolSize: 5,
-            areaStyle: {
-              color: new R.LinearGradient(0, 0, 0, 1, [
-                { offset: 0, color: 'rgba(29, 78, 216, 0.16)' },
-                { offset: 1, color: 'rgba(29, 78, 216, 0.01)' },
-              ]),
-            },
-            itemStyle: { color: '#1D4ED8' },
-            lineStyle: { width: 2.2 },
-            data: h24.map((m) => m.totalTokens),
+            name: '净输入',
+            type: 'bar',
+            stack: 'tok',
+            barMaxWidth: 16,
+            itemStyle: { color: '#3B82F6' },
+            data: pts.map((m) => m.uncachedInputTokens || 0),
           },
           {
-            name: '综合缓存命中率',
+            name: '缓存命中',
+            type: 'bar',
+            stack: 'tok',
+            barMaxWidth: 16,
+            itemStyle: { color: '#10B981' },
+            data: pts.map((m) => m.cachedTokens || 0),
+          },
+          {
+            name: '输出',
+            type: 'bar',
+            stack: 'tok',
+            barMaxWidth: 16,
+            itemStyle: { color: '#6D28D9', borderRadius: [3, 3, 0, 0] },
+            data: pts.map((m) => m.outputTokens || 0),
+          },
+          {
+            name: '缓存命中率',
             type: 'line',
             yAxisIndex: 1,
             smooth: true,
-            symbolSize: 5,
-            itemStyle: { color: '#059669' },
+            symbolSize: 4,
+            itemStyle: { color: '#D97706' },
             lineStyle: { width: 2 },
-            data: h24.map((m) => Math.round((m.cacheHitRate || 0) * 100)),
+            data: pts.map((m) => Math.round((m.cacheHitRate || 0) * 100)),
           },
         ],
       });
     }
     if (dailyEl.value) {
       dailyChart = R.echartsInit(dailyEl.value);
+      const gran = historyGranularity.value;
+      const pts = gran === 'monthly12' ? m12 : gran === 'weekly12' ? w12 : gran === 'monthDaily' ? mDaily : d30;
+      const xLabels = pts.map((m) => {
+        if (gran === 'monthly12') return String(m.monthLabel || m.monthKey || '');
+        if (gran === 'weekly12') return String(m.rangeLabel || m.weekKey || '');
+        if (gran === 'monthDaily') return String(m.dayKey || '').slice(8) + '日';
+        return String(m.dayKey || '').slice(5);
+      });
       dailyChart.setOption({
         backgroundColor: 'transparent',
-        tooltip: { trigger: 'axis', ...CHART_TOOLTIP_STYLE },
-        legend: { textStyle: { color: '#475569', fontSize: 12 }, top: 2, left: 'center', itemGap: 16 },
-        grid: { left: 52, right: 50, top: 58, bottom: 24 },
+        tooltip: {
+          trigger: 'axis',
+          ...CHART_TOOLTIP_STYLE,
+          formatter: (params) => {
+            const idx = params?.[0]?.dataIndex ?? 0;
+            const p = pts[idx];
+            if (!p) return '';
+            const title = p.monthKey || (p.rangeLabel ? `周 ${p.startDay} ~ ${p.endDay}` : p.dayKey);
+            const sr = Math.round((p.successRate ?? 1) * 1000) / 10;
+            const cr = Math.round((p.cacheHitRate ?? 0) * 1000) / 10;
+            return `<div style="font-weight:700;margin-bottom:4px">${title}</div>` +
+              `<div>请求：${fmtNum(p.requests)} 次（成功 ${sr}%） · 积分 ${fmtCredits(p.creditsCost || 0)}</div>` +
+              `<div>总 Tokens：<strong>${fmtNum(p.totalTokens)}</strong>（缓命中 ${cr}%）</div>` +
+              `<div style="font-size:11px;color:#475569">净输入 ${fmtNum(p.uncachedInputTokens)} · 缓存 ${fmtNum(p.cachedTokens)} · 输出 ${fmtNum(p.outputTokens)}</div>`;
+          },
+        },
+        legend: { textStyle: { color: '#475569', fontSize: 11.5 }, top: 2, left: 'center', itemGap: 12 },
+        grid: { left: 50, right: 48, top: 52, bottom: 24 },
         xAxis: {
           type: 'category',
-          data: d30.map((m) => m.dayKey.slice(5)),
+          data: xLabels,
           axisLine: { lineStyle: { color: '#E2E8F0' } },
-          axisLabel: { color: '#64748B', fontSize: 11 },
+          axisLabel: { color: '#64748B', fontSize: 11, rotate: gran === 'weekly12' ? 18 : 0 },
         },
         yAxis: [
-          { type: 'value', name: 'Tokens', axisLabel: { color: '#64748B', fontSize: 11 }, splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } } },
-          { type: 'value', name: 'Credits', axisLabel: { color: '#64748B', fontSize: 11 }, splitLine: { show: false } },
+          { type: 'value', name: 'Tokens', axisLabel: { color: '#64748B', fontSize: 11, formatter: compactYAxis }, splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } } },
+          { type: 'value', name: '积分', axisLabel: { color: '#64748B', fontSize: 11 }, splitLine: { show: false } },
         ],
         series: [
           {
-            name: '每日全站 Token',
+            name: '净输入',
             type: 'bar',
-            barMaxWidth: 22,
-            itemStyle: { color: '#6D28D9', borderRadius: [4, 4, 0, 0] },
-            data: d30.map((m) => m.totalTokens),
+            stack: 'dtok',
+            barMaxWidth: 20,
+            itemStyle: { color: '#3B82F6' },
+            data: pts.map((m) => m.uncachedInputTokens || 0),
           },
           {
-            name: '每日积分消耗',
+            name: '缓存命中',
+            type: 'bar',
+            stack: 'dtok',
+            barMaxWidth: 20,
+            itemStyle: { color: '#10B981' },
+            data: pts.map((m) => m.cachedTokens || 0),
+          },
+          {
+            name: '输出',
+            type: 'bar',
+            stack: 'dtok',
+            barMaxWidth: 20,
+            itemStyle: { color: '#6D28D9', borderRadius: [3, 3, 0, 0] },
+            data: pts.map((m) => m.outputTokens || 0),
+          },
+          {
+            name: '预估积分',
             type: 'line',
             yAxisIndex: 1,
             smooth: true,
             symbolSize: 5,
             itemStyle: { color: '#D97706' },
             lineStyle: { width: 2 },
-            data: d30.map((m) => m.creditsCost || 0),
+            data: pts.map((m) => m.creditsCost || 0),
           },
         ],
       });
@@ -504,6 +658,8 @@ async function loadOverview(silent = false) {
     if (filters.value.onlyErrors) qs.set('onlyErrors', '1');
     if (filters.value.onlyFailover) qs.set('onlyFailover', '1');
     if (filters.value.q.trim()) qs.set('q', filters.value.q.trim());
+    if (selectedPeriod.value && selectedPeriod.value !== 'all') qs.set('period', selectedPeriod.value);
+    if (analyticsChannelId.value) qs.set('analyticsChannelId', analyticsChannelId.value);
 
     const res = await rt().apiFetch(`/api/global/overview?${qs.toString()}`);
     data.value = res;
@@ -776,6 +932,15 @@ async function clearLogs() {
 watch(activeTab, async () => {
   await nextTick();
   renderCharts();
+});
+watch([selectedPeriod, analyticsChannelId], () => {
+  loadOverview(true);
+});
+watch([intradayMode, historyGranularity], async () => {
+  if (activeTab.value === 'summary') {
+    await nextTick();
+    renderCharts();
+  }
 });
 watch(creditChartMode, async () => {
   if (activeTab.value === 'credits') {
@@ -1686,72 +1851,313 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                   ])
                 ]),
 
-                /* ZONE 2: Unified 4-Card Business KPI Strip */
-                _createElementVNode("div", { class: "cph-kpi-compact" }, [
-                  _createElementVNode("div", _hoisted_24, [
-                    _cache[37] || (_cache[37] = _createElementVNode("div", { class: "kpi-label" }, "全站总请求 / 成功率", -1 /* CACHED */)),
-                    _createElementVNode("div", _hoisted_25, [
-                      _createElementVNode("span", null, _toDisplayString($setup.fmtNum($setup.ov.totalRequests)), 1 /* TEXT */),
-                      _createElementVNode("span", _hoisted_26, _toDisplayString($setup.pct($setup.ov.successRate)) + "% ", 1 /* TEXT */)
-                    ]),
-                    ($setup.ov.totalRequests > 0)
-                      ? (_openBlock(), _createElementBlock("div", _hoisted_27, " 均响 " + _toDisplayString($setup.ov.avgLatencyMs || 0) + "ms · 首字 " + _toDisplayString($setup.ov.avgTtftMs || 0) + "ms · " + _toDisplayString($setup.ov.avgOutputTps || 0) + " tok/s ", 1 /* TEXT */))
-                      : _createElementVNode("div", { class: "text-muted tabular", style: { "font-size": "11px", "margin-top": "2px" } }, "等待首个 /v1 请求")
+                /* ZONE 2: Multi-Period Consumption Matrix (Day / Week / Month / All) */
+                _createElementVNode("section", { class: "cph-period-bar" }, [
+                  _createElementVNode("div", { class: "cph-period-left" }, [
+                    _createElementVNode("strong", { style: { "font-size": "12.5px", color: "var(--ink)" } }, "日 / 周 / 月消耗总览"),
+                    _createElementVNode("span", { class: "pill blue tabular" }, "榜单与分布：" + _toDisplayString($setup.activePeriodLabel) + " · 耗时均 " + _toDisplayString($setup.scopedOv.avgLatencyMs || 0) + "ms", 1),
+                    ($setup.pMeta.todayKey)
+                      ? _createElementVNode("span", { class: "text-muted mono", style: { "font-size": "11px" } }, "北京时间 " + _toDisplayString($setup.pMeta.todayKey), 1)
+                      : _createCommentVNode("v-if", true)
                   ]),
-                  _createElementVNode("div", _hoisted_28, [
-                    _cache[38] || (_cache[38] = _createElementVNode("div", { class: "kpi-label" }, "累计 Tokens / Prompt 缓存率", -1 /* CACHED */)),
-                    _createElementVNode("div", _hoisted_29, [
-                      _createElementVNode("span", null, _toDisplayString($setup.fmtNum($setup.ov.totalTokens)), 1 /* TEXT */),
-                      _createElementVNode("span", _hoisted_30, " 缓存 " + _toDisplayString($setup.pct($setup.ov.cacheHitRate)) + "% ", 1 /* TEXT */)
-                    ]),
-                    _createElementVNode("div", _hoisted_31, " 净入 " + _toDisplayString($setup.fmtNum($setup.ov.totalUncachedInputTokens)) + " · 命中 " + _toDisplayString($setup.fmtNum($setup.ov.totalCachedTokens)) + " · 出 " + _toDisplayString($setup.fmtNum($setup.ov.totalOutputTokens)), 1 /* TEXT */)
-                  ]),
-                  _createElementVNode("div", _hoisted_32, [
-                    _cache[39] || (_cache[39] = _createElementVNode("div", { class: "kpi-label" }, "全站积分剩余 / 预估消耗", -1 /* CACHED */)),
-                    _createElementVNode("div", _hoisted_33, [
-                      _createElementVNode("span", null, _toDisplayString($setup.fmtNum($setup.ov.totalRemainCredits)), 1 /* TEXT */),
-                      _createElementVNode("span", _hoisted_34, "/ 消耗 " + _toDisplayString($setup.fmtCredits($setup.ov.totalCreditsCost)), 1 /* TEXT */)
-                    ]),
-                    _createElementVNode("div", _hoisted_35, " 已探 " + _toDisplayString($setup.ov.probedAccountCount) + "/" + _toDisplayString($setup.ov.totalAccountCount) + " 号 · 7天内到期 " + _toDisplayString($setup.fmtNum($setup.ov.expiringCredits7d)), 1 /* TEXT */)
-                  ]),
-                  _createElementVNode("div", _hoisted_36, [
-                    _cache[40] || (_cache[40] = _createElementVNode("div", { class: "kpi-label" }, "粘性亲和率 / 故障切换恢复", -1 /* CACHED */)),
-                    _createElementVNode("div", _hoisted_37, [
-                      _createElementVNode("span", null, _toDisplayString($setup.pct($setup.ov.stickyHitRate)) + "%", 1 /* TEXT */),
-                      _createElementVNode("span", _hoisted_38, " 恢复 " + _toDisplayString($setup.ov.failoverRecovered) + "/" + _toDisplayString($setup.ov.failoverRequests), 1 /* TEXT */)
-                    ]),
-                    _createElementVNode("div", _hoisted_39, " 今日签到 " + _toDisplayString($setup.ov.checkinSuccessToday) + "/" + _toDisplayString($setup.ov.activityCountToday) + " · 在途 " + _toDisplayString($setup.inFlightList.length) + " · 粘性 " + _toDisplayString($setup.stickyList.length), 1 /* TEXT */)
+                  _createElementVNode("div", { class: "cph-period-right" }, [
+                    _createElementVNode("select", {
+                      class: "select cph-select-inline",
+                      style: { height: "28px", "font-size": "12px", padding: "2px 8px" },
+                      value: $setup.analyticsChannelId,
+                      onChange: ($event) => { $setup.analyticsChannelId = $event.target.value; }
+                    }, [
+                      _createElementVNode("option", { value: "" }, "全部通道合并"),
+                      (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.data.channels || [], (ch) => {
+                        return (_openBlock(), _createElementBlock("option", { key: "ac-" + ch.channelId, value: ch.channelId }, _toDisplayString(ch.name), 1));
+                      }), 128))
+                    ], 40, ["value"]),
+                    _createElementVNode("div", { class: "cph-seg-sm", role: "tablist" }, [
+                      (_openBlock(true), _createElementBlock(_Fragment, null, _renderList([
+                        { id: "today", label: "今日" },
+                        { id: "week", label: "本周" },
+                        { id: "month", label: "本月" },
+                        { id: "all", label: "全部累计" }
+                      ], (per) => {
+                        return (_openBlock(), _createElementBlock("button", {
+                          key: per.id,
+                          type: "button",
+                          class: _normalizeClass(["cph-seg-sm-btn", { active: $setup.selectedPeriod === per.id }]),
+                          onClick: () => $setup.setGlobalPeriod(per.id)
+                        }, _toDisplayString(per.label), 3));
+                      }), 128))
+                    ])
                   ])
+                ]),
+
+                _createElementVNode("div", { class: "cph-kpi-compact" }, [
+                  /* Card 1: Today vs Yesterday */
+                  _createElementVNode("div", {
+                    class: _normalizeClass(["kpi-card cph-kpi-click", { "is-active": $setup.selectedPeriod === "today" }]),
+                    title: "点击切换首页榜单为「今日消耗」",
+                    onClick: () => $setup.setGlobalPeriod("today")
+                  }, [
+                    _createElementVNode("div", { class: "cph-kpi-top" }, [
+                      _createElementVNode("span", { class: "kpi-label" }, "今日消耗 (" + _toDisplayString($setup.pMeta.todayKey ? $setup.pMeta.todayKey.slice(5) : "今天") + ")", 1),
+                      _createElementVNode("span", {
+                        class: _normalizeClass(["cph-delta", $setup.deltaBadge($setup.pToday.totalTokens, $setup.pYesterday.totalTokens, "较昨日 ").cls])
+                      }, _toDisplayString($setup.deltaBadge($setup.pToday.totalTokens, $setup.pYesterday.totalTokens, "较昨日 ").text), 3)
+                    ]),
+                    _createElementVNode("div", { class: "kpi-value" }, [
+                      _createElementVNode("span", null, _toDisplayString($setup.fmtTok($setup.pToday.totalTokens)), 1),
+                      _createElementVNode("span", { class: "pill green", style: { "margin-left": "6px", "font-size": "11px" } }, _toDisplayString($setup.fmtNum($setup.pToday.requests)) + "次 · " + _toDisplayString($setup.pct($setup.pToday.successRate)) + "%", 1)
+                    ]),
+                    _createElementVNode("div", { class: "text-muted tabular", style: { "font-size": "11px", "margin-top": "2px" } }, "积分 " + _toDisplayString($setup.fmtCredits($setup.pToday.creditsCost)) + " · 昨日 " + _toDisplayString($setup.fmtTok($setup.pYesterday.totalTokens)) + " (" + _toDisplayString($setup.fmtNum($setup.pYesterday.requests)) + "次)", 1)
+                  ], 2),
+
+                  /* Card 2: This Week vs Previous 7d */
+                  _createElementVNode("div", {
+                    class: _normalizeClass(["kpi-card cph-kpi-click", { "is-active": $setup.selectedPeriod === "week" }]),
+                    title: "点击切换首页榜单为「本周消耗」",
+                    onClick: () => $setup.setGlobalPeriod("week")
+                  }, [
+                    _createElementVNode("div", { class: "cph-kpi-top" }, [
+                      _createElementVNode("span", { class: "kpi-label" }, "本周消耗 (周一起)"),
+                      _createElementVNode("span", {
+                        class: _normalizeClass(["cph-delta", $setup.deltaBadge($setup.pLast7d.totalTokens, $setup.pPrev7d.totalTokens, "7d环比 ").cls])
+                      }, _toDisplayString($setup.deltaBadge($setup.pLast7d.totalTokens, $setup.pPrev7d.totalTokens, "7d环比 ").text), 3)
+                    ]),
+                    _createElementVNode("div", { class: "kpi-value text-accent" }, [
+                      _createElementVNode("span", null, _toDisplayString($setup.fmtTok($setup.pWeek.totalTokens)), 1),
+                      _createElementVNode("span", { class: "pill blue", style: { "margin-left": "6px", "font-size": "11px" } }, _toDisplayString($setup.fmtNum($setup.pWeek.requests)) + "次 · 缓 " + _toDisplayString($setup.pct($setup.pWeek.cacheHitRate)) + "%", 1)
+                    ]),
+                    _createElementVNode("div", { class: "text-muted tabular", style: { "font-size": "11px", "margin-top": "2px" } }, "积分 " + _toDisplayString($setup.fmtCredits($setup.pWeek.creditsCost)) + " · 近7天 " + _toDisplayString($setup.fmtTok($setup.pLast7d.totalTokens)) + " · 签到 " + _toDisplayString($setup.ov.checkinSuccessToday) + "/" + _toDisplayString($setup.ov.activityCountToday), 1)
+                  ], 2),
+
+                  /* Card 3: This Month vs Prev Month */
+                  _createElementVNode("div", {
+                    class: _normalizeClass(["kpi-card cph-kpi-click", { "is-active": $setup.selectedPeriod === "month" }]),
+                    title: "点击切换首页榜单为「本月消耗」",
+                    onClick: () => $setup.setGlobalPeriod("month")
+                  }, [
+                    _createElementVNode("div", { class: "cph-kpi-top" }, [
+                      _createElementVNode("span", { class: "kpi-label" }, "本月消耗 (" + _toDisplayString($setup.pMeta.monthKey || "本月") + ")", 1),
+                      _createElementVNode("span", {
+                        class: _normalizeClass(["cph-delta", $setup.deltaBadge($setup.pMonth.totalTokens, $setup.pPrevMonthSame.totalTokens, "较上月 ").cls])
+                      }, _toDisplayString($setup.deltaBadge($setup.pMonth.totalTokens, $setup.pPrevMonthSame.totalTokens, "较上月 ").text), 3)
+                    ]),
+                    _createElementVNode("div", { class: "kpi-value", style: { color: "#6D28D9" } }, [
+                      _createElementVNode("span", null, _toDisplayString($setup.fmtTok($setup.pMonth.totalTokens)), 1),
+                      _createElementVNode("span", { class: "pill purple", style: { "margin-left": "6px", "font-size": "11px" } }, _toDisplayString($setup.fmtNum($setup.pMonth.requests)) + "次 · 积分 " + _toDisplayString($setup.fmtCredits($setup.pMonth.creditsCost)), 1)
+                    ]),
+                    _createElementVNode("div", { class: "text-muted tabular", style: { "font-size": "11px", "margin-top": "2px" } }, "日均 " + _toDisplayString($setup.fmtTok($setup.monthDailyAvgTokens)) + " · 预计月 " + _toDisplayString($setup.fmtTok($setup.monthProjectedTokens)) + ($setup.pPrevMonth.requests > 0 ? " · 上月 " + _toDisplayString($setup.fmtTok($setup.pPrevMonth.totalTokens)) : ""), 1)
+                  ], 2),
+
+                  /* Card 4: Remaining Quota + All-time Cumulative */
+                  _createElementVNode("div", {
+                    class: _normalizeClass(["kpi-card cph-kpi-click", { "is-active": $setup.selectedPeriod === "all" }]),
+                    title: "点击查看全站历史累计分布",
+                    onClick: () => $setup.setGlobalPeriod("all")
+                  }, [
+                    _createElementVNode("div", { class: "cph-kpi-top" }, [
+                      _createElementVNode("span", { class: "kpi-label" }, "剩余积分 / 历史累计"),
+                      _createElementVNode("span", { class: "pill amber", style: { "font-size": "10.5px" } }, "粘性 " + _toDisplayString($setup.pct($setup.ov.stickyHitRate)) + "% · 恢复 " + _toDisplayString($setup.ov.failoverRecovered), 1)
+                    ]),
+                    _createElementVNode("div", { class: "kpi-value text-emerald" }, [
+                      _createElementVNode("span", null, _toDisplayString($setup.fmtNum($setup.ov.totalRemainCredits)), 1),
+                      _createElementVNode("span", { class: "kpi-sub", style: { "margin-left": "6px" } }, "/ 累计 " + _toDisplayString($setup.fmtTok($setup.ov.totalTokens)), 1)
+                    ]),
+                    _createElementVNode("div", { class: "text-muted tabular", style: { "font-size": "11px", "margin-top": "2px" } }, "总 " + _toDisplayString($setup.fmtNum($setup.ov.totalRequests)) + "次 · 累计积分 " + _toDisplayString($setup.fmtCredits($setup.ov.totalCreditsCost)) + " · 7天到期 " + _toDisplayString($setup.fmtNum($setup.ov.expiringCredits7d)), 1)
+                  ], 2)
                 ]),
 
                 /* ZONE 3: 1Panel + New-API Bento Split */
                 _createElementVNode("div", { class: "cph-home-grid" }, [
-                  /* LEFT COLUMN: Charts + Automation + All Channels */
+                  /* LEFT COLUMN: Interactive Charts + Consumption Rankings + Automation + All Channels */
                   _createElementVNode("div", { class: "cph-home-main" }, [
                     _createElementVNode("div", { class: "cph-home-charts" }, [
                       _createElementVNode("section", _hoisted_41, [
-                        _cache[41] || (_cache[41] = _createElementVNode("div", { class: "panel-header" }, [
+                        _createElementVNode("div", { class: "panel-header", style: { "flex-wrap": "wrap", gap: "6px" } }, [
                           _createElementVNode("div", null, [
-                            _createElementVNode("div", { class: "panel-title" }, "24 小时趋势与缓存命中"),
-                            _createElementVNode("div", { class: "panel-subtitle" }, "分时 Token 流量与 Cache 命中率")
+                            _createElementVNode("div", { class: "panel-title" }, _toDisplayString($setup.intradayMode === "today" ? "今日分时消耗 (00~23h)" : "近 24 小时分时趋势"), 1),
+                            _createElementVNode("div", { class: "panel-subtitle" }, "堆叠净输入/缓存/输出 Tokens 与缓存命中率")
+                          ]),
+                          _createElementVNode("div", { class: "cph-seg-sm" }, [
+                            _createElementVNode("button", { type: "button", class: _normalizeClass(["cph-seg-sm-btn", { active: $setup.intradayMode === "today" }]), onClick: () => { $setup.intradayMode = "today"; } }, "今日", 2),
+                            _createElementVNode("button", { type: "button", class: _normalizeClass(["cph-seg-sm-btn", { active: $setup.intradayMode === "24h" }]), onClick: () => { $setup.intradayMode = "24h"; } }, "24h", 2)
                           ])
-                        ], -1 /* CACHED */)),
+                        ]),
                         _createElementVNode("div", _hoisted_42, [
-                          _createElementVNode("div", _hoisted_43, null, 512 /* NEED_PATCH */)
+                          _createElementVNode("div", _hoisted_43, null, 512)
                         ])
                       ]),
                       _createElementVNode("section", _hoisted_44, [
-                        _cache[42] || (_cache[42] = _createElementVNode("div", { class: "panel-header" }, [
+                        _createElementVNode("div", { class: "panel-header", style: { "flex-wrap": "wrap", gap: "6px" } }, [
                           _createElementVNode("div", null, [
-                            _createElementVNode("div", { class: "panel-title" }, "近 30 天每日消耗"),
-                            _createElementVNode("div", { class: "panel-subtitle" }, "总 Token 柱状 + 积分估算折线")
+                            _createElementVNode("div", { class: "panel-title" }, _toDisplayString($setup.historyGranularity === "monthly12" ? "近 12 个月按月消耗" : $setup.historyGranularity === "weekly12" ? "近 12 周每周消耗" : $setup.historyGranularity === "monthDaily" ? "本月每日消耗 (" + ($setup.pMeta.activeMonthKey || "本月") + ")" : "近 30 天每日消耗"), 1),
+                            _createElementVNode("div", { class: "panel-subtitle" }, "Token 构成柱状 + 预估积分折线")
+                          ]),
+                          _createElementVNode("div", { class: "cph-seg-sm" }, [
+                            (_openBlock(true), _createElementBlock(_Fragment, null, _renderList([
+                              { id: "daily30", label: "30天" },
+                              { id: "monthDaily", label: "本月日" },
+                              { id: "weekly12", label: "按周" },
+                              { id: "monthly12", label: "按月" }
+                            ], (gr) => {
+                              return (_openBlock(), _createElementBlock("button", {
+                                key: gr.id,
+                                type: "button",
+                                class: _normalizeClass(["cph-seg-sm-btn", { active: $setup.historyGranularity === gr.id }]),
+                                onClick: () => { $setup.historyGranularity = gr.id; }
+                              }, _toDisplayString(gr.label), 3));
+                            }), 128))
                           ])
-                        ], -1 /* CACHED */)),
+                        ]),
                         _createElementVNode("div", _hoisted_45, [
-                          _createElementVNode("div", _hoisted_46, null, 512 /* NEED_PATCH */)
+                          _createElementVNode("div", _hoisted_46, null, 512)
                         ])
                       ])
                     ]),
+
+                    /* Period Scoped Top Breakdowns (Models / Keys / Channels) */
+                    _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
+                      _createElementVNode("div", { class: "panel-header", style: { "flex-wrap": "wrap", gap: "8px" } }, [
+                        _createElementVNode("div", null, [
+                          _createElementVNode("div", { class: "panel-title" }, _toDisplayString($setup.activePeriodLabel) + "消耗结构排行（共 " + _toDisplayString($setup.fmtNum($setup.scopedOv.requests)) + " 次 · " + _toDisplayString($setup.fmtTok($setup.scopedOv.totalTokens)) + " tok · 积分 " + _toDisplayString($setup.fmtCredits($setup.scopedOv.creditsCost)) + "）", 1),
+                          _createElementVNode("div", { class: "panel-subtitle" }, "按当前所选时间范围统计模型、通道与网关 API Key 的 Token 与积分归因")
+                        ]),
+                        _createElementVNode("div", { class: "cph-seg-sm" }, [
+                          (_openBlock(true), _createElementBlock(_Fragment, null, _renderList([
+                            { id: "models", label: "按模型 (" + $setup.modelList.length + ")" },
+                            { id: "channels", label: "按通道 (" + $setup.channelsCount + ")" },
+                            { id: "keys", label: "按 Key (" + $setup.apiKeyList.length + ")" }
+                          ], (rtab) => {
+                            return (_openBlock(), _createElementBlock("button", {
+                              key: rtab.id,
+                              type: "button",
+                              class: _normalizeClass(["cph-seg-sm-btn", { active: $setup.rankingTab === rtab.id }]),
+                              onClick: () => { $setup.rankingTab = rtab.id; }
+                            }, _toDisplayString(rtab.label), 3));
+                          }), 128))
+                        ])
+                      ]),
+                      _createElementVNode("div", { class: "table-wrap" }, [
+                        ($setup.rankingTab === "models")
+                          ? (_openBlock(), _createElementBlock("table", { key: "rk-models" }, [
+                              _createElementVNode("thead", null, [
+                                _createElementVNode("tr", null, [
+                                  _createElementVNode("th", null, "模型 / 所属通道"),
+                                  _createElementVNode("th", null, "请求 (成功%)"),
+                                  _createElementVNode("th", null, "Token 总量与占比"),
+                                  _createElementVNode("th", null, "缓存命中率"),
+                                  _createElementVNode("th", null, "均响 / TPS"),
+                                  _createElementVNode("th", null, "积分估算")
+                                ])
+                              ]),
+                              _createElementVNode("tbody", null, [
+                                (!$setup.modelList.length)
+                                  ? (_openBlock(), _createElementBlock("tr", { key: "m-empty" }, [
+                                      _createElementVNode("td", { colspan: "6", class: "text-muted", style: { "text-align": "center", padding: "18px" } }, "所选周期（" + _toDisplayString($setup.activePeriodLabel) + "）暂无调用记录", 1)
+                                    ]))
+                                  : _createCommentVNode("v-if", true),
+                                (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.modelList.slice(0, 10), (m) => {
+                                  return (_openBlock(), _createElementBlock("tr", { key: m.channelId + ":" + m.model + ":" + m.upstreamModel }, [
+                                    _createElementVNode("td", null, [
+                                      _createElementVNode("div", { class: "row", style: { gap: "6px" } }, [
+                                        _createElementVNode("span", { class: "pill", style: _normalizeStyle({ background: $setup.brand(m.channelId).bg, color: $setup.brand(m.channelId).color, borderColor: $setup.brand(m.channelId).border, "font-size": "10.5px", padding: "0 5px" }) }, _toDisplayString($setup.brand(m.channelId).icon), 5),
+                                        _createElementVNode("span", { class: "mono", style: { "font-weight": "600" } }, _toDisplayString(m.model), 1),
+                                        (m.creditsTag) ? _createElementVNode("span", { key: 0, class: "pill blue", style: { "font-size": "10px", padding: "0 4px" } }, _toDisplayString(m.creditsTag), 1) : _createCommentVNode("v-if", true)
+                                      ])
+                                    ]),
+                                    _createElementVNode("td", { class: "tabular" }, _toDisplayString($setup.fmtNum(m.requests)) + " (" + _toDisplayString($setup.pct(m.successRate)) + "%)", 1),
+                                    _createElementVNode("td", { class: "tabular", style: { "min-width": "135px" } }, [
+                                      _createElementVNode("div", null, [
+                                        _createElementVNode("strong", null, _toDisplayString($setup.fmtTok(m.totalTokens)), 1),
+                                        _createElementVNode("span", { class: "text-muted", style: { "font-size": "11px", "margin-left": "5px" } }, _toDisplayString($setup.fmtTok(m.uncachedInputTokens)) + "/" + _toDisplayString($setup.fmtTok(m.outputTokens)), 1)
+                                      ]),
+                                      _createElementVNode("div", { class: "cph-rank-track" }, [
+                                        _createElementVNode("div", { class: "cph-rank-fill", style: _normalizeStyle({ width: Math.max(2, Math.round((m.totalTokens / $setup.maxRankModelTok) * 100)) + "%" }) }, null, 4)
+                                      ])
+                                    ]),
+                                    _createElementVNode("td", { class: "tabular" }, [
+                                      _createElementVNode("span", { class: _normalizeClass(["pill", m.cacheHitRate >= 0.4 ? "green" : ""]) }, _toDisplayString($setup.pct(m.cacheHitRate)) + "%", 3)
+                                    ]),
+                                    _createElementVNode("td", { class: "tabular text-muted", style: { "font-size": "12px" } }, _toDisplayString(m.avgLatencyMs || 0) + "ms · " + _toDisplayString(m.avgOutputTps || 0) + " t/s", 1),
+                                    _createElementVNode("td", { class: "tabular mono" }, _toDisplayString($setup.fmtCredits(m.creditsCost)), 1)
+                                  ]));
+                                }), 128))
+                              ])
+                            ]))
+                          : ($setup.rankingTab === "keys")
+                            ? (_openBlock(), _createElementBlock("table", { key: "rk-keys" }, [
+                                _createElementVNode("thead", null, [
+                                  _createElementVNode("tr", null, [
+                                    _createElementVNode("th", null, "网关 API Key 名称"),
+                                    _createElementVNode("th", null, "请求 (成功%)"),
+                                    _createElementVNode("th", null, "Token 消耗与占比"),
+                                    _createElementVNode("th", null, "缓存节省"),
+                                    _createElementVNode("th", null, "积分估算"),
+                                    _createElementVNode("th", null, "最近使用")
+                                  ])
+                                ]),
+                                _createElementVNode("tbody", null, [
+                                  (!$setup.apiKeyList.length)
+                                    ? (_openBlock(), _createElementBlock("tr", { key: "k-empty" }, [
+                                        _createElementVNode("td", { colspan: "6", class: "text-muted", style: { "text-align": "center", padding: "18px" } }, "所选周期（" + _toDisplayString($setup.activePeriodLabel) + "）暂无 Key 消耗记录", 1)
+                                      ]))
+                                    : _createCommentVNode("v-if", true),
+                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.apiKeyList.slice(0, 10), (ak) => {
+                                    return (_openBlock(), _createElementBlock("tr", { key: ak.keyName }, [
+                                      _createElementVNode("td", { style: { "font-weight": "600" } }, _toDisplayString(ak.keyName), 1),
+                                      _createElementVNode("td", { class: "tabular" }, _toDisplayString($setup.fmtNum(ak.requests)) + " (" + _toDisplayString($setup.pct(ak.successRate)) + "%)", 1),
+                                      _createElementVNode("td", { class: "tabular", style: { "min-width": "135px" } }, [
+                                        _createElementVNode("strong", null, _toDisplayString($setup.fmtTok(ak.totalTokens)), 1),
+                                        _createElementVNode("div", { class: "cph-rank-track" }, [
+                                          _createElementVNode("div", { class: "cph-rank-fill", style: _normalizeStyle({ width: Math.max(2, Math.round((ak.totalTokens / $setup.maxRankKeyTok) * 100)) + "%" }) }, null, 4)
+                                        ])
+                                      ]),
+                                      _createElementVNode("td", { class: "tabular text-emerald" }, _toDisplayString($setup.fmtTok(ak.cachedTokens)) + " (" + _toDisplayString($setup.pct(ak.cacheHitRate)) + "%)", 1),
+                                      _createElementVNode("td", { class: "tabular mono" }, _toDisplayString($setup.fmtCredits(ak.creditsCost)), 1),
+                                      _createElementVNode("td", { class: "text-muted tabular", style: { "font-size": "11.5px" } }, _toDisplayString(ak.lastUsedAt ? $setup.fmtRelTime(ak.lastUsedAt) : "—"), 1)
+                                    ]));
+                                  }), 128))
+                                ])
+                              ]))
+                            : (_openBlock(), _createElementBlock("table", { key: "rk-ch" }, [
+                                _createElementVNode("thead", null, [
+                                  _createElementVNode("tr", null, [
+                                    _createElementVNode("th", null, "通道"),
+                                    _createElementVNode("th", null, "请求 (成功%)"),
+                                    _createElementVNode("th", null, "Token 总量与占比"),
+                                    _createElementVNode("th", null, "缓存命中率"),
+                                    _createElementVNode("th", null, "积分估算")
+                                  ])
+                                ]),
+                                _createElementVNode("tbody", null, [
+                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.sortedPeriodChannels.filter(c => $setup.getChannelMetrics(c).requests > 0).slice(0, 10), (ch) => {
+                                    return (_openBlock(), _createElementBlock("tr", { key: "rkc-" + ch.channelId }, [
+                                      _createElementVNode("td", null, [
+                                        _createElementVNode("button", { type: "button", class: "cph-link-btn", onClick: () => $setup.emit("open-channel", ch.channelId) }, [
+                                          _createElementVNode("span", { class: "pill", style: _normalizeStyle({ background: $setup.brand(ch.channelId).bg, color: $setup.brand(ch.channelId).color, borderColor: $setup.brand(ch.channelId).border, "font-size": "10.5px", padding: "0 5px" }) }, _toDisplayString($setup.brand(ch.channelId).icon), 5),
+                                          _createElementVNode("span", null, _toDisplayString(ch.name), 1)
+                                        ])
+                                      ]),
+                                      _createElementVNode("td", { class: "tabular" }, _toDisplayString($setup.fmtNum($setup.getChannelMetrics(ch).requests)) + " (" + _toDisplayString($setup.pct($setup.getChannelMetrics(ch).successRate)) + "%)", 1),
+                                      _createElementVNode("td", { class: "tabular", style: { "min-width": "135px" } }, [
+                                        _createElementVNode("strong", null, _toDisplayString($setup.fmtTok($setup.getChannelMetrics(ch).totalTokens)), 1),
+                                        _createElementVNode("div", { class: "cph-rank-track" }, [
+                                          _createElementVNode("div", { class: "cph-rank-fill", style: _normalizeStyle({ width: Math.max(2, Math.round(($setup.getChannelMetrics(ch).totalTokens / $setup.maxRankChTok) * 100)) + "%" }) }, null, 4)
+                                        ])
+                                      ]),
+                                      _createElementVNode("td", { class: "tabular" }, _toDisplayString($setup.pct($setup.getChannelMetrics(ch).cacheHitRate)) + "%", 1),
+                                      _createElementVNode("td", { class: "tabular mono" }, _toDisplayString($setup.fmtCredits($setup.getChannelMetrics(ch).creditsCost)), 1)
+                                    ]));
+                                  }), 128)),
+                                  ($setup.sortedPeriodChannels.every(c => !$setup.getChannelMetrics(c).requests))
+                                    ? (_openBlock(), _createElementBlock("tr", { key: "rkc-empty" }, [
+                                        _createElementVNode("td", { colspan: "5", class: "text-muted", style: { "text-align": "center", padding: "18px" } }, "所选周期暂无通道请求记录", 1)
+                                      ]))
+                                    : _createCommentVNode("v-if", true)
+                                ])
+                              ]))
+                      ])
+                    ]),
+
                     ($setup.automationChannels.length > 0)
                       ? (_openBlock(), _createElementBlock("section", { key: "auto-health-sec", class: "panel", style: { "margin-bottom": "0" } }, [
                           _createElementVNode("div", { class: "panel-header" }, [
@@ -1804,24 +2210,39 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                         ]))
                       : _createCommentVNode("v-if", true),
                     _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
-                      _createElementVNode("div", _hoisted_48, [
+                      _createElementVNode("div", { class: "panel-header", style: { "flex-wrap": "wrap", gap: "8px" } }, [
                         _createElementVNode("div", null, [
-                          _createElementVNode("div", _hoisted_49, "全站 " + _toDisplayString($setup.channelsCount) + " 通道全景对比", 1 /* TEXT */),
-                          _cache[43] || (_cache[43] = _createElementVNode("div", { class: "panel-subtitle" }, "活跃及有调用通道优先置顶；点击通道名称直达对应工作台", -1 /* CACHED */))
+                          _createElementVNode("div", _hoisted_49, "全站 " + _toDisplayString($setup.channelsCount) + " 通道全景对比", 1),
+                          _createElementVNode("div", { class: "panel-subtitle" }, "点击通道直达工作台；可切换展示全部累计、今日或本月调用统计")
+                        ]),
+                        _createElementVNode("div", { class: "cph-seg-sm" }, [
+                          (_openBlock(true), _createElementBlock(_Fragment, null, _renderList([
+                            { id: "follow", label: "跟随周期" },
+                            { id: "today", label: "今日" },
+                            { id: "month", label: "本月" },
+                            { id: "all", label: "累计" }
+                          ], (cs) => {
+                            return (_openBlock(), _createElementBlock("button", {
+                              key: cs.id,
+                              type: "button",
+                              class: _normalizeClass(["cph-seg-sm-btn", { active: $setup.channelTableScope === cs.id }]),
+                              onClick: () => { $setup.channelTableScope = cs.id; }
+                            }, _toDisplayString(cs.label), 3));
+                          }), 128))
                         ])
                       ]),
                       _createElementVNode("div", _hoisted_50, [
                         _createElementVNode("table", null, [
-                          _cache[44] || (_cache[44] = _createElementVNode("thead", null, [
+                          _createElementVNode("thead", null, [
                             _createElementVNode("tr", null, [
                               _createElementVNode("th", null, "通道 / 分舱"),
                               _createElementVNode("th", null, "账号 / 强绑"),
                               _createElementVNode("th", null, "调度 / 粘性 / 重试"),
                               _createElementVNode("th", null, "剩余积分 (到期)"),
-                              _createElementVNode("th", null, "请求 / 成功率"),
-                              _createElementVNode("th", null, "Tokens (缓存)")
+                              _createElementVNode("th", null, "请求 (" + _toDisplayString($setup.PERIOD_LABELS[$setup.effectiveChannelScope] || "累计") + ")", 1),
+                              _createElementVNode("th", null, "Tokens (" + _toDisplayString($setup.PERIOD_LABELS[$setup.effectiveChannelScope] || "累计") + ")", 1)
                             ])
-                          ], -1 /* CACHED */)),
+                          ]),
                           _createElementVNode("tbody", null, [
                             (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.sortedChannels, (ch) => {
                               return (_openBlock(), _createElementBlock("tr", {
@@ -1844,48 +2265,50 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                               color: $setup.brand(ch.channelId).color,
                               borderColor: $setup.brand(ch.channelId).border,
                             })
-                                    }, _toDisplayString($setup.brand(ch.channelId).icon), 5 /* TEXT, STYLE */),
-                                    _createElementVNode("strong", _hoisted_52, _toDisplayString(ch.name), 1 /* TEXT */),
+                                    }, _toDisplayString($setup.brand(ch.channelId).icon), 5),
+                                    _createElementVNode("strong", _hoisted_52, _toDisplayString(ch.name), 1),
                                     _createElementVNode("span", { class: _normalizeClass(["pill", ch.supportsAutoRefresh ? "green" : ch.channelId === "custom-api" ? "blue" : "amber"]), style: {"font-size":"10px","padding":"0 5px"} }, _toDisplayString(ch.supportsAutoRefresh ? "自动续期" : ch.channelId === "custom-api" ? "固定Key" : "手动换证"), 3)
-                                  ], 8 /* PROPS */, _hoisted_51)
+                                  ], 8, _hoisted_51)
                                 ]),
                                 _createElementVNode("td", _hoisted_53, [
-                                  _createTextVNode(_toDisplayString(ch.enabledAccountCount) + " / " + _toDisplayString(ch.accountCount) + " ", 1 /* TEXT */),
-                                  _createElementVNode("span", _hoisted_54, "(" + _toDisplayString(ch.boundProxyCount) + "代理)", 1 /* TEXT */),
+                                  _createTextVNode(_toDisplayString(ch.enabledAccountCount) + " / " + _toDisplayString(ch.accountCount) + " ", 1),
+                                  _createElementVNode("span", _hoisted_54, "(" + _toDisplayString(ch.boundProxyCount) + "代理)", 1),
                                   (ch.activeCooldownCount > 0)
                                     ? (_openBlock(), _createElementBlock("span", { key: 0, class: "pill red", style: {"margin-left":"4px","font-size":"10px"} }, "❄" + _toDisplayString(ch.activeCooldownCount), 1))
                                     : _createCommentVNode("v-if", true)
                                 ]),
                                 _createElementVNode("td", _hoisted_55, [
-                                  _createElementVNode("span", _hoisted_56, _toDisplayString(ch.loadBalanceStrategy || 'expiry-first'), 1 /* TEXT */),
-                                  _createElementVNode("span", _hoisted_57, _toDisplayString(Number(ch.sessionAffinityTtlSec || 0) === 0 ? '无粘性' : ch.sessionAffinityTtlSec + 's'), 1 /* TEXT */),
-                                  _createElementVNode("span", _hoisted_58, _toDisplayString(ch.maxRetries != null ? ch.maxRetries + '次' : '全局(' + $setup.globalRetryNum + ')'), 1 /* TEXT */)
+                                  _createElementVNode("span", _hoisted_56, _toDisplayString(ch.loadBalanceStrategy || 'expiry-first'), 1),
+                                  _createElementVNode("span", _hoisted_57, _toDisplayString(Number(ch.sessionAffinityTtlSec || 0) === 0 ? '无粘性' : ch.sessionAffinityTtlSec + 's'), 1),
+                                  _createElementVNode("span", _hoisted_58, _toDisplayString(ch.maxRetries != null ? ch.maxRetries + '次' : '全局(' + $setup.globalRetryNum + ')'), 1)
                                 ]),
                                 _createElementVNode("td", _hoisted_59, [
                                   (ch.remainCredits != null)
-                                    ? (_openBlock(), _createElementBlock("strong", _hoisted_60, _toDisplayString($setup.fmtNum(ch.remainCredits)), 1 /* TEXT */))
+                                    ? (_openBlock(), _createElementBlock("strong", _hoisted_60, _toDisplayString($setup.fmtNum(ch.remainCredits)), 1))
                                     : (_openBlock(), _createElementBlock("span", _hoisted_61, "—")),
                                   (ch.expiringRemain > 0)
-                                    ? (_openBlock(), _createElementBlock("div", _hoisted_62, " 将到期 " + _toDisplayString($setup.fmtNum(ch.expiringRemain)), 1 /* TEXT */))
+                                    ? (_openBlock(), _createElementBlock("div", _hoisted_62, " 将到期 " + _toDisplayString($setup.fmtNum(ch.expiringRemain)), 1))
                                     : _createCommentVNode("v-if", true)
                                 ]),
                                 _createElementVNode("td", _hoisted_63, [
                                   _createElementVNode("div", null, [
-                                    _createTextVNode(_toDisplayString(ch.requests) + " ", 1 /* TEXT */),
-                                    _createElementVNode("span", _hoisted_64, "(" + _toDisplayString($setup.pct(ch.successRate)) + "%)", 1 /* TEXT */)
+                                    _createTextVNode(_toDisplayString($setup.getChannelMetrics(ch).requests || 0) + " ", 1),
+                                    _createElementVNode("span", _hoisted_64, "(" + _toDisplayString($setup.pct($setup.getChannelMetrics(ch).successRate)) + "%)", 1)
                                   ]),
-                                  (ch.requests > 0)
-                                    ? (_openBlock(), _createElementBlock("div", _hoisted_65, _toDisplayString(ch.avgLatencyMs || 0) + "ms · " + _toDisplayString(ch.avgOutputTps || 0) + " t/s", 1 /* TEXT */))
-                                    : _createCommentVNode("v-if", true)
+                                  ($setup.effectiveChannelScope !== "today" && ch.periodStats?.today?.requests > 0)
+                                    ? (_openBlock(), _createElementBlock("div", _hoisted_65, "今日 " + _toDisplayString(ch.periodStats.today.requests) + " 次", 1))
+                                    : (ch.requests > 0)
+                                      ? (_openBlock(), _createElementBlock("div", _hoisted_65, _toDisplayString(ch.avgLatencyMs || 0) + "ms · " + _toDisplayString(ch.avgOutputTps || 0) + " t/s", 1))
+                                      : _createCommentVNode("v-if", true)
                                 ]),
                                 _createElementVNode("td", _hoisted_66, [
-                                  _createElementVNode("strong", null, _toDisplayString($setup.fmtNum(ch.totalTokens)), 1 /* TEXT */),
-                                  (ch.requests > 0)
-                                    ? (_openBlock(), _createElementBlock("div", _hoisted_67, "缓存 " + _toDisplayString($setup.pct(ch.cacheHitRate)) + "%", 1 /* TEXT */))
+                                  _createElementVNode("strong", null, _toDisplayString($setup.fmtTok($setup.getChannelMetrics(ch).totalTokens)), 1),
+                                  (($setup.getChannelMetrics(ch).requests || 0) > 0)
+                                    ? (_openBlock(), _createElementBlock("div", _hoisted_67, "缓 " + _toDisplayString($setup.pct($setup.getChannelMetrics(ch).cacheHitRate)) + "% · 积分 " + _toDisplayString($setup.fmtCredits($setup.getChannelMetrics(ch).creditsCost)), 1))
                                     : _createCommentVNode("v-if", true)
                                 ])
                               ]))
-                            }), 128 /* KEYED_FRAGMENT */))
+                            }), 128))
                           ])
                         ])
                       ])
@@ -3871,4 +4294,1065 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
 }
 __sfc__.render = __render__;
 return __sfc__;
+}
+
+
+export function create_CustomApiHubView() {
+const R0 = globalThis.__CPH_RUNTIME__;
+const {
+  defineComponent,
+  ref,
+  computed,
+  watch,
+  onMounted,
+  createVNode: h,
+  Fragment,
+  normalizeClass: wt
+} = R0.vue;
+const zt = R0.apiFetch;
+const St = R0.Icon;
+const copyText = R0.copyToClipboard;
+
+const CAPI_STRATEGIES = [
+  { value: 'round-robin', short: '轮询均衡', label: 'Round-Robin 轮询（多端均衡摊派）' },
+  { value: 'weighted-rr', short: '权重分配', label: 'Weighted-RR 按权重流量分配' },
+  { value: 'least-latency', short: '低延迟优先', label: 'Least-Latency 实时延迟优先' },
+  { value: 'least-used', short: '最空闲优先', label: 'Least-Used 最低并发占位优先' },
+  { value: 'priority', short: '主备顺位', label: 'Priority 按 P 顺位主备兜底' },
+];
+const CAPI_STICKY_OPTS = [
+  { value: 0, label: '关闭粘性（每次独立轮询多端点/Key）' },
+  { value: 300, label: '5 分钟粘性（同会话固定端点）' },
+  { value: 1800, label: '30 分钟粘性' },
+  { value: 7200, label: '2 小时粘性' },
+];
+const CAPI_PRESETS = [
+  { label: 'OpenAI', prefix: 'OpenAI', baseUrl: 'https://api.openai.com/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: 'Anthropic', prefix: 'Anthropic', baseUrl: 'https://api.anthropic.com', proto: 'anthropic-messages', auth: 'x-api-key', models: 'claude-*' },
+  { label: 'Responses', prefix: 'OpenAI-Resp', baseUrl: 'https://api.openai.com/v1', proto: 'openai-responses', auth: 'bearer', models: '' },
+  { label: 'DeepSeek', prefix: 'DeepSeek', baseUrl: 'https://api.deepseek.com', proto: 'openai-chat', auth: 'bearer', models: 'deepseek-*' },
+  { label: 'OpenRouter', prefix: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: '硅基流动', prefix: 'SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: '智谱 BigModel', prefix: 'BigModel', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', proto: 'openai-chat', auth: 'bearer', models: 'glm-*' },
+  { label: 'Moonshot Kimi', prefix: 'Kimi', baseUrl: 'https://api.moonshot.cn/v1', proto: 'openai-chat', auth: 'bearer', models: 'moonshot-*,kimi-*' },
+  { label: '通义百炼', prefix: 'DashScope', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', proto: 'openai-chat', auth: 'bearer', models: 'qwen*' },
+  { label: 'Gemini 兼容', prefix: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', proto: 'openai-chat', auth: 'bearer', models: 'gemini-*' },
+  { label: '火山方舟', prefix: 'Ark', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: 'NewAPI / OneAPI', prefix: 'NewAPI', baseUrl: 'https://your-relay.example.com/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+];
+
+function fmtTok(n) {
+  const v = Number(n || 0);
+  if (v >= 1e9) return (v / 1e9).toFixed(2).replace(/\.00$/, '') + 'B';
+  if (v >= 1e6) return (v / 1e6).toFixed(2).replace(/\.00$/, '') + 'M';
+  if (v >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
+  return String(Math.round(v));
+}
+
+function parseCurlOrConfig(rawText) {
+  const txt = String(rawText || '').trim();
+  if (!txt) return null;
+  const normalized = txt.replace(/\\\s*\r?\n/g, ' ');
+  const out = { customHeadersObj: {} };
+
+  const urlMatch = normalized.match(/https?:\/\/[^\s'"`<>)]+/i);
+  if (urlMatch) {
+    let rawUrl = urlMatch[0];
+    let proto = 'openai-chat';
+    if (/\/messages\b/i.test(rawUrl)) proto = 'anthropic-messages';
+    else if (/\/responses\b/i.test(rawUrl)) proto = 'openai-responses';
+    rawUrl = rawUrl.replace(/\/(chat\/completions|messages|responses|models)(\?.*)?$/i, '');
+    out.baseUrl = rawUrl;
+    out.upstreamProtocol = proto;
+    try {
+      const host = new URL(rawUrl).hostname.replace(/^api\./i, '');
+      out.prefix = host.split('.')[0] || 'CustomAPI';
+    } catch {}
+  }
+
+  const keys = [];
+  const authMatch = normalized.match(/-H\s+['"]?Authorization\s*:\s*(?:Bearer\s+)?([^'"\s]+)['"]?/i);
+  if (authMatch && authMatch[1] && !authMatch[1].startsWith('<') && !authMatch[1].startsWith('$')) {
+    keys.push(authMatch[1].trim());
+    out.authStyle = /Authorization\s*:\s*Bearer/i.test(authMatch[0]) ? 'bearer' : 'raw';
+  }
+  const xKeyMatch = normalized.match(/-H\s+['"]?x-api-key\s*:\s*([^'"\s]+)['"]?/i);
+  if (xKeyMatch && xKeyMatch[1] && !xKeyMatch[1].startsWith('<')) {
+    keys.push(xKeyMatch[1].trim());
+    out.authStyle = 'x-api-key';
+    if (!out.upstreamProtocol || out.upstreamProtocol === 'openai-chat') out.upstreamProtocol = 'anthropic-messages';
+  }
+  const envKeyMatch = normalized.match(/(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|DEEPSEEK_API_KEY|API_KEY)\s*=\s*['"]?([^'"\s\r\n]+)['"]?/i);
+  if (envKeyMatch && envKeyMatch[1]) keys.push(envKeyMatch[1].trim());
+  const envBaseMatch = normalized.match(/(?:OPENAI_BASE_URL|OPENAI_API_BASE|ANTHROPIC_BASE_URL|BASE_URL)\s*=\s*['"]?(https?:\/\/[^'"\s\r\n]+)['"]?/i);
+  if (envBaseMatch && envBaseMatch[1] && !out.baseUrl) {
+    out.baseUrl = envBaseMatch[1].replace(/\/+$/, '');
+  }
+  if (keys.length === 0) {
+    const skMatches = normalized.match(/\b(?:sk|rk|pk|key)-[A-Za-z0-9_-]{12,}/g) || [];
+    for (const sk of skMatches) keys.push(sk);
+  }
+  if (keys.length > 0) out.apiKeysText = Array.from(new Set(keys)).join('\n');
+
+  const hdrMatches = [...normalized.matchAll(/-H\s+['"]([^:'"]+):\s*([^'"]+)['"]/gi)];
+  for (const m of hdrMatches) {
+    const hk = m[1].trim();
+    const hv = m[2].trim();
+    if (!/^(authorization|x-api-key|content-type|anthropic-version|accept|user-agent)$/i.test(hk)) {
+      out.customHeadersObj[hk] = hv;
+    }
+  }
+  const modelMatch = normalized.match(/"model"\s*:\s*"([^"]+)"/);
+  if (modelMatch && modelMatch[1]) out.supportedModels = modelMatch[1].trim();
+  return out;
+}
+
+return defineComponent({
+  __name: 'CustomApiHubProView',
+  props: { channel: {}, initialTab: {} },
+  emits: ['notify', 'refresh-sidebar', 'open-global-proxies', 'open-global-settings', 'open-router', 'tab-change'],
+  setup(props, { emit }) {
+    const comps = R0.components || {};
+    const tab = ref(['accounts', 'models', 'reports', 'logs'].includes(props.initialTab) ? props.initialTab : 'accounts');
+    watch(() => props.initialTab, (v) => {
+      if (['accounts', 'models', 'reports', 'logs'].includes(v) && tab.value !== v) tab.value = v;
+    });
+    function setTab(v) {
+      tab.value = v;
+      emit('tab-change', v);
+    }
+
+    const loading = ref(true);
+    const accounts = ref([]);
+    const proxies = ref([]);
+    const models = ref([]);
+    const cfg = ref({ loadBalanceStrategy: 'round-robin', sessionAffinityTtlSec: 0, defaultMaxConcurrency: 10, maxRetries: null });
+    const runtime = ref({ totalKeys: 0, healthyKeys: 0, cooledKeys: 0, todayRequests: 0, todaySuccessRate: 1, todayTokens: 0, avgLatencyMs: null, probedLatencyCount: 0, endpoints: [], linkedGlobalRoutes: [] });
+
+    const savingCfg = ref(false);
+    const probingAll = ref(false);
+    const copiedEp = ref(false);
+    const showPolicy = ref(false);
+    const showMatrix = ref(true);
+
+    // Batch / cURL Import & Preflight Detector Modal
+    const showBatch = ref(false);
+    const batchBusy = ref(false);
+    const batchMode = ref('split');
+    const curlPasteText = ref('');
+    const detectingPre = ref(false);
+    const preDetectResult = ref(null);
+    const batchForm = ref({
+      prefix: 'DeepSeek',
+      baseUrl: 'https://api.deepseek.com',
+      upstreamProtocol: 'openai-chat',
+      authStyle: 'bearer',
+      supportedModels: 'deepseek-*',
+      modelMapping: '',
+      customHeaders: '',
+      weight: 10,
+      maxConcurrency: 10,
+      proxyMode: 'direct',
+      proxyId: '',
+      apiKeysText: '',
+      fleetText: '',
+      autoPublish: true,
+    });
+
+    // Snippets Modal
+    const showSnippets = ref(false);
+    const snipTab = ref('openai');
+    const snipScope = ref('global');
+
+    // Publish-to-Router Modal
+    const showPublish = ref(false);
+    const pubBusy = ref(false);
+    const pubSyncing = ref(false);
+    const pubAccountId = ref('');
+    const pubSearch = ref('');
+    const pubMode = ref('create-or-append');
+    const pubPinAccount = ref(false);
+    const pubSelected = ref(new Set());
+
+    // NEW: Multi-Key Pool Inspector Modal
+    const keyPoolAccId = ref('');
+    const keyPoolProbeBusy = ref(false);
+    const keyPoolPruneBusy = ref(false);
+    const keyPoolEndpoint = computed(() => (runtime.value.endpoints || []).find((e) => e.id === keyPoolAccId.value) || null);
+
+    // NEW: Interactive Test-Chat Modal
+    const testModalOpen = ref(false);
+    const testBusy = ref(false);
+    const testForm = ref({ accountId: '', model: '', protocol: 'openai', keyIndex: '', maxTokens: 128, prompt: '请回复 OK 并简述你的模型身份。' });
+    const testResult = ref(null);
+
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://zy.alove.top';
+    const meta = computed(() => props.channel?.meta || {
+      id: 'custom-api', name: '自定义 API 直连', shortName: '自定义 API', badge: 'Custom Upstream',
+      description: '独立多 API 池：统一走 /v1 全局智能路由，支持三协议互转与多 Key 轮询。',
+      defaultMaxConcurrency: 10, authFields: [], activities: [],
+    });
+    const enabledCount = computed(() => accounts.value.filter((a) => a.enabled).length);
+    const linkedRoutes = computed(() => Array.isArray(runtime.value.linkedGlobalRoutes) ? runtime.value.linkedGlobalRoutes : []);
+    const totalKeys = computed(() => Math.max(Number(runtime.value.totalKeys || 0), accounts.value.reduce((s, a) => s + Number(a.keyCount ?? 0), 0)));
+    const healthyKeys = computed(() => Number(runtime.value.healthyKeys ?? totalKeys.value));
+    const cooledKeys = computed(() => Number(runtime.value.cooledKeys ?? 0));
+    const strategyMeta = computed(() => CAPI_STRATEGIES.find((s) => s.value === cfg.value.loadBalanceStrategy) || CAPI_STRATEGIES[0]);
+    const parsedBatchKeys = computed(() => {
+      const raw = String(batchForm.value.apiKeysText || '').trim();
+      return raw ? Array.from(new Set(raw.split(/[\r\n,;]+/).map((x) => x.trim()).filter(Boolean))) : [];
+    });
+
+    const pubAvailableModels = computed(() => {
+      const set = new Set();
+      const out = [];
+      const add = (id, src) => {
+        const clean = String(id || '').trim();
+        if (!clean || clean.includes('*') || set.has(clean.toLowerCase())) return;
+        set.add(clean.toLowerCase());
+        out.push({
+          id: clean,
+          src: src || '目录',
+          routed: linkedRoutes.value.some((r) =>
+            r.unifiedModel.toLowerCase() === clean.toLowerCase() ||
+            (r.targets || []).some((t) => t.channelId === 'custom-api' && String(t.upstreamModel).toLowerCase() === clean.toLowerCase() && (!pubAccountId.value || !t.accountId || t.accountId === pubAccountId.value))
+          ),
+        });
+      };
+      if (pubAccountId.value) {
+        const acc = accounts.value.find((a) => a.id === pubAccountId.value);
+        const ep = Array.isArray(runtime.value.endpoints) ? runtime.value.endpoints.find((x) => x.id === pubAccountId.value) : null;
+        const disc = (ep && ep.discoveredModels) || (acc && acc.credentialsSummary && acc.credentialsSummary._discoveredModels) || [];
+        for (const d of disc) add(d, '端点已同步');
+        const sup = String((acc && acc.credentialsSummary && acc.credentialsSummary.supportedModels) || '').split(/[,，;\r\n]+/);
+        for (const s of sup) add(s, '限定模型');
+        const mm = String((acc && acc.credentialsSummary && acc.credentialsSummary.modelMapping) || '').split(/[,;\r\n]+/);
+        for (const p of mm) { const eq = p.indexOf('='); if (eq > 0) add(p.slice(0, eq), '映射别名'); }
+      } else {
+        for (const m of models.value) if (m.enabled) add(m.modelId, '已同步目录');
+        for (const acc of accounts.value) {
+          const disc = (acc.credentialsSummary && acc.credentialsSummary._discoveredModels) || [];
+          for (const d of disc) add(d, acc.name);
+        }
+      }
+      return out;
+    });
+    const pubFilteredModels = computed(() => {
+      const q = pubSearch.value.trim().toLowerCase();
+      return q ? pubAvailableModels.value.filter((m) => m.id.toLowerCase().includes(q)) : pubAvailableModels.value;
+    });
+
+    async function loadAll() {
+      try {
+        const [aRes, pRes, mRes, rRes] = await Promise.all([
+          zt('/api/channels/custom-api/accounts'),
+          zt('/api/proxies'),
+          zt('/api/channels/custom-api/models'),
+          zt('/api/channels/custom-api/runtime'),
+        ]);
+        accounts.value = aRes.accounts || [];
+        proxies.value = pRes.proxies || [];
+        models.value = mRes.models || [];
+        if (rRes.config) cfg.value = { ...cfg.value, ...rRes.config };
+        runtime.value = {
+          totalKeys: rRes.totalKeys || 0,
+          healthyKeys: rRes.healthyKeys ?? rRes.totalKeys ?? 0,
+          cooledKeys: rRes.cooledKeys || 0,
+          todayRequests: rRes.todayRequests || 0,
+          todaySuccessRate: rRes.todaySuccessRate ?? 1,
+          todayTokens: rRes.todayTokens || 0,
+          avgLatencyMs: rRes.avgLatencyMs ?? null,
+          probedLatencyCount: rRes.probedLatencyCount || 0,
+          endpoints: rRes.endpoints || [],
+          linkedGlobalRoutes: rRes.linkedGlobalRoutes || [],
+        };
+        emit('refresh-sidebar');
+      } catch (err) {
+        emit('notify', err.message || '加载自定义 API 数据失败');
+      } finally {
+        loading.value = false;
+      }
+    }
+
+    async function savePolicy(nextStrategy, nextSticky, nextConc, nextRetries) {
+      if (savingCfg.value) return;
+      savingCfg.value = true;
+      try {
+        const rawR = nextRetries !== undefined ? nextRetries : cfg.value.maxRetries;
+        const cleanR = rawR === '' || rawR == null ? null : Math.min(15, Math.max(0, Math.round(Number(rawR))));
+        const cleanC = Math.min(50, Math.max(1, Math.round(Number(nextConc ?? cfg.value.defaultMaxConcurrency ?? 10))));
+        const body = {
+          loadBalanceStrategy: nextStrategy ?? cfg.value.loadBalanceStrategy,
+          sessionAffinityTtlSec: Number(nextSticky ?? cfg.value.sessionAffinityTtlSec),
+          defaultMaxConcurrency: cleanC,
+          maxRetries: cleanR,
+        };
+        const res = await zt('/api/channels/custom-api/config', { method: 'PATCH', body: JSON.stringify(body) });
+        if (res.config) cfg.value = { ...cfg.value, ...res.config };
+        const sm = CAPI_STRATEGIES.find((s) => s.value === cfg.value.loadBalanceStrategy);
+        emit('notify', `调度策略已生效：${sm ? sm.short : cfg.value.loadBalanceStrategy}`);
+        emit('refresh-sidebar');
+      } catch (err) {
+        emit('notify', err.message || '保存调度策略失败');
+      } finally {
+        savingCfg.value = false;
+      }
+    }
+
+    async function runProbeAll() {
+      if (probingAll.value || accounts.value.length === 0) return;
+      probingAll.value = true;
+      try {
+        const res = await zt('/api/channels/custom-api/probe-all', { method: 'POST', body: JSON.stringify({}) });
+        emit('notify', `全端点测速完成：可用 ${res.okCount}/${res.total}${res.avgLatencyMs ? ` · 均延迟 ${res.avgLatencyMs}ms` : ''}`);
+        await loadAll();
+      } catch (err) {
+        emit('notify', `测速失败：${err.message}`);
+      } finally {
+        probingAll.value = false;
+      }
+    }
+
+    async function syncEndpointModels(ep) {
+      try {
+        const res = await zt(`/api/channels/custom-api/accounts/${ep.id}/sync-models`, { method: 'POST', body: '{}' });
+        emit('notify', `[${ep.name}] 模型同步完成：共 ${res.fetchedCount ?? (res.discoveredModels || []).length} 个（新增 ${res.addedCount || 0}）`);
+        await loadAll();
+      } catch (err) {
+        emit('notify', `[${ep.name}] 同步失败：${err.message}`);
+      }
+    }
+
+    async function probeKeyPool(accId) {
+      if (!accId || keyPoolProbeBusy.value) return;
+      keyPoolProbeBusy.value = true;
+      try {
+        const res = await zt(`/api/channels/custom-api/accounts/${accId}/probe-keys`, { method: 'POST', body: '{}' });
+        emit('notify', `密钥池检测完成：健康 ${res.healthyKeys}/${res.totalKeys} 把${res.invalidKeys ? `（${res.invalidKeys} 把鉴权失效）` : ''}`);
+        await loadAll();
+      } catch (err) {
+        emit('notify', `密钥检测失败：${err.message}`);
+      } finally {
+        keyPoolProbeBusy.value = false;
+      }
+    }
+
+    async function clearKeyPoolCooldown(accId) {
+      if (!accId) return;
+      try {
+        await zt(`/api/channels/custom-api/accounts/${accId}/clear-cooldown`, { method: 'POST', body: '{}' });
+        emit('notify', '已解除该端点及全部 Key 冷却状态');
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '解冻失败');
+      }
+    }
+
+    async function pruneDeadKeys(accId) {
+      if (!accId || keyPoolPruneBusy.value) return;
+      if (!confirm('确定从该端点密钥池中移除最近返回 401/403 鉴权失效的 Key 吗？')) return;
+      keyPoolPruneBusy.value = true;
+      try {
+        const res = await zt(`/api/channels/custom-api/accounts/${accId}/prune-dead-keys`, { method: 'POST', body: '{}' });
+        emit('notify', res.removedCount > 0 ? `已清理 ${res.removedCount} 把失效 Key，剩余 ${res.remainingKeys} 把` : (res.message || '无失效 Key 可清理'));
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '清理失效 Key 失败');
+      } finally {
+        keyPoolPruneBusy.value = false;
+      }
+    }
+
+    function openTestModal(ep, keyIdx = '') {
+      const firstDisc = (ep.discoveredModels && ep.discoveredModels[0]) || '';
+      const firstSup = String(ep.supportedModels || '').split(/[,，;\r\n]+/).map((x) => x.trim()).find((x) => x && !x.includes('*')) || '';
+      const defModel = firstSup || firstDisc || (models.value.find((m) => m.enabled)?.modelId) || 'gpt-4o-mini';
+      testForm.value = {
+        accountId: ep.id,
+        model: defModel,
+        protocol: ep.upstreamProtocol === 'anthropic-messages' ? 'anthropic' : ep.upstreamProtocol === 'openai-responses' ? 'responses' : 'openai',
+        keyIndex: keyIdx === '' ? '' : String(keyIdx),
+        maxTokens: 128,
+        prompt: '请回复 OK 并简述你的模型身份。',
+      };
+      testResult.value = null;
+      testModalOpen.value = true;
+    }
+
+    const testModalEndpoint = computed(() => (runtime.value.endpoints || []).find((e) => e.id === testForm.value.accountId) || null);
+    const testCandidateModels = computed(() => {
+      const ep = testModalEndpoint.value;
+      const set = new Set();
+      const out = [];
+      const add = (m) => { const s = String(m || '').trim(); if (s && !s.includes('*') && !set.has(s)) { set.add(s); out.push(s); } };
+      if (ep) {
+        for (const s of String(ep.supportedModels || '').split(/[,，;\r\n]+/)) add(s);
+        for (const d of (ep.discoveredModels || [])) add(d);
+      }
+      for (const m of models.value) if (m.enabled) add(m.modelId);
+      return out.slice(0, 60);
+    });
+
+    async function runInteractiveTestChat() {
+      if (testBusy.value || !testForm.value.accountId) return;
+      testBusy.value = true;
+      testResult.value = null;
+      try {
+        const payload = {
+          model: testForm.value.model.trim(),
+          protocol: testForm.value.protocol,
+          prompt: testForm.value.prompt,
+          maxTokens: Number(testForm.value.maxTokens || 128),
+          ...(testForm.value.keyIndex !== '' ? { keyIndex: Number(testForm.value.keyIndex) } : {}),
+        };
+        const res = await zt(`/api/channels/custom-api/accounts/${testForm.value.accountId}/test-chat`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        testResult.value = res;
+        emit('notify', res.ok ? `测试成功 (${res.latencyMs}ms · ${res.model})` : `测试失败 (HTTP ${res.statusCode})`);
+        await loadAll();
+      } catch (err) {
+        testResult.value = { ok: false, statusCode: 500, latencyMs: 0, fullReply: err.message || '请求失败' };
+        emit('notify', err.message || '实测请求失败');
+      } finally {
+        testBusy.value = false;
+      }
+    }
+
+    function applyCurlImport() {
+      const parsed = parseCurlOrConfig(curlPasteText.value);
+      if (!parsed || (!parsed.baseUrl && !parsed.apiKeysText)) {
+        emit('notify', '未能从粘贴内容中识别出 http(s) 地址或 API Key');
+        return;
+      }
+      const next = { ...batchForm.value };
+      if (parsed.prefix) next.prefix = parsed.prefix;
+      if (parsed.baseUrl) next.baseUrl = parsed.baseUrl;
+      if (parsed.upstreamProtocol) next.upstreamProtocol = parsed.upstreamProtocol;
+      if (parsed.authStyle) next.authStyle = parsed.authStyle;
+      if (parsed.apiKeysText) next.apiKeysText = parsed.apiKeysText;
+      if (parsed.supportedModels) next.supportedModels = parsed.supportedModels;
+      if (parsed.customHeadersObj && Object.keys(parsed.customHeadersObj).length > 0) {
+        next.customHeaders = JSON.stringify(parsed.customHeadersObj);
+      }
+      batchForm.value = next;
+      preDetectResult.value = null;
+      emit('notify', '已自动解析填入 Base URL、协议与 API Key，可直接探测或导入');
+    }
+
+    async function runPrecheckDetect() {
+      if (detectingPre.value) return;
+      if (!batchForm.value.baseUrl.trim()) {
+        emit('notify', '请先填写 Base URL');
+        return;
+      }
+      detectingPre.value = true;
+      preDetectResult.value = null;
+      try {
+        const res = await zt('/api/channels/custom-api/detect', {
+          method: 'POST',
+          body: JSON.stringify({
+            baseUrl: batchForm.value.baseUrl,
+            apiKey: batchForm.value.apiKeysText,
+            upstreamProtocol: batchForm.value.upstreamProtocol,
+            authStyle: batchForm.value.authStyle,
+            customHeaders: batchForm.value.customHeaders,
+            supportedModels: batchForm.value.supportedModels,
+            proxyMode: batchForm.value.proxyMode,
+            proxyId: batchForm.value.proxyMode === 'bound' ? batchForm.value.proxyId : null,
+          }),
+        });
+        preDetectResult.value = res;
+        emit('notify', res.ok ? `预检连通 (${res.latencyMs}ms · ${res.modelsCount} 模型)` : `预检异常：${res.message}`);
+      } catch (err) {
+        preDetectResult.value = { ok: false, message: err.message || '预检失败' };
+        emit('notify', err.message || '预检失败');
+      } finally {
+        detectingPre.value = false;
+      }
+    }
+
+    function openPublishModal(accId = '') {
+      pubAccountId.value = accId;
+      pubPinAccount.value = Boolean(accId);
+      pubSearch.value = '';
+      const initial = new Set();
+      for (const m of pubAvailableModels.value.slice(0, 30)) if (!m.routed) initial.add(m.id);
+      if (initial.size === 0) for (const m of pubAvailableModels.value.slice(0, 15)) initial.add(m.id);
+      pubSelected.value = initial;
+      showPublish.value = true;
+    }
+
+    async function syncInPublish() {
+      if (pubSyncing.value || accounts.value.length === 0) return;
+      pubSyncing.value = true;
+      try {
+        const res = pubAccountId.value
+          ? await zt(`/api/channels/custom-api/accounts/${pubAccountId.value}/sync-models`, { method: 'POST', body: '{}' })
+          : await zt('/api/channels/custom-api/models/sync', { method: 'POST', body: '{}' });
+        emit('notify', `已拉取 ${res.fetchedCount || 0} 个模型（新增 ${res.addedCount || 0}）`);
+        await loadAll();
+        const nextSet = new Set(pubSelected.value);
+        for (const m of pubAvailableModels.value.slice(0, 30)) if (!m.routed) nextSet.add(m.id);
+        pubSelected.value = nextSet;
+      } catch (err) {
+        emit('notify', `同步模型失败：${err.message}`);
+      } finally {
+        pubSyncing.value = false;
+      }
+    }
+
+    async function submitPublish() {
+      const picked = Array.from(pubSelected.value);
+      if (!picked.length || pubBusy.value) return;
+      pubBusy.value = true;
+      try {
+        const res = await zt('/api/channels/custom-api/publish-to-router', {
+          method: 'POST',
+          body: JSON.stringify({ accountId: pubAccountId.value || undefined, pinAccount: Boolean(pubAccountId.value && pubPinAccount.value), models: picked, mode: pubMode.value }),
+        });
+        emit('notify', `已同步到 /v1 全局路由：新建 ${res.createdCount} · 追加 ${res.appendedCount} · 跳过 ${res.skippedCount}`);
+        showPublish.value = false;
+        await loadAll();
+      } catch (err) {
+        emit('notify', `发布失败：${err.message}`);
+      } finally {
+        pubBusy.value = false;
+      }
+    }
+
+    function togglePubModel(id) {
+      const s = new Set(pubSelected.value);
+      s.has(id) ? s.delete(id) : s.add(id);
+      pubSelected.value = s;
+    }
+    function selectAllPub(flag) {
+      if (!flag) { pubSelected.value = new Set(); return; }
+      const s = new Set(pubSelected.value);
+      for (const m of pubFilteredModels.value) s.add(m.id);
+      pubSelected.value = s;
+    }
+    function applyBatchPreset(pr) {
+      batchForm.value = { ...batchForm.value, prefix: pr.prefix, baseUrl: pr.baseUrl, upstreamProtocol: pr.proto, authStyle: pr.auth, supportedModels: pr.models };
+      preDetectResult.value = null;
+    }
+
+    async function submitBatch() {
+      if (batchBusy.value) return;
+      batchBusy.value = true;
+      try {
+        const f = batchForm.value;
+        const payload = batchMode.value === 'fleet'
+          ? { mode: 'fleet', fleetText: f.fleetText, weight: Number(f.weight || 10), maxConcurrency: Number(f.maxConcurrency || 10), proxyMode: f.proxyMode, proxyId: f.proxyMode === 'bound' ? f.proxyId : null }
+          : { mode: batchMode.value, namePrefix: f.prefix, baseUrl: f.baseUrl, upstreamProtocol: f.upstreamProtocol, authStyle: f.authStyle, supportedModels: f.supportedModels, modelMapping: f.modelMapping, customHeaders: f.customHeaders, weight: Number(f.weight || 10), maxConcurrency: Number(f.maxConcurrency || 10), proxyMode: f.proxyMode, proxyId: f.proxyMode === 'bound' ? f.proxyId : null, apiKeysText: f.apiKeysText };
+        const res = await zt('/api/channels/custom-api/accounts/batch', { method: 'POST', body: JSON.stringify(payload) });
+        let pubNote = '';
+        if (f.autoPublish && res.createdCount > 0) {
+          await zt('/api/channels/custom-api/models/sync', { method: 'POST', body: '{}' }).catch(() => null);
+          const mRes = await zt('/api/channels/custom-api/models').catch(() => ({ models: [] }));
+          const cand = (mRes.models || []).filter((m) => m.enabled && m.modelId && !String(m.modelId).includes('*')).map((m) => m.modelId).slice(0, 40);
+          if (cand.length) {
+            const pr = await zt('/api/channels/custom-api/publish-to-router', { method: 'POST', body: JSON.stringify({ models: cand, mode: 'create-or-append' }) }).catch(() => null);
+            if (pr) pubNote = ` · 自动发布 ${pr.createdCount + pr.appendedCount} 模型到 /v1`;
+          }
+        }
+        emit('notify', `批量导入成功 ${res.createdCount} 个端点${pubNote}`);
+        showBatch.value = false;
+        batchForm.value.apiKeysText = '';
+        batchForm.value.fleetText = '';
+        curlPasteText.value = '';
+        preDetectResult.value = null;
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '批量导入失败');
+      } finally {
+        batchBusy.value = false;
+      }
+    }
+
+    async function copyEndpoint() {
+      const url = `${origin}/v1`;
+      const ok = await copyText(url);
+      emit('notify', ok ? `已复制全局统一入口 ${url}` : '复制失败');
+      if (ok) { copiedEp.value = true; setTimeout(() => { copiedEp.value = false; }, 1800); }
+    }
+
+    const snippetText = computed(() => {
+      const ep = snipScope.value === 'custom' ? `${origin}/custom-api/v1` : `${origin}/v1`;
+      const baseNoV1 = snipScope.value === 'custom' ? `${origin}/custom-api` : origin;
+      const sampleModel = (linkedRoutes.value[0] && linkedRoutes.value[0].unifiedModel) || (models.value.find((m) => m.enabled)?.modelId) || 'deepseek-chat';
+      if (snipTab.value === 'openai') return `curl -X POST "${ep}/chat/completions" \\\n  -H "Authorization: Bearer <你的网关 API Key>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleModel}","stream":true,"messages":[{"role":"user","content":"你好"}]}'`;
+      if (snipTab.value === 'anthropic') return `curl -X POST "${ep}/messages" \\\n  -H "x-api-key: <你的网关 API Key>" \\\n  -H "anthropic-version: 2023-06-01" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleModel}","max_tokens":1024,"stream":true,"messages":[{"role":"user","content":"你好"}]}'`;
+      if (snipTab.value === 'responses') return `curl -X POST "${ep}/responses" \\\n  -H "Authorization: Bearer <你的网关 API Key>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleModel}","stream":true,"input":"你好"}'`;
+      if (snipTab.value === 'python') return `from openai import OpenAI\nclient = OpenAI(base_url="${ep}", api_key="<你的网关 API Key>")\nprint(client.chat.completions.create(model="${sampleModel}", messages=[{"role":"user","content":"你好"}]).choices[0].message.content)`;
+      return `export ANTHROPIC_BASE_URL="${baseNoV1}"\nexport ANTHROPIC_AUTH_TOKEN="<你的网关 API Key>"\nexport OPENAI_BASE_URL="${ep}"\nexport OPENAI_API_KEY="<你的网关 API Key>"`;
+    });
+
+    async function copySnippet() {
+      const ok = await copyText(snippetText.value);
+      emit('notify', ok ? '已复制接入代码片段' : '复制失败');
+    }
+
+    onMounted(loadAll);
+
+    const latTone = (ms) => {
+      if (ms == null) return '';
+      if (ms <= 280) return 'green';
+      if (ms <= 800) return 'amber';
+      return 'red';
+    };
+    const protoBadge = (p) => p === 'anthropic-messages' ? 'Anthropic' : p === 'openai-responses' ? 'Responses' : 'OpenAI';
+
+    return () => h('div', { style: { '--pod-accent': '#0F766E', '--pod-tint': '#CCFBF1' } }, [
+      h('header', { class: 'page-header' }, [
+        h('div', { class: 'page-header-inner' }, [
+          h('div', { class: 'page-header-top' }, [
+            h('div', { class: 'page-identity' }, [
+              h('div', { class: 'ch-badge lg', style: { background: '#CCFBF1', color: '#0F766E', 'border-color': '#99F6E4' } }, 'API'),
+              h('div', { style: { 'min-width': '0', flex: '1' } }, [
+                h('div', { class: 'page-title-row' }, [
+                  h('h1', { class: 'page-title' }, '自定义 API 池'),
+                  h('span', { class: 'pill', style: { background: '#CCFBF1', color: '#0F766E', 'border-color': '#99F6E4' } }, '三协议统一 /v1'),
+                  h('button', { type: 'button', class: wt(['pill', linkedRoutes.value.length > 0 ? 'green' : 'amber']), style: { cursor: 'pointer', border: '1px solid currentColor' }, title: '跳转全局路由管理', onClick: () => emit('open-router') }, `已入全局路由 ${linkedRoutes.value.length} 条 →`),
+                ]),
+                h('p', { class: 'page-desc' }, '接入官方/三方中转与 OpenAI / Anthropic / Responses 上游，支持 cURL 智能识别、单端点多 Key 池探活、通配映射与统一 /v1 调度。'),
+              ]),
+            ]),
+            h('div', { class: 'header-actions' }, [
+              h('button', { type: 'button', class: ['endpoint-pill mono', { copied: copiedEp.value }], title: `复制全局统一入口：${origin}/v1`, onClick: copyEndpoint }, [
+                h('span', { class: 'ep-label' }, '统一入口'), h('span', { class: 'ep-val' }, '/v1'), h(St, { name: copiedEp.value ? 'check' : 'copy', size: 13 }),
+              ]),
+              h('button', { type: 'button', class: 'btn primary sm', style: { height: '32px' }, onClick: () => openPublishModal('') }, [h(St, { name: 'route', size: 13 }), ' 发布到全局路由']),
+              h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, onClick: () => { showBatch.value = true; } }, [h(St, { name: 'upload', size: 13 }), ' 导入 / cURL']),
+              h('button', { type: 'button', class: 'btn success sm', style: { height: '32px' }, disabled: probingAll.value || accounts.value.length === 0, onClick: runProbeAll }, [h(St, { name: 'refresh', size: 13 }), probingAll.value ? ' 测速中...' : ' 全端点测速']),
+              h('button', { type: 'button', class: 'btn ghost sm', style: { height: '32px' }, onClick: () => { showSnippets.value = true; } }, [h(St, { name: 'code', size: 13 }), ' 接入代码']),
+            ]),
+          ]),
+          h('nav', { class: 'tabs-bar' }, [
+            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'accounts' }], onClick: () => setTab('accounts') }, [h(St, { name: 'users', size: 14 }), h('span', null, 'API 端点与密钥池'), h('span', { class: 'tab-count' }, String(accounts.value.length))]),
+            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'models' }], onClick: () => setTab('models') }, [h(St, { name: 'cpu', size: 14 }), h('span', null, '模型与在线对话'), h('span', { class: 'tab-count' }, String(models.value.length))]),
+            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'reports' }], onClick: () => setTab('reports') }, [h(St, { name: 'chart', size: 14 }), h('span', null, '调用报表')]),
+            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'logs' }], onClick: () => setTab('logs') }, [h(St, { name: 'log', size: 14 }), h('span', null, '请求日志')]),
+          ]),
+        ]),
+      ]),
+
+      h('div', { class: 'workspace-body' }, [
+        loading.value && accounts.value.length === 0
+          ? h('div', { class: 'panel', style: { padding: '24px', 'text-align': 'center', display: 'flex', 'align-items': 'center', 'justify-content': 'center', gap: '10px' } }, [h('span', { class: 'cph-spinner' }), h('span', { class: 'text-muted' }, '正在加载自定义 API 池…')])
+          : tab.value === 'accounts'
+            ? h('div', null, [
+                /* Runtime KPI Strip */
+                h('div', { class: 'cph-capi-grid' }, [
+                  h('div', { class: 'kpi-card' }, [
+                    h('div', { class: 'kpi-label' }, '启用端点 / 总端点数'),
+                    h('div', { class: 'kpi-value tabular' }, [
+                      h('span', null, String(enabledCount.value)),
+                      h('span', { class: 'kpi-sub', style: { 'margin-left': '4px' } }, `/ ${accounts.value.length}`),
+                    ]),
+                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11px' } }, `绑代理 ${accounts.value.filter(a => a.proxyMode === 'bound').length} · 报错 ${accounts.value.filter(a => Boolean(a.lastError)).length}`),
+                  ]),
+                  h('div', { class: 'kpi-card' }, [
+                    h('div', { class: 'kpi-label' }, '多 Key 密钥池健康度'),
+                    h('div', { class: 'kpi-value tabular text-emerald' }, [
+                      h('span', null, String(healthyKeys.value)),
+                      h('span', { class: 'kpi-sub', style: { 'margin-left': '4px' } }, `/ ${totalKeys.value} 把`),
+                      cooledKeys.value > 0 ? h('span', { class: 'pill red', style: { 'margin-left': '6px', 'font-size': '11px' } }, `❄${cooledKeys.value} 冷却`) : null,
+                    ]),
+                    h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '支持单端点多 Key 轮询与自动摘除冷却'),
+                  ]),
+                  h('div', { class: 'kpi-card' }, [
+                    h('div', { class: 'kpi-label' }, '全池均延迟 / 今日流量'),
+                    h('div', { class: 'kpi-value tabular text-accent' }, [
+                      h('span', null, runtime.value.avgLatencyMs != null ? `${runtime.value.avgLatencyMs}ms` : '—'),
+                      h('span', { class: 'pill blue', style: { 'margin-left': '6px', 'font-size': '11px' } }, `今日 ${runtime.value.todayRequests || 0}次`),
+                    ]),
+                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11px' } }, `今日消耗 ${fmtTok(runtime.value.todayTokens)} tok · 成功率 ${Math.round((runtime.value.todaySuccessRate ?? 1) * 100)}%`),
+                  ]),
+                  h('div', { class: 'kpi-card cph-kpi-click', onClick: () => emit('open-router') }, [
+                    h('div', { class: 'kpi-label' }, '策略与 /v1 路由联动'),
+                    h('div', { class: 'kpi-value tabular' }, [
+                      h('span', { class: 'pill blue', style: { 'font-size': '13px' } }, strategyMeta.value.short),
+                    ]),
+                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11px' } }, `关联 ${linkedRoutes.value.length} 条统一路由 · 点此管理 →`),
+                  ]),
+                ]),
+
+                /* Compact Routing Strategy Strip */
+                h('div', { class: 'cph-compact-bar' }, [
+                  h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                    h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, '池内调度'),
+                    h('span', { class: 'pill blue' }, strategyMeta.value.short),
+                    h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, Number(cfg.value.sessionAffinityTtlSec) === 0 ? '逐次轮询' : `粘性 ${cfg.value.sessionAffinityTtlSec}s`),
+                    h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, `并发上限 ${cfg.value.defaultMaxConcurrency ?? 10}`),
+                  ]),
+                  h('div', { class: 'row', style: { gap: '6px' } }, [
+                    h('button', { type: 'button', class: 'btn sm', onClick: () => { showMatrix.value = !showMatrix.value; } }, showMatrix.value ? '收起实时看板 ▴' : '展开实时看板 ▾'),
+                    h('button', { type: 'button', class: 'btn sm', onClick: () => { showPolicy.value = !showPolicy.value; } }, showPolicy.value ? '收起调度 ▴' : '调度调优 ▾'),
+                    h('button', { type: 'button', class: 'btn ghost sm', onClick: () => emit('open-global-settings') }, [h(St, { name: 'key', size: 13 }), ' 网关 Keys']),
+                  ]),
+                ]),
+
+                showPolicy.value ? h('section', { class: 'panel', style: { 'margin-bottom': '12px' } }, [
+                  h('div', { class: 'panel-body', style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(210px, 1fr))', gap: '12px', 'align-items': 'end' } }, [
+                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                      h('label', null, '多端点轮询算法'),
+                      h('select', { class: 'select', disabled: savingCfg.value, value: cfg.value.loadBalanceStrategy, onChange: (ev) => { cfg.value.loadBalanceStrategy = ev.target.value; savePolicy(ev.target.value, cfg.value.sessionAffinityTtlSec); } }, CAPI_STRATEGIES.map((st) => h('option', { key: st.value, value: st.value }, st.label))),
+                    ]),
+                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                      h('label', null, '会话粘性 TTL'),
+                      h('select', { class: 'select', disabled: savingCfg.value, value: String(cfg.value.sessionAffinityTtlSec ?? 0), onChange: (ev) => { const v = Number(ev.target.value); cfg.value.sessionAffinityTtlSec = v; savePolicy(cfg.value.loadBalanceStrategy, v); } }, CAPI_STICKY_OPTS.map((op) => h('option', { key: String(op.value), value: String(op.value) }, op.label))),
+                    ]),
+                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                      h('label', null, '默认并发 / 重试上限 (留空全局)'),
+                      h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'nowrap' } }, [
+                        h('input', { class: 'input tabular', type: 'number', min: '1', max: '50', style: { width: '88px' }, value: cfg.value.defaultMaxConcurrency ?? 10, onChange: (ev) => { cfg.value.defaultMaxConcurrency = Number(ev.target.value) || 10; savePolicy(); } }),
+                        h('input', { class: 'input tabular', type: 'number', min: '0', max: '15', style: { flex: '1' }, placeholder: '重试(全局)', value: cfg.value.maxRetries == null ? '' : String(cfg.value.maxRetries), onChange: (ev) => { const val = ev.target.value.trim(); cfg.value.maxRetries = val === '' ? null : Number(val); savePolicy(); } }),
+                      ]),
+                    ]),
+                  ]),
+                ]) : null,
+
+                /* NEW Live Endpoint & Multi-Key Health Matrix */
+                showMatrix.value && (runtime.value.endpoints || []).length > 0 ? h('section', { class: 'panel', style: { 'margin-bottom': '12px' } }, [
+                  h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
+                    h('div', null, [
+                      h('div', { class: 'panel-title' }, `端点运行时监控与密钥池状态 (${runtime.value.endpoints.length} 端点 · ${totalKeys.value} 把 Key)`),
+                      h('div', { class: 'panel-subtitle' }, '直观看见每个端点的多 Key 轮询健康、实时延迟、今日消耗，一键实测对话或探测整组密钥'),
+                    ]),
+                  ]),
+                  h('div', { class: 'panel-body cph-capi-ep-grid' }, (runtime.value.endpoints || []).map((ep) => {
+                    const ks = Array.isArray(ep.keyStatuses) ? ep.keyStatuses : [];
+                    return h('div', { key: 'mat-' + ep.id, class: 'cph-capi-ep-card' }, [
+                      h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
+                        h('div', { class: 'row', style: { gap: '6px', 'min-width': '0', flex: '1' } }, [
+                          h('span', { class: wt(['pill', ep.enabled ? 'green' : 'red']), style: { 'font-size': '10.5px', padding: '0 6px' } }, ep.enabled ? '运行中' : '停用'),
+                          h('strong', { style: { 'font-size': '13px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: ep.name }, ep.name),
+                        ]),
+                        h('div', { class: 'row', style: { gap: '4px', 'flex-shrink': '0' } }, [
+                          h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, protoBadge(ep.upstreamProtocol)),
+                          ep.latencyMs != null ? h('span', { class: wt(['pill mono', latTone(ep.latencyMs)]), style: { 'font-size': '10.5px' } }, `${ep.latencyMs}ms`) : null,
+                        ]),
+                      ]),
+                      h('div', { class: 'mono text-muted', style: { 'font-size': '11px', 'word-break': 'break-all' } }, ep.baseUrl || '未填写 Base URL'),
+                      h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'font-size': '11.5px', color: 'var(--ink-secondary)' } }, [
+                        h('span', { class: 'tabular' }, `并发 ${ep.inFlight || 0}/${ep.maxConcurrency || 10}`),
+                        h('span', { class: 'tabular' }, `权重 ${ep.weight || 10} · P${ep.priority ?? 100}`),
+                        h('span', { class: 'tabular' }, `今日 ${ep.todayRequests || 0}次 · ${fmtTok(ep.todayTokens)} tok`),
+                        ep.remainCredits != null ? h('span', { class: 'pill green tabular', style: { 'font-size': '10.5px' } }, `余额 ${ep.remainCredits}`) : null,
+                      ]),
+                      ks.length > 0 ? h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } }, [
+                        ...ks.slice(0, 6).map((k) => h('button', {
+                          key: k.fingerprint,
+                          type: 'button',
+                          class: wt(['cph-key-chip mono', k.inCooldown ? 'cool' : 'ok']),
+                          style: { cursor: 'pointer' },
+                          title: `Key #${k.index + 1} (${k.maskedKey}) · 成功${k.successCount}/失败${k.failCount}${k.lastError ? ' · ' + k.lastError : ''} · 点击查详情/单Key测`,
+                          onClick: () => { keyPoolAccId.value = ep.id; },
+                        }, k.inCooldown ? `#${k.index + 1} ❄${k.cooldownRemainingSec}s` : `#${k.index + 1} ✓${k.lastLatencyMs ? ' ' + k.lastLatencyMs + 'ms' : ''}`)),
+                        ks.length > 6 ? h('button', { type: 'button', class: 'cph-key-chip', style: { cursor: 'pointer' }, onClick: () => { keyPoolAccId.value = ep.id; } }, `+${ks.length - 6} 把`) : null,
+                      ]) : null,
+                      ep.lastError ? h('div', { class: 'text-rose', style: { 'font-size': '11px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: ep.lastError }, ep.lastError) : null,
+                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'padding-top': '4px', 'border-top': '1px dashed var(--border)' } }, [
+                        h('button', { type: 'button', class: 'btn primary sm', style: { height: '26px', 'font-size': '11.5px' }, onClick: () => openTestModal(ep) }, '实测对话'),
+                        h('button', { type: 'button', class: 'btn sm', style: { height: '26px', 'font-size': '11.5px' }, onClick: () => { keyPoolAccId.value = ep.id; } }, `密钥池 (${ep.keyCount || 0})`),
+                        h('button', { type: 'button', class: 'btn sm', style: { height: '26px', 'font-size': '11.5px' }, onClick: () => syncEndpointModels(ep) }, `同步 (${(ep.discoveredModels || []).length})`),
+                        h('button', { type: 'button', class: 'btn ghost sm', style: { height: '26px', 'font-size': '11.5px' }, onClick: () => openPublishModal(ep.id) }, '入 /v1'),
+                      ]),
+                    ]);
+                  })),
+                ]) : null,
+
+                comps.AccountsTab ? h(comps.AccountsTab, {
+                  channelMeta: meta.value,
+                  accounts: accounts.value,
+                  proxies: proxies.value,
+                  onRefresh: loadAll,
+                  onNotify: (m) => emit('notify', m),
+                  onOpenGlobalProxies: () => emit('open-global-proxies'),
+                  onOpenGlobalImport: () => { showBatch.value = true; },
+                }) : null,
+              ])
+            : tab.value === 'models'
+              ? (comps.ModelsTab ? h(comps.ModelsTab, { channelMeta: meta.value, models: models.value, accounts: accounts.value, onRefresh: loadAll, onNotify: (m) => emit('notify', m) }) : null)
+              : tab.value === 'reports'
+                ? (comps.ReportsTab ? h(comps.ReportsTab, { channelId: 'custom-api', onNotify: (m) => emit('notify', m) }) : null)
+                : (comps.LogsTab ? h(comps.LogsTab, { channelId: 'custom-api', onNotify: (m) => emit('notify', m) }) : null),
+      ]),
+
+      /* MODAL: Multi-Key Pool Health Drawer */
+      keyPoolEndpoint.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) keyPoolAccId.value = ''; } }, [
+        h('div', { class: 'modal-box', style: { 'max-width': '720px' } }, [
+          h('div', { class: 'modal-header' }, [
+            h('div', { class: 'modal-title' }, `${keyPoolEndpoint.value.name} — 多 Key 密钥池健康监控 (${keyPoolEndpoint.value.keyCount} 把)`),
+            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { keyPoolAccId.value = ''; } }, [h(St, { name: 'close', size: 16 })]),
+          ]),
+          h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'margin-bottom': '10px', 'justify-content': 'space-between' } }, [
+            h('div', { class: 'row', style: { gap: '6px' } }, [
+              h('span', { class: 'pill green' }, `健康 ${keyPoolEndpoint.value.healthyKeys}`),
+              keyPoolEndpoint.value.cooledKeys > 0 ? h('span', { class: 'pill red' }, `冷却中 ${keyPoolEndpoint.value.cooledKeys}`) : null,
+              h('span', { class: 'text-muted mono', style: { 'font-size': '11.5px' } }, keyPoolEndpoint.value.baseUrl),
+            ]),
+            h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+              h('button', { type: 'button', class: 'btn primary sm', disabled: keyPoolProbeBusy.value, onClick: () => probeKeyPool(keyPoolEndpoint.value.id) }, keyPoolProbeBusy.value ? '并发检测中...' : '并发探活全部 Key'),
+              h('button', { type: 'button', class: 'btn sm', onClick: () => clearKeyPoolCooldown(keyPoolEndpoint.value.id) }, '全池解冻'),
+              h('button', { type: 'button', class: 'btn danger sm', disabled: keyPoolPruneBusy.value, onClick: () => pruneDeadKeys(keyPoolEndpoint.value.id) }, keyPoolPruneBusy.value ? '清理中...' : '清理 401/403 Key'),
+            ]),
+          ]),
+          h('div', { class: 'table-wrap', style: { 'max-height': '360px', 'overflow-y': 'auto' } }, [
+            h('table', null, [
+              h('thead', null, [
+                h('tr', null, [
+                  h('th', null, '#'),
+                  h('th', null, '密钥脱敏'),
+                  h('th', null, '健康状态'),
+                  h('th', null, '成功 / 失败'),
+                  h('th', null, '延迟'),
+                  h('th', null, '最近异常 / 操作'),
+                ]),
+              ]),
+              h('tbody', null, (keyPoolEndpoint.value.keyStatuses || []).map((k) => h('tr', { key: k.fingerprint }, [
+                h('td', { class: 'mono' }, `#${k.index + 1}`),
+                h('td', { class: 'mono' }, k.maskedKey),
+                h('td', null, k.inCooldown
+                  ? h('span', { class: 'pill red' }, `冷却 ${k.cooldownRemainingSec}s`)
+                  : (k.lastStatus === 401 || k.lastStatus === 403)
+                    ? h('span', { class: 'pill red' }, `HTTP ${k.lastStatus}`)
+                    : h('span', { class: 'pill green' }, '健康可用')),
+                h('td', { class: 'tabular' }, `${k.successCount} / ${k.failCount}`),
+                h('td', { class: 'tabular mono' }, k.lastLatencyMs != null ? `${k.lastLatencyMs}ms` : '—'),
+                h('td', null, [
+                  h('div', { class: 'row', style: { gap: '6px', 'justify-content': 'space-between' } }, [
+                    h('span', { class: 'text-rose', style: { 'font-size': '11px', 'max-width': '220px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: k.lastError || '' }, k.lastError || '—'),
+                    h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px' }, onClick: () => { const ep = keyPoolEndpoint.value; keyPoolAccId.value = ''; openTestModal(ep, k.index); } }, '单 Key 对话测试'),
+                  ]),
+                ]),
+              ]))),
+            ]),
+          ]),
+        ]),
+      ]) : null,
+
+      /* MODAL: Interactive Test-Chat Diagnostics */
+      testModalOpen.value && testModalEndpoint.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) testModalOpen.value = false; } }, [
+        h('div', { class: 'modal-box', style: { 'max-width': '620px' } }, [
+          h('div', { class: 'modal-header' }, [
+            h('div', { class: 'modal-title' }, `端点对话实测 — ${testModalEndpoint.value.name}`),
+            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { testModalOpen.value = false; } }, [h(St, { name: 'close', size: 16 })]),
+          ]),
+          h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px', 'margin-bottom': '10px' } }, [
+            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+              h('label', null, '测试模型（可自填）'),
+              h('input', { class: 'input mono', list: 'cph-capi-test-models', value: testForm.value.model, onInput: (ev) => { testForm.value.model = ev.target.value; }, placeholder: 'deepseek-chat / claude-sonnet-4-5' }),
+              h('datalist', { id: 'cph-capi-test-models' }, testCandidateModels.value.map((m) => h('option', { key: m, value: m }))),
+            ]),
+            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+              h('label', null, '入站测试协议'),
+              h('select', { class: 'select', value: testForm.value.protocol, onChange: (ev) => { testForm.value.protocol = ev.target.value; } }, [
+                h('option', { value: 'openai' }, 'OpenAI Chat (/v1/chat/completions)'),
+                h('option', { value: 'anthropic' }, 'Anthropic (/v1/messages)'),
+                h('option', { value: 'responses' }, 'OpenAI Responses (/v1/responses)'),
+              ]),
+            ]),
+            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+              h('label', null, `指定测试 Key（共 ${testModalEndpoint.value.keyCount || 1} 把）`),
+              h('select', { class: 'select', value: testForm.value.keyIndex, onChange: (ev) => { testForm.value.keyIndex = ev.target.value; } }, [
+                h('option', { value: '' }, '自动轮询选取健康 Key'),
+                ...(testModalEndpoint.value.keyStatuses || []).map((k) => h('option', { key: k.index, value: String(k.index) }, `Key #${k.index + 1} (${k.maskedKey})${k.inCooldown ? ' [冷却中]' : ''}`)),
+              ]),
+            ]),
+            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+              h('label', null, 'Max Tokens'),
+              h('input', { class: 'input tabular', type: 'number', min: '8', max: '4096', value: testForm.value.maxTokens, onInput: (ev) => { testForm.value.maxTokens = Number(ev.target.value) || 128; } }),
+            ]),
+          ]),
+          h('div', { class: 'field' }, [
+            h('label', null, '提示词 (Prompt)'),
+            h('textarea', { class: 'textarea', rows: '3', value: testForm.value.prompt, onInput: (ev) => { testForm.value.prompt = ev.target.value; } }),
+          ]),
+          testResult.value ? h('div', { style: { padding: '10px 12px', 'border-radius': '8px', border: '1px solid var(--border)', background: testResult.value.ok ? '#ecfdf5' : '#fef2f2', 'margin-bottom': '12px' } }, [
+            h('div', { class: 'row', style: { gap: '8px', 'margin-bottom': '6px', 'flex-wrap': 'wrap' } }, [
+              h('span', { class: wt(['pill', testResult.value.ok ? 'green' : 'red']) }, testResult.value.ok ? `HTTP ${testResult.value.statusCode} · 成功` : `HTTP ${testResult.value.statusCode} · 失败`),
+              h('span', { class: 'pill mono' }, `${testResult.value.latencyMs}ms`),
+              testResult.value.keyIndex != null ? h('span', { class: 'pill blue mono' }, `Key #${testResult.value.keyIndex + 1}`) : null,
+              testResult.value.usage ? h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `Tokens: in=${testResult.value.usage.prompt_tokens ?? testResult.value.usage.input_tokens ?? 0} out=${testResult.value.usage.completion_tokens ?? testResult.value.usage.output_tokens ?? 0}`) : null,
+            ]),
+            h('pre', { class: 'mono', style: { margin: 0, 'white-space': 'pre-wrap', 'word-break': 'break-word', 'font-size': '12px', color: 'var(--ink)' } }, testResult.value.fullReply || testResult.value.replyPreview || '无文本返回'),
+          ]) : null,
+          h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px' } }, [
+            h('button', { type: 'button', class: 'btn', onClick: () => { testModalOpen.value = false; } }, '关闭'),
+            h('button', { type: 'button', class: 'btn primary', disabled: testBusy.value || !testForm.value.model.trim(), onClick: runInteractiveTestChat }, testBusy.value ? '正在发送实测...' : '发送对话实测'),
+          ]),
+        ]),
+      ]) : null,
+
+      /* MODAL: Publish to Router */
+      showPublish.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) showPublish.value = false; } }, [
+        h('div', { class: 'modal-box', style: { 'max-width': '680px' } }, [
+          h('div', { class: 'modal-header' }, [
+            h('div', { class: 'modal-title' }, '一键同步并发布自定义 API 模型到 /v1 全局路由'),
+            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { showPublish.value = false; } }, [h(St, { name: 'close', size: 16 })]),
+          ]),
+          h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'margin-bottom': '10px' } }, [
+            h('select', { class: 'select', style: { flex: '1', 'min-width': '200px' }, value: pubAccountId.value, onChange: (ev) => { pubAccountId.value = ev.target.value; pubPinAccount.value = Boolean(ev.target.value); } }, [
+              h('option', { value: '' }, '所有自定义 API 端点汇聚列表'),
+              ...accounts.value.map((a) => h('option', { key: a.id, value: a.id }, a.name)),
+            ]),
+            h('button', { type: 'button', class: 'btn sm', disabled: pubSyncing.value || accounts.value.length === 0, onClick: syncInPublish }, [h(St, { name: 'refresh', size: 13 }), pubSyncing.value ? ' 拉取中...' : ' 拉取远端 /models']),
+          ]),
+          h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px', 'margin-bottom': '10px' } }, [
+            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+              h('label', null, '路由已有同名模型时'),
+              h('select', { class: 'select', value: pubMode.value, onChange: (ev) => { pubMode.value = ev.target.value; } }, [
+                h('option', { value: 'create-or-append' }, '追加为该路由新顺位目标（推荐）'),
+                h('option', { value: 'create-only' }, '仅创建尚不存在的新全局路由'),
+              ]),
+            ]),
+            h('div', { class: 'field', style: { 'margin-bottom': '0', display: 'flex', 'align-items': 'flex-end', 'padding-bottom': '6px' } }, [
+              pubAccountId.value ? h('label', { class: 'row', style: { cursor: 'pointer', gap: '6px', 'font-size': '12.5px' } }, [
+                h('input', { type: 'checkbox', checked: pubPinAccount.value, onChange: (ev) => { pubPinAccount.value = ev.target.checked; } }),
+                h('span', null, '路由目标精确绑定到此端点 (accountId)'),
+              ]) : h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '指向整个自定义 API 池（自动择优/轮询）'),
+            ]),
+          ]),
+          h('div', { class: 'row', style: { gap: '8px', 'margin-bottom': '8px', 'flex-wrap': 'wrap' } }, [
+            h('input', { class: 'input mono', style: { flex: '1' }, placeholder: '过滤模型名...', value: pubSearch.value, onInput: (ev) => { pubSearch.value = ev.target.value; } }),
+            h('button', { type: 'button', class: 'btn sm', onClick: () => selectAllPub(true) }, '全选'),
+            h('button', { type: 'button', class: 'btn sm', onClick: () => selectAllPub(false) }, '清空'),
+            h('span', { class: 'pill blue' }, `已选 ${pubSelected.value.size}`),
+          ]),
+          h('div', { style: { 'max-height': '260px', 'overflow-y': 'auto', border: '1px solid var(--border)', 'border-radius': '8px', padding: '8px', background: 'var(--surface-subtle)', 'margin-bottom': '12px' } }, [
+            pubFilteredModels.value.length === 0
+              ? h('div', { class: 'text-muted', style: { 'text-align': 'center', padding: '24px 12px', 'font-size': '12.5px' } }, '暂无可选模型，请先点击右上角「拉取远端 /models」')
+              : h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fill, minmax(220px, 1fr))', gap: '6px' } }, pubFilteredModels.value.map((m) =>
+                  h('label', { key: m.id, class: 'row', style: { gap: '6px', padding: '5px 8px', background: 'var(--surface)', border: '1px solid var(--border)', 'border-radius': '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                    h('input', { type: 'checkbox', checked: pubSelected.value.has(m.id), onChange: () => togglePubModel(m.id) }),
+                    h('span', { class: 'mono', style: { overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap', flex: '1' }, title: m.id }, m.id),
+                    m.routed ? h('span', { class: 'pill green', style: { 'font-size': '10px', padding: '0 5px' } }, '已入路由') : null,
+                  ])
+                )),
+          ]),
+          h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px' } }, [
+            h('button', { type: 'button', class: 'btn', onClick: () => { showPublish.value = false; } }, '取消'),
+            h('button', { type: 'button', class: 'btn primary', disabled: pubBusy.value || pubSelected.value.size === 0, onClick: submitPublish }, pubBusy.value ? '发布中...' : `确认发布 ${pubSelected.value.size} 个模型到 /v1 全局路由`),
+          ]),
+        ]),
+      ]) : null,
+
+      /* MODAL: Smart Batch Import + cURL Parser + Preflight Endpoint Detector */
+      showBatch.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) showBatch.value = false; } }, [
+        h('div', { class: 'modal-box', style: { 'max-width': '700px' } }, [
+          h('div', { class: 'modal-header' }, [
+            h('div', { class: 'modal-title' }, '批量导入多 Key / 多 API 端点（支持 cURL 识别与预检）'),
+            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { showBatch.value = false; } }, [h(St, { name: 'close', size: 16 })]),
+          ]),
+          h('div', { class: 'segmented', style: { 'margin-bottom': '10px' } }, [
+            h('button', { type: 'button', class: ['seg-btn', { active: batchMode.value === 'split' }], onClick: () => { batchMode.value = 'split'; } }, '多 Key 拆分独立端点'),
+            h('button', { type: 'button', class: ['seg-btn', { active: batchMode.value === 'merge' }], onClick: () => { batchMode.value = 'merge'; } }, '合并单端点多 Key 池'),
+            h('button', { type: 'button', class: ['seg-btn', { active: batchMode.value === 'fleet' }], onClick: () => { batchMode.value = 'fleet'; } }, '多供应商文本批导'),
+          ]),
+          batchMode.value !== 'fleet' ? h('div', null, [
+            /* cURL / Config Smart Paste Strip */
+            h('div', { style: { margin: '0 0 10px', padding: '8px 10px', background: 'var(--surface-subtle)', border: '1px solid var(--border)', 'border-radius': '8px' } }, [
+              h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px', gap: '8px' } }, [
+                h('span', { style: { 'font-size': '12px', 'font-weight': '600', color: 'var(--ink)' } }, '⚡ 粘贴 cURL 或环境变量一键解析（可选）'),
+                h('button', { type: 'button', class: 'btn sm', onClick: applyCurlImport }, '自动解析填入 ↓'),
+              ]),
+              h('textarea', { class: 'textarea mono', rows: '2', style: { 'font-size': '11.5px' }, value: curlPasteText.value, onInput: (ev) => { curlPasteText.value = ev.target.value; }, placeholder: '粘贴如 curl https://api.openai.com/v1/chat/completions -H "Authorization: Bearer sk-..." -d ...' }),
+            ]),
+            /* Vendor Presets */
+            h('div', { style: { margin: '0 0 10px', padding: '8px 10px', background: 'var(--surface-2, #f8fafc)', border: '1px solid var(--border)', 'border-radius': '8px' } }, [
+              h('div', { style: { display: 'flex', 'flex-wrap': 'wrap', gap: '5px' } }, CAPI_PRESETS.map((pr) => h('button', { key: pr.label, type: 'button', class: 'btn sm', style: { padding: '3px 8px', 'font-size': '11.5px' }, onClick: () => applyBatchPreset(pr) }, pr.label))),
+            ]),
+            h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px' } }, [
+              h('div', { class: 'field' }, [h('label', null, '端点名称前缀'), h('input', { class: 'input', value: batchForm.value.prefix, onInput: (ev) => { batchForm.value.prefix = ev.target.value; }, placeholder: '如 DeepSeek' })]),
+              h('div', { class: 'field' }, [h('label', null, 'Base URL / 接口地址'), h('input', { class: 'input mono', value: batchForm.value.baseUrl, onInput: (ev) => { batchForm.value.baseUrl = ev.target.value; }, placeholder: 'https://api.deepseek.com' })]),
+              h('div', { class: 'field' }, [
+                h('label', null, '上游协议'),
+                h('select', { class: 'select', value: batchForm.value.upstreamProtocol, onChange: (ev) => { batchForm.value.upstreamProtocol = ev.target.value; } }, [
+                  h('option', { value: 'openai-chat' }, 'OpenAI 兼容 (/chat/completions)'),
+                  h('option', { value: 'anthropic-messages' }, 'Anthropic 原生 (/v1/messages)'),
+                  h('option', { value: 'openai-responses' }, 'OpenAI Responses (/v1/responses)'),
+                ]),
+              ]),
+              h('div', { class: 'field' }, [
+                h('label', null, '鉴权 Header 方式'),
+                h('select', { class: 'select', value: batchForm.value.authStyle, onChange: (ev) => { batchForm.value.authStyle = ev.target.value; } }, [
+                  h('option', { value: 'auto' }, '自动适配'),
+                  h('option', { value: 'bearer' }, 'Authorization: Bearer'),
+                  h('option', { value: 'x-api-key' }, 'x-api-key'),
+                  h('option', { value: 'raw' }, 'Authorization (无前缀)'),
+                ]),
+              ]),
+              h('div', { class: 'field' }, [h('label', null, '限定模型（支持 *，留空通配）'), h('input', { class: 'input mono', value: batchForm.value.supportedModels, onInput: (ev) => { batchForm.value.supportedModels = ev.target.value; }, placeholder: '如 deepseek-* 或留空' })]),
+              h('div', { class: 'field' }, [h('label', null, '模型映射（支持 alias=up 或 *）'), h('input', { class: 'input mono', value: batchForm.value.modelMapping, onInput: (ev) => { batchForm.value.modelMapping = ev.target.value; }, placeholder: '如 claude-*=anthropic/claude-*' })]),
+              h('div', { class: 'field' }, [h('label', null, '轮询权重 (1-100)'), h('input', { class: 'input tabular', type: 'number', min: '1', max: '100', value: batchForm.value.weight, onInput: (ev) => { batchForm.value.weight = Number(ev.target.value) || 10; } })]),
+              h('div', { class: 'field' }, [
+                h('label', null, '出口网络'),
+                h('select', { class: 'select', value: batchForm.value.proxyMode === 'bound' ? batchForm.value.proxyId : '__direct__', onChange: (ev) => { ev.target.value === '__direct__' ? (batchForm.value.proxyMode = 'direct', batchForm.value.proxyId = '') : (batchForm.value.proxyMode = 'bound', batchForm.value.proxyId = ev.target.value); } }, [
+                  h('option', { value: '__direct__' }, '服务器直连'),
+                  ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}`)),
+                ]),
+              ]),
+            ]),
+            h('div', { class: 'field' }, [
+              h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px' } }, [
+                h('label', { style: { margin: 0 } }, `批量粘贴 API Keys（已识别 ${parsedBatchKeys.value.length} 把）`),
+                h('button', { type: 'button', class: 'btn sm success', disabled: detectingPre.value, onClick: runPrecheckDetect }, detectingPre.value ? '探测中...' : '🔍 保存前探测连通与模型'),
+              ]),
+              h('textarea', { class: 'textarea mono', rows: '4', value: batchForm.value.apiKeysText, onInput: (ev) => { batchForm.value.apiKeysText = ev.target.value; }, placeholder: 'sk-key-1\nsk-key-2\nsk-key-3' }),
+            ]),
+            preDetectResult.value ? h('div', { style: { padding: '8px 10px', 'border-radius': '8px', border: '1px solid var(--border)', background: preDetectResult.value.ok ? '#ecfdf5' : '#fef2f2', 'margin-bottom': '8px', 'font-size': '12px' } }, [
+              h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                h('span', { class: wt(['pill', preDetectResult.value.ok ? 'green' : 'red']) }, preDetectResult.value.ok ? '连通正常' : '探测失败'),
+                preDetectResult.value.latencyMs ? h('span', { class: 'pill mono' }, `${preDetectResult.value.latencyMs}ms`) : null,
+                preDetectResult.value.modelsCount ? h('span', { class: 'pill blue' }, `${preDetectResult.value.modelsCount} 模型`) : null,
+                preDetectResult.value.balance ? h('span', { class: 'pill green' }, `余额 ${preDetectResult.value.balance.remain} ${preDetectResult.value.balance.unit}`) : null,
+              ]),
+              h('div', { class: 'text-muted', style: { 'margin-top': '4px' } }, preDetectResult.value.message || ''),
+            ]) : null,
+          ]) : h('div', null, [
+            h('div', { class: 'field' }, [
+              h('label', null, '多供应商列表（每行：名称 | BaseURL | APIKey | 协议(可选) | 模型范围(可选) | 权重(可选)）'),
+              h('textarea', { class: 'textarea mono', rows: '7', value: batchForm.value.fleetText, onInput: (ev) => { batchForm.value.fleetText = ev.target.value; }, placeholder: 'DeepSeek | https://api.deepseek.com | sk-xxx | openai-chat | deepseek-* | 20\nAnthropic | https://api.anthropic.com | sk-ant-xxx | anthropic-messages | claude-* | 15' }),
+            ]),
+          ]),
+          h('label', { class: 'row', style: { cursor: 'pointer', gap: '8px', 'margin-top': '6px', 'font-size': '12.5px', 'font-weight': '600' } }, [
+            h('input', { type: 'checkbox', checked: batchForm.value.autoPublish, onChange: (ev) => { batchForm.value.autoPublish = ev.target.checked; } }),
+            h('span', null, '导入后自动同步模型并发布至 /v1 全局路由'),
+          ]),
+          h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px', 'margin-top': '12px' } }, [
+            h('button', { type: 'button', class: 'btn', onClick: () => { showBatch.value = false; } }, '取消'),
+            h('button', { type: 'button', class: 'btn primary', disabled: batchBusy.value, onClick: submitBatch }, batchBusy.value ? '正在导入...' : (batchMode.value === 'fleet' ? '批量导入多供应商' : batchMode.value === 'merge' ? `创建多 Key 池 (${parsedBatchKeys.value.length})` : `导入 ${parsedBatchKeys.value.length} 个端点`)),
+          ]),
+        ]),
+      ]) : null,
+
+      /* MODAL: Snippets */
+      showSnippets.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) showSnippets.value = false; } }, [
+        h('div', { class: 'modal-box', style: { 'max-width': '640px' } }, [
+          h('div', { class: 'modal-header' }, [
+            h('div', { class: 'modal-title' }, '自定义 API 接入代码（统一走全局 /v1 路由）'),
+            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { showSnippets.value = false; } }, [h(St, { name: 'close', size: 16 })]),
+          ]),
+          h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap', 'margin-bottom': '10px' } }, [
+            h('div', { class: 'segmented' }, [
+              h('button', { type: 'button', class: ['seg-btn', { active: snipScope.value === 'global' }], onClick: () => { snipScope.value = 'global'; } }, '全局统一 /v1'),
+              h('button', { type: 'button', class: ['seg-btn', { active: snipScope.value === 'custom' }], onClick: () => { snipScope.value = 'custom'; } }, '专池 /custom-api/v1'),
+            ]),
+            h('div', { class: 'segmented' }, [
+              { id: 'openai', l: 'OpenAI' }, { id: 'anthropic', l: 'Anthropic' }, { id: 'responses', l: 'Responses' }, { id: 'python', l: 'Python' }, { id: 'env', l: 'CLI Env' },
+            ].map((tb) => h('button', { key: tb.id, type: 'button', class: ['seg-btn', { active: snipTab.value === tb.id }], onClick: () => { snipTab.value = tb.id; } }, tb.l))),
+          ]),
+          h('pre', { class: 'mono', style: { background: '#0f172a', color: '#e2e8f0', padding: '12px', 'border-radius': '8px', 'overflow-x': 'auto', 'font-size': '12px', margin: '0 0 12px' } }, snippetText.value),
+          h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px' } }, [
+            h('button', { type: 'button', class: 'btn sm', onClick: () => { showSnippets.value = false; } }, '关闭'),
+            h('button', { type: 'button', class: 'btn primary sm', onClick: copySnippet }, [h(St, { name: 'copy', size: 13 }), ' 复制代码']),
+          ]),
+        ]),
+      ]) : null,
+    ]);
+  },
+});
 }

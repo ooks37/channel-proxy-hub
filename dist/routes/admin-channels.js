@@ -13,8 +13,13 @@ import {
     getCustomApiWeight,
     getCustomApiLatencyMs,
     getCustomApiLatencySnapshot,
+    getCustomApiKeyPoolStatus,
+    recordCustomApiKeyResult,
+    markCustomApiKeyFailed,
     clearCustomApiKeyCooldowns,
     extractCustomApiSeedModels,
+    buildCustomApiUrl,
+    buildCustomApiHeaders,
 } from '../channels/custom-api/index.js';
 const VALID_CHANNEL_STRATEGIES = new Set([
     'expiry-first',
@@ -452,12 +457,18 @@ export function registerAdminChannelRoutes(app, deps) {
                 todayTokens: 0,
                 todayRequests: 0,
             },
-            ...(channelId === 'custom-api' ? {
-                latencyMs: getCustomApiLatencyMs(acc.id),
-                latencyInfo: getCustomApiLatencySnapshot(acc.id),
-                keyCount: getCustomApiKeyCount(acc),
-                weight: getCustomApiWeight(acc),
-            } : {}),
+            ...(channelId === 'custom-api' ? (() => {
+                const keyStatuses = getCustomApiKeyPoolStatus(acc);
+                return {
+                    latencyMs: getCustomApiLatencyMs(acc.id),
+                    latencyInfo: getCustomApiLatencySnapshot(acc.id),
+                    keyCount: keyStatuses.length,
+                    healthyKeys: keyStatuses.filter((k) => k.healthy).length,
+                    cooledKeys: keyStatuses.filter((k) => k.inCooldown).length,
+                    keyStatuses,
+                    weight: getCustomApiWeight(acc),
+                };
+            })() : {}),
         }));
         return { channelId, accounts };
     });
@@ -491,13 +502,47 @@ export function registerAdminChannelRoutes(app, deps) {
             sessionAffinityTtlSec: 0,
         });
         const accounts = deps.accountRepo.listByChannel('custom-api');
+        const bj = new Date(Date.now() + 8 * 3600_000);
+        const todayStartMs = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 0, 0, 0) - 8 * 3600_000;
+        const accStatsRows = deps.statsRepo?.db
+            ? deps.statsRepo.db.prepare(`SELECT account_id,
+                COUNT(*) as all_req,
+                SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as all_ok,
+                COALESCE(SUM(input_tokens + output_tokens), 0) as all_tok,
+                SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) as today_req,
+                SUM(CASE WHEN created_at >= ? AND status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as today_ok,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN input_tokens + output_tokens ELSE 0 END), 0) as today_tok,
+                COALESCE(AVG(CASE WHEN created_at >= ? THEN latency_ms END), 0) as today_lat
+              FROM channel_request_logs WHERE channel_id = 'custom-api' AND is_test = 0 GROUP BY account_id`).all(todayStartMs, todayStartMs, todayStartMs, todayStartMs)
+            : [];
+        const accStatMap = new Map();
+        for (const r of accStatsRows) accStatMap.set(String(r.account_id), r);
+
         let totalKeys = 0;
+        let healthyKeysTotal = 0;
+        let cooledKeysTotal = 0;
+        let todayRequestsTotal = 0;
+        let todayOkTotal = 0;
+        let todayTokensTotal = 0;
         const latencies = [];
         const endpoints = accounts.map((acc) => {
-            const keyCount = getCustomApiKeyCount(acc);
+            const keyStatuses = getCustomApiKeyPoolStatus(acc);
+            const keyCount = keyStatuses.length;
+            const healthyKeys = keyStatuses.filter((k) => k.healthy).length;
+            const cooledKeys = keyStatuses.filter((k) => k.inCooldown).length;
             const latencyMs = getCustomApiLatencyMs(acc.id);
+            const latencyInfo = getCustomApiLatencySnapshot(acc.id);
             const weight = getCustomApiWeight(acc);
+            const st = accStatMap.get(acc.id);
+            const todayRequests = Number(st?.today_req ?? 0);
+            const todayOk = Number(st?.today_ok ?? 0);
+            const todayTokens = Number(st?.today_tok ?? 0);
+            todayRequestsTotal += todayRequests;
+            todayOkTotal += todayOk;
+            todayTokensTotal += todayTokens;
             totalKeys += Math.max(0, keyCount);
+            healthyKeysTotal += healthyKeys;
+            cooledKeysTotal += cooledKeys;
             if (latencyMs != null)
                 latencies.push(latencyMs);
             return {
@@ -507,15 +552,33 @@ export function registerAdminChannelRoutes(app, deps) {
                 priority: acc.priority,
                 weight,
                 keyCount,
+                healthyKeys,
+                cooledKeys,
+                keyStatuses,
                 inFlight: deps.router.getInFlightCount(acc.id),
                 maxConcurrency: acc.maxConcurrency,
                 latencyMs,
+                latencyInfo,
                 remainCredits: acc.remainCredits,
+                quotaDetail: acc.quotaDetail || null,
                 baseUrl: String(acc.credentials?.baseUrl || ''),
                 upstreamProtocol: String(acc.credentials?.upstreamProtocol || 'openai-chat'),
+                authStyle: String(acc.credentials?.authStyle || 'auto'),
                 supportedModels: String(acc.credentials?.supportedModels || ''),
+                modelMapping: String(acc.credentials?.modelMapping || ''),
+                balanceEndpoint: String(acc.credentials?.balanceEndpoint || ''),
+                timeoutMs: acc.credentials?.timeoutMs ? Number(acc.credentials.timeoutMs) : null,
+                proxyMode: acc.proxyMode,
+                proxyId: acc.proxyId,
                 lastError: acc.lastError,
                 cooldownUntil: acc.cooldownUntil,
+                todayRequests,
+                todaySuccessRate: todayRequests > 0 ? todayOk / todayRequests : 1,
+                todayTokens,
+                todayAvgLatencyMs: Math.round(Number(st?.today_lat ?? 0)),
+                allRequests: Number(st?.all_req ?? 0),
+                allTokens: Number(st?.all_tok ?? 0),
+                discoveredModels: Array.isArray(acc.credentials?._discoveredModels) ? acc.credentials._discoveredModels : [],
             };
         });
         const avgLatencyMs = latencies.length > 0
@@ -536,12 +599,14 @@ export function registerAdminChannelRoutes(app, deps) {
             totalEndpoints: accounts.length,
             enabledEndpoints: accounts.filter((a) => a.enabled).length,
             totalKeys,
+            healthyKeys: healthyKeysTotal,
+            cooledKeys: cooledKeysTotal,
+            todayRequests: todayRequestsTotal,
+            todaySuccessRate: todayRequestsTotal > 0 ? todayOkTotal / todayRequestsTotal : 1,
+            todayTokens: todayTokensTotal,
             probedLatencyCount: latencies.length,
             avgLatencyMs,
-            endpoints: endpoints.map((ep, i) => ({
-                ...ep,
-                discoveredModels: Array.isArray(accounts[i]?.credentials?._discoveredModels) ? accounts[i].credentials._discoveredModels : [],
-            })),
+            endpoints,
             linkedGlobalRoutes,
         };
     });
@@ -862,12 +927,199 @@ export function registerAdminChannelRoutes(app, deps) {
             return reply.code(502).send({ error: err?.message || '同步该端点模型失败' });
         }
     });
+    app.post('/api/channels/custom-api/detect', async (req, reply) => {
+        const body = req.body || {};
+        const baseUrl = String(body.baseUrl || '').trim();
+        if (!baseUrl) {
+            return reply.code(400).send({ error: '请先填写 Base URL / 接口地址' });
+        }
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(baseUrl.replace(/#$/, ''));
+        } catch {
+            return reply.code(400).send({ error: 'Base URL 格式无效，请以 http:// 或 https:// 开头' });
+        }
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+            return reply.code(400).send({ error: '仅支持 http:// 或 https:// 接口地址' });
+        }
+        const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
+        const proxyId = proxyMode === 'bound' ? String(body.proxyId || '') || null : null;
+        if (proxyMode === 'bound' && (!proxyId || !deps.proxyRepo.getById(proxyId))) {
+            return reply.code(400).send({ error: '所选代理节点不存在于全局代理池（拒绝静默回退直连）' });
+        }
+        const pod = deps.registry['custom-api'];
+        const keys = parseCustomApiKeys(body.apiKey || body.apiKeysText || '');
+        const reqProto = ['openai-chat', 'anthropic-messages', 'openai-responses'].includes(body.upstreamProtocol)
+            ? body.upstreamProtocol
+            : (/anthropic/i.test(baseUrl) ? 'anthropic-messages' : 'openai-chat');
+        const reqAuth = ['auto', 'bearer', 'x-api-key', 'raw'].includes(body.authStyle) ? body.authStyle : 'auto';
+        const virtualAcc = {
+            id: '__detect_' + Date.now(),
+            channelId: 'custom-api',
+            name: '预检端点',
+            enabled: true,
+            proxyMode,
+            proxyId,
+            maxConcurrency: 2,
+            priority: 100,
+            credentials: {
+                baseUrl,
+                apiKey: keys.join('\n'),
+                upstreamProtocol: reqProto,
+                authStyle: reqAuth,
+                customHeaders: String(body.customHeaders || ''),
+                supportedModels: String(body.supportedModels || ''),
+                balanceEndpoint: String(body.balanceEndpoint || ''),
+            },
+        };
+        const t0 = Date.now();
+        try {
+            const probeRes = await pod.executeActivity('probe_balance', virtualAcc, {});
+            const latencyMs = probeRes.data?.latencyMs || Math.max(1, Date.now() - t0);
+            const detectedModels = Array.isArray(probeRes.data?.sampleModels) ? probeRes.data.sampleModels : [];
+            let detectedProtocol = reqProto;
+            if (detectedModels.length > 0) {
+                const allClaude = detectedModels.every((m) => /claude/i.test(m));
+                if (allClaude && /anthropic/i.test(baseUrl)) detectedProtocol = 'anthropic-messages';
+            }
+            return {
+                ok: Boolean(probeRes.success),
+                latencyMs,
+                modelsCount: Number(probeRes.data?.modelsCount ?? detectedModels.length ?? 0),
+                modelsStatus: probeRes.data?.modelsStatus ?? null,
+                sampleModels: detectedModels,
+                detectedProtocol,
+                detectedAuthStyle: detectedProtocol === 'anthropic-messages' && /anthropic\.com/i.test(baseUrl) ? 'x-api-key' : reqAuth,
+                balance: probeRes.quotaUpdate ? {
+                    remain: probeRes.quotaUpdate.remainCredits ?? probeRes.quotaUpdate.remain,
+                    total: probeRes.quotaUpdate.total ?? null,
+                    unit: probeRes.quotaUpdate.packages?.[0]?.unit || '',
+                } : null,
+                message: probeRes.message,
+            };
+        } catch (err) {
+            return {
+                ok: false,
+                latencyMs: Math.max(1, Date.now() - t0),
+                modelsCount: 0,
+                sampleModels: [],
+                detectedProtocol: reqProto,
+                detectedAuthStyle: reqAuth,
+                balance: null,
+                message: err?.message || String(err),
+            };
+        } finally {
+            deps.transport.agentFactory.evictAccount(virtualAcc.id);
+        }
+    });
+
+    app.post('/api/channels/custom-api/accounts/:accountId/probe-keys', async (req, reply) => {
+        const accountId = String(req.params.accountId || '').trim();
+        const acc = deps.accountRepo.getById('custom-api', accountId);
+        if (!acc)
+            return reply.code(404).send({ error: '自定义 API 端点不存在' });
+        const keys = parseCustomApiKeys(acc.credentials?.apiKey || acc.credentials?.accessToken);
+        if (keys.length === 0) {
+            return reply.code(400).send({ error: '该端点尚未配置任何 API Key' });
+        }
+        const rawProto = String(acc.credentials?.upstreamProtocol || 'openai-chat').trim();
+        const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' ? rawProto : 'openai-chat';
+        const modelsUrl = buildCustomApiUrl(acc.credentials?.baseUrl || acc.credentials?.endpoint, 'models');
+        const results = new Array(keys.length);
+        let cursor = 0;
+        const worker = async () => {
+            while (cursor < keys.length) {
+                const idx = cursor++;
+                const rawKey = keys[idx];
+                const t0 = Date.now();
+                try {
+                    const headers = buildCustomApiHeaders(acc, upstreamProto, undefined, rawKey);
+                    const res = await deps.transport.requestJson(acc, {
+                        method: 'GET',
+                        url: modelsUrl,
+                        headers,
+                        timeoutMs: 12_000,
+                    });
+                    const lat = Math.max(1, Date.now() - t0);
+                    const ok = (res.status >= 200 && res.status < 300) || res.status === 404 || res.status === 405;
+                    const errText = ok ? '' : String(res.data?.error?.message || res.data?.message || `HTTP ${res.status}`).slice(0, 140);
+                    if (ok) {
+                        recordCustomApiKeyResult(acc, rawKey, { ok: true, latencyMs: lat, statusCode: res.status });
+                    } else if (res.status === 401 || res.status === 403 || res.status === 402 || res.status === 429) {
+                        markCustomApiKeyFailed(acc, rawKey, res.status === 429 ? 60_000 : 300_000, errText, res.status);
+                    } else {
+                        recordCustomApiKeyResult(acc, rawKey, { ok: false, latencyMs: lat, statusCode: res.status, errorMsg: errText });
+                    }
+                    results[idx] = { index: idx, ok, statusCode: res.status, latencyMs: lat, error: errText || null };
+                } catch (err) {
+                    const lat = Math.max(1, Date.now() - t0);
+                    const msg = String(err?.message || err).slice(0, 140);
+                    recordCustomApiKeyResult(acc, rawKey, { ok: false, latencyMs: lat, statusCode: 502, errorMsg: msg });
+                    results[idx] = { index: idx, ok: false, statusCode: 502, latencyMs: lat, error: msg };
+                }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, keys.length) }, () => worker()));
+        const keyStatuses = getCustomApiKeyPoolStatus(acc);
+        const healthyKeys = keyStatuses.filter((k) => k.healthy).length;
+        return {
+            ok: healthyKeys > 0,
+            accountId,
+            accountName: acc.name,
+            totalKeys: keys.length,
+            healthyKeys,
+            invalidKeys: results.filter((r) => r && (r.statusCode === 401 || r.statusCode === 403)).length,
+            results,
+            keyStatuses,
+        };
+    });
+
+    app.post('/api/channels/custom-api/accounts/:accountId/prune-dead-keys', async (req, reply) => {
+        const accountId = String(req.params.accountId || '').trim();
+        const acc = deps.accountRepo.getById('custom-api', accountId);
+        if (!acc)
+            return reply.code(404).send({ error: '自定义 API 端点不存在' });
+        const keys = parseCustomApiKeys(acc.credentials?.apiKey || acc.credentials?.accessToken);
+        const statuses = getCustomApiKeyPoolStatus(acc);
+        const body = req.body || {};
+        const reqFps = Array.isArray(body.fingerprints) && body.fingerprints.length > 0
+            ? new Set(body.fingerprints.map(String))
+            : null;
+        const removeIdxSet = new Set();
+        for (const st of statuses) {
+            if (reqFps) {
+                if (reqFps.has(st.fingerprint)) removeIdxSet.add(st.index);
+            } else if (st.lastStatus === 401 || st.lastStatus === 403 || (st.failCount > 0 && st.successCount === 0 && st.inCooldown)) {
+                removeIdxSet.add(st.index);
+            }
+        }
+        if (removeIdxSet.size === 0) {
+            return { ok: true, removedCount: 0, remainingKeys: keys.length, keyStatuses: statuses, message: '暂无已确认失效的密钥可清理' };
+        }
+        const remaining = keys.filter((_, idx) => !removeIdxSet.has(idx));
+        if (remaining.length === 0) {
+            return reply.code(400).send({ error: '所有密钥均已失效，为防止端点变空，建议直接替换新 Key 或删除/停用该端点' });
+        }
+        const updated = deps.accountRepo.update('custom-api', accountId, {
+            credentials: { ...(acc.credentials || {}), apiKey: remaining.join('\n') },
+        }) || acc;
+        clearCustomApiKeyCooldowns(accountId);
+        return {
+            ok: true,
+            removedCount: removeIdxSet.size,
+            remainingKeys: remaining.length,
+            account: deps.accountRepo.toPublicAccount(updated),
+            keyStatuses: getCustomApiKeyPoolStatus(updated),
+        };
+    });
+
     app.post('/api/channels/custom-api/accounts/:accountId/test-chat', async (req, reply) => {
         const accountId = String(req.params.accountId || '').trim();
         const acc = deps.accountRepo.getById('custom-api', accountId);
         if (!acc)
             return reply.code(404).send({ error: '自定义 API 端点不存在' });
         const body = req.body || {};
+        const pod = deps.registry['custom-api'];
         const seedModels = extractCustomApiSeedModels(acc);
         const discovered = Array.isArray(acc.credentials?._discoveredModels) ? acc.credentials._discoveredModels : [];
         const chosenModel = String(body.model || '').trim() ||
@@ -876,7 +1128,70 @@ export function registerAdminChannelRoutes(app, deps) {
             deps.modelRepo.listByChannel('custom-api').find((m) => m.enabled)?.modelId ||
             'gpt-4o-mini';
         const promptText = String(body.prompt || 'Reply with OK in one word.').trim();
+        const maxTok = Math.min(4096, Math.max(8, Math.round(Number(body.maxTokens ?? body.max_tokens ?? 128) || 128)));
+        const testProtocol = body.protocol === 'anthropic' || body.protocol === 'responses' ? body.protocol : 'openai';
+        const specificKeyIndex = body.keyIndex != null && String(body.keyIndex).trim() !== '' && Number.isInteger(Number(body.keyIndex))
+            ? Number(body.keyIndex)
+            : null;
         const t0 = Date.now();
+        if (specificKeyIndex !== null) {
+            try {
+                const prep = pod.prepareChatRequest(acc, {
+                    model: chosenModel,
+                    upstreamModel: chosenModel,
+                    protocol: testProtocol,
+                    stream: false,
+                    keyIndex: specificKeyIndex,
+                    body: { model: chosenModel, messages: [{ role: 'user', content: promptText }], max_tokens: maxTok, stream: false },
+                });
+                const upRes = await deps.transport.requestJson(acc, {
+                    method: prep.method,
+                    url: prep.url,
+                    headers: prep.headers,
+                    body: prep.body,
+                    timeoutMs: prep.timeoutMsOverride || 30_000,
+                });
+                const latencyMs = Math.max(1, Date.now() - t0);
+                const ok = upRes.status >= 200 && upRes.status < 300;
+                const d = upRes.data && typeof upRes.data === 'object' ? upRes.data : {};
+                let replyText = '';
+                if (ok) {
+                    replyText = String(d.choices?.[0]?.message?.content ?? d.content?.[0]?.text ?? d.output_text ?? upRes.rawText ?? '');
+                } else {
+                    replyText = String(d.error?.message || d.error || d.message || upRes.rawText || `HTTP ${upRes.status}`);
+                }
+                recordCustomApiKeyResult(acc, prep.selectedKey ?? specificKeyIndex, { ok, latencyMs, statusCode: upRes.status, errorMsg: ok ? '' : replyText });
+                return {
+                    ok,
+                    accountId,
+                    accountName: acc.name,
+                    model: chosenModel,
+                    protocol: testProtocol,
+                    upstreamProtocol: prep.upstreamProtocol,
+                    keyIndex: prep.selectedKeyIndex,
+                    statusCode: upRes.status,
+                    latencyMs,
+                    usage: d.usage || null,
+                    replyPreview: replyText.slice(0, 200),
+                    fullReply: replyText.slice(0, 2000),
+                };
+            } catch (err) {
+                const latencyMs = Math.max(1, Date.now() - t0);
+                return {
+                    ok: false,
+                    accountId,
+                    accountName: acc.name,
+                    model: chosenModel,
+                    protocol: testProtocol,
+                    keyIndex: specificKeyIndex,
+                    statusCode: 502,
+                    latencyMs,
+                    usage: null,
+                    replyPreview: String(err?.message || err).slice(0, 200),
+                    fullReply: String(err?.message || err).slice(0, 1000),
+                };
+            }
+        }
         const headers = { 'content-type': 'application/json' };
         if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
         if (req.headers.cookie) headers.cookie = String(req.headers.cookie);
@@ -888,9 +1203,9 @@ export function registerAdminChannelRoutes(app, deps) {
                 channelId: 'custom-api',
                 accountId,
                 model: chosenModel,
-                protocol: body.protocol === 'anthropic' || body.protocol === 'responses' ? body.protocol : 'openai',
+                protocol: testProtocol,
                 stream: false,
-                max_tokens: 32,
+                max_tokens: maxTok,
                 messages: [{ role: 'user', content: promptText }],
             },
         });
@@ -903,16 +1218,21 @@ export function registerAdminChannelRoutes(app, deps) {
             replyText = String(parsed.choices?.[0]?.message?.content ?? parsed.content?.[0]?.text ?? parsed.output_text ?? '');
         }
         else if (parsed && typeof parsed === 'object') {
-            replyText = String(parsed.error?.message || parsed.error || parsed.message || injectRes.body).slice(0, 220);
+            replyText = String(parsed.error?.message || parsed.error || parsed.message || injectRes.body).slice(0, 800);
+        } else if (typeof parsed === 'string') {
+            replyText = parsed.slice(0, 800);
         }
         return {
             ok,
             accountId,
             accountName: acc.name,
             model: chosenModel,
+            protocol: testProtocol,
             statusCode: injectRes.statusCode,
             latencyMs,
+            usage: parsed?.usage || null,
             replyPreview: replyText.slice(0, 200),
+            fullReply: replyText.slice(0, 2000),
         };
     });
     app.post('/api/channels/custom-api/publish-to-router', async (req, reply) => {

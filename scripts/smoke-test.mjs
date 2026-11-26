@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
 import { buildApp } from '../dist/app.js';
 import { isPrivateOrReservedIp, assertSafeOutboundUrl, assertSafeProxyHost } from '../dist/core/egress/ssrf-guard.js';
 
@@ -459,6 +462,292 @@ test('Qoder CN & Intl pods: isolation, 1:1 Responses disguise, OAuth/PAT refresh
         if (prevIntlApi === undefined) delete process.env.QODER_INTL_OPENAPI_BASE_URL; else process.env.QODER_INTL_OPENAPI_BASE_URL = prevIntlApi;
         if (prevCnGw === undefined) delete process.env.QODER_CN_GATEWAY_BASE_URL; else process.env.QODER_CN_GATEWAY_BASE_URL = prevCnGw;
         if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_WEBHOOK; else process.env.ALLOW_LOCAL_WEBHOOK = prevAllowLocal;
+        await new Promise((r) => mockSrv.close(r));
+    }
+});
+
+test('Multi-period Overview Analytics: today/yesterday/week/month/monthly12m, daily backfill & period scoping', async () => {
+    const tmpDb = path.join(os.tmpdir(), `cph-smoke-ov-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.db`);
+    const { createDatabase } = await import('../dist/db/index.js');
+    const { StatsRepo } = await import('../dist/db/repos/stats-repo.js');
+    const seedDb = createDatabase(tmpDb);
+    const seedStats = new StatsRepo(seedDb);
+    try {
+        const now = Date.now();
+        const bj = new Date(now + 8 * 3600_000);
+        const y = bj.getUTCFullYear();
+        const m = bj.getUTCMonth();
+        const d = bj.getUTCDate();
+        const pad2 = (n) => String(n).padStart(2, '0');
+        const todayNoonMs = Date.UTC(y, m, d, 12, 0, 0) - 8 * 3600_000;
+        const yesterdayNoonMs = todayNoonMs - 86400_000;
+        const prevMonthDt = new Date(Date.UTC(y, m - 1, 15, 12, 0, 0));
+        const prevMonthMs = prevMonthDt.getTime() - 8 * 3600_000;
+        const prevMonthKey = `${prevMonthDt.getUTCFullYear()}-${pad2(prevMonthDt.getUTCMonth() + 1)}`;
+
+        // Record requests across Today, Yesterday, Prev Month, plus a test request (excluded)
+        seedStats.recordRequest({
+            channelId: 'qoder-cn', accountId: 'acc-ds-1', proxyId: null, model: 'deepseek-chat', upstreamModel: 'deepseek-chat',
+            statusCode: 200, inputTokens: 1000, outputTokens: 200, cachedTokens: 400, latencyMs: 500, ttftMs: 100,
+            apiKeyId: 'k1', apiKeyName: 'Key-Alpha', creditsCost: 1.5, createdAt: todayNoonMs,
+        });
+        seedStats.recordRequest({
+            channelId: 'custom-api', accountId: 'acc-cl-1', proxyId: null, model: 'claude-sonnet-4', upstreamModel: 'claude-sonnet-4',
+            statusCode: 200, inputTokens: 2000, outputTokens: 500, cachedTokens: 1000, latencyMs: 800, ttftMs: 200,
+            apiKeyId: 'k2', apiKeyName: 'Key-Beta', creditsCost: 4.0, createdAt: yesterdayNoonMs,
+        });
+        seedStats.recordRequest({
+            channelId: 'qoder-cn', accountId: 'acc-ds-1', proxyId: null, model: 'deepseek-reasoner', upstreamModel: 'deepseek-reasoner',
+            statusCode: 500, inputTokens: 500, outputTokens: 0, cachedTokens: 0, latencyMs: 1200,
+            apiKeyId: 'k1', apiKeyName: 'Key-Alpha', creditsCost: 0, createdAt: prevMonthMs,
+        });
+        // Interactive test run must NOT pollute overview analytics
+        seedStats.recordRequest({
+            channelId: 'qoder-cn', accountId: 'acc-ds-1', proxyId: null, model: 'deepseek-chat', upstreamModel: 'deepseek-chat',
+            statusCode: 200, inputTokens: 99999, outputTokens: 99999, cachedTokens: 0, latencyMs: 100, isTest: true, createdAt: todayNoonMs,
+        });
+
+        // Simulate legacy daily rollup row missing credits_cost and verify startup backfill works!
+        seedDb.prepare("UPDATE channel_daily_stats SET credits_cost = 0, total_latency_ms = 0, error_requests = 0").run();
+        seedDb.prepare("DELETE FROM app_meta WHERE key = 'daily_rollup_backfill_v1'").run();
+        seedDb.close();
+
+        const app = await buildApp({ dbPath: tmpDb, disableScheduler: true });
+        try {
+        const resAll = await app.inject({ method: 'GET', url: '/api/global/overview' });
+        assert.equal(resAll.statusCode, 200);
+        const bodyAll = resAll.json();
+        assert.equal(bodyAll.overview.totalRequests, 3);
+        assert.equal(bodyAll.overview.totalTokens, 4200);
+        assert.equal(bodyAll.periods.today.requests, 1);
+        assert.equal(bodyAll.periods.today.totalTokens, 1200);
+        assert.equal(bodyAll.periods.today.creditsCost, 1.5);
+        assert.equal(bodyAll.periods.yesterday.requests, 1);
+        assert.equal(bodyAll.periods.yesterday.totalTokens, 2500);
+        assert.equal(bodyAll.periods.last7d.requests, 2);
+        assert.equal(bodyAll.periods.last7d.totalTokens, 3700);
+        assert.equal(bodyAll.periods.prevMonth.requests, 1);
+        assert.equal(bodyAll.periods.prevMonth.totalTokens, 500);
+        assert.equal(bodyAll.todayHourly.length, 24);
+        assert.equal(bodyAll.weekly12w.length, 12);
+        assert.equal(bodyAll.monthly12m.length, 12);
+        const prevMonthPt = bodyAll.monthly12m.find((mItem) => mItem.monthKey === prevMonthKey);
+        assert.ok(prevMonthPt, 'expected prevMonthKey in monthly12m');
+        assert.equal(prevMonthPt.requests, 1);
+        assert.equal(prevMonthPt.totalTokens, 500);
+
+        // Today scoping checks: today only sees deepseek Key-Alpha (1200 tokens), excludes yesterday & prev month
+        const resToday = await app.inject({ method: 'GET', url: '/api/global/overview?period=today' });
+        assert.equal(resToday.statusCode, 200);
+        const bodyToday = resToday.json();
+        assert.equal(bodyToday.period, 'today');
+        assert.equal(bodyToday.scopedOverview.requests, 1);
+        assert.equal(bodyToday.scopedOverview.totalTokens, 1200);
+        assert.equal(bodyToday.byModel.length, 1);
+        assert.equal(bodyToday.byModel[0].model, 'deepseek-chat');
+        assert.equal(bodyToday.byApiKey.length, 1);
+        assert.equal(bodyToday.byApiKey[0].keyName, 'Key-Alpha');
+
+        // Channel filter check
+        const resDs = await app.inject({ method: 'GET', url: '/api/global/overview?period=all&analyticsChannelId=qoder-cn' });
+        assert.equal(resDs.statusCode, 200);
+        const bodyDs = resDs.json();
+        assert.equal(bodyDs.scopedOverview.requests, 2);
+        assert.equal(bodyDs.scopedOverview.totalTokens, 1700);
+        const dsCh = bodyDs.channels.find((c) => c.channelId === 'qoder-cn');
+        assert.equal(dsCh.periodStats.today.requests, 1);
+        assert.equal(dsCh.periodStats.today.totalTokens, 1200);
+        } finally {
+            await app.close();
+        }
+    } finally {
+        for (const ext of ['', '-wal', '-shm']) {
+            try { fs.unlinkSync(tmpDb + ext); } catch {}
+        }
+    }
+});
+
+test('Custom API upgrades: wildcard mapping, key-pool telemetry, preflight detect, probe-keys, test-chat & prune-dead-keys', async () => {
+    const {
+        createCustomApiChannel,
+        resolveCustomApiMappedModel,
+        matchCustomApiAccountModel,
+        getCustomApiKeyPoolStatus,
+        recordCustomApiKeyResult,
+        markCustomApiKeyFailed,
+    } = await import('../dist/channels/custom-api/index.js');
+
+    // Wildcard model mapping & extraBodyJson & timeoutMsOverride
+    const dummyAcc = {
+        id: 'capi-map-test',
+        credentials: {
+            baseUrl: 'https://openrouter.ai/api/v1',
+            apiKey: 'sk-test-1',
+            upstreamProtocol: 'openai-chat',
+            modelMapping: 'claude-*=anthropic/claude-*\ngpt4o=openai/gpt-4o',
+            extraBodyJson: '{"temperature":0.4,"max_tokens":2048}',
+            timeoutMs: '95000',
+        },
+    };
+    assert.equal(resolveCustomApiMappedModel(dummyAcc, 'gpt4o'), 'openai/gpt-4o');
+    assert.equal(resolveCustomApiMappedModel(dummyAcc, 'claude-sonnet-4-5'), 'anthropic/claude-sonnet-4-5');
+    assert.equal(matchCustomApiAccountModel(dummyAcc, 'claude-opus-4'), 'glob');
+
+    const pod = createCustomApiChannel({ async requestJson() { throw new Error('unused'); }, async requestStream() { throw new Error('unused'); } });
+    const prep = pod.prepareChatRequest(dummyAcc, {
+        model: 'claude-sonnet-4-5',
+        upstreamModel: 'claude-sonnet-4-5',
+        protocol: 'openai',
+        stream: false,
+        body: { model: 'claude-sonnet-4-5', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(prep.body.model, 'anthropic/claude-sonnet-4-5');
+    assert.equal(prep.body.temperature, 0.4);
+    assert.equal(prep.body.max_tokens, 2048);
+    assert.equal(prep.timeoutMsOverride, 95000);
+
+    // Mock upstream server for live Custom API endpoint routes
+    const mockSrv = http.createServer((req, res) => {
+        const authHdr = String(req.headers.authorization || '');
+        let raw = '';
+        req.on('data', (c) => { raw += c; });
+        req.on('end', () => {
+            if (req.url === '/v1/models') {
+                if (authHdr.includes('sk-bad-401')) {
+                    res.writeHead(401, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ error: { message: 'Invalid API key' } }));
+                    return;
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ data: [{ id: 'custom-model-a' }, { id: 'custom-model-b' }] }));
+                return;
+            }
+            if (req.url === '/user/balance') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ balance_infos: [{ total_balance: '42.5', currency: 'CNY' }] }));
+                return;
+            }
+            if (req.url === '/v1/chat/completions') {
+                const body = raw ? JSON.parse(raw) : {};
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    id: 'chatcmpl-test',
+                    model: body.model || 'custom-model-a',
+                    choices: [{ index: 0, message: { role: 'assistant', content: 'OK from mock' }, finish_reason: 'stop' }],
+                    usage: { prompt_tokens: 11, completion_tokens: 4, total_tokens: 15 },
+                }));
+                return;
+            }
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Not found' }));
+        });
+    });
+    await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+    const port = mockSrv.address().port;
+    const prevAllowLocalUp = process.env.ALLOW_LOCAL_UPSTREAM;
+    process.env.ALLOW_LOCAL_UPSTREAM = 'true';
+
+    try {
+        const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+        try {
+            // Fail-Closed check on preflight detect
+            const badProxyDetect = await app.inject({
+                method: 'POST',
+                url: '/api/channels/custom-api/detect',
+                payload: { baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'sk-good-1', proxyMode: 'bound', proxyId: 'non-existent-px' },
+            });
+            assert.equal(badProxyDetect.statusCode, 400);
+
+            // Preflight detect succeeds & returns latency + models + balance
+            const detectRes = await app.inject({
+                method: 'POST',
+                url: '/api/channels/custom-api/detect',
+                payload: { baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'sk-good-1', balanceEndpoint: '/user/balance' },
+            });
+            assert.equal(detectRes.statusCode, 200);
+            const detectJson = detectRes.json();
+            assert.equal(detectJson.ok, true);
+            assert.equal(detectJson.modelsCount, 2);
+            assert.deepEqual(detectJson.sampleModels, ['custom-model-a', 'custom-model-b']);
+            assert.equal(detectJson.balance.remain, 42.5);
+
+            // Create merged multi-key pool (1 valid key + 1 dead 401 key)
+            const batchRes = await app.inject({
+                method: 'POST',
+                url: '/api/channels/custom-api/accounts/batch',
+                payload: {
+                    mode: 'merge',
+                    namePrefix: 'MockPool',
+                    baseUrl: `http://127.0.0.1:${port}/v1`,
+                    apiKeysText: 'sk-good-1\nsk-bad-401',
+                    upstreamProtocol: 'openai-chat',
+                    supportedModels: 'custom-model-a,custom-model-b',
+                },
+            });
+            assert.equal(batchRes.statusCode, 200);
+            const accId = batchRes.json().accounts[0].id;
+
+            // Probe all keys in pool concurrently
+            const probeKeysRes = await app.inject({
+                method: 'POST',
+                url: `/api/channels/custom-api/accounts/${accId}/probe-keys`,
+                payload: {},
+            });
+            assert.equal(probeKeysRes.statusCode, 200);
+            const pkJson = probeKeysRes.json();
+            assert.equal(pkJson.totalKeys, 2);
+            assert.equal(pkJson.healthyKeys, 1);
+            assert.equal(pkJson.invalidKeys, 1);
+            assert.equal(pkJson.keyStatuses[0].healthy, true);
+            assert.equal(pkJson.keyStatuses[1].inCooldown, true);
+            assert.equal(pkJson.keyStatuses[1].lastStatus, 401);
+
+            // Runtime telemetry includes keyStatuses
+            const rtRes = await app.inject({ method: 'GET', url: '/api/channels/custom-api/runtime' });
+            assert.equal(rtRes.statusCode, 200);
+            const rtJson = rtRes.json();
+            assert.equal(rtJson.totalKeys, 2);
+            assert.equal(rtJson.healthyKeys, 1);
+            assert.equal(rtJson.cooledKeys, 1);
+
+            // Single specific-key interactive test-chat
+            const chatRes = await app.inject({
+                method: 'POST',
+                url: `/api/channels/custom-api/accounts/${accId}/test-chat`,
+                payload: { model: 'custom-model-a', protocol: 'openai', keyIndex: 0, prompt: 'ping' },
+            });
+            assert.equal(chatRes.statusCode, 200);
+            const chatJson = chatRes.json();
+            assert.equal(chatJson.ok, true);
+            assert.equal(chatJson.keyIndex, 0);
+            assert.equal(chatJson.replyPreview, 'OK from mock');
+            assert.equal(chatJson.usage.total_tokens, 15);
+
+            // Prune dead 401 key while keeping healthy key intact
+            const pruneRes = await app.inject({
+                method: 'POST',
+                url: `/api/channels/custom-api/accounts/${accId}/prune-dead-keys`,
+                payload: {},
+            });
+            assert.equal(pruneRes.statusCode, 200);
+            const pruneJson = pruneRes.json();
+            assert.equal(pruneJson.removedCount, 1);
+            assert.equal(pruneJson.remainingKeys, 1);
+            assert.equal(pruneJson.keyStatuses.length, 1);
+            assert.equal(pruneJson.keyStatuses[0].healthy, true);
+
+            // Verify recordCustomApiKeyResult & markCustomApiKeyFailed helpers work directly
+            recordCustomApiKeyResult('acc-helper', 'sk-h-1', { ok: true, latencyMs: 88, statusCode: 200 });
+            markCustomApiKeyFailed('acc-helper', 'sk-h-2', 30_000, 'rate limit', 429);
+            const hStatuses = getCustomApiKeyPoolStatus({ id: 'acc-helper', credentials: { apiKey: 'sk-h-1,sk-h-2' } });
+            assert.equal(hStatuses[0].successCount, 1);
+            assert.equal(hStatuses[1].inCooldown, true);
+            assert.equal(hStatuses[1].lastStatus, 429);
+        } finally {
+            await app.close();
+        }
+    } finally {
+        if (prevAllowLocalUp === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocalUp;
         await new Promise((r) => mockSrv.close(r));
     }
 });

@@ -423,13 +423,92 @@ export function createDatabase(dbPath) {
         }
     }
 
+    const hourlyCols = new Set(db
+        .prepare('PRAGMA table_info(channel_hourly_stats)')
+        .all()
+        .map((c) => String(c.name)));
+    if (!hourlyCols.has('credits_cost')) {
+        db.exec('ALTER TABLE channel_hourly_stats ADD COLUMN credits_cost REAL NOT NULL DEFAULT 0');
+    }
+    if (!hourlyCols.has('error_requests')) {
+        db.exec('ALTER TABLE channel_hourly_stats ADD COLUMN error_requests INTEGER NOT NULL DEFAULT 0');
+    }
+
+    const dailyCols = new Set(db
+        .prepare('PRAGMA table_info(channel_daily_stats)')
+        .all()
+        .map((c) => String(c.name)));
+    if (!dailyCols.has('credits_cost')) {
+        db.exec('ALTER TABLE channel_daily_stats ADD COLUMN credits_cost REAL NOT NULL DEFAULT 0');
+    }
+    if (!dailyCols.has('total_latency_ms')) {
+        db.exec('ALTER TABLE channel_daily_stats ADD COLUMN total_latency_ms INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!dailyCols.has('error_requests')) {
+        db.exec('ALTER TABLE channel_daily_stats ADD COLUMN error_requests INTEGER NOT NULL DEFAULT 0');
+    }
+
     db.exec(`
 CREATE INDEX IF NOT EXISTS idx_req_logs_created_at ON channel_request_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_req_logs_test_time ON channel_request_logs(is_test, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_req_logs_account_test_time ON channel_request_logs(account_id, is_test, created_at);
 CREATE INDEX IF NOT EXISTS idx_req_logs_test_channel ON channel_request_logs(is_test, channel_id);
 CREATE INDEX IF NOT EXISTS idx_req_logs_sticky_time ON channel_request_logs(is_test, sticky_hit, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_act_logs_created_at ON channel_activity_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_act_logs_channel_acc_act ON channel_activity_logs(channel_id, account_id, activity_id, id DESC);
 `);
+    const backfillDone = db.prepare("SELECT value FROM app_meta WHERE key = 'daily_rollup_backfill_v1'").get();
+    if (!backfillDone) {
+        const tzOffsetMs = 8 * 3600_000;
+        const pad2 = (n) => String(n).padStart(2, '0');
+        const logsForRollup = db
+            .prepare('SELECT channel_id, status_code, input_tokens, output_tokens, cached_tokens, latency_ms, credits_cost, created_at FROM channel_request_logs WHERE is_test = 0')
+            .all();
+        if (logsForRollup.length > 0) {
+            const dailyAgg = new Map();
+            const hourlyAgg = new Map();
+            for (const lr of logsForRollup) {
+                const bj = new Date(Number(lr.created_at || 0) + tzOffsetMs);
+                const y = bj.getUTCFullYear();
+                const m = pad2(bj.getUTCMonth() + 1);
+                const d = pad2(bj.getUTCDate());
+                const h = pad2(bj.getUTCHours());
+                const dayKey = `${y}-${m}-${d}`;
+                const hourKey = `${dayKey} ${h}:00`;
+                const cid = String(lr.channel_id);
+                const ok = Number(lr.status_code) >= 200 && Number(lr.status_code) < 300 ? 1 : 0;
+                const err = ok ? 0 : 1;
+                const cost = Number(lr.credits_cost ?? 0);
+                const lat = Number(lr.latency_ms ?? 0);
+                const dKey = `${cid}::${dayKey}`;
+                let dbuk = dailyAgg.get(dKey);
+                if (!dbuk) {
+                    dbuk = { cid, dayKey, credits: 0, lat: 0, err: 0 };
+                    dailyAgg.set(dKey, dbuk);
+                }
+                dbuk.credits += cost;
+                dbuk.lat += lat;
+                dbuk.err += err;
+
+                const hKey = `${cid}::${hourKey}`;
+                let hbuk = hourlyAgg.get(hKey);
+                if (!hbuk) {
+                    hbuk = { cid, hourKey, credits: 0, err: 0 };
+                    hourlyAgg.set(hKey, hbuk);
+                }
+                hbuk.credits += cost;
+                hbuk.err += err;
+            }
+            const updDaily = db.prepare('UPDATE channel_daily_stats SET credits_cost = ROUND(?, 3), total_latency_ms = ?, error_requests = ? WHERE channel_id = ? AND day_key = ?');
+            for (const b of dailyAgg.values()) {
+                updDaily.run(b.credits, Math.round(b.lat), b.err, b.cid, b.dayKey);
+            }
+            const updHourly = db.prepare('UPDATE channel_hourly_stats SET credits_cost = ROUND(?, 3), error_requests = ? WHERE channel_id = ? AND hour_key = ?');
+            for (const b of hourlyAgg.values()) {
+                updHourly.run(b.credits, b.err, b.cid, b.hourKey);
+            }
+        }
+        db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('daily_rollup_backfill_v1', ?)").run(String(Date.now()));
+    }
     return db;
 }

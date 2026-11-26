@@ -1,5 +1,5 @@
 import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
-import { matchCustomApiAccountModel, recordCustomApiLatency, markCustomApiKeyFailed, getCustomApiKeyCount } from '../channels/custom-api/index.js';
+import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, getCustomApiKeyCount } from '../channels/custom-api/index.js';
 import { matchesAllowedModelList } from '../db/repos/api-key-repo.js';
 import { NoAvailableAccountError, } from '../core/router/global-smart-router.js';
 import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js';
@@ -336,12 +336,22 @@ function recordGatewayAuthFail(req) {
     gatewayAuthFailMap.set(ip, { count: next, resetAt: now + 60_000 });
 }
 export function registerProxyGatewayRoutes(app, deps) {
-    const safeRecordRequest = (entry, apiKey) => {
+    const safeRecordRequest = (rawEntry, apiKey) => {
         try {
-            if (entry.channelId === 'custom-api' && entry.statusCode >= 200 && entry.statusCode < 300) {
+            const { _customApiKey, ...entry } = rawEntry;
+            if (entry.channelId === 'custom-api') {
+                const ok = entry.statusCode >= 200 && entry.statusCode < 300;
                 const sample = Number(entry.ttftMs || entry.latencyMs || 0);
-                if (sample > 0)
+                if (ok && sample > 0)
                     recordCustomApiLatency(entry.accountId, sample);
+                if (_customApiKey) {
+                    recordCustomApiKeyResult(entry.accountId, _customApiKey, {
+                        ok,
+                        latencyMs: sample,
+                        statusCode: entry.statusCode,
+                        errorMsg: entry.errorMsg,
+                    });
+                }
             }
             if (!entry.isTest) {
                 if (entry.statusCode >= 200 && entry.statusCode < 300) {
@@ -964,6 +974,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             try {
                 let prepared = buildPrepared(false);
                 currentPrepared = prepared;
+                const effReqTimeoutMs = prepared.timeoutMsOverride || requestTimeoutMs;
                 const upstreamProto = prepared.upstreamProtocol ?? 'openai-chat';
                 // ── Path A: ModelScope Official Async Image Generation / Edit ──────────
                 if (isImageReq && (lease.channelId === 'modelscope-cn' || lease.channelId === 'modelscope-intl')) {
@@ -1149,6 +1160,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 creditMultiplier: resolveCreditMultiplier(lease),
                                 trace: [...attemptsTrace],
                                 disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
                                 errorMsg: errSnippet,
                                 outputTps: null,
                                 debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
@@ -1173,7 +1185,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             if (lease.channelId === 'custom-api' &&
                                 Number(prepared.totalKeys || 1) > 1 &&
                                 (errKind === 'quota_limited' || errKind === 'token_expired')) {
-                                markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, upstreamRes.status, parsedErr, upstreamRes.headers, errKind, globalSettings));
+                                markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, upstreamRes.status, parsedErr, upstreamRes.headers, errKind, globalSettings), errSnippet, upstreamRes.status);
                                 if (Number(prepared.healthyKeysRemaining || 0) > 0) {
                                     lastErrorStatus = upstreamRes.status || 502;
                                     lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
@@ -1309,6 +1321,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             creditMultiplier: resolveCreditMultiplier(lease),
                             trace: [...attemptsTrace],
                             disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
                             errorMsg: null,
                             debugReqJson: shouldCaptureDebug(false) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
                             debugResJson: shouldCaptureDebug(false)
@@ -1401,7 +1414,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     url: prepared.url,
                     headers: prepared.headers,
                     body: prepared.body,
-                    timeoutMs: requestTimeoutMs,
+                    timeoutMs: effReqTimeoutMs,
                     signal: abortController.signal,
                 });
                 if (isPathCError(res)) {
@@ -1415,7 +1428,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             url: prepared.url,
                             headers: prepared.headers,
                             body: prepared.body,
-                            timeoutMs: requestTimeoutMs,
+                            timeoutMs: effReqTimeoutMs,
                             signal: abortController.signal,
                         });
                     }
@@ -1427,7 +1440,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             url: prepared.url,
                             headers: prepared.headers,
                             body: prepared.body,
-                            timeoutMs: requestTimeoutMs,
+                            timeoutMs: effReqTimeoutMs,
                             signal: abortController.signal,
                         });
                     }
@@ -1467,6 +1480,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             creditMultiplier: resolveCreditMultiplier(lease),
                             trace: [...attemptsTrace],
                             disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
                             errorMsg: errSnippet,
                             outputTps: null,
                             debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
@@ -1488,7 +1502,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         if (lease.channelId === 'custom-api' &&
                             Number(prepared.totalKeys || 1) > 1 &&
                             (errKind === 'quota_limited' || errKind === 'token_expired')) {
-                            markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, finalErrStatus, res.data ?? res.rawText, res.headers, errKind, globalSettings));
+                            markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, finalErrStatus, res.data ?? res.rawText, res.headers, errKind, globalSettings), errSnippet, finalErrStatus);
                             if (Number(prepared.healthyKeysRemaining || 0) > 0) {
                                 lastErrorStatus = finalErrStatus;
                                 lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
@@ -1568,6 +1582,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     creditMultiplier: resolveCreditMultiplier(lease),
                     trace: [...attemptsTrace],
                     disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
                     errorMsg: null,
                     debugReqJson: shouldCaptureDebug(false) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
                     debugResJson: shouldCaptureDebug(false)
@@ -1902,6 +1917,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 creditMultiplier,
                 trace: finalTrace,
                 disguiseReport,
+                _customApiKey: preparedForDebug?.selectedKey || undefined,
                 errorMsg: streamErr,
                 debugReqJson: shouldCaptureDebug?.(Boolean(streamErr))
                     ? buildRedactedDebugReq(preparedForDebug, inboundForDebug)

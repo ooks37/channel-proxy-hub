@@ -397,7 +397,15 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         const now = Date.now();
         const rawFilter = String(q.channelId || '').trim();
         const filterChannel = isChannelId(rawFilter) ? rawFilter : undefined;
-        const report = deps.statsRepo.getGlobalReport();
+        const rawPeriod = String(q.period || 'all').trim().toLowerCase();
+        const period = ['today', 'yesterday', 'week', '7d', 'month', 'prev_month', 'all'].includes(rawPeriod) ? rawPeriod : 'all';
+        const rawAnalyticsCh = String(q.analyticsChannelId || '').trim();
+        const analyticsChannel = isChannelId(rawAnalyticsCh) ? rawAnalyticsCh : undefined;
+        const report = deps.statsRepo.getGlobalReport({
+            period,
+            channelId: analyticsChannel,
+            month: typeof q.month === 'string' ? q.month : undefined,
+        });
         const logQuery = deps.statsRepo.queryRequestLogs({
             channelId: filterChannel,
             statusGroup: q.statusGroup || q.status,
@@ -489,6 +497,11 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 todayCheckinFail: todayAct.checkinFail,
                 todayActivityCount: todayAct.totalCount,
                 lastActivityAt: todayAct.lastRunAt,
+                periodStats: report.channelPeriodStats?.[cid] || {
+                    today: { requests: 0, successRate: 1, totalTokens: 0, cachedTokens: 0, inputTokens: 0, cacheHitRate: 0, creditsCost: 0 },
+                    week: { requests: 0, successRate: 1, totalTokens: 0, cachedTokens: 0, inputTokens: 0, cacheHitRate: 0, creditsCost: 0 },
+                    month: { requests: 0, successRate: 1, totalTokens: 0, cachedTokens: 0, inputTokens: 0, cacheHitRate: 0, creditsCost: 0 },
+                },
                 activeCooldownCount: cooldownCountByChannel[cid] || 0,
                 loadBalanceStrategy: config.loadBalanceStrategy,
                 defaultMaxConcurrency: config.defaultMaxConcurrency,
@@ -611,10 +624,18 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             passwordEnabled: Boolean(getAdminPasswordConfig()?.enabled),
         };
         return {
+            period: report.period,
+            analyticsChannel: report.filterChannel,
             overview: report.overview,
+            scopedOverview: report.scopedOverview,
+            periods: report.periods,
             serverStatus,
             hourly24h: report.hourly24h,
+            todayHourly: report.todayHourly,
             daily30d: report.daily30d,
+            monthDaily: report.monthDaily,
+            weekly12w: report.weekly12w,
+            monthly12m: report.monthly12m,
             byApiKey: report.byApiKey,
             byModel: report.byModel,
             byAccount: report.byAccount,

@@ -4,8 +4,9 @@ import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 
 const multiKeyCursors = new Map();
 const multiKeyCooldowns = new Map();
+const multiKeyMetrics = new Map();
 const endpointLatencyMap = new Map();
-const LATENCY_PRUNE_TTL_MS = 30 * 60_000;
+const LATENCY_PRUNE_TTL_MS = 120 * 60_000;
 function pruneCustomApiRuntimeMaps(now = Date.now()) {
     if (multiKeyCooldowns.size > 256) {
         for (const [k, until] of multiKeyCooldowns.entries()) {
@@ -22,6 +23,14 @@ function pruneCustomApiRuntimeMaps(now = Date.now()) {
     if (multiKeyCursors.size > 1024) {
         for (const k of Array.from(multiKeyCursors.keys()).slice(0, 256)) {
             multiKeyCursors.delete(k);
+        }
+    }
+    if (multiKeyMetrics.size > 2048) {
+        for (const [k, m] of multiKeyMetrics.entries()) {
+            if (!m || now - (m.lastUsedAt || 0) > LATENCY_PRUNE_TTL_MS) {
+                multiKeyMetrics.delete(k);
+            }
+            if (multiKeyMetrics.size <= 1536) break;
         }
     }
 }
@@ -63,7 +72,7 @@ export function recordCustomApiLatency(accountId, sampleMs) {
     });
 }
 
-const LATENCY_TTL_MS = 5 * 60_000;
+const LATENCY_TTL_MS = 60 * 60_000;
 function hashApiKey(key) {
     return crypto.createHash('sha256').update(String(key || '')).digest('hex').slice(0, 12);
 }
@@ -127,22 +136,83 @@ export function pickCustomApiKey(account) {
     return { key: keys[bestIdx], index: bestIdx, total: keys.length, healthyRemaining: 0 };
 }
 
-export function markCustomApiKeyFailed(accountOrId, keyOrIndex, cooldownMs = 60_000) {
+function maskSingleCustomKey(key) {
+    const s = String(key || '').trim();
+    if (!s) return '***';
+    if (s.length <= 8) return s.slice(0, 2) + '***' + s.slice(-2);
+    return s.slice(0, 5) + '…' + s.slice(-4);
+}
+
+function resolveRawKeyArg(accountOrId, keyOrIndex) {
+    if (typeof keyOrIndex === 'string' && keyOrIndex.trim()) {
+        return keyOrIndex.trim();
+    }
+    if (Number.isInteger(keyOrIndex) && keyOrIndex >= 0 && typeof accountOrId === 'object' && accountOrId) {
+        const keys = parseCustomApiKeys(accountOrId?.credentials?.apiKey || accountOrId?.credentials?.accessToken);
+        return keys[keyOrIndex] || '';
+    }
+    return '';
+}
+
+export function pickSpecificCustomApiKey(account, keyIndex = 0) {
+    const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
+    if (keys.length === 0) {
+        return { key: '', index: 0, total: 0, healthyRemaining: 0 };
+    }
+    const idx = Math.max(0, Math.min(keys.length - 1, Math.round(Number(keyIndex) || 0)));
+    return {
+        key: keys[idx],
+        index: idx,
+        total: keys.length,
+        healthyRemaining: Math.max(0, keys.length - 1),
+    };
+}
+
+export function recordCustomApiKeyResult(accountOrId, keyOrIndex, info = {}) {
+    const accId = typeof accountOrId === 'string' ? accountOrId.trim() : String(accountOrId?.id || '').trim();
+    if (!accId) return;
+    const rawKey = resolveRawKeyArg(accountOrId, keyOrIndex);
+    if (!rawKey) return;
+    pruneCustomApiRuntimeMaps();
+    const mapKey = `${accId}::${hashApiKey(rawKey)}`;
+    const prev = multiKeyMetrics.get(mapKey) || {
+        successCount: 0,
+        failCount: 0,
+        lastLatencyMs: null,
+        lastStatus: null,
+        lastError: null,
+        lastUsedAt: null,
+    };
+    const now = Date.now();
+    const ok = Boolean(info.ok);
+    const lat = Number(info.latencyMs || 0);
+    if (ok) {
+        prev.successCount += 1;
+        prev.lastLatencyMs = Number.isFinite(lat) && lat > 0 ? Math.round(lat) : prev.lastLatencyMs;
+        prev.lastStatus = Number(info.statusCode || 200);
+        prev.lastError = null;
+        multiKeyCooldowns.delete(mapKey);
+    } else {
+        prev.failCount += 1;
+        if (info.statusCode != null) prev.lastStatus = Number(info.statusCode);
+        if (info.errorMsg) prev.lastError = String(info.errorMsg).slice(0, 180);
+        if (Number.isFinite(lat) && lat > 0) prev.lastLatencyMs = Math.round(lat);
+    }
+    prev.lastUsedAt = now;
+    multiKeyMetrics.set(mapKey, prev);
+}
+
+export function markCustomApiKeyFailed(accountOrId, keyOrIndex, cooldownMs = 60_000, reason = '', statusCode = null) {
     const accId = typeof accountOrId === 'string' ? accountOrId.trim() : String(accountOrId?.id || '').trim();
     if (!accId)
         return;
-    let rawKey = '';
-    if (typeof keyOrIndex === 'string' && keyOrIndex.trim()) {
-        rawKey = keyOrIndex.trim();
-    }
-    else if (Number.isInteger(keyOrIndex) && keyOrIndex >= 0 && typeof accountOrId === 'object' && accountOrId) {
-        const keys = parseCustomApiKeys(accountOrId?.credentials?.apiKey || accountOrId?.credentials?.accessToken);
-        rawKey = keys[keyOrIndex] || '';
-    }
+    const rawKey = resolveRawKeyArg(accountOrId, keyOrIndex);
     if (!rawKey)
         return;
     pruneCustomApiRuntimeMaps();
-    multiKeyCooldowns.set(`${accId}::${hashApiKey(rawKey)}`, Date.now() + Math.max(5_000, cooldownMs));
+    const mapKey = `${accId}::${hashApiKey(rawKey)}`;
+    multiKeyCooldowns.set(mapKey, Date.now() + Math.max(5_000, cooldownMs));
+    recordCustomApiKeyResult(accId, rawKey, { ok: false, statusCode, errorMsg: reason });
 }
 
 export function clearCustomApiKeyCooldowns(accountId, removeAccount = false) {
@@ -154,7 +224,39 @@ export function clearCustomApiKeyCooldowns(accountId, removeAccount = false) {
     if (removeAccount) {
         multiKeyCursors.delete(accountId);
         endpointLatencyMap.delete(accountId);
+        for (const k of multiKeyMetrics.keys()) {
+            if (k.startsWith(prefix))
+                multiKeyMetrics.delete(k);
+        }
     }
+}
+
+export function getCustomApiKeyPoolStatus(account) {
+    const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
+    const accId = String(account?.id || '').trim();
+    const now = Date.now();
+    return keys.map((key, index) => {
+        const fp = hashApiKey(key);
+        const mapKey = `${accId}::${fp}`;
+        const until = Number(multiKeyCooldowns.get(mapKey) ?? 0);
+        const inCooldown = until > now;
+        const m = multiKeyMetrics.get(mapKey);
+        return {
+            index,
+            maskedKey: maskSingleCustomKey(key),
+            fingerprint: fp,
+            healthy: !inCooldown,
+            inCooldown,
+            cooldownUntil: inCooldown ? until : null,
+            cooldownRemainingSec: inCooldown ? Math.max(1, Math.ceil((until - now) / 1000)) : 0,
+            successCount: Number(m?.successCount ?? 0),
+            failCount: Number(m?.failCount ?? 0),
+            lastLatencyMs: m?.lastLatencyMs ?? null,
+            lastStatus: m?.lastStatus ?? null,
+            lastError: m?.lastError ?? null,
+            lastUsedAt: m?.lastUsedAt ?? null,
+        };
+    });
 }
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -240,6 +342,11 @@ export function matchCustomApiAccountModel(account, modelName) {
     const mapping = parseModelMapping(account?.credentials?.modelMapping);
     if (mapping.has(lowTarget))
         return 'exact';
+    for (const aliasPat of mapping.keys()) {
+        if (aliasPat.includes('*') && globMatch(aliasPat, target)) {
+            return aliasPat === '*' ? 'wildcard' : 'glob';
+        }
+    }
     if (supported.length > 0) {
         let matchedGlob = false;
         let matchedWildcard = false;
@@ -301,9 +408,24 @@ export function extractCustomApiSeedModels(account) {
 }
 
 export function resolveCustomApiMappedModel(account, requestedModel) {
+    const rawReq = String(requestedModel || '').trim();
+    const lowReq = rawReq.toLowerCase();
     const mapping = parseModelMapping(account?.credentials?.modelMapping);
-    const hit = mapping.get(String(requestedModel || '').toLowerCase());
-    return hit || requestedModel;
+    const exactHit = mapping.get(lowReq);
+    if (exactHit)
+        return exactHit;
+    for (const [aliasPat, targetTpl] of mapping.entries()) {
+        if (!aliasPat.includes('*'))
+            continue;
+        const starIdx = aliasPat.indexOf('*');
+        const pre = aliasPat.slice(0, starIdx);
+        const post = aliasPat.slice(starIdx + 1);
+        if (lowReq.startsWith(pre) && lowReq.endsWith(post) && lowReq.length >= pre.length + post.length) {
+            const captured = rawReq.slice(pre.length, post.length ? rawReq.length - post.length : undefined);
+            return targetTpl.includes('*') ? targetTpl.replace('*', captured) : targetTpl;
+        }
+    }
+    return requestedModel;
 }
 
 export function buildCustomApiUrl(rawBaseUrl, kind) {
@@ -682,6 +804,8 @@ export function createCustomApiChannel(transport) {
                 { key: 'customHeaders', label: '自定义请求头 JSON（可选）', type: 'text', required: false, placeholder: '{"HTTP-Referer":"https://example.com","X-Title":"MyApp"}' },
                 { key: 'weight', label: '轮询权重（1-100，用于加权轮询，默认 10）', type: 'text', default: '10', required: false, placeholder: '10' },
                 { key: 'balanceEndpoint', label: '自定义余额查询路径（可选，留空自动探测）', type: 'text', required: false, placeholder: '如 /user/balance 或完整 URL' },
+                { key: 'timeoutMs', label: '单次上游超时上限 ms（可选，默认跟随全局）', type: 'text', required: false, placeholder: '如 90000' },
+                { key: 'extraBodyJson', label: '默认请求体附加参数 JSON（可选，缺省填充）', type: 'text', required: false, placeholder: '{"temperature":0.7,"max_tokens":4096}' },
             ],
             activities: [
                 {
@@ -703,7 +827,34 @@ export function createCustomApiChannel(transport) {
             const isImg = req.protocol === 'images' || req.protocol === 'images-edits';
             const kind = isImg ? req.protocol : upstreamProto;
             const url = buildCustomApiUrl(account.credentials?.baseUrl || account.credentials?.endpoint, kind);
-            const pickedKey = pickCustomApiKey(account);
+            const pickedKey = req?.keyIndex != null && Number.isInteger(Number(req.keyIndex))
+                ? pickSpecificCustomApiKey(account, Number(req.keyIndex))
+                : pickCustomApiKey(account);
+            const rawExtraBody = String(account.credentials?.extraBodyJson || '').trim();
+            let extraBodyDefaults = null;
+            if (rawExtraBody) {
+                try {
+                    const parsedExtra = JSON.parse(rawExtraBody);
+                    if (parsedExtra && typeof parsedExtra === 'object' && !Array.isArray(parsedExtra)) {
+                        extraBodyDefaults = parsedExtra;
+                    }
+                } catch {}
+            }
+            const rawTimeoutMs = Number(account.credentials?.timeoutMs ?? 0);
+            const timeoutMsOverride = Number.isFinite(rawTimeoutMs) && rawTimeoutMs >= 1000 && rawTimeoutMs <= 300000
+                ? Math.round(rawTimeoutMs)
+                : undefined;
+            const applyExtraBody = (targetObj) => {
+                if (!extraBodyDefaults || !targetObj || typeof targetObj !== 'object')
+                    return targetObj;
+                for (const [k, v] of Object.entries(extraBodyDefaults)) {
+                    if (k === 'model' || k === 'messages' || k === 'input' || k === 'stream')
+                        continue;
+                    if (targetObj[k] === undefined)
+                        targetObj[k] = v;
+                }
+                return targetObj;
+            };
             const headers = buildCustomApiHeaders(account, upstreamProto, req.clientHeaders, pickedKey.key);
             const keyTag = pickedKey.total > 1 ? ` · Key #${pickedKey.index + 1}/${pickedKey.total}` : '';
             const keyMeta = {
@@ -724,7 +875,7 @@ export function createCustomApiChannel(transport) {
                 };
             }
             if (upstreamProto === 'anthropic-messages') {
-                const anthBody = openAiChatToAnthropicBody({ ...req.body, model: mappedModel }, mappedModel);
+                const anthBody = applyExtraBody(openAiChatToAnthropicBody({ ...req.body, model: mappedModel }, mappedModel));
                 anthBody.stream = Boolean(req.stream);
                 return {
                     url,
@@ -733,11 +884,12 @@ export function createCustomApiChannel(transport) {
                     body: anthBody,
                     disguiseReport: `自定义 API 直连 [Anthropic Messages → ${mappedModel}${keyTag}]`,
                     upstreamProtocol: 'anthropic-messages',
+                    ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
                     ...keyMeta,
                 };
             }
             if (upstreamProto === 'openai-responses') {
-                const respBody = openAiChatToResponsesBody(req.body, mappedModel, req.stream);
+                const respBody = applyExtraBody(openAiChatToResponsesBody(req.body, mappedModel, req.stream));
                 return {
                     url,
                     method: 'POST',
@@ -745,6 +897,7 @@ export function createCustomApiChannel(transport) {
                     body: respBody,
                     disguiseReport: `自定义 API 直连 [OpenAI Responses → ${mappedModel}${keyTag}]`,
                     upstreamProtocol: 'openai-responses',
+                    ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
                     ...keyMeta,
                 };
             }
@@ -777,6 +930,7 @@ export function createCustomApiChannel(transport) {
             if (req.stream && !body.stream_options) {
                 body.stream_options = { include_usage: true };
             }
+            applyExtraBody(body);
             return {
                 url,
                 method: 'POST',
@@ -784,6 +938,7 @@ export function createCustomApiChannel(transport) {
                 body,
                 disguiseReport: `自定义 API 直连 [OpenAI Chat → ${mappedModel}${keyTag}]`,
                 upstreamProtocol: 'openai-chat',
+                ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
                 ...keyMeta,
             };
         },
@@ -820,6 +975,7 @@ export function createCustomApiChannel(transport) {
             let modelsCount = 0;
             let modelsStatus = 0;
             let modelsErr = '';
+            let rotatedModelsList = [];
             try {
                 const rotated = await fetchModelsWithKeyRotation(account, upstreamProto, baseUrl, 15_000);
                 headers = rotated.headers;
@@ -829,6 +985,7 @@ export function createCustomApiChannel(transport) {
                     modelsOk = true;
                     const arr = Array.isArray(mRes.data?.data) ? mRes.data.data : Array.isArray(mRes.data?.models) ? mRes.data.models : Array.isArray(mRes.data) ? mRes.data : [];
                     modelsCount = arr.length;
+                    rotatedModelsList = arr.map((m) => String(m?.id || m?.model || '').trim()).filter(Boolean);
                 }
                 else if (mRes.status === 401 || mRes.status === 403) {
                     return {
@@ -844,8 +1001,13 @@ export function createCustomApiChannel(transport) {
                 return { success: false, message: `接口连通失败: ${err?.message || String(err)}` };
             }
             const latencyMs = Math.max(1, Date.now() - t0);
+            let sampleModels = [];
             if (modelsOk) {
                 recordCustomApiLatency(account.id, latencyMs);
+                try {
+                    const rotatedData = Array.isArray(rotatedModelsList) ? rotatedModelsList : [];
+                    sampleModels = rotatedData.slice(0, 20);
+                } catch {}
             }
 
             // 2. Best-effort balance auto-detection
@@ -944,6 +1106,23 @@ export function createCustomApiChannel(transport) {
                         remain = Number(d.balance);
                         unit = '点';
                     }
+                    else if (d.total_available != null && Number.isFinite(Number(d.total_available))) {
+                        remain = Number(d.total_available);
+                        total = d.total_granted != null ? Number(d.total_granted) : null;
+                        unit = 'USD';
+                    }
+                    else if (d.data?.balance != null && Number.isFinite(Number(d.data.balance))) {
+                        remain = Number(d.data.balance);
+                        unit = String(d.data.currency || 'USD');
+                    }
+                    else if (d.data?.credit_balance != null && Number.isFinite(Number(d.data.credit_balance))) {
+                        remain = Number(d.data.credit_balance);
+                        unit = 'USD';
+                    }
+                    else if (d.credits != null && Number.isFinite(Number(d.credits))) {
+                        remain = Number(d.credits);
+                        unit = '点';
+                    }
                     if (remain !== null && Number.isFinite(remain)) {
                         const rounded = Math.round(remain * 100) / 100;
                         return {
@@ -959,7 +1138,7 @@ export function createCustomApiChannel(transport) {
                                 packages: [{ id: c.kind, name: `账户余额 (${unit})`, total: total ?? rounded, remain: rounded, used: 0, unit, expiresAt: null, isPaid: true }],
                                 updatedAt: Date.now(),
                             },
-                            data: { latencyMs, modelsCount, balance: d },
+                            data: { latencyMs, modelsCount, modelsStatus, sampleModels, balance: d },
                         };
                     }
                 }
@@ -973,13 +1152,24 @@ export function createCustomApiChannel(transport) {
                     success: true,
                     message: `接口连通正常 (${latencyMs}ms · 探测到 ${modelsCount} 个模型；上游未公开余额接口)`,
                     rewardSummary: `${modelsCount} 模型 · ${latencyMs}ms`,
-                    data: { latencyMs, modelsCount, modelsStatus },
+                    data: { latencyMs, modelsCount, modelsStatus, sampleModels },
+                };
+            }
+            const hasManualModels = parseSupportedModels(account?.credentials?.supportedModels).length > 0 ||
+                (Array.isArray(account?.credentials?._discoveredModels) && account.credentials._discoveredModels.length > 0);
+            if ((modelsStatus === 404 || modelsStatus === 405) && hasManualModels) {
+                recordCustomApiLatency(account.id, latencyMs);
+                return {
+                    success: true,
+                    message: `服务器可达 (${latencyMs}ms · 上游未开放 GET /models，已使用手动模型规则)`,
+                    rewardSummary: `可达 · ${latencyMs}ms`,
+                    data: { latencyMs, modelsCount: 0, modelsStatus, modelsEndpointUnsupported: true, sampleModels: [] },
                 };
             }
             return {
                 success: false,
                 message: `端点 /models 返回异常 (${modelsErr || `HTTP ${modelsStatus}`})，耗时 ${latencyMs}ms`,
-                data: { latencyMs, modelsStatus },
+                data: { latencyMs, modelsStatus, sampleModels: [] },
             };
         },
         async syncModels(account) {
