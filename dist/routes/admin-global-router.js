@@ -29,6 +29,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         const runtime = deps.router.getRuntimeSnapshot();
         const now = Date.now();
         const channelModels = {};
+        const blockedModelsByChannel = {};
         const activeModelCooldowns = deps.cooldownRepo?.listAllActive?.(now) ?? {};
         const channelPools = CHANNEL_IDS.map((cid) => {
             const accounts = deps.accountRepo.listByChannel(cid);
@@ -43,9 +44,26 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             const totalRemainCredits = probed.length > 0
                 ? Math.round(probed.reduce((s, a) => s + Number(a.remainCredits || 0), 0) * 100) / 100
                 : null;
-            channelModels[cid] = deps.modelRepo
+            const rawModels = deps.modelRepo
                 ? deps.modelRepo.listByChannel(cid)
                 : deps.registry[cid].meta.defaultModels;
+            channelModels[cid] = rawModels;
+            if (enabled.length > 0) {
+                const blocked = [];
+                for (const m of rawModels) {
+                    if (m.enabled === false)
+                        continue;
+                    const uKey = m.upstreamId || m.modelId;
+                    const allBlocked = enabled.every((a) => Boolean((a.cooldownUntil && a.cooldownUntil > now) || deps.cooldownRepo?.isBlocked?.(a.id, uKey, now)));
+                    if (allBlocked) {
+                        blocked.push(uKey);
+                        if (m.modelId && m.modelId !== uKey)
+                            blocked.push(m.modelId);
+                    }
+                }
+                if (blocked.length > 0)
+                    blockedModelsByChannel[cid] = blocked;
+            }
             let activeCooldownCount = 0;
             for (const a of accounts) {
                 const mc = activeModelCooldowns[a.id]?.length ?? 0;
@@ -86,6 +104,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             runtime,
             channelPools,
             channelModels,
+            blockedModelsByChannel,
             customApiEndpoints,
             stickySessions: enrichStickySessions(deps.router.listStickySessions()),
         };
@@ -106,13 +125,28 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             }
             const rawPrio = Number(t.priority ?? idx + 1);
             const accId = typeof t?.accountId === 'string' && t.accountId.trim() ? t.accountId.trim() : undefined;
+            let upstreamModel = String(t.upstreamModel || unifiedModel).trim() || unifiedModel;
+            const targetEnabled = t.enabled !== false;
+            if (targetEnabled && cid !== 'custom-api' && deps.modelRepo) {
+                const chModels = deps.modelRepo.listByChannel(cid);
+                if (chModels.length > 0) {
+                    const matched = deps.modelRepo.findAnyByModelOrAlias(cid, upstreamModel);
+                    if (!matched || matched.enabled === false) {
+                        const sample = chModels.filter((m) => m.enabled !== false).slice(0, 6).map((m) => m.upstreamId || m.modelId).join(', ');
+                        return reply.code(400).send({
+                            error: `专区 [${deps.registry[cid]?.meta?.name || cid}] 不支持或已禁用模型 "${upstreamModel}"（可用模型示例: ${sample || '无'}）`,
+                        });
+                    }
+                    upstreamModel = matched.upstreamId || matched.modelId;
+                }
+            }
             targets.push({
                 channelId: cid,
                 ...(accId ? { accountId: accId } : {}),
-                upstreamModel: String(t.upstreamModel || unifiedModel).trim() || unifiedModel,
+                upstreamModel,
                 priority: Number.isFinite(rawPrio) ? Math.round(rawPrio) : idx + 1,
                 weight: t.weight != null && Number.isFinite(Number(t.weight)) ? Math.max(1, Number(t.weight)) : 1,
-                enabled: t.enabled !== false,
+                enabled: targetEnabled,
             });
         }
         const routeEnabled = body.enabled !== false;

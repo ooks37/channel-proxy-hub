@@ -378,6 +378,8 @@ export function createTraeChannel(transport) {
                 return 'token_expired';
             if (status === 451)
                 return 'content_blocked';
+            if (status >= 500 || status === 408)
+                return 'transient';
             return 'fatal';
         },
         async executeActivity(activityId, account) {

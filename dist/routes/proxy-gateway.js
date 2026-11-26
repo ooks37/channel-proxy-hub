@@ -643,18 +643,28 @@ export function registerProxyGatewayRoutes(app, deps) {
             ? Math.min(12, Math.max(enabledCustomCount, totalCustomKeys))
             : 0;
         const maxAttempts = pinnedAccountId ? 1 : (configuredRetries === 0 ? 1 : Math.min(20, Math.max(1 + configuredRetries, minCustomPool)));
+        const isModelOrEndpointError = (statusCode, errSnippet = '') => statusCode === 404 || (statusCode === 400 && /model|unsupport|not.?found|does not exist|unknown/i.test(String(errSnippet)));
         const hasCustomApiFailoverCandidate = (failedLease, statusCode, errSnippet = '') => {
-            if (failedLease?.channelId !== 'custom-api')
+            if (!failedLease)
                 return false;
-            const isModelOrEndpointErr = statusCode === 404 || (statusCode === 400 && /model|unsupported|not.?found|does not exist|unknown/i.test(String(errSnippet)));
-            if (!isModelOrEndpointErr)
+            if (!isModelOrEndpointError(statusCode, errSnippet))
                 return false;
-            const otherCustomExists = deps.accountRepo
-                .listByChannel('custom-api')
-                .some((a) => a.enabled && a.id !== failedLease.account.id && !excludedAccountIds.has(a.id) && Boolean(matchCustomApiAccountModel(a, failedLease.upstreamModel)));
-            if (otherCustomExists)
-                return true;
-            if (!forcedChannelId && matchedRoute?.targets?.some((t) => t.enabled && (t.channelId !== 'custom-api' || (t.accountId && t.accountId !== failedLease.account.id))))
+            if (failedLease.channelId === 'custom-api') {
+                const otherCustomExists = deps.accountRepo
+                    .listByChannel('custom-api')
+                    .some((a) => a.enabled && a.id !== failedLease.account.id && !excludedAccountIds.has(a.id) && Boolean(matchCustomApiAccountModel(a, failedLease.upstreamModel)));
+                if (otherCustomExists)
+                    return true;
+            }
+            if (!forcedChannelId && matchedRoute?.targets?.some((t) => {
+                if (!t.enabled)
+                    return false;
+                if (t.channelId === failedLease.channelId && (!t.accountId || t.accountId === failedLease.account.id))
+                    return false;
+                return deps.accountRepo
+                    .listByChannel(t.channelId)
+                    .some((a) => a.enabled && (!t.accountId || a.id === t.accountId) && !excludedAccountIds.has(a.id));
+            }))
                 return true;
             return false;
         };
@@ -663,12 +673,12 @@ export function registerProxyGatewayRoutes(app, deps) {
                 return false;
             if (hasCustomApiFailoverCandidate(failedLease, statusCode, errSnippet))
                 return true;
-            if (errKind === 'fatal' || ((statusCode === 400 || statusCode === 404 || statusCode === 413 || statusCode === 414 || statusCode === 422) && errKind !== 'quota_limited'))
-                return false;
+            if (statusCode >= 500 || statusCode === 408 || errKind === 'upstream_error' || errKind === 'transient')
+                return retryOn5xx;
             if (statusCode === 429 || errKind === 'quota_limited')
                 return retryOn429;
-            if (statusCode >= 500 || statusCode === 408 || errKind === 'upstream_error')
-                return retryOn5xx;
+            if (errKind === 'fatal' || ((statusCode === 400 || statusCode === 404 || statusCode === 413 || statusCode === 414 || statusCode === 422) && errKind !== 'quota_limited'))
+                return false;
             return true;
         };
         const waitBeforeRetry = async () => {
@@ -1047,7 +1057,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                     // Non-uncertain submit error (e.g. 429/401) can rotate; 400 returns immediately
                     if (imgRes.status >= 400 && imgRes.status < 500 && imgRes.status !== 401 && imgRes.status !== 403 && imgRes.status !== 429) {
-                        releaseOutcome = { cancelled: true };
+                        releaseOutcome = { cancelled: true, breakSticky: true };
                         exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
                         return;
                     }
@@ -1185,10 +1195,15 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 upstreamRes.status !== 408 &&
                                 upstreamRes.status !== 429 &&
                                 !(attempt + 1 < maxAttempts && hasCustomApiFailoverCandidate(lease, upstreamRes.status, errSnippet))) {
-                                releaseOutcome = { cancelled: true };
+                                releaseOutcome = { cancelled: true, breakSticky: true };
                                 exposeHeaders(reply.code(upstreamRes.status), attemptsTrace.length, prepared.effectiveReasoning || '')
                                     .send(typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet));
                                 return;
+                            }
+                            if (lease.channelId !== 'custom-api' && isModelOrEndpointError(upstreamRes.status, errSnippet)) {
+                                for (const chAcc of deps.accountRepo.listByChannel(lease.channelId)) {
+                                    excludedAccountIds.add(chAcc.id);
+                                }
                             }
                             if (lease.channelId === 'custom-api' &&
                                 Number(prepared.totalKeys || 1) > 1 &&
@@ -1502,10 +1517,15 @@ export function registerProxyGatewayRoutes(app, deps) {
                             finalErrStatus !== 408 &&
                             finalErrStatus !== 429 &&
                             !(attempt + 1 < maxAttempts && hasCustomApiFailoverCandidate(lease, finalErrStatus, errSnippet))) {
-                            releaseOutcome = { cancelled: true };
+                            releaseOutcome = { cancelled: true, breakSticky: true };
                             exposeHeaders(reply.code(finalErrStatus), attemptsTrace.length, prepared.effectiveReasoning || '')
                                 .send(res.data ?? formatProtocolError(protocol, errSnippet));
                             return;
+                        }
+                        if (lease.channelId !== 'custom-api' && isModelOrEndpointError(finalErrStatus, errSnippet)) {
+                            for (const chAcc of deps.accountRepo.listByChannel(lease.channelId)) {
+                                excludedAccountIds.add(chAcc.id);
+                            }
                         }
                         if (lease.channelId === 'custom-api' &&
                             Number(prepared.totalKeys || 1) > 1 &&
@@ -1692,9 +1712,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                     reply.code(502).send(formatProtocolError(protocol, msg));
                     return;
                 }
-                // Fast-fail deterministic in-stream client errors, unless custom-api has another candidate
+                // Fast-fail deterministic in-stream client errors, unless another failover candidate exists
                 if (err instanceof UpstreamStreamError && [400, 404, 413, 422].includes(err.statusCode) && !(attempt + 1 < maxAttempts && hasCustomApiFailoverCandidate(lease, err.statusCode, msg))) {
-                    releaseOutcome = { cancelled: true };
+                    releaseOutcome = { cancelled: true, breakSticky: true };
                     exposeHeaders(reply.code(err.statusCode), attemptsTrace.length)
                         .send(formatProtocolError(protocol, msg, err.statusCode === 404 ? 'not_found_error' : 'invalid_request_error'));
                     return;
@@ -1952,6 +1972,46 @@ export function registerProxyGatewayRoutes(app, deps) {
             }, apiKey);
         }
     }
+    const getUsableAccountsForModel = (cid, modelHint, accountId, now) => {
+        const accs = deps.accountRepo
+            .listByChannel(cid)
+            .filter((a) => a.enabled && (!accountId || a.id === accountId));
+        if (!accs.length)
+            return [];
+        const matched = cid === 'custom-api'
+            ? accs.filter((a) => Boolean(matchCustomApiAccountModel(a, modelHint)))
+            : accs;
+        return matched.filter((a) => {
+            if (a.cooldownUntil && a.cooldownUntil > now)
+                return false;
+            if (deps.cooldownRepo?.isBlocked?.(a.id, modelHint, now))
+                return false;
+            return true;
+        });
+    };
+    const isCatalogModelEnabled = (cid, modelHint) => {
+        if (cid === 'custom-api')
+            return true;
+        const catalog = deps.modelRepo.listByChannel(cid);
+        if (!catalog.length)
+            return true;
+        const mRec = deps.modelRepo.findAnyByModelOrAlias(cid, modelHint);
+        return Boolean(mRec && mRec.enabled !== false);
+    };
+    const isRouteTargetUsable = (t, allowedCh, now) => {
+        if (!t || t.enabled === false)
+            return false;
+        if (allowedCh && !allowedCh.has(t.channelId))
+            return false;
+        if (!isCatalogModelEnabled(t.channelId, t.upstreamModel))
+            return false;
+        return getUsableAccountsForModel(t.channelId, t.upstreamModel, t.accountId, now).length > 0;
+    };
+    const isChannelModelUsable = (cid, m, now) => {
+        if (!m || m.enabled === false)
+            return false;
+        return getUsableAccountsForModel(cid, m.upstreamId || m.modelId, undefined, now).length > 0;
+    };
     // ── 1. Unified Global Smart Router Gateway (/v1/*) ──────────────────
     app.get('/v1/models', async (req, reply) => {
         const auth = authenticateGlobalGateway(req, reply);
@@ -1959,6 +2019,8 @@ export function registerProxyGatewayRoutes(app, deps) {
             return;
         const q = req.query || {};
         const includeChannels = q.includeChannels === '1' || q.includeChannels === 'true' || q.scope === 'all';
+        const includeUnusable = q.includeUnusable === '1' || q.includeUnusable === 'true';
+        const now = Date.now();
         const seen = new Set();
         const list = [];
         const allowedCh = auth.apiKey && auth.apiKey.allowedChannels.length > 0 ? new Set(auth.apiKey.allowedChannels) : null;
@@ -1967,7 +2029,15 @@ export function registerProxyGatewayRoutes(app, deps) {
         for (const r of allRoutes) {
             if (!r.enabled)
                 continue;
-            if (allowedCh && !r.targets.some((t) => t.enabled && allowedCh.has(t.channelId)))
+            const candidateTargets = (r.targets || [])
+                .filter((t) => t.enabled && (!allowedCh || allowedCh.has(t.channelId)))
+                .sort((a, b) => a.priority - b.priority);
+            if (candidateTargets.length === 0)
+                continue;
+            const usableTargets = includeUnusable
+                ? candidateTargets
+                : candidateTargets.filter((t) => isRouteTargetUsable(t, allowedCh, now));
+            if (usableTargets.length === 0)
                 continue;
             if (allowedModelPats &&
                 !matchesAllowedModelList(allowedModelPats, r.unifiedModel) &&
@@ -1976,10 +2046,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             if (!seen.has(r.unifiedModel)) {
                 seen.add(r.unifiedModel);
                 let primaryCaps = {};
-                const enabledTargets = (r.targets || [])
-                    .filter((t) => t.enabled && (!allowedCh || allowedCh.has(t.channelId)))
-                    .sort((a, b) => a.priority - b.priority);
-                for (const t of enabledTargets) {
+                for (const t of usableTargets) {
                     const mRec = deps.modelRepo.findAnyByModelOrAlias(t.channelId, t.upstreamModel);
                     if (mRec && mRec.capabilities) {
                         primaryCaps = mRec.capabilities;
@@ -2001,13 +2068,17 @@ export function registerProxyGatewayRoutes(app, deps) {
                 });
             }
         }
-        // Only fall back to scanning all channel catalogs when no global routes exist (or caller explicitly asks ?includeChannels=1)
+        // Only fall back to scanning channel catalogs with usable accounts when no global routes exist (or caller explicitly asks ?includeChannels=1)
         if (includeChannels || allRoutes.length === 0) {
             for (const cid of CHANNEL_IDS) {
                 if (allowedCh && !allowedCh.has(cid))
                     continue;
+                if (!includeUnusable && !deps.accountRepo.listByChannel(cid).some((a) => a.enabled))
+                    continue;
                 for (const m of deps.modelRepo.listByChannel(cid)) {
                     if (!m.enabled)
+                        continue;
+                    if (!includeUnusable && !isChannelModelUsable(cid, m, now))
                         continue;
                     if (allowedModelPats && !matchesAllowedModelList(allowedModelPats, m.modelId))
                         continue;
@@ -2204,9 +2275,12 @@ export function registerProxyGatewayRoutes(app, deps) {
                 .send(formatProtocolError('openai', `当前 API Key (${auth.apiKey.name}) 未授权访问专区 "${cid}"`, 'permission_error'));
         }
         const allowedModelPats = auth.apiKey && auth.apiKey.allowedModels.length > 0 ? auth.apiKey.allowedModels : null;
+        const q = req.query || {};
+        const includeUnusable = q.includeUnusable === '1' || q.includeUnusable === 'true';
+        const now = Date.now();
         const models = deps.modelRepo
             .listByChannel(cid)
-            .filter((m) => m.enabled && (!allowedModelPats || matchesAllowedModelList(allowedModelPats, m.modelId)));
+            .filter((m) => m.enabled && (includeUnusable || isChannelModelUsable(cid, m, now)) && (!allowedModelPats || matchesAllowedModelList(allowedModelPats, m.modelId)));
         return {
             object: 'list',
             data: models.map((m) => {

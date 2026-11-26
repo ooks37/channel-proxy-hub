@@ -1004,3 +1004,82 @@ test('parseAnthropicSseStream detects HTTP 200 JSON code/msg business errors (e.
     assert.equal(evs[0].statusCode, 429);
     assert.equal(evs[0].rawPayload?.code, 1005);
 });
+
+
+test('All channel classifiers treat 5xx/408 as transient, /v1/models hides unusable models, and route save validates catalog', async () => {
+    const { classifyAutoClawError } = await import('../dist/channels/autoclaw-shared/core.js');
+    const { classifyWorkBuddyError } = await import('../dist/channels/workbuddy-shared/disguise.js');
+    const { createRaccoonChannel } = await import('../dist/channels/raccoon/index.js');
+    const { createZCodeCnChannel } = await import('../dist/channels/zcode-cn/index.js');
+    const { createModelScopeCnChannel } = await import('../dist/channels/modelscope-cn/index.js');
+    const { createTraeChannel } = await import('../dist/channels/trae/index.js');
+
+    assert.equal(classifyAutoClawError(500, { message: 'parse response failed' }), 'transient');
+    assert.equal(classifyAutoClawError(408, {}), 'transient');
+    assert.equal(classifyWorkBuddyError(502, {}), 'transient');
+    assert.equal(createRaccoonChannel({}).classifyUpstreamError(500, {}), 'transient');
+    assert.equal(createZCodeCnChannel({}).classifyUpstreamError(503, {}), 'transient');
+    assert.equal(createModelScopeCnChannel({}).classifyUpstreamError(500, {}), 'transient');
+    assert.equal(createTraeChannel({}).classifyUpstreamError(500, {}), 'transient');
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // Seed models for raccoon, no accounts yet -> /v1/models must return empty (unusable hidden)
+        const emptyModels = await app.inject({ method: 'GET', url: '/v1/models?includeChannels=1' });
+        assert.equal(emptyModels.statusCode, 200);
+        assert.deepEqual(emptyModels.json().data, []);
+
+        // Saving a global route with a mismatched model on raccoon must be rejected with 400
+        const badRoute = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3',
+                enabled: true,
+                targets: [{ channelId: 'raccoon', upstreamModel: 'zaicoding_glm-5.3', priority: 1, enabled: true }],
+            },
+        });
+        assert.equal(badRoute.statusCode, 400);
+        assert.match(badRoute.json().error, /不支持或已禁用模型/);
+
+        // Add enabled raccoon model + account -> route save succeeds and /v1/models exposes it
+        await app.inject({
+            method: 'POST',
+            url: '/api/channels/raccoon/models',
+            payload: { modelId: 'sn-glm-5-3', upstreamId: 'sn-glm-5-3', displayName: 'GLM-5-3', enabled: true },
+        });
+        await app.inject({
+            method: 'POST',
+            url: '/api/channels/raccoon/accounts',
+            payload: { name: 'r1', enabled: true, credentials: { accessToken: 'tok-r1' } },
+        });
+        const okRoute = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3',
+                enabled: true,
+                targets: [{ channelId: 'raccoon', upstreamModel: 'sn-glm-5-3', priority: 1, enabled: true }],
+            },
+        });
+        assert.equal(okRoute.statusCode, 200);
+
+        const listRes = await app.inject({ method: 'GET', url: '/v1/models' });
+        assert.equal(listRes.statusCode, 200);
+        const ids = listRes.json().data.map((m) => m.id);
+        assert.ok(ids.includes('glm-5.3'), 'glm-5.3 should appear once raccoon account + valid target exist');
+        assert.ok(ids.includes('deepseek-v4.1-flash'), 'seeded route with valid raccoon target should also appear');
+        // Channels with 0 accounts must NOT appear even with ?includeChannels=1
+        const incRes = await app.inject({ method: 'GET', url: '/v1/models?includeChannels=1' });
+        const incIds = incRes.json().data.map((m) => m.id);
+        assert.ok(!incIds.includes('trae-glm-5.3'), '0-account channel models must be hidden');
+        assert.ok(!incIds.includes('ultimate'), '0-account qoder models must be hidden');
+
+        // 0-account channel /:channelId/v1/models returns empty
+        const emptyCh = await app.inject({ method: 'GET', url: '/trae/v1/models' });
+        assert.equal(emptyCh.statusCode, 200);
+        assert.deepEqual(emptyCh.json().data, []);
+    } finally {
+        await app.close();
+    }
+});

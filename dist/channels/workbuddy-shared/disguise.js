@@ -150,6 +150,8 @@ export function classifyWorkBuddyError(status, body) {
         return 'token_expired';
     if (isWaf)
         return 'content_blocked';
+    if (status >= 500 || status === 408)
+        return 'transient';
     return 'fatal';
 }
 //# sourceMappingURL=disguise.js.map

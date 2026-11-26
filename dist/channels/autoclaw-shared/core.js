@@ -470,6 +470,9 @@ export function classifyAutoClawError(status, body) {
     if (status === 403) {
         return 'token_expired';
     }
+    if (status >= 500 || status === 408) {
+        return 'transient';
+    }
     return 'fatal';
 }
 export function getAutoClawCooldownMs(_status, body) {

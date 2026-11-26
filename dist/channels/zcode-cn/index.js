@@ -180,6 +180,8 @@ export function createZCodeCnChannel(transport) {
             const msg = JSON.stringify(body ?? '').toLowerCase();
             if (msg.includes('quota') || msg.includes('limit') || msg.includes('1302'))
                 return 'quota_limited';
+            if (status >= 500 || status === 408)
+                return 'transient';
             return 'fatal';
         },
         async executeActivity(activityId, account, params = {}) {

@@ -214,6 +214,8 @@ export function createRaccoonChannel(transport) {
             if (msg.includes('quota') || msg.includes('insufficient') || msg.includes('points') || msg.includes('balance') || msg.includes('积分不足') || msg.includes('余额不足') || msg.includes('额度不足')) {
                 return 'quota_limited';
             }
+            if (status >= 500 || status === 408)
+                return 'transient';
             return 'fatal';
         },
         async executeActivity(activityId, account) {
