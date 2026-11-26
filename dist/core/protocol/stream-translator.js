@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { encodeCompactionCapsule } from './canonical.js';
 export class UpstreamStreamError extends Error {
     statusCode;
     rawPayload;
@@ -596,6 +597,7 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
     const textStreamedItems = new Set();
     const reasoningStreamedItems = new Set();
     const toolArgsStreamedItems = new Set();
+    const compactionEmittedIds = new Set();
     const processLine = function* (rawLine) {
         const line = rawLine.replace(/\r$/, '');
         if (!line) {
@@ -710,9 +712,36 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                     }
                 }
             }
+            else if ((item.type === 'compaction' || item.type === 'context_compaction') && typeof item.encrypted_content === 'string' && item.encrypted_content) {
+                const cmpKey = itemId || item.encrypted_content;
+                if (!compactionEmittedIds.has(cmpKey)) {
+                    compactionEmittedIds.add(cmpKey);
+                    yield {
+                        type: 'compaction',
+                        id: itemId || `cmp_${crypto.randomBytes(10).toString('hex')}`,
+                        encryptedContent: item.encrypted_content,
+                    };
+                }
+            }
             return;
         }
         if (evType === 'response.completed' || evType === 'response.incomplete') {
+            if (Array.isArray(obj?.response?.output)) {
+                for (const item of obj.response.output) {
+                    if ((item?.type === 'compaction' || item?.type === 'context_compaction') && typeof item.encrypted_content === 'string' && item.encrypted_content) {
+                        const cmpId = String(item.id || '');
+                        const cmpKey = cmpId || item.encrypted_content;
+                        if (!compactionEmittedIds.has(cmpKey)) {
+                            compactionEmittedIds.add(cmpKey);
+                            yield {
+                                type: 'compaction',
+                                id: cmpId || `cmp_${crypto.randomBytes(10).toString('hex')}`,
+                                encryptedContent: item.encrypted_content,
+                            };
+                        }
+                    }
+                }
+            }
             const u = extractUsage(obj?.response?.usage || obj?.usage);
             if (u)
                 yield { type: 'usage', ...u };
@@ -764,6 +793,13 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                             argumentsDelta: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {}),
                         };
                     }
+                    else if ((item?.type === 'compaction' || item?.type === 'context_compaction') && typeof item.encrypted_content === 'string' && item.encrypted_content) {
+                        yield {
+                            type: 'compaction',
+                            id: String(item.id || `cmp_${crypto.randomBytes(10).toString('hex')}`),
+                            encryptedContent: item.encrypted_content,
+                        };
+                    }
                 }
             }
             else if (typeof obj?.output_text === 'string' && obj.output_text) {
@@ -798,7 +834,7 @@ export async function openGatedCanonicalStream(source) {
     while (true) {
         const next = await iter.next();
         if (next.done) {
-            if (buffered.some((e) => e.type === 'text' || e.type === 'reasoning' || e.type === 'tool_call')) {
+            if (buffered.some((e) => e.type === 'text' || e.type === 'reasoning' || e.type === 'tool_call' || e.type === 'compaction')) {
                 break;
             }
             throw new UpstreamStreamError('上游返回空流（未产生任何内容）', 502);
@@ -816,7 +852,7 @@ export async function openGatedCanonicalStream(source) {
             throw new UpstreamStreamError(ev.message, ev.statusCode ?? 502, ev.rawPayload ?? null);
         }
         buffered.push(ev);
-        if (ev.type === 'text' || ev.type === 'reasoning' || ev.type === 'tool_call') {
+        if (ev.type === 'text' || ev.type === 'reasoning' || ev.type === 'tool_call' || ev.type === 'compaction') {
             break;
         }
     }
@@ -1518,21 +1554,102 @@ async function* tapCanonicalEvents(events, capture) {
         }
     }
 }
-export function formatCanonicalStreamForClient(clientProtocol, events, requestedModel, onUsage, capture) {
+/** Formats canonical stream events into a single OpenAI Responses v2 `compaction` output item SSE stream */
+export async function* formatCanonicalToResponsesCompactionSse(events, requestedModel, onUsage) {
+    const respId = `resp_${crypto.randomBytes(12).toString('hex')}`;
+    const createdAt = Math.floor(Date.now() / 1000);
+    const usage = { input: 0, output: 0, cached: 0, cacheCreation: 0 };
+    let fullText = '';
+    let fullReasoning = '';
+    let nativeCompaction = null;
+    const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`;
+    const baseResp = (status, output = []) => ({
+        id: respId,
+        object: 'response',
+        created_at: createdAt,
+        status,
+        model: requestedModel,
+        output,
+        usage: {
+            input_tokens: usage.input,
+            output_tokens: usage.output,
+            total_tokens: usage.input + usage.output,
+            input_tokens_details: { cached_tokens: usage.cached },
+        },
+    });
+    yield sse('response.created', { response: baseResp('in_progress') });
+    yield sse('response.in_progress', { response: baseResp('in_progress') });
+    for await (const ev of events) {
+        if (ev.type === 'error') {
+            throw new UpstreamStreamError(ev.message, ev.statusCode ?? 502, ev.rawPayload ?? null);
+        }
+        if (ev.type === 'usage') {
+            if (ev.input > 0)
+                usage.input = ev.input;
+            if (ev.output > 0)
+                usage.output = ev.output;
+            if (ev.cached > 0)
+                usage.cached = ev.cached;
+            if (ev.cacheCreation > 0)
+                usage.cacheCreation = ev.cacheCreation;
+            onUsage?.({ ...usage });
+            continue;
+        }
+        if (ev.type === 'compaction' && ev.encryptedContent) {
+            nativeCompaction = {
+                id: ev.id || `cmp_${crypto.randomBytes(10).toString('hex')}`,
+                encryptedContent: ev.encryptedContent,
+            };
+        }
+        else if (ev.type === 'text') {
+            fullText += ev.text;
+        }
+        else if (ev.type === 'reasoning') {
+            fullReasoning += ev.text;
+        }
+    }
+    let cmpItem;
+    if (nativeCompaction) {
+        cmpItem = {
+            id: nativeCompaction.id,
+            type: 'compaction',
+            encrypted_content: nativeCompaction.encryptedContent,
+        };
+    }
+    else {
+        const summary = fullText.trim() || fullReasoning.trim();
+        if (!summary) {
+            throw new UpstreamStreamError('上下文压缩上游未返回有效摘要内容', 502);
+        }
+        cmpItem = {
+            id: `cmp_${crypto.randomBytes(10).toString('hex')}`,
+            type: 'compaction',
+            encrypted_content: encodeCompactionCapsule(summary),
+        };
+    }
+    yield sse('response.output_item.added', { output_index: 0, item: cmpItem });
+    yield sse('response.output_item.done', { output_index: 0, item: cmpItem });
+    yield sse('response.completed', { response: baseResp('completed', [cmpItem]) });
+}
+export function formatCanonicalStreamForClient(clientProtocol, events, requestedModel, onUsage, capture, options = {}) {
     const tapped = capture ? tapCanonicalEvents(events, capture) : events;
     if (clientProtocol === 'anthropic') {
         return formatCanonicalToAnthropicSse(tapped, requestedModel, onUsage);
     }
     if (clientProtocol === 'responses') {
+        if (options?.compactionMode) {
+            return formatCanonicalToResponsesCompactionSse(tapped, requestedModel, onUsage);
+        }
         return formatCanonicalToResponsesSse(tapped, requestedModel, onUsage);
     }
     return formatCanonicalToOpenAiSse(tapped, requestedModel, onUsage);
 }
 /** Collects a canonical stream into a complete non-streaming JSON payload for OpenAI / Anthropic / Responses */
-export async function aggregateCanonicalStreamToJson(clientProtocol, events, requestedModel) {
+export async function aggregateCanonicalStreamToJson(clientProtocol, events, requestedModel, options = {}) {
     let content = '';
     let reasoning = '';
     let thinkingSignature = '';
+    let nativeCompaction = null;
     let finishReason = 'stop';
     const usage = { input: 0, output: 0, cached: 0, cacheCreation: 0 };
     const toolCallsList = [];
@@ -1545,6 +1662,11 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
             content += ev.text;
         else if (ev.type === 'reasoning')
             reasoning += ev.text;
+        else if (ev.type === 'compaction' && ev.encryptedContent)
+            nativeCompaction = {
+                id: ev.id || `cmp_${crypto.randomBytes(10).toString('hex')}`,
+                encryptedContent: ev.encryptedContent,
+            };
         else if (ev.type === 'thinking_signature' && ev.signature)
             thinkingSignature += ev.signature;
         else if (ev.type === 'usage') {
@@ -1636,6 +1758,45 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
         };
     }
     if (clientProtocol === 'responses') {
+        if (options?.compactionMode || nativeCompaction) {
+            let cmpItem;
+            if (nativeCompaction) {
+                cmpItem = {
+                    id: nativeCompaction.id,
+                    type: 'compaction',
+                    encrypted_content: nativeCompaction.encryptedContent,
+                };
+            }
+            else {
+                const summary = content.trim() || reasoning.trim();
+                if (!summary) {
+                    throw new UpstreamStreamError('上下文压缩上游未返回有效摘要内容', 502);
+                }
+                cmpItem = {
+                    id: `cmp_${crypto.randomBytes(10).toString('hex')}`,
+                    type: 'compaction',
+                    encrypted_content: encodeCompactionCapsule(summary),
+                };
+            }
+            return {
+                usage,
+                reconstructed,
+                payload: {
+                    id: `resp_${crypto.randomBytes(12).toString('hex')}`,
+                    object: 'response',
+                    created_at: Math.floor(Date.now() / 1000),
+                    status: 'completed',
+                    model: requestedModel,
+                    output: [cmpItem],
+                    usage: {
+                        input_tokens: usage.input,
+                        output_tokens: usage.output,
+                        total_tokens: usage.input + usage.output,
+                        input_tokens_details: { cached_tokens: usage.cached },
+                    },
+                },
+            };
+        }
         const output = [];
         if (reasoning) {
             output.push({

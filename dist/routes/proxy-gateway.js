@@ -3,7 +3,7 @@ import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyR
 import { matchesAllowedModelList } from '../db/repos/api-key-repo.js';
 import { NoAvailableAccountError, } from '../core/router/global-smart-router.js';
 import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js';
-import { estimateAnthropicInputTokens, normalizeInboundToCanonicalChat, } from '../core/protocol/canonical.js';
+import { estimateAnthropicInputTokens, hasResponsesCompactionTrigger, normalizeInboundToCanonicalChat, } from '../core/protocol/canonical.js';
 import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, openGatedCanonicalStream, parseUpstreamStreamToCanonical, StreamIdleTimeoutError, UpstreamStreamError, withIdleStallGuard, } from '../core/protocol/stream-translator.js';
 import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core/protocol/modelscope-images.js';
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
@@ -121,6 +121,9 @@ function extractReconstructedFromJson(protocol, data) {
                     name: item.name || '',
                     arguments: typeof item.arguments === 'string' ? item.arguments : safeJsonStringify(item.arguments ?? {}, 4096),
                 });
+            }
+            else if ((item.type === 'compaction' || item.type === 'context_compaction') && typeof item.encrypted_content === 'string') {
+                textParts.push(`[compaction item len=${item.encrypted_content.length}]`);
             }
         }
         return {
@@ -476,6 +479,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             return;
         }
         const isImageReq = protocol === 'images' || protocol === 'images-edits';
+        const isResponsesCompactionV2 = protocol === 'responses' && hasResponsesCompactionTrigger(rawBody);
         const canonicalBody = isImageReq
             ? rawBody
             : normalizeInboundToCanonicalChat(protocol, rawBody);
@@ -562,7 +566,7 @@ export function registerProxyGatewayRoutes(app, deps) {
         const configuredRetries = Math.max(0, Math.min(15, Number(rawMaxRetries ?? 3)));
         const clientWantsStream = isImageReq ? false : Boolean(rawBody.stream);
         const streamKeepaliveSec = Math.max(0, Math.min(120, Number(globalSettings.streamKeepaliveSec ?? 15)));
-        const cacheEligible = Boolean(deps.responseCache?.isCacheable({
+        const cacheEligible = !isResponsesCompactionV2 && Boolean(deps.responseCache?.isCacheable({
             protocol,
             isImageReq,
             isTest,
@@ -845,6 +849,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const passthroughHeaders = {};
                 for (const hk of [
                     'anthropic-beta',
+                    'x-codex-beta-features',
                     'x-autoclaw-session-id',
                     'x-autoclaw-agent-id',
                     'x-autoclaw-zcode-invocation-id',
@@ -907,6 +912,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
                 if (sanitized.hitCount > 0) {
                     p.disguiseReport = `${p.disguiseReport} [脱敏命中 ${sanitized.hitCount} 处]`;
+                }
+                if (isResponsesCompactionV2) {
+                    p.disguiseReport = `${p.disguiseReport} [Remote Compaction v2]`;
                 }
                 return p;
             };
@@ -1285,7 +1293,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     const ttftMs = Date.now() - startMs;
                     if (!clientWantsStream) {
                         // Non-streaming client: aggregate canonical stream cleanly into OpenAI / Anthropic / Responses JSON
-                        const { payload, usage, reconstructed } = await aggregateCanonicalStreamToJson(protocol, gated.stream, requestedModel);
+                        const { payload, usage, reconstructed } = await aggregateCanonicalStreamToJson(protocol, gated.stream, requestedModel, { compactionMode: isResponsesCompactionV2 });
                         const latencyMs = Date.now() - startMs;
                         const outputTps = computeOutputTps(usage.output, latencyMs, ttftMs);
                         attemptsTrace.push({
@@ -1363,7 +1371,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         usageState.input = u.input;
                         usageState.output = u.output;
                         usageState.cached = u.cached;
-                    }, streamCapture);
+                    }, streamCapture, { compactionMode: isResponsesCompactionV2 });
                     await pipeFormattedStreamToReply({
                         stream: formattedOut,
                         req,

@@ -250,10 +250,115 @@ export function anthropicBodyToOpenAiChat(body) {
     }
     return out;
 }
+export const CPH_COMPACTION_PREFIX = 'cph_cmp_v1:';
+const COMPACTION_TRIGGER_PROMPT = [
+    'You are performing a CONTEXT CHECKPOINT COMPACTION.',
+    'Write a concise, high-signal handoff summary of the conversation above so you can seamlessly resume the active task on the next turn without losing progress.',
+    '',
+    'Include:',
+    '1. Current active user request, goals, and any governing rules or constraints.',
+    '2. Completed and verified work (exact file paths, commands run, key findings, values, and commit SHAs).',
+    '3. What has already been reported to the user (so you do not repeat it).',
+    '4. Current state, open issues, and concrete immediate next steps.',
+    '',
+    'Do NOT call any tools. Do NOT add greetings or filler preamble. Output only the structured handoff summary.',
+].join('\n');
+const COMPACTION_REPLAY_PREFIX = 'Another instance of the coding agent worked on this task earlier and produced the following compacted context handoff summary. Continue naturally from this state without repeating already-completed work:\n\n';
+export function hasResponsesCompactionTrigger(body) {
+    if (!body || typeof body !== 'object' || !Array.isArray(body.input))
+        return false;
+    return body.input.some((item) => Boolean(item && typeof item === 'object' && (item.type === 'compaction_trigger' || item.type === 'context_compaction')));
+}
+export function encodeCompactionCapsule(summaryText) {
+    const clean = String(summaryText || '').trim() || 'Context compacted.';
+    return `${CPH_COMPACTION_PREFIX}${Buffer.from(clean, 'utf8').toString('base64')}`;
+}
+export function decodeCompactionCapsule(encryptedContent) {
+    if (typeof encryptedContent !== 'string' || !encryptedContent.startsWith(CPH_COMPACTION_PREFIX))
+        return null;
+    const raw = encryptedContent.slice(CPH_COMPACTION_PREFIX.length).trim();
+    if (!raw)
+        return null;
+    try {
+        return Buffer.from(raw, 'base64').toString('utf8');
+    }
+    catch {
+        return null;
+    }
+}
+function stringifyCompactionToolOutput(rawOutput) {
+    if (typeof rawOutput === 'string')
+        return rawOutput;
+    if (Array.isArray(rawOutput)) {
+        return rawOutput
+            .map((p) => {
+            if (typeof p === 'string')
+                return p;
+            if (p?.type === 'input_text' || p?.type === 'output_text' || p?.type === 'text')
+                return String(p.text ?? '');
+            if (p?.type === 'input_image' || p?.type === 'image_url' || p?.type === 'image')
+                return '[image omitted during compaction]';
+            try {
+                return JSON.stringify(p);
+            }
+            catch {
+                return String(p ?? '');
+            }
+        })
+            .filter(Boolean)
+            .join('\n');
+    }
+    if (rawOutput == null)
+        return '';
+    try {
+        return JSON.stringify(rawOutput);
+    }
+    catch {
+        return String(rawOutput);
+    }
+}
+function normalizeFlattenedCompactionMessages(rawMessages) {
+    const sysParts = [];
+    const turns = [];
+    for (const m of rawMessages) {
+        if (!m || typeof m !== 'object')
+            continue;
+        const role = m.role === 'developer' ? 'system' : String(m.role || 'user');
+        const text = typeof m.content === 'string'
+            ? m.content
+            : Array.isArray(m.content)
+                ? m.content.map((p) => (typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : '[image omitted during compaction]')).join('\n')
+                : m.content == null
+                    ? ''
+                    : String(m.content);
+        if (!text.trim())
+            continue;
+        if (role === 'system') {
+            sysParts.push(text);
+            continue;
+        }
+        const normalizedRole = role === 'assistant' ? 'assistant' : 'user';
+        const prev = turns[turns.length - 1];
+        if (prev && prev.role === normalizedRole) {
+            prev.content = `${prev.content}\n\n${text}`;
+        }
+        else {
+            turns.push({ role: normalizedRole, content: text });
+        }
+    }
+    const out = [];
+    if (sysParts.length > 0) {
+        out.push({ role: 'system', content: sysParts.join('\n\n') });
+    }
+    for (const t of turns)
+        out.push(t);
+    return out;
+}
 /**
  * Converts OpenAI Responses API (`/v1/responses`, used by Codex CLI) into canonical OpenAI Chat body.
  */
 export function responsesBodyToOpenAiChat(body) {
+    const isCompactionRequest = hasResponsesCompactionTrigger(body);
     const messages = [];
     if (typeof body.instructions === 'string' && body.instructions.trim()) {
         messages.push({ role: 'system', content: body.instructions });
@@ -283,6 +388,49 @@ export function responsesBodyToOpenAiChat(body) {
         for (const item of input) {
             if (!item || typeof item !== 'object')
                 continue;
+            if (item.type === 'compaction_trigger' || item.type === 'context_compaction')
+                continue;
+            if (item.type === 'reasoning')
+                continue;
+            if (item.type === 'compaction' || item.type === 'compaction_summary') {
+                flushToolCalls();
+                const decoded = decodeCompactionCapsule(item.encrypted_content);
+                if (decoded && decoded.trim()) {
+                    messages.push({
+                        role: 'user',
+                        content: `${COMPACTION_REPLAY_PREFIX}${decoded.trim()}`,
+                    });
+                }
+                continue;
+            }
+            if (isCompactionRequest) {
+                if (item.type === 'function_call' || item.type === 'custom_tool_call') {
+                    const toolName = String(item.name || item.type);
+                    const rawArgs = item.type === 'custom_tool_call' ? item.input : item.arguments;
+                    const argsStr = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? {});
+                    messages.push({
+                        role: 'assistant',
+                        content: `[Tool call: ${toolName}] ${argsStr}`,
+                    });
+                    continue;
+                }
+                if (item.type === 'local_shell_call' || item.type === 'web_search_call' || item.type === 'tool_search_call') {
+                    const detail = JSON.stringify(item.action ?? item.arguments ?? {}).slice(0, 1000);
+                    messages.push({
+                        role: 'assistant',
+                        content: `[Tool call: ${item.type}] ${detail}`,
+                    });
+                    continue;
+                }
+                if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output' || item.type === 'tool_search_output') {
+                    const outText = stringifyCompactionToolOutput(item.output);
+                    messages.push({
+                        role: 'user',
+                        content: `[Tool output] ${outText}`,
+                    });
+                    continue;
+                }
+            }
             if (item.type === 'function_call') {
                 pendingAssistantToolCalls.push({
                     id: String(item.call_id || item.id || `call_${crypto.randomBytes(6).toString('hex')}`),
@@ -296,8 +444,6 @@ export function responsesBodyToOpenAiChat(body) {
                 });
                 continue;
             }
-            if (item.type === 'reasoning')
-                continue;
             flushToolCalls();
             if (item.type === 'function_call_output') {
                 messages.push({
@@ -323,10 +469,15 @@ export function responsesBodyToOpenAiChat(body) {
                         parts.push({ type: 'text', text: String(p.text ?? '') });
                     }
                     else if (p?.type === 'input_image' && p.image_url) {
-                        hasImg = true;
-                        const url = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url;
-                        if (url)
-                            parts.push({ type: 'image_url', image_url: { url: String(url) } });
+                        if (isCompactionRequest) {
+                            parts.push({ type: 'text', text: '[image omitted during compaction]' });
+                        }
+                        else {
+                            hasImg = true;
+                            const url = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url;
+                            if (url)
+                                parts.push({ type: 'image_url', image_url: { url: String(url) } });
+                        }
                     }
                 }
                 messages.push({
@@ -337,9 +488,12 @@ export function responsesBodyToOpenAiChat(body) {
         }
         flushToolCalls();
     }
+    const finalMessages = isCompactionRequest
+        ? normalizeFlattenedCompactionMessages([...messages, { role: 'user', content: COMPACTION_TRIGGER_PROMPT }])
+        : messages;
     const out = {
         model: body.model,
-        messages,
+        messages: finalMessages,
         stream: Boolean(body.stream),
     };
     if (body.max_output_tokens != null)
@@ -360,7 +514,7 @@ export function responsesBodyToOpenAiChat(body) {
     else if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.trim()) {
         out.reasoning_effort = body.reasoning_effort.trim();
     }
-    if (Array.isArray(body.tools) && body.tools.length > 0) {
+    if (!isCompactionRequest && Array.isArray(body.tools) && body.tools.length > 0) {
         const mappedTools = body.tools
             .filter((t) => t && typeof t === 'object' && (t.type === 'function' || t.function))
             .map((t) => {
@@ -378,7 +532,7 @@ export function responsesBodyToOpenAiChat(body) {
         if (mappedTools.length > 0)
             out.tools = mappedTools;
     }
-    if (body.tool_choice !== undefined) {
+    if (!isCompactionRequest && body.tool_choice !== undefined) {
         if (body.tool_choice &&
             typeof body.tool_choice === 'object' &&
             body.tool_choice.type === 'function' &&
