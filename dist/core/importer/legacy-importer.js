@@ -3,7 +3,7 @@ import { isChannelId } from '../../types/channel.js';
 function getLegacyCredFingerprint(creds) {
     if (!creds || typeof creds !== 'object')
         return '';
-    return String(creds.accessToken || creds.access_token || creds.token || creds.apiKey || creds.api_key || creds.jwt || '').trim();
+    return String(creds.accessToken || creds.access_token || creds.personalToken || creds.personal_token || creds.token || creds.apiKey || creds.api_key || creds.jwt || '').trim();
 }
 export function classifyLegacyAccountChannel(raw) {
     const nested = raw.credentials && typeof raw.credentials === 'object' ? raw.credentials : {};
@@ -69,6 +69,24 @@ export function classifyLegacyAccountChannel(raw) {
             return 'modelscope-intl';
         return 'modelscope-cn';
     }
+    if (provider === 'qoder-intl' ||
+        provider === 'qoder_intl' ||
+        provider === 'qodercli-intl' ||
+        endpoint.includes('api.qoder.sh') ||
+        (endpoint.includes('qoder.com') && !endpoint.includes('qoder.com.cn'))) {
+        return 'qoder-intl';
+    }
+    if (provider === 'qoder' ||
+        provider === 'qoder-cn' ||
+        provider === 'qoder_cn' ||
+        provider === 'qodercli' ||
+        provider === 'qoderclicn' ||
+        endpoint.includes('qoder.cn') ||
+        endpoint.includes('qoder.com.cn')) {
+        if (region === 'intl' || region === 'global')
+            return 'qoder-intl';
+        return 'qoder-cn';
+    }
     return null;
 }
 function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, existingByChannel) {
@@ -108,6 +126,15 @@ function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, e
         'machine_id',
         'deviceId',
         'device_id',
+        'personalToken',
+        'personal_token',
+        'authKind',
+        'auth_kind',
+        'expiresAt',
+        'expires_at',
+        'refreshTokenExpiresAt',
+        'organizationId',
+        'organizationName',
     ]) {
         if (merged[k] !== undefined && merged[k] !== null && merged[k] !== '') {
             credentials[k] = merged[k];
@@ -139,6 +166,15 @@ function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, e
     }
     if (credentials.device_id && !credentials.deviceId) {
         credentials.deviceId = credentials.device_id;
+    }
+    if (credentials.personal_token && !credentials.personalToken) {
+        credentials.personalToken = credentials.personal_token;
+    }
+    if (credentials.auth_kind && !credentials.authKind) {
+        credentials.authKind = credentials.auth_kind;
+    }
+    if (credentials.expires_at && !credentials.expiresAt) {
+        credentials.expiresAt = credentials.expires_at;
     }
     const accName = String(raw.name || raw.nickname || raw.email || nested.email || `${targetChannel}-imported-${index + 1}`);
     const credFp = getLegacyCredFingerprint(credentials);

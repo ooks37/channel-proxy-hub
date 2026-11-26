@@ -8,6 +8,8 @@ import { createRaccoonChannel } from './raccoon/index.js';
 import { createTraeChannel } from './trae/index.js';
 import { createModelScopeCnChannel } from './modelscope-cn/index.js';
 import { createModelScopeIntlChannel } from './modelscope-intl/index.js';
+import { createQoderCnChannel } from './qoder-cn/index.js';
+import { createQoderIntlChannel } from './qoder-intl/index.js';
 import { createCustomApiChannel } from './custom-api/index.js';
 export function createChannelRegistry(transport) {
     return {
@@ -21,6 +23,8 @@ export function createChannelRegistry(transport) {
         trae: createTraeChannel(transport),
         'modelscope-cn': createModelScopeCnChannel(transport),
         'modelscope-intl': createModelScopeIntlChannel(transport),
+        'qoder-cn': createQoderCnChannel(transport),
+        'qoder-intl': createQoderIntlChannel(transport),
         'custom-api': createCustomApiChannel(transport),
     };
 }

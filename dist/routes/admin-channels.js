@@ -1218,6 +1218,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 phone: body.phone ? String(body.phone) : undefined,
                 password: body.password ? String(body.password) : undefined,
                 accessToken: body.accessToken ? String(body.accessToken) : undefined,
+                personalToken: body.personalToken ? String(body.personalToken) : undefined,
                 refreshToken: body.refreshToken ? String(body.refreshToken) : undefined,
                 jwt: body.jwt ? String(body.jwt) : undefined,
                 apiKey: body.apiKey ? String(body.apiKey) : undefined,

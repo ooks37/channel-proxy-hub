@@ -83,9 +83,14 @@ function decodeJwtIatAndExp(token) {
 }
 export function shouldProactivelyRefreshAccount(channelId, account, now = Date.now()) {
     const refreshToken = String(account.credentials?.refreshToken || account.credentials?.refresh_token || '').trim();
-    if (!refreshToken)
-        return false;
+    const personalToken = String(account.credentials?.personalToken || account.credentials?.personal_token || '').trim();
     const accessToken = String(account.credentials?.accessToken || account.credentials?.access_token || '').trim();
+    const isQoderPat = (channelId === 'qoder-cn' || channelId === 'qoder-intl') &&
+        (/^pt-/i.test(personalToken) || /^pt-/i.test(accessToken));
+    if (!refreshToken && !isQoderPat)
+        return false;
+    if (isQoderPat && (!accessToken || /^pt-/i.test(accessToken)))
+        return true;
     const jwtTimes = accessToken ? decodeJwtIatAndExp(accessToken) : {};
     const rawExp = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
     const expMs = rawExp > 0 ? (rawExp < 1e11 ? rawExp * 1000 : rawExp) : jwtTimes.expMs;

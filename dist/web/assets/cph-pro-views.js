@@ -195,7 +195,7 @@ async function triggerProactiveRefresh() {
   }
 }
 const ov = computed(() => data.value?.overview || {});
-const channelsCount = computed(() => data.value?.channels?.length || 11);
+const channelsCount = computed(() => data.value?.channels?.length || 13);
 const stickyList = computed(() => data.value?.stickySessions || []);
 const cooldownList = computed(() => data.value?.activeCooldowns || []);
 const modelList = computed(() => data.value?.byModel || []);

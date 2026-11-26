@@ -9,6 +9,8 @@ export const CHANNEL_IDS = [
     'trae',
     'modelscope-cn',
     'modelscope-intl',
+    'qoder-cn',
+    'qoder-intl',
     'custom-api',
 ];
 export function isChannelId(value) {

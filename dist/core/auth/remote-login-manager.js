@@ -9,6 +9,7 @@ import { decodeRaccoonJwtClaims, encryptRaccoonPhone, maskRaccoonPhone, normaliz
 import { buildTraeDeviceProof, parseTraeExchangeResult, TRAE_CLIENT_UA, TRAE_DEVICE_BRAND, TRAE_DEVICE_NAME, TRAE_IDE_VERSION, TRAE_OS_VERSION, TRAE_PLUGIN_VERSION, TRAE_SOLO_CLIENT_ID, } from '../../channels/trae/index.js';
 import { extractModelScopeIdentity, isModelScopeEnvelopeFailed, MODELSCOPE_SITES, MODELSCOPE_WEB_UA, probeModelScopeSdkToken, } from '../../channels/modelscope-shared/core.js';
 import { AUTOCLAW_CALLBACK_PORTS, buildAutoClawSignedHeaders, decodeAutoClawJwt, describeAutoClawUpstreamCode, fetchAutoClawUserProfile, generateAutoClawDeviceId, getAutoClawRegionConfig, maskPhoneShort, normalizeAutoClawPhone, stripAutoClawBearer, } from '../../channels/autoclaw-shared/core.js';
+import { buildQoderAuthUrl, buildQoderIdentityHeaders, createQoderPkcePair, decodeQoderJwt, exchangeQoderPat, fetchQoderUserInfo, getQoderRegionConfig, isQoderPatToken, parseQoderTimestampMs, QODER_DEFAULT_TOKEN_TTL_MS, stripQoderBearer, } from '../../channels/qoder-shared/core.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 function buildWorkBuddyLoginHeaders(channelId, domain, accessToken) {
     const base = {
@@ -331,7 +332,8 @@ export class RemoteLoginManager {
         const region = channelId === 'workbuddy-intl' ||
             channelId === 'zcode-intl' ||
             channelId === 'autoclaw-intl' ||
-            channelId === 'modelscope-intl'
+            channelId === 'modelscope-intl' ||
+            channelId === 'qoder-intl'
             ? 'intl'
             : 'cn';
         let callbackMatcher;
@@ -488,6 +490,29 @@ export class RemoteLoginManager {
             }
             maxConcurrency = 3;
         }
+        else if (input.channelId === 'qoder-cn' || input.channelId === 'qoder-intl') {
+            const region = input.channelId === 'qoder-intl' ? 'intl' : 'cn';
+            const cfg = getQoderRegionConfig(region);
+            const cleanTok = stripQoderBearer(rawToken);
+            const isPat = isQoderPatToken(cleanTok);
+            const patTok = stripQoderBearer(input.personalToken || (isPat ? cleanTok : ''));
+            const claims = isPat ? {} : decodeQoderJwt(cleanTok);
+            credentials = {
+                authKind: isPat ? 'pat' : 'oauth',
+                accessToken: cleanTok,
+                refreshToken: stripQoderBearer(input.refreshToken || ''),
+                ...(patTok ? { personalToken: patTok } : {}),
+                endpoint: (input.endpoint || '').trim() || cfg.gatewayBaseUrl,
+                openApiBaseUrl: cfg.openApiBaseUrl,
+                ...(String(input.email || '').trim() ? { email: String(input.email).trim() } : claims.email ? { email: claims.email } : {}),
+                ...(String(input.uid || '').trim() ? { userId: String(input.uid).trim() } : claims.userId ? { userId: claims.userId } : {}),
+                ...(claims.expiresAt ? { expiresAt: claims.expiresAt } : {}),
+            };
+            if (!input.accountName?.trim() && (claims.userName || claims.email || claims.userId)) {
+                derivedName = claims.userName || claims.email || `${cfg.shortName}-${String(claims.userId).slice(-6)}`;
+            }
+            maxConcurrency = 3;
+        }
         else if (input.channelId === 'raccoon') {
             const cleanTok = stripBearerPrefix(rawToken);
             const claims = decodeRaccoonJwtClaims(cleanTok);
@@ -553,7 +578,10 @@ export class RemoteLoginManager {
         const now = Date.now();
         const expiresAt = now + 10 * 60_000;
         const defaultName = (input.accountName || '').trim() || `${input.channelId}-${crypto.randomBytes(3).toString('hex')}`;
-        // 0. Fix P0 defect: honor mode === 'token' for ALL 6 non-ModelScope channels!
+        // 0. Honor mode === 'token' (Qoder PAT pt- exchange + direct token ingest)
+        if ((input.channelId === 'qoder-cn' || input.channelId === 'qoder-intl') && input.mode === 'token') {
+            return this.handleQoderTokenMode(input, loginId, defaultName, now, expiresAt, proxy);
+        }
         if (input.mode === 'token' &&
             input.channelId !== 'modelscope-cn' &&
             input.channelId !== 'modelscope-intl') {
@@ -1040,6 +1068,34 @@ export class RemoteLoginManager {
                 },
             };
             this.sessions.set(loginId, session);
+            await this.maybeLaunchCloudBrowser(input, session);
+            return this.publicSession(session);
+        }
+        // 7. Qoder CN / Intl: PKCE S256 Web OAuth Device Polling + Cloud Browser
+        if (input.channelId === 'qoder-cn' || input.channelId === 'qoder-intl') {
+            const region = input.channelId === 'qoder-intl' ? 'intl' : 'cn';
+            const cfg = getQoderRegionConfig(region);
+            const pkce = createQoderPkcePair();
+            const nonce = crypto.randomUUID();
+            const authUrl = buildQoderAuthUrl(region, pkce.challenge, nonce);
+            const session = {
+                loginId,
+                channelId: input.channelId,
+                mode: 'poll',
+                proxyMode: input.proxyMode,
+                proxyId: input.proxyId,
+                accountName: defaultName,
+                status: 'pending',
+                authUrl,
+                state: nonce,
+                exitLabel,
+                hint: `请在云端隔离浏览器中登录 ${cfg.name}（若使用本地浏览器，请开启无痕并挂同一代理），后端正通过所选代理轮询换取 AccessToken + RefreshToken…`,
+                createdAt: now,
+                expiresAt,
+                _internal: { region, pkce, nonce },
+            };
+            this.sessions.set(loginId, session);
+            this.startQoderPolling(session, region, proxy);
             await this.maybeLaunchCloudBrowser(input, session);
             return this.publicSession(session);
         }
@@ -2119,6 +2175,197 @@ export class RemoteLoginManager {
                     session._internal.polling = false;
             }
         }, Math.max(1500, intervalMs));
+        session._internal.timer = timer;
+    }
+    async handleQoderTokenMode(input, loginId, defaultName, now, expiresAt, proxy) {
+        const region = input.channelId === 'qoder-intl' ? 'intl' : 'cn';
+        const cfg = getQoderRegionConfig(region);
+        const rawTok = stripQoderBearer(input.personalToken || input.accessToken || input.apiKey || input.jwt || '');
+        if (!rawTok) {
+            throw new Error('请输入有效的 Qoder Access Token 或 PAT (pt-...)');
+        }
+        const doReq = (req) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, req);
+        const isPat = isQoderPatToken(rawTok) || isQoderPatToken(input.personalToken);
+        if (!isPat) {
+            return this.handleDirectTokenMode(input, loginId, defaultName, now, expiresAt);
+        }
+        const machineId = String(input.machineId || crypto.randomUUID()).trim();
+        const exchanged = await exchangeQoderPat(doReq, region, rawTok, machineId);
+        let profile = null;
+        try {
+            const info = await fetchQoderUserInfo(doReq, region, exchanged.accessToken);
+            profile = info.profile || null;
+        }
+        catch {
+            // best effort
+        }
+        const claims = decodeQoderJwt(exchanged.accessToken);
+        const userId = String(profile?.uid || input.uid || claims.userId || '').trim();
+        const email = String(profile?.email || input.email || claims.email || '').trim();
+        const profileName = String(profile?.nickName || profile?.name || claims.userName || email || '').trim();
+        const customName = (input.accountName || '').trim();
+        const accountName = customName || profileName || defaultName;
+        const account = this.accountRepo.create(input.channelId, {
+            name: accountName,
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            maxConcurrency: 3,
+            credentials: {
+                authKind: 'job',
+                accessToken: exchanged.accessToken,
+                refreshToken: exchanged.refreshToken,
+                personalToken: rawTok,
+                expiresAt: exchanged.expiresAt,
+                ...(exchanged.refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt: exchanged.refreshTokenExpiresAt } : {}),
+                ...(userId ? { userId } : {}),
+                ...(profileName ? { userName: profileName } : {}),
+                ...(email ? { email } : {}),
+                ...(profile?.organizationId ? { organizationId: profile.organizationId } : {}),
+                ...(profile?.organizationName ? { organizationName: profile.organizationName } : {}),
+                machineId,
+                endpoint: (input.endpoint || '').trim() || cfg.gatewayBaseUrl,
+                openApiBaseUrl: cfg.openApiBaseUrl,
+            },
+            fingerprint: { machineId },
+        });
+        const session = {
+            loginId,
+            channelId: input.channelId,
+            mode: 'token',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: account.name,
+            status: 'completed',
+            state: loginId,
+            hint: `${cfg.name} PAT (pt-) 已通过所选代理换取 JobToken 并启用自动续期`,
+            accountId: account.id,
+            createdAt: now,
+            expiresAt,
+        };
+        this.sessions.set(loginId, session);
+        this.onAccountCreated?.(input.channelId, account.id);
+        return { ...this.publicSession(session), account };
+    }
+    startQoderPolling(session, region, proxy) {
+        const cfg = getQoderRegionConfig(region);
+        const { pkce, nonce } = session._internal;
+        const timer = setInterval(async () => {
+            if (session._internal?.polling)
+                return;
+            if (session.status !== 'pending' || Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                if (session.status === 'pending') {
+                    session.status = 'failed';
+                    session.error = `${cfg.name} 远程登录超时`;
+                }
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, 'Qoder 轮询结束');
+                return;
+            }
+            session._internal.polling = true;
+            let stopped = false;
+            try {
+                const qs = new URLSearchParams({
+                    nonce,
+                    verifier: pkce.verifier,
+                    challenge_method: 'S256',
+                });
+                const pollUrl = `${cfg.openApiBaseUrl}/api/v1/deviceToken/poll?${qs.toString()}`;
+                const pollRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                    method: 'GET',
+                    url: pollUrl,
+                    headers: buildQoderIdentityHeaders(region, pollUrl, undefined, false),
+                    timeoutMs: 15_000,
+                });
+                if (session.status !== 'pending')
+                    return;
+                if (pollRes.status === 404)
+                    return;
+                if (pollRes.status === 400 || pollRes.status === 401 || pollRes.status === 403) {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = `${cfg.name} OAuth 授权被拒绝 (HTTP ${pollRes.status})`;
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, 'Qoder 登录拒绝');
+                    return;
+                }
+                if (pollRes.status < 200 || pollRes.status >= 300 || !pollRes.data || typeof pollRes.data !== 'object') {
+                    return;
+                }
+                const d = pollRes.data;
+                const accessToken = stripQoderBearer(String(d.token || d.access_token || ''));
+                if (!accessToken)
+                    return;
+                const refreshToken = stripQoderBearer(String(d.refresh_token || d.refreshToken || ''));
+                this.stopTimer(session);
+                stopped = true;
+                const nowMs = Date.now();
+                const claims = decodeQoderJwt(accessToken);
+                const expiresAt = parseQoderTimestampMs(d.expires_at ?? d.expiresAt, d.expires_in ?? d.expiresIn, nowMs) ??
+                    claims.expiresAt ??
+                    nowMs + QODER_DEFAULT_TOKEN_TTL_MS;
+                const refreshTokenExpiresAt = parseQoderTimestampMs(
+                    d.refresh_token_expires_at ?? d.refreshTokenExpiresAt,
+                    d.refresh_token_expires_in ?? d.refreshTokenExpiresIn,
+                    nowMs
+                );
+                const doReq = (req) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, req);
+                let profile = null;
+                try {
+                    const info = await fetchQoderUserInfo(doReq, region, accessToken);
+                    profile = info.profile || null;
+                }
+                catch {
+                    // best effort
+                }
+                if (session.status !== 'pending')
+                    return;
+                const userId = String(profile?.uid || d.user_id || d.userId || claims.userId || '').trim();
+                const userName = String(profile?.nickName || profile?.name || d.user_name || d.userName || claims.userName || '').trim();
+                const email = String(profile?.email || claims.email || '').trim();
+                const displayName = userName || email || (userId ? `${cfg.shortName}-${userId.slice(-6)}` : '');
+                const account = this.accountRepo.create(session.channelId, {
+                    name: session.accountName.startsWith(session.channelId) && displayName ? displayName : session.accountName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency: 3,
+                    credentials: {
+                        authKind: 'oauth',
+                        accessToken,
+                        refreshToken,
+                        expiresAt,
+                        ...(refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt } : {}),
+                        ...(userId ? { userId } : {}),
+                        ...(userName ? { userName } : {}),
+                        ...(email ? { email } : {}),
+                        ...(profile?.organizationId ? { organizationId: profile.organizationId } : {}),
+                        ...(profile?.organizationName ? { organizationName: profile.organizationName } : {}),
+                        endpoint: cfg.gatewayBaseUrl,
+                        openApiBaseUrl: cfg.openApiBaseUrl,
+                    },
+                });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, `${cfg.name} 登录成功`);
+                this.onAccountCreated?.(session.channelId, account.id);
+            }
+            catch (err) {
+                if (stopped || err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                    this.stopTimer(session);
+                    if (session.status === 'pending') {
+                        session.status = 'failed';
+                        session.error = err?.message || String(err);
+                    }
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, stopped ? 'Qoder 建号异常' : '代理不可达');
+                }
+            }
+            finally {
+                if (session._internal)
+                    session._internal.polling = false;
+            }
+        }, 2000);
         session._internal.timer = timer;
     }
     async shutdown() {

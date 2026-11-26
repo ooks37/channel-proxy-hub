@@ -36,7 +36,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 11);
+        assert.equal(hJson.channels, 13);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -54,7 +54,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 11);
+        assert.equal(ovJson.channels.length, 13);
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
 
@@ -183,5 +183,227 @@ test('Log list omits heavy debug payloads while /api/logs/:id loads them on dema
         db.close();
     } finally {
         await app.close();
+    }
+});
+
+
+test('Qoder CN & Intl pods: isolation, 1:1 Responses disguise, OAuth/PAT refresh, error classification & PKCE login', async () => {
+    const { createQoderCnChannel } = await import('../dist/channels/qoder-cn/index.js');
+    const { createQoderIntlChannel } = await import('../dist/channels/qoder-intl/index.js');
+    const { classifyLegacyAccountChannel } = await import('../dist/core/importer/legacy-importer.js');
+    const { shouldProactivelyRefreshAccount } = await import('../dist/core/scheduler/channel-scheduler.js');
+
+    let lastPath = '';
+    let lastBody = null;
+    const mockSrv = http.createServer((req, res) => {
+        let raw = '';
+        req.on('data', (c) => { raw += c; });
+        req.on('end', () => {
+            lastPath = req.url || '';
+            lastBody = raw ? JSON.parse(raw) : null;
+            if (lastPath === '/api/v1/deviceToken/refresh') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    token: 'new-oauth-access-token',
+                    refresh_token: 'new-oauth-refresh-token',
+                    expires_in: 3600,
+                    refresh_token_expires_in: 86400,
+                }));
+                return;
+            }
+            if (lastPath === '/api/v1/jobToken/exchange') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    token: 'exchanged-job-token',
+                    refresh_token: 'exchanged-job-refresh',
+                    expires_in: 7200,
+                }));
+                return;
+            }
+            if (lastPath === '/api/v1/jobToken/refresh') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    token: 'refreshed-job-token',
+                    refresh_token: 'refreshed-job-refresh',
+                    expires_in: 7200,
+                }));
+                return;
+            }
+            if (lastPath.startsWith('/qsvr/api/v3/model/list')) {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    qcode: [
+                        { key: 'auto', display_name: 'Auto', enable: true, is_reasoning: true, is_vl: true },
+                        { key: 'ultimate', display_name: 'Ultimate', enable: true, is_reasoning: true, is_vl: true, max_input_tokens: 256000, max_output_tokens: 64000 },
+                    ],
+                }));
+                return;
+            }
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ errorCode: 'NotFound' }));
+        });
+    });
+    await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+    const port = mockSrv.address().port;
+    const prevCnApi = process.env.QODER_CN_OPENAPI_BASE_URL;
+    const prevIntlApi = process.env.QODER_INTL_OPENAPI_BASE_URL;
+    const prevCnGw = process.env.QODER_CN_GATEWAY_BASE_URL;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_WEBHOOK;
+    process.env.ALLOW_LOCAL_WEBHOOK = 'true';
+
+    try {
+        const mockTransport = {
+            requestJson: async (_acc, req) => {
+                const u = new URL(req.url);
+                const localUrl = `http://127.0.0.1:${port}${u.pathname}${u.search}`;
+                const r = await fetch(localUrl, {
+                    method: req.method,
+                    headers: req.headers,
+                    body: req.body ? JSON.stringify(req.body) : undefined,
+                });
+                const txt = await r.text();
+                let data = null;
+                try { data = JSON.parse(txt); } catch {}
+                return { status: r.status, headers: r.headers, data, rawText: txt };
+            },
+        };
+
+        const cnPod = createQoderCnChannel(mockTransport);
+        const intlPod = createQoderIntlChannel(mockTransport);
+
+        const cnReq = cnPod.prepareChatRequest(
+            { id: 'qcn-1', credentials: { accessToken: 'tok-cn' }, fingerprint: { deviceId: 'dev-1' } },
+            {
+                model: 'qoder-cn/ultimate',
+                upstreamModel: 'qoder-cn/ultimate',
+                stream: true,
+                body: {
+                    messages: [{ role: 'system', content: 'You are Claude Code.' }, { role: 'user', content: 'hi' }],
+                    temperature: 0.7,
+                    top_p: 0.9,
+                    reasoning_effort: 'high',
+                    tools: [{ type: 'function', function: { name: 'ping', parameters: { type: 'object', properties: {} } } }],
+                },
+            }
+        );
+        assert.equal(cnReq.url, 'https://gateway.qoder.com.cn/qsvr/api/v1/responses?AgentId=agent_common');
+        assert.equal(cnReq.upstreamProtocol, 'openai-responses');
+        assert.equal(cnReq.headers['Cosy-ClientType'], '13');
+        assert.equal(cnReq.headers['Cosy-Version'], '1.1.98');
+        assert.equal(cnReq.headers['X-Qoder-Region'], undefined);
+        assert.equal(cnReq.body.model, 'ultimate');
+        assert.equal(cnReq.body.stream, true);
+        assert.equal(cnReq.body.store, false);
+        assert.equal(cnReq.body.parallel_tool_calls, false);
+        assert.equal(cnReq.body.temperature, undefined);
+        assert.equal(cnReq.body.top_p, undefined);
+        assert.equal(cnReq.body.metadata?.session_type, 'qcode');
+        assert.equal(cnReq.body.reasoning?.effort, 'high');
+        assert.equal(cnReq.body.reasoning?.summary, undefined);
+
+        const intlReq = intlPod.prepareChatRequest(
+            { id: 'qintl-1', credentials: { accessToken: 'tok-intl' }, fingerprint: {} },
+            { model: 'auto', upstreamModel: 'auto', stream: true, body: { messages: [{ role: 'user', content: 'hello' }] } }
+        );
+        assert.equal(intlReq.url, 'https://api.qoder.sh/qsvr/api/v1/responses?AgentId=agent_common');
+        assert.equal(intlReq.headers['X-Qoder-Region'], '2');
+
+        // Error classifications
+        assert.equal(cnPod.classifyUpstreamError(401, { code: 'TOKEN_INVALID' }), 'token_expired');
+        assert.equal(cnPod.classifyUpstreamError(403, { code: '10605' }), 'quota_limited');
+        assert.equal(cnPod.classifyUpstreamError(429, { message: 'rate limit' }), 'quota_limited');
+        assert.equal(cnPod.classifyUpstreamError(406, {}), 'content_blocked');
+
+        // Refresh flows (OAuth & PAT pt-)
+        process.env.QODER_CN_OPENAPI_BASE_URL = `http://127.0.0.1:${port}`;
+        process.env.QODER_CN_GATEWAY_BASE_URL = `http://127.0.0.1:${port}/qsvr`;
+        process.env.QODER_INTL_OPENAPI_BASE_URL = `http://127.0.0.1:${port}`;
+
+        const oauthRefreshed = await intlPod.refreshCredentials({
+            id: 'qintl-1',
+            credentials: { authKind: 'oauth', accessToken: 'old', refreshToken: 'ref-1' },
+        });
+        assert.equal(lastPath, '/api/v1/deviceToken/refresh');
+        assert.equal(lastBody.refresh_token, 'ref-1');
+        assert.equal(oauthRefreshed.credentials.accessToken, 'new-oauth-access-token');
+
+        const patExchanged = await cnPod.refreshCredentials({
+            id: 'qcn-pat',
+            credentials: { accessToken: 'pt-test-pat-123' },
+            fingerprint: { machineId: 'm-123' },
+        });
+        assert.equal(lastPath, '/api/v1/jobToken/exchange');
+        assert.equal(lastBody.personal_token, 'pt-test-pat-123');
+        assert.equal(patExchanged.credentials.accessToken, 'exchanged-job-token');
+        assert.equal(patExchanged.credentials.personalToken, 'pt-test-pat-123');
+
+        const patRefreshed = await cnPod.refreshCredentials({
+            id: 'qcn-pat',
+            credentials: patExchanged.credentials,
+            fingerprint: { machineId: 'm-123' },
+        });
+        assert.equal(lastPath, '/api/v1/jobToken/refresh');
+        assert.equal(patRefreshed.credentials.accessToken, 'refreshed-job-token');
+
+        // Proactive scheduler recognizes both raw PAT and expiring refreshToken
+        assert.equal(shouldProactivelyRefreshAccount('qoder-cn', { credentials: { accessToken: 'pt-abc' } }), true);
+        assert.equal(shouldProactivelyRefreshAccount('qoder-cn', { credentials: { accessToken: 'tok', refreshToken: 'r', expiresAt: Date.now() + 60_000 } }), true);
+
+        // Model catalog sync
+        const synced = await cnPod.syncModels({ id: 'qcn-1', credentials: { accessToken: 'tok-cn' } });
+        assert.equal(synced.length, 2);
+        assert.equal(synced[1].modelId, 'ultimate');
+
+        // Legacy importer classification
+        assert.equal(classifyLegacyAccountChannel({ provider: 'qoder', region: 'cn' }), 'qoder-cn');
+        assert.equal(classifyLegacyAccountChannel({ provider: 'qodercli', endpoint: 'https://gateway.qoder.com.cn/qsvr' }), 'qoder-cn');
+        assert.equal(classifyLegacyAccountChannel({ provider: 'qoder', region: 'intl' }), 'qoder-intl');
+        assert.equal(classifyLegacyAccountChannel({ endpoint: 'https://api.qoder.sh/qsvr' }), 'qoder-intl');
+
+        // Live app overview + PKCE login session start
+        const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+        try {
+            const ov = await app.inject({ method: 'GET', url: '/api/global/overview' });
+            assert.equal(ov.statusCode, 200);
+            const chIds = ov.json().channels.map((c) => c.channelId ?? c.id ?? c.meta?.id);
+            assert.ok(chIds.includes('qoder-cn'));
+            assert.ok(chIds.includes('qoder-intl'));
+
+            const m = await app.inject({ method: 'GET', url: '/metrics' });
+            assert.match(m.body, /cph_channel_accounts_total\{channel="qoder-cn"\}/);
+            assert.match(m.body, /cph_channel_accounts_total\{channel="qoder-intl"\}/);
+
+            const loginCn = await app.inject({
+                method: 'POST',
+                url: '/api/channels/qoder-cn/login/start',
+                payload: { mode: 'poll', proxyMode: 'direct', useCloudBrowser: false },
+            });
+            assert.equal(loginCn.statusCode, 200);
+            const sessCn = loginCn.json();
+            assert.equal(sessCn.mode, 'poll');
+            assert.ok(sessCn.authUrl.startsWith('https://qoder.cn/device/selectAccounts?'));
+            assert.ok(sessCn.authUrl.includes('challenge_method=S256'));
+            assert.ok(sessCn.authUrl.includes('client_id=ecaf4a7a-5e5b-4659-9a95-7a1570012a41'));
+
+            const loginIntl = await app.inject({
+                method: 'POST',
+                url: '/api/channels/qoder-intl/login/start',
+                payload: { mode: 'poll', proxyMode: 'direct', useCloudBrowser: false },
+            });
+            assert.equal(loginIntl.statusCode, 200);
+            const sessIntl = loginIntl.json();
+            assert.ok(sessIntl.authUrl.startsWith('https://qoder.com/device/selectAccounts?'));
+
+            await app.inject({ method: 'POST', url: `/api/channels/qoder-cn/login/cancel/${sessCn.loginId}`, payload: {} });
+            await app.inject({ method: 'POST', url: `/api/channels/qoder-intl/login/cancel/${sessIntl.loginId}`, payload: {} });
+        } finally {
+            await app.close();
+        }
+    } finally {
+        if (prevCnApi === undefined) delete process.env.QODER_CN_OPENAPI_BASE_URL; else process.env.QODER_CN_OPENAPI_BASE_URL = prevCnApi;
+        if (prevIntlApi === undefined) delete process.env.QODER_INTL_OPENAPI_BASE_URL; else process.env.QODER_INTL_OPENAPI_BASE_URL = prevIntlApi;
+        if (prevCnGw === undefined) delete process.env.QODER_CN_GATEWAY_BASE_URL; else process.env.QODER_CN_GATEWAY_BASE_URL = prevCnGw;
+        if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_WEBHOOK; else process.env.ALLOW_LOCAL_WEBHOOK = prevAllowLocal;
+        await new Promise((r) => mockSrv.close(r));
     }
 });
