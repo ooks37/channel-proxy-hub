@@ -1,0 +1,2345 @@
+import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
+import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, getCustomApiKeyCount } from '../channels/custom-api/index.js';
+import { matchesAllowedModelList } from '../db/repos/api-key-repo.js';
+import { NoAvailableAccountError, } from '../core/router/global-smart-router.js';
+import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js';
+import { estimateAnthropicInputTokens, hasResponsesCompactionTrigger, normalizeInboundToCanonicalChat, } from '../core/protocol/canonical.js';
+import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, openGatedCanonicalStream, parseUpstreamStreamToCanonical, StreamIdleTimeoutError, UpstreamStreamError, withIdleStallGuard, } from '../core/protocol/stream-translator.js';
+import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core/protocol/modelscope-images.js';
+import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
+const STREAM_IDLE_STALL_MS = 60_000;
+const SENSITIVE_HEADER_RE = /^(authorization|x-authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|proxy-authorization|x-aliyun-captcha-verify-param)$/i;
+const JWT_TOKEN_RE = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
+function safeJsonStringify(val, maxLen = 65536) {
+    try {
+        const str = JSON.stringify(val, null, 2);
+        return str ?? 'null';
+    }
+    catch {
+        return String(val);
+    }
+}
+function redactSecretsInText(raw, maxLen = 65536) {
+    const scrubbed = String(raw || '')
+        .replace(JWT_TOKEN_RE, 'eyJ***REDACTED_JWT***')
+        .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***REDACTED***')
+        .replace(/(sk-cph-|ms-|pt-|drt-)[A-Za-z0-9_-]{6,}/g, '$1***REDACTED***');
+    return scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen)}... [truncated]` : scrubbed;
+}
+function redactHeaders(headers) {
+    const safeHeaders = {};
+    for (const [k, v] of Object.entries(headers || {})) {
+        const strVal = Array.isArray(v) ? v.join(', ') : String(v ?? '');
+        if (SENSITIVE_HEADER_RE.test(k)) {
+            safeHeaders[k] = strVal
+                ? /^bearer\s+/i.test(strVal)
+                    ? 'Bearer ***REDACTED***'
+                    : '***REDACTED***'
+                : '';
+        }
+        else {
+            safeHeaders[k] = redactSecretsInText(strVal, 512);
+        }
+    }
+    return safeHeaders;
+}
+function buildRedactedInboundSnapshot(req, rawBody, protocol) {
+    return {
+        method: req.method,
+        url: req.url,
+        protocol,
+        headers: redactHeaders(req.headers || {}),
+        body: rawBody,
+    };
+}
+function buildRedactedDebugReq(prepared, inboundSnapshot = null) {
+    const doc = {};
+    if (inboundSnapshot)
+        doc.inbound = inboundSnapshot;
+    if (prepared) {
+        doc.upstream = {
+            method: prepared.method,
+            url: prepared.url,
+            protocol: prepared.upstreamProtocol ?? 'openai-chat',
+            headers: redactHeaders(prepared.headers || {}),
+            body: prepared.body,
+        };
+    }
+    return redactSecretsInText(safeJsonStringify(doc, 65536), 65536);
+}
+function extractReconstructedFromJson(protocol, data) {
+    if (!data || typeof data !== 'object')
+        return null;
+    if (protocol === 'anthropic' && Array.isArray(data.content)) {
+        const textParts = [];
+        const reasoningParts = [];
+        const toolCalls = [];
+        for (const blk of data.content) {
+            if (!blk || typeof blk !== 'object')
+                continue;
+            if (blk.type === 'text' && typeof blk.text === 'string')
+                textParts.push(blk.text);
+            else if (blk.type === 'thinking' && typeof blk.thinking === 'string')
+                reasoningParts.push(blk.thinking);
+            else if (blk.type === 'tool_use') {
+                toolCalls.push({
+                    id: blk.id || '',
+                    name: blk.name || '',
+                    arguments: typeof blk.input === 'string' ? blk.input : safeJsonStringify(blk.input ?? {}, 4096),
+                });
+            }
+        }
+        return {
+            text: textParts.join(''),
+            reasoning: reasoningParts.join('\n'),
+            toolCalls,
+            finishReason: data.stop_reason ?? 'end_turn',
+        };
+    }
+    if (protocol === 'responses' && Array.isArray(data.output)) {
+        const textParts = [];
+        const reasoningParts = [];
+        const toolCalls = [];
+        for (const item of data.output) {
+            if (!item || typeof item !== 'object')
+                continue;
+            if (item.type === 'reasoning' && Array.isArray(item.summary)) {
+                for (const sp of item.summary) {
+                    if (typeof sp?.text === 'string')
+                        reasoningParts.push(sp.text);
+                }
+            }
+            else if (item.type === 'message' && Array.isArray(item.content)) {
+                for (const cp of item.content) {
+                    if (typeof cp?.text === 'string')
+                        textParts.push(cp.text);
+                }
+            }
+            else if (item.type === 'function_call') {
+                toolCalls.push({
+                    id: item.call_id || item.id || '',
+                    name: item.name || '',
+                    arguments: typeof item.arguments === 'string' ? item.arguments : safeJsonStringify(item.arguments ?? {}, 4096),
+                });
+            }
+            else if ((item.type === 'compaction' || item.type === 'context_compaction') && typeof item.encrypted_content === 'string') {
+                textParts.push(`[compaction item len=${item.encrypted_content.length}]`);
+            }
+        }
+        return {
+            text: textParts.join('') || (typeof data.output_text === 'string' ? data.output_text : ''),
+            reasoning: reasoningParts.join('\n'),
+            toolCalls,
+            finishReason: data.status ?? 'completed',
+        };
+    }
+    if (Array.isArray(data.choices) && data.choices[0]?.message) {
+        const msg = data.choices[0].message;
+        const toolCalls = Array.isArray(msg.tool_calls)
+            ? msg.tool_calls.map((tc) => ({
+                id: tc.id || '',
+                name: tc.function?.name || '',
+                arguments: tc.function?.arguments || '{}',
+            }))
+            : [];
+        return {
+            text: typeof msg.content === 'string' ? msg.content : '',
+            reasoning: typeof msg.reasoning_content === 'string' ? msg.reasoning_content : (typeof msg.reasoning === 'string' ? msg.reasoning : ''),
+            toolCalls,
+            finishReason: data.choices[0].finish_reason ?? 'stop',
+        };
+    }
+    return null;
+}
+function buildRedactedDebugRes(statusCode, payload, extra = null) {
+    const doc = { statusCode };
+    if (extra && typeof extra === 'object')
+        Object.assign(doc, extra);
+    if (payload !== undefined)
+        doc.body = payload;
+    let out = safeJsonStringify(doc, 65536);
+    if (out.length > 65536 && doc.body !== undefined) {
+        const bodyStr = typeof payload === 'string' ? payload : safeJsonStringify(payload, 32768);
+        doc.body = bodyStr.length > 32768 ? `${bodyStr.slice(0, 32768)}... [truncated]` : bodyStr;
+        out = safeJsonStringify(doc, 65536);
+    }
+    return redactSecretsInText(out, 65536);
+}
+function extractGatewayKey(req) {
+    const auth = String(req.headers.authorization || '').trim();
+    if (auth.toLowerCase().startsWith('bearer '))
+        return auth.slice(7).trim();
+    const xApiKey = String(req.headers['x-api-key'] || '').trim();
+    if (xApiKey)
+        return xApiKey;
+    return '';
+}
+function extractSessionKey(req, body) {
+    for (const h of [
+        'x-session-id',
+        'x-conversation-id',
+        'x-client-session-id',
+        'session_id',
+        'session-id',
+        'x-codex-session-id',
+        'openai-conversation-id',
+        'x-axonhub-session-id',
+        'x-axonhub-conversation-id',
+        'x-opencode-session',
+        'x-opencode-session-id',
+        'x-claude-code-session-id',
+    ]) {
+        const val = req.headers[h];
+        if (typeof val === 'string' && val.trim())
+            return val.trim();
+    }
+    if (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim()) {
+        return body.prompt_cache_key.trim();
+    }
+    if (typeof body.conversation === 'string' && body.conversation.trim()) {
+        return body.conversation.trim();
+    }
+    if (typeof body.previous_response_id === 'string' && body.previous_response_id.trim()) {
+        return body.previous_response_id.trim();
+    }
+    const meta = body.metadata;
+    if (meta && typeof meta.user_id === 'string' && meta.user_id.trim()) {
+        return meta.user_id.trim();
+    }
+    return undefined;
+}
+function extractUsageTokens(data) {
+    const u = data?.usage;
+    if (!u || typeof u !== 'object')
+        return { input: 0, output: 0, cached: 0 };
+    const output = Number(u.completion_tokens ?? u.output_tokens ?? 0);
+    let input = 0;
+    let cached = 0;
+    if (u.prompt_tokens != null) {
+        input = Number(u.prompt_tokens || 0);
+        cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens ?? 0);
+    }
+    else if (u.input_tokens != null) {
+        if (u.input_tokens_details != null) {
+            input = Number(u.input_tokens || 0);
+            cached = Number(u.input_tokens_details?.cached_tokens ?? 0);
+        }
+        else {
+            cached = Number(u.cache_read_input_tokens ?? u.cached_tokens ?? 0);
+            const cacheCreation = Number(u.cache_creation_input_tokens ?? 0);
+            input = Number(u.input_tokens || 0) + cached + cacheCreation;
+        }
+    }
+    else {
+        cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? u.cached_tokens ?? 0);
+        input = cached + Number(u.cache_creation_input_tokens ?? 0);
+    }
+    return { input, output, cached };
+}
+const THINKING_SUFFIX_MAP = {
+    off: 'none',
+    none: 'none',
+    disabled: 'none',
+    minimal: 'minimal',
+    low: 'low',
+    medium: 'medium',
+    high: 'high',
+    xhigh: 'xhigh',
+    max: 'max',
+};
+function parseThinkingSuffix(rawModel) {
+    const idx = rawModel.lastIndexOf(':');
+    if (idx <= 0 || idx === rawModel.length - 1)
+        return null;
+    const suffix = rawModel.slice(idx + 1).trim().toLowerCase();
+    const mapped = THINKING_SUFFIX_MAP[suffix];
+    if (!mapped)
+        return null;
+    const baseModel = rawModel.slice(0, idx).trim();
+    if (!baseModel)
+        return null;
+    return { baseModel, effort: mapped };
+}
+function describeClientReasoning(body) {
+    if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.trim()) {
+        return body.reasoning_effort.trim().toLowerCase();
+    }
+    if (body.reasoning && typeof body.reasoning === 'object' && typeof body.reasoning.effort === 'string' && body.reasoning.effort.trim()) {
+        return body.reasoning.effort.trim().toLowerCase();
+    }
+    if (body.thinking && typeof body.thinking === 'object') {
+        const t = String(body.thinking.type || '').trim().toLowerCase();
+        if (t === 'disabled')
+            return 'none';
+        if (t)
+            return t;
+    }
+    return '';
+}
+function resolveUpstreamCooldownMs(pod, status, parsedErr, headers, errKind, globalSettings) {
+    const gs = globalSettings || {};
+    if (errKind === 'quota_limited') {
+        const defaultRateMs = Math.max(1000, Math.round(Number(gs.rateLimitCooldownSec ?? 60) * 1000));
+        return parseRetryAfterMs(headers) ?? pod?.getUpstreamCooldownMs?.(status, parsedErr, headers) ?? defaultRateMs;
+    }
+    if (errKind === 'token_expired') {
+        return Math.max(1000, Math.round(Number(gs.authErrorCooldownSec ?? 300) * 1000));
+    }
+    return Math.max(1000, Math.round(Number(gs.errorCooldownSec ?? 30) * 1000));
+}
+function parseRetryAfterMs(headers) {
+    const raw = headers?.['retry-after'] ?? headers?.['Retry-After'];
+    if (raw == null)
+        return undefined;
+    const s = String(Array.isArray(raw) ? raw[0] : raw).trim();
+    if (!s)
+        return undefined;
+    const secs = Number(s);
+    if (Number.isFinite(secs) && secs > 0) {
+        return Math.min(900_000, Math.max(5_000, Math.round(secs * 1000)));
+    }
+    const ts = Date.parse(s);
+    if (!Number.isNaN(ts)) {
+        const delta = ts - Date.now();
+        if (delta > 0)
+            return Math.min(900_000, Math.max(5_000, delta));
+    }
+    return undefined;
+}
+function formatProtocolError(protocol, message, type = 'api_error') {
+    if (protocol === 'anthropic') {
+        return { type: 'error', error: { type, message } };
+    }
+    return { error: { message, type } };
+}
+const gatewayAuthFailMap = new Map();
+let consecutiveGatewayFailCount = 0;
+function checkGatewayAuthRateLimit(req) {
+    const ip = String(req.ip || req.headers['x-real-ip'] || 'unknown');
+    const now = Date.now();
+    const rec = gatewayAuthFailMap.get(ip);
+    if (rec && rec.resetAt > now && rec.count >= 30) {
+        return Math.max(1, Math.ceil((rec.resetAt - now) / 1000));
+    }
+    return 0;
+}
+function recordGatewayAuthFail(req) {
+    const ip = String(req.ip || req.headers['x-real-ip'] || 'unknown');
+    const now = Date.now();
+    if (gatewayAuthFailMap.size > 1024) {
+        for (const [k, v] of gatewayAuthFailMap.entries()) {
+            if (v.resetAt <= now)
+                gatewayAuthFailMap.delete(k);
+        }
+        if (gatewayAuthFailMap.size > 1024)
+            gatewayAuthFailMap.clear();
+    }
+    const prev = gatewayAuthFailMap.get(ip);
+    const next = prev && prev.resetAt > now ? prev.count + 1 : 1;
+    gatewayAuthFailMap.set(ip, { count: next, resetAt: now + 60_000 });
+}
+export function registerProxyGatewayRoutes(app, deps) {
+    const safeRecordRequest = (rawEntry, apiKey) => {
+        try {
+            const { _customApiKey, ...entry } = rawEntry;
+            if (entry.channelId === 'custom-api') {
+                const ok = entry.statusCode >= 200 && entry.statusCode < 300;
+                const sample = Number(entry.ttftMs || entry.latencyMs || 0);
+                if (ok && sample > 0)
+                    recordCustomApiLatency(entry.accountId, sample);
+                if (_customApiKey) {
+                    recordCustomApiKeyResult(entry.accountId, _customApiKey, {
+                        ok,
+                        latencyMs: sample,
+                        statusCode: entry.statusCode,
+                        errorMsg: entry.errorMsg,
+                    });
+                }
+            }
+            if (!entry.isTest) {
+                if (entry.statusCode >= 200 && entry.statusCode < 300) {
+                    consecutiveGatewayFailCount = 0;
+                }
+                else if (entry.statusCode >= 401 && entry.statusCode !== 404) {
+                    consecutiveGatewayFailCount++;
+                    const burstThresh = Math.max(1, Number(deps.globalSettingsRepo?.get?.().alertFailureBurstThreshold ?? 5));
+                    if (consecutiveGatewayFailCount >= burstThresh) {
+                        void deps.notifier?.notify({
+                            event: 'gateway_failover_exhausted',
+                            level: 'critical',
+                            targetId: entry.channelId || 'global',
+                            title: `网关连续失败告警 (${consecutiveGatewayFailCount} 次)`,
+                            message: `最近请求 [${entry.model}] 在 [${entry.channelId}] 最终返回 HTTP ${entry.statusCode}：${String(entry.errorMsg || '').slice(0, 140)}`,
+                            details: { channelId: entry.channelId, model: entry.model, statusCode: entry.statusCode },
+                        });
+                    }
+                }
+            }
+            deps.statsRepo.recordRequest(entry);
+            deps.accountLimiter?.invalidateUsage(entry.accountId);
+            if (apiKey && !entry.isTest) {
+                deps.apiKeyRepo.recordUsage(apiKey.id, entry.inputTokens + entry.outputTokens);
+            }
+        }
+        catch (err) {
+            console.error('[proxy-gateway] recordRequest failed:', err?.message || err);
+        }
+    };
+    /** Unified Global Gateway Key Auth: accepts DB managed multi-keys OR GLOBAL_GATEWAY_KEY env var */
+    const authenticateGlobalGateway = (req, reply) => {
+        const blockedSec = checkGatewayAuthRateLimit(req);
+        if (blockedSec > 0) {
+            const authErrProto = String(req.url || '').includes('/v1/messages') ? 'anthropic' : 'openai';
+            reply.header('Retry-After', String(blockedSec)).code(429).send(formatProtocolError(authErrProto, 'API Key 鉴权失败次数过多，请稍后再试', 'rate_limit_error'));
+            return { ok: false, apiKey: null, keyLabel: null };
+        }
+        const got = extractGatewayKey(req);
+        const envRequired = (process.env.GLOBAL_GATEWAY_KEY || '').trim();
+        const settings = deps.globalSettingsRepo.get();
+        if (got) {
+            const matchedDbKey = deps.apiKeyRepo.findMatchingEnabledKey(got);
+            if (matchedDbKey) {
+                return { ok: true, apiKey: matchedDbKey, keyLabel: matchedDbKey.name };
+            }
+            if (envRequired && timingSafeEqualStr(got, envRequired)) {
+                return { ok: true, apiKey: null, keyLabel: 'GLOBAL_GATEWAY_KEY' };
+            }
+        }
+        const strictRequired = Boolean(envRequired) ||
+            settings.requireApiKey ||
+            (Boolean(getAdminPassword()) && process.env.ALLOW_PUBLIC_GATEWAY !== 'true');
+        const authErrProto = String(req.url || '').includes('/v1/messages') ? 'anthropic' : 'openai';
+        if (strictRequired) {
+            recordGatewayAuthFail(req);
+            reply.code(401).send(formatProtocolError(authErrProto, '全局网关 API Key 无效或未提供，请在「系统设置 → 全局 API Keys」中创建/复制密钥', 'authentication_error'));
+            return { ok: false, apiKey: null, keyLabel: null };
+        }
+        return { ok: true, apiKey: null, keyLabel: null };
+    };
+    const enforceChannelKey = (channelId, req, reply) => {
+        const blockedSec = checkGatewayAuthRateLimit(req);
+        if (blockedSec > 0) {
+            const authErrProto = String(req.url || '').includes('/v1/messages') ? 'anthropic' : 'openai';
+            reply.header('Retry-After', String(blockedSec)).code(429).send(formatProtocolError(authErrProto, 'API Key 鉴权失败次数过多，请稍后再试', 'rate_limit_error'));
+            return { ok: false, apiKey: null, keyLabel: null };
+        }
+        const got = extractGatewayKey(req);
+        if (got) {
+            const matchedDbKey = deps.apiKeyRepo.findMatchingEnabledKey(got);
+            if (matchedDbKey)
+                return { ok: true, apiKey: matchedDbKey, keyLabel: matchedDbKey.name };
+        }
+        const envRequired = (process.env.GLOBAL_GATEWAY_KEY || '').trim();
+        const requireAuth = Boolean(envRequired) ||
+            process.env.REQUIRE_CHANNEL_API_KEY === 'true' ||
+            deps.globalSettingsRepo.get().requireApiKey ||
+            (Boolean(getAdminPassword()) && process.env.ALLOW_PUBLIC_GATEWAY !== 'true');
+        if (!requireAuth)
+            return { ok: true, apiKey: null, keyLabel: null };
+        if (envRequired && got && timingSafeEqualStr(got, envRequired)) {
+            return { ok: true, apiKey: null, keyLabel: 'GLOBAL_GATEWAY_KEY' };
+        }
+        const cfg = deps.configRepo.getOrCreate(channelId);
+        if (!got || !timingSafeEqualStr(got, cfg.apiKey)) {
+            recordGatewayAuthFail(req);
+            const authErrProto = String(req.url || '').includes('/v1/messages') ? 'anthropic' : 'openai';
+            reply.code(401).send(formatProtocolError(authErrProto, 'API Key 无效', 'authentication_error'));
+            return { ok: false, apiKey: null, keyLabel: null };
+        }
+        return { ok: true, apiKey: null, keyLabel: `channel:${channelId}` };
+    };
+    const hasEnabledCustomApiMatch = (modelName) => {
+        const reg = deps.modelRepo.findAnyByModelOrAlias('custom-api', modelName);
+        if (reg && !reg.enabled)
+            return false;
+        return deps.accountRepo
+            .listByChannel('custom-api')
+            .some((a) => a.enabled && Boolean(matchCustomApiAccountModel(a, modelName)));
+    };
+    const buildFallbackTargetsForModel = (requestedModel) => {
+        const targets = [];
+        let prio = 1;
+        for (const cid of CHANNEL_IDS) {
+            const m = deps.modelRepo.findAnyByModelOrAlias(cid, requestedModel);
+            if (m && m.enabled) {
+                targets.push({ channelId: cid, upstreamModel: m.upstreamId, priority: prio++, enabled: true });
+            }
+        }
+        if (!targets.some((t) => t.channelId === 'custom-api') && hasEnabledCustomApiMatch(requestedModel)) {
+            targets.push({ channelId: 'custom-api', upstreamModel: requestedModel, priority: prio++, enabled: true });
+        }
+        return targets;
+    };
+    async function dispatchRequest(params) {
+        const { req, reply, routeSource, forcedChannelId, pinnedAccountId, ignoreModelGate, isTest, protocol, auth, } = params;
+        const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
+        const requestedModel = String(rawBody.model || '').trim();
+        if (!requestedModel) {
+            reply.code(400).send(formatProtocolError(protocol, '请求体缺少 model 字段', 'invalid_request_error'));
+            return;
+        }
+        const isImageReq = protocol === 'images' || protocol === 'images-edits';
+        const isResponsesCompactionV2 = protocol === 'responses' && hasResponsesCompactionTrigger(rawBody);
+        const canonicalBody = isImageReq
+            ? rawBody
+            : normalizeInboundToCanonicalChat(protocol, rawBody);
+        // Optional virtual thinking suffix fallback (e.g. model:off / model:low / model:high / model:max)
+        // Only activates when the exact model string is NOT registered verbatim in routes or channel models.
+        let lookupModel = requestedModel;
+        let suffixReasoningEffort = '';
+        if (!isImageReq) {
+            const parsedSuffix = parseThinkingSuffix(requestedModel);
+            if (parsedSuffix) {
+                const exactExists = forcedChannelId
+                    ? Boolean(deps.modelRepo.findAnyByModelOrAlias(forcedChannelId, requestedModel))
+                    : Boolean(deps.routerRepo.findByModelOrAlias(requestedModel)) ||
+                        CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, requestedModel)));
+                if (!exactExists) {
+                    const baseExists = forcedChannelId
+                        ? Boolean(deps.modelRepo.findAnyByModelOrAlias(forcedChannelId, parsedSuffix.baseModel)) ||
+                            (forcedChannelId === 'custom-api' && hasEnabledCustomApiMatch(parsedSuffix.baseModel))
+                        : Boolean(deps.routerRepo.findByModelOrAlias(parsedSuffix.baseModel)) ||
+                            CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, parsedSuffix.baseModel))) ||
+                            hasEnabledCustomApiMatch(parsedSuffix.baseModel);
+                    if (baseExists) {
+                        lookupModel = parsedSuffix.baseModel;
+                        suffixReasoningEffort = parsedSuffix.effort;
+                    }
+                }
+            }
+        }
+        // Enforce API Key model allowlist scope (supports wildcard globs like deepseek-*)
+        const apiKey = auth?.apiKey ?? null;
+        if (apiKey && !matchesAllowedModelList(apiKey.allowedModels, requestedModel, suffixReasoningEffort ? lookupModel : undefined)) {
+            reply
+                .code(403)
+                .send(formatProtocolError(protocol, `当前 API Key (${apiKey.name}) 未授权调用模型 "${requestedModel}"`, 'permission_error'));
+            return;
+        }
+        const allowedChannels = apiKey && apiKey.allowedChannels.length > 0 ? new Set(apiKey.allowedChannels) : undefined;
+        if (forcedChannelId && allowedChannels && !allowedChannels.has(forcedChannelId)) {
+            reply
+                .code(403)
+                .send(formatProtocolError(protocol, `当前 API Key (${apiKey?.name}) 未授权访问专区 "${forcedChannelId}"`, 'permission_error'));
+            return;
+        }
+        if (apiKey) {
+            const rl = deps.apiKeyRepo.checkAndConsumeRateLimit(apiKey, Date.now(), true);
+            if (!rl.ok) {
+                if (rl.retryAfterSec) {
+                    reply.header('Retry-After', String(rl.retryAfterSec));
+                }
+                reply
+                    .code(rl.status || 429)
+                    .send(formatProtocolError(protocol, rl.message, rl.type || 'rate_limit_error'));
+                return;
+            }
+        }
+        let forcedUpstreamModel = lookupModel;
+        if (forcedChannelId) {
+            const anyMatch = deps.modelRepo.findAnyByModelOrAlias(forcedChannelId, lookupModel);
+            if (anyMatch && !anyMatch.enabled && !ignoreModelGate) {
+                reply
+                    .code(404)
+                    .send(formatProtocolError(protocol, `模型 "${requestedModel}" 在专区 [${forcedChannelId}] 中已被禁用`, 'not_found_error'));
+                return;
+            }
+            if (anyMatch)
+                forcedUpstreamModel = anyMatch.upstreamId;
+        }
+        const globalSettings = deps.globalSettingsRepo.get();
+        const idleStallMs = Math.max(5000, Number(globalSettings.streamIdleStallMs ?? STREAM_IDLE_STALL_MS));
+        const requestTimeoutMs = Math.max(5000, Number(globalSettings.requestTimeoutMs ?? 60_000));
+        const streamHeaderTimeoutMs = Math.max(5000, Number(globalSettings.streamHeaderTimeoutMs ?? 60_000));
+        const retryOn429 = globalSettings.retryOn429 !== false;
+        const retryOn5xx = globalSettings.retryOn5xx !== false;
+        const retryDelayMs = Math.max(0, Math.min(10_000, Number(globalSettings.retryDelayMs ?? 0)));
+        const forcedCfg = forcedChannelId ? deps.configRepo.getOrCreate(forcedChannelId) : null;
+        const matchedRoute = !forcedChannelId ? deps.routerRepo.findByModelOrAlias(lookupModel) : null;
+        const rawMaxRetries = pinnedAccountId
+            ? 0
+            : (forcedCfg?.maxRetries != null
+                ? forcedCfg.maxRetries
+                : matchedRoute?.maxRetries != null
+                    ? matchedRoute.maxRetries
+                    : globalSettings.maxRetries);
+        const configuredRetries = Math.max(0, Math.min(15, Number(rawMaxRetries ?? 3)));
+        const clientWantsStream = isImageReq ? false : Boolean(rawBody.stream);
+        const streamKeepaliveSec = Math.max(0, Math.min(120, Number(globalSettings.streamKeepaliveSec ?? 15)));
+        const cacheEligible = !isResponsesCompactionV2 && Boolean(deps.responseCache?.isCacheable({
+            protocol,
+            isImageReq,
+            isTest,
+            clientWantsStream,
+            rawBody,
+            headers: req.headers,
+            settings: globalSettings,
+        }));
+        const cacheKey = cacheEligible
+            ? deps.responseCache.buildKey({
+                protocol,
+                model: lookupModel,
+                upstreamHint: forcedChannelId ? `${forcedChannelId}:${forcedUpstreamModel}` : (matchedRoute?.unifiedModel || 'auto'),
+                allowedChannelsKey: allowedChannels ? Array.from(allowedChannels).sort().join(',') : '*',
+                body: canonicalBody,
+            })
+            : null;
+        if (cacheKey) {
+            const cachedHit = deps.responseCache.get(cacheKey);
+            if (cachedHit) {
+                const hitPayload = cachedHit.payload && typeof cachedHit.payload === 'object' && !Array.isArray(cachedHit.payload)
+                    ? { ...cachedHit.payload, model: requestedModel }
+                    : cachedHit.payload;
+                safeRecordRequest({
+                    channelId: cachedHit.channelId || forcedChannelId || 'custom-api',
+                    accountId: 'gateway-cache',
+                    proxyId: null,
+                    proxyLabel: 'response-cache',
+                    model: requestedModel,
+                    upstreamModel: cachedHit.upstreamModel || lookupModel,
+                    routeSource,
+                    statusCode: 200,
+                    inputTokens: Number(cachedHit.usage?.input || 0),
+                    outputTokens: Number(cachedHit.usage?.output || 0),
+                    cachedTokens: Number(cachedHit.usage?.input || 0),
+                    latencyMs: 1,
+                    ttftMs: 1,
+                    outputTps: null,
+                    apiKeyId: apiKey?.id ?? null,
+                    apiKeyName: auth?.keyLabel ?? null,
+                    isTest: false,
+                    stickyHit: true,
+                    attemptsCount: 1,
+                    creditMultiplier: 0,
+                    creditsCost: 0,
+                    trace: [{ attempt: 1, channelId: cachedHit.channelId || 'cache', accountId: 'gateway-cache', accountName: '响应缓存命中', proxyLabel: 'cache', statusCode: 200, latencyMs: 1, stickyHit: true }],
+                    disguiseReport: `[Gateway Response Cache HIT · TTL ${globalSettings.responseCacheTtlSec}s]`,
+                    errorMsg: null,
+                    debugReqJson: null,
+                    debugResJson: null,
+                }, apiKey);
+                reply
+                    .code(200)
+                    .header('X-CPH-Cache', 'HIT')
+                    .header('X-CPH-Channel', cachedHit.channelId || forcedChannelId || 'cache')
+                    .header('X-CPH-Account', encodeURIComponent('response-cache'))
+                    .header('X-CPH-Upstream-Model', encodeURIComponent(cachedHit.upstreamModel || lookupModel))
+                    .header('Access-Control-Expose-Headers', 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache')
+                    .send(hitPayload);
+                return;
+            }
+        }
+        const sessionKey = extractSessionKey(req, rawBody);
+        const excludedAccountIds = new Set();
+        const refreshedAccountIds = new Set();
+        const attemptsTrace = [];
+        const enabledCustomAccounts = (!forcedChannelId || forcedChannelId === 'custom-api')
+            ? deps.accountRepo.listByChannel('custom-api').filter((a) => a.enabled)
+            : [];
+        const enabledCustomCount = enabledCustomAccounts.length;
+        const totalCustomKeys = enabledCustomAccounts.reduce((sum, a) => sum + Math.max(1, getCustomApiKeyCount(a)), 0);
+        const explicitRetryOverride = forcedCfg?.maxRetries != null || matchedRoute?.maxRetries != null;
+        const minCustomPool = !explicitRetryOverride && configuredRetries >= 3 && (enabledCustomCount > 1 || totalCustomKeys > 1)
+            ? Math.min(12, Math.max(enabledCustomCount, totalCustomKeys))
+            : 0;
+        const maxAttempts = pinnedAccountId ? 1 : (configuredRetries === 0 ? 1 : Math.min(20, Math.max(1 + configuredRetries, minCustomPool)));
+        const hasCustomApiFailoverCandidate = (failedLease, statusCode, errSnippet = '') => {
+            if (failedLease?.channelId !== 'custom-api')
+                return false;
+            const isModelOrEndpointErr = statusCode === 404 || (statusCode === 400 && /model|unsupported|not.?found|does not exist|unknown/i.test(String(errSnippet)));
+            if (!isModelOrEndpointErr)
+                return false;
+            const otherCustomExists = deps.accountRepo
+                .listByChannel('custom-api')
+                .some((a) => a.enabled && a.id !== failedLease.account.id && !excludedAccountIds.has(a.id) && Boolean(matchCustomApiAccountModel(a, failedLease.upstreamModel)));
+            if (otherCustomExists)
+                return true;
+            if (!forcedChannelId && matchedRoute?.targets?.some((t) => t.enabled && (t.channelId !== 'custom-api' || (t.accountId && t.accountId !== failedLease.account.id))))
+                return true;
+            return false;
+        };
+        const shouldRetryError = (statusCode, errKind, attempt, failedLease, errSnippet = '') => {
+            if (attempt + 1 >= maxAttempts)
+                return false;
+            if (hasCustomApiFailoverCandidate(failedLease, statusCode, errSnippet))
+                return true;
+            if (errKind === 'fatal' || ((statusCode === 400 || statusCode === 404 || statusCode === 413 || statusCode === 414 || statusCode === 422) && errKind !== 'quota_limited'))
+                return false;
+            if (statusCode === 429 || errKind === 'quota_limited')
+                return retryOn429;
+            if (statusCode >= 500 || statusCode === 408 || errKind === 'upstream_error')
+                return retryOn5xx;
+            return true;
+        };
+        const waitBeforeRetry = async () => {
+            if (retryDelayMs > 0 && !isClientGone()) {
+                await new Promise((r) => setTimeout(r, retryDelayMs));
+            }
+        };
+        const resolveCreditMultiplier = (l) => {
+            const mRec = deps.modelRepo.findAnyByModelOrAlias(l.channelId, l.upstreamModel) ||
+                deps.modelRepo.findAnyByModelOrAlias(l.channelId, requestedModel);
+            return parseCreditMultiplier(mRec?.capabilities?.credits);
+        };
+        const isClientGone = () => reply.raw.destroyed ||
+            reply.raw.writableEnded ||
+            Boolean(reply.raw.socket?.destroyed) ||
+            req.raw.aborted ||
+            (!req.raw.complete && req.raw.destroyed);
+        let lastErrorStatus = 502;
+        let lastErrorBody = formatProtocolError(protocol, '无可用上游账号');
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            if (isClientGone())
+                return;
+            const queueAbort = new AbortController();
+            const onQueueClientAbort = () => queueAbort.abort();
+            req.raw.once('aborted', onQueueClientAbort);
+            reply.raw.once('close', onQueueClientAbort);
+            let lease;
+            try {
+                if (forcedChannelId && pinnedAccountId) {
+                    lease = deps.router.acquirePinnedLease(forcedChannelId, forcedUpstreamModel, pinnedAccountId);
+                }
+                else if (forcedChannelId) {
+                    const cfg = forcedCfg || deps.configRepo.getOrCreate(forcedChannelId);
+                    lease = await deps.router.acquireChannelLease(forcedChannelId, forcedUpstreamModel, {
+                        strategy: cfg.loadBalanceStrategy,
+                        stickyTtlSec: globalSettings.stickyEnabled === false ? 0 : Number(cfg.sessionAffinityTtlSec ?? globalSettings.defaultStickyTtlSec),
+                        queueTimeoutMs: globalSettings.defaultQueueTimeoutMs,
+                        sessionKey,
+                        apiKeyId: apiKey?.id ?? null,
+                        messages: Array.isArray(canonicalBody.messages) ? canonicalBody.messages : undefined,
+                        system: rawBody.system,
+                        excludeAccountIds: excludedAccountIds,
+                        queueTimeoutMsOverride: attempt > 0 ? 0 : undefined,
+                        signal: queueAbort.signal,
+                    });
+                }
+                else {
+                    const fallbackTargets = buildFallbackTargetsForModel(lookupModel);
+                    lease = await deps.router.acquireRouteLease(lookupModel, {
+                        sessionKey,
+                        apiKeyId: apiKey?.id ?? null,
+                        messages: Array.isArray(canonicalBody.messages) ? canonicalBody.messages : undefined,
+                        system: rawBody.system,
+                        excludeAccountIds: excludedAccountIds,
+                        allowedChannels,
+                        fallbackTargets,
+                        fallbackDefaults: {
+                            strategy: globalSettings.defaultStrategy,
+                            stickyTtlSec: globalSettings.stickyEnabled === false ? 0 : globalSettings.defaultStickyTtlSec,
+                            queueTimeoutMs: globalSettings.defaultQueueTimeoutMs,
+                        },
+                        queueTimeoutMsOverride: attempt > 0 ? 0 : undefined,
+                        signal: queueAbort.signal,
+                    });
+                }
+            }
+            catch (err) {
+                if (err instanceof NoAvailableAccountError) {
+                    if (err.statusCode === 499 || isClientGone())
+                        return;
+                    const replyStatus = attempt > 0 ? lastErrorStatus : err.statusCode;
+                    const errType = replyStatus === 404
+                        ? 'not_found_error'
+                        : replyStatus === 403
+                            ? 'permission_error'
+                            : 'rate_limit_or_unavailable';
+                    const replyBody = attempt > 0
+                        ? lastErrorBody
+                        : formatProtocolError(protocol, err.message, errType);
+                    if (attempt === 0 && (replyStatus === 429 || replyStatus === 503)) {
+                        const targetChannelId = forcedChannelId || err.primaryChannelId || 'global';
+                        const targetUpstream = forcedChannelId ? forcedUpstreamModel : (err.primaryUpstreamModel || lookupModel);
+                        const inboundSnapshot = buildRedactedInboundSnapshot(req, rawBody, protocol);
+                        const captureMode = globalSettings.debugCaptureMode ?? 'all';
+                        const captureErr = captureMode === 'all' || captureMode === 'errors-only';
+                        safeRecordRequest({
+                            channelId: targetChannelId,
+                            accountId: 'router-blocked',
+                            proxyId: null,
+                            proxyLabel: 'gateway',
+                            model: requestedModel,
+                            upstreamModel: targetUpstream,
+                            routeSource,
+                            statusCode: replyStatus,
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cachedTokens: 0,
+                            latencyMs: 0,
+                            ttftMs: null,
+                            outputTps: null,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            trace: null,
+                            disguiseReport: `[Router Rejected HTTP ${replyStatus}]`,
+                            errorMsg: err.message.slice(0, 300),
+                            debugReqJson: captureErr ? buildRedactedDebugReq(null, inboundSnapshot) : null,
+                            debugResJson: captureErr ? buildRedactedDebugRes(replyStatus, replyBody) : null,
+                        }, apiKey);
+                        if (err.retryAfterSec && replyStatus === 429) {
+                            reply.header('Retry-After', String(err.retryAfterSec));
+                        }
+                    }
+                    reply.code(replyStatus).send(replyBody);
+                    return;
+                }
+                throw err;
+            }
+            finally {
+                req.raw.off('aborted', onQueueClientAbort);
+                reply.raw.off('close', onQueueClientAbort);
+            }
+            const pod = deps.registry[lease.channelId];
+            const proxy = lease.account.proxyMode === 'bound' && lease.account.proxyId
+                ? deps.proxyRepo.getById(lease.account.proxyId)
+                : null;
+            const proxyLabel = proxy
+                ? `${proxy.label} (${proxy.protocol})`
+                : lease.account.proxyMode === 'bound'
+                    ? 'missing-proxy'
+                    : 'direct';
+            const startMs = Date.now();
+            let leaseTransferredToStream = false;
+            let releaseOutcome;
+            const abortController = new AbortController();
+            let clientDisconnected = false;
+            let adminAborted = false;
+            let idleStalled = false;
+            const onClientAborted = () => {
+                clientDisconnected = true;
+                abortController.abort();
+            };
+            const onReplyCloseEarly = () => {
+                if (!reply.raw.writableEnded) {
+                    clientDisconnected = true;
+                    abortController.abort();
+                }
+            };
+            req.raw.once('aborted', onClientAborted);
+            reply.raw.once('close', onReplyCloseEarly);
+            const detachPreStreamListeners = () => {
+                req.raw.off('aborted', onClientAborted);
+                reply.raw.off('close', onReplyCloseEarly);
+            };
+            const inFlightId = deps.router.registerInFlightRequest({
+                leaseId: lease.leaseId,
+                channelId: lease.channelId,
+                accountId: lease.account.id,
+                accountName: lease.account.name,
+                proxyLabel,
+                model: requestedModel,
+                upstreamModel: lease.upstreamModel,
+                routeSource,
+                protocol,
+                startedAt: startMs,
+                abort: () => {
+                    adminAborted = true;
+                    abortController.abort();
+                },
+            });
+            const captureMode = globalSettings.debugCaptureMode ?? 'all';
+            const shouldCaptureDebug = (isErr) => captureMode === 'all' || (captureMode === 'errors-only' && isErr);
+            const inboundSnapshot = buildRedactedInboundSnapshot(req, rawBody, protocol);
+            const sanitized = !isImageReq && deps.promptSanitizer
+                ? deps.promptSanitizer.sanitizeChatBody(canonicalBody, lease.channelId)
+                : { body: canonicalBody, hitCount: 0 };
+            const buildPrepared = (degradedMode) => {
+                const passthroughHeaders = {};
+                for (const hk of [
+                    'anthropic-beta',
+                    'x-codex-beta-features',
+                    'x-autoclaw-session-id',
+                    'x-autoclaw-agent-id',
+                    'x-autoclaw-zcode-invocation-id',
+                ]) {
+                    const val = req.headers[hk];
+                    if (typeof val === 'string' && val.trim())
+                        passthroughHeaders[hk] = val.trim();
+                }
+                const modelRec = deps.modelRepo.findAnyByModelOrAlias(lease.channelId, lookupModel) ||
+                    deps.modelRepo.findAnyByModelOrAlias(lease.channelId, lease.upstreamModel);
+                let outboundBody = sanitized.body;
+                const configuredEffort = typeof modelRec?.capabilities?.reasoningEffort === 'string'
+                    ? modelRec.capabilities.reasoningEffort.trim().toLowerCase()
+                    : '';
+                const rawPolicy = typeof modelRec?.capabilities?.reasoningPolicy === 'string'
+                    ? modelRec.capabilities.reasoningPolicy.trim().toLowerCase()
+                    : 'default';
+                const reasoningPolicy = rawPolicy === 'override' || rawPolicy === 'passthrough' ? rawPolicy : 'default';
+                const clientReasoningDesc = describeClientReasoning(outboundBody);
+                const clientSpecifiedReasoning = Boolean(clientReasoningDesc);
+                let effectiveReasoning = isImageReq ? '' : 'upstream-default';
+                if (!isImageReq) {
+                    if (suffixReasoningEffort) {
+                        const nextBody = { ...outboundBody, reasoning_effort: suffixReasoningEffort };
+                        delete nextBody.reasoning;
+                        delete nextBody.thinking;
+                        outboundBody = nextBody;
+                        effectiveReasoning = `suffix:${suffixReasoningEffort}`;
+                    }
+                    else if (reasoningPolicy === 'passthrough') {
+                        effectiveReasoning = clientSpecifiedReasoning ? `client:${clientReasoningDesc}` : 'passthrough';
+                    }
+                    else if (reasoningPolicy === 'override' && configuredEffort) {
+                        const nextBody = { ...outboundBody, reasoning_effort: configuredEffort };
+                        delete nextBody.reasoning;
+                        delete nextBody.thinking;
+                        outboundBody = nextBody;
+                        effectiveReasoning = `override:${configuredEffort}`;
+                    }
+                    else if (configuredEffort && !clientSpecifiedReasoning) {
+                        outboundBody = { ...outboundBody, reasoning_effort: configuredEffort };
+                        effectiveReasoning = `default:${configuredEffort}`;
+                    }
+                    else if (clientSpecifiedReasoning) {
+                        effectiveReasoning = `client:${clientReasoningDesc}`;
+                    }
+                }
+                const p = pod.prepareChatRequest(lease.account, {
+                    model: requestedModel,
+                    upstreamModel: lease.upstreamModel,
+                    body: outboundBody,
+                    stream: clientWantsStream,
+                    protocol,
+                    degraded: degradedMode,
+                    clientHeaders: Object.keys(passthroughHeaders).length > 0 ? passthroughHeaders : undefined,
+                });
+                p.effectiveReasoning = effectiveReasoning;
+                if (effectiveReasoning && effectiveReasoning !== 'upstream-default') {
+                    p.disguiseReport = `${p.disguiseReport} [思考:${effectiveReasoning}]`;
+                }
+                if (sanitized.hitCount > 0) {
+                    p.disguiseReport = `${p.disguiseReport} [脱敏命中 ${sanitized.hitCount} 处]`;
+                }
+                if (isResponsesCompactionV2) {
+                    p.disguiseReport = `${p.disguiseReport} [Remote Compaction v2]`;
+                }
+                return p;
+            };
+            const tryRefreshToken = async () => {
+                if (!pod.refreshCredentials || refreshedAccountIds.has(lease.account.id))
+                    return false;
+                refreshedAccountIds.add(lease.account.id);
+                const failedToken = String(lease.account.credentials.accessToken ||
+                    lease.account.credentials.access_token ||
+                    lease.account.credentials.jwt ||
+                    '');
+                try {
+                    const ok = await deps.refreshMutex.runExclusive(lease.account.id, async () => {
+                        const latest = deps.accountRepo.getById(lease.channelId, lease.account.id);
+                        const latestToken = latest
+                            ? String(latest.credentials.accessToken ||
+                                latest.credentials.access_token ||
+                                latest.credentials.jwt ||
+                                '')
+                            : '';
+                        if (latest && latestToken && latestToken !== failedToken) {
+                            return true;
+                        }
+                        const refreshed = await pod.refreshCredentials(latest ?? lease.account);
+                        if (refreshed) {
+                            deps.accountRepo.update(lease.channelId, lease.account.id, {
+                                credentials: refreshed.credentials,
+                                cooldownUntil: null,
+                                lastError: null,
+                            });
+                            deps.cooldownRepo?.clearAccountCooldowns?.(lease.account.id);
+                            return true;
+                        }
+                        return false;
+                    });
+                    if (ok) {
+                        // Always sync THIS caller's lease credentials from DB so concurrent single-flight waiters never retry with stale tokens
+                        const freshAcc = deps.accountRepo.getById(lease.channelId, lease.account.id);
+                        if (freshAcc) {
+                            lease.account.credentials = freshAcc.credentials;
+                        }
+                    }
+                    return ok;
+                }
+                catch {
+                    return false;
+                }
+            };
+            const exposeHeaders = (r, attemptsCount, effectiveReasoning = '') => {
+                let base = r
+                    .header('X-CPH-Channel', lease.channelId)
+                    .header('X-CPH-Account', encodeURIComponent(lease.account.name))
+                    .header('X-CPH-Proxy', encodeURIComponent(proxyLabel))
+                    .header('X-CPH-Upstream-Model', encodeURIComponent(lease.upstreamModel))
+                    .header('X-CPH-Sticky', lease.stickyHit ? 'hit' : 'miss')
+                    .header('X-CPH-Attempts', String(attemptsCount))
+                    .header('Access-Control-Expose-Headers', 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache');
+                if (cacheKey) {
+                    base = base.header('X-CPH-Cache', 'MISS');
+                }
+                return effectiveReasoning ? base.header('X-CPH-Reasoning', encodeURIComponent(effectiveReasoning)) : base;
+            };
+            let currentPrepared = null;
+            let degradedAttempted = false;
+            try {
+                let prepared = buildPrepared(false);
+                currentPrepared = prepared;
+                const effReqTimeoutMs = prepared.timeoutMsOverride || requestTimeoutMs;
+                const upstreamProto = prepared.upstreamProtocol ?? 'openai-chat';
+                // ── Path A: ModelScope Official Async Image Generation / Edit ──────────
+                if (isImageReq && (lease.channelId === 'modelscope-cn' || lease.channelId === 'modelscope-intl')) {
+                    const base = prepared.url.replace(/\/images\/(generations|edits)$/, '');
+                    const ep = protocol === 'images-edits' ? '/images/edits' : '/images/generations';
+                    const imgRes = await executeModelScopeAsyncImage({
+                        transport: deps.transport,
+                        account: lease.account,
+                        baseUrl: base,
+                        endpointPath: ep,
+                        headers: prepared.headers,
+                        body: prepared.body,
+                        signal: abortController.signal,
+                    });
+                    const latencyMs = Date.now() - startMs;
+                    attemptsTrace.push({
+                        attempt: attempt + 1,
+                        channelId: lease.channelId,
+                        accountId: lease.account.id,
+                        accountName: lease.account.name,
+                        proxyLabel,
+                        statusCode: imgRes.status,
+                        latencyMs,
+                        error: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
+                        stickyHit: lease.stickyHit,
+                    });
+                    safeRecordRequest({
+                        channelId: lease.channelId,
+                        accountId: lease.account.id,
+                        proxyId: lease.account.proxyId,
+                        proxyLabel,
+                        model: requestedModel,
+                        upstreamModel: lease.upstreamModel,
+                        routeSource,
+                        statusCode: imgRes.status,
+                        inputTokens: 0,
+                        outputTokens: 0,
+                        cachedTokens: 0,
+                        latencyMs,
+                        ttftMs: latencyMs,
+                        apiKeyId: apiKey?.id ?? null,
+                        apiKeyName: auth?.keyLabel ?? null,
+                        isTest,
+                        trace: [...attemptsTrace],
+                        disguiseReport: `${prepared.disguiseReport} [Async Image Poll]`,
+                        errorMsg: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
+                        outputTps: null,
+                        debugReqJson: shouldCaptureDebug(imgRes.status >= 400) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                        debugResJson: shouldCaptureDebug(imgRes.status >= 400) ? buildRedactedDebugRes(imgRes.status, imgRes.data) : null,
+                    }, apiKey);
+                    if (imgRes.status >= 200 && imgRes.status < 300) {
+                        if (lease.account.lastError) {
+                            try {
+                                deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null });
+                            }
+                            catch {
+                                // ignore db write error
+                            }
+                        }
+                        exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
+                        return;
+                    }
+                    // Non-uncertain submit error (e.g. 429/401) can rotate; 400 returns immediately
+                    if (imgRes.status >= 400 && imgRes.status < 500 && imgRes.status !== 401 && imgRes.status !== 403 && imgRes.status !== 429) {
+                        releaseOutcome = { cancelled: true };
+                        exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
+                        return;
+                    }
+                    excludedAccountIds.add(lease.account.id);
+                    lastErrorStatus = imgRes.status;
+                    lastErrorBody = imgRes.data;
+                    releaseOutcome = isTest
+                        ? { cancelled: true }
+                        : {
+                            failed: true,
+                            is429: imgRes.status === 429,
+                            rateLimited: imgRes.status === 429,
+                            cooldownMs: resolveUpstreamCooldownMs(pod, imgRes.status, imgRes.data, imgRes.headers, imgRes.status === 429 ? 'quota_limited' : 'upstream_error', globalSettings),
+                            breakSticky: true,
+                        };
+                    if (!shouldRetryError(imgRes.status, imgRes.status === 429 ? 'quota_limited' : 'upstream_error', attempt))
+                        break;
+                    await waitBeforeRetry();
+                    continue;
+                }
+                // ── Path B: Unified Streaming / Translated / Stream-Aggregated Pipeline ─
+                const needsCrossProtocolTranslation = !isImageReq &&
+                    ((protocol === 'anthropic' && upstreamProto !== 'anthropic-messages') ||
+                        (protocol === 'openai' && upstreamProto !== 'openai-chat') ||
+                        protocol === 'responses');
+                const useStreamPipeline = !isImageReq &&
+                    (clientWantsStream || Boolean(prepared.forceUpstreamStream) || needsCrossProtocolTranslation);
+                if (useStreamPipeline) {
+                    // Ensure upstream body requests stream:true, accepts SSE, and requests usage on OpenAI Chat streams
+                    const streamPrepared = (p) => {
+                        const proto = p.upstreamProtocol ?? 'openai-chat';
+                        const nextBody = { ...p.body, stream: true };
+                        if (proto === 'openai-chat' && !nextBody.stream_options) {
+                            nextBody.stream_options = { include_usage: true };
+                        }
+                        return {
+                            ...p,
+                            headers: { ...p.headers, Accept: 'text/event-stream' },
+                            body: nextBody,
+                        };
+                    };
+                    prepared = streamPrepared(prepared);
+                    currentPrepared = prepared;
+                    let upstreamRes = await deps.transport.requestStream(lease.account, {
+                        method: prepared.method,
+                        url: prepared.url,
+                        headers: prepared.headers,
+                        body: prepared.body,
+                        headerTimeoutMs: streamHeaderTimeoutMs,
+                        signal: abortController.signal,
+                    });
+                    if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
+                        const parseStreamErr = (raw) => {
+                            try {
+                                return JSON.parse(raw || '{}');
+                            }
+                            catch {
+                                return raw || '';
+                            }
+                        };
+                        let parsedErr = parseStreamErr(upstreamRes.rawErrorText);
+                        let errKind = pod.classifyUpstreamError(upstreamRes.status, parsedErr);
+                        if (errKind === 'content_blocked') {
+                            prepared = streamPrepared(buildPrepared(true));
+                            upstreamRes = await deps.transport.requestStream(lease.account, {
+                                method: prepared.method,
+                                url: prepared.url,
+                                headers: prepared.headers,
+                                body: prepared.body,
+                                headerTimeoutMs: streamHeaderTimeoutMs,
+                                signal: abortController.signal,
+                            });
+                        }
+                        else if (errKind === 'token_expired' && (await tryRefreshToken())) {
+                            prepared = streamPrepared(buildPrepared(false));
+                            upstreamRes = await deps.transport.requestStream(lease.account, {
+                                method: prepared.method,
+                                url: prepared.url,
+                                headers: prepared.headers,
+                                body: prepared.body,
+                                headerTimeoutMs: streamHeaderTimeoutMs,
+                                signal: abortController.signal,
+                            });
+                        }
+                        if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
+                            parsedErr = parseStreamErr(upstreamRes.rawErrorText);
+                            errKind = pod.classifyUpstreamError(upstreamRes.status, parsedErr);
+                            const errSnippet = String(upstreamRes.rawErrorText || '').slice(0, 300);
+                            attemptsTrace.push({
+                                attempt: attempt + 1,
+                                channelId: lease.channelId,
+                                accountId: lease.account.id,
+                                accountName: lease.account.name,
+                                proxyLabel,
+                                statusCode: upstreamRes.status,
+                                latencyMs: Date.now() - startMs,
+                                error: errSnippet,
+                                stickyHit: lease.stickyHit,
+                            });
+                            safeRecordRequest({
+                                channelId: lease.channelId,
+                                accountId: lease.account.id,
+                                proxyId: lease.account.proxyId,
+                                proxyLabel,
+                                model: requestedModel,
+                                upstreamModel: lease.upstreamModel,
+                                routeSource,
+                                statusCode: upstreamRes.status,
+                                inputTokens: 0,
+                                outputTokens: 0,
+                                cachedTokens: 0,
+                                latencyMs: Date.now() - startMs,
+                                apiKeyId: apiKey?.id ?? null,
+                                apiKeyName: auth?.keyLabel ?? null,
+                                isTest,
+                                stickyHit: lease.stickyHit,
+                                attemptsCount: attemptsTrace.length,
+                                creditMultiplier: resolveCreditMultiplier(lease),
+                                trace: [...attemptsTrace],
+                                disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
+                                errorMsg: errSnippet,
+                                outputTps: null,
+                                debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                                debugResJson: shouldCaptureDebug(true)
+                                    ? buildRedactedDebugRes(upstreamRes.status, parsedErr, {
+                                        rawErrorText: String(upstreamRes.rawErrorText || '').slice(0, 16384),
+                                    })
+                                    : null,
+                            }, apiKey);
+                            // Fast-fail deterministic client 400/404/422 errors, unless custom-api has another endpoint/target for this model
+                            if (errKind === 'fatal' &&
+                                upstreamRes.status >= 400 &&
+                                upstreamRes.status < 500 &&
+                                upstreamRes.status !== 408 &&
+                                upstreamRes.status !== 429 &&
+                                !(attempt + 1 < maxAttempts && hasCustomApiFailoverCandidate(lease, upstreamRes.status, errSnippet))) {
+                                releaseOutcome = { cancelled: true };
+                                exposeHeaders(reply.code(upstreamRes.status), attemptsTrace.length, prepared.effectiveReasoning || '')
+                                    .send(typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet));
+                                return;
+                            }
+                            if (lease.channelId === 'custom-api' &&
+                                Number(prepared.totalKeys || 1) > 1 &&
+                                (errKind === 'quota_limited' || errKind === 'token_expired')) {
+                                markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, upstreamRes.status, parsedErr, upstreamRes.headers, errKind, globalSettings), errSnippet, upstreamRes.status);
+                                if (Number(prepared.healthyKeysRemaining || 0) > 0) {
+                                    lastErrorStatus = upstreamRes.status || 502;
+                                    lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
+                                    releaseOutcome = { cancelled: true, breakSticky: true };
+                                    if (!shouldRetryError(upstreamRes.status, errKind, attempt, lease, errSnippet))
+                                        break;
+                                    await waitBeforeRetry();
+                                    continue;
+                                }
+                            }
+                            excludedAccountIds.add(lease.account.id);
+                            lastErrorStatus = upstreamRes.status || 502;
+                            lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
+                            if (!isTest && errKind === 'token_expired') {
+                                try {
+                                    deps.accountRepo.update(lease.channelId, lease.account.id, {
+                                        lastError: `令牌失效/鉴权拒绝 (HTTP ${upstreamRes.status}): ${errSnippet.slice(0, 160)}`,
+                                    });
+                                }
+                                catch {
+                                    // ignore db write error
+                                }
+                            }
+                            releaseOutcome = isTest
+                                ? { cancelled: true }
+                                : {
+                                    rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
+                                    is429: upstreamRes.status === 429 || errKind === 'quota_limited',
+                                    failed: true,
+                                    cooldownMs: errKind === 'fatal' && upstreamRes.status === 404 ? 15_000 : resolveUpstreamCooldownMs(pod, upstreamRes.status, parsedErr, upstreamRes.headers, errKind, globalSettings),
+                                    reason: errSnippet.slice(0, 120),
+                                    breakSticky: true,
+                                };
+                            if (!shouldRetryError(upstreamRes.status, errKind, attempt, lease, errSnippet))
+                                break;
+                            await waitBeforeRetry();
+                            continue;
+                        }
+                    }
+                    // Parse upstream wire SSE into canonical events + Idle Stall Guard + First-Chunk Gate!
+                    // Also handle HTTP-200 in-stream auth/WAF errors before headers are committed!
+                    let gated;
+                    for (let streamInnerAttempt = 0; streamInnerAttempt < 2; streamInnerAttempt++) {
+                        const guardedChunks = withIdleStallGuard(upstreamRes.stream, idleStallMs, () => {
+                            idleStalled = true;
+                            abortController.abort();
+                        });
+                        const stripNewlineHeartbeats = lease.channelId === 'workbuddy-cn' ||
+                            lease.channelId === 'workbuddy-intl' ||
+                            lease.channelId === 'autoclaw-cn' ||
+                            lease.channelId === 'autoclaw-intl';
+                        const canonicalEvents = parseUpstreamStreamToCanonical(upstreamProto, guardedChunks, {
+                            filterLeadingNewlineHeartbeats: stripNewlineHeartbeats,
+                        });
+                        try {
+                            gated = await openGatedCanonicalStream(canonicalEvents);
+                            break;
+                        }
+                        catch (gateErr) {
+                            if (streamInnerAttempt === 0 && gateErr instanceof UpstreamStreamError) {
+                                const gateKind = pod.classifyUpstreamError(gateErr.statusCode, gateErr.rawPayload ?? gateErr.message);
+                                if (gateKind === 'content_blocked' && !degradedAttempted) {
+                                    degradedAttempted = true;
+                                    prepared = streamPrepared(buildPrepared(true));
+                                    currentPrepared = prepared;
+                                    upstreamRes = await deps.transport.requestStream(lease.account, {
+                                        method: prepared.method,
+                                        url: prepared.url,
+                                        headers: prepared.headers,
+                                        body: prepared.body,
+                                        headerTimeoutMs: streamHeaderTimeoutMs,
+                                        signal: abortController.signal,
+                                    });
+                                    if (upstreamRes.status >= 200 && upstreamRes.status < 300)
+                                        continue;
+                                    throw new UpstreamStreamError(String(upstreamRes.rawErrorText || `HTTP ${upstreamRes.status}`).slice(0, 300), upstreamRes.status || 502);
+                                }
+                                if (gateKind === 'token_expired' && (await tryRefreshToken())) {
+                                    prepared = streamPrepared(buildPrepared(false));
+                                    currentPrepared = prepared;
+                                    upstreamRes = await deps.transport.requestStream(lease.account, {
+                                        method: prepared.method,
+                                        url: prepared.url,
+                                        headers: prepared.headers,
+                                        body: prepared.body,
+                                        headerTimeoutMs: streamHeaderTimeoutMs,
+                                        signal: abortController.signal,
+                                    });
+                                    if (upstreamRes.status >= 200 && upstreamRes.status < 300)
+                                        continue;
+                                    throw new UpstreamStreamError(String(upstreamRes.rawErrorText || `HTTP ${upstreamRes.status}`).slice(0, 300), upstreamRes.status || 502);
+                                }
+                            }
+                            throw gateErr;
+                        }
+                    }
+                    const ttftMs = Date.now() - startMs;
+                    if (!clientWantsStream) {
+                        // Non-streaming client: aggregate canonical stream cleanly into OpenAI / Anthropic / Responses JSON
+                        const { payload, usage, reconstructed } = await aggregateCanonicalStreamToJson(protocol, gated.stream, requestedModel, { compactionMode: isResponsesCompactionV2 });
+                        const latencyMs = Date.now() - startMs;
+                        const outputTps = computeOutputTps(usage.output, latencyMs, ttftMs);
+                        attemptsTrace.push({
+                            attempt: attempt + 1,
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            accountName: lease.account.name,
+                            proxyLabel,
+                            statusCode: 200,
+                            latencyMs,
+                            stickyHit: lease.stickyHit,
+                        });
+                        safeRecordRequest({
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            proxyId: lease.account.proxyId,
+                            proxyLabel,
+                            model: requestedModel,
+                            upstreamModel: lease.upstreamModel,
+                            routeSource,
+                            statusCode: 200,
+                            inputTokens: usage.input,
+                            outputTokens: usage.output,
+                            cachedTokens: usage.cached,
+                            latencyMs,
+                            ttftMs,
+                            outputTps,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            stickyHit: lease.stickyHit,
+                            attemptsCount: attemptsTrace.length,
+                            creditMultiplier: resolveCreditMultiplier(lease),
+                            trace: [...attemptsTrace],
+                            disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
+                            errorMsg: null,
+                            debugReqJson: shouldCaptureDebug(false) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                            debugResJson: shouldCaptureDebug(false)
+                                ? buildRedactedDebugRes(200, payload, {
+                                    streamed: false,
+                                    ttftMs,
+                                    latencyMs,
+                                    outputTps,
+                                    reasoningPolicy: prepared.effectiveReasoning || 'upstream-default',
+                                    usage,
+                                    reconstructed,
+                                })
+                                : null,
+                        }, apiKey);
+                        if (lease.account.lastError) {
+                            try {
+                                deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null });
+                            }
+                            catch {
+                                // ignore db write error
+                            }
+                        }
+                        if (cacheKey && deps.responseCache) {
+                            deps.responseCache.set(cacheKey, {
+                                payload,
+                                channelId: lease.channelId,
+                                upstreamModel: lease.upstreamModel,
+                                usage,
+                            }, { ttlSec: globalSettings.responseCacheTtlSec, maxEntries: globalSettings.responseCacheMaxEntries });
+                        }
+                        exposeHeaders(reply.code(200), attemptsTrace.length, prepared.effectiveReasoning || '').send(payload);
+                        return;
+                    }
+                    // Streaming client: now that First-Chunk Gate passed, commit HTTP 200 SSE headers & stream translated frames
+                    leaseTransferredToStream = true;
+                    const usageState = { input: 0, output: 0, cached: 0 };
+                    const streamCapture = { text: '', reasoning: '', toolCalls: [], finishReason: '' };
+                    const formattedOut = formatCanonicalStreamForClient(protocol, gated.stream, requestedModel, (u) => {
+                        usageState.input = u.input;
+                        usageState.output = u.output;
+                        usageState.cached = u.cached;
+                    }, streamCapture, { compactionMode: isResponsesCompactionV2 });
+                    await pipeFormattedStreamToReply({
+                        stream: formattedOut,
+                        req,
+                        reply,
+                        abortController,
+                        detachPreStreamListeners,
+                        getAbortState: () => ({ clientDisconnected, adminAborted, idleStalled }),
+                        inFlightId,
+                        lease,
+                        proxyLabel,
+                        requestedModel,
+                        protocol,
+                        routeSource,
+                        disguiseReport: prepared.disguiseReport,
+                        effectiveReasoning: prepared.effectiveReasoning || '',
+                        preparedForDebug: prepared,
+                        inboundForDebug: inboundSnapshot,
+                        streamCapture,
+                        shouldCaptureDebug,
+                        startMs,
+                        ttftMs,
+                        usageState,
+                        apiKey,
+                        keyLabel: auth?.keyLabel ?? null,
+                        isTest: Boolean(isTest),
+                        priorAttempts: attemptsTrace,
+                        idleStallMs,
+                        keepaliveSec: streamKeepaliveSec,
+                        creditMultiplier: resolveCreditMultiplier(lease),
+                    });
+                    return;
+                }
+                // ── Path C: Direct Non-Streaming Same-Protocol JSON ──────────────────
+                const isPathCError = (r) => {
+                    if (r.status < 200 || r.status >= 300)
+                        return true;
+                    if (!r.data || typeof r.data !== 'object')
+                        return true;
+                    if (r.data.error)
+                        return true;
+                    const hasCompletion = Boolean(r.data.choices || r.data.content || r.data.output || r.data.data);
+                    if (!hasCompletion && r.data.code != null && Number(r.data.code) !== 0 && Number(r.data.code) !== 200)
+                        return true;
+                    return false;
+                };
+                let res = await deps.transport.requestJson(lease.account, {
+                    method: prepared.method,
+                    url: prepared.url,
+                    headers: prepared.headers,
+                    body: prepared.body,
+                    timeoutMs: effReqTimeoutMs,
+                    signal: abortController.signal,
+                });
+                if (isPathCError(res)) {
+                    const effectiveStatus = res.status >= 200 && res.status < 300 ? 502 : res.status;
+                    let errKind = pod.classifyUpstreamError(effectiveStatus, res.data ?? res.rawText);
+                    if (errKind === 'content_blocked') {
+                        prepared = buildPrepared(true);
+                        currentPrepared = prepared;
+                        res = await deps.transport.requestJson(lease.account, {
+                            method: prepared.method,
+                            url: prepared.url,
+                            headers: prepared.headers,
+                            body: prepared.body,
+                            timeoutMs: effReqTimeoutMs,
+                            signal: abortController.signal,
+                        });
+                    }
+                    else if (errKind === 'token_expired' && (await tryRefreshToken())) {
+                        prepared = buildPrepared(false);
+                        currentPrepared = prepared;
+                        res = await deps.transport.requestJson(lease.account, {
+                            method: prepared.method,
+                            url: prepared.url,
+                            headers: prepared.headers,
+                            body: prepared.body,
+                            timeoutMs: effReqTimeoutMs,
+                            signal: abortController.signal,
+                        });
+                    }
+                    if (isPathCError(res)) {
+                        const finalErrStatus = res.status >= 200 && res.status < 300 ? 502 : (res.status || 502);
+                        errKind = pod.classifyUpstreamError(finalErrStatus, res.data ?? res.rawText);
+                        const errSnippet = res.rawText.slice(0, 300);
+                        attemptsTrace.push({
+                            attempt: attempt + 1,
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            accountName: lease.account.name,
+                            proxyLabel,
+                            statusCode: finalErrStatus,
+                            latencyMs: Date.now() - startMs,
+                            error: errSnippet,
+                            stickyHit: lease.stickyHit,
+                        });
+                        safeRecordRequest({
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            proxyId: lease.account.proxyId,
+                            proxyLabel,
+                            model: requestedModel,
+                            upstreamModel: lease.upstreamModel,
+                            routeSource,
+                            statusCode: finalErrStatus,
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cachedTokens: 0,
+                            latencyMs: Date.now() - startMs,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            stickyHit: lease.stickyHit,
+                            attemptsCount: attemptsTrace.length,
+                            creditMultiplier: resolveCreditMultiplier(lease),
+                            trace: [...attemptsTrace],
+                            disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
+                            errorMsg: errSnippet,
+                            outputTps: null,
+                            debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                            debugResJson: shouldCaptureDebug(true)
+                                ? buildRedactedDebugRes(finalErrStatus, res.data ?? res.rawText)
+                                : null,
+                        }, apiKey);
+                        if (errKind === 'fatal' &&
+                            finalErrStatus >= 400 &&
+                            finalErrStatus < 500 &&
+                            finalErrStatus !== 408 &&
+                            finalErrStatus !== 429 &&
+                            !(attempt + 1 < maxAttempts && hasCustomApiFailoverCandidate(lease, finalErrStatus, errSnippet))) {
+                            releaseOutcome = { cancelled: true };
+                            exposeHeaders(reply.code(finalErrStatus), attemptsTrace.length, prepared.effectiveReasoning || '')
+                                .send(res.data ?? formatProtocolError(protocol, errSnippet));
+                            return;
+                        }
+                        if (lease.channelId === 'custom-api' &&
+                            Number(prepared.totalKeys || 1) > 1 &&
+                            (errKind === 'quota_limited' || errKind === 'token_expired')) {
+                            markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, finalErrStatus, res.data ?? res.rawText, res.headers, errKind, globalSettings), errSnippet, finalErrStatus);
+                            if (Number(prepared.healthyKeysRemaining || 0) > 0) {
+                                lastErrorStatus = finalErrStatus;
+                                lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
+                                releaseOutcome = { cancelled: true, breakSticky: true };
+                                if (!shouldRetryError(finalErrStatus, errKind, attempt, lease, errSnippet))
+                                    break;
+                                await waitBeforeRetry();
+                                continue;
+                            }
+                        }
+                        excludedAccountIds.add(lease.account.id);
+                        lastErrorStatus = finalErrStatus;
+                        lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
+                        if (!isTest && errKind === 'token_expired') {
+                            try {
+                                deps.accountRepo.update(lease.channelId, lease.account.id, {
+                                    lastError: `令牌失效/鉴权拒绝 (HTTP ${finalErrStatus}): ${errSnippet.slice(0, 160)}`,
+                                });
+                            }
+                            catch {
+                                // ignore db write error
+                            }
+                        }
+                        releaseOutcome = isTest
+                            ? { cancelled: true }
+                            : {
+                                rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
+                                is429: finalErrStatus === 429 || errKind === 'quota_limited',
+                                failed: true,
+                                cooldownMs: errKind === 'fatal' && finalErrStatus === 404 ? 15_000 : resolveUpstreamCooldownMs(pod, finalErrStatus, res.data ?? res.rawText, res.headers, errKind, globalSettings),
+                                reason: errSnippet.slice(0, 120),
+                                breakSticky: true,
+                            };
+                        if (!shouldRetryError(finalErrStatus, errKind, attempt, lease, errSnippet))
+                            break;
+                        await waitBeforeRetry();
+                        continue;
+                    }
+                }
+                const latencyMs = Date.now() - startMs;
+                const usage = extractUsageTokens(res.data);
+                const outputTps = computeOutputTps(usage.output, latencyMs, latencyMs);
+                const outPayload = res.data && typeof res.data === 'object' && !Array.isArray(res.data) && !isImageReq
+                    ? { ...res.data, model: requestedModel }
+                    : res.data ?? res.rawText;
+                const reconstructed = extractReconstructedFromJson(protocol, outPayload);
+                attemptsTrace.push({
+                    attempt: attempt + 1,
+                    channelId: lease.channelId,
+                    accountId: lease.account.id,
+                    accountName: lease.account.name,
+                    proxyLabel,
+                    statusCode: res.status,
+                    latencyMs,
+                    stickyHit: lease.stickyHit,
+                });
+                safeRecordRequest({
+                    channelId: lease.channelId,
+                    accountId: lease.account.id,
+                    proxyId: lease.account.proxyId,
+                    proxyLabel,
+                    model: requestedModel,
+                    upstreamModel: lease.upstreamModel,
+                    routeSource,
+                    statusCode: res.status,
+                    inputTokens: usage.input,
+                    outputTokens: usage.output,
+                    cachedTokens: usage.cached,
+                    latencyMs,
+                    ttftMs: latencyMs,
+                    outputTps,
+                    apiKeyId: apiKey?.id ?? null,
+                    apiKeyName: auth?.keyLabel ?? null,
+                    isTest,
+                    stickyHit: lease.stickyHit,
+                    attemptsCount: attemptsTrace.length,
+                    creditMultiplier: resolveCreditMultiplier(lease),
+                    trace: [...attemptsTrace],
+                    disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
+                    errorMsg: null,
+                    debugReqJson: shouldCaptureDebug(false) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                    debugResJson: shouldCaptureDebug(false)
+                        ? buildRedactedDebugRes(res.status, outPayload, {
+                            streamed: false,
+                            ttftMs: latencyMs,
+                            latencyMs,
+                            outputTps,
+                            reasoningPolicy: prepared.effectiveReasoning || 'upstream-default',
+                            usage,
+                            ...(reconstructed ? { reconstructed } : {}),
+                        })
+                        : null,
+                }, apiKey);
+                if (lease.account.lastError) {
+                    try {
+                        deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null });
+                    }
+                    catch {
+                        // ignore db write error
+                    }
+                }
+                if (cacheKey && deps.responseCache && !isImageReq && res.status >= 200 && res.status < 300) {
+                    deps.responseCache.set(cacheKey, {
+                        payload: outPayload,
+                        channelId: lease.channelId,
+                        upstreamModel: lease.upstreamModel,
+                        usage,
+                    }, { ttlSec: globalSettings.responseCacheTtlSec, maxEntries: globalSettings.responseCacheMaxEntries });
+                }
+                exposeHeaders(reply.code(res.status), attemptsTrace.length, prepared.effectiveReasoning || '').send(outPayload);
+                return;
+            }
+            catch (err) {
+                const isIdleStall = idleStalled || err instanceof StreamIdleTimeoutError || err?.name === 'StreamIdleTimeoutError';
+                if (!isIdleStall && (clientDisconnected || req.raw.aborted)) {
+                    releaseOutcome = { cancelled: true };
+                    return;
+                }
+                if (!isIdleStall && adminAborted) {
+                    releaseOutcome = { cancelled: true };
+                    if (!reply.sent && !reply.raw.writableEnded) {
+                        reply.code(499).send(formatProtocolError(protocol, '请求已被管理员中止', 'request_aborted'));
+                    }
+                    return;
+                }
+                const msg = isIdleStall
+                    ? (err instanceof StreamIdleTimeoutError
+                        ? err.message
+                        : `上游流式输出超过 ${Math.round(idleStallMs / 1000)} 秒无新数据（已触发假死熔断）`)
+                    : (err?.message || String(err));
+                const statusCode = isIdleStall
+                    ? 504
+                    : err instanceof UpstreamStreamError || err instanceof UncertainImageChargeError
+                        ? err.statusCode
+                        : 502;
+                attemptsTrace.push({
+                    attempt: attempt + 1,
+                    channelId: lease.channelId,
+                    accountId: lease.account.id,
+                    accountName: lease.account.name,
+                    proxyLabel,
+                    statusCode,
+                    latencyMs: Date.now() - startMs,
+                    error: msg,
+                    stickyHit: lease.stickyHit,
+                });
+                safeRecordRequest({
+                    channelId: lease.channelId,
+                    accountId: lease.account.id,
+                    proxyId: lease.account.proxyId,
+                    proxyLabel,
+                    model: requestedModel,
+                    upstreamModel: lease.upstreamModel,
+                    routeSource,
+                    statusCode,
+                    inputTokens: 0,
+                    outputTokens: 0,
+                    cachedTokens: 0,
+                    latencyMs: Date.now() - startMs,
+                    outputTps: null,
+                    apiKeyId: apiKey?.id ?? null,
+                    apiKeyName: auth?.keyLabel ?? null,
+                    isTest,
+                    stickyHit: lease.stickyHit,
+                    attemptsCount: attemptsTrace.length,
+                    creditMultiplier: resolveCreditMultiplier(lease),
+                    trace: [...attemptsTrace],
+                    disguiseReport: currentPrepared?.disguiseReport ?? null,
+                    errorMsg: msg,
+                    debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(currentPrepared, inboundSnapshot) : null,
+                    debugResJson: shouldCaptureDebug(true)
+                        ? buildRedactedDebugRes(statusCode, err?.rawPayload ?? null, { error: msg, errorName: err?.name || 'Error' })
+                        : null,
+                }, apiKey);
+                // Anti-double-charge guard: NEVER retry an uncertain image generation/edit task!
+                if (err instanceof UncertainImageChargeError) {
+                    releaseOutcome = { cancelled: true };
+                    reply.code(502).send(formatProtocolError(protocol, msg));
+                    return;
+                }
+                // Fast-fail deterministic in-stream client errors, unless custom-api has another candidate
+                if (err instanceof UpstreamStreamError && [400, 404, 413, 422].includes(err.statusCode) && !(attempt + 1 < maxAttempts && hasCustomApiFailoverCandidate(lease, err.statusCode, msg))) {
+                    releaseOutcome = { cancelled: true };
+                    exposeHeaders(reply.code(err.statusCode), attemptsTrace.length)
+                        .send(formatProtocolError(protocol, msg, err.statusCode === 404 ? 'not_found_error' : 'invalid_request_error'));
+                    return;
+                }
+                const catchErrKind = statusCode === 429
+                    ? 'quota_limited'
+                    : (statusCode === 401 || statusCode === 403)
+                        ? 'token_expired'
+                        : 'upstream_error';
+                if (lease.channelId === 'custom-api' &&
+                    currentPrepared &&
+                    Number(currentPrepared.totalKeys || 1) > 1 &&
+                    (statusCode === 401 || statusCode === 402 || statusCode === 403 || statusCode === 429)) {
+                    markCustomApiKeyFailed(lease.account, currentPrepared.selectedKey ?? currentPrepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, statusCode, err?.rawPayload ?? null, undefined, catchErrKind, globalSettings));
+                    if (Number(currentPrepared.healthyKeysRemaining || 0) > 0) {
+                        lastErrorStatus = statusCode;
+                        lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
+                        releaseOutcome = { cancelled: true, breakSticky: true };
+                        if (!shouldRetryError(statusCode, catchErrKind, attempt, lease, msg))
+                            break;
+                        await waitBeforeRetry();
+                        continue;
+                    }
+                }
+                excludedAccountIds.add(lease.account.id);
+                lastErrorStatus = statusCode;
+                lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
+                releaseOutcome = isTest
+                    ? { cancelled: true }
+                    : {
+                        failed: true,
+                        is429: statusCode === 429,
+                        rateLimited: statusCode === 429 ||
+                            statusCode === 401 ||
+                            statusCode === 403 ||
+                            err?.name === 'EgressProxyUnreachableError' ||
+                            err?.name === 'EgressProxyMissingError',
+                        cooldownMs: resolveUpstreamCooldownMs(pod, statusCode, err?.rawPayload ?? null, undefined, catchErrKind, globalSettings),
+                        reason: msg.slice(0, 120),
+                        breakSticky: true,
+                    };
+                if (!shouldRetryError(statusCode, catchErrKind, attempt, lease, msg))
+                    break;
+                await waitBeforeRetry();
+            }
+            finally {
+                if (!leaseTransferredToStream) {
+                    deps.router.unregisterInFlightRequest(inFlightId);
+                    detachPreStreamListeners();
+                    deps.router.releaseLease(lease, releaseOutcome);
+                }
+            }
+        }
+        reply.code(lastErrorStatus).send(lastErrorBody);
+    }
+    async function pipeFormattedStreamToReply(ctx) {
+        const { stream, req, reply, abortController, detachPreStreamListeners, getAbortState, inFlightId, lease, proxyLabel, requestedModel, protocol, routeSource, disguiseReport, effectiveReasoning, preparedForDebug, inboundForDebug, streamCapture, shouldCaptureDebug, startMs, ttftMs, usageState, apiKey, keyLabel, isTest, priorAttempts, idleStallMs = STREAM_IDLE_STALL_MS, keepaliveSec = 15, creditMultiplier = null, } = ctx;
+        const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+        const isApiPath = String(req.url || '').startsWith('/api/');
+        let streamStatusCode = 200;
+        let streamErr = null;
+        let streamAdminAborted = false;
+        let streamChunks = 0;
+        let streamPreview = '';
+        let keepaliveTimer = null;
+        try {
+            const sseHeaders = {
+                'Content-Type': 'text/event-stream; charset=utf-8',
+                'Cache-Control': 'no-cache, no-transform',
+                Connection: 'keep-alive',
+                'X-Accel-Buffering': 'no',
+                'X-Content-Type-Options': 'nosniff',
+                'Referrer-Policy': 'strict-origin-when-cross-origin',
+                'Access-Control-Expose-Headers': 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning',
+                'X-CPH-Channel': lease.channelId,
+                'X-CPH-Account': encodeURIComponent(lease.account.name),
+                'X-CPH-Proxy': encodeURIComponent(proxyLabel),
+                'X-CPH-Upstream-Model': encodeURIComponent(lease.upstreamModel),
+                'X-CPH-Sticky': lease.stickyHit ? 'hit' : 'miss',
+                'X-CPH-Attempts': String(priorAttempts.length + 1),
+                ...(effectiveReasoning ? { 'X-CPH-Reasoning': encodeURIComponent(effectiveReasoning) } : {}),
+            };
+            if (isApiPath) {
+                if (reqOrigin && deps.isAllowedAdminOrigin?.(req, reqOrigin)) {
+                    sseHeaders['Access-Control-Allow-Origin'] = reqOrigin;
+                    sseHeaders['Access-Control-Allow-Credentials'] = 'true';
+                    sseHeaders['Vary'] = 'Origin';
+                }
+            }
+            else {
+                sseHeaders['Access-Control-Allow-Origin'] = '*';
+            }
+            reply.hijack();
+            reply.raw.writeHead(200, sseHeaders);
+            let lastWriteAt = Date.now();
+            const keepaliveMs = Math.max(0, Math.min(120, Number(keepaliveSec || 0))) * 1000;
+            if (keepaliveMs >= 5000) {
+                keepaliveTimer = setInterval(() => {
+                    if (reply.raw.destroyed || reply.raw.writableEnded || abortController.signal.aborted)
+                        return;
+                    if (Date.now() - lastWriteAt >= keepaliveMs - 300) {
+                        try {
+                            reply.raw.write(': keepalive\n\n');
+                            lastWriteAt = Date.now();
+                        }
+                        catch {
+                            // ignore write race
+                        }
+                    }
+                }, Math.min(5000, keepaliveMs));
+                keepaliveTimer.unref?.();
+            }
+            for await (const chunk of stream) {
+                if (reply.raw.destroyed || abortController.signal.aborted)
+                    break;
+                streamChunks++;
+                lastWriteAt = Date.now();
+                if (streamPreview.length < 24000) {
+                    streamPreview += String(chunk).slice(0, 24000 - streamPreview.length);
+                }
+                reply.raw.write(chunk);
+            }
+            const postSt = getAbortState?.() || {};
+            if (!streamErr && postSt.idleStalled) {
+                streamStatusCode = 504;
+                streamErr = `上游流式输出超过 ${Math.round(idleStallMs / 1000)} 秒无新数据（已触发假死熔断）`;
+            }
+            else if (!streamErr && postSt.adminAborted) {
+                streamAdminAborted = true;
+                streamStatusCode = 499;
+                streamErr = '请求已被管理员中止';
+            }
+        }
+        catch (err) {
+            const st = getAbortState?.() || {};
+            if (st.idleStalled || err instanceof StreamIdleTimeoutError || err?.name === 'StreamIdleTimeoutError') {
+                streamStatusCode = 504;
+                streamErr = err instanceof StreamIdleTimeoutError
+                    ? err.message
+                    : `上游流式输出超过 ${Math.round(idleStallMs / 1000)} 秒无新数据（已触发假死熔断）`;
+            }
+            else if (st.adminAborted) {
+                streamAdminAborted = true;
+                streamStatusCode = 499;
+                streamErr = '请求已被管理员中止';
+            }
+            else if (!st.clientDisconnected && !abortController.signal.aborted) {
+                streamStatusCode = 502;
+                streamErr = err?.message || String(err);
+            }
+        }
+        finally {
+            if (keepaliveTimer) {
+                clearInterval(keepaliveTimer);
+                keepaliveTimer = null;
+            }
+            deps.router.unregisterInFlightRequest(inFlightId);
+            detachPreStreamListeners?.();
+            try {
+                const finSt = getAbortState?.() || {};
+                if (streamErr && !finSt.clientDisconnected && !reply.raw.destroyed && !reply.raw.writableEnded) {
+                    if (protocol === 'anthropic') {
+                        reply.raw.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: streamErr } })}\n\n`);
+                    }
+                    else if (protocol === 'responses') {
+                        reply.raw.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: streamErr } })}\n\n`);
+                    }
+                    else {
+                        reply.raw.write(`data: ${JSON.stringify({ error: { message: streamErr, type: 'api_error' } })}\n\n`);
+                    }
+                }
+                if (!reply.raw.writableEnded) {
+                    reply.raw.end();
+                }
+            }
+            catch {
+                // ignore close race
+            }
+            const totalLatency = Date.now() - startMs;
+            const outputTps = computeOutputTps(usageState.output, totalLatency, ttftMs);
+            const finalTrace = [
+                ...priorAttempts,
+                {
+                    attempt: priorAttempts.length + 1,
+                    channelId: lease.channelId,
+                    accountId: lease.account.id,
+                    accountName: lease.account.name,
+                    proxyLabel,
+                    statusCode: streamErr ? streamStatusCode : 200,
+                    latencyMs: totalLatency,
+                    error: streamErr,
+                    stickyHit: lease.stickyHit,
+                },
+            ];
+            if (!streamErr && lease.account.lastError) {
+                try {
+                    deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null });
+                }
+                catch {
+                    // ignore db write error
+                }
+            }
+            deps.router.releaseLease(lease, streamErr
+                ? (isTest || streamAdminAborted)
+                    ? { cancelled: true }
+                    : { failed: true, breakSticky: true, reason: streamErr.slice(0, 120) }
+                : undefined);
+            safeRecordRequest({
+                channelId: lease.channelId,
+                accountId: lease.account.id,
+                proxyId: lease.account.proxyId,
+                proxyLabel,
+                model: requestedModel,
+                upstreamModel: lease.upstreamModel,
+                routeSource,
+                statusCode: streamErr ? streamStatusCode : 200,
+                inputTokens: usageState.input,
+                outputTokens: usageState.output,
+                cachedTokens: usageState.cached,
+                latencyMs: totalLatency,
+                ttftMs,
+                outputTps,
+                apiKeyId: apiKey?.id ?? null,
+                apiKeyName: keyLabel,
+                isTest,
+                stickyHit: lease.stickyHit,
+                attemptsCount: finalTrace.length,
+                creditMultiplier,
+                trace: finalTrace,
+                disguiseReport,
+                _customApiKey: preparedForDebug?.selectedKey || undefined,
+                errorMsg: streamErr,
+                debugReqJson: shouldCaptureDebug?.(Boolean(streamErr))
+                    ? buildRedactedDebugReq(preparedForDebug, inboundForDebug)
+                    : null,
+                debugResJson: shouldCaptureDebug?.(Boolean(streamErr))
+                    ? buildRedactedDebugRes(streamErr ? streamStatusCode : 200, undefined, {
+                        streamed: true,
+                        chunks: streamChunks,
+                        ttftMs,
+                        totalLatency,
+                        outputTps,
+                        reasoningPolicy: effectiveReasoning || 'upstream-default',
+                        finishReason: streamCapture?.finishReason || (streamErr ? 'error' : 'stop'),
+                        usage: usageState,
+                        reconstructed: {
+                            text: streamCapture?.text || '',
+                            reasoning: streamCapture?.reasoning || '',
+                            toolCalls: streamCapture?.toolCalls || [],
+                        },
+                        error: streamErr,
+                        rawStreamPreview: streamPreview,
+                    })
+                    : null,
+            }, apiKey);
+        }
+    }
+    // ── 1. Unified Global Smart Router Gateway (/v1/*) ──────────────────
+    app.get('/v1/models', async (req, reply) => {
+        const auth = authenticateGlobalGateway(req, reply);
+        if (!auth.ok)
+            return;
+        const q = req.query || {};
+        const includeChannels = q.includeChannels === '1' || q.includeChannels === 'true' || q.scope === 'all';
+        const seen = new Set();
+        const list = [];
+        const allowedCh = auth.apiKey && auth.apiKey.allowedChannels.length > 0 ? new Set(auth.apiKey.allowedChannels) : null;
+        const allowedModelPats = auth.apiKey && auth.apiKey.allowedModels.length > 0 ? auth.apiKey.allowedModels : null;
+        const allRoutes = deps.routerRepo.listAll();
+        for (const r of allRoutes) {
+            if (!r.enabled)
+                continue;
+            if (allowedCh && !r.targets.some((t) => t.enabled && allowedCh.has(t.channelId)))
+                continue;
+            if (allowedModelPats &&
+                !matchesAllowedModelList(allowedModelPats, r.unifiedModel) &&
+                !(r.aliases || []).some((a) => matchesAllowedModelList(allowedModelPats, String(a))))
+                continue;
+            if (!seen.has(r.unifiedModel)) {
+                seen.add(r.unifiedModel);
+                let primaryCaps = {};
+                const enabledTargets = (r.targets || [])
+                    .filter((t) => t.enabled && (!allowedCh || allowedCh.has(t.channelId)))
+                    .sort((a, b) => a.priority - b.priority);
+                for (const t of enabledTargets) {
+                    const mRec = deps.modelRepo.findAnyByModelOrAlias(t.channelId, t.upstreamModel);
+                    if (mRec && mRec.capabilities) {
+                        primaryCaps = mRec.capabilities;
+                        break;
+                    }
+                }
+                list.push({
+                    id: r.unifiedModel,
+                    object: 'model',
+                    created: Math.floor(r.createdAt / 1000),
+                    owned_by: 'channel-proxy-hub',
+                    ...(r.displayName && r.displayName !== r.unifiedModel ? { name: r.displayName } : {}),
+                    ...(primaryCaps.credits ? { credits: primaryCaps.credits } : {}),
+                    ...(primaryCaps.maxInputTokens ? { max_input_tokens: primaryCaps.maxInputTokens } : {}),
+                    ...(primaryCaps.maxOutputTokens ? { max_output_tokens: primaryCaps.maxOutputTokens } : {}),
+                    ...(typeof primaryCaps.vision === 'boolean' ? { supports_images: primaryCaps.vision } : {}),
+                    ...(typeof primaryCaps.reasoning === 'boolean' ? { supports_reasoning: primaryCaps.reasoning } : {}),
+                    ...(typeof primaryCaps.tools === 'boolean' ? { supports_tool_call: primaryCaps.tools } : {}),
+                });
+            }
+        }
+        // Only fall back to scanning all channel catalogs when no global routes exist (or caller explicitly asks ?includeChannels=1)
+        if (includeChannels || allRoutes.length === 0) {
+            for (const cid of CHANNEL_IDS) {
+                if (allowedCh && !allowedCh.has(cid))
+                    continue;
+                for (const m of deps.modelRepo.listByChannel(cid)) {
+                    if (!m.enabled)
+                        continue;
+                    if (allowedModelPats && !matchesAllowedModelList(allowedModelPats, m.modelId))
+                        continue;
+                    if (!seen.has(m.modelId)) {
+                        seen.add(m.modelId);
+                        const caps = m.capabilities || {};
+                        list.push({
+                            id: m.modelId,
+                            object: 'model',
+                            created: Math.floor(Date.now() / 1000),
+                            owned_by: cid,
+                            ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName } : {}),
+                            ...(caps.credits ? { credits: caps.credits } : {}),
+                            ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens } : {}),
+                            ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
+                            ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
+                            ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
+                            ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
+                        });
+                    }
+                }
+            }
+        }
+        return { object: 'list', data: list };
+    });
+    app.get('/v1/models/*', async (req, reply) => {
+        const auth = authenticateGlobalGateway(req, reply);
+        if (!auth.ok)
+            return;
+        let targetId = '';
+        try {
+            targetId = decodeURIComponent(String(req.params['*'] || '')).trim();
+        }
+        catch {
+            return reply.code(400).send(formatProtocolError('openai', 'Invalid URL encoding in model id', 'invalid_request_error'));
+        }
+        if (!targetId) {
+            return reply.code(404).send(formatProtocolError('openai', 'Model not found', 'not_found_error'));
+        }
+        const allowedCh = auth.apiKey && auth.apiKey.allowedChannels.length > 0 ? new Set(auth.apiKey.allowedChannels) : null;
+        const allowedModelPats = auth.apiKey && auth.apiKey.allowedModels.length > 0 ? auth.apiKey.allowedModels : null;
+        let lookupId = targetId;
+        let suffixEffort = '';
+        const parsedSuffix = parseThinkingSuffix(targetId);
+        if (parsedSuffix) {
+            const exactExists = Boolean(deps.routerRepo.findByModelOrAlias(targetId)) ||
+                CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, targetId)));
+            if (!exactExists) {
+                const baseExists = Boolean(deps.routerRepo.findByModelOrAlias(parsedSuffix.baseModel)) ||
+                    CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, parsedSuffix.baseModel))) ||
+                    hasEnabledCustomApiMatch(parsedSuffix.baseModel);
+                if (baseExists) {
+                    lookupId = parsedSuffix.baseModel;
+                    suffixEffort = parsedSuffix.effort;
+                }
+            }
+        }
+        if (allowedModelPats && !matchesAllowedModelList(allowedModelPats, targetId, suffixEffort ? lookupId : undefined)) {
+            return reply.code(403).send(formatProtocolError('openai', `当前 API Key 未授权查看模型 "${targetId}"`, 'permission_error'));
+        }
+        const route = deps.routerRepo.findByModelOrAlias(lookupId);
+        if (route && route.enabled && (!allowedCh || route.targets.some((t) => t.enabled && allowedCh.has(t.channelId)))) {
+            let primaryCaps = {};
+            for (const t of [...(route.targets || [])].filter((x) => x.enabled && (!allowedCh || allowedCh.has(x.channelId))).sort((a, b) => a.priority - b.priority)) {
+                const mRec = deps.modelRepo.findAnyByModelOrAlias(t.channelId, t.upstreamModel);
+                if (mRec?.capabilities) {
+                    primaryCaps = mRec.capabilities;
+                    break;
+                }
+            }
+            return {
+                id: route.unifiedModel,
+                object: 'model',
+                created: Math.floor(route.createdAt / 1000),
+                owned_by: 'channel-proxy-hub',
+                ...(route.displayName && route.displayName !== route.unifiedModel ? { name: route.displayName } : {}),
+                ...(primaryCaps.credits ? { credits: primaryCaps.credits } : {}),
+                ...(primaryCaps.maxInputTokens ? { max_input_tokens: primaryCaps.maxInputTokens } : {}),
+                ...(primaryCaps.maxOutputTokens ? { max_output_tokens: primaryCaps.maxOutputTokens } : {}),
+                ...(typeof primaryCaps.vision === 'boolean' ? { supports_images: primaryCaps.vision } : {}),
+                ...(typeof primaryCaps.reasoning === 'boolean' ? { supports_reasoning: primaryCaps.reasoning } : {}),
+                ...(typeof primaryCaps.tools === 'boolean' ? { supports_tool_call: primaryCaps.tools } : {}),
+            };
+        }
+        for (const cid of CHANNEL_IDS) {
+            if (allowedCh && !allowedCh.has(cid))
+                continue;
+            const m = deps.modelRepo.findAnyByModelOrAlias(cid, lookupId);
+            if (m && m.enabled) {
+                const caps = m.capabilities || {};
+                return {
+                    id: m.modelId,
+                    object: 'model',
+                    created: Math.floor(Date.now() / 1000),
+                    owned_by: cid,
+                    ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName } : {}),
+                    ...(caps.credits ? { credits: caps.credits } : {}),
+                    ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens } : {}),
+                    ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
+                    ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
+                    ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
+                    ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
+                };
+            }
+        }
+        if ((!allowedCh || allowedCh.has('custom-api')) && hasEnabledCustomApiMatch(lookupId)) {
+            return {
+                id: targetId,
+                object: 'model',
+                created: Math.floor(Date.now() / 1000),
+                owned_by: 'custom-api',
+            };
+        }
+        return reply.code(404).send(formatProtocolError('openai', `模型 "${targetId}" 不存在或已禁用`, 'not_found_error'));
+    });
+    app.post('/v1/chat/completions', async (req, reply) => {
+        const auth = authenticateGlobalGateway(req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'openai', auth });
+    });
+    app.post('/v1/messages', async (req, reply) => {
+        const auth = authenticateGlobalGateway(req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'anthropic', auth });
+    });
+    app.post('/v1/messages/count_tokens', async (req, reply) => {
+        const auth = authenticateGlobalGateway(req, reply);
+        if (!auth.ok)
+            return;
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        return { input_tokens: estimateAnthropicInputTokens(body) };
+    });
+    app.post('/v1/responses', async (req, reply) => {
+        const auth = authenticateGlobalGateway(req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'responses', auth });
+    });
+    app.post('/v1/images/generations', async (req, reply) => {
+        const auth = authenticateGlobalGateway(req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'images', auth });
+    });
+    app.post('/v1/images/edits', async (req, reply) => {
+        const auth = authenticateGlobalGateway(req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'images-edits', auth });
+    });
+    // ── 2. Real-Pipeline Interactive Model Tester (Admin Console API) ───
+    app.post('/api/test-model', async (req, reply) => {
+        const body = req.body || {};
+        const rawChannel = body.channelId ? String(body.channelId).trim() : '';
+        const forcedChannelId = rawChannel && isChannelId(rawChannel) ? rawChannel : undefined;
+        const pinnedAccountId = body.accountId ? String(body.accountId).trim() : undefined;
+        if (pinnedAccountId && !forcedChannelId) {
+            return reply.code(400).send({ error: '指定测试账号 accountId 时必须同时提供有效的 channelId' });
+        }
+        const protocol = body.protocol === 'anthropic'
+            ? 'anthropic'
+            : body.protocol === 'responses'
+                ? 'responses'
+                : body.protocol === 'images'
+                    ? 'images'
+                    : 'openai';
+        await dispatchRequest({
+            req,
+            reply,
+            routeSource: 'test',
+            forcedChannelId,
+            pinnedAccountId,
+            ignoreModelGate: true,
+            isTest: true,
+            protocol,
+            auth: { ok: true, apiKey: null, keyLabel: '控制台实测' },
+        });
+    });
+    // ── 3. Backward-Compatible Channel Routes (/:channelId/v1/*) ────────
+    app.get('/:channelId/v1/models', async (req, reply) => {
+        const cid = String(req.params.channelId || '');
+        if (!isChannelId(cid))
+            return reply.code(404).send({ error: `未知专区: ${cid}` });
+        const auth = enforceChannelKey(cid, req, reply);
+        if (!auth.ok)
+            return;
+        if (auth.apiKey &&
+            auth.apiKey.allowedChannels.length > 0 &&
+            !auth.apiKey.allowedChannels.includes(cid)) {
+            return reply
+                .code(403)
+                .send(formatProtocolError('openai', `当前 API Key (${auth.apiKey.name}) 未授权访问专区 "${cid}"`, 'permission_error'));
+        }
+        const allowedModelPats = auth.apiKey && auth.apiKey.allowedModels.length > 0 ? auth.apiKey.allowedModels : null;
+        const models = deps.modelRepo
+            .listByChannel(cid)
+            .filter((m) => m.enabled && (!allowedModelPats || matchesAllowedModelList(allowedModelPats, m.modelId)));
+        return {
+            object: 'list',
+            data: models.map((m) => {
+                const caps = m.capabilities || {};
+                return {
+                    id: m.modelId,
+                    object: 'model',
+                    owned_by: cid,
+                    ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName } : {}),
+                    ...(caps.credits ? { credits: caps.credits } : {}),
+                    ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens } : {}),
+                    ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
+                    ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
+                    ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
+                    ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
+                };
+            }),
+        };
+    });
+    app.get('/:channelId/v1/models/*', async (req, reply) => {
+        const cid = String(req.params.channelId || '');
+        if (!isChannelId(cid))
+            return reply.code(404).send({ error: `未知专区: ${cid}` });
+        const auth = enforceChannelKey(cid, req, reply);
+        if (!auth.ok)
+            return;
+        if (auth.apiKey && auth.apiKey.allowedChannels.length > 0 && !auth.apiKey.allowedChannels.includes(cid)) {
+            return reply.code(403).send(formatProtocolError('openai', `当前 API Key (${auth.apiKey.name}) 未授权访问专区 "${cid}"`, 'permission_error'));
+        }
+        let targetId = '';
+        try {
+            targetId = decodeURIComponent(String(req.params['*'] || '')).trim();
+        }
+        catch {
+            return reply.code(400).send(formatProtocolError('openai', 'Invalid URL encoding in model id', 'invalid_request_error'));
+        }
+        const allowedModelPats = auth.apiKey && auth.apiKey.allowedModels.length > 0 ? auth.apiKey.allowedModels : null;
+        let lookupId = targetId;
+        let suffixEffort = '';
+        const parsedSuffix = parseThinkingSuffix(targetId);
+        if (parsedSuffix &&
+            !deps.modelRepo.findAnyByModelOrAlias(cid, targetId) &&
+            (deps.modelRepo.findAnyByModelOrAlias(cid, parsedSuffix.baseModel) ||
+                (cid === 'custom-api' && hasEnabledCustomApiMatch(parsedSuffix.baseModel)))) {
+            lookupId = parsedSuffix.baseModel;
+            suffixEffort = parsedSuffix.effort;
+        }
+        if (allowedModelPats && !matchesAllowedModelList(allowedModelPats, targetId, suffixEffort ? lookupId : undefined)) {
+            return reply.code(403).send(formatProtocolError('openai', `当前 API Key 未授权查看模型 "${targetId}"`, 'permission_error'));
+        }
+        const m = deps.modelRepo.findAnyByModelOrAlias(cid, lookupId);
+        if (!m || !m.enabled) {
+            if (!m && cid === 'custom-api' && hasEnabledCustomApiMatch(lookupId)) {
+                return {
+                    id: targetId,
+                    object: 'model',
+                    created: Math.floor(Date.now() / 1000),
+                    owned_by: 'custom-api',
+                };
+            }
+            return reply.code(404).send(formatProtocolError('openai', `模型 "${targetId}" 在专区 [${cid}] 中不存在或已禁用`, 'not_found_error'));
+        }
+        const caps = m.capabilities || {};
+        return {
+            id: m.modelId,
+            object: 'model',
+            owned_by: cid,
+            ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName } : {}),
+            ...(caps.credits ? { credits: caps.credits } : {}),
+            ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens } : {}),
+            ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
+            ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
+            ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
+            ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
+        };
+    });
+    app.post('/:channelId/v1/chat/completions', async (req, reply) => {
+        const cid = String(req.params.channelId || '');
+        if (!isChannelId(cid))
+            return reply.code(404).send({ error: `未知专区: ${cid}` });
+        const auth = enforceChannelKey(cid, req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'openai', auth });
+    });
+    app.post('/:channelId/v1/messages', async (req, reply) => {
+        const cid = String(req.params.channelId || '');
+        if (!isChannelId(cid))
+            return reply.code(404).send({ error: `未知专区: ${cid}` });
+        const auth = enforceChannelKey(cid, req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'anthropic', auth });
+    });
+    app.post('/:channelId/v1/messages/count_tokens', async (req, reply) => {
+        const cid = String(req.params.channelId || '');
+        if (!isChannelId(cid))
+            return reply.code(404).send({ error: `未知专区: ${cid}` });
+        const auth = enforceChannelKey(cid, req, reply);
+        if (!auth.ok)
+            return;
+        if (auth.apiKey && auth.apiKey.allowedChannels.length > 0 && !auth.apiKey.allowedChannels.includes(cid)) {
+            return reply.code(403).send(formatProtocolError('anthropic', `当前 API Key (${auth.apiKey.name}) 未授权访问专区 "${cid}"`, 'permission_error'));
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        return { input_tokens: estimateAnthropicInputTokens(body) };
+    });
+    app.post('/:channelId/v1/responses', async (req, reply) => {
+        const cid = String(req.params.channelId || '');
+        if (!isChannelId(cid))
+            return reply.code(404).send({ error: `未知专区: ${cid}` });
+        const auth = enforceChannelKey(cid, req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'responses', auth });
+    });
+    app.post('/:channelId/v1/images/generations', async (req, reply) => {
+        const cid = String(req.params.channelId || '');
+        if (!isChannelId(cid))
+            return reply.code(404).send({ error: `未知专区: ${cid}` });
+        const auth = enforceChannelKey(cid, req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'images', auth });
+    });
+    app.post('/:channelId/v1/images/edits', async (req, reply) => {
+        const cid = String(req.params.channelId || '');
+        if (!isChannelId(cid))
+            return reply.code(404).send({ error: `未知专区: ${cid}` });
+        const auth = enforceChannelKey(cid, req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'images-edits', auth });
+    });
+}
+//# sourceMappingURL=proxy-gateway.js.map

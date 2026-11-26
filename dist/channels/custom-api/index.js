@@ -1,0 +1,1255 @@
+import crypto from 'node:crypto';
+import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
+import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+
+const multiKeyCursors = new Map();
+const multiKeyCooldowns = new Map();
+const multiKeyMetrics = new Map();
+const endpointLatencyMap = new Map();
+const LATENCY_PRUNE_TTL_MS = 120 * 60_000;
+function pruneCustomApiRuntimeMaps(now = Date.now()) {
+    if (multiKeyCooldowns.size > 256) {
+        for (const [k, until] of multiKeyCooldowns.entries()) {
+            if (until <= now)
+                multiKeyCooldowns.delete(k);
+        }
+    }
+    if (endpointLatencyMap.size > 256) {
+        for (const [k, entry] of endpointLatencyMap.entries()) {
+            if (!entry || now - entry.updatedAt > LATENCY_PRUNE_TTL_MS)
+                endpointLatencyMap.delete(k);
+        }
+    }
+    if (multiKeyCursors.size > 1024) {
+        for (const k of Array.from(multiKeyCursors.keys()).slice(0, 256)) {
+            multiKeyCursors.delete(k);
+        }
+    }
+    if (multiKeyMetrics.size > 2048) {
+        for (const [k, m] of multiKeyMetrics.entries()) {
+            if (!m || now - (m.lastUsedAt || 0) > LATENCY_PRUNE_TTL_MS) {
+                multiKeyMetrics.delete(k);
+            }
+            if (multiKeyMetrics.size <= 1536) break;
+        }
+    }
+}
+
+export function parseCustomApiKeys(raw) {
+    const s = String(raw || '').trim();
+    if (!s)
+        return [];
+    const parts = s
+        .split(/[\r\n,;]+/)
+        .map((x) => x.trim())
+        .filter(Boolean);
+    return Array.from(new Set(parts));
+}
+
+export function getCustomApiKeyCount(account) {
+    return parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken).length;
+}
+
+export function getCustomApiWeight(account) {
+    const raw = Number(account?.credentials?.weight ?? 10);
+    if (!Number.isFinite(raw))
+        return 10;
+    return Math.min(100, Math.max(1, Math.round(raw)));
+}
+
+export function recordCustomApiLatency(accountId, sampleMs) {
+    pruneCustomApiRuntimeMaps();
+    if (!accountId || !Number.isFinite(sampleMs) || sampleMs <= 0)
+        return;
+    const ms = Math.max(1, Math.round(sampleMs));
+    const prev = endpointLatencyMap.get(accountId);
+    const emaMs = prev ? Math.round(prev.emaMs * 0.7 + ms * 0.3) : ms;
+    endpointLatencyMap.set(accountId, {
+        emaMs,
+        lastMs: ms,
+        samples: (prev?.samples ?? 0) + 1,
+        updatedAt: Date.now(),
+    });
+}
+
+const LATENCY_TTL_MS = 60 * 60_000;
+function hashApiKey(key) {
+    return crypto.createHash('sha256').update(String(key || '')).digest('hex').slice(0, 12);
+}
+
+export function getCustomApiLatencyMs(accountId) {
+    const entry = endpointLatencyMap.get(accountId);
+    if (!entry)
+        return null;
+    if (Date.now() - entry.updatedAt > LATENCY_TTL_MS) {
+        return null;
+    }
+    return entry.emaMs;
+}
+
+export function getCustomApiLatencySnapshot(accountId) {
+    return endpointLatencyMap.get(accountId) ?? null;
+}
+
+export function pickCustomApiKey(account) {
+    const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
+    if (keys.length === 0) {
+        return { key: '', index: 0, total: 0, healthyRemaining: 0 };
+    }
+    if (keys.length === 1) {
+        return { key: keys[0], index: 0, total: 1, healthyRemaining: 0 };
+    }
+    const now = Date.now();
+    const accId = String(account?.id || 'default');
+    const cursor = multiKeyCursors.get(accId) ?? 0;
+    const healthyIndices = [];
+    for (let i = 0; i < keys.length; i++) {
+        const until = multiKeyCooldowns.get(`${accId}::${hashApiKey(keys[i])}`) ?? 0;
+        if (until <= now) {
+            healthyIndices.push(i);
+        }
+    }
+    let chosenIdx = 0;
+    if (healthyIndices.length > 0) {
+        // Pick first healthy index >= cursor % keys.length (wrap around)
+        const start = cursor % keys.length;
+        chosenIdx = healthyIndices.find((idx) => idx >= start) ?? healthyIndices[0];
+        multiKeyCursors.set(accId, (chosenIdx + 1) % keys.length);
+        return {
+            key: keys[chosenIdx],
+            index: chosenIdx,
+            total: keys.length,
+            healthyRemaining: Math.max(0, healthyIndices.length - 1),
+        };
+    }
+    // All keys cooled down: choose the one expiring earliest
+    let bestIdx = 0;
+    let earliest = Number.MAX_SAFE_INTEGER;
+    for (let i = 0; i < keys.length; i++) {
+        const until = multiKeyCooldowns.get(`${accId}::${hashApiKey(keys[i])}`) ?? 0;
+        if (until < earliest) {
+            earliest = until;
+            bestIdx = i;
+        }
+    }
+    multiKeyCursors.set(accId, (bestIdx + 1) % keys.length);
+    return { key: keys[bestIdx], index: bestIdx, total: keys.length, healthyRemaining: 0 };
+}
+
+function maskSingleCustomKey(key) {
+    const s = String(key || '').trim();
+    if (!s) return '***';
+    if (s.length <= 8) return s.slice(0, 2) + '***' + s.slice(-2);
+    return s.slice(0, 5) + '…' + s.slice(-4);
+}
+
+function resolveRawKeyArg(accountOrId, keyOrIndex) {
+    if (typeof keyOrIndex === 'string' && keyOrIndex.trim()) {
+        return keyOrIndex.trim();
+    }
+    if (Number.isInteger(keyOrIndex) && keyOrIndex >= 0 && typeof accountOrId === 'object' && accountOrId) {
+        const keys = parseCustomApiKeys(accountOrId?.credentials?.apiKey || accountOrId?.credentials?.accessToken);
+        return keys[keyOrIndex] || '';
+    }
+    return '';
+}
+
+export function pickSpecificCustomApiKey(account, keyIndex = 0) {
+    const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
+    if (keys.length === 0) {
+        return { key: '', index: 0, total: 0, healthyRemaining: 0 };
+    }
+    const idx = Math.max(0, Math.min(keys.length - 1, Math.round(Number(keyIndex) || 0)));
+    return {
+        key: keys[idx],
+        index: idx,
+        total: keys.length,
+        healthyRemaining: Math.max(0, keys.length - 1),
+    };
+}
+
+export function recordCustomApiKeyResult(accountOrId, keyOrIndex, info = {}) {
+    const accId = typeof accountOrId === 'string' ? accountOrId.trim() : String(accountOrId?.id || '').trim();
+    if (!accId) return;
+    const rawKey = resolveRawKeyArg(accountOrId, keyOrIndex);
+    if (!rawKey) return;
+    pruneCustomApiRuntimeMaps();
+    const mapKey = `${accId}::${hashApiKey(rawKey)}`;
+    const prev = multiKeyMetrics.get(mapKey) || {
+        successCount: 0,
+        failCount: 0,
+        lastLatencyMs: null,
+        lastStatus: null,
+        lastError: null,
+        lastUsedAt: null,
+    };
+    const now = Date.now();
+    const ok = Boolean(info.ok);
+    const lat = Number(info.latencyMs || 0);
+    if (ok) {
+        prev.successCount += 1;
+        prev.lastLatencyMs = Number.isFinite(lat) && lat > 0 ? Math.round(lat) : prev.lastLatencyMs;
+        prev.lastStatus = Number(info.statusCode || 200);
+        prev.lastError = null;
+        multiKeyCooldowns.delete(mapKey);
+    } else {
+        prev.failCount += 1;
+        if (info.statusCode != null) prev.lastStatus = Number(info.statusCode);
+        if (info.errorMsg) prev.lastError = String(info.errorMsg).slice(0, 180);
+        if (Number.isFinite(lat) && lat > 0) prev.lastLatencyMs = Math.round(lat);
+    }
+    prev.lastUsedAt = now;
+    multiKeyMetrics.set(mapKey, prev);
+}
+
+export function markCustomApiKeyFailed(accountOrId, keyOrIndex, cooldownMs = 60_000, reason = '', statusCode = null) {
+    const accId = typeof accountOrId === 'string' ? accountOrId.trim() : String(accountOrId?.id || '').trim();
+    if (!accId)
+        return;
+    const rawKey = resolveRawKeyArg(accountOrId, keyOrIndex);
+    if (!rawKey)
+        return;
+    pruneCustomApiRuntimeMaps();
+    const mapKey = `${accId}::${hashApiKey(rawKey)}`;
+    multiKeyCooldowns.set(mapKey, Date.now() + Math.max(5_000, cooldownMs));
+    recordCustomApiKeyResult(accId, rawKey, { ok: false, statusCode, errorMsg: reason });
+}
+
+export function clearCustomApiKeyCooldowns(accountId, removeAccount = false) {
+    const prefix = `${accountId}::`;
+    for (const k of multiKeyCooldowns.keys()) {
+        if (k.startsWith(prefix))
+            multiKeyCooldowns.delete(k);
+    }
+    if (removeAccount) {
+        multiKeyCursors.delete(accountId);
+        endpointLatencyMap.delete(accountId);
+        for (const k of multiKeyMetrics.keys()) {
+            if (k.startsWith(prefix))
+                multiKeyMetrics.delete(k);
+        }
+    }
+}
+
+export function getCustomApiKeyPoolStatus(account) {
+    const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
+    const accId = String(account?.id || '').trim();
+    const now = Date.now();
+    return keys.map((key, index) => {
+        const fp = hashApiKey(key);
+        const mapKey = `${accId}::${fp}`;
+        const until = Number(multiKeyCooldowns.get(mapKey) ?? 0);
+        const inCooldown = until > now;
+        const m = multiKeyMetrics.get(mapKey);
+        return {
+            index,
+            maskedKey: maskSingleCustomKey(key),
+            fingerprint: fp,
+            healthy: !inCooldown,
+            inCooldown,
+            cooldownUntil: inCooldown ? until : null,
+            cooldownRemainingSec: inCooldown ? Math.max(1, Math.ceil((until - now) / 1000)) : 0,
+            successCount: Number(m?.successCount ?? 0),
+            failCount: Number(m?.failCount ?? 0),
+            lastLatencyMs: m?.lastLatencyMs ?? null,
+            lastStatus: m?.lastStatus ?? null,
+            lastError: m?.lastError ?? null,
+            lastUsedAt: m?.lastUsedAt ?? null,
+        };
+    });
+}
+
+const HOP_BY_HOP_HEADERS = new Set([
+    'host',
+    'content-length',
+    'transfer-encoding',
+    'connection',
+    'keep-alive',
+    'upgrade',
+    'te',
+    'trailer',
+]);
+
+export function parseModelMapping(raw) {
+    const map = new Map();
+    const s = String(raw || '').trim();
+    if (!s)
+        return map;
+    if (s.startsWith('{')) {
+        try {
+            const obj = JSON.parse(s);
+            if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                for (const [k, v] of Object.entries(obj)) {
+                    const kk = String(k || '').trim();
+                    const vv = String(v || '').trim();
+                    if (kk && vv)
+                        map.set(kk.toLowerCase(), vv);
+                }
+                return map;
+            }
+        }
+        catch {
+            // fall through to key=value syntax
+        }
+    }
+    for (const part of s.split(/[,;\r\n]+/)) {
+        const trimmed = part.trim();
+        if (!trimmed)
+            continue;
+        const eq = trimmed.indexOf('=');
+        if (eq <= 0)
+            continue;
+        const k = trimmed.slice(0, eq).trim();
+        const v = trimmed.slice(eq + 1).trim();
+        if (k && v)
+            map.set(k.toLowerCase(), v);
+    }
+    return map;
+}
+
+export function parseSupportedModels(raw) {
+    const s = String(raw || '').trim();
+    if (!s)
+        return [];
+    return s
+        .split(/[,，;\r\n]+/)
+        .map((x) => x.trim())
+        .filter(Boolean);
+}
+
+function globMatch(pattern, value) {
+    const p = pattern.toLowerCase();
+    const v = value.toLowerCase();
+    if (p === '*' || p === v)
+        return true;
+    if (!p.includes('*'))
+        return false;
+    const escaped = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    return new RegExp(`^${escaped}$`, 'i').test(v);
+}
+
+/**
+ * Evaluates whether a custom-api account supports a given model name.
+ * Returns 'exact' (mapping or literal match), 'glob' (pattern match like deepseek-*),
+ * 'discovered' (synced in this endpoint's /models catalog), 'wildcard' (catch-all), or false.
+ */
+export function matchCustomApiAccountModel(account, modelName) {
+    const target = String(modelName || '').trim();
+    if (!target)
+        return 'wildcard';
+    const lowTarget = target.toLowerCase();
+    const supported = parseSupportedModels(account?.credentials?.supportedModels);
+    const mapping = parseModelMapping(account?.credentials?.modelMapping);
+    if (mapping.has(lowTarget))
+        return 'exact';
+    for (const aliasPat of mapping.keys()) {
+        if (aliasPat.includes('*') && globMatch(aliasPat, target)) {
+            return aliasPat === '*' ? 'wildcard' : 'glob';
+        }
+    }
+    if (supported.length > 0) {
+        let matchedGlob = false;
+        let matchedWildcard = false;
+        for (const pat of supported) {
+            const lowPat = pat.toLowerCase();
+            if (lowPat === lowTarget)
+                return 'exact';
+            if (globMatch(pat, target)) {
+                if (pat === '*')
+                    matchedWildcard = true;
+                else
+                    matchedGlob = true;
+            }
+        }
+        if (matchedGlob)
+            return 'glob';
+        if (!matchedWildcard)
+            return false;
+    }
+    const discovered = Array.isArray(account?.credentials?._discoveredModels) ? account.credentials._discoveredModels : [];
+    if (discovered.some((d) => String(d || '').trim().toLowerCase() === lowTarget)) {
+        return 'discovered';
+    }
+    return 'wildcard';
+}
+
+export function getCustomApiMatchTier(account, modelName) {
+    const m = matchCustomApiAccountModel(account, modelName);
+    if (m === 'exact') return 0;
+    if (m === 'glob') return 1;
+    if (m === 'discovered') return 2;
+    if (m === 'wildcard') return 3;
+    return 99;
+}
+
+export function extractCustomApiSeedModels(account) {
+    const out = [];
+    const seen = new Set();
+    const add = (id, displayName, upstreamId) => {
+        const clean = String(id || '').trim();
+        if (!clean || clean.includes('*') || seen.has(clean.toLowerCase()))
+            return;
+        seen.add(clean.toLowerCase());
+        out.push({
+            modelId: clean,
+            upstreamId: upstreamId || clean,
+            displayName: displayName || clean,
+            aliases: [],
+            capabilities: inferCapabilitiesFromRemoteModel({ id: upstreamId || clean }),
+        });
+    };
+    for (const pat of parseSupportedModels(account?.credentials?.supportedModels)) {
+        add(pat, pat, pat);
+    }
+    for (const [aliasKey, targetId] of parseModelMapping(account?.credentials?.modelMapping).entries()) {
+        add(aliasKey, `${aliasKey} → ${targetId}`, aliasKey);
+    }
+    return out;
+}
+
+export function resolveCustomApiMappedModel(account, requestedModel) {
+    const rawReq = String(requestedModel || '').trim();
+    const lowReq = rawReq.toLowerCase();
+    const mapping = parseModelMapping(account?.credentials?.modelMapping);
+    const exactHit = mapping.get(lowReq);
+    if (exactHit)
+        return exactHit;
+    for (const [aliasPat, targetTpl] of mapping.entries()) {
+        if (!aliasPat.includes('*'))
+            continue;
+        const starIdx = aliasPat.indexOf('*');
+        const pre = aliasPat.slice(0, starIdx);
+        const post = aliasPat.slice(starIdx + 1);
+        if (lowReq.startsWith(pre) && lowReq.endsWith(post) && lowReq.length >= pre.length + post.length) {
+            const captured = rawReq.slice(pre.length, post.length ? rawReq.length - post.length : undefined);
+            return targetTpl.includes('*') ? targetTpl.replace('*', captured) : targetTpl;
+        }
+    }
+    return requestedModel;
+}
+
+export function buildCustomApiUrl(rawBaseUrl, kind) {
+    const trimmed = String(rawBaseUrl || '').trim();
+    if (!trimmed) {
+        throw new Error('自定义 API 端点缺少 Base URL，请先在账号设置中填写接口地址');
+    }
+    const rawOverride = trimmed.endsWith('#');
+    const withoutHash = rawOverride ? trimmed.slice(0, -1) : trimmed;
+    let parsed;
+    try {
+        parsed = new URL(withoutHash);
+    }
+    catch {
+        const clean = withoutHash.replace(/\/+$/, '');
+        if (rawOverride && kind !== 'models')
+            return clean;
+        const suffix = kind === 'anthropic-messages' ? '/messages' : kind === 'openai-responses' ? '/responses' : kind === 'images' ? '/images/generations' : kind === 'images-edits' ? '/images/edits' : kind === 'models' ? '/models' : '/chat/completions';
+        return /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(clean) ? `${clean}${suffix}` : `${clean}/v1${suffix}`;
+    }
+    const search = parsed.search || '';
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    if (rawOverride && kind !== 'models') {
+        return `${parsed.origin}${pathname}${search}`;
+    }
+    const endpointSuffixes = [
+        '/chat/completions',
+        '/messages',
+        '/responses',
+        '/images/generations',
+        '/images/edits',
+        '/models',
+    ];
+    let rootPath = pathname;
+    for (const suf of endpointSuffixes) {
+        if (pathname.toLowerCase().endsWith(suf)) {
+            if (
+                (kind === 'openai-chat' && suf === '/chat/completions') ||
+                (kind === 'anthropic-messages' && suf === '/messages') ||
+                (kind === 'openai-responses' && suf === '/responses') ||
+                (kind === 'images' && suf === '/images/generations') ||
+                (kind === 'images-edits' && suf === '/images/edits') ||
+                (kind === 'models' && suf === '/models')
+            ) {
+                return `${parsed.origin}${pathname}${search}`;
+            }
+            rootPath = pathname.slice(0, -suf.length).replace(/\/+$/, '');
+            break;
+        }
+    }
+    const hasVersion = /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(rootPath);
+    const prefix = hasVersion ? rootPath : `${rootPath}/v1`;
+    const suffix = kind === 'anthropic-messages'
+        ? '/messages'
+        : kind === 'openai-responses'
+            ? '/responses'
+            : kind === 'images'
+                ? '/images/generations'
+                : kind === 'images-edits'
+                    ? '/images/edits'
+                    : kind === 'models'
+                        ? '/models'
+                        : '/chat/completions';
+    return `${parsed.origin}${prefix}${suffix}${search}`;
+}
+
+export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, keyOverride) {
+    const apiKey = keyOverride !== undefined
+        ? String(keyOverride || '').trim()
+        : pickCustomApiKey(account).key;
+    const authStyle = String(account?.credentials?.authStyle || 'auto').trim().toLowerCase();
+    const headers = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': 'ChannelProxyHub/2.0',
+    };
+    if (apiKey) {
+        if (authStyle === 'x-api-key' || (authStyle === 'auto' && upstreamProto === 'anthropic-messages')) {
+            headers['x-api-key'] = apiKey;
+        }
+        else if (authStyle === 'raw') {
+            headers.Authorization = apiKey;
+        }
+        else {
+            headers.Authorization = apiKey.toLowerCase().startsWith('bearer ') ? apiKey : `Bearer ${apiKey}`;
+        }
+    }
+    if (upstreamProto === 'anthropic-messages') {
+        headers['anthropic-version'] = '2023-06-01';
+        if (clientHeaders?.['anthropic-beta']) {
+            headers['anthropic-beta'] = clientHeaders['anthropic-beta'];
+        }
+    }
+    const rawCustom = String(account?.credentials?.customHeaders || '').trim();
+    if (rawCustom) {
+        try {
+            const parsed = JSON.parse(rawCustom);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                for (const [k, v] of Object.entries(parsed)) {
+                    const key = String(k || '').trim();
+                    const val = v == null ? '' : String(v);
+                    if (key && val && !HOP_BY_HOP_HEADERS.has(key.toLowerCase())) {
+                        const lowKey = key.toLowerCase();
+                        for (const existingKey of Object.keys(headers)) {
+                            if (existingKey.toLowerCase() === lowKey)
+                                delete headers[existingKey];
+                        }
+                        headers[key] = val;
+                    }
+                }
+            }
+        }
+        catch {
+            // ignore malformed customHeaders JSON
+        }
+    }
+    return headers;
+}
+
+function normalizeOpenAiReasoningEffort(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s || s === 'auto' || s === 'default' || s === 'none' || s === 'off' || s === 'disabled')
+        return '';
+    if (s === 'max' || s === 'xhigh')
+        return 'high';
+    if (s === 'minimal')
+        return 'low';
+    if (s === 'low' || s === 'medium' || s === 'high')
+        return s;
+    return s;
+}
+
+function openAiChatToResponsesBody(chatBody, model, stream) {
+    const messages = Array.isArray(chatBody?.messages) ? sanitizeToolHistory(chatBody.messages).messages : [];
+    const sysParts = [];
+    const input = [];
+    for (const m of messages) {
+        if (!m || typeof m !== 'object')
+            continue;
+        const role = String(m.role || 'user');
+        if (role === 'system' || role === 'developer') {
+            if (typeof m.content === 'string') {
+                if (m.content.trim())
+                    sysParts.push(m.content);
+            }
+            else if (Array.isArray(m.content)) {
+                const txt = m.content.filter((p) => p && typeof p.text === 'string').map((p) => p.text).join('\n');
+                if (txt.trim())
+                    sysParts.push(txt);
+            }
+            continue;
+        }
+        if (role === 'tool') {
+            input.push({
+                type: 'function_call_output',
+                call_id: String(m.tool_call_id || `call_${crypto.randomBytes(4).toString('hex')}`),
+                output: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? ''),
+            });
+            continue;
+        }
+        if (role === 'assistant') {
+            const parts = [];
+            if (typeof m.content === 'string' && m.content) {
+                parts.push({ type: 'output_text', text: m.content });
+            }
+            else if (Array.isArray(m.content)) {
+                for (const p of m.content) {
+                    if (p?.type === 'text' && typeof p.text === 'string' && p.text) {
+                        parts.push({ type: 'output_text', text: p.text });
+                    }
+                }
+            }
+            if (parts.length > 0) {
+                input.push({ type: 'message', role: 'assistant', content: parts });
+            }
+            if (Array.isArray(m.tool_calls)) {
+                for (const tc of m.tool_calls) {
+                    input.push({
+                        type: 'function_call',
+                        call_id: String(tc.id || `call_${crypto.randomBytes(4).toString('hex')}`),
+                        name: String(tc.function?.name || 'tool'),
+                        arguments: typeof tc.function?.arguments === 'string'
+                            ? tc.function.arguments
+                            : JSON.stringify(tc.function?.arguments ?? {}),
+                    });
+                }
+            }
+            continue;
+        }
+        // user message
+        const content = [];
+        if (typeof m.content === 'string') {
+            content.push({ type: 'input_text', text: m.content });
+        }
+        else if (Array.isArray(m.content)) {
+            for (const p of m.content) {
+                if (p?.type === 'text' && typeof p.text === 'string') {
+                    content.push({ type: 'input_text', text: p.text });
+                }
+                else if (p?.type === 'image_url') {
+                    const imgUrl = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url;
+                    if (imgUrl)
+                        content.push({ type: 'input_image', image_url: String(imgUrl) });
+                }
+            }
+        }
+        if (content.length > 0) {
+            input.push({ type: 'message', role: 'user', content });
+        }
+    }
+    const out = {
+        model,
+        input,
+        stream: Boolean(stream),
+    };
+    if (sysParts.length > 0)
+        out.instructions = sysParts.join('\n\n');
+    if (chatBody.max_tokens != null || chatBody.max_completion_tokens != null) {
+        const maxOut = Number(chatBody.max_completion_tokens ?? chatBody.max_tokens);
+        if (Number.isFinite(maxOut) && maxOut > 0)
+            out.max_output_tokens = Math.trunc(maxOut);
+    }
+    if (chatBody.temperature != null)
+        out.temperature = chatBody.temperature;
+    if (chatBody.top_p != null)
+        out.top_p = chatBody.top_p;
+    const eff = normalizeOpenAiReasoningEffort(chatBody.reasoning_effort ?? chatBody.reasoning?.effort);
+    if (eff) {
+        out.reasoning = { effort: eff, summary: 'auto' };
+    }
+    if (Array.isArray(chatBody.tools) && chatBody.tools.length > 0) {
+        out.tools = chatBody.tools.map((t) => {
+            if (t?.type === 'function' && t.function) {
+                return {
+                    type: 'function',
+                    name: t.function.name,
+                    description: t.function.description || '',
+                    parameters: t.function.parameters || { type: 'object', properties: {} },
+                };
+            }
+            return t;
+        });
+    }
+    if (chatBody.tool_choice !== undefined) {
+        if (chatBody.tool_choice &&
+            typeof chatBody.tool_choice === 'object' &&
+            chatBody.tool_choice.type === 'function' &&
+            chatBody.tool_choice.function?.name) {
+            out.tool_choice = { type: 'function', name: String(chatBody.tool_choice.function.name) };
+        }
+        else {
+            out.tool_choice = chatBody.tool_choice;
+        }
+    }
+    return out;
+}
+
+function inferCapabilitiesFromRemoteModel(m) {
+    const id = String(m?.id || m?.model || '').trim();
+    const low = id.toLowerCase();
+    const maxInput = Number(m?.context_length ?? m?.max_input_tokens ?? m?.context_window ?? m?.input_token_limit ?? 0) || undefined;
+    const maxOutput = Number(m?.max_output_tokens ?? m?.max_completion_tokens ?? m?.output_token_limit ?? 0) || undefined;
+    const isImage = /dall-e|gpt-image|flux|sdxl|imagen|kolors|cogview|image-gen/i.test(low);
+    const isReasoning = /o1|o3|o4|reasoner|r1|thinking|qwq|claude-3-7|claude-sonnet-4|claude-opus-4|gemini-2\.5|gemini-3|glm-5/i.test(low);
+    const isVision = /vision|4o|4\.1|4\.5|gpt-5|claude-3|claude-sonnet|claude-opus|gemini|qvq|vl/i.test(low) ||
+        Boolean(m?.architecture?.input_modalities?.includes?.('image'));
+    return {
+        chat: !isImage,
+        tools: !isImage,
+        vision: isVision,
+        reasoning: isReasoning,
+        ...(isImage ? { image: true, imageGeneration: true } : {}),
+        ...(maxInput ? { maxInputTokens: maxInput } : {}),
+        ...(maxOutput ? { maxOutputTokens: maxOutput } : {}),
+        syncedAt: Date.now(),
+    };
+}
+
+export function createCustomApiChannel(transport) {
+    /** Queries /models while rotating through multi-key pools if earlier keys return 401/403 */
+    const fetchModelsWithKeyRotation = async (account, upstreamProto, baseUrl, timeoutMs) => {
+        const poolKeys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
+        const probeKeys = poolKeys.length > 0 ? poolKeys : [''];
+        const candidateUrls = [buildCustomApiUrl(baseUrl, 'models')];
+        if (String(baseUrl || '').trim().endsWith('#')) {
+            const rawClean = String(baseUrl).trim().slice(0, -1).replace(/\/+$/, '');
+            if (rawClean && !rawClean.toLowerCase().endsWith('/models')) {
+                try {
+                    const u = new URL(rawClean);
+                    const rootModels = `${u.origin}/v1/models${u.search || ''}`;
+                    if (!candidateUrls.includes(rootModels)) candidateUrls.push(rootModels);
+                } catch {}
+            }
+        }
+        const authStyle = String(account?.credentials?.authStyle || 'auto').trim().toLowerCase();
+        let headers = buildCustomApiHeaders(account, upstreamProto, undefined, probeKeys[0]);
+        let res = null;
+        for (const modelsUrl of candidateUrls) {
+            for (let ki = 0; ki < probeKeys.length; ki++) {
+                const candidateHeaders = buildCustomApiHeaders(account, upstreamProto, undefined, probeKeys[ki]);
+                res = await transport.requestJson(account, {
+                    method: 'GET',
+                    url: modelsUrl,
+                    headers: candidateHeaders,
+                    timeoutMs,
+                });
+                headers = candidateHeaders;
+                if ((res.status === 401 || res.status === 403) && authStyle === 'auto' && upstreamProto === 'anthropic-messages' && probeKeys[ki]) {
+                    const bearerHeaders = buildCustomApiHeaders({ ...account, credentials: { ...(account.credentials || {}), authStyle: 'bearer' } }, 'openai-chat', undefined, probeKeys[ki]);
+                    const retryRes = await transport.requestJson(account, {
+                        method: 'GET',
+                        url: modelsUrl,
+                        headers: bearerHeaders,
+                        timeoutMs,
+                    });
+                    if (retryRes.status !== 401 && retryRes.status !== 403) {
+                        res = retryRes;
+                        headers = bearerHeaders;
+                    }
+                }
+                if (res.status !== 401 && res.status !== 403)
+                    break;
+            }
+            if (res && res.status >= 200 && res.status < 300)
+                break;
+        }
+        return { res, headers };
+    };
+    return {
+        meta: {
+            id: 'custom-api',
+            name: '自定义 API 直连',
+            shortName: '自定义 API',
+            region: 'global',
+            badge: 'Custom Upstream',
+            description: '自定义第三方/官方 API 直连专区：支持 OpenAI (/chat/completions)、Anthropic (/v1/messages)、OpenAI Responses (/v1/responses) 三协议无缝互转，多供应商接入、按模型通配/精准路由、模型映射与余额探活',
+            defaultEndpoint: 'https://api.openai.com/v1',
+            defaultMaxConcurrency: 10,
+            defaultCheckinCron: '0 9 * * *',
+            defaultClaimCron: '0 9 * * *',
+            loginModes: [
+                {
+                    id: 'token',
+                    label: '自定义 API 端点配置（直连 / 绑定代理）',
+                    description: '填写 Base URL、API Key 与协议即可立即直连调用，支持多供应商共存、模型映射与自动同步模型列表',
+                },
+            ],
+            authFields: [
+                { key: 'baseUrl', label: 'Base URL / 接口地址', type: 'text', required: true, placeholder: '如 https://api.openai.com/v1 或 https://api.anthropic.com' },
+                { key: 'apiKey', label: 'API Key / 多 Key 池（多个用逗号分隔可自动轮询）', type: 'password', required: true, placeholder: 'sk-...（支持填多个，逗号分隔自动轮询）' },
+                {
+                    key: 'upstreamProtocol',
+                    label: '上游协议格式',
+                    type: 'select',
+                    default: 'openai-chat',
+                    options: [
+                        { label: 'OpenAI 兼容 (/chat/completions)', value: 'openai-chat' },
+                        { label: 'Anthropic 原生 (/v1/messages)', value: 'anthropic-messages' },
+                        { label: 'OpenAI Responses (/v1/responses)', value: 'openai-responses' },
+                    ],
+                },
+                {
+                    key: 'authStyle',
+                    label: '鉴权 Header 方式',
+                    type: 'select',
+                    default: 'auto',
+                    options: [
+                        { label: '自动适配（OpenAI 用 Bearer，Anthropic 用 x-api-key）', value: 'auto' },
+                        { label: 'Authorization: Bearer <key>', value: 'bearer' },
+                        { label: 'x-api-key: <key>', value: 'x-api-key' },
+                        { label: 'Authorization: <key>（无 Bearer 前缀）', value: 'raw' },
+                    ],
+                },
+                { key: 'supportedModels', label: '限定支持模型（逗号分隔，支持 * 通配，留空表示通配全部）', type: 'text', required: false, placeholder: '如 deepseek-* 或 gpt-4o, claude-sonnet-4-6（留空=所有模型）' },
+                { key: 'modelMapping', label: '模型名映射（可选，格式 alias=upstream）', type: 'text', required: false, placeholder: '如 claude-sonnet-4-6=anthropic/claude-sonnet-4' },
+                { key: 'customHeaders', label: '自定义请求头 JSON（可选）', type: 'text', required: false, placeholder: '{"HTTP-Referer":"https://example.com","X-Title":"MyApp"}' },
+                { key: 'weight', label: '轮询权重（1-100，用于加权轮询，默认 10）', type: 'text', default: '10', required: false, placeholder: '10' },
+                { key: 'balanceEndpoint', label: '自定义余额查询路径（可选，留空自动探测）', type: 'text', required: false, placeholder: '如 /user/balance 或完整 URL' },
+                { key: 'timeoutMs', label: '单次上游超时上限 ms（可选，默认跟随全局）', type: 'text', required: false, placeholder: '如 90000' },
+                { key: 'extraBodyJson', label: '默认请求体附加参数 JSON（可选，缺省填充）', type: 'text', required: false, placeholder: '{"temperature":0.7,"max_tokens":4096}' },
+            ],
+            activities: [
+                {
+                    id: 'probe_balance',
+                    name: '探测连通性与余额',
+                    description: '自动检测接口延迟、可用模型数，并自动兼容探测 DeepSeek / OpenRouter / Moonshot / 硅基流动 / OneAPI 余额',
+                    category: 'quota',
+                    supportsBatch: true,
+                },
+            ],
+            defaultModels: [],
+        },
+        prepareChatRequest(account, req) {
+            const rawProto = String(account.credentials?.upstreamProtocol || 'openai-chat').trim();
+            const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses'
+                ? rawProto
+                : 'openai-chat';
+            const mappedModel = resolveCustomApiMappedModel(account, req.upstreamModel);
+            const isImg = req.protocol === 'images' || req.protocol === 'images-edits';
+            const kind = isImg ? req.protocol : upstreamProto;
+            const url = buildCustomApiUrl(account.credentials?.baseUrl || account.credentials?.endpoint, kind);
+            const pickedKey = req?.keyIndex != null && Number.isInteger(Number(req.keyIndex))
+                ? pickSpecificCustomApiKey(account, Number(req.keyIndex))
+                : pickCustomApiKey(account);
+            const rawExtraBody = String(account.credentials?.extraBodyJson || '').trim();
+            let extraBodyDefaults = null;
+            if (rawExtraBody) {
+                try {
+                    const parsedExtra = JSON.parse(rawExtraBody);
+                    if (parsedExtra && typeof parsedExtra === 'object' && !Array.isArray(parsedExtra)) {
+                        extraBodyDefaults = parsedExtra;
+                    }
+                } catch {}
+            }
+            const rawTimeoutMs = Number(account.credentials?.timeoutMs ?? 0);
+            const timeoutMsOverride = Number.isFinite(rawTimeoutMs) && rawTimeoutMs >= 1000 && rawTimeoutMs <= 300000
+                ? Math.round(rawTimeoutMs)
+                : undefined;
+            const applyExtraBody = (targetObj) => {
+                if (!extraBodyDefaults || !targetObj || typeof targetObj !== 'object')
+                    return targetObj;
+                for (const [k, v] of Object.entries(extraBodyDefaults)) {
+                    if (k === 'model' || k === 'messages' || k === 'input' || k === 'stream')
+                        continue;
+                    if (targetObj[k] === undefined)
+                        targetObj[k] = v;
+                }
+                return targetObj;
+            };
+            const headers = buildCustomApiHeaders(account, upstreamProto, req.clientHeaders, pickedKey.key);
+            const keyTag = pickedKey.total > 1 ? ` · Key #${pickedKey.index + 1}/${pickedKey.total}` : '';
+            const keyMeta = {
+                selectedKey: pickedKey.key,
+                selectedKeyIndex: pickedKey.index,
+                totalKeys: pickedKey.total,
+                healthyKeysRemaining: pickedKey.healthyRemaining,
+            };
+            if (isImg) {
+                return {
+                    url,
+                    method: 'POST',
+                    headers,
+                    body: { ...req.body, model: mappedModel },
+                    disguiseReport: `自定义 API 直连 [Images → ${mappedModel}${keyTag}]`,
+                    upstreamProtocol: 'openai-chat',
+                    ...keyMeta,
+                };
+            }
+            if (upstreamProto === 'anthropic-messages') {
+                const anthBody = applyExtraBody(openAiChatToAnthropicBody({ ...req.body, model: mappedModel }, mappedModel));
+                anthBody.stream = Boolean(req.stream);
+                return {
+                    url,
+                    method: 'POST',
+                    headers,
+                    body: anthBody,
+                    disguiseReport: `自定义 API 直连 [Anthropic Messages → ${mappedModel}${keyTag}]`,
+                    upstreamProtocol: 'anthropic-messages',
+                    ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
+                    ...keyMeta,
+                };
+            }
+            if (upstreamProto === 'openai-responses') {
+                const respBody = applyExtraBody(openAiChatToResponsesBody(req.body, mappedModel, req.stream));
+                return {
+                    url,
+                    method: 'POST',
+                    headers,
+                    body: respBody,
+                    disguiseReport: `自定义 API 直连 [OpenAI Responses → ${mappedModel}${keyTag}]`,
+                    upstreamProtocol: 'openai-responses',
+                    ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
+                    ...keyMeta,
+                };
+            }
+            const body = { ...req.body, model: mappedModel, stream: Boolean(req.stream) };
+            if (Array.isArray(body.messages)) {
+                body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
+                    if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m)) {
+                        const copy = { ...m };
+                        delete copy.thinking_signature;
+                        delete copy._redacted_thinking;
+                        return copy;
+                    }
+                    return m;
+                });
+            }
+            if (body.reasoning && typeof body.reasoning === 'object') {
+                const eff = body.reasoning.effort;
+                if (body.reasoning_effort === undefined && typeof eff === 'string' && eff.trim()) {
+                    body.reasoning_effort = eff.trim();
+                }
+                delete body.reasoning;
+            }
+            if (body.reasoning_effort !== undefined) {
+                const normEff = normalizeOpenAiReasoningEffort(body.reasoning_effort);
+                if (normEff)
+                    body.reasoning_effort = normEff;
+                else
+                    delete body.reasoning_effort;
+            }
+            if (req.stream && !body.stream_options) {
+                body.stream_options = { include_usage: true };
+            }
+            applyExtraBody(body);
+            return {
+                url,
+                method: 'POST',
+                headers,
+                body,
+                disguiseReport: `自定义 API 直连 [OpenAI Chat → ${mappedModel}${keyTag}]`,
+                upstreamProtocol: 'openai-chat',
+                ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
+                ...keyMeta,
+            };
+        },
+        classifyUpstreamError(status, body) {
+            if (status === 401 || status === 403)
+                return 'token_expired';
+            if (status === 429 || status === 402)
+                return 'quota_limited';
+            if (status === 400 || status === 404 || status === 413 || status === 422) {
+                const txt = JSON.stringify(body || '').toLowerCase();
+                if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('credit')) {
+                    return 'quota_limited';
+                }
+                return 'fatal';
+            }
+            if (status >= 500 || status === 408)
+                return 'transient';
+            return 'fatal';
+        },
+        async executeActivity(activityId, account) {
+            if (activityId !== 'probe_balance') {
+                return { success: false, message: `自定义 API 专区不支持动作: ${activityId}` };
+            }
+            const baseUrl = String(account.credentials?.baseUrl || account.credentials?.endpoint || '').trim();
+            if (!baseUrl) {
+                return { success: false, message: '请先填写 Base URL / 接口地址' };
+            }
+            const rawProto = String(account.credentials?.upstreamProtocol || 'openai-chat').trim();
+            const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' ? rawProto : 'openai-chat';
+            let headers = buildCustomApiHeaders(account, upstreamProto);
+            const t0 = Date.now();
+            // 1. Check /models connectivity & latency (rotate keys if pool has multiple keys and one hits 401/403)
+            let modelsOk = false;
+            let modelsCount = 0;
+            let modelsStatus = 0;
+            let modelsErr = '';
+            let rotatedModelsList = [];
+            try {
+                const rotated = await fetchModelsWithKeyRotation(account, upstreamProto, baseUrl, 15_000);
+                headers = rotated.headers;
+                const mRes = rotated.res;
+                modelsStatus = mRes.status;
+                if (mRes.status >= 200 && mRes.status < 300) {
+                    modelsOk = true;
+                    const arr = Array.isArray(mRes.data?.data) ? mRes.data.data : Array.isArray(mRes.data?.models) ? mRes.data.models : Array.isArray(mRes.data) ? mRes.data : [];
+                    modelsCount = arr.length;
+                    rotatedModelsList = arr.map((m) => String(m?.id || m?.model || '').trim()).filter(Boolean);
+                }
+                else if (mRes.status === 401 || mRes.status === 403) {
+                    return {
+                        success: false,
+                        message: `鉴权失败 (HTTP ${mRes.status}): ${mRes.data?.error?.message || mRes.data?.message || mRes.rawText.slice(0, 120)}`,
+                    };
+                }
+                else {
+                    modelsErr = mRes.data?.error?.message || mRes.data?.message || `HTTP ${mRes.status}`;
+                }
+            }
+            catch (err) {
+                return { success: false, message: `接口连通失败: ${err?.message || String(err)}` };
+            }
+            const latencyMs = Math.max(1, Date.now() - t0);
+            let sampleModels = [];
+            if (modelsOk) {
+                recordCustomApiLatency(account.id, latencyMs);
+                try {
+                    const rotatedData = Array.isArray(rotatedModelsList) ? rotatedModelsList : [];
+                    sampleModels = rotatedData.slice(0, 20);
+                } catch {}
+            }
+
+            // 2. Best-effort balance auto-detection
+            let originRoot = baseUrl.replace(/#$/, '').split('?')[0].replace(/\/+$/, '');
+            try {
+                const u = new URL(originRoot);
+                let p = u.pathname.replace(/\/+$/, '');
+                p = p.replace(/\/(chat\/completions|messages|responses|images\/generations|images\/edits|models)$/i, '');
+                p = p.replace(/\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i, '');
+                if (u.hostname.toLowerCase().includes('openrouter') && p.toLowerCase() === '/api') {
+                    p = '';
+                }
+                originRoot = `${u.origin}${p}`.replace(/\/+$/, '');
+            }
+            catch {
+                originRoot = originRoot
+                    .replace(/\/(chat\/completions|messages|responses|models)$/i, '')
+                    .replace(/\/v\d+(?:beta\d*|alpha\d*)?$/i, '')
+                    .replace(/\/+$/, '');
+            }
+            const customBal = String(account.credentials?.balanceEndpoint || '').trim();
+            const candidates = [];
+            if (customBal) {
+                candidates.push({ kind: 'custom', url: /^https?:\/\//i.test(customBal) ? customBal : `${originRoot}/${customBal.replace(/^\/+/, '')}` });
+            }
+            else {
+                const low = baseUrl.toLowerCase();
+                if (low.includes('deepseek'))
+                    candidates.push({ kind: 'deepseek', url: `${originRoot}/user/balance` });
+                else if (low.includes('openrouter'))
+                    candidates.push({ kind: 'openrouter', url: `${originRoot}/api/v1/auth/key` });
+                else if (low.includes('moonshot'))
+                    candidates.push({ kind: 'moonshot', url: `${originRoot}/v1/users/me/balance` });
+                else if (low.includes('siliconflow'))
+                    candidates.push({ kind: 'siliconflow', url: `${originRoot}/v1/user/info` });
+                else
+                    candidates.push({ kind: 'oneapi', url: `${originRoot}/v1/dashboard/billing/subscription` });
+            }
+
+            for (const c of candidates) {
+                try {
+                    const bRes = await transport.requestJson(account, {
+                        method: 'GET',
+                        url: c.url,
+                        headers,
+                        timeoutMs: 10_000,
+                    });
+                    if (bRes.status < 200 || bRes.status >= 300 || !bRes.data || typeof bRes.data !== 'object')
+                        continue;
+                    const d = bRes.data;
+                    let remain = null;
+                    let total = null;
+                    let unit = 'USD';
+                    if (Array.isArray(d.balance_infos) && d.balance_infos.length > 0) {
+                        remain = Number(d.balance_infos[0].total_balance ?? 0);
+                        unit = String(d.balance_infos[0].currency || 'CNY');
+                    }
+                    else if (d.data?.limit_remaining != null) {
+                        remain = Number(d.data.limit_remaining);
+                        total = d.data.limit != null ? Number(d.data.limit) : null;
+                        unit = 'USD';
+                    }
+                    else if (d.data?.available_balance != null) {
+                        remain = Number(d.data.available_balance);
+                        unit = 'CNY';
+                    }
+                    else if (d.data?.totalBalance != null) {
+                        remain = Number(d.data.totalBalance);
+                        unit = 'CNY';
+                    }
+                    else if (d.hard_limit_usd != null) {
+                        total = Number(d.hard_limit_usd);
+                        remain = total;
+                        unit = 'USD';
+                        // OneAPI/NewAPI/OpenAI billing: subtract total_usage (in cents) from hard_limit_usd
+                        try {
+                            const endD = new Date();
+                            const startD = new Date(endD.getTime() - 99 * 86400_000);
+                            const fmt = (dt) => dt.toISOString().slice(0, 10);
+                            const usageUrl = `${originRoot}/v1/dashboard/billing/usage?start_date=${fmt(startD)}&end_date=${fmt(endD)}`;
+                            const uRes = await transport.requestJson(account, {
+                                method: 'GET',
+                                url: usageUrl,
+                                headers,
+                                timeoutMs: 8_000,
+                            });
+                            if (uRes.status >= 200 && uRes.status < 300 && uRes.data?.total_usage != null && Number.isFinite(Number(uRes.data.total_usage))) {
+                                remain = Math.max(0, total - Number(uRes.data.total_usage) / 100);
+                            }
+                        }
+                        catch {
+                            // keep hard_limit_usd if usage endpoint unavailable
+                        }
+                    }
+                    else if (d.balance != null && Number.isFinite(Number(d.balance))) {
+                        remain = Number(d.balance);
+                        unit = '点';
+                    }
+                    else if (d.total_available != null && Number.isFinite(Number(d.total_available))) {
+                        remain = Number(d.total_available);
+                        total = d.total_granted != null ? Number(d.total_granted) : null;
+                        unit = 'USD';
+                    }
+                    else if (d.data?.balance != null && Number.isFinite(Number(d.data.balance))) {
+                        remain = Number(d.data.balance);
+                        unit = String(d.data.currency || 'USD');
+                    }
+                    else if (d.data?.credit_balance != null && Number.isFinite(Number(d.data.credit_balance))) {
+                        remain = Number(d.data.credit_balance);
+                        unit = 'USD';
+                    }
+                    else if (d.credits != null && Number.isFinite(Number(d.credits))) {
+                        remain = Number(d.credits);
+                        unit = '点';
+                    }
+                    if (remain !== null && Number.isFinite(remain)) {
+                        const rounded = Math.round(remain * 100) / 100;
+                        return {
+                            success: true,
+                            message: `连通正常 (${latencyMs}ms${modelsOk ? ` · ${modelsCount} 个模型` : ''})，剩余余额 ${rounded} ${unit}`,
+                            rewardSummary: `${rounded} ${unit}`,
+                            quotaUpdate: {
+                                remain: rounded,
+                                remainKnown: true,
+                                total: total != null ? Math.round(total * 100) / 100 : null,
+                                used: total != null ? Math.max(0, Math.round((total - rounded) * 100) / 100) : null,
+                                remainCredits: rounded,
+                                packages: [{ id: c.kind, name: `账户余额 (${unit})`, total: total ?? rounded, remain: rounded, used: 0, unit, expiresAt: null, isPaid: true }],
+                                updatedAt: Date.now(),
+                            },
+                            data: { latencyMs, modelsCount, modelsStatus, sampleModels, balance: d },
+                        };
+                    }
+                }
+                catch {
+                    // ignore balance probe errors when connectivity already succeeded
+                }
+            }
+
+            if (modelsOk) {
+                return {
+                    success: true,
+                    message: `接口连通正常 (${latencyMs}ms · 探测到 ${modelsCount} 个模型；上游未公开余额接口)`,
+                    rewardSummary: `${modelsCount} 模型 · ${latencyMs}ms`,
+                    data: { latencyMs, modelsCount, modelsStatus, sampleModels },
+                };
+            }
+            const hasManualModels = parseSupportedModels(account?.credentials?.supportedModels).length > 0 ||
+                (Array.isArray(account?.credentials?._discoveredModels) && account.credentials._discoveredModels.length > 0);
+            if ((modelsStatus === 404 || modelsStatus === 405) && hasManualModels) {
+                recordCustomApiLatency(account.id, latencyMs);
+                return {
+                    success: true,
+                    message: `服务器可达 (${latencyMs}ms · 上游未开放 GET /models，已使用手动模型规则)`,
+                    rewardSummary: `可达 · ${latencyMs}ms`,
+                    data: { latencyMs, modelsCount: 0, modelsStatus, modelsEndpointUnsupported: true, sampleModels: [] },
+                };
+            }
+            return {
+                success: false,
+                message: `端点 /models 返回异常 (${modelsErr || `HTTP ${modelsStatus}`})，耗时 ${latencyMs}ms`,
+                data: { latencyMs, modelsStatus, sampleModels: [] },
+            };
+        },
+        async syncModels(account) {
+            const baseUrl = String(account.credentials?.baseUrl || account.credentials?.endpoint || '').trim();
+            if (!baseUrl) {
+                throw new Error('自定义 API 端点缺少 Base URL，无法同步模型');
+            }
+            const rawProto = String(account.credentials?.upstreamProtocol || 'openai-chat').trim();
+            const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' ? rawProto : 'openai-chat';
+            const supportedFilter = parseSupportedModels(account.credentials?.supportedModels);
+            const mapping = parseModelMapping(account.credentials?.modelMapping);
+
+            let list = [];
+            try {
+                const { res } = await fetchModelsWithKeyRotation(account, upstreamProto, baseUrl, 20_000);
+                if (res.status === 401 || res.status === 403) {
+                    throw new Error(`同步模型鉴权失败 (HTTP ${res.status}): ${res.data?.error?.message || res.data?.message || 'API Key 无效'}`);
+                }
+                if (res.status >= 200 && res.status < 300) {
+                    list = Array.isArray(res.data?.data) ? res.data.data : Array.isArray(res.data?.models) ? res.data.models : Array.isArray(res.data) ? res.data : [];
+                }
+                else if (supportedFilter.length === 0 && mapping.size === 0) {
+                    const prevDiscovered = Array.isArray(account?.credentials?._discoveredModels) ? account.credentials._discoveredModels : [];
+                    if (prevDiscovered.length > 0) {
+                        list = prevDiscovered.map((id) => ({ id }));
+                    }
+                    else {
+                        throw new Error(`远端 /models 接口不可用 (HTTP ${res.status})，请在端点设置填写「限定支持模型」或手动添加模型`);
+                    }
+                }
+            }
+            catch (err) {
+                if (supportedFilter.length === 0 && mapping.size === 0)
+                    throw err;
+            }
+
+            const out = [];
+            const seen = new Set();
+            for (const m of list) {
+                const id = String(m?.id || m?.model || '').trim();
+                if (!id || seen.has(id.toLowerCase()))
+                    continue;
+                if (supportedFilter.length > 0 && !supportedFilter.some((pat) => globMatch(pat, id)))
+                    continue;
+                seen.add(id.toLowerCase());
+                out.push({
+                    modelId: id,
+                    upstreamId: id,
+                    displayName: String(m?.display_name || m?.name || id),
+                    aliases: [],
+                    capabilities: inferCapabilitiesFromRemoteModel(m),
+                });
+            }
+            // Also materialize explicit non-wildcard supportedModels & mapping keys so users can click-test them immediately
+            // Keep upstreamId equal to modelId so per-account modelMapping runs inside prepareChatRequest without breaking multi-endpoint routing
+            for (const pat of supportedFilter) {
+                if (pat.includes('*') || seen.has(pat.toLowerCase()))
+                    continue;
+                seen.add(pat.toLowerCase());
+                out.push({
+                    modelId: pat,
+                    upstreamId: pat,
+                    displayName: pat,
+                    aliases: [],
+                    capabilities: inferCapabilitiesFromRemoteModel({ id: pat }),
+                });
+            }
+            for (const [aliasKey, targetId] of mapping.entries()) {
+                if (seen.has(aliasKey))
+                    continue;
+                seen.add(aliasKey);
+                out.push({
+                    modelId: aliasKey,
+                    upstreamId: aliasKey,
+                    displayName: `${aliasKey} → ${targetId}`,
+                    aliases: [],
+                    capabilities: inferCapabilitiesFromRemoteModel({ id: targetId }),
+                });
+            }
+            return out;
+        },
+    };
+}

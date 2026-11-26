@@ -1,0 +1,21 @@
+[Unit]
+Description=Channel Proxy Hub (11-Channel Isolated Node.js Reverse Proxy)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/channel-proxy-hub
+ExecStart=/usr/bin/node /opt/channel-proxy-hub/dist/index.js
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=PORT=3065
+Environment=DB_PATH=/opt/channel-proxy-hub/data/hub.db
+# 生产公网建议取消下面注释或使用控制台密码 + API Key 强校验:
+# Environment=ADMIN_PASSWORD=change-me-strong-password
+# Environment=GLOBAL_GATEWAY_KEY=sk-global-change-me
+# Environment=METRICS_TOKEN=metrics-secret-token
+
+[Install]
+WantedBy=multi-user.target

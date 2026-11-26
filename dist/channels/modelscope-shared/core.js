@@ -1,0 +1,442 @@
+import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+export const MODELSCOPE_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+export const MODELSCOPE_SDK_UA = 'OpenAI/JS 4.77.0 ModelScope-SDK/1.23.0';
+const MODELSCOPE_IMAGE_GEN_IDS = new Set([
+    'qwen/qwen-image',
+    'qwen/qwen-image-2512',
+    'tongyi-mai/z-image-turbo',
+    'tongyi-mai/z-image',
+]);
+const MODELSCOPE_IMAGE_EDIT_IDS = new Set([
+    'qwen/qwen-image-edit',
+    'qwen/qwen-image-edit-2509',
+    'qwen/qwen-image-edit-2511',
+]);
+export const MODELSCOPE_SITES = {
+    cn: {
+        id: 'modelscope-cn',
+        name: 'ModelScope 国内版',
+        shortName: '魔搭国内',
+        badge: 'modelscope.cn',
+        webOrigin: 'https://modelscope.cn',
+        inferenceBase: 'https://api-inference.modelscope.cn/v1',
+        defaultModels: [
+            { modelId: 'deepseek-ai/DeepSeek-V3.2', upstreamId: 'deepseek-ai/DeepSeek-V3.2', displayName: 'DeepSeek V3.2 (魔搭国内)', aliases: ['deepseek-v3.2', 'deepseek-v4.1-flash'] },
+            { modelId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', upstreamId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', displayName: 'Qwen3 Coder 480B (魔搭国内)', aliases: ['qwen3-coder'] },
+            { modelId: 'Qwen/Qwen-Image', upstreamId: 'Qwen/Qwen-Image', displayName: 'Qwen Image 生图 (魔搭国内)', aliases: ['qwen-image'], capabilities: { image: true } },
+        ],
+    },
+    intl: {
+        id: 'modelscope-intl',
+        name: 'ModelScope 国际版',
+        shortName: '魔搭国际',
+        badge: 'modelscope.ai',
+        webOrigin: 'https://www.modelscope.ai',
+        inferenceBase: 'https://api-inference.modelscope.ai/v1',
+        defaultModels: [
+            { modelId: 'deepseek-ai/DeepSeek-V3.2', upstreamId: 'deepseek-ai/DeepSeek-V3.2', displayName: 'DeepSeek V3.2 (ModelScope Intl)', aliases: ['deepseek-v3.2-intl'] },
+            { modelId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', upstreamId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', displayName: 'Qwen3 Coder 480B (ModelScope Intl)', aliases: [] },
+            { modelId: 'Qwen/Qwen-Image', upstreamId: 'Qwen/Qwen-Image', displayName: 'Qwen Image (ModelScope Intl)', aliases: [], capabilities: { image: true } },
+        ],
+    },
+};
+export function isModelScopeEnvelopeFailed(data) {
+    if (!data || typeof data !== 'object')
+        return false;
+    if (data.Success === false || data.success === false)
+        return true;
+    const code = data.Code ?? data.code;
+    if (code !== undefined && code !== null) {
+        const str = String(code).trim().toLowerCase();
+        if (str !== '' && str !== '0' && str !== '200' && str !== 'ok' && str !== 'success') {
+            return true;
+        }
+    }
+    return false;
+}
+export function extractModelScopeIdentity(data) {
+    const d = data?.Data ?? data?.data ?? {};
+    let havanaId = '';
+    for (const k of ['HavanaId', 'havanaId', 'havana_id', 'userId', 'user_id', 'Id']) {
+        const val = d?.[k];
+        if (val !== undefined && val !== null && String(val).trim()) {
+            havanaId = String(val).trim();
+            break;
+        }
+    }
+    let displayName = '';
+    for (const k of ['NickName', 'FirstName', 'Name', 'nickname', 'name']) {
+        const val = d?.[k];
+        if (typeof val === 'string' && val.trim()) {
+            displayName = val.trim();
+            break;
+        }
+    }
+    return { havanaId, displayName };
+}
+export async function probeModelScopeSdkToken(doRequest, site, token, endpointOverride) {
+    const base = String(endpointOverride || site.inferenceBase).replace(/\/+$/, '');
+    const sdkHeaders = {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': MODELSCOPE_SDK_UA,
+        Authorization: `Bearer ${token}`,
+    };
+    let probeModel = 'Qwen/Qwen3.5-27B';
+    try {
+        const modelsRes = await doRequest({
+            method: 'GET',
+            url: `${base}/models`,
+            headers: { Accept: 'application/json', 'User-Agent': MODELSCOPE_SDK_UA, Authorization: `Bearer ${token}` },
+            timeoutMs: 12_000,
+        });
+        const rows = Array.isArray(modelsRes.data?.data) ? modelsRes.data.data : [];
+        const chatRow = rows.find((r) => {
+            const id = String(r?.id || '').trim();
+            const lower = id.toLowerCase();
+            return id && !MODELSCOPE_IMAGE_GEN_IDS.has(lower) && !MODELSCOPE_IMAGE_EDIT_IDS.has(lower);
+        });
+        if (chatRow?.id) {
+            probeModel = String(chatRow.id).trim();
+        }
+    }
+    catch (err) {
+        if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+            throw err;
+        }
+        // Best-effort /models lookup; fall back to default chat model
+    }
+    const candidates = Array.from(new Set([probeModel, 'Qwen/Qwen3.5-27B', site.defaultModels[0]?.upstreamId].filter(Boolean)));
+    let lastStatus = 0;
+    let lastMsg = '';
+    for (const candidateModel of candidates) {
+        const authRes = await doRequest({
+            method: 'POST',
+            url: `${base}/chat/completions`,
+            headers: sdkHeaders,
+            body: { model: candidateModel, messages: [] },
+            timeoutMs: 20_000,
+        });
+        lastStatus = authRes.status;
+        lastMsg = String(authRes.data?.error?.message || authRes.data?.Message || authRes.data?.message || '').trim();
+        if (authRes.status === 401 || authRes.status === 403 || /authentication failed|invalid token|unauthorized/i.test(lastMsg)) {
+            return { ok: false, status: authRes.status, message: lastMsg || `HTTP ${authRes.status}`, probeModel: candidateModel };
+        }
+        if (authRes.status === 400 && /invalid model id/i.test(lastMsg)) {
+            continue;
+        }
+        if (authRes.status >= 500 || authRes.status === 404) {
+            return { ok: false, status: authRes.status, message: lastMsg || `HTTP ${authRes.status}`, probeModel: candidateModel };
+        }
+        return { ok: true, status: authRes.status, message: lastMsg, probeModel: candidateModel };
+    }
+    return { ok: false, status: lastStatus || 400, message: lastMsg || '无可用模型验证推理令牌', probeModel };
+}
+export function createModelScopeChannel(transport, region) {
+    const site = MODELSCOPE_SITES[region];
+    return {
+        meta: {
+            id: site.id,
+            name: site.name,
+            shortName: site.shortName,
+            region,
+            badge: site.badge,
+            description: `${site.name} (${site.badge}) 独立专区：支持 ms- SDK 推理令牌直接探活入库，或网页 m_session_id Cookie（额外支持每日魔粒签到与余额查询）`,
+            defaultEndpoint: site.inferenceBase,
+            defaultMaxConcurrency: 2,
+            defaultCheckinCron: region === 'cn' ? '25 9 * * *' : '30 9 * * *',
+            defaultClaimCron: region === 'cn' ? '30 9 * * *' : '35 9 * * *',
+            loginModes: [
+                { id: 'token', label: 'ms- 令牌 / m_session_id 走代理探活入库（支持多行批量）', description: `支持单条或多行批量粘贴 ${site.badge} 的 ms- SDK 推理令牌或网页 m_session_id Cookie；SDK 令牌将校验推理鉴权并入库，m_session_id 可额外读取 HavanaId 与魔粒余额` },
+            ],
+            authFields: [
+                { key: 'accessToken', label: 'ModelScope Token (ms-...)', type: 'password', required: true, placeholder: 'ms-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx' },
+                { key: 'userId', label: 'HavanaId (探活自动获取，可留空)', type: 'text', required: false },
+            ],
+            activities: [
+                { id: 'checkin', name: '每日魔粒签到（login/info 触发 + 余额同步）', description: `通过 Cookie: m_session_id 调用 ${site.badge}/api/v1/users/login/info 触发每日魔粒签到并同步最新魔粒余额`, category: 'checkin', supportsBatch: true },
+                { id: 'probe_balance', name: '令牌探活与魔粒余额查询', description: `校验 ms- 令牌有效性，读取 HavanaId、魔粒余额 (/openapi/v1/magicubes/balance) 与当日推理用量`, category: 'quota', supportsBatch: true },
+            ],
+            defaultModels: site.defaultModels,
+        },
+        prepareChatRequest(account, req) {
+            const token = String(account.credentials.accessToken || account.credentials.apiKey || '').trim();
+            const base = String(account.credentials.endpoint || site.inferenceBase).replace(/\/+$/, '');
+            const pathSuffix = req.protocol === 'images'
+                ? '/images/generations'
+                : req.protocol === 'images-edits'
+                    ? '/images/edits'
+                    : '/chat/completions';
+            const isImg = req.protocol === 'images' || req.protocol === 'images-edits';
+            const body = isImg
+                ? { ...req.body, model: req.upstreamModel }
+                : { ...req.body, model: req.upstreamModel, stream: req.stream };
+            if (!isImg) {
+                if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
+                    body.max_tokens = body.max_completion_tokens;
+                }
+                delete body.max_completion_tokens;
+                if (body.reasoning && typeof body.reasoning === 'object') {
+                    if (body.reasoning_effort === undefined && typeof body.reasoning.effort === 'string' && body.reasoning.effort.trim()) {
+                        body.reasoning_effort = body.reasoning.effort.trim();
+                    }
+                    delete body.reasoning;
+                }
+                if (typeof body.reasoning_effort === 'string') {
+                    const eff = body.reasoning_effort.trim().toLowerCase();
+                    if (!eff || eff === 'auto' || eff === 'default') {
+                        delete body.reasoning_effort;
+                    }
+                }
+                if (Array.isArray(body.messages)) {
+                    const roleFixed = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+                    body.messages = sanitizeToolHistory(roleFixed).messages;
+                }
+            }
+            // ModelScope emits usage:{0,0,0} unless stream_options.include_usage=true is merged!
+            if (!isImg && req.stream) {
+                const prevOpts = body.stream_options && typeof body.stream_options === 'object'
+                    ? body.stream_options
+                    : {};
+                body.stream_options = { ...prevOpts, include_usage: true };
+            }
+            return {
+                url: `${base}${pathSuffix}`,
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: !isImg && req.stream ? 'text/event-stream' : 'application/json',
+                    Authorization: `Bearer ${token}`,
+                    'User-Agent': MODELSCOPE_SDK_UA,
+                },
+                body,
+                disguiseReport: `${site.name} SDK 原生伪装 (${site.badge})`,
+                upstreamProtocol: 'openai-chat',
+            };
+        },
+        classifyUpstreamError(status, body) {
+            if (status === 429 || status === 402)
+                return 'quota_limited';
+            if (status === 401 || status === 403)
+                return 'token_expired';
+            const msg = typeof body === 'string' ? body.toLowerCase() : JSON.stringify(body ?? '').toLowerCase();
+            if (msg.includes('quota') || msg.includes('magicube') || msg.includes('insufficient') || msg.includes('balance') || msg.includes('rate limit') || msg.includes('limit exceeded') || msg.includes('余额不足') || msg.includes('额度不足') || msg.includes('魔粒不足')) {
+                return 'quota_limited';
+            }
+            return 'fatal';
+        },
+        async executeActivity(activityId, account) {
+            const token = String(account.credentials.accessToken || account.credentials.apiKey || '').trim();
+            if (!token)
+                return { success: false, message: '账号缺少 ms- 令牌' };
+            // Exact 1:1 site auth uses Cookie: m_session_id=<ms-token> with real browser headers
+            const cookieHeaders = {
+                Accept: 'application/json, text/plain, */*',
+                'Accept-Language': region === 'intl' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9,en;q=0.8',
+                'User-Agent': MODELSCOPE_WEB_UA,
+                Cookie: `m_session_id=${token}`,
+                Origin: site.webOrigin,
+                Referer: `${site.webOrigin}/`,
+            };
+            const fetchMagicubesBalance = async () => {
+                try {
+                    const bRes = await transport.requestJson(account, {
+                        method: 'GET',
+                        url: `${site.webOrigin}/openapi/v1/magicubes/balance`,
+                        headers: cookieHeaders,
+                        timeoutMs: 15_000,
+                    });
+                    if (bRes.status >= 200 && bRes.status < 300 && !isModelScopeEnvelopeFailed(bRes.data)) {
+                        const d = bRes.data?.Data ?? bRes.data?.data ?? {};
+                        const avail = d.available_balance ?? d.availableBalance ?? d.balance;
+                        if (avail !== undefined && avail !== null && Number.isFinite(Number(avail))) {
+                            return {
+                                available: Number(avail),
+                                frozen: Number(d.frozen_amount ?? 0),
+                            };
+                        }
+                    }
+                }
+                catch {
+                    // best effort
+                }
+                return null;
+            };
+            if (activityId === 'checkin' || activityId === 'probe_balance') {
+                const storedAuthType = String(account.credentials?.authType || '').trim();
+                const doReq = (req) => transport.requestJson(account, req);
+                if (storedAuthType === 'api-token') {
+                    const sdkProbe = await probeModelScopeSdkToken(doReq, site, token, account.credentials?.endpoint);
+                    if (!sdkProbe.ok) {
+                        return {
+                            success: false,
+                            message: `${site.name} API 推理令牌校验失败 (HTTP ${sdkProbe.status}): ${sdkProbe.message}`,
+                        };
+                    }
+                    if (activityId === 'checkin') {
+                        return {
+                            success: true,
+                            alreadyCompleted: true,
+                            message: `${site.name} API 推理令牌有效（探测模型 ${sdkProbe.probeModel}）；当前为 SDK 令牌而非网页 m_session_id Cookie，无法触发每日魔粒网页签到（已跳过）`,
+                            rewardSummary: 'API 令牌跳过签到',
+                            data: { authType: 'api-token', probeModel: sdkProbe.probeModel },
+                        };
+                    }
+                    return {
+                        success: true,
+                        message: `${site.name} API 推理令牌有效（探测模型 ${sdkProbe.probeModel}；当前为 SDK 令牌而非网页 m_session_id Cookie，不支持魔粒余额查询）`,
+                        rewardSummary: 'API 令牌有效',
+                        data: { authType: 'api-token', probeModel: sdkProbe.probeModel },
+                    };
+                }
+                // Calling GET /api/v1/users/login/info simultaneously verifies m_session_id cookie AND triggers daily_active Magicubes check-in!
+                const res = await transport.requestJson(account, {
+                    method: 'GET',
+                    url: `${site.webOrigin}/api/v1/users/login/info`,
+                    headers: cookieHeaders,
+                    timeoutMs: 20_000,
+                });
+                if (res.status === 401 || res.status === 403 || isModelScopeEnvelopeFailed(res.data)) {
+                    if (storedAuthType !== 'session') {
+                        const sdkProbe = await probeModelScopeSdkToken(doReq, site, token, account.credentials?.endpoint);
+                        if (sdkProbe.ok) {
+                            if (activityId === 'checkin') {
+                                return {
+                                    success: true,
+                                    alreadyCompleted: true,
+                                    message: `${site.name} API 推理令牌有效（探测模型 ${sdkProbe.probeModel}）；当前为 SDK 令牌而非网页 m_session_id Cookie，无法触发每日魔粒网页签到（已跳过）`,
+                                    rewardSummary: 'API 令牌跳过签到',
+                                    data: { authType: 'api-token', probeModel: sdkProbe.probeModel },
+                                };
+                            }
+                            return {
+                                success: true,
+                                message: `${site.name} API 推理令牌有效（探测模型 ${sdkProbe.probeModel}；当前为 SDK 令牌而非网页 m_session_id Cookie，不支持魔粒余额查询）`,
+                                rewardSummary: 'API 令牌有效',
+                                data: { authType: 'api-token', probeModel: sdkProbe.probeModel },
+                            };
+                        }
+                        return {
+                            success: false,
+                            message: `${site.name}令牌校验失败：m_session_id (${res.status}) 与 API 推理令牌 (${sdkProbe.status}) 均无效 — ${sdkProbe.message}`,
+                        };
+                    }
+                    return {
+                        success: false,
+                        message: `${site.name} m_session_id 校验失败 (HTTP ${res.status}): ${res.data?.Message || res.data?.message || '令牌无效或已过期'}`,
+                    };
+                }
+                if (res.status < 200 || res.status >= 300) {
+                    return { success: false, message: `请求失败 (HTTP ${res.status})` };
+                }
+                const { havanaId, displayName } = extractModelScopeIdentity(res.data);
+                const bal = await fetchMagicubesBalance();
+                let rateLimit = null;
+                if (activityId === 'probe_balance') {
+                    try {
+                        const rlRes = await transport.requestJson(account, {
+                            method: 'GET',
+                            url: `${site.webOrigin}/api/v1/inference/rate-limit`,
+                            headers: cookieHeaders,
+                            timeoutMs: 15_000,
+                        });
+                        if (rlRes.status >= 200 && rlRes.status < 300) {
+                            rateLimit = rlRes.data?.Data ?? rlRes.data?.data ?? null;
+                        }
+                    }
+                    catch {
+                        // best effort
+                    }
+                }
+                const remainNum = bal ? bal.available : null;
+                return {
+                    success: true,
+                    message: activityId === 'checkin'
+                        ? `${site.name}日活签到已触发${displayName ? ` (${displayName})` : ''}${remainNum !== null ? `，当前魔粒 ${remainNum}` : ''}`
+                        : `令牌有效${displayName ? ` (${displayName})` : ''}${remainNum !== null ? `，魔粒余额 ${remainNum}` : ''}`,
+                    rewardSummary: remainNum !== null ? `${remainNum} 魔粒` : activityId === 'checkin' ? '签到已触发' : '探活通过',
+                    quotaUpdate: remainNum !== null
+                        ? { remain: remainNum, remainKnown: true, remainCredits: remainNum, updatedAt: Date.now() }
+                        : undefined,
+                    data: {
+                        havanaId,
+                        name: displayName,
+                        availableBalance: remainNum,
+                        frozenAmount: bal?.frozen ?? 0,
+                        rateLimit,
+                    },
+                };
+            }
+            return { success: false, message: `${site.name}不支持动作: ${activityId}` };
+        },
+        /** Exact 1:1 GET {inferenceBase}/models with Bearer ms-token + image model decoration */
+        async syncModels(account) {
+            const token = String(account.credentials.accessToken || account.credentials.apiKey || '').trim();
+            if (!token)
+                throw new Error(`${site.name} 账号缺少 ms- 令牌`);
+            const base = String(account.credentials.endpoint || site.inferenceBase).replace(/\/+$/, '');
+            const res = await transport.requestJson(account, {
+                method: 'GET',
+                url: `${base}/models`,
+                headers: {
+                    Accept: 'application/json',
+                    'User-Agent': MODELSCOPE_SDK_UA,
+                    Authorization: `Bearer ${token}`,
+                },
+                timeoutMs: 20_000,
+            });
+            if (res.status < 200 || res.status >= 300 || isModelScopeEnvelopeFailed(res.data)) {
+                throw new Error(`同步 ${site.name} 模型目录失败 (HTTP ${res.status})`);
+            }
+            const rows = Array.isArray(res.data?.data)
+                ? res.data.data
+                : Array.isArray(res.data)
+                    ? res.data
+                    : [];
+            const seen = new Set();
+            const out = [];
+            for (const row of rows) {
+                const id = String(row?.id || '').trim();
+                if (!id || seen.has(id))
+                    continue;
+                seen.add(id);
+                const lower = id.toLowerCase();
+                const isImgGen = MODELSCOPE_IMAGE_GEN_IDS.has(lower);
+                const isImgEdit = MODELSCOPE_IMAGE_EDIT_IDS.has(lower);
+                const maxInputTokens = Number(row?.context_length ?? row?.max_context_length ?? 0) || undefined;
+                const rawCredits = row?.credits ?? row?.multiplier;
+                const credits = typeof rawCredits === 'string' && rawCredits.trim()
+                    ? rawCredits.trim()
+                    : typeof rawCredits === 'number' && Number.isFinite(rawCredits)
+                        ? `x${rawCredits}`
+                        : '每日免费额度';
+                out.push({
+                    modelId: id,
+                    upstreamId: id,
+                    displayName: id,
+                    aliases: [],
+                    capabilities: isImgGen || isImgEdit
+                        ? {
+                            image: true,
+                            imageGeneration: isImgGen,
+                            imageEditing: isImgEdit,
+                            vision: isImgEdit,
+                            tools: false,
+                            reasoning: false,
+                            credits,
+                            syncedAt: Date.now(),
+                        }
+                        : {
+                            chat: true,
+                            tools: true,
+                            ...(maxInputTokens ? { maxInputTokens } : {}),
+                            credits,
+                            syncedAt: Date.now(),
+                        },
+                });
+            }
+            return out;
+        },
+    };
+}
+//# sourceMappingURL=core.js.map
