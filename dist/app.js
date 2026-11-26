@@ -181,7 +181,7 @@ export async function buildApp(options = {}) {
     });
     app.get('/health', async () => ({
         ok: true,
-        service: 'channel-proxy-hub',
+        service: 'zyapi',
         channels: CHANNEL_IDS.length,
         uptimeSec: Math.round(process.uptime()),
     }));

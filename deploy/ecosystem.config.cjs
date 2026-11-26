@@ -1,7 +1,7 @@
 module.exports = {
   apps: [
     {
-      name: 'channel-proxy-hub',
+      name: 'zyapi',
       script: 'dist/index.js',
       cwd: __dirname + '/..',
       instances: 1,
@@ -12,7 +12,7 @@ module.exports = {
         NODE_ENV: 'production',
         HOST: '127.0.0.1',
         PORT: 3065,
-        DB_PATH: '/opt/channel-proxy-hub/data/hub.db',
+        DB_PATH: '/opt/zyapi/data/hub.db',
         // 公网 Linux 部署建议同时设置管理员密码与全局网关 Key（设置 ADMIN_PASSWORD 后默认强制校验 Key）：
         // ADMIN_PASSWORD: 'change-me-strong-password',
         // GLOBAL_GATEWAY_KEY: 'sk-global-change-me',

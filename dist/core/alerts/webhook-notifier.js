@@ -20,7 +20,7 @@ function detectWebhookType(urlStr, explicitType) {
 
 function buildPayload(type, alert, settings) {
     const levelEmoji = alert.level === 'critical' ? '🚨' : alert.level === 'warn' ? '⚠️' : 'ℹ️';
-    const fullText = `${levelEmoji} [Channel Proxy Hub] ${alert.title}\n${alert.message}${alert.timeStr ? '\n时间: ' + alert.timeStr : ''}`;
+    const fullText = `${levelEmoji} [ZYAPI] ${alert.title}\n${alert.message}${alert.timeStr ? '\n时间: ' + alert.timeStr : ''}`;
     if (type === 'feishu') {
         return { msg_type: 'text', content: { text: fullText } };
     }
@@ -41,7 +41,7 @@ function buildPayload(type, alert, settings) {
         return { text: fullText };
     }
     return {
-        source: 'channel-proxy-hub',
+        source: 'zyapi',
         event: alert.event,
         level: alert.level || 'warn',
         title: alert.title,
@@ -95,7 +95,7 @@ export class WebhookNotifier {
         try {
             const res = await fetch(parsed.toString(), {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'User-Agent': 'ChannelProxyHub-Alert/1.0' },
+                headers: { 'Content-Type': 'application/json', 'User-Agent': 'ZYAPI-Alert/1.0' },
                 body: JSON.stringify(payload),
                 signal: AbortSignal.timeout(8000),
             });

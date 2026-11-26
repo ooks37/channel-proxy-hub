@@ -1,5 +1,5 @@
 {
-  "name": "channel-proxy-hub",
+  "name": "zyapi",
   "version": "1.0.0",
   "description": "13-Channel Physically Isolated Node.js Reverse Proxy Hub with socks5h Egress, 1:1 Disguise, Remote Browser Login, Global Smart Router, Prometheus Metrics & Webhook Alerts",
   "type": "module",

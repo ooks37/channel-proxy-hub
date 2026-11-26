@@ -1169,7 +1169,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             event: 'test_alert',
             level: 'info',
             title: '测试告警通知链路正常',
-            message: `来自 Channel Proxy Hub 的连通性自检消息，当前节点运行正常。`,
+            message: `来自 ZYAPI 的连通性自检消息，当前节点运行正常。`,
         }, {
             force: true,
             url,
@@ -1432,7 +1432,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             const dateStr = new Date().toISOString().slice(0, 10);
             return reply
                 .header('Content-Type', 'application/x-sqlite3')
-                .header('Content-Disposition', `attachment; filename="channel-proxy-hub-${dateStr}.db"`)
+                .header('Content-Disposition', `attachment; filename="zyapi-${dateStr}.db"`)
                 .send(stream);
         }
         catch (err) {

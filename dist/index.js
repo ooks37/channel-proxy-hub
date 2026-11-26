@@ -10,30 +10,30 @@ async function main() {
         if (shuttingDown)
             return;
         shuttingDown = true;
-        console.log(`[channel-proxy-hub] received ${signal}, closing gracefully...`);
+        console.log(`[zyapi] received ${signal}, closing gracefully...`);
         try {
             await app.close();
             process.exit(0);
         }
         catch (err) {
-            console.error('[channel-proxy-hub] error during shutdown:', err);
+            console.error('[zyapi] error during shutdown:', err);
             process.exit(1);
         }
     };
     process.on('SIGINT', () => void shutdown('SIGINT'));
     process.on('SIGTERM', () => void shutdown('SIGTERM'));
     await app.listen({ host: HOST, port: PORT });
-    console.log(`[channel-proxy-hub] listening on http://${HOST}:${PORT}`);
-    console.log(`[channel-proxy-hub] ${CHANNEL_IDS.length} isolated channel pods + global smart router ready.`);
+    console.log(`[zyapi] listening on http://${HOST}:${PORT}`);
+    console.log(`[zyapi] ${CHANNEL_IDS.length} isolated channel pods + global smart router ready.`);
     if (HOST !== '127.0.0.1' && HOST !== '::1' && !getAdminPasswordConfig().enabled) {
-        console.warn('[channel-proxy-hub] SECURITY WARNING: listening on non-loopback host without admin password configured!');
+        console.warn('[zyapi] SECURITY WARNING: listening on non-loopback host without admin password configured!');
     }
 }
 process.on('unhandledRejection', (reason) => {
-    console.error('[channel-proxy-hub] unhandledRejection:', reason instanceof Error ? reason.stack || reason.message : reason);
+    console.error('[zyapi] unhandledRejection:', reason instanceof Error ? reason.stack || reason.message : reason);
 });
 main().catch((err) => {
-    console.error('[channel-proxy-hub] fatal startup error:', err);
+    console.error('[zyapi] fatal startup error:', err);
     process.exit(1);
 });
 //# sourceMappingURL=index.js.map

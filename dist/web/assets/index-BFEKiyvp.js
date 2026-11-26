@@ -411,7 +411,7 @@ print(resp.choices[0].message.content)`;
     async function $t(){
       try{
         const H=await zt("/api/backup/export-json"),V=new Blob([JSON.stringify(H,null,2)],{type:"application/json;charset=utf-8"}),vt=URL.createObjectURL(V),Z=document.createElement("a");
-        Z.href=vt;Z.download=`channel-proxy-hub-backup-${new Date().toISOString().slice(0,10)}.json`;
+        Z.href=vt;Z.download=`zyapi-backup-${new Date().toISOString().slice(0,10)}.json`;
         document.body.appendChild(Z);Z.click();document.body.removeChild(Z);setTimeout(()=>URL.revokeObjectURL(vt),1500);
         n("notify","全站 JSON 备份已下载");
       }catch(H){n("notify",H.message);}
@@ -432,7 +432,7 @@ print(resp.choices[0].message.content)`;
         const vt=await fetch("/api/backup/sqlite",{headers:V,credentials:"include"});
         if(!vt.ok)throw new Error(`HTTP ${vt.status}`);
         const Z=await vt.blob(),Lt=URL.createObjectURL(Z),Yt=document.createElement("a");
-        Yt.href=Lt;Yt.download=`channel-proxy-hub-${new Date().toISOString().slice(0,10)}.db`;
+        Yt.href=Lt;Yt.download=`zyapi-${new Date().toISOString().slice(0,10)}.db`;
         document.body.appendChild(Yt);Yt.click();document.body.removeChild(Yt);setTimeout(()=>URL.revokeObjectURL(Lt),1500);
         n("notify","SQLite 快照已下载");
       }catch(H){n("notify",`下载失败：${H.message}`);}
@@ -1521,8 +1521,8 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
     E(),R("div",Q0t,[
       p("div",t1t,[
         P[17]||(P[17]=p("div",{class:"brand-mark-wrap",style:{"margin-bottom":"18px"}},[
-          p("div",{class:"brand-logo"},"CP"),
-          p("div",null,[p("div",{class:"brand-title",style:{"font-size":"16px"}},"Channel Proxy Hub"),p("div",{class:"brand-sub"},"独立反代分舱 · 安全控制台")])
+          p("div",{class:"brand-logo"},"ZY"),
+          p("div",null,[p("div",{class:"brand-title",style:{"font-size":"16px"}},"ZYAPI"),p("div",{class:"brand-sub"},"独立反代分舱 · 安全控制台")])
         ],-1)),
         p("div",e1t,[
           P[15]||(P[15]=p("label",null,"管理员密码 (ADMIN_PASSWORD)",-1)),
@@ -1559,9 +1559,9 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
       p("aside",{class:wt(["sidebar",{open:o.value,collapsed:_navCollapsed.value&&!o.value}])},[
         p("div",o1t,[
           p("div",s1t,[
-            p("div",{class:"brand-logo",title:"Channel Proxy Hub",style:{cursor:"pointer"},onClick:()=>x("overview")},"CP"),
+            p("div",{class:"brand-logo",title:"ZYAPI",style:{cursor:"pointer"},onClick:()=>x("overview")},"ZY"),
             p("div",{class:"brand-text-wrap",style:{cursor:"pointer"},onClick:()=>x("overview")},[
-              p("div",{class:"brand-title"},"Channel Proxy Hub"),
+              p("div",{class:"brand-title"},"ZYAPI"),
               p("div",l1t,[p("span",{class:"status-dot"}),p("span",u1t,k(e.value.length)+" 通道 · "+k(T.value)+" 活跃",1)])
             ])
           ]),
@@ -1718,4 +1718,4 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
       ):ot("",!0)
     ],2)
   );
-}});globalThis.__CPH_RUNTIME__={vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct}};try{const _pro=await import("./cph-pro-views.js?v=20261126r");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}F3(k1t).mount("#app");
+}});globalThis.__CPH_RUNTIME__={vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct}};try{const _pro=await import("./cph-pro-views.js?v=20261126z");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}F3(k1t).mount("#app");

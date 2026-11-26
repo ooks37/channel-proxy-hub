@@ -500,7 +500,7 @@ export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, key
     const headers = {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'User-Agent': 'ChannelProxyHub/2.0',
+        'User-Agent': 'ZYAPI/2.0',
     };
     if (apiKey) {
         if (authStyle === 'x-api-key' || (authStyle === 'auto' && upstreamProto === 'anthropic-messages')) {

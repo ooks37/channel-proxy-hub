@@ -150,7 +150,7 @@ export function createAdminSessionToken(secretOrPassword) {
     const secret = secretOrPassword ?? getAdminPasswordConfig().secretForToken;
     return crypto
         .createHmac('sha256', `${persistedSalt}:${persistedEpoch}:${secret}`)
-        .update('channel-proxy-hub-admin-v1')
+        .update('zyapi-admin-v1')
         .digest('hex');
 }
 export function verifyAdminRequest(req) {
