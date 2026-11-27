@@ -269,7 +269,12 @@ export class AccountRepo {
                 lower.includes('cookie') ||
                 lower.includes('session') ||
                 lower.includes('header') ||
-                lower.includes('auth')) {
+                lower.includes('auth') ||
+                lower.includes('jwk') ||
+                lower.includes('private') ||
+                lower.includes('verifier') ||
+                lower === 'ak' ||
+                lower === 'sk') {
                 summary[k] = redactStr(str);
             }
             else if (lower.includes('phone') && str.length >= 7) {

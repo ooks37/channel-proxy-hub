@@ -27,10 +27,10 @@ function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
 }
 function getAccountTokenFingerprint(acc) {
-    return String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || '');
+    return String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || acc?.credentials?.securityToken || acc?.credentials?.accessKey || '');
 }
 function isActivityAuthFailure(msg) {
-    return /\b401\b|\b403\b|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
+    return /\b401\b|\b403\b|APIG\.030[13]|APIG\.0602|STS5\.180[46]|invalid_grant|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|凭据.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
 }
 function isTransientCheckinFailure(msg) {
     const s = String(msg || '');
@@ -85,6 +85,26 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
     const refreshToken = String(account.credentials?.refreshToken || account.credentials?.refresh_token || '').trim();
     const personalToken = String(account.credentials?.personalToken || account.credentials?.personal_token || '').trim();
     const accessToken = String(account.credentials?.accessToken || account.credentials?.access_token || '').trim();
+    if (channelId === 'codearts') {
+        const credKind = String(account.credentials?.credentialKind || account.credentials?.credential_kind || '').trim().toLowerCase();
+        if (credKind === 'aksk')
+            return false;
+        const codeVerifier = String(account.credentials?.codeVerifier || account.credentials?.code_verifier || '').trim();
+        const dpopPriv = account.credentials?.dpopPrivateKeyJwk || account.credentials?.dpop_private_key_jwk || account.credentials?.dpopPrivateJwk || account.credentials?.dpop_private_jwk;
+        if (!refreshToken || !codeVerifier || !dpopPriv)
+            return false;
+        const rawExpCa = account.credentials?.expiresAt ?? account.credentials?.expires_at;
+        let expMsCa;
+        if (typeof rawExpCa === 'number' && Number.isFinite(rawExpCa) && rawExpCa > 0) {
+            expMsCa = rawExpCa < 1e11 ? rawExpCa * 1000 : rawExpCa;
+        }
+        else if (typeof rawExpCa === 'string' && rawExpCa.trim()) {
+            const parsed = /^\d+$/.test(rawExpCa.trim()) ? Number(rawExpCa.trim()) : Date.parse(rawExpCa.trim());
+            if (Number.isFinite(parsed) && parsed > 0)
+                expMsCa = parsed < 1e11 ? parsed * 1000 : parsed;
+        }
+        return !expMsCa || expMsCa - now <= STANDARD_EXPIRY_LEAD_MS;
+    }
     const isQoderPat = (channelId === 'qoder-cn' || channelId === 'qoder-intl') &&
         (/^pt-/i.test(personalToken) || /^pt-/i.test(accessToken));
     if (!refreshToken && !isQoderPat)

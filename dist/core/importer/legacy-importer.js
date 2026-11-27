@@ -1,9 +1,10 @@
 import { normalizeFlexibleProxyLine } from '../../db/repos/proxy-repo.js';
 import { isChannelId } from '../../types/channel.js';
+import { parseCodeArtsSessionInput } from '../../channels/codearts/index.js';
 function getLegacyCredFingerprint(creds) {
     if (!creds || typeof creds !== 'object')
         return '';
-    return String(creds.accessToken || creds.access_token || creds.personalToken || creds.personal_token || creds.token || creds.apiKey || creds.api_key || creds.jwt || '').trim();
+    return String(creds.accessToken || creds.access_token || creds.personalToken || creds.personal_token || creds.token || creds.apiKey || creds.api_key || creds.jwt || creds.accessKey || creds.access_key || creds.access_key_id || creds.ak || '').trim();
 }
 export function classifyLegacyAccountChannel(raw) {
     const nested = raw.credentials && typeof raw.credentials === 'object' ? raw.credentials : {};
@@ -86,6 +87,19 @@ export function classifyLegacyAccountChannel(raw) {
         if (region === 'intl' || region === 'global')
             return 'qoder-intl';
         return 'qoder-cn';
+    }
+    if (provider === 'codearts' ||
+        provider === 'codearts-agent' ||
+        provider === 'codearts-cn' ||
+        provider === 'huawei' ||
+        provider === 'huaweicloud' ||
+        provider === 'madao' ||
+        endpoint.includes('snap-access') ||
+        endpoint.includes('myhuaweicloud.com') ||
+        endpoint.includes('myhuaweicloud.cn') ||
+        endpoint.includes('codearts.huaweicloud.com') ||
+        Boolean(raw.accessKey || raw.access_key || raw.access_key_id || nested.accessKey || nested.access_key_id)) {
+        return 'codearts';
     }
     return null;
 }
@@ -176,7 +190,16 @@ function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, e
     if (credentials.expires_at && !credentials.expiresAt) {
         credentials.expiresAt = credentials.expires_at;
     }
-    const accName = String(raw.name || raw.nickname || raw.email || nested.email || `${targetChannel}-imported-${index + 1}`);
+    if (targetChannel === 'codearts') {
+        try {
+            const parsedCa = parseCodeArtsSessionInput(merged);
+            Object.assign(credentials, parsedCa.credentials);
+        }
+        catch {
+            // fallback to copied keys
+        }
+    }
+    const accName = String(raw.name || raw.nickname || raw.accountLabel || raw.account_label || raw.account?.label || raw.email || nested.email || credentials.userName || `${targetChannel}-imported-${index + 1}`);
     const credFp = getLegacyCredFingerprint(credentials);
     if (!credFp) {
         return { error: `账号 [${accName}] 缺少有效令牌/API Key，已跳过` };

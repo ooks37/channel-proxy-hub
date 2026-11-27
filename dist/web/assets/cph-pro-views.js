@@ -277,7 +277,7 @@ const sortedPeriodChannels = computed(() => {
 const maxRankModelTok = computed(() => Math.max(1, ...modelList.value.map((m) => Number(m.totalTokens || 0))));
 const maxRankKeyTok = computed(() => Math.max(1, ...apiKeyList.value.map((k) => Number(k.totalTokens || 0))));
 const maxRankChTok = computed(() => Math.max(1, ...(data.value?.channels || []).map((c) => Number(getChannelMetrics(c)?.totalTokens || 0))));
-const channelsCount = computed(() => data.value?.channels?.length || 13);
+const channelsCount = computed(() => data.value?.channels?.length || 14);
 const stickyList = computed(() => data.value?.stickySessions || []);
 const cooldownList = computed(() => data.value?.activeCooldowns || []);
 const modelList = computed(() => data.value?.byModel || []);
@@ -2407,7 +2407,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                       _createElementVNode("div", { class: "panel-body", style: { padding: "10px 12px" } }, [
                         _createElementVNode("div", { class: "cph-ops-grid" }, [
                           _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#pods") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (" + _toDisplayString(($setup.data && Array.isArray($setup.data.channels) ? $setup.data.channels.filter(c => c.channelId !== "custom-api").length : 12)) + ")", 1),
+                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (" + _toDisplayString(($setup.data && Array.isArray($setup.data.channels) ? $setup.data.channels.filter(c => c.channelId !== "custom-api").length : 13)) + ")", 1),
                             _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.enabledAccounts + "/" + $setup.srv.totalAccounts + " 活跃号" : "进入分舱"), 1)
                           ]),
                           _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#custom-api") }, [

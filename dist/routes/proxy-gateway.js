@@ -9,7 +9,7 @@ import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
 import { parseUpstreamQuotaCooldownMs } from '../core/router/quota-cooldown.js';
 const STREAM_IDLE_STALL_MS = 60_000;
-const SENSITIVE_HEADER_RE = /^(authorization|x-authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|proxy-authorization|x-aliyun-captcha-verify-param)$/i;
+const SENSITIVE_HEADER_RE = /^(authorization|x-authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|x-security-token|dpop|proxy-authorization|x-aliyun-captcha-verify-param)$/i;
 const JWT_TOKEN_RE = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
 function safeJsonStringify(val, maxLen = 65536) {
     try {
@@ -1091,6 +1091,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const failedToken = String(lease.account.credentials.accessToken ||
                     lease.account.credentials.access_token ||
                     lease.account.credentials.jwt ||
+                    lease.account.credentials.securityToken ||
+                    lease.account.credentials.accessKey ||
                     '');
                 try {
                     const res = await deps.refreshMutex.runExclusive(lease.account.id, async () => {
@@ -1099,6 +1101,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                             ? String(latest.credentials.accessToken ||
                                 latest.credentials.access_token ||
                                 latest.credentials.jwt ||
+                                latest.credentials.securityToken ||
+                                latest.credentials.accessKey ||
                                 '')
                             : '';
                         if (latest && latestToken && latestToken !== failedToken) {
@@ -1273,11 +1277,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                         if (proto === 'openai-chat' && !nextBody.stream_options) {
                             nextBody.stream_options = { include_usage: true };
                         }
-                        return {
+                        const next = {
                             ...p,
                             headers: { ...p.headers, Accept: 'text/event-stream' },
                             body: nextBody,
                         };
+                        return typeof pod.signPreparedRequest === 'function'
+                            ? pod.signPreparedRequest(lease.account, next)
+                            : next;
                     };
                     prepared = streamPrepared(prepared);
                     currentPrepared = prepared;
@@ -1631,6 +1638,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     if (r.data.error)
                         return true;
                     const hasCompletion = Boolean(r.data.choices || r.data.content || r.data.output || r.data.data);
+                    if (!hasCompletion && typeof r.data.error_code === 'string' && r.data.error_code.trim())
+                        return true;
                     if (!hasCompletion && r.data.code != null && Number(r.data.code) !== 0 && Number(r.data.code) !== 200)
                         return true;
                     if (!hasCompletion && typeof (r.data.message ?? r.data.msg) === 'string' && String(r.data.message ?? r.data.msg).trim())
@@ -1641,9 +1650,13 @@ export function registerProxyGatewayRoutes(app, deps) {
                     if (r.status >= 400)
                         return r.status;
                     const payload = r.data && typeof r.data === 'object' ? r.data : null;
-                    const msg = payload ? String(payload.error?.message || payload.message || payload.msg || '') : String(r.rawText || '');
+                    const msg = payload ? String(payload.error?.message || payload.error_msg || payload.message || payload.msg || '') : String(r.rawText || '');
                     return payload ? inferJsonErrorStatus(payload, msg) : 502;
                 };
+                if (typeof pod.signPreparedRequest === 'function') {
+                    prepared = pod.signPreparedRequest(lease.account, prepared);
+                    currentPrepared = prepared;
+                }
                 let res = await deps.transport.requestJson(lease.account, {
                     method: prepared.method,
                     url: prepared.url,
@@ -1658,6 +1671,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                     if (errKind === 'content_blocked') {
                         degradedAttempted = true;
                         prepared = buildPrepared(true);
+                        if (typeof pod.signPreparedRequest === 'function') {
+                            prepared = pod.signPreparedRequest(lease.account, prepared);
+                        }
                         currentPrepared = prepared;
                         res = await deps.transport.requestJson(lease.account, {
                             method: prepared.method,
@@ -1670,6 +1686,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                     else if (errKind === 'token_expired' && (await tryRefreshToken())) {
                         prepared = buildPrepared(degradedAttempted);
+                        if (typeof pod.signPreparedRequest === 'function') {
+                            prepared = pod.signPreparedRequest(lease.account, prepared);
+                        }
                         currentPrepared = prepared;
                         res = await deps.transport.requestJson(lease.account, {
                             method: prepared.method,

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -10,6 +11,8 @@ import { buildTraeDeviceProof, parseTraeExchangeResult, TRAE_CLIENT_UA, TRAE_DEV
 import { extractModelScopeIdentity, isModelScopeEnvelopeFailed, MODELSCOPE_SITES, MODELSCOPE_WEB_UA, probeModelScopeSdkToken, } from '../../channels/modelscope-shared/core.js';
 import { AUTOCLAW_CALLBACK_PORTS, buildAutoClawSignedHeaders, decodeAutoClawJwt, describeAutoClawUpstreamCode, fetchAutoClawUserProfile, generateAutoClawDeviceId, getAutoClawRegionConfig, maskPhoneShort, normalizeAutoClawPhone, stripAutoClawBearer, } from '../../channels/autoclaw-shared/core.js';
 import { buildQoderAuthUrl, buildQoderIdentityHeaders, createQoderPkcePair, decodeQoderJwt, exchangeQoderPat, fetchQoderUserInfo, getQoderRegionConfig, isQoderPatToken, parseQoderTimestampMs, QODER_DEFAULT_TOKEN_TTL_MS, stripQoderBearer, } from '../../channels/qoder-shared/core.js';
+import { buildCodeArtsAuthorizeUrl, buildCodeArtsLoginResultUrl, CODEARTS_LOGIN_PLUGIN_NAME, CODEARTS_LOGIN_TICKET_PATH, CODEARTS_MIN_CALLBACK_PORT, CODEARTS_PLUGIN_VERSION, CODEARTS_PORTAL_HOST, CODEARTS_REDIRECT_PATH, CODEARTS_SNAP_HOST, exchangeCodeArtsAuthCode, fetchCodeArtsCallerIdentity, isAllowedCodeArtsChaseUrl, isLoopbackHostname, parseCodeArtsSessionInput, } from '../../channels/codearts/index.js';
+import { generateCodeArtsDpopKeyPair, generateCodeArtsPkcePair } from '../../channels/codearts/signer.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 function buildWorkBuddyLoginHeaders(channelId, domain, accessToken) {
     const base = {
@@ -227,17 +230,21 @@ export class RemoteLoginManager {
             const creds = createPayload.credentials || {};
             const incomingUid = String(creds.uid || creds.userId || '').trim();
             const incomingPhone = String(creds.phone || '').trim();
-            if (incomingUid || incomingPhone) {
+            const incomingAk = channelId === 'codearts' ? String(creds.accessKey || '').trim() : '';
+            if (incomingUid || incomingPhone || incomingAk) {
                 const existing = this.accountRepo.listByChannel(channelId).find((acc) => {
                     const c = acc.credentials || {};
                     const accUid = String(c.uid || c.userId || '').trim();
                     const accPhone = String(c.phone || '').trim();
+                    const accAk = channelId === 'codearts' ? String(c.accessKey || '').trim() : '';
                     if (incomingUid && accUid)
                         return incomingUid === accUid;
                     if (!incomingUid && incomingPhone && accPhone)
                         return incomingPhone === accPhone;
                     if (incomingUid && !accUid && incomingPhone && accPhone)
                         return incomingPhone === accPhone;
+                    if (incomingAk && accAk && incomingAk === accAk)
+                        return true;
                     return false;
                 });
                 if (existing) {
@@ -442,6 +449,25 @@ export class RemoteLoginManager {
                 });
             };
         }
+        else if (channelId === 'codearts') {
+            // Only trigger on the final ?code= hop so the first ?secret=&redirect= hop flows naturally through our loopback server
+            callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/oauth\/callback\b/i.test(u) && /[?&]code=/i.test(u);
+            onCallbackUrl = (caughtUrl) => {
+                if (session.status !== 'pending' || session._internal?.submitting)
+                    return;
+                session.hint = '已自动拦截华为云码道 OAuth 授权码，正在通过同出口代理完成 STS + DPoP 换证…';
+                void this.submitCallback('codearts', loginId, caughtUrl).catch((err) => {
+                    const msg = String(err?.message || '');
+                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理授权回调|已结束|无法重复提交/.test(msg))
+                        return;
+                    session.status = 'failed';
+                    session.error = msg || '自动拦截华为云码道回调换证失败';
+                    this.stopTimer(session);
+                    session._internal = undefined;
+                    void this.browserManager.close(loginId, '回调换证失败');
+                });
+            };
+        }
         const browser = await this.browserManager.launch({
             loginId,
             channelId,
@@ -476,6 +502,15 @@ export class RemoteLoginManager {
         if (s._internal?.timer) {
             clearInterval(s._internal.timer);
             s._internal.timer = undefined;
+        }
+        if (s._internal?.callbackServer) {
+            try {
+                s._internal.callbackServer.close();
+            }
+            catch {
+                // ignore
+            }
+            s._internal.callbackServer = undefined;
         }
     }
     handleDirectTokenMode(input, loginId, defaultName, now, expiresAt) {
@@ -639,9 +674,12 @@ export class RemoteLoginManager {
         const now = Date.now();
         const expiresAt = now + 10 * 60_000;
         const defaultName = (input.accountName || '').trim() || `${input.channelId}-${crypto.randomBytes(3).toString('hex')}`;
-        // 0. Honor mode === 'token' (Qoder PAT pt- exchange + direct token ingest)
+        // 0. Honor mode === 'token' (Qoder PAT pt- exchange + CodeArts Session JSON/AKSK + direct token ingest)
         if ((input.channelId === 'qoder-cn' || input.channelId === 'qoder-intl') && input.mode === 'token') {
             return this.handleQoderTokenMode(input, loginId, defaultName, now, expiresAt, proxy);
+        }
+        if (input.channelId === 'codearts' && input.mode === 'token') {
+            return this.handleCodeArtsTokenMode(input, loginId, defaultName, now, expiresAt, proxy);
         }
         if (input.mode === 'token' &&
             input.channelId !== 'modelscope-cn' &&
@@ -1169,6 +1207,9 @@ export class RemoteLoginManager {
             this.startQoderPolling(session, region, proxy);
             await this.maybeLaunchCloudBrowser(input, session);
             return this.publicSession(session);
+        }
+        if (input.channelId === 'codearts') {
+            return this.startCodeArtsOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel);
         }
         if (input.channelId === 'autoclaw-cn') {
             throw new Error('AutoClaw 国内版请使用短信验证码登录 (/login/sms/send + /login/sms/verify) 或切换为手动粘贴 JWT');
@@ -1971,7 +2012,354 @@ export class RemoteLoginManager {
             this.onAccountCreated?.('autoclaw-intl', account.id);
             return { session: this.publicSession(session), account };
         }
+        if (channelId === 'codearts') {
+            return this.completeCodeArtsCallback(loginId, session, proxy, trimmed);
+        }
         throw new Error(`专区 ${channelId} 不需要回调 URL 粘贴`);
+    }
+    async handleCodeArtsTokenMode(input, loginId, defaultName, now, expiresAt, proxy) {
+        const parsed = parseCodeArtsSessionInput({
+            sessionJson: input.sessionJson || (typeof input.accessToken === 'string' && input.accessToken.trim().startsWith('{') ? input.accessToken : ''),
+            accessKey: input.accessKey,
+            secretKey: input.secretKey,
+            securityToken: input.securityToken,
+            refreshToken: input.refreshToken,
+            endpoint: input.endpoint,
+        });
+        const creds = parsed.credentials;
+        if (!creds.accessKey || !creds.secretKey) {
+            throw new Error('请粘贴完整的华为码道 Session JSON，或填写有效的 Access Key (AK) 和 Secret Key (SK)');
+        }
+        // Best-effort CallerIdentity lookup via selected proxy to enrich userId / domainId / name
+        const doReq = (req) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, req);
+        const idInfo = await fetchCodeArtsCallerIdentity(doReq, creds, loginId).catch(() => ({ ok: false }));
+        if (idInfo?.ok) {
+            if (idInfo.userId && !creds.userId)
+                creds.userId = idInfo.userId;
+            if (idInfo.userName && !creds.userName)
+                creds.userName = idInfo.userName;
+            if (idInfo.domainId && !creds.domainId)
+                creds.domainId = idInfo.domainId;
+        }
+        const derivedName = (input.accountName || '').trim() ||
+            creds.userName ||
+            (creds.accessKey ? `华为码道-${creds.accessKey.slice(0, 6)}` : defaultName);
+        const account = this.upsertAccountByIdentity('codearts', {
+            name: derivedName,
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            maxConcurrency: 3,
+            credentials: creds,
+        });
+        const session = {
+            loginId,
+            channelId: 'codearts',
+            mode: 'token',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: account.name,
+            status: 'completed',
+            state: loginId,
+            hint: creds.credentialKind === 'aksk'
+                ? '华为码道永久 AK/SK 凭据已绑定所选代理入库'
+                : creds.refreshToken && creds.codeVerifier && creds.dpopPrivateKeyJwk
+                    ? '华为码道 Session JSON（含 DPoP 自动续期密钥）已绑定所选代理入库'
+                    : '华为码道 STS 临时凭据已绑定所选代理入库',
+            accountId: account.id,
+            createdAt: now,
+            expiresAt,
+        };
+        this.sessions.set(loginId, session);
+        this.onAccountCreated?.('codearts', account.id);
+        return { ...this.publicSession(session), account };
+    }
+    listenCodeArtsLoopback(onRequest) {
+        return new Promise((resolve, reject) => {
+            const server = http.createServer(onRequest);
+            server.unref();
+            const tryListen = (port, attempt) => {
+                const onErr = (err) => {
+                    if (attempt < 6) {
+                        const nextPort = CODEARTS_MIN_CALLBACK_PORT + crypto.randomInt(0, 55_000);
+                        tryListen(nextPort, attempt + 1);
+                        return;
+                    }
+                    reject(err);
+                };
+                server.once('error', onErr);
+                server.listen(port, '127.0.0.1', () => {
+                    server.off('error', onErr);
+                    const addr = server.address();
+                    const assigned = typeof addr === 'object' && addr ? addr.port : 0;
+                    if (assigned >= CODEARTS_MIN_CALLBACK_PORT) {
+                        resolve({ server, port: assigned });
+                        return;
+                    }
+                    server.close(() => {
+                        const nextPort = CODEARTS_MIN_CALLBACK_PORT + crypto.randomInt(0, 55_000);
+                        tryListen(nextPort, attempt + 1);
+                    });
+                });
+            };
+            tryListen(0, 0);
+        });
+    }
+    async startCodeArtsOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel) {
+        const pkce = generateCodeArtsPkcePair();
+        const dpop = generateCodeArtsDpopKeyPair();
+        const ticketId = crypto.randomBytes(32).toString('hex');
+        const portalHost = CODEARTS_PORTAL_HOST;
+        let portalHostname = 'codearts.huaweicloud.com';
+        try {
+            portalHostname = new URL(portalHost).hostname.toLowerCase();
+        }
+        catch {
+            // keep default
+        }
+        let callbackServer = null;
+        let port = CODEARTS_MIN_CALLBACK_PORT + crypto.randomInt(0, 50_000);
+        const loginOkUrl = buildCodeArtsLoginResultUrl(true, portalHost);
+        const loginFailUrl = buildCodeArtsLoginResultUrl(false, portalHost);
+        try {
+            const bound = await this.listenCodeArtsLoopback((req, res) => {
+                const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+                if (reqUrl.pathname !== CODEARTS_REDIRECT_PATH && !reqUrl.pathname.startsWith(CODEARTS_REDIRECT_PATH)) {
+                    res.writeHead(404).end('Not found');
+                    return;
+                }
+                const cors = {
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+                    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
+                };
+                if (req.method === 'OPTIONS') {
+                    res.writeHead(204, cors).end();
+                    return;
+                }
+                const secret = (reqUrl.searchParams.get('secret') || '').trim();
+                const redirect = (reqUrl.searchParams.get('redirect') || '').trim();
+                const code = (reqUrl.searchParams.get('code') || '').trim();
+                if (secret && redirect) {
+                    const safeTarget = isAllowedCodeArtsChaseUrl(redirect, portalHostname) ? redirect : loginFailUrl;
+                    res.writeHead(307, { ...cors, Location: safeTarget }).end();
+                    return;
+                }
+                if (code || secret) {
+                    res.writeHead(307, { ...cors, Location: loginOkUrl }).end();
+                    const curPre = this.sessions.get(loginId);
+                    if (!curPre || curPre.status !== 'pending' || curPre._internal?.submitting)
+                        return;
+                    const fullUrl = reqUrl.toString();
+                    void this.submitCallback('codearts', loginId, fullUrl).catch((err) => {
+                        const cur = this.sessions.get(loginId);
+                        const msg = String(err?.message || '');
+                        if (!cur || cur.status !== 'pending' || cur._internal?.submitting || /正在处理授权回调|已结束|无法重复提交/.test(msg))
+                            return;
+                        cur.status = 'failed';
+                        cur.error = msg || '华为码道回调换证失败';
+                        this.stopTimer(cur);
+                        cur._internal = undefined;
+                        void this.browserManager.close(loginId, '回调换证失败');
+                    });
+                    return;
+                }
+                res.writeHead(307, { ...cors, Location: loginFailUrl }).end();
+            });
+            callbackServer = bound.server;
+            port = bound.port;
+        }
+        catch {
+            // If loopback bind fails in a restricted sandbox, fallback gracefully to manual callback URL paste
+            callbackServer = null;
+        }
+        const authUrl = buildCodeArtsAuthorizeUrl({
+            port,
+            codeChallenge: pkce.codeChallenge,
+            ticketId,
+            portalHost,
+        });
+        const session = {
+            loginId,
+            channelId: 'codearts',
+            mode: 'paste_callback',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl,
+            state: ticketId,
+            exitLabel,
+            hint: `推荐点击「云端同代理浏览器」完成华为云登录（登录后将自动捕获 http://127.0.0.1:${port}${CODEARTS_REDIRECT_PATH} 回调并换证）；若在本地浏览器打开，登录跳转失败页面后把地址栏完整 URL 粘贴到下方即可完成换证。`,
+            createdAt: now,
+            expiresAt,
+            _internal: {
+                pkce,
+                dpop,
+                port,
+                ticketId,
+                portalHostname,
+                callbackServer,
+            },
+        };
+        this.sessions.set(loginId, session);
+        await this.maybeLaunchCloudBrowser(input, session);
+        return this.publicSession(session);
+    }
+    async completeCodeArtsCallback(loginId, session, proxy, rawCallbackUrl) {
+        const internal = session._internal || {};
+        const pkce = internal.pkce;
+        const dpop = internal.dpop;
+        const port = Number(internal.port || 0);
+        const ticketId = String(internal.ticketId || session.state || '');
+        const portalHostname = String(internal.portalHostname || 'codearts.huaweicloud.com');
+        if (!pkce?.codeVerifier || !dpop?.privateKeyJwk || !port) {
+            throw new Error('华为码道登录会话缺少 PKCE/DPoP 上下文，请重新发起登录');
+        }
+        const doReq = (req) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, req);
+        const isOwnCb = (u) => {
+            if (!isLoopbackHostname(u.hostname))
+                return false;
+            if (u.pathname !== CODEARTS_REDIRECT_PATH && !u.pathname.startsWith(CODEARTS_REDIRECT_PATH))
+                return false;
+            return !u.port || Number(u.port) === port;
+        };
+        let cur = rawCallbackUrl.trim();
+        if (!cur) {
+            throw new Error('回调 URL 不能为空');
+        }
+        if (!cur.includes('://') && (cur.includes('code=') || cur.includes('secret=') || cur.includes('redirect='))) {
+            cur = `http://127.0.0.1:${port}${CODEARTS_REDIRECT_PATH}?${cur.replace(/^\?/, '')}`;
+        }
+        let authCode = '';
+        let legacySecret = '';
+        for (let hop = 1; hop <= 10; hop++) {
+            let parsed;
+            try {
+                parsed = new URL(cur);
+            }
+            catch {
+                throw new Error(`第 ${hop} 跳回调 URL 格式无效，请粘贴浏览器最终跳转的完整地址`);
+            }
+            if (isOwnCb(parsed)) {
+                const c = (parsed.searchParams.get('code') || '').trim();
+                if (c) {
+                    authCode = c;
+                    break;
+                }
+                const r = (parsed.searchParams.get('redirect') || '').trim();
+                if (r) {
+                    if (!isAllowedCodeArtsChaseUrl(r, portalHostname)) {
+                        throw new Error(`回调 redirect 目标不在允许的华为云域名白名单内，已拦截潜在 SSRF`);
+                    }
+                    cur = r;
+                    continue;
+                }
+                const sec = (parsed.searchParams.get('secret') || '').trim();
+                if (sec) {
+                    legacySecret = sec;
+                    break;
+                }
+                throw new Error('回调 URL 中缺少授权码 code 或 redirect 参数');
+            }
+            if (!isAllowedCodeArtsChaseUrl(cur, portalHostname)) {
+                throw new Error(`第 ${hop} 跳跳转域名 (${parsed.hostname}) 不在华为云域名白名单内，已拦截潜在 SSRF`);
+            }
+            const hopRes = await doReq({
+                method: 'GET',
+                url: cur,
+                headers: {
+                    'User-Agent': `codearts2api/${CODEARTS_PLUGIN_VERSION}`,
+                    Accept: 'text/html,application/json,*/*',
+                },
+                timeoutMs: 15_000,
+            });
+            const loc = String(hopRes.headers?.location || hopRes.headers?.Location || '').trim();
+            if (!loc) {
+                throw new Error(`重定向链在第 ${hop} 跳中断（HTTP ${hopRes.status}，无 Location）。建议改用「云端同代理浏览器」完成登录，或把包含 code= 的最终回调地址粘贴过来`);
+            }
+            cur = new URL(loc, parsed).toString();
+        }
+        let creds;
+        if (authCode) {
+            const exchanged = await exchangeCodeArtsAuthCode(doReq, {
+                code: authCode,
+                codeVerifier: pkce.codeVerifier,
+                port,
+                dpopPrivateKeyJwk: dpop.privateKeyJwk,
+                dpopPublicKeyJwk: dpop.publicKeyJwk,
+            });
+            creds = {
+                credentialKind: 'sts',
+                accessKey: exchanged.accessKey,
+                secretKey: exchanged.secretKey,
+                securityToken: exchanged.securityToken,
+                refreshToken: exchanged.refreshToken,
+                codeVerifier: pkce.codeVerifier,
+                dpopPrivateKeyJwk: JSON.stringify(dpop.privateKeyJwk),
+                dpopPublicKeyJwk: JSON.stringify(dpop.publicKeyJwk),
+                expiresAt: exchanged.expiresAt,
+            };
+        }
+        else if (legacySecret) {
+            const ticketUrl = `${CODEARTS_SNAP_HOST}${CODEARTS_LOGIN_TICKET_PATH}?ticket_id=${encodeURIComponent(ticketId)}&secret=${encodeURIComponent(legacySecret)}`;
+            let resolved = null;
+            for (let i = 0; i < 6; i++) {
+                if (i > 0)
+                    await new Promise((r) => setTimeout(r, 1000));
+                const tRes = await doReq({
+                    method: 'GET',
+                    url: ticketUrl,
+                    headers: {
+                        'Content-Type': 'application/json;charset=UTF-8',
+                        'plugin-name': CODEARTS_LOGIN_PLUGIN_NAME,
+                        'plugin-version': CODEARTS_PLUGIN_VERSION,
+                    },
+                    timeoutMs: 15_000,
+                });
+                if (tRes.status >= 200 && tRes.status < 300 && tRes.data) {
+                    const parsedLegacy = parseCodeArtsSessionInput(tRes.data);
+                    if (parsedLegacy.credentials.accessKey && parsedLegacy.credentials.secretKey) {
+                        resolved = parsedLegacy.credentials;
+                        break;
+                    }
+                }
+            }
+            if (!resolved) {
+                throw new Error('旧版 ticket 换证未返回凭据，请重新发起华为码道 OAuth 登录');
+            }
+            creds = resolved;
+        }
+        else {
+            throw new Error('重定向链过长（>10 跳），未获取到授权码 code');
+        }
+        // Best-effort CallerIdentity lookup to populate Huawei Cloud userId / userName / domainId
+        const idInfo = await fetchCodeArtsCallerIdentity(doReq, creds, loginId).catch(() => ({ ok: false }));
+        if (idInfo?.ok) {
+            if (idInfo.userId)
+                creds.userId = idInfo.userId;
+            if (idInfo.userName)
+                creds.userName = idInfo.userName;
+            if (idInfo.domainId)
+                creds.domainId = idInfo.domainId;
+        }
+        if (session.status !== 'pending') {
+            throw new Error('华为码道登录会话已结束，拒绝重复写入账号');
+        }
+        const displayName = creds.userName || (creds.accessKey ? `华为码道-${creds.accessKey.slice(0, 6)}` : session.accountName);
+        const account = this.upsertAccountByIdentity('codearts', {
+            name: session.accountName.startsWith('codearts-') ? displayName : session.accountName,
+            proxyMode: session.proxyMode,
+            proxyId: session.proxyId,
+            maxConcurrency: 3,
+            credentials: creds,
+        });
+        this.stopTimer(session);
+        session.status = 'completed';
+        session.accountId = account.id;
+        session._internal = undefined;
+        void this.browserManager.close(loginId, '华为码道登录成功');
+        this.onAccountCreated?.('codearts', account.id);
+        return { session: this.publicSession(session), account };
     }
     startWorkBuddyPolling(session, proxy) {
         const endpoint = session._internal.endpoint;

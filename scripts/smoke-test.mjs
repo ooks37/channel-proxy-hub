@@ -39,7 +39,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 13);
+        assert.equal(hJson.channels, 14);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -57,7 +57,8 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 13);
+        assert.equal(ovJson.channels.length, 14);
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
 
@@ -1848,4 +1849,392 @@ test('Deep Audit Round 2 Regressions: encoded /api auth bypass, /api/metrics tok
         if (prevVitest === undefined) delete process.env.VITEST; else process.env.VITEST = prevVitest;
     }
 });
+
+test('Huawei MaDao (codearts) pod: golden SDK-HMAC-SHA256 vectors, DPoP ES256/PKCE, STS refresh, credits, checkin & E2E gateway', async () => {
+    const {
+        signHuaweiRequest,
+        generateCodeArtsPkcePair,
+        generateCodeArtsDpopKeyPair,
+        signCodeArtsDpopProof,
+        computeJwkThumbprint,
+    } = await import('../dist/channels/codearts/signer.js');
+    const {
+        createCodeArtsChannel,
+        parseCodeArtsSessionInput,
+        classifyCodeArtsUpstreamError,
+        getCodeArtsCooldownMs,
+    } = await import('../dist/channels/codearts/index.js');
+    const { shouldProactivelyRefreshAccount } = await import('../dist/core/scheduler/channel-scheduler.js');
+    const { classifyLegacyAccountChannel } = await import('../dist/core/importer/legacy-importer.js');
+
+    // 1. Golden SDK-HMAC-SHA256 vectors matching @huaweicloud/huaweicloud-sdk-core JS signer
+    const vec1 = signHuaweiRequest({
+        ak: 'HSTAAAAAAAAAAAAAAAAAAA',
+        sk: 'sk-secret-0123456789abcdef',
+        securityToken: 'sts-token-abc123',
+        method: 'POST',
+        url: 'https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions',
+        body: '{"model":"glm-5.3-flash","stream":false}',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-Sdk-Date': '20260101T000000Z',
+            maas_type: 'benefit',
+            'model-id': 'glm-5.3-flash',
+            'X-Ot-Function': '  agent-general  ',
+        },
+    });
+    assert.equal(
+        vec1.authorization,
+        'SDK-HMAC-SHA256 Access=HSTAAAAAAAAAAAAAAAAAAA, SignedHeaders=content-type;host;maas_type;model-id;x-ot-function;x-sdk-date;x-security-token, Signature=d74d70f38c5d7e69b73c728740a2c7397a4191737d93f207d1a6f5fce49e99c4'
+    );
+
+    const vec2 = signHuaweiRequest({
+        ak: 'AKID',
+        sk: 'SECRET',
+        method: 'GET',
+        url: 'https://opengw.developer.huaweicloud.com/api/v1/user/tokens/balance?b=2&a=1&a=0',
+        body: '{"ignored":true}',
+        headers: { 'X-Sdk-Date': '20260203T040506Z' },
+    });
+    assert.equal(
+        vec2.authorization,
+        'SDK-HMAC-SHA256 Access=AKID, SignedHeaders=host;x-sdk-date, Signature=0acd5e903f49fd4e91d71aee6188d446d6f76863c5d8f13a4d428c0af017af45'
+    );
+    assert.equal('x-security-token' in vec2.headers, false);
+
+    const vec3 = signHuaweiRequest({
+        ak: 'AKID',
+        sk: 'SECRET',
+        securityToken: 'TOK',
+        method: 'POST',
+        url: 'https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/models/模型 名称/a$b+c?q=a b&z=~-._',
+        body: '{}',
+        headers: {
+            'X-Sdk-Date': '20260304T050607Z',
+            'x-ot-session-id': 'ses_deadbeefdeadbeef',
+        },
+    });
+    assert.equal(
+        vec3.authorization,
+        'SDK-HMAC-SHA256 Access=AKID, SignedHeaders=host;x-ot-session-id;x-sdk-date;x-security-token, Signature=177aeae3dc48dc4b2dec46b1754ee2e1ea3af8d3f76044c33fe74f74df5f7224'
+    );
+
+    const vec4 = signHuaweiRequest({
+        ak: 'AKID',
+        sk: 'SECRET',
+        method: 'PUT',
+        url: 'https://snap-access.cn-north-4.myhuaweicloud.com/v1/ops/claim',
+        body: '',
+        headers: { 'X-Sdk-Date': '20260405T060708Z' },
+    });
+    assert.equal(
+        vec4.authorization,
+        'SDK-HMAC-SHA256 Access=AKID, SignedHeaders=host;x-sdk-date, Signature=1ee2960c0fad87a352395c32d2e4cb4f1fc2755cd92d09822dea0994700f3f79'
+    );
+
+    // 2. PKCE S256 + DPoP ES256 proof cryptographic verification
+    const pkce = generateCodeArtsPkcePair();
+    assert.equal(pkce.codeVerifier.length, 64);
+    assert.equal(pkce.codeChallengeMethod, 'SHA-256');
+    const dpop = generateCodeArtsDpopKeyPair();
+    const proof = signCodeArtsDpopProof(dpop.privateKeyJwk, null, 'POST', 'https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens');
+    const parts = proof.split('.');
+    assert.equal(parts.length, 3);
+    const hdr = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    const pay = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    assert.equal(hdr.alg, 'ES256');
+    assert.equal(hdr.typ, 'dpop+jwt');
+    assert.equal(hdr.jwk.d, undefined, 'DPoP public JWK must never expose private d');
+    assert.equal(pay.htm, 'POST');
+    const nodeCrypto = (await import('node:crypto')).default;
+    const pubKey = nodeCrypto.createPublicKey({ key: hdr.jwk, format: 'jwk' });
+    const sigOk = nodeCrypto.verify(
+        'sha256',
+        Buffer.from(`${parts[0]}.${parts[1]}`),
+        { key: pubKey, dsaEncoding: 'ieee-p1363' },
+        Buffer.from(parts[2], 'base64url')
+    );
+    assert.equal(sigOk, true);
+    assert.equal(computeJwkThumbprint(hdr.jwk), computeJwkThumbprint(dpop.publicKeyJwk));
+
+    // 3. Session JSON parsing + proactive refresh + error classifier + legacy importer
+    const sampleSessionJson = JSON.stringify({
+        account: { id: 'hw-u-1', label: 'hw-dev@example.com' },
+        domainId: 'dom-abc-123',
+        accessKey: 'HSTA_OLD_AK',
+        secretKey: 'OLD_SK_SECRET_VALUE',
+        securitytoken: 'OLD_STS_TOKEN_VALUE',
+        refresh_token: 'rt_huawei_001',
+        expires_at: new Date(Date.now() + 10 * 60_000).toISOString(),
+        loginContext: {
+            pkcePair: { codeVerifier: pkce.codeVerifier },
+            dpopKeyPair: { privateKeyJwk: dpop.privateKeyJwk },
+        },
+    });
+    const parsedSess = parseCodeArtsSessionInput({ sessionJson: sampleSessionJson });
+    assert.equal(parsedSess.credentials.credentialKind, 'sts');
+    assert.equal(parsedSess.credentials.accessKey, 'HSTA_OLD_AK');
+    assert.equal(parsedSess.credentials.secretKey, 'OLD_SK_SECRET_VALUE');
+    assert.equal(parsedSess.credentials.securityToken, 'OLD_STS_TOKEN_VALUE');
+    assert.equal(parsedSess.credentials.refreshToken, 'rt_huawei_001');
+    assert.equal(parsedSess.credentials.codeVerifier, pkce.codeVerifier);
+    assert.ok(parsedSess.credentials.dpopPrivateKeyJwk);
+
+    assert.equal(shouldProactivelyRefreshAccount('codearts', { credentials: parsedSess.credentials }), true);
+    assert.equal(shouldProactivelyRefreshAccount('codearts', { credentials: { ...parsedSess.credentials, expiresAt: Date.now() + 90 * 60_000 } }), false);
+    assert.equal(shouldProactivelyRefreshAccount('codearts', { credentials: { credentialKind: 'aksk', accessKey: 'PERM_AK', secretKey: 'PERM_SK' } }), false);
+
+    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'APIG.0301', error_msg: 'Incorrect IAM authentication information' }), 'token_expired');
+    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'STS5.1806', error_msg: 'refresh_token has been used' }), 'token_expired');
+    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'TM.00001041', error_msg: 'concurrent session limit' }), 'quota_limited');
+    assert.equal(getCodeArtsCooldownMs(400, { error_code: 'TM.00001041' }, {}), 15_000);
+    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'InferHub.001001005.400', error_msg: 'temperature out of range' }), 'fatal');
+    assert.equal(classifyCodeArtsUpstreamError(200, { error_code: '4005', error_msg: 'unsupported model' }), 'fatal');
+    assert.equal(classifyLegacyAccountChannel({ provider: 'madao', accessKey: 'AK1', secretKey: 'SK1' }), 'codearts');
+    assert.equal(classifyLegacyAccountChannel({ endpoint: 'https://snap-access.cn-north-4.myhuaweicloud.com' }), 'codearts');
+
+    // 4. Unit tests on pod: prepareChatRequest, refreshCredentials, syncModels, get_balance, daily_checkin
+    const capturedReqs = [];
+    const mockTransport = {
+        async requestJson(_acc, req) {
+            capturedReqs.push(req);
+            if (req.url.includes('/v1/oauth2/tokens')) {
+                assert.ok(req.headers.DPoP, 'refresh must send DPoP proof');
+                assert.match(String(req.body), /grant_type=refresh_token/);
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        credentials: {
+                            access_key_id: 'HSTA_NEW_AK',
+                            secret_access_key: 'NEW_SK_SECRET',
+                            security_token: 'NEW_STS_TOKEN',
+                            expiration: new Date(Date.now() + 2 * 3600_000).toISOString(),
+                        },
+                        refresh_token: 'rt_huawei_002',
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/v1/model/builtin')) {
+                assert.equal(req.headers['agent-type'], 'PromptCenter');
+                assert.match(req.headers.Authorization || '', /^SDK-HMAC-SHA256 Access=/);
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        count: 2,
+                        builtinModels: [
+                            { model_id: 'glm-5.3', model_name: 'GLM-5.3', enable: true, credit: [{ ratio_display: '0.79x' }] },
+                            { model_id: 'deepseek-v4.1-flash', model_name: 'DeepSeek-V4.1-Flash', enable: true, credit: [{ ratio_display: '0.18x' }] },
+                            { model_id: 'disabled-model', model_name: 'Disabled', enable: false },
+                        ],
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/snap-manager/v1/statistics/plugin')) {
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        package: { status: 'normal', package_name_cn: '华为码道免费版', is_credit_package: true },
+                        end_date: '2026-12-31T23:59:59Z',
+                        metrics: [
+                            { name: 'usageTotalPackageCredit', package_credit_amount: 5000, package_credit_used: 1200, package_credit_remain: 3800, package_credit_expiring_amount: 500 },
+                            { name: 'usageBasicPackageCredit', package_credit_amount: 4000, package_credit_used: 1200, package_credit_remain: 2800 },
+                            { name: 'usageBonusPackageCredit', package_credit_amount: 1000, package_credit_used: 0, package_credit_remain: 1000 },
+                        ],
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/v1/ops/delivery')) {
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        code: 0,
+                        data: {
+                            items: [
+                                { campaignId: 1, title: '每日签到领1000积分', type: 'USER_LOGIN', benefitAmount: 1000, benefitUnit: '积分', status: 'ELIGIBLE', claimable: true, extra: { triggerMode: 'MANUAL_CLAIM' } },
+                                { campaignId: 2, title: '学生认证领4000积分', type: 'STUDENT_CERTIFIED', benefitAmount: 4000, status: 'ENTRY', claimable: true },
+                                { campaignId: 3, title: '推荐码上有礼', type: 'INVITE_USER', benefitAmount: 2000, status: 'ENTRY', claimable: true },
+                            ],
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/v1/ops/claim')) {
+                const payload = JSON.parse(String(req.body));
+                assert.equal(payload.campaignId, 1, 'must only auto-claim USER_LOGIN, never STUDENT_CERTIFIED or INVITE_USER');
+                assert.ok(payload.idempotentKey);
+                assert.equal(payload.channel, 'IDE');
+                return { status: 200, headers: {}, data: { code: 0, message: 'success' }, rawText: '{}' };
+            }
+            throw new Error(`unexpected mock url: ${req.url}`);
+        },
+        async requestStream() { throw new Error('unused'); },
+    };
+    const pod = createCodeArtsChannel(mockTransport);
+    const fakeAcc = { id: 'ca-unit-1', name: 'hw-dev', credentials: parsedSess.credentials };
+    const prepA = pod.prepareChatRequest(fakeAcc, { model: 'codearts/glm-5.3', upstreamModel: 'glm-5.3', body: { messages: [{ role: 'user', content: 'hi' }] }, stream: false });
+    const prepB = pod.prepareChatRequest(fakeAcc, { model: 'glm-5.3', upstreamModel: 'glm-5.3', body: { messages: [{ role: 'user', content: 'hi2' }] }, stream: true });
+    assert.equal(prepA.forceUpstreamStream, true);
+    assert.equal(prepA.body.stream, true);
+    assert.equal(prepA.headers['model-id'], 'glm-5.3');
+    assert.equal(prepA.headers['model-name'], 'glm-5.3');
+    assert.equal(prepA.headers.maas_type, undefined, 'deprecated maas_type header must not be sent');
+    assert.equal(prepA.headers['x-ot-session-id'], prepB.headers['x-ot-session-id'], 'must reuse stable session ID per credential');
+    assert.match(prepA.headers.Authorization || '', /^SDK-HMAC-SHA256 Access=HSTA_OLD_AK,/);
+
+    const synced = await pod.syncModels(fakeAcc);
+    assert.equal(synced.length, 2);
+    assert.equal(synced[0].modelId, 'glm-5.3');
+    assert.equal(synced[0].capabilities.creditRatio, '0.79x');
+
+    const bal = await pod.executeActivity('get_balance', fakeAcc);
+    assert.equal(bal.success, true);
+    assert.equal(bal.quotaUpdate.remainCredits, 3800);
+    assert.equal(bal.quotaUpdate.total, 5000);
+    assert.equal(bal.quotaUpdate.planName, '华为码道免费版');
+    assert.equal(bal.quotaUpdate.packages.length, 2);
+
+    const chk = await pod.executeActivity('daily_checkin', fakeAcc);
+    assert.equal(chk.success, true);
+    assert.match(chk.rewardSummary, /\+1000/);
+
+    const ref = await pod.refreshCredentials(fakeAcc);
+    assert.equal(ref.credentials.accessKey, 'HSTA_NEW_AK');
+    assert.equal(ref.credentials.refreshToken, 'rt_huawei_002');
+
+    // 5. Full E2E gateway test: wire SDK-HMAC-SHA256 verification + stream-only aggregation + HTTP 200 error_code handling + OAuth start/cancel + secret redaction
+    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    const prevVitest = process.env.VITEST;
+    process.env.ALLOW_LOCAL_UPSTREAM = '1';
+    process.env.VITEST = '1';
+    let lastWireCheck = null;
+    let returnBizError = false;
+    const mockSnap = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+            const rawBody = Buffer.concat(chunks).toString('utf8');
+            const parsedBody = JSON.parse(rawBody || '{}');
+            const urlFull = `http://${req.headers.host}${req.url}`;
+            // Recompute expected signature from wire headers listed in SignedHeaders
+            const authHeader = String(req.headers.authorization || '');
+            const shMatch = authHeader.match(/SignedHeaders=([^,]+)/);
+            const hdrsForCheck = {};
+            for (const hName of (shMatch ? shMatch[1].split(';') : [])) {
+                if (hName === 'host') continue;
+                if (req.headers[hName] !== undefined) hdrsForCheck[hName] = String(req.headers[hName]);
+            }
+            const recomputed = signHuaweiRequest({
+                ak: 'HSTA_E2E_AK',
+                sk: 'E2E_SK_SECRET_999',
+                securityToken: 'E2E_STS_TOKEN_888',
+                method: req.method,
+                url: urlFull,
+                body: rawBody,
+                headers: hdrsForCheck,
+                dateStamp: String(req.headers['x-sdk-date'] || ''),
+            });
+            lastWireCheck = {
+                authMatch: authHeader === recomputed.authorization,
+                modelMatch: req.headers['model-id'] === parsedBody.model,
+                streamFlag: parsedBody.stream,
+            };
+            if (returnBizError) {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error_code: 'InferHub.001001005.400', error_msg: 'temperature should be between 0 and 2' }));
+                return;
+            }
+            res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+            res.write(`data: ${JSON.stringify({ id: 'chatcmpl-ca1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'Hello from MaDao!' }, finish_reason: null }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ id: 'chatcmpl-ca1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 } })}\n\n`);
+            res.write('data: [DONE]\n\n');
+            res.end();
+        });
+    });
+    await new Promise((r) => mockSnap.listen(0, '127.0.0.1', r));
+    const snapPort = mockSnap.address().port;
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // Add account via sessionJson & verify strict redaction in toPublicAccount
+        const e2eSessionJson = JSON.stringify({
+            account: { id: 'hw-e2e-1', label: 'madao-e2e' },
+            domainId: 'dom-e2e',
+            accessKey: 'HSTA_E2E_AK',
+            secretKey: 'E2E_SK_SECRET_999',
+            securitytoken: 'E2E_STS_TOKEN_888',
+            refresh_token: 'rt_e2e_secret',
+            endpoint: `http://127.0.0.1:${snapPort}`,
+            loginContext: {
+                pkcePair: { codeVerifier: pkce.codeVerifier },
+                dpopKeyPair: { privateKeyJwk: dpop.privateKeyJwk },
+            },
+        });
+        const addRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/codearts/accounts',
+            payload: { name: 'madao-e2e', proxyMode: 'direct', credentials: { sessionJson: e2eSessionJson } },
+        });
+        assert.equal(addRes.statusCode, 200);
+        const pubAcc = addRes.json().account;
+        assert.ok(pubAcc.credentialsSummary.secretKey && !pubAcc.credentialsSummary.secretKey.includes('E2E_SK_SECRET_999'));
+        assert.ok(pubAcc.credentialsSummary.dpopPrivateKeyJwk && !pubAcc.credentialsSummary.dpopPrivateKeyJwk.includes(dpop.privateKeyJwk.d));
+        assert.ok(pubAcc.credentialsSummary.codeVerifier && !pubAcc.credentialsSummary.codeVerifier.includes(pkce.codeVerifier));
+
+        const keyVal = (await app.inject({ method: 'POST', url: '/api/keys', payload: { name: 'ca-k', enabled: true } })).json().key.keyValue;
+        // Non-streaming client request -> forced upstream SSE + wire HMAC check + clean JSON aggregation
+        const chatRes = await app.inject({
+            method: 'POST',
+            url: '/codearts/v1/chat/completions',
+            headers: { authorization: `Bearer ${keyVal}` },
+            payload: { model: 'glm-5.3', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(chatRes.statusCode, 200);
+        assert.equal(chatRes.json().choices[0].message.content, 'Hello from MaDao!');
+        assert.equal(lastWireCheck.authMatch, true, 'wire SDK-HMAC-SHA256 signature must match exact serialized body');
+        assert.equal(lastWireCheck.modelMatch, true, 'model-id header must equal body.model');
+        assert.equal(lastWireCheck.streamFlag, true, 'must force stream:true upstream for glm-5.3');
+
+        // HTTP 200 Huawei business error_code -> First-Chunk Gate translates to 400 (never 200!)
+        returnBizError = true;
+        const errRes = await app.inject({
+            method: 'POST',
+            url: '/codearts/v1/chat/completions',
+            headers: { authorization: `Bearer ${keyVal}` },
+            payload: { model: 'glm-5.3', stream: false, temperature: 99, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(errRes.statusCode, 400);
+
+        // OAuth login start + cancel lifecycle (closes loopback server cleanly)
+        const loginStart = await app.inject({
+            method: 'POST',
+            url: '/api/channels/codearts/login/start',
+            payload: { mode: 'paste_callback', proxyMode: 'direct', useCloudBrowser: false },
+        });
+        assert.equal(loginStart.statusCode, 200);
+        const lJson = loginStart.json();
+        assert.equal(lJson.status, 'pending');
+        assert.match(lJson.authUrl, /^https:\/\/codearts\.huaweicloud\.com\/portal\/authorize\?/);
+        assert.match(lJson.authUrl, /client_id=codearts-agent/);
+        assert.match(lJson.authUrl, /code_challenge_method=SHA-256/);
+        const cancelRes = await app.inject({
+            method: 'POST',
+            url: `/api/channels/codearts/login/cancel/${lJson.loginId}`,
+            payload: {},
+        });
+        assert.equal(cancelRes.statusCode, 200);
+    } finally {
+        await app.close();
+        mockSnap.close();
+        if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
+        if (prevVitest === undefined) delete process.env.VITEST; else process.env.VITEST = prevVitest;
+    }
+});
+
 

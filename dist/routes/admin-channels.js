@@ -7,6 +7,7 @@ import { zcodeCaptchaPool } from '../channels/zcode-shared/captcha-pool.js';
 import { redactProxyUrl, buildAgentForProxyUrl } from '../core/egress/proxy-agent-factory.js';
 import { normalizeFlexibleProxyLine } from '../db/repos/proxy-repo.js';
 import { tcpPingHost } from '../core/egress/account-transport.js';
+import { parseCodeArtsSessionInput } from '../channels/codearts/index.js';
 import {
     parseCustomApiKeys,
     getCustomApiKeyCount,
@@ -124,7 +125,7 @@ export function registerAdminChannelRoutes(app, deps) {
         }, 300);
         timer.unref?.();
     };
-    const getAccountTokenFingerprint = (acc) => String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || '');
+    const getAccountTokenFingerprint = (acc) => String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || acc?.credentials?.securityToken || acc?.credentials?.accessKey || '');
     const refreshAccountLocked = async (channelId, pod, acc, opts) => {
         if (!pod?.refreshCredentials)
             return null;
@@ -1399,6 +1400,20 @@ export function registerAdminChannelRoutes(app, deps) {
         if (typeof rawCreds.refreshToken === 'string' && rawCreds.refreshToken.trim()) {
             rawCreds.refreshToken = rawCreds.refreshToken.trim().replace(/^Bearer\s+/i, '').trim();
         }
+        if (channelId === 'codearts') {
+            try {
+                const parsedCa = parseCodeArtsSessionInput(rawCreds);
+                if (!parsedCa.credentials.accessKey || !parsedCa.credentials.secretKey) {
+                    return reply.code(400).send({ error: '华为码道账号必须提供完整的 Session JSON 或 AccessKey (AK) + SecretKey (SK)' });
+                }
+                for (const k of Object.keys(rawCreds))
+                    delete rawCreds[k];
+                Object.assign(rawCreds, parsedCa.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || '华为码道凭据解析失败' });
+            }
+        }
         const created = deps.accountRepo.create(channelId, {
             name: cleanName,
             enabled: body.enabled !== false,
@@ -1480,6 +1495,17 @@ export function registerAdminChannelRoutes(app, deps) {
                 if (nextCreds.authKind === 'job' || nextCreds.authKind === 'pat') {
                     nextCreds.authKind = 'oauth';
                 }
+            }
+        }
+        if (channelId === 'codearts' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const hasRawSession = typeof body.credentials.sessionJson === 'string' && body.credentials.sessionJson.trim().length > 0;
+                const parsedCa = parseCodeArtsSessionInput(hasRawSession ? { ...nextCreds, sessionJson: body.credentials.sessionJson } : nextCreds);
+                delete nextCreds.sessionJson;
+                Object.assign(nextCreds, parsedCa.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || '华为码道 Session JSON 解析失败' });
             }
         }
         const credsChanged = Boolean(nextCreds && JSON.stringify(nextCreds) !== JSON.stringify(existing.credentials));
@@ -1657,6 +1683,10 @@ export function registerAdminChannelRoutes(app, deps) {
                 upstreamProtocol: body.upstreamProtocol ? String(body.upstreamProtocol) : undefined,
                 customHeaders: body.customHeaders ? String(body.customHeaders) : undefined,
                 supportedModels: body.supportedModels ? String(body.supportedModels) : undefined,
+                sessionJson: body.sessionJson ? String(body.sessionJson) : undefined,
+                accessKey: body.accessKey ? String(body.accessKey) : undefined,
+                secretKey: body.secretKey ? String(body.secretKey) : undefined,
+                securityToken: body.securityToken ? String(body.securityToken) : undefined,
             });
             if (result.account) {
                 triggerBestEffortQuotaProbe(channelId, result.account.id);

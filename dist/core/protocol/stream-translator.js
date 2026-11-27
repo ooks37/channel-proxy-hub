@@ -12,6 +12,28 @@ export class UpstreamStreamError extends Error {
 }
 const MAX_NON_SSE_BYTES = 2 * 1024 * 1024;
 export function inferJsonErrorStatus(obj, msg) {
+    const hwCode = typeof obj?.error_code === 'string' ? obj.error_code.trim() : '';
+    if (hwCode) {
+        const hwUpper = hwCode.toUpperCase();
+        if (hwUpper.includes('APIG.0301') || hwUpper.includes('APIG.0303') || hwUpper.includes('APIG.0602') || hwUpper.includes('STS5.1804') || hwUpper.includes('STS5.1806') || hwUpper === 'INVALID_GRANT')
+            return 401;
+        if (hwUpper === 'TM.00001041')
+            return 429;
+        if (/^\d{3}$/.test(hwCode)) {
+            const n = Number(hwCode);
+            if (n >= 400 && n <= 599)
+                return n;
+        }
+        const dotIdx = hwCode.lastIndexOf('.');
+        if (dotIdx >= 0) {
+            const tail = hwCode.slice(dotIdx + 1);
+            if (/^\d{3}$/.test(tail)) {
+                const n = Number(tail);
+                if (n >= 400 && n <= 599)
+                    return n;
+            }
+        }
+    }
     const rawCode = Number(obj?.error?.status ?? obj?.error?.status_code ?? obj?.status ?? obj?.code ?? obj?.Code ?? obj?.errorCode ?? obj?.error?.code ?? obj?.error?.Code ?? 0);
     if (rawCode >= 400 && rawCode < 600)
         return rawCode;
@@ -21,7 +43,7 @@ export function inferJsonErrorStatus(obj, msg) {
         return 429;
     if (rawCode === 11101 || rawCode === 100004)
         return 400;
-    const errType = String(obj?.error?.type || obj?.error?.code || obj?.errorCode || obj?.Code || '').toLowerCase();
+    const errType = String(obj?.error?.type || obj?.error?.code || obj?.errorCode || obj?.error_code || obj?.Code || '').toLowerCase();
     const lowMsg = String(msg || '').toLowerCase();
     if (errType.includes('rate_limit') || /rate.?limit|too many requests|quota|余额不足|积分不足|额度|超出频率|已用完/.test(lowMsg))
         return 429;
@@ -30,6 +52,8 @@ export function inferJsonErrorStatus(obj, msg) {
     if (errType.includes('permission'))
         return 403;
     if (errType.includes('invalid_request') || /param model unsupport|model unsupport|model.*not.?found|does not exist/.test(lowMsg))
+        return 400;
+    if (hwCode)
         return 400;
     return 502;
 }
@@ -183,13 +207,17 @@ export async function* parseOpenAiSseStream(chunks, options = {}) {
             return;
         }
         const hasObjContent = Boolean(obj?.choices || obj?.usage);
+        const hasHwErrCode = !hasObjContent && typeof obj?.error_code === 'string' && obj.error_code.trim().length > 0;
         if (currentEvent === 'error' ||
             obj?.error ||
+            hasHwErrCode ||
             (!hasObjContent && obj?.code != null && Number(obj.code) !== 0 && Number(obj.code) !== 200) ||
             (!hasObjContent && typeof (obj?.message ?? obj?.msg) === 'string' && String(obj.message ?? obj.msg).trim())) {
             const msg = typeof obj?.error === 'string'
                 ? obj.error
-                : obj?.error?.message || obj?.message || obj?.msg || payload.slice(0, 300);
+                : hasHwErrCode
+                    ? `${obj.error_code.trim()}: ${obj?.error_msg || obj?.message || obj?.msg || '上游返回业务错误'}`
+                    : obj?.error?.message || obj?.message || obj?.msg || payload.slice(0, 300);
             const status = inferJsonErrorStatus(obj, msg);
             yield { type: 'error', message: String(msg), statusCode: status, rawPayload: obj };
             return;
@@ -264,10 +292,14 @@ export async function* parseOpenAiSseStream(chunks, options = {}) {
         try {
             const obj = JSON.parse(nonSseAccum.trim());
             const hasNonSseChoice = Boolean(obj?.choices?.[0]?.message || obj?.content || obj?.output || obj?.data);
+            const hasHwErr = !hasNonSseChoice && typeof obj?.error_code === 'string' && obj.error_code.trim().length > 0;
             if (obj?.error ||
+                hasHwErr ||
                 (!hasNonSseChoice && obj?.code != null && Number(obj.code) !== 0 && Number(obj.code) !== 200) ||
                 (!hasNonSseChoice && typeof (obj?.message ?? obj?.msg) === 'string' && String(obj.message ?? obj.msg).trim())) {
-                const msg = obj?.error?.message || obj?.message || obj?.msg || nonSseAccum.slice(0, 300);
+                const msg = hasHwErr
+                    ? `${obj.error_code.trim()}: ${obj?.error_msg || obj?.message || obj?.msg || '上游返回业务错误'}`
+                    : obj?.error?.message || obj?.message || obj?.msg || nonSseAccum.slice(0, 300);
                 yield { type: 'error', message: String(msg), statusCode: inferJsonErrorStatus(obj, msg), rawPayload: obj };
             }
             else if (obj?.choices?.[0]?.message) {

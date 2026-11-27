@@ -10,6 +10,7 @@ import { createModelScopeCnChannel } from './modelscope-cn/index.js';
 import { createModelScopeIntlChannel } from './modelscope-intl/index.js';
 import { createQoderCnChannel } from './qoder-cn/index.js';
 import { createQoderIntlChannel } from './qoder-intl/index.js';
+import { createCodeArtsChannel } from './codearts/index.js';
 import { createCustomApiChannel } from './custom-api/index.js';
 export function createChannelRegistry(transport) {
     return {
@@ -25,6 +26,7 @@ export function createChannelRegistry(transport) {
         'modelscope-intl': createModelScopeIntlChannel(transport),
         'qoder-cn': createQoderCnChannel(transport),
         'qoder-intl': createQoderIntlChannel(transport),
+        codearts: createCodeArtsChannel(transport),
         'custom-api': createCustomApiChannel(transport),
     };
 }
