@@ -2266,4 +2266,36 @@ test('Huawei MaDao (codearts) pod: golden SDK-HMAC-SHA256 vectors, DPoP ES256/PK
     }
 });
 
+test('SPA bundle integrity: no strict-mode broken const chains in GlobalRouterView/AccountsTab & synced cache-busters', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const htmlPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web/index.html');
+    const mainJsPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web/assets/index-BFEKiyvp.js');
+    const proJsPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web/assets/cph-pro-views.js');
+
+    // Syntax check both ES module bundles
+    execFileSync(process.execPath, ['--check', mainJsPath]);
+    execFileSync(process.execPath, ['--check', proJsPath]);
+
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    const mainJs = fs.readFileSync(mainJsPath, 'utf8');
+
+    // Must not have broken `Ms(...),<ident>=lt|Kt(` strict-mode ReferenceError splices
+    assert.equal(/Ms\(\([^)]*\)=>\{[^}]*\}\)\s*,\s*[A-Za-z_$][\w$]*\s*=/.test(mainJs), false,
+        'Found broken Ms(...),ident= strict-mode undeclared variable assignment');
+    assert.ok(mainJs.includes('Ms(()=>{_grTick&&clearInterval(_grTick)});const grPoolsOpen=lt(!1)'),
+        'GlobalRouterView must declare grPoolsOpen with const after Ms(...)');
+    assert.ok(mainJs.includes('Ms(()=>{_tickInt&&clearInterval(_tickInt)});const c=Kt('),
+        'AccountsTab must declare c with const after Ms(...)');
+    assert.equal(mainJs.includes('i.value.length||13'), false, 'Stale 13-channel fallback remains in Settings');
+
+    // Cache-buster tags must stay in sync across index.html and cph-pro-views.js import
+    const htmlJsVer = html.match(/index-BFEKiyvp\.js\?v=([a-z0-9]+)/i)?.[1];
+    const htmlCssVer = html.match(/index-Ceh0eB5Q\.css\?v=([a-z0-9]+)/i)?.[1];
+    const proJsVer = mainJs.match(/cph-pro-views\.js\?v=([a-z0-9]+)/i)?.[1];
+    assert.ok(htmlJsVer && htmlCssVer && proJsVer, 'Cache-buster versions must be present');
+    assert.equal(htmlJsVer, htmlCssVer, 'index.html JS and CSS cache-busters must match');
+    assert.equal(htmlJsVer, proJsVer, 'index.html and cph-pro-views.js cache-busters must match');
+});
+
+
 
