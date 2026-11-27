@@ -558,9 +558,12 @@ export class RemoteLoginManager {
             onCallbackUrl,
         });
         session.cloudBrowserActive = true;
+        const acGoogleTip = channelId === 'autoclaw-intl' && (!proxy || proxy.protocol !== 'https')
+            ? '（如需使用 Google 登录，国内机房明文 SOCKS5/直连无法访问 accounts.google.com，请改点右上角「外部链接兜底 → 外部打开」在本地浏览器授权后，把跳转到的 localhost 回调网址复制粘贴提交即可）'
+            : '';
         session.hint =
             session.mode === 'paste_callback'
-                ? `云端隔离浏览器已通过 ${session.exitLabel || '所选出口'} 打开授权页，请在下方画面内完成登录（完成后将自动拦截回调并换证，无需手动复制）`
+                ? `云端隔离浏览器已通过 ${session.exitLabel || '所选出口'} 打开授权页，请在下方画面内完成登录（完成后将自动拦截回调并换证，无需手动复制）${acGoogleTip}`
                 : `云端隔离浏览器已通过 ${session.exitLabel || '所选出口'} 打开授权页（100% 同 IP + 独立环境），请在下方画面内完成登录，成功后将自动入库…`;
         browser.onClose(() => {
             session.cloudBrowserActive = false;

@@ -199,7 +199,7 @@ async function openUpstreamTunnel(proxy, targetHost, targetPort) {
  * ProxyRecord (socks5h/socks5/socks4/http/https with auth & remote DNS), Fail-Closed.
  */
 export async function startBrowserProxyBridge(proxy, options = {}) {
-    const filterOpts = { allowGoogleOAuth: Boolean(options?.allowGoogleOAuth) };
+    const filterOpts = { allowGoogleOAuth: Boolean(options?.allowGoogleOAuth) || proxy.protocol === 'https' };
     const activeSockets = new Set();
     const httpAgent = buildAgentForProxyUrl(proxy.url, 'http:');
     const httpsAgent = buildAgentForProxyUrl(proxy.url, 'https:');

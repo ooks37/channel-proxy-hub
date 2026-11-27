@@ -2470,6 +2470,17 @@ test('AutoClaw Intl: telemetry blocklist, loopback auto-callback, +/space state 
             sock.on('error', reject);
         });
         assert.match(connectLine, /^HTTP\/1\.1 403 /, 'CONNECT telemetry must be short-circuited with 403');
+
+        const gaiaLine = await new Promise((resolve, reject) => {
+            const sock = net.connect(bridge.port, '127.0.0.1', () => {
+                sock.write('CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n');
+            });
+            let data = '';
+            sock.on('data', (c) => { data += c.toString('latin1'); });
+            sock.on('end', () => resolve(data.split('\r\n')[0] || ''));
+            sock.on('error', reject);
+        });
+        assert.match(gaiaLine, /^HTTP\/1\.1 403 /, 'CONNECT accounts.google.com must be short-circuited on plain socks5 non-Google sessions');
     } finally {
         await bridge.close();
     }
