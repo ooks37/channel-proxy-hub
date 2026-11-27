@@ -832,7 +832,7 @@ export class RemoteLoginManager {
                 throw new Error('小浣熊短信验证码登录请使用 /api/channels/raccoon/login/sms/send 与 /verify 流程');
             }
             if (input.mode === 'phone') {
-                const nationCode = normalizeRaccoonNationCode('86');
+                const nationCode = normalizeRaccoonNationCode(input.nationCode || '86');
                 const phone = normalizeRaccoonPhone(input.phone || '', nationCode);
                 const password = String(input.password ?? '').trim();
                 if (!password) {

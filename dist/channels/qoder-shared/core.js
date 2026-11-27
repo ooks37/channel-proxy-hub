@@ -667,15 +667,16 @@ export function openAiChatToQoderResponsesBody(chatBody, model, degraded = false
 
 const QODER_QUOTA_HINTS = [
     'quota',
-    'exceeded',
     'insufficient',
     'credit',
     'rate limit',
+    'rate_limit',
     'too many requests',
     '10605',
     '额度',
     '积分',
     '余额',
+    '套餐',
     '超限',
     '限流',
 ];
@@ -684,12 +685,19 @@ const QODER_AUTH_HINTS = [
     'token_invalid',
     'invalid token',
     'token expired',
+    'token_expired',
     'unauthorized',
     'invalid_grant',
     'missing authorization',
     'authentication',
-    '登录',
-    '过期',
+    '登录过期',
+    '登录已过期',
+    '登录失效',
+    '令牌过期',
+    '令牌失效',
+    '凭证过期',
+    '凭证失效',
+    '未登录',
 ];
 
 export function classifyQoderUpstreamError(status, body) {
@@ -702,11 +710,12 @@ export function classifyQoderUpstreamError(status, body) {
     if (status === 406) {
         return 'content_blocked';
     }
+    const isContextOrParamErr = status === 400 && /context.?length|max_tokens|too.?long|token.?limit|input.?length|prompt.?too.?long/i.test(msg);
     if (status === 429 ||
         status === 402 ||
         (status === 403 && rawCode === '10605') ||
         rawCode === '122' ||
-        QODER_QUOTA_HINTS.some((h) => msg.includes(h))) {
+        (!isContextOrParamErr && QODER_QUOTA_HINTS.some((h) => msg.includes(h)))) {
         return 'quota_limited';
     }
     if (status === 403) {

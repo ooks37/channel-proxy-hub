@@ -502,7 +502,8 @@ export class StatsRepo {
             this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
             const freePages = Number(this.db.prepare('PRAGMA freelist_count').get()?.freelist_count || 0);
             const totalPages = Number(this.db.prepare('PRAGMA page_count').get()?.page_count || 0);
-            if (freePages > 1024 && totalPages > 0 && freePages / totalPages >= 0.25) {
+            const pageBytes = Number(this.db.prepare('PRAGMA page_size').get()?.page_size || 4096);
+            if (freePages > 1024 && totalPages > 0 && freePages / totalPages >= 0.25 && totalPages * pageBytes <= 64 * 1024 * 1024) {
                 this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
                 this.db.exec('VACUUM');
             }
@@ -1266,9 +1267,13 @@ export class StatsRepo {
         for (const r of accStatsRows)
             accStatsMap.set(String(r.account_id), r);
 
-        const allAccounts = this.db
-            .prepare('SELECT id, channel_id, name, enabled, remain_credits, nearest_expiry_at, quota_detail_json, last_error FROM channel_accounts ORDER BY channel_id ASC, priority ASC, created_at ASC')
-            .all();
+        const allAccounts = (filterChannel
+            ? this.db
+                .prepare('SELECT id, channel_id, name, enabled, remain_credits, nearest_expiry_at, quota_detail_json, last_error FROM channel_accounts WHERE channel_id = ? ORDER BY channel_id ASC, priority ASC, created_at ASC')
+                .all(filterChannel)
+            : this.db
+                .prepare('SELECT id, channel_id, name, enabled, remain_credits, nearest_expiry_at, quota_detail_json, last_error FROM channel_accounts ORDER BY channel_id ASC, priority ASC, created_at ASC')
+                .all());
         let totalRemainCredits = 0;
         let totalUsedCredits = 0;
         let expiringCredits24h = 0;
@@ -1770,5 +1775,23 @@ export class StatsRepo {
                 avgOutputTps: Math.round(Number(r.avg_output_tps ?? 0) * 10) / 10,
             })),
         };
+    }
+    /** Fast per-channel rollup totals for Prometheus /metrics without full report scans */
+    getChannelTotalsForMetrics() {
+        const rows = this.db
+            .prepare(`SELECT channel_id,
+                COALESCE(SUM(requests), 0) as requests,
+                COALESCE(SUM(input_tokens + output_tokens), 0) as total_tokens
+         FROM channel_daily_stats
+         GROUP BY channel_id`)
+            .all();
+        const out = {};
+        for (const r of rows) {
+            out[String(r.channel_id)] = {
+                requests: Number(r.requests ?? 0),
+                totalTokens: Number(r.total_tokens ?? 0),
+            };
+        }
+        return out;
     }
 }

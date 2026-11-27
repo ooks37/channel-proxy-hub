@@ -569,7 +569,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             }
         }
         for (const acc of accountLookup.values()) {
-            if (acc.cooldownUntil && acc.cooldownUntil > now && !modelCooldownMap[acc.id]) {
+            if (acc.cooldownUntil && acc.cooldownUntil > now && !(modelCooldownMap[acc.id] || []).some((m) => m.model === '*')) {
                 activeCooldowns.push({
                     accountId: acc.id,
                     accountName: acc.name,
@@ -629,8 +629,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             proactiveRefreshRunning: Boolean(deps.scheduler?.proactiveRefreshRunning),
             runningActivitiesCount: deps.scheduler?.runningActivities?.size ?? 0,
             proxyTotal: totalProxies,
-            proxyHealthy: allProxiesList.filter((p) => p.probeOk === 1).length,
-            proxyFailed: allProxiesList.filter((p) => p.probeOk === 0).length,
+            proxyHealthy: allProxiesList.filter((p) => p.probeOk === true || p.probeOk === 1).length,
+            proxyFailed: allProxiesList.filter((p) => p.probeOk === false || p.probeOk === 0).length,
             proxyUntested: allProxiesList.filter((p) => p.probeOk == null).length,
             routesTotal: allRoutesList.length,
             routesEnabled: allRoutesList.filter((r) => r.enabled !== false).length,
@@ -639,6 +639,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             totalAccounts: channels.reduce((s, c) => s + Number(c.accountCount || 0), 0),
             enabledAccounts: channels.reduce((s, c) => s + Number(c.enabledAccountCount || 0), 0),
             requireApiKey: Boolean(gSettings?.requireApiKey),
+            effectiveRequireApiKey: Boolean((process.env.GLOBAL_GATEWAY_KEY || '').trim() ||
+                gSettings?.requireApiKey ||
+                (Boolean(getAdminPasswordConfig()?.enabled) && process.env.ALLOW_PUBLIC_GATEWAY !== 'true')),
             passwordEnabled: Boolean(getAdminPasswordConfig()?.enabled),
         };
         return {
@@ -710,12 +713,22 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         await Promise.all(Array.from({ length: workerCount }, async () => {
             while (idx < jobs.length) {
                 const job = jobs[idx++];
-                let timer = null;
                 try {
-                    const runQuotaOnce = async (targetAcc) => Promise.race([
-                        job.pod.executeActivity(job.quotaAct.id, targetAcc, {}),
-                        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('配额查询超时 (15s)')), 15_000); }),
-                    ]);
+                    const runQuotaOnce = async (targetAcc) => {
+                        let timer = null;
+                        try {
+                            return await Promise.race([
+                                job.pod.executeActivity(job.quotaAct.id, targetAcc, {}),
+                                new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('配额查询超时 (15s)')), 15_000); }),
+                            ]);
+                        }
+                        finally {
+                            if (timer) {
+                                clearTimeout(timer);
+                                timer = null;
+                            }
+                        }
+                    };
                     const isQuotaAuthErr = (m) => /401|403|过期|失效|未登录|expired|unauthorized/i.test(String(m || ''));
                     let curAcc = job.acc;
                     let res;
@@ -1014,9 +1027,15 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
     });
     // ── 4. Unified Global Gateway Settings (/api/settings) ──────────────
     app.get('/api/settings', async () => {
+        const settings = deps.globalSettingsRepo.get();
+        const envGatewayKeySet = Boolean((process.env.GLOBAL_GATEWAY_KEY || '').trim());
+        const effectiveRequireApiKey = Boolean(envGatewayKeySet ||
+            settings.requireApiKey ||
+            (getAdminPasswordConfig().enabled && process.env.ALLOW_PUBLIC_GATEWAY !== 'true'));
         return {
-            settings: deps.globalSettingsRepo.get(),
-            envGatewayKeySet: Boolean((process.env.GLOBAL_GATEWAY_KEY || '').trim()),
+            settings,
+            envGatewayKeySet,
+            effectiveRequireApiKey,
         };
     });
     app.patch('/api/settings', async (req) => {
@@ -1277,37 +1296,13 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                             rpmLimit: k.rpmLimit,
                             tpmLimit: k.tpmLimit,
                             maxTotalTokens: k.maxTotalTokens,
+                            quotaPeriod: k.quotaPeriod,
                         });
                         existingKeys.add(String(k.keyValue));
                         keysImported++;
                     }
                     catch {
                         // ignore duplicate
-                    }
-                }
-            }
-            if (Array.isArray(body.globalRoutes) && deps.routerRepo) {
-                for (const r of body.globalRoutes) {
-                    if (!r?.unifiedModel)
-                        continue;
-                    const safeTargets = Array.isArray(r.targets)
-                        ? r.targets.filter((t) => t && isChannelId(String(t.channelId || '')))
-                        : [];
-                    try {
-                        deps.routerRepo.upsert({
-                            unifiedModel: String(r.unifiedModel).trim(),
-                            displayName: r.displayName || r.unifiedModel,
-                            aliases: Array.isArray(r.aliases) ? r.aliases : [],
-                            strategy: r.strategy,
-                            stickyTtlSec: r.stickyTtlSec,
-                            queueTimeoutMs: r.queueTimeoutMs,
-                            enabled: r.enabled !== false,
-                            targets: safeTargets,
-                        });
-                        routesImported++;
-                    }
-                    catch {
-                        // skip malformed route entry without aborting entire restore
                     }
                 }
             }
@@ -1385,6 +1380,39 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     }
                 }
             }
+            if (Array.isArray(body.globalRoutes) && deps.routerRepo) {
+                for (const r of body.globalRoutes) {
+                    if (!r?.unifiedModel)
+                        continue;
+                    const safeTargets = Array.isArray(r.targets)
+                        ? r.targets
+                            .filter((t) => t && isChannelId(String(t.channelId || '')))
+                            .map((t) => ({
+                            ...t,
+                            ...(t.accountId
+                                ? { accountId: accountIdMap.get(String(t.accountId)) ?? t.accountId }
+                                : {}),
+                        }))
+                        : [];
+                    try {
+                        deps.routerRepo.upsert({
+                            unifiedModel: String(r.unifiedModel).trim(),
+                            displayName: r.displayName || r.unifiedModel,
+                            aliases: Array.isArray(r.aliases) ? r.aliases : [],
+                            strategy: r.strategy,
+                            stickyTtlSec: r.stickyTtlSec,
+                            queueTimeoutMs: r.queueTimeoutMs,
+                            maxRetries: r.maxRetries,
+                            enabled: r.enabled !== false,
+                            targets: safeTargets,
+                        });
+                        routesImported++;
+                    }
+                    catch {
+                        // skip malformed route entry without aborting entire restore
+                    }
+                }
+            }
             if (Array.isArray(body.promptSanitizerRules) && deps.promptSanitizer) {
                 deps.promptSanitizer.saveRules(body.promptSanitizerRules);
             }
@@ -1408,6 +1436,13 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             }
         }
         catch (err) {
+            deps.configRepo?.cache?.clear?.();
+            deps.routerRepo?.invalidate?.();
+            deps.apiKeyRepo?.invalidate?.();
+            if (deps.globalSettingsRepo && 'cached' in deps.globalSettingsRepo)
+                deps.globalSettingsRepo.cached = null;
+            deps.promptSanitizer?.reload?.();
+            deps.accountLimiter?.reload?.();
             return reply.code(400).send({ error: `全量备份导入失败（已回滚）: ${err?.message || String(err)}` });
         }
         for (const cid of channelsToReload) {

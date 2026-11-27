@@ -5,8 +5,9 @@ import { computeCreditsCost, parseCreditMultiplier } from './repos/stats-repo.js
 
 const require = createRequire(import.meta.url);
 
-class NodeSqliteAdapter {
+export class NodeSqliteAdapter {
     db;
+    txDepth = 0;
     constructor(dbPath) {
         const { DatabaseSync } = require('node:sqlite');
         this.db = new DatabaseSync(dbPath);
@@ -23,15 +24,26 @@ class NodeSqliteAdapter {
         };
     }
     transaction(fn) {
-        this.db.exec('BEGIN IMMEDIATE');
+        const nested = this.txDepth > 0;
+        const spName = nested ? `sp_${this.txDepth}_${Date.now()}` : null;
+        this.db.exec(nested ? `SAVEPOINT ${spName}` : 'BEGIN IMMEDIATE');
+        this.txDepth++;
         try {
             const result = fn();
-            this.db.exec('COMMIT');
+            this.txDepth--;
+            this.db.exec(nested ? `RELEASE SAVEPOINT ${spName}` : 'COMMIT');
             return result;
         }
         catch (err) {
+            this.txDepth = Math.max(0, this.txDepth - 1);
             try {
-                this.db.exec('ROLLBACK');
+                if (nested) {
+                    this.db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+                    this.db.exec(`RELEASE SAVEPOINT ${spName}`);
+                }
+                else {
+                    this.db.exec('ROLLBACK');
+                }
             }
             catch {
                 // ignore rollback error

@@ -98,7 +98,10 @@ export class PromptSanitizer {
         for (const rule of this.rules) {
             if (!rule.enabled || !rule.pattern)
                 continue;
-            if (rule.channels.length > 0 && !rule.channels.includes(channelId))
+            if (rule.channels.length > 0 &&
+                !rule.channels.includes('*') &&
+                !rule.channels.includes('all') &&
+                !rule.channels.includes(channelId))
                 continue;
             if (rule.roles.length > 0 && !rule.roles.includes(effectiveRole))
                 continue;
@@ -231,6 +234,132 @@ export class PromptSanitizer {
             });
         }
         return { body: cloned, hitCount: totalHits };
+    }
+    /** Non-destructively sanitizes native Anthropic Messages or OpenAI Responses request bodies */
+    sanitizeNativeBody(body, channelId, protocol) {
+        if (!body || typeof body !== 'object' || Array.isArray(body) || this.rules.length === 0 || !this.rules.some((r) => r.enabled)) {
+            return { body, hitCount: 0 };
+        }
+        let totalHits = 0;
+        const mapRole = (raw) => {
+            const s = String(raw || 'user').toLowerCase();
+            return s === 'system' || s === 'developer' ? 'system' : s === 'assistant' ? 'assistant' : s === 'tool' ? 'tool' : 'user';
+        };
+        const sanitizeJson = (val, role) => {
+            if (typeof val === 'string') {
+                const r = this.applyToText(val, role, channelId);
+                totalHits += r.hits;
+                return r.text;
+            }
+            if (Array.isArray(val))
+                return val.map((x) => sanitizeJson(x, role));
+            if (val && typeof val === 'object') {
+                const outObj = {};
+                for (const [k, v] of Object.entries(val))
+                    outObj[k] = sanitizeJson(v, role);
+                return outObj;
+            }
+            return val;
+        };
+        const sanitizeJsonString = (raw, role) => {
+            try {
+                const parsed = JSON.parse(raw);
+                const before = totalHits;
+                const cleaned = sanitizeJson(parsed, role);
+                return totalHits > before ? JSON.stringify(cleaned) : raw;
+            }
+            catch {
+                const r = this.applyToText(raw, role, channelId);
+                totalHits += r.hits;
+                return r.text;
+            }
+        };
+        const sanitizeBlocks = (val, role) => {
+            if (typeof val === 'string') {
+                const r = this.applyToText(val, role, channelId);
+                totalHits += r.hits;
+                return r.text;
+            }
+            if (!Array.isArray(val))
+                return val;
+            return val.map((blk) => {
+                if (!blk || typeof blk !== 'object')
+                    return blk;
+                const copy = { ...blk };
+                if (typeof copy.text === 'string') {
+                    const r = this.applyToText(copy.text, role, channelId);
+                    copy.text = r.text;
+                    totalHits += r.hits;
+                }
+                if (typeof copy.thinking === 'string') {
+                    const r = this.applyToText(copy.thinking, role, channelId);
+                    copy.thinking = r.text;
+                    totalHits += r.hits;
+                    if (r.hits > 0 && 'signature' in copy)
+                        delete copy.signature;
+                }
+                if (copy.type === 'tool_use' && copy.input !== undefined) {
+                    const before = totalHits;
+                    const cleaned = sanitizeJson(copy.input, 'assistant');
+                    if (totalHits > before)
+                        copy.input = cleaned;
+                }
+                if (copy.type === 'tool_result' && copy.content !== undefined) {
+                    copy.content = sanitizeBlocks(copy.content, 'tool');
+                }
+                return copy;
+            });
+        };
+        const cloned = { ...body };
+        if (protocol === 'anthropic') {
+            if (cloned.system !== undefined) {
+                cloned.system = sanitizeBlocks(cloned.system, 'system');
+            }
+            if (Array.isArray(cloned.messages)) {
+                cloned.messages = cloned.messages.map((m) => {
+                    if (!m || typeof m !== 'object')
+                        return m;
+                    const role = mapRole(m.role);
+                    return { ...m, ...(m.content !== undefined ? { content: sanitizeBlocks(m.content, role) } : {}) };
+                });
+            }
+        }
+        else if (protocol === 'responses') {
+            if (typeof cloned.instructions === 'string') {
+                const r = this.applyToText(cloned.instructions, 'system', channelId);
+                cloned.instructions = r.text;
+                totalHits += r.hits;
+            }
+            if (typeof cloned.input === 'string') {
+                const r = this.applyToText(cloned.input, 'user', channelId);
+                cloned.input = r.text;
+                totalHits += r.hits;
+            }
+            else if (Array.isArray(cloned.input)) {
+                cloned.input = cloned.input.map((item) => {
+                    if (!item || typeof item !== 'object')
+                        return item;
+                    const copy = { ...item };
+                    const role = mapRole(copy.role);
+                    if (copy.content !== undefined) {
+                        copy.content = sanitizeBlocks(copy.content, role);
+                    }
+                    if (copy.type === 'function_call' && typeof copy.arguments === 'string') {
+                        copy.arguments = sanitizeJsonString(copy.arguments, 'assistant');
+                    }
+                    if (copy.type === 'custom_tool_call' && typeof copy.input === 'string') {
+                        const r = this.applyToText(copy.input, 'assistant', channelId);
+                        copy.input = r.text;
+                        totalHits += r.hits;
+                    }
+                    if ((copy.type === 'function_call_output' || copy.type === 'custom_tool_call_output') && copy.output !== undefined) {
+                        copy.output = sanitizeBlocks(copy.output, 'tool');
+                    }
+                    return copy;
+                });
+            }
+        }
+        return totalHits > 0 ? { body: cloned, hitCount: totalHits } : { body, hitCount: 0 };
     }
 }
 //# sourceMappingURL=prompt-sanitizer.js.map

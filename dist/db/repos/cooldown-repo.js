@@ -136,6 +136,7 @@ export class CooldownRepo {
                     cooldownUntil: now + wDur,
                     consecutiveFailures: wFails,
                     last429At: opts.is429 ? now : wPrev.last429At ?? null,
+                    failedAt: now,
                     reason: opts.reason ?? wPrev.reason ?? null,
                 };
                 this.cache.set(wk, wNext);
@@ -152,13 +153,14 @@ export class CooldownRepo {
             cooldownUntil: now + durationMs,
             consecutiveFailures: failures,
             last429At: opts.is429 ? now : prev?.last429At ?? null,
+            failedAt: now,
             reason: opts.reason ?? prev?.reason ?? null,
         };
         this.cache.set(k, rec);
         this.persist(rec);
         return rec;
     }
-    recordSuccess(accountId, model) {
+    recordSuccess(accountId, model, acquiredAt) {
         const now = Date.now();
         const normModel = normalizeModelKey(model);
         const k = this.key(accountId, normModel);
@@ -169,11 +171,16 @@ export class CooldownRepo {
             const prev = this.cache.get(cacheKey);
             if (!prev)
                 return;
+            // Do not let an earlier in-flight request wipe out a newer active cooldown (e.g. concurrent 429/daily quota hit)
+            if (prev.cooldownUntil > now && acquiredAt && prev.failedAt && acquiredAt < prev.failedAt) {
+                return;
+            }
             // Reset failure counter & active cooldown; keep last429At history intact for 30m sink only if still recent
             const next = {
                 ...prev,
                 cooldownUntil: 0,
                 consecutiveFailures: 0,
+                failedAt: 0,
                 reason: null,
             };
             if (!next.last429At || now - next.last429At >= SINK_429_WINDOW_MS) {

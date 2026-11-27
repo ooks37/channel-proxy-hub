@@ -1298,3 +1298,279 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
         await app.close();
     }
 });
+
+test('Protocol passthrough, SSE parallel tool/usage parity, multipart image edits, cache billing, cooldowns & backup remap', async () => {
+    const { normalizeFlexibleProxyLine } = await import('../dist/db/repos/proxy-repo.js');
+    const { parseAnthropicSseStream, formatCanonicalToOpenAiSse, formatCanonicalToAnthropicSse, aggregateCanonicalStreamToJson } = await import('../dist/core/protocol/stream-translator.js');
+    const { CooldownRepo } = await import('../dist/db/repos/cooldown-repo.js');
+    // 1. Proxy password containing '@'
+    const parsedProxy = normalizeFlexibleProxyLine('user1:p@ss:word@101.200.54.208:1080', 'socks5h');
+    assert.equal(parsedProxy, 'socks5h://user1:p%40ss%3Aword@101.200.54.208:1080');
+
+    // 2. Stream translator: parallel tool calls + monotonic input_tokens + redacted_thinking + signature
+    async function* makeAnthSse() {
+        yield Buffer.from('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":40}}}\n\n');
+        yield Buffer.from('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"enc_blob"}}\n\n');
+        yield Buffer.from('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n');
+        yield Buffer.from('event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}\n\n');
+        yield Buffer.from('event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"step"}}\n\n');
+        yield Buffer.from('event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n');
+        yield Buffer.from('event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"fn_a","input":{}}}\n\n');
+        yield Buffer.from('event: content_block_stop\ndata: {"type":"content_block_stop","index":2}\n\n');
+        yield Buffer.from('event: content_block_start\ndata: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"t2","name":"fn_b","input":{}}}\n\n');
+        yield Buffer.from('event: content_block_delta\ndata: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\\"k\\":1}"}}\n\n');
+        yield Buffer.from('event: content_block_stop\ndata: {"type":"content_block_stop","index":3}\n\n');
+        yield Buffer.from('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":0,"output_tokens":25}}\n\n');
+    }
+    const anthAgg = await aggregateCanonicalStreamToJson('anthropic', parseAnthropicSseStream(makeAnthSse()), 'claude-sonnet');
+    assert.equal(anthAgg.usage.input, 160, 'monotonic message_delta(0) must not wipe canonical input');
+    assert.equal(anthAgg.payload.usage.input_tokens, 120, 'uncached input_tokens preserved across message_delta');
+    assert.ok(anthAgg.payload.content.some((b) => b.type === 'redacted_thinking' && b.data === 'enc_blob'), 'redacted_thinking preserved');
+    const thinkBlk = anthAgg.payload.content.find((b) => b.type === 'thinking');
+    assert.equal(thinkBlk.signature, '', 'thinking signature string must always be present');
+
+    let oaiSseText = '';
+    for await (const chunk of formatCanonicalToOpenAiSse(parseAnthropicSseStream(makeAnthSse()), 'gpt-test')) {
+        oaiSseText += chunk;
+    }
+    assert.match(oaiSseText, /"index":0,"id":"t1".*"arguments":""/, 'first empty-arg tool emits index 0 and arguments ""');
+    assert.match(oaiSseText, /"index":1,"id":"t2"/, 'second tool remapped to distinct index 1');
+
+    // 3. CooldownRepo recordSuccess(acquiredAt) guard & nested transaction savepoint (NodeSqliteAdapter & BetterSqliteAdapter)
+    const { createDatabase, NodeSqliteAdapter } = await import('../dist/db/index.js');
+    const sqliteRaw = new NodeSqliteAdapter(':memory:');
+    sqliteRaw.exec('CREATE TABLE _sp (v INTEGER)');
+    sqliteRaw.transaction(() => {
+        sqliteRaw.prepare('INSERT INTO _sp VALUES (1)').run();
+        sqliteRaw.transaction(() => {
+            sqliteRaw.prepare('INSERT INTO _sp VALUES (2)').run();
+        });
+        assert.throws(() => {
+            sqliteRaw.transaction(() => {
+                sqliteRaw.prepare('INSERT INTO _sp VALUES (99)').run();
+                throw new Error('inner rollback');
+            });
+        }, /inner rollback/);
+    });
+    assert.equal(sqliteRaw.prepare('SELECT SUM(v) as s FROM _sp').get().s, 3, 'NodeSqliteAdapter inner savepoint rollback preserves outer writes');
+    sqliteRaw.close();
+
+    const rawDb = createDatabase(':memory:');
+    rawDb.exec('CREATE TABLE IF NOT EXISTS _t (v INTEGER)');
+    rawDb.transaction(() => {
+        rawDb.prepare('INSERT INTO _t VALUES (1)').run();
+        rawDb.transaction(() => { rawDb.prepare('INSERT INTO _t VALUES (2)').run(); });
+    });
+    assert.equal(rawDb.prepare('SELECT COUNT(*) as c FROM _t').get().c, 2, 'nested savepoint transaction commits cleanly');
+    const cdRepo = new CooldownRepo(rawDb);
+    const tEarly = Date.now() - 5000;
+    cdRepo.recordFailure('acc-x', 'm-1', { cooldownMs: 60_000, reason: 'err' });
+    cdRepo.recordSuccess('acc-x', 'm-1', tEarly);
+    assert.equal(cdRepo.listActiveForAccount('acc-x').length, 1, 'earlier acquired request succeeding must not clear newer cooldown');
+    rawDb.close();
+
+    // 4. Full Fastify gateway E2E with local upstream mock
+    let callIdx = 0;
+    const capturedBodies = [];
+    const server = http.createServer(async (req, res) => {
+        const chunks = [];
+        for await (const ch of req) chunks.push(ch);
+        const raw = Buffer.concat(chunks).toString('utf8');
+        if (req.url === '/v1/models') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ data: [{ id: 'claude-sonnet' }, { id: 'gpt-codex' }] }));
+            return;
+        }
+        callIdx++;
+        let parsed = {};
+        try { parsed = JSON.parse(raw || '{}'); } catch {}
+        capturedBodies.push({ url: req.url, body: parsed });
+        if (req.url === '/v1/messages') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: `anth-${callIdx}` }], usage: { input_tokens: 10, output_tokens: 5 } }));
+            return;
+        }
+        if (req.url === '/v1/responses') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ id: 'resp_1', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'resp-ok' }] }], usage: { input_tokens: 12, output_tokens: 6 } }));
+            return;
+        }
+        if (req.url === '/v1/images/edits') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ created: Math.floor(Date.now() / 1000), data: [{ url: 'https://example.com/edited.png' }] }));
+            return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+            id: `chatcmpl-${callIdx}`,
+            choices: [{ index: 0, message: { role: 'assistant', content: `chat-${callIdx}-${parsed.reasoning_effort || 'default'}` }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 20, completion_tokens: 10, prompt_cache_hit_tokens: 8 },
+        }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    process.env.ALLOW_LOCAL_UPSTREAM = 'true';
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // Channel metadata & stats
+        const acMeta = (await app.inject({ method: 'GET', url: '/api/channels/autoclaw-cn' })).json();
+        assert.equal(acMeta.stats.supportsAutoRefresh, true);
+        const cuMeta = (await app.inject({ method: 'GET', url: '/api/channels/custom-api' })).json();
+        assert.equal(cuMeta.stats.supportsAutoRefresh, false);
+
+        // Create Anthropic-upstream custom-api + Responses-upstream custom-api + OpenAI-upstream custom-api
+        const anthAcc = (await app.inject({
+            method: 'POST', url: '/api/channels/custom-api/accounts',
+            payload: { name: 'anth-ep', enabled: true, credentials: { baseUrl: `http://127.0.0.1:${port}`, apiKey: 'k1', upstreamProtocol: 'anthropic-messages', supportedModels: 'claude-*,claude-sonnet', modelMapping: 'claude-*=claude-sonnet' } },
+        })).json().account;
+        const respAcc = (await app.inject({
+            method: 'POST', url: '/api/channels/custom-api/accounts',
+            payload: { name: 'resp-ep', enabled: true, credentials: { baseUrl: `http://127.0.0.1:${port}`, apiKey: 'k2', upstreamProtocol: 'openai-responses', supportedModels: 'gpt-codex' } },
+        })).json().account;
+        const oaiAcc = (await app.inject({
+            method: 'POST', url: '/api/channels/custom-api/accounts',
+            payload: { name: 'oai-ep', enabled: true, credentials: { baseUrl: `http://127.0.0.1:${port}`, apiKey: 'k3', upstreamProtocol: 'openai-chat', supportedModels: 'gpt-chat,gpt-img' } },
+        })).json().account;
+
+        // syncModels must exclude wildcard 'claude-*'
+        await app.inject({ method: 'POST', url: '/api/channels/custom-api/models/sync', payload: { accountId: anthAcc.id } });
+        const chModels = (await app.inject({ method: 'GET', url: '/api/channels/custom-api/models' })).json().models;
+        assert.ok(!chModels.some((m) => m.modelId === 'claude-*'), 'syncModels must skip wildcard mapping/supportedModels patterns');
+
+        // Enable cache + PromptSanitizer rule targeting 'all'
+        await app.inject({ method: 'PATCH', url: '/api/settings', payload: { responseCacheEnabled: true, responseCacheTtlSec: 120, stickyBusyWaitMs: 0 } });
+        await app.inject({ method: 'PUT', url: '/api/settings/prompt-sanitizer', payload: { rules: [{ name: 'mask-secret', enabled: true, pattern: 'SECRET_XYZ', replacement: 'SAFE_VAL', isRegex: false, roles: ['all'], channels: ['all'] }] } });
+
+        await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { unifiedModel: 'claude-sonnet', maxRetries: 2, enabled: true, targets: [{ channelId: 'custom-api', accountId: anthAcc.id, upstreamModel: 'claude-sonnet', priority: 1, enabled: true }] },
+        });
+        await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { unifiedModel: 'gpt-codex', enabled: true, targets: [{ channelId: 'custom-api', accountId: respAcc.id, upstreamModel: 'gpt-codex', priority: 1, enabled: true }] },
+        });
+        await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { unifiedModel: 'gpt-chat', enabled: true, targets: [{ channelId: 'custom-api', accountId: oaiAcc.id, upstreamModel: 'gpt-chat', priority: 1, enabled: true }] },
+        });
+        await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { unifiedModel: 'gpt-img', enabled: true, targets: [{ channelId: 'custom-api', accountId: oaiAcc.id, upstreamModel: 'gpt-img', priority: 1, enabled: true }] },
+        });
+
+        // Native Anthropic passthrough preserves cache_control & tool_result.is_error + sanitizes SECRET_XYZ
+        const anthRes = await app.inject({
+            method: 'POST', url: '/v1/messages',
+            payload: {
+                model: 'claude-sonnet', stream: false,
+                system: [{ type: 'text', text: 'sys SECRET_XYZ', cache_control: { type: 'ephemeral' } }],
+                messages: [
+                    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'read', input: { p: 'x' } }] },
+                    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', is_error: true, content: 'fail SECRET_XYZ' }] },
+                ],
+            },
+        });
+        assert.equal(anthRes.statusCode, 200);
+        const anthSent = capturedBodies.find((b) => b.url === '/v1/messages').body;
+        assert.deepEqual(anthSent.system[0].cache_control, { type: 'ephemeral' });
+        assert.equal(anthSent.system[0].text, 'sys SAFE_VAL');
+        assert.equal(anthSent.messages[1].content[0].is_error, true);
+        assert.equal(anthSent.messages[1].content[0].content, 'fail SAFE_VAL');
+
+        // Native Responses passthrough preserves custom tool + custom_tool_call
+        const respRes = await app.inject({
+            method: 'POST', url: '/v1/responses',
+            payload: {
+                model: 'gpt-codex', stream: false,
+                tools: [{ type: 'custom', name: 'apply_patch' }],
+                input: [{ type: 'custom_tool_call', call_id: 'c1', name: 'apply_patch', input: 'diff SECRET_XYZ' }],
+            },
+        });
+        assert.equal(respRes.statusCode, 200);
+        const respSent = capturedBodies.find((b) => b.url === '/v1/responses').body;
+        assert.equal(respSent.tools[0].type, 'custom');
+        assert.equal(respSent.input[0].type, 'custom_tool_call');
+        assert.equal(respSent.input[0].input, 'diff SAFE_VAL');
+
+        // Cache key includes reasoning suffix & HIT skips API key usage deduction
+        const keyCreated = (await app.inject({ method: 'POST', url: '/api/keys', payload: { name: 'cache-test', quotaPeriod: 'daily', maxTotalTokens: 1000 } })).json().key;
+        const c1 = await app.inject({ method: 'POST', url: '/v1/chat/completions', headers: { authorization: `Bearer ${keyCreated.keyValue}` }, payload: { model: 'gpt-chat:off', stream: false, messages: [{ role: 'user', content: 'hi' }] } });
+        assert.equal(c1.statusCode, 200);
+        assert.match(c1.json().choices[0].message.content, /-none$/);
+        const usedAfterMiss = (await app.inject({ method: 'GET', url: '/api/keys' })).json().keys.find((k) => k.id === keyCreated.id).totalTokens;
+        assert.equal(usedAfterMiss, 30);
+        const c1Hit = await app.inject({ method: 'POST', url: '/v1/chat/completions', headers: { authorization: `Bearer ${keyCreated.keyValue}` }, payload: { model: 'gpt-chat:off', stream: false, messages: [{ role: 'user', content: 'hi' }] } });
+        assert.equal(c1Hit.headers['x-cph-cache'], 'HIT');
+        const usedAfterHit = (await app.inject({ method: 'GET', url: '/api/keys' })).json().keys.find((k) => k.id === keyCreated.id).totalTokens;
+        assert.equal(usedAfterHit, 30, 'cache hit must not deduct API key token quota');
+        const c2 = await app.inject({ method: 'POST', url: '/v1/chat/completions', headers: { authorization: `Bearer ${keyCreated.keyValue}` }, payload: { model: 'gpt-chat:max', stream: false, messages: [{ role: 'user', content: 'hi' }] } });
+        assert.equal(c2.headers['x-cph-cache'], 'MISS');
+        assert.match(c2.json().choices[0].message.content, /-xhigh$/);
+
+        // Classifiers & ALLOW_LOCAL_PROXY
+        const { createZCodeCnChannel } = await import('../dist/channels/zcode-cn/index.js');
+        const { createQoderCnChannel } = await import('../dist/channels/qoder-cn/index.js');
+        const { buildAgentForProxyUrl } = await import('../dist/core/egress/proxy-agent-factory.js');
+        assert.equal(createZCodeCnChannel(null).classifyUpstreamError(400, { message: 'maximum context length exceeded' }), 'fatal');
+        assert.equal(createQoderCnChannel(null).classifyUpstreamError(400, { message: 'input token limit exceeded' }), 'fatal');
+        const prevAlp = process.env.ALLOW_LOCAL_PROXY;
+        process.env.ALLOW_LOCAL_PROXY = 'true';
+        try {
+            const ag = buildAgentForProxyUrl('http://127.0.0.1:7890');
+            assert.ok(ag, 'ALLOW_LOCAL_PROXY=true builds HTTP proxy agent cleanly');
+        } finally {
+            if (prevAlp !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAlp;
+            else delete process.env.ALLOW_LOCAL_PROXY;
+        }
+
+        // Multipart /v1/images/edits upload
+        const form = new FormData();
+        form.append('model', 'gpt-img');
+        form.append('prompt', 'add hat');
+        form.append('image', new Blob([Buffer.from('PNG_BYTES')], { type: 'image/png' }), 'test.png');
+        const tmpReq = new Request('http://localhost/v1/images/edits', { method: 'POST', body: form });
+        const rawBuf = Buffer.from(await tmpReq.arrayBuffer());
+        const imgEditRes = await app.inject({
+            method: 'POST', url: '/v1/images/edits',
+            headers: { 'content-type': tmpReq.headers.get('content-type') },
+            payload: rawBuf,
+        });
+        assert.equal(imgEditRes.statusCode, 200);
+        const imgSent = capturedBodies.find((b) => b.url === '/v1/images/edits').body;
+        assert.match(String(imgSent.image || ''), /^data:image\/png;base64,/);
+
+        // Clear cooldown with model: '*' clears account cooldown & lastError
+        await app.inject({ method: 'PATCH', url: `/api/channels/custom-api/accounts/${oaiAcc.id}`, payload: { lastError: 'old error', cooldownUntil: Date.now() + 60_000 } });
+        await app.inject({ method: 'POST', url: `/api/channels/custom-api/accounts/${oaiAcc.id}/clear-cooldown`, payload: { model: '*' } });
+        const accAfterClear = (await app.inject({ method: 'GET', url: '/api/channels/custom-api/accounts' })).json().accounts.find((a) => a.id === oaiAcc.id);
+        assert.equal(accAfterClear.cooldownUntil, null);
+        assert.equal(accAfterClear.lastError, null);
+        assert.ok(Array.isArray(accAfterClear.modelLimitStatuses));
+
+        // Backup export & re-import in fresh app instance verifies accountId remap & quotaPeriod & maxRetries
+        const exported = (await app.inject({ method: 'GET', url: '/api/backup/export-json' })).json();
+        const app2 = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+        try {
+            const imp = (await app2.inject({ method: 'POST', url: '/api/backup/import-json', payload: exported })).json();
+            assert.equal(imp.ok, true);
+            const routes2 = (await app2.inject({ method: 'GET', url: '/api/global-router/routes' })).json().routes;
+            const rClaude = routes2.find((r) => r.unifiedModel === 'claude-sonnet');
+            const ep2 = (await app2.inject({ method: 'GET', url: '/api/channels/custom-api/accounts' })).json().accounts.find((a) => a.name === 'anth-ep');
+            assert.equal(rClaude.maxRetries, 2);
+            assert.equal(rClaude.targets[0].accountId, ep2.id, 'import-json must remap globalRoutes accountId after channel account creation');
+            const keys2 = (await app2.inject({ method: 'GET', url: '/api/keys' })).json().keys;
+            assert.equal(keys2.find((k) => k.name === 'cache-test').quotaPeriod, 'daily');
+            const metrics2 = (await app2.inject({ method: 'GET', url: '/metrics' })).body;
+            assert.match(metrics2, /cph_channel_requests_total/);
+        } finally {
+            await app2.close();
+        }
+    } finally {
+        await app.close();
+        server.close();
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_UPSTREAM;
+    }
+});
+

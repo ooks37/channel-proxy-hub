@@ -234,6 +234,7 @@ export class ChannelScheduler {
         let refreshed = 0;
         let failed = 0;
         const now = Date.now();
+        const activeAccountIds = new Set();
         try {
             for (const channelId of CHANNEL_IDS) {
                 if (this.stopped)
@@ -243,6 +244,7 @@ export class ChannelScheduler {
                     continue;
                 const accounts = shuffleInPlace(this.accountRepo.listByChannel(channelId).filter((a) => a.enabled));
                 for (const acc of accounts) {
+                    activeAccountIds.add(acc.id);
                     if (this.stopped)
                         break;
                     checked++;
@@ -296,6 +298,12 @@ export class ChannelScheduler {
             return { checked, refreshed, failed };
         }
         finally {
+            const pruneNow = Date.now();
+            for (const [accId, until] of this.proactiveRefreshBackoffUntil.entries()) {
+                if (until <= pruneNow || !activeAccountIds.has(accId)) {
+                    this.proactiveRefreshBackoffUntil.delete(accId);
+                }
+            }
             try { this.cooldownRepo?.pruneExpired?.(); } catch {}
             this.proactiveRefreshRunning = false;
         }

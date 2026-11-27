@@ -670,7 +670,10 @@ export class RemoteBrowserSession {
             await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: count, buttons: 0 });
         }
         else if (cmd.type === 'mousedown') {
-            await this.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: 1, buttons: 1 });
+            const count = Math.max(1, Number(cmd.clickCount || 1));
+            const btns = button === 'right' ? 2 : button === 'middle' ? 4 : 1;
+            await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
+            await this.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: count, buttons: btns });
         }
         else if (cmd.type === 'mousemove') {
             const moveBtn = cmd.button || 'none';
@@ -678,7 +681,8 @@ export class RemoteBrowserSession {
             await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: moveBtn, buttons: moveButtons });
         }
         else if (cmd.type === 'mouseup') {
-            await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: 1, buttons: 0 });
+            const count = Math.max(1, Number(cmd.clickCount || 1));
+            await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: count, buttons: 0 });
         }
         else if (cmd.type === 'wheel') {
             await this.cdp.send('Input.dispatchMouseEvent', {
@@ -693,16 +697,19 @@ export class RemoteBrowserSession {
             await this.cdp.send('Input.insertText', { text: cmd.text });
         }
         else if (cmd.type === 'key' && typeof cmd.key === 'string' && cmd.key) {
+            const modifiers = Number(cmd.modifiers || 0) ||
+                ((cmd.altKey ? 1 : 0) | (cmd.ctrlKey ? 2 : 0) | (cmd.metaKey ? 4 : 0) | (cmd.shiftKey ? 8 : 0));
             const spec = SPECIAL_KEYS[cmd.key];
             if (spec) {
                 await this.cdp.send('Input.dispatchKeyEvent', {
                     type: 'rawKeyDown',
                     key: cmd.key,
                     code: spec.code,
+                    modifiers,
                     windowsVirtualKeyCode: spec.keyCode,
                     nativeVirtualKeyCode: spec.keyCode,
                 });
-                if (cmd.key === 'Enter' || cmd.key === 'Space' || cmd.key === ' ') {
+                if (!modifiers && (cmd.key === 'Enter' || cmd.key === 'Space' || cmd.key === ' ')) {
                     const ch = cmd.key === 'Enter' ? '\r' : ' ';
                     await this.cdp.send('Input.dispatchKeyEvent', {
                         type: 'char',
@@ -717,8 +724,38 @@ export class RemoteBrowserSession {
                     type: 'keyUp',
                     key: cmd.key,
                     code: spec.code,
+                    modifiers,
                     windowsVirtualKeyCode: spec.keyCode,
                     nativeVirtualKeyCode: spec.keyCode,
+                });
+            }
+            else if (modifiers && cmd.key.length === 1) {
+                const upper = cmd.key.toUpperCase();
+                const vk = upper.charCodeAt(0);
+                const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(upper) ? `Digit${upper}` : undefined;
+                const commands = [];
+                if ((modifiers & 2) || (modifiers & 4)) {
+                    if (upper === 'A') commands.push('selectAll');
+                    else if (upper === 'C') commands.push('copy');
+                    else if (upper === 'X') commands.push('cut');
+                    else if (upper === 'Z') commands.push((modifiers & 8) ? 'redo' : 'undo');
+                }
+                await this.cdp.send('Input.dispatchKeyEvent', {
+                    type: 'rawKeyDown',
+                    key: cmd.key,
+                    ...(code ? { code } : {}),
+                    modifiers,
+                    windowsVirtualKeyCode: vk,
+                    nativeVirtualKeyCode: vk,
+                    ...(commands.length ? { commands } : {}),
+                });
+                await this.cdp.send('Input.dispatchKeyEvent', {
+                    type: 'keyUp',
+                    key: cmd.key,
+                    ...(code ? { code } : {}),
+                    modifiers,
+                    windowsVirtualKeyCode: vk,
+                    nativeVirtualKeyCode: vk,
                 });
             }
             else if (cmd.key.length === 1) {

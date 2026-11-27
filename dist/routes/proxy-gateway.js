@@ -200,9 +200,6 @@ function extractSessionKey(req, body) {
     if (typeof body.conversation === 'string' && body.conversation.trim()) {
         return body.conversation.trim();
     }
-    if (typeof body.previous_response_id === 'string' && body.previous_response_id.trim()) {
-        return body.previous_response_id.trim();
-    }
     const meta = body.metadata;
     if (meta && typeof meta.user_id === 'string' && meta.user_id.trim()) {
         return meta.user_id.trim();
@@ -218,21 +215,21 @@ function extractUsageTokens(data) {
     let cached = 0;
     if (u.prompt_tokens != null) {
         input = Number(u.prompt_tokens || 0);
-        cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens ?? 0);
+        cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0);
     }
     else if (u.input_tokens != null) {
         if (u.input_tokens_details != null) {
             input = Number(u.input_tokens || 0);
-            cached = Number(u.input_tokens_details?.cached_tokens ?? 0);
+            cached = Number(u.input_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0);
         }
         else {
-            cached = Number(u.cache_read_input_tokens ?? u.cached_tokens ?? 0);
+            cached = Number(u.cache_read_input_tokens ?? u.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0);
             const cacheCreation = Number(u.cache_creation_input_tokens ?? 0);
             input = Number(u.input_tokens || 0) + cached + cacheCreation;
         }
     }
     else {
-        cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? u.cached_tokens ?? 0);
+        cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? u.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0);
         input = cached + Number(u.cache_creation_input_tokens ?? 0);
     }
     return { input, output, cached };
@@ -582,7 +579,9 @@ export function registerProxyGatewayRoutes(app, deps) {
         const cacheKey = cacheEligible
             ? deps.responseCache.buildKey({
                 protocol,
-                model: lookupModel,
+                model: requestedModel,
+                upstreamModel: lookupModel,
+                reasoningEffort: suffixReasoningEffort || undefined,
                 upstreamHint: forcedChannelId ? `${forcedChannelId}:${forcedUpstreamModel}` : (matchedRoute?.unifiedModel || 'auto'),
                 allowedChannelsKey: allowedChannels ? Array.from(allowedChannels).sort().join(',') : '*',
                 body: canonicalBody,
@@ -621,7 +620,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     errorMsg: null,
                     debugReqJson: null,
                     debugResJson: null,
-                }, apiKey);
+                }, null);
                 reply
                     .code(200)
                     .header('X-CPH-Cache', 'HIT')
@@ -864,11 +863,15 @@ export function registerProxyGatewayRoutes(app, deps) {
             const sanitized = !isImageReq && deps.promptSanitizer
                 ? deps.promptSanitizer.sanitizeChatBody(canonicalBody, lease.channelId)
                 : { body: canonicalBody, hitCount: 0 };
+            const sanitizedRaw = !isImageReq && (protocol === 'anthropic' || protocol === 'responses') && deps.promptSanitizer?.sanitizeNativeBody
+                ? deps.promptSanitizer.sanitizeNativeBody(rawBody, lease.channelId, protocol)
+                : { body: rawBody, hitCount: 0 };
             const buildPrepared = (degradedMode) => {
                 const passthroughHeaders = {};
                 for (const hk of [
                     'anthropic-beta',
                     'x-codex-beta-features',
+                    'x-session-id',
                     'x-autoclaw-session-id',
                     'x-autoclaw-agent-id',
                     'x-autoclaw-zcode-invocation-id',
@@ -890,6 +893,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const clientReasoningDesc = describeClientReasoning(outboundBody);
                 const clientSpecifiedReasoning = Boolean(clientReasoningDesc);
                 let effectiveReasoning = isImageReq ? '' : 'upstream-default';
+                let applyReasoningOverrideToRaw = false;
                 if (!isImageReq) {
                     if (suffixReasoningEffort) {
                         const nextBody = { ...outboundBody, reasoning_effort: suffixReasoningEffort };
@@ -897,6 +901,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         delete nextBody.thinking;
                         outboundBody = nextBody;
                         effectiveReasoning = `suffix:${suffixReasoningEffort}`;
+                        applyReasoningOverrideToRaw = true;
                     }
                     else if (reasoningPolicy === 'passthrough') {
                         effectiveReasoning = clientSpecifiedReasoning ? `client:${clientReasoningDesc}` : 'passthrough';
@@ -907,10 +912,12 @@ export function registerProxyGatewayRoutes(app, deps) {
                         delete nextBody.thinking;
                         outboundBody = nextBody;
                         effectiveReasoning = `override:${configuredEffort}`;
+                        applyReasoningOverrideToRaw = true;
                     }
                     else if (configuredEffort && !clientSpecifiedReasoning) {
                         outboundBody = { ...outboundBody, reasoning_effort: configuredEffort };
                         effectiveReasoning = `default:${configuredEffort}`;
+                        applyReasoningOverrideToRaw = true;
                     }
                     else if (clientSpecifiedReasoning) {
                         effectiveReasoning = `client:${clientReasoningDesc}`;
@@ -920,6 +927,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                     model: requestedModel,
                     upstreamModel: lease.upstreamModel,
                     body: outboundBody,
+                    rawProtocol: protocol,
+                    rawBody: sanitizedRaw.body,
+                    applyReasoningOverrideToRaw,
                     stream: clientWantsStream,
                     protocol,
                     degraded: degradedMode,
@@ -929,8 +939,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 if (effectiveReasoning && effectiveReasoning !== 'upstream-default') {
                     p.disguiseReport = `${p.disguiseReport} [思考:${effectiveReasoning}]`;
                 }
-                if (sanitized.hitCount > 0) {
-                    p.disguiseReport = `${p.disguiseReport} [脱敏命中 ${sanitized.hitCount} 处]`;
+                const totalSanitizeHits = Math.max(sanitized.hitCount, sanitizedRaw.hitCount);
+                if (totalSanitizeHits > 0) {
+                    p.disguiseReport = `${p.disguiseReport} [脱敏命中 ${totalSanitizeHits} 处]`;
                 }
                 if (isResponsesCompactionV2) {
                     p.disguiseReport = `${p.disguiseReport} [Remote Compaction v2]`;
@@ -1135,7 +1146,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                         let parsedErr = parseStreamErr(upstreamRes.rawErrorText);
                         let errKind = pod.classifyUpstreamError(upstreamRes.status, parsedErr);
                         if (errKind === 'content_blocked') {
+                            degradedAttempted = true;
                             prepared = streamPrepared(buildPrepared(true));
+                            currentPrepared = prepared;
                             upstreamRes = await deps.transport.requestStream(lease.account, {
                                 method: prepared.method,
                                 url: prepared.url,
@@ -1147,6 +1160,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         }
                         else if (errKind === 'token_expired' && (await tryRefreshToken())) {
                             prepared = streamPrepared(buildPrepared(false));
+                            currentPrepared = prepared;
                             upstreamRes = await deps.transport.requestStream(lease.account, {
                                 method: prepared.method,
                                 url: prepared.url,
@@ -1266,6 +1280,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 : {
                                     rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
                                     is429: upstreamRes.status === 429 || errKind === 'quota_limited',
+                                    accountWide: errKind === 'token_expired',
                                     failed: true,
                                     cooldownMs: errKind === 'fatal' && upstreamRes.status === 404 ? 15_000 : resolveUpstreamCooldownMs(pod, upstreamRes.status, parsedErr, upstreamRes.headers, errKind, globalSettings),
                                     reason: errSnippet.slice(0, 120),
@@ -1603,6 +1618,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             : {
                                 rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
                                 is429: finalErrStatus === 429 || errKind === 'quota_limited',
+                                accountWide: errKind === 'token_expired',
                                 failed: true,
                                 cooldownMs: errKind === 'fatal' && finalErrStatus === 404 ? 15_000 : resolveUpstreamCooldownMs(pod, finalErrStatus, res.data ?? res.rawText, res.headers, errKind, globalSettings),
                                 reason: errSnippet.slice(0, 120),
@@ -1829,6 +1845,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                             catchErrKind === 'token_expired' ||
                             err?.name === 'EgressProxyUnreachableError' ||
                             err?.name === 'EgressProxyMissingError',
+                        accountWide: catchErrKind === 'token_expired' ||
+                            err?.name === 'EgressProxyUnreachableError' ||
+                            err?.name === 'EgressProxyMissingError',
                         cooldownMs: resolveUpstreamCooldownMs(pod, statusCode, err?.rawPayload ?? msg, undefined, catchErrKind, globalSettings),
                         reason: msg.slice(0, 120),
                         breakSticky: true,
@@ -1943,7 +1962,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 streamErr = '请求已被管理员中止';
             }
             else if (!st.clientDisconnected && !abortController.signal.aborted) {
-                streamStatusCode = 502;
+                streamStatusCode = Number(err?.statusCode || 502) || 502;
                 streamErr = err?.message || String(err);
             }
         }
@@ -1976,6 +1995,13 @@ export function registerProxyGatewayRoutes(app, deps) {
             }
             const totalLatency = Date.now() - startMs;
             const outputTps = computeOutputTps(usageState.output, totalLatency, ttftMs);
+            const finalSt = getAbortState?.() || {};
+            const wasClientAborted = !streamErr &&
+                !streamAdminAborted &&
+                !finalSt.idleStalled &&
+                Boolean(finalSt.clientDisconnected || abortController.signal.aborted);
+            const finalStatusCode = streamErr ? streamStatusCode : (wasClientAborted ? 499 : 200);
+            const finalErrMsg = streamErr || (wasClientAborted ? '客户端中途断开连接' : null);
             const finalTrace = [
                 ...priorAttempts,
                 {
@@ -1984,13 +2010,13 @@ export function registerProxyGatewayRoutes(app, deps) {
                     accountId: lease.account.id,
                     accountName: lease.account.name,
                     proxyLabel,
-                    statusCode: streamErr ? streamStatusCode : 200,
+                    statusCode: finalStatusCode,
                     latencyMs: totalLatency,
-                    error: streamErr,
+                    error: finalErrMsg,
                     stickyHit: lease.stickyHit,
                 },
             ];
-            if (!streamErr && lease.account.lastError) {
+            if (!streamErr && !wasClientAborted && lease.account.lastError) {
                 try {
                     deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null });
                 }
@@ -1998,11 +2024,35 @@ export function registerProxyGatewayRoutes(app, deps) {
                     // ignore db write error
                 }
             }
-            deps.router.releaseLease(lease, streamErr
-                ? (isTest || streamAdminAborted)
-                    ? { cancelled: true }
-                    : { failed: true, breakSticky: true, reason: streamErr.slice(0, 120) }
-                : undefined);
+            let streamReleaseOutcome;
+            if (streamErr) {
+                if (isTest || streamAdminAborted) {
+                    streamReleaseOutcome = { cancelled: true };
+                }
+                else {
+                    const streamErrKind = deps.registry?.[lease.channelId]?.classifyUpstreamError?.(streamStatusCode, streamErr) || '';
+                    const isQuota = streamStatusCode === 429 || streamErrKind === 'quota_limited';
+                    const isAuth = streamErrKind === 'token_expired';
+                    const cooldownMs = isQuota
+                        ? Math.max(1000, Number(globalSettings?.rateLimitCooldownSec ?? 60) * 1000)
+                        : isAuth
+                            ? Math.max(1000, Number(globalSettings?.authErrorCooldownSec ?? 300) * 1000)
+                            : Math.max(1000, Number(globalSettings?.errorCooldownSec ?? 30) * 1000);
+                    streamReleaseOutcome = {
+                        failed: true,
+                        is429: isQuota,
+                        rateLimited: isQuota || isAuth,
+                        accountWide: isAuth,
+                        cooldownMs,
+                        breakSticky: true,
+                        reason: streamErr.slice(0, 120),
+                    };
+                }
+            }
+            else if (wasClientAborted) {
+                streamReleaseOutcome = { cancelled: true };
+            }
+            deps.router.releaseLease(lease, streamReleaseOutcome);
             safeRecordRequest({
                 channelId: lease.channelId,
                 accountId: lease.account.id,
@@ -2011,7 +2061,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 model: requestedModel,
                 upstreamModel: lease.upstreamModel,
                 routeSource,
-                statusCode: streamErr ? streamStatusCode : 200,
+                statusCode: finalStatusCode,
                 inputTokens: usageState.input,
                 outputTokens: usageState.output,
                 cachedTokens: usageState.cached,
@@ -2027,26 +2077,26 @@ export function registerProxyGatewayRoutes(app, deps) {
                 trace: finalTrace,
                 disguiseReport,
                 _customApiKey: preparedForDebug?.selectedKey || undefined,
-                errorMsg: streamErr,
-                debugReqJson: shouldCaptureDebug?.(Boolean(streamErr))
+                errorMsg: finalErrMsg,
+                debugReqJson: shouldCaptureDebug?.(Boolean(finalErrMsg))
                     ? buildRedactedDebugReq(preparedForDebug, inboundForDebug)
                     : null,
-                debugResJson: shouldCaptureDebug?.(Boolean(streamErr))
-                    ? buildRedactedDebugRes(streamErr ? streamStatusCode : 200, undefined, {
+                debugResJson: shouldCaptureDebug?.(Boolean(finalErrMsg))
+                    ? buildRedactedDebugRes(finalStatusCode, undefined, {
                         streamed: true,
                         chunks: streamChunks,
                         ttftMs,
                         totalLatency,
                         outputTps,
                         reasoningPolicy: effectiveReasoning || 'upstream-default',
-                        finishReason: streamCapture?.finishReason || (streamErr ? 'error' : 'stop'),
+                        finishReason: streamCapture?.finishReason || (finalErrMsg ? 'error' : 'stop'),
                         usage: usageState,
                         reconstructed: {
                             text: streamCapture?.text || '',
                             reasoning: streamCapture?.reasoning || '',
                             toolCalls: streamCapture?.toolCalls || [],
                         },
-                        error: streamErr,
+                        error: finalErrMsg,
                         rawStreamPreview: streamPreview,
                     })
                     : null,
@@ -2128,12 +2178,13 @@ export function registerProxyGatewayRoutes(app, deps) {
                 : candidateTargets.filter((t) => isRouteTargetUsable(t, allowedCh, now));
             if (usableTargets.length === 0)
                 continue;
-            if (allowedModelPats &&
-                !matchesAllowedModelList(allowedModelPats, r.unifiedModel) &&
-                !(r.aliases || []).some((a) => matchesAllowedModelList(allowedModelPats, String(a))))
+            const exposeId = !allowedModelPats || matchesAllowedModelList(allowedModelPats, r.unifiedModel)
+                ? r.unifiedModel
+                : (r.aliases || []).map(String).find((a) => matchesAllowedModelList(allowedModelPats, a));
+            if (!exposeId)
                 continue;
-            if (!seen.has(r.unifiedModel)) {
-                seen.add(r.unifiedModel);
+            if (!seen.has(exposeId)) {
+                seen.add(exposeId);
                 let primaryCaps = {};
                 for (const t of usableTargets) {
                     const mRec = deps.modelRepo.findAnyByModelOrAlias(t.channelId, t.upstreamModel);
@@ -2143,7 +2194,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                 }
                 list.push({
-                    id: r.unifiedModel,
+                    id: exposeId,
                     object: 'model',
                     created: Math.floor(r.createdAt / 1000),
                     owned_by: 'zyapi',

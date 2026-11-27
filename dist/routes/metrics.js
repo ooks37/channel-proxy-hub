@@ -39,7 +39,7 @@ export function registerMetricsRoutes(app, deps) {
         const proxies = deps.proxyRepo?.listAll?.() ?? [];
         const activeCooldowns = deps.cooldownRepo?.listAllActive?.(now) ?? {};
         const cache = deps.responseCache?.getStats?.() ?? { size: 0, hits: 0, misses: 0 };
-        const report = deps.statsRepo?.getGlobalReport?.() ?? { overview: {}, perChannel: {} };
+        const perChannelTotals = deps.statsRepo?.getChannelTotalsForMetrics?.() ?? {};
         const dbPath = deps.dbPath && deps.dbPath !== ':memory:' ? String(deps.dbPath) : '';
         const dbBytes = dbPath ? fileSizeSafe(dbPath) + fileSizeSafe(dbPath + '-wal') + fileSizeSafe(dbPath + '-shm') : 0;
 
@@ -94,7 +94,7 @@ export function registerMetricsRoutes(app, deps) {
                 const mc = activeCooldowns[a.id]?.length ?? 0;
                 return sum + (mc > 0 ? mc : (a.cooldownUntil && a.cooldownUntil > now ? 1 : 0));
             }, 0);
-            const st = report.perChannel?.[cid] || {};
+            const st = perChannelTotals[cid] || {};
             const l = `channel="${escLabel(cid)}"`;
             lines.push(`cph_channel_accounts_total{${l}} ${accs.length}`);
             lines.push(`cph_channel_accounts_enabled{${l}} ${accs.filter((a) => a.enabled).length}`);

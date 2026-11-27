@@ -548,13 +548,13 @@ export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, key
 
 function normalizeOpenAiReasoningEffort(raw) {
     const s = String(raw || '').trim().toLowerCase();
-    if (!s || s === 'auto' || s === 'default' || s === 'none' || s === 'off' || s === 'disabled')
+    if (!s || s === 'auto' || s === 'default')
         return '';
-    if (s === 'max' || s === 'xhigh')
-        return 'high';
-    if (s === 'minimal')
-        return 'low';
-    if (s === 'low' || s === 'medium' || s === 'high')
+    if (s === 'none' || s === 'off' || s === 'disabled')
+        return 'none';
+    if (s === 'max')
+        return 'xhigh';
+    if (s === 'minimal' || s === 'low' || s === 'medium' || s === 'high' || s === 'xhigh')
         return s;
     return s;
 }
@@ -665,6 +665,7 @@ function openAiChatToResponsesBody(chatBody, model, stream) {
                     name: t.function.name,
                     description: t.function.description || '',
                     parameters: t.function.parameters || { type: 'object', properties: {} },
+                    ...(t.function.strict !== undefined ? { strict: t.function.strict } : {}),
                 };
             }
             return t;
@@ -680,6 +681,18 @@ function openAiChatToResponsesBody(chatBody, model, stream) {
         else {
             out.tool_choice = chatBody.tool_choice;
         }
+    }
+    if (typeof chatBody.parallel_tool_calls === 'boolean')
+        out.parallel_tool_calls = chatBody.parallel_tool_calls;
+    if (typeof chatBody.prompt_cache_key === 'string' && chatBody.prompt_cache_key.trim())
+        out.prompt_cache_key = chatBody.prompt_cache_key;
+    if (typeof chatBody.previous_response_id === 'string' && chatBody.previous_response_id.trim())
+        out.previous_response_id = chatBody.previous_response_id;
+    if (chatBody.text && typeof chatBody.text === 'object') {
+        out.text = chatBody.text;
+    }
+    else if (chatBody.response_format && typeof chatBody.response_format === 'object') {
+        out.text = { format: chatBody.response_format };
     }
     return out;
 }
@@ -876,33 +889,67 @@ export function createCustomApiChannel(transport) {
                 };
             }
             if (upstreamProto === 'anthropic-messages') {
-                const anthBody = applyExtraBody(openAiChatToAnthropicBody({ ...req.body, model: mappedModel }, mappedModel));
+                const useNativeAnth = req.rawProtocol === 'anthropic' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
+                const anthBody = applyExtraBody(useNativeAnth
+                    ? { ...req.rawBody, model: mappedModel }
+                    : openAiChatToAnthropicBody({ ...req.body, model: mappedModel }, mappedModel));
                 anthBody.stream = Boolean(req.stream);
+                if (useNativeAnth && req.applyReasoningOverrideToRaw) {
+                    const effRaw = req.body?.reasoning_effort;
+                    const sEff = typeof effRaw === 'string' ? effRaw.trim().toLowerCase() : '';
+                    if (sEff === 'none' || sEff === 'off' || sEff === 'disabled') {
+                        anthBody.thinking = { type: 'disabled' };
+                    }
+                    else if (sEff) {
+                        const budgetMap = { minimal: 1024, low: 4096, medium: 10240, high: 20480, xhigh: 32768, max: 32768 };
+                        anthBody.thinking = { type: 'enabled', budget_tokens: budgetMap[sEff] ?? 10240 };
+                    }
+                }
                 return {
                     url,
                     method: 'POST',
                     headers,
                     body: anthBody,
-                    disguiseReport: `自定义 API 直连 [Anthropic Messages → ${mappedModel}${keyTag}]`,
+                    disguiseReport: `自定义 API 直连 [Anthropic Messages${useNativeAnth ? ' 原生透传' : ''} → ${mappedModel}${keyTag}]`,
                     upstreamProtocol: 'anthropic-messages',
                     ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
                     ...keyMeta,
                 };
             }
             if (upstreamProto === 'openai-responses') {
-                const respBody = applyExtraBody(openAiChatToResponsesBody(req.body, mappedModel, req.stream));
+                const useNativeResp = req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
+                let respBody;
+                if (useNativeResp) {
+                    respBody = { ...req.rawBody, model: mappedModel, stream: Boolean(req.stream) };
+                    if (req.applyReasoningOverrideToRaw) {
+                        const normEff = normalizeOpenAiReasoningEffort(req.body?.reasoning_effort);
+                        if (normEff)
+                            respBody.reasoning = { ...(typeof respBody.reasoning === 'object' && respBody.reasoning ? respBody.reasoning : {}), effort: normEff };
+                    }
+                    applyExtraBody(respBody);
+                }
+                else {
+                    respBody = applyExtraBody(openAiChatToResponsesBody(req.body, mappedModel, req.stream));
+                }
                 return {
                     url,
                     method: 'POST',
                     headers,
                     body: respBody,
-                    disguiseReport: `自定义 API 直连 [OpenAI Responses → ${mappedModel}${keyTag}]`,
+                    disguiseReport: `自定义 API 直连 [OpenAI Responses${useNativeResp ? ' 原生透传' : ''} → ${mappedModel}${keyTag}]`,
                     upstreamProtocol: 'openai-responses',
                     ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
                     ...keyMeta,
                 };
             }
             const body = { ...req.body, model: mappedModel, stream: Boolean(req.stream) };
+            if (req.rawProtocol && req.rawProtocol !== 'openai') {
+                delete body.prompt_cache_key;
+                delete body.output_config;
+                if (req.rawProtocol === 'anthropic' || req.rawProtocol === 'responses') {
+                    delete body.metadata;
+                }
+            }
             if (Array.isArray(body.messages)) {
                 body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
                     if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m)) {
@@ -1246,7 +1293,7 @@ export function createCustomApiChannel(transport) {
                 });
             }
             for (const [aliasKey, targetId] of mapping.entries()) {
-                if (seen.has(aliasKey))
+                if (aliasKey.includes('*') || seen.has(aliasKey))
                     continue;
                 seen.add(aliasKey);
                 out.push({

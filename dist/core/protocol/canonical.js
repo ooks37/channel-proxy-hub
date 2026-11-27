@@ -445,22 +445,23 @@ export function responsesBodyToOpenAiChat(body) {
                     continue;
                 }
             }
-            if (item.type === 'function_call') {
+            if (item.type === 'function_call' || item.type === 'custom_tool_call') {
                 flushToolImages();
+                const rawArgs = item.type === 'custom_tool_call' ? item.input : item.arguments;
                 pendingAssistantToolCalls.push({
                     id: String(item.call_id || item.id || `call_${crypto.randomBytes(6).toString('hex')}`),
                     type: 'function',
                     function: {
-                        name: String(item.name || ''),
-                        arguments: typeof item.arguments === 'string'
-                            ? item.arguments
-                            : JSON.stringify(item.arguments ?? {}),
+                        name: String(item.name || (item.type === 'custom_tool_call' ? 'custom_tool' : '')),
+                        arguments: typeof rawArgs === 'string'
+                            ? rawArgs
+                            : JSON.stringify(rawArgs ?? {}),
                     },
                 });
                 continue;
             }
             flushToolCalls();
-            if (item.type === 'function_call_output') {
+            if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
                 let toolContent;
                 if (typeof item.output === 'string') {
                     toolContent = item.output;
@@ -628,7 +629,9 @@ export function responsesBodyToOpenAiChat(body) {
  */
 export function openAiChatToAnthropicBody(body) {
     const systemBlocks = [];
-    const rawMessages = Array.isArray(body.messages) ? sanitizeToolHistory(body.messages).messages : [];
+    const rawMessages = Array.isArray(body.messages)
+        ? sanitizeToolHistory(body.messages, { preserveAnthropicThinkingMeta: true }).messages
+        : [];
     const anthropicMessages = [];
     const pushMsg = (role, blocks) => {
         if (blocks.length === 0)

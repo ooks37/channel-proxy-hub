@@ -274,6 +274,10 @@ export function buildZCodeStartPlanRequest(rawBody, account, region, clientAnthr
     const looksOpenAi = rawMsgs.some((m) => m.role === 'tool' ||
         m.role === 'developer' ||
         m.role === 'system' ||
+        m.content === null ||
+        m.reasoning_content !== undefined ||
+        m.thinking_signature !== undefined ||
+        m._redacted_thinking !== undefined ||
         Array.isArray(m.tool_calls) ||
         (Array.isArray(m.content) && m.content.some((p) => p?.type === 'image_url'))) ||
         rawTools.some((t) => t.type === 'function' && t.function && typeof t.function === 'object') ||

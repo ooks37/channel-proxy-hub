@@ -326,7 +326,7 @@ export class GlobalSmartRouter {
         const deadline = Date.now() + Math.max(0, waitMs);
         const stickyWaitMs = context.queueTimeoutMsOverride === 0
             ? 0
-            : Math.min(waitMs > 0 ? waitMs : 10_000, Math.max(0, Math.min(10_000, Number(gs.stickyBusyWaitMs ?? 1500))));
+            : Math.min(Math.max(0, waitMs), Math.max(0, Math.min(10_000, Number(gs.stickyBusyWaitMs ?? 1500))));
         const stickyWaitDeadline = Date.now() + stickyWaitMs;
         const preserveStickyOnOverflow = gs.stickyPreserveOnOverflow !== false;
         while (true) {
@@ -667,8 +667,9 @@ export class GlobalSmartRouter {
             this.deps.cooldownRepo?.cancelAttempt(lease.account.id, canonModel);
         }
         else if (outcome?.rateLimited || outcome?.failed) {
+            const targetModelKey = outcome.accountWide ? '*' : canonModel;
             if (this.deps.cooldownRepo) {
-                this.deps.cooldownRepo.recordFailure(lease.account.id, canonModel, {
+                this.deps.cooldownRepo.recordFailure(lease.account.id, targetModelKey, {
                     is429: outcome.is429 ?? outcome.rateLimited,
                     cooldownMs: outcome.cooldownMs,
                     reason: outcome.reason,
@@ -681,7 +682,7 @@ export class GlobalSmartRouter {
             }
         }
         else if (!outcome || outcome.success !== false) {
-            this.deps.cooldownRepo?.recordSuccess(lease.account.id, canonModel);
+            this.deps.cooldownRepo?.recordSuccess(lease.account.id, canonModel, lease.acquiredAt);
         }
         if ((outcome?.breakSticky || outcome?.rateLimited || outcome?.failed) && lease.sessionKey) {
             const stickyKey = `${lease.stickyScope}::${lease.sessionKey}`;

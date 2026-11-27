@@ -5,10 +5,12 @@ export class GatewayResponseCache {
     hits = 0;
     misses = 0;
     stores = 0;
-    buildKey({ protocol, model, upstreamHint, allowedChannelsKey, body }) {
+    buildKey({ protocol, model, requestedModel, suffixReasoningEffort, upstreamHint, allowedChannelsKey, body }) {
         const stablePayload = {
             protocol,
             model: String(model || '').trim().toLowerCase(),
+            requestedModel: requestedModel ? String(requestedModel).trim().toLowerCase() : null,
+            suffixReasoningEffort: suffixReasoningEffort ? String(suffixReasoningEffort).trim().toLowerCase() : null,
             upstreamHint: String(upstreamHint || ''),
             allowedChannelsKey: String(allowedChannelsKey || '*'),
             messages: body?.messages ?? null,
@@ -17,10 +19,19 @@ export class GatewayResponseCache {
             instructions: body?.instructions ?? null,
             temperature: body?.temperature ?? null,
             top_p: body?.top_p ?? null,
-            max_tokens: body?.max_tokens ?? body?.max_output_tokens ?? null,
+            top_k: body?.top_k ?? null,
+            n: body?.n ?? null,
+            seed: body?.seed ?? null,
+            presence_penalty: body?.presence_penalty ?? null,
+            frequency_penalty: body?.frequency_penalty ?? null,
+            logprobs: body?.logprobs ?? null,
+            top_logprobs: body?.top_logprobs ?? null,
+            max_tokens: body?.max_completion_tokens ?? body?.max_tokens ?? body?.max_output_tokens ?? null,
             stop: body?.stop ?? body?.stop_sequences ?? null,
             reasoning_effort: body?.reasoning_effort ?? body?.reasoning ?? body?.thinking ?? null,
             response_format: body?.response_format ?? null,
+            output_config: body?.output_config ?? null,
+            text: body?.text ?? null,
         };
         return crypto.createHash('sha256').update(JSON.stringify(stablePayload)).digest('hex');
     }

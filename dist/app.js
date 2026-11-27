@@ -145,6 +145,44 @@ export async function buildApp(options = {}) {
         bodyLimit: 20 * 1024 * 1024,
         keepAliveTimeout: 65_000,
     });
+    app.addContentTypeParser('multipart/form-data', { parseAs: 'buffer' }, async (req, body) => {
+        const ct = String(req.headers['content-type'] || '');
+        const form = await new Response(body, { headers: { 'content-type': ct } }).formData();
+        const out = {};
+        const images = [];
+        for (const [k, v] of form.entries()) {
+            if (typeof v === 'string') {
+                if (k === 'n') {
+                    const num = Number(v);
+                    out[k] = Number.isFinite(num) ? num : v;
+                }
+                else {
+                    out[k] = v;
+                }
+            }
+            else if (v && typeof v.arrayBuffer === 'function') {
+                const buf = Buffer.from(await v.arrayBuffer());
+                const mime = v.type || 'image/png';
+                const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+                if (k === 'image' || k === 'image[]') {
+                    images.push(dataUrl);
+                }
+                else if (k === 'mask') {
+                    out.mask = dataUrl;
+                }
+                else {
+                    out[k] = dataUrl;
+                }
+            }
+        }
+        if (images.length === 1) {
+            out.image = images[0];
+        }
+        else if (images.length > 1) {
+            out.image = images;
+        }
+        return out;
+    });
     const explicitCorsOrigins = new Set(String(process.env.ADMIN_CORS_ORIGINS || '')
         .split(',')
         .map((s) => s.trim())
@@ -198,7 +236,7 @@ export async function buildApp(options = {}) {
             reply.header('Pragma', 'no-cache');
         }
         else if (!pathname.startsWith('/v1/') && !/^\/[^/]+\/v1(?:\/|$)/.test(pathname)) {
-            reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-eval' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; style-src 'self' 'unsafe-inline' https://*.alicdn.com; img-src 'self' data: blob: https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.mmstat.com; font-src 'self' data: https://*.alicdn.com; connect-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.mmstat.com; frame-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
+            reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-eval' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; style-src 'self' 'unsafe-inline' https://*.alicdn.com; img-src 'self' data: blob: https:; font-src 'self' data: https://*.alicdn.com; connect-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.mmstat.com; frame-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
         }
         return payload;
     });

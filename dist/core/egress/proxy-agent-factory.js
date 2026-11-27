@@ -1,4 +1,4 @@
-import { assertSafeProxyHost, isAllowLocalUpstream, isResolvedIpSafe } from './ssrf-guard.js';
+import { assertSafeProxyHost, isAllowLocalProxy, isAllowLocalUpstream, isResolvedIpSafe } from './ssrf-guard.js';
 import http from 'node:http';
 import https from 'node:https';
 import dns from 'node:dns';
@@ -142,7 +142,7 @@ export function buildAgentForProxyUrl(proxyUrl, targetProtocol = 'https:') {
             maxSockets: 32,
             maxFreeSockets: 10,
             scheduling: 'lifo',
-            lookup: createSafeDnsLookup(),
+            lookup: createSafeDnsLookup(isAllowLocalProxy()),
         };
         if (targetProtocol === 'http:') {
             return new HttpProxyAgent(trimmed, poolOpts);

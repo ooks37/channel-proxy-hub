@@ -158,13 +158,13 @@ function unwrapCompressedStream(res) {
         return res;
     let decoder = null;
     if (enc === 'gzip' || enc === 'x-gzip') {
-        decoder = zlib.createGunzip();
+        decoder = zlib.createGunzip({ flush: zlib.constants.Z_SYNC_FLUSH });
     }
     else if (enc === 'deflate') {
-        decoder = zlib.createInflate();
+        decoder = zlib.createInflate({ flush: zlib.constants.Z_SYNC_FLUSH });
     }
     else if (enc === 'br') {
-        decoder = zlib.createBrotliDecompress();
+        decoder = zlib.createBrotliDecompress({ flush: zlib.constants.BROTLI_OPERATION_FLUSH });
     }
     if (!decoder)
         return res;

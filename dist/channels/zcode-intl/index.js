@@ -179,7 +179,9 @@ export function createZCodeIntlChannel(transport) {
             if (status === 401 || code === 1006)
                 return 'token_expired';
             const msg = JSON.stringify(body ?? '').toLowerCase();
-            if (msg.includes('quota') || msg.includes('limit') || msg.includes('1302') || msg.includes('额度') || msg.includes('余额'))
+            const isContextOrParamErr = status === 400 && /context.?length|max_tokens|too.?long|token.?limit|input.?length|invalid.?param|bad.?request/i.test(msg);
+            if (!isContextOrParamErr &&
+                (msg.includes('quota') || msg.includes('rate limit') || msg.includes('rate_limit') || msg.includes('exceed') || msg.includes('1302') || msg.includes('额度') || msg.includes('余额') || msg.includes('套餐') || msg.includes('限流')))
                 return 'quota_limited';
             if (status === 403)
                 return 'token_expired';

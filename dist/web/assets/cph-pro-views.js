@@ -59,6 +59,9 @@ const loading = ref(false);
 const errorMsg = ref('');
 const syncingQuotas = ref(false);
 const savingSettings = ref(false);
+const settingsDirty = ref(false);
+let _syncingSettings = false;
+let _ovSeq = 0;
 const syncStickyToChannels = ref(false);
 const clearRetryOverridesOnSave = ref(false);
 const detailRow = ref(null);
@@ -642,9 +645,12 @@ function renderCharts() {
   }
 }
 
+watch(inlineSettings, () => { if (!_syncingSettings) settingsDirty.value = true; }, { deep: true });
+
 async function loadOverview(silent = false) {
   if (!silent) loading.value = true;
   else if (loading.value) return;
+  const seq = ++_ovSeq;
   if (!silent) errorMsg.value = '';
   try {
     const qs = new URLSearchParams();
@@ -662,10 +668,14 @@ async function loadOverview(silent = false) {
     if (analyticsChannelId.value) qs.set('analyticsChannelId', analyticsChannelId.value);
 
     const res = await rt().apiFetch(`/api/global/overview?${qs.toString()}`);
+    if (seq !== _ovSeq) return;
     data.value = res;
     inFlightList.value = res.inFlightRequests || [];
-    if (res.globalSettings) {
+    if (res.globalSettings && (!silent || !settingsDirty.value)) {
+      _syncingSettings = true;
       inlineSettings.value = { ...inlineSettings.value, ...res.globalSettings };
+      settingsDirty.value = false;
+      nextTick(() => { _syncingSettings = false; });
     }
     await nextTick();
     renderCharts();
@@ -803,16 +813,27 @@ async function copyCurlReplay(row) {
     } catch {}
   }
   let bodyObj = { model: row.model, stream: false, messages: [{ role: 'user', content: 'Hello' }] };
+  let subPath = '/v1/chat/completions';
+  let protoTag = 'openai';
   try {
     const parsed = debugReqJson ? JSON.parse(debugReqJson) : null;
     const inb = parsed?.inbound?.body || parsed?.inbound || parsed?.upstream?.body;
     if (inb && typeof inb === 'object') {
       bodyObj = { ...inb, model: row.model };
     }
+    const rawUrl = String(parsed?.inbound?.url || '');
+    const rawProto = String(parsed?.inbound?.protocol || '').toLowerCase();
+    if (rawUrl.includes('/images/edits')) { subPath = '/v1/images/edits'; protoTag = 'images'; }
+    else if (rawUrl.includes('/images/generations') || (!bodyObj.messages && !bodyObj.input && bodyObj.prompt)) { subPath = '/v1/images/generations'; protoTag = 'images'; }
+    else if (rawProto === 'anthropic' || rawUrl.includes('/v1/messages')) { subPath = '/v1/messages'; protoTag = 'anthropic'; }
+    else if (rawProto === 'responses' || rawUrl.includes('/v1/responses') || bodyObj.input !== undefined) { subPath = '/v1/responses'; protoTag = 'responses'; }
   } catch {}
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const ep = row.route_source === 'channel' ? `${origin}/${row.channel_id}/v1/chat/completions` : `${origin}/v1/chat/completions`;
-  const cmd = `curl -X POST "${ep}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer YOUR_API_KEY" \\\n  -d '${JSON.stringify(bodyObj).replace(/'/g, "'\\''")}'`;
+  const ep = row.route_source === 'channel' ? `${origin}/${row.channel_id}${subPath}` : `${origin}${subPath}`;
+  const authHdr = protoTag === 'anthropic'
+    ? '  -H "x-api-key: YOUR_API_KEY" \\\n  -H "anthropic-version: 2023-06-01"'
+    : '  -H "Authorization: Bearer YOUR_API_KEY"';
+  const cmd = `curl -X POST "${ep}" \\\n  -H "Content-Type: application/json" \\\n${authHdr} \\\n  -d '${JSON.stringify(bodyObj).replace(/'/g, "'\\''")}'`;
   const ok = await rt().copyToClipboard(cmd);
   emit('notify', ok ? '已复制脱敏 cURL 重现命令' : '复制失败', ok ? 'success' : 'error');
 }
@@ -832,7 +853,10 @@ async function saveInlineSettings(isRetryPanel) {
       body: JSON.stringify(payload),
     });
     if (res?.settings) {
+      _syncingSettings = true;
       inlineSettings.value = { ...inlineSettings.value, ...res.settings };
+      settingsDirty.value = false;
+      nextTick(() => { _syncingSettings = false; });
     }
     emit('notify', isRetryPanel ? '重试、超时与冷却配置已保存并即时生效' : '会话粘性与 Prompt Cache 配置已保存');
     await loadOverview();
@@ -1806,7 +1830,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                   _createElementVNode("button", {
                     type: "button",
                     class: "btn sm primary",
-                    onClick: $setup.loadOverview
+                    onClick: () => $setup.loadOverview(false)
                   }, "重试加载")
                 ]))
           ])
@@ -2372,7 +2396,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                       _createElementVNode("div", { class: "panel-body", style: { padding: "10px 12px" } }, [
                         _createElementVNode("div", { class: "cph-ops-grid" }, [
                           _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#pods") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (10)"),
+                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (12)"),
                             _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.enabledAccounts + "/" + $setup.srv.totalAccounts + " 活跃号" : "进入分舱"), 1)
                           ]),
                           _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#custom-api") }, [
@@ -2389,7 +2413,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                           ]),
                           _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#settings/keys") }, [
                             _createElementVNode("span", { class: "cph-op-k" }, "API 鉴权与密钥"),
-                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv && $setup.srv.requireApiKey ? "已强制 · " : "开放 · ") + _toDisplayString($setup.srv ? $setup.srv.keysEnabled : 1) + " 密钥", 1)
+                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv && ($setup.srv.effectiveRequireApiKey ?? $setup.srv.requireApiKey) ? "已强制 · " : "开放 · ") + _toDisplayString($setup.srv ? $setup.srv.keysEnabled : 1) + " 密钥", 1)
                           ]),
                           _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#router/playground") }, [
                             _createElementVNode("span", { class: "cph-op-k" }, "全站实测台"),
@@ -3137,7 +3161,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                   "onUpdate:modelValue": _cache[13] || (_cache[13] = $event => (($setup.inlineSettings.requestTimeoutMs) = $event)),
                                   type: "number",
                                   min: "5000",
-                                  max: "300000",
+                                  max: "600000",
                                   step: "1000",
                                   class: "input tabular"
                                 }, null, 512 /* NEED_PATCH */), [
@@ -3155,7 +3179,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                   "onUpdate:modelValue": _cache[14] || (_cache[14] = $event => (($setup.inlineSettings.streamHeaderTimeoutMs) = $event)),
                                   type: "number",
                                   min: "5000",
-                                  max: "300000",
+                                  max: "600000",
                                   step: "1000",
                                   class: "input tabular"
                                 }, null, 512 /* NEED_PATCH */), [
@@ -3173,7 +3197,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                   "onUpdate:modelValue": _cache[15] || (_cache[15] = $event => (($setup.inlineSettings.streamIdleStallMs) = $event)),
                                   type: "number",
                                   min: "5000",
-                                  max: "300000",
+                                  max: "600000",
                                   step: "1000",
                                   class: "input tabular"
                                 }, null, 512 /* NEED_PATCH */), [
@@ -3295,7 +3319,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                     _createElementVNode("td", _hoisted_218, [
                                       _createElementVNode("span", _hoisted_219, _toDisplayString(cd.consecutiveFailures) + " 次", 1 /* TEXT */)
                                     ]),
-                                    _createElementVNode("td", _hoisted_220, _toDisplayString(cd.remainingSec) + "s", 1 /* TEXT */),
+                                    _createElementVNode("td", _hoisted_220, _toDisplayString($setup.fmtDuration(Math.max(0, Math.ceil((cd.cooldownUntil - $setup.nowTick) / 1000)))), 1 /* TEXT */),
                                     _createElementVNode("td", {
                                       class: "mono text-muted",
                                       style: {"font-size":"11.5px","max-width":"280px","overflow":"hidden","text-overflow":"ellipsis"},
@@ -5287,6 +5311,7 @@ return defineComponent({
               ]),
               h('div', { class: 'field' }, [h('label', null, '限定模型（支持 *，留空通配）'), h('input', { class: 'input mono', value: batchForm.value.supportedModels, onInput: (ev) => { batchForm.value.supportedModels = ev.target.value; }, placeholder: '如 deepseek-* 或留空' })]),
               h('div', { class: 'field' }, [h('label', null, '模型映射（支持 alias=up 或 *）'), h('input', { class: 'input mono', value: batchForm.value.modelMapping, onInput: (ev) => { batchForm.value.modelMapping = ev.target.value; }, placeholder: '如 claude-*=anthropic/claude-*' })]),
+              h('div', { class: 'field' }, [h('label', null, '自定义请求头（可选 · JSON 或 Key: Value 多行）'), h('input', { class: 'input mono', value: batchForm.value.customHeaders, onInput: (ev) => { batchForm.value.customHeaders = ev.target.value; }, placeholder: '如 {"x-custom":"1"} 或 X-Foo: bar' })]),
               h('div', { class: 'field' }, [h('label', null, '轮询权重 (1-100)'), h('input', { class: 'input tabular', type: 'number', min: '1', max: '100', value: batchForm.value.weight, onInput: (ev) => { batchForm.value.weight = Number(ev.target.value) || 10; } })]),
               h('div', { class: 'field' }, [
                 h('label', null, '出口网络'),

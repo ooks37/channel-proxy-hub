@@ -3,13 +3,21 @@
  * reorders misplaced tool responses directly after their issuing assistant message,
  * drops orphan tool responses, and fills blank tool function names.
  */
-export function sanitizeToolHistory(rawMessages) {
+export function sanitizeToolHistory(rawMessages, options = {}) {
     if (!Array.isArray(rawMessages)) {
         return { messages: [], repairedCount: 0 };
     }
+    const preserveAnthropicThinkingMeta = Boolean(options?.preserveAnthropicThinkingMeta);
     const messages = rawMessages
         .filter((m) => m !== null && typeof m === 'object')
-        .map((m) => ({ ...m }));
+        .map((m) => {
+        const copy = { ...m };
+        if (!preserveAnthropicThinkingMeta) {
+            delete copy.thinking_signature;
+            delete copy._redacted_thinking;
+        }
+        return copy;
+    });
     let repairedCount = 0;
     const entries = [];
     const seenCallCounts = new Map();

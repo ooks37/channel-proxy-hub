@@ -236,4 +236,42 @@ export class AccountLimiter {
         }
         return { limited: false, todayTokens: totalUsage.tokens, todayRequests: totalUsage.requests };
     }
+    listModelLimits(account, now = Date.now()) {
+        const modelRules = this.rules.filter((r) => r.enabled &&
+            r.channelId === account.channelId &&
+            (r.scope === 'channel' || r.accountId === account.id) &&
+            r.model &&
+            r.model !== '*');
+        if (modelRules.length === 0)
+            return [];
+        const items = [];
+        for (const rule of modelRules) {
+            const usage = this.getTodayUsage(account.id, now, rule.model);
+            let reason = null;
+            if (rule.minRemainCredits !== null &&
+                account.remainCredits !== null &&
+                !account.quotaDetail?.unlimited &&
+                account.remainCredits <= rule.minRemainCredits) {
+                reason = `[模型 ${rule.model}] 剩余积分 ${account.remainCredits} ≤ 下限 ${rule.minRemainCredits} (${rule.name})`;
+            }
+            else if (rule.maxDailyTokens !== null && usage.tokens >= rule.maxDailyTokens) {
+                reason = `[模型 ${rule.model}] 今日 Tokens ${usage.tokens} ≥ 上限 ${rule.maxDailyTokens} (${rule.name})`;
+            }
+            else if (rule.maxDailyRequests !== null && usage.requests >= rule.maxDailyRequests) {
+                reason = `[模型 ${rule.model}] 今日请求 ${usage.requests} 次 ≥ 上限 ${rule.maxDailyRequests} (${rule.name})`;
+            }
+            items.push({
+                ruleId: rule.id,
+                ruleName: rule.name,
+                model: rule.model,
+                limited: Boolean(reason),
+                reason,
+                todayTokens: usage.tokens,
+                todayRequests: usage.requests,
+                maxDailyTokens: rule.maxDailyTokens,
+                maxDailyRequests: rule.maxDailyRequests,
+            });
+        }
+        return items;
+    }
 }

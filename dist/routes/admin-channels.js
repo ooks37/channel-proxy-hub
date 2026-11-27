@@ -398,7 +398,14 @@ export function registerAdminChannelRoutes(app, deps) {
             claimCron: pod.meta.defaultClaimCron,
             defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
         });
-        return { meta: pod.meta, config };
+        return {
+            meta: pod.meta,
+            config,
+            stats: {
+                supportsModelSync: Boolean(pod.syncModels),
+                supportsAutoRefresh: Boolean(pod.refreshCredentials),
+            },
+        };
     });
     app.patch('/api/channels/:channelId/config', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
@@ -456,6 +463,7 @@ export function registerAdminChannelRoutes(app, deps) {
             ...deps.accountRepo.toPublicAccount(acc),
             inFlight: deps.router.getInFlightCount(acc.id),
             modelCooldowns: deps.cooldownRepo?.listActiveForAccount(acc.id, now) ?? [],
+            modelLimitStatuses: deps.accountLimiter?.listModelLimits?.(acc, now) ?? [],
             limitStatus: deps.accountLimiter?.evaluate(acc, false, now) ?? {
                 limited: false,
                 todayTokens: 0,
@@ -487,8 +495,8 @@ export function registerAdminChannelRoutes(app, deps) {
         const body = req.body || {};
         const targetModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const cleared = deps.cooldownRepo?.clearAccountCooldowns(accountId, targetModel) ?? 0;
-        if (!targetModel && existing.cooldownUntil) {
-            deps.accountRepo.update(channelId, accountId, { cooldownUntil: null });
+        if ((!targetModel || targetModel === '*') && (existing.cooldownUntil || existing.lastError)) {
+            deps.accountRepo.update(channelId, accountId, { cooldownUntil: null, lastError: null });
         }
         if (channelId === 'custom-api') {
             clearCustomApiKeyCooldowns(accountId);
@@ -1160,7 +1168,13 @@ export function registerAdminChannelRoutes(app, deps) {
                 const d = upRes.data && typeof upRes.data === 'object' ? upRes.data : {};
                 let replyText = '';
                 if (ok) {
-                    replyText = String(d.choices?.[0]?.message?.content ?? d.content?.[0]?.text ?? d.output_text ?? upRes.rawText ?? '');
+                    const anthText = Array.isArray(d.content)
+                        ? (d.content.find((b) => b?.type === 'text' && typeof b.text === 'string')?.text ?? d.content[0]?.text)
+                        : undefined;
+                    const respText = Array.isArray(d.output)
+                        ? d.output.find((o) => o?.type === 'message')?.content?.find?.((c) => typeof c?.text === 'string')?.text
+                        : undefined;
+                    replyText = String(d.choices?.[0]?.message?.content ?? anthText ?? d.output_text ?? respText ?? upRes.rawText ?? '');
                 } else {
                     replyText = String(d.error?.message || d.error || d.message || upRes.rawText || `HTTP ${upRes.status}`);
                 }
@@ -1181,6 +1195,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 };
             } catch (err) {
                 const latencyMs = Math.max(1, Date.now() - t0);
+                recordCustomApiKeyResult(acc, specificKeyIndex, { ok: false, latencyMs, statusCode: 502, errorMsg: String(err?.message || err) });
                 return {
                     ok: false,
                     accountId,
