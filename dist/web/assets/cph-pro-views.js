@@ -87,9 +87,9 @@ const inlineSettings = ref({
   retryOn429: true,
   retryOn5xx: true,
   retryDelayMs: 0,
-  requestTimeoutMs: 60000,
-  streamHeaderTimeoutMs: 60000,
-  streamIdleStallMs: 60000,
+  requestTimeoutMs: 300000,
+  streamHeaderTimeoutMs: 300000,
+  streamIdleStallMs: 300000,
   streamKeepaliveSec: 15,
   rateLimitCooldownSec: 60,
   authErrorCooldownSec: 300,
@@ -3180,7 +3180,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                   "onUpdate:modelValue": _cache[13] || (_cache[13] = $event => (($setup.inlineSettings.requestTimeoutMs) = $event)),
                                   type: "number",
                                   min: "5000",
-                                  max: "600000",
+                                  max: "1800000",
                                   step: "1000",
                                   class: "input tabular"
                                 }, null, 512 /* NEED_PATCH */), [
@@ -3198,7 +3198,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                   "onUpdate:modelValue": _cache[14] || (_cache[14] = $event => (($setup.inlineSettings.streamHeaderTimeoutMs) = $event)),
                                   type: "number",
                                   min: "5000",
-                                  max: "600000",
+                                  max: "1200000",
                                   step: "1000",
                                   class: "input tabular"
                                 }, null, 512 /* NEED_PATCH */), [
@@ -3216,7 +3216,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                   "onUpdate:modelValue": _cache[15] || (_cache[15] = $event => (($setup.inlineSettings.streamIdleStallMs) = $event)),
                                   type: "number",
                                   min: "5000",
-                                  max: "600000",
+                                  max: "1800000",
                                   step: "1000",
                                   class: "input tabular"
                                 }, null, 512 /* NEED_PATCH */), [
@@ -4047,21 +4047,21 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
             _createElementVNode("label", null, "非流式请求超时 (ms)"),
             _withDirectives(_createElementVNode("input", {
               "onUpdate:modelValue": _cache[9] || (_cache[9] = $event => (($props.settings.requestTimeoutMs) = $event)),
-              type: "number", min: "5000", max: "300000", step: "1000", class: "input tabular"
+              type: "number", min: "5000", max: "1800000", step: "1000", class: "input tabular"
             }, null, 512), [[_vModelText, $props.settings.requestTimeoutMs, void 0, { number: true }]])
           ]),
           _createElementVNode("div", _hoisted_19, [
             _createElementVNode("label", null, "流式首包超时 (ms)"),
             _withDirectives(_createElementVNode("input", {
               "onUpdate:modelValue": _cache[10] || (_cache[10] = $event => (($props.settings.streamHeaderTimeoutMs) = $event)),
-              type: "number", min: "5000", max: "300000", step: "1000", class: "input tabular"
+              type: "number", min: "5000", max: "1200000", step: "1000", class: "input tabular"
             }, null, 512), [[_vModelText, $props.settings.streamHeaderTimeoutMs, void 0, { number: true }]])
           ]),
           _createElementVNode("div", _hoisted_20, [
             _createElementVNode("label", null, "流式输出假死熔断 (ms)"),
             _withDirectives(_createElementVNode("input", {
               "onUpdate:modelValue": _cache[11] || (_cache[11] = $event => (($props.settings.streamIdleStallMs) = $event)),
-              type: "number", min: "5000", max: "300000", step: "1000", class: "input tabular"
+              type: "number", min: "5000", max: "1800000", step: "1000", class: "input tabular"
             }, null, 512), [[_vModelText, $props.settings.streamIdleStallMs, void 0, { number: true }]])
           ]),
           _createElementVNode("div", _hoisted_21, [

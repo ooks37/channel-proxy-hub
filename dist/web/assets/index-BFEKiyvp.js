@@ -198,7 +198,7 @@ socks5h://u:p@9.9.9.9:1080 节点备注`},null,512),[[Ot,f.value]]),p("div",Aht,
       requireApiKey:!1,defaultMaxConcurrency:2,defaultStickyTtlSec:1800,defaultQueueTimeoutMs:3e3,defaultStrategy:"channel-then-expiry",
       debugCaptureMode:"all",logRetentionDays:30,stickyEnabled:!0,stickyMode:"header-or-hash",stickyBusyWaitMs:1500,
       stickyPreserveOnOverflow:!0,stickyScopeByApiKey:!0,maxRetries:3,retryOn429:!0,retryOn5xx:!0,retryDelayMs:0,
-      requestTimeoutMs:6e4,streamHeaderTimeoutMs:6e4,streamIdleStallMs:6e4,streamKeepaliveSec:15,
+      requestTimeoutMs:3e5,streamHeaderTimeoutMs:3e5,streamIdleStallMs:3e5,streamKeepaliveSec:15,
       rateLimitCooldownSec:60,authErrorCooldownSec:300,errorCooldownSec:30,
       responseCacheEnabled:!1,responseCacheTtlSec:300,responseCacheMaxEntries:256,
       debugOkRetentionHours:24,alertWebhookEnabled:!1,alertWebhookUrl:"",alertWebhookType:"auto",alertTelegramChatId:"",alertCreditThreshold:0,alertFailureBurstThreshold:5
@@ -371,9 +371,9 @@ print(resp.choices[0].message.content)`;
         responseCacheTtlSec:_ni(x.value.responseCacheTtlSec,300),
         responseCacheMaxEntries:_ni(x.value.responseCacheMaxEntries,256),
         retryDelayMs:_ni(x.value.retryDelayMs,0),
-        requestTimeoutMs:_ni(x.value.requestTimeoutMs,60000),
-        streamHeaderTimeoutMs:_ni(x.value.streamHeaderTimeoutMs,60000),
-        streamIdleStallMs:_ni(x.value.streamIdleStallMs,60000),
+        requestTimeoutMs:_ni(x.value.requestTimeoutMs,300000),
+        streamHeaderTimeoutMs:_ni(x.value.streamHeaderTimeoutMs,300000),
+        streamIdleStallMs:_ni(x.value.streamIdleStallMs,300000),
         rateLimitCooldownSec:_ni(x.value.rateLimitCooldownSec,60),
         authErrorCooldownSec:_ni(x.value.authErrorCooldownSec,300),
         errorCooldownSec:_ni(x.value.errorCooldownSec,30),
@@ -647,9 +647,9 @@ print(resp.choices[0].message.content)`;
                 defAdvOpen.value?yt("div",{class:"cph-fold-body"},[
                   yt("div",{class:"grid-3",style:{gap:"10px"}},[
                     yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"重试退避间隔 (ms)"),yt("input",{class:"input tabular",type:"number",min:"0",max:"10000",value:x.value.retryDelayMs,onInput:ev=>{x.value.retryDelayMs=ev.target.value===""?"":Number(ev.target.value);}})]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"非流式请求超时 (ms)"),yt("input",{class:"input tabular",type:"number",min:"5000",max:"600000",step:"1000",value:x.value.requestTimeoutMs,onInput:ev=>{x.value.requestTimeoutMs=ev.target.value===""?"":Number(ev.target.value);}})]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"流式首包响应头超时 (ms)"),yt("input",{class:"input tabular",type:"number",min:"5000",max:"300000",step:"1000",value:x.value.streamHeaderTimeoutMs,onInput:ev=>{x.value.streamHeaderTimeoutMs=ev.target.value===""?"":Number(ev.target.value);}})]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"流式输出假死熔断 (ms)"),yt("input",{class:"input tabular",type:"number",min:"10000",max:"600000",step:"1000",value:x.value.streamIdleStallMs,onInput:ev=>{x.value.streamIdleStallMs=ev.target.value===""?"":Number(ev.target.value);}})]),
+                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"非流式请求超时 (ms)"),yt("input",{class:"input tabular",type:"number",min:"5000",max:"1800000",step:"1000",value:x.value.requestTimeoutMs,onInput:ev=>{x.value.requestTimeoutMs=ev.target.value===""?"":Number(ev.target.value);}})]),
+                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"流式首包响应头超时 (ms)"),yt("input",{class:"input tabular",type:"number",min:"5000",max:"1200000",step:"1000",value:x.value.streamHeaderTimeoutMs,onInput:ev=>{x.value.streamHeaderTimeoutMs=ev.target.value===""?"":Number(ev.target.value);}})]),
+                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"流式输出假死熔断 (ms)"),yt("input",{class:"input tabular",type:"number",min:"10000",max:"1800000",step:"1000",value:x.value.streamIdleStallMs,onInput:ev=>{x.value.streamIdleStallMs=ev.target.value===""?"":Number(ev.target.value);}})]),
                     yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"429 限流冷却基数 (秒)"),yt("input",{class:"input tabular",type:"number",min:"1",max:"3600",value:x.value.rateLimitCooldownSec,onInput:ev=>{x.value.rateLimitCooldownSec=ev.target.value===""?"":Number(ev.target.value);}})]),
                     yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"401/403 鉴权失效冷却 (秒)"),yt("input",{class:"input tabular",type:"number",min:"5",max:"86400",value:x.value.authErrorCooldownSec,onInput:ev=>{x.value.authErrorCooldownSec=ev.target.value===""?"":Number(ev.target.value);}})]),
                     yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"通用异常冷却基数 (秒)"),yt("input",{class:"input tabular",type:"number",min:"1",max:"3600",value:x.value.errorCooldownSec,onInput:ev=>{x.value.errorCooldownSec=ev.target.value===""?"":Number(ev.target.value);}})]),
@@ -1731,4 +1731,4 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
       ):ot("",!0)
     ],2)
   );
-}});globalThis.__CPH_RUNTIME__={vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct}};try{const _pro=await import("./cph-pro-views.js?v=20261127h");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}F3(k1t).mount("#app");
+}});globalThis.__CPH_RUNTIME__={vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct}};try{const _pro=await import("./cph-pro-views.js?v=20261128a");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}F3(k1t).mount("#app");
