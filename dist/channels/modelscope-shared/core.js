@@ -223,6 +223,8 @@ export function createModelScopeChannel(transport, region) {
             if (msg.includes('quota') || msg.includes('magicube') || msg.includes('insufficient') || msg.includes('balance') || msg.includes('rate limit') || msg.includes('limit exceeded') || msg.includes('余额不足') || msg.includes('额度不足') || msg.includes('魔粒不足')) {
                 return 'quota_limited';
             }
+            if (status >= 500 || status === 408)
+                return 'transient';
             return 'fatal';
         },
         async executeActivity(activityId, account) {

@@ -751,3 +751,335 @@ test('Custom API upgrades: wildcard mapping, key-pool telemetry, preflight detec
         await new Promise((r) => mockSrv.close(r));
     }
 });
+
+
+test('Codex remote compaction v2: unit + E2E streaming/non-streaming + compaction replay', async () => {
+    const http = await import('node:http');
+    const {
+        hasResponsesCompactionTrigger,
+        encodeCompactionCapsule,
+        decodeCompactionCapsule,
+        responsesBodyToOpenAiChat,
+    } = await import('../dist/core/protocol/canonical.js');
+    const {
+        parseOpenAiResponsesSseStream,
+        openGatedCanonicalStream,
+    } = await import('../dist/core/protocol/stream-translator.js');
+
+    // 1. Unit checks: trigger detection + UTF-8 capsule round-trip
+    assert.equal(hasResponsesCompactionTrigger({ input: [{ type: 'message', role: 'user', content: 'hi' }] }), false);
+    assert.equal(hasResponsesCompactionTrigger({ input: [{ type: 'message', role: 'user', content: 'hi' }, { type: 'compaction_trigger' }] }), true);
+    const capsule = encodeCompactionCapsule('已完成修复：路径 /opt/channel-proxy-hub ✅');
+    assert.ok(capsule.startsWith('cph_cmp_v1:'));
+    assert.equal(decodeCompactionCapsule(capsule), '已完成修复：路径 /opt/channel-proxy-hub ✅');
+    assert.equal(decodeCompactionCapsule('gAAAAABforeignOpaqueOpenAiToken'), null);
+
+    // 2. Unit check: compaction_trigger flattens tools/images, strips tools/tool_choice, decodes prior capsule
+    const chatReq = responsesBodyToOpenAiChat({
+        model: 'deepseek-v4.1-flash',
+        stream: true,
+        instructions: 'You are Codex.',
+        tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object', properties: {} } }],
+        tool_choice: 'auto',
+        input: [
+            { type: 'compaction', id: 'cmp_prev', encrypted_content: capsule },
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Check build' }, { type: 'input_image', image_url: 'data:image/png;base64,AAAA' }] },
+            { type: 'function_call', call_id: 'call_1', name: 'exec_command', arguments: '{"cmd":"ls"}' },
+            { type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: 'ok' }, { type: 'input_image', image_url: 'data:image/png;base64,BBBB' }] },
+            { type: 'compaction_trigger' },
+        ],
+    });
+    assert.equal(chatReq.tools, undefined);
+    assert.equal(chatReq.tool_choice, undefined);
+    assert.equal(chatReq.messages[0].role, 'system');
+    assert.equal(chatReq.messages[chatReq.messages.length - 1].role, 'user');
+    assert.ok(chatReq.messages[chatReq.messages.length - 1].content.includes('CONTEXT CHECKPOINT COMPACTION'));
+    const joinedAll = chatReq.messages.map((m) => String(m.content || '')).join('\n');
+    assert.ok(joinedAll.includes('已完成修复：路径 /opt/channel-proxy-hub ✅'));
+    assert.ok(joinedAll.includes('[Tool call: exec_command]'));
+    assert.ok(joinedAll.includes('[image omitted during compaction]'));
+    assert.ok(!joinedAll.includes('AAAA') && !joinedAll.includes('BBBB'));
+
+    // 3. Unit check: replay turn expands our compaction capsule back into context
+    const replayChat = responsesBodyToOpenAiChat({
+        model: 'deepseek-v4.1-flash',
+        stream: true,
+        input: [
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Continue fixing' }] },
+            { type: 'compaction', id: 'cmp_1', encrypted_content: capsule },
+        ],
+    });
+    assert.equal(replayChat.messages.length, 2);
+    assert.equal(replayChat.messages[1].role, 'user');
+    assert.ok(replayChat.messages[1].content.includes('已完成修复：路径 /opt/channel-proxy-hub ✅'));
+
+    // 4. Unit check: native Responses upstream compaction item passes parseOpenAiResponsesSseStream & First-Chunk Gate
+    const nativeEvents = parseOpenAiResponsesSseStream([
+        'event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":0,"item":{"id":"cmp_native_1","type":"compaction","encrypted_content":"gAAAAABnative"}}\n\n',
+        'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"id":"cmp_native_1","type":"compaction","encrypted_content":"gAAAAABnative"}],"usage":{"input_tokens":100,"output_tokens":20}}}\n\n',
+    ]);
+    const gatedNative = await openGatedCanonicalStream(nativeEvents);
+    const collectedNative = [];
+    for await (const ev of gatedNative.stream) collectedNative.push(ev);
+    assert.ok(collectedNative.some((e) => e.type === 'compaction' && e.id === 'cmp_native_1' && e.encryptedContent === 'gAAAAABnative'));
+
+    // 5. E2E gateway test: streaming + non-streaming compaction v2 + follow-up replay against mock upstream
+    const capturedBodies = [];
+    const mockSrv = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+            const parsed = JSON.parse(body || '{}');
+            capturedBodies.push(parsed);
+            if (req.url === '/v1/chat/completions') {
+                const isCompacting = Array.isArray(parsed.messages) &&
+                    parsed.messages.some((m) => typeof m.content === 'string' && m.content.includes('CONTEXT CHECKPOINT COMPACTION'));
+                res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+                if (isCompacting) {
+                    res.write('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning_content":"analyzing history..."},"finish_reason":null}]}\n\n');
+                    res.write('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Handoff: SECRET_STATE_42 verified in /opt/app."},"finish_reason":null}]}\n\n');
+                    res.write('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":50000,"completion_tokens":32,"prompt_tokens_details":{"cached_tokens":40000}}}\n\n');
+                } else {
+                    const sawSecret = JSON.stringify(parsed.messages).includes('SECRET_STATE_42');
+                    res.write(`data: {"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Resumed with secret=${sawSecret}"},"finish_reason":null}]}\n\n`);
+                    res.write('data: {"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"completion_tokens":10}}\n\n');
+                }
+                res.write('data: [DONE]\n\n');
+                res.end();
+                return;
+            }
+            res.writeHead(404);
+            res.end();
+        });
+    });
+    await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+    const port = mockSrv.address().port;
+    const prevAllowLocalUp = process.env.ALLOW_LOCAL_UPSTREAM;
+    process.env.ALLOW_LOCAL_UPSTREAM = 'true';
+    try {
+        const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+        try {
+            const addAcc = await app.inject({
+                method: 'POST',
+                url: '/api/channels/custom-api/accounts',
+                payload: {
+                    name: 'MockChatCompact',
+                    proxyMode: 'direct',
+                    credentials: {
+                        baseUrl: `http://127.0.0.1:${port}/v1`,
+                        apiKey: 'sk-test-compact',
+                        upstreamProtocol: 'openai-chat',
+                        supportedModels: 'compact-test-model',
+                    },
+                },
+            });
+            assert.equal(addAcc.statusCode, 200);
+
+            // 5a. Streaming remote compaction v2 request
+            const sseRes = await app.inject({
+                method: 'POST',
+                url: '/v1/responses',
+                headers: {
+                    'x-codex-beta-features': 'remote_compaction_v2',
+                },
+                payload: {
+                    model: 'compact-test-model',
+                    stream: true,
+                    tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object', properties: {} } }],
+                    input: [
+                        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Work on SECRET_STATE_42' }] },
+                        { type: 'function_call', call_id: 'call_x', name: 'exec_command', arguments: '{"cmd":"pwd"}' },
+                        { type: 'function_call_output', call_id: 'call_x', output: '/opt/app' },
+                        { type: 'compaction_trigger' },
+                    ],
+                },
+            });
+            assert.equal(sseRes.statusCode, 200);
+            assert.equal(capturedBodies[0].tools, undefined);
+            const events = [];
+            for (const block of sseRes.body.split('\n\n')) {
+                const lines = block.trim().split('\n');
+                const evLine = lines.find((l) => l.startsWith('event:'));
+                const dataLine = lines.find((l) => l.startsWith('data:'));
+                if (evLine && dataLine) {
+                    events.push({ event: evLine.slice(6).trim(), data: JSON.parse(dataLine.slice(5).trim()) });
+                }
+            }
+            const doneItems = events.filter((e) => e.event === 'response.output_item.done').map((e) => e.data.item);
+            assert.equal(doneItems.length, 1, 'must emit exactly 1 output_item.done');
+            assert.equal(doneItems[0].type, 'compaction');
+            assert.ok(typeof doneItems[0].encrypted_content === 'string' && doneItems[0].encrypted_content.startsWith('cph_cmp_v1:'));
+            const completedEv = events.find((e) => e.event === 'response.completed');
+            assert.ok(completedEv);
+            assert.equal(completedEv.data.response.output.length, 1);
+            assert.equal(completedEv.data.response.output[0].type, 'compaction');
+            assert.equal(completedEv.data.response.usage.input_tokens, 50000);
+            assert.equal(decodeCompactionCapsule(doneItems[0].encrypted_content), 'Handoff: SECRET_STATE_42 verified in /opt/app.');
+
+            // 5b. Follow-up replay turn using the returned compaction item
+            const replayRes = await app.inject({
+                method: 'POST',
+                url: '/v1/responses',
+                payload: {
+                    model: 'compact-test-model',
+                    stream: false,
+                    input: [
+                        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Continue now' }] },
+                        doneItems[0],
+                    ],
+                },
+            });
+            assert.equal(replayRes.statusCode, 200);
+            const replayJson = replayRes.json();
+            assert.equal(replayJson.output_text, 'Resumed with secret=true');
+
+            // 5c. Non-streaming remote compaction v2 request
+            const jsonRes = await app.inject({
+                method: 'POST',
+                url: '/v1/responses',
+                payload: {
+                    model: 'compact-test-model',
+                    stream: false,
+                    input: [
+                        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Summarize' }] },
+                        { type: 'compaction_trigger' },
+                    ],
+                },
+            });
+            assert.equal(jsonRes.statusCode, 200);
+            const jBody = jsonRes.json();
+            assert.equal(jBody.output.length, 1);
+            assert.equal(jBody.output[0].type, 'compaction');
+            assert.equal(decodeCompactionCapsule(jBody.output[0].encrypted_content), 'Handoff: SECRET_STATE_42 verified in /opt/app.');
+        } finally {
+            await app.close();
+        }
+    } finally {
+        if (prevAllowLocalUp === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocalUp;
+        await new Promise((r) => mockSrv.close(r));
+    }
+});
+
+
+test('Responses multimodal function_call_output extracts input_image without JSON.stringify token blowup', async () => {
+    const { responsesBodyToOpenAiChat } = await import('../dist/core/protocol/canonical.js');
+    const fakePng = 'data:image/png;base64,' + 'A'.repeat(20000);
+    const out = responsesBodyToOpenAiChat({
+        model: 'deepseek-v4.1-flash',
+        stream: true,
+        input: [
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Inspect screenshot and file' }] },
+            { type: 'function_call', call_id: 'call_img', name: 'view_image', arguments: '{"path":"a.png"}' },
+            { type: 'function_call', call_id: 'call_txt', name: 'read_file', arguments: '{"path":"a.txt"}' },
+            { type: 'function_call_output', call_id: 'call_img', output: [{ type: 'input_image', image_url: fakePng }] },
+            { type: 'function_call_output', call_id: 'call_txt', output: 'hello world' },
+        ],
+    });
+    // Order MUST be: user, assistant(2 tool_calls), tool(call_img), tool(call_txt), user(image_url)
+    assert.equal(out.messages.length, 5);
+    assert.equal(out.messages[1].role, 'assistant');
+    assert.equal(out.messages[1].tool_calls.length, 2);
+    assert.equal(out.messages[2].role, 'tool');
+    assert.equal(out.messages[2].tool_call_id, 'call_img');
+    assert.ok(!String(out.messages[2].content).includes('AAAA'), 'tool content must NOT contain raw base64 string');
+    assert.equal(out.messages[3].role, 'tool');
+    assert.equal(out.messages[3].tool_call_id, 'call_txt');
+    assert.equal(out.messages[3].content, 'hello world');
+    assert.equal(out.messages[4].role, 'user');
+    assert.ok(Array.isArray(out.messages[4].content));
+    const imgPart = out.messages[4].content.find((p) => p.type === 'image_url');
+    assert.ok(imgPart && imgPart.image_url?.url === fakePng);
+});
+
+
+test('parseAnthropicSseStream detects HTTP 200 JSON code/msg business errors (e.g. ZCode 1005)', async () => {
+    const { parseAnthropicSseStream } = await import('../dist/core/protocol/stream-translator.js');
+    const evs = [];
+    for await (const ev of parseAnthropicSseStream(['{"code":1005,"msg":"exceed quota limit","logid":"abc"}'])) {
+        evs.push(ev);
+    }
+    assert.equal(evs.length, 1);
+    assert.equal(evs[0].type, 'error');
+    assert.equal(evs[0].message, 'exceed quota limit');
+    assert.equal(evs[0].statusCode, 429);
+    assert.equal(evs[0].rawPayload?.code, 1005);
+});
+
+
+test('All channel classifiers treat 5xx/408 as transient, /v1/models hides unusable models, and route save validates catalog', async () => {
+    const { classifyAutoClawError } = await import('../dist/channels/autoclaw-shared/core.js');
+    const { classifyWorkBuddyError } = await import('../dist/channels/workbuddy-shared/disguise.js');
+    const { createRaccoonChannel } = await import('../dist/channels/raccoon/index.js');
+    const { createZCodeCnChannel } = await import('../dist/channels/zcode-cn/index.js');
+    const { createModelScopeCnChannel } = await import('../dist/channels/modelscope-cn/index.js');
+    const { createTraeChannel } = await import('../dist/channels/trae/index.js');
+
+    assert.equal(classifyAutoClawError(500, { message: 'parse response failed' }), 'transient');
+    assert.equal(classifyAutoClawError(408, {}), 'transient');
+    assert.equal(classifyWorkBuddyError(502, {}), 'transient');
+    assert.equal(createRaccoonChannel({}).classifyUpstreamError(500, {}), 'transient');
+    assert.equal(createZCodeCnChannel({}).classifyUpstreamError(503, {}), 'transient');
+    assert.equal(createModelScopeCnChannel({}).classifyUpstreamError(500, {}), 'transient');
+    assert.equal(createTraeChannel({}).classifyUpstreamError(500, {}), 'transient');
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // Seed models for raccoon, no accounts yet -> /v1/models must return empty (unusable hidden)
+        const emptyModels = await app.inject({ method: 'GET', url: '/v1/models?includeChannels=1' });
+        assert.equal(emptyModels.statusCode, 200);
+        assert.deepEqual(emptyModels.json().data, []);
+
+        // Saving a global route with a mismatched model on raccoon must be rejected with 400
+        const badRoute = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3',
+                enabled: true,
+                targets: [{ channelId: 'raccoon', upstreamModel: 'zaicoding_glm-5.3', priority: 1, enabled: true }],
+            },
+        });
+        assert.equal(badRoute.statusCode, 400);
+        assert.match(badRoute.json().error, /不支持或已禁用模型/);
+
+        // Add enabled raccoon model + account -> route save succeeds and /v1/models exposes it
+        await app.inject({
+            method: 'POST',
+            url: '/api/channels/raccoon/models',
+            payload: { modelId: 'sn-glm-5-3', upstreamId: 'sn-glm-5-3', displayName: 'GLM-5-3', enabled: true },
+        });
+        await app.inject({
+            method: 'POST',
+            url: '/api/channels/raccoon/accounts',
+            payload: { name: 'r1', enabled: true, credentials: { accessToken: 'tok-r1' } },
+        });
+        const okRoute = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3',
+                enabled: true,
+                targets: [{ channelId: 'raccoon', upstreamModel: 'sn-glm-5-3', priority: 1, enabled: true }],
+            },
+        });
+        assert.equal(okRoute.statusCode, 200);
+
+        const listRes = await app.inject({ method: 'GET', url: '/v1/models' });
+        assert.equal(listRes.statusCode, 200);
+        const ids = listRes.json().data.map((m) => m.id);
+        assert.ok(ids.includes('glm-5.3'), 'glm-5.3 should appear once raccoon account + valid target exist');
+        assert.ok(ids.includes('deepseek-v4.1-flash'), 'seeded route with valid raccoon target should also appear');
+        // Channels with 0 accounts must NOT appear even with ?includeChannels=1
+        const incRes = await app.inject({ method: 'GET', url: '/v1/models?includeChannels=1' });
+        const incIds = incRes.json().data.map((m) => m.id);
+        assert.ok(!incIds.includes('trae-glm-5.3'), '0-account channel models must be hidden');
+        assert.ok(!incIds.includes('ultimate'), '0-account qoder models must be hidden');
+
+        // 0-account channel /:channelId/v1/models returns empty
+        const emptyCh = await app.inject({ method: 'GET', url: '/trae/v1/models' });
+        assert.equal(emptyCh.statusCode, 200);
+        assert.deepEqual(emptyCh.json().data, []);
+    } finally {
+        await app.close();
+    }
+});

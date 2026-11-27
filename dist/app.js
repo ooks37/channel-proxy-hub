@@ -279,6 +279,7 @@ export async function buildApp(options = {}) {
         globalSettingsRepo,
         transport,
         router,
+        cooldownRepo,
         refreshMutex,
         promptSanitizer,
         accountLimiter,
