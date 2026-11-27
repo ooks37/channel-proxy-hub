@@ -89,7 +89,7 @@ export function resolveTraeApiHost(rawHost) {
 export function isTraeCallbackUrl(u) {
     if (!/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/authorize/i.test(u))
         return false;
-    return /[?&](authCodeInfo|auth_code_info|AuthCodeInfo|authCode|auth_code|AuthCode|authorization_code|code|refreshToken|refresh_token|RefreshToken|accessToken|access_token|isRedirect|error|error_code|errorCode|errorMsg)=/i.test(u);
+    return /[?&](authCodeInfo|auth_code_info|AuthCodeInfo|authCode|auth_code|AuthCode|authorization_code|code|refreshToken|refresh_token|RefreshToken|accessToken|access_token|userJwt|user_jwt|data|isRedirect|error|error_code|errorCode|errorMsg)=/i.test(u);
 }
 export function buildTraeExchangeCandidateUrls(loginHost) {
     const apiHost = resolveTraeApiHost(loginHost);
@@ -407,14 +407,17 @@ export class RemoteLoginManager {
         if (channelId === 'trae') {
             callbackMatcher = isTraeCallbackUrl;
             onCallbackUrl = (caughtUrl) => {
-                if (session.status !== 'pending')
+                if (session.status !== 'pending' || session._internal?.submitting)
                     return;
-                session.hint = '已自动拦截 Trae 授权回调，正在通过同出口代理完成 PKCE 换证…';
+                session.hint = '已自动拦截 Trae 授权回调，正在通过同出口代理完成换证…';
                 void this.submitCallback('trae', loginId, caughtUrl).catch((err) => {
-                    if (session.status === 'pending') {
-                        session.status = 'failed';
-                        session.error = err?.message || '自动拦截回调换证失败';
-                    }
+                    const msg = String(err?.message || '');
+                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理授权回调|已结束|无法重复提交/.test(msg))
+                        return;
+                    session.status = 'failed';
+                    session.error = msg || '自动拦截回调换证失败';
+                    this.stopTimer(session);
+                    session._internal = undefined;
                     void this.browserManager.close(loginId, '回调换证失败');
                 });
             };
@@ -762,7 +765,7 @@ export class RemoteLoginManager {
                 authUrl,
                 state: flowId,
                 exitLabel,
-                hint: '请优先在云端同代理隔离浏览器中完成授权（或在本地无痕同代理浏览器打开授权链接），服务器正通过所选代理轮询换取 coding_key + JWT…',
+                hint: '请优先在云端同代理隔离浏览器中完成授权（上游授权会话约 5 分钟有效，超时请重新发起），服务器正通过所选代理轮询换取 coding_key + JWT…',
                 createdAt: now,
                 expiresAt,
                 _internal: { pollToken: effectivePollToken, flowId },
@@ -772,7 +775,7 @@ export class RemoteLoginManager {
             await this.maybeLaunchCloudBrowser(input, session);
             return this.publicSession(session);
         }
-        // 3. Trae: Exact 22-param PKCE Authorization URL + 3-origin GetLoginGuidance + EC P-256
+        // 3. Trae: Real loopback callback server + Exact 22-param PKCE Authorization URL + www.trae.cn fallback + EC P-256
         if (input.channelId === 'trae') {
             const pkce = generatePkcePair();
             const keyPair = generateEcP256KeyPair();
@@ -780,9 +783,7 @@ export class RemoteLoginManager {
             const machineId = crypto.randomUUID();
             const deviceName = randomDesktopDeviceName();
             const deviceModel = randomDesktopModel();
-            const virtualPort = 32000 + crypto.randomInt(0, 28000);
-            const callbackUrl = `http://127.0.0.1:${virtualPort}/authorize`;
-            let loginHost = 'https://api.trae.cn';
+            let loginHost = 'https://www.trae.cn';
             for (const origin of TRAE_CN_DEFAULT_ORIGINS) {
                 try {
                     const guidanceRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
@@ -794,11 +795,11 @@ export class RemoteLoginManager {
                             'User-Agent': TRAE_CLIENT_UA,
                         },
                         body: { loginTraceID: '', login_trace_id: '' },
-                        timeoutMs: 5_000,
+                        timeoutMs: 8_000,
                     });
                     const resolved = extractTraeHostFromGuidance(guidanceRes.data);
                     if (resolved) {
-                        loginHost = resolved;
+                        loginHost = resolved.replace(/^https:\/\/api\./i, 'https://www.');
                         break;
                     }
                 }
@@ -808,6 +809,54 @@ export class RemoteLoginManager {
                     }
                 }
             }
+            let callbackServer = null;
+            let virtualPort = 32000 + crypto.randomInt(0, 28000);
+            try {
+                const bound = await this.listenCodeArtsLoopback((req, res) => {
+                    const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${virtualPort}`);
+                    const cors = {
+                        'Access-Control-Allow-Origin': '*',
+                        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+                        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
+                    };
+                    if (req.method === 'OPTIONS') {
+                        res.writeHead(204, cors).end();
+                        return;
+                    }
+                    if (!reqUrl.pathname.startsWith('/authorize')) {
+                        res.writeHead(404, cors).end('Not found');
+                        return;
+                    }
+                    const fullUrl = reqUrl.toString();
+                    const errMsg = reqUrl.searchParams.get('errorMsg') || reqUrl.searchParams.get('error') || '';
+                    const isErr = Boolean(errMsg || reqUrl.searchParams.get('error_code') || reqUrl.searchParams.get('errorCode') || reqUrl.searchParams.get('isRedirect') === 'false');
+                    const doneUrl = isErr
+                        ? `${loginHost}/authorization?redirect=1&error_code=1&error_msg=${encodeURIComponent(errMsg || '授权失败')}`
+                        : `${loginHost}/authorization?redirect=1`;
+                    res.writeHead(302, { ...cors, Location: doneUrl }).end();
+                    const curPre = this.sessions.get(loginId);
+                    if (!curPre || curPre.status !== 'pending' || curPre._internal?.submitting)
+                        return;
+                    curPre.hint = '已收到 Trae 本地回环回调，正在通过同出口代理完成换证…';
+                    void this.submitCallback('trae', loginId, fullUrl).catch((err) => {
+                        const cur = this.sessions.get(loginId);
+                        const msg = String(err?.message || '');
+                        if (!cur || cur.status !== 'pending' || cur._internal?.submitting || /正在处理授权回调|已结束|无法重复提交/.test(msg))
+                            return;
+                        cur.status = 'failed';
+                        cur.error = msg || 'Trae 回调换证失败';
+                        this.stopTimer(cur);
+                        cur._internal = undefined;
+                        void this.browserManager.close(loginId, '回调换证失败');
+                    });
+                });
+                callbackServer = bound.server;
+                virtualPort = bound.port;
+            }
+            catch {
+                callbackServer = null;
+            }
+            const callbackUrl = `http://127.0.0.1:${virtualPort}/authorize`;
             const loginTraceId = crypto.randomUUID();
             const qsParts = [
                 'login_version=1',
@@ -845,7 +894,7 @@ export class RemoteLoginManager {
                 authUrl,
                 state: loginTraceId,
                 exitLabel,
-                hint: '在云端隔离浏览器中授权可自动拦截回调并换证；若使用本地浏览器，请开启无痕并挂同一代理，跳转至 127.0.0.1 后复制地址栏整串网址粘贴到下方即可。',
+                hint: '在云端隔离浏览器完成手机号/扫码登录并点击授权，本地回环服务会自动接管回调并换证入库；若使用本地浏览器，跳转 127.0.0.1 后粘贴地址栏完整网址即可。',
                 createdAt: now,
                 expiresAt: now + 15 * 60_000,
                 _internal: {
@@ -858,6 +907,7 @@ export class RemoteLoginManager {
                     devicePrivateKey: keyPair.privatePem,
                     loginHost,
                     callbackUrl,
+                    callbackServer,
                 },
             };
             this.sessions.set(loginId, session);
@@ -1607,6 +1657,7 @@ export class RemoteLoginManager {
                 queryParams.get('errorMsg') ||
                 '';
             if (errParam || queryParams.get('isRedirect') === 'false') {
+                this.stopTimer(session);
                 session.status = 'failed';
                 session.error = errParam || '上游拒绝重定向 (isRedirect=false)';
                 session._internal = undefined;
@@ -1633,10 +1684,11 @@ export class RemoteLoginManager {
                     }
                 }
             }
-            const directRefresh = (queryParams.get('refreshToken') ||
+            let directRefresh = (queryParams.get('refreshToken') ||
                 queryParams.get('refresh_token') ||
                 queryParams.get('RefreshToken') ||
                 queryParams.get('refresh-token') ||
+                queryParams.get('data') ||
                 '').trim();
             const rawLoginHost = (queryParams.get('loginHost') ||
                 queryParams.get('login_host') ||
@@ -1649,14 +1701,32 @@ export class RemoteLoginManager {
             }
             const loginHost = rawLoginHost
                 ? normalizeTraeHost(rawLoginHost)
-                : (session._internal?.loginHost || 'https://api.trae.cn').replace(/\/+$/, '');
+                : (session._internal?.loginHost || 'https://www.trae.cn').replace(/\/+$/, '');
             const apiHost = resolveTraeApiHost(loginHost);
-            const directAccessToken = (queryParams.get('accessToken') ||
+            let directAccessToken = (queryParams.get('accessToken') ||
                 queryParams.get('access_token') ||
                 '')
                 .trim()
                 .replace(/^Cloud-IDE-JWT\s+/i, '')
                 .trim();
+            const rawUserJwt = (queryParams.get('userJwt') || queryParams.get('user_jwt') || '').trim();
+            if (!directAccessToken && rawUserJwt && rawUserJwt !== '[object Object]') {
+                if (rawUserJwt.startsWith('{')) {
+                    try {
+                        const parsedJwtObj = parseTraeExchangeResult({ Result: JSON.parse(rawUserJwt) });
+                        if (parsedJwtObj.accessToken)
+                            directAccessToken = parsedJwtObj.accessToken;
+                        if (parsedJwtObj.refreshToken && !directRefresh)
+                            directRefresh = parsedJwtObj.refreshToken;
+                    }
+                    catch {
+                        // ignore malformed JSON
+                    }
+                }
+                else if (rawUserJwt.split('.').length === 3) {
+                    directAccessToken = rawUserJwt;
+                }
+            }
             if (!authCode && !directRefresh && !directAccessToken) {
                 throw new Error('粘贴的回调地址中既没有 authCode，也没有 refreshToken 或 accessToken');
             }
@@ -1668,6 +1738,17 @@ export class RemoteLoginManager {
             let authClientId = TRAE_SOLO_CLIENT_ID;
             let uid = '';
             let screenName = '';
+            const rawUserInfo = (queryParams.get('userInfo') || queryParams.get('user_info') || '').trim();
+            if (rawUserInfo && rawUserInfo.startsWith('{')) {
+                try {
+                    const uObj = JSON.parse(rawUserInfo);
+                    uid = String(uObj.UserID || uObj.userId || uObj.uid || '').trim();
+                    screenName = String(uObj.ScreenName || uObj.Nickname || uObj.Username || uObj.Name || '').trim();
+                }
+                catch {
+                    // ignore
+                }
+            }
             if (authCode) {
                 const candidateUrls = buildTraeExchangeCandidateUrls(loginHost);
                 let lastErr = '';
@@ -1685,8 +1766,10 @@ export class RemoteLoginManager {
                             },
                             body: {
                                 ClientID: TRAE_SOLO_CLIENT_ID,
+                                ClientSecret: '',
                                 AuthCode: authCode,
                                 CodeVerifier: session._internal?.codeVerifier || '',
+                                CanUseNewUIDToken: true,
                                 IDEVersion: TRAE_IDE_VERSION,
                                 DeviceInfo: {
                                     DeviceID: session._internal?.deviceId || '',
@@ -1822,8 +1905,8 @@ export class RemoteLoginManager {
                             timeoutMs: 10_000,
                         });
                         const ur = uiRes.data?.Result ?? uiRes.data?.result ?? uiRes.data ?? {};
-                        uid = String(ur.UserID || ur.userId || ur.uid || '').trim();
-                        screenName = String(ur.ScreenName || ur.Nickname || ur.Username || ur.username || ur.Name || '').trim();
+                        uid = String(ur.UserID || ur.userId || ur.uid || '').trim() || uid;
+                        screenName = String(ur.ScreenName || ur.Nickname || ur.Username || ur.username || ur.Name || '').trim() || screenName;
                         if (uid || screenName)
                             break;
                     }
@@ -1859,6 +1942,7 @@ export class RemoteLoginManager {
                     devicePrivateKey: session._internal?.devicePrivateKey,
                 },
             });
+            this.stopTimer(session);
             session.status = 'completed';
             session.accountId = account.id;
             session._internal = undefined;
@@ -2546,7 +2630,9 @@ export class RemoteLoginManager {
                 if (pollRes.status >= 400 && pollRes.status < 500 && pollRes.status !== 408 && pollRes.status !== 429) {
                     this.stopTimer(session);
                     session.status = 'failed';
-                    session.error = `ZCode 轮询被拒绝 (HTTP ${pollRes.status})`;
+                    session.error = (pollRes.status === 404 || pollRes.status === 410)
+                        ? 'ZCode 上游授权会话已过期（约 5 分钟有效），请重新发起登录'
+                        : `ZCode 轮询被拒绝 (HTTP ${pollRes.status})`;
                     session._internal = undefined;
                     void this.browserManager.close(session.loginId, 'ZCode 轮询被拒绝');
                     return;

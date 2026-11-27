@@ -1863,8 +1863,13 @@ export function registerAdminChannelRoutes(app, deps) {
             sseHeaders['Access-Control-Allow-Credentials'] = 'true';
             sseHeaders.Vary = 'Origin';
         }
+        req.raw.socket?.setNoDelay?.(true);
         reply.raw.writeHead(200, sseHeaders);
+        reply.raw.flushHeaders?.();
         let closed = false;
+        let backpressured = false;
+        let pendingFrame = null;
+        const MAX_BUFFERED_BYTES = 48 * 1024;
         const sendEvent = (event, data) => {
             if (closed || reply.raw.destroyed || reply.raw.writableEnded)
                 return;
@@ -1875,6 +1880,30 @@ export function registerAdminChannelRoutes(app, deps) {
                 // ignore write race
             }
         };
+        const sendFrame = (frame) => {
+            if (closed || reply.raw.destroyed || reply.raw.writableEnded)
+                return;
+            if (backpressured || reply.raw.writableLength > MAX_BUFFERED_BYTES) {
+                pendingFrame = frame;
+                return;
+            }
+            try {
+                const ok = reply.raw.write(`event: frame\ndata: ${JSON.stringify(frame)}\n\n`);
+                if (!ok) {
+                    backpressured = true;
+                    reply.raw.once('drain', () => {
+                        backpressured = false;
+                        const next = pendingFrame;
+                        pendingFrame = null;
+                        if (next && !closed)
+                            sendFrame(next);
+                    });
+                }
+            }
+            catch {
+                cleanup();
+            }
+        };
         let unsubFrame = null;
         let unsubClose = null;
         let statusTimer = null;
@@ -1883,6 +1912,7 @@ export function registerAdminChannelRoutes(app, deps) {
             if (closed)
                 return;
             closed = true;
+            pendingFrame = null;
             if (unsubFrame) {
                 unsubFrame();
                 unsubFrame = null;
@@ -1912,7 +1942,7 @@ export function registerAdminChannelRoutes(app, deps) {
         sendEvent('status', status);
         const hadFrame = Boolean(browser.getLatestFrame());
         unsubFrame = browser.onFrame((frame) => {
-            sendEvent('frame', frame);
+            sendFrame(frame);
         });
         if (!hadFrame) {
             void browser.captureSingleFrame();
@@ -1943,7 +1973,7 @@ export function registerAdminChannelRoutes(app, deps) {
             }
         }, 1500);
         keepaliveTimer = setInterval(() => {
-            if (closed || reply.raw.destroyed || reply.raw.writableEnded)
+            if (closed || backpressured || reply.raw.destroyed || reply.raw.writableEnded)
                 return;
             try {
                 reply.raw.write(': keepalive\n\n');
@@ -1951,7 +1981,7 @@ export function registerAdminChannelRoutes(app, deps) {
             catch {
                 cleanup();
             }
-        }, 15_000);
+        }, 10_000);
     });
     app.post('/api/channels/:channelId/login/:loginId/browser/input', async (req, reply) => {
         const channelId = assertChannelId(req, reply);

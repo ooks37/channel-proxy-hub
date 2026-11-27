@@ -2299,3 +2299,94 @@ test('SPA bundle integrity: no strict-mode broken const chains in GlobalRouterVi
 
 
 
+
+test('Cloud browser pacing/dedup, SSE reconnect hygiene & Trae loopback/callback flow', async () => {
+    const { RemoteBrowserSession } = await import('../dist/core/auth/remote-browser-session.js');
+    const { isTraeCallbackUrl, RemoteLoginManager } = await import('../dist/core/auth/remote-login-manager.js');
+
+    // 1. Screencast frame signature deduplication & input activity wakeup
+    const sess = new RemoteBrowserSession({ loginId: 'test-pace', channelId: 'trae', url: 'about:blank', proxy: null });
+    const sampleA = 'A'.repeat(500);
+    const sampleB = 'A'.repeat(250) + 'B' + 'A'.repeat(249);
+    assert.equal(sess.computeFrameSig(sampleA), sess.computeFrameSig(sampleA));
+    assert.notEqual(sess.computeFrameSig(sampleA), sess.computeFrameSig(sampleB));
+    let flushed = false;
+    sess.pendingAck = { flush: () => { flushed = true; }, scheduledAt: Date.now() - 250 };
+    sess.markInputActivity();
+    assert.equal(flushed, true, 'markInputActivity must immediately flush delayed idle ack');
+
+    // 2. Trae callback URL matcher covers authCodeInfo, refreshToken, userJwt, data
+    assert.equal(isTraeCallbackUrl('http://127.0.0.1:41234/authorize?isRedirect=true&authCodeInfo=%7B%22Code%22%3A%22abc%22%7D'), true);
+    assert.equal(isTraeCallbackUrl('http://127.0.0.1:41234/authorize?isRedirect=true&userJwt=eyJ.a.b&data=rt_123'), true);
+    assert.equal(isTraeCallbackUrl('https://www.trae.cn/authorization?auth_from=solo'), false);
+
+    // 3. Trae start() launches real loopback callback server & uses www.trae.cn fallback (never 404 api.trae.cn)
+    const mockDb = {
+        prepare: () => ({ get: () => null, all: () => [], run: () => ({ changes: 0 }) }),
+    };
+    let createdAcc = null;
+    const mockAccountRepo = {
+        listByChannel: () => [],
+        create: (_ch, x) => (createdAcc = { id: 'acc-trae-test', ...x }),
+        update: (_id, x) => ({ id: 'acc-trae-test', ...x }),
+        getById: () => null,
+    };
+    const mockProxyRepo = { getById: () => null };
+    let exchangeBodies = [];
+    const mockTransport = {
+        requestWithExplicitProxy: async (_mode, _proxy, req) => {
+            if (req.url.includes('GetLoginGuidance')) {
+                return { status: 500, data: {}, rawText: 'simulated guidance timeout' };
+            }
+            if (req.url.includes('ExchangeToken')) {
+                exchangeBodies.push({ url: req.url, body: req.body });
+                return {
+                    status: 200,
+                    data: { Result: { Token: 'eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE5OTk5OTk5OTl9.sig', RefreshToken: 'rt_new_123' } },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('GetUserInfo')) {
+                return { status: 200, data: { Result: {} }, rawText: '{}' };
+            }
+            return { status: 404, data: {}, rawText: '' };
+        },
+    };
+    const mgr = new RemoteLoginManager(mockTransport, mockAccountRepo, mockProxyRepo);
+    const started = await mgr.start({ channelId: 'trae', mode: 'paste_callback', proxyMode: 'direct', useCloudBrowser: false });
+    try {
+        assert.match(started.authUrl, /^https:\/\/www\.trae\.cn\/authorization\?/, 'Trae loginHost fallback must be www.trae.cn, not 404 api.trae.cn');
+        const cbMatch = started.authUrl.match(/auth_callback_url=(http:\/\/127\.0\.0\.1:\d+\/authorize)/);
+        assert.ok(cbMatch, 'Trae authUrl must carry unencoded 127.0.0.1 loopback auth_callback_url');
+
+        // Hit real loopback callback server with authCodeInfo + userInfo
+        const userInfo = encodeURIComponent(JSON.stringify({ UserID: 'u_999', ScreenName: 'TraeTester' }));
+        const authCodeInfo = encodeURIComponent(JSON.stringify({ Code: 'ac_test_001' }));
+        const cbRes = await fetch(`${cbMatch[1]}?isRedirect=true&authCodeInfo=${authCodeInfo}&userInfo=${userInfo}`, { redirect: 'manual' });
+        assert.equal(cbRes.status, 302, 'Trae loopback callback must respond 302 redirect');
+        assert.equal(cbRes.headers.get('location'), 'https://www.trae.cn/authorization?redirect=1');
+
+        // Wait briefly for async submitCallback triggered by loopback server
+        for (let i = 0; i < 30; i++) {
+            const st = mgr.getStatus(started.loginId);
+            if (st && st.status !== 'pending') break;
+            await new Promise((r) => setTimeout(r, 50));
+        }
+        const finalSt = mgr.getStatus(started.loginId);
+        assert.equal(finalSt.status, 'completed', 'Trae loopback callback must complete login session');
+        assert.equal(exchangeBodies.length, 1);
+        assert.equal(exchangeBodies[0].body.AuthCode, 'ac_test_001');
+        assert.equal(exchangeBodies[0].body.ClientSecret, '');
+        assert.equal(exchangeBodies[0].body.CanUseNewUIDToken, true);
+        assert.equal(createdAcc?.credentials?.uid, 'u_999', 'userInfo UID must survive empty GetUserInfo');
+        assert.equal(createdAcc?.name, 'TraeTester', 'userInfo ScreenName must survive empty GetUserInfo');
+    } finally {
+        mgr.cancel(started.loginId);
+    }
+
+    // 4. Frontend bundle guards: EventSource closed on error, _sseTimer cleared, hover mousemove disabled
+    const mainJs = fs.readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web/assets/index-BFEKiyvp.js'), 'utf8');
+    assert.ok(mainJs.includes('try{Ae.close()}catch{}'), 'SSE onerror must close native EventSource');
+    assert.ok(mainJs.includes('_sseTimer&&(clearTimeout(_sseTimer)'), 'Qt() must cancel pending SSE reconnect timer');
+    assert.ok(mainJs.includes('function Yt(st){if(!J)return;'), 'pointermove must ignore non-drag hover events');
+});

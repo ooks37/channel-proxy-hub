@@ -5,7 +5,7 @@ let persistedEpoch = '1';
 let persistedDb = null;
 const loginAttempts = new Map();
 const sseTickets = new Map();
-const SSE_TICKET_TTL_MS = 30_000;
+const SSE_TICKET_TTL_MS = 60_000;
 function issueSseTicket() {
     const now = Date.now();
     if (sseTickets.size >= 256) {
@@ -33,8 +33,8 @@ function consumeSseTicket(ticket) {
         sseTickets.delete(t);
         return false;
     }
-    // Shorten remaining TTL to 10s so browser EventSource immediate reconnects succeed without leaving long-lived URLs
-    sseTickets.set(t, Math.min(exp, now + 10_000));
+    // Keep at least 30s remaining TTL on active stream reconnects without leaving long-lived URLs
+    sseTickets.set(t, Math.min(exp, now + 30_000));
     return true;
 }
 export function initAdminAuthSalt(db) {
