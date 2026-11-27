@@ -2593,3 +2593,44 @@ test('AutoClaw Intl: telemetry blocklist, loopback auto-callback, +/space state 
         mgr.cancel(started.loginId);
     }
 });
+
+test('AutoClaw tool_stream: injects tool_stream=true on streaming tool requests (CN & Intl) and omits on non-stream/no-tools', async () => {
+    const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
+    const dummyTransport = {};
+    const acc = { credentials: { accessToken: 'tok_test' } };
+    const sampleTools = [{ type: 'function', function: { name: 'write_file', parameters: { type: 'object', properties: {} } } }];
+    for (const region of ['cn', 'intl']) {
+        const pod = createAutoClawChannel(dummyTransport, region);
+        const withToolsStream = pod.prepareChatRequest(acc, {
+            model: 'glm-5.4',
+            upstreamModel: 'zai_glm-x-preview',
+            stream: true,
+            body: { messages: [{ role: 'user', content: 'hi' }], tools: sampleTools },
+        });
+        assert.equal(withToolsStream.body.tool_stream, true, `${region}: streaming + tools must set tool_stream=true`);
+
+        const noToolsStream = pod.prepareChatRequest(acc, {
+            model: 'glm-5.4',
+            upstreamModel: 'zai_glm-x-preview',
+            stream: true,
+            body: { messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(noToolsStream.body.tool_stream, undefined, `${region}: streaming without tools must not set tool_stream`);
+
+        const nonStream = pod.prepareChatRequest(acc, {
+            model: 'glm-5.4',
+            upstreamModel: 'zai_glm-x-preview',
+            stream: false,
+            body: { messages: [{ role: 'user', content: 'hi' }], tools: sampleTools, tool_stream: true },
+        });
+        assert.equal(nonStream.body.tool_stream, undefined, `${region}: non-streaming must strip tool_stream`);
+
+        const explicitFalse = pod.prepareChatRequest(acc, {
+            model: 'glm-5.4',
+            upstreamModel: 'zai_glm-x-preview',
+            stream: true,
+            body: { messages: [{ role: 'user', content: 'hi' }], tools: sampleTools, tool_stream: false },
+        });
+        assert.equal(explicitFalse.body.tool_stream, false, `${region}: explicit tool_stream=false must be respected`);
+    }
+});

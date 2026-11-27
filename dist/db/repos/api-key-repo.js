@@ -315,7 +315,7 @@ export const DEFAULT_GLOBAL_SETTINGS = {
     retryDelayMs: 0,
     requestTimeoutMs: 60_000,
     streamHeaderTimeoutMs: 60_000,
-    streamIdleStallMs: 60_000,
+    streamIdleStallMs: 120_000,
     streamKeepaliveSec: 15,
     rateLimitCooldownSec: 60,
     authErrorCooldownSec: 300,

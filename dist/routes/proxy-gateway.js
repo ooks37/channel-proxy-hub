@@ -8,7 +8,7 @@ import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, inferJs
 import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core/protocol/modelscope-images.js';
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
 import { parseUpstreamQuotaCooldownMs } from '../core/router/quota-cooldown.js';
-const STREAM_IDLE_STALL_MS = 60_000;
+const STREAM_IDLE_STALL_MS = 120_000;
 const SENSITIVE_HEADER_RE = /^(authorization|x-authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|x-security-token|dpop|proxy-authorization|x-aliyun-captcha-verify-param)$/i;
 const JWT_TOKEN_RE = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
 function safeJsonStringify(val, maxLen = 65536) {

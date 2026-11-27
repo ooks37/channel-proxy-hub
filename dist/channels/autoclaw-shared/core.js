@@ -764,6 +764,12 @@ export function createAutoClawChannel(transport, region) {
                     ...(typeof body.stream_options === 'object' && body.stream_options ? body.stream_options : {}),
                     include_usage: true,
                 };
+                if (Array.isArray(body.tools) && body.tools.length > 0 && body.tool_stream === undefined) {
+                    body.tool_stream = true;
+                }
+            }
+            else {
+                delete body.tool_stream;
             }
             const base = String(account.credentials.endpoint || cfg.upstreamBaseUrl).replace(/\/+$/, '');
             return {
