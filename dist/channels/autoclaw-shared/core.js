@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 export const AUTOCLAW_AUTH_APP_ID = '100003';
 export const AUTOCLAW_AUTH_APP_KEY = '38d2391985e2369a5fb8227d8e6cd5e5';
 export const AUTOCLAW_CHAT_VERSION = '1.17.8';
@@ -422,6 +423,14 @@ export function normalizeAutoClawBody(rawBody, bodyModelId, degraded = false) {
             out.reasoning_effort = 'none';
             delete out.thinking;
         }
+        else if (rawEff === 'max' || rawEff === 'xhigh') {
+            out.reasoning_effort = 'high';
+            delete out.thinking;
+        }
+        else if (rawEff === 'minimal') {
+            out.reasoning_effort = 'low';
+            delete out.thinking;
+        }
         else {
             out.reasoning_effort = rawEff;
             delete out.thinking;
@@ -475,13 +484,8 @@ export function classifyAutoClawError(status, body) {
     }
     return 'fatal';
 }
-export function getAutoClawCooldownMs(_status, body) {
-    const { code, msg } = extractAutoClawCodeAndMsg(body);
-    // Daily free model quota exhausted (resets after 24h): back off this specific model for 15m instead of hammering every 60s
-    if (AUTOCLAW_QUOTA_EXHAUSTED_CODES.has(code) || (msg.includes('免费额度') && msg.includes('24'))) {
-        return 15 * 60_000;
-    }
-    return undefined;
+export function getAutoClawCooldownMs(status, body, headers) {
+    return parseUpstreamQuotaCooldownMs(status, body, headers);
 }
 export function describeAutoClawUpstreamCode(code, fallbackMsg) {
     const map = {

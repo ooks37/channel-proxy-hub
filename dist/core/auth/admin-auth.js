@@ -26,11 +26,15 @@ function consumeSseTicket(ticket) {
     const t = String(ticket || '').trim();
     if (!t)
         return false;
+    const now = Date.now();
     const exp = sseTickets.get(t);
-    if (!exp)
+    if (!exp || exp <= now) {
+        sseTickets.delete(t);
         return false;
-    sseTickets.delete(t);
-    return exp > Date.now();
+    }
+    // Shorten remaining TTL to 10s so browser EventSource immediate reconnects succeed without leaving long-lived URLs
+    sseTickets.set(t, Math.min(exp, now + 10_000));
+    return true;
 }
 export function initAdminAuthSalt(db) {
     persistedDb = db;

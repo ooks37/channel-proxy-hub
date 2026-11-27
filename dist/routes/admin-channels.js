@@ -23,11 +23,15 @@ import {
 } from '../channels/custom-api/index.js';
 const VALID_CHANNEL_STRATEGIES = new Set([
     'expiry-first',
+    'balance-first',
     'round-robin',
     'least-used',
+    'least-load',
     'priority',
+    'priority-failover',
     'weighted-rr',
     'least-latency',
+    'random',
 ]);
 function mergeQuotaDetail(prevDetail, quotaUpdate, now = Date.now()) {
     const prev = prevDetail || {};
@@ -141,7 +145,7 @@ export function registerAdminChannelRoutes(app, deps) {
                     cooldownUntil: null,
                     lastError: null,
                 }) || { ...fresh, credentials: r.credentials };
-                deps.cooldownRepo?.clearAccountCooldowns(acc.id);
+                (deps.cooldownRepo?.clearAuthCooldowns ?? deps.cooldownRepo?.clearAccountCooldowns)?.call(deps.cooldownRepo, acc.id);
                 return { account: updated, alreadyRotated: false };
             }
             return null;
@@ -1334,6 +1338,42 @@ export function registerAdminChannelRoutes(app, deps) {
         const cleanName = typeof body.name === 'string' && body.name.trim()
             ? body.name.trim()
             : `${pod.meta.shortName}-${Date.now().toString().slice(-4)}`;
+        const rawCreds = body.credentials && typeof body.credentials === 'object' ? { ...body.credentials } : {};
+        if (typeof rawCreds.accessToken === 'string' && rawCreds.accessToken.trim()) {
+            let cleanTok = rawCreds.accessToken.trim().replace(/^Bearer\s+/i, '').replace(/^Cloud-IDE-JWT\s+/i, '').trim();
+            rawCreds.accessToken = cleanTok;
+            if ((channelId === 'qoder-cn' || channelId === 'qoder-intl') && /^pt-/i.test(cleanTok)) {
+                rawCreds.personalToken = cleanTok;
+                rawCreds.authKind = 'pat';
+            }
+            else if (cleanTok.split('.').length >= 2) {
+                try {
+                    const p = JSON.parse(Buffer.from(cleanTok.split('.')[1], 'base64url').toString('utf-8'));
+                    if (!rawCreds.uid && !rawCreds.userId) {
+                        const uid = String(p.user_id ?? p.uid ?? p.userId ?? p.sub ?? '').trim();
+                        if (uid) {
+                            if (channelId === 'workbuddy-cn' || channelId === 'workbuddy-intl' || channelId === 'trae')
+                                rawCreds.uid = uid;
+                            else
+                                rawCreds.userId = uid;
+                        }
+                    }
+                    if (!rawCreds.deviceId && p.device_id && (channelId === 'autoclaw-cn' || channelId === 'autoclaw-intl')) {
+                        rawCreds.deviceId = String(p.device_id).trim();
+                    }
+                    if (!rawCreds.expiresAt && Number(p.exp) > 0) {
+                        const exp = Number(p.exp);
+                        rawCreds.expiresAt = exp > 1e12 ? Math.trunc(exp) : Math.trunc(exp * 1000);
+                    }
+                }
+                catch {
+                    // ignore non-JWT access token
+                }
+            }
+        }
+        if (typeof rawCreds.refreshToken === 'string' && rawCreds.refreshToken.trim()) {
+            rawCreds.refreshToken = rawCreds.refreshToken.trim().replace(/^Bearer\s+/i, '').trim();
+        }
         const created = deps.accountRepo.create(channelId, {
             name: cleanName,
             enabled: body.enabled !== false,
@@ -1343,7 +1383,7 @@ export function registerAdminChannelRoutes(app, deps) {
             priority: typeof parsedPrio === 'number' ? parsedPrio : 100,
             remainCredits: typeof parsedRemain === 'number' ? parsedRemain : null,
             nearestExpiryAt: typeof parsedExpiry === 'number' ? parsedExpiry : null,
-            credentials: (body.credentials && typeof body.credentials === 'object' ? body.credentials : {}),
+            credentials: rawCreds,
             fingerprint: body.fingerprint && typeof body.fingerprint === 'object' ? body.fingerprint : {},
         });
         // Ensure persistent hardware fingerprint right on creation
@@ -1595,7 +1635,10 @@ export function registerAdminChannelRoutes(app, deps) {
             };
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '发起远程登录失败' });
+            return reply.code(400).send({
+                error: err?.message || '发起远程登录失败',
+                ...(err?.captchaFailed ? { captchaFailed: true } : {}),
+            });
         }
     });
     app.post('/api/channels/autoclaw-cn/login/sms/send', async (req, reply) => {
@@ -1605,12 +1648,16 @@ export function registerAdminChannelRoutes(app, deps) {
                 proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
                 proxyId: body.proxyId ? String(body.proxyId) : null,
                 phone: String(body.phone || ''),
+                captchaVerifyParam: body.captchaVerifyParam ? String(body.captchaVerifyParam) : undefined,
                 accountName: body.accountName ? String(body.accountName) : undefined,
             });
             return res;
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '发送短信验证码失败' });
+            return reply.code(400).send({
+                error: err?.message || '发送短信验证码失败',
+                ...(err?.captchaFailed ? { captchaFailed: true } : {}),
+            });
         }
     });
     app.post('/api/channels/autoclaw-cn/login/sms/verify', async (req, reply) => {
@@ -2249,11 +2296,14 @@ export function registerAdminChannelRoutes(app, deps) {
                 res = await pod.executeActivity(activityId, account, params);
             }
             if (res.quotaUpdate) {
+                const nowQuo = Date.now();
                 const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : account.remainCredits;
-                const nextDetail = mergeQuotaDetail(account.quotaDetail, res.quotaUpdate);
+                const cleanedPrevExp = account.nearestExpiryAt && account.nearestExpiryAt > nowQuo ? account.nearestExpiryAt : null;
+                const nextExpiry = res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : cleanedPrevExp;
+                const nextDetail = mergeQuotaDetail(account.quotaDetail, { ...res.quotaUpdate, nearestExpiryAt: nextExpiry });
                 deps.accountRepo.update(channelId, account.id, {
                     remainCredits: nextRemain,
-                    nearestExpiryAt: res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : account.nearestExpiryAt,
+                    nearestExpiryAt: nextExpiry,
                     quotaDetail: nextDetail,
                     lastError: res.success ? null : res.message,
                 });

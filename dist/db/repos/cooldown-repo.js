@@ -16,9 +16,10 @@ export class CooldownRepo {
     }
     hydrateFromDb() {
         const now = Date.now();
+        const staleFailCutoff = now - 6 * 3600_000;
         const rows = this.db
-            .prepare('SELECT * FROM account_model_cooldowns WHERE cooldown_until > ? OR (last_429_at IS NOT NULL AND last_429_at > ?)')
-            .all(now, now - SINK_429_WINDOW_MS);
+            .prepare('SELECT * FROM account_model_cooldowns WHERE cooldown_until > ? OR (last_429_at IS NOT NULL AND last_429_at > ?) OR (consecutive_failures > 0 AND cooldown_until > ?)')
+            .all(now, now - SINK_429_WINDOW_MS, staleFailCutoff);
         for (const r of rows) {
             const rec = {
                 accountId: String(r.account_id),
@@ -190,6 +191,36 @@ export class CooldownRepo {
         if (wk !== k) {
             resetOne(wk, '*');
         }
+    }
+    /**
+     * Clears ONLY wildcard ('*') and authentication-related cooldowns for an account,
+     * preserving per-model quota/rate-limit cooldowns (e.g. daily model quota exhausted) across token refreshes!
+     */
+    clearAuthCooldowns(accountId) {
+        let cleared = 0;
+        const isAuthReason = (reason) => {
+            const r = String(reason || '');
+            if (!r)
+                return false;
+            if (/免费额度|今日额度|当日额度|每日额度|额度已用完|额度用完|权益已用完|超出频率|重置|quota|rate.?limit|too many requests|\b810000\b|\b6004\b|\b1005\b|\b1302\b/i.test(r)) {
+                return false;
+            }
+            return /\b401\b|token|jwt|auth|登录|过期|失效|unauthorized|invalid_grant/i.test(r);
+        };
+        const modelsToClear = new Set(['*']);
+        for (const [k, rec] of this.cache.entries()) {
+            if (rec.accountId === accountId && (rec.model === '*' || isAuthReason(rec.reason))) {
+                modelsToClear.add(rec.model);
+                this.cache.delete(k);
+                this.halfOpenInFlight.delete(k);
+            }
+        }
+        const stmt = this.db.prepare('DELETE FROM account_model_cooldowns WHERE account_id = ? AND model = ?');
+        for (const m of modelsToClear) {
+            const res = stmt.run(accountId, m);
+            cleared += Number(res.changes || 0);
+        }
+        return cleared;
     }
     clearAccountCooldowns(accountId, model) {
         if (model && model.trim()) {

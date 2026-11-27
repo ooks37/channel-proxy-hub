@@ -37,6 +37,23 @@ function getFileSizeSafe(p) {
         return 0;
     }
 }
+function getHostAvailableMemBytes() {
+    if (os.platform() === 'linux') {
+        try {
+            const raw = fs.readFileSync('/proc/meminfo', 'utf-8');
+            const m = raw.match(/^MemAvailable:\s*(\d+)\s*kB/m);
+            if (m && m[1]) {
+                const bytes = Number(m[1]) * 1024;
+                if (Number.isFinite(bytes) && bytes > 0)
+                    return bytes;
+            }
+        }
+        catch {
+            // fallback to os.freemem()
+        }
+    }
+    return os.freemem();
+}
 function getDiskStatsSafe(targetDir) {
     try {
         if (typeof fs.statfsSync === 'function') {
@@ -201,6 +218,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             }
         }
     };
+    deps.scheduler?.setProxyProber?.(probeProxy);
     // ── 1. Unified Global Shared Proxy Pool (Managed Once, Referenced by All 8 Pods) ──
     app.get('/api/proxies', async () => {
         const proxies = deps.proxyRepo.listAll();
@@ -573,7 +591,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         const cpuPercent = sampleHostCpuPercent();
         const loadAvg = os.loadavg().map((v) => Math.round(v * 100) / 100);
         const memTotalBytes = os.totalmem();
-        const memFreeBytes = os.freemem();
+        const memFreeBytes = Math.min(memTotalBytes, getHostAvailableMemBytes());
         const memUsedBytes = Math.max(0, memTotalBytes - memFreeBytes);
         const memPercent = memTotalBytes > 0 ? Math.round((memUsedBytes / memTotalBytes) * 1000) / 10 : 0;
         const procMem = process.memoryUsage();

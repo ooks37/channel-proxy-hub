@@ -721,7 +721,7 @@ async function syncAllQuotas() {
       body: '{}',
       timeoutMs: 90000,
     });
-    emit('notify', `全站官方积分同步完成：成功 ${res.refreshed} / ${res.totalTargets} 个账号${res.totalFailed ? `（失败 ${res.failed} 个）` : ''}`);
+    emit('notify', `全站官方积分同步完成：成功 ${res.refreshed} / ${res.totalTargets} 个账号${(res.failed ?? res.totalFailed) ? `（失败 ${res.failed ?? res.totalFailed} 个）` : ''}`);
     await loadOverview();
     emit('refresh-sidebar');
   } catch (err) {

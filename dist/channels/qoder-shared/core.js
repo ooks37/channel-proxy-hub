@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 
 export const QODER_CLIENT_ID = 'ecaf4a7a-5e5b-4659-9a95-7a1570012a41';
 export const QODER_OAUTH_SOURCE_TYPE = 'QwenCode';
@@ -717,7 +718,11 @@ export function classifyQoderUpstreamError(status, body) {
     return 'fatal';
 }
 
-export function getQoderCooldownMs(status, body) {
+export function getQoderCooldownMs(status, body, headers) {
+    const parsed = parseUpstreamQuotaCooldownMs(status, body, headers);
+    if (parsed !== undefined) {
+        return parsed;
+    }
     const rec = body && typeof body === 'object' ? body : null;
     const rawCode = String(rec?.code ?? rec?.error?.code ?? '').trim();
     if (rawCode === '122') {

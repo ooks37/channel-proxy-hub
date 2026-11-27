@@ -500,6 +500,12 @@ export class StatsRepo {
             this.db.prepare('DELETE FROM account_credit_snapshots WHERE created_at < ?').run(snapCutoff);
             this.db.exec('PRAGMA optimize');
             this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+            const freePages = Number(this.db.prepare('PRAGMA freelist_count').get()?.freelist_count || 0);
+            const totalPages = Number(this.db.prepare('PRAGMA page_count').get()?.page_count || 0);
+            if (freePages > 1024 && totalPages > 0 && freePages / totalPages >= 0.25) {
+                this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+                this.db.exec('VACUUM');
+            }
         }
         catch {
             // ignore maintenance errors

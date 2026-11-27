@@ -1,4 +1,5 @@
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 export const MODELSCOPE_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 export const MODELSCOPE_SDK_UA = 'OpenAI/JS 4.77.0 ModelScope-SDK/1.23.0';
 const MODELSCOPE_IMAGE_GEN_IDS = new Set([
@@ -217,16 +218,19 @@ export function createModelScopeChannel(transport, region) {
         classifyUpstreamError(status, body) {
             if (status === 429 || status === 402)
                 return 'quota_limited';
-            if (status === 401 || status === 403)
+            if (status === 401)
                 return 'token_expired';
             const msg = typeof body === 'string' ? body.toLowerCase() : JSON.stringify(body ?? '').toLowerCase();
-            if (msg.includes('quota') || msg.includes('magicube') || msg.includes('insufficient') || msg.includes('balance') || msg.includes('rate limit') || msg.includes('limit exceeded') || msg.includes('余额不足') || msg.includes('额度不足') || msg.includes('魔粒不足')) {
+            if (msg.includes('quota') || msg.includes('magicube') || msg.includes('insufficient') || msg.includes('balance') || msg.includes('rate limit') || msg.includes('limit exceeded') || msg.includes('daily') || msg.includes('今日') || msg.includes('当日') || msg.includes('每日') || msg.includes('余额不足') || msg.includes('额度') || msg.includes('魔粒不足')) {
                 return 'quota_limited';
             }
+            if (status === 403)
+                return 'token_expired';
             if (status >= 500 || status === 408)
                 return 'transient';
             return 'fatal';
         },
+        getUpstreamCooldownMs: parseUpstreamQuotaCooldownMs,
         async executeActivity(activityId, account) {
             const token = String(account.credentials.accessToken || account.credentials.apiKey || '').trim();
             if (!token)

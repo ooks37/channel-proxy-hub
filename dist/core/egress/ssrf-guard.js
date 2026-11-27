@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import net from 'node:net';
 
 const CLOUD_METADATA_HOSTS = new Set([
@@ -198,4 +199,35 @@ export function isResolvedIpSafe(address, allowLocal = false) {
     if (allowLocal)
         return true;
     return !isPrivateOrReservedIp(address);
+}
+
+export async function assertSafeResolvedHost(rawHost, opts = {}) {
+    const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!host) {
+        throw new Error('安全拦截：目标缺少主机名');
+    }
+    if (isMetadataHost(host) && !process.env.VITEST) {
+        throw new Error(`安全拦截：禁止访问云元数据地址 (${host})`);
+    }
+    const allowLocal = opts.allowLocal ?? isAllowLocalUpstream();
+    if (allowLocal)
+        return;
+    if (isLocalHostname(host)) {
+        throw new Error(`安全拦截：禁止访问本机/内网域名 (${host})`);
+    }
+    if (net.isIP(host.split('%')[0])) {
+        if (!isResolvedIpSafe(host, false)) {
+            throw new Error(`安全拦截：禁止访问内网或保留 IP (${host})`);
+        }
+        return;
+    }
+    const records = await dns.promises.lookup(host, { all: true });
+    if (!Array.isArray(records) || records.length === 0) {
+        throw new Error(`DNS 解析失败: ${host}`);
+    }
+    for (const rec of records) {
+        if (!isResolvedIpSafe(rec.address, false)) {
+            throw new Error(`安全拦截：域名 ${host} 解析到内网或保留地址 (${rec.address})`);
+        }
+    }
 }

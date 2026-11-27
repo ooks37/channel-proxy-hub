@@ -2,6 +2,7 @@ import { applyZCodeEndpointMapping, buildZCodeCodingHeaders, buildZCodeStartPlan
 import { ZCodeActivityRunner } from '../zcode-shared/claims.js';
 import { zcodeCaptchaPool } from '../zcode-shared/captcha-pool.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 function formatOwnedPlanDetail(p) {
     const rawEnd = p.ends_at ?? p.endsAt;
     if (typeof rawEnd === 'number' && rawEnd > 0) {
@@ -173,17 +174,20 @@ export function createZCodeIntlChannel(transport) {
                 zcodeCaptchaPool.noteChallenge('intl');
                 return 'quota_limited';
             }
-            if (status === 429 || code === 1005 || code === 1302)
+            if (status === 429 || status === 402 || code === 1005 || code === 1302)
                 return 'quota_limited';
-            if (status === 401 || status === 403 || code === 1006)
+            if (status === 401 || code === 1006)
                 return 'token_expired';
             const msg = JSON.stringify(body ?? '').toLowerCase();
-            if (msg.includes('quota') || msg.includes('limit') || msg.includes('1302'))
+            if (msg.includes('quota') || msg.includes('limit') || msg.includes('1302') || msg.includes('额度') || msg.includes('余额'))
                 return 'quota_limited';
+            if (status === 403)
+                return 'token_expired';
             if (status >= 500 || status === 408)
                 return 'transient';
             return 'fatal';
         },
+        getUpstreamCooldownMs: parseUpstreamQuotaCooldownMs,
         async executeActivity(activityId, account, params = {}) {
             const appVersion = typeof params.appVersion === 'string' && params.appVersion.trim() ? params.appVersion.trim() : undefined;
             if (activityId === 'daily_claim') {

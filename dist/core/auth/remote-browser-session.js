@@ -112,6 +112,36 @@ function buildStealthInitScript(channelId, lang) {
           ? Promise.resolve({ state: Notification.permission })
           : origQuery(p);
     }
+    const recordCb = (u) => {
+      if (typeof u !== 'string') return;
+      const s = u.trim();
+      if (/^(office-raccoon|zcode|trae|cursor):\\/\\//i.test(s) || /^https?:\\/\\/(localhost|127\\.0\\.0\\.1)(:\\d+)?\\/(authorize|auth\\/callback)/i.test(s)) {
+        window.__cphCaughtCallbackUrl = s;
+      }
+    };
+    document.addEventListener('click', (ev) => {
+      try {
+        const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+        if (a && a.href) recordCb(a.href);
+      } catch {}
+    }, true);
+    const origOpen = window.open;
+    if (typeof origOpen === 'function') {
+      window.open = function(u, ...rest) {
+        recordCb(typeof u === 'string' ? u : String(u || ''));
+        return origOpen.call(this, u, ...rest);
+      };
+    }
+    if (window.location) {
+      const origAssign = window.location.assign?.bind(window.location);
+      if (origAssign) {
+        window.location.assign = (u) => { recordCb(String(u || '')); return origAssign(u); };
+      }
+      const origReplace = window.location.replace?.bind(window.location);
+      if (origReplace) {
+        window.location.replace = (u) => { recordCb(String(u || '')); return origReplace(u); };
+      }
+    }
   } catch {}
   ${workbuddySocialRestore}
 })();`;
@@ -327,7 +357,13 @@ export class RemoteBrowserSession {
             this.userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `cph-login-${crypto.randomBytes(4).toString('hex')}-`));
             this.debugPort = await getFreePort();
             // 3. On Linux, launch real headed Chromium under Xvfb so there is NO HeadlessChrome UA/fingerprint!
-            const env = { ...process.env, TZ: tz, LANG: region === 'intl' ? 'en_US.UTF-8' : 'zh_CN.UTF-8' };
+            const env = {
+                ...process.env,
+                TZ: tz,
+                LANG: 'C.UTF-8',
+                LC_ALL: 'C.UTF-8',
+                DBUS_SESSION_BUS_ADDRESS: '/dev/null',
+            };
             let useHeadlessFallback = true;
             if (process.platform === 'linux' && fs.existsSync('/usr/bin/Xvfb')) {
                 let displayNum = 110 + crypto.randomInt(0, 80);
@@ -355,7 +391,7 @@ export class RemoteBrowserSession {
             }
             const args = [
                 ...(useHeadlessFallback ? ['--headless=new'] : []),
-                ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+                ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-setuid-sandbox', '--password-store=basic', '--use-mock-keychain'] : []),
                 '--disable-gpu',
                 '--disable-dev-shm-usage',
                 '--no-first-run',
@@ -550,6 +586,20 @@ export class RemoteBrowserSession {
             for (const p of pages) {
                 if (p.url)
                     this.checkCallbackUrl(p.url);
+            }
+            if (!this.callbackFired && this.opts.callbackMatcher && this.cdp) {
+                try {
+                    const evalRes = await this.cdp.send('Runtime.evaluate', {
+                        expression: 'window.__cphCaughtCallbackUrl || window.location.href || ""',
+                        returnByValue: true,
+                    }, 1200);
+                    const caught = String(evalRes?.result?.value || '').trim();
+                    if (caught)
+                        this.checkCallbackUrl(caught);
+                }
+                catch {
+                    // ignore transient eval error during navigation
+                }
             }
             // If a popup page opened (e.g. OAuth popup), focus the newest one automatically; if active target closed, return to main
             const current = pages.find((p) => p.id === this.activeTargetId);

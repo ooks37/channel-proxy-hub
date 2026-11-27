@@ -135,18 +135,22 @@ function goQueryEscape(v) {
         .replace(/\*/g, '%2A');
 }
 function applyZCodeInterstitial(region, authorizeUrl) {
-    const zcodeOrigin = ZCODE_REGIONS[region].zcodeOrigin;
-    const interstitial = `${zcodeOrigin}/app/oauth/login?redirect=${encodeURIComponent('zcode://oauth/callback')}&app_version=${ZCODE_APP_VERSION}`;
-    const paramName = region === 'cn' ? 'redirect' : 'redirect_uri';
     try {
         const u = new URL(authorizeUrl);
-        u.searchParams.delete(paramName);
+        const existingRedirect = u.searchParams.get('redirect') || u.searchParams.get('redirect_uri') || '';
+        // Preserve upstream CLI callback URL (e.g. https://zcode.z.ai/api/v1/oauth/cli/callback/bigmodel or /zai)!
+        // Overwriting it with zcode://oauth/callback breaks OAuth redirect_uri validation & leaves /oauth/cli/poll pending forever.
+        if (existingRedirect && (/\/oauth\/cli\/callback\b/i.test(existingRedirect) || /^https?:\/\//i.test(existingRedirect))) {
+            return authorizeUrl;
+        }
+        const zcodeOrigin = ZCODE_REGIONS[region].zcodeOrigin;
+        const interstitial = `${zcodeOrigin}/app/oauth/login?redirect=${encodeURIComponent('zcode://oauth/callback')}&app_version=${ZCODE_APP_VERSION}`;
+        const paramName = region === 'cn' ? 'redirect' : 'redirect_uri';
         u.searchParams.set(paramName, interstitial);
         return u.toString();
     }
     catch {
-        const sep = authorizeUrl.includes('?') ? '&' : '?';
-        return `${authorizeUrl}${sep}${paramName}=${encodeURIComponent(interstitial)}`;
+        return authorizeUrl;
     }
 }
 function extractTraeHostFromGuidance(data) {
@@ -216,7 +220,62 @@ export class RemoteLoginManager {
     sessions = new Map();
     browserManager = new RemoteBrowserManager();
     onAccountCreated;
+    onAccountRefreshed;
     raccoonCaptchaCache = null;
+    upsertAccountByIdentity(channelId, createPayload) {
+        if (channelId !== 'custom-api') {
+            const creds = createPayload.credentials || {};
+            const incomingUid = String(creds.uid || creds.userId || '').trim();
+            const incomingPhone = String(creds.phone || '').trim();
+            if (incomingUid || incomingPhone) {
+                const existing = this.accountRepo.listByChannel(channelId).find((acc) => {
+                    const c = acc.credentials || {};
+                    const accUid = String(c.uid || c.userId || '').trim();
+                    const accPhone = String(c.phone || '').trim();
+                    if (incomingUid && accUid)
+                        return incomingUid === accUid;
+                    if (!incomingUid && incomingPhone && accPhone)
+                        return incomingPhone === accPhone;
+                    if (incomingUid && !accUid && incomingPhone && accPhone)
+                        return incomingPhone === accPhone;
+                    return false;
+                });
+                if (existing) {
+                    const mergedCreds = { ...existing.credentials };
+                    for (const [k, v] of Object.entries(creds)) {
+                        if (v !== undefined && v !== null && v !== '') {
+                            mergedCreds[k] = v;
+                        }
+                    }
+                    const mergedFp = createPayload.fingerprint
+                        ? { ...(existing.fingerprint || {}), ...createPayload.fingerprint }
+                        : existing.fingerprint;
+                    const isAutoName = (n) => !n ||
+                        n.startsWith(`${channelId}-`) ||
+                        n.startsWith('小浣熊-') ||
+                        n.startsWith('AutoClaw-');
+                    const nextName = isAutoName(existing.name) && createPayload.name
+                        ? createPayload.name
+                        : existing.name;
+                    const updated = this.accountRepo.update(channelId, existing.id, {
+                        name: nextName,
+                        enabled: true,
+                        proxyMode: createPayload.proxyMode ?? existing.proxyMode,
+                        proxyId: createPayload.proxyId !== undefined ? createPayload.proxyId : existing.proxyId,
+                        credentials: mergedCreds,
+                        ...(mergedFp ? { fingerprint: mergedFp } : {}),
+                        cooldownUntil: null,
+                        lastError: null,
+                    });
+                    if (updated) {
+                        this.onAccountRefreshed?.(channelId, updated.id);
+                        return updated;
+                    }
+                }
+            }
+        }
+        return this.accountRepo.create(channelId, createPayload);
+    }
     cleanupOrphanBrowserDirs(maxAgeMs = 15 * 60_000) {
         if (process.env.VITEST || process.env.NODE_ENV === 'test')
             return 0;
@@ -547,7 +606,7 @@ export class RemoteLoginManager {
         else {
             throw new Error(`渠道 ${input.channelId} 不支持手动令牌直录`);
         }
-        const account = this.accountRepo.create(input.channelId, {
+        const account = this.upsertAccountByIdentity(input.channelId, {
             name: derivedName,
             proxyMode: input.proxyMode,
             proxyId: input.proxyId,
@@ -652,6 +711,7 @@ export class RemoteLoginManager {
                 throw new Error(`ZCode ${cfg.label}发起远程登录失败 (HTTP ${initRes.status}): ${initRes.rawText.slice(0, 160)}`);
             }
             const authUrl = applyZCodeInterstitial(region, rawAuthUrl);
+            const effectivePollToken = String(data.poll_token || pollToken).trim() || pollToken;
             const pollSec = Math.max(1, Number(data.poll_interval_sec || 3));
             const session = {
                 loginId,
@@ -664,10 +724,10 @@ export class RemoteLoginManager {
                 authUrl,
                 state: flowId,
                 exitLabel,
-                hint: '请优先在云端同代理隔离浏览器中完成授权（已自动补齐云端中转页），服务器正通过所选代理轮询换取 coding_key + JWT…',
+                hint: '请优先在云端同代理隔离浏览器中完成授权（或在本地无痕同代理浏览器打开授权链接），服务器正通过所选代理轮询换取 coding_key + JWT…',
                 createdAt: now,
                 expiresAt,
-                _internal: { pollToken, flowId },
+                _internal: { pollToken: effectivePollToken, flowId },
             };
             this.sessions.set(loginId, session);
             this.startZCodePolling(session, region, pollSec * 1000, proxy);
@@ -806,7 +866,7 @@ export class RemoteLoginManager {
                     throw new Error(`小浣熊直登失败 (HTTP ${loginRes.status}, code=${bizCode}): ${loginRes.data?.details || loginRes.data?.msg || loginRes.data?.message || loginRes.rawText.slice(0, 160)}`);
                 }
                 const claims = decodeRaccoonJwtClaims(accessToken);
-                const account = this.accountRepo.create('raccoon', {
+                const account = this.upsertAccountByIdentity('raccoon', {
                     name: (input.accountName || '').trim() || claims.displayName || `小浣熊-${phone.slice(-4)}`,
                     proxyMode: input.proxyMode,
                     proxyId: input.proxyId,
@@ -1017,7 +1077,12 @@ export class RemoteLoginManager {
             const vendor = input.oauthVendor === 'google' ? 'google' : 'zai';
             const captchaParam = String(input.captchaVerifyParam || '').trim();
             if (!captchaParam) {
-                throw new Error('AutoClaw 国际版 OAuth 登录必须先完成阿里云滑块验证 (captchaVerifyParam)');
+                const capCfg = await this.getAutoClawOauthCaptchaConfig(input.proxyMode, input.proxyId).catch(() => null);
+                if (!capCfg || capCfg.enabled !== false) {
+                    const err = new Error('AutoClaw 国际版 OAuth 登录必须先完成阿里云滑块验证');
+                    err.captchaFailed = true;
+                    throw err;
+                }
             }
             const cfg = getAutoClawRegionConfig('intl');
             const deviceId = generateAutoClawDeviceId();
@@ -1030,14 +1095,18 @@ export class RemoteLoginManager {
                     source_id: 'autoclaw',
                     device_id: deviceId,
                     navigate_uri: navigateUri,
-                    ali_captcha_verify_param: captchaParam,
+                    ...(captchaParam ? { ali_captcha_verify_param: captchaParam } : {}),
                 },
                 timeoutMs: 15_000,
             });
             const code = Number(oauthRes.data?.code ?? (oauthRes.status >= 200 && oauthRes.status < 300 ? 0 : oauthRes.status));
             const oauthUrl = String(oauthRes.data?.data?.oauth_url || '').trim();
             if (oauthRes.status < 200 || oauthRes.status >= 300 || code !== 0 || !oauthUrl) {
-                throw new Error(`获取 AutoClaw 国际版授权链接失败: ${describeAutoClawUpstreamCode(code, String(oauthRes.data?.msg || oauthRes.data?.message || oauthRes.rawText.slice(0, 140)))}`);
+                const err = new Error(`获取 AutoClaw 国际版授权链接失败: ${describeAutoClawUpstreamCode(code, String(oauthRes.data?.msg || oauthRes.data?.message || oauthRes.rawText.slice(0, 140)))}`);
+                if (code === 630014 || code === 631002) {
+                    err.captchaFailed = true;
+                }
+                throw err;
             }
             let upstreamState = '';
             try {
@@ -1135,6 +1204,7 @@ export class RemoteLoginManager {
         const phone = normalizeAutoClawPhone(input.phone);
         const deviceId = generateAutoClawDeviceId();
         const cfg = getAutoClawRegionConfig('cn');
+        const captchaParam = String(input.captchaVerifyParam || '').trim();
         const res = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
             method: 'POST',
             url: `${cfg.userapiBaseUrl}/userapi/v1/agent-send-code`,
@@ -1143,12 +1213,17 @@ export class RemoteLoginManager {
                 phone,
                 source_id: 'autoclaw',
                 device_id: deviceId,
+                ...(captchaParam ? { ali_captcha_verify_param: captchaParam } : {}),
             },
             timeoutMs: 20_000,
         });
         const code = Number(res.data?.code ?? (res.status >= 200 && res.status < 300 ? 0 : res.status));
         if (res.status < 200 || res.status >= 300 || code !== 0 || res.data?.data?.result !== true) {
-            throw new Error(`发送短信验证码失败: ${describeAutoClawUpstreamCode(code, String(res.data?.msg || res.data?.message || res.rawText.slice(0, 140)))}`);
+            const err = new Error(`发送短信验证码失败: ${describeAutoClawUpstreamCode(code, String(res.data?.msg || res.data?.message || res.rawText.slice(0, 140)))}`);
+            if (code === 630014 || code === 631002) {
+                err.captchaFailed = true;
+            }
+            throw err;
         }
         const loginId = `login-autoclaw-cn-${crypto.randomBytes(6).toString('hex')}`;
         const now = Date.now();
@@ -1226,7 +1301,7 @@ export class RemoteLoginManager {
                 (session.accountName && !session.accountName.startsWith('AutoClaw-') ? session.accountName : '') ||
                 profile?.userName ||
                 maskPhoneShort(phone);
-            const account = this.accountRepo.create('autoclaw-cn', {
+            const account = this.upsertAccountByIdentity('autoclaw-cn', {
                 name: finalName,
                 proxyMode: session.proxyMode,
                 proxyId: session.proxyId,
@@ -1418,7 +1493,7 @@ export class RemoteLoginManager {
                 (session.accountName && !session.accountName.startsWith('小浣熊-') ? session.accountName : '') ||
                 claims.displayName ||
                 `小浣熊-${phone.slice(-4)}`;
-            const account = this.accountRepo.create('raccoon', {
+            const account = this.upsertAccountByIdentity('raccoon', {
                 name: finalName,
                 proxyMode: session.proxyMode,
                 proxyId: session.proxyId,
@@ -1719,7 +1794,7 @@ export class RemoteLoginManager {
             if (session.status !== 'pending') {
                 throw new Error('Trae 登录会话已结束，拒绝重复写入账号');
             }
-            const account = this.accountRepo.create('trae', {
+            const account = this.upsertAccountByIdentity('trae', {
                 name: session.accountName.startsWith('trae-') && screenName ? screenName : session.accountName,
                 proxyMode: session.proxyMode,
                 proxyId: session.proxyId,
@@ -1796,7 +1871,7 @@ export class RemoteLoginManager {
             if (session.status !== 'pending') {
                 throw new Error('小浣熊登录会话已结束，拒绝重复写入账号');
             }
-            const account = this.accountRepo.create('raccoon', {
+            const account = this.upsertAccountByIdentity('raccoon', {
                 name: session.accountName.startsWith('raccoon-') && claims.displayName ? claims.displayName : session.accountName,
                 proxyMode: session.proxyMode,
                 proxyId: session.proxyId,
@@ -1871,7 +1946,7 @@ export class RemoteLoginManager {
             if (session.status !== 'pending') {
                 throw new Error('AutoClaw 国际版登录会话已结束，拒绝重复写入账号');
             }
-            const account = this.accountRepo.create('autoclaw-intl', {
+            const account = this.upsertAccountByIdentity('autoclaw-intl', {
                 name: session.accountName.startsWith('autoclaw-intl-') && displayName
                     ? displayName
                     : session.accountName,
@@ -2009,7 +2084,7 @@ export class RemoteLoginManager {
                 if (session.status !== 'pending')
                     return;
                 session.status = 'completed';
-                const account = this.accountRepo.create(session.channelId, {
+                const account = this.upsertAccountByIdentity(session.channelId, {
                     name: session.accountName.startsWith(session.channelId) && nickname ? nickname : session.accountName,
                     proxyMode: session.proxyMode,
                     proxyId: session.proxyId,
@@ -2138,9 +2213,37 @@ export class RemoteLoginManager {
                 }
                 if (session.status !== 'pending')
                     return;
+                let effectiveZCodePlan = apiKey ? 'coding-plan' : 'start-plan';
+                if (apiKey && jwt) {
+                    try {
+                        const monRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                            method: 'GET',
+                            url: `${cfg.monitorBase}/api/monitor/usage/quota/limit`,
+                            headers: {
+                                Accept: 'application/json',
+                                'User-Agent': `ZCode/${ZCODE_APP_VERSION}`,
+                                'HTTP-Referer': 'https://zcode.z.ai',
+                                Authorization: `Bearer ${apiKey}`,
+                            },
+                            timeoutMs: 6_000,
+                        });
+                        const hasPaidLimits = monRes.status >= 200 &&
+                            monRes.status < 300 &&
+                            monRes.data?.success !== false &&
+                            Array.isArray(monRes.data?.data?.limits) &&
+                            monRes.data.data.limits.length > 0;
+                        if (!hasPaidLimits) {
+                            effectiveZCodePlan = 'start-plan';
+                        }
+                    }
+                    catch {
+                        // keep coding-plan default if probe timed out
+                    }
+                }
                 const userId = String(d.user?.user_id || d.user?.id || decodeJwtUserId(jwt) || '').trim();
-                const account = this.accountRepo.create(session.channelId, {
-                    name: session.accountName,
+                const displayName = String(d.user?.nickname || d.user?.name || d.user?.email || '').trim();
+                const account = this.upsertAccountByIdentity(session.channelId, {
+                    name: session.accountName.startsWith(session.channelId) && displayName ? displayName : session.accountName,
                     proxyMode: session.proxyMode,
                     proxyId: session.proxyId,
                     maxConcurrency: 3,
@@ -2149,7 +2252,7 @@ export class RemoteLoginManager {
                         jwt,
                         userId,
                         oauthAccessToken,
-                        zcodePlan: apiKey ? 'coding-plan' : 'start-plan',
+                        zcodePlan: effectiveZCodePlan,
                     },
                     fingerprint: {
                         deviceMid: crypto.randomUUID(),
@@ -2207,7 +2310,7 @@ export class RemoteLoginManager {
         const profileName = String(profile?.nickName || profile?.name || claims.userName || email || '').trim();
         const customName = (input.accountName || '').trim();
         const accountName = customName || profileName || defaultName;
-        const account = this.accountRepo.create(input.channelId, {
+        const account = this.upsertAccountByIdentity(input.channelId, {
             name: accountName,
             proxyMode: input.proxyMode,
             proxyId: input.proxyId,
@@ -2326,7 +2429,7 @@ export class RemoteLoginManager {
                 const userName = String(profile?.nickName || profile?.name || d.user_name || d.userName || claims.userName || '').trim();
                 const email = String(profile?.email || claims.email || '').trim();
                 const displayName = userName || email || (userId ? `${cfg.shortName}-${userId.slice(-6)}` : '');
-                const account = this.accountRepo.create(session.channelId, {
+                const account = this.upsertAccountByIdentity(session.channelId, {
                     name: session.accountName.startsWith(session.channelId) && displayName ? displayName : session.accountName,
                     proxyMode: session.proxyMode,
                     proxyId: session.proxyId,

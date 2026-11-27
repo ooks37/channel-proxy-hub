@@ -1,4 +1,4 @@
-import { assertSafeOutboundUrl } from '../egress/ssrf-guard.js';
+import { assertSafeOutboundUrl, assertSafeResolvedHost, isAllowLocalUpstream } from '../egress/ssrf-guard.js';
 
 function detectWebhookType(urlStr, explicitType) {
     const t = String(explicitType || 'auto').trim().toLowerCase();
@@ -82,9 +82,11 @@ export class WebhookNotifier {
                 this.lastSentAt.clear();
         }
         let parsed;
+        const allowLocalWebhook = process.env.ALLOW_LOCAL_WEBHOOK === 'true' || isAllowLocalUpstream();
         try {
             parsed = new URL(urlStr);
-            assertSafeOutboundUrl(parsed, { allowLocal: process.env.ALLOW_LOCAL_WEBHOOK === 'true' });
+            assertSafeOutboundUrl(parsed, { allowLocal: allowLocalWebhook });
+            await assertSafeResolvedHost(parsed.hostname, { allowLocal: allowLocalWebhook });
         }
         catch (err) {
             return { sent: false, error: err?.message || 'Webhook URL 非法或不安全' };
@@ -97,6 +99,7 @@ export class WebhookNotifier {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'User-Agent': 'ZYAPI-Alert/1.0' },
                 body: JSON.stringify(payload),
+                redirect: 'error',
                 signal: AbortSignal.timeout(8000),
             });
             if (!res.ok) {

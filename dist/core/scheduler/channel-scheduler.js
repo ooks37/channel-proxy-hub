@@ -138,6 +138,8 @@ export class ChannelScheduler {
     runningActivities = new Set();
     proactiveRefreshJob = null;
     logRetentionJob = null;
+    proxyProbeJob = null;
+    proxyProber = null;
     proactiveRefreshRunning = false;
     stopped = false;
     constructor(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier) {
@@ -151,6 +153,9 @@ export class ChannelScheduler {
         this.cooldownRepo = cooldownRepo;
         this.notifier = notifier;
     }
+    setProxyProber(fn) {
+        this.proxyProber = typeof fn === 'function' ? fn : null;
+    }
     startAll() {
         this.stopped = false;
         for (const channelId of CHANNEL_IDS) {
@@ -158,6 +163,37 @@ export class ChannelScheduler {
         }
         this.startProactiveRefreshKeepalive();
         this.startLogRetentionCleanup();
+        this.startProxyHealthMonitor();
+    }
+    startProxyHealthMonitor() {
+        if (this.proxyProbeJob) {
+            this.proxyProbeJob.stop();
+            this.proxyProbeJob = null;
+        }
+        const runProbePass = async (onlyUntested = false) => {
+            if (this.stopped || !this.proxyProber || !this.proxyRepo)
+                return;
+            const list = this.proxyRepo.listAll().filter((p) => !onlyUntested || p.probeOk == null);
+            for (const p of list) {
+                if (this.stopped)
+                    break;
+                try {
+                    await this.proxyProber(p.id);
+                }
+                catch {
+                    // probeProxy already records failure & alerts
+                }
+            }
+        };
+        this.proxyProbeJob = cron.schedule('15 */6 * * *', () => {
+            void runProbePass(false);
+        }, { timezone: 'Asia/Shanghai' });
+        if (!isTestEnv()) {
+            const bootTimer = setTimeout(() => {
+                void runProbePass(true);
+            }, 8_000);
+            bootTimer.unref?.();
+        }
     }
     /** Daily automatic log retention cleanup at 03:30 Asia/Shanghai */
     startLogRetentionCleanup() {
@@ -404,7 +440,7 @@ export class ChannelScheduler {
                     cooldownUntil: null,
                     lastError: null,
                 }) || { ...fresh, credentials: r.credentials };
-                this.cooldownRepo?.clearAccountCooldowns(acc.id);
+                (this.cooldownRepo?.clearAuthCooldowns ?? this.cooldownRepo?.clearAccountCooldowns)?.call(this.cooldownRepo, acc.id);
                 return { account: updated, credentials: updated.credentials, alreadyRotated: false };
             }
             return null;
@@ -564,11 +600,14 @@ export class ChannelScheduler {
                         res = await pod.executeActivity(activityId, acc, params);
                     }
                     if (res.quotaUpdate) {
+                        const nowQuo = Date.now();
                         const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : acc.remainCredits;
-                        const nextDetail = mergeQuotaDetail(acc.quotaDetail, res.quotaUpdate);
+                        const cleanedPrevExp = acc.nearestExpiryAt && acc.nearestExpiryAt > nowQuo ? acc.nearestExpiryAt : null;
+                        const nextExpiry = res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : cleanedPrevExp;
+                        const nextDetail = mergeQuotaDetail(acc.quotaDetail, { ...res.quotaUpdate, nearestExpiryAt: nextExpiry });
                         this.accountRepo.update(channelId, acc.id, {
                             remainCredits: nextRemain,
-                            nearestExpiryAt: res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : acc.nearestExpiryAt,
+                            nearestExpiryAt: nextExpiry,
                             quotaDetail: nextDetail,
                             lastError: res.success ? null : res.message,
                         });
@@ -688,6 +727,10 @@ export class ChannelScheduler {
         if (this.logRetentionJob) {
             this.logRetentionJob.stop();
             this.logRetentionJob = null;
+        }
+        if (this.proxyProbeJob) {
+            this.proxyProbeJob.stop();
+            this.proxyProbeJob = null;
         }
         for (const job of this.jobs.values()) {
             job.stop();

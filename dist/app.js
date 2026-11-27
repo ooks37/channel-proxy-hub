@@ -124,6 +124,7 @@ export async function buildApp(options = {}) {
         findRoute: (model) => routerRepo.findByModelOrAlias(model),
         listChannelAccounts: (cid) => accountRepo.listByChannel(cid),
         getChannelConfig: (cid) => configRepo.getOrCreate(cid),
+        resolveCanonicalModel: (cid, model) => modelRepo.findAnyByModelOrAlias(cid, model)?.upstreamId || model,
         onCooldownAccount: (cid, accountId, cooldownUntil) => {
             accountRepo.update(cid, accountId, { cooldownUntil });
         },
@@ -135,6 +136,9 @@ export async function buildApp(options = {}) {
     const notifier = new WebhookNotifier({ getSettings: () => globalSettingsRepo.get() });
     const scheduler = new ChannelScheduler(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier);
     const loginManager = new RemoteLoginManager(transport, accountRepo, proxyRepo);
+    loginManager.onAccountRefreshed = (_cid, accountId) => {
+        cooldownRepo.clearAuthCooldowns(accountId);
+    };
     const app = Fastify({
         logger: false,
         trustProxy: ['127.0.0.1', '::1', '::ffff:127.0.0.1'],
@@ -194,7 +198,7 @@ export async function buildApp(options = {}) {
             reply.header('Pragma', 'no-cache');
         }
         else if (!pathname.startsWith('/v1/') && !/^\/[^/]+\/v1(?:\/|$)/.test(pathname)) {
-            reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
+            reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-eval' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; style-src 'self' 'unsafe-inline' https://*.alicdn.com; img-src 'self' data: blob: https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.mmstat.com; font-src 'self' data: https://*.alicdn.com; connect-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.mmstat.com; frame-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
         }
         return payload;
     });
@@ -311,7 +315,7 @@ export async function buildApp(options = {}) {
             cacheControl: false,
             setHeaders: (res, filePath) => {
                 if (filePath.includes('/assets/')) {
-                    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                    res.setHeader('Cache-Control', 'public, max-age=3600, must-revalidate');
                 }
                 else if (filePath.endsWith('index.html')) {
                     res.setHeader('Cache-Control', 'no-cache');

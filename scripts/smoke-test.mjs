@@ -1083,3 +1083,218 @@ test('All channel classifiers treat 5xx/408 as transient, /v1/models hides unusa
         await app.close();
     }
 });
+
+test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-row failover stats & login fixes', async () => {
+    const { parseUpstreamQuotaCooldownMs, msUntilBeijingMidnight } = await import('../dist/core/router/quota-cooldown.js');
+    const { normalizeAutoClawBody } = await import('../dist/channels/autoclaw-shared/core.js');
+
+    // 1. Exact reset timestamp & daily free model quota cooldown calculation
+    const fakeNow = Date.parse('2026-11-27T10:00:00+08:00');
+    const wbResetMs = parseUpstreamQuotaCooldownMs(
+        429,
+        { code: 6004, message: '您的使用量已超出频率限制，将在 2026-11-27 18:41:20 UTC+8 重置，您也可以切换其他模型继续使用。' },
+        undefined,
+        fakeNow
+    );
+    assert.equal(wbResetMs, (8 * 3600 + 41 * 60 + 20) * 1000 + 3000);
+
+    const acDailyMs = parseUpstreamQuotaCooldownMs(
+        403,
+        { code: 810000, message: 'GLM-5.3 免费额度已用完,开通连续包月会员继续使用' },
+        undefined,
+        fakeNow
+    );
+    assert.equal(acDailyMs, msUntilBeijingMidnight(fakeNow, 10 * 60_000));
+    assert.ok(acDailyMs > 13 * 3600_000, 'daily model quota should cool down until Beijing midnight');
+
+    // AutoClaw reasoning_effort normalization prevents upstream 500 on max/xhigh
+    const normBody = normalizeAutoClawBody({ model: 'glm-5.3', messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'max' }, 'glm-5.3');
+    assert.equal(normBody.reasoning_effort, 'high');
+
+    // 2. E2E failover: AutoClaw 403 (810000) -> cools ONLY glm-5.3 on acc1, fails over to acc2, logs ONLY 1 request row,
+    //    preserves glm-5.3 cooldown across token refresh, keeps glm-5.3-flash on acc1 usable, and enforces AccountLimiter per-model rule!
+    let upstreamCalls = [];
+    const mockTransport = {
+        agentFactory: { evictAll() {}, evictAccount() {} },
+        async requestStream(account, opts) {
+            upstreamCalls.push({ accName: account.name, url: opts.url, model: opts.body?.model, xModel: opts.headers?.['X-Request-Model'] });
+            if (account.name === 'ac-quota-empty' && opts.headers?.['X-Request-Model'] === 'zaicoding_glm-5.3') {
+                return {
+                    status: 403,
+                    headers: {},
+                    rawErrorText: JSON.stringify({ code: 810000, message: 'GLM-5.3 免费额度已用完,开通连续包月会员继续使用' }),
+                    stream: (async function* () {})(),
+                };
+            }
+            return {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+                stream: (async function* () {
+                    yield `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', content: `ok-from-${account.name}` }, finish_reason: null }] })}\n\n`;
+                    yield `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 4 } })}\n\n`;
+                    yield 'data: [DONE]\n\n';
+                })(),
+            };
+        },
+        async requestJson(account, opts) {
+            if (opts.url.includes('/chat/completions')) {
+                if (account.name === 'ac-quota-empty' && opts.headers?.['X-Request-Model'] === 'zaicoding_glm-5.3') {
+                    const raw = JSON.stringify({ code: 810000, message: 'GLM-5.3 免费额度已用完,开通连续包月会员继续使用' });
+                    return { status: 403, headers: {}, data: JSON.parse(raw), rawText: raw };
+                }
+                const okPayload = {
+                    id: 'c1',
+                    object: 'chat.completion',
+                    choices: [{ index: 0, message: { role: 'assistant', content: `ok-from-${account.name}` }, finish_reason: 'stop' }],
+                    usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+                };
+                return { status: 200, headers: {}, data: okPayload, rawText: JSON.stringify(okPayload) };
+            }
+            if (opts.url.includes('/userapi/v1/refresh')) {
+                return { status: 200, headers: {}, data: { code: 0, data: { access_token: 'new-jwt-tok', refresh_token: 'new-ref-tok' } }, rawText: '{}' };
+            }
+            if (opts.url.includes('/oauth/cli/init')) {
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        code: 0,
+                        data: {
+                            flow_id: 'flow-test-1',
+                            poll_token: 'srv-poll-tok',
+                            authorize_url: 'https://open.bigmodel.cn/oauth/authorize?client_id=zcode&redirect=https%3A%2F%2Fzcode.z.ai%2Fapi%2Fv1%2Foauth%2Fcli%2Fcallback%2Fbigmodel',
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            return { status: 200, headers: {}, data: { code: 0, data: {} }, rawText: '{}' };
+        },
+        async requestWithExplicitProxy(_mode, _proxy, opts) {
+            return this.requestJson({ name: 'explicit' }, opts);
+        },
+    };
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
+    try {
+        // CSP must allow Aliyun Captcha domains
+        const htmlRes = await app.inject({ method: 'GET', url: '/' });
+        const csp = String(htmlRes.headers['content-security-policy'] || '');
+        assert.match(csp, /https:\/\/\*\.alicdn\.com/, 'CSP must allow Aliyun Captcha SDK');
+
+        const a1 = (await app.inject({
+            method: 'POST',
+            url: '/api/channels/autoclaw-cn/accounts',
+            payload: { name: 'ac-quota-empty', enabled: true, priority: 1, credentials: { accessToken: 'tok1', refreshToken: 'ref1', userId: 'u-same-1' } },
+        })).json().account;
+        const a2 = (await app.inject({
+            method: 'POST',
+            url: '/api/channels/autoclaw-cn/accounts',
+            payload: { name: 'ac-healthy', enabled: true, priority: 2, credentials: { accessToken: 'tok2', refreshToken: 'ref2', userId: 'u-2' } },
+        })).json().account;
+
+        await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3',
+                enabled: true,
+                strategy: 'channel-then-expiry',
+                targets: [{ channelId: 'autoclaw-cn', upstreamModel: 'zaicoding_glm-5.3', priority: 1, enabled: true }],
+            },
+        });
+        await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3-flash',
+                enabled: true,
+                strategy: 'channel-then-expiry',
+                targets: [{ channelId: 'autoclaw-cn', upstreamModel: 'zai_glm-5.3-flash', priority: 1, enabled: true }],
+            },
+        });
+
+        // Request 1 to glm-5.3: hits ac-quota-empty (403 810000) -> fails over to ac-healthy (200)
+        const chat1 = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            headers: { 'anthropic-beta': 'prompt-caching-2024-07-31' },
+            payload: { model: 'glm-5.3', stream: false, messages: [{ role: 'user', content: 'ping' }] },
+        });
+        assert.equal(chat1.statusCode, 200);
+        assert.equal(chat1.json().choices[0].message.content, 'ok-from-ac-healthy');
+        assert.equal(chat1.headers['x-cph-attempts'], '2');
+
+        // Verify ONLY 1 log row was recorded (no double-counting intermediate 403 retry!) and prompt-caching header was NOT corrupted by pt- redactor
+        const ov1 = (await app.inject({ method: 'GET', url: '/api/global/overview?period=today' })).json();
+        assert.equal(ov1.recentLogsTotal, 1, 'failover request must produce exactly 1 log row');
+        assert.equal(ov1.recentLogs[0].attempts_count, 2);
+        assert.equal(ov1.scopedOverview.requests, 1);
+        assert.equal(ov1.scopedOverview.errorRequests, 0);
+        const logDetail = (await app.inject({ method: 'GET', url: `/api/logs/${ov1.recentLogs[0].id}` })).json().log;
+        assert.match(String(logDetail.debug_req_json || ''), /prompt-caching-2024-07-31/, 'pt- redactor must not corrupt prompt-caching');
+
+        // Refreshing JWT on a1 must NOT wipe its per-model daily quota cooldown on zaicoding_glm-5.3!
+        const refRes = await app.inject({ method: 'POST', url: `/api/channels/autoclaw-cn/accounts/${a1.id}/refresh-token`, payload: {} });
+        assert.equal(refRes.statusCode, 200);
+        const ovAfterRef = (await app.inject({ method: 'GET', url: '/api/global/overview' })).json();
+        const activeCd = ovAfterRef.activeCooldowns.find((c) => c.accountId === a1.id && c.model === 'zaicoding_glm-5.3');
+        assert.ok(activeCd && activeCd.remainingSec > 3600, 'per-model daily quota cooldown must survive token refresh');
+
+        // Meanwhile, glm-5.3-flash on a1 (higher priority=1) MUST still be 100% usable!
+        const flashChat = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            payload: { model: 'glm-5.3-flash', stream: false, messages: [{ role: 'user', content: 'flash' }] },
+        });
+        assert.equal(flashChat.statusCode, 200);
+        assert.equal(flashChat.json().choices[0].message.content, 'ok-from-ac-quota-empty', 'other models on same account remain unblocked');
+
+        // Per-model AccountLimiter rule: limit glm-5.3 on a2 to maxDailyRequests=1 -> next glm-5.3 is rate-limited (429), while glm-5.3-flash on a2 still works!
+        const limSave = await app.inject({
+            method: 'PUT',
+            url: '/api/settings/account-limiters',
+            payload: {
+                rules: [{
+                    name: 'GLM-5.3 日请求限额',
+                    enabled: true,
+                    scope: 'account',
+                    channelId: 'autoclaw-cn',
+                    accountId: a2.id,
+                    model: 'glm-5.3',
+                    maxDailyRequests: 1,
+                    action: 'auto-disable',
+                }],
+            },
+        });
+        assert.equal(limSave.statusCode, 200);
+        assert.equal(limSave.json().rules[0].model, 'glm-5.3');
+        assert.equal(limSave.json().rules[0].action, 'auto-skip', 'model-scoped limiter rule forces auto-skip instead of disabling whole account');
+
+        const blockedGlm = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            payload: { model: 'glm-5.3', stream: false, messages: [{ role: 'user', content: 'ping2' }] },
+        });
+        assert.equal(blockedGlm.statusCode, 429, 'glm-5.3 should be rate-limited once both accounts hit per-model daily quota');
+
+        // ZCode CLI login preserves official callback URL & Account re-login deduplicates by userId
+        const zcLogin = await app.inject({
+            method: 'POST',
+            url: '/api/channels/zcode-cn/login/start',
+            payload: { mode: 'poll', proxyMode: 'direct' },
+        });
+        assert.equal(zcLogin.statusCode, 200);
+        assert.match(zcLogin.json().authUrl, /%2Foauth%2Fcli%2Fcallback%2Fbigmodel/, 'ZCode login must preserve upstream cli callback URL');
+
+        const reloginRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/autoclaw-cn/login/start',
+            payload: { mode: 'token', proxyMode: 'direct', accessToken: `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ user_id: 'u-same-1' })).toString('base64url')}.sig` },
+        });
+        assert.equal(reloginRes.statusCode, 200);
+        assert.equal(reloginRes.json().account.id, a1.id, 're-logging in existing userId must update existing account instead of creating duplicate');
+    } finally {
+        await app.close();
+    }
+});

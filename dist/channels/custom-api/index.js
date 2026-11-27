@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 
 const multiKeyCursors = new Map();
 const multiKeyCooldowns = new Map();
@@ -943,13 +944,19 @@ export function createCustomApiChannel(transport) {
             };
         },
         classifyUpstreamError(status, body) {
-            if (status === 401 || status === 403)
+            if (status === 401)
                 return 'token_expired';
             if (status === 429 || status === 402)
                 return 'quota_limited';
+            const txt = JSON.stringify(body || '').toLowerCase();
+            if (status === 403) {
+                if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('额度') || txt.includes('credit')) {
+                    return 'quota_limited';
+                }
+                return 'token_expired';
+            }
             if (status === 400 || status === 404 || status === 413 || status === 422) {
-                const txt = JSON.stringify(body || '').toLowerCase();
-                if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('credit')) {
+                if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('额度') || txt.includes('credit')) {
                     return 'quota_limited';
                 }
                 return 'fatal';
@@ -958,6 +965,7 @@ export function createCustomApiChannel(transport) {
                 return 'transient';
             return 'fatal';
         },
+        getUpstreamCooldownMs: parseUpstreamQuotaCooldownMs,
         async executeActivity(activityId, account) {
             if (activityId !== 'probe_balance') {
                 return { success: false, message: `自定义 API 专区不支持动作: ${activityId}` };

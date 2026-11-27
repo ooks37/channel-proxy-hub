@@ -1,4 +1,4 @@
-import { assertSafeOutboundUrl, assertSafeProxyHost } from './ssrf-guard.js';
+import { assertSafeOutboundUrl, assertSafeProxyHost, isAllowLocalProxy } from './ssrf-guard.js';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -7,12 +7,13 @@ export function tcpPingHost(host, port, timeoutMs = 3500) {
     const t0 = Date.now();
     return new Promise((resolve) => {
         let settled = false;
+        let sock = null;
         const done = (res) => {
             if (settled)
                 return;
             settled = true;
             try {
-                sock.destroy();
+                sock?.destroy();
             }
             catch {
                 // ignore
@@ -28,7 +29,9 @@ export function tcpPingHost(host, port, timeoutMs = 3500) {
             return;
         }
         const ipVer = net.isIP(cleanHost);
-        const sock = net.connect(ipVer ? { host: cleanHost, port, family: ipVer } : { host: cleanHost, port });
+        sock = net.connect(ipVer
+            ? { host: cleanHost, port, family: ipVer }
+            : { host: cleanHost, port, lookup: createSafeDnsLookup(isAllowLocalProxy()) });
         sock.setNoDelay(true);
         const timer = setTimeout(() => done({ ok: false, latencyMs: Date.now() - t0, error: `TCP 连接超时 (${timeoutMs}ms)` }), timeoutMs);
         sock.once('connect', () => {
