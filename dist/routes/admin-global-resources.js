@@ -8,6 +8,7 @@ import { buildAgentForProxyUrl } from '../core/egress/proxy-agent-factory.js';
 import { tcpPingHost } from '../core/egress/account-transport.js';
 import { importLegacyAccountsAutoDispatch } from '../core/importer/legacy-importer.js';
 import { clearCustomApiKeyCooldowns } from '../channels/custom-api/index.js';
+import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 let _prevCpuSnapshot = null;
 function sampleHostCpuPercent() {
     const cpus = os.cpus() || [];
@@ -510,6 +511,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 autoClaimEnabled: config.autoClaimEnabled,
                 claimCron: config.claimCron,
                 supportsAutoRefresh: Boolean(pod.refreshCredentials),
+                renewableAccountCount: accounts.filter((a) => evaluateAccountRenewal(a).renewable).length,
                 hasCheckinActivity,
                 hasClaimSuite,
                 todayCheckinOk: todayAct.checkinOk,
@@ -639,6 +641,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             keysEnabled: allKeysList.filter((k) => k.enabled !== false).length,
             totalAccounts: channels.reduce((s, c) => s + Number(c.accountCount || 0), 0),
             enabledAccounts: channels.reduce((s, c) => s + Number(c.enabledAccountCount || 0), 0),
+            renewableAccounts: channels.reduce((s, c) => s + Number(c.renewableAccountCount || 0), 0),
             requireApiKey: Boolean(gSettings?.requireApiKey),
             effectiveRequireApiKey: Boolean((process.env.GLOBAL_GATEWAY_KEY || '').trim() ||
                 gSettings?.requireApiKey ||
@@ -660,7 +663,13 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             monthly12m: report.monthly12m,
             byApiKey: report.byApiKey,
             byModel: report.byModel,
-            byAccount: report.byAccount,
+            byAccount: (report.byAccount || []).map((row) => {
+                const rawAcc = accountLookup.get(row.accountId);
+                return {
+                    ...row,
+                    renewal: rawAcc ? evaluateAccountRenewal(rawAcc) : evaluateAccountRenewal({ channelId: row.channelId, credentials: {} }),
+                };
+            }),
             failoverSummary: report.failoverSummary,
             totalProxies,
             channels,

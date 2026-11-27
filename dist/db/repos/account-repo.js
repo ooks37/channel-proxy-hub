@@ -43,6 +43,225 @@ function mapRow(row) {
         updatedAt: Number(row.updated_at),
     };
 }
+function decodeJwtExpMsSafe(token) {
+    const s = String(token || '').trim().replace(/^Bearer\s+/i, '').replace(/^Cloud-IDE-JWT\s+/i, '').trim();
+    const parts = s.split('.');
+    if (parts.length < 2)
+        return null;
+    try {
+        const p = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8'));
+        const exp = Number(p?.exp ?? 0);
+        if (Number.isFinite(exp) && exp > 0) {
+            return exp < 1e11 ? Math.trunc(exp * 1000) : Math.trunc(exp);
+        }
+    }
+    catch {
+        // ignore
+    }
+    return null;
+}
+function parseCredTimestampMs(raw) {
+    if (raw === undefined || raw === null || raw === '')
+        return null;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        return raw < 1e11 ? Math.trunc(raw * 1000) : Math.trunc(raw);
+    }
+    const s = String(raw).trim();
+    if (!s)
+        return null;
+    if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        if (Number.isFinite(n) && n > 0)
+            return n < 1e11 ? Math.trunc(n * 1000) : Math.trunc(n);
+        return null;
+    }
+    const parsed = Date.parse(s);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+/**
+ * Evaluate exact per-account credential renewal capability across all 14 channels.
+ * Status values:
+ * - 'renewable': channel supports auto-refresh AND this account has complete renewal materials
+ * - 'missing_material': channel supports auto-refresh, but this account lacks RefreshToken / DPoP / PAT
+ * - 'permanent': static long-lived API Key / AK-SK / SDK Token (no renewal needed)
+ * - 'manual': channel/credential type requires manual re-login or cookie paste upon expiry
+ */
+export function evaluateAccountRenewal(acc) {
+    const channelId = String(acc?.channelId || '');
+    const c = (acc && acc.credentials && typeof acc.credentials === 'object') ? acc.credentials : {};
+    const str = (...keys) => {
+        for (const k of keys) {
+            const v = c[k];
+            if (typeof v === 'string' && v.trim())
+                return v.trim();
+        }
+        return '';
+    };
+    const accessToken = str('accessToken', 'access_token', 'token', 'jwt');
+    const refreshToken = str('refreshToken', 'refresh_token');
+    const personalToken = str('personalToken', 'personal_token');
+    const apiKey = str('apiKey', 'api_key');
+    const tokenExpiresAt = parseCredTimestampMs(c.expiresAt ?? c.expires_at ?? c.expiration) ??
+        decodeJwtExpMsSafe(accessToken);
+
+    if (channelId === 'custom-api') {
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: 'permanent',
+            badge: '固定Key',
+            method: '静态 API Key',
+            detail: '自定义上游静态 API Key，长期有效无需续期',
+            tokenExpiresAt: null,
+        };
+    }
+    if (channelId === 'zcode-cn' || channelId === 'zcode-intl') {
+        if (apiKey) {
+            return {
+                channelSupportsRefresh: false,
+                renewable: false,
+                status: 'permanent',
+                badge: '固定Key',
+                method: 'Coding Plan Key',
+                detail: '智谱 Coding Plan 固定 API Key，长期有效无需续期',
+                tokenExpiresAt: null,
+            };
+        }
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: 'manual',
+            badge: '需手动换证',
+            method: 'Start-Plan JWT',
+            detail: 'ZCode JWT 暂不支持后台自动续期，过期后需重新登录或改填 Coding Plan API Key',
+            tokenExpiresAt,
+        };
+    }
+    if (channelId === 'modelscope-cn' || channelId === 'modelscope-intl') {
+        const isSdk = str('authType') === 'api-token' || /^ms-/i.test(accessToken);
+        if (isSdk) {
+            return {
+                channelSupportsRefresh: false,
+                renewable: false,
+                status: 'permanent',
+                badge: '固定令牌',
+                method: 'SDK Token',
+                detail: 'ModelScope SDK 推理令牌 (ms-...)，长期有效无需续期',
+                tokenExpiresAt: null,
+            };
+        }
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: 'manual',
+            badge: '需手动换证',
+            method: 'Web Cookie',
+            detail: '网页 m_session_id Cookie 不支持自动续期，失效后需重新粘贴',
+            tokenExpiresAt,
+        };
+    }
+    if (channelId === 'codearts') {
+        const securityToken = str('securityToken', 'security_token', 'securitytoken');
+        const explicitKind = str('credentialKind', 'credential_kind').toLowerCase();
+        const isAkSk = explicitKind === 'aksk' || (!securityToken && !refreshToken);
+        if (isAkSk) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: false,
+                status: 'permanent',
+                badge: '永久AK/SK',
+                method: 'IAM 永久 AK/SK',
+                detail: '华为云永久 AK/SK 凭据，长期有效无需续期',
+                tokenExpiresAt: null,
+            };
+        }
+        const codeVerifier = str('codeVerifier', 'code_verifier');
+        const hasDpop = Boolean(c.dpopPrivateKeyJwk || c.dpop_private_key_jwk || c.dpopPrivateJwk || c.dpop_private_jwk);
+        if (refreshToken && codeVerifier && hasDpop) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: true,
+                status: 'renewable',
+                badge: '可续期·DPoP',
+                method: 'OAuth DPoP+STS',
+                detail: '已含 RefreshToken + DPoP 私钥 + PKCE，STS 临时凭据临期自动续期（每 15 分钟巡检 + 401 单飞刷新）',
+                tokenExpiresAt,
+            };
+        }
+        return {
+            channelSupportsRefresh: true,
+            renewable: false,
+            status: 'missing_material',
+            badge: '缺DPoP/RT',
+            method: 'STS 临时凭据',
+            detail: '当前 STS 凭据缺少 RefreshToken/DPoP 私钥，约 2 小时过期后需重新 OAuth 登录或导入完整 Session JSON',
+            tokenExpiresAt,
+        };
+    }
+    if (channelId === 'qoder-cn' || channelId === 'qoder-intl') {
+        const isPat = /^pt-/i.test(personalToken) || /^pt-/i.test(accessToken);
+        if (refreshToken || isPat) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: true,
+                status: 'renewable',
+                badge: isPat && !refreshToken ? '可续期·PAT' : '可续期',
+                method: isPat ? 'PAT / JobToken 换证' : 'OAuth RefreshToken',
+                detail: isPat
+                    ? '已含 pt- 个人访问令牌 / RefreshToken，支持自动换证与临期自动续期'
+                    : '已含 OAuth RefreshToken，支持临期自动续期与 401 无感刷新',
+                tokenExpiresAt,
+            };
+        }
+        return {
+            channelSupportsRefresh: true,
+            renewable: false,
+            status: 'missing_material',
+            badge: '缺续期凭证',
+            method: '仅 AccessToken',
+            detail: '通道支持自动续期，但当前账号缺少 RefreshToken 或 pt- 个人令牌；请通过网页 OAuth 登录或补充凭据',
+            tokenExpiresAt,
+        };
+    }
+    if (channelId === 'workbuddy-cn' ||
+        channelId === 'workbuddy-intl' ||
+        channelId === 'autoclaw-cn' ||
+        channelId === 'autoclaw-intl' ||
+        channelId === 'raccoon' ||
+        channelId === 'trae') {
+        if (refreshToken) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: true,
+                status: 'renewable',
+                badge: '可续期',
+                method: channelId === 'trae' ? 'ExchangeToken 轮换' : 'RefreshToken 自动续期',
+                detail: channelId === 'trae'
+                    ? '已含 RefreshToken，支持到期前 24h / 满 15 天自动轮换续期及 401 单飞刷新'
+                    : '已含 RefreshToken，系统每 15 分钟临期自动续期（401 也会单飞无感刷新）',
+                tokenExpiresAt,
+            };
+        }
+        return {
+            channelSupportsRefresh: true,
+            renewable: false,
+            status: 'missing_material',
+            badge: '缺续期凭证',
+            method: '仅 AccessToken',
+            detail: '通道支持自动续期，但当前账号未保存 RefreshToken；请用远程登录或编辑补充 RefreshToken',
+            tokenExpiresAt,
+        };
+    }
+    return {
+        channelSupportsRefresh: false,
+        renewable: false,
+        status: 'manual',
+        badge: '需手动换证',
+        method: '静态凭证',
+        detail: '该凭证暂不支持后台自动续期',
+        tokenExpiresAt,
+    };
+}
 export class AccountRepo {
     db;
     constructor(db) {
@@ -293,7 +512,8 @@ export class AccountRepo {
             summary._keyCount = String(uniqKeys.length);
             summary._maskedKeys = uniqKeys.slice(0, 10).map((kk) => redactStr(kk));
         }
-        return { ...rest, nearestExpiryAt, fingerprint: safeFingerprint, credentialsSummary: summary };
+        const renewal = evaluateAccountRenewal(acc);
+        return { ...rest, nearestExpiryAt, fingerprint: safeFingerprint, credentialsSummary: summary, renewal };
     }
 }
 //# sourceMappingURL=account-repo.js.map

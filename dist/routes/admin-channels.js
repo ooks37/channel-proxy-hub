@@ -8,6 +8,7 @@ import { redactProxyUrl, buildAgentForProxyUrl } from '../core/egress/proxy-agen
 import { normalizeFlexibleProxyLine } from '../db/repos/proxy-repo.js';
 import { tcpPingHost } from '../core/egress/account-transport.js';
 import { parseCodeArtsSessionInput } from '../channels/codearts/index.js';
+import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 import {
     parseCustomApiKeys,
     getCustomApiKeyCount,
@@ -383,6 +384,7 @@ export function registerAdminChannelRoutes(app, deps) {
                     totalRemainCredits,
                     supportsModelSync: Boolean(pod.syncModels),
                     supportsAutoRefresh: Boolean(pod.refreshCredentials),
+                    renewableAccountCount: accounts.filter((a) => evaluateAccountRenewal(a).renewable).length,
                     hasCheckinActivity: Boolean(pod.meta.activities?.some((a) => a.category === 'checkin')),
                     todayCheckinOk: todayActs[cid]?.checkinOk ?? 0,
                     todayCheckinFail: todayActs[cid]?.checkinFail ?? 0,
@@ -407,12 +409,14 @@ export function registerAdminChannelRoutes(app, deps) {
             claimCron: pod.meta.defaultClaimCron,
             defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
         });
+        const accounts = deps.accountRepo.listByChannel(channelId);
         return {
             meta: pod.meta,
             config,
             stats: {
                 supportsModelSync: Boolean(pod.syncModels),
                 supportsAutoRefresh: Boolean(pod.refreshCredentials),
+                renewableAccountCount: accounts.filter((a) => evaluateAccountRenewal(a).renewable).length,
             },
         };
     });

@@ -2229,6 +2229,35 @@ test('Huawei MaDao (codearts) pod: golden SDK-HMAC-SHA256 vectors, DPoP ES256/PK
             payload: {},
         });
         assert.equal(cancelRes.statusCode, 200);
+
+        // 6. Per-account & per-channel renewal annotations across all 14 channels
+        const { evaluateAccountRenewal } = await import('../dist/db/repos/account-repo.js');
+        assert.equal(evaluateAccountRenewal({ channelId: 'workbuddy-cn', credentials: { accessToken: 'a', refreshToken: 'r' } }).renewable, true);
+        assert.equal(evaluateAccountRenewal({ channelId: 'workbuddy-cn', credentials: { accessToken: 'a' } }).status, 'missing_material');
+        assert.equal(evaluateAccountRenewal({ channelId: 'qoder-cn', credentials: { accessToken: 'pt-123' } }).renewable, true);
+        assert.equal(evaluateAccountRenewal({ channelId: 'qoder-intl', credentials: { accessToken: 'plain-tok' } }).status, 'missing_material');
+        assert.equal(evaluateAccountRenewal({ channelId: 'codearts', credentials: parsedSess.credentials }).renewable, true);
+        assert.equal(evaluateAccountRenewal({ channelId: 'codearts', credentials: { credentialKind: 'aksk', accessKey: 'AK', secretKey: 'SK' } }).status, 'permanent');
+        assert.equal(evaluateAccountRenewal({ channelId: 'codearts', credentials: { credentialKind: 'sts', accessKey: 'AK', secretKey: 'SK', securityToken: 'ST' } }).status, 'missing_material');
+        assert.equal(evaluateAccountRenewal({ channelId: 'zcode-cn', credentials: { apiKey: 'k.s' } }).status, 'permanent');
+        assert.equal(evaluateAccountRenewal({ channelId: 'zcode-cn', credentials: { jwt: 'a.b.c' } }).status, 'manual');
+        assert.equal(evaluateAccountRenewal({ channelId: 'modelscope-cn', credentials: { accessToken: 'ms-123' } }).status, 'permanent');
+        assert.equal(evaluateAccountRenewal({ channelId: 'modelscope-cn', credentials: { accessToken: 'cookie-val' } }).status, 'manual');
+        assert.equal(evaluateAccountRenewal({ channelId: 'custom-api', credentials: { apiKey: 'sk-1' } }).status, 'permanent');
+
+        // Verify live API payloads carry `renewal` on accounts and `renewableAccountCount` on channels
+        assert.equal(pubAcc.renewal?.renewable, true);
+        assert.equal(pubAcc.renewal?.badge, '可续期·DPoP');
+        const chsRes = await app.inject({ method: 'GET', url: '/api/channels' });
+        const caCh = chsRes.json().channels.find((c) => c.meta.id === 'codearts');
+        assert.equal(caCh.stats.supportsAutoRefresh, true);
+        assert.equal(caCh.stats.renewableAccountCount, 1);
+        const ovRes = await app.inject({ method: 'GET', url: '/api/global/overview' });
+        const ovData = ovRes.json();
+        const ovCaCh = ovData.channels.find((c) => c.channelId === 'codearts');
+        assert.equal(ovCaCh.renewableAccountCount, 1);
+        const ovCaAcc = ovData.byAccount.find((a) => a.accountId === pubAcc.id);
+        assert.equal(ovCaAcc?.renewal?.renewable, true);
     } finally {
         await app.close();
         mockSnap.close();

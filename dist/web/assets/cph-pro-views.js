@@ -2302,7 +2302,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                             })
                                     }, _toDisplayString($setup.brand(ch.channelId).icon), 5),
                                     _createElementVNode("strong", _hoisted_52, _toDisplayString(ch.name), 1),
-                                    _createElementVNode("span", { class: _normalizeClass(["pill", ch.supportsAutoRefresh ? "green" : ch.channelId === "custom-api" ? "blue" : "amber"]), style: {"font-size":"10px","padding":"0 5px"} }, _toDisplayString(ch.supportsAutoRefresh ? "自动续期" : ch.channelId === "custom-api" ? "固定Key" : "手动换证"), 3)
+                                    _createElementVNode("span", { class: _normalizeClass(["pill", ch.supportsAutoRefresh ? "green" : ch.channelId === "custom-api" ? "blue" : "amber"]), style: {"font-size":"10px","padding":"0 5px"}, title: ch.supportsAutoRefresh ? `该渠道支持凭证自动续期（已备续期凭据 ${ch.renewableAccountCount || 0}/${ch.accountCount || 0} 个账号）` : ch.channelId === "custom-api" ? "静态 API Key 长期有效无需续期" : "不支持后台自动续期（固定 Key 长期有效，Cookie/JWT 过期需手动更新）" }, _toDisplayString(ch.supportsAutoRefresh ? (ch.accountCount > 0 ? `⟳ 可续期 (${ch.renewableAccountCount || 0}/${ch.accountCount})` : "⟳ 可续期") : ch.channelId === "custom-api" ? "固定Key" : "固定Key/手动换证"), 11, ["title"])
                                   ], 8, _hoisted_51)
                                 ]),
                                 _createElementVNode("td", _hoisted_53, [
@@ -2615,6 +2615,14 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                   _createElementVNode("span", {
                                     class: _normalizeClass(['pill', acc.enabled ? 'green' : 'red'])
                                   }, _toDisplayString(acc.enabled ? '启用' : '停用'), 3 /* TEXT, CLASS */),
+                                  (acc.renewal)
+                                    ? (_openBlock(), _createElementBlock("span", {
+                                        key: "rn-" + acc.accountId,
+                                        class: _normalizeClass(['pill', acc.renewal.renewable ? 'green' : acc.renewal.status === 'permanent' ? 'blue' : acc.renewal.status === 'missing_material' ? 'amber' : 'slate']),
+                                        style: {"margin-left":"4px","font-size":"10px","padding":"0 5px"},
+                                        title: (acc.renewal.method || '') + '：' + (acc.renewal.detail || '')
+                                      }, _toDisplayString((acc.renewal.renewable ? '⟳ ' : acc.renewal.status === 'missing_material' ? '⚠ ' : '') + acc.renewal.badge), 11, ["title"]))
+                                    : _createCommentVNode("v-if", true),
                                   (acc.planName)
                                     ? (_openBlock(), _createElementBlock("span", _hoisted_87, _toDisplayString(acc.planName), 1 /* TEXT */))
                                     : _createCommentVNode("v-if", true)
