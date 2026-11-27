@@ -454,7 +454,9 @@ export class RemoteBrowserSession {
             assertNotClosed();
             // 1. Start Fail-Closed local proxy bridge bound to the exact same ProxyRecord
             if (this.opts.proxy) {
-                this.bridge = await startBrowserProxyBridge(this.opts.proxy);
+                this.bridge = await startBrowserProxyBridge(this.opts.proxy, {
+                    allowGoogleOAuth: Boolean(this.opts.allowGoogleOAuth),
+                });
                 assertNotClosed();
             }
             // 2. Fresh isolated temporary profile dir (zero cross-account cookie/fingerprint contamination)

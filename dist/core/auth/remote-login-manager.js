@@ -553,6 +553,7 @@ export class RemoteLoginManager {
             url: session.authUrl,
             proxy,
             region,
+            allowGoogleOAuth: channelId === 'autoclaw-intl' && session._internal?.oauthVendor === 'google',
             callbackMatcher,
             onCallbackUrl,
         });

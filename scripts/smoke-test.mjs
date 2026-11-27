@@ -2414,10 +2414,19 @@ test('AutoClaw Intl: telemetry blocklist, loopback auto-callback, +/space state 
     ]) {
         assert.equal(isBlockedBrowserTelemetryHost(blocked), true, `expected ${blocked} to be blocked`);
     }
+    for (const tracker of [
+        'www.googletagmanager.com',
+        'www.google-analytics.com',
+        'stats.g.doubleclick.net',
+        'beacons.gcp.gvt2.com',
+    ]) {
+        assert.equal(isBlockedBrowserTelemetryHost(tracker, { allowGoogleOAuth: true }), true, `expected tracker ${tracker} to always be blocked`);
+    }
+    for (const gaiaHost of ['accounts.google.com', 'oauth2.googleapis.com', 'apis.google.com']) {
+        assert.equal(isBlockedBrowserTelemetryHost(gaiaHost), true, `expected ${gaiaHost} to be blocked for non-Google OAuth`);
+        assert.equal(isBlockedBrowserTelemetryHost(gaiaHost, { allowGoogleOAuth: true }), false, `expected ${gaiaHost} to be allowed when allowGoogleOAuth=true`);
+    }
     for (const allowed of [
-        'accounts.google.com',
-        'oauth2.googleapis.com',
-        'apis.google.com',
         'www.gstatic.com',
         'chat.z.ai',
         'z-cdn.chatglm.cn',

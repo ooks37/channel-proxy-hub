@@ -25,14 +25,48 @@ const BLOCKED_BROWSER_TELEMETRY_EXACT = new Set([
     'dns.google',
     'mtalk.google.com',
     'android.clients.google.com',
+    'www.googletagmanager.com',
+    'googletagmanager.com',
+    'www.google-analytics.com',
+    'google-analytics.com',
+    'ssl.google-analytics.com',
+    'analytics.google.com',
+    'doubleclick.net',
+    'googlesyndication.com',
+    'googleadservices.com',
 ]);
-export function isBlockedBrowserTelemetryHost(rawHost) {
+const BLOCKED_BROWSER_TELEMETRY_SUFFIXES = [
+    '.gvt1.com',
+    '.gvt2.com',
+    '.doubleclick.net',
+    '.googlesyndication.com',
+    '.googleadservices.com',
+    '.clients6.google.com',
+];
+// Chromium 156+ unconditionally probes accounts.google.com at startup even on about:blank.
+// On unencrypted overseas SOCKS5 proxies from China, cleartext SNI accounts.google.com triggers immediate proxy blackhole.
+// Block GAIA/Google-auth hosts unless the login session explicitly requires Google OAuth.
+const BLOCKED_NON_GOOGLE_OAUTH_EXACT = new Set([
+    'accounts.google.com',
+    'oauth2.googleapis.com',
+    'accounts.youtube.com',
+    'play.google.com',
+    'apis.google.com',
+    'lh3.googleusercontent.com',
+]);
+export function isBlockedBrowserTelemetryHost(rawHost, options = {}) {
     const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
     if (!host)
         return false;
     if (BLOCKED_BROWSER_TELEMETRY_EXACT.has(host))
         return true;
-    if (host === 'gvt1.com' || host.endsWith('.gvt1.com'))
+    if (host === 'gvt1.com' || host === 'gvt2.com')
+        return true;
+    for (const suf of BLOCKED_BROWSER_TELEMETRY_SUFFIXES) {
+        if (host.endsWith(suf))
+            return true;
+    }
+    if (!options?.allowGoogleOAuth && BLOCKED_NON_GOOGLE_OAUTH_EXACT.has(host))
         return true;
     return false;
 }
@@ -164,7 +198,8 @@ async function openUpstreamTunnel(proxy, targetHost, targetPort) {
  * proxies via --proxy-server) to tunnel 100% of HTTP & HTTPS traffic through the EXACT same
  * ProxyRecord (socks5h/socks5/socks4/http/https with auth & remote DNS), Fail-Closed.
  */
-export async function startBrowserProxyBridge(proxy) {
+export async function startBrowserProxyBridge(proxy, options = {}) {
+    const filterOpts = { allowGoogleOAuth: Boolean(options?.allowGoogleOAuth) };
     const activeSockets = new Set();
     const httpAgent = buildAgentForProxyUrl(proxy.url, 'http:');
     const httpsAgent = buildAgentForProxyUrl(proxy.url, 'https:');
@@ -184,7 +219,7 @@ export async function startBrowserProxyBridge(proxy) {
             clientRes.end('Invalid proxy target URL');
             return;
         }
-        if (isBlockedBrowserTelemetryHost(targetHttpHost)) {
+        if (isBlockedBrowserTelemetryHost(targetHttpHost, filterOpts)) {
             clientRes.writeHead(204, { Connection: 'close' });
             clientRes.end();
             return;
@@ -271,7 +306,7 @@ export async function startBrowserProxyBridge(proxy) {
             clientSocket.destroy();
             return;
         }
-        if (isBlockedBrowserTelemetryHost(host)) {
+        if (isBlockedBrowserTelemetryHost(host, filterOpts)) {
             clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
             clientSocket.destroy();
             return;
@@ -310,7 +345,8 @@ export async function startBrowserProxyBridge(proxy) {
             upstreamSocket.once('close', cleanup);
             clientSocket.once('close', cleanup);
         })
-            .catch(() => {
+            .catch((err) => {
+            console.warn(`[browser-proxy-bridge] CONNECT ${host}:${port} via ${proxy.host}:${proxy.port} failed: ${err?.message || err}`);
             if (!clientSocket.destroyed) {
                 try {
                     clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
