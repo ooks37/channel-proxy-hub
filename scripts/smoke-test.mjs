@@ -2390,3 +2390,206 @@ test('Cloud browser pacing/dedup, SSE reconnect hygiene & Trae loopback/callback
     assert.ok(mainJs.includes('_sseTimer&&(clearTimeout(_sseTimer)'), 'Qt() must cancel pending SSE reconnect timer');
     assert.ok(mainJs.includes('function Yt(st){if(!J)return;'), 'pointermove must ignore non-drag hover events');
 });
+
+test('AutoClaw Intl: telemetry blocklist, loopback auto-callback, +/space state normalization & input parsing', async () => {
+    const net = await import('node:net');
+    const { isBlockedBrowserTelemetryHost, startBrowserProxyBridge } = await import('../dist/core/auth/browser-proxy-bridge.js');
+    const {
+        isAutoClawCallbackUrl,
+        extractAutoClawOauthState,
+        parseAutoClawCallbackInput,
+        RemoteLoginManager,
+    } = await import('../dist/core/auth/remote-login-manager.js');
+    const { AUTOCLAW_CALLBACK_PORTS, describeAutoClawUpstreamCode } = await import('../dist/channels/autoclaw-shared/core.js');
+
+    // 1. Telemetry blocklist blocks Chromium phone-home but NEVER blocks OAuth/login hosts
+    for (const blocked of [
+        'clients2.google.com',
+        'CLIENTS4.GOOGLE.COM.',
+        'update.googleapis.com',
+        'safebrowsing.googleapis.com',
+        'edgedl.me.gvt1.com',
+        'mtalk.google.com',
+        'dns.google',
+    ]) {
+        assert.equal(isBlockedBrowserTelemetryHost(blocked), true, `expected ${blocked} to be blocked`);
+    }
+    for (const allowed of [
+        'accounts.google.com',
+        'oauth2.googleapis.com',
+        'apis.google.com',
+        'www.gstatic.com',
+        'chat.z.ai',
+        'z-cdn.chatglm.cn',
+        'autoglm-api.autoglm.ai',
+    ]) {
+        assert.equal(isBlockedBrowserTelemetryHost(allowed), false, `expected ${allowed} to stay allowed`);
+    }
+
+    // 2. Proxy bridge drops Chromium telemetry locally without touching upstream proxy
+    const bridge = await startBrowserProxyBridge({
+        id: 'px-test',
+        url: 'socks5://8.8.8.8:3333',
+        protocol: 'socks5',
+        host: '8.8.8.8',
+        port: 3333,
+    });
+    try {
+        const httpResp = await new Promise((resolve, reject) => {
+            const req = http.request({
+                host: '127.0.0.1',
+                port: bridge.port,
+                method: 'GET',
+                path: 'http://clients2.google.com/time/1/current',
+                headers: { Host: 'clients2.google.com' },
+            }, (res) => {
+                res.resume();
+                resolve(res.statusCode);
+            });
+            req.on('error', reject);
+            req.end();
+        });
+        assert.equal(httpResp, 204, 'HTTP telemetry must be short-circuited with 204');
+
+        const connectLine = await new Promise((resolve, reject) => {
+            const sock = net.connect(bridge.port, '127.0.0.1', () => {
+                sock.write('CONNECT update.googleapis.com:443 HTTP/1.1\r\nHost: update.googleapis.com:443\r\n\r\n');
+            });
+            let data = '';
+            sock.on('data', (c) => { data += c.toString('latin1'); });
+            sock.on('end', () => resolve(data.split('\r\n')[0] || ''));
+            sock.on('error', reject);
+        });
+        assert.match(connectLine, /^HTTP\/1\.1 403 /, 'CONNECT telemetry must be short-circuited with 403');
+    } finally {
+        await bridge.close();
+    }
+
+    // 3. Callback URL matcher, nested state extraction, input sanitizer, error code 633009
+    assert.equal(isAutoClawCallbackUrl('http://localhost:18432/auth/callback-zai?code=c1&state=s1'), true);
+    assert.equal(isAutoClawCallbackUrl('http://[::1]:18432/auth/callback-google?error=access_denied'), true);
+    assert.equal(isAutoClawCallbackUrl('http://localhost:18432/auth/callback-zai'), false);
+    assert.equal(
+        extractAutoClawOauthState('https://chat.z.ai/auth?redirect=%2Fauth%2Foauth%2Fauthorize%3Fclient_id%3D1%26state%3Dnested%252Bxyz'),
+        'nested+xyz',
+    );
+    const cleaned = parseAutoClawCallbackInput('回调地址："http://localhost:18432/auth/callback-zai?code=abc&amp;state=st+1"', 18432, 'zai');
+    assert.equal(cleaned.code, 'abc');
+    assert.equal(cleaned.state, 'st 1');
+    assert.equal(cleaned.callbackVendor, 'zai');
+    assert.throws(
+        () => parseAutoClawCallbackInput('https://chat.z.ai/auth/oauth/authorize?client_id=1&state=abc', 18432, 'zai'),
+        /登录中间页/,
+    );
+    assert.throws(
+        () => parseAutoClawCallbackInput('not a url at all', 18432, 'zai'),
+        /回调地址无效/,
+    );
+    assert.match(describeAutoClawUpstreamCode(633009, ''), /Z\.AI/);
+
+    // 4. End-to-end AutoClaw Intl loopback server + chat.z.ai +/space state roundtrip + port release
+    let createdAcc = null;
+    const mockAccountRepo = {
+        listByChannel: () => [],
+        create: (_ch, x) => (createdAcc = { id: 'acc-ac-intl-test', ...x }),
+        update: (_id, x) => ({ id: 'acc-ac-intl-test', ...x }),
+        getById: () => null,
+    };
+    const mockProxyRepo = { getById: () => null };
+    let oauthUrlBody = null;
+    let oauthLoginBody = null;
+    const rawStateWithPlus = 'st_alpha+beta+gamma1234567890';
+    const mockTransport = {
+        requestWithExplicitProxy: async (_mode, _proxy, req) => {
+            if (req.url.includes('/userapi/overseasv1/zai-oauth-url')) {
+                oauthUrlBody = req.body;
+                return {
+                    status: 200,
+                    data: {
+                        code: 0,
+                        data: {
+                            oauth_url: `https://chat.z.ai/auth/oauth/authorize?client_id=ac&state=${encodeURIComponent(rawStateWithPlus)}&redirect_uri=${encodeURIComponent(req.body.navigate_uri)}`,
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/userapi/overseasv1/zai-oauth-login')) {
+                oauthLoginBody = req.body;
+                return {
+                    status: 200,
+                    data: {
+                        code: 0,
+                        data: {
+                            access_token: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1X2F1dG9jbGF3IiwiZXhwIjoxOTk5OTk5OTk5fQ.sig',
+                            refresh_token: 'rt_ac_123',
+                            user_id: 'u_autoclaw',
+                            user_name: 'ZaiTester',
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('user/info') || req.url.includes('user-info') || req.url.includes('profile')) {
+                return { status: 200, data: { code: 0, data: { user_id: 'u_autoclaw', user_name: 'ZaiTester' } }, rawText: '{}' };
+            }
+            return { status: 404, data: {}, rawText: '' };
+        },
+    };
+    const mgr = new RemoteLoginManager(mockTransport, mockAccountRepo, mockProxyRepo);
+    const started = await mgr.start({
+        channelId: 'autoclaw-intl',
+        mode: 'paste_callback',
+        oauthVendor: 'zai',
+        captchaVerifyParam: 'mock-captcha-token',
+        proxyMode: 'direct',
+        useCloudBrowser: false,
+    });
+    let boundPort = 0;
+    try {
+        assert.ok(oauthUrlBody?.navigate_uri, 'zai-oauth-url must receive navigate_uri');
+        const navUrl = new URL(oauthUrlBody.navigate_uri);
+        boundPort = Number(navUrl.port);
+        assert.ok(AUTOCLAW_CALLBACK_PORTS.includes(boundPort), `bound port ${boundPort} must be in whitelist`);
+
+        // Verify vendor mismatch error before completing
+        await assert.rejects(
+            () => mgr.submitCallback('autoclaw-intl', started.loginId, `http://localhost:${boundPort}/auth/callback-google?code=c1&state=${encodeURIComponent(rawStateWithPlus)}`),
+            /回调渠道不匹配/,
+        );
+
+        // Verify OPTIONS CORS preflight on loopback callback server
+        const preRes = await fetch(`http://127.0.0.1:${boundPort}/auth/callback-zai`, { method: 'OPTIONS' });
+        assert.equal(preRes.status, 204);
+        assert.equal(preRes.headers.get('access-control-allow-origin'), '*');
+
+        // Simulate chat.z.ai unencoded state bug: + turned into space (%20) in redirect query
+        const mangledState = rawStateWithPlus.replace(/\+/g, '%20');
+        const cbRes = await fetch(`http://127.0.0.1:${boundPort}/auth/callback-zai?code=code_999&state=${mangledState}`);
+        assert.equal(cbRes.status, 200);
+        assert.equal(cbRes.headers.get('access-control-allow-origin'), '*');
+
+        for (let i = 0; i < 30; i++) {
+            const st = mgr.getStatus(started.loginId);
+            if (st && st.status !== 'pending') break;
+            await new Promise((r) => setTimeout(r, 50));
+        }
+        const finalSt = mgr.getStatus(started.loginId);
+        assert.equal(finalSt.status, 'completed', `expected completed, got ${finalSt.status} (${finalSt.error || ''})`);
+        assert.equal(oauthLoginBody?.code, 'code_999');
+        assert.equal(oauthLoginBody?.state, rawStateWithPlus, 'canonical + state must be restored for upstream exchange');
+        assert.equal(oauthLoginBody?.navigate_uri, oauthUrlBody.navigate_uri);
+        assert.equal(oauthLoginBody?.device_id, oauthUrlBody.device_id);
+        assert.equal(createdAcc?.name, 'ZaiTester');
+
+        // Confirm loopback port was released after completion
+        const probeSrv = net.createServer();
+        await new Promise((resolve, reject) => {
+            probeSrv.once('error', reject);
+            probeSrv.listen(boundPort, '127.0.0.1', () => resolve());
+        });
+        await new Promise((resolve) => probeSrv.close(() => resolve()));
+    } finally {
+        mgr.cancel(started.loginId);
+    }
+});

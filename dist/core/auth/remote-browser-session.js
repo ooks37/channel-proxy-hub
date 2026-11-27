@@ -507,8 +507,14 @@ export class RemoteBrowserSession {
                 '--disable-extensions',
                 '--disable-component-update',
                 '--disable-background-networking',
+                '--disable-component-extensions-with-background-pages',
+                '--disable-domain-reliability',
+                '--disable-client-side-phishing-detection',
+                '--disable-breakpad',
+                '--metrics-recording-only',
+                '--no-pings',
                 '--disable-blink-features=AutomationControlled',
-                '--disable-features=BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults',
+                '--disable-features=BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults,NetworkTimeServiceQuerying,OptimizationHints,MediaRouter',
                 '--webrtc-ip-handling-policy=disable_non_proxied_udp',
                 '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
                 `--lang=${lang}`,
@@ -520,8 +526,8 @@ export class RemoteBrowserSession {
             if (this.bridge) {
                 args.push(`--proxy-server=${this.bridge.proxyUrl}`);
                 // Prevent any local DNS leak while still allowing loopback debugging & 127.0.0.1/localhost OAuth callback interception
-                args.push('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost');
-                args.push('--proxy-bypass-list=127.0.0.1,localhost');
+                args.push('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE ::1 , EXCLUDE localhost');
+                args.push('--proxy-bypass-list=127.0.0.1,[::1],localhost');
             }
             args.push('about:blank');
             assertNotClosed();

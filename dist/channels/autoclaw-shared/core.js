@@ -499,6 +499,7 @@ export function describeAutoClawUpstreamCode(code, fallbackMsg) {
         631001: 'OAuth 授权码无效或已过期，请重新登录',
         631002: '缺少风控滑块验证参数，请先完成滑块验证',
         630014: '阿里云滑块验证未通过，请重试',
+        633009: '该 Google 账号已迁移至 Z.AI 账号体系，请改用「Z.AI 账号登录」',
     };
     return map[code] || fallbackMsg || `上游返回错误码 ${code}`;
 }

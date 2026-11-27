@@ -5,6 +5,37 @@ import tls from 'node:tls';
 import { SocksClient } from 'socks';
 import { buildAgentForProxyUrl, createSafeDnsLookup } from '../egress/proxy-agent-factory.js';
 import { assertSafeProxyHost, isAllowLocalProxy } from '../egress/ssrf-guard.js';
+const BLOCKED_BROWSER_TELEMETRY_EXACT = new Set([
+    'clients1.google.com',
+    'clients2.google.com',
+    'clients3.google.com',
+    'clients4.google.com',
+    'clients5.google.com',
+    'clients6.google.com',
+    'update.googleapis.com',
+    'clientservices.googleapis.com',
+    'safebrowsing.googleapis.com',
+    'safebrowsing.google.com',
+    'sb-ssl.google.com',
+    'optimizationguide-pa.googleapis.com',
+    'content-autofill.googleapis.com',
+    'chromefeedcontentsuggestions-pa.googleapis.com',
+    'chromewebstore.googleapis.com',
+    'chrome.cloudflare-dns.com',
+    'dns.google',
+    'mtalk.google.com',
+    'android.clients.google.com',
+]);
+export function isBlockedBrowserTelemetryHost(rawHost) {
+    const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!host)
+        return false;
+    if (BLOCKED_BROWSER_TELEMETRY_EXACT.has(host))
+        return true;
+    if (host === 'gvt1.com' || host.endsWith('.gvt1.com'))
+        return true;
+    return false;
+}
 function formatAuthorityHost(host) {
     return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
@@ -144,6 +175,20 @@ export async function startBrowserProxyBridge(proxy) {
             clientRes.end('Bad proxy request');
             return;
         }
+        let targetHttpHost = '';
+        try {
+            targetHttpHost = new URL(rawUrl).hostname;
+        }
+        catch {
+            clientRes.writeHead(400, { 'Content-Type': 'text/plain' });
+            clientRes.end('Invalid proxy target URL');
+            return;
+        }
+        if (isBlockedBrowserTelemetryHost(targetHttpHost)) {
+            clientRes.writeHead(204, { Connection: 'close' });
+            clientRes.end();
+            return;
+        }
         const headers = { ...clientReq.headers };
         delete headers['proxy-connection'];
         delete headers['proxy-authorization'];
@@ -223,6 +268,11 @@ export async function startBrowserProxyBridge(proxy) {
         }
         if (!host || port < 1 || port > 65535) {
             clientSocket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+            clientSocket.destroy();
+            return;
+        }
+        if (isBlockedBrowserTelemetryHost(host)) {
+            clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
             clientSocket.destroy();
             return;
         }

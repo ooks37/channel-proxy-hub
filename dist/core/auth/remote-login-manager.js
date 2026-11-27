@@ -216,6 +216,79 @@ function parseWorkBuddyTime(raw) {
     const ms = Date.parse(s);
     return Number.isNaN(ms) || ms <= 0 ? undefined : ms;
 }
+export function isAutoClawCallbackUrl(rawUrl) {
+    const u = String(rawUrl || '').trim();
+    return (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/auth\/callback-(zai|google)\b/i.test(u) &&
+        /[?&](code|error)=/i.test(u));
+}
+export function extractAutoClawOauthState(oauthUrl) {
+    try {
+        const parsed = new URL(String(oauthUrl || '').trim());
+        const direct = (parsed.searchParams.get('state') || '').trim();
+        if (direct)
+            return direct;
+        for (const key of ['redirect', 'redirect_uri', 'next', 'return_to']) {
+            const nested = (parsed.searchParams.get(key) || '').trim();
+            if (!nested)
+                continue;
+            try {
+                const nestedUrl = nested.includes('://') ? new URL(nested) : new URL(nested, parsed.origin);
+                const nestedState = (nestedUrl.searchParams.get('state') || '').trim();
+                if (nestedState)
+                    return nestedState;
+            }
+            catch {
+                // ignore malformed nested URL
+            }
+        }
+        return '';
+    }
+    catch {
+        return '';
+    }
+}
+export function normalizeAutoClawOAuthState(raw) {
+    return String(raw || '').trim().replace(/ /g, '+');
+}
+export function parseAutoClawCallbackInput(rawInput, defaultPort = AUTOCLAW_CALLBACK_PORTS[0], defaultVendor = 'zai') {
+    let cleaned = String(rawInput || '').trim();
+    cleaned = cleaned.replace(/^["'`<\s]+|["'`>\s]+$/g, '').replace(/&amp;/gi, '&');
+    if (!/^https?:\/\//i.test(cleaned)) {
+        const localMatch = cleaned.match(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/auth\/callback-(?:zai|google)[^\s"'<>]*/i);
+        if (localMatch) {
+            cleaned = localMatch[0];
+        }
+        else {
+            const anyUrlMatch = cleaned.match(/https?:\/\/[^\s"'<>]+/i);
+            if (anyUrlMatch) {
+                cleaned = anyUrlMatch[0];
+            }
+        }
+    }
+    if (!cleaned || (!cleaned.includes('://') && !cleaned.includes('='))) {
+        throw new Error('AutoClaw 国际版回调地址无效，请粘贴包含 code=...&state=... 的完整回调网址');
+    }
+    let parsed;
+    try {
+        parsed = cleaned.includes('://')
+            ? new URL(cleaned)
+            : new URL(`http://localhost:${defaultPort}/auth/callback-${defaultVendor}?${cleaned.replace(/^\?/, '')}`);
+    }
+    catch {
+        throw new Error('AutoClaw 国际版回调地址无效，请粘贴包含 code=...&state=... 的完整回调网址');
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isLocalHost = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    const errParam = (parsed.searchParams.get('error') || '').trim();
+    const code = (parsed.searchParams.get('code') || '').trim();
+    const state = (parsed.searchParams.get('state') || '').trim();
+    if (cleaned.includes('://') && !isLocalHost && !code && !errParam) {
+        throw new Error(`你粘贴的是登录中间页 (${parsed.hostname})，尚未跳转到本地回调。请先在页面内完成登录并点击确认授权，待地址栏变为 http://localhost:${defaultPort}/auth/callback-${defaultVendor}?code=...&state=... 后再复制完整网址。`);
+    }
+    const vendorMatch = parsed.pathname.match(/\/auth\/callback-(zai|google)\b/i);
+    const callbackVendor = vendorMatch ? vendorMatch[1].toLowerCase() : null;
+    return { parsed, code, state, error: errParam, callbackVendor };
+}
 export class RemoteLoginManager {
     transport;
     accountRepo;
@@ -438,16 +511,19 @@ export class RemoteLoginManager {
             };
         }
         else if (channelId === 'autoclaw-intl') {
-            callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/auth\/callback-(zai|google)/i.test(u);
+            callbackMatcher = isAutoClawCallbackUrl;
             onCallbackUrl = (caughtUrl) => {
-                if (session.status !== 'pending')
+                if (session.status !== 'pending' || session._internal?.submitting)
                     return;
                 session.hint = '已自动拦截 AutoClaw 国际版 OAuth 回调，正在通过同出口代理完成换证…';
                 void this.submitCallback('autoclaw-intl', loginId, caughtUrl).catch((err) => {
-                    if (session.status === 'pending') {
-                        session.status = 'failed';
-                        session.error = err?.message || '自动拦截 AutoClaw 国际版回调换证失败';
-                    }
+                    const msg = String(err?.message || '');
+                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理授权回调|已结束|无法重复提交/.test(msg))
+                        return;
+                    session.status = 'failed';
+                    session.error = msg || '自动拦截 AutoClaw 国际版回调换证失败';
+                    this.stopTimer(session);
+                    session._internal = undefined;
                     void this.browserManager.close(loginId, '回调换证失败');
                 });
             };
@@ -1174,37 +1250,105 @@ export class RemoteLoginManager {
             }
             const cfg = getAutoClawRegionConfig('intl');
             const deviceId = generateAutoClawDeviceId();
-            const navigateUri = `http://localhost:${AUTOCLAW_CALLBACK_PORTS[0]}/auth/callback-${vendor}`;
-            const oauthRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
-                method: 'POST',
-                url: `${cfg.userapiBaseUrl}/userapi/overseasv1/${vendor}-oauth-url`,
-                headers: buildAutoClawSignedHeaders(''),
-                body: {
-                    source_id: 'autoclaw',
-                    device_id: deviceId,
-                    navigate_uri: navigateUri,
-                    ...(captchaParam ? { ali_captcha_verify_param: captchaParam } : {}),
-                },
-                timeoutMs: 15_000,
-            });
-            const code = Number(oauthRes.data?.code ?? (oauthRes.status >= 200 && oauthRes.status < 300 ? 0 : oauthRes.status));
-            const oauthUrl = String(oauthRes.data?.data?.oauth_url || '').trim();
-            if (oauthRes.status < 200 || oauthRes.status >= 300 || code !== 0 || !oauthUrl) {
-                const err = new Error(`获取 AutoClaw 国际版授权链接失败: ${describeAutoClawUpstreamCode(code, String(oauthRes.data?.msg || oauthRes.data?.message || oauthRes.rawText.slice(0, 140)))}`);
-                if (code === 630014 || code === 631002) {
-                    err.captchaFailed = true;
-                }
-                throw err;
-            }
-            let upstreamState = '';
+            let callbackServer = null;
+            let boundPort = AUTOCLAW_CALLBACK_PORTS[0];
             try {
-                upstreamState = new URL(oauthUrl).searchParams.get('state')?.trim() || '';
+                const bound = await this.listenAutoClawLoopback((req, res) => {
+                    const cors = {
+                        'Access-Control-Allow-Origin': '*',
+                        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+                        'Access-Control-Allow-Headers': '*',
+                        'Cache-Control': 'no-store',
+                    };
+                    if (req.method === 'OPTIONS') {
+                        res.writeHead(204, cors).end();
+                        return;
+                    }
+                    let reqUrl;
+                    try {
+                        reqUrl = new URL(req.url || '/', `http://localhost:${boundPort}`);
+                    }
+                    catch {
+                        res.writeHead(400, { ...cors, 'Content-Type': 'text/plain; charset=utf-8' }).end('Bad Request');
+                        return;
+                    }
+                    if (!/^\/auth\/callback-(zai|google)\b/i.test(reqUrl.pathname)) {
+                        res.writeHead(404, { ...cors, 'Content-Type': 'text/plain; charset=utf-8' }).end('Not Found');
+                        return;
+                    }
+                    const fullUrl = reqUrl.toString();
+                    const errMsg = (reqUrl.searchParams.get('error') || '').trim();
+                    const hasCode = Boolean((reqUrl.searchParams.get('code') || '').trim());
+                    if (errMsg || !hasCode) {
+                        res.writeHead(400, { ...cors, 'Content-Type': 'text/html; charset=utf-8' }).end('<!doctype html><meta charset="utf-8"><title>AutoClaw 授权未完成</title><body style="font-family:sans-serif;padding:32px"><h3>授权未完成</h3><p>未检测到有效授权码，请返回登录弹窗重试。</p></body>');
+                    }
+                    else {
+                        res.writeHead(200, { ...cors, 'Content-Type': 'text/html; charset=utf-8' }).end('<!doctype html><meta charset="utf-8"><title>AutoClaw 授权成功</title><body style="font-family:sans-serif;padding:32px"><h3>授权成功</h3><p>已收到 AutoClaw 国际版 OAuth 回调，正在自动换证入库，请稍候…</p></body>');
+                    }
+                    if (!errMsg && !hasCode)
+                        return;
+                    const curPre = this.sessions.get(loginId);
+                    if (!curPre || curPre.status !== 'pending' || curPre._internal?.submitting)
+                        return;
+                    curPre.hint = '已收到 AutoClaw 国际版回环回调，正在通过同出口代理完成换证…';
+                    void this.submitCallback('autoclaw-intl', loginId, fullUrl).catch((err) => {
+                        const cur = this.sessions.get(loginId);
+                        const msg = String(err?.message || '');
+                        if (!cur || cur.status !== 'pending' || cur._internal?.submitting || /正在处理授权回调|已结束|无法重复提交/.test(msg))
+                            return;
+                        cur.status = 'failed';
+                        cur.error = msg || 'AutoClaw 国际版回环回调换证失败';
+                        this.stopTimer(cur);
+                        cur._internal = undefined;
+                        void this.browserManager.close(loginId, '回调换证失败');
+                    });
+                });
+                callbackServer = bound.server;
+                boundPort = bound.port;
             }
             catch {
-                upstreamState = '';
+                callbackServer = null;
             }
-            if (!upstreamState) {
-                throw new Error('上游返回的 OAuth 授权地址缺少 state 参数，已中止登录');
+            const navigateUri = `http://localhost:${boundPort}/auth/callback-${vendor}`;
+            let oauthUrl = '';
+            let upstreamState = '';
+            try {
+                const oauthRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                    method: 'POST',
+                    url: `${cfg.userapiBaseUrl}/userapi/overseasv1/${vendor}-oauth-url`,
+                    headers: buildAutoClawSignedHeaders(''),
+                    body: {
+                        source_id: 'autoclaw',
+                        device_id: deviceId,
+                        navigate_uri: navigateUri,
+                        ...(captchaParam ? { ali_captcha_verify_param: captchaParam } : {}),
+                    },
+                    timeoutMs: 15_000,
+                });
+                const code = Number(oauthRes.data?.code ?? (oauthRes.status >= 200 && oauthRes.status < 300 ? 0 : oauthRes.status));
+                oauthUrl = String(oauthRes.data?.data?.oauth_url || '').trim();
+                if (oauthRes.status < 200 || oauthRes.status >= 300 || code !== 0 || !oauthUrl) {
+                    const err = new Error(`获取 AutoClaw 国际版授权链接失败: ${describeAutoClawUpstreamCode(code, String(oauthRes.data?.msg || oauthRes.data?.message || oauthRes.rawText.slice(0, 140)))}`);
+                    if (code === 630014 || code === 631002) {
+                        err.captchaFailed = true;
+                    }
+                    throw err;
+                }
+                upstreamState = extractAutoClawOauthState(oauthUrl);
+                if (!upstreamState) {
+                    throw new Error('上游返回的 OAuth 授权地址缺少 state 参数，已中止登录');
+                }
+            }
+            catch (err) {
+                if (callbackServer) {
+                    try {
+                        callbackServer.close();
+                    }
+                    catch {
+                        // ignore
+                    }
+                }
+                throw err;
             }
             const session = {
                 loginId,
@@ -1217,13 +1361,14 @@ export class RemoteLoginManager {
                 authUrl: oauthUrl,
                 state: upstreamState,
                 exitLabel,
-                hint: `在云端隔离浏览器中完成 ${vendor === 'google' ? 'Google' : 'Z.AI'} 登录可自动拦截回调并换证；若使用本地浏览器，请开启无痕并挂同一代理，跳转至 localhost:${AUTOCLAW_CALLBACK_PORTS[0]} 后复制完整地址栏 URL 粘贴到下方即可。`,
+                hint: `在云端隔离浏览器中完成 ${vendor === 'google' ? 'Google' : 'Z.AI'} 登录并点击授权，本地回环服务会自动接管回调并换证；若使用本地浏览器，请开启无痕并挂同一代理，跳转至 localhost:${boundPort} 后复制完整地址栏 URL 粘贴到下方即可。`,
                 createdAt: now,
                 expiresAt: now + 10 * 60_000,
                 _internal: {
                     deviceId,
                     callbackUrl: navigateUri,
                     oauthVendor: vendor,
+                    callbackServer,
                 },
             };
             this.sessions.set(loginId, session);
@@ -2016,33 +2161,40 @@ export class RemoteLoginManager {
             return { session: this.publicSession(session), account };
         }
         if (channelId === 'autoclaw-intl') {
-            let parsed;
+            const vendor = session._internal?.oauthVendor === 'google' ? 'google' : 'zai';
+            const navigateUri = session._internal?.callbackUrl || `http://localhost:${AUTOCLAW_CALLBACK_PORTS[0]}/auth/callback-${vendor}`;
+            let defaultPort = AUTOCLAW_CALLBACK_PORTS[0];
             try {
-                parsed = trimmed.includes('://')
-                    ? new URL(trimmed)
-                    : new URL(`http://localhost:${AUTOCLAW_CALLBACK_PORTS[0]}/auth/callback-zai?${trimmed.replace(/^\?/, '')}`);
+                const p = Number(new URL(navigateUri).port);
+                if (p > 0)
+                    defaultPort = p;
             }
             catch {
-                throw new Error('AutoClaw 国际版回调地址无效，请粘贴包含 code=...&state=... 的完整回调网址');
+                // ignore
             }
-            const errParam = (parsed.searchParams.get('error') || '').trim();
+            const { parsed, code, state: cbState, error: errParam, callbackVendor } = parseAutoClawCallbackInput(trimmed, defaultPort, vendor);
             if (errParam) {
+                this.stopTimer(session);
                 session.status = 'failed';
                 session.error = `OAuth 上游拒绝授权: ${errParam}`;
                 session._internal = undefined;
                 void this.browserManager.close(loginId, 'OAuth 授权拒绝');
                 throw new Error(session.error);
             }
-            const code = (parsed.searchParams.get('code') || '').trim();
-            const cbState = (parsed.searchParams.get('state') || '').trim();
+            if (callbackVendor && callbackVendor !== vendor) {
+                throw new Error(`回调渠道不匹配：当前会话为 ${vendor === 'google' ? 'Google' : 'Z.AI'} 登录，但回调路径为 callback-${callbackVendor}，请切换对应登录方式后重试`);
+            }
             if (!code)
                 throw new Error('回调地址缺少授权码 code');
-            if (!cbState || cbState !== session.state) {
-                throw new Error('回调 state 校验不匹配，拒绝写入凭证（防止跨会话 CSRF 注入）');
+            const expectedState = String(session.state || '').trim();
+            const exactMatch = Boolean(cbState && cbState === expectedState);
+            const plusNormalizedMatch = Boolean(!exactMatch && cbState && normalizeAutoClawOAuthState(cbState) === normalizeAutoClawOAuthState(expectedState));
+            if (!exactMatch && !plusNormalizedMatch) {
+                console.warn(`[autoclaw-intl] callback state mismatch loginId=${loginId} host=${parsed.hostname} path=${parsed.pathname} expectedLen=${expectedState.length} gotLen=${cbState.length}`);
+                throw new Error('回调 state 校验不匹配（可能来自旧登录会话或刷新过弹窗），请使用本次新打开的授权链接重新登录后再粘贴回调');
             }
-            const vendor = session._internal?.oauthVendor === 'google' ? 'google' : 'zai';
+            const stateToSubmit = exactMatch ? cbState : expectedState;
             const deviceId = session._internal?.deviceId || generateAutoClawDeviceId();
-            const navigateUri = session._internal?.callbackUrl || `http://localhost:${AUTOCLAW_CALLBACK_PORTS[0]}/auth/callback-${vendor}`;
             const cfg = getAutoClawRegionConfig('intl');
             const exRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
                 method: 'POST',
@@ -2052,7 +2204,7 @@ export class RemoteLoginManager {
                     source_id: 'autoclaw',
                     device_id: deviceId,
                     code,
-                    state: cbState,
+                    state: stateToSubmit,
                     navigate_uri: navigateUri,
                 },
                 timeoutMs: 20_000,
@@ -2089,6 +2241,7 @@ export class RemoteLoginManager {
                 },
                 fingerprint: { deviceId },
             });
+            this.stopTimer(session);
             session.status = 'completed';
             session.accountId = account.id;
             session._internal = undefined;
@@ -2156,6 +2309,81 @@ export class RemoteLoginManager {
         this.sessions.set(loginId, session);
         this.onAccountCreated?.('codearts', account.id);
         return { ...this.publicSession(session), account };
+    }
+    listenAutoClawLoopback(onRequest) {
+        const tryBindPort = (port) => new Promise((resolve, reject) => {
+            const v4 = http.createServer(onRequest);
+            v4.unref();
+            const onV4Err = (err) => {
+                try {
+                    v4.close();
+                }
+                catch {
+                    // ignore
+                }
+                reject(err);
+            };
+            v4.once('error', onV4Err);
+            v4.listen(port, '127.0.0.1', () => {
+                v4.off('error', onV4Err);
+                const v6 = http.createServer(onRequest);
+                v6.unref();
+                let v6Bound = false;
+                const finish = () => {
+                    resolve({
+                        port,
+                        server: {
+                            close: () => {
+                                try {
+                                    v4.close();
+                                }
+                                catch {
+                                    // ignore
+                                }
+                                if (v6Bound) {
+                                    try {
+                                        v6.close();
+                                    }
+                                    catch {
+                                        // ignore
+                                    }
+                                }
+                            },
+                        },
+                    });
+                };
+                v6.once('error', () => {
+                    try {
+                        v6.close();
+                    }
+                    catch {
+                        // ignore
+                    }
+                    finish();
+                });
+                try {
+                    v6.listen({ host: '::1', port, ipv6Only: true }, () => {
+                        v6Bound = true;
+                        finish();
+                    });
+                }
+                catch {
+                    finish();
+                }
+            });
+        });
+        return (async () => {
+            let lastErr = null;
+            for (const p of AUTOCLAW_CALLBACK_PORTS) {
+                try {
+                    return await tryBindPort(p);
+                }
+                catch (err) {
+                    lastErr = err;
+                }
+            }
+            throw lastErr || new Error('AutoClaw 回调端口均已被占用');
+        })();
     }
     listenCodeArtsLoopback(onRequest) {
         return new Promise((resolve, reject) => {
