@@ -172,7 +172,7 @@ export function createZCodeCnChannel(transport) {
             const code = Number(body?.code ?? body?.error?.code ?? 0);
             if (code === 3007) {
                 zcodeCaptchaPool.noteChallenge('cn');
-                return 'quota_limited';
+                return 'transient';
             }
             if (status === 429 || status === 402 || code === 1005 || code === 1302)
                 return 'quota_limited';

@@ -8,7 +8,11 @@ function stripKnownModelPrefix(m) {
     const slashIdx = s.lastIndexOf('/');
     if (slashIdx > 0 && slashIdx < s.length - 1) {
         const prefix = s.slice(0, slashIdx);
-        if (['autoclaw-cn', 'autoclaw-intl', 'zcode-cn', 'zcode-intl', 'raccoon', 'qoder-cn', 'qoder-intl', 'trae', 'workbuddy-cn', 'workbuddy-intl'].includes(prefix)) {
+        if ([
+            'autoclaw-cn', 'autoclaw-intl', 'zcode-cn', 'zcode-intl', 'raccoon',
+            'qoder-cn', 'qoder-intl', 'trae', 'workbuddy-cn', 'workbuddy-intl',
+            'deepseek-ai', 'qwen', 'zhipuai', 'anthropic', 'openai', 'google', 'moonshotai', 'minimax',
+        ].includes(prefix)) {
             s = s.slice(slashIdx + 1);
         }
     }
@@ -60,12 +64,41 @@ export function matchesLimiterModelScope(ruleModel, requestedModel) {
 export class AccountLimiter {
     db;
     onAutoDisable;
+    resolveCanonicalModel;
+    getInFlightCount;
     rules = [];
     usageCache = new Map();
-    constructor(db, onAutoDisable) {
+    constructor(db, onAutoDisable, hooks = {}) {
         this.db = db;
         this.onAutoDisable = onAutoDisable;
+        this.resolveCanonicalModel = hooks.resolveCanonicalModel;
+        this.getInFlightCount = hooks.getInFlightCount;
         this.reload();
+    }
+    setRuntimeHooks(hooks = {}) {
+        if (hooks.resolveCanonicalModel)
+            this.resolveCanonicalModel = hooks.resolveCanonicalModel;
+        if (hooks.getInFlightCount)
+            this.getInFlightCount = hooks.getInFlightCount;
+    }
+    matchesChannelModel(channelId, ruleModel, candidateModel) {
+        if (matchesLimiterModelScope(ruleModel, candidateModel))
+            return true;
+        if (this.resolveCanonicalModel && candidateModel) {
+            const canonCand = this.resolveCanonicalModel(channelId, candidateModel);
+            if (canonCand && canonCand !== candidateModel && matchesLimiterModelScope(ruleModel, canonCand))
+                return true;
+            const rawRule = String(ruleModel || '').trim();
+            if (rawRule && !rawRule.includes('*')) {
+                for (const pat of rawRule.split(/[,，;\r\n]+/).map((x) => x.trim()).filter(Boolean)) {
+                    const canonPat = this.resolveCanonicalModel(channelId, pat);
+                    if (canonPat && canonPat !== pat && (matchesLimiterModelScope(canonPat, candidateModel) || (canonCand && matchesLimiterModelScope(canonPat, canonCand)))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
     reload() {
         const row = this.db
@@ -140,7 +173,7 @@ export class AccountLimiter {
             this.usageCache.clear();
         }
     }
-    getTodayUsage(accountId, now = Date.now(), modelScope = null) {
+    getTodayUsage(accountId, now = Date.now(), modelScope = null, channelId = null) {
         const startMs = beijingTodayStartMs(now);
         const normScope = typeof modelScope === 'string' && modelScope.trim() && modelScope.trim() !== '*'
             ? modelScope.trim().toLowerCase()
@@ -172,7 +205,10 @@ export class AccountLimiter {
             let tokens = 0;
             let requests = 0;
             for (const r of rows) {
-                if (matchesLimiterModelScope(normScope, r.model) || matchesLimiterModelScope(normScope, r.upstream_model)) {
+                const hit = channelId
+                    ? (this.matchesChannelModel(channelId, normScope, r.model) || this.matchesChannelModel(channelId, normScope, r.upstream_model))
+                    : (matchesLimiterModelScope(normScope, r.model) || matchesLimiterModelScope(normScope, r.upstream_model));
+                if (hit) {
                     tokens += Number(r.toks ?? 0);
                     requests += Number(r.reqs ?? 0);
                 }
@@ -192,17 +228,21 @@ export class AccountLimiter {
             if (r.scope !== 'channel' && r.accountId !== account.id)
                 return false;
             if (r.model && r.model !== '*') {
-                return Boolean(requestedModel) && matchesLimiterModelScope(r.model, requestedModel);
+                return Boolean(requestedModel) && this.matchesChannelModel(account.channelId, r.model, requestedModel);
             }
             return true;
         });
         if (matching.length === 0) {
             return { limited: false, todayTokens: 0, todayRequests: 0 };
         }
-        const totalUsage = this.getTodayUsage(account.id, now, null);
+        const totalUsage = this.getTodayUsage(account.id, now, null, account.channelId);
         for (const rule of matching) {
             const isModelRule = Boolean(rule.model && rule.model !== '*');
-            const usage = isModelRule ? this.getTodayUsage(account.id, now, rule.model) : totalUsage;
+            const usage = isModelRule ? this.getTodayUsage(account.id, now, rule.model, account.channelId) : totalUsage;
+            const inFlightReqs = this.getInFlightCount
+                ? Number(this.getInFlightCount(account.id, isModelRule ? rule.model : null, account.channelId) || 0)
+                : 0;
+            const effectiveReqs = usage.requests + inFlightReqs;
             const scopeTag = isModelRule ? `[模型 ${rule.model}] ` : '';
             let reason = null;
             if (rule.minRemainCredits !== null &&
@@ -214,8 +254,8 @@ export class AccountLimiter {
             else if (rule.maxDailyTokens !== null && usage.tokens >= rule.maxDailyTokens) {
                 reason = `${scopeTag}今日 Tokens ${usage.tokens} ≥ 上限 ${rule.maxDailyTokens} (${rule.name})`;
             }
-            else if (rule.maxDailyRequests !== null && usage.requests >= rule.maxDailyRequests) {
-                reason = `${scopeTag}今日请求 ${usage.requests} 次 ≥ 上限 ${rule.maxDailyRequests} (${rule.name})`;
+            else if (rule.maxDailyRequests !== null && effectiveReqs >= rule.maxDailyRequests) {
+                reason = `${scopeTag}今日请求 ${effectiveReqs} 次 ≥ 上限 ${rule.maxDailyRequests} (${rule.name})`;
             }
             if (reason) {
                 // Model-scoped rules ONLY rate-limit that model until midnight; NEVER disable the whole account!
@@ -230,7 +270,7 @@ export class AccountLimiter {
                     reason,
                     ruleId: rule.id,
                     todayTokens: usage.tokens,
-                    todayRequests: usage.requests,
+                    todayRequests: effectiveReqs,
                 };
             }
         }
@@ -246,7 +286,7 @@ export class AccountLimiter {
             return [];
         const items = [];
         for (const rule of modelRules) {
-            const usage = this.getTodayUsage(account.id, now, rule.model);
+            const usage = this.getTodayUsage(account.id, now, rule.model, account.channelId);
             let reason = null;
             if (rule.minRemainCredits !== null &&
                 account.remainCredits !== null &&

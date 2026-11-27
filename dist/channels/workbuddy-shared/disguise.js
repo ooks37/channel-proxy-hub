@@ -151,10 +151,10 @@ export function classifyWorkBuddyError(status, body) {
         codeNum === 6004 ||
         /超出频率限制|使用量已超出|额度已用完|额度不足|积分不足|余额不足|quota|rate.?limit|too many requests/i.test(lowerText))
         return 'quota_limited';
-    if (status === 401 || status === 403)
-        return 'token_expired';
     if (isWaf)
         return 'content_blocked';
+    if (status === 401 || status === 403)
+        return 'token_expired';
     if (status >= 500 || status === 408)
         return 'transient';
     return 'fatal';

@@ -135,8 +135,8 @@ export function registerAdminChannelRoutes(app, deps) {
             if (!fresh || (requireEnabled && !fresh.enabled))
                 return null;
             const freshTok = getAccountTokenFingerprint(fresh);
-            if (staleTok && freshTok && freshTok !== staleTok) {
-                return { account: fresh, alreadyRotated: true };
+            if (freshTok && freshTok !== staleTok) {
+                return { account: fresh, credentials: fresh.credentials, alreadyRotated: true };
             }
             const r = await pod.refreshCredentials(fresh);
             if (r?.credentials) {
@@ -146,11 +146,19 @@ export function registerAdminChannelRoutes(app, deps) {
                     lastError: null,
                 }) || { ...fresh, credentials: r.credentials };
                 (deps.cooldownRepo?.clearAuthCooldowns ?? deps.cooldownRepo?.clearAccountCooldowns)?.call(deps.cooldownRepo, acc.id);
-                return { account: updated, alreadyRotated: false };
+                return { account: updated, credentials: updated.credentials, alreadyRotated: false };
             }
             return null;
         };
-        return deps.refreshMutex ? deps.refreshMutex.runExclusive(acc.id, run) : run();
+        const res = deps.refreshMutex ? await deps.refreshMutex.runExclusive(acc.id, run) : await run();
+        if (res && typeof res === 'object')
+            return res;
+        if (res === true) {
+            const latest = deps.accountRepo.getById(channelId, acc.id);
+            if (latest)
+                return { account: latest, credentials: latest.credentials, alreadyRotated: true };
+        }
+        return null;
     };
     const syncChannelRemoteModels = async (channelId, requestedAccountId) => {
         const pod = deps.registry[channelId];
@@ -1291,7 +1299,9 @@ export function registerAdminChannelRoutes(app, deps) {
                     capabilities: { chat: true, tools: true },
                 });
             }
-            const existing = deps.routerRepo.findByModelOrAlias(unifiedModel);
+            const existing = deps.routerRepo.findAnyByModelOrAlias
+                ? deps.routerRepo.findAnyByModelOrAlias(unifiedModel)
+                : deps.routerRepo.findByModelOrAlias(unifiedModel);
             if (existing) {
                 if (mode === 'create-only') {
                     skippedCount++;
@@ -1501,6 +1511,13 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         if (body.proxyMode !== undefined || body.proxyId !== undefined) {
             deps.transport.agentFactory.evictAccount(accountId);
+            const proxyChanged = body.proxyMode !== existing.proxyMode || (body.proxyId || null) !== (existing.proxyId || null);
+            if (proxyChanged) {
+                deps.cooldownRepo?.clearProxyCooldowns?.(accountId);
+            }
+        }
+        if (credsChanged) {
+            deps.responseCache?.clear?.();
         }
         return { account: deps.accountRepo.toPublicAccount(updated) };
     });
@@ -1542,11 +1559,17 @@ export function registerAdminChannelRoutes(app, deps) {
             deviceMid: crypto.randomUUID(),
             installationId: crypto.randomUUID(),
         };
+        delete nextFp.devicePrivateKey;
+        delete nextFp.devicePublicKey;
+        delete nextFp.deviceProof;
         const nextCreds = { ...acc.credentials };
         if ('deviceId' in nextCreds)
             nextCreds.deviceId = nextFp.deviceId;
         if ('machineId' in nextCreds)
             nextCreds.machineId = nextFp.machineId;
+        delete nextCreds.devicePrivateKey;
+        delete nextCreds.devicePublicKey;
+        delete nextCreds.deviceProof;
         const updated = deps.accountRepo.update(channelId, accountId, {
             fingerprint: nextFp,
             credentials: nextCreds,

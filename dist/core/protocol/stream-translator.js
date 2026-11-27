@@ -11,25 +11,25 @@ export class UpstreamStreamError extends Error {
     }
 }
 const MAX_NON_SSE_BYTES = 2 * 1024 * 1024;
-function inferJsonErrorStatus(obj, msg) {
-    const rawCode = Number(obj?.error?.status ?? obj?.error?.status_code ?? obj?.status ?? obj?.code ?? obj?.error?.code ?? 0);
+export function inferJsonErrorStatus(obj, msg) {
+    const rawCode = Number(obj?.error?.status ?? obj?.error?.status_code ?? obj?.status ?? obj?.code ?? obj?.Code ?? obj?.errorCode ?? obj?.error?.code ?? obj?.error?.Code ?? 0);
     if (rawCode >= 400 && rawCode < 600)
         return rawCode;
-    if (rawCode === 1001 || rawCode === 410000 || rawCode === 400000)
+    if (rawCode === 1001 || rawCode === 410000 || rawCode === 400000 || rawCode === 1006)
         return 401;
-    if (rawCode === 6004 || rawCode === 1302 || rawCode === 1005 || rawCode === 4008)
+    if (rawCode === 6004 || rawCode === 1302 || rawCode === 1005 || rawCode === 4008 || rawCode === 810000)
         return 429;
-    if (rawCode === 11101)
+    if (rawCode === 11101 || rawCode === 100004)
         return 400;
-    const errType = String(obj?.error?.type || obj?.error?.code || '').toLowerCase();
+    const errType = String(obj?.error?.type || obj?.error?.code || obj?.errorCode || obj?.Code || '').toLowerCase();
     const lowMsg = String(msg || '').toLowerCase();
-    if (errType.includes('rate_limit') || /rate.?limit|too many requests|quota|余额不足|积分不足/.test(lowMsg))
+    if (errType.includes('rate_limit') || /rate.?limit|too many requests|quota|余额不足|积分不足|额度|超出频率|已用完/.test(lowMsg))
         return 429;
-    if (errType.includes('authentication') || errType.includes('invalid_api_key') || /unauthor|invalid.?token|token.?expired|jwt/.test(lowMsg))
+    if (errType.includes('authentication') || errType.includes('invalid_api_key') || errType === 'token_invalid' || /unauthor|invalid.?token|token.?expired|jwt|登录已?过期|未登录/.test(lowMsg))
         return 401;
     if (errType.includes('permission'))
         return 403;
-    if (errType.includes('invalid_request'))
+    if (errType.includes('invalid_request') || /param model unsupport|model unsupport|model.*not.?found|does not exist/.test(lowMsg))
         return 400;
     return 502;
 }
@@ -107,28 +107,38 @@ function mapStopReasonToCanonical(raw) {
 function extractUsage(u) {
     if (!u || typeof u !== 'object')
         return null;
-    const output = Number(u.completion_tokens ?? u.output_tokens ?? 0);
+    const safeInt = (v) => {
+        const n = Number(v);
+        return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+    };
+    const output = safeInt(u.completion_tokens ?? u.output_tokens ?? 0);
     let input = 0;
     let cached = 0;
     let cacheCreation = 0;
     if (u.prompt_tokens != null) {
-        input = Number(u.prompt_tokens);
-        cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? u.cached_tokens ?? 0);
+        input = safeInt(u.prompt_tokens);
+        cached = safeInt(u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? u.cached_tokens ?? 0);
     }
     else if (u.input_tokens != null) {
         if (u.input_tokens_details != null) {
-            input = Number(u.input_tokens);
-            cached = Number(u.input_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0);
+            input = safeInt(u.input_tokens);
+            cached = safeInt(u.input_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0);
+        }
+        else if (u.cache_read_input_tokens != null || u.cache_creation_input_tokens != null) {
+            // Anthropic reports non-cached input_tokens separately from cache_read_input_tokens / cache_creation_input_tokens
+            cached = safeInt(u.cache_read_input_tokens ?? 0);
+            cacheCreation = safeInt(u.cache_creation_input_tokens ?? 0);
+            input = safeInt(u.input_tokens) + cached + cacheCreation;
         }
         else {
-            cached = Number(u.cache_read_input_tokens ?? u.prompt_cache_hit_tokens ?? u.cached_tokens ?? 0);
-            cacheCreation = Number(u.cache_creation_input_tokens ?? 0);
-            input = Number(u.input_tokens) + cached + cacheCreation;
+            // OpenAI Responses without input_tokens_details already includes cached tokens inside input_tokens
+            input = safeInt(u.input_tokens);
+            cached = safeInt(u.prompt_cache_hit_tokens ?? u.cached_tokens ?? 0);
         }
     }
     else {
-        cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? u.prompt_cache_hit_tokens ?? u.cached_tokens ?? 0);
-        cacheCreation = Number(u.cache_creation_input_tokens ?? 0);
+        cached = safeInt(u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? u.prompt_cache_hit_tokens ?? u.cached_tokens ?? 0);
+        cacheCreation = safeInt(u.cache_creation_input_tokens ?? 0);
     }
     if (input === 0 && output === 0 && cached === 0 && cacheCreation === 0)
         return null;
@@ -172,7 +182,11 @@ export async function* parseOpenAiSseStream(chunks, options = {}) {
         catch {
             return;
         }
-        if (currentEvent === 'error' || obj?.error || (obj?.code != null && Number(obj.code) !== 0 && Number(obj.code) !== 200 && !obj?.choices)) {
+        const hasObjContent = Boolean(obj?.choices || obj?.usage);
+        if (currentEvent === 'error' ||
+            obj?.error ||
+            (!hasObjContent && obj?.code != null && Number(obj.code) !== 0 && Number(obj.code) !== 200) ||
+            (!hasObjContent && typeof (obj?.message ?? obj?.msg) === 'string' && String(obj.message ?? obj.msg).trim())) {
             const msg = typeof obj?.error === 'string'
                 ? obj.error
                 : obj?.error?.message || obj?.message || obj?.msg || payload.slice(0, 300);
@@ -245,11 +259,14 @@ export async function* parseOpenAiSseStream(chunks, options = {}) {
         for (const ev of processLine(buf))
             yield ev;
     }
-    // Handle upstream returning HTTP 200 with a raw JSON error body (e.g. {"code": 11101, "message": "..."})
+    // Handle upstream returning HTTP 200 with a raw JSON error body (e.g. {"code": 11101, "message": "..."} or {"message": "parse response failed"})
     if (!sawAnyDataLine && nonSseAccum.trim()) {
         try {
             const obj = JSON.parse(nonSseAccum.trim());
-            if (obj?.error || (obj?.code != null && Number(obj.code) !== 0 && Number(obj.code) !== 200)) {
+            const hasNonSseChoice = Boolean(obj?.choices?.[0]?.message || obj?.content || obj?.output || obj?.data);
+            if (obj?.error ||
+                (!hasNonSseChoice && obj?.code != null && Number(obj.code) !== 0 && Number(obj.code) !== 200) ||
+                (!hasNonSseChoice && typeof (obj?.message ?? obj?.msg) === 'string' && String(obj.message ?? obj.msg).trim())) {
                 const msg = obj?.error?.message || obj?.message || obj?.msg || nonSseAccum.slice(0, 300);
                 yield { type: 'error', message: String(msg), statusCode: inferJsonErrorStatus(obj, msg), rawPayload: obj };
             }
@@ -366,8 +383,13 @@ export async function* parseAnthropicSseStream(chunks) {
             else if (blk?.type === 'text' && typeof blk.text === 'string' && blk.text) {
                 yield { type: 'text', text: blk.text };
             }
-            else if (blk?.type === 'thinking' && typeof blk.thinking === 'string' && blk.thinking) {
-                yield { type: 'reasoning', text: blk.thinking };
+            else if (blk?.type === 'thinking') {
+                if (typeof blk.thinking === 'string' && blk.thinking) {
+                    yield { type: 'reasoning', text: blk.thinking };
+                }
+                if (typeof blk.signature === 'string' && blk.signature) {
+                    yield { type: 'thinking_signature', signature: blk.signature };
+                }
             }
             else if (blk?.type === 'redacted_thinking' && typeof blk.data === 'string' && blk.data) {
                 yield { type: 'redacted_thinking', data: blk.data };
@@ -512,7 +534,7 @@ export async function* parseTraeSseStream(chunks) {
         catch {
             return;
         }
-        if (currentEvent === 'error' || obj?.error || (obj?.code != null && Number(obj.code) !== 0)) {
+        if (currentEvent === 'error' || obj?.error || (obj?.code != null && Number(obj.code) !== 0 && Number(obj.code) !== 200)) {
             const code = Number(obj?.code ?? 0);
             const msg = String(obj?.error?.message || obj?.message || obj?.msg || payload.slice(0, 300));
             let statusCode = 502;
@@ -527,7 +549,7 @@ export async function* parseTraeSseStream(chunks) {
             yield { type: 'error', message: code ? `Trae SOLO error code=${code}: ${msg}` : msg, statusCode, rawPayload: obj };
             return;
         }
-        if (currentEvent === 'token_usage' || obj?.prompt_tokens != null || obj?.completion_tokens != null) {
+        if (currentEvent === 'token_usage' || obj?.prompt_tokens != null || obj?.completion_tokens != null || obj?.usage != null || obj?.token_usage != null) {
             const u = extractUsage(obj?.usage?.usage ?? obj?.usage ?? obj?.token_usage ?? obj);
             if (u)
                 yield { type: 'usage', ...u };
@@ -1230,7 +1252,7 @@ export async function* formatCanonicalToAnthropicSse(events, requestedModel, onU
                     });
                 }
             }
-            else if (openBlockType !== 'tool_use' && tb.name && !tb.emittedStart) {
+            else if (openBlockType !== 'tool_use' && tb.name && (tb.id || ev.argumentsDelta || tb.argsParts.length > 0) && !tb.emittedStart) {
                 const closed = closeNonToolOrActiveBlock();
                 if (closed)
                     yield closed;
@@ -1239,6 +1261,8 @@ export async function* formatCanonicalToAnthropicSse(events, requestedModel, onU
                 openToolKey = key;
                 tb.emittedStart = true;
                 tb.blockIdx = openBlockIdx;
+                if (!tb.id)
+                    tb.id = `toolu_${crypto.randomBytes(8).toString('hex')}`;
                 if (ev.argumentsDelta)
                     tb.argsParts.push(ev.argumentsDelta);
                 yield sse('content_block_start', {
@@ -1246,7 +1270,7 @@ export async function* formatCanonicalToAnthropicSse(events, requestedModel, onU
                     index: openBlockIdx,
                     content_block: {
                         type: 'tool_use',
-                        id: tb.id || `toolu_${crypto.randomBytes(8).toString('hex')}`,
+                        id: tb.id,
                         name: tb.name,
                         input: {},
                     },
@@ -1431,7 +1455,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                 entry = {
                     outIdx,
                     itemId: `fc_${crypto.randomBytes(8).toString('hex')}`,
-                    callId: ev.id || `call_${crypto.randomBytes(8).toString('hex')}`,
+                    callId: ev.id || '',
                     name: ev.name || '',
                     args: '',
                     emittedAdded: false,
@@ -1443,7 +1467,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             else {
                 if (ev.name)
                     entry.name = ev.name;
-                if (ev.id)
+                if (ev.id && !entry.emittedAdded)
                     entry.callId = ev.id;
             }
             if (ev.argumentsDelta) {
@@ -1452,8 +1476,10 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                     entry.pendingDeltas.push(ev.argumentsDelta);
                 }
             }
-            if (!entry.emittedAdded && entry.name) {
+            if (!entry.emittedAdded && entry.name && (entry.callId || entry.args.length > 0)) {
                 entry.emittedAdded = true;
+                if (!entry.callId)
+                    entry.callId = `call_${crypto.randomBytes(8).toString('hex')}`;
                 yield sse('response.output_item.added', {
                     output_index: entry.outIdx,
                     item: {
@@ -1509,6 +1535,8 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
         finalOutputEntries.push({ outIdx: textIdx, item: msgDone });
     }
     for (const [, fc] of [...toolMap.entries()].sort((a, b) => a[1].outIdx - b[1].outIdx)) {
+        if (!fc.callId)
+            fc.callId = `call_${crypto.randomBytes(8).toString('hex')}`;
         if (!fc.emittedAdded) {
             fc.emittedAdded = true;
             fc.name = fc.name || 'tool';

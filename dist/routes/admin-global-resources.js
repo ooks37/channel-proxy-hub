@@ -7,6 +7,7 @@ import { buildProxyUrlFromParts, normalizeFlexibleProxyLine, } from '../db/repos
 import { buildAgentForProxyUrl } from '../core/egress/proxy-agent-factory.js';
 import { tcpPingHost } from '../core/egress/account-transport.js';
 import { importLegacyAccountsAutoDispatch } from '../core/importer/legacy-importer.js';
+import { clearCustomApiKeyCooldowns } from '../channels/custom-api/index.js';
 let _prevCpuSnapshot = null;
 function sampleHostCpuPercent() {
     const cpus = os.cpus() || [];
@@ -798,10 +799,6 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                         message: err?.message || '查询异常',
                     });
                 }
-                finally {
-                    if (timer)
-                        clearTimeout(timer);
-                }
             }
         }));
         return {
@@ -886,10 +883,16 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             cleared += Number(deps.cooldownRepo?.clearAccountCooldowns?.(targetAccId, targetModel || undefined) || 0);
             for (const cid of CHANNEL_IDS) {
                 const acc = deps.accountRepo.getById(cid, targetAccId);
-                if (acc && (!targetModel || targetModel === '*')) {
-                    if (acc.cooldownUntil) {
+                if (!acc)
+                    continue;
+                if (cid === 'custom-api') {
+                    clearCustomApiKeyCooldowns(acc.id);
+                }
+                if (!targetModel || targetModel === '*') {
+                    if (acc.cooldownUntil || acc.lastError) {
                         deps.accountRepo.update(cid, acc.id, { cooldownUntil: null, lastError: null });
-                        cleared++;
+                        if (acc.cooldownUntil)
+                            cleared++;
                     }
                 }
             }
@@ -900,9 +903,13 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 continue;
             for (const acc of deps.accountRepo.listByChannel(cid)) {
                 cleared += Number(deps.cooldownRepo?.clearAccountCooldowns?.(acc.id) || 0);
-                if (acc.cooldownUntil) {
+                if (cid === 'custom-api') {
+                    clearCustomApiKeyCooldowns(acc.id);
+                }
+                if (acc.cooldownUntil || acc.lastError) {
                     deps.accountRepo.update(cid, acc.id, { cooldownUntil: null, lastError: null });
-                    cleared++;
+                    if (acc.cooldownUntil)
+                        cleared++;
                 }
             }
         }
@@ -1156,6 +1163,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         }
         try {
             const saved = deps.promptSanitizer?.saveRules(body.rules) ?? [];
+            deps.responseCache?.clear?.();
             return { rules: saved };
         }
         catch (err) {
@@ -1437,14 +1445,17 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         }
         catch (err) {
             deps.configRepo?.cache?.clear?.();
+            deps.modelRepo?.invalidate?.();
             deps.routerRepo?.invalidate?.();
             deps.apiKeyRepo?.invalidate?.();
             if (deps.globalSettingsRepo && 'cached' in deps.globalSettingsRepo)
                 deps.globalSettingsRepo.cached = null;
             deps.promptSanitizer?.reload?.();
             deps.accountLimiter?.reload?.();
+            deps.responseCache?.clear?.();
             return reply.code(400).send({ error: `全量备份导入失败（已回滚）: ${err?.message || String(err)}` });
         }
+        deps.responseCache?.clear?.();
         for (const cid of channelsToReload) {
             deps.scheduler?.reloadChannel(cid);
         }
@@ -1460,11 +1471,17 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         if (!deps.db) {
             return reply.code(500).send({ error: 'SQLite 数据库实例不可用' });
         }
-        const tmpFile = path.join(os.tmpdir(), `cph-backup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.db`);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-backup-'));
+        try {
+            fs.chmodSync(tmpDir, 0o700);
+        }
+        catch {
+            // ignore chmod error on non-posix fs
+        }
+        const tmpFile = path.join(tmpDir, 'backup.db');
         const cleanupTmp = () => {
             try {
-                if (fs.existsSync(tmpFile))
-                    fs.unlinkSync(tmpFile);
+                fs.rmSync(tmpDir, { recursive: true, force: true });
             }
             catch {
                 // ignore cleanup error

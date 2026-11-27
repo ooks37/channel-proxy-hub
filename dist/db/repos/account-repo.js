@@ -208,6 +208,29 @@ export class AccountRepo {
     toPublicAccount(acc) {
         const summary = {};
         const redactStr = (s) => (s.length <= 8 ? '****' : `${s.slice(0, 4)}****${s.slice(-4)}`);
+        const redactUrlSecrets = (raw) => {
+            const s = String(raw || '').trim();
+            if (!s)
+                return s;
+            try {
+                const u = new URL(s);
+                if (u.username || u.password) {
+                    u.username = '***';
+                    u.password = '';
+                }
+                for (const [qk, qv] of Array.from(u.searchParams.entries())) {
+                    if (/(key|token|secret|auth|pass|sig|credential)/i.test(qk) && qv) {
+                        u.searchParams.set(qk, redactStr(qv));
+                    }
+                }
+                return u.toString();
+            }
+            catch {
+                return s
+                    .replace(/\/\/[^/@\s]+@/g, '//***@')
+                    .replace(/([?&](?:api_?key|key|token|access_token|secret|auth|password|sig|signature)=)[^&\s]+/gi, '$1***');
+            }
+        };
         for (const [k, v] of Object.entries(acc.credentials)) {
             if (v == null || v === '')
                 continue;
@@ -217,17 +240,17 @@ export class AccountRepo {
             }
             const lower = k.toLowerCase();
             const str = String(v);
-            if (k === 'customHeaders') {
+            if (k === 'customHeaders' || k === 'extraBodyJson') {
                 try {
-                    const hdrs = JSON.parse(str);
-                    if (hdrs && typeof hdrs === 'object' && !Array.isArray(hdrs)) {
-                        const cleanHdrs = {};
-                        for (const [hk, hv] of Object.entries(hdrs)) {
+                    const obj = JSON.parse(str);
+                    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                        const cleanObj = {};
+                        for (const [hk, hv] of Object.entries(obj)) {
                             const hl = String(hk).toLowerCase();
-                            const hsv = hv == null ? '' : String(hv);
-                            cleanHdrs[hk] = /(auth|key|token|secret|pass|cookie|bearer|signature)/i.test(hl) ? redactStr(hsv) : hsv;
+                            const hsv = hv == null ? '' : typeof hv === 'string' ? hv : JSON.stringify(hv);
+                            cleanObj[hk] = /(auth|key|token|secret|pass|cookie|bearer|signature)/i.test(hl) ? redactStr(hsv) : hv;
                         }
-                        summary[k] = JSON.stringify(cleanHdrs);
+                        summary[k] = JSON.stringify(cleanObj);
                         continue;
                     }
                 }
@@ -235,14 +258,18 @@ export class AccountRepo {
                     // fall through to generic redaction
                 }
             }
-            if (lower.includes('token') ||
+            if (lower === 'baseurl' || lower === 'endpoint' || lower === 'balanceendpoint' || lower.endsWith('url')) {
+                summary[k] = redactUrlSecrets(str);
+            }
+            else if (lower.includes('token') ||
                 lower.includes('key') ||
                 lower.includes('jwt') ||
                 lower.includes('secret') ||
                 lower.includes('password') ||
                 lower.includes('cookie') ||
                 lower.includes('session') ||
-                lower.includes('header')) {
+                lower.includes('header') ||
+                lower.includes('auth')) {
                 summary[k] = redactStr(str);
             }
             else if (lower.includes('phone') && str.length >= 7) {

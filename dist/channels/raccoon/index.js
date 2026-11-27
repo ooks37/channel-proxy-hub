@@ -217,11 +217,17 @@ export function createRaccoonChannel(transport) {
             };
         },
         classifyUpstreamError(status, body) {
+            const rawCode = Number(body?.code ?? body?.error?.code ?? 0);
+            if (rawCode === 100004)
+                return 'fatal';
             if (status === 429 || status === 402)
                 return 'quota_limited';
             if (status === 401)
                 return 'token_expired';
             const msg = typeof body === 'string' ? body.toLowerCase() : JSON.stringify(body ?? '').toLowerCase();
+            if (msg.includes('param model unsupport') || msg.includes('model unsupport')) {
+                return 'fatal';
+            }
             if (msg.includes('quota') || msg.includes('insufficient') || msg.includes('points') || msg.includes('balance') || msg.includes('积分不足') || msg.includes('余额不足') || msg.includes('额度')) {
                 return 'quota_limited';
             }

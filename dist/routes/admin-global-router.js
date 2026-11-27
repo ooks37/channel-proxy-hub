@@ -1,6 +1,29 @@
 import { CHANNEL_IDS, isChannelId } from '../types/channel.js';
 import { getEffectiveNearestExpiryAt } from '../core/router/account-selector.js';
 import { getCustomApiKeyCount, getCustomApiWeight, getCustomApiLatencyMs } from '../channels/custom-api/index.js';
+function redactEndpointBaseUrl(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    if (!s)
+        return '';
+    try {
+        const u = new URL(s);
+        if (u.username || u.password) {
+            u.username = '***';
+            u.password = '';
+        }
+        for (const [qk, qv] of Array.from(u.searchParams.entries())) {
+            if (/(key|token|secret|auth|pass|sig|credential)/i.test(qk) && qv) {
+                u.searchParams.set(qk, '***');
+            }
+        }
+        return u.toString();
+    }
+    catch {
+        return s
+            .replace(/\/\/[^/@\s]+@/g, '//***@')
+            .replace(/([?&](?:api_?key|key|token|access_token|secret|auth|password|sig|signature)=)[^&\s]+/gi, '$1***');
+    }
+}
 export function registerAdminGlobalRouterRoutes(app, deps) {
     const enrichStickySessions = (rawList) => {
         const now = Date.now();
@@ -94,7 +117,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             latencyMs: getCustomApiLatencyMs(a.id),
             keyCount: getCustomApiKeyCount(a),
             upstreamProtocol: String(a.credentials?.upstreamProtocol || 'openai-chat'),
-            baseUrl: String(a.credentials?.baseUrl || ''),
+            baseUrl: redactEndpointBaseUrl(a.credentials?.baseUrl || ''),
             supportedModels: String(a.credentials?.supportedModels || ''),
             modelMapping: String(a.credentials?.modelMapping || ''),
             discoveredModels: Array.isArray(a.credentials?._discoveredModels) ? a.credentials._discoveredModels : [],
@@ -188,6 +211,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                 enabled: body.enabled !== false,
                 targets,
             });
+            deps.responseCache?.clear?.();
             return { route };
         }
         catch (err) {
@@ -200,7 +224,10 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
     });
     app.delete('/api/global-router/routes/:id', async (req) => {
         const id = String(req.params.id);
-        return { deleted: deps.routerRepo.delete(id) };
+        const deleted = deps.routerRepo.delete(id);
+        if (deleted)
+            deps.responseCache?.clear?.();
+        return { deleted };
     });
     app.post('/api/global-router/routes/:id/probe', async (req, reply) => {
         const id = String(req.params.id);

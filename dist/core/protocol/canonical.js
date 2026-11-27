@@ -90,6 +90,7 @@ export function anthropicBodyToOpenAiChat(body) {
         if (role === 'assistant') {
             const textParts = [];
             const thinkingParts = [];
+            const thinkingBlocks = [];
             const redactedThinking = [];
             let thinkingSignature = '';
             const toolCalls = [];
@@ -101,9 +102,11 @@ export function anthropicBodyToOpenAiChat(body) {
                 }
                 else if (blk.type === 'thinking' && typeof blk.thinking === 'string') {
                     thinkingParts.push(blk.thinking);
-                    if (typeof blk.signature === 'string' && blk.signature.trim()) {
-                        thinkingSignature = blk.signature.trim();
+                    const sig = typeof blk.signature === 'string' && blk.signature.trim() ? blk.signature.trim() : '';
+                    if (sig) {
+                        thinkingSignature = sig;
                     }
+                    thinkingBlocks.push({ thinking: blk.thinking, ...(sig ? { signature: sig } : {}) });
                 }
                 else if (blk.type === 'redacted_thinking' && typeof blk.data === 'string') {
                     redactedThinking.push(blk.data);
@@ -127,6 +130,9 @@ export function anthropicBodyToOpenAiChat(body) {
                 outMsg.reasoning_content = thinkingParts.join('\n');
                 if (thinkingSignature && thinkingParts.length === 1) {
                     outMsg.thinking_signature = thinkingSignature;
+                }
+                else if (thinkingBlocks.length > 1 && thinkingBlocks.some((b) => b.signature)) {
+                    outMsg._thinking_blocks = thinkingBlocks;
                 }
             }
             if (redactedThinking.length > 0) {
@@ -552,6 +558,10 @@ export function responsesBodyToOpenAiChat(body) {
                                 parts.push({ type: 'image_url', image_url: { url: String(url) } });
                         }
                     }
+                    else if (p?.type === 'input_file') {
+                        const fname = p.filename || p.file_id || 'attachment';
+                        parts.push({ type: 'text', text: `[file: ${fname}${p.file_url ? ` (${p.file_url})` : ''}]` });
+                    }
                 }
                 messages.push({
                     role,
@@ -580,6 +590,27 @@ export function responsesBodyToOpenAiChat(body) {
         out.prompt_cache_key = body.prompt_cache_key;
     if (body.metadata)
         out.metadata = body.metadata;
+    if (typeof body.parallel_tool_calls === 'boolean')
+        out.parallel_tool_calls = body.parallel_tool_calls;
+    if (body.text && typeof body.text === 'object') {
+        out.text = body.text;
+        if (body.text.format && typeof body.text.format === 'object' && !out.response_format) {
+            const fmt = body.text.format;
+            if (fmt.type === 'json_object') {
+                out.response_format = { type: 'json_object' };
+            }
+            else if (fmt.type === 'json_schema') {
+                out.response_format = {
+                    type: 'json_schema',
+                    json_schema: fmt.json_schema || {
+                        name: fmt.name || 'response',
+                        schema: fmt.schema || { type: 'object', properties: {} },
+                        ...(fmt.strict !== undefined ? { strict: fmt.strict } : {}),
+                    },
+                };
+            }
+        }
+    }
     if (body.reasoning && typeof body.reasoning === 'object') {
         const eff = body.reasoning.effort;
         if (typeof eff === 'string' && eff.trim())
@@ -590,18 +621,23 @@ export function responsesBodyToOpenAiChat(body) {
     }
     if (!isCompactionRequest && Array.isArray(body.tools) && body.tools.length > 0) {
         const mappedTools = body.tools
-            .filter((t) => t && typeof t === 'object' && (t.type === 'function' || t.function))
+            .filter((t) => t && typeof t === 'object')
             .map((t) => {
             if (t.function)
                 return t;
-            return {
-                type: 'function',
-                function: {
-                    name: String(t.name || ''),
-                    description: t.description ? String(t.description) : undefined,
-                    parameters: t.parameters ?? { type: 'object', properties: {} },
-                },
-            };
+            if (t.type === 'function') {
+                return {
+                    type: 'function',
+                    function: {
+                        name: String(t.name || ''),
+                        description: t.description ? String(t.description) : undefined,
+                        parameters: t.parameters ?? { type: 'object', properties: {} },
+                        ...(t.strict !== undefined ? { strict: t.strict } : {}),
+                    },
+                };
+            }
+            // Preserve built-in non-function tools (e.g. web_search_preview, file_search)
+            return t;
         });
         if (mappedTools.length > 0)
             out.tools = mappedTools;
@@ -666,7 +702,14 @@ export function openAiChatToAnthropicBody(body) {
         }
         if (role === 'assistant') {
             const blocks = [];
-            if (typeof m.reasoning_content === 'string' &&
+            if (Array.isArray(m._thinking_blocks) && m._thinking_blocks.length > 0) {
+                for (const tb of m._thinking_blocks) {
+                    if (tb && typeof tb.thinking === 'string' && tb.thinking.trim() && typeof tb.signature === 'string' && tb.signature.trim()) {
+                        blocks.push({ type: 'thinking', thinking: tb.thinking, signature: tb.signature });
+                    }
+                }
+            }
+            else if (typeof m.reasoning_content === 'string' &&
                 m.reasoning_content.trim() &&
                 typeof m.thinking_signature === 'string' &&
                 m.thinking_signature.trim()) {

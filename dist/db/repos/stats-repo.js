@@ -712,6 +712,9 @@ export class StatsRepo {
             monthSummary = {
                 ...monthSummary,
                 ...monthRollup,
+                stickyHits: Math.max(monthSummary.stickyHits ?? 0, monthRollup.stickyHits ?? 0),
+                cachedRequests: Math.max(monthSummary.cachedRequests ?? 0, monthRollup.cachedRequests ?? 0),
+                failoverRequests: Math.max(monthSummary.failoverRequests ?? 0, monthRollup.failoverRequests ?? 0),
                 creditsCost: Math.max(monthRollup.creditsCost, monthSummary.creditsCost),
                 avgTtftMs: monthSummary.avgTtftMs,
                 avgOutputTps: monthSummary.avgOutputTps,
@@ -722,6 +725,9 @@ export class StatsRepo {
             prevMonthSummary = {
                 ...prevMonthSummary,
                 ...prevMonthRollup,
+                stickyHits: Math.max(prevMonthSummary.stickyHits ?? 0, prevMonthRollup.stickyHits ?? 0),
+                cachedRequests: Math.max(prevMonthSummary.cachedRequests ?? 0, prevMonthRollup.cachedRequests ?? 0),
+                failoverRequests: Math.max(prevMonthSummary.failoverRequests ?? 0, prevMonthRollup.failoverRequests ?? 0),
                 creditsCost: Math.max(prevMonthRollup.creditsCost, prevMonthSummary.creditsCost),
                 avgTtftMs: prevMonthSummary.avgTtftMs,
                 avgOutputTps: prevMonthSummary.avgOutputTps,
@@ -843,8 +849,9 @@ export class StatsRepo {
             todayHourly.push(buildHourPoint(hourKey, { isFuture: hr > bounds.h }));
         }
 
-        // Daily rollups across 366 days + logs fallback for daily30d, monthDaily, weekly12w, monthly12m
-        const earliestHistoryMs = Math.min(d30Cutoff, d84Cutoff, m12Cutoff, bounds.activeMonthStartMs);
+        // Daily rollups across 366 days + SQL-aggregated logs fallback for daily30d, monthDaily, weekly12w, monthly12m
+        const minBoundedHistoryMs = now - 400 * 86_400_000;
+        const earliestHistoryMs = Math.max(minBoundedHistoryMs, Math.min(d30Cutoff, d84Cutoff, m12Cutoff, bounds.activeMonthStartMs));
         const dayRows = this.db
             .prepare(`SELECT day_key,
                 SUM(requests) as requests,
@@ -871,30 +878,36 @@ export class StatsRepo {
             histLogClauses.push('channel_id = ?');
             histLogParams.push(filterChannel);
         }
-        const histLogs = this.db
-            .prepare(`SELECT created_at, status_code, input_tokens, output_tokens, cached_tokens, sticky_hit, credits_cost, latency_ms
+        const histLogAggRows = this.db
+            .prepare(`SELECT
+                strftime('%Y-%m-%d', (created_at + 28800000) / 1000, 'unixepoch') AS day_key,
+                COUNT(*) AS requests,
+                SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) AS success_requests,
+                SUM(CASE WHEN status_code < 200 OR status_code >= 300 THEN 1 ELSE 0 END) AS error_requests,
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                COALESCE(SUM(latency_ms), 0) AS latency_sum,
+                SUM(CASE WHEN sticky_hit = 1 THEN 1 ELSE 0 END) AS sticky_hits,
+                COALESCE(SUM(credits_cost), 0) AS credits_cost
                 FROM channel_request_logs
-                WHERE ${histLogClauses.join(' AND ')}`)
+                WHERE ${histLogClauses.join(' AND ')}
+                GROUP BY day_key`)
             .all(...histLogParams);
-        for (const r of histLogs) {
-            const { dayKey } = beijingDateParts(Number(r.created_at));
-            let b = dayLogAgg.get(dayKey);
-            if (!b) {
-                b = { requests: 0, successRequests: 0, errorRequests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, stickyHits: 0, creditsCost: 0, latencySum: 0 };
-                dayLogAgg.set(dayKey, b);
-            }
-            b.requests += 1;
-            if (Number(r.status_code) >= 200 && Number(r.status_code) < 300)
-                b.successRequests += 1;
-            else
-                b.errorRequests += 1;
-            b.inputTokens += Number(r.input_tokens ?? 0);
-            b.outputTokens += Number(r.output_tokens ?? 0);
-            b.cachedTokens += Number(r.cached_tokens ?? 0);
-            b.latencySum += Number(r.latency_ms ?? 0);
-            if (Number(r.sticky_hit) === 1)
-                b.stickyHits += 1;
-            b.creditsCost += Number(r.credits_cost ?? 0);
+        for (const r of histLogAggRows) {
+            if (!r.day_key)
+                continue;
+            dayLogAgg.set(String(r.day_key), {
+                requests: Number(r.requests ?? 0),
+                successRequests: Number(r.success_requests ?? 0),
+                errorRequests: Number(r.error_requests ?? 0),
+                inputTokens: Number(r.input_tokens ?? 0),
+                outputTokens: Number(r.output_tokens ?? 0),
+                cachedTokens: Number(r.cached_tokens ?? 0),
+                stickyHits: Number(r.sticky_hits ?? 0),
+                creditsCost: Number(r.credits_cost ?? 0),
+                latencySum: Number(r.latency_sum ?? 0),
+            });
         }
 
         const buildDayPoint = (dayKey) => {

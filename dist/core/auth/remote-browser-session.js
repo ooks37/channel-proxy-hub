@@ -345,17 +345,25 @@ export class RemoteBrowserSession {
         if (!exe) {
             throw new Error('服务器未找到 Chromium/Chrome 可执行文件，无法启动云端隔离浏览器');
         }
+        const assertNotClosed = () => {
+            if (this.closed) {
+                throw new Error('云端隔离浏览器会话已在启动过程中关闭');
+            }
+        };
         const region = this.opts.region ?? (this.channelId.endsWith('-intl') ? 'intl' : 'cn');
         const lang = region === 'intl' ? 'en-US' : 'zh-CN';
         const tz = inferTimezoneFromProxy(this.opts.proxy, region);
         try {
+            assertNotClosed();
             // 1. Start Fail-Closed local proxy bridge bound to the exact same ProxyRecord
             if (this.opts.proxy) {
                 this.bridge = await startBrowserProxyBridge(this.opts.proxy);
+                assertNotClosed();
             }
             // 2. Fresh isolated temporary profile dir (zero cross-account cookie/fingerprint contamination)
             this.userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `cph-login-${crypto.randomBytes(4).toString('hex')}-`));
             this.debugPort = await getFreePort();
+            assertNotClosed();
             // 3. On Linux, launch real headed Chromium under Xvfb so there is NO HeadlessChrome UA/fingerprint!
             const env = {
                 ...process.env,
@@ -384,7 +392,8 @@ export class RemoteBrowserSession {
                     xvfbFailed = true;
                 });
                 await new Promise((r) => setTimeout(r, 350));
-                if (!xvfbFailed && this.xvfbProc.exitCode === null) {
+                assertNotClosed();
+                if (!xvfbFailed && this.xvfbProc && this.xvfbProc.exitCode === null) {
                     env.DISPLAY = displayStr;
                     useHeadlessFallback = false;
                 }
@@ -418,6 +427,7 @@ export class RemoteBrowserSession {
                 args.push('--proxy-bypass-list=127.0.0.1,localhost');
             }
             args.push('about:blank');
+            assertNotClosed();
             this.chromeProc = spawn(exe, args, { env, stdio: 'ignore', detached: process.platform === 'linux' });
             this.chromeProc.on('error', (err) => {
                 if (!this.closed) {
@@ -431,10 +441,13 @@ export class RemoteBrowserSession {
             });
             // 4. Wait for CDP endpoint to be ready and attach to initial page target
             const pageTarget = await this.waitForFirstPageTarget();
+            assertNotClosed();
             this.mainTargetId = pageTarget.id;
             await this.attachToTarget(pageTarget, lang, tz);
+            assertNotClosed();
             // 5. Navigate to official auth URL AFTER stealth & callback hooks are armed
             await this.cdp.send('Page.navigate', { url: this.opts.url });
+            assertNotClosed();
             this.currentUrl = this.opts.url;
             // 6. Auto-follow OAuth popups (e.g. WeChat/Google popup windows) & fallback screenshot heartbeat
             this.targetWatchTimer = setInterval(() => {
@@ -450,8 +463,11 @@ export class RemoteBrowserSession {
             this.ttlTimer = setTimeout(() => {
                 void this.close('云端隔离浏览器会话已超时自动关闭');
             }, BROWSER_TTL_MS);
-            // Grab first frame quickly after initial navigation starts
-            setTimeout(() => void this.captureSingleFrame(), 900);
+            // Grab first frame quickly after initial navigation starts (tracked for cleanup)
+            this.initialFrameTimer = setTimeout(() => {
+                this.initialFrameTimer = null;
+                void this.captureSingleFrame();
+            }, 900);
         }
         catch (err) {
             await this.close('启动失败清理');
@@ -777,10 +793,11 @@ export class RemoteBrowserSession {
             setTimeout(() => void this.captureSingleFrame(), 180);
         }
     }
-    async close(reason = 'closed') {
-        if (this.closed)
-            return;
-        this.closed = true;
+    async cleanupResources() {
+        if (this.initialFrameTimer) {
+            clearTimeout(this.initialFrameTimer);
+            this.initialFrameTimer = null;
+        }
         if (this.ttlTimer) {
             clearTimeout(this.ttlTimer);
             this.ttlTimer = null;
@@ -867,6 +884,13 @@ export class RemoteBrowserSession {
             this.bridge = null;
             await b.close().catch(() => { });
         }
+    }
+    async close(reason = 'closed') {
+        const alreadyClosed = this.closed;
+        this.closed = true;
+        await this.cleanupResources();
+        if (alreadyClosed)
+            return;
         for (const fn of this.closeListeners) {
             try {
                 fn(reason);

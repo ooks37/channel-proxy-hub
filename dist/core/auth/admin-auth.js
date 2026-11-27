@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 let persistedSalt = crypto.randomBytes(24).toString('hex');
 let persistedEpoch = '1';
 let persistedDb = null;
@@ -75,14 +76,25 @@ export function rotateAdminSessionEpoch() {
     return persistedEpoch;
 }
 function extractClientIp(req) {
-    const rawIp = req.ip || 'unknown';
-    if (rawIp === '127.0.0.1' || rawIp === '::1' || rawIp === '::ffff:127.0.0.1') {
+    const rawIp = String(req.socket?.remoteAddress || req.ip || 'unknown');
+    const trustProxy = process.env.TRUST_PROXY !== 'false';
+    if (trustProxy && (rawIp === '127.0.0.1' || rawIp === '::1' || rawIp === '::ffff:127.0.0.1')) {
         const xRealIp = String(req.headers['x-real-ip'] || '').trim();
-        if (xRealIp)
+        if (xRealIp && net.isIP(xRealIp))
             return xRealIp;
-        const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
-        if (xff)
-            return xff;
+        const xffList = String(req.headers['x-forwarded-for'] || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+        // Rightmost non-loopback valid IP from XFF (prevents spoofing leftmost header when proxy appends client IP)
+        for (let i = xffList.length - 1; i >= 0; i--) {
+            const cand = xffList[i];
+            if (net.isIP(cand) && cand !== '127.0.0.1' && cand !== '::1' && cand !== '::ffff:127.0.0.1') {
+                return cand;
+            }
+        }
+        if (xffList.length > 0 && net.isIP(xffList[0]))
+            return xffList[0];
     }
     return rawIp;
 }
@@ -180,7 +192,15 @@ export function verifyAdminRequest(req) {
             return true;
     }
     // Allow single-use short-lived ?ticket= strictly on exact SSE browser stream pathname (never leak long-lived session token in URL!)
-    const pathname = (req.url || '').split('?')[0];
+    const rawPath = (req.url || '').split('?')[0];
+    let pathname = rawPath;
+    try {
+        pathname = decodeURIComponent(rawPath);
+    }
+    catch {
+        // keep rawPath
+    }
+    pathname = pathname.replace(/\/{2,}/g, '/');
     if (/^\/api\/channels\/[a-z0-9-]+\/login\/[a-zA-Z0-9_-]+\/browser\/stream$/.test(pathname)) {
         const q = req.query || {};
         const qTicket = String(q.ticket || '').trim();
@@ -209,6 +229,11 @@ export function registerAdminAuthRoutes(app) {
             for (const [k, v] of loginAttempts.entries()) {
                 if (v.resetAt <= now)
                     loginAttempts.delete(k);
+            }
+            if (loginAttempts.size >= 1024) {
+                for (const k of Array.from(loginAttempts.keys()).slice(0, 256)) {
+                    loginAttempts.delete(k);
+                }
             }
         }
         const rec = loginAttempts.get(ip);

@@ -925,8 +925,19 @@ function exportLogs(fmt) {
     text = JSON.stringify(rows, null, 2);
   } else {
     mime = 'text/csv;charset=utf-8';
-    const keys = Object.keys(rows[0]);
-    text = '\uFEFF' + [keys.join(','), ...rows.map((r) => keys.map((k) => `"${r[k] == null ? '' : String(r[k]).replace(/"/g, '""')}"`).join(','))].join('\n');
+    const keySet = new Set();
+    for (const r of rows) {
+      if (r && typeof r === 'object') {
+        for (const k of Object.keys(r)) keySet.add(k);
+      }
+    }
+    const keys = Array.from(keySet);
+    const escCsvCell = (val) => {
+      let s = val == null ? '' : (typeof val === 'object' ? JSON.stringify(val) : String(val));
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
+    text = '\uFEFF' + [keys.map(escCsvCell).join(','), ...rows.map((r) => keys.map((k) => escCsvCell(r?.[k])).join(','))].join('\n');
   }
   const blob = new Blob([text], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -2396,7 +2407,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                       _createElementVNode("div", { class: "panel-body", style: { padding: "10px 12px" } }, [
                         _createElementVNode("div", { class: "cph-ops-grid" }, [
                           _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#pods") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (12)"),
+                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (" + _toDisplayString(($setup.data && Array.isArray($setup.data.channels) ? $setup.data.channels.filter(c => c.channelId !== "custom-api").length : 12)) + ")", 1),
                             _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.enabledAccounts + "/" + $setup.srv.totalAccounts + " 活跃号" : "进入分舱"), 1)
                           ]),
                           _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#custom-api") }, [

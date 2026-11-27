@@ -256,8 +256,15 @@ export class ChannelScheduler {
                     if (isScheduled && !isTestEnv()) {
                         await sleep(1000 + crypto.randomInt(0, 2500));
                     }
+                    const latestAcc = this.accountRepo.getById(channelId, acc.id);
+                    if (!latestAcc || !latestAcc.enabled) {
+                        continue;
+                    }
                     try {
-                        const result = await this.refreshAccountLocked(channelId, pod, acc, { requireEnabled: true });
+                        const result = await this.refreshAccountLocked(channelId, pod, latestAcc, { requireEnabled: true });
+                        if (result?.skippedDisabled) {
+                            continue;
+                        }
                         if (result?.credentials) {
                             refreshed++;
                             this.proactiveRefreshBackoffUntil.delete(acc.id);
@@ -273,8 +280,8 @@ export class ChannelScheduler {
                                 level: 'critical',
                                 targetId: acc.id,
                                 title: `[${channelId}] 自动续期失败，需要人工重登`,
-                                message: `账号 ${acc.name} (${acc.id}) 自动续期返回空令牌，请尽快前往面板重新登录。`,
-                                details: { channelId, accountId: acc.id, accountName: acc.name },
+                                message: `账号 ${latestAcc.name} (${acc.id}) 自动续期返回空令牌，请尽快前往面板重新登录。`,
+                                details: { channelId, accountId: acc.id, accountName: latestAcc.name },
                             });
                         }
                     }
@@ -413,8 +420,13 @@ export class ChannelScheduler {
         const suiteActs = getDailySuiteActivities(pod);
         const allResults = [];
         for (let i = 0; i < suiteActs.length; i++) {
-            if (this.stopped && opts?.isScheduled)
-                break;
+            if (opts?.isScheduled) {
+                if (this.stopped)
+                    break;
+                const liveCfg = this.configRepo.getOrCreate(channelId);
+                if (!liveCfg.autoClaimEnabled)
+                    break;
+            }
             const act = suiteActs[i];
             if (i > 0 && !isTestEnv()) {
                 await sleep(2_000 + crypto.randomInt(0, 3_000));
@@ -436,9 +448,9 @@ export class ChannelScheduler {
         const doRefresh = async () => {
             const fresh = this.accountRepo.getById(channelId, acc.id);
             if (!fresh || (requireEnabled && !fresh.enabled))
-                return null;
+                return { skippedDisabled: true };
             const freshToken = getAccountTokenFingerprint(fresh);
-            if (staleToken && freshToken && freshToken !== staleToken) {
+            if (freshToken && freshToken !== staleToken) {
                 return { account: fresh, credentials: fresh.credentials, alreadyRotated: true };
             }
             const r = await pod.refreshCredentials(fresh);
@@ -453,9 +465,18 @@ export class ChannelScheduler {
             }
             return null;
         };
-        return this.refreshMutex
-            ? this.refreshMutex.runExclusive(acc.id, doRefresh)
-            : doRefresh();
+        const res = this.refreshMutex
+            ? await this.refreshMutex.runExclusive(acc.id, doRefresh)
+            : await doRefresh();
+        if (res && typeof res === 'object')
+            return res;
+        // Defensive fallback if another caller returned truthy boolean after updating repo
+        if (res === true) {
+            const latest = this.accountRepo.getById(channelId, acc.id);
+            if (latest)
+                return { account: latest, credentials: latest.credentials, alreadyRotated: true };
+        }
+        return null;
     }
     async refreshAccountQuotaBestEffort(channelId, pod, acc) {
         const quotaAct = pod?.meta?.activities?.find((a) => a.category === 'quota');
@@ -519,8 +540,13 @@ export class ChannelScheduler {
     async runBatchActivity(channelId, activityId, params, opts) {
         const lockKey = `${channelId}:${activityId}`;
         if (this.runningActivities.has(lockKey)) {
-            if (opts?.isScheduled && Array.isArray(opts.onlyAccountIds) && opts.onlyAccountIds.length > 0) {
-                this.scheduleDelayedRetry(channelId, activityId, opts.onlyAccountIds, opts.retryRound ?? 0, isTestEnv() ? 40 : 60_000);
+            if (opts?.isScheduled) {
+                const retryIds = Array.isArray(opts.onlyAccountIds) && opts.onlyAccountIds.length > 0
+                    ? opts.onlyAccountIds
+                    : this.accountRepo.listByChannel(channelId).filter((a) => a.enabled).map((a) => a.id);
+                if (retryIds.length > 0) {
+                    this.scheduleDelayedRetry(channelId, activityId, retryIds, opts.retryRound ?? 0, isTestEnv() ? 40 : 60_000);
+                }
             }
             return [];
         }
@@ -629,6 +655,9 @@ export class ChannelScheduler {
                     else if (res.success && acc.lastError) {
                         this.accountRepo.update(channelId, acc.id, { lastError: null });
                     }
+                    else if (!res.success && res.message) {
+                        this.accountRepo.update(channelId, acc.id, { lastError: res.message });
+                    }
                     const isCheckinAct = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin');
                     if (isCheckinAct) {
                         this.accountRepo.update(channelId, acc.id, {
@@ -725,6 +754,11 @@ export class ChannelScheduler {
                 this.retryTimers.delete(key);
             }
         }
+        for (const key of Array.from(this.pendingRetryIds.keys())) {
+            if (key.startsWith(prefix)) {
+                this.pendingRetryIds.delete(key);
+            }
+        }
     }
     stopAll() {
         this.stopped = true;
@@ -748,5 +782,6 @@ export class ChannelScheduler {
             clearTimeout(timer);
         }
         this.retryTimers.clear();
+        this.pendingRetryIds.clear();
     }
 }

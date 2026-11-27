@@ -3,7 +3,8 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import { SocksClient } from 'socks';
-import { buildAgentForProxyUrl } from '../egress/proxy-agent-factory.js';
+import { buildAgentForProxyUrl, createSafeDnsLookup } from '../egress/proxy-agent-factory.js';
+import { assertSafeProxyHost, isAllowLocalProxy } from '../egress/ssrf-guard.js';
 function formatAuthorityHost(host) {
     return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
@@ -35,13 +36,22 @@ function connectViaHttpProxy(proxy, targetHost, targetPort, timeoutMs = 15_000) 
             }
         };
         const cleanProxyHost = String(proxy.host || '').replace(/^\[|\]$/g, '');
+        try {
+            assertSafeProxyHost(cleanProxyHost);
+        }
+        catch (err) {
+            reject(err);
+            return;
+        }
+        const safeLookup = createSafeDnsLookup(isAllowLocalProxy());
         const socket = proxy.protocol === 'https'
             ? tls.connect({
                 host: cleanProxyHost,
                 port: proxy.port,
+                lookup: safeLookup,
                 ...(net.isIP(cleanProxyHost) ? {} : { servername: cleanProxyHost }),
             })
-            : net.connect({ host: cleanProxyHost, port: proxy.port });
+            : net.connect({ host: cleanProxyHost, port: proxy.port, lookup: safeLookup });
         const timer = setTimeout(() => {
             finish(new Error(`上游代理 ${proxy.host}:${proxy.port} 握手超时`));
         }, timeoutMs);
@@ -90,6 +100,7 @@ function connectViaHttpProxy(proxy, targetHost, targetPort, timeoutMs = 15_000) 
     });
 }
 async function openUpstreamTunnel(proxy, targetHost, targetPort) {
+    assertSafeProxyHost(proxy.host);
     if (proxy.protocol === 'http' || proxy.protocol === 'https') {
         return connectViaHttpProxy(proxy, targetHost, targetPort);
     }
@@ -107,6 +118,9 @@ async function openUpstreamTunnel(proxy, targetHost, targetPort) {
         destination: {
             host: targetHost,
             port: targetPort,
+        },
+        socket_options: {
+            lookup: createSafeDnsLookup(isAllowLocalProxy()),
         },
         timeout: 15_000,
     });

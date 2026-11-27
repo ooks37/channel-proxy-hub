@@ -28,14 +28,18 @@ export class NodeSqliteAdapter {
         const spName = nested ? `sp_${this.txDepth}_${Date.now()}` : null;
         this.db.exec(nested ? `SAVEPOINT ${spName}` : 'BEGIN IMMEDIATE');
         this.txDepth++;
+        let committed = false;
         try {
             const result = fn();
-            this.txDepth--;
             this.db.exec(nested ? `RELEASE SAVEPOINT ${spName}` : 'COMMIT');
+            committed = true;
+            this.txDepth = Math.max(0, this.txDepth - 1);
             return result;
         }
         catch (err) {
-            this.txDepth = Math.max(0, this.txDepth - 1);
+            if (!committed) {
+                this.txDepth = Math.max(0, this.txDepth - 1);
+            }
             try {
                 if (nested) {
                     this.db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);

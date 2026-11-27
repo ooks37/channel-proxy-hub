@@ -1574,3 +1574,278 @@ test('Protocol passthrough, SSE parallel tool/usage parity, multipart image edit
     }
 });
 
+test('Deep Audit Round 2 Regressions: encoded /api auth bypass, /api/metrics token, refresh-quotas timer, SSRF IPv6, cooldown escalation, disabled keys, 64KB debug JSON, channel/protocol fixes', async () => {
+    const prevAdminPwd = process.env.ADMIN_PASSWORD;
+    const prevMetricsTok = process.env.METRICS_TOKEN;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    const prevVitest = process.env.VITEST;
+    process.env.ADMIN_PASSWORD = 'super-secret-audit-pass';
+    process.env.METRICS_TOKEN = 'prom-scrape-secret-123';
+    process.env.ALLOW_LOCAL_UPSTREAM = 'true';
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // 1. P0 Percent-encoded /api/* auth bypass & double-slash bypass MUST be blocked with 401
+        for (const bypassUrl of ['/%61pi/keys', '/%61%70%69/backup/export-json', '/a%70i/proxies', '//api/keys']) {
+            const r = await app.inject({ method: 'GET', url: bypassUrl });
+            assert.equal(r.statusCode, 401, `encoded/normalized admin path ${bypassUrl} must return 401`);
+        }
+
+        // 2. /api/metrics accepts METRICS_TOKEN Bearer even when ADMIN_PASSWORD is enabled, and rejects unauth proxied requests
+        const mUnauth = await app.inject({
+            method: 'GET',
+            url: '/api/metrics',
+            headers: { 'x-forwarded-for': '8.8.8.8' },
+        });
+        assert.equal(mUnauth.statusCode, 401);
+        const mAuth = await app.inject({
+            method: 'GET',
+            url: '/api/metrics',
+            headers: { authorization: 'Bearer prom-scrape-secret-123', 'x-forwarded-for': '8.8.8.8' },
+        });
+        assert.equal(mAuth.statusCode, 200);
+        assert.match(mAuth.body, /cph_channel_accounts_total/);
+
+        // Login as admin for authenticated admin endpoint assertions
+        const loginRes = await app.inject({
+            method: 'POST',
+            url: '/api/auth/login',
+            payload: { password: 'super-secret-audit-pass' },
+        });
+        assert.equal(loginRes.statusCode, 200);
+        const adminTok = loginRes.json().token;
+        const adminHdr = { authorization: `Bearer ${adminTok}` };
+
+        // 3. P0 POST /api/global/refresh-quotas MUST NOT crash with ReferenceError: timer is not defined when accounts exist
+        const accRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/raccoon/accounts',
+            headers: adminHdr,
+            payload: { name: 'rac-timer-check', proxyMode: 'direct', credentials: { accessToken: 'tok-dummy' } },
+        });
+        assert.equal(accRes.statusCode, 200);
+        const rqRes = await app.inject({
+            method: 'POST',
+            url: '/api/global/refresh-quotas',
+            headers: adminHdr,
+            payload: {},
+        });
+        assert.equal(rqRes.statusCode, 200, `refresh-quotas must return 200, got ${rqRes.statusCode}: ${rqRes.body}`);
+        assert.equal(rqRes.json().ok, true);
+
+        // 4. SSRF IPv6 NAT64 / 6to4 / Teredo / AWS IPv6 IMDS checks
+        const { isPrivateOrReservedIp, isMetadataHost } = await import('../dist/core/egress/ssrf-guard.js');
+        assert.equal(isPrivateOrReservedIp('64:ff9b::127.0.0.1'), true);
+        assert.equal(isPrivateOrReservedIp('64:ff9b:1::1'), true);
+        assert.equal(isPrivateOrReservedIp('2002:7f00:0001::1'), true);
+        assert.equal(isPrivateOrReservedIp('2001:0000:4136:e378::1'), true);
+        assert.equal(isPrivateOrReservedIp('100::1'), true);
+        assert.equal(isMetadataHost('fd00:ec2::254'), true);
+        assert.equal(isMetadataHost('64:ff9b::169.254.169.254'), true);
+        assert.equal(isMetadataHost('::169.254.169.254'), true);
+        assert.equal(isPrivateOrReservedIp('2606:4700:4700::1111'), false);
+
+        // 5. CooldownRepo: per-model long cooldown must NOT escalate onto wildcard '*' during wild half-open; clearAuthCooldowns preserves proxy cooldowns
+        const { createDatabase } = await import('../dist/db/index.js');
+        const { CooldownRepo } = await import('../dist/db/repos/cooldown-repo.js');
+        const cdDb = createDatabase(':memory:');
+        const cdRepo = new CooldownRepo(cdDb);
+        try {
+            cdRepo.recordFailure('acc-w', '*', { cooldownMs: 1000, reason: 'HTTP 500 transient' });
+            // Simulate wildcard half-open probe started
+            cdRepo.halfOpenInFlight.add('acc-w::*');
+            cdRepo.recordFailure('acc-w', 'zaicoding_glm-5.3', {
+                is429: true,
+                cooldownMs: 14 * 3600_000,
+                reason: '今日免费额度已用完',
+            });
+            const activeAfter = cdRepo.listActiveForAccount('acc-w');
+            const wildRec = activeAfter.find((r) => r.model === '*');
+            const modelRec = activeAfter.find((r) => r.model === 'zaicoding_glm-5.3');
+            assert.ok(modelRec && modelRec.cooldownUntil - Date.now() > 13 * 3600_000);
+            assert.ok(!wildRec || wildRec.cooldownUntil - Date.now() < 10 * 60_000, 'wildcard cooldown must not inherit 14h per-model quota cooldown');
+
+            // Proxy cooldown preserved by clearAuthCooldowns, cleared by clearProxyCooldowns
+            cdRepo.recordFailure('acc-p', '*', { cooldownMs: 600_000, reason: 'EGRESS_PROXY_UNREACHABLE 代理连接失败' });
+            cdRepo.clearAuthCooldowns('acc-p');
+            assert.equal(cdRepo.listActiveForAccount('acc-p').length, 1, 'clearAuthCooldowns must preserve proxy cooldown');
+            cdRepo.clearProxyCooldowns('acc-p');
+            assert.equal(cdRepo.listActiveForAccount('acc-p').length, 0, 'clearProxyCooldowns clears proxy cooldown');
+        } finally {
+            cdDb.close();
+        }
+
+        // 6. Disabled & expired API Keys rejected across /v1/models and /v1/messages/count_tokens even when requireApiKey=false
+        const prevPublicGw = process.env.ALLOW_PUBLIC_GATEWAY;
+        process.env.ALLOW_PUBLIC_GATEWAY = 'true';
+        try {
+            const kDisabled = (await app.inject({
+                method: 'POST', url: '/api/keys', headers: adminHdr,
+                payload: { name: 'disabled-k', enabled: false },
+            })).json().key;
+            const kExpired = (await app.inject({
+                method: 'POST', url: '/api/keys', headers: adminHdr,
+                payload: { name: 'expired-k', enabled: true, expiresAt: Date.now() - 60_000 },
+            })).json().key;
+            const rDis = await app.inject({ method: 'GET', url: '/v1/models', headers: { authorization: `Bearer ${kDisabled.keyValue}` } });
+            assert.equal(rDis.statusCode, 401, 'disabled API key must be rejected even in open mode');
+            const rExpModels = await app.inject({ method: 'GET', url: '/v1/models', headers: { authorization: `Bearer ${kExpired.keyValue}` } });
+            assert.equal(rExpModels.statusCode, 403, 'expired API key must be rejected on /v1/models');
+            const rExpCount = await app.inject({
+                method: 'POST', url: '/v1/messages/count_tokens',
+                headers: { 'x-api-key': kExpired.keyValue },
+                payload: { model: 'claude', messages: [{ role: 'user', content: 'hi' }] },
+            });
+            assert.equal(rExpCount.statusCode, 403, 'expired API key must be rejected on /v1/messages/count_tokens');
+        } finally {
+            if (prevPublicGw === undefined) delete process.env.ALLOW_PUBLIC_GATEWAY;
+            else process.env.ALLOW_PUBLIC_GATEWAY = prevPublicGw;
+        }
+
+        // 7. Channel classifiers, AutoClaw CN 401 refresh fallback, PromptSanitizer Anthropic thinking, custom-api Anthropic thinking, Trae code=200 & Responses usage
+        const { classifyWorkBuddyError } = await import('../dist/channels/workbuddy-shared/disguise.js');
+        assert.equal(classifyWorkBuddyError(403, { code: -117, message: 'waf blocked' }), 'content_blocked');
+        const { createZCodeCnChannel } = await import('../dist/channels/zcode-cn/index.js');
+        assert.equal(createZCodeCnChannel(null).classifyUpstreamError(200, { code: 3007, message: 'captcha' }), 'transient');
+        const { createRaccoonChannel } = await import('../dist/channels/raccoon/index.js');
+        assert.equal(createRaccoonChannel(null).classifyUpstreamError(502, { code: 100004, message: 'param model unsupport' }), 'fatal');
+        const { createModelScopeChannel } = await import('../dist/channels/modelscope-shared/core.js');
+        assert.equal(createModelScopeChannel(null, 'cn').classifyUpstreamError(400, { message: 'daily summary format invalid' }), 'fatal');
+        assert.equal(createModelScopeChannel(null, 'cn').classifyUpstreamError(429, { message: 'daily limit exceeded' }), 'quota_limited');
+
+        // AutoClaw CN refresh falls back to /userapi/v1/agent-refresh when /userapi/v1/refresh returns 401
+        const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
+        const seenRefreshPaths = [];
+        const acPod = createAutoClawChannel({
+            async requestJson(_acc, opts) {
+                seenRefreshPaths.push(new URL(opts.url).pathname);
+                if (opts.url.endsWith('/userapi/v1/refresh')) {
+                    return { status: 401, data: { code: 410000, message: 'unauthorized' } };
+                }
+                return { status: 200, data: { code: 0, data: { access_token: 'new-ac-tok', refresh_token: 'new-ac-rt' } } };
+            },
+        }, 'cn');
+        const acRefreshed = await acPod.refreshCredentials({
+            id: 'ac-1',
+            credentials: { accessToken: 'old-tok', refreshToken: 'old-rt' },
+        });
+        assert.deepEqual(seenRefreshPaths, ['/userapi/v1/refresh', '/userapi/v1/agent-refresh']);
+        assert.equal(acRefreshed?.credentials?.accessToken, 'new-ac-tok');
+
+        // PromptSanitizer omits invalidated Anthropic thinking block instead of stripping only signature
+        const { PromptSanitizer } = await import('../dist/core/disguise/prompt-sanitizer.js');
+        const psDb = createDatabase(':memory:');
+        try {
+            const ps = new PromptSanitizer(psDb);
+            ps.saveRules([{ name: 'scrub', enabled: true, pattern: 'SECRET_TOKEN', replacement: 'SAFE', isRegex: false }]);
+            const sanAnth = ps.sanitizeNativeBody({
+                model: 'claude-sonnet-4',
+                messages: [{
+                    role: 'assistant',
+                    content: [
+                        { type: 'thinking', thinking: 'internal SECRET_TOKEN', signature: 'sig-123' },
+                        { type: 'text', text: 'hello SECRET_TOKEN' },
+                    ],
+                }],
+            }, 'custom-api', 'anthropic');
+            assert.equal(sanAnth.body.messages[0].content.length, 1);
+            assert.equal(sanAnth.body.messages[0].content[0].type, 'text');
+            assert.equal(sanAnth.body.messages[0].content[0].text, 'hello SAFE');
+        } finally {
+            psDb.close();
+        }
+
+        // custom-api native Anthropic thinking override strips temperature/top_p and raises max_tokens > budget_tokens
+        const { createCustomApiChannel } = await import('../dist/channels/custom-api/index.js');
+        const capiPod = createCustomApiChannel({ async requestJson() { throw new Error('unused'); }, async requestStream() { throw new Error('unused'); } });
+        const anthPrep = capiPod.prepareChatRequest(
+            { id: 'capi-anth', credentials: { baseUrl: 'https://api.anthropic.com', apiKey: 'sk-ant-1', upstreamProtocol: 'anthropic-messages' } },
+            {
+                model: 'claude-sonnet-4:high',
+                upstreamModel: 'claude-sonnet-4',
+                rawProtocol: 'anthropic',
+                applyReasoningOverrideToRaw: true,
+                rawBody: { model: 'claude-sonnet-4', max_tokens: 1024, temperature: 0.7, top_p: 0.9, messages: [{ role: 'user', content: 'hi' }] },
+                body: { reasoning_effort: 'high', messages: [{ role: 'user', content: 'hi' }] },
+                stream: false,
+            }
+        );
+        assert.equal(anthPrep.body.thinking?.type, 'enabled');
+        assert.equal(anthPrep.body.temperature, undefined);
+        assert.equal(anthPrep.body.top_p, undefined);
+        assert.ok(anthPrep.body.max_tokens > anthPrep.body.thinking.budget_tokens);
+
+        // Stream translator: parseTraeSseStream code=200 ok; parseOpenAiSseStream detects {"message":"parse response failed"}; Responses usage no double-count
+        const { parseTraeSseStream, parseOpenAiSseStream, parseOpenAiResponsesSseStream } = await import('../dist/core/protocol/stream-translator.js');
+        const traeEvs = [];
+        for await (const ev of parseTraeSseStream(['data: {"code":200,"response":"ok-trae","usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n'])) {
+            traeEvs.push(ev);
+        }
+        assert.equal(traeEvs.some((e) => e.type === 'error'), false);
+        assert.equal(traeEvs.find((e) => e.type === 'text')?.text, 'ok-trae');
+        assert.equal(traeEvs.find((e) => e.type === 'usage')?.input, 10);
+
+        const oaiErrEvs = [];
+        for await (const ev of parseOpenAiSseStream(['{"message":"parse response failed"}'])) {
+            oaiErrEvs.push(ev);
+        }
+        assert.equal(oaiErrEvs[0]?.type, 'error');
+        assert.match(oaiErrEvs[0]?.message || '', /parse response failed/);
+
+        const respUsageEvs = [];
+        for await (const ev of parseOpenAiResponsesSseStream([
+            'data: {"type":"response.completed","response":{"usage":{"input_tokens":100,"cached_tokens":40,"output_tokens":20}}}\n\n',
+        ])) {
+            respUsageEvs.push(ev);
+        }
+        assert.equal(respUsageEvs.find((e) => e.type === 'usage')?.input, 100, 'Responses usage must not double-count cached_tokens');
+        assert.equal(respUsageEvs.find((e) => e.type === 'usage')?.cached, 40);
+
+        // 8. Oversized (>70KB) inbound request writes valid parseable JSON into debug_req_json
+        const mockServer = http.createServer((req, res) => {
+            req.on('data', () => {});
+            req.on('end', () => {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ id: 'c1', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+            });
+        });
+        await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+        const mockPort = mockServer.address().port;
+        try {
+            const epRes = await app.inject({
+                method: 'POST',
+                url: '/api/channels/custom-api/accounts',
+                headers: adminHdr,
+                payload: {
+                    name: 'big-body-ep',
+                    proxyMode: 'direct',
+                    credentials: { baseUrl: `http://127.0.0.1:${mockPort}/v1`, apiKey: 'sk-big-1', upstreamProtocol: 'openai-chat', supportedModels: 'big-model' },
+                },
+            });
+            assert.equal(epRes.statusCode, 200);
+            const kBig = (await app.inject({ method: 'POST', url: '/api/keys', headers: adminHdr, payload: { name: 'big-k', enabled: true } })).json().key;
+            const bigRes = await app.inject({
+                method: 'POST',
+                url: '/custom-api/v1/chat/completions',
+                headers: { authorization: `Bearer ${kBig.keyValue}` },
+                payload: { model: 'big-model', stream: false, messages: [{ role: 'user', content: 'A'.repeat(85_000) }] },
+            });
+            assert.equal(bigRes.statusCode, 200);
+            const ovBig = (await app.inject({ method: 'GET', url: '/api/global/overview?limit=5', headers: adminHdr })).json();
+            const row = ovBig.recentLogs.find((r) => r.model === 'big-model');
+            assert.ok(row, 'expected log row for big-model');
+            const detail = (await app.inject({ method: 'GET', url: `/api/logs/${row.id}`, headers: adminHdr })).json().log;
+            assert.ok(detail.debug_req_json, 'debug_req_json should be populated');
+            const parsedDebugReq = JSON.parse(detail.debug_req_json);
+            assert.equal(parsedDebugReq.inbound.body.model, 'big-model');
+        } finally {
+            mockServer.close();
+        }
+    } finally {
+        await app.close();
+        if (prevAdminPwd === undefined) delete process.env.ADMIN_PASSWORD; else process.env.ADMIN_PASSWORD = prevAdminPwd;
+        if (prevMetricsTok === undefined) delete process.env.METRICS_TOKEN; else process.env.METRICS_TOKEN = prevMetricsTok;
+        if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
+        if (prevVitest === undefined) delete process.env.VITEST; else process.env.VITEST = prevVitest;
+    }
+});
+

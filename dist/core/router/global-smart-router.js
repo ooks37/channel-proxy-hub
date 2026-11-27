@@ -174,7 +174,17 @@ export class GlobalSmartRouter {
             return true;
         return false;
     }
+    isTargetModelEnabled(channelId, upstreamModel) {
+        if (channelId === 'custom-api')
+            return true;
+        if (!this.deps.isModelEnabled)
+            return true;
+        return this.deps.isModelEnabled(channelId, upstreamModel) !== false;
+    }
     isEligibleForModel(acc, upstreamModel, now, excludeAccountIds) {
+        if (!this.isTargetModelEnabled(acc.channelId, upstreamModel)) {
+            return false;
+        }
         if (!isAccountEligible(acc, this.getInFlightCount(acc.id), now, excludeAccountIds)) {
             return false;
         }
@@ -196,6 +206,8 @@ export class GlobalSmartRouter {
     isStickyBusyOnly(acc, upstreamModel, now, excludeAccountIds) {
         if (!acc || !acc.enabled)
             return false;
+        if (!this.isTargetModelEnabled(acc.channelId, upstreamModel))
+            return false;
         if (excludeAccountIds?.has(acc.id))
             return false;
         if (acc.channelId === 'custom-api' && !matchCustomApiAccountModel(acc, upstreamModel))
@@ -207,7 +219,7 @@ export class GlobalSmartRouter {
         if (acc.remainCredits !== null && acc.remainCredits <= 0 && !acc.quotaDetail?.unlimited)
             return false;
         const canon = this.canonicalModel(acc.channelId, upstreamModel);
-        if (this.deps.accountLimiter?.evaluate(acc, true, now, canon)?.limited)
+        if (this.deps.accountLimiter?.evaluate(acc, false, now, canon)?.limited)
             return false;
         return this.getInFlightCount(acc.id) >= Math.max(1, acc.maxConcurrency || 2);
     }
@@ -304,7 +316,48 @@ export class GlobalSmartRouter {
             createdAt: 0,
             updatedAt: 0,
         };
-        return this.reserveSlot(syntheticRoute, `test:${channelId}:${upstreamModel}`, syntheticRoute.targets[0], acc, false);
+        return this.reserveSlot(syntheticRoute, `test:${channelId}:${upstreamModel}`, syntheticRoute.targets[0], acc, false, undefined, false, true);
+    }
+    hasPotentiallyRecoverableAccount(route, excludeAccountIds, deadline, now = Date.now()) {
+        const enabledTargets = route.targets.filter((t) => t.enabled);
+        for (const t of enabledTargets) {
+            if (!this.isTargetModelEnabled(t.channelId, t.upstreamModel))
+                continue;
+            const pinnedAcc = t.accountId ? String(t.accountId).trim() : '';
+            for (const acc of this.deps.listChannelAccounts(t.channelId)) {
+                if (pinnedAcc && acc.id !== pinnedAcc)
+                    continue;
+                if (!acc.enabled || excludeAccountIds?.has(acc.id))
+                    continue;
+                if (t.channelId === 'custom-api' && !matchCustomApiAccountModel(acc, t.upstreamModel))
+                    continue;
+                if (acc.remainCredits !== null && acc.remainCredits <= 0 && !acc.quotaDetail?.unlimited)
+                    continue;
+                const canon = this.canonicalModel(t.channelId, t.upstreamModel);
+                if (this.deps.accountLimiter?.evaluate(acc, false, now, canon)?.limited)
+                    continue;
+                const activeList = this.deps.cooldownRepo?.listActiveForAccount?.(acc.id, now) ?? [];
+                const matchedCooldown = activeList.find((c) => {
+                    const cm = String(c.model || '').toLowerCase();
+                    return cm === '*' || cm === String(t.upstreamModel || '').toLowerCase() || cm === canon.toLowerCase();
+                });
+                const blockUntil = Math.max(acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0, matchedCooldown?.cooldownUntil || 0);
+                if (blockUntil > now) {
+                    if (blockUntil <= deadline)
+                        return true;
+                    continue;
+                }
+                // Account is currently busy (in-flight saturated) or sticky-waiting -> can become free!
+                if (this.getInFlightCount(acc.id) >= Math.max(1, acc.maxConcurrency || 2)) {
+                    return true;
+                }
+                // Or half-open probe is currently in flight and may complete before deadline
+                if (this.isModelBlockedByCooldown(acc, t.upstreamModel, now)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     async acquireForRoute(route, context, stickyScope, directInnerStrategy) {
         const gs = this.deps.getGlobalSettings?.() ?? {};
@@ -342,7 +395,7 @@ export class GlobalSmartRouter {
             if (lease)
                 return lease;
             const remaining = deadline - Date.now();
-            if (remaining <= 0) {
+            if (remaining <= 0 || !this.hasPotentiallyRecoverableAccount(effectiveRoute, context.excludeAccountIds, deadline, nowLoop)) {
                 const diag = this.diagnoseUnavailableRoute(effectiveRoute, context.excludeAccountIds);
                 throw new NoAvailableAccountError(diag.message, 429, {
                     retryAfterSec: diag.retryAfterSec,
@@ -373,6 +426,7 @@ export class GlobalSmartRouter {
         }
         let enabledAccounts = 0;
         let disabledAccounts = 0;
+        let disabledModelTargets = 0;
         let busyCount = 0;
         let zeroCredits = 0;
         let limiterBlocked = 0;
@@ -380,6 +434,10 @@ export class GlobalSmartRouter {
         let earliestUnlockAt = null;
         let latestReason = '';
         for (const t of enabledTargets) {
+            if (!this.isTargetModelEnabled(t.channelId, t.upstreamModel)) {
+                disabledModelTargets++;
+                continue;
+            }
             const pinnedTargetAcc = t.accountId ? String(t.accountId).trim() : '';
             for (const acc of this.deps.listChannelAccounts(t.channelId)) {
                 if (pinnedTargetAcc && acc.id !== pinnedTargetAcc)
@@ -418,7 +476,7 @@ export class GlobalSmartRouter {
                     zeroCredits++;
                     continue;
                 }
-                if (this.deps.accountLimiter?.evaluate(acc, true, now, canon)?.limited) {
+                if (this.deps.accountLimiter?.evaluate(acc, false, now, canon)?.limited) {
                     limiterBlocked++;
                     continue;
                 }
@@ -430,7 +488,12 @@ export class GlobalSmartRouter {
         const parts = [];
         let retryAfterSec;
         if (enabledAccounts === 0) {
-            parts.push(disabledAccounts > 0 ? `${disabledAccounts} 个账号已停用` : '目标渠道暂无启用账号');
+            if (disabledModelTargets > 0 && disabledAccounts === 0) {
+                parts.push(`${disabledModelTargets} 个目标模型已在对应专区停用`);
+            }
+            else {
+                parts.push(disabledAccounts > 0 ? `${disabledAccounts} 个账号已停用` : '目标渠道暂无启用账号');
+            }
         }
         else {
             if (cooldownBlocked > 0) {
@@ -524,6 +587,7 @@ export class GlobalSmartRouter {
             }
             if (candidates.length === 0)
                 return null;
+            const rrSeed = this.rrCounter++;
             candidates.sort((a, b) => {
                 if (a.sunk !== b.sunk)
                     return a.sunk ? 1 : -1;
@@ -539,7 +603,14 @@ export class GlobalSmartRouter {
                     return aExp - bExp;
                 if (a.target.priority !== b.target.priority)
                     return a.target.priority - b.target.priority;
-                return (b.account.remainCredits ?? Number.MAX_SAFE_INTEGER) - (a.account.remainCredits ?? Number.MAX_SAFE_INTEGER);
+                const remDiff = (b.account.remainCredits ?? Number.MAX_SAFE_INTEGER) - (a.account.remainCredits ?? Number.MAX_SAFE_INTEGER);
+                if (remDiff !== 0)
+                    return remDiff;
+                const loadDiff = this.getInFlightCount(a.account.id) - this.getInFlightCount(b.account.id);
+                if (loadDiff !== 0)
+                    return loadDiff;
+                return ((a.account.id.charCodeAt(a.account.id.length - 1) + rrSeed) % 17) -
+                    ((b.account.id.charCodeAt(b.account.id.length - 1) + rrSeed) % 17);
             });
             const chosen = candidates[0];
             return this.reserveSlot(route, stickyScope, chosen.target, chosen.account, false, sessionKey, preserveExistingSticky);
@@ -608,13 +679,37 @@ export class GlobalSmartRouter {
         }
         return null;
     }
-    reserveSlot(route, stickyScope, target, account, stickyHit, sessionKey, preserveExistingSticky = false) {
+    getInFlightCountForModel(accountId, modelScope = null, channelId = null) {
+        if (!modelScope || modelScope === '*') {
+            return this.getInFlightCount(accountId);
+        }
+        let cnt = 0;
+        for (const req of this.inFlightRequests.values()) {
+            if (req.accountId !== accountId)
+                continue;
+            const m1 = req.model || '';
+            const m2 = req.upstreamModel || '';
+            if (this.deps.accountLimiter?.matchesChannelModel) {
+                if (this.deps.accountLimiter.matchesChannelModel(channelId || req.channelId, modelScope, m1) ||
+                    this.deps.accountLimiter.matchesChannelModel(channelId || req.channelId, modelScope, m2)) {
+                    cnt++;
+                }
+            }
+            else if (m1.toLowerCase() === modelScope.toLowerCase() || m2.toLowerCase() === modelScope.toLowerCase()) {
+                cnt++;
+            }
+        }
+        return cnt;
+    }
+    reserveSlot(route, stickyScope, target, account, stickyHit, sessionKey, preserveExistingSticky = false, skipCooldownTracking = false) {
         const cur = this.inFlight.get(account.id) ?? 0;
         this.inFlight.set(account.id, cur + 1);
         const leaseId = crypto.randomBytes(8).toString('hex');
         this.activeLeases.add(leaseId);
         const canonModel = this.canonicalModel(target.channelId, target.upstreamModel);
-        this.deps.cooldownRepo?.beginAttempt(account.id, canonModel);
+        if (!skipCooldownTracking) {
+            this.deps.cooldownRepo?.beginAttempt(account.id, canonModel);
+        }
         const skipCustomSticky = target.channelId === 'custom-api' &&
             Number(this.deps.getChannelConfig?.('custom-api')?.sessionAffinityTtlSec ?? 0) === 0;
         if (sessionKey && route.stickyTtlSec > 0 && !skipCustomSticky && !preserveExistingSticky) {
@@ -647,6 +742,7 @@ export class GlobalSmartRouter {
             account,
             stickyHit,
             sessionKey,
+            skipCooldownTracking,
             acquiredAt: Date.now(),
         };
     }
@@ -663,26 +759,28 @@ export class GlobalSmartRouter {
             this.inFlight.set(lease.account.id, cur - 1);
         }
         const canonModel = this.canonicalModel(lease.channelId, lease.upstreamModel);
-        if (outcome?.cancelled) {
-            this.deps.cooldownRepo?.cancelAttempt(lease.account.id, canonModel);
-        }
-        else if (outcome?.rateLimited || outcome?.failed) {
-            const targetModelKey = outcome.accountWide ? '*' : canonModel;
-            if (this.deps.cooldownRepo) {
-                this.deps.cooldownRepo.recordFailure(lease.account.id, targetModelKey, {
-                    is429: outcome.is429 ?? outcome.rateLimited,
-                    cooldownMs: outcome.cooldownMs,
-                    reason: outcome.reason,
-                });
+        if (!lease.skipCooldownTracking) {
+            if (outcome?.cancelled) {
+                this.deps.cooldownRepo?.cancelAttempt(lease.account.id, canonModel);
             }
-            else {
-                const cooldownUntil = Date.now() + (outcome.cooldownMs ?? 60_000);
-                lease.account.cooldownUntil = cooldownUntil;
-                this.deps.onCooldownAccount?.(lease.channelId, lease.account.id, cooldownUntil);
+            else if (outcome?.rateLimited || outcome?.failed) {
+                const targetModelKey = outcome.accountWide ? '*' : canonModel;
+                if (this.deps.cooldownRepo) {
+                    this.deps.cooldownRepo.recordFailure(lease.account.id, targetModelKey, {
+                        is429: outcome.is429 ?? outcome.rateLimited,
+                        cooldownMs: outcome.cooldownMs,
+                        reason: outcome.reason,
+                    });
+                }
+                else {
+                    const cooldownUntil = Date.now() + (outcome.cooldownMs ?? 60_000);
+                    lease.account.cooldownUntil = cooldownUntil;
+                    this.deps.onCooldownAccount?.(lease.channelId, lease.account.id, cooldownUntil);
+                }
             }
-        }
-        else if (!outcome || outcome.success !== false) {
-            this.deps.cooldownRepo?.recordSuccess(lease.account.id, canonModel, lease.acquiredAt);
+            else if (!outcome || outcome.success !== false) {
+                this.deps.cooldownRepo?.recordSuccess(lease.account.id, canonModel, lease.acquiredAt);
+            }
         }
         if ((outcome?.breakSticky || outcome?.rateLimited || outcome?.failed) && lease.sessionKey) {
             const stickyKey = `${lease.stickyScope}::${lease.sessionKey}`;

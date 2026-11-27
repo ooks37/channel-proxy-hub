@@ -221,11 +221,27 @@ export function createModelScopeChannel(transport, region) {
             if (status === 401)
                 return 'token_expired';
             const msg = typeof body === 'string' ? body.toLowerCase() : JSON.stringify(body ?? '').toLowerCase();
-            if (msg.includes('quota') || msg.includes('magicube') || msg.includes('insufficient') || msg.includes('balance') || msg.includes('rate limit') || msg.includes('limit exceeded') || msg.includes('daily') || msg.includes('今日') || msg.includes('当日') || msg.includes('每日') || msg.includes('余额不足') || msg.includes('额度') || msg.includes('魔粒不足')) {
+            if (msg.includes('quota') ||
+                msg.includes('magicube') ||
+                msg.includes('insufficient') ||
+                msg.includes('balance') ||
+                msg.includes('rate limit') ||
+                msg.includes('limit exceeded') ||
+                /daily\s*(limit|quota|cap|exceeded|usage)/i.test(msg) ||
+                msg.includes('今日') ||
+                msg.includes('当日') ||
+                msg.includes('每日') ||
+                msg.includes('余额不足') ||
+                msg.includes('额度') ||
+                msg.includes('魔粒不足')) {
                 return 'quota_limited';
             }
-            if (status === 403)
+            if (status === 403) {
+                if (/permission|access denied|forbidden.*model|not.*authorized.*model|no access/i.test(msg)) {
+                    return 'fatal';
+                }
                 return 'token_expired';
+            }
             if (status >= 500 || status === 408)
                 return 'transient';
             return 'fatal';

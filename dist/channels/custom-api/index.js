@@ -137,6 +137,21 @@ export function pickCustomApiKey(account) {
     return { key: keys[bestIdx], index: bestIdx, total: keys.length, healthyRemaining: 0 };
 }
 
+export function countHealthyCustomApiKeys(account) {
+    const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
+    if (keys.length <= 1)
+        return 0;
+    const now = Date.now();
+    const accId = String(account?.id || 'default');
+    let count = 0;
+    for (const k of keys) {
+        const until = multiKeyCooldowns.get(`${accId}::${hashApiKey(k)}`) ?? 0;
+        if (until <= now)
+            count++;
+    }
+    return count;
+}
+
 function maskSingleCustomKey(key) {
     const s = String(key || '').trim();
     if (!s) return '***';
@@ -902,7 +917,16 @@ export function createCustomApiChannel(transport) {
                     }
                     else if (sEff) {
                         const budgetMap = { minimal: 1024, low: 4096, medium: 10240, high: 20480, xhigh: 32768, max: 32768 };
-                        anthBody.thinking = { type: 'enabled', budget_tokens: budgetMap[sEff] ?? 10240 };
+                        const budget = budgetMap[sEff] ?? 10240;
+                        anthBody.thinking = { type: 'enabled', budget_tokens: budget };
+                        // Anthropic rejects temperature/top_p/top_k when extended thinking is enabled, and requires max_tokens > budget_tokens
+                        delete anthBody.temperature;
+                        delete anthBody.top_p;
+                        delete anthBody.top_k;
+                        const curMax = Number(anthBody.max_tokens ?? 0);
+                        if (!Number.isFinite(curMax) || curMax <= budget) {
+                            anthBody.max_tokens = budget + 4096;
+                        }
                     }
                 }
                 return {
@@ -952,10 +976,11 @@ export function createCustomApiChannel(transport) {
             }
             if (Array.isArray(body.messages)) {
                 body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
-                    if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m)) {
+                    if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m || '_thinking_blocks' in m)) {
                         const copy = { ...m };
                         delete copy.thinking_signature;
                         delete copy._redacted_thinking;
+                        delete copy._thinking_blocks;
                         return copy;
                     }
                     return m;

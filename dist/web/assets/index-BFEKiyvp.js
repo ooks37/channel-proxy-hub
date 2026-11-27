@@ -325,7 +325,8 @@ print(resp.choices[0].message.content)`;
       _.value=!0;
     }
     function L(H){
-      const exp=H.expiresAt?new Date(H.expiresAt+8*36e5).toISOString().slice(0,16):"";
+      const _fmtLocalDt=(ms)=>{const d=new Date(ms);const p=n=>String(n).padStart(2,"0");return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;};
+      const exp=H.expiresAt?_fmtLocalDt(H.expiresAt):"";
       keyScopeOpen.value=Boolean((H.allowedChannels&&H.allowedChannels.length)||(H.allowedModels&&H.allowedModels.length));
       keyRateOpen.value=Boolean(H.rpmLimit||H.tpmLimit||H.maxTotalTokens||H.expiresAt||(H.quotaPeriod&&H.quotaPeriod!=="never"));
       b.value={id:H.id,name:H.name,keyValue:H.keyValue,enabled:!!H.enabled,allowedChannels:[...H.allowedChannels||[]],allowedModelsText:(H.allowedModels||[]).join(", "),rpmLimit:H.rpmLimit!=null?String(H.rpmLimit):"",tpmLimit:H.tpmLimit!=null?String(H.tpmLimit):"",maxTotalTokens:H.maxTotalTokens!=null?String(H.maxTotalTokens):"",quotaPeriod:H.quotaPeriod||"never",expiresInput:exp};
@@ -335,7 +336,7 @@ print(resp.choices[0].message.content)`;
     function at(){const H=new Uint8Array(18);crypto.getRandomValues(H);b.value.keyValue=`sk-cph-${Array.from(H,V=>V.toString(16).padStart(2,"0")).join("")}`;}
     async function ft(){
       const _n=(v)=>{const s=String(v??"").trim();if(!s)return null;const x=Number(s);return Number.isFinite(x)&&x>0?Math.round(x):null;};
-      const _exStr=String(b.value.expiresInput||"").trim();const _exp=_exStr?new Date(_exStr.length===16?_exStr+":00+08:00":_exStr.includes("+")||_exStr.endsWith("Z")?_exStr:_exStr+"+08:00").getTime():null;
+      const _exStr=String(b.value.expiresInput||"").trim();const _parsedExp=_exStr?new Date(_exStr).getTime():null;const _exp=Number.isFinite(_parsedExp)?_parsedExp:null;
       const H={name:b.value.name.trim()||"全局密钥",keyValue:b.value.keyValue.trim()||void 0,enabled:b.value.enabled,allowedChannels:b.value.allowedChannels,allowedModels:b.value.allowedModelsText.split(/[,，]/).map(V=>V.trim()).filter(Boolean),rpmLimit:_n(b.value.rpmLimit),tpmLimit:_n(b.value.tpmLimit),maxTotalTokens:_n(b.value.maxTotalTokens),quotaPeriod:b.value.quotaPeriod||"never",expiresAt:_exp};
       try{
         b.value.id?(await zt(`/api/keys/${b.value.id}`,{method:"PATCH",body:JSON.stringify(H)}),n("notify","全局 API Key 已更新")):(await zt("/api/keys",{method:"POST",body:JSON.stringify(H)}),n("notify","新全局 API Key 已创建"));
@@ -1729,4 +1730,4 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
       ):ot("",!0)
     ],2)
   );
-}});globalThis.__CPH_RUNTIME__={vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct}};try{const _pro=await import("./cph-pro-views.js?v=20261127b");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}F3(k1t).mount("#app");
+}});globalThis.__CPH_RUNTIME__={vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct}};try{const _pro=await import("./cph-pro-views.js?v=20261127d");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}F3(k1t).mount("#app");

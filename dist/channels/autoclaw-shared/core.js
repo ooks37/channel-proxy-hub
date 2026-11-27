@@ -795,7 +795,7 @@ export function createAutoClawChannel(transport, region) {
             });
             let res = await postRefresh('/userapi/v1/refresh');
             const firstCode = Number(res.data?.code ?? -1);
-            if (res.status !== 401 && !AUTH_EXPIRED_CODES.has(firstCode) && (res.status < 200 || res.status >= 300 || firstCode !== 0)) {
+            if (res.status < 200 || res.status >= 300 || firstCode !== 0) {
                 res = await postRefresh('/userapi/v1/agent-refresh');
             }
             if (res.status < 200 || res.status >= 300 || Number(res.data?.code ?? -1) !== 0) {

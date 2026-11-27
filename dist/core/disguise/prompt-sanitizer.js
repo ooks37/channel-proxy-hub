@@ -282,9 +282,13 @@ export class PromptSanitizer {
             }
             if (!Array.isArray(val))
                 return val;
-            return val.map((blk) => {
-                if (!blk || typeof blk !== 'object')
-                    return blk;
+            const outBlocks = [];
+            let droppedThinkingFallback = '';
+            for (const blk of val) {
+                if (!blk || typeof blk !== 'object') {
+                    outBlocks.push(blk);
+                    continue;
+                }
                 const copy = { ...blk };
                 if (typeof copy.text === 'string') {
                     const r = this.applyToText(copy.text, role, channelId);
@@ -295,8 +299,12 @@ export class PromptSanitizer {
                     const r = this.applyToText(copy.thinking, role, channelId);
                     copy.thinking = r.text;
                     totalHits += r.hits;
-                    if (r.hits > 0 && 'signature' in copy)
-                        delete copy.signature;
+                    if (r.hits > 0 && (copy.type === 'thinking' || 'signature' in copy)) {
+                        // Modifying a signed Anthropic thinking block invalidates its signature (400 error if sent unsigned);
+                        // omit the invalidated thinking block rather than sending an unsigned thinking block!
+                        droppedThinkingFallback = r.text;
+                        continue;
+                    }
                 }
                 if (copy.type === 'tool_use' && copy.input !== undefined) {
                     const before = totalHits;
@@ -307,8 +315,12 @@ export class PromptSanitizer {
                 if (copy.type === 'tool_result' && copy.content !== undefined) {
                     copy.content = sanitizeBlocks(copy.content, 'tool');
                 }
-                return copy;
-            });
+                outBlocks.push(copy);
+            }
+            if (outBlocks.length === 0 && droppedThinkingFallback) {
+                outBlocks.push({ type: 'text', text: droppedThinkingFallback });
+            }
+            return outBlocks;
         };
         const cloned = { ...body };
         if (protocol === 'anthropic') {

@@ -183,11 +183,25 @@ function unwrapCompressedStream(res) {
     });
     return res.pipe(decoder);
 }
-async function readAllUtf8(res) {
+const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+async function readAllUtf8(res, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) {
     const stream = unwrapCompressedStream(res);
     const chunks = [];
+    let total = 0;
     for await (const chunk of stream) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (maxBytes > 0 && total > maxBytes) {
+            try {
+                stream.destroy?.();
+                res.destroy?.();
+            }
+            catch {
+                // ignore
+            }
+            throw new Error(`上游响应体超过上限 (${Math.round(maxBytes / (1024 * 1024))}MB)`);
+        }
+        chunks.push(buf);
     }
     return Buffer.concat(chunks).toString('utf-8');
 }

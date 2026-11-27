@@ -125,12 +125,20 @@ export async function buildApp(options = {}) {
         listChannelAccounts: (cid) => accountRepo.listByChannel(cid),
         getChannelConfig: (cid) => configRepo.getOrCreate(cid),
         resolveCanonicalModel: (cid, model) => modelRepo.findAnyByModelOrAlias(cid, model)?.upstreamId || model,
+        isModelEnabled: (cid, model) => {
+            const m = modelRepo.findAnyByModelOrAlias(cid, model);
+            return m ? m.enabled !== false : true;
+        },
         onCooldownAccount: (cid, accountId, cooldownUntil) => {
             accountRepo.update(cid, accountId, { cooldownUntil });
         },
         getGlobalSettings: () => globalSettingsRepo.get(),
         cooldownRepo,
         accountLimiter,
+    });
+    accountLimiter.setRuntimeHooks({
+        resolveCanonicalModel: (cid, model) => modelRepo.findAnyByModelOrAlias(cid, model)?.upstreamId || model,
+        getInFlightCount: (accId, modelScope, cid) => router.getInFlightCountForModel(accId, modelScope, cid),
     });
     const refreshMutex = new SingleFlightRefreshMutex();
     const notifier = new WebhookNotifier({ getSettings: () => globalSettingsRepo.get() });
@@ -187,6 +195,25 @@ export async function buildApp(options = {}) {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean));
+    const normalizeRequestPathname = (rawUrl) => {
+        const rawPath = String(rawUrl || '').split('?')[0];
+        let decoded = rawPath;
+        try {
+            decoded = decodeURIComponent(rawPath);
+        }
+        catch {
+            decoded = rawPath.replace(/%[0-9a-fA-F]{2}/g, (m) => {
+                try {
+                    return decodeURIComponent(m);
+                }
+                catch {
+                    return m;
+                }
+            });
+        }
+        return decoded.replace(/\/{2,}/g, '/');
+    };
+    const isAdminApiPath = (pathname) => pathname === '/api' || pathname.startsWith('/api/');
     const isAllowedAdminOrigin = (req, origin) => {
         const clean = typeof origin === 'string' ? origin.trim() : '';
         if (!clean)
@@ -195,11 +222,19 @@ export async function buildApp(options = {}) {
             return true;
         try {
             const parsed = new URL(clean);
-            const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+                return false;
+            const rawIp = String(req.socket?.remoteAddress || req.ip || '');
+            const isFromLoopbackProxy = rawIp === '127.0.0.1' || rawIp === '::1' || rawIp === '::ffff:127.0.0.1';
+            const rawHostHeader = isFromLoopbackProxy && req.headers['x-forwarded-host']
+                ? String(req.headers['x-forwarded-host']).split(',')[0].trim()
+                : String(req.headers.host || '').trim();
+            const reqHost = rawHostHeader.toLowerCase();
+            if (reqHost && parsed.host.toLowerCase() === reqHost)
+                return true;
             const reqHostname = reqHost.replace(/:\d+$/, '');
             const isLocalServer = reqHostname === 'localhost' || reqHostname === '127.0.0.1';
-            return Boolean((reqHost && parsed.host.toLowerCase() === reqHost) ||
-                (isLocalServer && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')));
+            return Boolean(isLocalServer && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'));
         }
         catch {
             return false;
@@ -207,9 +242,9 @@ export async function buildApp(options = {}) {
     };
     await app.register(cors, {
         delegator: (req, callback) => {
-            const urlPath = (req.url || '').split('?')[0];
+            const urlPath = normalizeRequestPathname(req.url);
             const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-            if (!urlPath.startsWith('/api/')) {
+            if (!isAdminApiPath(urlPath)) {
                 callback(null, { origin: true, credentials: false });
                 return;
             }
@@ -230,8 +265,8 @@ export async function buildApp(options = {}) {
     app.addHook('onSend', async (req, reply, payload) => {
         reply.header('X-Content-Type-Options', 'nosniff');
         reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
-        const pathname = (req.url || '').split('?')[0];
-        if (pathname.startsWith('/api/')) {
+        const pathname = normalizeRequestPathname(req.url);
+        if (isAdminApiPath(pathname)) {
             reply.header('Cache-Control', 'no-store, private');
             reply.header('Pragma', 'no-cache');
         }
@@ -242,10 +277,10 @@ export async function buildApp(options = {}) {
     });
     registerAdminAuthRoutes(app);
     // Protect ALL /api/* admin endpoints via strict allowlist when admin password is enabled
-    const PUBLIC_ADMIN_PATHS = new Set(['/api/auth/status', '/api/auth/login', '/api/auth/logout']);
+    const PUBLIC_ADMIN_PATHS = new Set(['/api/auth/status', '/api/auth/login', '/api/auth/logout', '/api/metrics']);
     app.addHook('onRequest', async (req, reply) => {
-        const pathname = (req.url || '').split('?')[0];
-        if (pathname.startsWith('/api/') && !PUBLIC_ADMIN_PATHS.has(pathname)) {
+        const pathname = normalizeRequestPathname(req.url);
+        if (isAdminApiPath(pathname) && !PUBLIC_ADMIN_PATHS.has(pathname)) {
             if (!verifyAdminRequest(req)) {
                 return reply.code(401).send({ error: '请先登录管理后台' });
             }
@@ -287,6 +322,7 @@ export async function buildApp(options = {}) {
         cooldownRepo,
         accountLimiter,
         refreshMutex,
+        responseCache,
         isAllowedAdminOrigin,
     });
     registerAdminGlobalRouterRoutes(app, {
@@ -298,6 +334,7 @@ export async function buildApp(options = {}) {
         cooldownRepo,
         transport,
         configRepo,
+        responseCache,
     });
     registerMetricsRoutes(app, {
         dbPath,
@@ -361,9 +398,9 @@ export async function buildApp(options = {}) {
             },
         });
         app.setNotFoundHandler(async (req, reply) => {
-            const urlPath = (req.url || '').split('?')[0];
+            const urlPath = normalizeRequestPathname(req.url);
             if ((req.method !== 'GET' && req.method !== 'HEAD') ||
-                urlPath.startsWith('/api/') ||
+                isAdminApiPath(urlPath) ||
                 urlPath.startsWith('/v1/') ||
                 /^\/[^/]+\/v1(?:\/|$)/.test(urlPath)) {
                 return reply.code(404).send({ error: 'Not Found' });
