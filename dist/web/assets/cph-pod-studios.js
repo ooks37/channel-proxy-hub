@@ -205,8 +205,8 @@ function renderSnippetsModal(R, opts) {
 }
 
 /* ============================================================================
- * 1. OpenCode Zen Studio (opencode)
- *    Obsidian Terminal Studio · Dual-Mode (opencode2api Engine + Official Direct)
+ * 1. OpenCode Proxy-Pool Rotation Studio (opencode)
+ *    Dedicated Proxy-Pool-First Architecture (opencode2api rotating egress pool)
  * ============================================================================ */
 export function create_OpenCodePodView() {
   const R = getRuntime();
@@ -218,12 +218,23 @@ export function create_OpenCodePodView() {
 
   const VALID_TABS = ['accounts', 'models', 'reports', 'logs'];
   const CAMOUFLAGE_LAYERS = [
-    { id: 'tls', label: 'Bun / BoringSSL TLS 指纹' },
-    { id: 'ua', label: 'OpenCode 1.x / 2.x UA' },
+    { id: 'tls', label: 'Bun / BoringSSL TLS' },
+    { id: 'ua', label: 'OpenCode CLI 1.19.3' },
     { id: 'ses', label: 'x-opencode-* 会话亲和' },
-    { id: 'prompt', label: '官方 System + Toolset 注入' },
-    { id: 'mcp', label: 'mcp_* 工具名改写与还原' },
+    { id: 'prompt', label: '官方 System + Toolset' },
+    { id: 'mcp', label: 'mcp_* 工具还原' },
   ];
+
+  function fmtShortClock(iso) {
+    if (!iso) return '—';
+    const ts = typeof iso === 'number' ? iso : Date.parse(String(iso));
+    if (!Number.isFinite(ts) || ts <= 0) return '—';
+    try {
+      return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false });
+    } catch {
+      return '—';
+    }
+  }
 
   return defineComponent({
     __name: 'OpenCodeStudioView',
@@ -249,11 +260,46 @@ export function create_OpenCodePodView() {
         engine: { online: false, status: 'loading', ready: false, version: null, latencyMs: null, models: null, keys: null, proxies: null, error: null },
         rotation: null,
         availability: [],
-        summary: { todayRequests: 0, todayOk: 0, todaySuccessRate: 1, todayTokens: 0, avgLatencyMs: null, avgTtftMs: null, engineCount: 0, directCount: 0, enabledCount: 0, totalCount: 0 },
+        proxyPool: { exists: false, writable: false, directEnabled: false, totalExits: 0, exits: [], unassignedGlobalProxies: [], warp: { enabled: false, poolSize: 2, stack: 'ipv6' }, recentHops: [] },
+        engineConfig: null,
+        summary: { todayRequests: 0, todayOk: 0, todaySuccessRate: 1, todayTokens: 0, avgLatencyMs: null, avgTtftMs: null, engineCount: 0, directCount: 0, enabledCount: 0, totalCount: 0, proxyPoolTotal: 0 },
         linkedGlobalRoutes: [],
       });
 
-      const modeFilter = ref('all');
+      // Proxy pool interaction state
+      const exitSearch = ref('');
+      const exitFilter = ref('all'); // all | ok | warn | untested
+      const poolActionBusy = ref('');
+      const probingAll = ref(false);
+      const probeSummary = ref(null);
+      const probeMap = ref({}); // key -> { verdict, httpStatus, latencyMs, detail }
+
+      // Engine policy form (synced from runtime.engineConfig + proxyPool.warp)
+      const policyForm = ref({
+        anonymous: true,
+        freeOnly: true,
+        prefer: 'zen',
+        reasoningEffort: 'high',
+        maxAnonymousExits: 10,
+        failureCooldownSeconds: 15,
+        connectTimeoutSeconds: 8,
+        freeTierBlockSeconds: 0,
+        maxRetries: 3,
+        firstOutputSeconds: 30,
+        warpEnabled: false,
+        warpPoolSize: 2,
+        warpStack: 'ipv6',
+        sotaOrderText: '',
+      });
+      const policyDirty = ref(false);
+
+      // Custom proxy modal
+      const customPxOpen = ref(false);
+      const customPxText = ref('');
+      const customPxBusy = ref(false);
+
+      // Optional advanced drawer (ZYAPI bridge & paid Console Key)
+      const showBridgeDrawer = ref(false);
       const showPolicy = ref(false);
       const copiedKey = ref('');
       const busyMap = ref({});
@@ -268,7 +314,7 @@ export function create_OpenCodePodView() {
       const addModelBusy = ref(false);
       const addModelForm = ref({ modelId: '', displayName: '', upstreamProtocol: 'openai-chat', maxInputTokens: '200000', maxOutputTokens: '32000', free: false, vision: false, reasoning: true });
 
-      // Mode-aware Add/Edit Channel Modal
+      // Bridge / Direct Key Modal
       const accModalOpen = ref(false);
       const accModalEditingId = ref('');
       const accModalBusy = ref(false);
@@ -309,6 +355,29 @@ export function create_OpenCodePodView() {
       const setBusy = (k, v) => { busyMap.value = { ...busyMap.value, [k]: v }; };
       const isBusy = (k) => Boolean(busyMap.value[k]);
 
+      function hydratePolicyForm(rt) {
+        const ec = rt?.engineConfig;
+        const w = rt?.proxyPool?.warp;
+        if (!ec) return;
+        policyForm.value = {
+          anonymous: ec.anonymous !== false,
+          freeOnly: Boolean(ec.freeOnly),
+          prefer: ec.prefer || 'zen',
+          reasoningEffort: ec.reasoningEffort || 'high',
+          maxAnonymousExits: Number(ec.maxAnonymousExits ?? 10),
+          failureCooldownSeconds: Number(ec.failureCooldownSeconds ?? 15),
+          connectTimeoutSeconds: Number(ec.connectTimeoutSeconds ?? 8),
+          freeTierBlockSeconds: Number(ec.freeTierBlockSeconds ?? 0),
+          maxRetries: Number(ec.maxRetries ?? 3),
+          firstOutputSeconds: Number(ec.firstOutputSeconds ?? 30),
+          warpEnabled: Boolean(w?.enabled),
+          warpPoolSize: Number(w?.poolSize ?? 2),
+          warpStack: String(w?.stack || 'ipv6'),
+          sotaOrderText: Array.isArray(ec.sotaOrder) ? ec.sotaOrder.join(', ') : '',
+        };
+        policyDirty.value = false;
+      }
+
       const routedSet = computed(() => buildRoutedModelSet(runtime.value.linkedGlobalRoutes));
       const availMap = computed(() => {
         const m = new Map();
@@ -317,10 +386,37 @@ export function create_OpenCodePodView() {
         }
         return m;
       });
-      const filteredAccounts = computed(() => {
-        if (modeFilter.value === 'all') return accounts.value;
-        return accounts.value.filter((a) => a.mode === modeFilter.value);
+      const poolExits = computed(() => runtime.value.proxyPool?.exits || []);
+      const filteredExits = computed(() => {
+        const q = exitSearch.value.trim().toLowerCase();
+        const pm = probeMap.value;
+        return poolExits.value.filter((ex) => {
+          const pr = pm[ex.key];
+          if (exitFilter.value === 'ok') {
+            if (pr ? pr.verdict !== 'available' : !(ex.okCount > 0 && ex.failCount === 0)) return false;
+          } else if (exitFilter.value === 'warn') {
+            if (pr ? !['blocked', 'limited', 'unreachable', 'auth_error'].includes(pr.verdict) : !(ex.failCount > 0 || ex.probeOk === false)) return false;
+          } else if (exitFilter.value === 'untested') {
+            if (pr || ex.okCount > 0 || ex.failCount > 0) return false;
+          }
+          if (q) {
+            const hay = `${ex.label || ''} ${ex.display || ''} ${ex.hostPort || ''} ${ex.region || ''} ${ex.groupTag || ''}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
       });
+      const unreachableKeys = computed(() => {
+        const out = [];
+        for (const ex of poolExits.value) {
+          const pr = probeMap.value[ex.key];
+          if (pr && (pr.verdict === 'unreachable' || pr.verdict === 'auth_error') && !ex.isDirect) {
+            out.push(ex.key);
+          }
+        }
+        return out;
+      });
+
       const filteredModels = computed(() => {
         const q = modelSearch.value.trim().toLowerCase();
         return models.value.filter((m) => {
@@ -359,15 +455,104 @@ export function create_OpenCodePodView() {
           accounts.value = rt?.accounts || [];
           proxies.value = pxRes?.proxies || [];
           models.value = modRes?.models || [];
+          if (!policyDirty.value) hydratePolicyForm(rt);
           if (!playgroundModelId.value && models.value.length > 0) {
             playgroundModelId.value = (models.value.find((m) => m.enabled) || models.value[0]).modelId;
           }
           emit('refresh-sidebar');
         } catch (err) {
-          emit('notify', err.message || '加载 OpenCode Zen 数据失败');
+          emit('notify', err.message || '加载 OpenCode 代理池工作台数据失败');
         } finally {
           loading.value = false;
         }
+      }
+
+      async function runPoolAction(action, extra = {}) {
+        if (poolActionBusy.value) return;
+        poolActionBusy.value = action;
+        try {
+          const res = await api('/api/channels/opencode/proxy-pool/sync', {
+            method: 'POST',
+            body: JSON.stringify({ action, ...extra }),
+            timeoutMs: 25000,
+          });
+          if (res.proxyPool) runtime.value = { ...runtime.value, proxyPool: res.proxyPool, engineConfig: res.engineConfig || runtime.value.engineConfig };
+          if (action === 'save-policy') policyDirty.value = false;
+          emit('notify', res.message || '操作已完成', 'success');
+          await loadAll(true);
+        } catch (err) {
+          emit('notify', err.message || '更新 OpenCode 代理池失败', 'error');
+        } finally {
+          poolActionBusy.value = '';
+        }
+      }
+
+      async function probeExits(keys = null) {
+        const single = Array.isArray(keys) && keys.length === 1 ? keys[0] : null;
+        if (single) setBusy(`probe-exit:${single}`, true);
+        else probingAll.value = true;
+        try {
+          const res = await api('/api/channels/opencode/proxy-pool/probe', {
+            method: 'POST',
+            body: JSON.stringify(keys ? { keys } : {}),
+            timeoutMs: 40000,
+          });
+          const nextMap = { ...probeMap.value };
+          for (const item of res.results || []) {
+            nextMap[item.key] = item;
+          }
+          probeMap.value = nextMap;
+          if (!single) {
+            probeSummary.value = {
+              checkedAt: res.checkedAt,
+              total: res.total,
+              available: res.available,
+              limited: res.limited,
+              blocked: res.blocked,
+              unreachable: res.unreachable,
+            };
+            emit('notify', `全池实测完成：畅通 ${res.available} · 拦截/限流 ${(res.blocked || 0) + (res.limited || 0)} · 不可达 ${res.unreachable}`, res.available > 0 ? 'success' : 'error');
+          } else {
+            const one = (res.results || [])[0];
+            if (one) emit('notify', `${one.label}：${one.detail} (${one.latencyMs}ms)`, one.verdict === 'available' ? 'success' : 'error');
+          }
+        } catch (err) {
+          emit('notify', `出口实测失败：${err.message}`, 'error');
+        } finally {
+          if (single) setBusy(`probe-exit:${single}`, false);
+          else probingAll.value = false;
+        }
+      }
+
+      async function submitCustomProxies() {
+        if (customPxBusy.value || !customPxText.value.trim()) return;
+        customPxBusy.value = true;
+        try {
+          await runPoolAction('add-custom', { text: customPxText.value });
+          customPxText.value = '';
+          customPxOpen.value = false;
+        } finally {
+          customPxBusy.value = false;
+        }
+      }
+
+      async function saveEnginePolicy() {
+        const f = policyForm.value;
+        const sotaOrder = f.sotaOrderText.split(/[,，\r\n]+/).map((x) => x.trim()).filter(Boolean);
+        await runPoolAction('save-policy', {
+          anonymous: f.anonymous,
+          freeOnly: f.freeOnly,
+          prefer: f.prefer,
+          reasoningEffort: f.reasoningEffort,
+          maxAnonymousExits: f.maxAnonymousExits,
+          failureCooldownSeconds: f.failureCooldownSeconds,
+          connectTimeoutSeconds: f.connectTimeoutSeconds,
+          freeTierBlockSeconds: f.freeTierBlockSeconds,
+          maxRetries: f.maxRetries,
+          firstOutputSeconds: f.firstOutputSeconds,
+          warp: { enabled: f.warpEnabled, poolSize: f.warpPoolSize, stack: f.warpStack },
+          ...(sotaOrder.length > 0 ? { sotaOrder } : {}),
+        });
       }
 
       async function copyEndpoint(kind) {
@@ -394,7 +579,7 @@ export function create_OpenCodePodView() {
         }
       }
 
-      function openAddModal(defaultMode = 'engine') {
+      function openAddModal(defaultMode = 'direct') {
         accModalEditingId.value = '';
         accForm.value = {
           mode: defaultMode,
@@ -469,10 +654,10 @@ export function create_OpenCodePodView() {
           };
           if (isEdit) {
             await api(`/api/channels/opencode/accounts/${accModalEditingId.value}`, { method: 'PATCH', body: JSON.stringify(payload) });
-            emit('notify', f.apiKey.trim() ? '通道配置与密钥已更新' : '通道配置已更新（保留原密钥）');
+            emit('notify', f.apiKey.trim() ? '桥接配置与密钥已更新' : '桥接配置已更新（保留原密钥）');
           } else {
             await api('/api/channels/opencode/accounts', { method: 'POST', body: JSON.stringify(payload) });
-            emit('notify', f.mode === 'engine' ? '已接入本地 opencode2api 引擎通道并触发模型同步' : '已接入官方 OpenCode Zen API Key 并触发模型同步');
+            emit('notify', f.mode === 'engine' ? '已接入本地 opencode2api 引擎桥接' : '已接入官方 OpenCode Console API Key');
           }
           accModalOpen.value = false;
           await loadAll(true);
@@ -483,49 +668,16 @@ export function create_OpenCodePodView() {
         }
       }
 
-      async function probeAccount(acc) {
-        setBusy(`probe:${acc.id}`, true);
-        try {
-          const res = await api('/api/channels/opencode/activities/probe_balance/run', {
-            method: 'POST',
-            body: JSON.stringify({ accountId: acc.id }),
-          });
-          const item = (res.results && res.results[0]) || res;
-          emit('notify', item.message || (item.success ? '通道连通正常' : '通道探活失败'), item.success ? 'success' : 'error');
-          await loadAll(true);
-        } catch (err) {
-          emit('notify', `探活失败：${err.message}`);
-        } finally {
-          setBusy(`probe:${acc.id}`, false);
-        }
-      }
-
       async function toggleAccount(acc) {
         setBusy(`tog:${acc.id}`, true);
         try {
-          await api(`/api/channels/opencode/accounts/${acc.id}`, {
-            method: 'PATCH',
-            body: JSON.stringify({ enabled: !acc.enabled }),
-          });
+          await api(`/api/channels/opencode/accounts/${acc.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !acc.enabled }) });
           emit('notify', !acc.enabled ? `已启用 ${acc.name}` : `已暂停 ${acc.name}`);
           await loadAll(true);
         } catch (err) {
           emit('notify', err.message);
         } finally {
           setBusy(`tog:${acc.id}`, false);
-        }
-      }
-
-      async function clearCooldown(acc) {
-        setBusy(`cd:${acc.id}`, true);
-        try {
-          await api(`/api/channels/opencode/accounts/${acc.id}/clear-cooldown`, { method: 'POST', body: '{}' });
-          emit('notify', `已解除 ${acc.name} 冷却状态`);
-          await loadAll(true);
-        } catch (err) {
-          emit('notify', err.message);
-        } finally {
-          setBusy(`cd:${acc.id}`, false);
         }
       }
 
@@ -546,7 +698,7 @@ export function create_OpenCodePodView() {
       function openTestModal(accId = '', modelId = '') {
         testForm.value = {
           accountId: accId || accounts.value.find((a) => a.enabled)?.id || accounts.value[0]?.id || '',
-          model: modelId || models.value.find((m) => m.enabled)?.modelId || models.value[0]?.modelId || 'big-pickle',
+          model: modelId || models.value.find((m) => m.enabled)?.modelId || models.value[0]?.modelId || 'deepseek-v4.1-flash-free',
           protocol: 'openai',
           maxTokens: 128,
           prompt: '请只回复 OK 并说明你当前的模型身份。',
@@ -567,6 +719,7 @@ export function create_OpenCodePodView() {
           });
           testResult.value = res;
           emit('notify', res.ok ? `对话实测通过 (${res.latencyMs}ms)` : `实测失败 (HTTP ${res.statusCode})`, res.ok ? 'success' : 'error');
+          await loadAll(true);
         } catch (err) {
           testResult.value = { ok: false, statusCode: 0, latencyMs: 0, fullReply: err.message || '请求异常' };
           emit('notify', err.message || '测试请求失败');
@@ -578,10 +731,7 @@ export function create_OpenCodePodView() {
       async function toggleModel(m) {
         setBusy(`mod:${m.modelId}`, true);
         try {
-          await api('/api/channels/opencode/models', {
-            method: 'POST',
-            body: JSON.stringify({ modelId: m.modelId, enabled: !m.enabled }),
-          });
+          await api('/api/channels/opencode/models', { method: 'POST', body: JSON.stringify({ modelId: m.modelId, enabled: !m.enabled }) });
           await loadAll(true);
         } catch (err) {
           emit('notify', err.message);
@@ -594,10 +744,7 @@ export function create_OpenCodePodView() {
         const ids = filteredModels.value.map((m) => m.modelId);
         if (!ids.length) return;
         try {
-          await api('/api/channels/opencode/models/batch-toggle', {
-            method: 'POST',
-            body: JSON.stringify({ enabled, modelIds: ids }),
-          });
+          await api('/api/channels/opencode/models/batch-toggle', { method: 'POST', body: JSON.stringify({ enabled, modelIds: ids }) });
           emit('notify', `已${enabled ? '启用' : '停用'} ${ids.length} 个模型`);
           await loadAll(true);
         } catch (err) {
@@ -691,7 +838,7 @@ export function create_OpenCodePodView() {
         const baseNoV1 = scope === 'pod' ? `${origin}/opencode` : origin;
         const sample = models.value.find((m) => m.enabled)?.modelId || 'deepseek-v4.1-flash-free';
         if (tabId === 'opencode-cli') {
-          return `// ~/.config/opencode/opencode.json\n{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {\n    "zyapi-opencode": {\n      "npm": "@ai-sdk/openai-compatible",\n      "name": "ZYAPI OpenCode Zen",\n      "options": {\n        "baseURL": "${ep}",\n        "apiKey": "<你的网关 API Key>"\n      },\n      "models": {\n        "${sample}": { "name": "${sample}" }\n      }\n    }\n  }\n}`;
+          return `// ~/.config/opencode/opencode.json\n{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {\n    "zyapi-opencode": {\n      "npm": "@ai-sdk/openai-compatible",\n      "name": "ZYAPI OpenCode 代理池",\n      "options": {\n        "baseURL": "${ep}",\n        "apiKey": "<你的网关 API Key>"\n      },\n      "models": {\n        "${sample}": { "name": "${sample}" }\n      }\n    }\n  }\n}`;
         }
         if (tabId === 'claude-code') {
           return `export ANTHROPIC_BASE_URL="${baseNoV1}"\nexport ANTHROPIC_AUTH_TOKEN="<你的网关 API Key>"\nexport ANTHROPIC_MODEL="${sample}"\nclaude`;
@@ -715,35 +862,41 @@ export function create_OpenCodePodView() {
         const sum = runtime.value.summary || {};
         const rot = runtime.value.rotation;
         const avails = runtime.value.availability || [];
-        const pxTotal = Number(eng.proxies?.total || 0);
-        const pxHealthy = Number(eng.proxies?.healthy || 0);
-        const pxUnhealthy = Number(eng.proxies?.unhealthy || 0);
+        const pool = runtime.value.proxyPool || { exists: false, writable: false, exits: [], unassignedGlobalProxies: [], warp: {}, recentHops: [] };
+        const ec = runtime.value.engineConfig || {};
+        const pxTotal = Number(eng.proxies?.total ?? pool.totalExits ?? 0);
+        const pxHealthy = Number(eng.proxies?.healthy ?? 0);
+        const pxUnhealthy = Number(eng.proxies?.unhealthy ?? 0);
         const linkedCount = (runtime.value.linkedGlobalRoutes || []).length;
         const PolicyPanel = globalThis.__CPH_PRO__ && globalThis.__CPH_PRO__.ChannelPolicyPanel;
+        const hops = pool.recentHops || [];
+        const unassigned = pool.unassignedGlobalProxies || [];
+        const pf = policyForm.value;
 
         return h('div', { class: 'cph-st-root cph-st-oc' }, [
-          /* ── Bespoke Obsidian Zen Studio Header ── */
+          /* ── Dedicated OpenCode Proxy-Pool Rotation Header ── */
           h('header', { class: 'cph-st-hero cph-st-hero-oc' }, [
             h('div', { class: 'cph-st-hero-inner' }, [
               h('div', { class: 'cph-st-hero-top' }, [
                 h('div', { class: 'cph-st-ident' }, [
                   h('button', { type: 'button', class: 'cph-st-back', title: '返回反代专区', onClick: () => emit('back') }, [h(Icon, { name: 'arrow-left', size: 14 })]),
-                  h('div', { class: 'cph-st-emblem cph-st-emblem-oc mono' }, '>_'),
+                  h('div', { class: 'cph-st-emblem cph-st-emblem-oc mono' }, 'OC'),
                   h('div', { style: { 'min-width': '0', flex: '1' } }, [
                     h('div', { class: 'cph-st-title-row' }, [
-                      h('h1', { class: 'cph-st-title' }, 'OpenCode Zen Studio'),
+                      h('h1', { class: 'cph-st-title' }, 'OpenCode 代理池轮询工作台'),
                       h('span', { class: wt(['cph-st-beacon', eng.online ? 'live' : 'down']) }, [
                         h('span', { class: 'cph-st-dot' }),
-                        eng.online ? `opencode2api ${eng.version || ''} · ${eng.latencyMs ?? 1}ms` : '本地引擎未连接',
+                        eng.online ? `opencode2api ${eng.version || ''} · ${eng.latencyMs ?? 1}ms` : '引擎未连接',
                       ]),
-                      h('span', { class: 'cph-st-chip mono' }, `引擎 ${sum.engineCount || 0} · 直连 ${sum.directCount || 0}`),
+                      h('span', { class: wt(['cph-st-chip mono', pxUnhealthy > 0 ? 'amber' : 'emerald']) }, `轮询出口 ${pxHealthy}/${pxTotal}`),
+                      eng.keys?.anonymous ? h('span', { class: 'cph-st-chip' }, ec.freeOnly ? '匿名免费池' : '匿名 + Key') : null,
                       h('button', {
                         type: 'button',
                         class: wt(['cph-st-chip clickable', linkedCount > 0 ? 'emerald' : 'amber']),
                         onClick: () => emit('open-router'),
                       }, `/v1 路由 ${linkedCount} 条 →`),
                     ]),
-                    h('p', { class: 'cph-st-subtitle' }, '双模架构工作台：本机 opencode2api 引擎（Bun/BoringSSL 1:1 伪装 + 多出口匿名免费池）与官方 Console API Key 直连（4 协议原生转换）'),
+                    h('p', { class: 'cph-st-subtitle' }, '免账号匿名代理池架构：由本机 opencode2api 引擎自动轮询多出口 IP（异常 403/429 秒切下一出口），内置 Bun/TLS 1:1 官方客户端伪装'),
                   ]),
                 ]),
                 h('div', { class: 'cph-st-actions' }, [
@@ -753,16 +906,31 @@ export function create_OpenCodePodView() {
                   h('button', { type: 'button', class: wt(['cph-st-ep-btn mono', { copied: copiedKey.value === 'global' }]), title: `复制全局入口：${origin}/v1`, onClick: () => copyEndpoint('global') }, [
                     h('span', { class: 'k' }, '全局'), h('span', null, '/v1'), h(Icon, { name: copiedKey.value === 'global' ? 'check' : 'copy', size: 12 }),
                   ]),
-                  h('button', { type: 'button', class: 'cph-st-btn primary', onClick: () => openAddModal('engine') }, [h(Icon, { name: 'plus', size: 13 }), ' 接入引擎 / Key']),
-                  h('button', { type: 'button', class: 'cph-st-btn', disabled: syncingModels.value, onClick: syncModels }, [h(Icon, { name: 'refresh', size: 13 }), syncingModels.value ? ' 同步中...' : ' 同步模型']),
-                  h('button', { type: 'button', class: 'cph-st-btn', onClick: () => openPublish('') }, [h(Icon, { name: 'route', size: 13 }), ' 发布 /v1']),
+                  h('button', {
+                    type: 'button',
+                    class: 'cph-st-btn primary',
+                    disabled: Boolean(poolActionBusy.value) || !pool.writable,
+                    onClick: () => runPoolAction('sync-global', { includeDirect: pool.directEnabled !== false }),
+                  }, [h(Icon, { name: 'refresh', size: 13 }), poolActionBusy.value === 'sync-global' ? ' 同步中...' : ' 同步全局代理池']),
+                  h('button', {
+                    type: 'button',
+                    class: 'cph-st-btn',
+                    disabled: probingAll.value || poolExits.value.length === 0,
+                    onClick: () => probeExits(null),
+                  }, [h(Icon, { name: 'zap', size: 13 }), probingAll.value ? ' 实测中...' : ' 全池实测']),
+                  h('button', {
+                    type: 'button',
+                    class: 'cph-st-btn',
+                    disabled: Boolean(poolActionBusy.value),
+                    onClick: () => runPoolAction('restart-engine'),
+                  }, [h(Icon, { name: 'refresh', size: 13 }), poolActionBusy.value === 'restart-engine' ? ' 重启中...' : ' 重启引擎']),
                   h('button', { type: 'button', class: 'cph-st-btn', onClick: () => { snipOpen.value = true; } }, [h(Icon, { name: 'code', size: 13 }), ' 接入代码']),
                 ]),
               ]),
-              /* Tailored 4-tab bar — NO legacy "签到与活动" tab */
+              /* Dedicated 4-tab bar centered on Proxy Pool */
               h('nav', { class: 'cph-st-tabs' }, [
                 h('button', { type: 'button', class: wt(['cph-st-tab', { active: activeTab.value === 'accounts' }]), onClick: () => setTab('accounts') }, [
-                  h(Icon, { name: 'server', size: 14 }), h('span', null, '引擎与通道'), h('span', { class: 'cph-st-tab-cnt' }, String(accounts.value.length)),
+                  h(Icon, { name: 'globe', size: 14 }), h('span', null, '轮询代理池'), h('span', { class: 'cph-st-tab-cnt' }, String(poolExits.value.length || pxTotal)),
                 ]),
                 h('button', { type: 'button', class: wt(['cph-st-tab', { active: activeTab.value === 'models' }]), onClick: () => setTab('models') }, [
                   h(Icon, { name: 'cpu', size: 14 }), h('span', null, '模型矩阵与实测'), h('span', { class: 'cph-st-tab-cnt' }, String(models.value.length)),
@@ -779,95 +947,455 @@ export function create_OpenCodePodView() {
 
           /* ── Workspace Body ── */
           h('div', { class: 'workspace-body cph-st-body' }, [
-            loading.value && accounts.value.length === 0
-              ? h('div', { class: 'panel cph-st-loading' }, [h('span', { class: 'cph-spinner' }), h('span', { class: 'text-muted' }, '正在探测 OpenCode Zen 引擎与通道状态…')])
+            loading.value && poolExits.value.length === 0 && accounts.value.length === 0
+              ? h('div', { class: 'panel cph-st-loading' }, [h('span', { class: 'cph-spinner' }), h('span', { class: 'text-muted' }, '正在探测 opencode2api 代理池与引擎运行态…')])
               : activeTab.value === 'accounts'
                 ? h('div', { class: 'cph-st-stack' }, [
-                    /* Top Bento Deck: Engine Radar + Rotation & Traffic Telemetry */
-                    h('div', { class: 'cph-st-bento-2' }, [
-                      /* Left: Local opencode2api Engine Radar */
-                      h('section', { class: 'cph-st-card cph-st-radar' }, [
-                        h('div', { class: 'cph-st-card-head' }, [
-                          h('div', { class: 'row', style: { gap: '8px' } }, [
-                            h('span', { class: wt(['cph-st-pulse-dot', eng.online ? 'ok' : 'err']) }),
-                            h('div', null, [
-                              h('div', { class: 'cph-st-card-title' }, '本地 opencode2api 伪装引擎'),
-                              h('div', { class: 'cph-st-card-sub mono' }, `${eng.origin || 'http://127.0.0.1:18080'} · ${eng.online ? (eng.ready ? 'READY' : 'STARTING') : (eng.error || 'OFFLINE')}`),
+                    /* 1. Top 4-Card KPI Strip tailored for Proxy-Pool Engine */
+                    h('div', { class: 'cph-oc-kpi-grid' }, [
+                      /* KPI 1: Proxy Pool Health */
+                      h('div', { class: 'cph-st-card cph-oc-kpi' }, [
+                        h('div', { class: 'cph-oc-kpi-top' }, [
+                          h('span', { class: 'k' }, '出口代理池健康度'),
+                          h('span', { class: wt(['pill', pxUnhealthy > 0 ? 'amber' : 'green']) }, pxUnhealthy > 0 ? `${pxUnhealthy} 异常` : '全部就绪'),
+                        ]),
+                        h('div', { class: 'cph-oc-kpi-val tabular' }, [
+                          h('strong', { class: pxUnhealthy > 0 ? 'text-amber' : 'text-emerald' }, pxTotal > 0 ? `${pxHealthy} / ${pxTotal}` : '0'),
+                          h('span', { class: 'sub' }, `${pool.directEnabled ? '含直连' : '纯代理'} · WARP ${pool.warp?.enabled ? `${pool.warp.poolSize}池` : '关'}`),
+                        ]),
+                        h('div', { class: 'cph-st-leds', title: `健康 ${pxHealthy} / 异常 ${pxUnhealthy}` }, Array.from({ length: Math.min(20, Math.max(pxTotal, 1)) }, (_, idx) =>
+                          h('span', { key: idx, class: wt(['cph-st-led', pxTotal === 0 ? 'idle' : idx < pxHealthy ? 'ok' : 'err']) })
+                        )),
+                      ]),
+
+                      /* KPI 2: Engine & Camouflage */
+                      h('div', { class: 'cph-st-card cph-oc-kpi' }, [
+                        h('div', { class: 'cph-oc-kpi-top' }, [
+                          h('span', { class: 'k' }, '本地伪装引擎'),
+                          h('span', { class: wt(['pill mono', eng.online ? 'blue' : 'red']) }, eng.online ? (eng.version || 'ONLINE') : 'OFFLINE'),
+                        ]),
+                        h('div', { class: 'cph-oc-kpi-val mono' }, [
+                          h('strong', { style: { 'font-size': '14px' } }, ec.listen || '127.0.0.1:18080'),
+                          h('span', { class: 'sub' }, eng.models ? `暴露 ${eng.models.exposed}/${eng.models.total} 模型` : `${models.value.length} 模型`),
+                        ]),
+                        h('div', { class: 'cph-oc-mini-tags' }, CAMOUFLAGE_LAYERS.slice(0, 4).map((l) => h('span', { key: l.id, class: 'cph-st-camo-chip' }, l.label))),
+                      ]),
+
+                      /* KPI 3: Rotation & Cooldown Policy */
+                      h('div', { class: 'cph-st-card cph-oc-kpi' }, [
+                        h('div', { class: 'cph-oc-kpi-top' }, [
+                          h('span', { class: 'k' }, '轮询与熔断参数'),
+                          h('span', { class: 'pill' }, `思考: ${ec.reasoningEffort || 'high'}`),
+                        ]),
+                        h('div', { class: 'cph-oc-kpi-val tabular' }, [
+                          h('strong', null, `最多 ${ec.maxAnonymousExits ?? 10} 出口`),
+                          h('span', { class: 'sub' }, `冷却 ${ec.failureCooldownSeconds ?? 15}s · 重试 ${ec.maxRetries ?? 3} 次`),
+                        ]),
+                        h('div', { class: 'cph-oc-kpi-foot text-muted' }, `连接超时 ${ec.connectTimeoutSeconds ?? 8}s · 首包切换 ${ec.firstOutputSeconds ?? 30}s · ${ec.freeOnly ? '仅免费模型' : '全量模型'}`),
+                      ]),
+
+                      /* KPI 4: Today Traffic + Quick Test */
+                      h('div', { class: 'cph-st-card cph-oc-kpi' }, [
+                        h('div', { class: 'cph-oc-kpi-top' }, [
+                          h('span', { class: 'k' }, '今日流量水位'),
+                          h('button', { type: 'button', class: 'btn primary sm', style: { height: '24px', padding: '0 8px', 'font-size': '11px' }, disabled: accounts.value.length === 0, onClick: () => openTestModal('', '') }, [h(Icon, { name: 'zap', size: 11 }), ' 对话实测']),
+                        ]),
+                        h('div', { class: 'cph-oc-kpi-val tabular' }, [
+                          h('strong', null, `${sum.todayRequests || 0} 次`),
+                          h('span', { class: 'sub text-emerald' }, `成功 ${fmtPct(sum.todaySuccessRate)}`),
+                        ]),
+                        h('div', { class: 'cph-oc-kpi-foot text-muted tabular' }, `Token ${fmtTok(sum.todayTokens)} · 均延迟 ${sum.avgLatencyMs ? `${sum.avgLatencyMs}ms` : '—'}`),
+                      ]),
+                    ]),
+
+                    /* 2. Centerpiece: Rotating Proxy Pool Management Matrix */
+                    h('section', { class: 'cph-st-card cph-oc-pool-card' }, [
+                      h('div', { class: 'cph-oc-pool-head' }, [
+                        h('div', { style: { 'min-width': '0' } }, [
+                          h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                            h('h2', { class: 'cph-st-section-title' }, '轮询出口代理池'),
+                            h('span', { class: 'pill blue mono' }, `${poolExits.value.length} 个出口`),
+                            !pool.exists ? h('span', { class: 'pill amber' }, '未检测到本地 config.json') : null,
+                          ]),
+                          h('div', { class: 'cph-st-card-sub' }, 'OpenCode 匿名免费接口按出口 IP 轮换并自动跳过 403/429 节点；下方改动会自动原子写入并热重启 opencode2api 引擎'),
+                        ]),
+                        h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                          h('label', { class: 'cph-oc-direct-toggle', title: '是否把本机直连 (direct) 纳入轮询池首位' }, [
+                            h('span', null, '直连出口'),
+                            h('span', { class: 'cph-st-switch' }, [
+                              h('input', {
+                                type: 'checkbox',
+                                checked: Boolean(pool.directEnabled),
+                                disabled: Boolean(poolActionBusy.value) || !pool.writable,
+                                onChange: (e) => runPoolAction('toggle-direct', { enabled: e.target.checked }),
+                              }),
+                              h('span', { class: 'cph-st-slider' }),
                             ]),
                           ]),
-                          h('div', { class: 'row', style: { gap: '6px' } }, [
-                            eng.version ? h('span', { class: 'pill blue mono' }, eng.version) : null,
-                            h('button', { type: 'button', class: 'btn ghost sm', title: '重新探测引擎', onClick: () => loadAll(true) }, [h(Icon, { name: 'refresh', size: 12 })]),
-                          ]),
-                        ]),
-                        h('div', { class: 'cph-st-radar-metrics' }, [
-                          h('div', { class: 'cph-st-metric-tile' }, [
-                            h('span', { class: 'k' }, '目录 / 暴露模型'),
-                            h('strong', { class: 'v tabular' }, eng.models ? `${eng.models.exposed ?? 0} / ${eng.models.total ?? 0}` : `${models.value.length}`),
-                            h('span', { class: 's' }, eng.models ? `源: ${eng.models.cache_source || 'live'} · ${fmtRelTime(eng.models.last_refresh)}` : '等待引擎数据'),
-                          ]),
-                          h('div', { class: 'cph-st-metric-tile' }, [
-                            h('span', { class: 'k' }, '出口代理健康度'),
-                            h('strong', { class: wt(['v tabular', pxUnhealthy > 0 ? 'text-amber' : 'text-emerald']) }, pxTotal > 0 ? `${pxHealthy} / ${pxTotal}` : '—'),
-                            h('div', { class: 'cph-st-leds', title: `健康 ${pxHealthy} / 异常 ${pxUnhealthy}` }, Array.from({ length: Math.min(16, Math.max(pxTotal, 1)) }, (_, idx) =>
-                              h('span', { key: idx, class: wt(['cph-st-led', pxTotal === 0 ? 'idle' : idx < pxHealthy ? 'ok' : 'err']) })
-                            )),
-                          ]),
-                          h('div', { class: 'cph-st-metric-tile' }, [
-                            h('span', { class: 'k' }, '引擎凭据层'),
-                            h('strong', { class: 'v tabular' }, eng.keys?.anonymous ? '匿名免费开启' : `Zen ${eng.keys?.zen || 0}`),
-                            h('span', { class: 's' }, eng.keys ? `Zen Key ${eng.keys.zen || 0} · Go Key ${eng.keys.go || 0}` : '未上报'),
-                          ]),
-                        ]),
-                        h('div', { class: 'cph-st-camo-strip' }, [
-                          h('span', { class: 'cph-st-camo-label' }, '1:1 伪装栈'),
-                          ...CAMOUFLAGE_LAYERS.map((l) => h('span', { key: l.id, class: 'cph-st-camo-chip' }, l.label)),
+                          h('button', {
+                            type: 'button',
+                            class: 'btn sm',
+                            disabled: Boolean(poolActionBusy.value) || !pool.writable,
+                            onClick: () => { customPxOpen.value = true; },
+                          }, [h(Icon, { name: 'plus', size: 12 }), ' 自定义代理']),
+                          h('button', {
+                            type: 'button',
+                            class: 'btn sm',
+                            onClick: () => emit('open-global-proxies'),
+                          }, [h(Icon, { name: 'globe', size: 12 }), ' 全局代理池']),
+                          h('button', {
+                            type: 'button',
+                            class: 'btn primary sm',
+                            disabled: probingAll.value || poolExits.value.length === 0,
+                            onClick: () => probeExits(null),
+                          }, [h(Icon, { name: 'zap', size: 12 }), probingAll.value ? ' 正在实测上游...' : ' 实测全部出口']),
                         ]),
                       ]),
 
-                      /* Right: Rotation Pipeline + Live Traffic & Availability */
+                      /* Filter + Search Toolbar */
+                      h('div', { class: 'cph-oc-pool-bar' }, [
+                        h('div', { class: 'cph-seg-sm' }, [
+                          h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: exitFilter.value === 'all' }]), onClick: () => { exitFilter.value = 'all'; } }, `全部 (${poolExits.value.length})`),
+                          h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: exitFilter.value === 'ok' }]), onClick: () => { exitFilter.value = 'ok'; } }, '畅通'),
+                          h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: exitFilter.value === 'warn' }]), onClick: () => { exitFilter.value = 'warn'; } }, '403 / 异常'),
+                          h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: exitFilter.value === 'untested' }]), onClick: () => { exitFilter.value = 'untested'; } }, '待检测'),
+                        ]),
+                        h('div', { class: 'search-box', style: { width: '220px' } }, [
+                          h(Icon, { name: 'search', size: 13, class: 'search-icon' }),
+                          h('input', { class: 'input', placeholder: '筛选节点名 / IP / 地区...', value: exitSearch.value, onInput: (e) => { exitSearch.value = e.target.value; } }),
+                        ]),
+                      ]),
+
+                      /* Live Probe Result Banner */
+                      probeSummary.value
+                        ? h('div', { class: 'cph-oc-probe-banner' }, [
+                            h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                              h('strong', null, `实测结果（${fmtShortClock(probeSummary.value.checkedAt)}）：`),
+                              h('span', { class: 'pill green' }, `畅通 ${probeSummary.value.available}`),
+                              (probeSummary.value.blocked || 0) + (probeSummary.value.limited || 0) > 0
+                                ? h('span', { class: 'pill amber' }, `上游拦截/限流 ${(probeSummary.value.blocked || 0) + (probeSummary.value.limited || 0)}`)
+                                : null,
+                              probeSummary.value.unreachable > 0
+                                ? h('span', { class: 'pill red' }, `不可达 ${probeSummary.value.unreachable}`)
+                                : null,
+                            ]),
+                            unreachableKeys.value.length > 0 && pool.writable
+                              ? h('button', {
+                                  type: 'button',
+                                  class: 'btn sm text-rose',
+                                  disabled: Boolean(poolActionBusy.value),
+                                  onClick: () => {
+                                    if (window.confirm(`确定一键移出 ${unreachableKeys.value.length} 个不可达代理出口并重载引擎吗？`)) {
+                                      runPoolAction('remove', { keys: unreachableKeys.value });
+                                    }
+                                  },
+                                }, `一键移除 ${unreachableKeys.value.length} 个不可达出口`)
+                              : null,
+                          ])
+                        : null,
+
+                      /* Exits Table */
+                      filteredExits.value.length === 0
+                        ? h('div', { class: 'cph-st-empty-mini', style: { padding: '22px' } }, poolExits.value.length === 0 ? '当前轮询池暂无出口，点击右上角「同步全局代理池」一键导入。' : '没有符合筛选条件的出口节点。')
+                        : h('div', { class: 'table-wrap cph-oc-table-wrap' }, [
+                            h('table', { class: 'table cph-oc-table' }, [
+                              h('thead', null, [
+                                h('tr', null, [
+                                  h('th', { style: { width: '74px' } }, '顺序'),
+                                  h('th', null, '出口节点与地址'),
+                                  h('th', null, '地区 / 来源'),
+                                  h('th', null, '近期轮询实录（引擎日志）'),
+                                  h('th', null, 'OpenCode 上游连通性'),
+                                  h('th', { style: { width: '132px', 'text-align': 'right' } }, '操作'),
+                                ]),
+                              ]),
+                              h('tbody', null, filteredExits.value.map((ex) => {
+                                const pr = probeMap.value[ex.key];
+                                const totalHits = (ex.okCount || 0) + (ex.failCount || 0);
+                                const probeClass = pr
+                                  ? (pr.verdict === 'available' ? 'green' : pr.verdict === 'limited' || pr.verdict === 'blocked' ? 'amber' : 'red')
+                                  : (ex.probeOk === true ? 'green' : ex.probeOk === false ? 'red' : '');
+                                const probeLabel = pr
+                                  ? (pr.verdict === 'available'
+                                      ? `✓ 畅通 ${pr.latencyMs}ms`
+                                      : pr.verdict === 'limited'
+                                        ? `⚠ 429 限流 ${pr.latencyMs}ms`
+                                        : pr.verdict === 'blocked'
+                                          ? `⚠ 403 拦截 ${pr.latencyMs}ms`
+                                          : `✕ 不可达`)
+                                  : (ex.isDirect
+                                      ? '本机出口（点实测验证）'
+                                      : ex.probeOk === true
+                                        ? `全局探活正常${ex.globalLatencyMs ? ` · ${ex.globalLatencyMs}ms` : ''}`
+                                        : ex.probeOk === false
+                                          ? '全局探活异常'
+                                          : '未实测');
+
+                                return h('tr', { key: `${ex.index}-${ex.key}` }, [
+                                  h('td', null, [
+                                    h('div', { class: 'cph-oc-ord' }, [
+                                      h('span', { class: 'mono tabular cph-oc-idx' }, `#${ex.index + 1}`),
+                                      pool.writable
+                                        ? h('div', { class: 'cph-oc-ord-btns' }, [
+                                            h('button', {
+                                              type: 'button',
+                                              class: 'cph-oc-ord-btn',
+                                              title: '上移优先级',
+                                              disabled: ex.index === 0 || Boolean(poolActionBusy.value),
+                                              onClick: () => runPoolAction('reorder', { fromIndex: ex.index, toIndex: ex.index - 1 }),
+                                            }, '↑'),
+                                            h('button', {
+                                              type: 'button',
+                                              class: 'cph-oc-ord-btn',
+                                              title: '下移优先级',
+                                              disabled: ex.index >= poolExits.value.length - 1 || Boolean(poolActionBusy.value),
+                                              onClick: () => runPoolAction('reorder', { fromIndex: ex.index, toIndex: ex.index + 1 }),
+                                            }, '↓'),
+                                          ])
+                                        : null,
+                                    ]),
+                                  ]),
+                                  h('td', null, [
+                                    h('div', { class: 'cph-oc-node-cell' }, [
+                                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                                        h('strong', { style: { 'font-size': '13px', color: 'var(--ink)' } }, ex.label),
+                                        ex.isDirect
+                                          ? h('span', { class: 'pill blue', style: { 'font-size': '10px' } }, '本机直连')
+                                          : ex.matchedProxyId
+                                            ? h('span', { class: 'pill', style: { 'font-size': '10px' } }, '全局池')
+                                            : h('span', { class: 'pill purple', style: { 'font-size': '10px' } }, '自定义'),
+                                      ]),
+                                      h('div', { class: 'mono text-muted', style: { 'font-size': '11.5px' } }, ex.display),
+                                    ]),
+                                  ]),
+                                  h('td', null, [
+                                    h('div', { style: { 'font-size': '12px', color: 'var(--ink-secondary)', 'max-width': '220px' } }, [
+                                      ex.groupTag ? h('span', { class: 'pill', style: { 'font-size': '10px', 'margin-right': '5px' } }, ex.groupTag) : null,
+                                      h('span', { title: ex.region }, ex.region || '—'),
+                                    ]),
+                                  ]),
+                                  h('td', null, [
+                                    totalHits > 0
+                                      ? h('div', { class: 'cph-oc-hit-cell' }, [
+                                          h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'wrap' } }, [
+                                            ex.okCount > 0 ? h('span', { class: 'pill green tabular', style: { 'font-size': '10.5px' } }, `200 ×${ex.okCount}`) : null,
+                                            ex.failCount > 0 ? h('span', { class: 'pill amber tabular', style: { 'font-size': '10.5px' } }, `失败 ×${ex.failCount}`) : null,
+                                            ex.lastLatencyMs ? h('span', { class: 'mono text-muted tabular', style: { 'font-size': '11px' } }, `${ex.lastLatencyMs}ms`) : null,
+                                          ]),
+                                          h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } }, `${ex.lastModel ? `${ex.lastModel} · ` : ''}${fmtRelTime(ex.lastUsedAt)}`),
+                                        ])
+                                      : h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '近期暂无命中'),
+                                  ]),
+                                  h('td', null, [
+                                    h('span', {
+                                      class: wt(['pill tabular', probeClass]),
+                                      title: pr?.detail || probeLabel,
+                                      style: { 'font-size': '11px' },
+                                    }, probeLabel),
+                                  ]),
+                                  h('td', { style: { 'text-align': 'right' } }, [
+                                    h('div', { class: 'row', style: { gap: '4px', 'justify-content': 'flex-end' } }, [
+                                      h('button', {
+                                        type: 'button',
+                                        class: 'btn sm',
+                                        disabled: isBusy(`probe-exit:${ex.key}`) || probingAll.value,
+                                        onClick: () => probeExits([ex.key]),
+                                      }, isBusy(`probe-exit:${ex.key}`) ? '测中' : '实测'),
+                                      pool.writable
+                                        ? h('button', {
+                                            type: 'button',
+                                            class: 'btn ghost sm text-rose',
+                                            title: '从 OpenCode 轮询池移出',
+                                            disabled: Boolean(poolActionBusy.value),
+                                            onClick: () => {
+                                              if (window.confirm(`确定将「${ex.label}」移出 OpenCode 轮询池吗？（不会删除全局代理池节点）`)) {
+                                                runPoolAction('remove', { index: ex.index });
+                                              }
+                                            },
+                                          }, '移出')
+                                        : null,
+                                    ]),
+                                  ]),
+                                ]);
+                              })),
+                            ]),
+                          ]),
+
+                      /* Unassigned Global Proxies Strip */
+                      unassigned.length > 0 && pool.writable
+                        ? h('div', { class: 'cph-oc-unassigned' }, [
+                            h('span', { class: 'cph-oc-unassigned-lbl' }, `全局池还有 ${unassigned.length} 个未加入节点：`),
+                            h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'wrap', flex: '1' } }, [
+                              ...unassigned.slice(0, 12).map((gp) => h('button', {
+                                key: gp.id,
+                                type: 'button',
+                                class: 'cph-st-org-chip',
+                                disabled: Boolean(poolActionBusy.value),
+                                onClick: () => runPoolAction('add-global', { proxyIds: [gp.id] }),
+                              }, [`+ ${gp.label}`, h('strong', { class: 'mono' }, gp.host)])),
+                              h('button', {
+                                type: 'button',
+                                class: 'btn primary sm',
+                                disabled: Boolean(poolActionBusy.value),
+                                onClick: () => runPoolAction('add-global', { proxyIds: unassigned.map((g) => g.id) }),
+                              }, `全部加入 (+${unassigned.length})`),
+                            ]),
+                          ])
+                        : null,
+                    ]),
+
+                    /* 3. Bottom Operations Deck: Left = Engine Rotation Policy & WARP, Right = Live Rotation Hops Feed */
+                    h('div', { class: 'cph-st-bento-2' }, [
+                      /* Left: Engine Rotation Policy, WARP & SOTA Chain */
                       h('section', { class: 'cph-st-card' }, [
                         h('div', { class: 'cph-st-card-head' }, [
                           h('div', null, [
-                            h('div', { class: 'cph-st-card-title' }, '轮换管线与实时遥测'),
-                            h('div', { class: 'cph-st-card-sub' }, 'SOTA 模型故障转移链 · 被动可用性探针 · 今日调用水位'),
+                            h('div', { class: 'cph-st-card-title' }, '引擎轮询策略 · WARP · SOTA 链'),
+                            h('div', { class: 'cph-st-card-sub' }, '直接控制 opencode2api 匿名出口并发、冷却时间、WARP 扩展池与模型故障转移顺序'),
                           ]),
-                          h('button', { type: 'button', class: 'btn primary sm', disabled: accounts.value.length === 0, onClick: () => openTestModal('', '') }, [h(Icon, { name: 'zap', size: 12 }), ' 极速对话实测']),
+                          policyDirty.value ? h('span', { class: 'pill amber' }, '未保存') : h('span', { class: 'pill green' }, '已生效'),
                         ]),
-                        /* Today Traffic Mini Strip */
-                        h('div', { class: 'cph-st-stat-row' }, [
-                          h('div', { class: 'cph-st-stat-cell' }, [h('span', { class: 'k' }, '今日请求'), h('strong', { class: 'v tabular' }, String(sum.todayRequests || 0))]),
-                          h('div', { class: 'cph-st-stat-cell' }, [h('span', { class: 'k' }, '成功率'), h('strong', { class: 'v tabular text-emerald' }, fmtPct(sum.todaySuccessRate))]),
-                          h('div', { class: 'cph-st-stat-cell' }, [h('span', { class: 'k' }, '今日 Token'), h('strong', { class: 'v tabular' }, fmtTok(sum.todayTokens))]),
-                          h('div', { class: 'cph-st-stat-cell' }, [h('span', { class: 'k' }, '均延迟 / TTFT'), h('strong', { class: 'v tabular text-accent' }, sum.avgLatencyMs ? `${sum.avgLatencyMs}ms` : '—')]),
+                        h('div', { class: 'cph-oc-toggle-row' }, [
+                          h('label', { class: 'cph-oc-chk' }, [
+                            h('input', { type: 'checkbox', checked: pf.anonymous, onChange: (e) => { pf.anonymous = e.target.checked; policyDirty.value = true; } }),
+                            h('span', null, '匿名免费模式 (anonymous)'),
+                          ]),
+                          h('label', { class: 'cph-oc-chk' }, [
+                            h('input', { type: 'checkbox', checked: pf.freeOnly, onChange: (e) => { pf.freeOnly = e.target.checked; policyDirty.value = true; } }),
+                            h('span', null, '仅暴露免费模型 (free_only)'),
+                          ]),
+                          h('label', { class: 'cph-oc-chk' }, [
+                            h('input', { type: 'checkbox', checked: pf.warpEnabled, onChange: (e) => { pf.warpEnabled = e.target.checked; policyDirty.value = true; } }),
+                            h('span', null, '启用 Cloudflare WARP 出口池'),
+                          ]),
                         ]),
-                        /* Rotation Groups */
+                        h('div', { class: 'cph-oc-form-3' }, [
+                          h('div', { class: 'field' }, [
+                            h('label', null, '单次最大轮询出口'),
+                            h('input', { type: 'number', min: 0, max: 100, class: 'input mono', value: pf.maxAnonymousExits, onInput: (e) => { pf.maxAnonymousExits = Number(e.target.value || 0); policyDirty.value = true; } }),
+                          ]),
+                          h('div', { class: 'field' }, [
+                            h('label', null, '异常出口冷却 (秒)'),
+                            h('input', { type: 'number', min: 1, max: 3600, class: 'input mono', value: pf.failureCooldownSeconds, onInput: (e) => { pf.failureCooldownSeconds = Number(e.target.value || 15); policyDirty.value = true; } }),
+                          ]),
+                          h('div', { class: 'field' }, [
+                            h('label', null, '单请求最大重试'),
+                            h('input', { type: 'number', min: 1, max: 10, class: 'input mono', value: pf.maxRetries, onInput: (e) => { pf.maxRetries = Number(e.target.value || 3); policyDirty.value = true; } }),
+                          ]),
+                          h('div', { class: 'field' }, [
+                            h('label', null, '连接超时 (秒)'),
+                            h('input', { type: 'number', min: 2, max: 60, class: 'input mono', value: pf.connectTimeoutSeconds, onInput: (e) => { pf.connectTimeoutSeconds = Number(e.target.value || 8); policyDirty.value = true; } }),
+                          ]),
+                          h('div', { class: 'field' }, [
+                            h('label', null, '免费 IP 封禁冷却 (秒)'),
+                            h('input', { type: 'number', min: 0, max: 86400, class: 'input mono', value: pf.freeTierBlockSeconds, onInput: (e) => { pf.freeTierBlockSeconds = Number(e.target.value || 0); policyDirty.value = true; } }),
+                          ]),
+                          h('div', { class: 'field' }, [
+                            h('label', null, '首包切换超时 (秒)'),
+                            h('input', { type: 'number', min: 5, max: 120, class: 'input mono', value: pf.firstOutputSeconds, onInput: (e) => { pf.firstOutputSeconds = Number(e.target.value || 30); policyDirty.value = true; } }),
+                          ]),
+                          h('div', { class: 'field' }, [
+                            h('label', null, '默认思考强度'),
+                            h('select', { class: 'input', value: pf.reasoningEffort, onChange: (e) => { pf.reasoningEffort = e.target.value; policyDirty.value = true; } }, [
+                              h('option', { value: 'low' }, 'low（快速）'),
+                              h('option', { value: 'medium' }, 'medium（均衡）'),
+                              h('option', { value: 'high' }, 'high（深度）'),
+                            ]),
+                          ]),
+                          h('div', { class: 'field' }, [
+                            h('label', null, '优先上游层'),
+                            h('select', { class: 'input', value: pf.prefer, onChange: (e) => { pf.prefer = e.target.value; policyDirty.value = true; } }, [
+                              h('option', { value: 'zen' }, 'Zen 通道（推荐）'),
+                              h('option', { value: 'go' }, 'Go 通道'),
+                            ]),
+                          ]),
+                          pf.warpEnabled
+                            ? h('div', { class: 'field' }, [
+                                h('label', null, 'WARP 池大小 / 协议栈'),
+                                h('div', { class: 'row', style: { gap: '4px' } }, [
+                                  h('input', { type: 'number', min: 1, max: 16, class: 'input mono', style: { width: '64px' }, value: pf.warpPoolSize, onInput: (e) => { pf.warpPoolSize = Number(e.target.value || 2); policyDirty.value = true; } }),
+                                  h('select', { class: 'input', style: { flex: '1' }, value: pf.warpStack, onChange: (e) => { pf.warpStack = e.target.value; policyDirty.value = true; } }, [
+                                    h('option', { value: 'ipv6' }, 'IPv6'),
+                                    h('option', { value: 'ipv4' }, 'IPv4'),
+                                    h('option', { value: 'dual' }, 'Dual'),
+                                  ]),
+                                ]),
+                              ])
+                            : h('div', { class: 'field' }, [
+                                h('label', null, '引擎密钥层统计'),
+                                h('div', { class: 'cph-oc-static-val mono' }, `Zen ${ec.zenKeyCount || 0} · Go ${ec.goKeyCount || 0} · Server ${ec.serverKeyCount || 0}`),
+                              ]),
+                        ]),
+                        /* SOTA Rotation Order */
+                        h('div', { class: 'field', style: { 'margin-top': '4px' } }, [
+                          h('label', null, 'SOTA 别名自动轮换顺序（alias: sota，逗号分隔）'),
+                          h('input', {
+                            class: 'input mono',
+                            value: pf.sotaOrderText,
+                            placeholder: 'deepseek-v4.1-flash, glm-5.3, grok-4.6, kimi-k3, qwen3.8-max',
+                            onInput: (e) => { pf.sotaOrderText = e.target.value; policyDirty.value = true; },
+                          }),
+                        ]),
                         rot && (rot.groups || []).some((g) => g.order && g.order.length > 0)
                           ? h('div', { class: 'cph-st-rot-box' }, (rot.groups || []).filter((g) => g.order && g.order.length > 0).map((g) =>
                               h('div', { key: g.id, class: 'cph-st-rot-group' }, [
                                 h('div', { class: 'cph-st-rot-head' }, [
                                   h('span', { class: 'pill blue mono' }, `alias: ${g.alias}`),
-                                  h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, `Gen #${g.generation} · 首包超时 ${rot.firstOutputSeconds}s`),
+                                  h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, `当前激活: ${g.current || '自动'} · Gen #${g.generation}`),
                                 ]),
                                 h('div', { class: 'cph-st-rot-chain' }, g.order.flatMap((mName, idx) => {
                                   const isCur = mName === g.current;
-                                  const nodes = [
-                                    h('span', { key: mName, class: wt(['cph-st-rot-node mono', { current: isCur }]) }, [
-                                      isCur ? h('span', { class: 'cph-st-rot-dot' }) : null,
-                                      mName,
-                                    ]),
-                                  ];
-                                  if (idx < g.order.length - 1) nodes.push(h('span', { key: `arr-${idx}`, class: 'cph-st-rot-arr' }, '→'));
+                                  const nodes = [h('span', { key: mName, class: wt(['cph-st-rot-node mono', { current: isCur }]) }, [isCur ? h('span', { class: 'cph-st-rot-dot' }) : null, mName])];
+                                  if (idx < g.order.length - 1) nodes.push(h('span', { key: `a-${idx}`, class: 'cph-st-rot-arr' }, '→'));
                                   return nodes;
                                 })),
                               ])
                             ))
-                          : h('div', { class: 'cph-st-empty-mini' }, '未检测到本地引擎轮换组配置（直连模式下由 ZYAPI 全局智能路由接管容灾）'),
-                        /* Passive Availability Chips */
+                          : null,
+                        h('div', { class: 'cph-st-node-foot', style: { 'margin-top': '4px' } }, [
+                          h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '保存时自动备份 config.json.bak 并重启 opencode2api 生效'),
+                          h('div', { class: 'row', style: { gap: '6px' } }, [
+                            policyDirty.value
+                              ? h('button', { type: 'button', class: 'btn ghost sm', onClick: () => hydratePolicyForm(runtime.value) }, '重置')
+                              : null,
+                            h('button', {
+                              type: 'button',
+                              class: 'btn primary sm',
+                              disabled: Boolean(poolActionBusy.value) || !pool.writable,
+                              onClick: saveEnginePolicy,
+                            }, poolActionBusy.value === 'save-policy' ? '保存并重启中...' : '保存策略并重载引擎'),
+                          ]),
+                        ]),
+                      ]),
+
+                      /* Right: Real-time Proxy Rotation Hops Feed + Passive Availability */
+                      h('section', { class: 'cph-st-card' }, [
+                        h('div', { class: 'cph-st-card-head' }, [
+                          h('div', null, [
+                            h('div', { class: 'cph-st-card-title' }, '实时出口轮询轨迹'),
+                            h('div', { class: 'cph-st-card-sub' }, '直读 opencode2api 引擎上游调度日志：每次请求命中的代理出口、容灾切换与耗时'),
+                          ]),
+                          h('button', { type: 'button', class: 'btn ghost sm', title: '刷新轨迹', onClick: () => loadAll(true) }, [h(Icon, { name: 'refresh', size: 12 }), ' 刷新']),
+                        ]),
+                        hops.length === 0
+                          ? h('div', { class: 'cph-st-empty-mini', style: { padding: '24px' } }, '暂无近期出口轮询轨迹（发起一次「对话实测」后此处将即时显示命中的出口代理与耗时）')
+                          : h('div', { class: 'cph-oc-hop-list' }, hops.slice(0, 14).map((hop, i) =>
+                              h('div', { key: `${hop.time}-${i}`, class: wt(['cph-oc-hop-row', hop.ok ? 'ok' : 'fail']) }, [
+                                h('span', { class: 'mono text-muted cph-oc-hop-t tabular' }, fmtShortClock(hop.time)),
+                                h('span', { class: wt(['pill mono tabular', hop.ok ? 'green' : hop.status === 403 || hop.status === 429 ? 'amber' : 'red']), style: { 'font-size': '10.5px', 'min-width': '44px', 'justify-content': 'center' } }, String(hop.status || 'ERR')),
+                                h('div', { class: 'cph-oc-hop-main' }, [
+                                  h('span', { class: 'cph-oc-hop-node' }, hop.label),
+                                  hop.model ? h('span', { class: 'mono text-muted', style: { 'font-size': '11px' } }, hop.model) : null,
+                                ]),
+                                hop.attempt > 1 ? h('span', { class: 'pill blue', style: { 'font-size': '10px' } }, `容灾 #${hop.attempt}`) : null,
+                                h('span', { class: 'mono text-muted tabular cph-oc-hop-ms' }, hop.durationMs ? `${hop.durationMs}ms` : '—'),
+                              ])
+                            )),
+                        /* Passive Model Availability Snapshot */
                         avails.length > 0
-                          ? h('div', { class: 'cph-st-avail-strip' }, [
-                              h('span', { class: 'cph-st-camo-label' }, '引擎探活快照'),
-                              ...avails.slice(0, 6).map((a) => h('span', {
+                          ? h('div', { class: 'cph-st-avail-strip', style: { 'margin-top': 'auto' } }, [
+                              h('span', { class: 'cph-st-camo-label' }, '被动可用性探针'),
+                              ...avails.slice(0, 8).map((a) => h('span', {
                                 key: a.model,
                                 class: wt(['cph-st-avail-chip mono', a.disabled ? 'err' : 'ok']),
                                 title: `原因: ${a.reason || 'ok'} · 通道: ${a.channel || '-'} · 检查: ${fmtRelTime(a.checkedAt)}`,
@@ -877,92 +1405,49 @@ export function create_OpenCodePodView() {
                       ]),
                     ]),
 
-                    /* Channel Policy Strip + Filter Bar */
-                    h('div', { class: 'cph-st-section-bar' }, [
-                      h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                        h('h2', { class: 'cph-st-section-title' }, '已接入通道节点'),
-                        h('div', { class: 'cph-seg-sm' }, [
-                          h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: modeFilter.value === 'all' }]), onClick: () => { modeFilter.value = 'all'; } }, `全部 (${accounts.value.length})`),
-                          h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: modeFilter.value === 'engine' }]), onClick: () => { modeFilter.value = 'engine'; } }, `本地引擎 (${sum.engineCount || 0})`),
-                          h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: modeFilter.value === 'direct' }]), onClick: () => { modeFilter.value = 'direct'; } }, `官方直连 (${sum.directCount || 0})`),
+                    /* 4. Collapsible Secondary Drawer: ZYAPI Bridge & Optional Paid Official Console Keys */
+                    h('section', { class: 'cph-st-card cph-oc-bridge-drawer' }, [
+                      h('div', { class: 'cph-oc-bridge-bar', onClick: () => { showBridgeDrawer.value = !showBridgeDrawer.value; } }, [
+                        h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                          h(Icon, { name: 'server', size: 14 }),
+                          h('strong', { style: { 'font-size': '13px', color: 'var(--ink)' } }, '网关桥接与可选付费 Console Key（高级）'),
+                          h('span', { class: 'pill', style: { 'font-size': '11px' } }, `本地引擎桥接 ${sum.engineCount || 0} · 付费直连 Key ${sum.directCount || 0}`),
                         ]),
+                        h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, showBridgeDrawer.value ? '收起 ▴' : '展开管理 ▾'),
                       ]),
-                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
-                        PolicyPanel ? h('button', { type: 'button', class: 'btn sm', onClick: () => { showPolicy.value = !showPolicy.value; } }, showPolicy.value ? '收起调度策略 ▴' : '舱内调度策略 ▾') : null,
-                        h('button', { type: 'button', class: 'btn sm', onClick: () => openAddModal('direct') }, [h(Icon, { name: 'key', size: 12 }), ' + 官方 Console Key']),
-                        h('button', { type: 'button', class: 'btn primary sm', onClick: () => openAddModal('engine') }, [h(Icon, { name: 'zap', size: 12 }), ' + 本地引擎节点']),
-                      ]),
-                    ]),
-
-                    showPolicy.value && PolicyPanel
-                      ? h(PolicyPanel, { channelId: 'opencode', config: config.value, onUpdated: (c) => { config.value = c; emit('refresh-sidebar'); }, onNotify: (m, lv) => emit('notify', m, lv) })
-                      : null,
-
-                    /* Channel Cards Grid */
-                    filteredAccounts.value.length === 0
-                      ? h('div', { class: 'panel cph-st-empty-card' }, [
-                          h('div', { class: 'empty-icon' }, [h(Icon, { name: 'server', size: 20 })]),
-                          h('div', { class: 'empty-title' }, '尚未接入 OpenCode 通道'),
-                          h('div', { class: 'empty-desc' }, '你可以接入本机运行的 opencode2api 匿名免费伪装引擎，也可以直接填入 OpenCode Console 官方 API Key。'),
-                          h('div', { class: 'row', style: { gap: '8px', 'margin-top': '10px' } }, [
-                            h('button', { type: 'button', class: 'btn primary sm', onClick: () => openAddModal('engine') }, '接入本地 opencode2api 引擎'),
-                            h('button', { type: 'button', class: 'btn sm', onClick: () => openAddModal('direct') }, '接入官方 Console API Key'),
-                          ]),
-                        ])
-                      : h('div', { class: 'cph-st-node-grid' }, filteredAccounts.value.map((acc) => {
-                          const isEng = acc.mode === 'engine';
-                          const st = acc.stats || {};
-                          const proto = fmtProto(acc.upstreamProtocol);
-                          const cds = st.cooldowns || [];
-                          const pxObj = acc.proxyId ? proxies.value.find((p) => p.id === acc.proxyId) : null;
-                          return h('article', { key: acc.id, class: wt(['cph-st-node-card', isEng ? 'mode-engine' : 'mode-direct', { disabled: !acc.enabled }]) }, [
-                            h('div', { class: 'cph-st-node-head' }, [
-                              h('div', { style: { 'min-width': '0', flex: '1' } }, [
-                                h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
-                                  h('span', { class: wt(['cph-st-mode-tag', isEng ? 'eng' : 'dir']) }, isEng ? '⚡ opencode2api 本地引擎' : '🔑 官方 Console 直连'),
-                                  h('span', { class: wt(['pill', acc.enabled ? 'green' : '']) }, acc.enabled ? '运行中' : '已暂停'),
-                                  cds.length > 0 ? h('span', { class: 'pill red' }, `❄ 冷却 ${cds.length}`) : null,
-                                ]),
-                                h('h3', { class: 'cph-st-node-name' }, acc.name),
+                      showBridgeDrawer.value
+                        ? h('div', { class: 'cph-oc-bridge-body' }, [
+                            h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap', 'margin-bottom': '10px' } }, [
+                              h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '默认已通过本机回环桥接至 127.0.0.1:18080 代理池引擎；如需同时接入付费 OpenCode Console API Key 可在此追加。'),
+                              h('div', { class: 'row', style: { gap: '6px' } }, [
+                                PolicyPanel ? h('button', { type: 'button', class: 'btn sm', onClick: () => { showPolicy.value = !showPolicy.value; } }, showPolicy.value ? '收起网关调度策略' : '网关调度策略') : null,
+                                h('button', { type: 'button', class: 'btn sm', onClick: () => openAddModal('direct') }, [h(Icon, { name: 'key', size: 12 }), ' + 添加官方 Console Key']),
+                                h('button', { type: 'button', class: 'btn sm', onClick: () => openAddModal('engine') }, [h(Icon, { name: 'plus', size: 12 }), ' + 引擎桥接']),
                               ]),
-                              h('span', { class: 'cph-st-prio mono' }, `P${acc.priority ?? 100}`),
                             ]),
-
-                            h('div', { class: 'cph-st-node-meta mono' }, [
-                              h('div', { class: 'cph-st-kv' }, [h('span', { class: 'k' }, '上游端点'), h('span', { class: 'v', title: acc.baseUrl }, acc.baseUrl)]),
-                              h('div', { class: 'cph-st-kv' }, [h('span', { class: 'k' }, '协议 / 伪装'), h('span', { class: 'v' }, isEng ? 'Go Engine (Bun TLS + 4 协议)' : `${proto.label} · CLI 1.19.3`)]),
-                              h('div', { class: 'cph-st-kv' }, [h('span', { class: 'k' }, '出口策略'), h('span', { class: 'v' }, isEng ? '本机回环直连 (由引擎管理 10 出口)' : (acc.proxyMode === 'bound' && pxObj ? `强绑代理 · ${pxObj.label || pxObj.host}` : '服务端直连'))]),
-                              acc.orgId ? h('div', { class: 'cph-st-kv' }, [h('span', { class: 'k' }, 'Org ID'), h('span', { class: 'v' }, acc.orgId)]) : null,
-                            ]),
-
-                            h('div', { class: 'cph-st-node-stats tabular' }, [
-                              h('span', null, `今日 ${st.todayRequests || 0} 次`),
-                              h('span', { class: 'sep' }, '·'),
-                              h('span', { class: 'text-emerald' }, `成功 ${fmtPct(st.todaySuccessRate ?? 1)}`),
-                              h('span', { class: 'sep' }, '·'),
-                              h('span', null, st.avgLatencyMs ? `${st.avgLatencyMs}ms` : '暂无延迟'),
-                              h('span', { class: 'sep' }, '·'),
-                              h('span', null, `并发 ${st.inFlight || 0}/${acc.maxConcurrency || 5}`),
-                            ]),
-
-                            acc.lastError
-                              ? h('div', { class: 'cph-st-err-bar', title: acc.lastError }, `最近异常：${acc.lastError}`)
+                            showPolicy.value && PolicyPanel
+                              ? h('div', { style: { 'margin-bottom': '10px' } }, [h(PolicyPanel, { channelId: 'opencode', config: config.value, onUpdated: (c) => { config.value = c; emit('refresh-sidebar'); }, onNotify: (m, lv) => emit('notify', m, lv) })])
                               : null,
-
-                            h('div', { class: 'cph-st-node-foot' }, [
-                              h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'wrap' } }, [
-                                h('button', { type: 'button', class: 'btn sm', disabled: isBusy(`probe:${acc.id}`), onClick: () => probeAccount(acc) }, [h(Icon, { name: 'refresh', size: 12 }), isBusy(`probe:${acc.id}`) ? ' 探活中' : ' 探活']),
-                                h('button', { type: 'button', class: 'btn sm', onClick: () => openTestModal(acc.id, '') }, [h(Icon, { name: 'play', size: 12 }), ' 测对话']),
-                                cds.length > 0 ? h('button', { type: 'button', class: 'btn sm', disabled: isBusy(`cd:${acc.id}`), onClick: () => clearCooldown(acc) }, '解冷却') : null,
-                              ]),
-                              h('div', { class: 'row', style: { gap: '4px' } }, [
-                                h('button', { type: 'button', class: 'btn ghost sm', onClick: () => openEditModal(acc) }, [h(Icon, { name: 'edit', size: 12 }), ' 编辑']),
-                                h('button', { type: 'button', class: 'btn ghost sm', disabled: isBusy(`tog:${acc.id}`), onClick: () => toggleAccount(acc) }, acc.enabled ? '停用' : '启用'),
-                                h('button', { type: 'button', class: 'btn ghost sm text-rose', disabled: isBusy(`del:${acc.id}`), onClick: () => deleteAccount(acc) }, [h(Icon, { name: 'trash', size: 12 })]),
-                              ]),
-                            ]),
-                          ]);
-                        })),
+                            h('div', { class: 'cph-oc-bridge-list' }, accounts.value.map((acc) => {
+                              const isEng = acc.mode === 'engine';
+                              return h('div', { key: acc.id, class: 'cph-oc-bridge-row' }, [
+                                h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                                  h('span', { class: wt(['cph-st-mode-tag', isEng ? 'eng' : 'dir']) }, isEng ? '引擎桥接' : 'Console Key'),
+                                  h('strong', { style: { 'font-size': '13px' } }, acc.name),
+                                  h('span', { class: 'mono text-muted', style: { 'font-size': '11.5px' } }, acc.baseUrl),
+                                  h('span', { class: wt(['pill', acc.enabled ? 'green' : '']) }, acc.enabled ? '启用' : '暂停'),
+                                  h('span', { class: 'text-muted mono', style: { 'font-size': '11.5px' } }, `并发上限 ${acc.maxConcurrency || 5}`),
+                                ]),
+                                h('div', { class: 'row', style: { gap: '5px' } }, [
+                                  h('button', { type: 'button', class: 'btn ghost sm', onClick: () => openEditModal(acc) }, '编辑'),
+                                  h('button', { type: 'button', class: 'btn ghost sm', disabled: isBusy(`tog:${acc.id}`), onClick: () => toggleAccount(acc) }, acc.enabled ? '停用' : '启用'),
+                                  !isEng ? h('button', { type: 'button', class: 'btn ghost sm text-rose', disabled: isBusy(`del:${acc.id}`), onClick: () => deleteAccount(acc) }, '删除') : null,
+                                ]),
+                              ]);
+                            })),
+                          ])
+                        : null,
+                    ]),
                   ])
                 : activeTab.value === 'models'
                   ? h('div', { class: 'cph-st-stack' }, [
@@ -983,7 +1468,8 @@ export function create_OpenCodePodView() {
                           h('button', { type: 'button', class: 'btn sm', onClick: () => batchToggleModels(true) }, '全开'),
                           h('button', { type: 'button', class: 'btn sm', onClick: () => { showAddModel.value = true; } }, [h(Icon, { name: 'plus', size: 12 }), ' 新增']),
                           h('button', { type: 'button', class: 'btn sm', disabled: syncingModels.value, onClick: syncModels }, [h(Icon, { name: 'refresh', size: 12 }), syncingModels.value ? ' 同步中' : ' 同步目录']),
-                          h('button', { type: 'button', class: 'btn primary sm', onClick: () => { playgroundOpen.value = !playgroundOpen.value; } }, [h(Icon, { name: 'play', size: 12 }), playgroundOpen.value ? ' 收起流式实测台' : ' 打开流式实测台']),
+                          h('button', { type: 'button', class: 'btn sm', onClick: () => openPublish('') }, [h(Icon, { name: 'route', size: 12 }), ' 发布 /v1']),
+                          h('button', { type: 'button', class: 'btn primary sm', onClick: () => { playgroundOpen.value = !playgroundOpen.value; } }, [h(Icon, { name: 'play', size: 12 }), playgroundOpen.value ? ' 收起流式实测台' : ' 流式实测台']),
                         ]),
                       ]),
 
@@ -1006,7 +1492,7 @@ export function create_OpenCodePodView() {
                       filteredModels.value.length === 0
                         ? h('div', { class: 'panel cph-st-empty-card' }, [
                             h('div', { class: 'empty-title' }, '暂无匹配的 OpenCode 模型'),
-                            h('div', { class: 'empty-desc' }, '点击上方「同步目录」自动从引擎或官方 Zen API 拉取最新可用模型与上下文元数据。'),
+                            h('div', { class: 'empty-desc' }, '点击上方「同步目录」自动从 opencode2api 引擎拉取最新免费模型与上下文元数据。'),
                           ])
                         : h('div', { class: 'cph-st-model-grid' }, filteredModels.value.map((m) => {
                             const c = m.capabilities || {};
@@ -1028,8 +1514,8 @@ export function create_OpenCodePodView() {
                                   h('div', { class: 'row', style: { gap: '4px', 'margin-top': '5px', 'flex-wrap': 'wrap' } }, [
                                     c.free ? h('span', { class: 'pill green', style: { 'font-size': '10px' } }, 'FREE 免费') : h('span', { class: 'pill', style: { 'font-size': '10px' } }, 'Zen 计费'),
                                     h('span', { class: wt(['pill', proto.cls]), style: { 'font-size': '10px' } }, proto.short),
-                                    c.vision ? h('span', { class: 'pill purple', style: { 'font-size': '10px' } }, 'Vision 视觉') : null,
-                                    c.reasoning ? h('span', { class: 'pill blue', style: { 'font-size': '10px' } }, 'Reasoning 推理') : null,
+                                    c.vision ? h('span', { class: 'pill purple', style: { 'font-size': '10px' } }, 'Vision') : null,
+                                    c.reasoning ? h('span', { class: 'pill blue', style: { 'font-size': '10px' } }, 'Reasoning') : null,
                                     isRouted ? h('span', { class: 'pill green', style: { 'font-size': '10px' } }, '/v1 已路由') : null,
                                     av ? h('span', { class: wt(['pill', av.disabled ? 'red' : 'green']), style: { 'font-size': '10px' }, title: `探活: ${av.reason}` }, av.disabled ? '引擎禁用' : '引擎实测可用') : null,
                                   ]),
@@ -1052,10 +1538,7 @@ export function create_OpenCodePodView() {
                                 h('button', {
                                   type: 'button',
                                   class: 'btn sm',
-                                  onClick: () => {
-                                    playgroundModelId.value = m.modelId;
-                                    playgroundOpen.value = true;
-                                  },
+                                  onClick: () => { playgroundModelId.value = m.modelId; playgroundOpen.value = true; },
                                 }, [h(Icon, { name: 'play', size: 11 }), ' 流式实测']),
                                 h('button', { type: 'button', class: 'btn ghost sm', onClick: () => openTestModal('', m.modelId) }, [h(Icon, { name: 'zap', size: 11 }), ' 快测']),
                                 h('button', { type: 'button', class: 'btn ghost sm', onClick: () => openPublish(m.modelId) }, [h(Icon, { name: 'route', size: 11 }), ' /v1']),
@@ -1069,115 +1552,98 @@ export function create_OpenCodePodView() {
                     : (comps.LogsTab ? h(comps.LogsTab, { channelId: 'opencode', onNotify: (m) => emit('notify', m) }) : null),
           ]),
 
-          /* ── Mode-Aware Add / Edit Channel Modal ── */
+          /* ── Add Custom Proxy Modal ── */
+          customPxOpen.value
+            ? h('div', { class: 'modal-mask', onClick: (e) => { if (e.target === e.currentTarget) customPxOpen.value = false; } }, [
+                h('div', { class: 'modal-box', style: { 'max-width': '540px', width: '94vw' } }, [
+                  h('div', { class: 'cph-st-modal-head' }, [
+                    h('div', null, [
+                      h('h3', { class: 'cph-st-modal-title' }, '添加自定义代理出口到 OpenCode 轮询池'),
+                      h('p', { class: 'cph-st-modal-sub' }, '每行一条，支持 socks5://user:pass@ip:port、http://ip:port 或 ip:port:user:pass，自动校验去重并重启引擎'),
+                    ]),
+                    h('button', { type: 'button', class: 'btn ghost icon-only', onClick: () => { customPxOpen.value = false; } }, [h(Icon, { name: 'close', size: 16 })]),
+                  ]),
+                  h('div', { class: 'field' }, [
+                    h('textarea', {
+                      class: 'input mono',
+                      rows: 6,
+                      value: customPxText.value,
+                      placeholder: 'socks5://user:pass@1.2.3.4:1080\nhttp://user:pass@5.6.7.8:8080',
+                      onInput: (e) => { customPxText.value = e.target.value; },
+                    }),
+                  ]),
+                  h('div', { class: 'cph-st-modal-foot' }, [
+                    h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '自动拒绝内网/保留 IP（SSRF 防护）并自动将 socks5h 转为引擎原生 socks5'),
+                    h('div', { class: 'row', style: { gap: '8px' } }, [
+                      h('button', { type: 'button', class: 'btn sm', onClick: () => { customPxOpen.value = false; } }, '取消'),
+                      h('button', { type: 'button', class: 'btn primary sm', disabled: customPxBusy.value || !customPxText.value.trim(), onClick: submitCustomProxies }, customPxBusy.value ? '写入并重载...' : '加入轮询池'),
+                    ]),
+                  ]),
+                ]),
+              ])
+            : null,
+
+          /* ── Bridge / Optional Direct Key Modal ── */
           accModalOpen.value
             ? h('div', { class: 'modal-mask', onClick: (e) => { if (e.target === e.currentTarget) accModalOpen.value = false; } }, [
                 h('div', { class: 'modal-box cph-st-modal-lg' }, [
                   h('div', { class: 'cph-st-modal-head' }, [
                     h('div', null, [
-                      h('h3', { class: 'cph-st-modal-title' }, accModalEditingId.value ? '编辑 OpenCode 通道' : '接入 OpenCode 通道'),
-                      h('p', { class: 'cph-st-modal-sub' }, '选择接入架构，界面仅展示该模式所需的真实参数'),
+                      h('h3', { class: 'cph-st-modal-title' }, accModalEditingId.value ? '编辑 OpenCode 桥接 / 通道' : '添加 OpenCode 通道'),
+                      h('p', { class: 'cph-st-modal-sub' }, '正常使用无需添加账号；仅在需要调整本地引擎桥接参数或追加付费 Console API Key 时配置'),
                     ]),
                     h('button', { type: 'button', class: 'btn ghost icon-only', onClick: () => { accModalOpen.value = false; } }, [h(Icon, { name: 'close', size: 16 })]),
                   ]),
-                  /* Visual 2-Card Mode Switcher */
                   h('div', { class: 'cph-st-mode-picker' }, [
                     h('button', {
                       type: 'button',
                       class: wt(['cph-st-mode-opt', { active: accForm.value.mode === 'engine' }]),
-                      onClick: () => {
-                        accForm.value.mode = 'engine';
-                        if (!accModalEditingId.value && (!accForm.value.name || accForm.value.name.includes('直连'))) accForm.value.name = 'OpenCode 引擎（本地伪装）';
-                      },
+                      onClick: () => { accForm.value.mode = 'engine'; },
                     }, [
-                      h('strong', null, '⚡ 本地 opencode2api 引擎'),
-                      h('span', null, 'Go 引擎 1:1 Bun/TLS 伪装 · 匿名免费模型池 · 10 出口代理轮换'),
+                      h('strong', null, '⚡ 本地 opencode2api 引擎桥接'),
+                      h('span', null, '转发至 127.0.0.1:18080 代理池轮询引擎'),
                     ]),
                     h('button', {
                       type: 'button',
                       class: wt(['cph-st-mode-opt', { active: accForm.value.mode === 'direct' }]),
-                      onClick: () => {
-                        accForm.value.mode = 'direct';
-                        if (!accModalEditingId.value && (!accForm.value.name || accForm.value.name.includes('引擎'))) accForm.value.name = 'OpenCode Zen 官方直连';
-                      },
+                      onClick: () => { accForm.value.mode = 'direct'; },
                     }, [
-                      h('strong', null, '🔑 官方 Console API Key 直连'),
-                      h('span', null, '直连 opencode.ai/zen/v1 · 4 协议原生互转 · CLI 1.19.3 身份头'),
+                      h('strong', null, '🔑 官方 Console API Key（可选付费）'),
+                      h('span', null, '直连 opencode.ai/zen/v1，独立于匿名代理池'),
                     ]),
                   ]),
                   h('div', { class: 'cph-st-form-grid' }, [
                     h('div', { class: 'field' }, [
-                      h('label', null, '通道显示名称'),
-                      h('input', { class: 'input', value: accForm.value.name, onInput: (e) => { accForm.value.name = e.target.value; }, placeholder: '例如：OpenCode 本地免费引擎' }),
+                      h('label', null, '显示名称'),
+                      h('input', { class: 'input', value: accForm.value.name, onInput: (e) => { accForm.value.name = e.target.value; } }),
                     ]),
                     accForm.value.mode === 'engine'
                       ? h('div', { class: 'field' }, [
-                          h('label', null, '本地引擎地址 (Engine Base URL)'),
-                          h('input', { class: 'input mono', value: accForm.value.engineBaseUrl, onInput: (e) => { accForm.value.engineBaseUrl = e.target.value; }, placeholder: 'http://127.0.0.1:18080/v1' }),
+                          h('label', null, '本地引擎地址'),
+                          h('input', { class: 'input mono', value: accForm.value.engineBaseUrl, onInput: (e) => { accForm.value.engineBaseUrl = e.target.value; } }),
                         ])
                       : h('div', { class: 'field' }, [
                           h('label', null, 'Zen Base URL'),
-                          h('input', { class: 'input mono', value: accForm.value.baseUrl, onInput: (e) => { accForm.value.baseUrl = e.target.value; }, placeholder: 'https://opencode.ai/zen/v1' }),
+                          h('input', { class: 'input mono', value: accForm.value.baseUrl, onInput: (e) => { accForm.value.baseUrl = e.target.value; } }),
                         ]),
                     h('div', { class: 'field cph-st-col-2' }, [
-                      h('label', null, accForm.value.mode === 'engine' ? `引擎 server_key${accModalEditingId.value ? '（留空保持原密钥不变）' : ''}` : `官方 Console API Key${accModalEditingId.value ? '（留空保持原密钥不变）' : ''}`),
-                      h('input', {
-                        type: 'password',
-                        class: 'input mono',
-                        value: accForm.value.apiKey,
-                        onInput: (e) => { accForm.value.apiKey = e.target.value; },
-                        placeholder: accForm.value.mode === 'engine' ? '填写 opencode2api config.json 中的 server_keys' : '粘贴从 https://opencode.ai/console 创建的 API Key',
-                      }),
+                      h('label', null, accForm.value.mode === 'engine' ? `引擎 server_key${accModalEditingId.value ? '（留空不变）' : ''}` : `官方 Console API Key${accModalEditingId.value ? '（留空不变）' : ''}`),
+                      h('input', { type: 'password', class: 'input mono', value: accForm.value.apiKey, onInput: (e) => { accForm.value.apiKey = e.target.value; } }),
                     ]),
-                    accForm.value.mode === 'direct'
-                      ? h('div', { class: 'field' }, [
-                          h('label', null, '上游协议适配'),
-                          h('select', { class: 'input', value: accForm.value.upstreamProtocol, onChange: (e) => { accForm.value.upstreamProtocol = e.target.value; } }, [
-                            h('option', { value: 'auto' }, '自动按模型适配（推荐，支持 4 协议）'),
-                            h('option', { value: 'openai-chat' }, '固定 OpenAI Chat (/chat/completions)'),
-                            h('option', { value: 'anthropic-messages' }, '固定 Anthropic Messages (/messages)'),
-                            h('option', { value: 'openai-responses' }, '固定 OpenAI Responses (/responses)'),
-                            h('option', { value: 'google-gemini' }, '固定 Google Gemini SSE'),
-                          ]),
-                        ])
-                      : null,
-                    accForm.value.mode === 'direct'
-                      ? h('div', { class: 'field' }, [
-                          h('label', null, 'Workspace / Org ID（可选）'),
-                          h('input', { class: 'input mono', value: accForm.value.orgId, onInput: (e) => { accForm.value.orgId = e.target.value; }, placeholder: '多工作区账号填写 x-opencode-org-id' }),
-                        ])
-                      : null,
-                    accForm.value.mode === 'direct'
-                      ? h('div', { class: 'field cph-st-col-2' }, [
-                          h('label', null, '出口代理（官方直连可选绑定全局代理池）'),
-                          h('select', {
-                            class: 'input',
-                            value: accForm.value.proxyMode === 'bound' ? accForm.value.proxyId : '__direct__',
-                            onChange: (e) => {
-                              const v = e.target.value;
-                              if (v === '__direct__') { accForm.value.proxyMode = 'direct'; accForm.value.proxyId = ''; }
-                              else { accForm.value.proxyMode = 'bound'; accForm.value.proxyId = v; }
-                            },
-                          }, [
-                            h('option', { value: '__direct__' }, '服务端直连（默认）'),
-                            ...proxies.value.map((p) => h('option', { key: p.id, value: p.id }, `${p.label || p.host} (${p.protocol}://${p.host}:${p.port})`)),
-                          ]),
-                        ])
-                      : null,
                     h('div', { class: 'field' }, [
                       h('label', null, '最大并发数'),
                       h('input', { type: 'number', min: 1, max: 100, class: 'input', value: accForm.value.maxConcurrency, onInput: (e) => { accForm.value.maxConcurrency = Number(e.target.value || 5); } }),
                     ]),
                     h('div', { class: 'field' }, [
-                      h('label', null, '调度优先级（越小越优先）'),
+                      h('label', null, '调度优先级'),
                       h('input', { type: 'number', class: 'input', value: accForm.value.priority, onInput: (e) => { accForm.value.priority = Number(e.target.value || 100); } }),
                     ]),
                   ]),
                   h('div', { class: 'cph-st-modal-foot' }, [
-                    h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, accForm.value.mode === 'engine' ? '引擎模式固定走本机回环直连，不会误走外部代理池' : '保存后将自动触发模型目录同步与探活'),
+                    h('span', null, ''),
                     h('div', { class: 'row', style: { gap: '8px' } }, [
                       h('button', { type: 'button', class: 'btn sm', onClick: () => { accModalOpen.value = false; } }, '取消'),
-                      h('button', { type: 'button', class: 'btn primary sm', disabled: accModalBusy.value, onClick: saveAccount }, accModalBusy.value ? '保存中...' : '保存通道'),
+                      h('button', { type: 'button', class: 'btn primary sm', disabled: accModalBusy.value, onClick: saveAccount }, accModalBusy.value ? '保存中...' : '保存'),
                     ]),
                   ]),
                 ]),
@@ -1190,17 +1656,12 @@ export function create_OpenCodePodView() {
                 h('div', { class: 'modal-box cph-st-modal-lg' }, [
                   h('div', { class: 'cph-st-modal-head' }, [
                     h('div', null, [
-                      h('h3', { class: 'cph-st-modal-title' }, 'OpenCode Zen 极速对话测活'),
-                      h('p', { class: 'cph-st-modal-sub' }, '指定通道与协议直发单轮探活，即时验证链路延迟与伪装回复'),
+                      h('h3', { class: 'cph-st-modal-title' }, 'OpenCode 代理池极速对话实测'),
+                      h('p', { class: 'cph-st-modal-sub' }, '经由 opencode2api 代理池轮询发起单轮测活，完成后自动刷新右侧出口命中轨迹'),
                     ]),
                     h('button', { type: 'button', class: 'btn ghost icon-only', onClick: () => { testOpen.value = false; } }, [h(Icon, { name: 'close', size: 16 })]),
                   ]),
                   h('div', { class: 'cph-st-form-grid' }, [
-                    h('div', { class: 'field' }, [
-                      h('label', null, '测试通道'),
-                      h('select', { class: 'input', value: testForm.value.accountId, onChange: (e) => { testForm.value.accountId = e.target.value; } },
-                        accounts.value.map((a) => h('option', { key: a.id, value: a.id }, `${a.name} (${a.mode === 'engine' ? '引擎' : '直连'})`))),
-                    ]),
                     h('div', { class: 'field' }, [
                       h('label', null, '测试模型'),
                       h('select', { class: 'input mono', value: testForm.value.model, onChange: (e) => { testForm.value.model = e.target.value; } },
@@ -1213,10 +1674,6 @@ export function create_OpenCodePodView() {
                         h('option', { value: 'anthropic' }, 'Anthropic Messages (/messages)'),
                         h('option', { value: 'responses' }, 'OpenAI Responses (/responses)'),
                       ]),
-                    ]),
-                    h('div', { class: 'field' }, [
-                      h('label', null, 'Max Tokens'),
-                      h('input', { type: 'number', class: 'input', value: testForm.value.maxTokens, onInput: (e) => { testForm.value.maxTokens = Number(e.target.value || 128); } }),
                     ]),
                     h('div', { class: 'field cph-st-col-2' }, [
                       h('label', null, '测试提示词'),
@@ -1233,7 +1690,7 @@ export function create_OpenCodePodView() {
                       ])
                     : null,
                   h('div', { class: 'cph-st-modal-foot' }, [
-                    h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '测活请求标记为 is_test，不污染正式流量统计'),
+                    h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '测活请求标记为 is_test，不计入正式流量报表'),
                     h('div', { class: 'row', style: { gap: '8px' } }, [
                       h('button', { type: 'button', class: 'btn sm', onClick: () => { testOpen.value = false; } }, '关闭'),
                       h('button', { type: 'button', class: 'btn primary sm', disabled: testBusy.value, onClick: runQuickTest }, [h(Icon, { name: 'zap', size: 13 }), testBusy.value ? ' 发送中...' : ' 立即发送测试']),
@@ -1254,7 +1711,7 @@ export function create_OpenCodePodView() {
                   h('div', { class: 'cph-st-form-grid' }, [
                     h('div', { class: 'field cph-st-col-2' }, [
                       h('label', null, '模型 ID'),
-                      h('input', { class: 'input mono', value: addModelForm.value.modelId, onInput: (e) => { addModelForm.value.modelId = e.target.value; }, placeholder: '例如：claude-sonnet-4-5 或 big-pickle' }),
+                      h('input', { class: 'input mono', value: addModelForm.value.modelId, onInput: (e) => { addModelForm.value.modelId = e.target.value; }, placeholder: '例如：deepseek-v4.1-flash-free' }),
                     ]),
                     h('div', { class: 'field' }, [
                       h('label', null, '上游协议'),
@@ -1286,13 +1743,13 @@ export function create_OpenCodePodView() {
               ])
             : null,
 
-          renderPublishModal(R, { open: pubOpen, busy: pubBusy, search: pubSearch, mode: pubMode, selected: pubSelected, models, routedSet, title: 'OpenCode Zen', onSubmit: submitPublish }),
+          renderPublishModal(R, { open: pubOpen, busy: pubBusy, search: pubSearch, mode: pubMode, selected: pubSelected, models, routedSet, title: 'OpenCode 代理池', onSubmit: submitPublish }),
           renderSnippetsModal(R, {
             open: snipOpen,
             tab: snipTab,
             scope: snipScope,
             channelId: 'opencode',
-            title: 'OpenCode Zen 客户端接入指南',
+            title: 'OpenCode 代理池客户端接入指南',
             subtitle: '兼容 OpenCode CLI、Claude Code、Codex 与所有 OpenAI / Anthropic / Gemini SDK',
             tabs: [
               { id: 'opencode-cli', label: 'OpenCode CLI' },

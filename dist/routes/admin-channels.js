@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, isOpenCodeEngineAccount, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../channels/opencode/index.js';
+import { readOpenCodeProxyPoolState, mutateOpenCodeProxyPool, probeOpenCodeProxyExits } from '../channels/opencode/proxy-pool.js';
 import { classifyActivity, isValidWindowBoundaryInput } from '../core/scheduler/activity-catalog.js';
 import crypto from 'node:crypto';
 import cron from 'node-cron';
@@ -1559,21 +1560,50 @@ export function registerAdminChannelRoutes(app, deps) {
             };
         });
 
+        const poolState = readOpenCodeProxyPoolState(deps.proxyRepo.listAll());
+
         return {
             config,
             engine,
             rotation,
             availability,
+            proxyPool: poolState.proxyPool,
+            engineConfig: poolState.engineConfig,
             summary: {
                 ...base.summary,
                 engineCount: enrichedAccounts.filter((a) => a.mode === 'engine').length,
                 directCount: enrichedAccounts.filter((a) => a.mode === 'direct').length,
                 enabledCount: enrichedAccounts.filter((a) => a.enabled).length,
                 totalCount: enrichedAccounts.length,
+                proxyPoolTotal: poolState.proxyPool?.totalExits || 0,
             },
             accounts: enrichedAccounts,
             linkedGlobalRoutes: base.linkedGlobalRoutes,
         };
+    });
+
+    app.post('/api/channels/opencode/proxy-pool/sync', async (req, reply) => {
+        const body = req.body || {};
+        const action = String(body.action || '').trim();
+        if (!action) return reply.code(400).send({ error: '缺少 action 参数' });
+        try {
+            const enginePort = String(process.env.OPENCODE2API_ENGINE_PORT || '18080').trim();
+            const res = await mutateOpenCodeProxyPool(action, body, deps.proxyRepo.listAll(), {
+                engineOrigin: `http://127.0.0.1:${enginePort}`,
+            });
+            return res;
+        } catch (err) {
+            return reply.code(400).send({ error: err?.message || String(err) });
+        }
+    });
+
+    app.post('/api/channels/opencode/proxy-pool/probe', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            return await probeOpenCodeProxyExits(deps.transport, body, deps.proxyRepo.listAll());
+        } catch (err) {
+            return reply.code(400).send({ error: err?.message || String(err) });
+        }
     });
 
     app.post('/api/channels/opencode/test-chat', async (req, reply) => {

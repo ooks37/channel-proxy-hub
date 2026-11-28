@@ -3409,3 +3409,104 @@ test('ZCode 3008 concurrency limit: bounded cooldown, no 429-sink lockout, E2E b
         await app.close();
     }
 });
+
+
+test('OpenCode Proxy-Pool Rotation Studio: secret-safe config mutations, SSRF guard, sync-global, reorder, policy & UI render', async () => {
+    const { parseOpenCodeProxyEntry, normalizeToOpenCodeProxyUrl, readOpenCodeProxyPoolState, mutateOpenCodeProxyPool } = await import('../dist/channels/opencode/proxy-pool.js');
+
+    // 1. Secret masking & SSRF guard
+    const parsed = parseOpenCodeProxyEntry('socks5://alice:supersecret@101.200.54.208:3333');
+    assert.equal(parsed.valid, true);
+    assert.equal(parsed.display, 'socks5://***@101.200.54.208:3333');
+    assert.equal(parsed.display.includes('supersecret'), false);
+    assert.equal(normalizeToOpenCodeProxyUrl('socks5h://u:p@1.92.77.1:3333'), 'socks5://u:p@1.92.77.1:3333');
+    assert.equal(normalizeToOpenCodeProxyUrl('direct'), 'direct');
+    const prevVitest = process.env.VITEST;
+    const prevNodeEnv = process.env.NODE_ENV;
+    delete process.env.VITEST;
+    process.env.NODE_ENV = 'production';
+    try {
+        assert.throws(() => normalizeToOpenCodeProxyUrl('socks5://127.0.0.1:1080'), /安全拦截/);
+        assert.throws(() => normalizeToOpenCodeProxyUrl('http://10.0.0.5:8080'), /安全拦截/);
+    } finally {
+        if (prevVitest !== undefined) process.env.VITEST = prevVitest;
+        process.env.NODE_ENV = prevNodeEnv;
+    }
+
+    // 2. Temp config.json end-to-end mutations (sync-global, add-custom, reorder, toggle-direct, save-policy, remove)
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-pool-test-'));
+    const cfgPath = path.join(tmpDir, 'config.json');
+    try {
+        fs.writeFileSync(cfgPath, JSON.stringify({
+            listen: '127.0.0.1:18080',
+            server_keys: ['sk-top-secret-server-key-123456'],
+            zen_keys: [],
+            go_keys: [],
+            anonymous: true,
+            warp: { enabled: false, pool_size: 2, stack: 'ipv6' },
+            proxies: ['direct'],
+            retry: { max_attempts: 3, timeout_seconds: 300 },
+            models: { refresh_seconds: 300, free_only: true },
+            performance: { max_anonymous_exits: 10, failure_cooldown_seconds: 15, connect_timeout_seconds: 8, free_tier_block_seconds: 0 },
+            rotation: { first_output_seconds: 30, sota: { alias: 'sota', order: ['deepseek-v4.1-flash', 'glm-5.3'] } },
+            webui: { enabled: true, password_hash: 'argon2id-secret-hash' },
+        }, null, 2), { mode: 0o600 });
+
+        const globalProxies = [
+            { id: 'px-1', label: '阿里云', protocol: 'socks5h', host: '101.200.54.208', port: 3333, url: 'socks5h://u1:pw1@101.200.54.208:3333', exitRegion: 'CN · 北京', groupTag: '国内', latencyMs: 250, probeOk: true },
+            { id: 'px-2', label: '弘速', protocol: 'socks5h', host: '199.102.218.10', port: 3333, url: 'socks5h://u2:pw2@199.102.218.10:3333', exitRegion: 'US · Denver', groupTag: '海外', latencyMs: 700, probeOk: true },
+        ];
+
+        const syncRes = await mutateOpenCodeProxyPool('sync-global', { includeDirect: true }, globalProxies, { configPath: cfgPath, skipRestart: true, skipJournal: true });
+        assert.equal(syncRes.proxyPool.totalExits, 3);
+        assert.equal(syncRes.proxyPool.exits[1].label, '阿里云');
+        assert.equal(JSON.stringify(syncRes).includes('pw1'), false, 'must never leak proxy password');
+        assert.equal(JSON.stringify(syncRes).includes('sk-top-secret'), false, 'must never leak server_keys');
+        assert.equal(JSON.stringify(syncRes).includes('argon2id-secret-hash'), false, 'must never leak webui hash');
+
+        const reordRes = await mutateOpenCodeProxyPool('reorder', { fromIndex: 2, toIndex: 1 }, globalProxies, { configPath: cfgPath, skipRestart: true, skipJournal: true });
+        assert.equal(reordRes.proxyPool.exits[1].label, '弘速');
+
+        const polRes = await mutateOpenCodeProxyPool('save-policy', {
+            maxAnonymousExits: 12,
+            failureCooldownSeconds: 20,
+            reasoningEffort: 'medium',
+            warp: { enabled: true, poolSize: 4, stack: 'dual' },
+            sotaOrder: ['deepseek-v4.1-flash', 'kimi-k3'],
+        }, globalProxies, { configPath: cfgPath, skipRestart: true, skipJournal: true });
+        assert.equal(polRes.engineConfig.maxAnonymousExits, 12);
+        assert.equal(polRes.engineConfig.failureCooldownSeconds, 20);
+        assert.equal(polRes.engineConfig.reasoningEffort, 'medium');
+        assert.equal(polRes.proxyPool.warp.enabled, true);
+        assert.equal(polRes.proxyPool.warp.poolSize, 4);
+
+        const rawAfter = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        assert.deepEqual(rawAfter.server_keys, ['sk-top-secret-server-key-123456'], 'server_keys must remain untouched');
+        assert.equal(rawAfter.webui.password_hash, 'argon2id-secret-hash', 'webui hash must remain untouched');
+
+        // 3. HTTP route integration with OPENCODE2API_CONFIG_PATH
+        const prevCfgEnv = process.env.OPENCODE2API_CONFIG_PATH;
+        const prevSkipRestart = process.env.OPENCODE2API_SKIP_RESTART;
+        process.env.OPENCODE2API_CONFIG_PATH = cfgPath;
+        process.env.OPENCODE2API_SKIP_RESTART = '1';
+        const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+        try {
+            const rt = await app.inject({ method: 'GET', url: '/api/channels/opencode/runtime' });
+            assert.equal(rt.statusCode, 200);
+            const rtJson = rt.json();
+            assert.equal(rtJson.proxyPool.totalExits, 3);
+            assert.equal(rtJson.engineConfig.maxAnonymousExits, 12);
+
+            const td = await app.inject({ method: 'POST', url: '/api/channels/opencode/proxy-pool/sync', payload: { action: 'toggle-direct', enabled: false } });
+            assert.equal(td.statusCode, 200);
+            assert.equal(td.json().proxyPool.directEnabled, false);
+            assert.equal(td.json().proxyPool.totalExits, 2);
+        } finally {
+            await app.close();
+            if (prevCfgEnv !== undefined) process.env.OPENCODE2API_CONFIG_PATH = prevCfgEnv; else delete process.env.OPENCODE2API_CONFIG_PATH;
+            if (prevSkipRestart !== undefined) process.env.OPENCODE2API_SKIP_RESTART = prevSkipRestart; else delete process.env.OPENCODE2API_SKIP_RESTART;
+        }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
