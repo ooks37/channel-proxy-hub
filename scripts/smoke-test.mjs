@@ -2654,3 +2654,115 @@ test('AutoClaw tool_stream: injects tool_stream=true on streaming tool requests 
         assert.equal(explicitFalse.body.tool_stream, false, `${region}: explicit tool_stream=false must be respected`);
     }
 });
+
+
+test('Activity taxonomy, 亿 token formatting, AI assistant tools & Google OAuth dynamic bridge toggle', async () => {
+    const net = await import('node:net');
+    const os = await import('node:os');
+    const { classifyActivity, isWithinScheduleWindow } = await import('../dist/core/scheduler/activity-catalog.js');
+    const { startBrowserProxyBridge } = await import('../dist/core/auth/browser-proxy-bridge.js');
+    const { buildApp } = await import('../dist/app.js');
+
+    // 1. Activity taxonomy distinguishes daily_checkin / scheduled_recurring / one_time / query
+    assert.equal(classifyActivity('workbuddy-cn', { id: 'checkin', category: 'checkin' }).scheduleKind, 'daily_checkin');
+    assert.equal(classifyActivity('workbuddy-cn', { id: 'claim_rewards', category: 'claim' }).scheduleKind, 'one_time');
+    assert.equal(classifyActivity('raccoon', { id: 'first_login_grant', category: 'claim' }).scheduleKind, 'one_time');
+    assert.equal(classifyActivity('zcode-cn', { id: 'weekly_claim', category: 'claim' }).scheduleKind, 'scheduled_recurring');
+    assert.equal(classifyActivity('zcode-cn', { id: 'weekly_claim', category: 'claim' }).frequency, 'weekly');
+    assert.equal(classifyActivity('workbuddy-intl', { id: 'get_activity_status', category: 'checkin' }).scheduleKind, 'query');
+
+    // 2. Schedule window validation (Beijing time)
+    const nov28Noon = Date.parse('2026-11-28T12:00:00+08:00');
+    assert.equal(isWithinScheduleWindow({ windowStart: '2026-11-01', windowEnd: '2026-11-30' }, nov28Noon), true);
+    assert.equal(isWithinScheduleWindow({ windowStart: '2026-12-01', windowEnd: '2026-12-31' }, nov28Noon), false);
+    assert.equal(isWithinScheduleWindow({ windowStart: '2026-11-01', windowEnd: '2026-11-27' }, nov28Noon), false);
+
+    // 3. Frontend 亿 unit & new views present
+    const proJs = fs.readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web/assets/cph-pro-views.js'), 'utf8');
+    const mainJs = fs.readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web/assets/index-BFEKiyvp.js'), 'utf8');
+    assert.ok(proJs.includes('create_ActivitiesTabPro'), 'ActivitiesTabPro must be exported');
+    assert.ok(proJs.includes('create_AiAssistantView'), 'AiAssistantView must be exported');
+    assert.ok(proJs.includes("+ ' 亿'"), 'cph-pro-views must format tokens in 亿');
+    assert.ok(mainJs.includes('_cphFmtTok') && mainJs.includes('+" 亿"'), 'main bundle must format tokens in 亿');
+
+    // 4. Google OAuth dynamic bridge toggle + diagnostic callback
+    const diagEvents = [];
+    const bridge = await startBrowserProxyBridge({
+        id: 'px-google-toggle',
+        url: 'socks5://8.8.8.8:3333',
+        protocol: 'socks5',
+        host: '8.8.8.8',
+        port: 3333,
+    }, {
+        onGoogleEvent: (ev) => diagEvents.push(ev),
+    });
+    try {
+        assert.equal(bridge.getAllowGoogleOAuth(), false);
+        const line1 = await new Promise((resolve, reject) => {
+            const sock = net.connect(bridge.port, '127.0.0.1', () => {
+                sock.write('CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n');
+            });
+            let data = '';
+            sock.on('data', (c) => { data += c.toString('latin1'); });
+            sock.on('end', () => resolve(data.split('\r\n')[0] || ''));
+            sock.on('error', reject);
+        });
+        assert.match(line1, /^HTTP\/1\.1 403 /);
+        assert.equal(diagEvents.some((e) => e.type === 'blocked_local' && e.host === 'accounts.google.com'), true, 'must emit blocked_local Google diagnostic');
+        bridge.setAllowGoogleOAuth(true);
+        assert.equal(bridge.getAllowGoogleOAuth(), true);
+    } finally {
+        await bridge.close();
+    }
+
+    // 5. End-to-end app check: /api/global/activities/catalog, /api/assistant/models, /api/assistant/execute-action (schedule save) & window validation
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-upgrade-test-'));
+    const prevPwd = process.env.ADMIN_PASSWORD;
+    delete process.env.ADMIN_PASSWORD;
+    const app = await buildApp({ dbPath: path.join(tmpDir, 'test.db'), disableScheduler: true });
+    try {
+        const catRes = await app.inject({ method: 'GET', url: '/api/global/activities/catalog' });
+        assert.equal(catRes.statusCode, 200);
+        const cat = catRes.json();
+        assert.ok(cat.summary.dailyCheckin.totalActs >= 10);
+        assert.ok(cat.summary.oneTime.totalActs >= 2);
+        assert.ok(cat.summary.scheduledRecurring.totalActs >= 5);
+
+        const modRes = await app.inject({ method: 'GET', url: '/api/assistant/models' });
+        assert.equal(modRes.statusCode, 200);
+        assert.ok(Array.isArray(modRes.json().tools) && modRes.json().tools.length === 5);
+
+        // Save recurring schedule with active window via /api/assistant/execute-action
+        const schRes = await app.inject({
+            method: 'POST',
+            url: '/api/assistant/execute-action',
+            payload: {
+                type: 'configure_schedule',
+                channelId: 'zcode-cn',
+                activityId: 'weekly_claim',
+                cron: '10 19 * * 1',
+                enabled: true,
+                label: '每周一特惠',
+                windowStart: '2026-11-01',
+                windowEnd: '2026-12-31',
+            },
+        });
+        assert.equal(schRes.statusCode, 200);
+        assert.equal(schRes.json().schedule.windowStart, '2026-11-01');
+        assert.equal(schRes.json().schedule.windowEnd, '2026-12-31');
+
+        // Reject malformed windowStart on PATCH /api/channels/:id/config
+        const badWin = await app.inject({
+            method: 'PATCH',
+            url: '/api/channels/zcode-cn/config',
+            payload: {
+                extraSchedules: [{ activityId: 'weekly_claim', cron: '10 19 * * 1', enabled: true, windowStart: 'bad-date' }],
+            },
+        });
+        assert.equal(badWin.statusCode, 400);
+    } finally {
+        await app.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        if (prevPwd !== undefined) process.env.ADMIN_PASSWORD = prevPwd;
+    }
+});

@@ -217,10 +217,14 @@ const pPrevMonthSame = computed(() => periodsInfo.value.prevMonthSameDay || {});
 const scopedOv = computed(() => data.value?.scopedOverview || ov.value);
 const fmtTok = (n) => {
   const v = Number(n || 0);
-  if (v >= 1e9) return (v / 1e9).toFixed(2).replace(/\.00$/, '') + 'B';
-  if (v >= 1e6) return (v / 1e6).toFixed(2).replace(/\.00$/, '') + 'M';
-  if (v >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
-  return String(Math.round(v));
+  if (!Number.isFinite(v) || v === 0) return '0 亿';
+  const yi = v / 1e8;
+  const abs = Math.abs(v);
+  if (abs >= 1e10) return yi.toFixed(1).replace(/\.0$/, '') + ' 亿';
+  if (abs >= 1e8) return yi.toFixed(2).replace(/\.00$/, '') + ' 亿';
+  if (abs >= 1e6) return yi.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
+  if (abs >= 1e4) return yi.toFixed(4).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
+  return yi.toFixed(6).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
 };
 const deltaBadge = (cur, prev, prefix = '') => {
   const c = Number(cur || 0);
@@ -370,9 +374,12 @@ function renderCharts() {
 
   const compactYAxis = (v) => {
     const n = Number(v || 0);
-    if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
-    if (n >= 1e3) return (n / 1e3).toFixed(0) + 'K';
-    return String(n);
+    if (!Number.isFinite(n) || n === 0) return '0';
+    const yi = n / 1e8;
+    const abs = Math.abs(n);
+    if (abs >= 1e8) return yi.toFixed(1).replace(/\.0$/, '') + '亿';
+    if (abs >= 1e6) return yi.toFixed(2).replace(/0+$/, '').replace(/\.$/, '') + '亿';
+    return yi.toFixed(4).replace(/0+$/, '').replace(/\.$/, '') + '亿';
   };
 
   if (activeTab.value === 'summary') {
@@ -392,8 +399,8 @@ function renderCharts() {
             const cr = Math.round((p.cacheHitRate ?? 0) * 1000) / 10;
             return `<div style="font-weight:700;margin-bottom:4px">${p.hourKey}</div>` +
               `<div>请求：${fmtNum(p.requests)} 次（成功 ${sr}% · 均响 ${p.avgLatencyMs || 0}ms）</div>` +
-              `<div>总 Tokens：<strong>${fmtNum(p.totalTokens)}</strong> · 预估积分 ${fmtCredits(p.creditsCost || 0)}</div>` +
-              `<div style="font-size:11px;color:#475569">净输入 ${fmtNum(p.uncachedInputTokens)} · 缓存节省 ${fmtNum(p.cachedTokens)} (${cr}%) · 输出 ${fmtNum(p.outputTokens)}</div>`;
+              `<div>总 Tokens：<strong>${fmtTok(p.totalTokens)}</strong> <span style="color:#64748b;font-size:11px">(${Number(p.totalTokens || 0).toLocaleString()})</span> · 预估积分 ${fmtCredits(p.creditsCost || 0)}</div>` +
+              `<div style="font-size:11px;color:#475569">净输入 ${fmtTok(p.uncachedInputTokens)} · 缓存节省 ${fmtTok(p.cachedTokens)} (${cr}%) · 输出 ${fmtTok(p.outputTokens)}</div>`;
           },
         },
         legend: { textStyle: { color: '#475569', fontSize: 11.5 }, top: 2, left: 'center', itemGap: 12 },
@@ -481,8 +488,8 @@ function renderCharts() {
             const cr = Math.round((p.cacheHitRate ?? 0) * 1000) / 10;
             return `<div style="font-weight:700;margin-bottom:4px">${title}</div>` +
               `<div>请求：${fmtNum(p.requests)} 次（成功 ${sr}%） · 积分 ${fmtCredits(p.creditsCost || 0)}</div>` +
-              `<div>总 Tokens：<strong>${fmtNum(p.totalTokens)}</strong>（缓命中 ${cr}%）</div>` +
-              `<div style="font-size:11px;color:#475569">净输入 ${fmtNum(p.uncachedInputTokens)} · 缓存 ${fmtNum(p.cachedTokens)} · 输出 ${fmtNum(p.outputTokens)}</div>`;
+              `<div>总 Tokens：<strong>${fmtTok(p.totalTokens)}</strong> <span style="color:#64748b;font-size:11px">(${Number(p.totalTokens || 0).toLocaleString()})</span>（缓命中 ${cr}%）</div>` +
+              `<div style="font-size:11px;color:#475569">净输入 ${fmtTok(p.uncachedInputTokens)} · 缓存 ${fmtTok(p.cachedTokens)} · 输出 ${fmtTok(p.outputTokens)}</div>`;
           },
         },
         legend: { textStyle: { color: '#475569', fontSize: 11.5 }, top: 2, left: 'center', itemGap: 12 },
@@ -494,7 +501,7 @@ function renderCharts() {
           axisLabel: { color: '#64748B', fontSize: 11, rotate: gran === 'weekly12' ? 18 : 0 },
         },
         yAxis: [
-          { type: 'value', name: 'Tokens', axisLabel: { color: '#64748B', fontSize: 11, formatter: compactYAxis }, splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } } },
+          { type: 'value', name: 'Tokens (亿)', axisLabel: { color: '#64748B', fontSize: 11, formatter: compactYAxis }, splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } } },
           { type: 'value', name: '积分', axisLabel: { color: '#64748B', fontSize: 11 }, splitLine: { show: false } },
         ],
         series: [
@@ -2710,7 +2717,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                       : (_openBlock(), _createElementBlock("span", _hoisted_112, "—"))
                                   ]),
                                   _createElementVNode("td", _hoisted_113, _toDisplayString(m.requests) + " (" + _toDisplayString($setup.pct(m.successRate)) + "%)", 1 /* TEXT */),
-                                  _createElementVNode("td", _hoisted_114, _toDisplayString($setup.fmtNum(m.uncachedInputTokens)) + " / " + _toDisplayString($setup.fmtNum(m.cachedTokens)) + " / " + _toDisplayString($setup.fmtNum(m.outputTokens)), 1 /* TEXT */),
+                                  _createElementVNode("td", _hoisted_114, _toDisplayString($setup.fmtTok(m.uncachedInputTokens)) + " / " + _toDisplayString($setup.fmtTok(m.cachedTokens)) + " / " + _toDisplayString($setup.fmtTok(m.outputTokens)), 1 /* TEXT */),
                                   _createElementVNode("td", _hoisted_115, [
                                     _createElementVNode("strong", null, _toDisplayString($setup.fmtCredits(m.creditsCost)), 1 /* TEXT */)
                                   ])
@@ -2760,7 +2767,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                     _createElementVNode("span", _hoisted_122, "(粘 " + _toDisplayString(ak.stickyHits) + ")", 1 /* TEXT */)
                                   ]),
                                   _createElementVNode("td", _hoisted_123, _toDisplayString($setup.pct(ak.cacheHitRate)) + "%", 1 /* TEXT */),
-                                  _createElementVNode("td", _hoisted_124, _toDisplayString($setup.fmtNum(ak.totalTokens)), 1 /* TEXT */),
+                                  _createElementVNode("td", _hoisted_124, _toDisplayString($setup.fmtTok(ak.totalTokens)), 1 /* TEXT */),
                                   _createElementVNode("td", _hoisted_125, [
                                     _createElementVNode("strong", null, _toDisplayString($setup.fmtCredits(ak.creditsCost)), 1 /* TEXT */)
                                   ])
@@ -2781,7 +2788,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                         _createElementVNode("div", _hoisted_127, [
                           _cache[60] || (_cache[60] = _createElementVNode("div", { class: "kpi-label" }, "Prompt Cache Token 命中率", -1 /* CACHED */)),
                           _createElementVNode("div", _hoisted_128, _toDisplayString($setup.pct($setup.ov.cacheHitRate)) + "%", 1 /* TEXT */),
-                          _createElementVNode("div", _hoisted_129, " 累计已省输入 " + _toDisplayString($setup.fmtNum($setup.ov.totalCachedTokens)) + " / " + _toDisplayString($setup.fmtNum($setup.ov.totalInputTokens)) + " Tokens ", 1 /* TEXT */)
+                          _createElementVNode("div", _hoisted_129, " 累计已省输入 " + _toDisplayString($setup.fmtTok($setup.ov.totalCachedTokens)) + " / " + _toDisplayString($setup.fmtTok($setup.ov.totalInputTokens)) + " Tokens ", 1 /* TEXT */)
                         ]),
                         _createElementVNode("div", _hoisted_130, [
                           _cache[61] || (_cache[61] = _createElementVNode("div", { class: "kpi-label" }, "请求级缓存命中占比", -1 /* CACHED */)),
@@ -3057,8 +3064,8 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                     _createElementVNode("strong", _hoisted_174, _toDisplayString(m.model), 1 /* TEXT */),
                                     _createElementVNode("span", _hoisted_175, _toDisplayString(m.channelId), 1 /* TEXT */)
                                   ]),
-                                  _createElementVNode("td", _hoisted_176, _toDisplayString($setup.fmtNum(m.inputTokens)), 1 /* TEXT */),
-                                  _createElementVNode("td", _hoisted_177, _toDisplayString($setup.fmtNum(m.cachedTokens)), 1 /* TEXT */),
+                                  _createElementVNode("td", _hoisted_176, _toDisplayString($setup.fmtTok(m.inputTokens)), 1 /* TEXT */),
+                                  _createElementVNode("td", _hoisted_177, _toDisplayString($setup.fmtTok(m.cachedTokens)), 1 /* TEXT */),
                                   _createElementVNode("td", _hoisted_178, [
                                     _createElementVNode("strong", _hoisted_179, _toDisplayString($setup.pct(m.cacheHitRate)) + "%", 1 /* TEXT */)
                                   ]),
@@ -4386,10 +4393,14 @@ const CAPI_PRESETS = [
 
 function fmtTok(n) {
   const v = Number(n || 0);
-  if (v >= 1e9) return (v / 1e9).toFixed(2).replace(/\.00$/, '') + 'B';
-  if (v >= 1e6) return (v / 1e6).toFixed(2).replace(/\.00$/, '') + 'M';
-  if (v >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
-  return String(Math.round(v));
+  if (!Number.isFinite(v) || v === 0) return '0 亿';
+  const yi = v / 1e8;
+  const abs = Math.abs(v);
+  if (abs >= 1e10) return yi.toFixed(1).replace(/\.0$/, '') + ' 亿';
+  if (abs >= 1e8) return yi.toFixed(2).replace(/\.00$/, '') + ' 亿';
+  if (abs >= 1e6) return yi.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
+  if (abs >= 1e4) return yi.toFixed(4).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
+  return yi.toFixed(6).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
 }
 
 function parseCurlOrConfig(rawText) {
@@ -5399,4 +5410,928 @@ return defineComponent({
     ]);
   },
 });
+}
+
+
+export function create_ActivitiesTabPro() {
+  const R = globalThis.__CPH_RUNTIME__;
+  const { defineComponent, ref, computed, watch, onMounted, createVNode: h } = R.vue;
+  const api = R.apiFetch;
+  const Icon = R.Icon;
+
+  const KIND_INFO = {
+    daily_checkin: { label: '每日签到', badge: '每日签到', cls: 'green', desc: '每天 00:00（北京时间）重置，适合开启定时自动签到或一键补签。' },
+    scheduled_recurring: { label: '长期固定时段活动', badge: '周期/时段', cls: 'amber', desc: '每周 / 每日固定窗口或阶段性活动，支持每项独立 Cron 与生效起止日期。' },
+    one_time: { label: '一次性活动', badge: '一次性', cls: 'purple', desc: '单账号仅领一次的新手/首登礼包，已永久领过的账号将自动跳过。' },
+    query: { label: '余额与探测', badge: '探测/查询', cls: 'blue', desc: '只读积分同步、套餐探测与运维检查，不混入每日领奖流程。' },
+  };
+
+  function classifyLocal(act) {
+    if (act && act.scheduleKind && KIND_INFO[act.scheduleKind]) return act.scheduleKind;
+    if (!act) return 'query';
+    if (act.category === 'quota' || act.category === 'maintenance' || /get_activity_status|preview_plans|probe_balance|user_profile|caller_identity|get_captcha_config/.test(act.id || '')) return 'query';
+    if (act.category === 'checkin') return 'daily_checkin';
+    if (/first_login|claim_rewards|newbie|one_time/i.test(act.id || '')) return 'one_time';
+    return 'scheduled_recurring';
+  }
+
+  function fmtShortTime(ts) {
+    if (!ts) return '—';
+    const d = new Date(ts);
+    const now = new Date();
+    const hm = d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+    return d.toDateString() === now.toDateString() ? `今日 ${hm}` : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  }
+
+  return defineComponent({
+    name: 'ActivitiesTabPro',
+    props: { channelMeta: Object, accounts: Array, config: Object },
+    emits: ['refresh', 'notify'],
+    setup(props, { emit }) {
+      const subTab = ref('daily_checkin');
+      const loading = ref(false);
+      const probing = ref(false);
+      const runningKey = ref('');
+      const savingCfg = ref(false);
+      const latestByAcc = ref({});
+      const previewsByAcc = ref({});
+      const recentLogs = ref([]);
+      const supportsPreview = ref(false);
+      const selectedAccId = ref('');
+      const schedDrafts = ref({});
+      const cfgForm = ref({
+        autoCheckinEnabled: false,
+        checkinCron: '',
+        autoClaimEnabled: false,
+        claimCron: '',
+      });
+
+      const allActs = computed(() => (props.channelMeta?.activities || []).map((a) => ({
+        ...a,
+        _kind: classifyLocal(a),
+      })));
+      const enabledAccounts = computed(() => (props.accounts || []).filter((a) => a.enabled));
+
+      const grouped = computed(() => ({
+        daily_checkin: allActs.value.filter((a) => a._kind === 'daily_checkin'),
+        scheduled_recurring: allActs.value.filter((a) => a._kind === 'scheduled_recurring'),
+        one_time: allActs.value.filter((a) => a._kind === 'one_time'),
+        query: allActs.value.filter((a) => a._kind === 'query'),
+      }));
+
+      function syncDraftsFromConfig() {
+        const cfg = props.config || {};
+        cfgForm.value = {
+          autoCheckinEnabled: Boolean(cfg.autoCheckinEnabled),
+          checkinCron: cfg.checkinCron || props.channelMeta?.defaultCheckinCron || '5 9 * * *',
+          autoClaimEnabled: Boolean(cfg.autoClaimEnabled),
+          claimCron: cfg.claimCron || props.channelMeta?.defaultClaimCron || '10 9 * * *',
+        };
+        const exMap = {};
+        for (const ex of (cfg.extraSchedules || [])) {
+          if (ex && ex.activityId && !exMap[ex.activityId]) exMap[ex.activityId] = ex;
+        }
+        const nextDrafts = {};
+        for (const a of allActs.value) {
+          if (a._kind === 'scheduled_recurring' || (a._kind === 'daily_checkin' && !a.isPrimaryCheckin)) {
+            const ex = exMap[a.id];
+            nextDrafts[a.id] = {
+              enabled: Boolean(ex?.enabled),
+              cron: ex?.cron || a.recommendedCron || '10 9 * * *',
+              label: ex?.label || '',
+              windowStart: ex?.windowStart || '',
+              windowEnd: ex?.windowEnd || '',
+              hasSaved: Boolean(ex),
+            };
+          }
+        }
+        schedDrafts.value = nextDrafts;
+      }
+
+      function pickInitialTab() {
+        if (grouped.value.daily_checkin.length > 0) subTab.value = 'daily_checkin';
+        else if (grouped.value.scheduled_recurring.length > 0) subTab.value = 'scheduled_recurring';
+        else if (grouped.value.one_time.length > 0) subTab.value = 'one_time';
+        else subTab.value = 'query';
+      }
+
+      async function loadActivities() {
+        const cid = props.channelMeta?.id;
+        if (!cid) return;
+        loading.value = true;
+        try {
+          const res = await api(`/api/channels/${cid}/activities`);
+          latestByAcc.value = res.latestByAccount || {};
+          previewsByAcc.value = res.previewsByAccount || {};
+          recentLogs.value = res.recentLogs || [];
+          supportsPreview.value = Boolean(res.supportsPreview);
+        } catch (err) {
+          emit('notify', err?.message || '加载活动数据失败', 'error');
+        } finally {
+          loading.value = false;
+        }
+      }
+
+      function accountStatusFor(accId, act) {
+        const last = latestByAcc.value?.[accId]?.[act.id] || null;
+        const prev = previewsByAcc.value?.[accId]?.[act.id] || null;
+        if (act._kind === 'one_time') {
+          if (last && (last.everSucceeded || last.success)) {
+            return { state: 'done', label: '已永久领取', cls: 'green', detail: last.rewardSummary || last.message || fmtShortTime(last.lastSuccessAt || last.createdAt), ts: last.lastSuccessAt || last.createdAt };
+          }
+          if (prev?.status === 'completed') {
+            return { state: 'done', label: '已永久领取', cls: 'green', detail: prev.detail || prev.label, ts: prev.checkedAt };
+          }
+          if (prev?.status === 'claimable') {
+            return { state: 'pending', label: '可领取', cls: 'amber', detail: prev.detail || prev.label, ts: prev.checkedAt };
+          }
+          if (prev?.status === 'ineligible') {
+            return { state: 'ineligible', label: prev.label || '不满足条件', cls: '', detail: prev.detail || '', ts: prev.checkedAt };
+          }
+          if (last && !last.success) {
+            return { state: 'failed', label: '上次失败', cls: 'red', detail: last.message, ts: last.createdAt };
+          }
+          return { state: 'pending', label: '未领取', cls: 'amber', detail: '尚未领取此一次性活动', ts: null };
+        }
+        if (act._kind === 'query') {
+          if (!last) return { state: 'idle', label: '未执行', cls: '', detail: '', ts: null };
+          return last.success
+            ? { state: 'done', label: '成功', cls: 'green', detail: last.rewardSummary || last.message, ts: last.createdAt }
+            : { state: 'failed', label: '失败', cls: 'red', detail: last.message, ts: last.createdAt };
+        }
+        if (prev && prev.checkedAt && (!last || !last.isToday || prev.checkedAt >= last.createdAt)) {
+          if (prev.status === 'completed') return { state: 'done', label: prev.label || '今日已完成', cls: 'green', detail: prev.detail || '', ts: prev.checkedAt };
+          if (prev.status === 'claimable') return { state: 'pending', label: prev.label || '可领取', cls: 'amber', detail: prev.detail || '', ts: prev.checkedAt };
+          if (prev.status === 'ineligible') return { state: 'ineligible', label: prev.label || '暂未开窗', cls: '', detail: prev.detail || '', ts: prev.checkedAt };
+        }
+        if (last && (last.isTodaySuccess || (last.isToday && last.success))) {
+          return { state: 'done', label: '今日已完成', cls: 'green', detail: last.rewardSummary || last.message, ts: last.createdAt };
+        }
+        if (last && last.isToday && !last.success) {
+          return { state: 'failed', label: '今日失败', cls: 'red', detail: last.message, ts: last.createdAt };
+        }
+        return { state: 'pending', label: '今日待执行', cls: 'amber', detail: last ? `上次: ${fmtShortTime(last.createdAt)}` : '尚未执行', ts: last?.createdAt || null };
+      }
+
+      function summarizeAct(act) {
+        let done = 0; let pending = 0; let failed = 0; let ineligible = 0;
+        const accRows = enabledAccounts.value.map((acc) => {
+          const st = accountStatusFor(acc.id, act);
+          if (st.state === 'done') done++;
+          else if (st.state === 'failed') { failed++; pending++; }
+          else if (st.state === 'ineligible') ineligible++;
+          else pending++;
+          return { acc, st };
+        });
+        return { total: enabledAccounts.value.length, done, pending, failed, ineligible, accRows };
+      }
+
+      async function probeAll(accountId = null) {
+        if (probing.value || !props.channelMeta?.id) return;
+        probing.value = true;
+        try {
+          const res = await api(`/api/channels/${props.channelMeta.id}/activities/preview`, {
+            method: 'POST',
+            body: JSON.stringify(accountId ? { accountId } : {}),
+            timeoutMs: 90000,
+          });
+          previewsByAcc.value = res.previewsByAccount || {};
+          emit('notify', `实时探测完成：已检查 ${res.probedAccounts || 0} 个启用账号的可领活动`);
+        } catch (err) {
+          emit('notify', err?.message || '活动探测失败', 'error');
+        } finally {
+          probing.value = false;
+        }
+      }
+
+      async function runActivity(act, opts = {}) {
+        const key = `${act.id}:${opts.accountId || (opts.onlyPending ? 'pending' : 'all')}`;
+        if (runningKey.value) return;
+        runningKey.value = key;
+        try {
+          const body = {};
+          if (opts.accountId) body.accountId = opts.accountId;
+          if (opts.onlyPending) body.onlyPending = true;
+          const res = await api(`/api/channels/${props.channelMeta.id}/activities/${act.id}/run`, {
+            method: 'POST',
+            body: JSON.stringify(body),
+            timeoutMs: 120000,
+          });
+          if (res.batch) {
+            const list = Array.isArray(res.results) ? res.results : [];
+            const ok = list.filter((x) => x.success).length;
+            const fail = list.length - ok;
+            if (list.length === 0) {
+              emit('notify', opts.onlyPending ? `[${act.name}] 所有启用账号均已完成，无需重复领取` : `[${act.name}] 当前没有可执行的启用账号`);
+            } else {
+              emit('notify', `[${act.name}] 执行完成：成功 ${ok} / 失败 ${fail}`, fail > 0 ? 'warn' : 'success');
+            }
+          } else {
+            const r = res.result || {};
+            emit('notify', `[${act.name}] ${r.message || (r.success ? '执行成功' : '执行失败')}`, r.success ? 'success' : 'error');
+          }
+          await loadActivities();
+          emit('refresh');
+        } catch (err) {
+          emit('notify', err?.message || '执行活动失败', 'error');
+        } finally {
+          runningKey.value = '';
+        }
+      }
+
+      async function saveMainSchedule() {
+        if (savingCfg.value) return;
+        savingCfg.value = true;
+        try {
+          await api(`/api/channels/${props.channelMeta.id}/config`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              autoCheckinEnabled: cfgForm.value.autoCheckinEnabled,
+              checkinCron: cfgForm.value.checkinCron.trim(),
+              autoClaimEnabled: cfgForm.value.autoClaimEnabled,
+              claimCron: cfgForm.value.claimCron.trim(),
+            }),
+          });
+          emit('notify', '专区主定时配置已保存并生效');
+          emit('refresh');
+        } catch (err) {
+          emit('notify', err?.message || '保存定时失败', 'error');
+        } finally {
+          savingCfg.value = false;
+        }
+      }
+
+      async function saveActivitySchedule(actId, remove = false) {
+        if (savingCfg.value) return;
+        const draft = schedDrafts.value[actId];
+        if (!draft && !remove) return;
+        savingCfg.value = true;
+        try {
+          const existing = Array.isArray(props.config?.extraSchedules) ? [...props.config.extraSchedules] : [];
+          const filtered = existing.filter((x) => x && x.activityId !== actId);
+          if (!remove) {
+            filtered.push({
+              activityId: actId,
+              cron: String(draft.cron || '').trim(),
+              enabled: Boolean(draft.enabled),
+              ...(String(draft.label || '').trim() ? { label: String(draft.label).trim() } : {}),
+              ...(String(draft.windowStart || '').trim() ? { windowStart: String(draft.windowStart).trim() } : {}),
+              ...(String(draft.windowEnd || '').trim() ? { windowEnd: String(draft.windowEnd).trim() } : {}),
+            });
+          }
+          await api(`/api/channels/${props.channelMeta.id}/config`, {
+            method: 'PATCH',
+            body: JSON.stringify({ extraSchedules: filtered }),
+          });
+          emit('notify', remove ? '已移除该活动独立定时' : '活动独立定时与生效时段已保存');
+          emit('refresh');
+        } catch (err) {
+          emit('notify', err?.message || '保存活动定时失败', 'error');
+        } finally {
+          savingCfg.value = false;
+        }
+      }
+
+      watch(() => props.channelMeta?.id, () => {
+        syncDraftsFromConfig();
+        pickInitialTab();
+        loadActivities();
+      }, { immediate: true });
+      watch(() => props.config, () => { syncDraftsFromConfig(); }, { deep: true });
+      watch(() => props.accounts, (list) => {
+        const arr = list || [];
+        if (!arr.length) { selectedAccId.value = ''; return; }
+        if (!arr.some((a) => a.id === selectedAccId.value)) {
+          selectedAccId.value = (arr.find((a) => a.enabled) || arr[0]).id;
+        }
+      }, { immediate: true });
+      onMounted(() => { loadActivities(); });
+
+      function renderActivityCard(act) {
+        const sum = summarizeAct(act);
+        const kindMeta = KIND_INFO[act._kind] || KIND_INFO.query;
+        const draft = schedDrafts.value[act.id];
+        const isOneTime = act._kind === 'one_time';
+        const isQuery = act._kind === 'query';
+        const busyAll = runningKey.value === `${act.id}:all`;
+        const busyPending = runningKey.value === `${act.id}:pending`;
+
+        return h('div', { key: act.id, class: 'cph-act-card' }, [
+          h('div', { class: 'cph-act-card-head' }, [
+            h('div', { style: { 'min-width': '0', flex: '1' } }, [
+              h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'margin-bottom': '4px' } }, [
+                h('span', { class: `pill ${kindMeta.cls}`, style: { 'font-size': '10.5px' } }, act.frequencyLabel || kindMeta.badge),
+                act.isPrimaryCheckin ? h('span', { class: 'pill blue', style: { 'font-size': '10px' } }, '主签到') : null,
+                act.includedInPrimaryCheckin ? h('span', { class: 'pill', style: { 'font-size': '10px' } }, '已含于主签到') : null,
+                h('span', { class: 'mono text-muted', style: { 'font-size': '11px' } }, act.id),
+              ]),
+              h('div', { class: 'cph-act-title' }, act.name),
+            ]),
+            !isQuery ? h('span', { class: `pill ${sum.pending === 0 && sum.total > 0 ? 'green' : sum.failed > 0 ? 'red' : 'amber'} tabular` },
+              isOneTime ? `已领 ${sum.done}/${sum.total}` : `今日 ${sum.done}/${sum.total}`
+            ) : null,
+          ]),
+          h('div', { class: 'cph-act-desc' }, act.description || ''),
+          act.windowHint ? h('div', { class: 'cph-act-hint' }, `⏰ ${act.windowHint}`) : null,
+          h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+            !isQuery && act.supportsBatch ? h('button', {
+              type: 'button',
+              class: 'btn primary sm',
+              disabled: Boolean(runningKey.value) || sum.total === 0,
+              onClick: () => runActivity(act, { onlyPending: true }),
+            }, busyPending ? '执行中...' : (isOneTime ? `仅补领未领账号 (${sum.pending})` : `一键补签/补领 (${sum.pending})`)) : null,
+            act.supportsBatch ? h('button', {
+              type: 'button',
+              class: isQuery ? 'btn primary sm' : 'btn sm',
+              disabled: Boolean(runningKey.value) || sum.total === 0,
+              onClick: () => runActivity(act, { onlyPending: false }),
+            }, busyAll ? '执行中...' : (isQuery ? '批量查询/刷新' : '全量执行')) : null,
+          ]),
+          // Per-activity independent schedule editor for recurring / secondary daily tasks
+          draft ? h('div', { class: 'cph-act-sched' }, [
+            h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
+              h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px', 'font-weight': '600' } }, [
+                h('input', {
+                  type: 'checkbox',
+                  checked: draft.enabled,
+                  onChange: (ev) => { draft.enabled = Boolean(ev.target.checked); },
+                }),
+                '启用独立固定时段定时',
+              ]),
+              draft.hasSaved ? h('span', { class: `pill ${draft.enabled ? 'green' : ''}`, style: { 'font-size': '10px' } }, draft.enabled ? '已挂载' : '已暂停') : h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, '未单独配置'),
+            ]),
+            h('div', { class: 'cph-act-sched-row' }, [
+              h('input', {
+                class: 'input mono',
+                style: { width: '132px', height: '28px', 'font-size': '11.5px' },
+                value: draft.cron,
+                placeholder: act.recommendedCron || '10 19 * * 1',
+                title: '北京时间 5 位 Cron（分 时 日 月 周）',
+                onInput: (ev) => { draft.cron = ev.target.value; },
+              }),
+              h('input', {
+                class: 'input',
+                style: { width: '126px', height: '28px', 'font-size': '11.5px' },
+                value: draft.windowStart,
+                placeholder: '开始 YYYY-MM-DD',
+                title: '可选：生效开始日期（北京时间）',
+                onInput: (ev) => { draft.windowStart = ev.target.value; },
+              }),
+              h('input', {
+                class: 'input',
+                style: { width: '126px', height: '28px', 'font-size': '11.5px' },
+                value: draft.windowEnd,
+                placeholder: '结束 YYYY-MM-DD',
+                title: '可选：生效结束日期（北京时间）',
+                onInput: (ev) => { draft.windowEnd = ev.target.value; },
+              }),
+            ]),
+            h('div', { class: 'cph-act-sched-row' }, [
+              h('input', {
+                class: 'input',
+                style: { flex: '1', 'min-width': '120px', height: '28px', 'font-size': '11.5px' },
+                value: draft.label,
+                placeholder: '备注（如：每周一晚特惠 / 暑期活动）',
+                onInput: (ev) => { draft.label = ev.target.value; },
+              }),
+              h('button', { type: 'button', class: 'btn sm primary', disabled: savingCfg.value, onClick: () => saveActivitySchedule(act.id, false) }, '保存定时'),
+              draft.hasSaved ? h('button', { type: 'button', class: 'btn sm ghost', disabled: savingCfg.value, onClick: () => saveActivitySchedule(act.id, true) }, '移除') : null,
+            ]),
+          ]) : null,
+          // Per-account compact status chips
+          sum.accRows.length > 0 ? h('div', { class: 'cph-act-acc-chips' }, sum.accRows.map(({ acc, st }) =>
+            h('button', {
+              key: acc.id,
+              type: 'button',
+              class: `pill ${st.cls}`,
+              style: { cursor: 'pointer', 'font-size': '11px', border: '1px solid var(--border)' },
+              title: `${acc.name} · ${st.label}${st.detail ? ' · ' + st.detail : ''}（点击单号执行）`,
+              disabled: Boolean(runningKey.value),
+              onClick: () => runActivity(act, { accountId: acc.id }),
+            }, `${acc.name}: ${st.label}`)
+          )) : h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '当前专区暂无启用账号'),
+        ]);
+      }
+
+      return () => {
+        const dailyActs = grouped.value.daily_checkin;
+        const recActs = grouped.value.scheduled_recurring;
+        const oneTimeActs = grouped.value.one_time;
+        const queryActs = grouped.value.query;
+        const dailyPrimary = dailyActs.find((a) => a.isPrimaryCheckin) || dailyActs[0];
+        const dailySum = dailyPrimary ? summarizeAct(dailyPrimary) : { total: enabledAccounts.value.length, done: 0, pending: 0 };
+        const oneTimePending = oneTimeActs.reduce((s, a) => s + summarizeAct(a).pending, 0);
+        const oneTimeDone = oneTimeActs.reduce((s, a) => s + summarizeAct(a).done, 0);
+        const activeSchedCount = (props.config?.extraSchedules || []).filter((x) => x && x.enabled).length;
+        const selAcc = (props.accounts || []).find((a) => a.id === selectedAccId.value) || null;
+
+        const TABS = [
+          { id: 'daily_checkin', label: '每日签到', count: dailyActs.length },
+          { id: 'scheduled_recurring', label: '长期固定时段', count: recActs.length },
+          { id: 'one_time', label: '一次性活动', count: oneTimeActs.length },
+          { id: 'query', label: '余额与探测', count: queryActs.length },
+          { id: 'accounts', label: '逐号明细与流水', count: (props.accounts || []).length },
+        ];
+
+        return h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
+          // Top KPI summary
+          h('div', { class: 'kpi-grid' }, [
+            h('div', { class: 'kpi-card' }, [
+              h('div', { class: 'kpi-label' }, '每日签到（今日进度）'),
+              h('div', { class: 'kpi-value text-emerald tabular' }, dailyActs.length ? `${dailySum.done} / ${dailySum.total}` : '无签到项'),
+              h('div', { class: 'kpi-sub' }, cfgForm.value.autoCheckinEnabled ? `自动定时 ${cfgForm.value.checkinCron}` : '未开每日自动签到'),
+            ]),
+            h('div', { class: 'kpi-card' }, [
+              h('div', { class: 'kpi-label' }, '长期固定时段活动'),
+              h('div', { class: 'kpi-value text-accent tabular' }, `${recActs.length} 项`),
+              h('div', { class: 'kpi-sub' }, `独立时段定时 ${activeSchedCount} 条 · 每日套件 ${cfgForm.value.autoClaimEnabled ? '开启' : '关闭'}`),
+            ]),
+            h('div', { class: 'kpi-card' }, [
+              h('div', { class: 'kpi-label' }, '一次性活动（防重复领）'),
+              h('div', { class: 'kpi-value tabular', style: { color: oneTimePending > 0 ? '#b45309' : '#059669' } }, oneTimeActs.length ? `待领 ${oneTimePending} · 已领 ${oneTimeDone}` : '无一次性活动'),
+              h('div', { class: 'kpi-sub' }, '领取成功后永久跳过，不随次日重置'),
+            ]),
+            h('div', { class: 'kpi-card' }, [
+              h('div', { class: 'kpi-label' }, '启用账号 / 探测能力'),
+              h('div', { class: 'kpi-value tabular' }, `${enabledAccounts.value.length} / ${(props.accounts || []).length}`),
+              h('div', { class: 'kpi-sub' }, supportsPreview.value ? '支持官方实时活动探测' : '按执行流水与余额核验'),
+            ]),
+          ]),
+
+          // Subtab bar + toolbar
+          h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '10px', 'flex-wrap': 'wrap' } }, [
+            h('div', { class: 'segmented', role: 'tablist' }, TABS.map((tb) =>
+              h('button', {
+                key: tb.id,
+                type: 'button',
+                class: ['seg-btn', { active: subTab.value === tb.id }],
+                onClick: () => { subTab.value = tb.id; },
+              }, [h('span', null, tb.label), h('span', { class: 'seg-count' }, String(tb.count))])
+            )),
+            h('div', { class: 'row', style: { gap: '6px' } }, [
+              supportsPreview.value ? h('button', {
+                type: 'button',
+                class: 'btn sm',
+                disabled: probing.value,
+                onClick: () => probeAll(null),
+              }, [h(Icon, { name: 'search', size: 13 }), probing.value ? ' 探测中...' : ' 实时探测可领活动']) : null,
+              h('button', { type: 'button', class: 'btn sm', disabled: loading.value, onClick: loadActivities }, [h(Icon, { name: 'refresh', size: 13 }), ' 刷新']),
+            ]),
+          ]),
+
+          // Daily Check-in tab
+          subTab.value === 'daily_checkin' ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
+            dailyActs.length > 0 ? h('div', { class: 'panel' }, [
+              h('div', { class: 'panel-body', style: { display: 'flex', 'align-items': 'center', 'justify-content': 'space-between', gap: '10px', 'flex-wrap': 'wrap' } }, [
+                h('div', { class: 'row', style: { gap: '10px', 'flex-wrap': 'wrap' } }, [
+                  h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-weight': '600', 'font-size': '13px' } }, [
+                    h('input', { type: 'checkbox', checked: cfgForm.value.autoCheckinEnabled, onChange: (ev) => { cfgForm.value.autoCheckinEnabled = Boolean(ev.target.checked); } }),
+                    '开启每日定时自动签到（北京时间）',
+                  ]),
+                  h('input', {
+                    class: 'input mono',
+                    style: { width: '140px', height: '30px', 'font-size': '12px' },
+                    value: cfgForm.value.checkinCron,
+                    placeholder: '5 9 * * *',
+                    onInput: (ev) => { cfgForm.value.checkinCron = ev.target.value; },
+                  }),
+                ]),
+                h('button', { type: 'button', class: 'btn primary sm', disabled: savingCfg.value, onClick: saveMainSchedule }, savingCfg.value ? '保存中...' : '保存每日签到定时'),
+              ]),
+            ]) : null,
+            dailyActs.length > 0
+              ? h('div', { class: 'cph-act-grid' }, dailyActs.map(renderActivityCard))
+              : h('div', { class: 'panel' }, [h('div', { class: 'empty-state' }, [h('div', { class: 'empty-title' }, '该专区没有每日签到任务'), h('div', { class: 'empty-desc' }, '可切换至其他分类查看或前往「AI 助手」巡检全站活动。')])]),
+          ]) : null,
+
+          // Scheduled recurring tab
+          subTab.value === 'scheduled_recurring' ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
+            recActs.length > 0 ? h('div', { class: 'panel' }, [
+              h('div', { class: 'panel-body', style: { display: 'flex', 'align-items': 'center', 'justify-content': 'space-between', gap: '10px', 'flex-wrap': 'wrap' } }, [
+                h('div', { class: 'row', style: { gap: '10px', 'flex-wrap': 'wrap' } }, [
+                  h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-weight': '600', 'font-size': '13px' } }, [
+                    h('input', { type: 'checkbox', checked: cfgForm.value.autoClaimEnabled, onChange: (ev) => { cfgForm.value.autoClaimEnabled = Boolean(ev.target.checked); } }),
+                    '开启每日周期套件统一巡检',
+                  ]),
+                  h('input', {
+                    class: 'input mono',
+                    style: { width: '140px', height: '30px', 'font-size': '12px' },
+                    value: cfgForm.value.claimCron,
+                    placeholder: '10 9 * * *',
+                    onInput: (ev) => { cfgForm.value.claimCron = ev.target.value; },
+                  }),
+                  h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '每周/限时窗口活动请在下方对应卡片设置独立 Cron 与起止日期'),
+                ]),
+                h('button', { type: 'button', class: 'btn primary sm', disabled: savingCfg.value, onClick: saveMainSchedule }, savingCfg.value ? '保存中...' : '保存套件定时'),
+              ]),
+            ]) : null,
+            recActs.length > 0
+              ? h('div', { class: 'cph-act-grid' }, recActs.map(renderActivityCard))
+              : h('div', { class: 'panel' }, [h('div', { class: 'empty-state' }, [h('div', { class: 'empty-title' }, '该专区暂无长期固定时段活动')])]),
+          ]) : null,
+
+          // One-time tab
+          subTab.value === 'one_time' ? (
+            oneTimeActs.length > 0
+              ? h('div', { class: 'cph-act-grid' }, oneTimeActs.map(renderActivityCard))
+              : h('div', { class: 'panel' }, [h('div', { class: 'empty-state' }, [h('div', { class: 'empty-title' }, '该专区暂无内置一次性活动'), h('div', { class: 'empty-desc' }, '临时一次性活动也可直接在侧边栏「AI 助手」中通过项目内模型巡检并协助领取。')])])
+          ) : null,
+
+          // Query tab
+          subTab.value === 'query' ? (
+            queryActs.length > 0
+              ? h('div', { class: 'cph-act-grid' }, queryActs.map(renderActivityCard))
+              : h('div', { class: 'panel' }, [h('div', { class: 'empty-state' }, [h('div', { class: 'empty-title' }, '该专区暂无查询/探测动作')])])
+          ) : null,
+
+          // Account details + recent logs tab
+          subTab.value === 'accounts' ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
+            h('div', { class: 'panel' }, [
+              h('div', { class: 'panel-header' }, [
+                h('div', { class: 'panel-title' }, '单账号活动进度矩阵'),
+                h('div', { class: 'row', style: { gap: '8px' } }, [
+                  h('select', {
+                    class: 'input',
+                    style: { width: '240px', height: '30px', 'font-size': '12px' },
+                    value: selectedAccId.value,
+                    onChange: (ev) => { selectedAccId.value = ev.target.value; },
+                  }, (props.accounts || []).map((a) => h('option', { key: a.id, value: a.id }, `${a.name}${a.enabled ? '' : ' [已停用]'}`))),
+                  supportsPreview.value && selAcc ? h('button', { type: 'button', class: 'btn sm', disabled: probing.value, onClick: () => probeAll(selAcc.id) }, '探测该号') : null,
+                ]),
+              ]),
+              h('div', { class: 'table-wrap' }, [
+                h('table', null, [
+                  h('thead', null, [h('tr', null, [h('th', null, '分类'), h('th', null, '活动名称'), h('th', null, '状态'), h('th', null, '详情 / 最近记录'), h('th', null, '操作')])]),
+                  h('tbody', null, selAcc ? allActs.value.map((act) => {
+                    const st = accountStatusFor(selAcc.id, act);
+                    const km = KIND_INFO[act._kind] || KIND_INFO.query;
+                    return h('tr', { key: act.id }, [
+                      h('td', null, [h('span', { class: `pill ${km.cls}`, style: { 'font-size': '10.5px' } }, act.frequencyLabel || km.badge)]),
+                      h('td', null, [h('strong', null, act.name), h('div', { class: 'mono text-muted', style: { 'font-size': '11px' } }, act.id)]),
+                      h('td', null, [h('span', { class: `pill ${st.cls}` }, st.label)]),
+                      h('td', { style: { 'max-width': '340px', 'font-size': '12px', color: 'var(--ink-secondary)' } }, st.detail || '—'),
+                      h('td', null, [h('button', { type: 'button', class: 'btn sm', disabled: Boolean(runningKey.value), onClick: () => runActivity(act, { accountId: selAcc.id }) }, '执行')]),
+                    ]);
+                  }) : [h('tr', null, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无账号')])]),
+                ]),
+              ]),
+            ]),
+            h('div', { class: 'panel' }, [
+              h('div', { class: 'panel-header' }, [h('div', { class: 'panel-title' }, `近期执行流水（最近 ${recentLogs.value.length} 条）`)]),
+              h('div', { class: 'table-wrap' }, [
+                h('table', null, [
+                  h('thead', null, [h('tr', null, [h('th', null, '时间'), h('th', null, '账号'), h('th', null, '活动'), h('th', null, '结果'), h('th', null, '摘要')])]),
+                  h('tbody', null, recentLogs.value.length ? recentLogs.value.slice(0, 25).map((lg) =>
+                    h('tr', { key: lg.id }, [
+                      h('td', { class: 'tabular text-muted', style: { 'font-size': '11.5px', 'white-space': 'nowrap' } }, fmtShortTime(lg.createdAt)),
+                      h('td', null, lg.accountName || lg.accountId),
+                      h('td', null, lg.activityName || lg.activityId),
+                      h('td', null, [h('span', { class: `pill ${lg.success ? 'green' : 'red'}` }, lg.success ? (lg.alreadyCompleted ? '已完成' : '成功') : '失败')]),
+                      h('td', { style: { 'font-size': '12px', color: 'var(--ink-secondary)' } }, (lg.rewardSummary ? `[${lg.rewardSummary}] ` : '') + (lg.message || '')),
+                    ])
+                  ) : [h('tr', null, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无执行流水')])]),
+                ]),
+              ]),
+            ]),
+          ]) : null,
+        ]);
+      };
+    },
+  });
+}
+
+export function create_AiAssistantView() {
+  const R = globalThis.__CPH_RUNTIME__;
+  const { defineComponent, ref, computed, onMounted, nextTick, createVNode: h } = R.vue;
+  const api = R.apiFetch;
+  const Icon = R.Icon;
+
+  const QUICK_PROMPTS = [
+    '帮我查一下全站所有未领取的一次性活动，列出待领账号并准备领取方案',
+    '检查今天全站所有专区的每日签到完成情况，哪些账号还没签？',
+    '帮我实时探测各专区当前可领取的活动与最新奖励',
+    '列出所有长期固定时段活动，帮我建议每个活动的最佳 Cron 定时方案',
+  ];
+
+  const STORAGE_KEY = 'cph_ai_assistant_model_v1';
+
+  return defineComponent({
+    name: 'AiAssistantView',
+    emits: ['notify', 'open-channel', 'refresh-sidebar'],
+    setup(_props, { emit }) {
+      const models = ref([]);
+      const selectedModelKey = ref(typeof localStorage !== 'undefined' ? (localStorage.getItem(STORAGE_KEY) || '') : '');
+      const allowAutoExecute = ref(false);
+      const loadingModels = ref(false);
+      const loadingCatalog = ref(false);
+      const catalog = ref(null);
+      const sending = ref(false);
+      const inputText = ref('');
+      const messagesEl = ref(null);
+      const executingActionId = ref('');
+      const expandedTraceKey = ref('');
+      const messages = ref([
+        {
+          id: 'welcome',
+          role: 'assistant',
+          content: ['你好！我是项目内置的「AI 活动巡检与领取助手」。', '', '我可以直接调用本面板配置的模型和内部活动工具，帮你：', '1. 巡检全站每个专区的「每日签到」「一次性活动」「长期固定时段活动」', '2. 找出还没领的新手/一次性活动并协助一键领取（默认采用确认卡片，更安全）', '3. 实时探测可领活动，或把长期活动直接固化保存为面板内部定时任务', '', '请先在右上角确认使用的模型，或直接点击下方快捷指令开始。'].join('\n'),
+          toolTrace: [],
+          pendingActions: [],
+        },
+      ]);
+
+      const selectedModelObj = computed(() => models.value.find((m) => m.key === selectedModelKey.value) || models.value[0] || null);
+
+      async function loadModels() {
+        loadingModels.value = true;
+        try {
+          const res = await api('/api/assistant/models');
+          models.value = Array.isArray(res.models) ? res.models : [];
+          if (models.value.length > 0 && !models.value.some((m) => m.key === selectedModelKey.value)) {
+            selectedModelKey.value = models.value[0].key;
+          }
+        } catch (err) {
+          emit('notify', err?.message || '加载可用模型失败', 'error');
+        } finally {
+          loadingModels.value = false;
+        }
+      }
+
+      async function loadCatalog() {
+        loadingCatalog.value = true;
+        try {
+          catalog.value = await api('/api/global/activities/catalog');
+        } catch {
+          // ignore
+        } finally {
+          loadingCatalog.value = false;
+        }
+      }
+
+      function scrollToBottom() {
+        nextTick(() => {
+          if (messagesEl.value) {
+            messagesEl.value.scrollTop = messagesEl.value.scrollHeight;
+          }
+        });
+      }
+
+      function onModelChange(key) {
+        selectedModelKey.value = key;
+        try { localStorage.setItem(STORAGE_KEY, key); } catch {}
+      }
+
+      async function sendMessage(preset = null) {
+        const text = String(preset != null ? preset : inputText.value).trim();
+        if (!text || sending.value) return;
+        const mObj = selectedModelObj.value;
+        if (!mObj) {
+          emit('notify', '项目内暂无可用模型，请先在反代专区或自定义 API 中启用至少一个账号与模型', 'warn');
+          return;
+        }
+        if (preset == null) inputText.value = '';
+        messages.value.push({ id: `u_${Date.now()}`, role: 'user', content: text });
+        scrollToBottom();
+        sending.value = true;
+        try {
+          const historyPayload = messages.value
+            .filter((m) => m.id !== 'welcome')
+            .map((m) => ({ role: m.role, content: m.content }));
+          const res = await api('/api/assistant/chat', {
+            method: 'POST',
+            timeoutMs: 180000,
+            body: JSON.stringify({
+              model: mObj.model,
+              ...(mObj.channelId ? { channelId: mObj.channelId } : {}),
+              allowAutoExecute: allowAutoExecute.value,
+              messages: historyPayload,
+            }),
+          });
+          messages.value.push({
+            id: `a_${Date.now()}`,
+            role: 'assistant',
+            content: res.reply || '已完成处理。',
+            model: res.model,
+            toolTrace: Array.isArray(res.toolTrace) ? res.toolTrace : [],
+            pendingActions: Array.isArray(res.pendingActions) ? res.pendingActions.map((a) => ({ ...a, _result: null, _error: '' })) : [],
+            usage: res.usage || null,
+          });
+          if (allowAutoExecute.value && (res.toolTrace || []).some((t) => t.name === 'run_channel_activity' || t.name === 'configure_activity_schedule')) {
+            void loadCatalog();
+            emit('refresh-sidebar');
+          }
+          scrollToBottom();
+        } catch (err) {
+          messages.value.push({
+            id: `e_${Date.now()}`,
+            role: 'assistant',
+            content: `调用模型失败：${err?.message || '未知错误'}`,
+            isError: true,
+            toolTrace: [],
+            pendingActions: [],
+          });
+          scrollToBottom();
+        } finally {
+          sending.value = false;
+        }
+      }
+
+      async function executePendingAction(action) {
+        if (executingActionId.value) return;
+        executingActionId.value = action.actionId;
+        action._error = '';
+        try {
+          const res = await api('/api/assistant/execute-action', {
+            method: 'POST',
+            timeoutMs: 120000,
+            body: JSON.stringify(action),
+          });
+          action._result = res;
+          if (action.type === 'configure_schedule') {
+            emit('notify', `已固化定时任务：${action.channelName} / ${action.activityName} (${action.cron})`);
+          } else {
+            emit('notify', `领取执行完成：${action.channelName} / ${action.activityName}（成功 ${res.succeeded || 0} / 失败 ${res.failed || 0}）`, (res.failed || 0) > 0 ? 'warn' : 'success');
+          }
+          void loadCatalog();
+          emit('refresh-sidebar');
+        } catch (err) {
+          action._error = err?.message || '执行失败';
+          emit('notify', action._error, 'error');
+        } finally {
+          executingActionId.value = '';
+        }
+      }
+
+      function clearChat() {
+        messages.value = messages.value.slice(0, 1);
+      }
+
+      onMounted(() => {
+        void loadModels();
+        void loadCatalog();
+      });
+
+      return () => {
+        const sum = catalog.value?.summary || null;
+        const chsWithOneTime = (catalog.value?.channels || []).filter((c) => c.activities.some((a) => a.scheduleKind === 'one_time'));
+        const chsPendingCheckin = (catalog.value?.channels || []).filter((c) => c.activities.some((a) => a.scheduleKind === 'daily_checkin' && !a.includedInPrimaryCheckin && a.pendingCount > 0));
+
+        return h('div', { style: { '--pod-accent': '#7c3aed', '--pod-tint': '#f5f3ff' } }, [
+          h('header', { class: 'page-header' }, [
+            h('div', { class: 'page-header-inner' }, [
+              h('div', { class: 'page-header-top' }, [
+                h('div', { class: 'page-identity' }, [
+                  h('div', { class: 'ch-badge lg', style: { background: '#ede9fe', color: '#6d28d9', 'border-color': '#ddd6fe' } }, [h(Icon, { name: 'zap', size: 18 })]),
+                  h('div', { style: { 'min-width': '0', flex: '1' } }, [
+                    h('div', { class: 'page-title-row' }, [
+                      h('h1', { class: 'page-title' }, 'AI 活动助手'),
+                      h('span', { class: 'pill purple' }, '站内模型驱动 · 活动巡检与代领'),
+                    ]),
+                    h('p', { class: 'page-desc' }, '使用本项目内部模型查询各专区活动、排查未领一次性奖励并协助一键领取；长期活动可直接固化为面板定时任务。'),
+                  ]),
+                ]),
+                h('div', { class: 'header-actions', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
+                  h('select', {
+                    class: 'input',
+                    style: { width: '270px', height: '32px', 'font-size': '12px' },
+                    value: selectedModelObj.value?.key || '',
+                    disabled: loadingModels.value || models.value.length === 0,
+                    onChange: (ev) => onModelChange(ev.target.value),
+                  }, models.value.length
+                    ? models.value.map((m) => h('option', { key: m.key, value: m.key }, m.label))
+                    : [h('option', { value: '' }, loadingModels.value ? '加载模型中...' : '暂无可用模型')]),
+                  h('label', { class: 'row', style: { gap: '5px', cursor: 'pointer', 'font-size': '12px', padding: '4px 9px', border: '1px solid var(--border)', 'border-radius': '8px', background: allowAutoExecute.value ? '#fef3c7' : 'var(--surface)' }, title: '开启后 AI 可不经确认直接执行领取；关闭时先展示确认卡片由您点击执行' }, [
+                    h('input', { type: 'checkbox', checked: allowAutoExecute.value, onChange: (ev) => { allowAutoExecute.value = Boolean(ev.target.checked); } }),
+                    '允许自动执行领取',
+                  ]),
+                  h('button', { type: 'button', class: 'btn sm', onClick: () => { void loadModels(); void loadCatalog(); } }, [h(Icon, { name: 'refresh', size: 13 }), ' 刷新']),
+                  h('button', { type: 'button', class: 'btn sm ghost', onClick: clearChat }, '清空对话'),
+                ]),
+              ]),
+            ]),
+          ]),
+
+          h('div', { class: 'workspace-body' }, [
+            h('div', { class: 'cph-ai-layout' }, [
+              // Main chat panel
+              h('section', { class: 'panel cph-ai-chat-panel' }, [
+                h('div', { ref: messagesEl, class: 'cph-ai-messages' }, messages.value.map((msg) =>
+                  h('div', { key: msg.id, class: `cph-ai-msg ${msg.role}` }, [
+                    msg.role === 'assistant' && msg.toolTrace && msg.toolTrace.length > 0 ? h('div', { class: 'cph-ai-trace' }, msg.toolTrace.map((t, idx) => {
+                      const tk = `${msg.id}:${idx}`;
+                      const open = expandedTraceKey.value === tk;
+                      return h('div', { key: tk, style: { width: open ? '100%' : 'auto' } }, [
+                        h('button', {
+                          type: 'button',
+                          class: `pill ${t.ok ? 'blue' : 'red'}`,
+                          style: { cursor: 'pointer', 'font-size': '11px' },
+                          onClick: () => { expandedTraceKey.value = open ? '' : tk; },
+                        }, `${t.ok ? '✓' : '✕'} ${t.name} (${t.durationMs}ms)`),
+                        open ? h('pre', { class: 'code-block', style: { 'margin-top': '5px', 'max-height': '180px', overflow: 'auto', 'font-size': '11px' } }, JSON.stringify({ arguments: t.arguments, result: t.result }, null, 2)) : null,
+                      ]);
+                    })) : null,
+                    h('div', { class: 'cph-ai-bubble', style: msg.isError ? { borderColor: '#fca5a5', background: '#fef2f2', color: '#991b1b' } : null }, msg.content),
+                    // Interactive pending confirmation cards
+                    ...(msg.pendingActions || []).map((act) =>
+                      h('div', { key: act.actionId, class: ['cph-ai-action-card', { done: Boolean(act._result) }] }, [
+                        h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap' } }, [
+                          h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                            h('span', { class: `pill ${act.type === 'configure_schedule' ? 'blue' : act.scheduleKind === 'one_time' ? 'purple' : 'amber'}` }, act.type === 'configure_schedule' ? '固化定时方案' : (act.frequencyLabel || '待确认领取')),
+                            h('strong', { style: { 'font-size': '13px' } }, `${act.channelName} · ${act.activityName}`),
+                          ]),
+                          !act._result ? h('button', {
+                            type: 'button',
+                            class: 'btn primary sm',
+                            disabled: Boolean(executingActionId.value),
+                            onClick: () => executePendingAction(act),
+                          }, executingActionId.value === act.actionId ? '执行中...' : (act.type === 'configure_schedule' ? '确认保存定时' : '确认执行领取')) : h('span', { class: 'pill green' }, '已执行 ✓'),
+                        ]),
+                        act.type === 'configure_schedule'
+                          ? h('div', { style: { 'font-size': '12px', color: 'var(--ink-secondary)' } }, `Cron: ${act.cron}${act.windowStart || act.windowEnd ? ` · 时段 ${act.windowStart || '即刻'} ~ ${act.windowEnd || '长期'}` : ''}${act.label ? ` · ${act.label}` : ''}`)
+                          : h('div', { style: { 'font-size': '12px', color: 'var(--ink-secondary)' } }, `目标：${act.onlyPending ? '仅未完成/未领账号' : '全量启用账号'}（当前待领约 ${act.pendingCount ?? 0} / ${act.enabledAccountCount ?? 0} 号）${act.reason ? ' · ' + act.reason : ''}`),
+                        act._error ? h('div', { style: { 'font-size': '12px', color: '#dc2626' } }, `执行失败：${act._error}`) : null,
+                        act._result && act.type === 'run_activity' ? h('div', { style: { 'font-size': '12px', color: '#065f46' } }, `执行结果：处理 ${act._result.executedCount || 0} 号，成功 ${act._result.succeeded || 0}，失败 ${act._result.failed || 0}${(act._result.results || []).filter((r) => r.rewardSummary).length ? ' · 奖励：' + act._result.results.filter((r) => r.rewardSummary).map((r) => `${r.accountName}(${r.rewardSummary})`).slice(0, 5).join('、') : ''}`) : null,
+                      ])
+                    ),
+                    msg.usage && msg.usage.total_tokens > 0 ? h('div', { class: 'text-muted mono', style: { 'font-size': '10.5px' } }, `模型 ${msg.model || ''} · 本轮消耗 ${fmtTok(msg.usage.total_tokens)} (${Number(msg.usage.total_tokens).toLocaleString()} tok)`) : null,
+                  ])
+                )),
+                h('div', { class: 'cph-ai-composer' }, [
+                  h('div', { class: 'cph-ai-prompts' }, QUICK_PROMPTS.map((q, idx) =>
+                    h('button', { key: idx, type: 'button', class: 'cph-ai-prompt-chip', disabled: sending.value, onClick: () => sendMessage(q) }, q)
+                  )),
+                  h('div', { class: 'row', style: { gap: '8px', 'align-items': 'flex-end', 'flex-wrap': 'nowrap' } }, [
+                    h('textarea', {
+                      class: 'input',
+                      rows: 2,
+                      style: { flex: '1', resize: 'vertical', 'min-height': '44px', 'font-size': '13px' },
+                      placeholder: '输入指令，例如：“帮我查一下小浣熊和 WorkBuddy 有哪些一次性活动没领并帮我领了” (Enter 发送，Shift+Enter 换行)',
+                      value: inputText.value,
+                      onInput: (ev) => { inputText.value = ev.target.value; },
+                      onKeydown: (ev) => {
+                        if (ev.key === 'Enter' && !ev.shiftKey) {
+                          ev.preventDefault();
+                          void sendMessage();
+                        }
+                      },
+                    }),
+                    h('button', {
+                      type: 'button',
+                      class: 'btn primary',
+                      style: { height: '44px', padding: '0 18px', 'flex-shrink': '0' },
+                      disabled: sending.value || !inputText.value.trim(),
+                      onClick: () => sendMessage(),
+                    }, sending.value ? '巡检中...' : '发送'),
+                  ]),
+                ]),
+              ]),
+
+              // Right live activity overview sidebar
+              h('aside', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
+                h('div', { class: 'panel' }, [
+                  h('div', { class: 'panel-header' }, [h('div', { class: 'panel-title' }, '全站活动态势快照')]),
+                  h('div', { class: 'panel-body', style: { display: 'flex', 'flex-direction': 'column', gap: '8px', 'font-size': '12.5px' } }, sum ? [
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between' } }, [h('span', { class: 'text-muted' }, '每日签到（今日待签）'), h('strong', { class: sum.dailyCheckin.pendingAccountRuns > 0 ? 'text-amber' : 'text-emerald' }, `${sum.dailyCheckin.pendingAccountRuns} 号待签 / ${sum.dailyCheckin.doneAccountRuns} 已签`)]),
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between' } }, [h('span', { class: 'text-muted' }, '一次性活动（未领）'), h('strong', { style: { color: sum.oneTime.unclaimedAccountRuns > 0 ? '#7c3aed' : '#059669' } }, `${sum.oneTime.unclaimedAccountRuns} 项待领 / ${sum.oneTime.claimedAccountRuns} 已领`)]),
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between' } }, [h('span', { class: 'text-muted' }, '长期固定时段活动'), h('strong', null, `${sum.scheduledRecurring.totalActs} 项 · ${sum.scheduledRecurring.activeSchedules} 定时运行中`)]),
+                  ] : [h('div', { class: 'text-muted' }, loadingCatalog.value ? '加载全站活动目录中...' : '暂无数据')]),
+                ]),
+                h('div', { class: 'panel' }, [
+                  h('div', { class: 'panel-header' }, [h('div', { class: 'panel-title' }, '一次性活动快捷入口')]),
+                  h('div', { class: 'panel-body', style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } }, chsWithOneTime.length ? chsWithOneTime.map((ch) => {
+                    const ots = ch.activities.filter((a) => a.scheduleKind === 'one_time');
+                    const pending = ots.reduce((s, a) => s + a.pendingCount, 0);
+                    return h('button', {
+                      key: ch.channelId,
+                      type: 'button',
+                      class: 'cph-feed-item',
+                      onClick: () => sendMessage(`帮我检查 ${ch.name} (${ch.channelId}) 的一次性活动领取情况，找出未领取的账号并生成领取方案`),
+                    }, [
+                      h('span', { class: 'cph-feed-left' }, [h('strong', { style: { 'font-size': '12px' } }, ch.name)]),
+                      h('span', { class: `pill ${pending > 0 ? 'purple' : 'green'}`, style: { 'font-size': '10.5px' } }, pending > 0 ? `待领 ${pending}` : '已领完'),
+                    ]);
+                  }) : [h('div', { class: 'text-muted', style: { 'font-size': '12px' } }, '暂无一次性活动')]),
+                ]),
+                chsPendingCheckin.length > 0 ? h('div', { class: 'panel' }, [
+                  h('div', { class: 'panel-header' }, [h('div', { class: 'panel-title' }, '今日待补签专区')]),
+                  h('div', { class: 'panel-body', style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } }, chsPendingCheckin.map((ch) => {
+                    const pCnt = ch.activities.filter((a) => a.scheduleKind === 'daily_checkin' && !a.includedInPrimaryCheckin).reduce((s, a) => s + a.pendingCount, 0);
+                    return h('button', {
+                      key: ch.channelId,
+                      type: 'button',
+                      class: 'cph-feed-item',
+                      onClick: () => emit('open-channel', ch.channelId, 'activities'),
+                    }, [
+                      h('span', { class: 'cph-feed-left' }, [h('span', { style: { 'font-size': '12px', 'font-weight': '600' } }, ch.name)]),
+                      h('span', { class: 'pill amber', style: { 'font-size': '10.5px' } }, `待签 ${pCnt} →`),
+                    ]);
+                  })),
+                ]) : null,
+              ]),
+            ]),
+          ]),
+        ]);
+      };
+    },
+  });
 }

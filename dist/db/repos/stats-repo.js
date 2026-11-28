@@ -553,6 +553,17 @@ export class StatsRepo {
          ) latest ON latest.max_id = l.id
          ORDER BY l.created_at DESC`)
             .all(channelId);
+        const okRows = this.db
+            .prepare(`SELECT account_id, activity_id, MAX(created_at) AS last_ok_at
+         FROM channel_activity_logs
+         WHERE channel_id = ? AND success = 1
+         GROUP BY account_id, activity_id`)
+            .all(channelId);
+        const okMap = new Map();
+        for (const okr of okRows) {
+            const k = `${String(okr.account_id || '')}::${String(okr.activity_id || '')}`;
+            okMap.set(k, Number(okr.last_ok_at || 0));
+        }
         const { dayKey: todayKey } = beijingDateParts(Date.now());
         const result = {};
         for (const r of rows) {
@@ -570,6 +581,9 @@ export class StatsRepo {
                 }
             }
             const createdAt = Number(r.created_at || 0);
+            const lastSuccessAt = okMap.get(`${aid}::${actId}`) || (Number(r.success) === 1 ? createdAt : 0);
+            const isToday = createdAt > 0 && beijingDateParts(createdAt).dayKey === todayKey;
+            const isTodaySuccess = lastSuccessAt > 0 && beijingDateParts(lastSuccessAt).dayKey === todayKey;
             if (!result[aid])
                 result[aid] = {};
             result[aid][actId] = {
@@ -580,11 +594,14 @@ export class StatsRepo {
                 activityName: String(r.activity_name || actId),
                 success: Number(r.success) === 1,
                 alreadyCompleted: Number(r.already_completed) === 1,
+                everSucceeded: lastSuccessAt > 0,
+                lastSuccessAt: lastSuccessAt || null,
+                isTodaySuccess,
                 rewardSummary: r.reward_summary ? String(r.reward_summary) : null,
                 message: String(r.message || ''),
                 rawDetail,
                 createdAt,
-                isToday: createdAt > 0 && beijingDateParts(createdAt).dayKey === todayKey,
+                isToday,
             };
         }
         return result;

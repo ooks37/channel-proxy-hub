@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import cron from 'node-cron';
 import { CHANNEL_IDS } from '../../types/channel.js';
 import { redactProxyUrl } from '../egress/proxy-agent-factory.js';
+import { classifyActivity, getPrimaryCheckinActivity, isWithinScheduleWindow } from './activity-catalog.js';
 const TRAE_IAT_REFRESH_AGE_MS = 15 * 86400_000; // 15 days
 const TRAE_EXPIRY_LEAD_MS = 24 * 3600_000; // 24 hours
 const STANDARD_EXPIRY_LEAD_MS = 30 * 60_000; // 30 minutes
@@ -48,7 +49,14 @@ function isRetryableScheduledFailure(msg) {
     return /\b5\d\d\b|\b429\b|HTTP 5\d\d|请稍后重试|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up|fetch failed|network|aborted|繁忙|稍后/i.test(s);
 }
 function getDailySuiteActivities(pod) {
-    const acts = (pod?.meta?.activities || []).filter((a) => a.category === 'claim' || a.category === 'growth');
+    const cid = pod?.meta?.id || '';
+    const acts = (pod?.meta?.activities || []).filter((a) => {
+        const c = classifyActivity(cid, a);
+        if (c.includedInPrimaryCheckin) return false;
+        if (c.scheduleKind === 'scheduled_recurring') return c.frequency !== 'weekly';
+        if (c.scheduleKind === 'one_time') return true;
+        return a.category === 'claim' || a.category === 'growth';
+    });
     return [...acts].sort((a, b) => {
         const ia = DAILY_SUITE_ORDER.indexOf(a.id);
         const ib = DAILY_SUITE_ORDER.indexOf(b.id);
@@ -368,7 +376,7 @@ export class ChannelScheduler {
         timer.unref?.();
         this.retryTimers.set(retryKey, timer);
     }
-    scheduleActivityCron(key, expr, channelId, activityId) {
+    scheduleActivityCron(key, expr, channelId, activityId, windowMeta = null) {
         const prev = this.jobs.get(key);
         if (prev) {
             prev.stop();
@@ -376,12 +384,18 @@ export class ChannelScheduler {
         }
         const task = cron.schedule(expr, () => {
             void (async () => {
+                if (windowMeta && !isWithinScheduleWindow(windowMeta, Date.now())) {
+                    return;
+                }
                 if (!isTestEnv()) {
                     const jitterMs = crypto.randomInt(3_000, 90_000);
                     await sleep(jitterMs);
                 }
                 if (this.stopped || this.jobs.get(key) !== task)
                     return;
+                if (windowMeta && !isWithinScheduleWindow(windowMeta, Date.now())) {
+                    return;
+                }
                 await this.runBatchActivity(channelId, activityId, undefined, { isScheduled: true, retryRound: 0 });
             })();
         }, { timezone: 'Asia/Shanghai' });
@@ -415,7 +429,7 @@ export class ChannelScheduler {
             defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
         });
         if (cfg.autoCheckinEnabled && cron.validate(cfg.checkinCron)) {
-            const checkinActivity = pod.meta.activities.find((a) => a.category === 'checkin');
+            const checkinActivity = getPrimaryCheckinActivity(pod);
             if (checkinActivity) {
                 this.scheduleActivityCron(`${channelId}:checkin`, cfg.checkinCron, channelId, checkinActivity.id);
             }
@@ -426,13 +440,13 @@ export class ChannelScheduler {
                 this.scheduleDailySuiteCron(`${channelId}:claim-suite`, cfg.claimCron, channelId);
             }
         }
-        // Expanded custom scheduled activities (unique key per index so same activityId can have multiple crons)
+        // Expanded custom scheduled activities (unique key per index, supports optional windowStart/windowEnd)
         (cfg.extraSchedules || []).forEach((extra, idx) => {
             if (!extra?.enabled || !extra.activityId || !cron.validate(extra.cron))
                 return;
             if (!pod.meta.activities.some((a) => a.id === extra.activityId))
                 return;
-            this.scheduleActivityCron(`${channelId}:extra:${idx}:${extra.activityId}`, extra.cron, channelId, extra.activityId);
+            this.scheduleActivityCron(`${channelId}:extra:${idx}:${extra.activityId}`, extra.cron, channelId, extra.activityId, extra);
         });
     }
     async runDailySuite(channelId, opts) {
@@ -577,23 +591,34 @@ export class ChannelScheduler {
             const filterIds = Array.isArray(opts?.onlyAccountIds) && opts.onlyAccountIds.length > 0
                 ? new Set(opts.onlyAccountIds)
                 : null;
-            const latestByAcc = opts?.isScheduled && this.statsRepo.getLatestActivitiesByChannel
+            const actMeta = classifyActivity(channelId, actSpec || { id: activityId });
+            const needHistoryFilter = Boolean(opts?.isScheduled || opts?.onlyPending);
+            const latestByAcc = needHistoryFilter && this.statsRepo.getLatestActivitiesByChannel
                 ? this.statsRepo.getLatestActivitiesByChannel(channelId)
                 : {};
             let accounts = this.accountRepo.listByChannel(channelId).filter((a) => a.enabled);
             if (filterIds) {
                 accounts = accounts.filter((a) => filterIds.has(a.id));
             }
-            if (opts?.isScheduled) {
+            if (needHistoryFilter) {
                 accounts = accounts.filter((a) => {
                     const last = latestByAcc?.[a.id]?.[activityId];
                     if (!last)
                         return true;
-                    // On delayed retries, skip accounts that already succeeded today
-                    if ((opts.retryRound ?? 0) > 0 && last.isToday && last.success)
+                    // One-time activities: once permanently succeeded, always skip on scheduled or onlyPending runs
+                    if (actMeta.scheduleKind === 'one_time' || ONE_TIME_ACTIVITY_IDS.has(activityId)) {
+                        if (last.everSucceeded || (last.success && last.alreadyCompleted)) {
+                            return false;
+                        }
+                    }
+                    // Manual onlyPending or delayed retries or scheduled daily check-in: skip accounts already succeeded today
+                    if (opts?.onlyPending && (last.isTodaySuccess || (last.isToday && last.success))) {
                         return false;
-                    // On recurring daily suite runs, skip permanently-claimed one-time newbie gifts
-                    if (opts.isSuiteStep && ONE_TIME_ACTIVITY_IDS.has(activityId) && last.success && last.alreadyCompleted) {
+                    }
+                    if (opts?.isScheduled && actMeta.scheduleKind === 'daily_checkin' && (last.isTodaySuccess || (last.isToday && last.success))) {
+                        return false;
+                    }
+                    if (opts?.isScheduled && (opts.retryRound ?? 0) > 0 && (last.isTodaySuccess || (last.isToday && last.success))) {
                         return false;
                     }
                     return true;

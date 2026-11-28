@@ -279,6 +279,9 @@ export class RemoteBrowserSession {
     lastFrame = null;
     frameListeners = new Set();
     closeListeners = new Set();
+    diagnosticListeners = new Set();
+    googleDiagnostic = null;
+    allowGoogleOAuth = false;
     callbackFired = false;
     closed = false;
     ttlTimer = null;
@@ -296,6 +299,7 @@ export class RemoteBrowserSession {
         this.opts = opts;
         this.loginId = opts.loginId;
         this.channelId = opts.channelId;
+        this.allowGoogleOAuth = Boolean(opts.allowGoogleOAuth) || opts.proxy?.protocol === 'https';
         this.exitLabel = opts.proxy
             ? `[${opts.proxy.protocol}] ${opts.proxy.label}${opts.proxy.exitIp ? ` (${opts.proxy.exitIp})` : ''}`
             : '服务器直连 (Direct)';
@@ -315,7 +319,46 @@ export class RemoteBrowserSession {
             title: this.currentTitle,
             exitLabel: this.exitLabel,
             hasFrame: Boolean(this.lastFrame),
+            allowGoogleOAuth: this.bridge ? this.bridge.getAllowGoogleOAuth() : this.allowGoogleOAuth,
+            googleDiagnostic: this.googleDiagnostic,
         };
+    }
+    onDiagnostic(listener) {
+        this.diagnosticListeners.add(listener);
+        if (this.googleDiagnostic) {
+            try {
+                listener(this.googleDiagnostic);
+            }
+            catch {
+                // ignore
+            }
+        }
+        return () => this.diagnosticListeners.delete(listener);
+    }
+    emitDiagnostic(diag) {
+        this.googleDiagnostic = diag;
+        for (const fn of this.diagnosticListeners) {
+            try {
+                fn(diag);
+            }
+            catch {
+                // ignore
+            }
+        }
+    }
+    setAllowGoogleOAuth(allow) {
+        const next = Boolean(allow);
+        this.allowGoogleOAuth = next;
+        this.bridge?.setAllowGoogleOAuth?.(next);
+        if (next && this.googleDiagnostic?.type === 'blocked_local') {
+            this.emitDiagnostic({
+                type: 'info',
+                host: 'accounts.google.com',
+                message: '已放行 Google OAuth 域名，正在刷新/重试页面。如仍受 Google 安全策略拦截，请点「外部链接兜底」使用本地浏览器完成授权。',
+                ts: Date.now(),
+            });
+        }
+        return this.getSnapshot();
     }
     onFrame(listener) {
         this.frameListeners.add(listener);
@@ -455,8 +498,12 @@ export class RemoteBrowserSession {
             // 1. Start Fail-Closed local proxy bridge bound to the exact same ProxyRecord
             if (this.opts.proxy) {
                 this.bridge = await startBrowserProxyBridge(this.opts.proxy, {
-                    allowGoogleOAuth: Boolean(this.opts.allowGoogleOAuth),
+                    allowGoogleOAuth: Boolean(this.allowGoogleOAuth),
+                    onGoogleEvent: (ev) => {
+                        this.emitDiagnostic(ev);
+                    },
                 });
+                this.allowGoogleOAuth = this.bridge.getAllowGoogleOAuth();
                 assertNotClosed();
             }
             // 2. Fresh isolated temporary profile dir (zero cross-account cookie/fingerprint contamination)
@@ -634,6 +681,7 @@ export class RemoteBrowserSession {
         await client.send('Page.enable');
         await client.send('Network.enable');
         await client.send('Runtime.enable');
+        await client.send('Page.bringToFront').catch(() => { });
         await client
             .send('Emulation.setDeviceMetricsOverride', {
             width: VIEWPORT_WIDTH,
@@ -653,6 +701,14 @@ export class RemoteBrowserSession {
             const u = String(p?.frame?.url || '');
             if (u && !p?.frame?.parentId) {
                 this.currentUrl = u;
+                if (/accounts\.google\.com\/.*(rejected|denied|signin\/v2\/deniedsigninrejected)/i.test(u)) {
+                    this.emitDiagnostic({
+                        type: 'google_rejected',
+                        host: 'accounts.google.com',
+                        message: 'Google 主动拒绝了云端受控浏览器登录（「此浏览器或应用可能不安全」）。这是 Google 官方安全策略，请点击右上角「外部链接兜底 → 外部打开」在您本机正常浏览器完成 Google 授权并回传回调链接。',
+                        ts: Date.now(),
+                    });
+                }
             }
             if (u)
                 this.checkCallbackUrl(u);
@@ -1079,6 +1135,7 @@ export class RemoteBrowserSession {
         }
         this.frameListeners.clear();
         this.closeListeners.clear();
+        this.diagnosticListeners.clear();
     }
 }
 export class RemoteBrowserManager {

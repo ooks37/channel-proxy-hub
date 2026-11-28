@@ -1,3 +1,4 @@
+import { enrichChannelActivities } from '../core/scheduler/activity-catalog.js';
 import { createWorkBuddyCnChannel } from './workbuddy-cn/index.js';
 import { createWorkBuddyIntlChannel } from './workbuddy-intl/index.js';
 import { createZCodeCnChannel } from './zcode-cn/index.js';
@@ -13,7 +14,7 @@ import { createQoderIntlChannel } from './qoder-intl/index.js';
 import { createCodeArtsChannel } from './codearts/index.js';
 import { createCustomApiChannel } from './custom-api/index.js';
 export function createChannelRegistry(transport) {
-    return {
+    const raw = {
         'workbuddy-cn': createWorkBuddyCnChannel(transport),
         'workbuddy-intl': createWorkBuddyIntlChannel(transport),
         'zcode-cn': createZCodeCnChannel(transport),
@@ -29,5 +30,9 @@ export function createChannelRegistry(transport) {
         codearts: createCodeArtsChannel(transport),
         'custom-api': createCustomApiChannel(transport),
     };
+    for (const pod of Object.values(raw)) {
+        enrichChannelActivities(pod);
+    }
+    return raw;
 }
 //# sourceMappingURL=registry.js.map

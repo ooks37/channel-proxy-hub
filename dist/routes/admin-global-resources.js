@@ -1,3 +1,4 @@
+import { buildGlobalActivityCatalog, getPrimaryCheckinActivity } from '../core/scheduler/activity-catalog.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -818,6 +819,19 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             results,
         };
     });
+    app.get('/api/global/activities/catalog', async (req) => {
+        const q = req.query || {};
+        const filterChannelId = q.channelId ? String(q.channelId).trim() : null;
+        const filterKind = q.kind ? String(q.kind).trim() : null;
+        return buildGlobalActivityCatalog({
+            registry: deps.registry,
+            accountRepo: deps.accountRepo,
+            configRepo: deps.configRepo,
+            statsRepo: deps.statsRepo,
+            filterChannelId,
+            filterKind,
+        });
+    });
     app.post('/api/global/run-checkins', async (req) => {
         const body = req.body || {};
         const filterCids = Array.isArray(body.channelIds) && body.channelIds.length > 0
@@ -833,7 +847,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             if (filterCids && !filterCids.has(cid))
                 continue;
             const pod = deps.registry[cid];
-            const checkinAct = pod?.meta?.activities?.find((a) => a.category === 'checkin');
+            const checkinAct = getPrimaryCheckinActivity(pod);
             if (!checkinAct)
                 continue;
             const enabledAccounts = deps.accountRepo.listByChannel(cid).filter((a) => a.enabled);
@@ -845,7 +859,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     if (!onlyPending)
                         return true;
                     const last = latestByAcc[a.id]?.[checkinAct.id];
-                    if (last && last.isToday && last.success) {
+                    if (last && (last.isTodaySuccess || (last.isToday && last.success))) {
                         skippedAlreadyDone++;
                         return false;
                     }

@@ -38,6 +38,7 @@ import { createChannelRegistry } from './channels/registry.js';
 import { registerAdminChannelRoutes } from './routes/admin-channels.js';
 import { registerAdminGlobalRouterRoutes } from './routes/admin-global-router.js';
 import { registerAdminGlobalResourceRoutes } from './routes/admin-global-resources.js';
+import { registerAdminAiAssistantRoutes } from './routes/admin-ai-assistant.js';
 import { registerProxyGatewayRoutes } from './routes/proxy-gateway.js';
 import { registerMetricsRoutes } from './routes/metrics.js';
 import { WebhookNotifier } from './core/alerts/webhook-notifier.js';
@@ -335,6 +336,17 @@ export async function buildApp(options = {}) {
         transport,
         configRepo,
         responseCache,
+    });
+    registerAdminAiAssistantRoutes(app, {
+        registry,
+        accountRepo,
+        modelRepo,
+        routerRepo,
+        configRepo,
+        statsRepo,
+        scheduler,
+        cooldownRepo,
+        proxyRepo,
     });
     registerMetricsRoutes(app, {
         dbPath,

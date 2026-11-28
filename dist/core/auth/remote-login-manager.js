@@ -421,10 +421,13 @@ export class RemoteLoginManager {
     publicSession(s) {
         const { _internal: _ignored, ...pub } = s;
         const browser = this.browserManager.get(s.loginId);
+        const snap = browser && !browser.isClosed ? browser.getSnapshot() : null;
         return {
             ...pub,
-            cloudBrowserActive: Boolean(browser && !browser.isClosed),
+            cloudBrowserActive: Boolean(snap),
             cloudBrowserAvailable: this.browserManager.isAvailable(),
+            allowGoogleOAuth: snap ? Boolean(snap.allowGoogleOAuth) : Boolean(pub.allowGoogleOAuth),
+            googleDiagnostic: snap ? snap.googleDiagnostic : null,
         };
     }
     getStatus(loginId) {
@@ -453,7 +456,7 @@ export class RemoteLoginManager {
         void this.browserManager.close(loginId, '用户已取消登录');
         return true;
     }
-    async openCloudBrowser(channelId, loginId) {
+    async openCloudBrowser(channelId, loginId, opts = {}) {
         const session = this.sessions.get(loginId);
         if (!session || session.channelId !== channelId) {
             throw new Error('找不到对应的远程登录会话（可能已过期或取消）');
@@ -547,17 +550,25 @@ export class RemoteLoginManager {
                 });
             };
         }
+        const wantGoogleOAuth = Boolean(
+            opts?.allowGoogleOAuth ||
+            session.allowGoogleOAuth ||
+            session._internal?.allowGoogleOAuth ||
+            (channelId === 'autoclaw-intl' && session._internal?.oauthVendor === 'google') ||
+            (proxy && proxy.protocol === 'https')
+        );
         const browser = await this.browserManager.launch({
             loginId,
             channelId,
             url: session.authUrl,
             proxy,
             region,
-            allowGoogleOAuth: channelId === 'autoclaw-intl' && session._internal?.oauthVendor === 'google',
+            allowGoogleOAuth: wantGoogleOAuth,
             callbackMatcher,
             onCallbackUrl,
         });
         session.cloudBrowserActive = true;
+        session.allowGoogleOAuth = browser.getSnapshot().allowGoogleOAuth;
         const acGoogleTip = channelId === 'autoclaw-intl' && (!proxy || proxy.protocol !== 'https')
             ? '（如需使用 Google 登录，国内机房明文 SOCKS5/直连无法访问 accounts.google.com，请改点右上角「外部链接兜底 → 外部打开」在本地浏览器授权后，把跳转到的 localhost 回调网址复制粘贴提交即可）'
             : '';
@@ -570,11 +581,32 @@ export class RemoteLoginManager {
         });
         return browser;
     }
+    setCloudBrowserGoogleOAuth(channelId, loginId, allow) {
+        const session = this.sessions.get(loginId);
+        if (!session || session.channelId !== channelId) {
+            throw new Error('登录任务不存在或已过期');
+        }
+        session.allowGoogleOAuth = Boolean(allow);
+        if (session._internal) {
+            session._internal.allowGoogleOAuth = Boolean(allow);
+        }
+        const browser = this.browserManager.get(loginId);
+        if (!browser) {
+            return { session: this.publicSession(session), browser: null };
+        }
+        const snapshot = browser.setAllowGoogleOAuth(Boolean(allow));
+        session.allowGoogleOAuth = snapshot.allowGoogleOAuth;
+        return { session: this.publicSession(session), browser: snapshot };
+    }
     async maybeLaunchCloudBrowser(input, session) {
+        if (input?.allowGoogleOAuth) {
+            session.allowGoogleOAuth = true;
+            if (session._internal) session._internal.allowGoogleOAuth = true;
+        }
         if (!input.useCloudBrowser || !session.authUrl || !this.browserManager.isAvailable())
             return;
         try {
-            await this.openCloudBrowser(session.channelId, session.loginId);
+            await this.openCloudBrowser(session.channelId, session.loginId, { allowGoogleOAuth: Boolean(input.allowGoogleOAuth) });
         }
         catch (err) {
             session.cloudBrowserActive = false;

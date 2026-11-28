@@ -1,3 +1,4 @@
+import { classifyActivity, isValidWindowBoundaryInput } from '../core/scheduler/activity-catalog.js';
 import crypto from 'node:crypto';
 import cron from 'node-cron';
 import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
@@ -385,7 +386,7 @@ export function registerAdminChannelRoutes(app, deps) {
                     supportsModelSync: Boolean(pod.syncModels),
                     supportsAutoRefresh: Boolean(pod.refreshCredentials),
                     renewableAccountCount: accounts.filter((a) => evaluateAccountRenewal(a).renewable).length,
-                    hasCheckinActivity: Boolean(pod.meta.activities?.some((a) => a.category === 'checkin')),
+                    hasCheckinActivity: Boolean(pod.meta.activities?.some((a) => classifyActivity(cid, a).scheduleKind === 'daily_checkin')),
                     todayCheckinOk: todayActs[cid]?.checkinOk ?? 0,
                     todayCheckinFail: todayActs[cid]?.checkinFail ?? 0,
                     activeCooldownCount: accounts.reduce((sum, a) => {
@@ -441,10 +442,21 @@ export function registerAdminChannelRoutes(app, deps) {
                 if (!cron.validate(c)) {
                     return reply.code(400).send({ error: `无效的扩展任务 Cron 表达式 (${item.activityId}): ${c}` });
                 }
+                const windowStart = typeof item.windowStart === 'string' ? item.windowStart.trim() : '';
+                const windowEnd = typeof item.windowEnd === 'string' ? item.windowEnd.trim() : '';
+                if (!isValidWindowBoundaryInput(windowStart)) {
+                    return reply.code(400).send({ error: `无效的生效开始时间 (${item.activityId}): ${windowStart}（格式 YYYY-MM-DD 或 YYYY-MM-DD HH:mm）` });
+                }
+                if (!isValidWindowBoundaryInput(windowEnd)) {
+                    return reply.code(400).send({ error: `无效的生效结束时间 (${item.activityId}): ${windowEnd}（格式 YYYY-MM-DD 或 YYYY-MM-DD HH:mm）` });
+                }
                 extraSchedules.push({
                     activityId: item.activityId.trim(),
                     cron: c,
                     enabled: item.enabled !== false,
+                    ...(typeof item.label === 'string' && item.label.trim() ? { label: item.label.trim().slice(0, 60) } : {}),
+                    ...(windowStart ? { windowStart } : {}),
+                    ...(windowEnd ? { windowEnd } : {}),
                 });
             }
         }
@@ -1666,6 +1678,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 proxyId: body.proxyId ? String(body.proxyId) : null,
                 accountName: body.accountName ? String(body.accountName) : undefined,
                 useCloudBrowser: Boolean(body.useCloudBrowser),
+                allowGoogleOAuth: Boolean(body.allowGoogleOAuth),
                 oauthVendor: body.oauthVendor === 'google' ? 'google' : body.oauthVendor === 'zai' ? 'zai' : undefined,
                 captchaVerifyParam: body.captchaVerifyParam ? String(body.captchaVerifyParam) : undefined,
                 deviceId: body.deviceId ? String(body.deviceId) : undefined,
@@ -1825,8 +1838,11 @@ export function registerAdminChannelRoutes(app, deps) {
         if (!channelId)
             return;
         const loginId = String(req.params.loginId);
+        const body = req.body || {};
         try {
-            const browser = await deps.loginManager.openCloudBrowser(channelId, loginId);
+            const browser = await deps.loginManager.openCloudBrowser(channelId, loginId, {
+                allowGoogleOAuth: Boolean(body.allowGoogleOAuth),
+            });
             return {
                 ok: true,
                 session: deps.loginManager.getStatus(loginId),
@@ -1835,6 +1851,25 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         catch (err) {
             return reply.code(400).send({ error: err?.message || '启动云端隔离浏览器失败' });
+        }
+    });
+    app.post('/api/channels/:channelId/login/:loginId/browser/google-oauth', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const loginId = String(req.params.loginId);
+        const body = req.body || {};
+        try {
+            const allow = body.allow !== false;
+            const res = deps.loginManager.setCloudBrowserGoogleOAuth(channelId, loginId, allow);
+            if (allow && body.reload) {
+                const browser = deps.loginManager.browserManager.get(loginId);
+                await browser?.dispatchInput?.({ type: 'reload' })?.catch?.(() => {});
+            }
+            return { ok: true, ...res };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '切换 Google OAuth 放行状态失败' });
         }
     });
     app.get('/api/channels/:channelId/login/:loginId/browser/stream', async (req, reply) => {
@@ -1906,6 +1941,7 @@ export function registerAdminChannelRoutes(app, deps) {
         };
         let unsubFrame = null;
         let unsubClose = null;
+        let unsubDiag = null;
         let statusTimer = null;
         let keepaliveTimer = null;
         const cleanup = () => {
@@ -1920,6 +1956,10 @@ export function registerAdminChannelRoutes(app, deps) {
             if (unsubClose) {
                 unsubClose();
                 unsubClose = null;
+            }
+            if (unsubDiag) {
+                unsubDiag();
+                unsubDiag = null;
             }
             if (statusTimer) {
                 clearInterval(statusTimer);
@@ -1941,6 +1981,11 @@ export function registerAdminChannelRoutes(app, deps) {
         reply.raw.once('close', cleanup);
         sendEvent('status', status);
         const hadFrame = Boolean(browser.getLatestFrame());
+        if (typeof browser.onDiagnostic === 'function') {
+            unsubDiag = browser.onDiagnostic((diag) => {
+                sendEvent('diagnostic', diag);
+            });
+        }
         unsubFrame = browser.onFrame((frame) => {
             sendFrame(frame);
         });
@@ -2342,11 +2387,16 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         const body = req.body || {};
         const accountId = body.accountId ? String(body.accountId) : null;
+        const accountIds = Array.isArray(body.accountIds) ? body.accountIds.map((x) => String(x || '').trim()).filter(Boolean) : undefined;
+        const onlyPending = Boolean(body.onlyPending);
         const params = body.params && typeof body.params === 'object' ? body.params : {};
         if (!accountId) {
-            const results = await deps.scheduler.runBatchActivity(channelId, activityId, params);
+            const results = await deps.scheduler.runBatchActivity(channelId, activityId, params, {
+                ...(accountIds && accountIds.length > 0 ? { onlyAccountIds: accountIds } : {}),
+                ...(onlyPending ? { onlyPending: true } : {}),
+            });
             activityPreviewCache.delete(channelId);
-            return { channelId, activityId, batch: true, results };
+            return { channelId, activityId, batch: true, onlyPending, results };
         }
         let account = deps.accountRepo.getById(channelId, accountId);
         if (!account)

@@ -46,14 +46,20 @@ const BLOCKED_BROWSER_TELEMETRY_SUFFIXES = [
 // Chromium 156+ unconditionally probes accounts.google.com at startup even on about:blank.
 // On unencrypted overseas SOCKS5 proxies from China, cleartext SNI accounts.google.com triggers immediate proxy blackhole.
 // Block GAIA/Google-auth hosts unless the login session explicitly requires Google OAuth.
-const BLOCKED_NON_GOOGLE_OAUTH_EXACT = new Set([
+export const GOOGLE_OAUTH_HOSTS = new Set([
     'accounts.google.com',
     'oauth2.googleapis.com',
     'accounts.youtube.com',
     'play.google.com',
     'apis.google.com',
     'lh3.googleusercontent.com',
+    'gds.google.com',
 ]);
+const BLOCKED_NON_GOOGLE_OAUTH_EXACT = GOOGLE_OAUTH_HOSTS;
+export function isGoogleOAuthHost(rawHost) {
+    const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    return Boolean(host && GOOGLE_OAUTH_HOSTS.has(host));
+}
 export function isBlockedBrowserTelemetryHost(rawHost, options = {}) {
     const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
     if (!host)
@@ -200,6 +206,7 @@ async function openUpstreamTunnel(proxy, targetHost, targetPort) {
  */
 export async function startBrowserProxyBridge(proxy, options = {}) {
     const filterOpts = { allowGoogleOAuth: Boolean(options?.allowGoogleOAuth) || proxy.protocol === 'https' };
+    const onGoogleEvent = typeof options?.onGoogleEvent === 'function' ? options.onGoogleEvent : null;
     const activeSockets = new Set();
     const httpAgent = buildAgentForProxyUrl(proxy.url, 'http:');
     const httpsAgent = buildAgentForProxyUrl(proxy.url, 'https:');
@@ -307,6 +314,20 @@ export async function startBrowserProxyBridge(proxy, options = {}) {
             return;
         }
         if (isBlockedBrowserTelemetryHost(host, filterOpts)) {
+            if (!filterOpts.allowGoogleOAuth && isGoogleOAuthHost(host)) {
+                try {
+                    onGoogleEvent?.({
+                        type: 'blocked_local',
+                        host,
+                        proxyProtocol: proxy.protocol,
+                        message: `当前会话默认拦截了 ${host}（防止国内明文 SOCKS5 启动探针断流）。如需使用 Google 登录，请点击上方「放行 Google 登录」按钮，或改用外部本地浏览器完成授权。`,
+                        ts: Date.now(),
+                    });
+                }
+                catch {
+                    // ignore
+                }
+            }
             clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
             clientSocket.destroy();
             return;
@@ -347,6 +368,22 @@ export async function startBrowserProxyBridge(proxy, options = {}) {
         })
             .catch((err) => {
             console.warn(`[browser-proxy-bridge] CONNECT ${host}:${port} via ${proxy.host}:${proxy.port} failed: ${err?.message || err}`);
+            if (isGoogleOAuthHost(host)) {
+                try {
+                    onGoogleEvent?.({
+                        type: 'upstream_failed',
+                        host,
+                        proxyProtocol: proxy.protocol,
+                        message: proxy.protocol !== 'https'
+                            ? `通过明文 ${proxy.protocol.toUpperCase()} 代理连接 ${host} 失败（${err?.message || '连接重置'}）。国内机房明文 SOCKS5/HTTP 代理常在 Google SNI 握手时被阻断，建议切换为加密 https:// 代理，或点击「外部链接兜底」在本地浏览器完成 Google 授权。`
+                            : `通过代理连接 ${host} 失败：${err?.message || '连接异常'}，请检查代理节点状态或改用外部本地浏览器授权。`,
+                        ts: Date.now(),
+                    });
+                }
+                catch {
+                    // ignore
+                }
+            }
             if (!clientSocket.destroyed) {
                 try {
                     clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
@@ -370,6 +407,10 @@ export async function startBrowserProxyBridge(proxy, options = {}) {
     return {
         port,
         proxyUrl: `http://127.0.0.1:${port}`,
+        getAllowGoogleOAuth: () => filterOpts.allowGoogleOAuth,
+        setAllowGoogleOAuth: (allow) => {
+            filterOpts.allowGoogleOAuth = Boolean(allow);
+        },
         close: async () => {
             for (const s of activeSockets) {
                 try {
