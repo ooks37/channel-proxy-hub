@@ -2682,6 +2682,56 @@ test('Activity taxonomy, 亿 token formatting, AI assistant tools & Google OAuth
     const mainJs = fs.readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web/assets/index-BFEKiyvp.js'), 'utf8');
     assert.ok(proJs.includes('create_ActivitiesTabPro'), 'ActivitiesTabPro must be exported');
     assert.ok(proJs.includes('create_AiAssistantView'), 'AiAssistantView must be exported');
+    // 3b. Render AiAssistantView with usage + toolTrace + pendingActions (regression for missing fmtTok ReferenceError)
+    {
+        const { create_AiAssistantView } = await import(`../dist/web/assets/cph-pro-views.js?t=${Date.now()}`);
+        let mountedFn = null;
+        const prevRt = globalThis.__CPH_RUNTIME__;
+        globalThis.__CPH_RUNTIME__ = {
+            vue: {
+                defineComponent: (x) => x,
+                ref: (v) => ({ value: v }),
+                computed: (g) => ({ get value() { return g(); } }),
+                onMounted: (cb) => { mountedFn = cb; },
+                nextTick: (cb) => cb(),
+                createVNode: (tag, props, children) => ({ tag, props, children }),
+            },
+            apiFetch: async (url) => {
+                if (url === '/api/assistant/models') return { models: [{ key: 'workbuddy-cn::deepseek-v4.1-flash', model: 'deepseek-v4.1-flash', channelId: 'workbuddy-cn', label: 'DeepSeek' }] };
+                if (url === '/api/global/activities/catalog') return { summary: { dailyCheckin: { pendingAccountRuns: 1, doneAccountRuns: 2 }, oneTime: { unclaimedAccountRuns: 1, claimedAccountRuns: 0 }, scheduledRecurring: { totalActs: 1, activeSchedules: 1 } }, channels: [] };
+                if (url === '/api/assistant/chat') return {
+                    ok: true, model: 'deepseek-v4.1-flash', reply: '巡检完成',
+                    toolTrace: [{ name: 'list_all_activities', arguments: {}, durationMs: 8, ok: true, result: { ok: true } }],
+                    pendingActions: [{ actionId: 'act_1', type: 'run_activity', channelId: 'workbuddy-cn', channelName: 'WorkBuddy', activityId: 'checkin', activityName: '签到', scheduleKind: 'daily_checkin', frequencyLabel: '每日', onlyPending: true, pendingCount: 1, enabledAccountCount: 2, reason: '补签' }],
+                    usage: { prompt_tokens: 10000, completion_tokens: 1147, total_tokens: 11147 },
+                };
+                return { ok: true };
+            },
+            Icon: 'Icon',
+            formatTokens: (n) => `${(Number(n) / 1e8).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')} 亿`,
+        };
+        try {
+            const comp = create_AiAssistantView();
+            const renderFn = comp.setup({}, { emit: () => {} });
+            await mountedFn();
+            await new Promise((r) => setTimeout(r, 15));
+            const tree1 = renderFn();
+            const findBtn = (v, pred) => {
+                if (!v) return null;
+                if (Array.isArray(v)) { for (const c of v) { const r = findBtn(c, pred); if (r) return r; } return null; }
+                if (typeof v === 'object') { if (v.tag === 'button' && pred(v)) return v; return findBtn(v.children, pred); }
+                return null;
+            };
+            const chip = findBtn(tree1, (b) => b.props?.class === 'cph-ai-prompt-chip');
+            assert.ok(chip, 'Quick prompt chip must render');
+            await chip.props.onClick();
+            const tree2 = renderFn();
+            assert.ok(JSON.stringify(tree2).includes('本轮消耗'), 'Usage footer must render via fmtTok without ReferenceError');
+            assert.ok(JSON.stringify(tree2).includes('巡检完成'), 'Assistant reply bubble must render');
+        } finally {
+            globalThis.__CPH_RUNTIME__ = prevRt;
+        }
+    }
     assert.ok(proJs.includes("+ ' 亿'"), 'cph-pro-views must format tokens in 亿');
     assert.ok(mainJs.includes('_cphFmtTok') && mainJs.includes('+" 亿"'), 'main bundle must format tokens in 亿');
 

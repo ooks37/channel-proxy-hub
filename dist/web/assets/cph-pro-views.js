@@ -6006,6 +6006,7 @@ export function create_AiAssistantView() {
   const { defineComponent, ref, computed, onMounted, nextTick, createVNode: h } = R.vue;
   const api = R.apiFetch;
   const Icon = R.Icon;
+  const fmtTok = R.formatTokens || ((n) => String(Number(n || 0)));
 
   const QUICK_PROMPTS = [
     '帮我查一下全站所有未领取的一次性活动，列出待领账号并准备领取方案',
@@ -6096,7 +6097,7 @@ export function create_AiAssistantView() {
         sending.value = true;
         try {
           const historyPayload = messages.value
-            .filter((m) => m.id !== 'welcome')
+            .filter((m) => m.id !== 'welcome' && !m.isError)
             .map((m) => ({ role: m.role, content: m.content }));
           const res = await api('/api/assistant/chat', {
             method: 'POST',
@@ -6199,7 +6200,7 @@ export function create_AiAssistantView() {
                     disabled: loadingModels.value || models.value.length === 0,
                     onChange: (ev) => onModelChange(ev.target.value),
                   }, models.value.length
-                    ? models.value.map((m) => h('option', { key: m.key, value: m.key }, m.label))
+                    ? models.value.map((m) => h('option', { key: m.key, value: m.key, selected: m.key === (selectedModelObj.value?.key || '') }, m.label))
                     : [h('option', { value: '' }, loadingModels.value ? '加载模型中...' : '暂无可用模型')]),
                   h('label', { class: 'row', style: { gap: '5px', cursor: 'pointer', 'font-size': '12px', padding: '4px 9px', border: '1px solid var(--border)', 'border-radius': '8px', background: allowAutoExecute.value ? '#fef3c7' : 'var(--surface)' }, title: '开启后 AI 可不经确认直接执行领取；关闭时先展示确认卡片由您点击执行' }, [
                     h('input', { type: 'checkbox', checked: allowAutoExecute.value, onChange: (ev) => { allowAutoExecute.value = Boolean(ev.target.checked); } }),
@@ -6216,7 +6217,7 @@ export function create_AiAssistantView() {
             h('div', { class: 'cph-ai-layout' }, [
               // Main chat panel
               h('section', { class: 'panel cph-ai-chat-panel' }, [
-                h('div', { ref: messagesEl, class: 'cph-ai-messages' }, messages.value.map((msg) =>
+                h('div', { ref: messagesEl, class: 'cph-ai-messages' }, [...messages.value.map((msg) =>
                   h('div', { key: msg.id, class: `cph-ai-msg ${msg.role}` }, [
                     msg.role === 'assistant' && msg.toolTrace && msg.toolTrace.length > 0 ? h('div', { class: 'cph-ai-trace' }, msg.toolTrace.map((t, idx) => {
                       const tk = `${msg.id}:${idx}`;
@@ -6256,7 +6257,7 @@ export function create_AiAssistantView() {
                     ),
                     msg.usage && msg.usage.total_tokens > 0 ? h('div', { class: 'text-muted mono', style: { 'font-size': '10.5px' } }, `模型 ${msg.model || ''} · 本轮消耗 ${fmtTok(msg.usage.total_tokens)} (${Number(msg.usage.total_tokens).toLocaleString()} tok)`) : null,
                   ])
-                )),
+                ), ...(sending.value ? [h('div', { key: 'pending', class: 'cph-ai-msg assistant' }, [h('div', { class: 'cph-ai-bubble text-muted' }, '正在调用模型与内部工具巡检，请稍候...')]) ] : [])]),
                 h('div', { class: 'cph-ai-composer' }, [
                   h('div', { class: 'cph-ai-prompts' }, QUICK_PROMPTS.map((q, idx) =>
                     h('button', { key: idx, type: 'button', class: 'cph-ai-prompt-chip', disabled: sending.value, onClick: () => sendMessage(q) }, q)

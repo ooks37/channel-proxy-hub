@@ -194,6 +194,9 @@ export function listAssistantModels(deps) {
         for (const m of deps.modelRepo.listByChannel(cid)) {
             if (!m.enabled)
                 continue;
+            const caps = m.capabilities || {};
+            if (caps.chat === false || ((caps.image || caps.imageGeneration || caps.imageEditing) && !caps.chat))
+                continue;
             const key = `${cid}::${m.modelId}`;
             if (seenKeys.has(key))
                 continue;
@@ -551,7 +554,7 @@ export function registerAdminAiAssistantRoutes(app, deps) {
                 protocol: 'openai',
                 stream: false,
                 temperature: 0.2,
-                max_tokens: 2048,
+                max_tokens: 4096,
                 messages,
                 ...(includeTools ? { tools: ASSISTANT_TOOLS, tool_choice: 'auto' } : {}),
             };
@@ -595,7 +598,11 @@ export function registerAdminAiAssistantRoutes(app, deps) {
 
             const choice = resp.data?.choices?.[0];
             const msg = choice?.message || {};
-            const contentText = typeof msg.content === 'string' ? msg.content : '';
+            const contentText = typeof msg.content === 'string'
+                ? msg.content
+                : Array.isArray(msg.content)
+                    ? msg.content.map((p) => (typeof p === 'string' ? p : (typeof p?.text === 'string' ? p.text : ''))).join('')
+                    : '';
             const nativeCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
 
             if (nativeCalls.length > 0) {
@@ -675,6 +682,22 @@ export function registerAdminAiAssistantRoutes(app, deps) {
             break;
         }
 
+        if (!finalReply && toolTrace.length > 0) {
+            const summaryResp = await invokeModel(convo, false);
+            if (summaryResp.statusCode < 400) {
+                const su = summaryResp.data?.usage || {};
+                totalUsage.prompt_tokens += Number(su.prompt_tokens ?? su.input_tokens ?? 0);
+                totalUsage.completion_tokens += Number(su.completion_tokens ?? su.output_tokens ?? 0);
+                totalUsage.total_tokens = totalUsage.prompt_tokens + totalUsage.completion_tokens;
+                const sMsg = summaryResp.data?.choices?.[0]?.message || {};
+                const sText = typeof sMsg.content === 'string'
+                    ? sMsg.content
+                    : Array.isArray(sMsg.content)
+                        ? sMsg.content.map((p) => (typeof p === 'string' ? p : (typeof p?.text === 'string' ? p.text : ''))).join('')
+                        : '';
+                finalReply = stripFallbackToolBlocks(sText);
+            }
+        }
         if (!finalReply) {
             finalReply = '已完成多轮工具巡检，请查看上方工具调用明细与待确认操作。';
         }
