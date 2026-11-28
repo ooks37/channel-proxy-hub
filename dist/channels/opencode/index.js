@@ -65,6 +65,122 @@ export function buildOpenCodeEngineUrl(baseUrl, protocol, model = '', stream = t
     return `${root}/chat/completions`;
 }
 
+// ── Official OpenCode 1.x client identity (direct mode) ────────────────────
+// Constants captured from the official opencode 1.19.3 release by opencode2api
+// (internal/httpx/client.go): the AI-SDK User-Agent per wire protocol, the Bun
+// runtime version, and the canonical session/msg-id encodings the Zen free-tier
+// gate fingerprints (ses_ + descending timestamp + base62).
+export const OPENCODE_V1_CLIENT_VERSION = '1.19.3';
+export const OPENCODE_V1_BUN_VERSION = '1.3.14';
+export const OPENCODE_V1_SDK_BY_PROTOCOL = {
+    'openai-chat': '4.0.23',
+    'google-gemini': '4.0.23',
+    'openai-responses': '4.0.40',
+    'anthropic-messages': '4.0.46',
+};
+const OPENCODE_BASE62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const OPENCODE_SESSION_SHAPE = /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/;
+const OPENCODE_DESCENDING_SHAPE = /^[0-9a-f]{9}f[c-f][0-9a-f]$/;
+const openCodeBootNonce = crypto.randomBytes(16);
+
+function openCodeBase62Random(length) {
+    const buf = crypto.randomBytes(length);
+    let out = '';
+    for (const b of buf) out += OPENCODE_BASE62[b % 62];
+    return out;
+}
+
+function openCodeBase62Fixed(bytes, width) {
+    let n = 0n;
+    for (const b of bytes) n = (n << 8n) | BigInt(b);
+    let out = '';
+    for (let i = 0; i < width; i++) {
+        out = OPENCODE_BASE62[Number(n % 62n)] + out;
+        n /= 62n;
+    }
+    return out;
+}
+
+function openCodeDescendingTimePart(nowMs, hash6) {
+    // Official Identifier.descending(): 48-bit ~(ts_ms<<12|counter); the free
+    // tier accepts counters 1-63, so counter 1 (low 12 hex digits ffe).
+    const windowMs = 30 * 24 * 3600 * 1000;
+    const offset = (((hash6[0] << 24) | (hash6[1] << 16) | (hash6[2] << 8) | hash6[3]) >>> 0) % windowMs;
+    const base = Math.floor(nowMs / 86400000) * 86400000 - offset;
+    const current = (BigInt(base) << 12n) | 1n;
+    return (~current & 0xFFFFFFFFFFFFn).toString(16).padStart(12, '0');
+}
+
+export function isOpenCodeOfficialSessionId(signal) {
+    return OPENCODE_SESSION_SHAPE.test(signal) && OPENCODE_DESCENDING_SHAPE.test(signal.slice(4, 16));
+}
+
+export function openCodeCanonicalSessionId(signal, scope = '') {
+    if (typeof signal === 'string' && isOpenCodeOfficialSessionId(signal)) return signal;
+    const h = crypto.createHash('sha256');
+    h.update('ses\x00');
+    h.update(openCodeBootNonce);
+    h.update('\x00');
+    h.update(scope ? `${scope}\x00${String(signal)}` : String(signal));
+    const sum = h.digest();
+    return 'ses_' + openCodeDescendingTimePart(Date.now(), sum.subarray(0, 6)) + openCodeBase62Fixed(sum.subarray(6, 16), 14);
+}
+
+let openCodeMsgClock = { last: 0, counter: 0 };
+export function openCodeAscendingMsgId(nowMs = Date.now()) {
+    if (nowMs !== openCodeMsgClock.last) {
+        openCodeMsgClock = { last: nowMs, counter: 0 };
+    }
+    openCodeMsgClock.counter += 1;
+    const value = (BigInt(nowMs) << 12n) | BigInt(openCodeMsgClock.counter);
+    const hex = value.toString(16).padStart(12, '0').slice(-12);
+    return 'msg_' + hex + openCodeBase62Random(14);
+}
+
+export function openCodeV1ModelUserAgent(protocol) {
+    const sdk = OPENCODE_V1_SDK_BY_PROTOCOL[protocol] || OPENCODE_V1_SDK_BY_PROTOCOL['openai-chat'];
+    return `opencode/${OPENCODE_V1_CLIENT_VERSION} ai-sdk/provider-utils/${sdk} runtime/bun/${OPENCODE_V1_BUN_VERSION}`;
+}
+
+function openCodeConversationSeed(body) {
+    try {
+        const parts = [];
+        const msgs = Array.isArray(body?.messages) ? body.messages : [];
+        for (const m of msgs) {
+            if (!m || typeof m !== 'object') continue;
+            const role = String(m.role || '');
+            if (role === 'system' || role === 'developer') { parts.push(m.content); continue; }
+            if (role === 'user') { parts.push(m.content); break; }
+        }
+        return parts.length > 0 ? JSON.stringify(parts) : '';
+    }
+    catch { return ''; }
+}
+
+function openCodeV1IdentityHeaders(accountId, upstreamProto, body, clientHeaders) {
+    const clientSession = String(clientHeaders?.['x-opencode-session'] || clientHeaders?.['x-opencode-session-id'] || clientHeaders?.['x-session-id'] || clientHeaders?.['x-session-affinity'] || '').trim();
+    const metaSession = typeof body?.metadata?.session_id === 'string' ? body.metadata.session_id.trim() : '';
+    const seed = clientSession || metaSession || openCodeConversationSeed(body);
+    const session = openCodeCanonicalSessionId(seed || crypto.randomUUID(), String(accountId || ''));
+    const clientProject = String(clientHeaders?.['x-opencode-project'] || '').trim();
+    const project = /^[0-9a-f]{40}$/.test(clientProject) ? clientProject : crypto.randomBytes(20).toString('hex');
+    const headers = {
+        Accept: '*/*',
+        'User-Agent': openCodeV1ModelUserAgent(upstreamProto),
+        'x-opencode-client': 'cli',
+        'x-opencode-session': session,
+        'x-opencode-session-id': session,
+        'x-opencode-request': openCodeAscendingMsgId(),
+        'x-opencode-project': project,
+    };
+    const parent = String(clientHeaders?.['x-parent-session-id'] || '').trim();
+    if (isOpenCodeOfficialSessionId(parent)) {
+        headers['x-opencode-parent-session-id'] = parent;
+        headers['x-parent-session-id'] = parent;
+    }
+    return headers;
+}
+
 export function buildOpenCodeEngineHeaders(apiKey, protocol) {
     const cleanKey = assertValidOpenCodeEngineKey(apiKey);
     const headers = {
@@ -774,6 +890,10 @@ export function createOpenCodeChannel(transport) {
             const upstreamProto = resolveOpenCodeProtocol(model, account.credentials?.upstreamProtocol);
             const url = buildOpenCodeEndpointUrl(baseUrl, upstreamProto, model, upstreamProto === 'google-gemini' ? true : Boolean(req.stream));
             const headers = buildOpenCodeHeaders(apiKey, upstreamProto, req.clientHeaders, orgId);
+            // Direct mode speaks the official OpenCode 1.x client shape to the
+            // Zen lane: AI-SDK User-Agent, canonical session/request/project
+            // headers (official client sessions pass through verbatim).
+            Object.assign(headers, openCodeV1IdentityHeaders(account.id, upstreamProto, req.body, req.clientHeaders));
 
             if (upstreamProto === 'anthropic-messages') {
                 const useNative = req.rawProtocol === 'anthropic' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);

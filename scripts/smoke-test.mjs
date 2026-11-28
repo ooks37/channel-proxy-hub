@@ -2856,10 +2856,32 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
         body: { messages: [{ role: 'user', content: 'hi' }] },
     });
     assert.equal(chatPrep.url, 'https://opencode.ai/zen/v1/chat/completions');
-    assert.equal(chatPrep.headers['User-Agent'], 'ZYAPI/2.0');
+    // Direct mode disguises as the official OpenCode 1.x CLI: AI-SDK User-Agent
+    // + canonical session/request/project headers (captured 1.19.3 constants).
+    assert.match(chatPrep.headers['User-Agent'], /^opencode\/1\.19\.3 ai-sdk\/provider-utils\/4\.0\.23 runtime\/bun\/1\.3\.14$/);
+    assert.equal(chatPrep.headers['x-opencode-client'], 'cli');
+    assert.match(chatPrep.headers['x-opencode-session'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+    assert.match(chatPrep.headers['x-opencode-session-id'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+    assert.match(chatPrep.headers['x-opencode-request'], /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+    assert.match(chatPrep.headers['x-opencode-project'], /^[0-9a-f]{40}$/);
+    assert.equal(chatPrep.headers.Accept, '*/*');
     assert.equal(chatPrep.headers.Authorization, 'Bearer oc_live_1234567890');
     assert.equal(chatPrep.headers['x-opencode-org-id'], 'org_abc123');
     assert.equal(chatPrep.body.model, 'big-pickle');
+
+    // Session stability: same conversation seed -> same canonical session id;
+    // official client sessions pass through verbatim.
+    const s1 = pod.prepareChatRequest(acc, { model: 'opencode/big-pickle', upstreamModel: 'opencode/big-pickle', stream: false, body: { messages: [{ role: 'user', content: 'hi' }] } });
+    assert.equal(s1.headers['x-opencode-session'], chatPrep.headers['x-opencode-session']);
+    const OFFICIAL_SES = 'ses_000000000ffeabcdefghijklmn';
+    const officialAcc = { id: 'acc-1', credentials: { apiKey: 'oc_live_1234567890', baseUrl: 'https://opencode.ai/zen/v1' } };
+    const passPrep = pod.prepareChatRequest(officialAcc, {
+        model: 'opencode/big-pickle', upstreamModel: 'opencode/big-pickle', stream: false,
+        body: { messages: [{ role: 'user', content: 'hi' }] },
+        clientHeaders: { 'x-opencode-session': OFFICIAL_SES },
+    });
+    assert.equal(passPrep.headers['x-opencode-session'], OFFICIAL_SES);
+    assert.equal(passPrep.headers['x-opencode-session-id'], OFFICIAL_SES);
 
     const anthPrep = pod.prepareChatRequest(acc, {
         model: 'claude-sonnet-4-6',
