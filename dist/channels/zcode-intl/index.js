@@ -1,4 +1,4 @@
-import { applyZCodeEndpointMapping, buildZCodeCodingHeaders, buildZCodeStartPlanRequest, getEffectiveZCodeAppVersion, isGlm53Model, isGlmThinkingRequiredModel, normalizeGlmReasoningEffort, ZCODE_APP_VERSION, ZCODE_REGIONS, } from '../zcode-shared/disguise.js';
+import { applyZCodeEndpointMapping, buildZCodeCodingHeaders, buildZCodeStartPlanRequest, classifyZCodeUpstreamError, getEffectiveZCodeAppVersion, getZCodeUpstreamCooldownMs, isGlm53Model, isGlmThinkingRequiredModel, normalizeGlmReasoningEffort, ZCODE_APP_VERSION, ZCODE_REGIONS, } from '../zcode-shared/disguise.js';
 import { ZCodeActivityRunner } from '../zcode-shared/claims.js';
 import { zcodeCaptchaPool } from '../zcode-shared/captcha-pool.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
@@ -25,7 +25,7 @@ export function createZCodeIntlChannel(transport) {
             badge: 'zcode.z.ai',
             description: 'ZCode / Z.AI 国际版独立专区：Start Plan / 每日领取、每周领取、阿里云验证码池、自动换取 api.z.ai coding_key、动态端点映射与双通道 1:1 伪装',
             defaultEndpoint: ZCODE_REGIONS.intl.openaiBase,
-            defaultMaxConcurrency: 3,
+            defaultMaxConcurrency: 1,
             defaultCheckinCron: '3 19 * * *',
             defaultClaimCron: '7 19 * * *',
             loginModes: [
@@ -169,27 +169,9 @@ export function createZCodeIntlChannel(transport) {
             };
         },
         classifyUpstreamError(status, body) {
-            const code = Number(body?.code ?? body?.error?.code ?? 0);
-            if (code === 3007) {
-                zcodeCaptchaPool.noteChallenge('intl');
-                return 'transient';
-            }
-            if (status === 429 || status === 402 || code === 1005 || code === 1302)
-                return 'quota_limited';
-            if (status === 401 || code === 1006)
-                return 'token_expired';
-            const msg = JSON.stringify(body ?? '').toLowerCase();
-            const isContextOrParamErr = status === 400 && /context.?length|max_tokens|too.?long|token.?limit|input.?length|invalid.?param|bad.?request/i.test(msg);
-            if (!isContextOrParamErr &&
-                (msg.includes('quota') || msg.includes('rate limit') || msg.includes('rate_limit') || msg.includes('exceed') || msg.includes('1302') || msg.includes('额度') || msg.includes('余额') || msg.includes('套餐') || msg.includes('限流')))
-                return 'quota_limited';
-            if (status === 403)
-                return 'token_expired';
-            if (status >= 500 || status === 408)
-                return 'transient';
-            return 'fatal';
+            return classifyZCodeUpstreamError('intl', status, body);
         },
-        getUpstreamCooldownMs: parseUpstreamQuotaCooldownMs,
+        getUpstreamCooldownMs: getZCodeUpstreamCooldownMs,
         async executeActivity(activityId, account, params = {}) {
             const appVersion = typeof params.appVersion === 'string' && params.appVersion.trim() ? params.appVersion.trim() : undefined;
             if (activityId === 'daily_claim') {

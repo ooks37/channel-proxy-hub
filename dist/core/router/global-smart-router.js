@@ -359,6 +359,40 @@ export class GlobalSmartRouter {
         }
         return false;
     }
+    getEarliestShortCooldownUnlock(route, excludeAccountIds, maxCooldownWindowMs, now = Date.now()) {
+        let earliest = null;
+        const enabledTargets = route.targets.filter((t) => t.enabled);
+        for (const t of enabledTargets) {
+            if (!this.isTargetModelEnabled(t.channelId, t.upstreamModel))
+                continue;
+            const pinnedAcc = t.accountId ? String(t.accountId).trim() : '';
+            for (const acc of this.deps.listChannelAccounts(t.channelId)) {
+                if (pinnedAcc && acc.id !== pinnedAcc)
+                    continue;
+                if (!acc.enabled || excludeAccountIds?.has(acc.id))
+                    continue;
+                if (t.channelId === 'custom-api' && !matchCustomApiAccountModel(acc, t.upstreamModel))
+                    continue;
+                if (acc.remainCredits !== null && acc.remainCredits <= 0 && !acc.quotaDetail?.unlimited)
+                    continue;
+                const canon = this.canonicalModel(t.channelId, t.upstreamModel);
+                if (this.deps.accountLimiter?.evaluate(acc, false, now, canon)?.limited)
+                    continue;
+                const activeList = this.deps.cooldownRepo?.listActiveForAccount?.(acc.id, now) ?? [];
+                const matchedCooldown = activeList.find((c) => {
+                    const cm = String(c.model || '').toLowerCase();
+                    return cm === '*' || cm === String(t.upstreamModel || '').toLowerCase() || cm === canon.toLowerCase();
+                });
+                const blockUntil = Math.max(acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0, matchedCooldown?.cooldownUntil || 0);
+                if (blockUntil > now && blockUntil - now <= maxCooldownWindowMs) {
+                    if (earliest === null || blockUntil < earliest) {
+                        earliest = blockUntil;
+                    }
+                }
+            }
+        }
+        return earliest;
+    }
     async acquireForRoute(route, context, stickyScope, directInnerStrategy) {
         const gs = this.deps.getGlobalSettings?.() ?? {};
         const stickyEnabled = gs.stickyEnabled !== false;
@@ -376,11 +410,13 @@ export class GlobalSmartRouter {
         const waitMs = context.queueTimeoutMsOverride !== undefined
             ? context.queueTimeoutMsOverride
             : effectiveRoute.queueTimeoutMs;
-        const deadline = Date.now() + Math.max(0, waitMs);
+        const startedAt = Date.now();
+        let deadline = startedAt + Math.max(0, waitMs);
+        const shortCooldownCapMs = waitMs > 0 ? Math.max(waitMs, 11_000) : 0;
         const stickyWaitMs = context.queueTimeoutMsOverride === 0
             ? 0
             : Math.min(Math.max(0, waitMs), Math.max(0, Math.min(10_000, Number(gs.stickyBusyWaitMs ?? 1500))));
-        const stickyWaitDeadline = Date.now() + stickyWaitMs;
+        const stickyWaitDeadline = startedAt + stickyWaitMs;
         const preserveStickyOnOverflow = gs.stickyPreserveOnOverflow !== false;
         while (true) {
             if (context.signal?.aborted) {
@@ -394,6 +430,16 @@ export class GlobalSmartRouter {
             });
             if (lease)
                 return lease;
+            if (shortCooldownCapMs > 0 && !this.hasPotentiallyRecoverableAccount(effectiveRoute, context.excludeAccountIds, deadline, nowLoop)) {
+                const maxShortDeadline = startedAt + shortCooldownCapMs;
+                const budgetLeft = maxShortDeadline - nowLoop;
+                if (budgetLeft > 200) {
+                    const earliestShort = this.getEarliestShortCooldownUnlock(effectiveRoute, context.excludeAccountIds, Math.min(10_500, budgetLeft), nowLoop);
+                    if (earliestShort !== null) {
+                        deadline = Math.max(deadline, Math.min(maxShortDeadline, earliestShort + 300));
+                    }
+                }
+            }
             const remaining = deadline - Date.now();
             if (remaining <= 0 || !this.hasPotentiallyRecoverableAccount(effectiveRoute, context.excludeAccountIds, deadline, nowLoop)) {
                 const diag = this.diagnoseUnavailableRoute(effectiveRoute, context.excludeAccountIds);
@@ -770,6 +816,7 @@ export class GlobalSmartRouter {
                         is429: outcome.is429 ?? outcome.rateLimited,
                         cooldownMs: outcome.cooldownMs,
                         reason: outcome.reason,
+                        transientConcurrency: Boolean(outcome.transientConcurrency),
                     });
                 }
                 else {

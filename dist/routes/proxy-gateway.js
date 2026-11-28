@@ -343,6 +343,17 @@ function describeClientReasoning(body) {
 }
 function resolveUpstreamCooldownMs(pod, status, parsedErr, headers, errKind, globalSettings) {
     const gs = globalSettings || {};
+    if (errKind === 'concurrency_limited') {
+        const retryAfter = parseRetryAfterMs(headers);
+        if (retryAfter != null) {
+            return Math.min(15_000, Math.max(1_500, retryAfter));
+        }
+        const podMs = pod?.getUpstreamCooldownMs?.(status, parsedErr, headers);
+        if (typeof podMs === 'number' && Number.isFinite(podMs) && podMs > 0) {
+            return Math.min(15_000, Math.max(1_500, podMs));
+        }
+        return 2_500;
+    }
     if (errKind === 'quota_limited') {
         const defaultRateMs = Math.max(1000, Math.round(Number(gs.rateLimitCooldownSec ?? 60) * 1000));
         return (parseRetryAfterMs(headers) ??
@@ -745,6 +756,8 @@ export function registerProxyGatewayRoutes(app, deps) {
         }
         const sessionKey = extractSessionKey(req, rawBody);
         const excludedAccountIds = new Set();
+        const concurrencyExcludedIds = new Set();
+        let concurrencyBackoffRounds = 0;
         const refreshedAccountIds = new Set();
         const attemptsTrace = [];
         const enabledCustomAccounts = (!forcedChannelId || forcedChannelId === 'custom-api')
@@ -795,14 +808,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                 return true;
             if (statusCode >= 500 || statusCode === 408 || errKind === 'upstream_error' || errKind === 'transient')
                 return retryOn5xx;
-            if (statusCode === 429 || errKind === 'quota_limited')
+            if (statusCode === 429 || errKind === 'quota_limited' || errKind === 'concurrency_limited')
                 return retryOn429;
-            if (errKind === 'fatal' || ((statusCode === 400 || statusCode === 404 || statusCode === 413 || statusCode === 414 || statusCode === 422) && errKind !== 'quota_limited'))
+            if (errKind === 'fatal' || ((statusCode === 400 || statusCode === 404 || statusCode === 413 || statusCode === 414 || statusCode === 422) && errKind !== 'quota_limited' && errKind !== 'concurrency_limited'))
                 return false;
             return true;
         };
-        const waitBeforeRetry = async () => {
-            if (retryDelayMs > 0 && !isClientGone()) {
+        const waitInterruptible = async (ms) => {
+            if (ms > 0 && !isClientGone()) {
                 await new Promise((resolve) => {
                     const done = () => {
                         clearTimeout(t);
@@ -810,11 +823,17 @@ export function registerProxyGatewayRoutes(app, deps) {
                         reply.raw.off('close', done);
                         resolve();
                     };
-                    const t = setTimeout(done, retryDelayMs);
+                    const t = setTimeout(done, ms);
                     req.raw.once('aborted', done);
                     reply.raw.once('close', done);
                 });
             }
+        };
+        const waitBeforeRetry = async (errKind) => {
+            const delay = retryDelayMs > 0
+                ? retryDelayMs
+                : (errKind === 'concurrency_limited' ? 150 + Math.floor(Math.random() * 200) : 0);
+            await waitInterruptible(delay);
         };
         const resolveCreditMultiplier = (l) => {
             const mRec = deps.modelRepo.findAnyByModelOrAlias(l.channelId, l.upstreamModel) ||
@@ -857,7 +876,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         messages: Array.isArray(canonicalBody.messages) ? canonicalBody.messages : undefined,
                         system: rawBody.system,
                         excludeAccountIds: excludedAccountIds,
-                        queueTimeoutMsOverride: attempt > 0 ? 0 : undefined,
+                        queueTimeoutMsOverride: concurrencyBackoffRounds > 0 ? 3500 : (attempt > 0 ? 0 : undefined),
                         signal: queueAbort.signal,
                     });
                 }
@@ -876,7 +895,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             stickyTtlSec: globalSettings.stickyEnabled === false ? 0 : globalSettings.defaultStickyTtlSec,
                             queueTimeoutMs: globalSettings.defaultQueueTimeoutMs,
                         },
-                        queueTimeoutMsOverride: attempt > 0 ? 0 : undefined,
+                        queueTimeoutMsOverride: concurrencyBackoffRounds > 0 ? 3500 : (attempt > 0 ? 0 : undefined),
                         signal: queueAbort.signal,
                     });
                 }
@@ -885,6 +904,23 @@ export function registerProxyGatewayRoutes(app, deps) {
                 if (err instanceof NoAvailableAccountError) {
                     if (err.statusCode === 499 || isClientGone())
                         return;
+                    if (attempt > 0 &&
+                        concurrencyExcludedIds.size > 0 &&
+                        concurrencyBackoffRounds < 2 &&
+                        retryOn429 &&
+                        !isClientGone()) {
+                        concurrencyBackoffRounds++;
+                        for (const id of concurrencyExcludedIds) {
+                            excludedAccountIds.delete(id);
+                        }
+                        concurrencyExcludedIds.clear();
+                        const backoffMs = (concurrencyBackoffRounds === 1 ? 2_600 : 4_200) + Math.floor(Math.random() * 600);
+                        await waitInterruptible(backoffMs);
+                        if (isClientGone())
+                            return;
+                        attempt--;
+                        continue;
+                    }
                     const replyStatus = attempt > 0 ? lastErrorStatus : err.statusCode;
                     const errType = replyStatus === 404
                         ? 'not_found_error'
@@ -1249,14 +1285,18 @@ export function registerProxyGatewayRoutes(app, deps) {
                         }
                     }
                     excludedAccountIds.add(lease.account.id);
+                    if (imgErrKind === 'concurrency_limited')
+                        concurrencyExcludedIds.add(lease.account.id);
                     lastErrorStatus = imgRes.status;
                     lastErrorBody = imgRes.data;
+                    const imgIsConc = imgErrKind === 'concurrency_limited';
                     releaseOutcome = isTest
                         ? { cancelled: true }
                         : {
                             failed: true,
-                            is429: imgRes.status === 429 || imgErrKind === 'quota_limited',
-                            rateLimited: imgRes.status === 429 || imgErrKind === 'quota_limited' || imgErrKind === 'token_expired',
+                            is429: !imgIsConc && (imgRes.status === 429 || imgErrKind === 'quota_limited'),
+                            rateLimited: !imgIsConc && (imgRes.status === 429 || imgErrKind === 'quota_limited' || imgErrKind === 'token_expired'),
+                            transientConcurrency: imgIsConc,
                             accountWide: imgErrKind === 'token_expired',
                             cooldownMs: resolveUpstreamCooldownMs(pod, imgRes.status, imgRes.data, imgRes.headers, imgErrKind, globalSettings),
                             reason: imgErrSnippet.slice(0, 120),
@@ -1264,7 +1304,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         };
                     if (!shouldRetryError(imgRes.status, imgErrKind, attempt, lease, imgErrSnippet))
                         break;
-                    await waitBeforeRetry();
+                    await waitBeforeRetry(imgErrKind);
                     continue;
                 }
                 // ── Path B: Unified Streaming / Translated / Stream-Aggregated Pipeline ─
@@ -1435,6 +1475,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 }
                             }
                             excludedAccountIds.add(lease.account.id);
+                            if (errKind === 'concurrency_limited')
+                                concurrencyExcludedIds.add(lease.account.id);
                             lastErrorStatus = upstreamRes.status || 502;
                             lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
                             if (!isTest && errKind === 'token_expired') {
@@ -1447,11 +1489,13 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     // ignore db write error
                                 }
                             }
+                            const isConc = errKind === 'concurrency_limited';
                             releaseOutcome = isTest
                                 ? { cancelled: true }
                                 : {
-                                    rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
-                                    is429: upstreamRes.status === 429 || errKind === 'quota_limited',
+                                    rateLimited: !isConc && (errKind === 'quota_limited' || errKind === 'token_expired'),
+                                    is429: !isConc && (upstreamRes.status === 429 || errKind === 'quota_limited'),
+                                    transientConcurrency: isConc,
                                     accountWide: errKind === 'token_expired',
                                     failed: true,
                                     cooldownMs: errKind === 'fatal' && upstreamRes.status === 404 ? 15_000 : resolveUpstreamCooldownMs(pod, upstreamRes.status, parsedErr, upstreamRes.headers, errKind, globalSettings),
@@ -1460,7 +1504,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 };
                             if (!shouldRetryError(upstreamRes.status, errKind, attempt, lease, errSnippet))
                                 break;
-                            await waitBeforeRetry();
+                            await waitBeforeRetry(errKind);
                             continue;
                         }
                     }
@@ -1799,6 +1843,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                             }
                         }
                         excludedAccountIds.add(lease.account.id);
+                        if (errKind === 'concurrency_limited')
+                            concurrencyExcludedIds.add(lease.account.id);
                         lastErrorStatus = finalErrStatus;
                         lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
                         if (!isTest && errKind === 'token_expired') {
@@ -1811,11 +1857,13 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 // ignore db write error
                             }
                         }
+                        const isConcC = errKind === 'concurrency_limited';
                         releaseOutcome = isTest
                             ? { cancelled: true }
                             : {
-                                rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
-                                is429: finalErrStatus === 429 || errKind === 'quota_limited',
+                                rateLimited: !isConcC && (errKind === 'quota_limited' || errKind === 'token_expired'),
+                                is429: !isConcC && (finalErrStatus === 429 || errKind === 'quota_limited'),
+                                transientConcurrency: isConcC,
                                 accountWide: errKind === 'token_expired',
                                 failed: true,
                                 cooldownMs: errKind === 'fatal' && finalErrStatus === 404 ? 15_000 : resolveUpstreamCooldownMs(pod, finalErrStatus, res.data ?? res.rawText, res.headers, errKind, globalSettings),
@@ -1824,7 +1872,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             };
                         if (!shouldRetryError(finalErrStatus, errKind, attempt, lease, errSnippet))
                             break;
-                        await waitBeforeRetry();
+                        await waitBeforeRetry(errKind);
                         continue;
                     }
                 }
@@ -2026,6 +2074,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                 }
                 excludedAccountIds.add(lease.account.id);
+                if (catchErrKind === 'concurrency_limited')
+                    concurrencyExcludedIds.add(lease.account.id);
                 lastErrorStatus = statusCode;
                 lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
                 if (!isTest && catchErrKind === 'token_expired') {
@@ -2038,16 +2088,18 @@ export function registerProxyGatewayRoutes(app, deps) {
                         // ignore db write error
                     }
                 }
+                const catchIsConc = catchErrKind === 'concurrency_limited';
                 releaseOutcome = isTest
                     ? { cancelled: true }
                     : {
                         failed: true,
-                        is429: statusCode === 429 || catchErrKind === 'quota_limited',
-                        rateLimited: statusCode === 429 ||
+                        is429: !catchIsConc && (statusCode === 429 || catchErrKind === 'quota_limited'),
+                        rateLimited: !catchIsConc && (statusCode === 429 ||
                             catchErrKind === 'quota_limited' ||
                             catchErrKind === 'token_expired' ||
                             err?.name === 'EgressProxyUnreachableError' ||
-                            err?.name === 'EgressProxyMissingError',
+                            err?.name === 'EgressProxyMissingError'),
+                        transientConcurrency: catchIsConc,
                         accountWide: catchErrKind === 'token_expired' ||
                             err?.name === 'EgressProxyUnreachableError' ||
                             err?.name === 'EgressProxyMissingError',
@@ -2057,7 +2109,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     };
                 if (!shouldRetryError(statusCode, catchErrKind, attempt, lease, msg))
                     break;
-                await waitBeforeRetry();
+                await waitBeforeRetry(catchErrKind);
             }
             finally {
                 if (!leaseTransferredToStream) {
@@ -2211,6 +2263,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                 !streamAdminAborted &&
                 !finalSt.idleStalled &&
                 Boolean(finalSt.clientDisconnected || abortController.signal.aborted);
+            if ((streamErr || wasClientAborted) && !abortController.signal.aborted) {
+                try {
+                    abortController.abort();
+                }
+                catch {
+                    // ignore abort race
+                }
+            }
             const finalStatusCode = streamErr ? streamStatusCode : (wasClientAborted ? 499 : 200);
             const finalErrMsg = streamErr || (wasClientAborted ? '客户端中途断开连接' : null);
             const finalTrace = [
@@ -2243,7 +2303,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                 else {
                     const streamPod = deps.registry?.[lease.channelId];
                     const streamErrKind = streamPod?.classifyUpstreamError?.(streamStatusCode, streamErr) || '';
-                    const isQuota = streamStatusCode === 429 || streamErrKind === 'quota_limited';
+                    const isConcStream = streamErrKind === 'concurrency_limited';
+                    const isQuota = !isConcStream && (streamStatusCode === 429 || streamErrKind === 'quota_limited');
                     const isAuth = streamErrKind === 'token_expired';
                     const effKind = streamErrKind || (isQuota ? 'quota_limited' : isAuth ? 'token_expired' : 'transient');
                     const cooldownMs = resolveUpstreamCooldownMs(streamPod, streamStatusCode, streamErr, undefined, effKind, deps.globalSettingsRepo?.get?.());
@@ -2251,6 +2312,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         failed: true,
                         is429: isQuota,
                         rateLimited: isQuota || isAuth,
+                        transientConcurrency: isConcStream,
                         accountWide: isAuth,
                         cooldownMs,
                         breakSticky: true,

@@ -1,4 +1,5 @@
 const BACKOFF_STEPS_MS = [60_000, 300_000, 900_000, 3_600_000]; // 1m -> 5m -> 15m -> 60m
+const CONCURRENCY_BACKOFF_STEPS_MS = [2_500, 4_000, 6_000, 10_000]; // 2.5s -> 4s -> 6s -> 10s cap
 const SINK_429_WINDOW_MS = 30 * 60_000; // 30 minutes
 function normalizeModelKey(model) {
     return model.trim().toLowerCase() || '*';
@@ -125,7 +126,8 @@ export class CooldownRepo {
         const wasWildHalfOpen = wk !== k && this.halfOpenInFlight.has(wk);
         this.halfOpenInFlight.delete(k);
         this.halfOpenInFlight.delete(wk);
-        if (wasWildHalfOpen) {
+        const isTransientConc = Boolean(opts.transientConcurrency);
+        if (wasWildHalfOpen && !isTransientConc) {
             const wPrev = this.cache.get(wk);
             const reasonStr = String(opts.reason || '');
             const isModelQuotaLike = /免费额度|今日额度|当日额度|每日额度|额度已用完|额度用完|权益已用完|quota|daily|limit/i.test(reasonStr) ||
@@ -147,17 +149,29 @@ export class CooldownRepo {
             }
         }
         const prev = this.cache.get(k);
-        const failures = (prev?.consecutiveFailures ?? 0) + 1;
-        const stepMs = BACKOFF_STEPS_MS[Math.min(failures - 1, BACKOFF_STEPS_MS.length - 1)];
-        const durationMs = opts.cooldownMs != null ? Math.max(opts.cooldownMs, failures > 1 ? stepMs : opts.cooldownMs) : stepMs;
+        let failures;
+        let durationMs;
+        if (isTransientConc) {
+            const stalePrev = !prev?.failedAt || (now - prev.failedAt > 60_000);
+            failures = stalePrev ? 1 : (prev.consecutiveFailures ?? 0) + 1;
+            const stepMs = CONCURRENCY_BACKOFF_STEPS_MS[Math.min(failures - 1, CONCURRENCY_BACKOFF_STEPS_MS.length - 1)];
+            const baseMs = opts.cooldownMs != null ? opts.cooldownMs : stepMs;
+            durationMs = Math.min(15_000, Math.max(1_500, failures > 1 ? Math.max(baseMs, stepMs) : baseMs));
+        }
+        else {
+            failures = (prev?.consecutiveFailures ?? 0) + 1;
+            const stepMs = BACKOFF_STEPS_MS[Math.min(failures - 1, BACKOFF_STEPS_MS.length - 1)];
+            durationMs = opts.cooldownMs != null ? Math.max(opts.cooldownMs, failures > 1 ? stepMs : opts.cooldownMs) : stepMs;
+        }
         const rec = {
             accountId,
             model: normModel,
             cooldownUntil: now + durationMs,
             consecutiveFailures: failures,
-            last429At: opts.is429 ? now : prev?.last429At ?? null,
+            last429At: isTransientConc ? (prev?.last429At ?? null) : (opts.is429 ? now : prev?.last429At ?? null),
             failedAt: now,
             reason: opts.reason ?? prev?.reason ?? null,
+            transientConcurrency: isTransientConc,
         };
         this.cache.set(k, rec);
         this.persist(rec);

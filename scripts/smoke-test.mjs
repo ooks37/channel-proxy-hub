@@ -3245,3 +3245,167 @@ test('4-Track Activity Lifecycle: separate task policies for daily / recurring-w
         await app.close();
     }
 });
+
+
+test('ZCode 3008 concurrency limit: bounded cooldown, no 429-sink lockout, E2E backoff retry & short-cooldown queue recovery', async () => {
+    const { classifyZCodeUpstreamError, getZCodeUpstreamCooldownMs } = await import('../dist/channels/zcode-shared/disguise.js');
+    const { CooldownRepo } = await import('../dist/db/repos/cooldown-repo.js');
+    const Database = (await import('better-sqlite3')).default;
+
+    // 1. Classifier & cooldown unit assertions (object + raw JSON string)
+    const err3008 = { code: 3008, msg: 'user concurrency limit exceeded', logid: 'test-3008' };
+    assert.equal(classifyZCodeUpstreamError('cn', 429, err3008), 'concurrency_limited');
+    assert.equal(classifyZCodeUpstreamError('intl', 429, JSON.stringify(err3008)), 'concurrency_limited');
+    assert.equal(getZCodeUpstreamCooldownMs(429, err3008), 2_500);
+    assert.equal(classifyZCodeUpstreamError('cn', 429, { code: 1302, msg: 'rate limit' }), 'concurrency_limited');
+
+    const err1005 = { code: 1005, msg: 'exceed quota limit', logid: 'test-1005' };
+    assert.equal(classifyZCodeUpstreamError('cn', 429, err1005), 'quota_limited');
+    assert.equal(getZCodeUpstreamCooldownMs(429, err1005), 30 * 60_000);
+    assert.equal(classifyZCodeUpstreamError('cn', 429, { code: 1308, msg: 'quota exhausted' }), 'quota_limited');
+
+    // 2. CooldownRepo: transientConcurrency caps at 2.5s -> 4s -> 6s -> 10s and NEVER triggers 30m 429-sink
+    const memDb = new Database(':memory:');
+    memDb.exec('CREATE TABLE account_model_cooldowns (account_id TEXT NOT NULL, model TEXT NOT NULL, cooldown_until INTEGER NOT NULL, consecutive_failures INTEGER NOT NULL DEFAULT 1, last_429_at INTEGER, reason TEXT, PRIMARY KEY (account_id, model))');
+    try {
+        const repo = new CooldownRepo(memDb);
+        const now0 = Date.now();
+        const r1 = repo.recordFailure('zc-1', 'glm-5.3-flash', { transientConcurrency: true, cooldownMs: 2500, reason: 'code 3008' });
+        assert.ok(r1.cooldownUntil - now0 >= 2000 && r1.cooldownUntil - now0 <= 4000, '1st 3008 should cool ~2.5s');
+        assert.equal(repo.isIn429Sink('zc-1', 'glm-5.3-flash'), false, '3008 must not enter 30m 429-sink');
+
+        const r2 = repo.recordFailure('zc-1', 'glm-5.3-flash', { transientConcurrency: true, cooldownMs: 2500, reason: 'code 3008' });
+        assert.ok(r2.cooldownUntil - Date.now() >= 3500 && r2.cooldownUntil - Date.now() <= 5000, '2nd 3008 should cool ~4s, not 5m');
+        const r3 = repo.recordFailure('zc-1', 'glm-5.3-flash', { transientConcurrency: true, cooldownMs: 2500, reason: 'code 3008' });
+        assert.ok(r3.cooldownUntil - Date.now() >= 5500 && r3.cooldownUntil - Date.now() <= 7000, '3rd 3008 should cool ~6s');
+        const r4 = repo.recordFailure('zc-1', 'glm-5.3-flash', { transientConcurrency: true, cooldownMs: 2500, reason: 'code 3008' });
+        assert.ok(r4.cooldownUntil - Date.now() >= 9500 && r4.cooldownUntil - Date.now() <= 11500, '4th 3008 caps at 10s');
+        assert.equal(repo.isIn429Sink('zc-1', 'glm-5.3-flash'), false, 'repeated 3008 must still stay out of 30m 429-sink');
+
+        // Real quota 429 still escalates 60s -> 300s and enters 30m 429-sink
+        const q1 = repo.recordFailure('zc-quota', 'glm-5.3-flash', { is429: true, cooldownMs: 60_000, reason: 'exceed quota limit' });
+        assert.ok(q1.cooldownUntil - Date.now() >= 55_000);
+        assert.equal(repo.isIn429Sink('zc-quota', 'glm-5.3-flash'), true);
+        const q2 = repo.recordFailure('zc-quota', 'glm-5.3-flash', { is429: true, cooldownMs: 60_000, reason: 'exceed quota limit' });
+        assert.ok(q2.cooldownUntil - Date.now() >= 290_000, 'real quota 429 must still escalate to 5m');
+    } finally {
+        memDb.close();
+    }
+
+    // 3. E2E gateway test: both ZCode accounts hit 3008 simultaneously -> backoff retry succeeds with HTTP 200
+    //    AND immediate incoming request during short 2.5s cooldown waits cleanly instead of instant router-blocked 429!
+    let mode = 'spike-both';
+    const calls = [];
+    const okSse = (tag) => ({
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        stream: (async function* () {
+            yield `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}\n\n`;
+            yield `event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n`;
+            yield `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${tag}"}}\n\n`;
+            yield `event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n`;
+            yield `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n\n`;
+            yield `event: message_stop\ndata: {"type":"message_stop"}\n\n`;
+        })(),
+    });
+    const mockTransport = {
+        agentFactory: { evictAll() {}, evictAccount() {} },
+        async requestStream(account) {
+            calls.push({ mode, acc: account.name });
+            if (mode === 'spike-both' && calls.length <= 2) {
+                return { status: 429, headers: {}, rawErrorText: JSON.stringify(err3008), stream: (async function* () {})() };
+            }
+            if (mode === 'force-short-cooldown') {
+                return { status: 429, headers: {}, rawErrorText: JSON.stringify(err3008), stream: (async function* () {})() };
+            }
+            return okSse(`zcode-ok-${account.name}`);
+        },
+        async requestJson() {
+            const payload = {
+                code: 0,
+                data: {
+                    balances: [{ bucket_id: 'b1', show_name: 'GLM-5.3-Flash', total_units: 300000000, available_units: 250000000, used_units: 50000000, unit_type: 'token', expires_at: Math.floor(Date.now() / 1000) + 86400 * 7 }],
+                    plans: [{ plan_id: 'zcode-v3-start-plan', name: 'ZCODE WEEKEND BUILD', status: 'active', ends_at: Math.floor(Date.now() / 1000) + 86400 * 7 }],
+                },
+            };
+            return { status: 200, headers: {}, data: payload, rawText: JSON.stringify(payload) };
+        },
+    };
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
+    try {
+        // Verify defaultMaxConcurrency is now 1 for both zcode-cn & zcode-intl
+        const chRes = await app.inject({ method: 'GET', url: '/api/channels' });
+        const chList = chRes.json().channels || [];
+        const zcCn = chList.find((c) => (c.meta?.id || c.id) === 'zcode-cn');
+        const zcIntl = chList.find((c) => (c.meta?.id || c.id) === 'zcode-intl');
+        assert.equal(zcCn.meta.defaultMaxConcurrency, 1);
+        assert.equal(zcIntl.meta.defaultMaxConcurrency, 1);
+
+        // Add two start-plan ZCode CN accounts + global route for glm-5.3-flash
+        for (const name of ['zc-a', 'zc-b']) {
+            const addRes = await app.inject({
+                method: 'POST',
+                url: '/api/channels/zcode-cn/accounts',
+                payload: {
+                    name,
+                    enabled: true,
+                    proxyMode: 'direct',
+                    maxConcurrency: 1,
+                    credentials: { jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoiMTIzIn0.sig', zcodePlan: 'start-plan' },
+                },
+            });
+            assert.equal(addRes.statusCode, 200);
+        }
+        const routeRes = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3-flash',
+                enabled: true,
+                strategy: 'channel-then-expiry',
+                queueTimeoutMs: 3000,
+                maxRetries: 6,
+                targets: [{ channelId: 'zcode-cn', upstreamModel: 'glm-5.3-flash', priority: 1, enabled: true }],
+            },
+        });
+        assert.equal(routeRes.statusCode, 200);
+
+        // Scenario A: Both accounts return 3008 -> gateway waits ~2.6s backoff and recovers with HTTP 200!
+        const chatRes = await app.inject({
+            method: 'POST',
+            url: '/v1/messages',
+            payload: {
+                model: 'glm-5.3-flash',
+                max_tokens: 64,
+                stream: true,
+                messages: [{ role: 'user', content: 'ping' }],
+            },
+        });
+        assert.equal(chatRes.statusCode, 200, `expected 200 after 3008 backoff recovery, got ${chatRes.statusCode}: ${chatRes.body}`);
+        assert.match(chatRes.body, /zcode-ok-zc-/, 'stream body should contain recovered assistant text');
+        assert.equal(calls.length, 3, `expected 3 upstream calls (2x 3008 + 1x 200), got ${calls.length}`);
+
+        // Scenario B: Put BOTH accounts into 2.5s transient cooldown via maxRetries=1, then immediately send next request -> waits & succeeds with 200!
+        const routeId = routeRes.json().route.id;
+        await app.inject({ method: 'PUT', url: `/api/global-router/routes/${routeId}`, payload: { maxRetries: 1, queueTimeoutMs: 1000 } });
+        mode = 'force-short-cooldown';
+        const failRes = await app.inject({
+            method: 'POST',
+            url: '/v1/messages',
+            payload: { model: 'glm-5.3-flash', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'burst' }] },
+        });
+        assert.equal(failRes.statusCode, 429);
+
+        mode = 'healthy';
+        const recoverRes = await app.inject({
+            method: 'POST',
+            url: '/v1/messages',
+            payload: { model: 'glm-5.3-flash', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'after burst' }] },
+        });
+        assert.equal(recoverRes.statusCode, 200, `expected router to wait through 2.5s concurrency cooldown instead of router-blocked 429, got ${recoverRes.statusCode}: ${recoverRes.body}`);
+        assert.match(recoverRes.body, /zcode-ok-zc-/);
+    } finally {
+        await app.close();
+    }
+});
