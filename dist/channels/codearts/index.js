@@ -35,6 +35,7 @@ export const CODEARTS_STATISTICS_PATH = '/snap-manager/v1/statistics/plugin';
 export const CODEARTS_LOGIN_TICKET_PATH = '/snap-manager/v1/login/ticket';
 export const CODEARTS_WELFARE_DELIVERY_PATH = '/v1/ops/delivery';
 export const CODEARTS_WELFARE_CLAIM_PATH = '/v1/ops/claim';
+export const CODEARTS_WELFARE_CONFIRM_PATH = '/v1/ops/confirm';
 export const CODEARTS_CALLER_IDENTITY_PATH = '/v5/caller-identity';
 
 export const CODEARTS_DEFAULT_MODELS = [
@@ -1352,6 +1353,14 @@ export function createCodeArtsChannel(transport) {
                             amount: amt,
                             unit: camp.benefitUnit || '积分',
                         });
+                        // claim 的 code:0 只是「受理」；运营福利需 confirm 确认领取（参考实现抓包结论）
+                        await signedCodeArtsRequest(doReq, creds, account.id, {
+                            method: 'POST',
+                            path: CODEARTS_WELFARE_CONFIRM_PATH,
+                            extraHeaders: { 'Agent-Type': 'PromptCenter' },
+                            body: { campaignId: camp.campaignId },
+                            timeoutMs: 15_000,
+                        }).catch(() => null);
                     }
                     else if (cEnv.code === 40001 && String(cEnv.message || '').includes('刷新时间')) {
                         skipped.push(`${camp.title || camp.campaignId}: 今日已领`);
@@ -1361,12 +1370,40 @@ export function createCodeArtsChannel(transport) {
                     }
                 }
                 if (claimed.length > 0) {
+                    // 回读 delivery 验证到账：claim/confirm 都只回 code:0（受理 ≠ 到账）
+                    let confirmedCount = 0;
+                    const pendingTitles = [];
+                    try {
+                        const reDeliv = await signedCodeArtsRequest(doReq, creds, account.id, {
+                            method: 'GET',
+                            path: CODEARTS_WELFARE_DELIVERY_PATH,
+                            query: 'channel=IDE',
+                            extraHeaders: { 'Agent-Type': 'PromptCenter' },
+                            timeoutMs: 15_000,
+                        });
+                        const reItems = Array.isArray(reDeliv.data?.data?.items) ? reDeliv.data.data.items : [];
+                        const byId = new Map(reItems.map((c) => [String(c?.campaignId ?? ''), c]));
+                        for (const c of claimed) {
+                            const row = byId.get(String(c.campaignId));
+                            const st = String(row?.status || '').toUpperCase();
+                            if ((st === 'CONFIRMED' || st === 'CONSUMED') && row?.claimable !== true)
+                                confirmedCount++;
+                            else
+                                pendingTitles.push(c.title);
+                        }
+                    }
+                    catch {
+                        // 回读失败不影响领取结果
+                    }
                     const names = claimed.map((x) => `${x.title}${x.amount ? ` (+${x.amount}${x.unit})` : ''}`).join('、');
+                    const confirmNote = pendingTitles.length > 0
+                        ? `（确认到账 ${confirmedCount}/${claimed.length}，待确认: ${pendingTitles.join('、')}）`
+                        : `（已确认到账 ${confirmedCount}/${claimed.length}）`;
                     return {
                         success: true,
-                        message: `华为码道签到领取成功：${names}`,
+                        message: `华为码道签到领取成功：${names}${confirmNote}`,
                         rewardSummary: totalReward > 0 ? `+${totalReward} 积分` : `领取 ${claimed.length} 项`,
-                        data: { claimed, skipped },
+                        data: { claimed, skipped, confirmedCount, pendingTitles },
                     };
                 }
                 return {
