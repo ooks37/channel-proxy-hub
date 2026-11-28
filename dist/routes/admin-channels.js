@@ -1815,6 +1815,7 @@ export function registerAdminChannelRoutes(app, deps) {
             triggerBestEffortChannelModelSync('opencode', updated.id);
         }
         triggerBestEffortQuotaProbe(channelId, updated.id);
+        deps.scheduler.triggerOneTimeActivitiesForAccount?.(channelId, updated.id);
         return { account: deps.accountRepo.toPublicAccount(updated) };
     });
     app.patch('/api/channels/:channelId/accounts/:accountId', async (req, reply) => {
@@ -2781,6 +2782,12 @@ export function registerAdminChannelRoutes(app, deps) {
             updatedPreviews: updatedForRequest,
         };
     });
+    app.post('/api/channels/:channelId/activities/apply-recommended', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId) return;
+        const res = deps.scheduler.applyRecommendedSchedules(channelId);
+        return { ok: true, ...res };
+    });
     app.post('/api/channels/:channelId/activities/run-suite', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
         if (!channelId) return;
@@ -3052,6 +3059,7 @@ export function registerAdminChannelRoutes(app, deps) {
     };
     const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
+        deps.scheduler.triggerOneTimeActivitiesForAccount?.(cid, aid);
         if (cid === 'opencode') {
             triggerBestEffortChannelModelSync('opencode', aid);
         }

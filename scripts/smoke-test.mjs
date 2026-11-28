@@ -3203,3 +3203,45 @@ test('Activities & Scheduler Workbench v2: computeNextCronRunsMs, scheduleStatus
         await app.close();
     }
 });
+
+
+test('4-Track Activity Lifecycle: separate task policies for daily / recurring-window / one-time / query', async () => {
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // 1. Raccoon: one-time first_login_grant must NOT get a daily/extra cron
+        const racRec = await app.inject({ method: 'POST', url: '/api/channels/raccoon/activities/apply-recommended', payload: {} });
+        assert.equal(racRec.statusCode, 200);
+        const racBody = racRec.json();
+        assert.equal(racBody.config.autoCheckinEnabled, true);
+        assert.equal(racBody.config.autoClaimEnabled, false);
+        assert.equal((racBody.config.extraSchedules || []).length, 0);
+        assert.equal(racBody.scheduleStatus.taskPlan.oneTime.length, 1);
+        assert.equal(racBody.scheduleStatus.taskPlan.oneTime[0].activityId, 'first_login_grant');
+
+        // 2. ZCode CN: daily report_activation + daily_claim + independent weekly_claim cron
+        const zcRec = await app.inject({ method: 'POST', url: '/api/channels/zcode-cn/activities/apply-recommended', payload: {} });
+        assert.equal(zcRec.statusCode, 200);
+        const zcBody = zcRec.json();
+        assert.equal(zcBody.config.autoCheckinEnabled, true);
+        assert.equal(zcBody.config.autoClaimEnabled, true);
+        assert.ok((zcBody.config.extraSchedules || []).some((x) => x.activityId === 'weekly_claim' && x.enabled === true));
+        assert.ok(zcBody.scheduleStatus.taskPlan.recurring.some((x) => x.activityId === 'weekly_claim' && x.boundJob));
+
+        // 3. WorkBuddy CN: splits daily / recurring (weekly + event paused until windowed) / one-time (no cron!) / query
+        const wbRec = await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/activities/apply-recommended', payload: {} });
+        assert.equal(wbRec.statusCode, 200);
+        const wbBody = wbRec.json();
+        const tp = wbBody.scheduleStatus.taskPlan;
+        assert.ok(tp.daily.length >= 3);
+        assert.ok(tp.recurring.some((x) => x.activityId === 'streak_manager'));
+        assert.ok(tp.recurring.some((x) => x.activityId === 'school_activity' && x.isEventWindow === true));
+        assert.equal(tp.oneTime.length, 1);
+        assert.equal(tp.oneTime[0].activityId, 'claim_rewards');
+        assert.ok(!(wbBody.config.extraSchedules || []).some((x) => x.activityId === 'claim_rewards'));
+        // Seasonal school_activity pre-created paused until user confirms date window
+        const schoolEx = (wbBody.config.extraSchedules || []).find((x) => x.activityId === 'school_activity');
+        assert.ok(schoolEx && schoolEx.enabled === false);
+    } finally {
+        await app.close();
+    }
+});
