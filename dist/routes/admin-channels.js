@@ -1,4 +1,6 @@
-import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../channels/opencode/index.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, isOpenCodeEngineAccount, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../channels/opencode/index.js';
 import { classifyActivity, isValidWindowBoundaryInput } from '../core/scheduler/activity-catalog.js';
 import crypto from 'node:crypto';
 import cron from 'node-cron';
@@ -1363,6 +1365,334 @@ export function registerAdminChannelRoutes(app, deps) {
             touched,
         };
     });
+
+    // ── Pod Studio Runtime & Generic Publish-to-Router Endpoints ──
+    function collectChannelRuntimeSummary(channelId) {
+        const accounts = deps.accountRepo.listByChannel(channelId);
+        const bj = new Date(Date.now() + 8 * 3600_000);
+        const todayStartMs = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 0, 0, 0) - 8 * 3600_000;
+        const rows = deps.statsRepo?.db
+            ? deps.statsRepo.db.prepare(`SELECT account_id,
+                COUNT(*) as all_req,
+                SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as all_ok,
+                COALESCE(SUM(input_tokens + output_tokens), 0) as all_tok,
+                SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) as today_req,
+                SUM(CASE WHEN created_at >= ? AND status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as today_ok,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN input_tokens + output_tokens ELSE 0 END), 0) as today_tok,
+                COALESCE(AVG(CASE WHEN created_at >= ? AND latency_ms > 0 THEN latency_ms END), 0) as today_lat,
+                COALESCE(AVG(CASE WHEN created_at >= ? AND ttft_ms > 0 THEN ttft_ms END), 0) as today_ttft
+              FROM channel_request_logs WHERE channel_id = ? AND is_test = 0 GROUP BY account_id`).all(todayStartMs, todayStartMs, todayStartMs, todayStartMs, todayStartMs, channelId)
+            : [];
+        const statMap = new Map(rows.map((r) => [String(r.account_id), r]));
+        let todayRequests = 0;
+        let todayOk = 0;
+        let todayTokens = 0;
+        const lats = [];
+        const ttfts = [];
+        const accountStats = {};
+        for (const acc of accounts) {
+            const st = statMap.get(acc.id);
+            const tReq = Number(st?.today_req || 0);
+            const tOk = Number(st?.today_ok || 0);
+            const tTok = Number(st?.today_tok || 0);
+            const tLat = Number(st?.today_lat || 0);
+            const tTtft = Number(st?.today_ttft || 0);
+            todayRequests += tReq;
+            todayOk += tOk;
+            todayTokens += tTok;
+            if (tReq > 0 && tLat > 0) lats.push(tLat);
+            if (tReq > 0 && tTtft > 0) ttfts.push(tTtft);
+            const cds = deps.cooldownRepo?.listActiveForAccount?.(acc.id) || [];
+            accountStats[acc.id] = {
+                id: acc.id,
+                inFlight: deps.router?.getInFlightCount?.(acc.id) || 0,
+                maxConcurrency: acc.maxConcurrency,
+                todayRequests: tReq,
+                todayOk: tOk,
+                todaySuccessRate: tReq > 0 ? tOk / tReq : 1,
+                todayTokens: tTok,
+                avgLatencyMs: tReq > 0 && tLat > 0 ? Math.round(tLat) : null,
+                avgTtftMs: tReq > 0 && tTtft > 0 ? Math.round(tTtft) : null,
+                allRequests: Number(st?.all_req || 0),
+                allTokens: Number(st?.all_tok || 0),
+                cooldowns: cds.map((c) => ({ model: c.model, until: c.cooldownUntil, reason: c.reason, failures: c.consecutiveFailures })),
+            };
+        }
+        const linkedGlobalRoutes = (deps.routerRepo?.listAll?.() || [])
+            .filter((r) => (r.targets || []).some((t) => t.channelId === channelId))
+            .map((r) => ({
+                id: r.id,
+                unifiedModel: r.unifiedModel,
+                displayName: r.displayName,
+                enabled: r.enabled,
+                strategy: r.strategy,
+                targets: (r.targets || []).filter((t) => t.channelId === channelId),
+            }));
+        return {
+            summary: {
+                todayRequests,
+                todayOk,
+                todaySuccessRate: todayRequests > 0 ? todayOk / todayRequests : 1,
+                todayTokens,
+                avgLatencyMs: lats.length ? Math.round(lats.reduce((a, b) => a + b, 0) / lats.length) : null,
+                avgTtftMs: ttfts.length ? Math.round(ttfts.reduce((a, b) => a + b, 0) / ttfts.length) : null,
+            },
+            accountStats,
+            linkedGlobalRoutes,
+        };
+    }
+
+    app.get('/api/channels/opencode/runtime', async () => {
+        const pod = deps.registry['opencode'];
+        const config = deps.configRepo.getOrCreate('opencode', {
+            checkinCron: pod.meta.defaultCheckinCron,
+            claimCron: pod.meta.defaultClaimCron,
+            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+            loadBalanceStrategy: 'round-robin',
+            sessionAffinityTtlSec: 300,
+        });
+        const accounts = deps.accountRepo.listByChannel('opencode');
+        const base = collectChannelRuntimeSummary('opencode');
+
+        // Probe local opencode2api engine /healthz (strictly loopback + configured engine port)
+        const enginePort = String(process.env.OPENCODE2API_ENGINE_PORT || '18080').trim();
+        const engineAcc = accounts.find((a) => a.enabled && isOpenCodeEngineAccount(a)) || accounts.find((a) => isOpenCodeEngineAccount(a));
+        let engineOrigin = `http://127.0.0.1:${enginePort}`;
+        if (engineAcc) {
+            try {
+                const u = new URL(normalizeOpenCodeEngineBaseUrl(engineAcc.credentials?.baseUrl || engineAcc.credentials?.engineBaseUrl || OPENCODE_ENGINE_DEFAULT_BASE_URL));
+                if ((u.hostname === '127.0.0.1' || u.hostname === 'localhost') && (u.port || '80') === enginePort) {
+                    engineOrigin = `${u.protocol}//${u.host}`;
+                }
+            } catch {}
+        }
+        let engine = { online: false, origin: engineOrigin, latencyMs: null, status: 'offline', ready: false, version: null, models: null, keys: null, proxies: null, error: null };
+        const t0 = Date.now();
+        try {
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), 2500);
+            try {
+                const res = await fetch(`${engineOrigin}/healthz`, { signal: ac.signal });
+                const latencyMs = Math.max(1, Date.now() - t0);
+                if (res.ok) {
+                    const data = await res.json();
+                    engine = {
+                        online: true,
+                        origin: engineOrigin,
+                        latencyMs,
+                        status: data?.status || 'ok',
+                        ready: Boolean(data?.ready),
+                        version: data?.version || null,
+                        models: data?.models || null,
+                        keys: data?.keys || null,
+                        proxies: data?.proxies || null,
+                        error: null,
+                    };
+                } else {
+                    engine.latencyMs = latencyMs;
+                    engine.error = `HTTP ${res.status}`;
+                }
+            } finally {
+                clearTimeout(timer);
+            }
+        } catch (err) {
+            engine.error = err?.name === 'AbortError' ? '引擎探测超时' : String(err?.message || err);
+        }
+
+        // Safely read non-secret engine state files (rotation + availability only; never config.json)
+        const stateDir = process.env.OPENCODE2API_STATE_DIR || '/opt/opencode2api/prod';
+        let rotation = null;
+        let availability = [];
+        try {
+            const rotPath = path.join(stateDir, 'config.json.rotation.json');
+            if (fs.existsSync(rotPath)) {
+                const rawRot = JSON.parse(fs.readFileSync(rotPath, 'utf8'));
+                rotation = {
+                    firstOutputSeconds: Number(rawRot?.first_output_seconds || 30),
+                    groups: Array.isArray(rawRot?.groups) ? rawRot.groups.map((g) => ({
+                        id: String(g?.id || ''),
+                        alias: String(g?.alias || g?.id || ''),
+                        order: Array.isArray(g?.order) ? g.order.map(String) : [],
+                        current: String(g?.current || ''),
+                        generation: Number(g?.generation || 0),
+                        paused: g?.paused && typeof g.paused === 'object' ? Object.keys(g.paused) : [],
+                    })) : [],
+                };
+            }
+            if (fs.existsSync(stateDir)) {
+                const availFiles = fs.readdirSync(stateDir).filter((f) => f.endsWith('.availability.json'));
+                const seenAvail = new Map();
+                for (const af of availFiles) {
+                    try {
+                        const rawAv = JSON.parse(fs.readFileSync(path.join(stateDir, af), 'utf8'));
+                        if (rawAv && typeof rawAv === 'object') {
+                            for (const [mk, mv] of Object.entries(rawAv)) {
+                                if (!mv || typeof mv !== 'object') continue;
+                                seenAvail.set(mk, {
+                                    model: String(mv.model || mk),
+                                    disabled: Boolean(mv.disabled),
+                                    reason: String(mv.reason || ''),
+                                    channel: String(mv.channel || ''),
+                                    checkedAt: mv.checked_at || null,
+                                    nextCheck: mv.next_check || null,
+                                });
+                            }
+                        }
+                    } catch {}
+                }
+                availability = Array.from(seenAvail.values()).slice(0, 100);
+            }
+        } catch {}
+
+        const enrichedAccounts = accounts.map((acc) => {
+            const pub = deps.accountRepo.toPublicAccount(acc);
+            const isEng = isOpenCodeEngineAccount(acc);
+            return {
+                ...pub,
+                mode: isEng ? 'engine' : 'direct',
+                baseUrl: isEng
+                    ? normalizeOpenCodeEngineBaseUrl(acc.credentials?.baseUrl || acc.credentials?.engineBaseUrl || OPENCODE_ENGINE_DEFAULT_BASE_URL)
+                    : normalizeOpenCodeBaseUrl(acc.credentials?.baseUrl || acc.credentials?.endpoint || OPENCODE_DEFAULT_BASE_URL),
+                upstreamProtocol: isEng ? 'engine-auto' : String(acc.credentials?.upstreamProtocol || 'auto'),
+                orgId: isEng ? '' : String(acc.credentials?.orgId || ''),
+                stats: base.accountStats[acc.id] || null,
+            };
+        });
+
+        return {
+            config,
+            engine,
+            rotation,
+            availability,
+            summary: {
+                ...base.summary,
+                engineCount: enrichedAccounts.filter((a) => a.mode === 'engine').length,
+                directCount: enrichedAccounts.filter((a) => a.mode === 'direct').length,
+                enabledCount: enrichedAccounts.filter((a) => a.enabled).length,
+                totalCount: enrichedAccounts.length,
+            },
+            accounts: enrichedAccounts,
+            linkedGlobalRoutes: base.linkedGlobalRoutes,
+        };
+    });
+
+    app.post('/api/channels/opencode/test-chat', async (req, reply) => {
+        const body = req.body || {};
+        const accountId = String(body.accountId || '').trim();
+        const accounts = deps.accountRepo.listByChannel('opencode');
+        const acc = accountId ? accounts.find((a) => a.id === accountId) : (accounts.find((a) => a.enabled) || accounts[0]);
+        if (!acc) return reply.code(404).send({ error: '未找到可用的 OpenCode 通道账号' });
+        const chosenModel = String(body.model || '').trim() || deps.modelRepo.listByChannel('opencode').find((m) => m.enabled)?.modelId || 'big-pickle';
+        const promptText = String(body.prompt || '请只回复 OK 并说明你当前运行的模型名称。').trim();
+        const maxTok = Math.min(2048, Math.max(16, Math.round(Number(body.maxTokens ?? 128) || 128)));
+        const testProtocol = body.protocol === 'anthropic' || body.protocol === 'responses' ? body.protocol : 'openai';
+        const headers = { 'content-type': 'application/json' };
+        if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
+        if (req.headers.cookie) headers.cookie = String(req.headers.cookie);
+        const t0 = Date.now();
+        const injectRes = await app.inject({
+            method: 'POST',
+            url: '/api/test-model',
+            headers,
+            payload: {
+                channelId: 'opencode',
+                accountId: acc.id,
+                model: chosenModel,
+                protocol: testProtocol,
+                stream: false,
+                max_tokens: maxTok,
+                messages: [{ role: 'user', content: promptText }],
+            },
+        });
+        const latencyMs = Math.max(1, Date.now() - t0);
+        let parsed = null;
+        try { parsed = JSON.parse(injectRes.body); } catch { parsed = injectRes.body; }
+        const ok = injectRes.statusCode >= 200 && injectRes.statusCode < 300;
+        let replyText = '';
+        if (ok && parsed && typeof parsed === 'object') {
+            const anthText = Array.isArray(parsed.content) ? parsed.content.find((b) => b?.type === 'text')?.text : undefined;
+            replyText = String(parsed.choices?.[0]?.message?.content ?? anthText ?? parsed.output_text ?? '');
+        } else if (parsed && typeof parsed === 'object') {
+            replyText = String(parsed.error?.message || parsed.error || parsed.message || injectRes.body).slice(0, 800);
+        } else if (typeof parsed === 'string') {
+            replyText = parsed.slice(0, 800);
+        }
+        return {
+            ok,
+            accountId: acc.id,
+            accountName: acc.name,
+            mode: isOpenCodeEngineAccount(acc) ? 'engine' : 'direct',
+            model: chosenModel,
+            protocol: testProtocol,
+            statusCode: injectRes.statusCode,
+            latencyMs,
+            usage: parsed?.usage || null,
+            replyPreview: replyText.slice(0, 240),
+            fullReply: replyText.slice(0, 2000),
+        };
+    });
+
+    app.get('/api/channels/:channelId/runtime-summary', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId) return;
+        return collectChannelRuntimeSummary(channelId);
+    });
+
+    app.post('/api/channels/:channelId/publish-to-router', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId) return;
+        if (!deps.routerRepo) return reply.code(500).send({ error: 'Global Router Repo 未初始化' });
+        const body = req.body || {};
+        const items = Array.isArray(body.models) ? body.models : [];
+        if (items.length === 0) return reply.code(400).send({ error: '请先选择至少一个要发布到 /v1 全局路由的模型' });
+        const strategy = ['channel-then-expiry', 'global-expiry-first', 'balance-first', 'weighted-rr'].includes(body.strategy)
+            ? body.strategy
+            : 'channel-then-expiry';
+        const pinAccount = Boolean(body.pinAccount);
+        const defaultAccId = body.accountId ? String(body.accountId).trim() : '';
+        const mode = body.mode === 'create-only' ? 'create-only' : 'create-or-append';
+        const targetWeight = Math.max(1, Math.min(20, Math.round(Number(body.weight || 1) || 1)));
+        let createdCount = 0;
+        let appendedCount = 0;
+        let skippedCount = 0;
+        const touched = [];
+        for (const rawItem of items) {
+            const obj = typeof rawItem === 'string' ? { unifiedModel: rawItem, upstreamModel: rawItem } : (rawItem || {});
+            const unifiedModel = String(obj.unifiedModel || obj.modelId || obj.upstreamModel || '').trim();
+            const upstreamModel = String(obj.upstreamModel || obj.modelId || unifiedModel).trim();
+            if (!unifiedModel || !upstreamModel) continue;
+            const targetAccId = (obj.accountId ? String(obj.accountId).trim() : (pinAccount ? defaultAccId : '')) || undefined;
+            const existing = deps.routerRepo.findAnyByModelOrAlias
+                ? deps.routerRepo.findAnyByModelOrAlias(unifiedModel)
+                : deps.routerRepo.findByModelOrAlias(unifiedModel);
+            if (existing) {
+                if (mode === 'create-only') { skippedCount++; continue; }
+                const dup = (existing.targets || []).some((t) => t.channelId === channelId && String(t.upstreamModel).toLowerCase() === upstreamModel.toLowerCase() && (t.accountId || '') === (targetAccId || ''));
+                if (dup) { skippedCount++; continue; }
+                const maxPrio = (existing.targets || []).reduce((mx, t) => Math.max(mx, Number(t.priority || 1)), 0);
+                const nextTargets = [
+                    ...(existing.targets || []),
+                    { channelId, ...(targetAccId ? { accountId: targetAccId } : {}), upstreamModel, priority: maxPrio + 1, weight: targetWeight, enabled: true },
+                ];
+                touched.push(deps.routerRepo.upsert({ ...existing, targets: nextTargets }));
+                appendedCount++;
+            } else {
+                touched.push(deps.routerRepo.upsert({
+                    unifiedModel,
+                    displayName: String(obj.displayName || unifiedModel),
+                    aliases: Array.isArray(obj.aliases) ? obj.aliases.map(String).filter(Boolean) : [],
+                    strategy,
+                    stickyTtlSec: Number.isFinite(Number(body.stickyTtlSec)) ? Number(body.stickyTtlSec) : 0,
+                    queueTimeoutMs: Number.isFinite(Number(body.queueTimeoutMs)) ? Number(body.queueTimeoutMs) : 3000,
+                    enabled: true,
+                    targets: [{ channelId, ...(targetAccId ? { accountId: targetAccId } : {}), upstreamModel, priority: 1, weight: targetWeight, enabled: true }],
+                }));
+                createdCount++;
+            }
+        }
+        return { ok: true, createdCount, appendedCount, skippedCount, routes: deps.routerRepo.listAll(), touched };
+    });
+
     app.post('/api/channels/:channelId/accounts', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
         if (!channelId)

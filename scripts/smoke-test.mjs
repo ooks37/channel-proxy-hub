@@ -3065,3 +3065,74 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
         if (prevPwd !== undefined) process.env.ADMIN_PASSWORD = prevPwd;
     }
 });
+
+
+test('Bespoke Pod Studios: OpenCode Zen / ModelScope / CodeArts views, cache-buster parity, runtime & publish-to-router', async () => {
+    const webDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web');
+    const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
+    const mainJs = fs.readFileSync(path.join(webDir, 'assets/index-BFEKiyvp.js'), 'utf8');
+    const htmlVer = html.match(/index-BFEKiyvp\.js\?v=([a-z0-9]+)/i)?.[1];
+    const studioVer = mainJs.match(/cph-pod-studios\.js\?v=([a-z0-9]+)/i)?.[1];
+    assert.ok(htmlVer && studioVer, 'cph-pod-studios.js cache-buster must exist');
+    assert.equal(htmlVer, studioVer, 'index.html and cph-pod-studios.js cache-busters must match');
+    assert.ok(mainJs.includes('ModelPlayground:Ik'), '__CPH_RUNTIME__.components must expose ModelPlayground');
+    assert.ok(mainJs.includes('getPodView(A.value.meta.id)'), 'App.vue must dispatch bespoke pod views');
+
+    // Hydrated render smoke across all 4 studio pods & tabs
+    const prevRt = globalThis.__CPH_RUNTIME__;
+    const prevPro = globalThis.__CPH_PRO__;
+    try {
+        const stubVnode = (...args) => ({ __vnode: args });
+        const ref = (v) => ({ value: v });
+        const computed = (fn) => ({ get value() { return fn(); } });
+        const hooks = [];
+        globalThis.__CPH_RUNTIME__ = {
+            vue: { defineComponent: (o) => o, ref, computed, watch: () => {}, onMounted: (fn) => hooks.push(fn), onUnmounted: () => {}, createVNode: stubVnode, normalizeClass: (c) => c },
+            apiFetch: async () => ({ accounts: [], models: [], proxies: [], config: {}, summary: {}, accountStats: {}, linkedGlobalRoutes: [], engine: { online: false }, availability: [] }),
+            Icon: { __name: 'Icon' },
+            copyToClipboard: async () => true,
+            formatNumber: (n) => String(n ?? 0),
+            formatTokens: (n) => `${n} 亿`,
+            formatExpiryCountdown: () => ({ text: '长期', urgent: false, expired: false }),
+            components: { AccountsTab: {}, ModelsTab: {}, ReportsTab: {}, LogsTab: {}, ModelPlayground: {} },
+        };
+        globalThis.__CPH_PRO__ = { ChannelPolicyPanel: {}, ActivitiesTabPro: {} };
+        const mod = await import(`../dist/web/assets/cph-pod-studios.js?t=${Date.now()}`);
+        const reg = mod.createPodStudioRegistry();
+        for (const cid of ['opencode', 'modelscope-cn', 'modelscope-intl', 'codearts']) {
+            const comp = reg.getPodView(cid);
+            assert.ok(comp && typeof comp.setup === 'function', `missing bespoke studio for ${cid}`);
+            for (const tab of ['accounts', 'models', 'reports', 'logs']) {
+                hooks.length = 0;
+                const render = comp.setup({ channelMeta: { id: cid, name: cid, activities: [] }, initialConfig: {}, initialTab: tab }, { emit: () => {} });
+                assert.ok(render());
+                for (const fn of hooks) await fn();
+                assert.ok(render());
+            }
+        }
+        assert.equal(reg.getPodView('workbuddy-cn'), null);
+    } finally {
+        globalThis.__CPH_RUNTIME__ = prevRt;
+        globalThis.__CPH_PRO__ = prevPro;
+    }
+
+    // Backend runtime + generic publish-to-router E2E
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        const r1 = await app.inject({ method: 'GET', url: '/api/channels/opencode/runtime' });
+        assert.equal(r1.statusCode, 200);
+        assert.ok(r1.json().engine && r1.json().summary && Array.isArray(r1.json().accounts));
+        const r2 = await app.inject({ method: 'GET', url: '/api/channels/codearts/runtime-summary' });
+        assert.equal(r2.statusCode, 200);
+        assert.ok(r2.json().summary && Array.isArray(r2.json().linkedGlobalRoutes));
+        const r3 = await app.inject({
+            method: 'POST',
+            url: '/api/channels/opencode/publish-to-router',
+            payload: { models: ['big-pickle'], mode: 'create-or-append' },
+        });
+        assert.equal(r3.statusCode, 200);
+        assert.equal(r3.json().createdCount, 1);
+    } finally {
+        await app.close();
+    }
+});
