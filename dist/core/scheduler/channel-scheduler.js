@@ -149,6 +149,102 @@ function mergeQuotaDetail(prevDetail, quotaUpdate) {
         updatedAt: Date.now(),
     };
 }
+
+function parseCronField(field, min, max, isDow = false) {
+    const out = new Set();
+    const parts = String(field || "*").trim().split(",");
+    for (const rawPart of parts) {
+        const part = rawPart.trim();
+        if (!part) return null;
+        let step = 1;
+        let range = part;
+        if (part.includes("/")) {
+            const sp = part.split("/");
+            if (sp.length !== 2) return null;
+            range = sp[0];
+            step = Number(sp[1]);
+            if (!Number.isInteger(step) || step <= 0) return null;
+        }
+        let start = min;
+        let end = max;
+        if (range === "*" || range === "?") {
+            start = min;
+            end = max;
+        } else if (range.includes("-")) {
+            const rp = range.split("-");
+            if (rp.length !== 2) return null;
+            start = Number(rp[0]);
+            end = Number(rp[1]);
+            if (!Number.isInteger(start) || !Number.isInteger(end) || start > end) return null;
+        } else {
+            const n = Number(range);
+            if (!Number.isInteger(n)) return null;
+            start = n;
+            end = part.includes("/") ? max : n;
+        }
+        for (let v = start; v <= end; v += step) {
+            const norm = isDow && v === 7 ? 0 : v;
+            if (norm < min || norm > (isDow ? 6 : max)) return null;
+            out.add(norm);
+        }
+    }
+    return out.size > 0 ? out : null;
+}
+
+/**
+ * Compute up to `count` upcoming trigger timestamps (epoch ms) for a 5-field
+ * Beijing Time (UTC+8) cron expression. Pure JS, zero dependencies.
+ */
+export function computeNextCronRunsMs(expr, count = 3, fromMs = Date.now(), windowMeta = null) {
+    const fields = String(expr || "").trim().split(/\s+/);
+    if (fields.length !== 5) return [];
+    const mins = parseCronField(fields[0], 0, 59);
+    const hrs = parseCronField(fields[1], 0, 23);
+    const doms = parseCronField(fields[2], 1, 31);
+    const mons = parseCronField(fields[3], 1, 12);
+    const dows = parseCronField(fields[4], 0, 7, true);
+    if (!mins || !hrs || !doms || !mons || !dows) return [];
+    const domAny = fields[2].trim() === "*" || fields[2].trim() === "?";
+    const dowAny = fields[4].trim() === "*" || fields[4].trim() === "?";
+    const BJ_OFFSET = 8 * 3600_000;
+    // Start from the next whole minute in Beijing time
+    let cursor = Math.floor((fromMs + BJ_OFFSET) / 60_000) * 60_000 + 60_000;
+    const maxLimit = cursor + 366 * 86400_000;
+    const hits = [];
+    let guard = 0;
+    while (hits.length < count && cursor <= maxLimit && guard < 600_000) {
+        guard++;
+        const d = new Date(cursor);
+        const mon = d.getUTCMonth() + 1;
+        if (!mons.has(mon)) {
+            const nextMon = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1, 0, 0, 0);
+            cursor = nextMon;
+            continue;
+        }
+        const dom = d.getUTCDate();
+        const dow = d.getUTCDay();
+        const dayOk = (!domAny && !dowAny) ? (doms.has(dom) || dows.has(dow)) : (doms.has(dom) && dows.has(dow));
+        if (!dayOk) {
+            cursor = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), dom + 1, 0, 0, 0);
+            continue;
+        }
+        const hr = d.getUTCHours();
+        if (!hrs.has(hr)) {
+            cursor = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), dom, hr + 1, 0, 0);
+            continue;
+        }
+        const min = d.getUTCMinutes();
+        if (mins.has(min)) {
+            const epoch = cursor - BJ_OFFSET;
+            if (!windowMeta || isWithinScheduleWindow(windowMeta, epoch)) {
+                hits.push(epoch);
+            }
+        }
+        cursor += 60_000;
+    }
+    return hits;
+}
+
 export class ChannelScheduler {
     registry;
     accountRepo;
@@ -785,6 +881,96 @@ export class ChannelScheduler {
             this.runningActivities.delete(lockKey);
         }
     }
+
+    getChannelScheduleStatus(channelId) {
+        const pod = this.registry[channelId];
+        if (!pod) return { jobs: [], running: [], pendingRetries: [] };
+        const cfg = this.configRepo.getOrCreate(channelId, {
+            checkinCron: pod.meta.defaultCheckinCron,
+            claimCron: pod.meta.defaultClaimCron,
+            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+        });
+        const now = Date.now();
+        const jobs = [];
+        const primaryCheckin = getPrimaryCheckinActivity(pod);
+        if (primaryCheckin) {
+            const valid = cron.validate(cfg.checkinCron || "");
+            const mounted = this.jobs.has(`${channelId}:checkin`);
+            const nextRuns = cfg.autoCheckinEnabled && valid ? computeNextCronRunsMs(cfg.checkinCron, 3, now) : [];
+            jobs.push({
+                key: `${channelId}:checkin`,
+                kind: "checkin",
+                activityId: primaryCheckin.id,
+                activityName: primaryCheckin.name,
+                cron: cfg.checkinCron || "",
+                validCron: valid,
+                enabled: Boolean(cfg.autoCheckinEnabled),
+                mounted,
+                inWindow: true,
+                nextRunAt: nextRuns[0] || null,
+                nextRuns,
+            });
+        }
+        const suiteActs = getDailySuiteActivities(pod);
+        if (suiteActs.length > 0) {
+            const valid = cron.validate(cfg.claimCron || "");
+            const mounted = this.jobs.has(`${channelId}:claim-suite`);
+            const nextRuns = cfg.autoClaimEnabled && valid ? computeNextCronRunsMs(cfg.claimCron, 3, now) : [];
+            jobs.push({
+                key: `${channelId}:claim-suite`,
+                kind: "claim-suite",
+                activityId: "__daily_suite__",
+                activityName: `每日周期套件 (${suiteActs.length} 项)`,
+                suiteActivityIds: suiteActs.map((a) => a.id),
+                suiteActivityNames: suiteActs.map((a) => a.name),
+                cron: cfg.claimCron || "",
+                validCron: valid,
+                enabled: Boolean(cfg.autoClaimEnabled),
+                mounted,
+                inWindow: true,
+                nextRunAt: nextRuns[0] || null,
+                nextRuns,
+            });
+        }
+        (cfg.extraSchedules || []).forEach((extra, idx) => {
+            if (!extra || !extra.activityId) return;
+            const act = (pod.meta.activities || []).find((a) => a.id === extra.activityId);
+            const key = `${channelId}:extra:${idx}:${extra.activityId}`;
+            const valid = cron.validate(extra.cron || "");
+            const inWindow = isWithinScheduleWindow(extra, now);
+            const mounted = this.jobs.has(key);
+            const nextRuns = extra.enabled && valid ? computeNextCronRunsMs(extra.cron, 3, now, extra) : [];
+            jobs.push({
+                key,
+                extraIndex: idx,
+                kind: "extra",
+                activityId: extra.activityId,
+                activityName: act?.name || extra.activityId,
+                label: extra.label || "",
+                cron: extra.cron || "",
+                validCron: valid,
+                enabled: Boolean(extra.enabled),
+                mounted,
+                inWindow,
+                windowStart: extra.windowStart || "",
+                windowEnd: extra.windowEnd || "",
+                nextRunAt: nextRuns[0] || null,
+                nextRuns,
+            });
+        });
+        const prefix = `${channelId}:`;
+        const running = Array.from(this.runningActivities)
+            .filter((k) => k.startsWith(prefix))
+            .map((k) => k.slice(prefix.length));
+        const pendingRetries = [];
+        for (const [k, ids] of this.pendingRetryIds.entries()) {
+            if (k.startsWith(prefix)) {
+                pendingRetries.push({ activityId: k.slice(prefix.length).replace(/:retry$/, ""), accountCount: ids.size });
+            }
+        }
+        return { now, jobs, running, pendingRetries };
+    }
+
     stopChannel(channelId) {
         const prefix = `${channelId}:`;
         for (const [key, job] of Array.from(this.jobs.entries())) {

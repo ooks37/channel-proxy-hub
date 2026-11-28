@@ -627,3 +627,95 @@ input[type="checkbox"]{width:15px;height:15px;accent-color:var(--accent);cursor:
   .cph-st-mode-picker,.cph-st-form-grid{grid-template-columns:1fr}
   .cph-st-node-grid,.cph-st-model-grid{grid-template-columns:1fr}
 }
+
+
+/* CPH Activities & Scheduled Tasks Workbench v2 — Native Light System (20261128i) */
+.cph-av2-root{display:flex;flex-direction:column;gap:12px}
+.cph-av2-stack{display:flex;flex-direction:column;gap:12px}
+.cph-av2-hero-strip{padding:14px 16px;margin-bottom:0;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.cph-av2-hero-left{display:flex;align-items:center;gap:18px;flex-wrap:wrap;flex:1;min-width:260px}
+.cph-av2-prog-block{display:flex;flex-direction:column;gap:6px;min-width:220px;flex:0 1 280px}
+.cph-av2-prog-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.cph-av2-prog-track{height:6px;width:100%;border-radius:999px;background:var(--surface-muted);overflow:hidden}
+.cph-av2-prog-fill{height:100%;border-radius:999px;transition:width .25s ease}
+.cph-av2-prog-fill.ok{background:#10b981}
+.cph-av2-prog-fill.warn{background:#f59e0b}
+.cph-av2-sched-pill-wrap{display:flex;align-items:center}
+.cph-av2-next-pill{display:inline-flex;align-items:center;gap:7px;padding:6px 11px;border-radius:8px;border:1px solid var(--border);background:var(--surface-subtle);color:var(--ink-secondary);font-size:12px;cursor:pointer;transition:all .14s ease}
+.cph-av2-next-pill:hover{border-color:var(--border-strong);background:var(--surface)}
+.cph-av2-next-pill.active{border-color:var(--emerald-border);background:var(--emerald-bg);color:var(--emerald)}
+.cph-av2-next-pill .sep{opacity:.45}
+.cph-av2-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0}
+.cph-av2-dot.ok{background:#10b981}
+.cph-av2-dot.idle{background:#94a3b8}
+.cph-av2-hero-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cph-av2-nav-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+
+/* Matrix Table */
+.cph-av2-matrix-table th{vertical-align:top;padding-top:10px;padding-bottom:10px}
+.cph-av2-col-head{display:flex;flex-direction:column;gap:2px}
+.cph-av2-col-head .t{font-size:12px;font-weight:700;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:155px}
+.cph-av2-col-run{border:1px solid var(--accent-border);background:var(--accent-soft);color:var(--accent);border-radius:5px;font-size:10px;font-weight:600;padding:1px 6px;cursor:pointer;line-height:1.4}
+.cph-av2-col-run:hover:not(:disabled){background:#dbeafe}
+.cph-av2-cell-btn{width:100%;min-width:86px;padding:5px 8px;border-radius:7px;border:1px solid var(--border);background:var(--surface-subtle);color:var(--ink-secondary);font-size:11.5px;font-weight:600;cursor:pointer;transition:all .12s ease;text-align:center}
+.cph-av2-cell-btn:hover:not(:disabled){border-color:var(--accent-border);box-shadow:var(--shadow-xs)}
+.cph-av2-cell-btn.done{background:var(--emerald-bg);border-color:var(--emerald-border);color:var(--emerald)}
+.cph-av2-cell-btn.pending{background:var(--amber-bg);border-color:var(--amber-border);color:var(--amber)}
+.cph-av2-cell-btn.failed{background:var(--rose-bg);border-color:var(--rose-border);color:var(--rose)}
+.cph-av2-cell-btn.ineligible{background:var(--surface-muted);border-color:var(--border-subtle);color:var(--muted)}
+
+/* Failure Strip */
+.cph-av2-fail-box{background:var(--rose-bg);border:1px solid var(--rose-border);border-radius:var(--radius,10px);padding:11px 14px;display:flex;flex-direction:column;gap:7px}
+.cph-av2-fail-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--rose)}
+.cph-av2-fail-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:rgba(255,255,255,.78);border:1px solid #fecdd3;border-radius:7px;padding:6px 10px;font-size:12px}
+.cph-av2-fail-msg{flex:1;min-width:180px;color:#881337;word-break:break-word}
+
+/* Activity Cards */
+.cph-av2-cat-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.cph-av2-card-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:11px}
+.cph-av2-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius,10px);padding:13px 15px;display:flex;flex-direction:column;gap:9px;box-shadow:var(--shadow-xs)}
+.cph-av2-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.cph-av2-card-title{font-size:13.5px;font-weight:700;color:var(--ink);line-height:1.35}
+.cph-av2-card-desc{margin:0;font-size:12px;color:var(--muted);line-height:1.45}
+.cph-av2-hint{font-size:11.5px;color:var(--ink-secondary);background:var(--surface-subtle);border:1px solid var(--border-subtle);border-radius:7px;padding:5px 8px}
+.cph-av2-last-line{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;padding-top:6px;border-top:1px solid var(--border-subtle)}
+.cph-av2-last-msg{color:var(--ink-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:120px}
+.cph-av2-card-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cph-av2-single-run{display:flex;align-items:center;gap:6px;padding-top:8px;border-top:1px solid var(--border-subtle)}
+.cph-av2-single-sel{flex:1;min-width:0;height:29px;font-size:12px;padding:2px 8px}
+
+/* Scheduled Jobs Manager */
+.cph-av2-live-banner{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 12px;border-radius:9px;background:var(--accent-soft);border:1px solid var(--accent-border)}
+.cph-av2-job-list{display:flex;flex-direction:column}
+.cph-av2-job-row{display:flex;align-items:center;gap:14px;padding:13px 16px;border-bottom:1px solid var(--border-subtle);transition:background .12s ease}
+.cph-av2-job-row:last-child{border-bottom:none}
+.cph-av2-job-row:hover{background:var(--surface-subtle)}
+.cph-av2-job-row.off{opacity:.72}
+.cph-av2-job-switch{flex-shrink:0}
+.cph-av2-job-main{flex:1;min-width:220px;display:flex;flex-direction:column;gap:4px}
+.cph-av2-job-meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:12px}
+.cph-av2-job-next{display:flex;flex-direction:column;align-items:flex-end;gap:2px;min-width:128px;flex-shrink:0}
+.cph-av2-job-next .k{font-size:10.5px;color:var(--muted)}
+.cph-av2-job-next .v{font-size:12.5px;color:var(--ink)}
+.cph-av2-job-next .s{font-size:11px;font-weight:600}
+.cph-av2-job-ops{display:flex;align-items:center;gap:5px;flex-shrink:0}
+
+/* Visual Cron Modal */
+.cph-av2-ed-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.cph-av2-presets{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.cph-av2-preset-chip{padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:var(--surface-subtle);color:var(--ink-secondary);font-size:11.5px;cursor:pointer;transition:all .12s ease}
+.cph-av2-preset-chip:hover{border-color:var(--accent-border);color:var(--accent)}
+.cph-av2-preset-chip.active{background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent);font-weight:600}
+.cph-av2-visual-box{padding:12px;border-radius:9px;background:var(--surface-subtle);border:1px solid var(--border)}
+.cph-av2-wd-btn{padding:4px 10px;border-radius:7px;border:1px solid var(--border);background:var(--surface);color:var(--ink-secondary);font-size:12px;font-weight:500;cursor:pointer}
+.cph-av2-wd-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+.cph-av2-preview{margin-top:12px;padding:10px 12px;border-radius:9px;border:1px solid var(--border);display:flex;flex-direction:column;gap:6px;font-size:12px}
+.cph-av2-preview.ok{background:var(--emerald-bg);border-color:var(--emerald-border);color:var(--emerald)}
+.cph-av2-preview.err{background:var(--rose-bg);border-color:var(--rose-border);color:var(--rose)}
+.cph-av2-next3{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+
+@media(max-width:780px){
+  .cph-av2-job-row{flex-wrap:wrap;align-items:flex-start}
+  .cph-av2-job-next{align-items:flex-start;min-width:0}
+  .cph-av2-card-grid{grid-template-columns:1fr}
+}

@@ -2697,6 +2697,7 @@ export function registerAdminChannelRoutes(app, deps) {
             latestByAccount: deps.statsRepo.getLatestActivitiesByChannel(channelId),
             previewsByAccount: getFreshPreviews(channelId),
             supportsPreview: Boolean(pod.previewActivities),
+            scheduleStatus: deps.scheduler.getChannelScheduleStatus?.(channelId) || { jobs: [], running: [], pendingRetries: [] },
         };
     });
     app.post('/api/channels/:channelId/activities/preview', async (req, reply) => {
@@ -2779,6 +2780,13 @@ export function registerAdminChannelRoutes(app, deps) {
             previewsByAccount: mergedCache,
             updatedPreviews: updatedForRequest,
         };
+    });
+    app.post('/api/channels/:channelId/activities/run-suite', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId) return;
+        const steps = await deps.scheduler.runDailySuite(channelId, { isScheduled: false });
+        activityPreviewCache.delete(channelId);
+        return { channelId, steps };
     });
     app.post('/api/channels/:channelId/activities/:activityId/run', async (req, reply) => {
         const channelId = assertChannelId(req, reply);

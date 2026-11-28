@@ -3136,3 +3136,70 @@ test('Bespoke Pod Studios: OpenCode Zen / ModelScope / CodeArts views, cache-bus
         await app.close();
     }
 });
+
+
+test('Activities & Scheduler Workbench v2: computeNextCronRunsMs, scheduleStatus telemetry, run-suite & visual UI', async () => {
+    const { computeNextCronRunsMs } = await import('../dist/core/scheduler/channel-scheduler.js');
+    const runsDaily = computeNextCronRunsMs('18 9 * * *', 3, Date.UTC(2026, 10, 28, 0, 0, 0));
+    assert.equal(runsDaily.length, 3);
+    assert.ok(runsDaily[0] < runsDaily[1] && runsDaily[1] < runsDaily[2]);
+    // 09:18 Beijing = 01:18 UTC
+    assert.equal(new Date(runsDaily[0]).getUTCHours(), 1);
+    assert.equal(new Date(runsDaily[0]).getUTCMinutes(), 18);
+    assert.equal(computeNextCronRunsMs('bad cron', 3).length, 0);
+
+    const webDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web');
+    const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
+    const mainJs = fs.readFileSync(path.join(webDir, 'assets/index-BFEKiyvp.js'), 'utf8');
+    const htmlVer = html.match(/index-BFEKiyvp\.js\?v=([a-z0-9]+)/i)?.[1];
+    const actVer = mainJs.match(/cph-activities-v2\.js\?v=([a-z0-9]+)/i)?.[1];
+    assert.equal(htmlVer, actVer, 'index.html and cph-activities-v2.js cache-busters must match');
+
+    const prevRt = globalThis.__CPH_RUNTIME__;
+    try {
+        const stubVnode = (...args) => ({ __vnode: args });
+        const ref = (v) => ({ value: v });
+        const computed = (fn) => ({ get value() { return fn(); } });
+        const hooks = [];
+        globalThis.__CPH_RUNTIME__ = {
+            vue: { defineComponent: (o) => o, ref, computed, watch: () => {}, onMounted: (fn) => hooks.push(fn), createVNode: stubVnode, normalizeClass: (c) => c },
+            apiFetch: async () => ({
+                latestByAccount: { a1: { daily_checkin: { success: false, isToday: true, message: 'HTTP 502', createdAt: Date.now() } } },
+                previewsByAccount: {},
+                recentLogs: [{ id: 1, accountId: 'a1', accountName: 'Acc1', activityId: 'daily_checkin', activityName: '每日签到', success: false, message: 'HTTP 502', createdAt: Date.now() }],
+                supportsPreview: false,
+                scheduleStatus: { jobs: [{ key: 'codearts:checkin', kind: 'checkin', activityId: 'daily_checkin', activityName: '每日签到', cron: '18 9 * * *', validCron: true, enabled: true, mounted: true, inWindow: true, nextRunAt: Date.now() + 3600000 }], running: [], pendingRetries: [] },
+            }),
+            Icon: { __name: 'Icon' },
+            formatNumber: (n) => String(n ?? 0),
+        };
+        const av2 = await import(`../dist/web/assets/cph-activities-v2.js?t=${Date.now()}`);
+        assert.equal(av2.describeCronZh('18 9 * * *'), '每天 09:18');
+        assert.equal(av2.describeCronZh('10 19 * * 1'), '每周一 19:10');
+        assert.equal(av2.previewNextCronRuns('15 */6 * * *', 3).valid, true);
+        const comp = av2.create_ActivitiesTabProV2();
+        const render = comp.setup({
+            channelMeta: { id: 'codearts', name: '华为码道', activities: [{ id: 'daily_checkin', name: '每日签到', category: 'checkin', scheduleKind: 'daily_checkin', isPrimaryCheckin: true, supportsBatch: true }] },
+            accounts: [{ id: 'a1', name: 'Acc1', enabled: true, remainCredits: 900 }],
+            config: { autoCheckinEnabled: true, checkinCron: '18 9 * * *', extraSchedules: [] },
+        }, { emit: () => {} });
+        assert.ok(render());
+        for (const fn of hooks) await fn();
+        assert.ok(render());
+    } finally {
+        globalThis.__CPH_RUNTIME__ = prevRt;
+    }
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        const res = await app.inject({ method: 'GET', url: '/api/channels/codearts/activities' });
+        assert.equal(res.statusCode, 200);
+        const body = res.json();
+        assert.ok(body.scheduleStatus && Array.isArray(body.scheduleStatus.jobs));
+        const suiteRes = await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/activities/run-suite', payload: {} });
+        assert.equal(suiteRes.statusCode, 200);
+        assert.ok(Array.isArray(suiteRes.json().steps));
+    } finally {
+        await app.close();
+    }
+});
