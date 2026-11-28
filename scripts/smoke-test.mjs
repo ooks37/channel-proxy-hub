@@ -2295,6 +2295,8 @@ test('SPA bundle integrity: no strict-mode broken const chains in GlobalRouterVi
     assert.ok(htmlJsVer && htmlCssVer && proJsVer, 'Cache-buster versions must be present');
     assert.equal(htmlJsVer, htmlCssVer, 'index.html JS and CSS cache-busters must match');
     assert.equal(htmlJsVer, proJsVer, 'index.html and cph-pro-views.js cache-busters must match');
+    assert.ok(mainJs.includes('概览与助手') && mainJs.includes('通道与路由') && mainJs.includes('运维与系统'), 'Sidebar must have 3-section IA grouping');
+    assert.equal(mainJs.includes('nav-subtabs'), false, 'Sidebar must stay compact without redundant subtabs');
 });
 
 

@@ -1374,12 +1374,14 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
     _capiTab=lt("accounts"),_routerTab=lt("routes"),_ovTab=lt("summary"),
     _setTab=lt("keys"),_setImportFocus=lt(!1),_routeCount=lt(null),_epCopied=lt(!1),
     o=lt(!1),_navCollapsed=lt(typeof localStorage<"u"&&localStorage.getItem("cph_nav_collapsed")==="1"),
-    _podTreeOpen=lt(!1),s=lt([]);
+    _podTreeOpen=lt(typeof localStorage<"u"&&localStorage.getItem("cph_pod_tree_open")==="1"),s=lt([]);
   let l=1;
   const u=lt({passwordEnabled:!1,authenticated:!1}),_ac=lt(!1),_lb=lt(!1),_sp=lt(!1),c=lt(""),f=lt(""),
     d=typeof window<"u"?window.location.host:"";
   let _chReq=null;
 
+  function _togglePodTree(){_podTreeOpen.value=!_podTreeOpen.value;try{localStorage.setItem("cph_pod_tree_open",_podTreeOpen.value?"1":"0")}catch{}}
+  async function _copyGlobalV1(){const _u=`${window.location.origin}/v1`,ok=await of(_u);v(ok?`已复制全局入口 ${_u}`:"复制失败");if(ok){_epCopied.value=!0;setTimeout(()=>{_epCopied.value=!1},1600)}}
   function _toggleCollapse(){
     _navCollapsed.value=!_navCollapsed.value;
     try{localStorage.setItem("cph_nav_collapsed",_navCollapsed.value?"1":"0")}catch{}
@@ -1463,6 +1465,7 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
     setTimeout(()=>window.dispatchEvent(new Event("cph:open-security")),30);
   }
   const _podChs=Kt(()=>e.value.filter(N=>N.meta.id!=="custom-api")),
+    _sortedPodChs=Kt(()=>[..._podChs.value].sort((x1,x2)=>{const a1=Number((x1.stats&&x1.stats.enabledAccountCount)||0),a2=Number((x2.stats&&x2.stats.enabledAccountCount)||0);if((a1>0)!==(a2>0))return a2>0?1:-1;if(a1!==a2)return a2-a1;return Number((x2.stats&&x2.stats.accountCount)||0)-Number((x1.stats&&x1.stats.accountCount)||0)})),
     _capiCh=Kt(()=>e.value.find(N=>N.meta.id==="custom-api")||null),
     _capiEn=Kt(()=>{var P;return Number((P=_capiCh.value==null?void 0:_capiCh.value.stats)==null?void 0:P.enabledAccountCount)||0}),
     _capiTot=Kt(()=>{var P;return Number((P=_capiCh.value==null?void 0:_capiCh.value.stats)==null?void 0:P.accountCount)||0}),
@@ -1470,7 +1473,7 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
     T=Kt(()=>e.value.reduce((N,P)=>{var $;return N+Number((($=P.stats)==null?void 0:$.enabledAccountCount)||0)},0)),
     M=Kt(()=>{var P,$;return n.value==="pods"?(($=(P=A.value)==null?void 0:P.meta)==null?void 0:$.name)||"反代专区":{overview:"首页总览",pods:"反代专区","custom-api":"自定义 API",router:"全局路由",assistant:"AI 助手",proxies:"代理池",settings:"系统设置"}[n.value]}),
     _mbAccent=Kt(()=>n.value==="pods"&&A.value?Ee(A.value.meta.id):{
-      overview:{icon:"\u89c8",color:"#6D28D9",bg:"#EDE9FE",border:"#DDD6FE"},
+      overview:{icon:"\u89c8",color:"#4F46E5",bg:"#EEF2FF",border:"#C7D2FE"},
       pods:{icon:"\u533a",color:"#1D4ED8",bg:"#DBEAFE",border:"#BFDBFE"},
       "custom-api":{icon:"API",color:"#0F766E",bg:"#CCFBF1",border:"#99F6E4"},
       router:{icon:"\u8def",color:"#0284C7",bg:"#E0F2FE",border:"#BAE6FD"},
@@ -1585,124 +1588,95 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
           )
         ]),
         p("div",c1t,[
-          p("div",{class:"nav-group-label"},"工作区"),
-          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="overview"}]),style:{"--item-accent":"#6D28D9"},title:"首页总览（全站态势、趋势报表、配额积分、缓存与实时流水）",onClick:()=>x("overview")},[
+          p("div",{class:"nav-group-label nav-group-first"},"概览与助手"),
+          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="overview"}]),style:{"--item-accent":"#4F46E5"},title:"首页总览（全站态势、趋势报表、配额积分、缓存与实时流水）","data-tip":"首页总览",onClick:()=>x("overview")},[
             p("div",b1t,[
-              p("div",x1t,[yt(St,{name:"chart",size:14})]),
+              p("div",{class:"ch-badge",style:{background:"#EEF2FF",color:"#4F46E5","border-color":"#C7D2FE"}},[yt(St,{name:"chart",size:14})]),
               p("div",{class:"nav-meta"},[p("div",{class:"nav-name"},"首页总览")])
             ])
           ],2),
-          n.value==="overview"?(
-            E(),R("div",{key:"sub-ov",class:"nav-subtabs",style:{"--pod-accent":"#6D28D9","--pod-tint":"#EDE9FE"}},[
-              (E(!0),R(Tt,null,Xt(OV_SUBTABS,tb=>(E(),R("button",{key:tb.id,type:"button",class:wt(["nav-subtab-btn",{active:_ovTab.value===tb.id}]),onClick:()=>{_ovTab.value=tb.id,o.value=!1,h(!1)}},[
-                p("span",{class:"nav-subtab-dot"}),
-                p("span",{class:"nav-subtab-label"},k(tb.label),1)
-              ],2))),128))
-            ],4)
-          ):ot("",!0),
-          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="pods"}]),style:{"--item-accent":"#1D4ED8"},title:`反代专区（${_podChs.value.length} 个独立客户端分舱）`,onClick:()=>x("pods")},[
+          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="assistant"}]),style:{"--item-accent":"#9333EA"},title:"AI 活动助手（站内模型巡检活动 · 一键代领一次性奖励）","data-tip":"AI 助手",onClick:()=>x("assistant")},[
+            p("div",{class:"nav-left"},[
+              p("div",{class:"ch-badge",style:{background:"#FAF5FF",color:"#9333EA","border-color":"#E9D5FF"}},[yt(St,{name:"zap",size:14})]),
+              p("div",{class:"nav-meta"},[p("div",{class:"nav-name"},"AI 助手")])
+            ]),
+            p("span",{class:"nav-count nav-count-ai"},"AI")
+          ],2),
+          p("div",{class:"nav-group-label"},"通道与路由"),
+          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="pods"}]),style:{"--item-accent":"#1D4ED8"},title:`反代专区（${_podChs.value.length} 个独立客户端分舱）`,"data-tip":`反代专区 (${_podChs.value.length})`,onClick:()=>x("pods")},[
             p("div",f1t,[
               p("div",d1t,[yt(St,{name:"grid",size:14})]),
               p("div",v1t,[p("div",{class:"nav-name"},"反代专区")])
             ]),
             p("div",{class:"nav-right-pack"},[
               p("span",p1t,k(_podChs.value.length),1),
-              p("span",{role:"button",tabindex:"0",class:wt(["nav-tree-toggle",{open:_podTreeOpen.value}]),title:_podTreeOpen.value?"收起分舱目录":"展开分舱目录",onClick:He(()=>{_podTreeOpen.value=!_podTreeOpen.value},["stop"])},"▾",2)
+              p("span",{role:"button",tabindex:"0","aria-expanded":String(_podTreeOpen.value),class:wt(["nav-tree-toggle",{open:_podTreeOpen.value}]),title:_podTreeOpen.value?"收起分舱目录":"展开分舱目录",onClick:He(_togglePodTree,["stop"]),onKeydown:ev=>{if(ev.key==="Enter"||ev.key===" "){ev.preventDefault(),ev.stopPropagation(),_togglePodTree()}}},"▾",10,["aria-expanded"])
             ])
           ],2),
-          n.value==="pods"&&A.value?(
-            E(),R("div",{key:"nav-subpod",class:"nav-subblock",style:qe({"--pod-accent":Ee(A.value.meta.id).color,"--pod-tint":Ee(A.value.meta.id).bg})},[
+          n.value==="pods"&&A.value&&!_podTreeOpen.value?(
+            E(),R("div",{key:"nav-subpod",class:"nav-subblock nav-subblock-compact",style:qe({"--pod-accent":Ee(A.value.meta.id).color,"--pod-tint":Ee(A.value.meta.id).bg})},[
               p("div",{class:"nav-subpod-picker"},[
                 p("span",{class:"ch-badge",style:qe([{width:"20px",height:"20px","font-size":"9px","border-radius":"5px"},{background:Ee(A.value.meta.id).bg,color:Ee(A.value.meta.id).color,borderColor:Ee(A.value.meta.id).border}])},k(Ee(A.value.meta.id).icon),5),
                 p("select",{class:"nav-subpod-select","aria-label":"切换反代分舱",value:A.value.meta.id,onChange:ev=>{ev.target.value&&w(ev.target.value,i.value||"accounts")}},[
-                  (E(!0),R(Tt,null,Xt(_podChs.value,pc=>(E(),R("option",{key:pc.meta.id,value:pc.meta.id},k(pc.meta.name)+(pc.stats&&pc.stats.supportsAutoRefresh?" [可续期]":"")+" · "+k((pc.stats&&pc.stats.enabledAccountCount)||0)+"/"+k((pc.stats&&pc.stats.accountCount)||0),1))),128))
+                  (E(!0),R(Tt,null,Xt(_sortedPodChs.value,pc=>(E(),R("option",{key:pc.meta.id,value:pc.meta.id,selected:pc.meta.id===A.value.meta.id},k(pc.meta.name)+" · "+k((pc.stats&&pc.stats.enabledAccountCount)||0)+"/"+k((pc.stats&&pc.stats.accountCount)||0),9,["value","selected"]))),128))
                 ],40,["value"])
-              ]),
-              p("div",{class:"nav-subtabs"},[
-                (E(!0),R(Tt,null,Xt(POD_SUBTABS,tb=>(E(),R("button",{key:tb.id,type:"button",class:wt(["nav-subtab-btn",{active:i.value===tb.id}]),onClick:()=>S(tb.id)},[
-                  p("span",{class:"nav-subtab-dot"}),
-                  p("span",{class:"nav-subtab-label"},k(tb.label),1)
-                ],2))),128))
               ])
             ],4)
           ):ot("",!0),
           _podTreeOpen.value?(
             E(),R("div",{key:"pod-quick-list",class:"nav-subpod-list"},[
-              (E(!0),R(Tt,null,Xt(_podChs.value,pc=>(E(),R("button",{key:pc.meta.id,type:"button",class:wt(["nav-subpod-link",{active:n.value==="pods"&&a.value===pc.meta.id}]),onClick:()=>w(pc.meta.id,"accounts")},[
-                p("span",{class:"nav-subpod-link-name"},k(pc.meta.name),1),
-                pc.stats&&pc.stats.supportsAutoRefresh?(E(),R("span",{key:"rn",class:"pill green",style:{"font-size":"9px",padding:"0 4px","line-height":"15px","margin-left":"auto","margin-right":"4px",flexShrink:"0"},title:`支持凭证自动续期（已备续期凭据 ${pc.stats.renewableAccountCount||0}/${pc.stats.accountCount||0}）`},"可续期",8,["title"])):ot("",!0),
-                p("span",{class:"nav-subpod-link-cnt"},k((pc.stats&&pc.stats.enabledAccountCount)||0)+"/"+k((pc.stats&&pc.stats.accountCount)||0),1)
-              ],2))),128))
+              (E(!0),R(Tt,null,Xt(_sortedPodChs.value,pc=>{
+                const _en=Number((pc.stats&&pc.stats.enabledAccountCount)||0),_tot=Number((pc.stats&&pc.stats.accountCount)||0),_br=Ee(pc.meta.id),_ren=Boolean(pc.stats&&pc.stats.supportsAutoRefresh);
+                return E(),R("button",{key:pc.meta.id,type:"button",class:wt(["nav-subpod-link",{active:n.value==="pods"&&a.value===pc.meta.id,idle:_en===0}]),title:`${pc.meta.name}（${_en}/${_tot} 启用${_ren?` · 支持自动续期 (${pc.stats.renewableAccountCount||0}/${_tot})`:""}）`,onClick:()=>w(pc.meta.id,n.value==="pods"&&a.value?i.value||"accounts":"accounts")},[
+                  p("span",{class:"nav-subpod-dot",style:qe({background:_en>0?_br.color:"var(--muted-light)"})},null,4),
+                  p("span",{class:"nav-subpod-link-name"},k(pc.meta.name),1),
+                  p("span",{class:wt(["nav-subpod-link-cnt",{live:_en>0}])},k(_en)+"/"+k(_tot),3)
+                ],10,["title"]);
+              }),128))
             ])
           ):ot("",!0),
-          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="custom-api"}]),style:{"--item-accent":"#0F766E"},title:"自定义 API（三协议上游 · /v1）",onClick:()=>x("custom-api")},[
+          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="custom-api"}]),style:{"--item-accent":"#0F766E"},title:"自定义 API（三协议上游 · /v1）","data-tip":"自定义 API",onClick:()=>x("custom-api")},[
             p("div",{class:"nav-left"},[
               p("div",{class:"ch-badge",style:{background:"#CCFBF1",color:"#0F766E","border-color":"#99F6E4"}},[yt(St,{name:"code",size:14})]),
               p("div",{class:"nav-meta"},[p("div",{class:"nav-name"},"自定义 API")])
             ]),
             p("span",{class:wt(["nav-count",{live:_capiEn.value>0}])},k(_capiTot.value),3)
           ],2),
-          n.value==="custom-api"?(
-            E(),R("div",{key:"sub-capi",class:"nav-subtabs",style:{"--pod-accent":"#0F766E","--pod-tint":"#CCFBF1"}},[
-              (E(!0),R(Tt,null,Xt(CAPI_SUBTABS,tb=>(E(),R("button",{key:tb.id,type:"button",class:wt(["nav-subtab-btn",{active:_capiTab.value===tb.id}]),onClick:()=>{_capiTab.value=tb.id,o.value=!1,h()}},[
-                p("span",{class:"nav-subtab-dot"}),
-                p("span",{class:"nav-subtab-label"},k(tb.label),1)
-              ],2))),128))
-            ],4)
-          ):ot("",!0),
-          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="router"}]),style:{"--item-accent":"#0284C7"},title:"全局智能路由（异名映射 · FEFO · 粘性会话）",onClick:()=>x("router")},[
+          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="router"}]),style:{"--item-accent":"#0284C7"},title:"全局智能路由（异名映射 · FEFO · 粘性会话）","data-tip":"全局路由",onClick:()=>x("router")},[
             p("div",g1t,[
               p("div",y1t,[yt(St,{name:"route",size:14})]),
               p("div",{class:"nav-meta"},[p("div",{class:"nav-name"},"全局路由")])
             ]),
             p("span",{class:wt(["nav-count",{accent:_routeCount.value===null,live:(_routeCount.value||0)>0}])},k(_routeCount.value!==null?_routeCount.value:"/v1"),3)
           ],2),
-          n.value==="router"?(
-            E(),R("div",{key:"sub-router",class:"nav-subtabs",style:{"--pod-accent":"#0284C7","--pod-tint":"#E0F2FE"}},[
-              (E(!0),R(Tt,null,Xt(ROUTER_SUBTABS,tb=>(E(),R("button",{key:tb.id,type:"button",class:wt(["nav-subtab-btn",{active:_routerTab.value===tb.id}]),onClick:()=>{_routerTab.value=tb.id,o.value=!1,h(!1)}},[
-                p("span",{class:"nav-subtab-dot"}),
-                p("span",{class:"nav-subtab-label"},k(tb.label),1)
-              ],2))),128))
-            ],4)
-          ):ot("",!0),
-          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="assistant"}]),style:{"--item-accent":"#7C3AED"},title:"AI 活动助手（站内模型巡检活动 · 一键代领一次性奖励）",onClick:()=>x("assistant")},[
-            p("div",{class:"nav-left"},[
-              p("div",{class:"ch-badge",style:{background:"#EDE9FE",color:"#6D28D9","border-color":"#DDD6FE"}},[yt(St,{name:"zap",size:14})]),
-              p("div",{class:"nav-meta"},[p("div",{class:"nav-name"},"AI 助手")])
-            ]),
-            p("span",{class:"nav-count accent"},"AI")
-          ],2),
-          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="proxies"}]),style:{"--item-accent":"#047857"},title:"全局代理池（socks5h · 全舱共享）",onClick:()=>x("proxies")},[
+          p("div",{class:"nav-group-label"},"运维与系统"),
+          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="proxies"}]),style:{"--item-accent":"#047857"},title:"全局代理池（socks5h · 全舱共享）","data-tip":"代理池",onClick:()=>x("proxies")},[
             p("div",m1t,[
               p("div",_1t,[yt(St,{name:"shield",size:14})]),
               p("div",{class:"nav-meta"},[p("div",{class:"nav-name"},"代理池")])
             ]),
             p("span",{class:wt(["nav-count",{live:t.value>0}])},k(t.value),3)
           ],2),
-          p("div",{class:"nav-group-label",style:{"margin-top":"6px"}},"系统"),
-          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="settings"}]),style:{"--item-accent":"#334155"},title:"系统设置（密钥 · 调度策略 · 安全护栏 · 备份）",onClick:()=>x("settings")},[
+          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="settings"}]),style:{"--item-accent":"#334155"},title:"系统设置（密钥 · 调度策略 · 安全护栏 · 备份）","data-tip":"系统设置",onClick:()=>x("settings")},[
             p("div",w1t,[
               p("div",S1t,[yt(St,{name:"settings",size:14})]),
               p("div",{class:"nav-meta"},[p("div",{class:"nav-name"},"系统设置")])
             ]),
             u.value.passwordEnabled?ot("",!0):(E(),R("span",{key:"set-warn",class:"nav-badge-warn"},"未设密"))
-          ],2),
-          n.value==="settings"?(
-            E(),R("div",{key:"sub-set",class:"nav-subtabs",style:{"--pod-accent":"#334155","--pod-tint":"#E2E8F0"}},[
-              (E(!0),R(Tt,null,Xt(SET_SUBTABS,tb=>(E(),R("button",{key:tb.id,type:"button",class:wt(["nav-subtab-btn",{active:_setTab.value===tb.id}]),onClick:()=>{_setTab.value=tb.id,_setImportFocus.value=!1,o.value=!1,h(!1)}},[
-                p("span",{class:"nav-subtab-dot"}),
-                p("span",{class:"nav-subtab-label"},k(tb.label),1)
-              ],2))),128))
-            ],4)
-          ):ot("",!0)
+          ],2)
         ]),
         p("div",C1t,[
-          p("span",{class:"host-chip mono",title:d},[p("span",{class:"status-dot"}),p("span",{class:"host-chip-text"},k(d),1)]),
-          u.value.passwordEnabled?(
-            E(),R("button",{key:0,type:"button",class:"btn ghost sm nav-footer-btn",title:"退出登录",onClick:_},"退出")
-          ):(
-            E(),R("button",{key:1,type:"button",class:"btn sm nav-footer-btn",style:{background:"#fef3c7",color:"#92400e",border:"1px solid #fcd34d","font-size":"11px",padding:"2px 8px"},title:"点击直达控制台登录密码设置",onClick:_openSec},k(_navCollapsed.value&&!o.value?"锁":"设密码"),1)
-          )
+          p("div",{class:"sidebar-footer-row"},[
+            p("span",{class:"host-chip mono",title:d},[p("span",{class:"status-dot"}),p("span",{class:"host-chip-text"},k(d),1)]),
+            p("div",{class:"sidebar-footer-actions"},[
+              p("button",{type:"button",class:wt(["nav-ep-btn mono",{copied:_epCopied.value}]),title:"复制全局 /v1 入口地址","data-tip":"复制 /v1",onClick:_copyGlobalV1},k(_epCopied.value?"✓":"/v1"),3),
+              u.value.passwordEnabled?(
+                E(),R("button",{key:0,type:"button",class:"btn ghost sm nav-footer-btn",title:"退出登录","data-tip":"退出登录",onClick:_},"退出")
+              ):(
+                E(),R("button",{key:1,type:"button",class:"btn sm nav-footer-btn nav-footer-warn",title:"点击直达控制台登录密码设置","data-tip":"设置密码",onClick:_openSec},k(_navCollapsed.value&&!o.value?"锁":"设密码"),1)
+              )
+            ])
+          ])
         ])
       ],2),
       p("main",A1t,[
@@ -1741,4 +1715,4 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
       ):ot("",!0)
     ],2)
   );
-}});globalThis.__CPH_RUNTIME__={vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct}};try{const _pro=await import("./cph-pro-views.js?v=20261128e");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}F3(k1t).mount("#app");
+}});globalThis.__CPH_RUNTIME__={vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct}};try{const _pro=await import("./cph-pro-views.js?v=20261128f");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}F3(k1t).mount("#app");
