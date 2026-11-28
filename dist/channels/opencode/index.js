@@ -78,6 +78,12 @@ export const OPENCODE_V1_SDK_BY_PROTOCOL = {
     'openai-responses': '4.0.40',
     'anthropic-messages': '4.0.46',
 };
+// Input limits measured against the live upstream (2026-11-28, token-boundary
+// probes through the engine): the catalog metadata for these models is stale.
+const OPENCODE_EMPIRICAL_INPUT_LIMITS = {
+    'deepseek-v4.1-flash-free': 316160, // accepts 316,159 / rejects 316,955 (= 348,160 ctx - 32,000 output)
+};
+
 const OPENCODE_BASE62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 const OPENCODE_SESSION_SHAPE = /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/;
 const OPENCODE_DESCENDING_SHAPE = /^[0-9a-f]{9}f[c-f][0-9a-f]$/;
@@ -826,7 +832,7 @@ export function createOpenCodeChannel(transport) {
                     upstreamId: 'deepseek-v4.1-flash-free',
                     displayName: 'DeepSeek V4.1 Flash (Free)',
                     aliases: ['opencode/deepseek-v4.1-flash-free'],
-                    capabilities: { chat: true, tools: true, vision: true, reasoning: true, free: true, upstreamProtocol: 'openai-chat', maxInputTokens: 200000, maxOutputTokens: 32000 },
+                    capabilities: { chat: true, tools: true, vision: true, reasoning: true, free: true, upstreamProtocol: 'openai-chat', maxInputTokens: 316160, maxOutputTokens: 32000 },
                 },
                 {
                     modelId: 'mimo-v2.6-flash-free',
@@ -1067,6 +1073,11 @@ export function createOpenCodeChannel(transport) {
                     const meta = m?.metadata && typeof m.metadata === 'object' ? m.metadata : {};
                     const modalities = Array.isArray(meta.input_modalities) ? meta.input_modalities : [];
                     const ctxWindow = Number(m.context_window ?? m.context_length ?? meta.context_window ?? 0);
+                    // Upstream catalog can under-report (deepseek-v4.1-flash-free is
+                    // pinned at 316,160 input tokens by probing on 2026-11-28 while
+                    // the catalog says 200k); take the larger of the two.
+                    const empiricalInput = OPENCODE_EMPIRICAL_INPUT_LIMITS[id.toLowerCase()] || 0;
+                    const ctxFinal = Math.max(ctxWindow, empiricalInput);
                     const maxOut = Number(m.max_output ?? meta.max_output ?? 0);
                     const maxIn = Number(m.metadata?.max_input ?? 0);
                     const cost = m.cost && typeof m.cost === 'object' ? m.cost : {};
@@ -1083,7 +1094,7 @@ export function createOpenCodeChannel(transport) {
                             vision: modalities.some((x) => { const s = String(x).toLowerCase(); return s === 'image' || s.startsWith('image/'); }),
                             free: isFree,
                             upstreamProtocol: 'openai-chat',
-                            ...(ctxWindow > 0 ? { maxInputTokens: Math.trunc(ctxWindow) } : {}),
+                            ...(ctxFinal > 0 ? { maxInputTokens: Math.trunc(ctxFinal) } : {}),
                             ...(maxIn > 0 ? { maxPromptTokens: Math.trunc(maxIn) } : {}),
                             ...(maxOut > 0 ? { maxOutputTokens: Math.trunc(maxOut) } : {}),
                         },
