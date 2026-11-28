@@ -193,6 +193,19 @@ function isLocalHostname(host) {
         host.endsWith('.localdomain');
 }
 
+function isOpenCodeEngineTarget(parsed) {
+    // Narrow allowlist for the loopback opencode2api engine: exactly the
+    // engine port on loopback. Everything else keeps the fail-closed policy.
+    const enginePort = String(process.env.OPENCODE2API_ENGINE_PORT || '18080').trim();
+    if (!enginePort)
+        return false;
+    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    if (String(port) !== enginePort)
+        return false;
+    const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    return host === '127.0.0.1' || host === '::1' || host === 'localhost';
+}
+
 export function isAllowLocalUpstream() {
     return Boolean(process.env.VITEST || process.env.NODE_ENV === 'test' || process.env.ALLOW_LOCAL_UPSTREAM === 'true');
 }
@@ -213,7 +226,7 @@ export function assertSafeOutboundUrl(parsed, opts = {}) {
         throw new Error(`安全拦截：禁止出站请求云元数据地址 (${host})`);
     }
     const allowLocal = opts.allowLocal ?? isAllowLocalUpstream();
-    if (!allowLocal) {
+    if (!allowLocal && !isOpenCodeEngineTarget(parsed)) {
         if (isLocalHostname(host)) {
             throw new Error(`安全拦截：禁止出站请求本机/内网域名 (${host})`);
         }

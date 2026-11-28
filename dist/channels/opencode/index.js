@@ -5,6 +5,87 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 
 export const OPENCODE_DEFAULT_BASE_URL = 'https://opencode.ai/zen/v1';
 
+// ── Local opencode2api engine (Go binary) ───────────────────────────────────
+// Requests in engine mode are sent to a loopback opencode2api instance, which
+// owns the official-client camouflage: Bun/TLS ClientHello, OpenCode 1.x/2.x
+// User-Agent, x-opencode-* session headers, official system prompt/toolset
+// injection, client-tool renaming and stream restoration. The hub keeps its
+// routing, key pool, logging and admin UI; only the final egress hop moves.
+export const OPENCODE_ENGINE_DEFAULT_BASE_URL = 'http://127.0.0.1:18080/v1';
+const ENGINE_KEY_PLACEHOLDER = 'opencode-engine-no-key';
+const ENGINE_REJECTED = new Set(['', 'public', 'anonymous', 'anon', 'free']);
+
+export function isOpenCodeEngineAccount(account) {
+    const c = account?.credentials || {};
+    return c.engineMode === 'opencode2api' || c.transport === 'opencode2api' || c.useLocalEngine === true;
+}
+
+export function assertValidOpenCodeEngineKey(rawKey) {
+    const clean = String(rawKey || '').trim().replace(/^Bearer\s+/i, '').trim();
+    if (!clean || ENGINE_REJECTED.has(clean.toLowerCase()) || clean.length < 8) {
+        throw new Error('本地引擎模式需要填写 opencode2api server_key（在引擎 config.json 的 server_keys 中配置）');
+    }
+    return clean;
+}
+
+export function normalizeOpenCodeEngineBaseUrl(rawBaseUrl) {
+    let s = String(rawBaseUrl || OPENCODE_ENGINE_DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+    if (!s)
+        return OPENCODE_ENGINE_DEFAULT_BASE_URL;
+    // Allow either the API root (…/v1) or the bare engine origin (127.0.0.1:18080)
+    if (!/\/v1$/i.test(s))
+        s = `${s}/v1`;
+    return s;
+}
+
+export function openCodeEngineProtocol(protocol) {
+    // The engine speaks the same four protocols the upstream does; the hub's
+    // canonical request is mapped to the engine's OpenAI-compatible surface.
+    if (protocol === 'anthropic-messages')
+        return 'anthropic-messages';
+    if (protocol === 'openai-responses')
+        return 'openai-responses';
+    if (protocol === 'google-gemini')
+        return 'google-gemini';
+    return 'openai-chat';
+}
+
+export function buildOpenCodeEngineUrl(baseUrl, protocol, model = '', stream = true) {
+    const root = normalizeOpenCodeEngineBaseUrl(baseUrl);
+    if (protocol === 'anthropic-messages')
+        return `${root}/messages`;
+    if (protocol === 'openai-responses')
+        return `${root}/responses`;
+    if (protocol === 'google-gemini') {
+        const cleanModel = encodeURIComponent(String(model || '').trim().replace(/^opencode\//i, ''));
+        return stream
+            ? `${root}/models/${cleanModel}:streamGenerateContent?alt=sse`
+            : `${root}/models/${cleanModel}:generateContent`;
+    }
+    return `${root}/chat/completions`;
+}
+
+export function buildOpenCodeEngineHeaders(apiKey, protocol) {
+    const cleanKey = assertValidOpenCodeEngineKey(apiKey);
+    const headers = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': 'ZYAPI/2.0',
+    };
+    if (protocol === 'anthropic-messages') {
+        headers['x-api-key'] = cleanKey;
+        headers['anthropic-version'] = '2023-06-01';
+    }
+    else if (protocol === 'google-gemini') {
+        headers['x-goog-api-key'] = cleanKey;
+    }
+    else {
+        headers.Authorization = `Bearer ${cleanKey}`;
+    }
+    return headers;
+}
+
+
 const REJECTED_PLACEHOLDER_KEYS = new Set([
     'public',
     'free',
@@ -498,6 +579,67 @@ function inferOpenCodeCapabilities(m) {
     };
 }
 
+
+/** Engine-mode request: the hub keeps protocol conversion, the engine does the camouflage. */
+export function prepareOpenCodeEngineRequest(account, req) {
+    const apiKey = assertValidOpenCodeEngineKey(account.credentials?.apiKey || account.credentials?.accessToken);
+    const baseUrl = normalizeOpenCodeEngineBaseUrl(account.credentials?.baseUrl || account.credentials?.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL);
+    const model = String(req.upstreamModel || req.model || '').trim().replace(/^opencode\//i, '');
+    // Engine mode always speaks OpenAI Chat on the hub side: opencode2api
+    // exposes /v1/chat/completions, /v1/responses and /v1/messages, and its
+    // official-prompt/tool shaping lives on the chat path. Using chat for all
+    // client protocols keeps one code path and lets the engine transcode.
+    const upstreamProto = 'openai-chat';
+    const url = buildOpenCodeEngineUrl(baseUrl, upstreamProto, model, Boolean(req.stream));
+    const headers = buildOpenCodeEngineHeaders(apiKey, upstreamProto);
+    // Preserve an official OpenCode client's own session/project headers: the
+    // engine keeps official session IDs verbatim (upstream prompt-cache affinity)
+    // and only mints scoped ids when the client sends none.
+    for (const hk of ['x-session-id', 'x-session-affinity', 'x-opencode-session', 'x-opencode-session-id', 'x-opencode-project', 'x-opencode-request']) {
+        const val = req.clientHeaders?.[hk];
+        if (typeof val === 'string' && val.trim())
+            headers[hk] = val.trim();
+    }
+    const body = { ...req.body, model, stream: Boolean(req.stream) };
+    if (Array.isArray(body.messages)) {
+        body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
+            if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m || '_thinking_blocks' in m)) {
+                const copy = { ...m };
+                delete copy.thinking_signature;
+                delete copy._redacted_thinking;
+                delete copy._thinking_blocks;
+                return copy;
+            }
+            return m;
+        });
+    }
+    if (body.reasoning && typeof body.reasoning === 'object') {
+        const eff = body.reasoning.effort;
+        if (body.reasoning_effort === undefined && typeof eff === 'string' && eff.trim()) {
+            body.reasoning_effort = eff.trim();
+        }
+        delete body.reasoning;
+    }
+    if (body.reasoning_effort !== undefined) {
+        const normEff = normalizeOpenAiReasoningEffort(body.reasoning_effort);
+        if (normEff)
+            body.reasoning_effort = normEff;
+        else
+            delete body.reasoning_effort;
+    }
+    if (req.stream && !body.stream_options) {
+        body.stream_options = { include_usage: true };
+    }
+    return {
+        url,
+        method: 'POST',
+        headers,
+        body,
+        disguiseReport: `opencode2api Engine → ${model} (Bun TLS + official prompt/toolset)`,
+        upstreamProtocol: upstreamProto,
+    };
+}
+
 export function createOpenCodeChannel(transport) {
     return {
         meta: {
@@ -506,7 +648,7 @@ export function createOpenCodeChannel(transport) {
             shortName: 'OpenCode',
             region: 'intl',
             badge: 'opencode.ai/zen',
-            description: 'OpenCode Zen 官方 API 反代分舱：使用官方 Console API Key 直连 https://opencode.ai/zen/v1，按模型自动适配 OpenAI Chat / Anthropic Messages / OpenAI Responses / Google Gemini 官方四协议并支持实时对话模型目录同步。',
+            description: 'OpenCode Zen 分舱：支持「官方 Console API Key 直连」与「本地 opencode2api 引擎」两种接入。引擎模式由本机 opencode2api 承担官方客户端伪装（Bun/TLS 指纹、OpenCode 1.x/2.x UA、x-opencode-* 会话头、官方系统提示词与工具集注入、客户端工具改名与响应还原），适用于匿名免费模型与需要 1:1 伪装的场景。',
             defaultEndpoint: OPENCODE_DEFAULT_BASE_URL,
             defaultMaxConcurrency: 5,
             defaultCheckinCron: '0 9 * * *',
@@ -517,9 +659,19 @@ export function createOpenCodeChannel(transport) {
                     label: '官方 API Key 接入（OpenCode Console）',
                     description: '在 https://opencode.ai/console 创建个人 API Key 后填入即可接入标准官方 Zen 端点，自动校验并同步可用对话模型。',
                 },
+                {
+                    id: 'engine',
+                    label: '本地 opencode2api 引擎（匿名免费模型 / 1:1 伪装）',
+                    description: '引擎跑在 127.0.0.1:18080，由其完成 OpenAI Chat ↔ Anthropic Responses 协议转换与官方客户端伪装；本舱只需填写引擎 server_key。不填 apiKey 时使用引擎的匿名免费通道。',
+                },
             ],
             authFields: [
-                { key: 'apiKey', label: 'OpenCode Zen API Key（官方 Console 获取）', type: 'password', required: true, placeholder: '粘贴您在 opencode.ai/console 创建的官方 API Key' },
+                { key: 'apiKey', label: 'API Key（官方 Console Key，或本地引擎 server_key）', type: 'password', required: false, placeholder: '官方 Key 或 opencode2api config.json 里的 server_key' },
+                { key: 'engineMode', label: '接入模式', type: 'select', default: 'direct', options: [
+                    { label: '官方 API Key 直连', value: 'direct' },
+                    { label: '本地 opencode2api 引擎（伪装）', value: 'opencode2api' },
+                ] },
+                { key: 'engineBaseUrl', label: '引擎地址（引擎模式）', type: 'text', required: false, placeholder: OPENCODE_ENGINE_DEFAULT_BASE_URL },
                 { key: 'baseUrl', label: 'Zen Base URL（默认官方地址）', type: 'text', default: OPENCODE_DEFAULT_BASE_URL, required: false, placeholder: OPENCODE_DEFAULT_BASE_URL },
                 {
                     key: 'upstreamProtocol',
@@ -612,6 +764,9 @@ export function createOpenCodeChannel(transport) {
             ],
         },
         prepareChatRequest(account, req) {
+            if (isOpenCodeEngineAccount(account)) {
+                return prepareOpenCodeEngineRequest(account, req);
+            }
             const apiKey = assertValidOpenCodeApiKey(account.credentials?.apiKey || account.credentials?.accessToken);
             const baseUrl = normalizeOpenCodeBaseUrl(account.credentials?.baseUrl || account.credentials?.endpoint);
             const orgId = account.credentials?.orgId;
@@ -762,6 +917,39 @@ export function createOpenCodeChannel(transport) {
         },
         getUpstreamCooldownMs: parseUpstreamQuotaCooldownMs,
         async syncModels(account) {
+            if (isOpenCodeEngineAccount(account)) {
+                const apiKey = assertValidOpenCodeEngineKey(account.credentials?.apiKey || account.credentials?.accessToken);
+                const baseUrl = normalizeOpenCodeEngineBaseUrl(account.credentials?.baseUrl || account.credentials?.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL);
+                const res = await transport.requestJson(account, {
+                    method: 'GET',
+                    url: `${baseUrl}/models`,
+                    headers: buildOpenCodeEngineHeaders(apiKey, 'openai-chat'),
+                    timeoutMs: 20_000,
+                });
+                if (res.status === 401 || res.status === 403) {
+                    throw new Error(`opencode2api 引擎鉴权失败 (HTTP ${res.status}): 请检查 server_key`);
+                }
+                if (res.status < 200 || res.status >= 300) {
+                    throw new Error(`opencode2api 引擎 /models 返回 HTTP ${res.status}`);
+                }
+                const list = Array.isArray(res.data?.data) ? res.data.data : [];
+                const seen = new Set();
+                const out = [];
+                for (const m of list) {
+                    const id = String(m?.id || '').trim();
+                    if (!id || seen.has(id.toLowerCase()))
+                        continue;
+                    seen.add(id.toLowerCase());
+                    out.push({
+                        modelId: id,
+                        upstreamId: id,
+                        displayName: String(m?.name || id),
+                        aliases: id.startsWith('opencode/') ? [] : [`opencode/${id}`],
+                        capabilities: { chat: true, tools: true, reasoning: true, free: true, upstreamProtocol: 'openai-chat' },
+                    });
+                }
+                return out;
+            }
             const apiKey = assertValidOpenCodeApiKey(account.credentials?.apiKey || account.credentials?.accessToken);
             const baseUrl = normalizeOpenCodeBaseUrl(account.credentials?.baseUrl || account.credentials?.endpoint);
             const orgId = account.credentials?.orgId;
@@ -806,6 +994,26 @@ export function createOpenCodeChannel(transport) {
         async executeActivity(activityId, account) {
             if (activityId !== 'probe_balance') {
                 return { success: false, message: `OpenCode Zen 不支持动作: ${activityId}` };
+            }
+            if (isOpenCodeEngineAccount(account)) {
+                try {
+                    const apiKey = assertValidOpenCodeEngineKey(account.credentials?.apiKey || account.credentials?.accessToken);
+                    const baseUrl = normalizeOpenCodeEngineBaseUrl(account.credentials?.baseUrl || account.credentials?.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL);
+                    const t0 = Date.now();
+                    const health = await transport.requestJson(account, { method: 'GET', url: baseUrl.replace(/\/v1$/, '') + '/healthz', timeoutMs: 10_000 });
+                    const latencyMs = Math.max(1, Date.now() - t0);
+                    const modelsRes = await transport.requestJson(account, { method: 'GET', url: `${baseUrl}/models`, headers: buildOpenCodeEngineHeaders(apiKey, 'openai-chat'), timeoutMs: 10_000 });
+                    const list = Array.isArray(modelsRes.data?.data) ? modelsRes.data.data : [];
+                    return {
+                        success: modelsRes.status >= 200 && modelsRes.status < 300,
+                        message: `opencode2api 引擎连通 (${latencyMs}ms · 状态 ${health.data?.status || 'unknown'} · 模型 ${list.length} 个 · 版本 ${health.data?.version || '?'})`,
+                        rewardSummary: `${list.length} 模型 · ${latencyMs}ms`,
+                        data: { latencyMs, modelsCount: list.length, health: health.data },
+                    };
+                }
+                catch (err) {
+                    return { success: false, message: `连接 opencode2api 引擎失败: ${err?.message || String(err)}` };
+                }
             }
             let apiKey;
             try {

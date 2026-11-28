@@ -1,4 +1,4 @@
-import { OPENCODE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl } from '../channels/opencode/index.js';
+import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../channels/opencode/index.js';
 import { classifyActivity, isValidWindowBoundaryInput } from '../core/scheduler/activity-catalog.js';
 import crypto from 'node:crypto';
 import cron from 'node-cron';
@@ -1419,22 +1419,33 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         if (channelId === 'opencode') {
             try {
-                const validKey = assertValidOpenCodeApiKey(rawCreds.apiKey || rawCreds.accessToken);
-                rawCreds.apiKey = validKey;
-                delete rawCreds.accessToken;
-                rawCreds.baseUrl = normalizeOpenCodeBaseUrl(rawCreds.baseUrl || rawCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
-                if (!rawCreds.upstreamProtocol)
-                    rawCreds.upstreamProtocol = 'auto';
-                if (typeof rawCreds.orgId === 'string') {
-                    const cleanOrg = rawCreds.orgId.trim();
-                    if (cleanOrg)
-                        rawCreds.orgId = cleanOrg;
-                    else
-                        delete rawCreds.orgId;
+                const engineMode = rawCreds.engineMode === 'opencode2api' || rawCreds.transport === 'opencode2api' || rawCreds.useLocalEngine === true;
+                if (engineMode) {
+                    rawCreds.apiKey = assertValidOpenCodeEngineKey(rawCreds.apiKey || rawCreds.accessToken);
+                    delete rawCreds.accessToken;
+                    rawCreds.engineMode = 'opencode2api';
+                    rawCreds.baseUrl = normalizeOpenCodeEngineBaseUrl(rawCreds.baseUrl || rawCreds.engineBaseUrl || rawCreds.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL);
+                    delete rawCreds.upstreamProtocol;
+                    delete rawCreds.orgId;
+                }
+                else {
+                    const validKey = assertValidOpenCodeApiKey(rawCreds.apiKey || rawCreds.accessToken);
+                    rawCreds.apiKey = validKey;
+                    delete rawCreds.accessToken;
+                    rawCreds.baseUrl = normalizeOpenCodeBaseUrl(rawCreds.baseUrl || rawCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
+                    if (!rawCreds.upstreamProtocol)
+                        rawCreds.upstreamProtocol = 'auto';
+                    if (typeof rawCreds.orgId === 'string') {
+                        const cleanOrg = rawCreds.orgId.trim();
+                        if (cleanOrg)
+                            rawCreds.orgId = cleanOrg;
+                        else
+                            delete rawCreds.orgId;
+                    }
                 }
             }
             catch (err) {
-                return reply.code(400).send({ error: err?.message || 'OpenCode Zen 官方 API Key 校验失败' });
+                return reply.code(400).send({ error: err?.message || 'OpenCode Zen API Key / 引擎 server_key 校验失败' });
             }
         }
                 if (channelId === 'codearts') {
@@ -1539,22 +1550,33 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         if (channelId === 'opencode' && nextCreds && body.credentials && typeof body.credentials === 'object') {
             try {
-                const validKey = assertValidOpenCodeApiKey(nextCreds.apiKey || nextCreds.accessToken);
-                nextCreds.apiKey = validKey;
-                delete nextCreds.accessToken;
-                nextCreds.baseUrl = normalizeOpenCodeBaseUrl(nextCreds.baseUrl || nextCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
-                if (!nextCreds.upstreamProtocol)
-                    nextCreds.upstreamProtocol = 'auto';
-                if (typeof nextCreds.orgId === 'string') {
-                    const cleanOrg = nextCreds.orgId.trim();
-                    if (cleanOrg)
-                        nextCreds.orgId = cleanOrg;
-                    else
-                        delete nextCreds.orgId;
+                const engineMode = nextCreds.engineMode === 'opencode2api' || nextCreds.transport === 'opencode2api' || nextCreds.useLocalEngine === true;
+                if (engineMode) {
+                    nextCreds.apiKey = assertValidOpenCodeEngineKey(nextCreds.apiKey || nextCreds.accessToken);
+                    delete nextCreds.accessToken;
+                    nextCreds.engineMode = 'opencode2api';
+                    nextCreds.baseUrl = normalizeOpenCodeEngineBaseUrl(nextCreds.baseUrl || nextCreds.engineBaseUrl || nextCreds.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL);
+                    delete nextCreds.upstreamProtocol;
+                    delete nextCreds.orgId;
+                }
+                else {
+                    const validKey = assertValidOpenCodeApiKey(nextCreds.apiKey || nextCreds.accessToken);
+                    nextCreds.apiKey = validKey;
+                    delete nextCreds.accessToken;
+                    nextCreds.baseUrl = normalizeOpenCodeBaseUrl(nextCreds.baseUrl || nextCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
+                    if (!nextCreds.upstreamProtocol)
+                        nextCreds.upstreamProtocol = 'auto';
+                    if (typeof nextCreds.orgId === 'string') {
+                        const cleanOrg = nextCreds.orgId.trim();
+                        if (cleanOrg)
+                            nextCreds.orgId = cleanOrg;
+                        else
+                            delete nextCreds.orgId;
+                    }
                 }
             }
             catch (err) {
-                return reply.code(400).send({ error: err?.message || 'OpenCode Zen 官方 API Key 校验失败' });
+                return reply.code(400).send({ error: err?.message || 'OpenCode Zen API Key / 引擎 server_key 校验失败' });
             }
         }
         if (channelId === 'codearts' && nextCreds && body.credentials && typeof body.credentials === 'object') {
@@ -1745,6 +1767,8 @@ export function registerAdminChannelRoutes(app, deps) {
                 email: body.email ? String(body.email) : undefined,
                 baseUrl: body.baseUrl ? String(body.baseUrl) : undefined,
                 upstreamProtocol: body.upstreamProtocol ? String(body.upstreamProtocol) : undefined,
+                engineMode: body.engineMode ? String(body.engineMode) : undefined,
+                engineBaseUrl: body.engineBaseUrl ? String(body.engineBaseUrl) : undefined,
                 customHeaders: body.customHeaders ? String(body.customHeaders) : undefined,
                 supportedModels: body.supportedModels ? String(body.supportedModels) : undefined,
                 sessionJson: body.sessionJson ? String(body.sessionJson) : undefined,

@@ -1,4 +1,4 @@
-import { OPENCODE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl } from '../../channels/opencode/index.js';
+import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../../channels/opencode/index.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -745,16 +745,27 @@ export class RemoteLoginManager {
             }
         }
         else if (input.channelId === 'opencode') {
-            const validKey = assertValidOpenCodeApiKey(input.apiKey || rawToken);
-            const baseUrl = normalizeOpenCodeBaseUrl(input.baseUrl || input.endpoint || OPENCODE_DEFAULT_BASE_URL);
-            const cleanOrg = String(input.orgId || '').trim();
-            credentials = {
-                apiKey: validKey,
-                baseUrl,
-                upstreamProtocol: input.upstreamProtocol ? String(input.upstreamProtocol).trim() : 'auto',
-                ...(cleanOrg ? { orgId: cleanOrg } : {}),
-            };
-            maxConcurrency = 5;
+            const engineMode = input.engineMode === 'opencode2api' || input.transport === 'opencode2api' || input.useLocalEngine === true;
+            if (engineMode) {
+                credentials = {
+                    apiKey: assertValidOpenCodeEngineKey(input.apiKey || rawToken),
+                    engineMode: 'opencode2api',
+                    baseUrl: normalizeOpenCodeEngineBaseUrl(input.engineBaseUrl || input.baseUrl || input.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL),
+                };
+                maxConcurrency = 5;
+            }
+            else {
+                const validKey = assertValidOpenCodeApiKey(input.apiKey || rawToken);
+                const baseUrl = normalizeOpenCodeBaseUrl(input.baseUrl || input.endpoint || OPENCODE_DEFAULT_BASE_URL);
+                const cleanOrg = String(input.orgId || '').trim();
+                credentials = {
+                    apiKey: validKey,
+                    baseUrl,
+                    upstreamProtocol: input.upstreamProtocol ? String(input.upstreamProtocol).trim() : 'auto',
+                    ...(cleanOrg ? { orgId: cleanOrg } : {}),
+                };
+                maxConcurrency = 5;
+            }
         }
                 else if (input.channelId === 'custom-api') {
             const baseUrl = String(input.baseUrl || input.endpoint || '').trim();
