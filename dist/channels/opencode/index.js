@@ -1060,12 +1060,33 @@ export function createOpenCodeChannel(transport) {
                     if (!id || seen.has(id.toLowerCase()))
                         continue;
                     seen.add(id.toLowerCase());
+                    // Carry the engine's upstream metadata into capabilities so the
+                    // UI shows real context/output limits (upstream free-tier variants
+                    // are often smaller than their paid counterparts, e.g.
+                    // deepseek-v4.1-flash-free is 200k while the paid 1M variant).
+                    const meta = m?.metadata && typeof m.metadata === 'object' ? m.metadata : {};
+                    const modalities = Array.isArray(meta.input_modalities) ? meta.input_modalities : [];
+                    const ctxWindow = Number(m.context_window ?? m.context_length ?? meta.context_window ?? 0);
+                    const maxOut = Number(m.max_output ?? meta.max_output ?? 0);
+                    const maxIn = Number(m.metadata?.max_input ?? 0);
+                    const cost = m.cost && typeof m.cost === 'object' ? m.cost : {};
+                    const isFree = Number(cost.input ?? 0) === 0 && Number(cost.output ?? 0) === 0;
                     out.push({
                         modelId: id,
                         upstreamId: id,
                         displayName: String(m?.name || id),
                         aliases: id.startsWith('opencode/') ? [] : [`opencode/${id}`],
-                        capabilities: { chat: true, tools: true, reasoning: true, free: true, upstreamProtocol: 'openai-chat' },
+                        capabilities: {
+                            chat: true,
+                            tools: meta.tool_call !== false,
+                            reasoning: meta.reasoning !== false,
+                            vision: modalities.some((x) => { const s = String(x).toLowerCase(); return s === 'image' || s.startsWith('image/'); }),
+                            free: isFree,
+                            upstreamProtocol: 'openai-chat',
+                            ...(ctxWindow > 0 ? { maxInputTokens: Math.trunc(ctxWindow) } : {}),
+                            ...(maxIn > 0 ? { maxPromptTokens: Math.trunc(maxIn) } : {}),
+                            ...(maxOut > 0 ? { maxOutputTokens: Math.trunc(maxOut) } : {}),
+                        },
                     });
                 }
                 return out;
