@@ -12,6 +12,7 @@ import { createModelScopeIntlChannel } from './modelscope-intl/index.js';
 import { createQoderCnChannel } from './qoder-cn/index.js';
 import { createQoderIntlChannel } from './qoder-intl/index.js';
 import { createCodeArtsChannel } from './codearts/index.js';
+import { createOpenCodeChannel } from './opencode/index.js';
 import { createCustomApiChannel } from './custom-api/index.js';
 export function createChannelRegistry(transport) {
     const raw = {
@@ -28,6 +29,7 @@ export function createChannelRegistry(transport) {
         'qoder-cn': createQoderCnChannel(transport),
         'qoder-intl': createQoderIntlChannel(transport),
         codearts: createCodeArtsChannel(transport),
+        opencode: createOpenCodeChannel(transport),
         'custom-api': createCustomApiChannel(transport),
     };
     for (const pod of Object.values(raw)) {

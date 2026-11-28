@@ -104,7 +104,18 @@ export function evaluateAccountRenewal(acc) {
     const tokenExpiresAt = parseCredTimestampMs(c.expiresAt ?? c.expires_at ?? c.expiration) ??
         decodeJwtExpMsSafe(accessToken);
 
-    if (channelId === 'custom-api') {
+    if (channelId === 'opencode') {
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: 'permanent',
+            badge: '官方Key',
+            method: 'OpenCode Zen API Key',
+            detail: 'OpenCode Console 官方静态 API Key，长期有效无需续期',
+            tokenExpiresAt: null,
+        };
+    }
+        if (channelId === 'custom-api') {
         return {
             channelSupportsRefresh: false,
             renewable: false,

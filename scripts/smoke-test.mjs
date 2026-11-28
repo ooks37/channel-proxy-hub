@@ -39,7 +39,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 14);
+        assert.equal(hJson.channels, 15);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -57,7 +57,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 14);
+        assert.equal(ovJson.channels.length, 15);
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
@@ -2763,6 +2763,128 @@ test('Activity taxonomy, 亿 token formatting, AI assistant tools & Google OAuth
     } finally {
         await app.close();
         fs.rmSync(tmpDir, { recursive: true, force: true });
+        if (prevPwd !== undefined) process.env.ADMIN_PASSWORD = prevPwd;
+    }
+});
+
+
+test('OpenCode Zen official API pod: enforces official API key, transparent gateway UA, multi-protocol routing & E2E sync/chat', async () => {
+    const httpMod = await import('node:http');
+    const os = await import('node:os');
+    const {
+        assertValidOpenCodeApiKey,
+        resolveOpenCodeProtocol,
+        createOpenCodeChannel,
+    } = await import('../dist/channels/opencode/index.js');
+    const { buildApp } = await import('../dist/app.js');
+
+    // 1. Reject blank / placeholder keys (no anonymous bypass)
+    assert.throws(() => assertValidOpenCodeApiKey(''), /官方 API Key/);
+    assert.throws(() => assertValidOpenCodeApiKey('public'), /占位 Key/);
+    assert.throws(() => assertValidOpenCodeApiKey('free'), /占位 Key/);
+    assert.equal(assertValidOpenCodeApiKey('Bearer oc_live_1234567890'), 'oc_live_1234567890');
+
+    // 2. Protocol auto-routing & transparent UA (no client spoofing)
+    assert.equal(resolveOpenCodeProtocol('claude-sonnet-4-5', 'auto'), 'anthropic-messages');
+    assert.equal(resolveOpenCodeProtocol('gpt-5.2', 'auto'), 'openai-responses');
+    assert.equal(resolveOpenCodeProtocol('big-pickle', 'auto'), 'openai-chat');
+    const pod = createOpenCodeChannel({});
+    const acc = { credentials: { apiKey: 'oc_live_1234567890', baseUrl: 'https://opencode.ai/zen/v1' } };
+    const chatPrep = pod.prepareChatRequest(acc, {
+        model: 'opencode/big-pickle',
+        upstreamModel: 'opencode/big-pickle',
+        stream: false,
+        body: { messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(chatPrep.url, 'https://opencode.ai/zen/v1/chat/completions');
+    assert.equal(chatPrep.headers['User-Agent'], 'ZYAPI/2.0');
+    assert.equal(chatPrep.headers.Authorization, 'Bearer oc_live_1234567890');
+    assert.equal(chatPrep.body.model, 'big-pickle');
+
+    const anthPrep = pod.prepareChatRequest(acc, {
+        model: 'claude-sonnet-4-5',
+        upstreamModel: 'claude-sonnet-4-5',
+        stream: false,
+        body: { messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(anthPrep.url, 'https://opencode.ai/zen/v1/messages');
+    assert.equal(anthPrep.headers['x-api-key'], 'oc_live_1234567890');
+    assert.equal(anthPrep.upstreamProtocol, 'anthropic-messages');
+
+    // 3. E2E mock official Zen server: create account, sync /models, probe & /opencode/v1/chat/completions
+    const mockSrv = httpMod.createServer((req, res) => {
+        if (req.url === '/zen/v1/models') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ data: [{ id: 'big-pickle' }, { id: 'claude-sonnet-4-5' }] }));
+            return;
+        }
+        if (req.url === '/zen/v1/chat/completions') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                id: 'chatcmpl-oc',
+                object: 'chat.completion',
+                model: 'big-pickle',
+                choices: [{ index: 0, message: { role: 'assistant', content: 'hello from official zen' }, finish_reason: 'stop' }],
+                usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 },
+            }));
+            return;
+        }
+        res.writeHead(404).end();
+    });
+    await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+    const mockPort = mockSrv.address().port;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-oc-test-'));
+    const prevLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    const prevPwd = process.env.ADMIN_PASSWORD;
+    process.env.ALLOW_LOCAL_UPSTREAM = 'true';
+    delete process.env.ADMIN_PASSWORD;
+    const app = await buildApp({ dbPath: path.join(tmpDir, 'test.db'), disableScheduler: true });
+    try {
+        // Reject placeholder key on account create
+        const badRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/opencode/accounts',
+            payload: { name: 'bad', credentials: { apiKey: 'public' } },
+        });
+        assert.equal(badRes.statusCode, 400);
+
+        // Create valid official API key account
+        const okRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/opencode/accounts',
+            payload: {
+                name: 'zen-official',
+                credentials: { apiKey: 'oc_live_valid_key_9999', baseUrl: `http://127.0.0.1:${mockPort}/zen/v1` },
+            },
+        });
+        assert.equal(okRes.statusCode, 200);
+        const accId = okRes.json().account.id;
+        assert.equal(okRes.json().account.renewal?.badge, '官方Key');
+
+        // Sync models
+        const syncRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/opencode/models/sync',
+            payload: { accountId: accId },
+        });
+        assert.equal(syncRes.statusCode, 200);
+        assert.equal(syncRes.json().models?.length, 2);
+
+        // Invoke /opencode/v1/chat/completions
+        const chCfg = (await app.inject({ method: 'GET', url: '/api/channels/opencode' })).json().config;
+        const chatRes = await app.inject({
+            method: 'POST',
+            url: '/opencode/v1/chat/completions',
+            headers: { authorization: `Bearer ${chCfg.apiKey}` },
+            payload: { model: 'big-pickle', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(chatRes.statusCode, 200);
+        assert.equal(chatRes.json().choices[0].message.content, 'hello from official zen');
+    } finally {
+        await app.close();
+        mockSrv.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        if (prevLocal === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevLocal;
         if (prevPwd !== undefined) process.env.ADMIN_PASSWORD = prevPwd;
     }
 });

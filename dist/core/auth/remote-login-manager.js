@@ -1,3 +1,4 @@
+import { OPENCODE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl } from '../../channels/opencode/index.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -739,7 +740,17 @@ export class RemoteLoginManager {
                 derivedName = claims.displayName;
             }
         }
-        else if (input.channelId === 'custom-api') {
+        else if (input.channelId === 'opencode') {
+            const validKey = assertValidOpenCodeApiKey(input.apiKey || rawToken);
+            const baseUrl = normalizeOpenCodeBaseUrl(input.baseUrl || input.endpoint || OPENCODE_DEFAULT_BASE_URL);
+            credentials = {
+                apiKey: validKey,
+                baseUrl,
+                upstreamProtocol: input.upstreamProtocol ? String(input.upstreamProtocol).trim() : 'auto',
+            };
+            maxConcurrency = 5;
+        }
+                else if (input.channelId === 'custom-api') {
             const baseUrl = String(input.baseUrl || input.endpoint || '').trim();
             if (!baseUrl) {
                 throw new Error('自定义 API 渠道必须填写上游 Base URL');

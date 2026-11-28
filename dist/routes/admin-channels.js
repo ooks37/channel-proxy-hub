@@ -1,3 +1,4 @@
+import { OPENCODE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl } from '../channels/opencode/index.js';
 import { classifyActivity, isValidWindowBoundaryInput } from '../core/scheduler/activity-catalog.js';
 import crypto from 'node:crypto';
 import cron from 'node-cron';
@@ -1416,7 +1417,20 @@ export function registerAdminChannelRoutes(app, deps) {
         if (typeof rawCreds.refreshToken === 'string' && rawCreds.refreshToken.trim()) {
             rawCreds.refreshToken = rawCreds.refreshToken.trim().replace(/^Bearer\s+/i, '').trim();
         }
-        if (channelId === 'codearts') {
+        if (channelId === 'opencode') {
+            try {
+                const validKey = assertValidOpenCodeApiKey(rawCreds.apiKey || rawCreds.accessToken);
+                rawCreds.apiKey = validKey;
+                delete rawCreds.accessToken;
+                rawCreds.baseUrl = normalizeOpenCodeBaseUrl(rawCreds.baseUrl || rawCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
+                if (!rawCreds.upstreamProtocol)
+                    rawCreds.upstreamProtocol = 'auto';
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'OpenCode Zen 官方 API Key 校验失败' });
+            }
+        }
+                if (channelId === 'codearts') {
             try {
                 const parsedCa = parseCodeArtsSessionInput(rawCreds);
                 if (!parsedCa.credentials.accessKey || !parsedCa.credentials.secretKey) {

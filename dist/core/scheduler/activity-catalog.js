@@ -279,6 +279,9 @@ const ACTIVITY_CLASSIFICATION = {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '余额查询', windowHint: '查询积分套餐余额与模型目录', recommendedCron: '' },
         caller_identity: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '身份校验', windowHint: '校验华为云账号身份', recommendedCron: '' },
     },
+    opencode: {
+        probe_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '连通性校验', windowHint: '校验官方 OpenCode Zen API Key 与可用模型目录', recommendedCron: '' },
+    },
 };
 
 export function classifyActivity(channelId, act) {
