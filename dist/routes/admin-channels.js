@@ -1425,6 +1425,13 @@ export function registerAdminChannelRoutes(app, deps) {
                 rawCreds.baseUrl = normalizeOpenCodeBaseUrl(rawCreds.baseUrl || rawCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
                 if (!rawCreds.upstreamProtocol)
                     rawCreds.upstreamProtocol = 'auto';
+                if (typeof rawCreds.orgId === 'string') {
+                    const cleanOrg = rawCreds.orgId.trim();
+                    if (cleanOrg)
+                        rawCreds.orgId = cleanOrg;
+                    else
+                        delete rawCreds.orgId;
+                }
             }
             catch (err) {
                 return reply.code(400).send({ error: err?.message || 'OpenCode Zen 官方 API Key 校验失败' });
@@ -1462,6 +1469,9 @@ export function registerAdminChannelRoutes(app, deps) {
         if (channelId === 'custom-api') {
             materializeCustomApiSeedModels(updated);
             triggerBestEffortCustomApiModelSync(updated.id);
+        }
+        else if (channelId === 'opencode') {
+            triggerBestEffortChannelModelSync('opencode', updated.id);
         }
         triggerBestEffortQuotaProbe(channelId, updated.id);
         return { account: deps.accountRepo.toPublicAccount(updated) };
@@ -1527,6 +1537,26 @@ export function registerAdminChannelRoutes(app, deps) {
                 }
             }
         }
+        if (channelId === 'opencode' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const validKey = assertValidOpenCodeApiKey(nextCreds.apiKey || nextCreds.accessToken);
+                nextCreds.apiKey = validKey;
+                delete nextCreds.accessToken;
+                nextCreds.baseUrl = normalizeOpenCodeBaseUrl(nextCreds.baseUrl || nextCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
+                if (!nextCreds.upstreamProtocol)
+                    nextCreds.upstreamProtocol = 'auto';
+                if (typeof nextCreds.orgId === 'string') {
+                    const cleanOrg = nextCreds.orgId.trim();
+                    if (cleanOrg)
+                        nextCreds.orgId = cleanOrg;
+                    else
+                        delete nextCreds.orgId;
+                }
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'OpenCode Zen 官方 API Key 校验失败' });
+            }
+        }
         if (channelId === 'codearts' && nextCreds && body.credentials && typeof body.credentials === 'object') {
             try {
                 const hasRawSession = typeof body.credentials.sessionJson === 'string' && body.credentials.sessionJson.trim().length > 0;
@@ -1562,6 +1592,9 @@ export function registerAdminChannelRoutes(app, deps) {
             if (channelId === 'custom-api') {
                 clearCustomApiKeyCooldowns(accountId);
                 materializeCustomApiSeedModels(updated);
+            }
+            else if (channelId === 'opencode') {
+                triggerBestEffortChannelModelSync('opencode', updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
         }
@@ -1718,8 +1751,12 @@ export function registerAdminChannelRoutes(app, deps) {
                 accessKey: body.accessKey ? String(body.accessKey) : undefined,
                 secretKey: body.secretKey ? String(body.secretKey) : undefined,
                 securityToken: body.securityToken ? String(body.securityToken) : undefined,
+                orgId: body.orgId ? String(body.orgId) : undefined,
             });
             if (result.account) {
+                if (channelId === 'opencode') {
+                    triggerBestEffortChannelModelSync('opencode', result.account.id);
+                }
                 triggerBestEffortQuotaProbe(channelId, result.account.id);
             }
             if (Array.isArray(result.accounts)) {
@@ -2643,15 +2680,19 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         return added;
     };
-    const triggerBestEffortCustomApiModelSync = (accountId) => {
+    const triggerBestEffortChannelModelSync = (targetChannelId, accountId) => {
         if (process.env.VITEST || process.env.NODE_ENV === 'test')
             return;
         const timer = setTimeout(() => {
-            void syncChannelRemoteModels('custom-api', accountId).catch(() => {});
+            void syncChannelRemoteModels(targetChannelId, accountId).catch(() => {});
         }, 350);
         timer.unref?.();
     };
+    const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
+        if (cid === 'opencode') {
+            triggerBestEffortChannelModelSync('opencode', aid);
+        }
         triggerBestEffortQuotaProbe(cid, aid);
     };
     app.post('/api/channels/:channelId/models/sync', async (req, reply) => {

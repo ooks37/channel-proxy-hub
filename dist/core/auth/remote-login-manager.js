@@ -305,12 +305,14 @@ export class RemoteLoginManager {
             const incomingUid = String(creds.uid || creds.userId || '').trim();
             const incomingPhone = String(creds.phone || '').trim();
             const incomingAk = channelId === 'codearts' ? String(creds.accessKey || '').trim() : '';
-            if (incomingUid || incomingPhone || incomingAk) {
+            const incomingOcKey = channelId === 'opencode' ? String(creds.apiKey || '').trim() : '';
+            if (incomingUid || incomingPhone || incomingAk || incomingOcKey) {
                 const existing = this.accountRepo.listByChannel(channelId).find((acc) => {
                     const c = acc.credentials || {};
                     const accUid = String(c.uid || c.userId || '').trim();
                     const accPhone = String(c.phone || '').trim();
                     const accAk = channelId === 'codearts' ? String(c.accessKey || '').trim() : '';
+                    const accOcKey = channelId === 'opencode' ? String(c.apiKey || '').trim() : '';
                     if (incomingUid && accUid)
                         return incomingUid === accUid;
                     if (!incomingUid && incomingPhone && accPhone)
@@ -318,6 +320,8 @@ export class RemoteLoginManager {
                     if (incomingUid && !accUid && incomingPhone && accPhone)
                         return incomingPhone === accPhone;
                     if (incomingAk && accAk && incomingAk === accAk)
+                        return true;
+                    if (incomingOcKey && accOcKey && incomingOcKey === accOcKey)
                         return true;
                     return false;
                 });
@@ -743,10 +747,12 @@ export class RemoteLoginManager {
         else if (input.channelId === 'opencode') {
             const validKey = assertValidOpenCodeApiKey(input.apiKey || rawToken);
             const baseUrl = normalizeOpenCodeBaseUrl(input.baseUrl || input.endpoint || OPENCODE_DEFAULT_BASE_URL);
+            const cleanOrg = String(input.orgId || '').trim();
             credentials = {
                 apiKey: validKey,
                 baseUrl,
                 upstreamProtocol: input.upstreamProtocol ? String(input.upstreamProtocol).trim() : 'auto',
+                ...(cleanOrg ? { orgId: cleanOrg } : {}),
             };
             maxConcurrency = 5;
         }

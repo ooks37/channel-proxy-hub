@@ -894,11 +894,147 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
         }
     }
 }
+export async function* parseGeminiSseStream(chunks) {
+    let buffer = '';
+    let nonSseAccum = '';
+    let sawSseData = false;
+    let toolIdx = 0;
+    let sawToolCall = false;
+    let finished = false;
+    const processObj = function* (obj) {
+        if (!obj || typeof obj !== 'object')
+            return;
+        if (obj.error) {
+            const msg = typeof obj.error === 'string'
+                ? obj.error
+                : String(obj.error.message || JSON.stringify(obj.error));
+            const code = Number(obj.error.code || 0) || inferJsonErrorStatus(obj, msg);
+            yield { type: 'error', message: msg, statusCode: code >= 400 ? code : 502 };
+            finished = true;
+            return;
+        }
+        const cand = Array.isArray(obj.candidates) ? obj.candidates[0] : null;
+        const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
+        for (const p of parts) {
+            if (!p || typeof p !== 'object')
+                continue;
+            if (typeof p.text === 'string' && p.text) {
+                if (p.thought === true) {
+                    yield { type: 'reasoning', text: p.text };
+                }
+                else {
+                    yield { type: 'text', text: p.text };
+                }
+            }
+            if (p.functionCall && typeof p.functionCall === 'object') {
+                sawToolCall = true;
+                const args = p.functionCall.args !== undefined ? p.functionCall.args : {};
+                yield {
+                    type: 'tool_call',
+                    index: toolIdx++,
+                    id: String(p.functionCall.id || `call_${crypto.randomBytes(6).toString('hex')}`),
+                    name: String(p.functionCall.name || 'tool'),
+                    argumentsDelta: typeof args === 'string' ? args : JSON.stringify(args),
+                };
+            }
+        }
+        if (obj.usageMetadata && typeof obj.usageMetadata === 'object') {
+            const um = obj.usageMetadata;
+            const inputTokens = Number(um.promptTokenCount ?? 0) || 0;
+            const outBase = Number(um.candidatesTokenCount ?? 0) || 0;
+            const outThoughts = Number(um.thoughtsTokenCount ?? 0) || 0;
+            const cachedTokens = Number(um.cachedContentTokenCount ?? 0) || 0;
+            yield {
+                type: 'usage',
+                inputTokens,
+                outputTokens: outBase + outThoughts,
+                cachedTokens,
+            };
+        }
+        const fr = String(cand?.finishReason || '').toUpperCase();
+        if (fr && fr !== 'FINISH_REASON_UNSPECIFIED') {
+            const mapped = sawToolCall
+                ? 'tool_calls'
+                : fr === 'MAX_TOKENS'
+                    ? 'length'
+                    : fr === 'SAFETY' || fr === 'RECITATION' || fr === 'BLOCKLIST' || fr === 'PROHIBITED_CONTENT'
+                        ? 'content_filter'
+                        : 'stop';
+            yield { type: 'finish', reason: mapped };
+            finished = true;
+        }
+    };
+    for await (const chunk of chunks) {
+        buffer += chunk;
+        let idx;
+        while ((idx = buffer.indexOf('\n')) !== -1) {
+            const line = buffer.slice(0, idx).replace(/\r$/, '');
+            buffer = buffer.slice(idx + 1);
+            const trimmed = line.trim();
+            if (!trimmed)
+                continue;
+            if (trimmed.startsWith('data:')) {
+                sawSseData = true;
+                const payload = trimmed.slice(5).trim();
+                if (!payload || payload === '[DONE]')
+                    continue;
+                try {
+                    const obj = JSON.parse(payload);
+                    for (const ev of processObj(obj))
+                        yield ev;
+                }
+                catch {
+                    // ignore malformed SSE JSON chunk
+                }
+            }
+            else if (!sawSseData && !trimmed.startsWith('event:') && !trimmed.startsWith(':')) {
+                nonSseAccum += line + '\n';
+            }
+        }
+    }
+    if (buffer.trim()) {
+        const trimmed = buffer.trim();
+        if (trimmed.startsWith('data:')) {
+            sawSseData = true;
+            const payload = trimmed.slice(5).trim();
+            if (payload && payload !== '[DONE]') {
+                try {
+                    const obj = JSON.parse(payload);
+                    for (const ev of processObj(obj))
+                        yield ev;
+                }
+                catch {}
+            }
+        }
+        else if (!sawSseData) {
+            nonSseAccum += buffer;
+        }
+    }
+    if (!sawSseData && nonSseAccum.trim()) {
+        try {
+            const parsed = JSON.parse(nonSseAccum.trim());
+            const items = Array.isArray(parsed) ? parsed : [parsed];
+            for (const obj of items) {
+                for (const ev of processObj(obj))
+                    yield ev;
+            }
+        }
+        catch {
+            yield { type: 'error', message: `Gemini 上游返回非 SSE 响应: ${nonSseAccum.slice(0, 200)}`, statusCode: 502 };
+            return;
+        }
+    }
+    if (!finished) {
+        yield { type: 'finish', reason: sawToolCall ? 'tool_calls' : 'stop' };
+    }
+}
 export function parseUpstreamStreamToCanonical(upstreamProtocol, chunks, options = {}) {
     if (upstreamProtocol === 'openai-responses')
         return parseOpenAiResponsesSseStream(chunks);
     if (upstreamProtocol === 'anthropic-messages')
         return parseAnthropicSseStream(chunks);
+    if (upstreamProtocol === 'google-gemini')
+        return parseGeminiSseStream(chunks);
     if (upstreamProtocol === 'trae-native')
         return parseTraeSseStream(chunks);
     return parseOpenAiSseStream(chunks, options);

@@ -88,6 +88,9 @@ export function classifyLegacyAccountChannel(raw) {
             return 'qoder-intl';
         return 'qoder-cn';
     }
+    if (provider === 'opencode' || provider === 'opencode-zen' || endpoint.includes('opencode.ai')) {
+        return 'opencode';
+    }
     if (provider === 'codearts' ||
         provider === 'codearts-agent' ||
         provider === 'codearts-cn' ||

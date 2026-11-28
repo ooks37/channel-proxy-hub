@@ -16,6 +16,9 @@ const REJECTED_PLACEHOLDER_KEYS = new Set([
     'demo',
 ]);
 
+// Runtime map populated from official GET /zen/v1/models recommended_api metadata
+const MODEL_PROTOCOL_CACHE = new Map();
+
 export function assertValidOpenCodeApiKey(rawKey) {
     const clean = String(rawKey || '').trim().replace(/^Bearer\s+/i, '').trim();
     if (!clean) {
@@ -31,36 +34,101 @@ export function normalizeOpenCodeBaseUrl(rawBaseUrl) {
     const s = String(rawBaseUrl || OPENCODE_DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
     if (!s)
         return OPENCODE_DEFAULT_BASE_URL;
-    return s.replace(/\/(chat\/completions|messages|responses|models)$/i, '');
+    return s
+        .replace(/\/models\/[^/]+:(?:streamGenerateContent|generateContent)(?:\?.*)?$/i, '')
+        .replace(/\/(chat\/completions|messages|responses|models)$/i, '');
+}
+
+function normalizeOpenAiReasoningEffort(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s || s === 'auto' || s === 'default')
+        return '';
+    if (s === 'none' || s === 'off' || s === 'disabled')
+        return 'none';
+    if (s === 'max')
+        return 'high';
+    if (s === 'minimal' || s === 'low' || s === 'medium' || s === 'high' || s === 'xhigh')
+        return s;
+    return s;
+}
+
+export function mapRecommendedApiToProtocol(recommendedApi, apiObj) {
+    const rec = String(recommendedApi || '').trim().toLowerCase();
+    if (rec === 'messages')
+        return 'anthropic-messages';
+    if (rec === 'responses')
+        return 'openai-responses';
+    if (rec === 'interactions' || rec === 'generate-content')
+        return 'google-gemini';
+    if (rec === 'chat-completions')
+        return 'openai-chat';
+    if (apiObj && typeof apiObj === 'object') {
+        if (apiObj.messages)
+            return 'anthropic-messages';
+        if (apiObj.responses)
+            return 'openai-responses';
+        if (apiObj['generate-content'] || apiObj.interactions)
+            return 'google-gemini';
+        if (apiObj['chat-completions'])
+            return 'openai-chat';
+    }
+    return '';
 }
 
 export function resolveOpenCodeProtocol(modelId, explicitProtocol) {
     const ov = String(explicitProtocol || 'auto').trim().toLowerCase();
-    if (ov === 'openai-chat' || ov === 'anthropic-messages' || ov === 'openai-responses') {
+    if (ov === 'openai-chat' || ov === 'anthropic-messages' || ov === 'openai-responses' || ov === 'google-gemini') {
         return ov;
     }
-    const low = String(modelId || '').trim().toLowerCase();
+    const low = String(modelId || '').trim().toLowerCase().replace(/^opencode\//i, '');
+    if (low && MODEL_PROTOCOL_CACHE.has(low)) {
+        return MODEL_PROTOCOL_CACHE.get(low);
+    }
     if (/^(?:anthropic\/)?claude[-_.]/.test(low)) {
         return 'anthropic-messages';
     }
-    if (/^(?:openai\/)?(gpt-5|codex)/.test(low)) {
+    if (/^(?:qwen\/)?qwen3\.(?:5|6)-plus\b/.test(low) || /^(?:qwen\/)?qwen3\.8-flash\b/.test(low)) {
+        return 'anthropic-messages';
+    }
+    if (/^(?:openai\/)?(?:gpt-[5-9]|codex)/.test(low) || /^(?:x-ai\/)?grok[-_.]/.test(low) || /^(?:muse\/)?muse[-_.]/.test(low)) {
         return 'openai-responses';
+    }
+    if (/^(?:google\/)?gemini[-_.]/.test(low)) {
+        return 'google-gemini';
     }
     return 'openai-chat';
 }
 
-export function buildOpenCodeEndpointUrl(baseUrl, kind) {
-    const root = normalizeOpenCodeBaseUrl(baseUrl);
+export function buildOpenCodeEndpointUrl(baseUrl, kind, model = '', stream = true) {
+    let root = normalizeOpenCodeBaseUrl(baseUrl);
+    // If user explicitly configured /inference/<provider>/v1, transparently switch provider segment for cross-protocol models
+    if (/\/inference\/(?:openai|anthropic|google)\/v1(?:beta)?$/i.test(root)) {
+        const origin = root.replace(/\/inference\/(?:openai|anthropic|google)\/v1(?:beta)?$/i, '');
+        if (kind === 'anthropic-messages')
+            root = `${origin}/inference/anthropic/v1`;
+        else if (kind === 'google-gemini')
+            root = `${origin}/inference/google/v1beta`;
+        else if (kind === 'openai-chat' || kind === 'openai-responses')
+            root = `${origin}/inference/openai/v1`;
+        else if (kind === 'models')
+            root = `${origin}/zen/v1`;
+    }
     if (kind === 'models')
         return `${root}/models`;
     if (kind === 'anthropic-messages')
         return `${root}/messages`;
     if (kind === 'openai-responses')
         return `${root}/responses`;
+    if (kind === 'google-gemini') {
+        const cleanModel = encodeURIComponent(String(model || '').trim().replace(/^opencode\//i, ''));
+        return stream
+            ? `${root}/models/${cleanModel}:streamGenerateContent?alt=sse`
+            : `${root}/models/${cleanModel}:generateContent`;
+    }
     return `${root}/chat/completions`;
 }
 
-export function buildOpenCodeHeaders(apiKey, protocol, clientHeaders) {
+export function buildOpenCodeHeaders(apiKey, protocol, clientHeaders, orgId) {
     const cleanKey = assertValidOpenCodeApiKey(apiKey);
     const headers = {
         'Content-Type': 'application/json',
@@ -74,8 +142,15 @@ export function buildOpenCodeHeaders(apiKey, protocol, clientHeaders) {
             headers['anthropic-beta'] = clientHeaders['anthropic-beta'];
         }
     }
+    else if (protocol === 'google-gemini') {
+        headers['x-goog-api-key'] = cleanKey;
+    }
     else {
         headers.Authorization = `Bearer ${cleanKey}`;
+    }
+    const cleanOrg = String(orgId || '').trim();
+    if (cleanOrg) {
+        headers['x-opencode-org-id'] = cleanOrg;
     }
     return headers;
 }
@@ -156,6 +231,9 @@ function openAiChatToResponsesBody(chatBody, model, stream) {
             input.push({ type: 'message', role: 'user', content });
         }
     }
+    if (input.length === 0) {
+        input.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: ' ' }] });
+    }
     const out = { model, input, stream: Boolean(stream) };
     if (sysParts.length > 0)
         out.instructions = sysParts.join('\n\n');
@@ -168,6 +246,10 @@ function openAiChatToResponsesBody(chatBody, model, stream) {
         out.temperature = chatBody.temperature;
     if (chatBody.top_p != null)
         out.top_p = chatBody.top_p;
+    const eff = normalizeOpenAiReasoningEffort(chatBody.reasoning_effort ?? chatBody.reasoning?.effort);
+    if (eff) {
+        out.reasoning = { effort: eff, summary: 'auto' };
+    }
     if (Array.isArray(chatBody.tools) && chatBody.tools.length > 0) {
         out.tools = chatBody.tools.map((t) => {
             if (t?.type === 'function' && t.function) {
@@ -196,18 +278,220 @@ function openAiChatToResponsesBody(chatBody, model, stream) {
     return out;
 }
 
+function sanitizeSchemaForGemini(schema) {
+    if (!schema || typeof schema !== 'object')
+        return schema;
+    if (Array.isArray(schema))
+        return schema.map(sanitizeSchemaForGemini);
+    const out = {};
+    for (const [k, v] of Object.entries(schema)) {
+        if (k === '$schema' || k === 'additionalProperties' || k === 'strict' || k === 'examples' || k === 'default' || k === '$id' || k === '$defs' || k === 'definitions') {
+            continue;
+        }
+        if (k === 'type' && Array.isArray(v)) {
+            const nonNull = v.filter((x) => x !== 'null');
+            out.type = nonNull[0] || 'string';
+            if (v.includes('null'))
+                out.nullable = true;
+            continue;
+        }
+        out[k] = sanitizeSchemaForGemini(v);
+    }
+    return out;
+}
+
+export function openAiChatToGeminiBody(chatBody) {
+    const messages = Array.isArray(chatBody?.messages) ? sanitizeToolHistory(chatBody.messages).messages : [];
+    const sysParts = [];
+    const contents = [];
+    const callIdToName = new Map();
+
+    const pushContent = (role, parts) => {
+        if (!parts.length)
+            return;
+        const prev = contents[contents.length - 1];
+        if (prev && prev.role === role) {
+            prev.parts.push(...parts);
+        }
+        else {
+            contents.push({ role, parts: [...parts] });
+        }
+    };
+
+    for (const m of messages) {
+        if (!m || typeof m !== 'object')
+            continue;
+        const role = String(m.role || 'user');
+        if (role === 'system' || role === 'developer') {
+            if (typeof m.content === 'string' && m.content.trim()) {
+                sysParts.push(m.content);
+            }
+            else if (Array.isArray(m.content)) {
+                const txt = m.content.filter((p) => p && typeof p.text === 'string').map((p) => p.text).join('\n');
+                if (txt.trim())
+                    sysParts.push(txt);
+            }
+            continue;
+        }
+        if (role === 'assistant') {
+            const parts = [];
+            if (typeof m.content === 'string' && m.content) {
+                parts.push({ text: m.content });
+            }
+            else if (Array.isArray(m.content)) {
+                for (const p of m.content) {
+                    if (p?.type === 'text' && typeof p.text === 'string' && p.text) {
+                        parts.push({ text: p.text });
+                    }
+                }
+            }
+            if (Array.isArray(m.tool_calls)) {
+                for (const tc of m.tool_calls) {
+                    const name = String(tc.function?.name || tc.name || 'tool');
+                    if (tc.id)
+                        callIdToName.set(String(tc.id), name);
+                    let argsObj = {};
+                    const rawArgs = tc.function?.arguments ?? tc.arguments;
+                    if (typeof rawArgs === 'string' && rawArgs.trim()) {
+                        try {
+                            const parsed = JSON.parse(rawArgs);
+                            argsObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
+                        }
+                        catch {
+                            argsObj = { raw: rawArgs };
+                        }
+                    }
+                    else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+                        argsObj = rawArgs;
+                    }
+                    parts.push({ functionCall: { name, args: argsObj } });
+                }
+            }
+            pushContent('model', parts.length ? parts : [{ text: ' ' }]);
+            continue;
+        }
+        if (role === 'tool') {
+            const fnName = String(m.name || callIdToName.get(String(m.tool_call_id || '')) || 'tool');
+            let respObj;
+            if (typeof m.content === 'string') {
+                try {
+                    const parsed = JSON.parse(m.content);
+                    respObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { result: m.content };
+                }
+                catch {
+                    respObj = { result: m.content };
+                }
+            }
+            else if (m.content && typeof m.content === 'object' && !Array.isArray(m.content)) {
+                respObj = m.content;
+            }
+            else {
+                respObj = { result: m.content ?? '' };
+            }
+            pushContent('user', [{ functionResponse: { name: fnName, response: respObj } }]);
+            continue;
+        }
+        const parts = [];
+        if (typeof m.content === 'string') {
+            parts.push({ text: m.content });
+        }
+        else if (Array.isArray(m.content)) {
+            for (const p of m.content) {
+                if (typeof p === 'string' && p) {
+                    parts.push({ text: p });
+                }
+                else if (p?.type === 'text' && typeof p.text === 'string') {
+                    parts.push({ text: p.text });
+                }
+                else if (p?.type === 'image_url') {
+                    const imgUrl = typeof p.image_url === 'string' ? p.image_url : String(p.image_url?.url || '');
+                    const dm = imgUrl.match(/^data:([^;,]+)(?:;[^,]*?)?;base64,(.+)$/s);
+                    if (dm) {
+                        parts.push({ inlineData: { mimeType: dm[1], data: dm[2] } });
+                    }
+                    else if (imgUrl) {
+                        parts.push({ fileData: { fileUri: imgUrl, mimeType: 'image/jpeg' } });
+                    }
+                }
+            }
+        }
+        pushContent('user', parts.length ? parts : [{ text: ' ' }]);
+    }
+
+    if (contents.length === 0) {
+        contents.push({ role: 'user', parts: [{ text: ' ' }] });
+    }
+
+    const out = { contents };
+    if (sysParts.length > 0) {
+        out.systemInstruction = { parts: [{ text: sysParts.join('\n\n') }] };
+    }
+    const genCfg = {};
+    if (chatBody.max_tokens != null || chatBody.max_completion_tokens != null) {
+        const maxOut = Number(chatBody.max_completion_tokens ?? chatBody.max_tokens);
+        if (Number.isFinite(maxOut) && maxOut > 0)
+            genCfg.maxOutputTokens = Math.trunc(maxOut);
+    }
+    if (chatBody.temperature != null)
+        genCfg.temperature = chatBody.temperature;
+    if (chatBody.top_p != null)
+        genCfg.topP = chatBody.top_p;
+    if (chatBody.stop != null) {
+        genCfg.stopSequences = Array.isArray(chatBody.stop) ? chatBody.stop.map(String) : [String(chatBody.stop)];
+    }
+    const eff = normalizeOpenAiReasoningEffort(chatBody.reasoning_effort ?? chatBody.reasoning?.effort);
+    if (eff === 'none') {
+        genCfg.thinkingConfig = { thinkingBudget: 0 };
+    }
+    else if (eff) {
+        const budgetMap = { minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 24576 };
+        genCfg.thinkingConfig = { includeThoughts: true, thinkingBudget: budgetMap[eff] ?? 8192 };
+    }
+    if (Object.keys(genCfg).length > 0) {
+        out.generationConfig = genCfg;
+    }
+    if (Array.isArray(chatBody.tools) && chatBody.tools.length > 0) {
+        const decls = [];
+        for (const t of chatBody.tools) {
+            if (t?.type === 'function' && t.function?.name) {
+                decls.push({
+                    name: String(t.function.name),
+                    description: String(t.function.description || ''),
+                    parameters: sanitizeSchemaForGemini(t.function.parameters || { type: 'object', properties: {} }),
+                });
+            }
+        }
+        if (decls.length > 0) {
+            out.tools = [{ functionDeclarations: decls }];
+        }
+    }
+    return out;
+}
+
 function inferOpenCodeCapabilities(m) {
     const id = String(m?.id || m?.model || '').trim();
     const low = id.toLowerCase();
-    const maxInput = Number(m?.context_length ?? m?.max_input_tokens ?? m?.context_window ?? 0) || undefined;
-    const maxOutput = Number(m?.max_output_tokens ?? m?.max_completion_tokens ?? 0) || undefined;
-    const isReasoning = /o1|o3|o4|reasoner|r1|thinking|claude-3-7|claude-sonnet-4|claude-opus-4|gpt-5|glm-5|kimi-k2/i.test(low);
-    const isVision = /vision|4o|4\.1|gpt-5|claude-3|claude-sonnet-4|claude-opus-4|gemini|vl/i.test(low);
+    const maxInput = Number(m?.limit?.context ?? m?.limit?.input ?? m?.context_length ?? m?.max_input_tokens ?? m?.context_window ?? 0) || undefined;
+    const maxOutput = Number(m?.limit?.output ?? m?.max_output_tokens ?? m?.max_completion_tokens ?? 0) || undefined;
+    const toolsSupported = m?.capabilities?.tools?.supported !== undefined
+        ? Boolean(m.capabilities.tools.supported)
+        : true;
+    const isReasoning = m?.capabilities?.reasoning?.supported !== undefined
+        ? Boolean(m.capabilities.reasoning.supported)
+        : /o1|o3|o4|reasoner|r1|thinking|claude-|gpt-[5-9]|glm-5|kimi-k|deepseek-v4|gemini-|grok-|big-pickle|beam-free|seaglass/i.test(low);
+    const inputModalities = Array.isArray(m?.modalities?.input) ? m.modalities.input : [];
+    const isVision = inputModalities.length > 0
+        ? inputModalities.some((x) => String(x).toLowerCase().startsWith('image/'))
+        : /vision|4o|4\.1|gpt-[5-9]|claude-|gemini-|vl/i.test(low);
+    const mappedProto = mapRecommendedApiToProtocol(m?.recommended_api, m?.api);
+    const isFree = m?.cost?.text?.input?.price === 0 && m?.cost?.text?.output?.price === 0;
     return {
         chat: true,
-        tools: true,
+        tools: toolsSupported,
         vision: isVision,
         reasoning: isReasoning,
+        ...(mappedProto ? { upstreamProtocol: mappedProto } : {}),
+        ...(isFree ? { free: true } : {}),
         ...(maxInput ? { maxInputTokens: maxInput } : {}),
         ...(maxOutput ? { maxOutputTokens: maxOutput } : {}),
         syncedAt: Date.now(),
@@ -222,7 +506,7 @@ export function createOpenCodeChannel(transport) {
             shortName: 'OpenCode',
             region: 'intl',
             badge: 'opencode.ai/zen',
-            description: 'OpenCode Zen 官方 API 反代分舱：使用官方 Console API Key 直连 https://opencode.ai/zen/v1，按模型自动适配 OpenAI Chat / Anthropic Messages / OpenAI Responses 官方协议并支持实时模型目录同步。',
+            description: 'OpenCode Zen 官方 API 反代分舱：使用官方 Console API Key 直连 https://opencode.ai/zen/v1，按模型自动适配 OpenAI Chat / Anthropic Messages / OpenAI Responses / Google Gemini 官方四协议并支持实时对话模型目录同步。',
             defaultEndpoint: OPENCODE_DEFAULT_BASE_URL,
             defaultMaxConcurrency: 5,
             defaultCheckinCron: '0 9 * * *',
@@ -231,7 +515,7 @@ export function createOpenCodeChannel(transport) {
                 {
                     id: 'token',
                     label: '官方 API Key 接入（OpenCode Console）',
-                    description: '在 https://opencode.ai/console 创建个人 API Key 后填入即可接入标准官方 Zen 端点，自动同步可用模型。',
+                    description: '在 https://opencode.ai/console 创建个人 API Key 后填入即可接入标准官方 Zen 端点，自动校验并同步可用对话模型。',
                 },
             ],
             authFields: [
@@ -243,18 +527,20 @@ export function createOpenCodeChannel(transport) {
                     type: 'select',
                     default: 'auto',
                     options: [
-                        { label: '自动按模型适配（Claude→Messages / GPT-5→Responses / 其余→Chat）', value: 'auto' },
+                        { label: '自动按模型适配（Claude/QwenPlus→Messages / GPT/Grok/Muse→Responses / Gemini→GenerateContent / 其余→Chat）', value: 'auto' },
                         { label: '固定 OpenAI Chat (/chat/completions)', value: 'openai-chat' },
                         { label: '固定 Anthropic Messages (/messages)', value: 'anthropic-messages' },
                         { label: '固定 OpenAI Responses (/responses)', value: 'openai-responses' },
+                        { label: '固定 Google Gemini (/models/:generateContent)', value: 'google-gemini' },
                     ],
                 },
+                { key: 'orgId', label: 'Workspace / Org ID（可选，x-opencode-org-id）', type: 'text', required: false, placeholder: '可选，多工作区账号可填写' },
             ],
             activities: [
                 {
                     id: 'probe_balance',
                     name: '校验官方 API Key 与模型目录',
-                    description: '调用官方 GET /zen/v1/models 验证 API Key 有效性、接口延迟与当前可用模型数量',
+                    description: '调用官方 GET /zen/v1/models 验证 API Key 有效性、接口延迟与当前可用对话模型数量',
                     category: 'quota',
                     supportsBatch: true,
                 },
@@ -263,53 +549,182 @@ export function createOpenCodeChannel(transport) {
                 {
                     modelId: 'big-pickle',
                     upstreamId: 'big-pickle',
-                    displayName: 'Big Pickle (OpenCode Zen)',
+                    displayName: 'Big Pickle (Free)',
                     aliases: ['opencode/big-pickle'],
-                    capabilities: { chat: true, tools: true, reasoning: true },
+                    capabilities: { chat: true, tools: true, reasoning: true, free: true, upstreamProtocol: 'openai-chat', maxInputTokens: 200000, maxOutputTokens: 32000 },
+                },
+                {
+                    modelId: 'deepseek-v4.1-flash-free',
+                    upstreamId: 'deepseek-v4.1-flash-free',
+                    displayName: 'DeepSeek V4.1 Flash (Free)',
+                    aliases: ['opencode/deepseek-v4.1-flash-free'],
+                    capabilities: { chat: true, tools: true, vision: true, reasoning: true, free: true, upstreamProtocol: 'openai-chat', maxInputTokens: 200000, maxOutputTokens: 32000 },
+                },
+                {
+                    modelId: 'mimo-v2.6-flash-free',
+                    upstreamId: 'mimo-v2.6-flash-free',
+                    displayName: 'MiMo-V2.6-Flash (Free)',
+                    aliases: ['opencode/mimo-v2.6-flash-free'],
+                    capabilities: { chat: true, tools: true, vision: true, reasoning: true, free: true, upstreamProtocol: 'openai-chat', maxInputTokens: 200000, maxOutputTokens: 32000 },
+                },
+                {
+                    modelId: 'hy4-flash-free',
+                    upstreamId: 'hy4-flash-free',
+                    displayName: 'Hy4 Flash (Free)',
+                    aliases: ['opencode/hy4-flash-free'],
+                    capabilities: { chat: true, tools: true, vision: true, reasoning: true, free: true, upstreamProtocol: 'openai-chat', maxInputTokens: 1048576, maxOutputTokens: 65536 },
+                },
+                {
+                    modelId: 'beam-free',
+                    upstreamId: 'beam-free',
+                    displayName: 'Beam (Free)',
+                    aliases: ['opencode/beam-free'],
+                    capabilities: { chat: true, tools: true, reasoning: true, free: true, upstreamProtocol: 'openai-chat', maxInputTokens: 1048576, maxOutputTokens: 131072 },
+                },
+                {
+                    modelId: 'claude-sonnet-4-6',
+                    upstreamId: 'claude-sonnet-4-6',
+                    displayName: 'Claude Sonnet 4.6',
+                    aliases: ['opencode/claude-sonnet-4-6'],
+                    capabilities: { chat: true, tools: true, vision: true, reasoning: true, upstreamProtocol: 'anthropic-messages', maxInputTokens: 1000000, maxOutputTokens: 128000 },
+                },
+                {
+                    modelId: 'claude-opus-4-6',
+                    upstreamId: 'claude-opus-4-6',
+                    displayName: 'Claude Opus 4.6',
+                    aliases: ['opencode/claude-opus-4-6'],
+                    capabilities: { chat: true, tools: true, vision: true, reasoning: true, upstreamProtocol: 'anthropic-messages', maxInputTokens: 1000000, maxOutputTokens: 128000 },
+                },
+                {
+                    modelId: 'gpt-5.4',
+                    upstreamId: 'gpt-5.4',
+                    displayName: 'GPT-5.4',
+                    aliases: ['opencode/gpt-5.4'],
+                    capabilities: { chat: true, tools: true, vision: true, reasoning: true, upstreamProtocol: 'openai-responses', maxInputTokens: 1050000, maxOutputTokens: 128000 },
+                },
+                {
+                    modelId: 'gemini-3.8-flash',
+                    upstreamId: 'gemini-3.8-flash',
+                    displayName: 'Gemini 3.8 Flash',
+                    aliases: ['opencode/gemini-3.8-flash'],
+                    capabilities: { chat: true, tools: true, vision: true, reasoning: true, upstreamProtocol: 'google-gemini', maxInputTokens: 1048576, maxOutputTokens: 65536 },
                 },
             ],
         },
         prepareChatRequest(account, req) {
             const apiKey = assertValidOpenCodeApiKey(account.credentials?.apiKey || account.credentials?.accessToken);
             const baseUrl = normalizeOpenCodeBaseUrl(account.credentials?.baseUrl || account.credentials?.endpoint);
+            const orgId = account.credentials?.orgId;
             const model = String(req.upstreamModel || req.model || '').trim().replace(/^opencode\//i, '');
             const upstreamProto = resolveOpenCodeProtocol(model, account.credentials?.upstreamProtocol);
-            const url = buildOpenCodeEndpointUrl(baseUrl, upstreamProto);
-            const headers = buildOpenCodeHeaders(apiKey, upstreamProto, req.clientHeaders);
+            const url = buildOpenCodeEndpointUrl(baseUrl, upstreamProto, model, upstreamProto === 'google-gemini' ? true : Boolean(req.stream));
+            const headers = buildOpenCodeHeaders(apiKey, upstreamProto, req.clientHeaders, orgId);
 
             if (upstreamProto === 'anthropic-messages') {
                 const useNative = req.rawProtocol === 'anthropic' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
                 const anthBody = useNative
                     ? { ...req.rawBody, model, stream: Boolean(req.stream) }
                     : { ...openAiChatToAnthropicBody({ ...req.body, model }, model), stream: Boolean(req.stream) };
+                if (useNative && req.applyReasoningOverrideToRaw) {
+                    const effRaw = req.body?.reasoning_effort;
+                    const sEff = typeof effRaw === 'string' ? effRaw.trim().toLowerCase() : '';
+                    if (sEff === 'none' || sEff === 'off' || sEff === 'disabled') {
+                        anthBody.thinking = { type: 'disabled' };
+                    }
+                    else if (sEff) {
+                        const budgetMap = { minimal: 1024, low: 4096, medium: 10240, high: 20480, xhigh: 32768, max: 32768 };
+                        const budget = budgetMap[sEff] ?? 10240;
+                        anthBody.thinking = { type: 'enabled', budget_tokens: budget };
+                        delete anthBody.temperature;
+                        delete anthBody.top_p;
+                        delete anthBody.top_k;
+                        const curMax = Number(anthBody.max_tokens ?? 0);
+                        if (!Number.isFinite(curMax) || curMax <= budget) {
+                            anthBody.max_tokens = budget + 4096;
+                        }
+                    }
+                }
                 return {
                     url,
                     method: 'POST',
                     headers,
                     body: anthBody,
-                    disguiseReport: `OpenCode Zen 官方 API [Anthropic Messages → ${model}]`,
+                    disguiseReport: `OpenCode Zen 官方 API [Anthropic Messages${useNative ? ' 原生透传' : ''} → ${model}]`,
                     upstreamProtocol: 'anthropic-messages',
                 };
             }
 
             if (upstreamProto === 'openai-responses') {
                 const useNative = req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
-                const respBody = useNative
-                    ? { ...req.rawBody, model, stream: Boolean(req.stream) }
-                    : openAiChatToResponsesBody(req.body, model, req.stream);
+                let respBody;
+                if (useNative) {
+                    respBody = { ...req.rawBody, model, stream: Boolean(req.stream) };
+                    if (req.applyReasoningOverrideToRaw) {
+                        const normEff = normalizeOpenAiReasoningEffort(req.body?.reasoning_effort);
+                        if (normEff) {
+                            respBody.reasoning = { ...(typeof respBody.reasoning === 'object' && respBody.reasoning ? respBody.reasoning : {}), effort: normEff };
+                        }
+                    }
+                }
+                else {
+                    respBody = openAiChatToResponsesBody(req.body, model, req.stream);
+                }
                 return {
                     url,
                     method: 'POST',
                     headers,
                     body: respBody,
-                    disguiseReport: `OpenCode Zen 官方 API [OpenAI Responses → ${model}]`,
+                    disguiseReport: `OpenCode Zen 官方 API [OpenAI Responses${useNative ? ' 原生透传' : ''} → ${model}]`,
                     upstreamProtocol: 'openai-responses',
                 };
             }
 
+            if (upstreamProto === 'google-gemini') {
+                const gemBody = openAiChatToGeminiBody(req.body);
+                return {
+                    url,
+                    method: 'POST',
+                    headers,
+                    body: gemBody,
+                    disguiseReport: `OpenCode Zen 官方 API [Google Gemini → ${model}]`,
+                    upstreamProtocol: 'google-gemini',
+                    forceUpstreamStream: true,
+                };
+            }
+
             const body = { ...req.body, model, stream: Boolean(req.stream) };
+            if (req.rawProtocol && req.rawProtocol !== 'openai') {
+                delete body.prompt_cache_key;
+                delete body.output_config;
+                if (req.rawProtocol === 'anthropic' || req.rawProtocol === 'responses') {
+                    delete body.metadata;
+                }
+            }
             if (Array.isArray(body.messages)) {
-                body.messages = sanitizeToolHistory(body.messages).messages;
+                body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
+                    if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m || '_thinking_blocks' in m)) {
+                        const copy = { ...m };
+                        delete copy.thinking_signature;
+                        delete copy._redacted_thinking;
+                        delete copy._thinking_blocks;
+                        return copy;
+                    }
+                    return m;
+                });
+            }
+            if (body.reasoning && typeof body.reasoning === 'object') {
+                const eff = body.reasoning.effort;
+                if (body.reasoning_effort === undefined && typeof eff === 'string' && eff.trim()) {
+                    body.reasoning_effort = eff.trim();
+                }
+                delete body.reasoning;
+            }
+            if (body.reasoning_effort !== undefined) {
+                const normEff = normalizeOpenAiReasoningEffort(body.reasoning_effort);
+                if (normEff)
+                    body.reasoning_effort = normEff;
+                else
+                    delete body.reasoning_effort;
             }
             if (req.stream && !body.stream_options) {
                 body.stream_options = { include_usage: true };
@@ -330,10 +745,16 @@ export function createOpenCodeChannel(transport) {
                 return 'quota_limited';
             const txt = JSON.stringify(body || '').toLowerCase();
             if (status === 403) {
-                if (txt.includes('quota') || txt.includes('limit') || txt.includes('balance') || txt.includes('credit')) {
+                if (txt.includes('quota') || txt.includes('limit') || txt.includes('balance') || txt.includes('credit') || txt.includes('insufficient')) {
                     return 'quota_limited';
                 }
                 return 'token_expired';
+            }
+            if (status === 400 || status === 404 || status === 422) {
+                if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('credit')) {
+                    return 'quota_limited';
+                }
+                return 'fatal';
             }
             if (status >= 500 || status === 408)
                 return 'transient';
@@ -343,11 +764,12 @@ export function createOpenCodeChannel(transport) {
         async syncModels(account) {
             const apiKey = assertValidOpenCodeApiKey(account.credentials?.apiKey || account.credentials?.accessToken);
             const baseUrl = normalizeOpenCodeBaseUrl(account.credentials?.baseUrl || account.credentials?.endpoint);
+            const orgId = account.credentials?.orgId;
             const url = buildOpenCodeEndpointUrl(baseUrl, 'models');
             const res = await transport.requestJson(account, {
                 method: 'GET',
                 url,
-                headers: buildOpenCodeHeaders(apiKey, 'openai-chat'),
+                headers: buildOpenCodeHeaders(apiKey, 'openai-chat', undefined, orgId),
                 timeoutMs: 20_000,
             });
             if (res.status === 401 || res.status === 403) {
@@ -360,16 +782,23 @@ export function createOpenCodeChannel(transport) {
             const seen = new Set();
             const out = [];
             for (const m of list) {
+                // Skip non-chat modalities (embedding / image / video / audio / realtime / decision)
+                if (m?.type && String(m.type).toLowerCase() !== 'chat')
+                    continue;
                 const id = String(m?.id || m?.model || '').trim();
                 if (!id || seen.has(id.toLowerCase()))
                     continue;
                 seen.add(id.toLowerCase());
+                const caps = inferOpenCodeCapabilities(m);
+                if (caps.upstreamProtocol) {
+                    MODEL_PROTOCOL_CACHE.set(id.toLowerCase().replace(/^opencode\//i, ''), caps.upstreamProtocol);
+                }
                 out.push({
                     modelId: id,
                     upstreamId: id,
                     displayName: String(m?.display_name || m?.name || id),
                     aliases: id.startsWith('opencode/') ? [] : [`opencode/${id}`],
-                    capabilities: inferOpenCodeCapabilities(m),
+                    capabilities: caps,
                 });
             }
             return out;
@@ -386,13 +815,14 @@ export function createOpenCodeChannel(transport) {
                 return { success: false, message: err?.message || '缺少官方 API Key' };
             }
             const baseUrl = normalizeOpenCodeBaseUrl(account.credentials?.baseUrl || account.credentials?.endpoint);
+            const orgId = account.credentials?.orgId;
             const url = buildOpenCodeEndpointUrl(baseUrl, 'models');
             const t0 = Date.now();
             try {
                 const res = await transport.requestJson(account, {
                     method: 'GET',
                     url,
-                    headers: buildOpenCodeHeaders(apiKey, 'openai-chat'),
+                    headers: buildOpenCodeHeaders(apiKey, 'openai-chat', undefined, orgId),
                     timeoutMs: 15_000,
                 });
                 const latencyMs = Math.max(1, Date.now() - t0);
@@ -403,11 +833,12 @@ export function createOpenCodeChannel(transport) {
                     return { success: false, message: `OpenCode Zen 探活异常 (HTTP ${res.status})，耗时 ${latencyMs}ms` };
                 }
                 const list = Array.isArray(res.data?.data) ? res.data.data : Array.isArray(res.data?.models) ? res.data.models : [];
+                const chatCount = list.filter((m) => !m?.type || String(m.type).toLowerCase() === 'chat').length;
                 return {
                     success: true,
-                    message: `OpenCode Zen 官方接口连通正常 (${latencyMs}ms · 可用模型 ${list.length} 个)`,
-                    rewardSummary: `${list.length} 模型 · ${latencyMs}ms`,
-                    data: { latencyMs, modelsCount: list.length },
+                    message: `OpenCode Zen 官方接口连通正常 (${latencyMs}ms · 对话模型 ${chatCount} 个 / 总目录 ${list.length} 个)`,
+                    rewardSummary: `${chatCount} 对话模型 · ${latencyMs}ms`,
+                    data: { latencyMs, chatModelsCount: chatCount, modelsCount: list.length },
                 };
             }
             catch (err) {

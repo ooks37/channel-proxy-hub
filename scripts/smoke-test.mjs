@@ -2768,7 +2768,7 @@ test('Activity taxonomy, 亿 token formatting, AI assistant tools & Google OAuth
 });
 
 
-test('OpenCode Zen official API pod: enforces official API key, transparent gateway UA, multi-protocol routing & E2E sync/chat', async () => {
+test('OpenCode Zen official API pod: enforces official API key, transparent gateway UA, 4-protocol routing (incl. Gemini SSE), non-chat filter & E2E sync/chat', async () => {
     const httpMod = await import('node:http');
     const os = await import('node:os');
     const {
@@ -2784,12 +2784,19 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
     assert.throws(() => assertValidOpenCodeApiKey('free'), /占位 Key/);
     assert.equal(assertValidOpenCodeApiKey('Bearer oc_live_1234567890'), 'oc_live_1234567890');
 
-    // 2. Protocol auto-routing & transparent UA (no client spoofing)
-    assert.equal(resolveOpenCodeProtocol('claude-sonnet-4-5', 'auto'), 'anthropic-messages');
+    // 2. 4-protocol auto-routing & transparent UA (no client spoofing)
+    assert.equal(resolveOpenCodeProtocol('claude-sonnet-4-6', 'auto'), 'anthropic-messages');
+    assert.equal(resolveOpenCodeProtocol('qwen3.5-plus', 'auto'), 'anthropic-messages');
     assert.equal(resolveOpenCodeProtocol('gpt-5.2', 'auto'), 'openai-responses');
+    assert.equal(resolveOpenCodeProtocol('gpt-6-sol', 'auto'), 'openai-responses');
+    assert.equal(resolveOpenCodeProtocol('grok-4.7', 'auto'), 'openai-responses');
+    assert.equal(resolveOpenCodeProtocol('muse-spark-1.3', 'auto'), 'openai-responses');
+    assert.equal(resolveOpenCodeProtocol('gemini-4-neon', 'auto'), 'google-gemini');
     assert.equal(resolveOpenCodeProtocol('big-pickle', 'auto'), 'openai-chat');
+    assert.equal(resolveOpenCodeProtocol('qwen3.8-max', 'auto'), 'openai-chat');
+
     const pod = createOpenCodeChannel({});
-    const acc = { credentials: { apiKey: 'oc_live_1234567890', baseUrl: 'https://opencode.ai/zen/v1' } };
+    const acc = { credentials: { apiKey: 'oc_live_1234567890', baseUrl: 'https://opencode.ai/zen/v1', orgId: 'org_abc123' } };
     const chatPrep = pod.prepareChatRequest(acc, {
         model: 'opencode/big-pickle',
         upstreamModel: 'opencode/big-pickle',
@@ -2799,11 +2806,12 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
     assert.equal(chatPrep.url, 'https://opencode.ai/zen/v1/chat/completions');
     assert.equal(chatPrep.headers['User-Agent'], 'ZYAPI/2.0');
     assert.equal(chatPrep.headers.Authorization, 'Bearer oc_live_1234567890');
+    assert.equal(chatPrep.headers['x-opencode-org-id'], 'org_abc123');
     assert.equal(chatPrep.body.model, 'big-pickle');
 
     const anthPrep = pod.prepareChatRequest(acc, {
-        model: 'claude-sonnet-4-5',
-        upstreamModel: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-4-6',
+        upstreamModel: 'claude-sonnet-4-6',
         stream: false,
         body: { messages: [{ role: 'user', content: 'hi' }] },
     });
@@ -2811,11 +2819,31 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
     assert.equal(anthPrep.headers['x-api-key'], 'oc_live_1234567890');
     assert.equal(anthPrep.upstreamProtocol, 'anthropic-messages');
 
-    // 3. E2E mock official Zen server: create account, sync /models, probe & /opencode/v1/chat/completions
+    const gemPrep = pod.prepareChatRequest(acc, {
+        model: 'gemini-4-neon',
+        upstreamModel: 'gemini-4-neon',
+        stream: false,
+        body: { messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }] },
+    });
+    assert.equal(gemPrep.url, 'https://opencode.ai/zen/v1/models/gemini-4-neon:streamGenerateContent?alt=sse');
+    assert.equal(gemPrep.headers['x-goog-api-key'], 'oc_live_1234567890');
+    assert.equal(gemPrep.upstreamProtocol, 'google-gemini');
+    assert.equal(gemPrep.forceUpstreamStream, true);
+
+    // 3. E2E mock official Zen server: create/patch/dedup account, sync /models (filter non-chat), chat + responses + gemini SSE
     const mockSrv = httpMod.createServer((req, res) => {
         if (req.url === '/zen/v1/models') {
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ data: [{ id: 'big-pickle' }, { id: 'claude-sonnet-4-5' }] }));
+            res.end(JSON.stringify({
+                data: [
+                    { id: 'big-pickle', type: 'chat', recommended_api: 'chat-completions', limit: { context: 200000, output: 32000 }, capabilities: { tools: { supported: true }, reasoning: { supported: true } }, cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+                    { id: 'claude-sonnet-4-6', type: 'chat', recommended_api: 'messages', limit: { context: 1000000, output: 128000 } },
+                    { id: 'gpt-6-sol', type: 'chat', recommended_api: 'responses', limit: { context: 1050000, output: 128000 } },
+                    { id: 'gemini-4-neon', type: 'chat', recommended_api: 'interactions', limit: { context: 1048576, output: 65536 }, modalities: { input: ['text', 'image/png'] } },
+                    { id: 'bge-m3', type: 'embedding', recommended_api: 'embeddings' },
+                    { id: 'jev-1.13', type: 'decision', recommended_api: 'systemone' },
+                ],
+            }));
             return;
         }
         if (req.url === '/zen/v1/chat/completions') {
@@ -2827,6 +2855,26 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
                 choices: [{ index: 0, message: { role: 'assistant', content: 'hello from official zen' }, finish_reason: 'stop' }],
                 usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 },
             }));
+            return;
+        }
+        if (req.url === '/zen/v1/responses') {
+            res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+            res.write('event: response.output_text.delta\ndata: ' + JSON.stringify({ type: 'response.output_text.delta', delta: 'hello from gpt6 responses' }) + '\n\n');
+            res.write('event: response.completed\ndata: ' + JSON.stringify({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 6, output_tokens: 5 } } }) + '\n\n');
+            res.end();
+            return;
+        }
+        if (req.url && req.url.startsWith('/zen/v1/models/gemini-4-neon:streamGenerateContent')) {
+            assert.equal(req.headers['x-goog-api-key'], 'oc_live_valid_key_9999');
+            let raw = '';
+            req.on('data', (c) => { raw += c; });
+            req.on('end', () => {
+                const parsed = JSON.parse(raw || '{}');
+                assert.equal('stream' in parsed, false, 'Gemini body must not contain unknown stream field');
+                res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                res.write('data: ' + JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'thinking...', thought: true }, { text: 'hello from gemini zen' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 6, thoughtsTokenCount: 3 } }) + '\n\n');
+                res.end();
+            });
             return;
         }
         res.writeHead(404).end();
@@ -2848,30 +2896,64 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
         });
         assert.equal(badRes.statusCode, 400);
 
-        // Create valid official API key account
-        const okRes = await app.inject({
+        // Create valid official API key account via login/start and verify deduplication
+        const login1 = await app.inject({
             method: 'POST',
-            url: '/api/channels/opencode/accounts',
+            url: '/api/channels/opencode/login/start',
             payload: {
-                name: 'zen-official',
-                credentials: { apiKey: 'oc_live_valid_key_9999', baseUrl: `http://127.0.0.1:${mockPort}/zen/v1` },
+                mode: 'token',
+                accountName: 'zen-official',
+                proxyMode: 'direct',
+                apiKey: 'Bearer oc_live_valid_key_9999',
+                baseUrl: `http://127.0.0.1:${mockPort}/zen/v1`,
+                orgId: 'org_test',
             },
         });
-        assert.equal(okRes.statusCode, 200);
-        const accId = okRes.json().account.id;
-        assert.equal(okRes.json().account.renewal?.badge, '官方Key');
+        assert.equal(login1.statusCode, 200);
+        const accId = login1.json().account.id;
+        assert.equal(login1.json().account.renewal?.badge, '官方Key');
 
-        // Sync models
+        // Re-submitting same API key updates instead of creating duplicate
+        const login2 = await app.inject({
+            method: 'POST',
+            url: '/api/channels/opencode/login/start',
+            payload: {
+                mode: 'token',
+                accountName: 'zen-official-dup',
+                proxyMode: 'direct',
+                apiKey: 'oc_live_valid_key_9999',
+                baseUrl: `http://127.0.0.1:${mockPort}/zen/v1`,
+            },
+        });
+        assert.equal(login2.statusCode, 200);
+        assert.equal(login2.json().account.id, accId);
+
+        // PATCH rejects placeholder key
+        const badPatch = await app.inject({
+            method: 'PATCH',
+            url: `/api/channels/opencode/accounts/${accId}`,
+            payload: { credentials: { apiKey: 'public' } },
+        });
+        assert.equal(badPatch.statusCode, 400);
+
+        // Sync models filters out embedding & decision models (keeps only 4 chat models)
         const syncRes = await app.inject({
             method: 'POST',
             url: '/api/channels/opencode/models/sync',
             payload: { accountId: accId },
         });
         assert.equal(syncRes.statusCode, 200);
-        assert.equal(syncRes.json().models?.length, 2);
+        const synced = syncRes.json().models || [];
+        assert.equal(synced.length, 4);
+        assert.ok(synced.every((m) => m.modelId !== 'bge-m3' && m.modelId !== 'jev-1.13'));
+        const gemModel = synced.find((m) => m.modelId === 'gemini-4-neon');
+        assert.equal(gemModel?.capabilities?.upstreamProtocol, 'google-gemini');
+        assert.equal(gemModel?.capabilities?.maxInputTokens, 1048576);
+        assert.equal(gemModel?.capabilities?.vision, true);
 
-        // Invoke /opencode/v1/chat/completions
         const chCfg = (await app.inject({ method: 'GET', url: '/api/channels/opencode' })).json().config;
+
+        // 1) OpenAI Chat -> OpenCode Chat Completions
         const chatRes = await app.inject({
             method: 'POST',
             url: '/opencode/v1/chat/completions',
@@ -2880,6 +2962,27 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
         });
         assert.equal(chatRes.statusCode, 200);
         assert.equal(chatRes.json().choices[0].message.content, 'hello from official zen');
+
+        // 2) OpenAI Chat -> OpenCode Responses (gpt-6-sol)
+        const respRes = await app.inject({
+            method: 'POST',
+            url: '/opencode/v1/chat/completions',
+            headers: { authorization: `Bearer ${chCfg.apiKey}` },
+            payload: { model: 'gpt-6-sol', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(respRes.statusCode, 200);
+        assert.equal(respRes.json().choices[0].message.content, 'hello from gpt6 responses');
+
+        // 3) OpenAI Chat -> OpenCode Google Gemini native SSE (gemini-4-neon)
+        const gemRes = await app.inject({
+            method: 'POST',
+            url: '/opencode/v1/chat/completions',
+            headers: { authorization: `Bearer ${chCfg.apiKey}` },
+            payload: { model: 'gemini-4-neon', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(gemRes.statusCode, 200);
+        assert.equal(gemRes.json().choices[0].message.content, 'hello from gemini zen');
+        assert.equal(gemRes.json().choices[0].message.reasoning_content, 'thinking...');
     } finally {
         await app.close();
         mockSrv.close();

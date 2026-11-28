@@ -1273,12 +1273,17 @@ export function registerProxyGatewayRoutes(app, deps) {
                     // Ensure upstream body requests stream:true, accepts SSE, and requests usage on OpenAI Chat streams
                     const streamPrepared = (p) => {
                         const proto = p.upstreamProtocol ?? 'openai-chat';
-                        const nextBody = { ...p.body, stream: true };
+                        const isGemini = proto === 'google-gemini';
+                        const nextBody = isGemini ? { ...p.body } : { ...p.body, stream: true };
                         if (proto === 'openai-chat' && !nextBody.stream_options) {
                             nextBody.stream_options = { include_usage: true };
                         }
+                        const nextUrl = isGemini && /:generateContent(?:\?|$)/i.test(String(p.url || ''))
+                            ? String(p.url).replace(/:generateContent(\?.*)?$/i, ':streamGenerateContent?alt=sse')
+                            : p.url;
                         const next = {
                             ...p,
+                            url: nextUrl,
                             headers: { ...p.headers, Accept: 'text/event-stream' },
                             body: nextBody,
                         };
