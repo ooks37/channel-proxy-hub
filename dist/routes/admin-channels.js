@@ -1,3 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, isOpenCodeEngineAccount, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../channels/opencode/index.js';
+import { readOpenCodeProxyPoolState, mutateOpenCodeProxyPool, probeOpenCodeProxyExits } from '../channels/opencode/proxy-pool.js';
+import { classifyActivity, isValidWindowBoundaryInput } from '../core/scheduler/activity-catalog.js';
 import crypto from 'node:crypto';
 import cron from 'node-cron';
 import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
@@ -7,6 +12,8 @@ import { zcodeCaptchaPool } from '../channels/zcode-shared/captcha-pool.js';
 import { redactProxyUrl, buildAgentForProxyUrl } from '../core/egress/proxy-agent-factory.js';
 import { normalizeFlexibleProxyLine } from '../db/repos/proxy-repo.js';
 import { tcpPingHost } from '../core/egress/account-transport.js';
+import { parseCodeArtsSessionInput } from '../channels/codearts/index.js';
+import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 import {
     parseCustomApiKeys,
     getCustomApiKeyCount,
@@ -23,11 +30,15 @@ import {
 } from '../channels/custom-api/index.js';
 const VALID_CHANNEL_STRATEGIES = new Set([
     'expiry-first',
+    'balance-first',
     'round-robin',
     'least-used',
+    'least-load',
     'priority',
+    'priority-failover',
     'weighted-rr',
     'least-latency',
+    'random',
 ]);
 function mergeQuotaDetail(prevDetail, quotaUpdate, now = Date.now()) {
     const prev = prevDetail || {};
@@ -120,7 +131,7 @@ export function registerAdminChannelRoutes(app, deps) {
         }, 300);
         timer.unref?.();
     };
-    const getAccountTokenFingerprint = (acc) => String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || '');
+    const getAccountTokenFingerprint = (acc) => String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || acc?.credentials?.securityToken || acc?.credentials?.accessKey || '');
     const refreshAccountLocked = async (channelId, pod, acc, opts) => {
         if (!pod?.refreshCredentials)
             return null;
@@ -131,8 +142,8 @@ export function registerAdminChannelRoutes(app, deps) {
             if (!fresh || (requireEnabled && !fresh.enabled))
                 return null;
             const freshTok = getAccountTokenFingerprint(fresh);
-            if (staleTok && freshTok && freshTok !== staleTok) {
-                return { account: fresh, alreadyRotated: true };
+            if (freshTok && freshTok !== staleTok) {
+                return { account: fresh, credentials: fresh.credentials, alreadyRotated: true };
             }
             const r = await pod.refreshCredentials(fresh);
             if (r?.credentials) {
@@ -141,12 +152,20 @@ export function registerAdminChannelRoutes(app, deps) {
                     cooldownUntil: null,
                     lastError: null,
                 }) || { ...fresh, credentials: r.credentials };
-                deps.cooldownRepo?.clearAccountCooldowns(acc.id);
-                return { account: updated, alreadyRotated: false };
+                (deps.cooldownRepo?.clearAuthCooldowns ?? deps.cooldownRepo?.clearAccountCooldowns)?.call(deps.cooldownRepo, acc.id);
+                return { account: updated, credentials: updated.credentials, alreadyRotated: false };
             }
             return null;
         };
-        return deps.refreshMutex ? deps.refreshMutex.runExclusive(acc.id, run) : run();
+        const res = deps.refreshMutex ? await deps.refreshMutex.runExclusive(acc.id, run) : await run();
+        if (res && typeof res === 'object')
+            return res;
+        if (res === true) {
+            const latest = deps.accountRepo.getById(channelId, acc.id);
+            if (latest)
+                return { account: latest, credentials: latest.credentials, alreadyRotated: true };
+        }
+        return null;
     };
     const syncChannelRemoteModels = async (channelId, requestedAccountId) => {
         const pod = deps.registry[channelId];
@@ -370,7 +389,8 @@ export function registerAdminChannelRoutes(app, deps) {
                     totalRemainCredits,
                     supportsModelSync: Boolean(pod.syncModels),
                     supportsAutoRefresh: Boolean(pod.refreshCredentials),
-                    hasCheckinActivity: Boolean(pod.meta.activities?.some((a) => a.category === 'checkin')),
+                    renewableAccountCount: accounts.filter((a) => evaluateAccountRenewal(a).renewable).length,
+                    hasCheckinActivity: Boolean(pod.meta.activities?.some((a) => classifyActivity(cid, a).scheduleKind === 'daily_checkin')),
                     todayCheckinOk: todayActs[cid]?.checkinOk ?? 0,
                     todayCheckinFail: todayActs[cid]?.checkinFail ?? 0,
                     activeCooldownCount: accounts.reduce((sum, a) => {
@@ -394,7 +414,16 @@ export function registerAdminChannelRoutes(app, deps) {
             claimCron: pod.meta.defaultClaimCron,
             defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
         });
-        return { meta: pod.meta, config };
+        const accounts = deps.accountRepo.listByChannel(channelId);
+        return {
+            meta: pod.meta,
+            config,
+            stats: {
+                supportsModelSync: Boolean(pod.syncModels),
+                supportsAutoRefresh: Boolean(pod.refreshCredentials),
+                renewableAccountCount: accounts.filter((a) => evaluateAccountRenewal(a).renewable).length,
+            },
+        };
     });
     app.patch('/api/channels/:channelId/config', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
@@ -417,10 +446,21 @@ export function registerAdminChannelRoutes(app, deps) {
                 if (!cron.validate(c)) {
                     return reply.code(400).send({ error: `无效的扩展任务 Cron 表达式 (${item.activityId}): ${c}` });
                 }
+                const windowStart = typeof item.windowStart === 'string' ? item.windowStart.trim() : '';
+                const windowEnd = typeof item.windowEnd === 'string' ? item.windowEnd.trim() : '';
+                if (!isValidWindowBoundaryInput(windowStart)) {
+                    return reply.code(400).send({ error: `无效的生效开始时间 (${item.activityId}): ${windowStart}（格式 YYYY-MM-DD 或 YYYY-MM-DD HH:mm）` });
+                }
+                if (!isValidWindowBoundaryInput(windowEnd)) {
+                    return reply.code(400).send({ error: `无效的生效结束时间 (${item.activityId}): ${windowEnd}（格式 YYYY-MM-DD 或 YYYY-MM-DD HH:mm）` });
+                }
                 extraSchedules.push({
                     activityId: item.activityId.trim(),
                     cron: c,
                     enabled: item.enabled !== false,
+                    ...(typeof item.label === 'string' && item.label.trim() ? { label: item.label.trim().slice(0, 60) } : {}),
+                    ...(windowStart ? { windowStart } : {}),
+                    ...(windowEnd ? { windowEnd } : {}),
                 });
             }
         }
@@ -452,6 +492,7 @@ export function registerAdminChannelRoutes(app, deps) {
             ...deps.accountRepo.toPublicAccount(acc),
             inFlight: deps.router.getInFlightCount(acc.id),
             modelCooldowns: deps.cooldownRepo?.listActiveForAccount(acc.id, now) ?? [],
+            modelLimitStatuses: deps.accountLimiter?.listModelLimits?.(acc, now) ?? [],
             limitStatus: deps.accountLimiter?.evaluate(acc, false, now) ?? {
                 limited: false,
                 todayTokens: 0,
@@ -483,8 +524,8 @@ export function registerAdminChannelRoutes(app, deps) {
         const body = req.body || {};
         const targetModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const cleared = deps.cooldownRepo?.clearAccountCooldowns(accountId, targetModel) ?? 0;
-        if (!targetModel && existing.cooldownUntil) {
-            deps.accountRepo.update(channelId, accountId, { cooldownUntil: null });
+        if ((!targetModel || targetModel === '*') && (existing.cooldownUntil || existing.lastError)) {
+            deps.accountRepo.update(channelId, accountId, { cooldownUntil: null, lastError: null });
         }
         if (channelId === 'custom-api') {
             clearCustomApiKeyCooldowns(accountId);
@@ -1156,7 +1197,13 @@ export function registerAdminChannelRoutes(app, deps) {
                 const d = upRes.data && typeof upRes.data === 'object' ? upRes.data : {};
                 let replyText = '';
                 if (ok) {
-                    replyText = String(d.choices?.[0]?.message?.content ?? d.content?.[0]?.text ?? d.output_text ?? upRes.rawText ?? '');
+                    const anthText = Array.isArray(d.content)
+                        ? (d.content.find((b) => b?.type === 'text' && typeof b.text === 'string')?.text ?? d.content[0]?.text)
+                        : undefined;
+                    const respText = Array.isArray(d.output)
+                        ? d.output.find((o) => o?.type === 'message')?.content?.find?.((c) => typeof c?.text === 'string')?.text
+                        : undefined;
+                    replyText = String(d.choices?.[0]?.message?.content ?? anthText ?? d.output_text ?? respText ?? upRes.rawText ?? '');
                 } else {
                     replyText = String(d.error?.message || d.error || d.message || upRes.rawText || `HTTP ${upRes.status}`);
                 }
@@ -1177,6 +1224,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 };
             } catch (err) {
                 const latencyMs = Math.max(1, Date.now() - t0);
+                recordCustomApiKeyResult(acc, specificKeyIndex, { ok: false, latencyMs, statusCode: 502, errorMsg: String(err?.message || err) });
                 return {
                     ok: false,
                     accountId,
@@ -1272,7 +1320,9 @@ export function registerAdminChannelRoutes(app, deps) {
                     capabilities: { chat: true, tools: true },
                 });
             }
-            const existing = deps.routerRepo.findByModelOrAlias(unifiedModel);
+            const existing = deps.routerRepo.findAnyByModelOrAlias
+                ? deps.routerRepo.findAnyByModelOrAlias(unifiedModel)
+                : deps.routerRepo.findByModelOrAlias(unifiedModel);
             if (existing) {
                 if (mode === 'create-only') {
                     skippedCount++;
@@ -1316,6 +1366,363 @@ export function registerAdminChannelRoutes(app, deps) {
             touched,
         };
     });
+
+    // ── Pod Studio Runtime & Generic Publish-to-Router Endpoints ──
+    function collectChannelRuntimeSummary(channelId) {
+        const accounts = deps.accountRepo.listByChannel(channelId);
+        const bj = new Date(Date.now() + 8 * 3600_000);
+        const todayStartMs = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 0, 0, 0) - 8 * 3600_000;
+        const rows = deps.statsRepo?.db
+            ? deps.statsRepo.db.prepare(`SELECT account_id,
+                COUNT(*) as all_req,
+                SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as all_ok,
+                COALESCE(SUM(input_tokens + output_tokens), 0) as all_tok,
+                SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) as today_req,
+                SUM(CASE WHEN created_at >= ? AND status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as today_ok,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN input_tokens + output_tokens ELSE 0 END), 0) as today_tok,
+                COALESCE(AVG(CASE WHEN created_at >= ? AND latency_ms > 0 THEN latency_ms END), 0) as today_lat,
+                COALESCE(AVG(CASE WHEN created_at >= ? AND ttft_ms > 0 THEN ttft_ms END), 0) as today_ttft
+              FROM channel_request_logs WHERE channel_id = ? AND is_test = 0 GROUP BY account_id`).all(todayStartMs, todayStartMs, todayStartMs, todayStartMs, todayStartMs, channelId)
+            : [];
+        const statMap = new Map(rows.map((r) => [String(r.account_id), r]));
+        let todayRequests = 0;
+        let todayOk = 0;
+        let todayTokens = 0;
+        const lats = [];
+        const ttfts = [];
+        const accountStats = {};
+        for (const acc of accounts) {
+            const st = statMap.get(acc.id);
+            const tReq = Number(st?.today_req || 0);
+            const tOk = Number(st?.today_ok || 0);
+            const tTok = Number(st?.today_tok || 0);
+            const tLat = Number(st?.today_lat || 0);
+            const tTtft = Number(st?.today_ttft || 0);
+            todayRequests += tReq;
+            todayOk += tOk;
+            todayTokens += tTok;
+            if (tReq > 0 && tLat > 0) lats.push(tLat);
+            if (tReq > 0 && tTtft > 0) ttfts.push(tTtft);
+            const cds = deps.cooldownRepo?.listActiveForAccount?.(acc.id) || [];
+            accountStats[acc.id] = {
+                id: acc.id,
+                inFlight: deps.router?.getInFlightCount?.(acc.id) || 0,
+                maxConcurrency: acc.maxConcurrency,
+                todayRequests: tReq,
+                todayOk: tOk,
+                todaySuccessRate: tReq > 0 ? tOk / tReq : 1,
+                todayTokens: tTok,
+                avgLatencyMs: tReq > 0 && tLat > 0 ? Math.round(tLat) : null,
+                avgTtftMs: tReq > 0 && tTtft > 0 ? Math.round(tTtft) : null,
+                allRequests: Number(st?.all_req || 0),
+                allTokens: Number(st?.all_tok || 0),
+                cooldowns: cds.map((c) => ({ model: c.model, until: c.cooldownUntil, reason: c.reason, failures: c.consecutiveFailures })),
+            };
+        }
+        const linkedGlobalRoutes = (deps.routerRepo?.listAll?.() || [])
+            .filter((r) => (r.targets || []).some((t) => t.channelId === channelId))
+            .map((r) => ({
+                id: r.id,
+                unifiedModel: r.unifiedModel,
+                displayName: r.displayName,
+                enabled: r.enabled,
+                strategy: r.strategy,
+                targets: (r.targets || []).filter((t) => t.channelId === channelId),
+            }));
+        return {
+            summary: {
+                todayRequests,
+                todayOk,
+                todaySuccessRate: todayRequests > 0 ? todayOk / todayRequests : 1,
+                todayTokens,
+                avgLatencyMs: lats.length ? Math.round(lats.reduce((a, b) => a + b, 0) / lats.length) : null,
+                avgTtftMs: ttfts.length ? Math.round(ttfts.reduce((a, b) => a + b, 0) / ttfts.length) : null,
+            },
+            accountStats,
+            linkedGlobalRoutes,
+        };
+    }
+
+    app.get('/api/channels/opencode/runtime', async () => {
+        const pod = deps.registry['opencode'];
+        const config = deps.configRepo.getOrCreate('opencode', {
+            checkinCron: pod.meta.defaultCheckinCron,
+            claimCron: pod.meta.defaultClaimCron,
+            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+            loadBalanceStrategy: 'round-robin',
+            sessionAffinityTtlSec: 300,
+        });
+        const accounts = deps.accountRepo.listByChannel('opencode');
+        const base = collectChannelRuntimeSummary('opencode');
+
+        // Probe local opencode2api engine /healthz (strictly loopback + configured engine port)
+        const enginePort = String(process.env.OPENCODE2API_ENGINE_PORT || '18080').trim();
+        const engineAcc = accounts.find((a) => a.enabled && isOpenCodeEngineAccount(a)) || accounts.find((a) => isOpenCodeEngineAccount(a));
+        let engineOrigin = `http://127.0.0.1:${enginePort}`;
+        if (engineAcc) {
+            try {
+                const u = new URL(normalizeOpenCodeEngineBaseUrl(engineAcc.credentials?.baseUrl || engineAcc.credentials?.engineBaseUrl || OPENCODE_ENGINE_DEFAULT_BASE_URL));
+                if ((u.hostname === '127.0.0.1' || u.hostname === 'localhost') && (u.port || '80') === enginePort) {
+                    engineOrigin = `${u.protocol}//${u.host}`;
+                }
+            } catch {}
+        }
+        let engine = { online: false, origin: engineOrigin, latencyMs: null, status: 'offline', ready: false, version: null, models: null, keys: null, proxies: null, error: null };
+        const t0 = Date.now();
+        try {
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), 2500);
+            try {
+                const res = await fetch(`${engineOrigin}/healthz`, { signal: ac.signal });
+                const latencyMs = Math.max(1, Date.now() - t0);
+                if (res.ok) {
+                    const data = await res.json();
+                    engine = {
+                        online: true,
+                        origin: engineOrigin,
+                        latencyMs,
+                        status: data?.status || 'ok',
+                        ready: Boolean(data?.ready),
+                        version: data?.version || null,
+                        models: data?.models || null,
+                        keys: data?.keys || null,
+                        proxies: data?.proxies || null,
+                        error: null,
+                    };
+                } else {
+                    engine.latencyMs = latencyMs;
+                    engine.error = `HTTP ${res.status}`;
+                }
+            } finally {
+                clearTimeout(timer);
+            }
+        } catch (err) {
+            engine.error = err?.name === 'AbortError' ? '引擎探测超时' : String(err?.message || err);
+        }
+
+        // Safely read non-secret engine state files (rotation + availability only; never config.json)
+        const stateDir = process.env.OPENCODE2API_STATE_DIR || '/opt/opencode2api/prod';
+        let rotation = null;
+        let availability = [];
+        try {
+            const rotPath = path.join(stateDir, 'config.json.rotation.json');
+            if (fs.existsSync(rotPath)) {
+                const rawRot = JSON.parse(fs.readFileSync(rotPath, 'utf8'));
+                rotation = {
+                    firstOutputSeconds: Number(rawRot?.first_output_seconds || 30),
+                    groups: Array.isArray(rawRot?.groups) ? rawRot.groups.map((g) => ({
+                        id: String(g?.id || ''),
+                        alias: String(g?.alias || g?.id || ''),
+                        order: Array.isArray(g?.order) ? g.order.map(String) : [],
+                        current: String(g?.current || ''),
+                        generation: Number(g?.generation || 0),
+                        paused: g?.paused && typeof g.paused === 'object' ? Object.keys(g.paused) : [],
+                    })) : [],
+                };
+            }
+            if (fs.existsSync(stateDir)) {
+                const availFiles = fs.readdirSync(stateDir).filter((f) => f.endsWith('.availability.json'));
+                const seenAvail = new Map();
+                for (const af of availFiles) {
+                    try {
+                        const rawAv = JSON.parse(fs.readFileSync(path.join(stateDir, af), 'utf8'));
+                        if (rawAv && typeof rawAv === 'object') {
+                            for (const [mk, mv] of Object.entries(rawAv)) {
+                                if (!mv || typeof mv !== 'object') continue;
+                                seenAvail.set(mk, {
+                                    model: String(mv.model || mk),
+                                    disabled: Boolean(mv.disabled),
+                                    reason: String(mv.reason || ''),
+                                    channel: String(mv.channel || ''),
+                                    checkedAt: mv.checked_at || null,
+                                    nextCheck: mv.next_check || null,
+                                });
+                            }
+                        }
+                    } catch {}
+                }
+                availability = Array.from(seenAvail.values()).slice(0, 100);
+            }
+        } catch {}
+
+        const enrichedAccounts = accounts.map((acc) => {
+            const pub = deps.accountRepo.toPublicAccount(acc);
+            const isEng = isOpenCodeEngineAccount(acc);
+            return {
+                ...pub,
+                mode: isEng ? 'engine' : 'direct',
+                baseUrl: isEng
+                    ? normalizeOpenCodeEngineBaseUrl(acc.credentials?.baseUrl || acc.credentials?.engineBaseUrl || OPENCODE_ENGINE_DEFAULT_BASE_URL)
+                    : normalizeOpenCodeBaseUrl(acc.credentials?.baseUrl || acc.credentials?.endpoint || OPENCODE_DEFAULT_BASE_URL),
+                upstreamProtocol: isEng ? 'engine-auto' : String(acc.credentials?.upstreamProtocol || 'auto'),
+                orgId: isEng ? '' : String(acc.credentials?.orgId || ''),
+                stats: base.accountStats[acc.id] || null,
+            };
+        });
+
+        const poolState = readOpenCodeProxyPoolState(deps.proxyRepo.listAll());
+
+        return {
+            config,
+            engine,
+            rotation,
+            availability,
+            proxyPool: poolState.proxyPool,
+            engineConfig: poolState.engineConfig,
+            summary: {
+                ...base.summary,
+                engineCount: enrichedAccounts.filter((a) => a.mode === 'engine').length,
+                directCount: enrichedAccounts.filter((a) => a.mode === 'direct').length,
+                enabledCount: enrichedAccounts.filter((a) => a.enabled).length,
+                totalCount: enrichedAccounts.length,
+                proxyPoolTotal: poolState.proxyPool?.totalExits || 0,
+            },
+            accounts: enrichedAccounts,
+            linkedGlobalRoutes: base.linkedGlobalRoutes,
+        };
+    });
+
+    app.post('/api/channels/opencode/proxy-pool/sync', async (req, reply) => {
+        const body = req.body || {};
+        const action = String(body.action || '').trim();
+        if (!action) return reply.code(400).send({ error: '缺少 action 参数' });
+        try {
+            const enginePort = String(process.env.OPENCODE2API_ENGINE_PORT || '18080').trim();
+            const res = await mutateOpenCodeProxyPool(action, body, deps.proxyRepo.listAll(), {
+                engineOrigin: `http://127.0.0.1:${enginePort}`,
+            });
+            return res;
+        } catch (err) {
+            return reply.code(400).send({ error: err?.message || String(err) });
+        }
+    });
+
+    app.post('/api/channels/opencode/proxy-pool/probe', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            return await probeOpenCodeProxyExits(deps.transport, body, deps.proxyRepo.listAll());
+        } catch (err) {
+            return reply.code(400).send({ error: err?.message || String(err) });
+        }
+    });
+
+    app.post('/api/channels/opencode/test-chat', async (req, reply) => {
+        const body = req.body || {};
+        const accountId = String(body.accountId || '').trim();
+        const accounts = deps.accountRepo.listByChannel('opencode');
+        const acc = accountId ? accounts.find((a) => a.id === accountId) : (accounts.find((a) => a.enabled) || accounts[0]);
+        if (!acc) return reply.code(404).send({ error: '未找到可用的 OpenCode 通道账号' });
+        const chosenModel = String(body.model || '').trim() || deps.modelRepo.listByChannel('opencode').find((m) => m.enabled)?.modelId || 'big-pickle';
+        const promptText = String(body.prompt || '请只回复 OK 并说明你当前运行的模型名称。').trim();
+        const maxTok = Math.min(2048, Math.max(16, Math.round(Number(body.maxTokens ?? 128) || 128)));
+        const testProtocol = body.protocol === 'anthropic' || body.protocol === 'responses' ? body.protocol : 'openai';
+        const headers = { 'content-type': 'application/json' };
+        if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
+        if (req.headers.cookie) headers.cookie = String(req.headers.cookie);
+        const t0 = Date.now();
+        const injectRes = await app.inject({
+            method: 'POST',
+            url: '/api/test-model',
+            headers,
+            payload: {
+                channelId: 'opencode',
+                accountId: acc.id,
+                model: chosenModel,
+                protocol: testProtocol,
+                stream: false,
+                max_tokens: maxTok,
+                messages: [{ role: 'user', content: promptText }],
+            },
+        });
+        const latencyMs = Math.max(1, Date.now() - t0);
+        let parsed = null;
+        try { parsed = JSON.parse(injectRes.body); } catch { parsed = injectRes.body; }
+        const ok = injectRes.statusCode >= 200 && injectRes.statusCode < 300;
+        let replyText = '';
+        if (ok && parsed && typeof parsed === 'object') {
+            const anthText = Array.isArray(parsed.content) ? parsed.content.find((b) => b?.type === 'text')?.text : undefined;
+            replyText = String(parsed.choices?.[0]?.message?.content ?? anthText ?? parsed.output_text ?? '');
+        } else if (parsed && typeof parsed === 'object') {
+            replyText = String(parsed.error?.message || parsed.error || parsed.message || injectRes.body).slice(0, 800);
+        } else if (typeof parsed === 'string') {
+            replyText = parsed.slice(0, 800);
+        }
+        return {
+            ok,
+            accountId: acc.id,
+            accountName: acc.name,
+            mode: isOpenCodeEngineAccount(acc) ? 'engine' : 'direct',
+            model: chosenModel,
+            protocol: testProtocol,
+            statusCode: injectRes.statusCode,
+            latencyMs,
+            usage: parsed?.usage || null,
+            replyPreview: replyText.slice(0, 240),
+            fullReply: replyText.slice(0, 2000),
+        };
+    });
+
+    app.get('/api/channels/:channelId/runtime-summary', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId) return;
+        return collectChannelRuntimeSummary(channelId);
+    });
+
+    app.post('/api/channels/:channelId/publish-to-router', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId) return;
+        if (!deps.routerRepo) return reply.code(500).send({ error: 'Global Router Repo 未初始化' });
+        const body = req.body || {};
+        const items = Array.isArray(body.models) ? body.models : [];
+        if (items.length === 0) return reply.code(400).send({ error: '请先选择至少一个要发布到 /v1 全局路由的模型' });
+        const strategy = ['channel-then-expiry', 'global-expiry-first', 'balance-first', 'weighted-rr'].includes(body.strategy)
+            ? body.strategy
+            : 'channel-then-expiry';
+        const pinAccount = Boolean(body.pinAccount);
+        const defaultAccId = body.accountId ? String(body.accountId).trim() : '';
+        const mode = body.mode === 'create-only' ? 'create-only' : 'create-or-append';
+        const targetWeight = Math.max(1, Math.min(20, Math.round(Number(body.weight || 1) || 1)));
+        let createdCount = 0;
+        let appendedCount = 0;
+        let skippedCount = 0;
+        const touched = [];
+        for (const rawItem of items) {
+            const obj = typeof rawItem === 'string' ? { unifiedModel: rawItem, upstreamModel: rawItem } : (rawItem || {});
+            const unifiedModel = String(obj.unifiedModel || obj.modelId || obj.upstreamModel || '').trim();
+            const upstreamModel = String(obj.upstreamModel || obj.modelId || unifiedModel).trim();
+            if (!unifiedModel || !upstreamModel) continue;
+            const targetAccId = (obj.accountId ? String(obj.accountId).trim() : (pinAccount ? defaultAccId : '')) || undefined;
+            const existing = deps.routerRepo.findAnyByModelOrAlias
+                ? deps.routerRepo.findAnyByModelOrAlias(unifiedModel)
+                : deps.routerRepo.findByModelOrAlias(unifiedModel);
+            if (existing) {
+                if (mode === 'create-only') { skippedCount++; continue; }
+                const dup = (existing.targets || []).some((t) => t.channelId === channelId && String(t.upstreamModel).toLowerCase() === upstreamModel.toLowerCase() && (t.accountId || '') === (targetAccId || ''));
+                if (dup) { skippedCount++; continue; }
+                const maxPrio = (existing.targets || []).reduce((mx, t) => Math.max(mx, Number(t.priority || 1)), 0);
+                const nextTargets = [
+                    ...(existing.targets || []),
+                    { channelId, ...(targetAccId ? { accountId: targetAccId } : {}), upstreamModel, priority: maxPrio + 1, weight: targetWeight, enabled: true },
+                ];
+                touched.push(deps.routerRepo.upsert({ ...existing, targets: nextTargets }));
+                appendedCount++;
+            } else {
+                touched.push(deps.routerRepo.upsert({
+                    unifiedModel,
+                    displayName: String(obj.displayName || unifiedModel),
+                    aliases: Array.isArray(obj.aliases) ? obj.aliases.map(String).filter(Boolean) : [],
+                    strategy,
+                    stickyTtlSec: Number.isFinite(Number(body.stickyTtlSec)) ? Number(body.stickyTtlSec) : 0,
+                    queueTimeoutMs: Number.isFinite(Number(body.queueTimeoutMs)) ? Number(body.queueTimeoutMs) : 3000,
+                    enabled: true,
+                    targets: [{ channelId, ...(targetAccId ? { accountId: targetAccId } : {}), upstreamModel, priority: 1, weight: targetWeight, enabled: true }],
+                }));
+                createdCount++;
+            }
+        }
+        return { ok: true, createdCount, appendedCount, skippedCount, routes: deps.routerRepo.listAll(), touched };
+    });
+
     app.post('/api/channels/:channelId/accounts', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
         if (!channelId)
@@ -1334,6 +1741,87 @@ export function registerAdminChannelRoutes(app, deps) {
         const cleanName = typeof body.name === 'string' && body.name.trim()
             ? body.name.trim()
             : `${pod.meta.shortName}-${Date.now().toString().slice(-4)}`;
+        const rawCreds = body.credentials && typeof body.credentials === 'object' ? { ...body.credentials } : {};
+        if (typeof rawCreds.accessToken === 'string' && rawCreds.accessToken.trim()) {
+            let cleanTok = rawCreds.accessToken.trim().replace(/^Bearer\s+/i, '').replace(/^Cloud-IDE-JWT\s+/i, '').trim();
+            rawCreds.accessToken = cleanTok;
+            if ((channelId === 'qoder-cn' || channelId === 'qoder-intl') && /^pt-/i.test(cleanTok)) {
+                rawCreds.personalToken = cleanTok;
+                rawCreds.authKind = 'pat';
+            }
+            else if (cleanTok.split('.').length >= 2) {
+                try {
+                    const p = JSON.parse(Buffer.from(cleanTok.split('.')[1], 'base64url').toString('utf-8'));
+                    if (!rawCreds.uid && !rawCreds.userId) {
+                        const uid = String(p.user_id ?? p.uid ?? p.userId ?? p.sub ?? '').trim();
+                        if (uid) {
+                            if (channelId === 'workbuddy-cn' || channelId === 'workbuddy-intl' || channelId === 'trae')
+                                rawCreds.uid = uid;
+                            else
+                                rawCreds.userId = uid;
+                        }
+                    }
+                    if (!rawCreds.deviceId && p.device_id && (channelId === 'autoclaw-cn' || channelId === 'autoclaw-intl')) {
+                        rawCreds.deviceId = String(p.device_id).trim();
+                    }
+                    if (!rawCreds.expiresAt && Number(p.exp) > 0) {
+                        const exp = Number(p.exp);
+                        rawCreds.expiresAt = exp > 1e12 ? Math.trunc(exp) : Math.trunc(exp * 1000);
+                    }
+                }
+                catch {
+                    // ignore non-JWT access token
+                }
+            }
+        }
+        if (typeof rawCreds.refreshToken === 'string' && rawCreds.refreshToken.trim()) {
+            rawCreds.refreshToken = rawCreds.refreshToken.trim().replace(/^Bearer\s+/i, '').trim();
+        }
+        if (channelId === 'opencode') {
+            try {
+                const engineMode = rawCreds.engineMode === 'opencode2api' || rawCreds.transport === 'opencode2api' || rawCreds.useLocalEngine === true;
+                if (engineMode) {
+                    rawCreds.apiKey = assertValidOpenCodeEngineKey(rawCreds.apiKey || rawCreds.accessToken);
+                    delete rawCreds.accessToken;
+                    rawCreds.engineMode = 'opencode2api';
+                    rawCreds.baseUrl = normalizeOpenCodeEngineBaseUrl(rawCreds.baseUrl || rawCreds.engineBaseUrl || rawCreds.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL);
+                    delete rawCreds.upstreamProtocol;
+                    delete rawCreds.orgId;
+                }
+                else {
+                    const validKey = assertValidOpenCodeApiKey(rawCreds.apiKey || rawCreds.accessToken);
+                    rawCreds.apiKey = validKey;
+                    delete rawCreds.accessToken;
+                    rawCreds.baseUrl = normalizeOpenCodeBaseUrl(rawCreds.baseUrl || rawCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
+                    if (!rawCreds.upstreamProtocol)
+                        rawCreds.upstreamProtocol = 'auto';
+                    if (typeof rawCreds.orgId === 'string') {
+                        const cleanOrg = rawCreds.orgId.trim();
+                        if (cleanOrg)
+                            rawCreds.orgId = cleanOrg;
+                        else
+                            delete rawCreds.orgId;
+                    }
+                }
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'OpenCode Zen API Key / 引擎 server_key 校验失败' });
+            }
+        }
+                if (channelId === 'codearts') {
+            try {
+                const parsedCa = parseCodeArtsSessionInput(rawCreds);
+                if (!parsedCa.credentials.accessKey || !parsedCa.credentials.secretKey) {
+                    return reply.code(400).send({ error: '华为码道账号必须提供完整的 Session JSON 或 AccessKey (AK) + SecretKey (SK)' });
+                }
+                for (const k of Object.keys(rawCreds))
+                    delete rawCreds[k];
+                Object.assign(rawCreds, parsedCa.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || '华为码道凭据解析失败' });
+            }
+        }
         const created = deps.accountRepo.create(channelId, {
             name: cleanName,
             enabled: body.enabled !== false,
@@ -1343,7 +1831,7 @@ export function registerAdminChannelRoutes(app, deps) {
             priority: typeof parsedPrio === 'number' ? parsedPrio : 100,
             remainCredits: typeof parsedRemain === 'number' ? parsedRemain : null,
             nearestExpiryAt: typeof parsedExpiry === 'number' ? parsedExpiry : null,
-            credentials: (body.credentials && typeof body.credentials === 'object' ? body.credentials : {}),
+            credentials: rawCreds,
             fingerprint: body.fingerprint && typeof body.fingerprint === 'object' ? body.fingerprint : {},
         });
         // Ensure persistent hardware fingerprint right on creation
@@ -1353,7 +1841,11 @@ export function registerAdminChannelRoutes(app, deps) {
             materializeCustomApiSeedModels(updated);
             triggerBestEffortCustomApiModelSync(updated.id);
         }
+        else if (channelId === 'opencode') {
+            triggerBestEffortChannelModelSync('opencode', updated.id);
+        }
         triggerBestEffortQuotaProbe(channelId, updated.id);
+        deps.scheduler.triggerOneTimeActivitiesForAccount?.(channelId, updated.id);
         return { account: deps.accountRepo.toPublicAccount(updated) };
     });
     app.patch('/api/channels/:channelId/accounts/:accountId', async (req, reply) => {
@@ -1417,6 +1909,48 @@ export function registerAdminChannelRoutes(app, deps) {
                 }
             }
         }
+        if (channelId === 'opencode' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const engineMode = nextCreds.engineMode === 'opencode2api' || nextCreds.transport === 'opencode2api' || nextCreds.useLocalEngine === true;
+                if (engineMode) {
+                    nextCreds.apiKey = assertValidOpenCodeEngineKey(nextCreds.apiKey || nextCreds.accessToken);
+                    delete nextCreds.accessToken;
+                    nextCreds.engineMode = 'opencode2api';
+                    nextCreds.baseUrl = normalizeOpenCodeEngineBaseUrl(nextCreds.baseUrl || nextCreds.engineBaseUrl || nextCreds.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL);
+                    delete nextCreds.upstreamProtocol;
+                    delete nextCreds.orgId;
+                }
+                else {
+                    const validKey = assertValidOpenCodeApiKey(nextCreds.apiKey || nextCreds.accessToken);
+                    nextCreds.apiKey = validKey;
+                    delete nextCreds.accessToken;
+                    nextCreds.baseUrl = normalizeOpenCodeBaseUrl(nextCreds.baseUrl || nextCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
+                    if (!nextCreds.upstreamProtocol)
+                        nextCreds.upstreamProtocol = 'auto';
+                    if (typeof nextCreds.orgId === 'string') {
+                        const cleanOrg = nextCreds.orgId.trim();
+                        if (cleanOrg)
+                            nextCreds.orgId = cleanOrg;
+                        else
+                            delete nextCreds.orgId;
+                    }
+                }
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'OpenCode Zen API Key / 引擎 server_key 校验失败' });
+            }
+        }
+        if (channelId === 'codearts' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const hasRawSession = typeof body.credentials.sessionJson === 'string' && body.credentials.sessionJson.trim().length > 0;
+                const parsedCa = parseCodeArtsSessionInput(hasRawSession ? { ...nextCreds, sessionJson: body.credentials.sessionJson } : nextCreds);
+                delete nextCreds.sessionJson;
+                Object.assign(nextCreds, parsedCa.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || '华为码道 Session JSON 解析失败' });
+            }
+        }
         const credsChanged = Boolean(nextCreds && JSON.stringify(nextCreds) !== JSON.stringify(existing.credentials));
         const parsedMaxConc = parseOptionalNumber(body.maxConcurrency);
         const parsedPrio = parseOptionalNumber(body.priority);
@@ -1442,10 +1976,20 @@ export function registerAdminChannelRoutes(app, deps) {
                 clearCustomApiKeyCooldowns(accountId);
                 materializeCustomApiSeedModels(updated);
             }
+            else if (channelId === 'opencode') {
+                triggerBestEffortChannelModelSync('opencode', updated.id);
+            }
             triggerBestEffortQuotaProbe(channelId, updated.id);
         }
         if (body.proxyMode !== undefined || body.proxyId !== undefined) {
             deps.transport.agentFactory.evictAccount(accountId);
+            const proxyChanged = body.proxyMode !== existing.proxyMode || (body.proxyId || null) !== (existing.proxyId || null);
+            if (proxyChanged) {
+                deps.cooldownRepo?.clearProxyCooldowns?.(accountId);
+            }
+        }
+        if (credsChanged) {
+            deps.responseCache?.clear?.();
         }
         return { account: deps.accountRepo.toPublicAccount(updated) };
     });
@@ -1487,11 +2031,17 @@ export function registerAdminChannelRoutes(app, deps) {
             deviceMid: crypto.randomUUID(),
             installationId: crypto.randomUUID(),
         };
+        delete nextFp.devicePrivateKey;
+        delete nextFp.devicePublicKey;
+        delete nextFp.deviceProof;
         const nextCreds = { ...acc.credentials };
         if ('deviceId' in nextCreds)
             nextCreds.deviceId = nextFp.deviceId;
         if ('machineId' in nextCreds)
             nextCreds.machineId = nextFp.machineId;
+        delete nextCreds.devicePrivateKey;
+        delete nextCreds.devicePublicKey;
+        delete nextCreds.deviceProof;
         const updated = deps.accountRepo.update(channelId, accountId, {
             fingerprint: nextFp,
             credentials: nextCreds,
@@ -1558,6 +2108,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 proxyId: body.proxyId ? String(body.proxyId) : null,
                 accountName: body.accountName ? String(body.accountName) : undefined,
                 useCloudBrowser: Boolean(body.useCloudBrowser),
+                allowGoogleOAuth: Boolean(body.allowGoogleOAuth),
                 oauthVendor: body.oauthVendor === 'google' ? 'google' : body.oauthVendor === 'zai' ? 'zai' : undefined,
                 captchaVerifyParam: body.captchaVerifyParam ? String(body.captchaVerifyParam) : undefined,
                 deviceId: body.deviceId ? String(body.deviceId) : undefined,
@@ -1577,10 +2128,20 @@ export function registerAdminChannelRoutes(app, deps) {
                 email: body.email ? String(body.email) : undefined,
                 baseUrl: body.baseUrl ? String(body.baseUrl) : undefined,
                 upstreamProtocol: body.upstreamProtocol ? String(body.upstreamProtocol) : undefined,
+                engineMode: body.engineMode ? String(body.engineMode) : undefined,
+                engineBaseUrl: body.engineBaseUrl ? String(body.engineBaseUrl) : undefined,
                 customHeaders: body.customHeaders ? String(body.customHeaders) : undefined,
                 supportedModels: body.supportedModels ? String(body.supportedModels) : undefined,
+                sessionJson: body.sessionJson ? String(body.sessionJson) : undefined,
+                accessKey: body.accessKey ? String(body.accessKey) : undefined,
+                secretKey: body.secretKey ? String(body.secretKey) : undefined,
+                securityToken: body.securityToken ? String(body.securityToken) : undefined,
+                orgId: body.orgId ? String(body.orgId) : undefined,
             });
             if (result.account) {
+                if (channelId === 'opencode') {
+                    triggerBestEffortChannelModelSync('opencode', result.account.id);
+                }
                 triggerBestEffortQuotaProbe(channelId, result.account.id);
             }
             if (Array.isArray(result.accounts)) {
@@ -1595,7 +2156,10 @@ export function registerAdminChannelRoutes(app, deps) {
             };
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '发起远程登录失败' });
+            return reply.code(400).send({
+                error: err?.message || '发起远程登录失败',
+                ...(err?.captchaFailed ? { captchaFailed: true } : {}),
+            });
         }
     });
     app.post('/api/channels/autoclaw-cn/login/sms/send', async (req, reply) => {
@@ -1605,12 +2169,16 @@ export function registerAdminChannelRoutes(app, deps) {
                 proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
                 proxyId: body.proxyId ? String(body.proxyId) : null,
                 phone: String(body.phone || ''),
+                captchaVerifyParam: body.captchaVerifyParam ? String(body.captchaVerifyParam) : undefined,
                 accountName: body.accountName ? String(body.accountName) : undefined,
             });
             return res;
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '发送短信验证码失败' });
+            return reply.code(400).send({
+                error: err?.message || '发送短信验证码失败',
+                ...(err?.captchaFailed ? { captchaFailed: true } : {}),
+            });
         }
     });
     app.post('/api/channels/autoclaw-cn/login/sms/verify', async (req, reply) => {
@@ -1706,8 +2274,11 @@ export function registerAdminChannelRoutes(app, deps) {
         if (!channelId)
             return;
         const loginId = String(req.params.loginId);
+        const body = req.body || {};
         try {
-            const browser = await deps.loginManager.openCloudBrowser(channelId, loginId);
+            const browser = await deps.loginManager.openCloudBrowser(channelId, loginId, {
+                allowGoogleOAuth: Boolean(body.allowGoogleOAuth),
+            });
             return {
                 ok: true,
                 session: deps.loginManager.getStatus(loginId),
@@ -1716,6 +2287,25 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         catch (err) {
             return reply.code(400).send({ error: err?.message || '启动云端隔离浏览器失败' });
+        }
+    });
+    app.post('/api/channels/:channelId/login/:loginId/browser/google-oauth', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const loginId = String(req.params.loginId);
+        const body = req.body || {};
+        try {
+            const allow = body.allow !== false;
+            const res = deps.loginManager.setCloudBrowserGoogleOAuth(channelId, loginId, allow);
+            if (allow && body.reload) {
+                const browser = deps.loginManager.browserManager.get(loginId);
+                await browser?.dispatchInput?.({ type: 'reload' })?.catch?.(() => {});
+            }
+            return { ok: true, ...res };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '切换 Google OAuth 放行状态失败' });
         }
     });
     app.get('/api/channels/:channelId/login/:loginId/browser/stream', async (req, reply) => {
@@ -1744,8 +2334,13 @@ export function registerAdminChannelRoutes(app, deps) {
             sseHeaders['Access-Control-Allow-Credentials'] = 'true';
             sseHeaders.Vary = 'Origin';
         }
+        req.raw.socket?.setNoDelay?.(true);
         reply.raw.writeHead(200, sseHeaders);
+        reply.raw.flushHeaders?.();
         let closed = false;
+        let backpressured = false;
+        let pendingFrame = null;
+        const MAX_BUFFERED_BYTES = 48 * 1024;
         const sendEvent = (event, data) => {
             if (closed || reply.raw.destroyed || reply.raw.writableEnded)
                 return;
@@ -1756,14 +2351,40 @@ export function registerAdminChannelRoutes(app, deps) {
                 // ignore write race
             }
         };
+        const sendFrame = (frame) => {
+            if (closed || reply.raw.destroyed || reply.raw.writableEnded)
+                return;
+            if (backpressured || reply.raw.writableLength > MAX_BUFFERED_BYTES) {
+                pendingFrame = frame;
+                return;
+            }
+            try {
+                const ok = reply.raw.write(`event: frame\ndata: ${JSON.stringify(frame)}\n\n`);
+                if (!ok) {
+                    backpressured = true;
+                    reply.raw.once('drain', () => {
+                        backpressured = false;
+                        const next = pendingFrame;
+                        pendingFrame = null;
+                        if (next && !closed)
+                            sendFrame(next);
+                    });
+                }
+            }
+            catch {
+                cleanup();
+            }
+        };
         let unsubFrame = null;
         let unsubClose = null;
+        let unsubDiag = null;
         let statusTimer = null;
         let keepaliveTimer = null;
         const cleanup = () => {
             if (closed)
                 return;
             closed = true;
+            pendingFrame = null;
             if (unsubFrame) {
                 unsubFrame();
                 unsubFrame = null;
@@ -1771,6 +2392,10 @@ export function registerAdminChannelRoutes(app, deps) {
             if (unsubClose) {
                 unsubClose();
                 unsubClose = null;
+            }
+            if (unsubDiag) {
+                unsubDiag();
+                unsubDiag = null;
             }
             if (statusTimer) {
                 clearInterval(statusTimer);
@@ -1792,8 +2417,13 @@ export function registerAdminChannelRoutes(app, deps) {
         reply.raw.once('close', cleanup);
         sendEvent('status', status);
         const hadFrame = Boolean(browser.getLatestFrame());
+        if (typeof browser.onDiagnostic === 'function') {
+            unsubDiag = browser.onDiagnostic((diag) => {
+                sendEvent('diagnostic', diag);
+            });
+        }
         unsubFrame = browser.onFrame((frame) => {
-            sendEvent('frame', frame);
+            sendFrame(frame);
         });
         if (!hadFrame) {
             void browser.captureSingleFrame();
@@ -1824,7 +2454,7 @@ export function registerAdminChannelRoutes(app, deps) {
             }
         }, 1500);
         keepaliveTimer = setInterval(() => {
-            if (closed || reply.raw.destroyed || reply.raw.writableEnded)
+            if (closed || backpressured || reply.raw.destroyed || reply.raw.writableEnded)
                 return;
             try {
                 reply.raw.write(': keepalive\n\n');
@@ -1832,7 +2462,7 @@ export function registerAdminChannelRoutes(app, deps) {
             catch {
                 cleanup();
             }
-        }, 15_000);
+        }, 10_000);
     });
     app.post('/api/channels/:channelId/login/:loginId/browser/input', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
@@ -2098,6 +2728,7 @@ export function registerAdminChannelRoutes(app, deps) {
             latestByAccount: deps.statsRepo.getLatestActivitiesByChannel(channelId),
             previewsByAccount: getFreshPreviews(channelId),
             supportsPreview: Boolean(pod.previewActivities),
+            scheduleStatus: deps.scheduler.getChannelScheduleStatus?.(channelId) || { jobs: [], running: [], pendingRetries: [] },
         };
     });
     app.post('/api/channels/:channelId/activities/preview', async (req, reply) => {
@@ -2181,6 +2812,19 @@ export function registerAdminChannelRoutes(app, deps) {
             updatedPreviews: updatedForRequest,
         };
     });
+    app.post('/api/channels/:channelId/activities/apply-recommended', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId) return;
+        const res = deps.scheduler.applyRecommendedSchedules(channelId);
+        return { ok: true, ...res };
+    });
+    app.post('/api/channels/:channelId/activities/run-suite', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId) return;
+        const steps = await deps.scheduler.runDailySuite(channelId, { isScheduled: false });
+        activityPreviewCache.delete(channelId);
+        return { channelId, steps };
+    });
     app.post('/api/channels/:channelId/activities/:activityId/run', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
         if (!channelId)
@@ -2193,11 +2837,16 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         const body = req.body || {};
         const accountId = body.accountId ? String(body.accountId) : null;
+        const accountIds = Array.isArray(body.accountIds) ? body.accountIds.map((x) => String(x || '').trim()).filter(Boolean) : undefined;
+        const onlyPending = Boolean(body.onlyPending);
         const params = body.params && typeof body.params === 'object' ? body.params : {};
         if (!accountId) {
-            const results = await deps.scheduler.runBatchActivity(channelId, activityId, params);
+            const results = await deps.scheduler.runBatchActivity(channelId, activityId, params, {
+                ...(accountIds && accountIds.length > 0 ? { onlyAccountIds: accountIds } : {}),
+                ...(onlyPending ? { onlyPending: true } : {}),
+            });
             activityPreviewCache.delete(channelId);
-            return { channelId, activityId, batch: true, results };
+            return { channelId, activityId, batch: true, onlyPending, results };
         }
         let account = deps.accountRepo.getById(channelId, accountId);
         if (!account)
@@ -2249,11 +2898,14 @@ export function registerAdminChannelRoutes(app, deps) {
                 res = await pod.executeActivity(activityId, account, params);
             }
             if (res.quotaUpdate) {
+                const nowQuo = Date.now();
                 const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : account.remainCredits;
-                const nextDetail = mergeQuotaDetail(account.quotaDetail, res.quotaUpdate);
+                const cleanedPrevExp = account.nearestExpiryAt && account.nearestExpiryAt > nowQuo ? account.nearestExpiryAt : null;
+                const nextExpiry = res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : cleanedPrevExp;
+                const nextDetail = mergeQuotaDetail(account.quotaDetail, { ...res.quotaUpdate, nearestExpiryAt: nextExpiry });
                 deps.accountRepo.update(channelId, account.id, {
                     remainCredits: nextRemain,
-                    nearestExpiryAt: res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : account.nearestExpiryAt,
+                    nearestExpiryAt: nextExpiry,
                     quotaDetail: nextDetail,
                     lastError: res.success ? null : res.message,
                 });
@@ -2427,15 +3079,20 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         return added;
     };
-    const triggerBestEffortCustomApiModelSync = (accountId) => {
+    const triggerBestEffortChannelModelSync = (targetChannelId, accountId) => {
         if (process.env.VITEST || process.env.NODE_ENV === 'test')
             return;
         const timer = setTimeout(() => {
-            void syncChannelRemoteModels('custom-api', accountId).catch(() => {});
+            void syncChannelRemoteModels(targetChannelId, accountId).catch(() => {});
         }, 350);
         timer.unref?.();
     };
+    const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
+        deps.scheduler.triggerOneTimeActivitiesForAccount?.(cid, aid);
+        if (cid === 'opencode') {
+            triggerBestEffortChannelModelSync('opencode', aid);
+        }
         triggerBestEffortQuotaProbe(cid, aid);
     };
     app.post('/api/channels/:channelId/models/sync', async (req, reply) => {

@@ -759,7 +759,7 @@ export class ZCodeActivityRunner {
                     .filter(Boolean);
                 const hasMaterializedBalances = balances.length > 0;
                 const zcodePlan = String(account.credentials.zcodePlan || account.credentials.zcode_plan || '').trim();
-                const keepRoutableWithoutBucket = !hasMaterializedBalances && (activePlans.length > 0 || zcodePlan === 'start-plan');
+                const keepRoutableWithoutBucket = !hasMaterializedBalances && activePlans.length > 0;
                 billingHasActiveData = hasMaterializedBalances || activePlans.length > 0;
                 billingResult = {
                     success: true,

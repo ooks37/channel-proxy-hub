@@ -27,6 +27,7 @@ export async function executeModelScopeAsyncImage(params) {
     if (submitRes.status < 200 || submitRes.status >= 300) {
         return {
             status: submitRes.status || 502,
+            headers: submitRes.headers,
             data: submitRes.data ?? {
                 error: { message: submitRes.rawText.slice(0, 300) },
             },
@@ -34,7 +35,7 @@ export async function executeModelScopeAsyncImage(params) {
     }
     // Some endpoints may return synchronous OpenAI `{ data: [...] }` directly
     if (Array.isArray(submitRes.data?.data)) {
-        return { status: submitRes.status, data: submitRes.data };
+        return { status: submitRes.status, headers: submitRes.headers, data: submitRes.data };
     }
     const taskId = String(submitRes.data?.task_id || submitRes.data?.data?.task_id || '').trim();
     if (!taskId) {
@@ -44,11 +45,13 @@ export async function executeModelScopeAsyncImage(params) {
         if (isBizErr) {
             return {
                 status: codeNum === 429 ? 429 : (codeNum === 401 || codeNum === 403 ? codeNum : 502),
+                headers: submitRes.headers,
                 data: d,
             };
         }
         return {
             status: 200,
+            headers: submitRes.headers,
             data: submitRes.data ?? { created: Math.floor(Date.now() / 1000), data: [] },
         };
     }

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { ensureAccountFingerprint } from '../../core/disguise/fingerprint-store.js';
 import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
 import { zcodeCaptchaPool } from './captcha-pool.js';
+import { extractErrorTextAndCode, parseQuotaHeaderCooldownMs, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 const ENV_ZCODE_APP_VERSION = (process.env.ZCODE_APP_VERSION || '').trim();
 export const ZCODE_APP_VERSION = ENV_ZCODE_APP_VERSION || '4.0.0';
 let dynamicZCodeAppVersion = null;
@@ -104,6 +105,63 @@ export function updateZCodeEndpointMapping(region, entries) {
     }
     endpointMappings[region] = next;
     return next.size;
+}
+export function isZCodeConcurrencyError(status, body) {
+    const { code, lowerText } = extractErrorTextAndCode(body);
+    if (code === 1005 || code === 1308 || code === 1310 || code === 1113 || status === 402) {
+        return false;
+    }
+    if (/exceed quota|quota.*exhaust|insufficient.?(quota|balance)|额度已用完|额度不足|余额不足|套餐.*用完/.test(lowerText)) {
+        return false;
+    }
+    return code === 3008 ||
+        code === 1302 ||
+        code === 1305 ||
+        /user concurrency|concurrency limit|too many concurrent|并发上限|并发数过高|高并发/.test(lowerText);
+}
+export function classifyZCodeUpstreamError(region, status, body) {
+    const { code, lowerText } = extractErrorTextAndCode(body);
+    if (code === 3007) {
+        zcodeCaptchaPool.noteChallenge(region);
+        return 'transient';
+    }
+    if (code === 1005 || code === 1308 || code === 1310 || code === 1113 || status === 402) {
+        return 'quota_limited';
+    }
+    if (/exceed quota|quota.*exhaust|insufficient.?(quota|balance)|额度已用完|额度不足|余额不足|套餐.*用完/.test(lowerText)) {
+        return 'quota_limited';
+    }
+    if (isZCodeConcurrencyError(status, body)) {
+        return 'concurrency_limited';
+    }
+    if (status === 429) {
+        return 'quota_limited';
+    }
+    if (status === 401 || code === 1006) {
+        return 'token_expired';
+    }
+    const isContextOrParamErr = status === 400 && /context.?length|max_tokens|too.?long|token.?limit|input.?length|invalid.?param|bad.?request/i.test(lowerText);
+    if (!isContextOrParamErr &&
+        (lowerText.includes('quota') || lowerText.includes('rate limit') || lowerText.includes('rate_limit') || lowerText.includes('exceed') || lowerText.includes('额度') || lowerText.includes('余额') || lowerText.includes('套餐') || lowerText.includes('限流'))) {
+        return 'quota_limited';
+    }
+    if (status === 403) {
+        return 'token_expired';
+    }
+    if (status >= 500 || status === 408) {
+        return 'transient';
+    }
+    return 'fatal';
+}
+export function getZCodeUpstreamCooldownMs(status, body, headers) {
+    if (isZCodeConcurrencyError(status, body)) {
+        const hdrMs = parseQuotaHeaderCooldownMs(headers);
+        if (hdrMs !== undefined) {
+            return Math.min(15_000, Math.max(1_500, hdrMs));
+        }
+        return 2_500;
+    }
+    return parseUpstreamQuotaCooldownMs(status, body, headers);
 }
 export function applyZCodeEndpointMapping(region, rawUrl) {
     const disabled = region === 'cn'
@@ -274,6 +332,10 @@ export function buildZCodeStartPlanRequest(rawBody, account, region, clientAnthr
     const looksOpenAi = rawMsgs.some((m) => m.role === 'tool' ||
         m.role === 'developer' ||
         m.role === 'system' ||
+        m.content === null ||
+        m.reasoning_content !== undefined ||
+        m.thinking_signature !== undefined ||
+        m._redacted_thinking !== undefined ||
         Array.isArray(m.tool_calls) ||
         (Array.isArray(m.content) && m.content.some((p) => p?.type === 'image_url'))) ||
         rawTools.some((t) => t.type === 'function' && t.function && typeof t.function === 'object') ||

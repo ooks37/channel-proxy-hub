@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { randomDigits } from '../../core/disguise/fingerprint-store.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 export const TRAE_IDE_VERSION = '0.1.61';
 export const TRAE_IDE_VERSION_CODE = '20260820';
 export const TRAE_PLUGIN_VERSION = '1.0.0';
@@ -372,14 +373,22 @@ export function createTraeChannel(transport) {
         },
         classifyUpstreamError(status, body) {
             const code = Number(body?.code ?? 0);
-            if (status === 429 || code === 1005 || code === 4008)
+            if (status === 429 || status === 402 || code === 1005 || code === 4008)
                 return 'quota_limited';
-            if (status === 401 || status === 403 || code === 1001)
+            if (status === 401 || code === 1001)
                 return 'token_expired';
             if (status === 451)
                 return 'content_blocked';
+            const msg = JSON.stringify(body ?? '').toLowerCase();
+            if (msg.includes('quota') || msg.includes('额度') || msg.includes('点数不足') || msg.includes('积分不足'))
+                return 'quota_limited';
+            if (status === 403)
+                return 'token_expired';
+            if (status >= 500 || status === 408)
+                return 'transient';
             return 'fatal';
         },
+        getUpstreamCooldownMs: parseUpstreamQuotaCooldownMs,
         async executeActivity(activityId, account) {
             const token = String(account.credentials.accessToken || account.credentials.apiKey || '').trim();
             if (!token)

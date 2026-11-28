@@ -1,4 +1,60 @@
-import { assertSafeOutboundUrl } from '../egress/ssrf-guard.js';
+import http from 'node:http';
+import https from 'node:https';
+import { assertSafeOutboundUrl, assertSafeResolvedHost, isAllowLocalUpstream } from '../egress/ssrf-guard.js';
+import { createSafeDnsLookup } from '../egress/proxy-agent-factory.js';
+
+function postJsonSafeDns(parsedUrl, bodyStr, allowLocal, timeoutMs = 8000) {
+    return new Promise((resolve, reject) => {
+        const isHttps = parsedUrl.protocol === 'https:';
+        const mod = isHttps ? https : http;
+        const bodyBuf = Buffer.from(bodyStr, 'utf-8');
+        let settled = false;
+        const finish = (err, val) => {
+            if (settled)
+                return;
+            settled = true;
+            if (err)
+                reject(err);
+            else
+                resolve(val);
+        };
+        const req = mod.request(parsedUrl, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': String(bodyBuf.length),
+                'User-Agent': 'ZYAPI-Alert/1.0',
+            },
+            lookup: createSafeDnsLookup(allowLocal),
+            timeout: timeoutMs,
+        }, (res) => {
+            const status = res.statusCode ?? 0;
+            if (status >= 300 && status < 400) {
+                res.resume();
+                finish(new Error(`安全拦截：Webhook 不允许重定向 (HTTP ${status})`));
+                return;
+            }
+            const chunks = [];
+            let total = 0;
+            res.on('data', (chunk) => {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                if (total < 16384) {
+                    chunks.push(buf.subarray(0, 16384 - total));
+                    total += buf.length;
+                }
+            });
+            res.on('end', () => {
+                finish(null, { status, text: Buffer.concat(chunks).toString('utf-8') });
+            });
+            res.on('error', (err) => finish(err));
+        });
+        req.on('timeout', () => {
+            req.destroy(new Error(`Webhook 请求超时 (${timeoutMs}ms)`));
+        });
+        req.on('error', (err) => finish(err));
+        req.end(bodyBuf);
+    });
+}
 
 function detectWebhookType(urlStr, explicitType) {
     const t = String(explicitType || 'auto').trim().toLowerCase();
@@ -20,7 +76,7 @@ function detectWebhookType(urlStr, explicitType) {
 
 function buildPayload(type, alert, settings) {
     const levelEmoji = alert.level === 'critical' ? '🚨' : alert.level === 'warn' ? '⚠️' : 'ℹ️';
-    const fullText = `${levelEmoji} [Channel Proxy Hub] ${alert.title}\n${alert.message}${alert.timeStr ? '\n时间: ' + alert.timeStr : ''}`;
+    const fullText = `${levelEmoji} [ZYAPI] ${alert.title}\n${alert.message}${alert.timeStr ? '\n时间: ' + alert.timeStr : ''}`;
     if (type === 'feishu') {
         return { msg_type: 'text', content: { text: fullText } };
     }
@@ -41,7 +97,7 @@ function buildPayload(type, alert, settings) {
         return { text: fullText };
     }
     return {
-        source: 'channel-proxy-hub',
+        source: 'zyapi',
         event: alert.event,
         level: alert.level || 'warn',
         title: alert.title,
@@ -82,9 +138,11 @@ export class WebhookNotifier {
                 this.lastSentAt.clear();
         }
         let parsed;
+        const allowLocalWebhook = process.env.ALLOW_LOCAL_WEBHOOK === 'true' || isAllowLocalUpstream();
         try {
             parsed = new URL(urlStr);
-            assertSafeOutboundUrl(parsed, { allowLocal: process.env.ALLOW_LOCAL_WEBHOOK === 'true' });
+            assertSafeOutboundUrl(parsed, { allowLocal: allowLocalWebhook });
+            await assertSafeResolvedHost(parsed.hostname, { allowLocal: allowLocalWebhook });
         }
         catch (err) {
             return { sent: false, error: err?.message || 'Webhook URL 非法或不安全' };
@@ -93,15 +151,9 @@ export class WebhookNotifier {
         const timeStr = new Date(now + 8 * 3600_000).toISOString().replace('T', ' ').slice(0, 19) + ' (CST)';
         const payload = buildPayload(type, { ...alert, timestamp: now, timeStr }, opts.settingsOverride ?? gs);
         try {
-            const res = await fetch(parsed.toString(), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'User-Agent': 'ChannelProxyHub-Alert/1.0' },
-                body: JSON.stringify(payload),
-                signal: AbortSignal.timeout(8000),
-            });
-            if (!res.ok) {
-                const txt = await res.text().catch(() => '');
-                return { sent: false, status: res.status, error: `HTTP ${res.status}: ${txt.slice(0, 200)}` };
+            const res = await postJsonSafeDns(parsed, JSON.stringify(payload), allowLocalWebhook, 8000);
+            if (res.status < 200 || res.status >= 300) {
+                return { sent: false, status: res.status, error: `HTTP ${res.status}: ${String(res.text || '').slice(0, 200)}` };
             }
             if (dedupeMs > 0) {
                 this.lastSentAt.set(dedupeKey, now);

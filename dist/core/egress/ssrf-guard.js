@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import net from 'node:net';
 
 const CLOUD_METADATA_HOSTS = new Set([
@@ -97,15 +98,38 @@ export function isPrivateOrReservedIp(rawIp) {
         const isLoopback = words.slice(0, 7).every((w) => w === 0) && words[7] === 1;
         if (isZero || isLoopback)
             return true;
-        // IPv4-mapped ::ffff:a.b.c.d (0:0:0:0:0:ffff:hi:lo) or IPv4-compatible ::a.b.c.d
+        // IPv4-mapped ::ffff:a.b.c.d (0:0:0:0:0:ffff:hi:lo), IPv4-translated ::ffff:0:a.b.c.d, or IPv4-compatible ::a.b.c.d
         const prefixZero = words.slice(0, 5).every((w) => w === 0);
         if (prefixZero && (words[5] === 0xffff || words[5] === 0)) {
             const v4Int = ((words[6] << 16) | words[7]) >>> 0;
             return isPrivateIpv4Int(v4Int);
         }
-        // fc00::/7 Unique Local, fe80::/10 Link-Local, ff00::/8 Multicast, 2001:db8::/32 Docs
+        if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0xffff && words[5] === 0) {
+            const v4Int = ((words[6] << 16) | words[7]) >>> 0;
+            return isPrivateIpv4Int(v4Int);
+        }
+        // NAT64 well-known 64:ff9b::/96 -> inspect embedded IPv4; local-use 64:ff9b:1::/48 -> always reserved
+        if (words[0] === 0x0064 && words[1] === 0xff9b) {
+            if (words[2] === 0x0001)
+                return true;
+            if (words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0) {
+                const v4Int = ((words[6] << 16) | words[7]) >>> 0;
+                return isPrivateIpv4Int(v4Int);
+            }
+        }
+        // 6to4 2002::/16 -> inspect embedded IPv4 in words[1..2]
+        if (words[0] === 0x2002) {
+            const v4Int = ((words[1] << 16) | words[2]) >>> 0;
+            return isPrivateIpv4Int(v4Int);
+        }
+        // Teredo 2001:0000::/32 (can embed XOR-obfuscated IPv4), IETF special 2001::/23, Discard-only 100::/64
+        if (words[0] === 0x2001 && words[1] === 0x0000) return true;
+        if (words[0] === 0x2001 && (words[1] & 0xfe00) === 0x0000) return true;
+        if (words[0] === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) return true;
+        // fc00::/7 Unique Local, fe80::/10 Link-Local, fec0::/10 Site-Local (deprecated), ff00::/8 Multicast, 2001:db8::/32 Docs
         if ((words[0] & 0xfe00) === 0xfc00) return true;
         if ((words[0] & 0xffc0) === 0xfe80) return true;
+        if ((words[0] & 0xffc0) === 0xfec0) return true;
         if ((words[0] & 0xff00) === 0xff00) return true;
         if (words[0] === 0x2001 && words[1] === 0x0db8) return true;
         return false;
@@ -113,19 +137,47 @@ export function isPrivateOrReservedIp(rawIp) {
     return false;
 }
 
+function isMetadataIpv4Int(v4Int) {
+    // 169.254.0.0/16 (AWS/GCP/Azure IMDS) or 100.100.100.200 (Alibaba Cloud IMDS)
+    return ((v4Int & 0xffff0000) >>> 0) === 0xa9fe0000 || v4Int === 0x646464c8;
+}
+
 export function isMetadataHost(hostname) {
-    const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').split('%')[0].replace(/\.$/, '');
     if (!host)
         return false;
     if (CLOUD_METADATA_HOSTS.has(host))
         return true;
     const ver = net.isIP(host);
+    if (ver === 4) {
+        const v4Int = parseIpv4ToInt(host);
+        if (v4Int !== null && isMetadataIpv4Int(v4Int))
+            return true;
+    }
     if (ver === 6) {
         const words = normalizeIpv6ToWords(host);
-        if (words && words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff) {
+        if (!words)
+            return false;
+        // AWS IPv6 IMDS fd00:ec2::254
+        if (words[0] === 0xfd00 && words[1] === 0x0ec2 &&
+            words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0 && words[6] === 0 &&
+            words[7] === 0x0254) {
+            return true;
+        }
+        // IPv4-mapped ::ffff:a.b.c.d, IPv4-compatible ::a.b.c.d, IPv4-translated ::ffff:0:a.b.c.d, NAT64 64:ff9b::a.b.c.d
+        const prefixZero = words.slice(0, 5).every((w) => w === 0);
+        const isV4Tail = (prefixZero && (words[5] === 0xffff || words[5] === 0)) ||
+            (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0xffff && words[5] === 0) ||
+            (words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0);
+        if (isV4Tail) {
             const v4Int = ((words[6] << 16) | words[7]) >>> 0;
-            // 169.254.0.0/16 or 100.100.100.200
-            if ((v4Int & 0xffff0000) >>> 0 === 0xa9fe0000 || v4Int === 0x646464c8)
+            if (isMetadataIpv4Int(v4Int))
+                return true;
+        }
+        // 6to4 2002:a9fe:... / 2002:6464:64c8:...
+        if (words[0] === 0x2002) {
+            const v4Int = ((words[1] << 16) | words[2]) >>> 0;
+            if (isMetadataIpv4Int(v4Int))
                 return true;
         }
     }
@@ -139,6 +191,19 @@ function isLocalHostname(host) {
         host.endsWith('.internal') ||
         host === 'localdomain' ||
         host.endsWith('.localdomain');
+}
+
+function isOpenCodeEngineTarget(parsed) {
+    // Narrow allowlist for the loopback opencode2api engine: exactly the
+    // engine port on loopback. Everything else keeps the fail-closed policy.
+    const enginePort = String(process.env.OPENCODE2API_ENGINE_PORT || '18080').trim();
+    if (!enginePort)
+        return false;
+    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    if (String(port) !== enginePort)
+        return false;
+    const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    return host === '127.0.0.1' || host === '::1' || host === 'localhost';
 }
 
 export function isAllowLocalUpstream() {
@@ -161,7 +226,7 @@ export function assertSafeOutboundUrl(parsed, opts = {}) {
         throw new Error(`安全拦截：禁止出站请求云元数据地址 (${host})`);
     }
     const allowLocal = opts.allowLocal ?? isAllowLocalUpstream();
-    if (!allowLocal) {
+    if (!allowLocal && !isOpenCodeEngineTarget(parsed)) {
         if (isLocalHostname(host)) {
             throw new Error(`安全拦截：禁止出站请求本机/内网域名 (${host})`);
         }
@@ -198,4 +263,35 @@ export function isResolvedIpSafe(address, allowLocal = false) {
     if (allowLocal)
         return true;
     return !isPrivateOrReservedIp(address);
+}
+
+export async function assertSafeResolvedHost(rawHost, opts = {}) {
+    const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!host) {
+        throw new Error('安全拦截：目标缺少主机名');
+    }
+    if (isMetadataHost(host) && !process.env.VITEST) {
+        throw new Error(`安全拦截：禁止访问云元数据地址 (${host})`);
+    }
+    const allowLocal = opts.allowLocal ?? isAllowLocalUpstream();
+    if (allowLocal)
+        return;
+    if (isLocalHostname(host)) {
+        throw new Error(`安全拦截：禁止访问本机/内网域名 (${host})`);
+    }
+    if (net.isIP(host.split('%')[0])) {
+        if (!isResolvedIpSafe(host, false)) {
+            throw new Error(`安全拦截：禁止访问内网或保留 IP (${host})`);
+        }
+        return;
+    }
+    const records = await dns.promises.lookup(host, { all: true });
+    if (!Array.isArray(records) || records.length === 0) {
+        throw new Error(`DNS 解析失败: ${host}`);
+    }
+    for (const rec of records) {
+        if (!isResolvedIpSafe(rec.address, false)) {
+            throw new Error(`安全拦截：域名 ${host} 解析到内网或保留地址 (${rec.address})`);
+        }
+    }
 }

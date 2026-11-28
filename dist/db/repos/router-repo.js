@@ -59,6 +59,19 @@ export class RouterRepo {
         }
         return null;
     }
+    findAnyByModelOrAlias(requestedModel) {
+        const target = requestedModel.trim().toLowerCase();
+        const allRoutes = this.listAll();
+        for (const route of allRoutes) {
+            if (route.unifiedModel.toLowerCase() === target)
+                return route;
+        }
+        for (const route of allRoutes) {
+            if (route.aliases.some((a) => a.toLowerCase() === target))
+                return route;
+        }
+        return null;
+    }
     upsert(input) {
         const now = Date.now();
         const trimmedModel = input.unifiedModel.trim();

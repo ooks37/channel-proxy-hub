@@ -1,3 +1,4 @@
+import { buildGlobalActivityCatalog, getPrimaryCheckinActivity } from '../core/scheduler/activity-catalog.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,8 @@ import { buildProxyUrlFromParts, normalizeFlexibleProxyLine, } from '../db/repos
 import { buildAgentForProxyUrl } from '../core/egress/proxy-agent-factory.js';
 import { tcpPingHost } from '../core/egress/account-transport.js';
 import { importLegacyAccountsAutoDispatch } from '../core/importer/legacy-importer.js';
+import { clearCustomApiKeyCooldowns } from '../channels/custom-api/index.js';
+import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 let _prevCpuSnapshot = null;
 function sampleHostCpuPercent() {
     const cpus = os.cpus() || [];
@@ -36,6 +39,23 @@ function getFileSizeSafe(p) {
     catch {
         return 0;
     }
+}
+function getHostAvailableMemBytes() {
+    if (os.platform() === 'linux') {
+        try {
+            const raw = fs.readFileSync('/proc/meminfo', 'utf-8');
+            const m = raw.match(/^MemAvailable:\s*(\d+)\s*kB/m);
+            if (m && m[1]) {
+                const bytes = Number(m[1]) * 1024;
+                if (Number.isFinite(bytes) && bytes > 0)
+                    return bytes;
+            }
+        }
+        catch {
+            // fallback to os.freemem()
+        }
+    }
+    return os.freemem();
 }
 function getDiskStatsSafe(targetDir) {
     try {
@@ -201,6 +221,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             }
         }
     };
+    deps.scheduler?.setProxyProber?.(probeProxy);
     // ── 1. Unified Global Shared Proxy Pool (Managed Once, Referenced by All 8 Pods) ──
     app.get('/api/proxies', async () => {
         const proxies = deps.proxyRepo.listAll();
@@ -491,6 +512,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 autoClaimEnabled: config.autoClaimEnabled,
                 claimCron: config.claimCron,
                 supportsAutoRefresh: Boolean(pod.refreshCredentials),
+                renewableAccountCount: accounts.filter((a) => evaluateAccountRenewal(a).renewable).length,
                 hasCheckinActivity,
                 hasClaimSuite,
                 todayCheckinOk: todayAct.checkinOk,
@@ -551,7 +573,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             }
         }
         for (const acc of accountLookup.values()) {
-            if (acc.cooldownUntil && acc.cooldownUntil > now && !modelCooldownMap[acc.id]) {
+            if (acc.cooldownUntil && acc.cooldownUntil > now && !(modelCooldownMap[acc.id] || []).some((m) => m.model === '*')) {
                 activeCooldowns.push({
                     accountId: acc.id,
                     accountName: acc.name,
@@ -573,7 +595,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         const cpuPercent = sampleHostCpuPercent();
         const loadAvg = os.loadavg().map((v) => Math.round(v * 100) / 100);
         const memTotalBytes = os.totalmem();
-        const memFreeBytes = os.freemem();
+        const memFreeBytes = Math.min(memTotalBytes, getHostAvailableMemBytes());
         const memUsedBytes = Math.max(0, memTotalBytes - memFreeBytes);
         const memPercent = memTotalBytes > 0 ? Math.round((memUsedBytes / memTotalBytes) * 1000) / 10 : 0;
         const procMem = process.memoryUsage();
@@ -611,8 +633,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             proactiveRefreshRunning: Boolean(deps.scheduler?.proactiveRefreshRunning),
             runningActivitiesCount: deps.scheduler?.runningActivities?.size ?? 0,
             proxyTotal: totalProxies,
-            proxyHealthy: allProxiesList.filter((p) => p.probeOk === 1).length,
-            proxyFailed: allProxiesList.filter((p) => p.probeOk === 0).length,
+            proxyHealthy: allProxiesList.filter((p) => p.probeOk === true || p.probeOk === 1).length,
+            proxyFailed: allProxiesList.filter((p) => p.probeOk === false || p.probeOk === 0).length,
             proxyUntested: allProxiesList.filter((p) => p.probeOk == null).length,
             routesTotal: allRoutesList.length,
             routesEnabled: allRoutesList.filter((r) => r.enabled !== false).length,
@@ -620,7 +642,11 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             keysEnabled: allKeysList.filter((k) => k.enabled !== false).length,
             totalAccounts: channels.reduce((s, c) => s + Number(c.accountCount || 0), 0),
             enabledAccounts: channels.reduce((s, c) => s + Number(c.enabledAccountCount || 0), 0),
+            renewableAccounts: channels.reduce((s, c) => s + Number(c.renewableAccountCount || 0), 0),
             requireApiKey: Boolean(gSettings?.requireApiKey),
+            effectiveRequireApiKey: Boolean((process.env.GLOBAL_GATEWAY_KEY || '').trim() ||
+                gSettings?.requireApiKey ||
+                (Boolean(getAdminPasswordConfig()?.enabled) && process.env.ALLOW_PUBLIC_GATEWAY !== 'true')),
             passwordEnabled: Boolean(getAdminPasswordConfig()?.enabled),
         };
         return {
@@ -638,7 +664,13 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             monthly12m: report.monthly12m,
             byApiKey: report.byApiKey,
             byModel: report.byModel,
-            byAccount: report.byAccount,
+            byAccount: (report.byAccount || []).map((row) => {
+                const rawAcc = accountLookup.get(row.accountId);
+                return {
+                    ...row,
+                    renewal: rawAcc ? evaluateAccountRenewal(rawAcc) : evaluateAccountRenewal({ channelId: row.channelId, credentials: {} }),
+                };
+            }),
             failoverSummary: report.failoverSummary,
             totalProxies,
             channels,
@@ -692,12 +724,22 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         await Promise.all(Array.from({ length: workerCount }, async () => {
             while (idx < jobs.length) {
                 const job = jobs[idx++];
-                let timer = null;
                 try {
-                    const runQuotaOnce = async (targetAcc) => Promise.race([
-                        job.pod.executeActivity(job.quotaAct.id, targetAcc, {}),
-                        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('配额查询超时 (15s)')), 15_000); }),
-                    ]);
+                    const runQuotaOnce = async (targetAcc) => {
+                        let timer = null;
+                        try {
+                            return await Promise.race([
+                                job.pod.executeActivity(job.quotaAct.id, targetAcc, {}),
+                                new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('配额查询超时 (15s)')), 15_000); }),
+                            ]);
+                        }
+                        finally {
+                            if (timer) {
+                                clearTimeout(timer);
+                                timer = null;
+                            }
+                        }
+                    };
                     const isQuotaAuthErr = (m) => /401|403|过期|失效|未登录|expired|unauthorized/i.test(String(m || ''));
                     let curAcc = job.acc;
                     let res;
@@ -767,10 +809,6 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                         message: err?.message || '查询异常',
                     });
                 }
-                finally {
-                    if (timer)
-                        clearTimeout(timer);
-                }
             }
         }));
         return {
@@ -780,6 +818,19 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             failed,
             results,
         };
+    });
+    app.get('/api/global/activities/catalog', async (req) => {
+        const q = req.query || {};
+        const filterChannelId = q.channelId ? String(q.channelId).trim() : null;
+        const filterKind = q.kind ? String(q.kind).trim() : null;
+        return buildGlobalActivityCatalog({
+            registry: deps.registry,
+            accountRepo: deps.accountRepo,
+            configRepo: deps.configRepo,
+            statsRepo: deps.statsRepo,
+            filterChannelId,
+            filterKind,
+        });
     });
     app.post('/api/global/run-checkins', async (req) => {
         const body = req.body || {};
@@ -796,7 +847,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             if (filterCids && !filterCids.has(cid))
                 continue;
             const pod = deps.registry[cid];
-            const checkinAct = pod?.meta?.activities?.find((a) => a.category === 'checkin');
+            const checkinAct = getPrimaryCheckinActivity(pod);
             if (!checkinAct)
                 continue;
             const enabledAccounts = deps.accountRepo.listByChannel(cid).filter((a) => a.enabled);
@@ -808,7 +859,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     if (!onlyPending)
                         return true;
                     const last = latestByAcc[a.id]?.[checkinAct.id];
-                    if (last && last.isToday && last.success) {
+                    if (last && (last.isTodaySuccess || (last.isToday && last.success))) {
                         skippedAlreadyDone++;
                         return false;
                     }
@@ -855,10 +906,16 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             cleared += Number(deps.cooldownRepo?.clearAccountCooldowns?.(targetAccId, targetModel || undefined) || 0);
             for (const cid of CHANNEL_IDS) {
                 const acc = deps.accountRepo.getById(cid, targetAccId);
-                if (acc && (!targetModel || targetModel === '*')) {
-                    if (acc.cooldownUntil) {
+                if (!acc)
+                    continue;
+                if (cid === 'custom-api') {
+                    clearCustomApiKeyCooldowns(acc.id);
+                }
+                if (!targetModel || targetModel === '*') {
+                    if (acc.cooldownUntil || acc.lastError) {
                         deps.accountRepo.update(cid, acc.id, { cooldownUntil: null, lastError: null });
-                        cleared++;
+                        if (acc.cooldownUntil)
+                            cleared++;
                     }
                 }
             }
@@ -869,9 +926,13 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 continue;
             for (const acc of deps.accountRepo.listByChannel(cid)) {
                 cleared += Number(deps.cooldownRepo?.clearAccountCooldowns?.(acc.id) || 0);
-                if (acc.cooldownUntil) {
+                if (cid === 'custom-api') {
+                    clearCustomApiKeyCooldowns(acc.id);
+                }
+                if (acc.cooldownUntil || acc.lastError) {
                     deps.accountRepo.update(cid, acc.id, { cooldownUntil: null, lastError: null });
-                    cleared++;
+                    if (acc.cooldownUntil)
+                        cleared++;
                 }
             }
         }
@@ -996,9 +1057,15 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
     });
     // ── 4. Unified Global Gateway Settings (/api/settings) ──────────────
     app.get('/api/settings', async () => {
+        const settings = deps.globalSettingsRepo.get();
+        const envGatewayKeySet = Boolean((process.env.GLOBAL_GATEWAY_KEY || '').trim());
+        const effectiveRequireApiKey = Boolean(envGatewayKeySet ||
+            settings.requireApiKey ||
+            (getAdminPasswordConfig().enabled && process.env.ALLOW_PUBLIC_GATEWAY !== 'true'));
         return {
-            settings: deps.globalSettingsRepo.get(),
-            envGatewayKeySet: Boolean((process.env.GLOBAL_GATEWAY_KEY || '').trim()),
+            settings,
+            envGatewayKeySet,
+            effectiveRequireApiKey,
         };
     });
     app.patch('/api/settings', async (req) => {
@@ -1119,6 +1186,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         }
         try {
             const saved = deps.promptSanitizer?.saveRules(body.rules) ?? [];
+            deps.responseCache?.clear?.();
             return { rules: saved };
         }
         catch (err) {
@@ -1169,7 +1237,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             event: 'test_alert',
             level: 'info',
             title: '测试告警通知链路正常',
-            message: `来自 Channel Proxy Hub 的连通性自检消息，当前节点运行正常。`,
+            message: `来自 ZYAPI 的连通性自检消息，当前节点运行正常。`,
         }, {
             force: true,
             url,
@@ -1259,37 +1327,13 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                             rpmLimit: k.rpmLimit,
                             tpmLimit: k.tpmLimit,
                             maxTotalTokens: k.maxTotalTokens,
+                            quotaPeriod: k.quotaPeriod,
                         });
                         existingKeys.add(String(k.keyValue));
                         keysImported++;
                     }
                     catch {
                         // ignore duplicate
-                    }
-                }
-            }
-            if (Array.isArray(body.globalRoutes) && deps.routerRepo) {
-                for (const r of body.globalRoutes) {
-                    if (!r?.unifiedModel)
-                        continue;
-                    const safeTargets = Array.isArray(r.targets)
-                        ? r.targets.filter((t) => t && isChannelId(String(t.channelId || '')))
-                        : [];
-                    try {
-                        deps.routerRepo.upsert({
-                            unifiedModel: String(r.unifiedModel).trim(),
-                            displayName: r.displayName || r.unifiedModel,
-                            aliases: Array.isArray(r.aliases) ? r.aliases : [],
-                            strategy: r.strategy,
-                            stickyTtlSec: r.stickyTtlSec,
-                            queueTimeoutMs: r.queueTimeoutMs,
-                            enabled: r.enabled !== false,
-                            targets: safeTargets,
-                        });
-                        routesImported++;
-                    }
-                    catch {
-                        // skip malformed route entry without aborting entire restore
                     }
                 }
             }
@@ -1367,6 +1411,39 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     }
                 }
             }
+            if (Array.isArray(body.globalRoutes) && deps.routerRepo) {
+                for (const r of body.globalRoutes) {
+                    if (!r?.unifiedModel)
+                        continue;
+                    const safeTargets = Array.isArray(r.targets)
+                        ? r.targets
+                            .filter((t) => t && isChannelId(String(t.channelId || '')))
+                            .map((t) => ({
+                            ...t,
+                            ...(t.accountId
+                                ? { accountId: accountIdMap.get(String(t.accountId)) ?? t.accountId }
+                                : {}),
+                        }))
+                        : [];
+                    try {
+                        deps.routerRepo.upsert({
+                            unifiedModel: String(r.unifiedModel).trim(),
+                            displayName: r.displayName || r.unifiedModel,
+                            aliases: Array.isArray(r.aliases) ? r.aliases : [],
+                            strategy: r.strategy,
+                            stickyTtlSec: r.stickyTtlSec,
+                            queueTimeoutMs: r.queueTimeoutMs,
+                            maxRetries: r.maxRetries,
+                            enabled: r.enabled !== false,
+                            targets: safeTargets,
+                        });
+                        routesImported++;
+                    }
+                    catch {
+                        // skip malformed route entry without aborting entire restore
+                    }
+                }
+            }
             if (Array.isArray(body.promptSanitizerRules) && deps.promptSanitizer) {
                 deps.promptSanitizer.saveRules(body.promptSanitizerRules);
             }
@@ -1390,8 +1467,18 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             }
         }
         catch (err) {
+            deps.configRepo?.cache?.clear?.();
+            deps.modelRepo?.invalidate?.();
+            deps.routerRepo?.invalidate?.();
+            deps.apiKeyRepo?.invalidate?.();
+            if (deps.globalSettingsRepo && 'cached' in deps.globalSettingsRepo)
+                deps.globalSettingsRepo.cached = null;
+            deps.promptSanitizer?.reload?.();
+            deps.accountLimiter?.reload?.();
+            deps.responseCache?.clear?.();
             return reply.code(400).send({ error: `全量备份导入失败（已回滚）: ${err?.message || String(err)}` });
         }
+        deps.responseCache?.clear?.();
         for (const cid of channelsToReload) {
             deps.scheduler?.reloadChannel(cid);
         }
@@ -1407,11 +1494,17 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         if (!deps.db) {
             return reply.code(500).send({ error: 'SQLite 数据库实例不可用' });
         }
-        const tmpFile = path.join(os.tmpdir(), `cph-backup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.db`);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-backup-'));
+        try {
+            fs.chmodSync(tmpDir, 0o700);
+        }
+        catch {
+            // ignore chmod error on non-posix fs
+        }
+        const tmpFile = path.join(tmpDir, 'backup.db');
         const cleanupTmp = () => {
             try {
-                if (fs.existsSync(tmpFile))
-                    fs.unlinkSync(tmpFile);
+                fs.rmSync(tmpDir, { recursive: true, force: true });
             }
             catch {
                 // ignore cleanup error
@@ -1432,7 +1525,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             const dateStr = new Date().toISOString().slice(0, 10);
             return reply
                 .header('Content-Type', 'application/x-sqlite3')
-                .header('Content-Disposition', `attachment; filename="channel-proxy-hub-${dateStr}.db"`)
+                .header('Content-Disposition', `attachment; filename="zyapi-${dateStr}.db"`)
                 .send(stream);
         }
         catch (err) {

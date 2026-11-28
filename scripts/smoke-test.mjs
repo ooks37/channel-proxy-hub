@@ -4,8 +4,11 @@ import http from 'node:http';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildApp } from '../dist/app.js';
 import { isPrivateOrReservedIp, assertSafeOutboundUrl, assertSafeProxyHost } from '../dist/core/egress/ssrf-guard.js';
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 test('SSRF guard blocks loopback, RFC1918, CGNAT, link-local, metadata, IPv6 ULA/mapped', () => {
     const prevVitest = process.env.VITEST;
@@ -39,7 +42,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 13);
+        assert.equal(hJson.channels, 15);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -57,7 +60,8 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 13);
+        assert.equal(ovJson.channels.length, 15);
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
 
@@ -1003,4 +1007,2509 @@ test('parseAnthropicSseStream detects HTTP 200 JSON code/msg business errors (e.
     assert.equal(evs[0].message, 'exceed quota limit');
     assert.equal(evs[0].statusCode, 429);
     assert.equal(evs[0].rawPayload?.code, 1005);
+});
+
+
+test('All channel classifiers treat 5xx/408 as transient, /v1/models hides unusable models, and route save validates catalog', async () => {
+    const { classifyAutoClawError } = await import('../dist/channels/autoclaw-shared/core.js');
+    const { classifyWorkBuddyError } = await import('../dist/channels/workbuddy-shared/disguise.js');
+    const { createRaccoonChannel } = await import('../dist/channels/raccoon/index.js');
+    const { createZCodeCnChannel } = await import('../dist/channels/zcode-cn/index.js');
+    const { createModelScopeCnChannel } = await import('../dist/channels/modelscope-cn/index.js');
+    const { createTraeChannel } = await import('../dist/channels/trae/index.js');
+
+    assert.equal(classifyAutoClawError(500, { message: 'parse response failed' }), 'transient');
+    assert.equal(classifyAutoClawError(408, {}), 'transient');
+    assert.equal(classifyWorkBuddyError(502, {}), 'transient');
+    assert.equal(createRaccoonChannel({}).classifyUpstreamError(500, {}), 'transient');
+    assert.equal(createZCodeCnChannel({}).classifyUpstreamError(503, {}), 'transient');
+    assert.equal(createModelScopeCnChannel({}).classifyUpstreamError(500, {}), 'transient');
+    assert.equal(createTraeChannel({}).classifyUpstreamError(500, {}), 'transient');
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // Seed models for raccoon, no accounts yet -> /v1/models must return empty (unusable hidden)
+        const emptyModels = await app.inject({ method: 'GET', url: '/v1/models?includeChannels=1' });
+        assert.equal(emptyModels.statusCode, 200);
+        assert.deepEqual(emptyModels.json().data, []);
+
+        // Saving a global route with a mismatched model on raccoon must be rejected with 400
+        const badRoute = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3',
+                enabled: true,
+                targets: [{ channelId: 'raccoon', upstreamModel: 'zaicoding_glm-5.3', priority: 1, enabled: true }],
+            },
+        });
+        assert.equal(badRoute.statusCode, 400);
+        assert.match(badRoute.json().error, /不支持或已禁用模型/);
+
+        // Add enabled raccoon model + account -> route save succeeds and /v1/models exposes it
+        await app.inject({
+            method: 'POST',
+            url: '/api/channels/raccoon/models',
+            payload: { modelId: 'sn-glm-5-3', upstreamId: 'sn-glm-5-3', displayName: 'GLM-5-3', enabled: true },
+        });
+        await app.inject({
+            method: 'POST',
+            url: '/api/channels/raccoon/accounts',
+            payload: { name: 'r1', enabled: true, credentials: { accessToken: 'tok-r1' } },
+        });
+        const okRoute = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3',
+                enabled: true,
+                targets: [{ channelId: 'raccoon', upstreamModel: 'sn-glm-5-3', priority: 1, enabled: true }],
+            },
+        });
+        assert.equal(okRoute.statusCode, 200);
+
+        const listRes = await app.inject({ method: 'GET', url: '/v1/models' });
+        assert.equal(listRes.statusCode, 200);
+        const ids = listRes.json().data.map((m) => m.id);
+        assert.ok(ids.includes('glm-5.3'), 'glm-5.3 should appear once raccoon account + valid target exist');
+        assert.ok(ids.includes('deepseek-v4.1-flash'), 'seeded route with valid raccoon target should also appear');
+        // Channels with 0 accounts must NOT appear even with ?includeChannels=1
+        const incRes = await app.inject({ method: 'GET', url: '/v1/models?includeChannels=1' });
+        const incIds = incRes.json().data.map((m) => m.id);
+        assert.ok(!incIds.includes('trae-glm-5.3'), '0-account channel models must be hidden');
+        assert.ok(!incIds.includes('ultimate'), '0-account qoder models must be hidden');
+
+        // 0-account channel /:channelId/v1/models returns empty
+        const emptyCh = await app.inject({ method: 'GET', url: '/trae/v1/models' });
+        assert.equal(emptyCh.statusCode, 200);
+        assert.deepEqual(emptyCh.json().data, []);
+    } finally {
+        await app.close();
+    }
+});
+
+test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-row failover stats & login fixes', async () => {
+    const { parseUpstreamQuotaCooldownMs, msUntilBeijingMidnight } = await import('../dist/core/router/quota-cooldown.js');
+    const { normalizeAutoClawBody } = await import('../dist/channels/autoclaw-shared/core.js');
+
+    // 1. Exact reset timestamp & daily free model quota cooldown calculation
+    const fakeNow = Date.parse('2026-11-27T10:00:00+08:00');
+    const wbResetMs = parseUpstreamQuotaCooldownMs(
+        429,
+        { code: 6004, message: '您的使用量已超出频率限制，将在 2026-11-27 18:41:20 UTC+8 重置，您也可以切换其他模型继续使用。' },
+        undefined,
+        fakeNow
+    );
+    assert.equal(wbResetMs, (8 * 3600 + 41 * 60 + 20) * 1000 + 3000);
+
+    const acDailyMs = parseUpstreamQuotaCooldownMs(
+        403,
+        { code: 810000, message: 'GLM-5.3 免费额度已用完,开通连续包月会员继续使用' },
+        undefined,
+        fakeNow
+    );
+    assert.equal(acDailyMs, msUntilBeijingMidnight(fakeNow, 10 * 60_000));
+    assert.ok(acDailyMs > 13 * 3600_000, 'daily model quota should cool down until Beijing midnight');
+
+    // AutoClaw reasoning_effort normalization prevents upstream 500 on max/xhigh
+    const normBody = normalizeAutoClawBody({ model: 'glm-5.3', messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'max' }, 'glm-5.3');
+    assert.equal(normBody.reasoning_effort, 'high');
+
+    // 2. E2E failover: AutoClaw 403 (810000) -> cools ONLY glm-5.3 on acc1, fails over to acc2, logs ONLY 1 request row,
+    //    preserves glm-5.3 cooldown across token refresh, keeps glm-5.3-flash on acc1 usable, and enforces AccountLimiter per-model rule!
+    let upstreamCalls = [];
+    const mockTransport = {
+        agentFactory: { evictAll() {}, evictAccount() {} },
+        async requestStream(account, opts) {
+            upstreamCalls.push({ accName: account.name, url: opts.url, model: opts.body?.model, xModel: opts.headers?.['X-Request-Model'] });
+            if (account.name === 'ac-quota-empty' && opts.headers?.['X-Request-Model'] === 'zaicoding_glm-5.3') {
+                return {
+                    status: 403,
+                    headers: {},
+                    rawErrorText: JSON.stringify({ code: 810000, message: 'GLM-5.3 免费额度已用完,开通连续包月会员继续使用' }),
+                    stream: (async function* () {})(),
+                };
+            }
+            return {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+                stream: (async function* () {
+                    yield `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', content: `ok-from-${account.name}` }, finish_reason: null }] })}\n\n`;
+                    yield `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 4 } })}\n\n`;
+                    yield 'data: [DONE]\n\n';
+                })(),
+            };
+        },
+        async requestJson(account, opts) {
+            if (opts.url.includes('/chat/completions')) {
+                if (account.name === 'ac-quota-empty' && opts.headers?.['X-Request-Model'] === 'zaicoding_glm-5.3') {
+                    const raw = JSON.stringify({ code: 810000, message: 'GLM-5.3 免费额度已用完,开通连续包月会员继续使用' });
+                    return { status: 403, headers: {}, data: JSON.parse(raw), rawText: raw };
+                }
+                const okPayload = {
+                    id: 'c1',
+                    object: 'chat.completion',
+                    choices: [{ index: 0, message: { role: 'assistant', content: `ok-from-${account.name}` }, finish_reason: 'stop' }],
+                    usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+                };
+                return { status: 200, headers: {}, data: okPayload, rawText: JSON.stringify(okPayload) };
+            }
+            if (opts.url.includes('/userapi/v1/refresh')) {
+                return { status: 200, headers: {}, data: { code: 0, data: { access_token: 'new-jwt-tok', refresh_token: 'new-ref-tok' } }, rawText: '{}' };
+            }
+            if (opts.url.includes('/oauth/cli/init')) {
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        code: 0,
+                        data: {
+                            flow_id: 'flow-test-1',
+                            poll_token: 'srv-poll-tok',
+                            authorize_url: 'https://open.bigmodel.cn/oauth/authorize?client_id=zcode&redirect=https%3A%2F%2Fzcode.z.ai%2Fapi%2Fv1%2Foauth%2Fcli%2Fcallback%2Fbigmodel',
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            return { status: 200, headers: {}, data: { code: 0, data: {} }, rawText: '{}' };
+        },
+        async requestWithExplicitProxy(_mode, _proxy, opts) {
+            return this.requestJson({ name: 'explicit' }, opts);
+        },
+    };
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
+    try {
+        // CSP must allow Aliyun Captcha domains
+        const htmlRes = await app.inject({ method: 'GET', url: '/' });
+        const csp = String(htmlRes.headers['content-security-policy'] || '');
+        assert.match(csp, /https:\/\/\*\.alicdn\.com/, 'CSP must allow Aliyun Captcha SDK');
+
+        const a1 = (await app.inject({
+            method: 'POST',
+            url: '/api/channels/autoclaw-cn/accounts',
+            payload: { name: 'ac-quota-empty', enabled: true, priority: 1, credentials: { accessToken: 'tok1', refreshToken: 'ref1', userId: 'u-same-1' } },
+        })).json().account;
+        const a2 = (await app.inject({
+            method: 'POST',
+            url: '/api/channels/autoclaw-cn/accounts',
+            payload: { name: 'ac-healthy', enabled: true, priority: 2, credentials: { accessToken: 'tok2', refreshToken: 'ref2', userId: 'u-2' } },
+        })).json().account;
+
+        await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3',
+                enabled: true,
+                strategy: 'channel-then-expiry',
+                targets: [{ channelId: 'autoclaw-cn', upstreamModel: 'zaicoding_glm-5.3', priority: 1, enabled: true }],
+            },
+        });
+        await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3-flash',
+                enabled: true,
+                strategy: 'channel-then-expiry',
+                targets: [{ channelId: 'autoclaw-cn', upstreamModel: 'zai_glm-5.3-flash', priority: 1, enabled: true }],
+            },
+        });
+
+        // Request 1 to glm-5.3: hits ac-quota-empty (403 810000) -> fails over to ac-healthy (200)
+        const chat1 = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            headers: { 'anthropic-beta': 'prompt-caching-2024-07-31' },
+            payload: { model: 'glm-5.3', stream: false, messages: [{ role: 'user', content: 'ping' }] },
+        });
+        assert.equal(chat1.statusCode, 200);
+        assert.equal(chat1.json().choices[0].message.content, 'ok-from-ac-healthy');
+        assert.equal(chat1.headers['x-cph-attempts'], '2');
+
+        // Verify ONLY 1 log row was recorded (no double-counting intermediate 403 retry!) and prompt-caching header was NOT corrupted by pt- redactor
+        const ov1 = (await app.inject({ method: 'GET', url: '/api/global/overview?period=today' })).json();
+        assert.equal(ov1.recentLogsTotal, 1, 'failover request must produce exactly 1 log row');
+        assert.equal(ov1.recentLogs[0].attempts_count, 2);
+        assert.equal(ov1.scopedOverview.requests, 1);
+        assert.equal(ov1.scopedOverview.errorRequests, 0);
+        const logDetail = (await app.inject({ method: 'GET', url: `/api/logs/${ov1.recentLogs[0].id}` })).json().log;
+        assert.match(String(logDetail.debug_req_json || ''), /prompt-caching-2024-07-31/, 'pt- redactor must not corrupt prompt-caching');
+
+        // Refreshing JWT on a1 must NOT wipe its per-model daily quota cooldown on zaicoding_glm-5.3!
+        const refRes = await app.inject({ method: 'POST', url: `/api/channels/autoclaw-cn/accounts/${a1.id}/refresh-token`, payload: {} });
+        assert.equal(refRes.statusCode, 200);
+        const ovAfterRef = (await app.inject({ method: 'GET', url: '/api/global/overview' })).json();
+        const activeCd = ovAfterRef.activeCooldowns.find((c) => c.accountId === a1.id && c.model === 'zaicoding_glm-5.3');
+        assert.ok(activeCd && activeCd.remainingSec > 3600, 'per-model daily quota cooldown must survive token refresh');
+
+        // Meanwhile, glm-5.3-flash on a1 (higher priority=1) MUST still be 100% usable!
+        const flashChat = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            payload: { model: 'glm-5.3-flash', stream: false, messages: [{ role: 'user', content: 'flash' }] },
+        });
+        assert.equal(flashChat.statusCode, 200);
+        assert.equal(flashChat.json().choices[0].message.content, 'ok-from-ac-quota-empty', 'other models on same account remain unblocked');
+
+        // Per-model AccountLimiter rule: limit glm-5.3 on a2 to maxDailyRequests=1 -> next glm-5.3 is rate-limited (429), while glm-5.3-flash on a2 still works!
+        const limSave = await app.inject({
+            method: 'PUT',
+            url: '/api/settings/account-limiters',
+            payload: {
+                rules: [{
+                    name: 'GLM-5.3 日请求限额',
+                    enabled: true,
+                    scope: 'account',
+                    channelId: 'autoclaw-cn',
+                    accountId: a2.id,
+                    model: 'glm-5.3',
+                    maxDailyRequests: 1,
+                    action: 'auto-disable',
+                }],
+            },
+        });
+        assert.equal(limSave.statusCode, 200);
+        assert.equal(limSave.json().rules[0].model, 'glm-5.3');
+        assert.equal(limSave.json().rules[0].action, 'auto-skip', 'model-scoped limiter rule forces auto-skip instead of disabling whole account');
+
+        const blockedGlm = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            payload: { model: 'glm-5.3', stream: false, messages: [{ role: 'user', content: 'ping2' }] },
+        });
+        assert.equal(blockedGlm.statusCode, 429, 'glm-5.3 should be rate-limited once both accounts hit per-model daily quota');
+
+        // ZCode CLI login preserves official callback URL & Account re-login deduplicates by userId
+        const zcLogin = await app.inject({
+            method: 'POST',
+            url: '/api/channels/zcode-cn/login/start',
+            payload: { mode: 'poll', proxyMode: 'direct' },
+        });
+        assert.equal(zcLogin.statusCode, 200);
+        assert.match(zcLogin.json().authUrl, /%2Foauth%2Fcli%2Fcallback%2Fbigmodel/, 'ZCode login must preserve upstream cli callback URL');
+
+        const reloginRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/autoclaw-cn/login/start',
+            payload: { mode: 'token', proxyMode: 'direct', accessToken: `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ user_id: 'u-same-1' })).toString('base64url')}.sig` },
+        });
+        assert.equal(reloginRes.statusCode, 200);
+        assert.equal(reloginRes.json().account.id, a1.id, 're-logging in existing userId must update existing account instead of creating duplicate');
+    } finally {
+        await app.close();
+    }
+});
+
+test('Protocol passthrough, SSE parallel tool/usage parity, multipart image edits, cache billing, cooldowns & backup remap', async () => {
+    const { normalizeFlexibleProxyLine } = await import('../dist/db/repos/proxy-repo.js');
+    const { parseAnthropicSseStream, formatCanonicalToOpenAiSse, formatCanonicalToAnthropicSse, aggregateCanonicalStreamToJson } = await import('../dist/core/protocol/stream-translator.js');
+    const { CooldownRepo } = await import('../dist/db/repos/cooldown-repo.js');
+    // 1. Proxy password containing '@'
+    const parsedProxy = normalizeFlexibleProxyLine('user1:p@ss:word@101.200.54.208:1080', 'socks5h');
+    assert.equal(parsedProxy, 'socks5h://user1:p%40ss%3Aword@101.200.54.208:1080');
+
+    // 2. Stream translator: parallel tool calls + monotonic input_tokens + redacted_thinking + signature
+    async function* makeAnthSse() {
+        yield Buffer.from('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":40}}}\n\n');
+        yield Buffer.from('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"enc_blob"}}\n\n');
+        yield Buffer.from('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n');
+        yield Buffer.from('event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}\n\n');
+        yield Buffer.from('event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"step"}}\n\n');
+        yield Buffer.from('event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n');
+        yield Buffer.from('event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"fn_a","input":{}}}\n\n');
+        yield Buffer.from('event: content_block_stop\ndata: {"type":"content_block_stop","index":2}\n\n');
+        yield Buffer.from('event: content_block_start\ndata: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"t2","name":"fn_b","input":{}}}\n\n');
+        yield Buffer.from('event: content_block_delta\ndata: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\\"k\\":1}"}}\n\n');
+        yield Buffer.from('event: content_block_stop\ndata: {"type":"content_block_stop","index":3}\n\n');
+        yield Buffer.from('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":0,"output_tokens":25}}\n\n');
+    }
+    const anthAgg = await aggregateCanonicalStreamToJson('anthropic', parseAnthropicSseStream(makeAnthSse()), 'claude-sonnet');
+    assert.equal(anthAgg.usage.input, 160, 'monotonic message_delta(0) must not wipe canonical input');
+    assert.equal(anthAgg.payload.usage.input_tokens, 120, 'uncached input_tokens preserved across message_delta');
+    assert.ok(anthAgg.payload.content.some((b) => b.type === 'redacted_thinking' && b.data === 'enc_blob'), 'redacted_thinking preserved');
+    const thinkBlk = anthAgg.payload.content.find((b) => b.type === 'thinking');
+    assert.equal(thinkBlk.signature, '', 'thinking signature string must always be present');
+
+    let oaiSseText = '';
+    for await (const chunk of formatCanonicalToOpenAiSse(parseAnthropicSseStream(makeAnthSse()), 'gpt-test')) {
+        oaiSseText += chunk;
+    }
+    assert.match(oaiSseText, /"index":0,"id":"t1".*"arguments":""/, 'first empty-arg tool emits index 0 and arguments ""');
+    assert.match(oaiSseText, /"index":1,"id":"t2"/, 'second tool remapped to distinct index 1');
+
+    // 3. CooldownRepo recordSuccess(acquiredAt) guard & nested transaction savepoint (NodeSqliteAdapter & BetterSqliteAdapter)
+    const { createDatabase, NodeSqliteAdapter } = await import('../dist/db/index.js');
+    const sqliteRaw = new NodeSqliteAdapter(':memory:');
+    sqliteRaw.exec('CREATE TABLE _sp (v INTEGER)');
+    sqliteRaw.transaction(() => {
+        sqliteRaw.prepare('INSERT INTO _sp VALUES (1)').run();
+        sqliteRaw.transaction(() => {
+            sqliteRaw.prepare('INSERT INTO _sp VALUES (2)').run();
+        });
+        assert.throws(() => {
+            sqliteRaw.transaction(() => {
+                sqliteRaw.prepare('INSERT INTO _sp VALUES (99)').run();
+                throw new Error('inner rollback');
+            });
+        }, /inner rollback/);
+    });
+    assert.equal(sqliteRaw.prepare('SELECT SUM(v) as s FROM _sp').get().s, 3, 'NodeSqliteAdapter inner savepoint rollback preserves outer writes');
+    sqliteRaw.close();
+
+    const rawDb = createDatabase(':memory:');
+    rawDb.exec('CREATE TABLE IF NOT EXISTS _t (v INTEGER)');
+    rawDb.transaction(() => {
+        rawDb.prepare('INSERT INTO _t VALUES (1)').run();
+        rawDb.transaction(() => { rawDb.prepare('INSERT INTO _t VALUES (2)').run(); });
+    });
+    assert.equal(rawDb.prepare('SELECT COUNT(*) as c FROM _t').get().c, 2, 'nested savepoint transaction commits cleanly');
+    const cdRepo = new CooldownRepo(rawDb);
+    const tEarly = Date.now() - 5000;
+    cdRepo.recordFailure('acc-x', 'm-1', { cooldownMs: 60_000, reason: 'err' });
+    cdRepo.recordSuccess('acc-x', 'm-1', tEarly);
+    assert.equal(cdRepo.listActiveForAccount('acc-x').length, 1, 'earlier acquired request succeeding must not clear newer cooldown');
+    rawDb.close();
+
+    // 4. Full Fastify gateway E2E with local upstream mock
+    let callIdx = 0;
+    const capturedBodies = [];
+    const server = http.createServer(async (req, res) => {
+        const chunks = [];
+        for await (const ch of req) chunks.push(ch);
+        const raw = Buffer.concat(chunks).toString('utf8');
+        if (req.url === '/v1/models') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ data: [{ id: 'claude-sonnet' }, { id: 'gpt-codex' }] }));
+            return;
+        }
+        callIdx++;
+        let parsed = {};
+        try { parsed = JSON.parse(raw || '{}'); } catch {}
+        capturedBodies.push({ url: req.url, body: parsed });
+        if (req.url === '/v1/messages') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: `anth-${callIdx}` }], usage: { input_tokens: 10, output_tokens: 5 } }));
+            return;
+        }
+        if (req.url === '/v1/responses') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ id: 'resp_1', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'resp-ok' }] }], usage: { input_tokens: 12, output_tokens: 6 } }));
+            return;
+        }
+        if (req.url === '/v1/images/edits') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ created: Math.floor(Date.now() / 1000), data: [{ url: 'https://example.com/edited.png' }] }));
+            return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+            id: `chatcmpl-${callIdx}`,
+            choices: [{ index: 0, message: { role: 'assistant', content: `chat-${callIdx}-${parsed.reasoning_effort || 'default'}` }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 20, completion_tokens: 10, prompt_cache_hit_tokens: 8 },
+        }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    process.env.ALLOW_LOCAL_UPSTREAM = 'true';
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // Channel metadata & stats
+        const acMeta = (await app.inject({ method: 'GET', url: '/api/channels/autoclaw-cn' })).json();
+        assert.equal(acMeta.stats.supportsAutoRefresh, true);
+        const cuMeta = (await app.inject({ method: 'GET', url: '/api/channels/custom-api' })).json();
+        assert.equal(cuMeta.stats.supportsAutoRefresh, false);
+
+        // Create Anthropic-upstream custom-api + Responses-upstream custom-api + OpenAI-upstream custom-api
+        const anthAcc = (await app.inject({
+            method: 'POST', url: '/api/channels/custom-api/accounts',
+            payload: { name: 'anth-ep', enabled: true, credentials: { baseUrl: `http://127.0.0.1:${port}`, apiKey: 'k1', upstreamProtocol: 'anthropic-messages', supportedModels: 'claude-*,claude-sonnet', modelMapping: 'claude-*=claude-sonnet' } },
+        })).json().account;
+        const respAcc = (await app.inject({
+            method: 'POST', url: '/api/channels/custom-api/accounts',
+            payload: { name: 'resp-ep', enabled: true, credentials: { baseUrl: `http://127.0.0.1:${port}`, apiKey: 'k2', upstreamProtocol: 'openai-responses', supportedModels: 'gpt-codex' } },
+        })).json().account;
+        const oaiAcc = (await app.inject({
+            method: 'POST', url: '/api/channels/custom-api/accounts',
+            payload: { name: 'oai-ep', enabled: true, credentials: { baseUrl: `http://127.0.0.1:${port}`, apiKey: 'k3', upstreamProtocol: 'openai-chat', supportedModels: 'gpt-chat,gpt-img' } },
+        })).json().account;
+
+        // syncModels must exclude wildcard 'claude-*'
+        await app.inject({ method: 'POST', url: '/api/channels/custom-api/models/sync', payload: { accountId: anthAcc.id } });
+        const chModels = (await app.inject({ method: 'GET', url: '/api/channels/custom-api/models' })).json().models;
+        assert.ok(!chModels.some((m) => m.modelId === 'claude-*'), 'syncModels must skip wildcard mapping/supportedModels patterns');
+
+        // Enable cache + PromptSanitizer rule targeting 'all'
+        await app.inject({ method: 'PATCH', url: '/api/settings', payload: { responseCacheEnabled: true, responseCacheTtlSec: 120, stickyBusyWaitMs: 0 } });
+        await app.inject({ method: 'PUT', url: '/api/settings/prompt-sanitizer', payload: { rules: [{ name: 'mask-secret', enabled: true, pattern: 'SECRET_XYZ', replacement: 'SAFE_VAL', isRegex: false, roles: ['all'], channels: ['all'] }] } });
+
+        await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { unifiedModel: 'claude-sonnet', maxRetries: 2, enabled: true, targets: [{ channelId: 'custom-api', accountId: anthAcc.id, upstreamModel: 'claude-sonnet', priority: 1, enabled: true }] },
+        });
+        await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { unifiedModel: 'gpt-codex', enabled: true, targets: [{ channelId: 'custom-api', accountId: respAcc.id, upstreamModel: 'gpt-codex', priority: 1, enabled: true }] },
+        });
+        await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { unifiedModel: 'gpt-chat', enabled: true, targets: [{ channelId: 'custom-api', accountId: oaiAcc.id, upstreamModel: 'gpt-chat', priority: 1, enabled: true }] },
+        });
+        await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { unifiedModel: 'gpt-img', enabled: true, targets: [{ channelId: 'custom-api', accountId: oaiAcc.id, upstreamModel: 'gpt-img', priority: 1, enabled: true }] },
+        });
+
+        // Native Anthropic passthrough preserves cache_control & tool_result.is_error + sanitizes SECRET_XYZ
+        const anthRes = await app.inject({
+            method: 'POST', url: '/v1/messages',
+            payload: {
+                model: 'claude-sonnet', stream: false,
+                system: [{ type: 'text', text: 'sys SECRET_XYZ', cache_control: { type: 'ephemeral' } }],
+                messages: [
+                    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'read', input: { p: 'x' } }] },
+                    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', is_error: true, content: 'fail SECRET_XYZ' }] },
+                ],
+            },
+        });
+        assert.equal(anthRes.statusCode, 200);
+        const anthSent = capturedBodies.find((b) => b.url === '/v1/messages').body;
+        assert.deepEqual(anthSent.system[0].cache_control, { type: 'ephemeral' });
+        assert.equal(anthSent.system[0].text, 'sys SAFE_VAL');
+        assert.equal(anthSent.messages[1].content[0].is_error, true);
+        assert.equal(anthSent.messages[1].content[0].content, 'fail SAFE_VAL');
+
+        // Native Responses passthrough preserves custom tool + custom_tool_call
+        const respRes = await app.inject({
+            method: 'POST', url: '/v1/responses',
+            payload: {
+                model: 'gpt-codex', stream: false,
+                tools: [{ type: 'custom', name: 'apply_patch' }],
+                input: [{ type: 'custom_tool_call', call_id: 'c1', name: 'apply_patch', input: 'diff SECRET_XYZ' }],
+            },
+        });
+        assert.equal(respRes.statusCode, 200);
+        const respSent = capturedBodies.find((b) => b.url === '/v1/responses').body;
+        assert.equal(respSent.tools[0].type, 'custom');
+        assert.equal(respSent.input[0].type, 'custom_tool_call');
+        assert.equal(respSent.input[0].input, 'diff SAFE_VAL');
+
+        // Cache key includes reasoning suffix & HIT skips API key usage deduction
+        const keyCreated = (await app.inject({ method: 'POST', url: '/api/keys', payload: { name: 'cache-test', quotaPeriod: 'daily', maxTotalTokens: 1000 } })).json().key;
+        const c1 = await app.inject({ method: 'POST', url: '/v1/chat/completions', headers: { authorization: `Bearer ${keyCreated.keyValue}` }, payload: { model: 'gpt-chat:off', stream: false, messages: [{ role: 'user', content: 'hi' }] } });
+        assert.equal(c1.statusCode, 200);
+        assert.match(c1.json().choices[0].message.content, /-none$/);
+        const usedAfterMiss = (await app.inject({ method: 'GET', url: '/api/keys' })).json().keys.find((k) => k.id === keyCreated.id).totalTokens;
+        assert.equal(usedAfterMiss, 30);
+        const c1Hit = await app.inject({ method: 'POST', url: '/v1/chat/completions', headers: { authorization: `Bearer ${keyCreated.keyValue}` }, payload: { model: 'gpt-chat:off', stream: false, messages: [{ role: 'user', content: 'hi' }] } });
+        assert.equal(c1Hit.headers['x-cph-cache'], 'HIT');
+        const usedAfterHit = (await app.inject({ method: 'GET', url: '/api/keys' })).json().keys.find((k) => k.id === keyCreated.id).totalTokens;
+        assert.equal(usedAfterHit, 30, 'cache hit must not deduct API key token quota');
+        const c2 = await app.inject({ method: 'POST', url: '/v1/chat/completions', headers: { authorization: `Bearer ${keyCreated.keyValue}` }, payload: { model: 'gpt-chat:max', stream: false, messages: [{ role: 'user', content: 'hi' }] } });
+        assert.equal(c2.headers['x-cph-cache'], 'MISS');
+        assert.match(c2.json().choices[0].message.content, /-xhigh$/);
+
+        // Classifiers & ALLOW_LOCAL_PROXY
+        const { createZCodeCnChannel } = await import('../dist/channels/zcode-cn/index.js');
+        const { createQoderCnChannel } = await import('../dist/channels/qoder-cn/index.js');
+        const { buildAgentForProxyUrl } = await import('../dist/core/egress/proxy-agent-factory.js');
+        assert.equal(createZCodeCnChannel(null).classifyUpstreamError(400, { message: 'maximum context length exceeded' }), 'fatal');
+        assert.equal(createQoderCnChannel(null).classifyUpstreamError(400, { message: 'input token limit exceeded' }), 'fatal');
+        const prevAlp = process.env.ALLOW_LOCAL_PROXY;
+        process.env.ALLOW_LOCAL_PROXY = 'true';
+        try {
+            const ag = buildAgentForProxyUrl('http://127.0.0.1:7890');
+            assert.ok(ag, 'ALLOW_LOCAL_PROXY=true builds HTTP proxy agent cleanly');
+        } finally {
+            if (prevAlp !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAlp;
+            else delete process.env.ALLOW_LOCAL_PROXY;
+        }
+
+        // Multipart /v1/images/edits upload
+        const form = new FormData();
+        form.append('model', 'gpt-img');
+        form.append('prompt', 'add hat');
+        form.append('image', new Blob([Buffer.from('PNG_BYTES')], { type: 'image/png' }), 'test.png');
+        const tmpReq = new Request('http://localhost/v1/images/edits', { method: 'POST', body: form });
+        const rawBuf = Buffer.from(await tmpReq.arrayBuffer());
+        const imgEditRes = await app.inject({
+            method: 'POST', url: '/v1/images/edits',
+            headers: { 'content-type': tmpReq.headers.get('content-type') },
+            payload: rawBuf,
+        });
+        assert.equal(imgEditRes.statusCode, 200);
+        const imgSent = capturedBodies.find((b) => b.url === '/v1/images/edits').body;
+        assert.match(String(imgSent.image || ''), /^data:image\/png;base64,/);
+
+        // Clear cooldown with model: '*' clears account cooldown & lastError
+        await app.inject({ method: 'PATCH', url: `/api/channels/custom-api/accounts/${oaiAcc.id}`, payload: { lastError: 'old error', cooldownUntil: Date.now() + 60_000 } });
+        await app.inject({ method: 'POST', url: `/api/channels/custom-api/accounts/${oaiAcc.id}/clear-cooldown`, payload: { model: '*' } });
+        const accAfterClear = (await app.inject({ method: 'GET', url: '/api/channels/custom-api/accounts' })).json().accounts.find((a) => a.id === oaiAcc.id);
+        assert.equal(accAfterClear.cooldownUntil, null);
+        assert.equal(accAfterClear.lastError, null);
+        assert.ok(Array.isArray(accAfterClear.modelLimitStatuses));
+
+        // Backup export & re-import in fresh app instance verifies accountId remap & quotaPeriod & maxRetries
+        const exported = (await app.inject({ method: 'GET', url: '/api/backup/export-json' })).json();
+        const app2 = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+        try {
+            const imp = (await app2.inject({ method: 'POST', url: '/api/backup/import-json', payload: exported })).json();
+            assert.equal(imp.ok, true);
+            const routes2 = (await app2.inject({ method: 'GET', url: '/api/global-router/routes' })).json().routes;
+            const rClaude = routes2.find((r) => r.unifiedModel === 'claude-sonnet');
+            const ep2 = (await app2.inject({ method: 'GET', url: '/api/channels/custom-api/accounts' })).json().accounts.find((a) => a.name === 'anth-ep');
+            assert.equal(rClaude.maxRetries, 2);
+            assert.equal(rClaude.targets[0].accountId, ep2.id, 'import-json must remap globalRoutes accountId after channel account creation');
+            const keys2 = (await app2.inject({ method: 'GET', url: '/api/keys' })).json().keys;
+            assert.equal(keys2.find((k) => k.name === 'cache-test').quotaPeriod, 'daily');
+            const metrics2 = (await app2.inject({ method: 'GET', url: '/metrics' })).body;
+            assert.match(metrics2, /cph_channel_requests_total/);
+        } finally {
+            await app2.close();
+        }
+    } finally {
+        await app.close();
+        server.close();
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_UPSTREAM;
+    }
+});
+
+test('Deep Audit Round 2 Regressions: encoded /api auth bypass, /api/metrics token, refresh-quotas timer, SSRF IPv6, cooldown escalation, disabled keys, 64KB debug JSON, channel/protocol fixes', async () => {
+    const prevAdminPwd = process.env.ADMIN_PASSWORD;
+    const prevMetricsTok = process.env.METRICS_TOKEN;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    const prevVitest = process.env.VITEST;
+    process.env.ADMIN_PASSWORD = 'super-secret-audit-pass';
+    process.env.METRICS_TOKEN = 'prom-scrape-secret-123';
+    process.env.ALLOW_LOCAL_UPSTREAM = 'true';
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // 1. P0 Percent-encoded /api/* auth bypass & double-slash bypass MUST be blocked with 401
+        for (const bypassUrl of ['/%61pi/keys', '/%61%70%69/backup/export-json', '/a%70i/proxies', '//api/keys']) {
+            const r = await app.inject({ method: 'GET', url: bypassUrl });
+            assert.equal(r.statusCode, 401, `encoded/normalized admin path ${bypassUrl} must return 401`);
+        }
+
+        // 2. /api/metrics accepts METRICS_TOKEN Bearer even when ADMIN_PASSWORD is enabled, and rejects unauth proxied requests
+        const mUnauth = await app.inject({
+            method: 'GET',
+            url: '/api/metrics',
+            headers: { 'x-forwarded-for': '8.8.8.8' },
+        });
+        assert.equal(mUnauth.statusCode, 401);
+        const mAuth = await app.inject({
+            method: 'GET',
+            url: '/api/metrics',
+            headers: { authorization: 'Bearer prom-scrape-secret-123', 'x-forwarded-for': '8.8.8.8' },
+        });
+        assert.equal(mAuth.statusCode, 200);
+        assert.match(mAuth.body, /cph_channel_accounts_total/);
+
+        // Login as admin for authenticated admin endpoint assertions
+        const loginRes = await app.inject({
+            method: 'POST',
+            url: '/api/auth/login',
+            payload: { password: 'super-secret-audit-pass' },
+        });
+        assert.equal(loginRes.statusCode, 200);
+        const adminTok = loginRes.json().token;
+        const adminHdr = { authorization: `Bearer ${adminTok}` };
+
+        // 3. P0 POST /api/global/refresh-quotas MUST NOT crash with ReferenceError: timer is not defined when accounts exist
+        const accRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/raccoon/accounts',
+            headers: adminHdr,
+            payload: { name: 'rac-timer-check', proxyMode: 'direct', credentials: { accessToken: 'tok-dummy' } },
+        });
+        assert.equal(accRes.statusCode, 200);
+        const rqRes = await app.inject({
+            method: 'POST',
+            url: '/api/global/refresh-quotas',
+            headers: adminHdr,
+            payload: {},
+        });
+        assert.equal(rqRes.statusCode, 200, `refresh-quotas must return 200, got ${rqRes.statusCode}: ${rqRes.body}`);
+        assert.equal(rqRes.json().ok, true);
+
+        // 4. SSRF IPv6 NAT64 / 6to4 / Teredo / AWS IPv6 IMDS checks
+        const { isPrivateOrReservedIp, isMetadataHost } = await import('../dist/core/egress/ssrf-guard.js');
+        assert.equal(isPrivateOrReservedIp('64:ff9b::127.0.0.1'), true);
+        assert.equal(isPrivateOrReservedIp('64:ff9b:1::1'), true);
+        assert.equal(isPrivateOrReservedIp('2002:7f00:0001::1'), true);
+        assert.equal(isPrivateOrReservedIp('2001:0000:4136:e378::1'), true);
+        assert.equal(isPrivateOrReservedIp('100::1'), true);
+        assert.equal(isMetadataHost('fd00:ec2::254'), true);
+        assert.equal(isMetadataHost('64:ff9b::169.254.169.254'), true);
+        assert.equal(isMetadataHost('::169.254.169.254'), true);
+        assert.equal(isPrivateOrReservedIp('2606:4700:4700::1111'), false);
+
+        // 5. CooldownRepo: per-model long cooldown must NOT escalate onto wildcard '*' during wild half-open; clearAuthCooldowns preserves proxy cooldowns
+        const { createDatabase } = await import('../dist/db/index.js');
+        const { CooldownRepo } = await import('../dist/db/repos/cooldown-repo.js');
+        const cdDb = createDatabase(':memory:');
+        const cdRepo = new CooldownRepo(cdDb);
+        try {
+            cdRepo.recordFailure('acc-w', '*', { cooldownMs: 1000, reason: 'HTTP 500 transient' });
+            // Simulate wildcard half-open probe started
+            cdRepo.halfOpenInFlight.add('acc-w::*');
+            cdRepo.recordFailure('acc-w', 'zaicoding_glm-5.3', {
+                is429: true,
+                cooldownMs: 14 * 3600_000,
+                reason: '今日免费额度已用完',
+            });
+            const activeAfter = cdRepo.listActiveForAccount('acc-w');
+            const wildRec = activeAfter.find((r) => r.model === '*');
+            const modelRec = activeAfter.find((r) => r.model === 'zaicoding_glm-5.3');
+            assert.ok(modelRec && modelRec.cooldownUntil - Date.now() > 13 * 3600_000);
+            assert.ok(!wildRec || wildRec.cooldownUntil - Date.now() < 10 * 60_000, 'wildcard cooldown must not inherit 14h per-model quota cooldown');
+
+            // Proxy cooldown preserved by clearAuthCooldowns, cleared by clearProxyCooldowns
+            cdRepo.recordFailure('acc-p', '*', { cooldownMs: 600_000, reason: 'EGRESS_PROXY_UNREACHABLE 代理连接失败' });
+            cdRepo.clearAuthCooldowns('acc-p');
+            assert.equal(cdRepo.listActiveForAccount('acc-p').length, 1, 'clearAuthCooldowns must preserve proxy cooldown');
+            cdRepo.clearProxyCooldowns('acc-p');
+            assert.equal(cdRepo.listActiveForAccount('acc-p').length, 0, 'clearProxyCooldowns clears proxy cooldown');
+        } finally {
+            cdDb.close();
+        }
+
+        // 6. Disabled & expired API Keys rejected across /v1/models and /v1/messages/count_tokens even when requireApiKey=false
+        const prevPublicGw = process.env.ALLOW_PUBLIC_GATEWAY;
+        process.env.ALLOW_PUBLIC_GATEWAY = 'true';
+        try {
+            const kDisabled = (await app.inject({
+                method: 'POST', url: '/api/keys', headers: adminHdr,
+                payload: { name: 'disabled-k', enabled: false },
+            })).json().key;
+            const kExpired = (await app.inject({
+                method: 'POST', url: '/api/keys', headers: adminHdr,
+                payload: { name: 'expired-k', enabled: true, expiresAt: Date.now() - 60_000 },
+            })).json().key;
+            const rDis = await app.inject({ method: 'GET', url: '/v1/models', headers: { authorization: `Bearer ${kDisabled.keyValue}` } });
+            assert.equal(rDis.statusCode, 401, 'disabled API key must be rejected even in open mode');
+            const rExpModels = await app.inject({ method: 'GET', url: '/v1/models', headers: { authorization: `Bearer ${kExpired.keyValue}` } });
+            assert.equal(rExpModels.statusCode, 403, 'expired API key must be rejected on /v1/models');
+            const rExpCount = await app.inject({
+                method: 'POST', url: '/v1/messages/count_tokens',
+                headers: { 'x-api-key': kExpired.keyValue },
+                payload: { model: 'claude', messages: [{ role: 'user', content: 'hi' }] },
+            });
+            assert.equal(rExpCount.statusCode, 403, 'expired API key must be rejected on /v1/messages/count_tokens');
+        } finally {
+            if (prevPublicGw === undefined) delete process.env.ALLOW_PUBLIC_GATEWAY;
+            else process.env.ALLOW_PUBLIC_GATEWAY = prevPublicGw;
+        }
+
+        // 7. Channel classifiers, AutoClaw CN 401 refresh fallback, PromptSanitizer Anthropic thinking, custom-api Anthropic thinking, Trae code=200 & Responses usage
+        const { classifyWorkBuddyError } = await import('../dist/channels/workbuddy-shared/disguise.js');
+        assert.equal(classifyWorkBuddyError(403, { code: -117, message: 'waf blocked' }), 'content_blocked');
+        const { createZCodeCnChannel } = await import('../dist/channels/zcode-cn/index.js');
+        assert.equal(createZCodeCnChannel(null).classifyUpstreamError(200, { code: 3007, message: 'captcha' }), 'transient');
+        const { createRaccoonChannel } = await import('../dist/channels/raccoon/index.js');
+        assert.equal(createRaccoonChannel(null).classifyUpstreamError(502, { code: 100004, message: 'param model unsupport' }), 'fatal');
+        const { createModelScopeChannel } = await import('../dist/channels/modelscope-shared/core.js');
+        assert.equal(createModelScopeChannel(null, 'cn').classifyUpstreamError(400, { message: 'daily summary format invalid' }), 'fatal');
+        assert.equal(createModelScopeChannel(null, 'cn').classifyUpstreamError(429, { message: 'daily limit exceeded' }), 'quota_limited');
+
+        // AutoClaw CN refresh falls back to /userapi/v1/agent-refresh when /userapi/v1/refresh returns 401
+        const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
+        const seenRefreshPaths = [];
+        const acPod = createAutoClawChannel({
+            async requestJson(_acc, opts) {
+                seenRefreshPaths.push(new URL(opts.url).pathname);
+                if (opts.url.endsWith('/userapi/v1/refresh')) {
+                    return { status: 401, data: { code: 410000, message: 'unauthorized' } };
+                }
+                return { status: 200, data: { code: 0, data: { access_token: 'new-ac-tok', refresh_token: 'new-ac-rt' } } };
+            },
+        }, 'cn');
+        const acRefreshed = await acPod.refreshCredentials({
+            id: 'ac-1',
+            credentials: { accessToken: 'old-tok', refreshToken: 'old-rt' },
+        });
+        assert.deepEqual(seenRefreshPaths, ['/userapi/v1/refresh', '/userapi/v1/agent-refresh']);
+        assert.equal(acRefreshed?.credentials?.accessToken, 'new-ac-tok');
+
+        // PromptSanitizer omits invalidated Anthropic thinking block instead of stripping only signature
+        const { PromptSanitizer } = await import('../dist/core/disguise/prompt-sanitizer.js');
+        const psDb = createDatabase(':memory:');
+        try {
+            const ps = new PromptSanitizer(psDb);
+            ps.saveRules([{ name: 'scrub', enabled: true, pattern: 'SECRET_TOKEN', replacement: 'SAFE', isRegex: false }]);
+            const sanAnth = ps.sanitizeNativeBody({
+                model: 'claude-sonnet-4',
+                messages: [{
+                    role: 'assistant',
+                    content: [
+                        { type: 'thinking', thinking: 'internal SECRET_TOKEN', signature: 'sig-123' },
+                        { type: 'text', text: 'hello SECRET_TOKEN' },
+                    ],
+                }],
+            }, 'custom-api', 'anthropic');
+            assert.equal(sanAnth.body.messages[0].content.length, 1);
+            assert.equal(sanAnth.body.messages[0].content[0].type, 'text');
+            assert.equal(sanAnth.body.messages[0].content[0].text, 'hello SAFE');
+        } finally {
+            psDb.close();
+        }
+
+        // custom-api native Anthropic thinking override strips temperature/top_p and raises max_tokens > budget_tokens
+        const { createCustomApiChannel } = await import('../dist/channels/custom-api/index.js');
+        const capiPod = createCustomApiChannel({ async requestJson() { throw new Error('unused'); }, async requestStream() { throw new Error('unused'); } });
+        const anthPrep = capiPod.prepareChatRequest(
+            { id: 'capi-anth', credentials: { baseUrl: 'https://api.anthropic.com', apiKey: 'sk-ant-1', upstreamProtocol: 'anthropic-messages' } },
+            {
+                model: 'claude-sonnet-4:high',
+                upstreamModel: 'claude-sonnet-4',
+                rawProtocol: 'anthropic',
+                applyReasoningOverrideToRaw: true,
+                rawBody: { model: 'claude-sonnet-4', max_tokens: 1024, temperature: 0.7, top_p: 0.9, messages: [{ role: 'user', content: 'hi' }] },
+                body: { reasoning_effort: 'high', messages: [{ role: 'user', content: 'hi' }] },
+                stream: false,
+            }
+        );
+        assert.equal(anthPrep.body.thinking?.type, 'enabled');
+        assert.equal(anthPrep.body.temperature, undefined);
+        assert.equal(anthPrep.body.top_p, undefined);
+        assert.ok(anthPrep.body.max_tokens > anthPrep.body.thinking.budget_tokens);
+
+        // Stream translator: parseTraeSseStream code=200 ok; parseOpenAiSseStream detects {"message":"parse response failed"}; Responses usage no double-count
+        const { parseTraeSseStream, parseOpenAiSseStream, parseOpenAiResponsesSseStream } = await import('../dist/core/protocol/stream-translator.js');
+        const traeEvs = [];
+        for await (const ev of parseTraeSseStream(['data: {"code":200,"response":"ok-trae","usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n'])) {
+            traeEvs.push(ev);
+        }
+        assert.equal(traeEvs.some((e) => e.type === 'error'), false);
+        assert.equal(traeEvs.find((e) => e.type === 'text')?.text, 'ok-trae');
+        assert.equal(traeEvs.find((e) => e.type === 'usage')?.input, 10);
+
+        const oaiErrEvs = [];
+        for await (const ev of parseOpenAiSseStream(['{"message":"parse response failed"}'])) {
+            oaiErrEvs.push(ev);
+        }
+        assert.equal(oaiErrEvs[0]?.type, 'error');
+        assert.match(oaiErrEvs[0]?.message || '', /parse response failed/);
+
+        const respUsageEvs = [];
+        for await (const ev of parseOpenAiResponsesSseStream([
+            'data: {"type":"response.completed","response":{"usage":{"input_tokens":100,"cached_tokens":40,"output_tokens":20}}}\n\n',
+        ])) {
+            respUsageEvs.push(ev);
+        }
+        assert.equal(respUsageEvs.find((e) => e.type === 'usage')?.input, 100, 'Responses usage must not double-count cached_tokens');
+        assert.equal(respUsageEvs.find((e) => e.type === 'usage')?.cached, 40);
+
+        // 8. Oversized (>70KB) inbound request writes valid parseable JSON into debug_req_json
+        const mockServer = http.createServer((req, res) => {
+            req.on('data', () => {});
+            req.on('end', () => {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ id: 'c1', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+            });
+        });
+        await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+        const mockPort = mockServer.address().port;
+        try {
+            const epRes = await app.inject({
+                method: 'POST',
+                url: '/api/channels/custom-api/accounts',
+                headers: adminHdr,
+                payload: {
+                    name: 'big-body-ep',
+                    proxyMode: 'direct',
+                    credentials: { baseUrl: `http://127.0.0.1:${mockPort}/v1`, apiKey: 'sk-big-1', upstreamProtocol: 'openai-chat', supportedModels: 'big-model' },
+                },
+            });
+            assert.equal(epRes.statusCode, 200);
+            const kBig = (await app.inject({ method: 'POST', url: '/api/keys', headers: adminHdr, payload: { name: 'big-k', enabled: true } })).json().key;
+            const bigRes = await app.inject({
+                method: 'POST',
+                url: '/custom-api/v1/chat/completions',
+                headers: { authorization: `Bearer ${kBig.keyValue}` },
+                payload: { model: 'big-model', stream: false, messages: [{ role: 'user', content: 'A'.repeat(85_000) }] },
+            });
+            assert.equal(bigRes.statusCode, 200);
+            const ovBig = (await app.inject({ method: 'GET', url: '/api/global/overview?limit=5', headers: adminHdr })).json();
+            const row = ovBig.recentLogs.find((r) => r.model === 'big-model');
+            assert.ok(row, 'expected log row for big-model');
+            const detail = (await app.inject({ method: 'GET', url: `/api/logs/${row.id}`, headers: adminHdr })).json().log;
+            assert.ok(detail.debug_req_json, 'debug_req_json should be populated');
+            const parsedDebugReq = JSON.parse(detail.debug_req_json);
+            assert.equal(parsedDebugReq.inbound.body.model, 'big-model');
+        } finally {
+            mockServer.close();
+        }
+    } finally {
+        await app.close();
+        if (prevAdminPwd === undefined) delete process.env.ADMIN_PASSWORD; else process.env.ADMIN_PASSWORD = prevAdminPwd;
+        if (prevMetricsTok === undefined) delete process.env.METRICS_TOKEN; else process.env.METRICS_TOKEN = prevMetricsTok;
+        if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
+        if (prevVitest === undefined) delete process.env.VITEST; else process.env.VITEST = prevVitest;
+    }
+});
+
+test('Huawei MaDao (codearts) pod: golden SDK-HMAC-SHA256 vectors, DPoP ES256/PKCE, STS refresh, credits, checkin & E2E gateway', async () => {
+    const {
+        signHuaweiRequest,
+        generateCodeArtsPkcePair,
+        generateCodeArtsDpopKeyPair,
+        signCodeArtsDpopProof,
+        computeJwkThumbprint,
+    } = await import('../dist/channels/codearts/signer.js');
+    const {
+        createCodeArtsChannel,
+        parseCodeArtsSessionInput,
+        classifyCodeArtsUpstreamError,
+        getCodeArtsCooldownMs,
+    } = await import('../dist/channels/codearts/index.js');
+    const { shouldProactivelyRefreshAccount } = await import('../dist/core/scheduler/channel-scheduler.js');
+    const { classifyLegacyAccountChannel } = await import('../dist/core/importer/legacy-importer.js');
+
+    // 1. Golden SDK-HMAC-SHA256 vectors matching @huaweicloud/huaweicloud-sdk-core JS signer
+    const vec1 = signHuaweiRequest({
+        ak: 'HSTAAAAAAAAAAAAAAAAAAA',
+        sk: 'sk-secret-0123456789abcdef',
+        securityToken: 'sts-token-abc123',
+        method: 'POST',
+        url: 'https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions',
+        body: '{"model":"glm-5.3-flash","stream":false}',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-Sdk-Date': '20260101T000000Z',
+            maas_type: 'benefit',
+            'model-id': 'glm-5.3-flash',
+            'X-Ot-Function': '  agent-general  ',
+        },
+    });
+    assert.equal(
+        vec1.authorization,
+        'SDK-HMAC-SHA256 Access=HSTAAAAAAAAAAAAAAAAAAA, SignedHeaders=content-type;host;maas_type;model-id;x-ot-function;x-sdk-date;x-security-token, Signature=d74d70f38c5d7e69b73c728740a2c7397a4191737d93f207d1a6f5fce49e99c4'
+    );
+
+    const vec2 = signHuaweiRequest({
+        ak: 'AKID',
+        sk: 'SECRET',
+        method: 'GET',
+        url: 'https://opengw.developer.huaweicloud.com/api/v1/user/tokens/balance?b=2&a=1&a=0',
+        body: '{"ignored":true}',
+        headers: { 'X-Sdk-Date': '20260203T040506Z' },
+    });
+    assert.equal(
+        vec2.authorization,
+        'SDK-HMAC-SHA256 Access=AKID, SignedHeaders=host;x-sdk-date, Signature=0acd5e903f49fd4e91d71aee6188d446d6f76863c5d8f13a4d428c0af017af45'
+    );
+    assert.equal('x-security-token' in vec2.headers, false);
+
+    const vec3 = signHuaweiRequest({
+        ak: 'AKID',
+        sk: 'SECRET',
+        securityToken: 'TOK',
+        method: 'POST',
+        url: 'https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/models/模型 名称/a$b+c?q=a b&z=~-._',
+        body: '{}',
+        headers: {
+            'X-Sdk-Date': '20260304T050607Z',
+            'x-ot-session-id': 'ses_deadbeefdeadbeef',
+        },
+    });
+    assert.equal(
+        vec3.authorization,
+        'SDK-HMAC-SHA256 Access=AKID, SignedHeaders=host;x-ot-session-id;x-sdk-date;x-security-token, Signature=177aeae3dc48dc4b2dec46b1754ee2e1ea3af8d3f76044c33fe74f74df5f7224'
+    );
+
+    const vec4 = signHuaweiRequest({
+        ak: 'AKID',
+        sk: 'SECRET',
+        method: 'PUT',
+        url: 'https://snap-access.cn-north-4.myhuaweicloud.com/v1/ops/claim',
+        body: '',
+        headers: { 'X-Sdk-Date': '20260405T060708Z' },
+    });
+    assert.equal(
+        vec4.authorization,
+        'SDK-HMAC-SHA256 Access=AKID, SignedHeaders=host;x-sdk-date, Signature=1ee2960c0fad87a352395c32d2e4cb4f1fc2755cd92d09822dea0994700f3f79'
+    );
+
+    // 2. PKCE S256 + DPoP ES256 proof cryptographic verification
+    const pkce = generateCodeArtsPkcePair();
+    assert.equal(pkce.codeVerifier.length, 64);
+    assert.equal(pkce.codeChallengeMethod, 'SHA-256');
+    const dpop = generateCodeArtsDpopKeyPair();
+    const proof = signCodeArtsDpopProof(dpop.privateKeyJwk, null, 'POST', 'https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens');
+    const parts = proof.split('.');
+    assert.equal(parts.length, 3);
+    const hdr = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    const pay = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    assert.equal(hdr.alg, 'ES256');
+    assert.equal(hdr.typ, 'dpop+jwt');
+    assert.equal(hdr.jwk.d, undefined, 'DPoP public JWK must never expose private d');
+    assert.equal(pay.htm, 'POST');
+    const nodeCrypto = (await import('node:crypto')).default;
+    const pubKey = nodeCrypto.createPublicKey({ key: hdr.jwk, format: 'jwk' });
+    const sigOk = nodeCrypto.verify(
+        'sha256',
+        Buffer.from(`${parts[0]}.${parts[1]}`),
+        { key: pubKey, dsaEncoding: 'ieee-p1363' },
+        Buffer.from(parts[2], 'base64url')
+    );
+    assert.equal(sigOk, true);
+    assert.equal(computeJwkThumbprint(hdr.jwk), computeJwkThumbprint(dpop.publicKeyJwk));
+
+    // 3. Session JSON parsing + proactive refresh + error classifier + legacy importer
+    const sampleSessionJson = JSON.stringify({
+        account: { id: 'hw-u-1', label: 'hw-dev@example.com' },
+        domainId: 'dom-abc-123',
+        accessKey: 'HSTA_OLD_AK',
+        secretKey: 'OLD_SK_SECRET_VALUE',
+        securitytoken: 'OLD_STS_TOKEN_VALUE',
+        refresh_token: 'rt_huawei_001',
+        expires_at: new Date(Date.now() + 10 * 60_000).toISOString(),
+        loginContext: {
+            pkcePair: { codeVerifier: pkce.codeVerifier },
+            dpopKeyPair: { privateKeyJwk: dpop.privateKeyJwk },
+        },
+    });
+    const parsedSess = parseCodeArtsSessionInput({ sessionJson: sampleSessionJson });
+    assert.equal(parsedSess.credentials.credentialKind, 'sts');
+    assert.equal(parsedSess.credentials.accessKey, 'HSTA_OLD_AK');
+    assert.equal(parsedSess.credentials.secretKey, 'OLD_SK_SECRET_VALUE');
+    assert.equal(parsedSess.credentials.securityToken, 'OLD_STS_TOKEN_VALUE');
+    assert.equal(parsedSess.credentials.refreshToken, 'rt_huawei_001');
+    assert.equal(parsedSess.credentials.codeVerifier, pkce.codeVerifier);
+    assert.ok(parsedSess.credentials.dpopPrivateKeyJwk);
+
+    assert.equal(shouldProactivelyRefreshAccount('codearts', { credentials: parsedSess.credentials }), true);
+    assert.equal(shouldProactivelyRefreshAccount('codearts', { credentials: { ...parsedSess.credentials, expiresAt: Date.now() + 90 * 60_000 } }), false);
+    assert.equal(shouldProactivelyRefreshAccount('codearts', { credentials: { credentialKind: 'aksk', accessKey: 'PERM_AK', secretKey: 'PERM_SK' } }), false);
+
+    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'APIG.0301', error_msg: 'Incorrect IAM authentication information' }), 'token_expired');
+    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'STS5.1806', error_msg: 'refresh_token has been used' }), 'token_expired');
+    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'TM.00001041', error_msg: 'concurrent session limit' }), 'quota_limited');
+    assert.equal(getCodeArtsCooldownMs(400, { error_code: 'TM.00001041' }, {}), 15_000);
+    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'InferHub.001001005.400', error_msg: 'temperature out of range' }), 'fatal');
+    assert.equal(classifyCodeArtsUpstreamError(200, { error_code: '4005', error_msg: 'unsupported model' }), 'fatal');
+    assert.equal(classifyLegacyAccountChannel({ provider: 'madao', accessKey: 'AK1', secretKey: 'SK1' }), 'codearts');
+    assert.equal(classifyLegacyAccountChannel({ endpoint: 'https://snap-access.cn-north-4.myhuaweicloud.com' }), 'codearts');
+
+    // 4. Unit tests on pod: prepareChatRequest, refreshCredentials, syncModels, get_balance, daily_checkin
+    const capturedReqs = [];
+    const mockTransport = {
+        async requestJson(_acc, req) {
+            capturedReqs.push(req);
+            if (req.url.includes('/v1/oauth2/tokens')) {
+                assert.ok(req.headers.DPoP, 'refresh must send DPoP proof');
+                assert.match(String(req.body), /grant_type=refresh_token/);
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        credentials: {
+                            access_key_id: 'HSTA_NEW_AK',
+                            secret_access_key: 'NEW_SK_SECRET',
+                            security_token: 'NEW_STS_TOKEN',
+                            expiration: new Date(Date.now() + 2 * 3600_000).toISOString(),
+                        },
+                        refresh_token: 'rt_huawei_002',
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/v1/model/builtin')) {
+                assert.equal(req.headers['agent-type'], 'PromptCenter');
+                assert.match(req.headers.Authorization || '', /^SDK-HMAC-SHA256 Access=/);
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        count: 2,
+                        builtinModels: [
+                            { model_id: 'glm-5.3', model_name: 'GLM-5.3', enable: true, credit: [{ ratio_display: '0.79x' }] },
+                            { model_id: 'deepseek-v4.1-flash', model_name: 'DeepSeek-V4.1-Flash', enable: true, credit: [{ ratio_display: '0.18x' }] },
+                            { model_id: 'disabled-model', model_name: 'Disabled', enable: false },
+                        ],
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/snap-manager/v1/statistics/plugin')) {
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        package: { status: 'normal', package_name_cn: '华为码道免费版', is_credit_package: true },
+                        end_date: '2026-12-31T23:59:59Z',
+                        metrics: [
+                            { name: 'usageTotalPackageCredit', package_credit_amount: 5000, package_credit_used: 1200, package_credit_remain: 3800, package_credit_expiring_amount: 500 },
+                            { name: 'usageBasicPackageCredit', package_credit_amount: 4000, package_credit_used: 1200, package_credit_remain: 2800 },
+                            { name: 'usageBonusPackageCredit', package_credit_amount: 1000, package_credit_used: 0, package_credit_remain: 1000 },
+                        ],
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/v1/ops/delivery')) {
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        code: 0,
+                        data: {
+                            items: [
+                                { campaignId: 1, title: '每日签到领1000积分', type: 'USER_LOGIN', benefitAmount: 1000, benefitUnit: '积分', status: 'ELIGIBLE', claimable: true, extra: { triggerMode: 'MANUAL_CLAIM' } },
+                                { campaignId: 2, title: '学生认证领4000积分', type: 'STUDENT_CERTIFIED', benefitAmount: 4000, status: 'ENTRY', claimable: true },
+                                { campaignId: 3, title: '推荐码上有礼', type: 'INVITE_USER', benefitAmount: 2000, status: 'ENTRY', claimable: true },
+                            ],
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/v1/ops/claim')) {
+                const payload = JSON.parse(String(req.body));
+                assert.equal(payload.campaignId, 1, 'must only auto-claim USER_LOGIN, never STUDENT_CERTIFIED or INVITE_USER');
+                assert.ok(payload.idempotentKey);
+                assert.equal(payload.channel, 'IDE');
+                return { status: 200, headers: {}, data: { code: 0, message: 'success' }, rawText: '{}' };
+            }
+            throw new Error(`unexpected mock url: ${req.url}`);
+        },
+        async requestStream() { throw new Error('unused'); },
+    };
+    const pod = createCodeArtsChannel(mockTransport);
+    const fakeAcc = { id: 'ca-unit-1', name: 'hw-dev', credentials: parsedSess.credentials };
+    const prepA = pod.prepareChatRequest(fakeAcc, { model: 'codearts/glm-5.3', upstreamModel: 'glm-5.3', body: { messages: [{ role: 'user', content: 'hi' }] }, stream: false });
+    const prepB = pod.prepareChatRequest(fakeAcc, { model: 'glm-5.3', upstreamModel: 'glm-5.3', body: { messages: [{ role: 'user', content: 'hi2' }] }, stream: true });
+    assert.equal(prepA.forceUpstreamStream, true);
+    assert.equal(prepA.body.stream, true);
+    assert.equal(prepA.headers['model-id'], 'glm-5.3');
+    assert.equal(prepA.headers['model-name'], 'glm-5.3');
+    assert.equal(prepA.headers.maas_type, undefined, 'deprecated maas_type header must not be sent');
+    assert.equal(prepA.headers['x-ot-session-id'], prepB.headers['x-ot-session-id'], 'must reuse stable session ID per credential');
+    assert.match(prepA.headers.Authorization || '', /^SDK-HMAC-SHA256 Access=HSTA_OLD_AK,/);
+
+    const synced = await pod.syncModels(fakeAcc);
+    assert.equal(synced.length, 2);
+    assert.equal(synced[0].modelId, 'glm-5.3');
+    assert.equal(synced[0].capabilities.creditRatio, '0.79x');
+
+    const bal = await pod.executeActivity('get_balance', fakeAcc);
+    assert.equal(bal.success, true);
+    assert.equal(bal.quotaUpdate.remainCredits, 3800);
+    assert.equal(bal.quotaUpdate.total, 5000);
+    assert.equal(bal.quotaUpdate.planName, '华为码道免费版');
+    assert.equal(bal.quotaUpdate.packages.length, 2);
+
+    const chk = await pod.executeActivity('daily_checkin', fakeAcc);
+    assert.equal(chk.success, true);
+    assert.match(chk.rewardSummary, /\+1000/);
+
+    const ref = await pod.refreshCredentials(fakeAcc);
+    assert.equal(ref.credentials.accessKey, 'HSTA_NEW_AK');
+    assert.equal(ref.credentials.refreshToken, 'rt_huawei_002');
+
+    // 5. Full E2E gateway test: wire SDK-HMAC-SHA256 verification + stream-only aggregation + HTTP 200 error_code handling + OAuth start/cancel + secret redaction
+    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    const prevVitest = process.env.VITEST;
+    process.env.ALLOW_LOCAL_UPSTREAM = '1';
+    process.env.VITEST = '1';
+    let lastWireCheck = null;
+    let returnBizError = false;
+    const mockSnap = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+            const rawBody = Buffer.concat(chunks).toString('utf8');
+            const parsedBody = JSON.parse(rawBody || '{}');
+            const urlFull = `http://${req.headers.host}${req.url}`;
+            // Recompute expected signature from wire headers listed in SignedHeaders
+            const authHeader = String(req.headers.authorization || '');
+            const shMatch = authHeader.match(/SignedHeaders=([^,]+)/);
+            const hdrsForCheck = {};
+            for (const hName of (shMatch ? shMatch[1].split(';') : [])) {
+                if (hName === 'host') continue;
+                if (req.headers[hName] !== undefined) hdrsForCheck[hName] = String(req.headers[hName]);
+            }
+            const recomputed = signHuaweiRequest({
+                ak: 'HSTA_E2E_AK',
+                sk: 'E2E_SK_SECRET_999',
+                securityToken: 'E2E_STS_TOKEN_888',
+                method: req.method,
+                url: urlFull,
+                body: rawBody,
+                headers: hdrsForCheck,
+                dateStamp: String(req.headers['x-sdk-date'] || ''),
+            });
+            lastWireCheck = {
+                authMatch: authHeader === recomputed.authorization,
+                modelMatch: req.headers['model-id'] === parsedBody.model,
+                streamFlag: parsedBody.stream,
+            };
+            if (returnBizError) {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error_code: 'InferHub.001001005.400', error_msg: 'temperature should be between 0 and 2' }));
+                return;
+            }
+            res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+            res.write(`data: ${JSON.stringify({ id: 'chatcmpl-ca1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'Hello from MaDao!' }, finish_reason: null }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ id: 'chatcmpl-ca1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 } })}\n\n`);
+            res.write('data: [DONE]\n\n');
+            res.end();
+        });
+    });
+    await new Promise((r) => mockSnap.listen(0, '127.0.0.1', r));
+    const snapPort = mockSnap.address().port;
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // Add account via sessionJson & verify strict redaction in toPublicAccount
+        const e2eSessionJson = JSON.stringify({
+            account: { id: 'hw-e2e-1', label: 'madao-e2e' },
+            domainId: 'dom-e2e',
+            accessKey: 'HSTA_E2E_AK',
+            secretKey: 'E2E_SK_SECRET_999',
+            securitytoken: 'E2E_STS_TOKEN_888',
+            refresh_token: 'rt_e2e_secret',
+            endpoint: `http://127.0.0.1:${snapPort}`,
+            loginContext: {
+                pkcePair: { codeVerifier: pkce.codeVerifier },
+                dpopKeyPair: { privateKeyJwk: dpop.privateKeyJwk },
+            },
+        });
+        const addRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/codearts/accounts',
+            payload: { name: 'madao-e2e', proxyMode: 'direct', credentials: { sessionJson: e2eSessionJson } },
+        });
+        assert.equal(addRes.statusCode, 200);
+        const pubAcc = addRes.json().account;
+        assert.ok(pubAcc.credentialsSummary.secretKey && !pubAcc.credentialsSummary.secretKey.includes('E2E_SK_SECRET_999'));
+        assert.ok(pubAcc.credentialsSummary.dpopPrivateKeyJwk && !pubAcc.credentialsSummary.dpopPrivateKeyJwk.includes(dpop.privateKeyJwk.d));
+        assert.ok(pubAcc.credentialsSummary.codeVerifier && !pubAcc.credentialsSummary.codeVerifier.includes(pkce.codeVerifier));
+
+        const keyVal = (await app.inject({ method: 'POST', url: '/api/keys', payload: { name: 'ca-k', enabled: true } })).json().key.keyValue;
+        // Non-streaming client request -> forced upstream SSE + wire HMAC check + clean JSON aggregation
+        const chatRes = await app.inject({
+            method: 'POST',
+            url: '/codearts/v1/chat/completions',
+            headers: { authorization: `Bearer ${keyVal}` },
+            payload: { model: 'glm-5.3', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(chatRes.statusCode, 200);
+        assert.equal(chatRes.json().choices[0].message.content, 'Hello from MaDao!');
+        assert.equal(lastWireCheck.authMatch, true, 'wire SDK-HMAC-SHA256 signature must match exact serialized body');
+        assert.equal(lastWireCheck.modelMatch, true, 'model-id header must equal body.model');
+        assert.equal(lastWireCheck.streamFlag, true, 'must force stream:true upstream for glm-5.3');
+
+        // HTTP 200 Huawei business error_code -> First-Chunk Gate translates to 400 (never 200!)
+        returnBizError = true;
+        const errRes = await app.inject({
+            method: 'POST',
+            url: '/codearts/v1/chat/completions',
+            headers: { authorization: `Bearer ${keyVal}` },
+            payload: { model: 'glm-5.3', stream: false, temperature: 99, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(errRes.statusCode, 400);
+
+        // OAuth login start + cancel lifecycle (closes loopback server cleanly)
+        const loginStart = await app.inject({
+            method: 'POST',
+            url: '/api/channels/codearts/login/start',
+            payload: { mode: 'paste_callback', proxyMode: 'direct', useCloudBrowser: false },
+        });
+        assert.equal(loginStart.statusCode, 200);
+        const lJson = loginStart.json();
+        assert.equal(lJson.status, 'pending');
+        assert.match(lJson.authUrl, /^https:\/\/codearts\.huaweicloud\.com\/portal\/authorize\?/);
+        assert.match(lJson.authUrl, /client_id=codearts-agent/);
+        assert.match(lJson.authUrl, /code_challenge_method=SHA-256/);
+        const cancelRes = await app.inject({
+            method: 'POST',
+            url: `/api/channels/codearts/login/cancel/${lJson.loginId}`,
+            payload: {},
+        });
+        assert.equal(cancelRes.statusCode, 200);
+
+        // 6. Per-account & per-channel renewal annotations across all 14 channels
+        const { evaluateAccountRenewal } = await import('../dist/db/repos/account-repo.js');
+        assert.equal(evaluateAccountRenewal({ channelId: 'workbuddy-cn', credentials: { accessToken: 'a', refreshToken: 'r' } }).renewable, true);
+        assert.equal(evaluateAccountRenewal({ channelId: 'workbuddy-cn', credentials: { accessToken: 'a' } }).status, 'missing_material');
+        assert.equal(evaluateAccountRenewal({ channelId: 'qoder-cn', credentials: { accessToken: 'pt-123' } }).renewable, true);
+        assert.equal(evaluateAccountRenewal({ channelId: 'qoder-intl', credentials: { accessToken: 'plain-tok' } }).status, 'missing_material');
+        assert.equal(evaluateAccountRenewal({ channelId: 'codearts', credentials: parsedSess.credentials }).renewable, true);
+        assert.equal(evaluateAccountRenewal({ channelId: 'codearts', credentials: { credentialKind: 'aksk', accessKey: 'AK', secretKey: 'SK' } }).status, 'permanent');
+        assert.equal(evaluateAccountRenewal({ channelId: 'codearts', credentials: { credentialKind: 'sts', accessKey: 'AK', secretKey: 'SK', securityToken: 'ST' } }).status, 'missing_material');
+        assert.equal(evaluateAccountRenewal({ channelId: 'zcode-cn', credentials: { apiKey: 'k.s' } }).status, 'permanent');
+        assert.equal(evaluateAccountRenewal({ channelId: 'zcode-cn', credentials: { jwt: 'a.b.c' } }).status, 'manual');
+        assert.equal(evaluateAccountRenewal({ channelId: 'modelscope-cn', credentials: { accessToken: 'ms-123' } }).status, 'permanent');
+        assert.equal(evaluateAccountRenewal({ channelId: 'modelscope-cn', credentials: { accessToken: 'cookie-val' } }).status, 'manual');
+        assert.equal(evaluateAccountRenewal({ channelId: 'custom-api', credentials: { apiKey: 'sk-1' } }).status, 'permanent');
+
+        // Verify live API payloads carry `renewal` on accounts and `renewableAccountCount` on channels
+        assert.equal(pubAcc.renewal?.renewable, true);
+        assert.equal(pubAcc.renewal?.badge, '可续期·DPoP');
+        const chsRes = await app.inject({ method: 'GET', url: '/api/channels' });
+        const caCh = chsRes.json().channels.find((c) => c.meta.id === 'codearts');
+        assert.equal(caCh.stats.supportsAutoRefresh, true);
+        assert.equal(caCh.stats.renewableAccountCount, 1);
+        const ovRes = await app.inject({ method: 'GET', url: '/api/global/overview' });
+        const ovData = ovRes.json();
+        const ovCaCh = ovData.channels.find((c) => c.channelId === 'codearts');
+        assert.equal(ovCaCh.renewableAccountCount, 1);
+        const ovCaAcc = ovData.byAccount.find((a) => a.accountId === pubAcc.id);
+        assert.equal(ovCaAcc?.renewal?.renewable, true);
+    } finally {
+        await app.close();
+        mockSnap.close();
+        if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
+        if (prevVitest === undefined) delete process.env.VITEST; else process.env.VITEST = prevVitest;
+    }
+});
+
+test('SPA bundle integrity: no strict-mode broken const chains in GlobalRouterView/AccountsTab & synced cache-busters', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const htmlPath = path.resolve(SCRIPT_DIR, '../dist/web/index.html');
+    const mainJsPath = path.resolve(SCRIPT_DIR, '../dist/web/assets/index-BFEKiyvp.js');
+    const proJsPath = path.resolve(SCRIPT_DIR, '../dist/web/assets/cph-pro-views.js');
+
+    // Syntax check both ES module bundles
+    execFileSync(process.execPath, ['--check', mainJsPath]);
+    execFileSync(process.execPath, ['--check', proJsPath]);
+
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    const mainJs = fs.readFileSync(mainJsPath, 'utf8');
+
+    // Must not have broken `Ms(...),<ident>=lt|Kt(` strict-mode ReferenceError splices
+    assert.equal(/Ms\(\([^)]*\)=>\{[^}]*\}\)\s*,\s*[A-Za-z_$][\w$]*\s*=/.test(mainJs), false,
+        'Found broken Ms(...),ident= strict-mode undeclared variable assignment');
+    assert.ok(mainJs.includes('Ms(()=>{_grTick&&clearInterval(_grTick)});const grPoolsOpen=lt(!1)'),
+        'GlobalRouterView must declare grPoolsOpen with const after Ms(...)');
+    assert.ok(mainJs.includes('Ms(()=>{_tickInt&&clearInterval(_tickInt)});const c=Kt('),
+        'AccountsTab must declare c with const after Ms(...)');
+    assert.equal(mainJs.includes('i.value.length||13'), false, 'Stale 13-channel fallback remains in Settings');
+
+    // Cache-buster tags must stay in sync across index.html and cph-pro-views.js import
+    const htmlJsVer = html.match(/index-BFEKiyvp\.js\?v=([a-z0-9]+)/i)?.[1];
+    const htmlCssVer = html.match(/index-Ceh0eB5Q\.css\?v=([a-z0-9]+)/i)?.[1];
+    const proJsVer = mainJs.match(/cph-pro-views\.js\?v=([a-z0-9]+)/i)?.[1];
+    assert.ok(htmlJsVer && htmlCssVer && proJsVer, 'Cache-buster versions must be present');
+    assert.equal(htmlJsVer, htmlCssVer, 'index.html JS and CSS cache-busters must match');
+    assert.equal(htmlJsVer, proJsVer, 'index.html and cph-pro-views.js cache-busters must match');
+    assert.ok(mainJs.includes('概览与助手') && mainJs.includes('通道与路由') && mainJs.includes('运维与系统'), 'Sidebar must have 3-section IA grouping');
+    assert.equal(mainJs.includes('nav-subtabs'), false, 'Sidebar must stay compact without redundant subtabs');
+});
+
+
+
+
+test('Cloud browser pacing/dedup, SSE reconnect hygiene & Trae loopback/callback flow', async () => {
+    const { RemoteBrowserSession } = await import('../dist/core/auth/remote-browser-session.js');
+    const { isTraeCallbackUrl, RemoteLoginManager } = await import('../dist/core/auth/remote-login-manager.js');
+
+    // 1. Screencast frame signature deduplication & input activity wakeup
+    const sess = new RemoteBrowserSession({ loginId: 'test-pace', channelId: 'trae', url: 'about:blank', proxy: null });
+    const sampleA = 'A'.repeat(500);
+    const sampleB = 'A'.repeat(250) + 'B' + 'A'.repeat(249);
+    assert.equal(sess.computeFrameSig(sampleA), sess.computeFrameSig(sampleA));
+    assert.notEqual(sess.computeFrameSig(sampleA), sess.computeFrameSig(sampleB));
+    let flushed = false;
+    sess.pendingAck = { flush: () => { flushed = true; }, scheduledAt: Date.now() - 250 };
+    sess.markInputActivity();
+    assert.equal(flushed, true, 'markInputActivity must immediately flush delayed idle ack');
+
+    // 2. Trae callback URL matcher covers authCodeInfo, refreshToken, userJwt, data
+    assert.equal(isTraeCallbackUrl('http://127.0.0.1:41234/authorize?isRedirect=true&authCodeInfo=%7B%22Code%22%3A%22abc%22%7D'), true);
+    assert.equal(isTraeCallbackUrl('http://127.0.0.1:41234/authorize?isRedirect=true&userJwt=eyJ.a.b&data=rt_123'), true);
+    assert.equal(isTraeCallbackUrl('https://www.trae.cn/authorization?auth_from=solo'), false);
+
+    // 3. Trae start() launches real loopback callback server & uses www.trae.cn fallback (never 404 api.trae.cn)
+    const mockDb = {
+        prepare: () => ({ get: () => null, all: () => [], run: () => ({ changes: 0 }) }),
+    };
+    let createdAcc = null;
+    const mockAccountRepo = {
+        listByChannel: () => [],
+        create: (_ch, x) => (createdAcc = { id: 'acc-trae-test', ...x }),
+        update: (_id, x) => ({ id: 'acc-trae-test', ...x }),
+        getById: () => null,
+    };
+    const mockProxyRepo = { getById: () => null };
+    let exchangeBodies = [];
+    const mockTransport = {
+        requestWithExplicitProxy: async (_mode, _proxy, req) => {
+            if (req.url.includes('GetLoginGuidance')) {
+                return { status: 500, data: {}, rawText: 'simulated guidance timeout' };
+            }
+            if (req.url.includes('ExchangeToken')) {
+                exchangeBodies.push({ url: req.url, body: req.body });
+                return {
+                    status: 200,
+                    data: { Result: { Token: 'eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE5OTk5OTk5OTl9.sig', RefreshToken: 'rt_new_123' } },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('GetUserInfo')) {
+                return { status: 200, data: { Result: {} }, rawText: '{}' };
+            }
+            return { status: 404, data: {}, rawText: '' };
+        },
+    };
+    const mgr = new RemoteLoginManager(mockTransport, mockAccountRepo, mockProxyRepo);
+    const started = await mgr.start({ channelId: 'trae', mode: 'paste_callback', proxyMode: 'direct', useCloudBrowser: false });
+    try {
+        assert.match(started.authUrl, /^https:\/\/www\.trae\.cn\/authorization\?/, 'Trae loginHost fallback must be www.trae.cn, not 404 api.trae.cn');
+        const cbMatch = started.authUrl.match(/auth_callback_url=(http:\/\/127\.0\.0\.1:\d+\/authorize)/);
+        assert.ok(cbMatch, 'Trae authUrl must carry unencoded 127.0.0.1 loopback auth_callback_url');
+
+        // Hit real loopback callback server with authCodeInfo + userInfo
+        const userInfo = encodeURIComponent(JSON.stringify({ UserID: 'u_999', ScreenName: 'TraeTester' }));
+        const authCodeInfo = encodeURIComponent(JSON.stringify({ Code: 'ac_test_001' }));
+        const cbRes = await fetch(`${cbMatch[1]}?isRedirect=true&authCodeInfo=${authCodeInfo}&userInfo=${userInfo}`, { redirect: 'manual' });
+        assert.equal(cbRes.status, 302, 'Trae loopback callback must respond 302 redirect');
+        assert.equal(cbRes.headers.get('location'), 'https://www.trae.cn/authorization?redirect=1');
+
+        // Wait briefly for async submitCallback triggered by loopback server
+        for (let i = 0; i < 30; i++) {
+            const st = mgr.getStatus(started.loginId);
+            if (st && st.status !== 'pending') break;
+            await new Promise((r) => setTimeout(r, 50));
+        }
+        const finalSt = mgr.getStatus(started.loginId);
+        assert.equal(finalSt.status, 'completed', 'Trae loopback callback must complete login session');
+        assert.equal(exchangeBodies.length, 1);
+        assert.equal(exchangeBodies[0].body.AuthCode, 'ac_test_001');
+        assert.equal(exchangeBodies[0].body.ClientSecret, '');
+        assert.equal(exchangeBodies[0].body.CanUseNewUIDToken, true);
+        assert.equal(createdAcc?.credentials?.uid, 'u_999', 'userInfo UID must survive empty GetUserInfo');
+        assert.equal(createdAcc?.name, 'TraeTester', 'userInfo ScreenName must survive empty GetUserInfo');
+    } finally {
+        mgr.cancel(started.loginId);
+    }
+
+    // 4. Frontend bundle guards: EventSource closed on error, _sseTimer cleared, hover mousemove disabled
+    const mainJs = fs.readFileSync(path.resolve(SCRIPT_DIR, '../dist/web/assets/index-BFEKiyvp.js'), 'utf8');
+    assert.ok(mainJs.includes('try{Ae.close()}catch{}'), 'SSE onerror must close native EventSource');
+    assert.ok(mainJs.includes('_sseTimer&&(clearTimeout(_sseTimer)'), 'Qt() must cancel pending SSE reconnect timer');
+    assert.ok(mainJs.includes('function Yt(st){if(!J)return;'), 'pointermove must ignore non-drag hover events');
+});
+
+test('AutoClaw Intl: telemetry blocklist, loopback auto-callback, +/space state normalization & input parsing', async () => {
+    const net = await import('node:net');
+    const { isBlockedBrowserTelemetryHost, startBrowserProxyBridge } = await import('../dist/core/auth/browser-proxy-bridge.js');
+    const {
+        isAutoClawCallbackUrl,
+        extractAutoClawOauthState,
+        parseAutoClawCallbackInput,
+        RemoteLoginManager,
+    } = await import('../dist/core/auth/remote-login-manager.js');
+    const { AUTOCLAW_CALLBACK_PORTS, describeAutoClawUpstreamCode } = await import('../dist/channels/autoclaw-shared/core.js');
+
+    // 1. Telemetry blocklist blocks Chromium phone-home but NEVER blocks OAuth/login hosts
+    for (const blocked of [
+        'clients2.google.com',
+        'CLIENTS4.GOOGLE.COM.',
+        'update.googleapis.com',
+        'safebrowsing.googleapis.com',
+        'edgedl.me.gvt1.com',
+        'mtalk.google.com',
+        'dns.google',
+    ]) {
+        assert.equal(isBlockedBrowserTelemetryHost(blocked), true, `expected ${blocked} to be blocked`);
+    }
+    for (const tracker of [
+        'www.googletagmanager.com',
+        'www.google-analytics.com',
+        'stats.g.doubleclick.net',
+        'beacons.gcp.gvt2.com',
+    ]) {
+        assert.equal(isBlockedBrowserTelemetryHost(tracker, { allowGoogleOAuth: true }), true, `expected tracker ${tracker} to always be blocked`);
+    }
+    for (const gaiaHost of ['accounts.google.com', 'oauth2.googleapis.com', 'apis.google.com']) {
+        assert.equal(isBlockedBrowserTelemetryHost(gaiaHost), true, `expected ${gaiaHost} to be blocked for non-Google OAuth`);
+        assert.equal(isBlockedBrowserTelemetryHost(gaiaHost, { allowGoogleOAuth: true }), false, `expected ${gaiaHost} to be allowed when allowGoogleOAuth=true`);
+    }
+    for (const allowed of [
+        'www.gstatic.com',
+        'chat.z.ai',
+        'z-cdn.chatglm.cn',
+        'autoglm-api.autoglm.ai',
+    ]) {
+        assert.equal(isBlockedBrowserTelemetryHost(allowed), false, `expected ${allowed} to stay allowed`);
+    }
+
+    // 2. Proxy bridge drops Chromium telemetry locally without touching upstream proxy
+    const bridge = await startBrowserProxyBridge({
+        id: 'px-test',
+        url: 'socks5://8.8.8.8:3333',
+        protocol: 'socks5',
+        host: '8.8.8.8',
+        port: 3333,
+    });
+    try {
+        const httpResp = await new Promise((resolve, reject) => {
+            const req = http.request({
+                host: '127.0.0.1',
+                port: bridge.port,
+                method: 'GET',
+                path: 'http://clients2.google.com/time/1/current',
+                headers: { Host: 'clients2.google.com' },
+            }, (res) => {
+                res.resume();
+                resolve(res.statusCode);
+            });
+            req.on('error', reject);
+            req.end();
+        });
+        assert.equal(httpResp, 204, 'HTTP telemetry must be short-circuited with 204');
+
+        const connectLine = await new Promise((resolve, reject) => {
+            const sock = net.connect(bridge.port, '127.0.0.1', () => {
+                sock.write('CONNECT update.googleapis.com:443 HTTP/1.1\r\nHost: update.googleapis.com:443\r\n\r\n');
+            });
+            let data = '';
+            sock.on('data', (c) => { data += c.toString('latin1'); });
+            sock.on('end', () => resolve(data.split('\r\n')[0] || ''));
+            sock.on('error', reject);
+        });
+        assert.match(connectLine, /^HTTP\/1\.1 403 /, 'CONNECT telemetry must be short-circuited with 403');
+
+        const gaiaLine = await new Promise((resolve, reject) => {
+            const sock = net.connect(bridge.port, '127.0.0.1', () => {
+                sock.write('CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n');
+            });
+            let data = '';
+            sock.on('data', (c) => { data += c.toString('latin1'); });
+            sock.on('end', () => resolve(data.split('\r\n')[0] || ''));
+            sock.on('error', reject);
+        });
+        assert.match(gaiaLine, /^HTTP\/1\.1 403 /, 'CONNECT accounts.google.com must be short-circuited on plain socks5 non-Google sessions');
+    } finally {
+        await bridge.close();
+    }
+
+    // 3. Callback URL matcher, nested state extraction, input sanitizer, error code 633009
+    assert.equal(isAutoClawCallbackUrl('http://localhost:18432/auth/callback-zai?code=c1&state=s1'), true);
+    assert.equal(isAutoClawCallbackUrl('http://[::1]:18432/auth/callback-google?error=access_denied'), true);
+    assert.equal(isAutoClawCallbackUrl('http://localhost:18432/auth/callback-zai'), false);
+    assert.equal(
+        extractAutoClawOauthState('https://chat.z.ai/auth?redirect=%2Fauth%2Foauth%2Fauthorize%3Fclient_id%3D1%26state%3Dnested%252Bxyz'),
+        'nested+xyz',
+    );
+    const cleaned = parseAutoClawCallbackInput('回调地址："http://localhost:18432/auth/callback-zai?code=abc&amp;state=st+1"', 18432, 'zai');
+    assert.equal(cleaned.code, 'abc');
+    assert.equal(cleaned.state, 'st 1');
+    assert.equal(cleaned.callbackVendor, 'zai');
+    assert.throws(
+        () => parseAutoClawCallbackInput('https://chat.z.ai/auth/oauth/authorize?client_id=1&state=abc', 18432, 'zai'),
+        /登录中间页/,
+    );
+    assert.throws(
+        () => parseAutoClawCallbackInput('not a url at all', 18432, 'zai'),
+        /回调地址无效/,
+    );
+    assert.match(describeAutoClawUpstreamCode(633009, ''), /Z\.AI/);
+
+    // 4. End-to-end AutoClaw Intl loopback server + chat.z.ai +/space state roundtrip + port release
+    let createdAcc = null;
+    const mockAccountRepo = {
+        listByChannel: () => [],
+        create: (_ch, x) => (createdAcc = { id: 'acc-ac-intl-test', ...x }),
+        update: (_id, x) => ({ id: 'acc-ac-intl-test', ...x }),
+        getById: () => null,
+    };
+    const mockProxyRepo = { getById: () => null };
+    let oauthUrlBody = null;
+    let oauthLoginBody = null;
+    const rawStateWithPlus = 'st_alpha+beta+gamma1234567890';
+    const mockTransport = {
+        requestWithExplicitProxy: async (_mode, _proxy, req) => {
+            if (req.url.includes('/userapi/overseasv1/zai-oauth-url')) {
+                oauthUrlBody = req.body;
+                return {
+                    status: 200,
+                    data: {
+                        code: 0,
+                        data: {
+                            oauth_url: `https://chat.z.ai/auth/oauth/authorize?client_id=ac&state=${encodeURIComponent(rawStateWithPlus)}&redirect_uri=${encodeURIComponent(req.body.navigate_uri)}`,
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/userapi/overseasv1/zai-oauth-login')) {
+                oauthLoginBody = req.body;
+                return {
+                    status: 200,
+                    data: {
+                        code: 0,
+                        data: {
+                            access_token: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1X2F1dG9jbGF3IiwiZXhwIjoxOTk5OTk5OTk5fQ.sig',
+                            refresh_token: 'rt_ac_123',
+                            user_id: 'u_autoclaw',
+                            user_name: 'ZaiTester',
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('user/info') || req.url.includes('user-info') || req.url.includes('profile')) {
+                return { status: 200, data: { code: 0, data: { user_id: 'u_autoclaw', user_name: 'ZaiTester' } }, rawText: '{}' };
+            }
+            return { status: 404, data: {}, rawText: '' };
+        },
+    };
+    const mgr = new RemoteLoginManager(mockTransport, mockAccountRepo, mockProxyRepo);
+    const started = await mgr.start({
+        channelId: 'autoclaw-intl',
+        mode: 'paste_callback',
+        oauthVendor: 'zai',
+        captchaVerifyParam: 'mock-captcha-token',
+        proxyMode: 'direct',
+        useCloudBrowser: false,
+    });
+    let boundPort = 0;
+    try {
+        assert.ok(oauthUrlBody?.navigate_uri, 'zai-oauth-url must receive navigate_uri');
+        const navUrl = new URL(oauthUrlBody.navigate_uri);
+        boundPort = Number(navUrl.port);
+        assert.ok(AUTOCLAW_CALLBACK_PORTS.includes(boundPort), `bound port ${boundPort} must be in whitelist`);
+
+        // Verify vendor mismatch error before completing
+        await assert.rejects(
+            () => mgr.submitCallback('autoclaw-intl', started.loginId, `http://localhost:${boundPort}/auth/callback-google?code=c1&state=${encodeURIComponent(rawStateWithPlus)}`),
+            /回调渠道不匹配/,
+        );
+
+        // Verify OPTIONS CORS preflight on loopback callback server
+        const preRes = await fetch(`http://127.0.0.1:${boundPort}/auth/callback-zai`, { method: 'OPTIONS' });
+        assert.equal(preRes.status, 204);
+        assert.equal(preRes.headers.get('access-control-allow-origin'), '*');
+
+        // Simulate chat.z.ai unencoded state bug: + turned into space (%20) in redirect query
+        const mangledState = rawStateWithPlus.replace(/\+/g, '%20');
+        const cbRes = await fetch(`http://127.0.0.1:${boundPort}/auth/callback-zai?code=code_999&state=${mangledState}`);
+        assert.equal(cbRes.status, 200);
+        assert.equal(cbRes.headers.get('access-control-allow-origin'), '*');
+
+        for (let i = 0; i < 30; i++) {
+            const st = mgr.getStatus(started.loginId);
+            if (st && st.status !== 'pending') break;
+            await new Promise((r) => setTimeout(r, 50));
+        }
+        const finalSt = mgr.getStatus(started.loginId);
+        assert.equal(finalSt.status, 'completed', `expected completed, got ${finalSt.status} (${finalSt.error || ''})`);
+        assert.equal(oauthLoginBody?.code, 'code_999');
+        assert.equal(oauthLoginBody?.state, rawStateWithPlus, 'canonical + state must be restored for upstream exchange');
+        assert.equal(oauthLoginBody?.navigate_uri, oauthUrlBody.navigate_uri);
+        assert.equal(oauthLoginBody?.device_id, oauthUrlBody.device_id);
+        assert.equal(createdAcc?.name, 'ZaiTester');
+
+        // Confirm loopback port was released after completion
+        const probeSrv = net.createServer();
+        await new Promise((resolve, reject) => {
+            probeSrv.once('error', reject);
+            probeSrv.listen(boundPort, '127.0.0.1', () => resolve());
+        });
+        await new Promise((resolve) => probeSrv.close(() => resolve()));
+    } finally {
+        mgr.cancel(started.loginId);
+    }
+});
+
+test('AutoClaw tool_stream: injects tool_stream=true on streaming tool requests (CN & Intl) and omits on non-stream/no-tools', async () => {
+    const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
+    const dummyTransport = {};
+    const acc = { credentials: { accessToken: 'tok_test' } };
+    const sampleTools = [{ type: 'function', function: { name: 'write_file', parameters: { type: 'object', properties: {} } } }];
+    for (const region of ['cn', 'intl']) {
+        const pod = createAutoClawChannel(dummyTransport, region);
+        const withToolsStream = pod.prepareChatRequest(acc, {
+            model: 'glm-5.4',
+            upstreamModel: 'zai_glm-x-preview',
+            stream: true,
+            body: { messages: [{ role: 'user', content: 'hi' }], tools: sampleTools },
+        });
+        assert.equal(withToolsStream.body.tool_stream, true, `${region}: streaming + tools must set tool_stream=true`);
+
+        const noToolsStream = pod.prepareChatRequest(acc, {
+            model: 'glm-5.4',
+            upstreamModel: 'zai_glm-x-preview',
+            stream: true,
+            body: { messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(noToolsStream.body.tool_stream, undefined, `${region}: streaming without tools must not set tool_stream`);
+
+        const nonStream = pod.prepareChatRequest(acc, {
+            model: 'glm-5.4',
+            upstreamModel: 'zai_glm-x-preview',
+            stream: false,
+            body: { messages: [{ role: 'user', content: 'hi' }], tools: sampleTools, tool_stream: true },
+        });
+        assert.equal(nonStream.body.tool_stream, undefined, `${region}: non-streaming must strip tool_stream`);
+
+        const explicitFalse = pod.prepareChatRequest(acc, {
+            model: 'glm-5.4',
+            upstreamModel: 'zai_glm-x-preview',
+            stream: true,
+            body: { messages: [{ role: 'user', content: 'hi' }], tools: sampleTools, tool_stream: false },
+        });
+        assert.equal(explicitFalse.body.tool_stream, false, `${region}: explicit tool_stream=false must be respected`);
+    }
+});
+
+
+test('Activity taxonomy, 亿 token formatting, AI assistant tools & Google OAuth dynamic bridge toggle', async () => {
+    const net = await import('node:net');
+    const os = await import('node:os');
+    const { classifyActivity, isWithinScheduleWindow } = await import('../dist/core/scheduler/activity-catalog.js');
+    const { startBrowserProxyBridge } = await import('../dist/core/auth/browser-proxy-bridge.js');
+    const { buildApp } = await import('../dist/app.js');
+
+    // 1. Activity taxonomy distinguishes daily_checkin / scheduled_recurring / one_time / query
+    assert.equal(classifyActivity('workbuddy-cn', { id: 'checkin', category: 'checkin' }).scheduleKind, 'daily_checkin');
+    assert.equal(classifyActivity('workbuddy-cn', { id: 'claim_rewards', category: 'claim' }).scheduleKind, 'one_time');
+    assert.equal(classifyActivity('raccoon', { id: 'first_login_grant', category: 'claim' }).scheduleKind, 'one_time');
+    assert.equal(classifyActivity('zcode-cn', { id: 'weekly_claim', category: 'claim' }).scheduleKind, 'scheduled_recurring');
+    assert.equal(classifyActivity('zcode-cn', { id: 'weekly_claim', category: 'claim' }).frequency, 'weekly');
+    assert.equal(classifyActivity('workbuddy-intl', { id: 'get_activity_status', category: 'checkin' }).scheduleKind, 'query');
+
+    // 2. Schedule window validation (Beijing time)
+    const nov28Noon = Date.parse('2026-11-28T12:00:00+08:00');
+    assert.equal(isWithinScheduleWindow({ windowStart: '2026-11-01', windowEnd: '2026-11-30' }, nov28Noon), true);
+    assert.equal(isWithinScheduleWindow({ windowStart: '2026-12-01', windowEnd: '2026-12-31' }, nov28Noon), false);
+    assert.equal(isWithinScheduleWindow({ windowStart: '2026-11-01', windowEnd: '2026-11-27' }, nov28Noon), false);
+
+    // 3. Frontend 亿 unit & new views present
+    const proJs = fs.readFileSync(path.resolve(SCRIPT_DIR, '../dist/web/assets/cph-pro-views.js'), 'utf8');
+    const mainJs = fs.readFileSync(path.resolve(SCRIPT_DIR, '../dist/web/assets/index-BFEKiyvp.js'), 'utf8');
+    assert.ok(proJs.includes('create_ActivitiesTabPro'), 'ActivitiesTabPro must be exported');
+    assert.ok(proJs.includes('create_AiAssistantView'), 'AiAssistantView must be exported');
+    // 3b. Render AiAssistantView with usage + toolTrace + pendingActions (regression for missing fmtTok ReferenceError)
+    {
+        const { create_AiAssistantView } = await import(`../dist/web/assets/cph-pro-views.js?t=${Date.now()}`);
+        let mountedFn = null;
+        const prevRt = globalThis.__CPH_RUNTIME__;
+        globalThis.__CPH_RUNTIME__ = {
+            vue: {
+                defineComponent: (x) => x,
+                ref: (v) => ({ value: v }),
+                computed: (g) => ({ get value() { return g(); } }),
+                onMounted: (cb) => { mountedFn = cb; },
+                nextTick: (cb) => cb(),
+                createVNode: (tag, props, children) => ({ tag, props, children }),
+            },
+            apiFetch: async (url) => {
+                if (url === '/api/assistant/models') return { models: [{ key: 'workbuddy-cn::deepseek-v4.1-flash', model: 'deepseek-v4.1-flash', channelId: 'workbuddy-cn', label: 'DeepSeek' }] };
+                if (url === '/api/global/activities/catalog') return { summary: { dailyCheckin: { pendingAccountRuns: 1, doneAccountRuns: 2 }, oneTime: { unclaimedAccountRuns: 1, claimedAccountRuns: 0 }, scheduledRecurring: { totalActs: 1, activeSchedules: 1 } }, channels: [] };
+                if (url === '/api/assistant/chat') return {
+                    ok: true, model: 'deepseek-v4.1-flash', reply: '巡检完成',
+                    toolTrace: [{ name: 'list_all_activities', arguments: {}, durationMs: 8, ok: true, result: { ok: true } }],
+                    pendingActions: [{ actionId: 'act_1', type: 'run_activity', channelId: 'workbuddy-cn', channelName: 'WorkBuddy', activityId: 'checkin', activityName: '签到', scheduleKind: 'daily_checkin', frequencyLabel: '每日', onlyPending: true, pendingCount: 1, enabledAccountCount: 2, reason: '补签' }],
+                    usage: { prompt_tokens: 10000, completion_tokens: 1147, total_tokens: 11147 },
+                };
+                return { ok: true };
+            },
+            Icon: 'Icon',
+            formatTokens: (n) => `${(Number(n) / 1e8).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')} 亿`,
+        };
+        try {
+            const comp = create_AiAssistantView();
+            const renderFn = comp.setup({}, { emit: () => {} });
+            await mountedFn();
+            await new Promise((r) => setTimeout(r, 15));
+            const tree1 = renderFn();
+            const findBtn = (v, pred) => {
+                if (!v) return null;
+                if (Array.isArray(v)) { for (const c of v) { const r = findBtn(c, pred); if (r) return r; } return null; }
+                if (typeof v === 'object') { if (v.tag === 'button' && pred(v)) return v; return findBtn(v.children, pred); }
+                return null;
+            };
+            const chip = findBtn(tree1, (b) => b.props?.class === 'cph-ai-prompt-chip');
+            assert.ok(chip, 'Quick prompt chip must render');
+            await chip.props.onClick();
+            const tree2 = renderFn();
+            assert.ok(JSON.stringify(tree2).includes('本轮消耗'), 'Usage footer must render via fmtTok without ReferenceError');
+            assert.ok(JSON.stringify(tree2).includes('巡检完成'), 'Assistant reply bubble must render');
+        } finally {
+            globalThis.__CPH_RUNTIME__ = prevRt;
+        }
+    }
+    assert.ok(proJs.includes("+ ' 亿'"), 'cph-pro-views must format tokens in 亿');
+    assert.ok(mainJs.includes('_cphFmtTok') && mainJs.includes('+" 亿"'), 'main bundle must format tokens in 亿');
+
+    // 4. Google OAuth dynamic bridge toggle + diagnostic callback
+    const diagEvents = [];
+    const bridge = await startBrowserProxyBridge({
+        id: 'px-google-toggle',
+        url: 'socks5://8.8.8.8:3333',
+        protocol: 'socks5',
+        host: '8.8.8.8',
+        port: 3333,
+    }, {
+        onGoogleEvent: (ev) => diagEvents.push(ev),
+    });
+    try {
+        assert.equal(bridge.getAllowGoogleOAuth(), false);
+        const line1 = await new Promise((resolve, reject) => {
+            const sock = net.connect(bridge.port, '127.0.0.1', () => {
+                sock.write('CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n');
+            });
+            let data = '';
+            sock.on('data', (c) => { data += c.toString('latin1'); });
+            sock.on('end', () => resolve(data.split('\r\n')[0] || ''));
+            sock.on('error', reject);
+        });
+        assert.match(line1, /^HTTP\/1\.1 403 /);
+        assert.equal(diagEvents.some((e) => e.type === 'blocked_local' && e.host === 'accounts.google.com'), true, 'must emit blocked_local Google diagnostic');
+        bridge.setAllowGoogleOAuth(true);
+        assert.equal(bridge.getAllowGoogleOAuth(), true);
+    } finally {
+        await bridge.close();
+    }
+
+    // 5. End-to-end app check: /api/global/activities/catalog, /api/assistant/models, /api/assistant/execute-action (schedule save) & window validation
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-upgrade-test-'));
+    const prevPwd = process.env.ADMIN_PASSWORD;
+    delete process.env.ADMIN_PASSWORD;
+    const app = await buildApp({ dbPath: path.join(tmpDir, 'test.db'), disableScheduler: true });
+    try {
+        const catRes = await app.inject({ method: 'GET', url: '/api/global/activities/catalog' });
+        assert.equal(catRes.statusCode, 200);
+        const cat = catRes.json();
+        assert.ok(cat.summary.dailyCheckin.totalActs >= 10);
+        assert.ok(cat.summary.oneTime.totalActs >= 2);
+        assert.ok(cat.summary.scheduledRecurring.totalActs >= 5);
+
+        const modRes = await app.inject({ method: 'GET', url: '/api/assistant/models' });
+        assert.equal(modRes.statusCode, 200);
+        assert.ok(Array.isArray(modRes.json().tools) && modRes.json().tools.length === 5);
+
+        // Save recurring schedule with active window via /api/assistant/execute-action
+        const schRes = await app.inject({
+            method: 'POST',
+            url: '/api/assistant/execute-action',
+            payload: {
+                type: 'configure_schedule',
+                channelId: 'zcode-cn',
+                activityId: 'weekly_claim',
+                cron: '10 19 * * 1',
+                enabled: true,
+                label: '每周一特惠',
+                windowStart: '2026-11-01',
+                windowEnd: '2026-12-31',
+            },
+        });
+        assert.equal(schRes.statusCode, 200);
+        assert.equal(schRes.json().schedule.windowStart, '2026-11-01');
+        assert.equal(schRes.json().schedule.windowEnd, '2026-12-31');
+
+        // Reject malformed windowStart on PATCH /api/channels/:id/config
+        const badWin = await app.inject({
+            method: 'PATCH',
+            url: '/api/channels/zcode-cn/config',
+            payload: {
+                extraSchedules: [{ activityId: 'weekly_claim', cron: '10 19 * * 1', enabled: true, windowStart: 'bad-date' }],
+            },
+        });
+        assert.equal(badWin.statusCode, 400);
+    } finally {
+        await app.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        if (prevPwd !== undefined) process.env.ADMIN_PASSWORD = prevPwd;
+    }
+});
+
+
+test('OpenCode Zen official API pod: enforces official API key, transparent gateway UA, 4-protocol routing (incl. Gemini SSE), non-chat filter & E2E sync/chat', async () => {
+    const httpMod = await import('node:http');
+    const os = await import('node:os');
+    const {
+        assertValidOpenCodeApiKey,
+        resolveOpenCodeProtocol,
+        createOpenCodeChannel,
+    } = await import('../dist/channels/opencode/index.js');
+    const { buildApp } = await import('../dist/app.js');
+
+    // 1. Reject blank / placeholder keys (no anonymous bypass)
+    assert.throws(() => assertValidOpenCodeApiKey(''), /官方 API Key/);
+    assert.throws(() => assertValidOpenCodeApiKey('public'), /占位 Key/);
+    assert.throws(() => assertValidOpenCodeApiKey('free'), /占位 Key/);
+    assert.equal(assertValidOpenCodeApiKey('Bearer oc_live_1234567890'), 'oc_live_1234567890');
+
+    // 2. 4-protocol auto-routing & transparent UA (no client spoofing)
+    assert.equal(resolveOpenCodeProtocol('claude-sonnet-4-6', 'auto'), 'anthropic-messages');
+    assert.equal(resolveOpenCodeProtocol('qwen3.5-plus', 'auto'), 'anthropic-messages');
+    assert.equal(resolveOpenCodeProtocol('gpt-5.2', 'auto'), 'openai-responses');
+    assert.equal(resolveOpenCodeProtocol('gpt-6-sol', 'auto'), 'openai-responses');
+    assert.equal(resolveOpenCodeProtocol('grok-4.7', 'auto'), 'openai-responses');
+    assert.equal(resolveOpenCodeProtocol('muse-spark-1.3', 'auto'), 'openai-responses');
+    assert.equal(resolveOpenCodeProtocol('gemini-4-neon', 'auto'), 'google-gemini');
+    assert.equal(resolveOpenCodeProtocol('big-pickle', 'auto'), 'openai-chat');
+    assert.equal(resolveOpenCodeProtocol('qwen3.8-max', 'auto'), 'openai-chat');
+
+    const pod = createOpenCodeChannel({});
+    const acc = { credentials: { apiKey: 'oc_live_1234567890', baseUrl: 'https://opencode.ai/zen/v1', orgId: 'org_abc123' } };
+    const chatPrep = pod.prepareChatRequest(acc, {
+        model: 'opencode/big-pickle',
+        upstreamModel: 'opencode/big-pickle',
+        stream: false,
+        body: { messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(chatPrep.url, 'https://opencode.ai/zen/v1/chat/completions');
+    // Direct mode disguises as the official OpenCode 1.x CLI: AI-SDK User-Agent
+    // + canonical session/request/project headers (captured 1.19.3 constants).
+    assert.match(chatPrep.headers['User-Agent'], /^opencode\/1\.19\.3 ai-sdk\/provider-utils\/4\.0\.23 runtime\/bun\/1\.3\.14$/);
+    assert.equal(chatPrep.headers['x-opencode-client'], 'cli');
+    assert.match(chatPrep.headers['x-opencode-session'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+    assert.match(chatPrep.headers['x-opencode-session-id'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+    assert.match(chatPrep.headers['x-opencode-request'], /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+    assert.match(chatPrep.headers['x-opencode-project'], /^[0-9a-f]{40}$/);
+    assert.equal(chatPrep.headers.Accept, '*/*');
+    assert.equal(chatPrep.headers.Authorization, 'Bearer oc_live_1234567890');
+    assert.equal(chatPrep.headers['x-opencode-org-id'], 'org_abc123');
+    assert.equal(chatPrep.body.model, 'big-pickle');
+
+    // Session stability: same conversation seed -> same canonical session id;
+    // official client sessions pass through verbatim.
+    const s1 = pod.prepareChatRequest(acc, { model: 'opencode/big-pickle', upstreamModel: 'opencode/big-pickle', stream: false, body: { messages: [{ role: 'user', content: 'hi' }] } });
+    assert.equal(s1.headers['x-opencode-session'], chatPrep.headers['x-opencode-session']);
+    const OFFICIAL_SES = 'ses_000000000ffeabcdefghijklmn';
+    const officialAcc = { id: 'acc-1', credentials: { apiKey: 'oc_live_1234567890', baseUrl: 'https://opencode.ai/zen/v1' } };
+    const passPrep = pod.prepareChatRequest(officialAcc, {
+        model: 'opencode/big-pickle', upstreamModel: 'opencode/big-pickle', stream: false,
+        body: { messages: [{ role: 'user', content: 'hi' }] },
+        clientHeaders: { 'x-opencode-session': OFFICIAL_SES },
+    });
+    assert.equal(passPrep.headers['x-opencode-session'], OFFICIAL_SES);
+    assert.equal(passPrep.headers['x-opencode-session-id'], OFFICIAL_SES);
+
+    const anthPrep = pod.prepareChatRequest(acc, {
+        model: 'claude-sonnet-4-6',
+        upstreamModel: 'claude-sonnet-4-6',
+        stream: false,
+        body: { messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(anthPrep.url, 'https://opencode.ai/zen/v1/messages');
+    assert.equal(anthPrep.headers['x-api-key'], 'oc_live_1234567890');
+    assert.equal(anthPrep.upstreamProtocol, 'anthropic-messages');
+
+    const gemPrep = pod.prepareChatRequest(acc, {
+        model: 'gemini-4-neon',
+        upstreamModel: 'gemini-4-neon',
+        stream: false,
+        body: { messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }] },
+    });
+    assert.equal(gemPrep.url, 'https://opencode.ai/zen/v1/models/gemini-4-neon:streamGenerateContent?alt=sse');
+    assert.equal(gemPrep.headers['x-goog-api-key'], 'oc_live_1234567890');
+    assert.equal(gemPrep.upstreamProtocol, 'google-gemini');
+    assert.equal(gemPrep.forceUpstreamStream, true);
+
+    // 3. E2E mock official Zen server: create/patch/dedup account, sync /models (filter non-chat), chat + responses + gemini SSE
+    const mockSrv = httpMod.createServer((req, res) => {
+        if (req.url === '/zen/v1/models') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                data: [
+                    { id: 'big-pickle', type: 'chat', recommended_api: 'chat-completions', limit: { context: 200000, output: 32000 }, capabilities: { tools: { supported: true }, reasoning: { supported: true } }, cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+                    { id: 'claude-sonnet-4-6', type: 'chat', recommended_api: 'messages', limit: { context: 1000000, output: 128000 } },
+                    { id: 'gpt-6-sol', type: 'chat', recommended_api: 'responses', limit: { context: 1050000, output: 128000 } },
+                    { id: 'gemini-4-neon', type: 'chat', recommended_api: 'interactions', limit: { context: 1048576, output: 65536 }, modalities: { input: ['text', 'image/png'] } },
+                    { id: 'bge-m3', type: 'embedding', recommended_api: 'embeddings' },
+                    { id: 'jev-1.13', type: 'decision', recommended_api: 'systemone' },
+                ],
+            }));
+            return;
+        }
+        if (req.url === '/zen/v1/chat/completions') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                id: 'chatcmpl-oc',
+                object: 'chat.completion',
+                model: 'big-pickle',
+                choices: [{ index: 0, message: { role: 'assistant', content: 'hello from official zen' }, finish_reason: 'stop' }],
+                usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 },
+            }));
+            return;
+        }
+        if (req.url === '/zen/v1/responses') {
+            res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+            res.write('event: response.output_text.delta\ndata: ' + JSON.stringify({ type: 'response.output_text.delta', delta: 'hello from gpt6 responses' }) + '\n\n');
+            res.write('event: response.completed\ndata: ' + JSON.stringify({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 6, output_tokens: 5 } } }) + '\n\n');
+            res.end();
+            return;
+        }
+        if (req.url && req.url.startsWith('/zen/v1/models/gemini-4-neon:streamGenerateContent')) {
+            assert.equal(req.headers['x-goog-api-key'], 'oc_live_valid_key_9999');
+            let raw = '';
+            req.on('data', (c) => { raw += c; });
+            req.on('end', () => {
+                const parsed = JSON.parse(raw || '{}');
+                assert.equal('stream' in parsed, false, 'Gemini body must not contain unknown stream field');
+                res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                res.write('data: ' + JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'thinking...', thought: true }, { text: 'hello from gemini zen' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 6, thoughtsTokenCount: 3 } }) + '\n\n');
+                res.end();
+            });
+            return;
+        }
+        res.writeHead(404).end();
+    });
+    await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+    const mockPort = mockSrv.address().port;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-oc-test-'));
+    const prevLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    const prevPwd = process.env.ADMIN_PASSWORD;
+    process.env.ALLOW_LOCAL_UPSTREAM = 'true';
+    delete process.env.ADMIN_PASSWORD;
+    const app = await buildApp({ dbPath: path.join(tmpDir, 'test.db'), disableScheduler: true });
+    try {
+        // Reject placeholder key on account create
+        const badRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/opencode/accounts',
+            payload: { name: 'bad', credentials: { apiKey: 'public' } },
+        });
+        assert.equal(badRes.statusCode, 400);
+
+        // Create valid official API key account via login/start and verify deduplication
+        const login1 = await app.inject({
+            method: 'POST',
+            url: '/api/channels/opencode/login/start',
+            payload: {
+                mode: 'token',
+                accountName: 'zen-official',
+                proxyMode: 'direct',
+                apiKey: 'Bearer oc_live_valid_key_9999',
+                baseUrl: `http://127.0.0.1:${mockPort}/zen/v1`,
+                orgId: 'org_test',
+            },
+        });
+        assert.equal(login1.statusCode, 200);
+        const accId = login1.json().account.id;
+        assert.equal(login1.json().account.renewal?.badge, '官方Key');
+
+        // Re-submitting same API key updates instead of creating duplicate
+        const login2 = await app.inject({
+            method: 'POST',
+            url: '/api/channels/opencode/login/start',
+            payload: {
+                mode: 'token',
+                accountName: 'zen-official-dup',
+                proxyMode: 'direct',
+                apiKey: 'oc_live_valid_key_9999',
+                baseUrl: `http://127.0.0.1:${mockPort}/zen/v1`,
+            },
+        });
+        assert.equal(login2.statusCode, 200);
+        assert.equal(login2.json().account.id, accId);
+
+        // PATCH rejects placeholder key
+        const badPatch = await app.inject({
+            method: 'PATCH',
+            url: `/api/channels/opencode/accounts/${accId}`,
+            payload: { credentials: { apiKey: 'public' } },
+        });
+        assert.equal(badPatch.statusCode, 400);
+
+        // Sync models filters out embedding & decision models (keeps only 4 chat models)
+        const syncRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/opencode/models/sync',
+            payload: { accountId: accId },
+        });
+        assert.equal(syncRes.statusCode, 200);
+        const synced = syncRes.json().models || [];
+        assert.equal(synced.length, 4);
+        assert.ok(synced.every((m) => m.modelId !== 'bge-m3' && m.modelId !== 'jev-1.13'));
+        const gemModel = synced.find((m) => m.modelId === 'gemini-4-neon');
+        assert.equal(gemModel?.capabilities?.upstreamProtocol, 'google-gemini');
+        assert.equal(gemModel?.capabilities?.maxInputTokens, 1048576);
+        assert.equal(gemModel?.capabilities?.vision, true);
+
+        const chCfg = (await app.inject({ method: 'GET', url: '/api/channels/opencode' })).json().config;
+
+        // 1) OpenAI Chat -> OpenCode Chat Completions
+        const chatRes = await app.inject({
+            method: 'POST',
+            url: '/opencode/v1/chat/completions',
+            headers: { authorization: `Bearer ${chCfg.apiKey}` },
+            payload: { model: 'big-pickle', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(chatRes.statusCode, 200);
+        assert.equal(chatRes.json().choices[0].message.content, 'hello from official zen');
+
+        // 2) OpenAI Chat -> OpenCode Responses (gpt-6-sol)
+        const respRes = await app.inject({
+            method: 'POST',
+            url: '/opencode/v1/chat/completions',
+            headers: { authorization: `Bearer ${chCfg.apiKey}` },
+            payload: { model: 'gpt-6-sol', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(respRes.statusCode, 200);
+        assert.equal(respRes.json().choices[0].message.content, 'hello from gpt6 responses');
+
+        // 3) OpenAI Chat -> OpenCode Google Gemini native SSE (gemini-4-neon)
+        const gemRes = await app.inject({
+            method: 'POST',
+            url: '/opencode/v1/chat/completions',
+            headers: { authorization: `Bearer ${chCfg.apiKey}` },
+            payload: { model: 'gemini-4-neon', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(gemRes.statusCode, 200);
+        assert.equal(gemRes.json().choices[0].message.content, 'hello from gemini zen');
+        assert.equal(gemRes.json().choices[0].message.reasoning_content, 'thinking...');
+    } finally {
+        await app.close();
+        mockSrv.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        if (prevLocal === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevLocal;
+        if (prevPwd !== undefined) process.env.ADMIN_PASSWORD = prevPwd;
+    }
+});
+
+
+test('Bespoke Pod Studios: OpenCode Zen / ModelScope / CodeArts views, cache-buster parity, runtime & publish-to-router', async () => {
+    const webDir = path.resolve(SCRIPT_DIR, '../dist/web');
+    const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
+    const mainJs = fs.readFileSync(path.join(webDir, 'assets/index-BFEKiyvp.js'), 'utf8');
+    const htmlVer = html.match(/index-BFEKiyvp\.js\?v=([a-z0-9]+)/i)?.[1];
+    const studioVer = mainJs.match(/cph-pod-studios\.js\?v=([a-z0-9]+)/i)?.[1];
+    assert.ok(htmlVer && studioVer, 'cph-pod-studios.js cache-buster must exist');
+    assert.equal(htmlVer, studioVer, 'index.html and cph-pod-studios.js cache-busters must match');
+    assert.ok(mainJs.includes('ModelPlayground:Ik'), '__CPH_RUNTIME__.components must expose ModelPlayground');
+    assert.ok(mainJs.includes('getPodView(A.value.meta.id)'), 'App.vue must dispatch bespoke pod views');
+
+    // Hydrated render smoke across all 4 studio pods & tabs
+    const prevRt = globalThis.__CPH_RUNTIME__;
+    const prevPro = globalThis.__CPH_PRO__;
+    try {
+        const stubVnode = (...args) => ({ __vnode: args });
+        const ref = (v) => ({ value: v });
+        const computed = (fn) => ({ get value() { return fn(); } });
+        const hooks = [];
+        globalThis.__CPH_RUNTIME__ = {
+            vue: { defineComponent: (o) => o, ref, computed, watch: () => {}, onMounted: (fn) => hooks.push(fn), onUnmounted: () => {}, createVNode: stubVnode, normalizeClass: (c) => c },
+            apiFetch: async () => ({ accounts: [], models: [], proxies: [], config: {}, summary: {}, accountStats: {}, linkedGlobalRoutes: [], engine: { online: false }, availability: [] }),
+            Icon: { __name: 'Icon' },
+            copyToClipboard: async () => true,
+            formatNumber: (n) => String(n ?? 0),
+            formatTokens: (n) => `${n} 亿`,
+            formatExpiryCountdown: () => ({ text: '长期', urgent: false, expired: false }),
+            components: { AccountsTab: {}, ModelsTab: {}, ReportsTab: {}, LogsTab: {}, ModelPlayground: {} },
+        };
+        globalThis.__CPH_PRO__ = { ChannelPolicyPanel: {}, ActivitiesTabPro: {} };
+        const mod = await import(`../dist/web/assets/cph-pod-studios.js?t=${Date.now()}`);
+        const reg = mod.createPodStudioRegistry();
+        for (const cid of ['opencode', 'modelscope-cn', 'modelscope-intl', 'codearts']) {
+            const comp = reg.getPodView(cid);
+            assert.ok(comp && typeof comp.setup === 'function', `missing bespoke studio for ${cid}`);
+            for (const tab of ['accounts', 'models', 'reports', 'logs']) {
+                hooks.length = 0;
+                const render = comp.setup({ channelMeta: { id: cid, name: cid, activities: [] }, initialConfig: {}, initialTab: tab }, { emit: () => {} });
+                assert.ok(render());
+                for (const fn of hooks) await fn();
+                assert.ok(render());
+            }
+        }
+        assert.equal(reg.getPodView('workbuddy-cn'), null);
+    } finally {
+        globalThis.__CPH_RUNTIME__ = prevRt;
+        globalThis.__CPH_PRO__ = prevPro;
+    }
+
+    // Backend runtime + generic publish-to-router E2E
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        const r1 = await app.inject({ method: 'GET', url: '/api/channels/opencode/runtime' });
+        assert.equal(r1.statusCode, 200);
+        assert.ok(r1.json().engine && r1.json().summary && Array.isArray(r1.json().accounts));
+        const r2 = await app.inject({ method: 'GET', url: '/api/channels/codearts/runtime-summary' });
+        assert.equal(r2.statusCode, 200);
+        assert.ok(r2.json().summary && Array.isArray(r2.json().linkedGlobalRoutes));
+        const r3 = await app.inject({
+            method: 'POST',
+            url: '/api/channels/opencode/publish-to-router',
+            payload: { models: ['big-pickle'], mode: 'create-or-append' },
+        });
+        assert.equal(r3.statusCode, 200);
+        assert.equal(r3.json().createdCount, 1);
+    } finally {
+        await app.close();
+    }
+});
+
+
+test('Activities & Scheduler Workbench v2: computeNextCronRunsMs, scheduleStatus telemetry, run-suite & visual UI', async () => {
+    const { computeNextCronRunsMs } = await import('../dist/core/scheduler/channel-scheduler.js');
+    const runsDaily = computeNextCronRunsMs('18 9 * * *', 3, Date.UTC(2026, 10, 28, 0, 0, 0));
+    assert.equal(runsDaily.length, 3);
+    assert.ok(runsDaily[0] < runsDaily[1] && runsDaily[1] < runsDaily[2]);
+    // 09:18 Beijing = 01:18 UTC
+    assert.equal(new Date(runsDaily[0]).getUTCHours(), 1);
+    assert.equal(new Date(runsDaily[0]).getUTCMinutes(), 18);
+    assert.equal(computeNextCronRunsMs('bad cron', 3).length, 0);
+
+    const webDir = path.resolve(SCRIPT_DIR, '../dist/web');
+    const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
+    const mainJs = fs.readFileSync(path.join(webDir, 'assets/index-BFEKiyvp.js'), 'utf8');
+    const htmlVer = html.match(/index-BFEKiyvp\.js\?v=([a-z0-9]+)/i)?.[1];
+    const actVer = mainJs.match(/cph-activities-v2\.js\?v=([a-z0-9]+)/i)?.[1];
+    assert.equal(htmlVer, actVer, 'index.html and cph-activities-v2.js cache-busters must match');
+
+    const prevRt = globalThis.__CPH_RUNTIME__;
+    try {
+        const stubVnode = (...args) => ({ __vnode: args });
+        const ref = (v) => ({ value: v });
+        const computed = (fn) => ({ get value() { return fn(); } });
+        const hooks = [];
+        globalThis.__CPH_RUNTIME__ = {
+            vue: { defineComponent: (o) => o, ref, computed, watch: () => {}, onMounted: (fn) => hooks.push(fn), createVNode: stubVnode, normalizeClass: (c) => c },
+            apiFetch: async () => ({
+                latestByAccount: { a1: { daily_checkin: { success: false, isToday: true, message: 'HTTP 502', createdAt: Date.now() } } },
+                previewsByAccount: {},
+                recentLogs: [{ id: 1, accountId: 'a1', accountName: 'Acc1', activityId: 'daily_checkin', activityName: '每日签到', success: false, message: 'HTTP 502', createdAt: Date.now() }],
+                supportsPreview: false,
+                scheduleStatus: { jobs: [{ key: 'codearts:checkin', kind: 'checkin', activityId: 'daily_checkin', activityName: '每日签到', cron: '18 9 * * *', validCron: true, enabled: true, mounted: true, inWindow: true, nextRunAt: Date.now() + 3600000 }], running: [], pendingRetries: [] },
+            }),
+            Icon: { __name: 'Icon' },
+            formatNumber: (n) => String(n ?? 0),
+        };
+        const av2 = await import(`../dist/web/assets/cph-activities-v2.js?t=${Date.now()}`);
+        assert.equal(av2.describeCronZh('18 9 * * *'), '每天 09:18');
+        assert.equal(av2.describeCronZh('10 19 * * 1'), '每周一 19:10');
+        assert.equal(av2.previewNextCronRuns('15 */6 * * *', 3).valid, true);
+        const comp = av2.create_ActivitiesTabProV2();
+        const render = comp.setup({
+            channelMeta: { id: 'codearts', name: '华为码道', activities: [{ id: 'daily_checkin', name: '每日签到', category: 'checkin', scheduleKind: 'daily_checkin', isPrimaryCheckin: true, supportsBatch: true }] },
+            accounts: [{ id: 'a1', name: 'Acc1', enabled: true, remainCredits: 900 }],
+            config: { autoCheckinEnabled: true, checkinCron: '18 9 * * *', extraSchedules: [] },
+        }, { emit: () => {} });
+        assert.ok(render());
+        for (const fn of hooks) await fn();
+        assert.ok(render());
+    } finally {
+        globalThis.__CPH_RUNTIME__ = prevRt;
+    }
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        const res = await app.inject({ method: 'GET', url: '/api/channels/codearts/activities' });
+        assert.equal(res.statusCode, 200);
+        const body = res.json();
+        assert.ok(body.scheduleStatus && Array.isArray(body.scheduleStatus.jobs));
+        const suiteRes = await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/activities/run-suite', payload: {} });
+        assert.equal(suiteRes.statusCode, 200);
+        assert.ok(Array.isArray(suiteRes.json().steps));
+    } finally {
+        await app.close();
+    }
+});
+
+
+test('4-Track Activity Lifecycle: separate task policies for daily / recurring-window / one-time / query', async () => {
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // 1. Raccoon: one-time first_login_grant must NOT get a daily/extra cron
+        const racRec = await app.inject({ method: 'POST', url: '/api/channels/raccoon/activities/apply-recommended', payload: {} });
+        assert.equal(racRec.statusCode, 200);
+        const racBody = racRec.json();
+        assert.equal(racBody.config.autoCheckinEnabled, true);
+        assert.equal(racBody.config.autoClaimEnabled, false);
+        assert.equal((racBody.config.extraSchedules || []).length, 0);
+        assert.equal(racBody.scheduleStatus.taskPlan.oneTime.length, 1);
+        assert.equal(racBody.scheduleStatus.taskPlan.oneTime[0].activityId, 'first_login_grant');
+
+        // 2. ZCode CN: daily report_activation + daily_claim + independent weekly_claim cron
+        const zcRec = await app.inject({ method: 'POST', url: '/api/channels/zcode-cn/activities/apply-recommended', payload: {} });
+        assert.equal(zcRec.statusCode, 200);
+        const zcBody = zcRec.json();
+        assert.equal(zcBody.config.autoCheckinEnabled, true);
+        assert.equal(zcBody.config.autoClaimEnabled, true);
+        assert.ok((zcBody.config.extraSchedules || []).some((x) => x.activityId === 'weekly_claim' && x.enabled === true));
+        assert.ok(zcBody.scheduleStatus.taskPlan.recurring.some((x) => x.activityId === 'weekly_claim' && x.boundJob));
+
+        // 3. WorkBuddy CN: splits daily / recurring (weekly + event paused until windowed) / one-time (no cron!) / query
+        const wbRec = await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/activities/apply-recommended', payload: {} });
+        assert.equal(wbRec.statusCode, 200);
+        const wbBody = wbRec.json();
+        const tp = wbBody.scheduleStatus.taskPlan;
+        assert.ok(tp.daily.length >= 3);
+        assert.ok(tp.recurring.some((x) => x.activityId === 'streak_manager'));
+        assert.ok(tp.recurring.some((x) => x.activityId === 'school_activity' && x.isEventWindow === true));
+        assert.equal(tp.oneTime.length, 1);
+        assert.equal(tp.oneTime[0].activityId, 'claim_rewards');
+        assert.ok(!(wbBody.config.extraSchedules || []).some((x) => x.activityId === 'claim_rewards'));
+        // Seasonal school_activity pre-created paused until user confirms date window
+        const schoolEx = (wbBody.config.extraSchedules || []).find((x) => x.activityId === 'school_activity');
+        assert.ok(schoolEx && schoolEx.enabled === false);
+    } finally {
+        await app.close();
+    }
+});
+
+
+test('ZCode 3008 concurrency limit: bounded cooldown, no 429-sink lockout, E2E backoff retry & short-cooldown queue recovery', async () => {
+    const { classifyZCodeUpstreamError, getZCodeUpstreamCooldownMs } = await import('../dist/channels/zcode-shared/disguise.js');
+    const { CooldownRepo } = await import('../dist/db/repos/cooldown-repo.js');
+    const Database = (await import('better-sqlite3')).default;
+
+    // 1. Classifier & cooldown unit assertions (object + raw JSON string)
+    const err3008 = { code: 3008, msg: 'user concurrency limit exceeded', logid: 'test-3008' };
+    assert.equal(classifyZCodeUpstreamError('cn', 429, err3008), 'concurrency_limited');
+    assert.equal(classifyZCodeUpstreamError('intl', 429, JSON.stringify(err3008)), 'concurrency_limited');
+    assert.equal(getZCodeUpstreamCooldownMs(429, err3008), 2_500);
+    assert.equal(classifyZCodeUpstreamError('cn', 429, { code: 1302, msg: 'rate limit' }), 'concurrency_limited');
+
+    const err1005 = { code: 1005, msg: 'exceed quota limit', logid: 'test-1005' };
+    assert.equal(classifyZCodeUpstreamError('cn', 429, err1005), 'quota_limited');
+    assert.equal(getZCodeUpstreamCooldownMs(429, err1005), 30 * 60_000);
+    assert.equal(classifyZCodeUpstreamError('cn', 429, { code: 1308, msg: 'quota exhausted' }), 'quota_limited');
+
+    // 2. CooldownRepo: transientConcurrency caps at 2.5s -> 4s -> 6s -> 10s and NEVER triggers 30m 429-sink
+    const memDb = new Database(':memory:');
+    memDb.exec('CREATE TABLE account_model_cooldowns (account_id TEXT NOT NULL, model TEXT NOT NULL, cooldown_until INTEGER NOT NULL, consecutive_failures INTEGER NOT NULL DEFAULT 1, last_429_at INTEGER, reason TEXT, PRIMARY KEY (account_id, model))');
+    try {
+        const repo = new CooldownRepo(memDb);
+        const now0 = Date.now();
+        const r1 = repo.recordFailure('zc-1', 'glm-5.3-flash', { transientConcurrency: true, cooldownMs: 2500, reason: 'code 3008' });
+        assert.ok(r1.cooldownUntil - now0 >= 2000 && r1.cooldownUntil - now0 <= 4000, '1st 3008 should cool ~2.5s');
+        assert.equal(repo.isIn429Sink('zc-1', 'glm-5.3-flash'), false, '3008 must not enter 30m 429-sink');
+
+        const r2 = repo.recordFailure('zc-1', 'glm-5.3-flash', { transientConcurrency: true, cooldownMs: 2500, reason: 'code 3008' });
+        assert.ok(r2.cooldownUntil - Date.now() >= 3500 && r2.cooldownUntil - Date.now() <= 5000, '2nd 3008 should cool ~4s, not 5m');
+        const r3 = repo.recordFailure('zc-1', 'glm-5.3-flash', { transientConcurrency: true, cooldownMs: 2500, reason: 'code 3008' });
+        assert.ok(r3.cooldownUntil - Date.now() >= 5500 && r3.cooldownUntil - Date.now() <= 7000, '3rd 3008 should cool ~6s');
+        const r4 = repo.recordFailure('zc-1', 'glm-5.3-flash', { transientConcurrency: true, cooldownMs: 2500, reason: 'code 3008' });
+        assert.ok(r4.cooldownUntil - Date.now() >= 9500 && r4.cooldownUntil - Date.now() <= 11500, '4th 3008 caps at 10s');
+        assert.equal(repo.isIn429Sink('zc-1', 'glm-5.3-flash'), false, 'repeated 3008 must still stay out of 30m 429-sink');
+
+        // Real quota 429 still escalates 60s -> 300s and enters 30m 429-sink
+        const q1 = repo.recordFailure('zc-quota', 'glm-5.3-flash', { is429: true, cooldownMs: 60_000, reason: 'exceed quota limit' });
+        assert.ok(q1.cooldownUntil - Date.now() >= 55_000);
+        assert.equal(repo.isIn429Sink('zc-quota', 'glm-5.3-flash'), true);
+        const q2 = repo.recordFailure('zc-quota', 'glm-5.3-flash', { is429: true, cooldownMs: 60_000, reason: 'exceed quota limit' });
+        assert.ok(q2.cooldownUntil - Date.now() >= 290_000, 'real quota 429 must still escalate to 5m');
+    } finally {
+        memDb.close();
+    }
+
+    // 3. E2E gateway test: both ZCode accounts hit 3008 simultaneously -> backoff retry succeeds with HTTP 200
+    //    AND immediate incoming request during short 2.5s cooldown waits cleanly instead of instant router-blocked 429!
+    let mode = 'spike-both';
+    const calls = [];
+    const okSse = (tag) => ({
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        stream: (async function* () {
+            yield `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}\n\n`;
+            yield `event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n`;
+            yield `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${tag}"}}\n\n`;
+            yield `event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n`;
+            yield `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n\n`;
+            yield `event: message_stop\ndata: {"type":"message_stop"}\n\n`;
+        })(),
+    });
+    const mockTransport = {
+        agentFactory: { evictAll() {}, evictAccount() {} },
+        async requestStream(account) {
+            calls.push({ mode, acc: account.name });
+            if (mode === 'spike-both' && calls.length <= 2) {
+                return { status: 429, headers: {}, rawErrorText: JSON.stringify(err3008), stream: (async function* () {})() };
+            }
+            if (mode === 'force-short-cooldown') {
+                return { status: 429, headers: {}, rawErrorText: JSON.stringify(err3008), stream: (async function* () {})() };
+            }
+            return okSse(`zcode-ok-${account.name}`);
+        },
+        async requestJson() {
+            const payload = {
+                code: 0,
+                data: {
+                    balances: [{ bucket_id: 'b1', show_name: 'GLM-5.3-Flash', total_units: 300000000, available_units: 250000000, used_units: 50000000, unit_type: 'token', expires_at: Math.floor(Date.now() / 1000) + 86400 * 7 }],
+                    plans: [{ plan_id: 'zcode-v3-start-plan', name: 'ZCODE WEEKEND BUILD', status: 'active', ends_at: Math.floor(Date.now() / 1000) + 86400 * 7 }],
+                },
+            };
+            return { status: 200, headers: {}, data: payload, rawText: JSON.stringify(payload) };
+        },
+    };
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
+    try {
+        // Verify defaultMaxConcurrency is now 1 for both zcode-cn & zcode-intl
+        const chRes = await app.inject({ method: 'GET', url: '/api/channels' });
+        const chList = chRes.json().channels || [];
+        const zcCn = chList.find((c) => (c.meta?.id || c.id) === 'zcode-cn');
+        const zcIntl = chList.find((c) => (c.meta?.id || c.id) === 'zcode-intl');
+        assert.equal(zcCn.meta.defaultMaxConcurrency, 1);
+        assert.equal(zcIntl.meta.defaultMaxConcurrency, 1);
+
+        // Add two start-plan ZCode CN accounts + global route for glm-5.3-flash
+        for (const name of ['zc-a', 'zc-b']) {
+            const addRes = await app.inject({
+                method: 'POST',
+                url: '/api/channels/zcode-cn/accounts',
+                payload: {
+                    name,
+                    enabled: true,
+                    proxyMode: 'direct',
+                    maxConcurrency: 1,
+                    credentials: { jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoiMTIzIn0.sig', zcodePlan: 'start-plan' },
+                },
+            });
+            assert.equal(addRes.statusCode, 200);
+        }
+        const routeRes = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.3-flash',
+                enabled: true,
+                strategy: 'channel-then-expiry',
+                queueTimeoutMs: 3000,
+                maxRetries: 6,
+                targets: [{ channelId: 'zcode-cn', upstreamModel: 'glm-5.3-flash', priority: 1, enabled: true }],
+            },
+        });
+        assert.equal(routeRes.statusCode, 200);
+
+        // Scenario A: Both accounts return 3008 -> gateway waits ~2.6s backoff and recovers with HTTP 200!
+        const chatRes = await app.inject({
+            method: 'POST',
+            url: '/v1/messages',
+            payload: {
+                model: 'glm-5.3-flash',
+                max_tokens: 64,
+                stream: true,
+                messages: [{ role: 'user', content: 'ping' }],
+            },
+        });
+        assert.equal(chatRes.statusCode, 200, `expected 200 after 3008 backoff recovery, got ${chatRes.statusCode}: ${chatRes.body}`);
+        assert.match(chatRes.body, /zcode-ok-zc-/, 'stream body should contain recovered assistant text');
+        assert.equal(calls.length, 3, `expected 3 upstream calls (2x 3008 + 1x 200), got ${calls.length}`);
+
+        // Scenario B: Put BOTH accounts into 2.5s transient cooldown via maxRetries=1, then immediately send next request -> waits & succeeds with 200!
+        const routeId = routeRes.json().route.id;
+        await app.inject({ method: 'PUT', url: `/api/global-router/routes/${routeId}`, payload: { maxRetries: 1, queueTimeoutMs: 1000 } });
+        mode = 'force-short-cooldown';
+        const failRes = await app.inject({
+            method: 'POST',
+            url: '/v1/messages',
+            payload: { model: 'glm-5.3-flash', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'burst' }] },
+        });
+        assert.equal(failRes.statusCode, 429);
+
+        mode = 'healthy';
+        const recoverRes = await app.inject({
+            method: 'POST',
+            url: '/v1/messages',
+            payload: { model: 'glm-5.3-flash', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'after burst' }] },
+        });
+        assert.equal(recoverRes.statusCode, 200, `expected router to wait through 2.5s concurrency cooldown instead of router-blocked 429, got ${recoverRes.statusCode}: ${recoverRes.body}`);
+        assert.match(recoverRes.body, /zcode-ok-zc-/);
+    } finally {
+        await app.close();
+    }
+});
+
+
+test('OpenCode Proxy-Pool Rotation Studio: secret-safe config mutations, SSRF guard, sync-global, reorder, policy & UI render', async () => {
+    const { parseOpenCodeProxyEntry, normalizeToOpenCodeProxyUrl, readOpenCodeProxyPoolState, mutateOpenCodeProxyPool } = await import('../dist/channels/opencode/proxy-pool.js');
+
+    // 1. Secret masking & SSRF guard
+    const parsed = parseOpenCodeProxyEntry('socks5://alice:supersecret@101.200.54.208:3333');
+    assert.equal(parsed.valid, true);
+    assert.equal(parsed.display, 'socks5://***@101.200.54.208:3333');
+    assert.equal(parsed.display.includes('supersecret'), false);
+    assert.equal(normalizeToOpenCodeProxyUrl('socks5h://u:p@1.92.77.1:3333'), 'socks5://u:p@1.92.77.1:3333');
+    assert.equal(normalizeToOpenCodeProxyUrl('direct'), 'direct');
+    const prevVitest = process.env.VITEST;
+    const prevNodeEnv = process.env.NODE_ENV;
+    delete process.env.VITEST;
+    process.env.NODE_ENV = 'production';
+    try {
+        assert.throws(() => normalizeToOpenCodeProxyUrl('socks5://127.0.0.1:1080'), /安全拦截/);
+        assert.throws(() => normalizeToOpenCodeProxyUrl('http://10.0.0.5:8080'), /安全拦截/);
+    } finally {
+        if (prevVitest !== undefined) process.env.VITEST = prevVitest;
+        process.env.NODE_ENV = prevNodeEnv;
+    }
+
+    // 2. Temp config.json end-to-end mutations (sync-global, add-custom, reorder, toggle-direct, save-policy, remove)
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-pool-test-'));
+    const cfgPath = path.join(tmpDir, 'config.json');
+    try {
+        fs.writeFileSync(cfgPath, JSON.stringify({
+            listen: '127.0.0.1:18080',
+            server_keys: ['sk-top-secret-server-key-123456'],
+            zen_keys: [],
+            go_keys: [],
+            anonymous: true,
+            warp: { enabled: false, pool_size: 2, stack: 'ipv6' },
+            proxies: ['direct'],
+            retry: { max_attempts: 3, timeout_seconds: 300 },
+            models: { refresh_seconds: 300, free_only: true },
+            performance: { max_anonymous_exits: 10, failure_cooldown_seconds: 15, connect_timeout_seconds: 8, free_tier_block_seconds: 0 },
+            rotation: { first_output_seconds: 30, sota: { alias: 'sota', order: ['deepseek-v4.1-flash', 'glm-5.3'] } },
+            webui: { enabled: true, password_hash: 'argon2id-secret-hash' },
+        }, null, 2), { mode: 0o600 });
+
+        const globalProxies = [
+            { id: 'px-1', label: '阿里云', protocol: 'socks5h', host: '101.200.54.208', port: 3333, url: 'socks5h://u1:pw1@101.200.54.208:3333', exitRegion: 'CN · 北京', groupTag: '国内', latencyMs: 250, probeOk: true },
+            { id: 'px-2', label: '弘速', protocol: 'socks5h', host: '1.1.1.1', port: 3333, url: 'socks5h://u2:pw2@1.1.1.1:3333', exitRegion: 'US · Denver', groupTag: '海外', latencyMs: 700, probeOk: true },
+        ];
+
+        const syncRes = await mutateOpenCodeProxyPool('sync-global', { includeDirect: true }, globalProxies, { configPath: cfgPath, skipRestart: true, skipJournal: true });
+        assert.equal(syncRes.proxyPool.totalExits, 3);
+        assert.equal(syncRes.proxyPool.exits[1].label, '阿里云');
+        assert.equal(JSON.stringify(syncRes).includes('pw1'), false, 'must never leak proxy password');
+        assert.equal(JSON.stringify(syncRes).includes('sk-top-secret'), false, 'must never leak server_keys');
+        assert.equal(JSON.stringify(syncRes).includes('argon2id-secret-hash'), false, 'must never leak webui hash');
+
+        const reordRes = await mutateOpenCodeProxyPool('reorder', { fromIndex: 2, toIndex: 1 }, globalProxies, { configPath: cfgPath, skipRestart: true, skipJournal: true });
+        assert.equal(reordRes.proxyPool.exits[1].label, '弘速');
+
+        const polRes = await mutateOpenCodeProxyPool('save-policy', {
+            maxAnonymousExits: 12,
+            failureCooldownSeconds: 20,
+            reasoningEffort: 'medium',
+            warp: { enabled: true, poolSize: 4, stack: 'dual' },
+            sotaOrder: ['deepseek-v4.1-flash', 'kimi-k3'],
+        }, globalProxies, { configPath: cfgPath, skipRestart: true, skipJournal: true });
+        assert.equal(polRes.engineConfig.maxAnonymousExits, 12);
+        assert.equal(polRes.engineConfig.failureCooldownSeconds, 20);
+        assert.equal(polRes.engineConfig.reasoningEffort, 'medium');
+        assert.equal(polRes.proxyPool.warp.enabled, true);
+        assert.equal(polRes.proxyPool.warp.poolSize, 4);
+
+        const rawAfter = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        assert.deepEqual(rawAfter.server_keys, ['sk-top-secret-server-key-123456'], 'server_keys must remain untouched');
+        assert.equal(rawAfter.webui.password_hash, 'argon2id-secret-hash', 'webui hash must remain untouched');
+
+        // 3. HTTP route integration with OPENCODE2API_CONFIG_PATH
+        const prevCfgEnv = process.env.OPENCODE2API_CONFIG_PATH;
+        const prevSkipRestart = process.env.OPENCODE2API_SKIP_RESTART;
+        process.env.OPENCODE2API_CONFIG_PATH = cfgPath;
+        process.env.OPENCODE2API_SKIP_RESTART = '1';
+        const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+        try {
+            const rt = await app.inject({ method: 'GET', url: '/api/channels/opencode/runtime' });
+            assert.equal(rt.statusCode, 200);
+            const rtJson = rt.json();
+            assert.equal(rtJson.proxyPool.totalExits, 3);
+            assert.equal(rtJson.engineConfig.maxAnonymousExits, 12);
+
+            const td = await app.inject({ method: 'POST', url: '/api/channels/opencode/proxy-pool/sync', payload: { action: 'toggle-direct', enabled: false } });
+            assert.equal(td.statusCode, 200);
+            assert.equal(td.json().proxyPool.directEnabled, false);
+            assert.equal(td.json().proxyPool.totalExits, 2);
+        } finally {
+            await app.close();
+            if (prevCfgEnv !== undefined) process.env.OPENCODE2API_CONFIG_PATH = prevCfgEnv; else delete process.env.OPENCODE2API_CONFIG_PATH;
+            if (prevSkipRestart !== undefined) process.env.OPENCODE2API_SKIP_RESTART = prevSkipRestart; else delete process.env.OPENCODE2API_SKIP_RESTART;
+        }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
 });

@@ -67,11 +67,36 @@ export function normalizeFlexibleProxyLine(rawInput, defaultProtocol = 'socks5h'
     const s = rawInput.trim();
     if (!s)
         throw new Error('代理地址不能为空');
-    if (s.includes('://'))
+    const buildWithLastAt = (proto, rest) => {
+        const atIdx = rest.lastIndexOf('@');
+        if (atIdx <= 0)
+            return `${proto}://${rest}`;
+        const creds = rest.slice(0, atIdx);
+        const hostPart = rest.slice(atIdx + 1);
+        const colonIdx = creds.indexOf(':');
+        const safeDecode = (v) => {
+            try { return decodeURIComponent(v); } catch { return v; }
+        };
+        const encodedCreds = colonIdx >= 0
+            ? `${encodeURIComponent(safeDecode(creds.slice(0, colonIdx)))}:${encodeURIComponent(safeDecode(creds.slice(colonIdx + 1)))}`
+            : encodeURIComponent(safeDecode(creds));
+        return `${proto}://${encodedCreds}@${hostPart}`;
+    };
+    if (s.includes('://')) {
+        const schemeIdx = s.indexOf('://');
+        const proto = s.slice(0, schemeIdx).trim().toLowerCase();
+        const rest = s.slice(schemeIdx + 3);
+        const slashIdx = rest.indexOf('/');
+        const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+        const suffix = slashIdx >= 0 ? rest.slice(slashIdx) : '';
+        if (authority.includes('@')) {
+            return `${buildWithLastAt(proto, authority)}${suffix}`;
+        }
         return s;
-    // user:pass@host:port
+    }
+    // user:pass@host:port (use lastIndexOf('@') so passwords containing '@' parse cleanly)
     if (s.includes('@')) {
-        return `${defaultProtocol}://${s}`;
+        return buildWithLastAt(defaultProtocol, s);
     }
     // Bracketed IPv6 literal (e.g. [::1]:8080) should go directly to URL parser
     if (s.startsWith('[')) {

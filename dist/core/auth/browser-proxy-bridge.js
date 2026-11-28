@@ -3,7 +3,79 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import { SocksClient } from 'socks';
-import { buildAgentForProxyUrl } from '../egress/proxy-agent-factory.js';
+import { buildAgentForProxyUrl, createSafeDnsLookup } from '../egress/proxy-agent-factory.js';
+import { assertSafeProxyHost, isAllowLocalProxy } from '../egress/ssrf-guard.js';
+const BLOCKED_BROWSER_TELEMETRY_EXACT = new Set([
+    'clients1.google.com',
+    'clients2.google.com',
+    'clients3.google.com',
+    'clients4.google.com',
+    'clients5.google.com',
+    'clients6.google.com',
+    'update.googleapis.com',
+    'clientservices.googleapis.com',
+    'safebrowsing.googleapis.com',
+    'safebrowsing.google.com',
+    'sb-ssl.google.com',
+    'optimizationguide-pa.googleapis.com',
+    'content-autofill.googleapis.com',
+    'chromefeedcontentsuggestions-pa.googleapis.com',
+    'chromewebstore.googleapis.com',
+    'chrome.cloudflare-dns.com',
+    'dns.google',
+    'mtalk.google.com',
+    'android.clients.google.com',
+    'www.googletagmanager.com',
+    'googletagmanager.com',
+    'www.google-analytics.com',
+    'google-analytics.com',
+    'ssl.google-analytics.com',
+    'analytics.google.com',
+    'doubleclick.net',
+    'googlesyndication.com',
+    'googleadservices.com',
+]);
+const BLOCKED_BROWSER_TELEMETRY_SUFFIXES = [
+    '.gvt1.com',
+    '.gvt2.com',
+    '.doubleclick.net',
+    '.googlesyndication.com',
+    '.googleadservices.com',
+    '.clients6.google.com',
+];
+// Chromium 156+ unconditionally probes accounts.google.com at startup even on about:blank.
+// On unencrypted overseas SOCKS5 proxies from China, cleartext SNI accounts.google.com triggers immediate proxy blackhole.
+// Block GAIA/Google-auth hosts unless the login session explicitly requires Google OAuth.
+export const GOOGLE_OAUTH_HOSTS = new Set([
+    'accounts.google.com',
+    'oauth2.googleapis.com',
+    'accounts.youtube.com',
+    'play.google.com',
+    'apis.google.com',
+    'lh3.googleusercontent.com',
+    'gds.google.com',
+]);
+const BLOCKED_NON_GOOGLE_OAUTH_EXACT = GOOGLE_OAUTH_HOSTS;
+export function isGoogleOAuthHost(rawHost) {
+    const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    return Boolean(host && GOOGLE_OAUTH_HOSTS.has(host));
+}
+export function isBlockedBrowserTelemetryHost(rawHost, options = {}) {
+    const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!host)
+        return false;
+    if (BLOCKED_BROWSER_TELEMETRY_EXACT.has(host))
+        return true;
+    if (host === 'gvt1.com' || host === 'gvt2.com')
+        return true;
+    for (const suf of BLOCKED_BROWSER_TELEMETRY_SUFFIXES) {
+        if (host.endsWith(suf))
+            return true;
+    }
+    if (!options?.allowGoogleOAuth && BLOCKED_NON_GOOGLE_OAUTH_EXACT.has(host))
+        return true;
+    return false;
+}
 function formatAuthorityHost(host) {
     return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
@@ -35,13 +107,22 @@ function connectViaHttpProxy(proxy, targetHost, targetPort, timeoutMs = 15_000) 
             }
         };
         const cleanProxyHost = String(proxy.host || '').replace(/^\[|\]$/g, '');
+        try {
+            assertSafeProxyHost(cleanProxyHost);
+        }
+        catch (err) {
+            reject(err);
+            return;
+        }
+        const safeLookup = createSafeDnsLookup(isAllowLocalProxy());
         const socket = proxy.protocol === 'https'
             ? tls.connect({
                 host: cleanProxyHost,
                 port: proxy.port,
+                lookup: safeLookup,
                 ...(net.isIP(cleanProxyHost) ? {} : { servername: cleanProxyHost }),
             })
-            : net.connect({ host: cleanProxyHost, port: proxy.port });
+            : net.connect({ host: cleanProxyHost, port: proxy.port, lookup: safeLookup });
         const timer = setTimeout(() => {
             finish(new Error(`上游代理 ${proxy.host}:${proxy.port} 握手超时`));
         }, timeoutMs);
@@ -90,6 +171,7 @@ function connectViaHttpProxy(proxy, targetHost, targetPort, timeoutMs = 15_000) 
     });
 }
 async function openUpstreamTunnel(proxy, targetHost, targetPort) {
+    assertSafeProxyHost(proxy.host);
     if (proxy.protocol === 'http' || proxy.protocol === 'https') {
         return connectViaHttpProxy(proxy, targetHost, targetPort);
     }
@@ -108,6 +190,9 @@ async function openUpstreamTunnel(proxy, targetHost, targetPort) {
             host: targetHost,
             port: targetPort,
         },
+        socket_options: {
+            lookup: createSafeDnsLookup(isAllowLocalProxy()),
+        },
         timeout: 15_000,
     });
     info.socket.setTimeout(0);
@@ -119,7 +204,9 @@ async function openUpstreamTunnel(proxy, targetHost, targetPort) {
  * proxies via --proxy-server) to tunnel 100% of HTTP & HTTPS traffic through the EXACT same
  * ProxyRecord (socks5h/socks5/socks4/http/https with auth & remote DNS), Fail-Closed.
  */
-export async function startBrowserProxyBridge(proxy) {
+export async function startBrowserProxyBridge(proxy, options = {}) {
+    const filterOpts = { allowGoogleOAuth: Boolean(options?.allowGoogleOAuth) || proxy.protocol === 'https' };
+    const onGoogleEvent = typeof options?.onGoogleEvent === 'function' ? options.onGoogleEvent : null;
     const activeSockets = new Set();
     const httpAgent = buildAgentForProxyUrl(proxy.url, 'http:');
     const httpsAgent = buildAgentForProxyUrl(proxy.url, 'https:');
@@ -128,6 +215,20 @@ export async function startBrowserProxyBridge(proxy) {
         if (!/^https?:\/\//i.test(rawUrl)) {
             clientRes.writeHead(400, { 'Content-Type': 'text/plain' });
             clientRes.end('Bad proxy request');
+            return;
+        }
+        let targetHttpHost = '';
+        try {
+            targetHttpHost = new URL(rawUrl).hostname;
+        }
+        catch {
+            clientRes.writeHead(400, { 'Content-Type': 'text/plain' });
+            clientRes.end('Invalid proxy target URL');
+            return;
+        }
+        if (isBlockedBrowserTelemetryHost(targetHttpHost, filterOpts)) {
+            clientRes.writeHead(204, { Connection: 'close' });
+            clientRes.end();
             return;
         }
         const headers = { ...clientReq.headers };
@@ -212,6 +313,25 @@ export async function startBrowserProxyBridge(proxy) {
             clientSocket.destroy();
             return;
         }
+        if (isBlockedBrowserTelemetryHost(host, filterOpts)) {
+            if (!filterOpts.allowGoogleOAuth && isGoogleOAuthHost(host)) {
+                try {
+                    onGoogleEvent?.({
+                        type: 'blocked_local',
+                        host,
+                        proxyProtocol: proxy.protocol,
+                        message: `当前会话默认拦截了 ${host}（防止国内明文 SOCKS5 启动探针断流）。如需使用 Google 登录，请点击上方「放行 Google 登录」按钮，或改用外部本地浏览器完成授权。`,
+                        ts: Date.now(),
+                    });
+                }
+                catch {
+                    // ignore
+                }
+            }
+            clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+            clientSocket.destroy();
+            return;
+        }
         // Fail-Closed: NEVER fall back to direct local network!
         void openUpstreamTunnel(proxy, host, port)
             .then(({ socket: upstreamSocket, leftover }) => {
@@ -246,7 +366,24 @@ export async function startBrowserProxyBridge(proxy) {
             upstreamSocket.once('close', cleanup);
             clientSocket.once('close', cleanup);
         })
-            .catch(() => {
+            .catch((err) => {
+            console.warn(`[browser-proxy-bridge] CONNECT ${host}:${port} via ${proxy.host}:${proxy.port} failed: ${err?.message || err}`);
+            if (isGoogleOAuthHost(host)) {
+                try {
+                    onGoogleEvent?.({
+                        type: 'upstream_failed',
+                        host,
+                        proxyProtocol: proxy.protocol,
+                        message: proxy.protocol !== 'https'
+                            ? `通过明文 ${proxy.protocol.toUpperCase()} 代理连接 ${host} 失败（${err?.message || '连接重置'}）。国内机房明文 SOCKS5/HTTP 代理常在 Google SNI 握手时被阻断，建议切换为加密 https:// 代理，或点击「外部链接兜底」在本地浏览器完成 Google 授权。`
+                            : `通过代理连接 ${host} 失败：${err?.message || '连接异常'}，请检查代理节点状态或改用外部本地浏览器授权。`,
+                        ts: Date.now(),
+                    });
+                }
+                catch {
+                    // ignore
+                }
+            }
             if (!clientSocket.destroyed) {
                 try {
                     clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
@@ -270,6 +407,10 @@ export async function startBrowserProxyBridge(proxy) {
     return {
         port,
         proxyUrl: `http://127.0.0.1:${port}`,
+        getAllowGoogleOAuth: () => filterOpts.allowGoogleOAuth,
+        setAllowGoogleOAuth: (allow) => {
+            filterOpts.allowGoogleOAuth = Boolean(allow);
+        },
         close: async () => {
             for (const s of activeSockets) {
                 try {

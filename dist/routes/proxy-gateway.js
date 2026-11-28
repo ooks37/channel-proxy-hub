@@ -1,14 +1,15 @@
 import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
-import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, getCustomApiKeyCount } from '../channels/custom-api/index.js';
+import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, getCustomApiKeyCount, countHealthyCustomApiKeys } from '../channels/custom-api/index.js';
 import { matchesAllowedModelList } from '../db/repos/api-key-repo.js';
 import { NoAvailableAccountError, } from '../core/router/global-smart-router.js';
 import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js';
 import { estimateAnthropicInputTokens, hasResponsesCompactionTrigger, normalizeInboundToCanonicalChat, } from '../core/protocol/canonical.js';
-import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, openGatedCanonicalStream, parseUpstreamStreamToCanonical, StreamIdleTimeoutError, UpstreamStreamError, withIdleStallGuard, } from '../core/protocol/stream-translator.js';
+import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, inferJsonErrorStatus, openGatedCanonicalStream, parseUpstreamStreamToCanonical, StreamIdleTimeoutError, UpstreamStreamError, withIdleStallGuard, } from '../core/protocol/stream-translator.js';
 import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core/protocol/modelscope-images.js';
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
-const STREAM_IDLE_STALL_MS = 60_000;
-const SENSITIVE_HEADER_RE = /^(authorization|x-authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|proxy-authorization|x-aliyun-captcha-verify-param)$/i;
+import { parseUpstreamQuotaCooldownMs } from '../core/router/quota-cooldown.js';
+const STREAM_IDLE_STALL_MS = 300_000;
+const SENSITIVE_HEADER_RE = /^(authorization|x-authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|x-security-token|dpop|proxy-authorization|x-aliyun-captcha-verify-param)$/i;
 const JWT_TOKEN_RE = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
 function safeJsonStringify(val, maxLen = 65536) {
     try {
@@ -23,8 +24,34 @@ function redactSecretsInText(raw, maxLen = 65536) {
     const scrubbed = String(raw || '')
         .replace(JWT_TOKEN_RE, 'eyJ***REDACTED_JWT***')
         .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***REDACTED***')
-        .replace(/(sk-cph-|ms-|pt-|drt-)[A-Za-z0-9_-]{6,}/g, '$1***REDACTED***');
-    return scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen)}... [truncated]` : scrubbed;
+        .replace(/(?<![A-Za-z0-9_-])(sk-cph-|sk-ant-|sk-proj-|ms-|pt-|drt-)[A-Za-z0-9_-]{6,}/g, '$1***REDACTED***')
+        .replace(/(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g, 'AIza***REDACTED***')
+        .replace(/([?&](?:api_?key|key|token|access_token|secret|auth|password|sig|signature)=)[^&\s"'\\]+/gi, '$1***REDACTED***');
+    return maxLen > 0 && scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen)}... [truncated]` : scrubbed;
+}
+function redactAndShrinkValue(val, maxStrLen = 4096, maxArrayLen = 32, depth = 0) {
+    if (val === null || val === undefined)
+        return val;
+    if (typeof val === 'string') {
+        const clean = redactSecretsInText(val, 0);
+        return clean.length > maxStrLen ? `${clean.slice(0, maxStrLen)}... [truncated ${clean.length} chars]` : clean;
+    }
+    if (typeof val !== 'object')
+        return val;
+    if (depth >= 6)
+        return '[nested]';
+    if (Array.isArray(val)) {
+        const slice = val.slice(0, maxArrayLen).map((item) => redactAndShrinkValue(item, maxStrLen, maxArrayLen, depth + 1));
+        if (val.length > maxArrayLen) {
+            slice.push(`[... ${val.length - maxArrayLen} more items truncated]`);
+        }
+        return slice;
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+        out[k] = redactAndShrinkValue(v, maxStrLen, maxArrayLen, depth + 1);
+    }
+    return out;
 }
 function redactHeaders(headers) {
     const safeHeaders = {};
@@ -46,7 +73,7 @@ function redactHeaders(headers) {
 function buildRedactedInboundSnapshot(req, rawBody, protocol) {
     return {
         method: req.method,
-        url: req.url,
+        url: redactSecretsInText(req.url, 2048),
         protocol,
         headers: redactHeaders(req.headers || {}),
         body: rawBody,
@@ -55,17 +82,50 @@ function buildRedactedInboundSnapshot(req, rawBody, protocol) {
 function buildRedactedDebugReq(prepared, inboundSnapshot = null) {
     const doc = {};
     if (inboundSnapshot)
-        doc.inbound = inboundSnapshot;
+        doc.inbound = { ...inboundSnapshot };
     if (prepared) {
         doc.upstream = {
             method: prepared.method,
-            url: prepared.url,
+            url: redactSecretsInText(prepared.url, 2048),
             protocol: prepared.upstreamProtocol ?? 'openai-chat',
             headers: redactHeaders(prepared.headers || {}),
             body: prepared.body,
         };
     }
-    return redactSecretsInText(safeJsonStringify(doc, 65536), 65536);
+    let out = redactSecretsInText(safeJsonStringify(doc, 65536), 0);
+    if (out.length <= 65536) {
+        return out;
+    }
+    // Always preserve valid JSON when oversized (>64KB) so log viewer & cURL replay never break
+    if (doc.upstream && doc.upstream.body !== undefined) {
+        doc.upstream = { ...doc.upstream, body: redactAndShrinkValue(doc.upstream.body, 2048, 16) };
+    }
+    out = redactSecretsInText(safeJsonStringify(doc, 65536), 0);
+    if (out.length <= 65536) {
+        return out;
+    }
+    if (doc.inbound && doc.inbound.body !== undefined) {
+        doc.inbound = { ...doc.inbound, body: redactAndShrinkValue(doc.inbound.body, 2048, 16) };
+    }
+    out = redactSecretsInText(safeJsonStringify(doc, 65536), 0);
+    if (out.length <= 65536) {
+        return out;
+    }
+    if (doc.upstream && doc.upstream.body !== undefined) {
+        doc.upstream = { ...doc.upstream, body: '[omitted: oversized request payload]' };
+    }
+    if (doc.inbound && doc.inbound.body !== undefined) {
+        doc.inbound = { ...doc.inbound, body: redactAndShrinkValue(doc.inbound.body, 512, 8) };
+    }
+    out = redactSecretsInText(safeJsonStringify(doc, 65536), 0);
+    if (out.length <= 65536) {
+        return out;
+    }
+    return safeJsonStringify({
+        truncated: true,
+        inbound: doc.inbound ? { method: doc.inbound.method, url: doc.inbound.url, protocol: doc.inbound.protocol, model: doc.inbound.body?.model } : null,
+        upstream: doc.upstream ? { method: doc.upstream.method, url: doc.upstream.url, protocol: doc.upstream.protocol } : null,
+    }, 65536);
 }
 function extractReconstructedFromJson(protocol, data) {
     if (!data || typeof data !== 'object')
@@ -199,9 +259,6 @@ function extractSessionKey(req, body) {
     if (typeof body.conversation === 'string' && body.conversation.trim()) {
         return body.conversation.trim();
     }
-    if (typeof body.previous_response_id === 'string' && body.previous_response_id.trim()) {
-        return body.previous_response_id.trim();
-    }
     const meta = body.metadata;
     if (meta && typeof meta.user_id === 'string' && meta.user_id.trim()) {
         return meta.user_id.trim();
@@ -212,27 +269,35 @@ function extractUsageTokens(data) {
     const u = data?.usage;
     if (!u || typeof u !== 'object')
         return { input: 0, output: 0, cached: 0 };
-    const output = Number(u.completion_tokens ?? u.output_tokens ?? 0);
+    const safeInt = (v) => {
+        const n = Number(v);
+        return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+    };
+    const output = safeInt(u.completion_tokens ?? u.output_tokens ?? 0);
     let input = 0;
     let cached = 0;
     if (u.prompt_tokens != null) {
-        input = Number(u.prompt_tokens || 0);
-        cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens ?? 0);
+        input = safeInt(u.prompt_tokens);
+        cached = safeInt(u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0);
     }
     else if (u.input_tokens != null) {
         if (u.input_tokens_details != null) {
-            input = Number(u.input_tokens || 0);
-            cached = Number(u.input_tokens_details?.cached_tokens ?? 0);
+            input = safeInt(u.input_tokens);
+            cached = safeInt(u.input_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0);
+        }
+        else if (u.cache_read_input_tokens != null || u.cache_creation_input_tokens != null) {
+            cached = safeInt(u.cache_read_input_tokens ?? 0);
+            const cacheCreation = safeInt(u.cache_creation_input_tokens ?? 0);
+            input = safeInt(u.input_tokens) + cached + cacheCreation;
         }
         else {
-            cached = Number(u.cache_read_input_tokens ?? u.cached_tokens ?? 0);
-            const cacheCreation = Number(u.cache_creation_input_tokens ?? 0);
-            input = Number(u.input_tokens || 0) + cached + cacheCreation;
+            input = safeInt(u.input_tokens);
+            cached = safeInt(u.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0);
         }
     }
     else {
-        cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? u.cached_tokens ?? 0);
-        input = cached + Number(u.cache_creation_input_tokens ?? 0);
+        cached = safeInt(u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? u.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0);
+        input = cached + safeInt(u.cache_creation_input_tokens ?? 0);
     }
     return { input, output, cached };
 }
@@ -278,9 +343,23 @@ function describeClientReasoning(body) {
 }
 function resolveUpstreamCooldownMs(pod, status, parsedErr, headers, errKind, globalSettings) {
     const gs = globalSettings || {};
+    if (errKind === 'concurrency_limited') {
+        const retryAfter = parseRetryAfterMs(headers);
+        if (retryAfter != null) {
+            return Math.min(15_000, Math.max(1_500, retryAfter));
+        }
+        const podMs = pod?.getUpstreamCooldownMs?.(status, parsedErr, headers);
+        if (typeof podMs === 'number' && Number.isFinite(podMs) && podMs > 0) {
+            return Math.min(15_000, Math.max(1_500, podMs));
+        }
+        return 2_500;
+    }
     if (errKind === 'quota_limited') {
         const defaultRateMs = Math.max(1000, Math.round(Number(gs.rateLimitCooldownSec ?? 60) * 1000));
-        return parseRetryAfterMs(headers) ?? pod?.getUpstreamCooldownMs?.(status, parsedErr, headers) ?? defaultRateMs;
+        return (parseRetryAfterMs(headers) ??
+            pod?.getUpstreamCooldownMs?.(status, parsedErr, headers) ??
+            parseUpstreamQuotaCooldownMs(status, parsedErr, headers) ??
+            defaultRateMs);
     }
     if (errKind === 'token_expired') {
         return Math.max(1000, Math.round(Number(gs.authErrorCooldownSec ?? 300) * 1000));
@@ -296,13 +375,13 @@ function parseRetryAfterMs(headers) {
         return undefined;
     const secs = Number(s);
     if (Number.isFinite(secs) && secs > 0) {
-        return Math.min(900_000, Math.max(5_000, Math.round(secs * 1000)));
+        return Math.min(86_400_000, Math.max(5_000, Math.round(secs * 1000)));
     }
     const ts = Date.parse(s);
     if (!Number.isNaN(ts)) {
         const delta = ts - Date.now();
         if (delta > 0)
-            return Math.min(900_000, Math.max(5_000, delta));
+            return Math.min(86_400_000, Math.max(5_000, delta));
     }
     return undefined;
 }
@@ -341,13 +420,13 @@ function recordGatewayAuthFail(req) {
 export function registerProxyGatewayRoutes(app, deps) {
     const safeRecordRequest = (rawEntry, apiKey) => {
         try {
-            const { _customApiKey, ...entry } = rawEntry;
+            const { _customApiKey, _skipKeyRecord, ...entry } = rawEntry;
             if (entry.channelId === 'custom-api') {
                 const ok = entry.statusCode >= 200 && entry.statusCode < 300;
                 const sample = Number(entry.ttftMs || entry.latencyMs || 0);
                 if (ok && sample > 0)
                     recordCustomApiLatency(entry.accountId, sample);
-                if (_customApiKey) {
+                if (_customApiKey && !_skipKeyRecord) {
                     recordCustomApiKeyResult(entry.accountId, _customApiKey, {
                         ok,
                         latencyMs: sample,
@@ -360,7 +439,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 if (entry.statusCode >= 200 && entry.statusCode < 300) {
                     consecutiveGatewayFailCount = 0;
                 }
-                else if (entry.statusCode >= 401 && entry.statusCode !== 404) {
+                else if (entry.statusCode >= 401 && entry.statusCode !== 404 && entry.statusCode !== 499) {
                     consecutiveGatewayFailCount++;
                     const burstThresh = Math.max(1, Number(deps.globalSettingsRepo?.get?.().alertFailureBurstThreshold ?? 5));
                     if (consecutiveGatewayFailCount >= burstThresh) {
@@ -385,6 +464,31 @@ export function registerProxyGatewayRoutes(app, deps) {
             console.error('[proxy-gateway] recordRequest failed:', err?.message || err);
         }
     };
+    const findMatchingDisabledDbKey = (got) => {
+        if (!got)
+            return null;
+        for (const k of deps.apiKeyRepo.listAll()) {
+            if (!k.enabled && timingSafeEqualStr(got, k.keyValue))
+                return k;
+        }
+        return null;
+    };
+    const enforceKeyStanding = (apiKey, req, reply) => {
+        if (!apiKey)
+            return true;
+        const now = Date.now();
+        const rolled = deps.apiKeyRepo._maybeRolloverQuota ? deps.apiKeyRepo._maybeRolloverQuota(apiKey, now) : apiKey;
+        const authErrProto = String(req.url || '').includes('/v1/messages') ? 'anthropic' : 'openai';
+        if (rolled.expiresAt && now >= rolled.expiresAt) {
+            reply.code(403).send(formatProtocolError(authErrProto, `API Key (${rolled.name}) 已过期`, 'permission_error'));
+            return false;
+        }
+        if (rolled.maxTotalTokens && rolled.totalTokens >= rolled.maxTotalTokens) {
+            reply.header('Retry-After', '60').code(429).send(formatProtocolError(authErrProto, `API Key (${rolled.name}) 累计 Token 已达额度上限 (${rolled.totalTokens} / ${rolled.maxTotalTokens})`, 'quota_exceeded'));
+            return false;
+        }
+        return true;
+    };
     /** Unified Global Gateway Key Auth: accepts DB managed multi-keys OR GLOBAL_GATEWAY_KEY env var */
     const authenticateGlobalGateway = (req, reply) => {
         const blockedSec = checkGatewayAuthRateLimit(req);
@@ -396,19 +500,28 @@ export function registerProxyGatewayRoutes(app, deps) {
         const got = extractGatewayKey(req);
         const envRequired = (process.env.GLOBAL_GATEWAY_KEY || '').trim();
         const settings = deps.globalSettingsRepo.get();
+        const authErrProto = String(req.url || '').includes('/v1/messages') ? 'anthropic' : 'openai';
         if (got) {
             const matchedDbKey = deps.apiKeyRepo.findMatchingEnabledKey(got);
             if (matchedDbKey) {
+                if (!enforceKeyStanding(matchedDbKey, req, reply)) {
+                    return { ok: false, apiKey: null, keyLabel: null };
+                }
                 return { ok: true, apiKey: matchedDbKey, keyLabel: matchedDbKey.name };
             }
             if (envRequired && timingSafeEqualStr(got, envRequired)) {
                 return { ok: true, apiKey: null, keyLabel: 'GLOBAL_GATEWAY_KEY' };
             }
+            const disabledKey = findMatchingDisabledDbKey(got);
+            if (disabledKey) {
+                recordGatewayAuthFail(req);
+                reply.code(401).send(formatProtocolError(authErrProto, `API Key (${disabledKey.name}) 已被停用`, 'authentication_error'));
+                return { ok: false, apiKey: null, keyLabel: null };
+            }
         }
         const strictRequired = Boolean(envRequired) ||
             settings.requireApiKey ||
             (Boolean(getAdminPassword()) && process.env.ALLOW_PUBLIC_GATEWAY !== 'true');
-        const authErrProto = String(req.url || '').includes('/v1/messages') ? 'anthropic' : 'openai';
         if (strictRequired) {
             recordGatewayAuthFail(req);
             reply.code(401).send(formatProtocolError(authErrProto, '全局网关 API Key 无效或未提供，请在「系统设置 → 全局 API Keys」中创建/复制密钥', 'authentication_error'));
@@ -424,10 +537,21 @@ export function registerProxyGatewayRoutes(app, deps) {
             return { ok: false, apiKey: null, keyLabel: null };
         }
         const got = extractGatewayKey(req);
+        const authErrProto = String(req.url || '').includes('/v1/messages') ? 'anthropic' : 'openai';
         if (got) {
             const matchedDbKey = deps.apiKeyRepo.findMatchingEnabledKey(got);
-            if (matchedDbKey)
+            if (matchedDbKey) {
+                if (!enforceKeyStanding(matchedDbKey, req, reply)) {
+                    return { ok: false, apiKey: null, keyLabel: null };
+                }
                 return { ok: true, apiKey: matchedDbKey, keyLabel: matchedDbKey.name };
+            }
+            const disabledKey = findMatchingDisabledDbKey(got);
+            if (disabledKey) {
+                recordGatewayAuthFail(req);
+                reply.code(401).send(formatProtocolError(authErrProto, `API Key (${disabledKey.name}) 已被停用`, 'authentication_error'));
+                return { ok: false, apiKey: null, keyLabel: null };
+            }
         }
         const envRequired = (process.env.GLOBAL_GATEWAY_KEY || '').trim();
         const requireAuth = Boolean(envRequired) ||
@@ -442,7 +566,6 @@ export function registerProxyGatewayRoutes(app, deps) {
         const cfg = deps.configRepo.getOrCreate(channelId);
         if (!got || !timingSafeEqualStr(got, cfg.apiKey)) {
             recordGatewayAuthFail(req);
-            const authErrProto = String(req.url || '').includes('/v1/messages') ? 'anthropic' : 'openai';
             reply.code(401).send(formatProtocolError(authErrProto, 'API Key 无效', 'authentication_error'));
             return { ok: false, apiKey: null, keyLabel: null };
         }
@@ -549,8 +672,8 @@ export function registerProxyGatewayRoutes(app, deps) {
         }
         const globalSettings = deps.globalSettingsRepo.get();
         const idleStallMs = Math.max(5000, Number(globalSettings.streamIdleStallMs ?? STREAM_IDLE_STALL_MS));
-        const requestTimeoutMs = Math.max(5000, Number(globalSettings.requestTimeoutMs ?? 60_000));
-        const streamHeaderTimeoutMs = Math.max(5000, Number(globalSettings.streamHeaderTimeoutMs ?? 60_000));
+        const requestTimeoutMs = Math.max(5000, Number(globalSettings.requestTimeoutMs ?? 300_000));
+        const streamHeaderTimeoutMs = Math.max(5000, Number(globalSettings.streamHeaderTimeoutMs ?? 300_000));
         const retryOn429 = globalSettings.retryOn429 !== false;
         const retryOn5xx = globalSettings.retryOn5xx !== false;
         const retryDelayMs = Math.max(0, Math.min(10_000, Number(globalSettings.retryDelayMs ?? 0)));
@@ -579,9 +702,11 @@ export function registerProxyGatewayRoutes(app, deps) {
             ? deps.responseCache.buildKey({
                 protocol,
                 model: lookupModel,
+                requestedModel,
+                suffixReasoningEffort: suffixReasoningEffort || undefined,
                 upstreamHint: forcedChannelId ? `${forcedChannelId}:${forcedUpstreamModel}` : (matchedRoute?.unifiedModel || 'auto'),
                 allowedChannelsKey: allowedChannels ? Array.from(allowedChannels).sort().join(',') : '*',
-                body: canonicalBody,
+                body: rawBody?.text && !canonicalBody?.text ? { ...canonicalBody, text: rawBody.text } : canonicalBody,
             })
             : null;
         if (cacheKey) {
@@ -617,7 +742,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     errorMsg: null,
                     debugReqJson: null,
                     debugResJson: null,
-                }, apiKey);
+                }, null);
                 reply
                     .code(200)
                     .header('X-CPH-Cache', 'HIT')
@@ -631,6 +756,8 @@ export function registerProxyGatewayRoutes(app, deps) {
         }
         const sessionKey = extractSessionKey(req, rawBody);
         const excludedAccountIds = new Set();
+        const concurrencyExcludedIds = new Set();
+        let concurrencyBackoffRounds = 0;
         const refreshedAccountIds = new Set();
         const attemptsTrace = [];
         const enabledCustomAccounts = (!forcedChannelId || forcedChannelId === 'custom-api')
@@ -643,38 +770,70 @@ export function registerProxyGatewayRoutes(app, deps) {
             ? Math.min(12, Math.max(enabledCustomCount, totalCustomKeys))
             : 0;
         const maxAttempts = pinnedAccountId ? 1 : (configuredRetries === 0 ? 1 : Math.min(20, Math.max(1 + configuredRetries, minCustomPool)));
+        const autoFallbackTargets = !forcedChannelId && !matchedRoute ? buildFallbackTargetsForModel(lookupModel) : null;
+        const isModelOrEndpointError = (statusCode, errSnippet = '') => statusCode === 404 || (statusCode === 400 && /model|unsupport|not.?found|does not exist|unknown|100004/i.test(String(errSnippet)));
         const hasCustomApiFailoverCandidate = (failedLease, statusCode, errSnippet = '') => {
-            if (failedLease?.channelId !== 'custom-api')
+            if (!failedLease)
                 return false;
-            const isModelOrEndpointErr = statusCode === 404 || (statusCode === 400 && /model|unsupported|not.?found|does not exist|unknown/i.test(String(errSnippet)));
-            if (!isModelOrEndpointErr)
+            if (!isModelOrEndpointError(statusCode, errSnippet))
                 return false;
-            const otherCustomExists = deps.accountRepo
-                .listByChannel('custom-api')
-                .some((a) => a.enabled && a.id !== failedLease.account.id && !excludedAccountIds.has(a.id) && Boolean(matchCustomApiAccountModel(a, failedLease.upstreamModel)));
-            if (otherCustomExists)
-                return true;
-            if (!forcedChannelId && matchedRoute?.targets?.some((t) => t.enabled && (t.channelId !== 'custom-api' || (t.accountId && t.accountId !== failedLease.account.id))))
+            if (failedLease.channelId === 'custom-api') {
+                const otherCustomExists = deps.accountRepo
+                    .listByChannel('custom-api')
+                    .some((a) => a.enabled && a.id !== failedLease.account.id && !excludedAccountIds.has(a.id) && Boolean(matchCustomApiAccountModel(a, failedLease.upstreamModel)));
+                if (otherCustomExists)
+                    return true;
+            }
+            const routeTargets = matchedRoute?.targets ?? autoFallbackTargets;
+            if (!forcedChannelId && routeTargets?.some((t) => {
+                if (!t.enabled)
+                    return false;
+                if (allowedChannels && !allowedChannels.has(t.channelId))
+                    return false;
+                if (t.channelId === failedLease.channelId && (!t.accountId || t.accountId === failedLease.account.id))
+                    return false;
+                return deps.accountRepo
+                    .listByChannel(t.channelId)
+                    .some((a) => a.enabled && (!t.accountId || a.id === t.accountId) && !excludedAccountIds.has(a.id));
+            }))
                 return true;
             return false;
         };
-        const shouldRetryError = (statusCode, errKind, attempt, failedLease, errSnippet = '') => {
+        const shouldRetryError = (statusCode, errKind, attempt, failedLease, errSnippet = '', hasHealthyMultiKey = false) => {
             if (attempt + 1 >= maxAttempts)
                 return false;
+            if (hasHealthyMultiKey)
+                return true;
             if (hasCustomApiFailoverCandidate(failedLease, statusCode, errSnippet))
                 return true;
-            if (errKind === 'fatal' || ((statusCode === 400 || statusCode === 404 || statusCode === 413 || statusCode === 414 || statusCode === 422) && errKind !== 'quota_limited'))
-                return false;
-            if (statusCode === 429 || errKind === 'quota_limited')
-                return retryOn429;
-            if (statusCode >= 500 || statusCode === 408 || errKind === 'upstream_error')
+            if (statusCode >= 500 || statusCode === 408 || errKind === 'upstream_error' || errKind === 'transient')
                 return retryOn5xx;
+            if (statusCode === 429 || errKind === 'quota_limited' || errKind === 'concurrency_limited')
+                return retryOn429;
+            if (errKind === 'fatal' || ((statusCode === 400 || statusCode === 404 || statusCode === 413 || statusCode === 414 || statusCode === 422) && errKind !== 'quota_limited' && errKind !== 'concurrency_limited'))
+                return false;
             return true;
         };
-        const waitBeforeRetry = async () => {
-            if (retryDelayMs > 0 && !isClientGone()) {
-                await new Promise((r) => setTimeout(r, retryDelayMs));
+        const waitInterruptible = async (ms) => {
+            if (ms > 0 && !isClientGone()) {
+                await new Promise((resolve) => {
+                    const done = () => {
+                        clearTimeout(t);
+                        req.raw.off('aborted', done);
+                        reply.raw.off('close', done);
+                        resolve();
+                    };
+                    const t = setTimeout(done, ms);
+                    req.raw.once('aborted', done);
+                    reply.raw.once('close', done);
+                });
             }
+        };
+        const waitBeforeRetry = async (errKind) => {
+            const delay = retryDelayMs > 0
+                ? retryDelayMs
+                : (errKind === 'concurrency_limited' ? 150 + Math.floor(Math.random() * 200) : 0);
+            await waitInterruptible(delay);
         };
         const resolveCreditMultiplier = (l) => {
             const mRec = deps.modelRepo.findAnyByModelOrAlias(l.channelId, l.upstreamModel) ||
@@ -688,9 +847,15 @@ export function registerProxyGatewayRoutes(app, deps) {
             (!req.raw.complete && req.raw.destroyed);
         let lastErrorStatus = 502;
         let lastErrorBody = formatProtocolError(protocol, '无可用上游账号');
+        let pendingFailureRecord = null;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
-            if (isClientGone())
+            if (isClientGone()) {
+                if (pendingFailureRecord) {
+                    safeRecordRequest(pendingFailureRecord, apiKey);
+                    pendingFailureRecord = null;
+                }
                 return;
+            }
             const queueAbort = new AbortController();
             const onQueueClientAbort = () => queueAbort.abort();
             req.raw.once('aborted', onQueueClientAbort);
@@ -711,7 +876,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         messages: Array.isArray(canonicalBody.messages) ? canonicalBody.messages : undefined,
                         system: rawBody.system,
                         excludeAccountIds: excludedAccountIds,
-                        queueTimeoutMsOverride: attempt > 0 ? 0 : undefined,
+                        queueTimeoutMsOverride: concurrencyBackoffRounds > 0 ? 3500 : (attempt > 0 ? 0 : undefined),
                         signal: queueAbort.signal,
                     });
                 }
@@ -730,7 +895,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             stickyTtlSec: globalSettings.stickyEnabled === false ? 0 : globalSettings.defaultStickyTtlSec,
                             queueTimeoutMs: globalSettings.defaultQueueTimeoutMs,
                         },
-                        queueTimeoutMsOverride: attempt > 0 ? 0 : undefined,
+                        queueTimeoutMsOverride: concurrencyBackoffRounds > 0 ? 3500 : (attempt > 0 ? 0 : undefined),
                         signal: queueAbort.signal,
                     });
                 }
@@ -739,6 +904,23 @@ export function registerProxyGatewayRoutes(app, deps) {
                 if (err instanceof NoAvailableAccountError) {
                     if (err.statusCode === 499 || isClientGone())
                         return;
+                    if (attempt > 0 &&
+                        concurrencyExcludedIds.size > 0 &&
+                        concurrencyBackoffRounds < 2 &&
+                        retryOn429 &&
+                        !isClientGone()) {
+                        concurrencyBackoffRounds++;
+                        for (const id of concurrencyExcludedIds) {
+                            excludedAccountIds.delete(id);
+                        }
+                        concurrencyExcludedIds.clear();
+                        const backoffMs = (concurrencyBackoffRounds === 1 ? 2_600 : 4_200) + Math.floor(Math.random() * 600);
+                        await waitInterruptible(backoffMs);
+                        if (isClientGone())
+                            return;
+                        attempt--;
+                        continue;
+                    }
                     const replyStatus = attempt > 0 ? lastErrorStatus : err.statusCode;
                     const errType = replyStatus === 404
                         ? 'not_found_error'
@@ -748,7 +930,11 @@ export function registerProxyGatewayRoutes(app, deps) {
                     const replyBody = attempt > 0
                         ? lastErrorBody
                         : formatProtocolError(protocol, err.message, errType);
-                    if (attempt === 0 && (replyStatus === 429 || replyStatus === 503)) {
+                    if (attempt > 0 && pendingFailureRecord) {
+                        safeRecordRequest(pendingFailureRecord, apiKey);
+                        pendingFailureRecord = null;
+                    }
+                    else if (attempt === 0 && (replyStatus === 429 || replyStatus === 503)) {
                         const targetChannelId = forcedChannelId || err.primaryChannelId || 'global';
                         const targetUpstream = forcedChannelId ? forcedUpstreamModel : (err.primaryUpstreamModel || lookupModel);
                         const inboundSnapshot = buildRedactedInboundSnapshot(req, rawBody, protocol);
@@ -819,6 +1005,10 @@ export function registerProxyGatewayRoutes(app, deps) {
             };
             req.raw.once('aborted', onClientAborted);
             reply.raw.once('close', onReplyCloseEarly);
+            if (isClientGone()) {
+                clientDisconnected = true;
+                abortController.abort();
+            }
             const detachPreStreamListeners = () => {
                 req.raw.off('aborted', onClientAborted);
                 reply.raw.off('close', onReplyCloseEarly);
@@ -845,11 +1035,20 @@ export function registerProxyGatewayRoutes(app, deps) {
             const sanitized = !isImageReq && deps.promptSanitizer
                 ? deps.promptSanitizer.sanitizeChatBody(canonicalBody, lease.channelId)
                 : { body: canonicalBody, hitCount: 0 };
+            const sanitizedRaw = !isImageReq && (protocol === 'anthropic' || protocol === 'responses') && deps.promptSanitizer?.sanitizeNativeBody
+                ? deps.promptSanitizer.sanitizeNativeBody(rawBody, lease.channelId, protocol)
+                : { body: rawBody, hitCount: 0 };
             const buildPrepared = (degradedMode) => {
                 const passthroughHeaders = {};
                 for (const hk of [
                     'anthropic-beta',
                     'x-codex-beta-features',
+                    'x-session-id',
+                    'x-session-affinity',
+                    'x-opencode-session',
+                    'x-opencode-session-id',
+                    'x-opencode-project',
+                    'x-opencode-request',
                     'x-autoclaw-session-id',
                     'x-autoclaw-agent-id',
                     'x-autoclaw-zcode-invocation-id',
@@ -871,6 +1070,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const clientReasoningDesc = describeClientReasoning(outboundBody);
                 const clientSpecifiedReasoning = Boolean(clientReasoningDesc);
                 let effectiveReasoning = isImageReq ? '' : 'upstream-default';
+                let applyReasoningOverrideToRaw = false;
                 if (!isImageReq) {
                     if (suffixReasoningEffort) {
                         const nextBody = { ...outboundBody, reasoning_effort: suffixReasoningEffort };
@@ -878,6 +1078,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         delete nextBody.thinking;
                         outboundBody = nextBody;
                         effectiveReasoning = `suffix:${suffixReasoningEffort}`;
+                        applyReasoningOverrideToRaw = true;
                     }
                     else if (reasoningPolicy === 'passthrough') {
                         effectiveReasoning = clientSpecifiedReasoning ? `client:${clientReasoningDesc}` : 'passthrough';
@@ -888,10 +1089,12 @@ export function registerProxyGatewayRoutes(app, deps) {
                         delete nextBody.thinking;
                         outboundBody = nextBody;
                         effectiveReasoning = `override:${configuredEffort}`;
+                        applyReasoningOverrideToRaw = true;
                     }
                     else if (configuredEffort && !clientSpecifiedReasoning) {
                         outboundBody = { ...outboundBody, reasoning_effort: configuredEffort };
                         effectiveReasoning = `default:${configuredEffort}`;
+                        applyReasoningOverrideToRaw = true;
                     }
                     else if (clientSpecifiedReasoning) {
                         effectiveReasoning = `client:${clientReasoningDesc}`;
@@ -901,6 +1104,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                     model: requestedModel,
                     upstreamModel: lease.upstreamModel,
                     body: outboundBody,
+                    rawProtocol: protocol,
+                    rawBody: sanitizedRaw.body,
+                    applyReasoningOverrideToRaw,
                     stream: clientWantsStream,
                     protocol,
                     degraded: degradedMode,
@@ -910,8 +1116,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 if (effectiveReasoning && effectiveReasoning !== 'upstream-default') {
                     p.disguiseReport = `${p.disguiseReport} [思考:${effectiveReasoning}]`;
                 }
-                if (sanitized.hitCount > 0) {
-                    p.disguiseReport = `${p.disguiseReport} [脱敏命中 ${sanitized.hitCount} 处]`;
+                const totalSanitizeHits = Math.max(sanitized.hitCount, sanitizedRaw.hitCount);
+                if (totalSanitizeHits > 0) {
+                    p.disguiseReport = `${p.disguiseReport} [脱敏命中 ${totalSanitizeHits} 处]`;
                 }
                 if (isResponsesCompactionV2) {
                     p.disguiseReport = `${p.disguiseReport} [Remote Compaction v2]`;
@@ -925,36 +1132,44 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const failedToken = String(lease.account.credentials.accessToken ||
                     lease.account.credentials.access_token ||
                     lease.account.credentials.jwt ||
+                    lease.account.credentials.securityToken ||
+                    lease.account.credentials.accessKey ||
                     '');
                 try {
-                    const ok = await deps.refreshMutex.runExclusive(lease.account.id, async () => {
+                    const res = await deps.refreshMutex.runExclusive(lease.account.id, async () => {
                         const latest = deps.accountRepo.getById(lease.channelId, lease.account.id);
                         const latestToken = latest
                             ? String(latest.credentials.accessToken ||
                                 latest.credentials.access_token ||
                                 latest.credentials.jwt ||
+                                latest.credentials.securityToken ||
+                                latest.credentials.accessKey ||
                                 '')
                             : '';
                         if (latest && latestToken && latestToken !== failedToken) {
-                            return true;
+                            return { account: latest, credentials: latest.credentials, alreadyRotated: true };
                         }
                         const refreshed = await pod.refreshCredentials(latest ?? lease.account);
-                        if (refreshed) {
-                            deps.accountRepo.update(lease.channelId, lease.account.id, {
+                        if (refreshed?.credentials) {
+                            const updated = deps.accountRepo.update(lease.channelId, lease.account.id, {
                                 credentials: refreshed.credentials,
                                 cooldownUntil: null,
                                 lastError: null,
-                            });
-                            deps.cooldownRepo?.clearAccountCooldowns?.(lease.account.id);
-                            return true;
+                            }) || { ...(latest ?? lease.account), credentials: refreshed.credentials };
+                            (deps.cooldownRepo?.clearAuthCooldowns ?? deps.cooldownRepo?.clearAccountCooldowns)?.call(deps.cooldownRepo, lease.account.id);
+                            return { account: updated, credentials: updated.credentials, alreadyRotated: false };
                         }
-                        return false;
+                        return null;
                     });
+                    const ok = Boolean(res && (res === true || res.credentials || res.account));
                     if (ok) {
                         // Always sync THIS caller's lease credentials from DB so concurrent single-flight waiters never retry with stale tokens
                         const freshAcc = deps.accountRepo.getById(lease.channelId, lease.account.id);
                         if (freshAcc) {
                             lease.account.credentials = freshAcc.credentials;
+                        }
+                        else if (res && typeof res === 'object' && res.credentials) {
+                            lease.account.credentials = res.credentials;
                         }
                     }
                     return ok;
@@ -1009,7 +1224,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         error: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
                         stickyHit: lease.stickyHit,
                     });
-                    safeRecordRequest({
+                    const imgRecord = {
                         channelId: lease.channelId,
                         accountId: lease.account.id,
                         proxyId: lease.account.proxyId,
@@ -1026,14 +1241,17 @@ export function registerProxyGatewayRoutes(app, deps) {
                         apiKeyId: apiKey?.id ?? null,
                         apiKeyName: auth?.keyLabel ?? null,
                         isTest,
+                        stickyHit: lease.stickyHit,
+                        attemptsCount: attemptsTrace.length,
                         trace: [...attemptsTrace],
                         disguiseReport: `${prepared.disguiseReport} [Async Image Poll]`,
                         errorMsg: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
                         outputTps: null,
                         debugReqJson: shouldCaptureDebug(imgRes.status >= 400) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
                         debugResJson: shouldCaptureDebug(imgRes.status >= 400) ? buildRedactedDebugRes(imgRes.status, imgRes.data) : null,
-                    }, apiKey);
+                    };
                     if (imgRes.status >= 200 && imgRes.status < 300) {
+                        safeRecordRequest(imgRecord, apiKey);
                         if (lease.account.lastError) {
                             try {
                                 deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null });
@@ -1045,27 +1263,48 @@ export function registerProxyGatewayRoutes(app, deps) {
                         exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
                         return;
                     }
-                    // Non-uncertain submit error (e.g. 429/401) can rotate; 400 returns immediately
-                    if (imgRes.status >= 400 && imgRes.status < 500 && imgRes.status !== 401 && imgRes.status !== 403 && imgRes.status !== 429) {
-                        releaseOutcome = { cancelled: true };
+                    const imgErrSnippet = JSON.stringify(imgRes.data ?? '').slice(0, 300);
+                    const imgErrKind = pod.classifyUpstreamError(imgRes.status, imgRes.data);
+                    // Non-uncertain submit error (e.g. 429/401) can rotate; deterministic 4xx returns unless another failover target exists
+                    if (imgErrKind === 'fatal' &&
+                        imgRes.status >= 400 &&
+                        imgRes.status < 500 &&
+                        imgRes.status !== 401 &&
+                        imgRes.status !== 403 &&
+                        imgRes.status !== 429 &&
+                        !(attempt + 1 < maxAttempts && hasCustomApiFailoverCandidate(lease, imgRes.status, imgErrSnippet))) {
+                        safeRecordRequest(imgRecord, apiKey);
+                        releaseOutcome = { cancelled: true, breakSticky: true };
                         exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
                         return;
                     }
+                    pendingFailureRecord = imgRecord;
+                    if (isModelOrEndpointError(imgRes.status, imgErrSnippet)) {
+                        for (const chAcc of deps.accountRepo.listByChannel(lease.channelId)) {
+                            excludedAccountIds.add(chAcc.id);
+                        }
+                    }
                     excludedAccountIds.add(lease.account.id);
+                    if (imgErrKind === 'concurrency_limited')
+                        concurrencyExcludedIds.add(lease.account.id);
                     lastErrorStatus = imgRes.status;
                     lastErrorBody = imgRes.data;
+                    const imgIsConc = imgErrKind === 'concurrency_limited';
                     releaseOutcome = isTest
                         ? { cancelled: true }
                         : {
                             failed: true,
-                            is429: imgRes.status === 429,
-                            rateLimited: imgRes.status === 429,
-                            cooldownMs: resolveUpstreamCooldownMs(pod, imgRes.status, imgRes.data, imgRes.headers, imgRes.status === 429 ? 'quota_limited' : 'upstream_error', globalSettings),
+                            is429: !imgIsConc && (imgRes.status === 429 || imgErrKind === 'quota_limited'),
+                            rateLimited: !imgIsConc && (imgRes.status === 429 || imgErrKind === 'quota_limited' || imgErrKind === 'token_expired'),
+                            transientConcurrency: imgIsConc,
+                            accountWide: imgErrKind === 'token_expired',
+                            cooldownMs: resolveUpstreamCooldownMs(pod, imgRes.status, imgRes.data, imgRes.headers, imgErrKind, globalSettings),
+                            reason: imgErrSnippet.slice(0, 120),
                             breakSticky: true,
                         };
-                    if (!shouldRetryError(imgRes.status, imgRes.status === 429 ? 'quota_limited' : 'upstream_error', attempt))
+                    if (!shouldRetryError(imgRes.status, imgErrKind, attempt, lease, imgErrSnippet))
                         break;
-                    await waitBeforeRetry();
+                    await waitBeforeRetry(imgErrKind);
                     continue;
                 }
                 // ── Path B: Unified Streaming / Translated / Stream-Aggregated Pipeline ─
@@ -1079,15 +1318,23 @@ export function registerProxyGatewayRoutes(app, deps) {
                     // Ensure upstream body requests stream:true, accepts SSE, and requests usage on OpenAI Chat streams
                     const streamPrepared = (p) => {
                         const proto = p.upstreamProtocol ?? 'openai-chat';
-                        const nextBody = { ...p.body, stream: true };
+                        const isGemini = proto === 'google-gemini';
+                        const nextBody = isGemini ? { ...p.body } : { ...p.body, stream: true };
                         if (proto === 'openai-chat' && !nextBody.stream_options) {
                             nextBody.stream_options = { include_usage: true };
                         }
-                        return {
+                        const nextUrl = isGemini && /:generateContent(?:\?|$)/i.test(String(p.url || ''))
+                            ? String(p.url).replace(/:generateContent(\?.*)?$/i, ':streamGenerateContent?alt=sse')
+                            : p.url;
+                        const next = {
                             ...p,
+                            url: nextUrl,
                             headers: { ...p.headers, Accept: 'text/event-stream' },
                             body: nextBody,
                         };
+                        return typeof pod.signPreparedRequest === 'function'
+                            ? pod.signPreparedRequest(lease.account, next)
+                            : next;
                     };
                     prepared = streamPrepared(prepared);
                     currentPrepared = prepared;
@@ -1111,7 +1358,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                         let parsedErr = parseStreamErr(upstreamRes.rawErrorText);
                         let errKind = pod.classifyUpstreamError(upstreamRes.status, parsedErr);
                         if (errKind === 'content_blocked') {
+                            degradedAttempted = true;
                             prepared = streamPrepared(buildPrepared(true));
+                            currentPrepared = prepared;
                             upstreamRes = await deps.transport.requestStream(lease.account, {
                                 method: prepared.method,
                                 url: prepared.url,
@@ -1123,6 +1372,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         }
                         else if (errKind === 'token_expired' && (await tryRefreshToken())) {
                             prepared = streamPrepared(buildPrepared(false));
+                            currentPrepared = prepared;
                             upstreamRes = await deps.transport.requestStream(lease.account, {
                                 method: prepared.method,
                                 url: prepared.url,
@@ -1147,7 +1397,19 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 error: errSnippet,
                                 stickyHit: lease.stickyHit,
                             });
-                            safeRecordRequest({
+                            const attemptLatencyMs = Date.now() - startMs;
+                            const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
+                                Number(prepared.totalKeys || 1) > 1 &&
+                                (errKind === 'quota_limited' || errKind === 'token_expired');
+                            if (lease.channelId === 'custom-api' && prepared?.selectedKey && !willMarkCustomKeyPool) {
+                                recordCustomApiKeyResult(lease.account.id, prepared.selectedKey, {
+                                    ok: false,
+                                    latencyMs: attemptLatencyMs,
+                                    statusCode: upstreamRes.status,
+                                    errorMsg: errSnippet,
+                                });
+                            }
+                            pendingFailureRecord = {
                                 channelId: lease.channelId,
                                 accountId: lease.account.id,
                                 proxyId: lease.account.proxyId,
@@ -1159,7 +1421,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 inputTokens: 0,
                                 outputTokens: 0,
                                 cachedTokens: 0,
-                                latencyMs: Date.now() - startMs,
+                                latencyMs: attemptLatencyMs,
                                 apiKeyId: apiKey?.id ?? null,
                                 apiKeyName: auth?.keyLabel ?? null,
                                 isTest,
@@ -1168,7 +1430,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 creditMultiplier: resolveCreditMultiplier(lease),
                                 trace: [...attemptsTrace],
                                 disguiseReport: prepared.disguiseReport,
-                            _customApiKey: prepared?.selectedKey || undefined,
+                                _customApiKey: prepared?.selectedKey || undefined,
+                                _skipKeyRecord: true,
                                 errorMsg: errSnippet,
                                 outputTps: null,
                                 debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
@@ -1177,7 +1440,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                         rawErrorText: String(upstreamRes.rawErrorText || '').slice(0, 16384),
                                     })
                                     : null,
-                            }, apiKey);
+                            };
                             // Fast-fail deterministic client 400/404/422 errors, unless custom-api has another endpoint/target for this model
                             if (errKind === 'fatal' &&
                                 upstreamRes.status >= 400 &&
@@ -1185,26 +1448,35 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 upstreamRes.status !== 408 &&
                                 upstreamRes.status !== 429 &&
                                 !(attempt + 1 < maxAttempts && hasCustomApiFailoverCandidate(lease, upstreamRes.status, errSnippet))) {
-                                releaseOutcome = { cancelled: true };
+                                safeRecordRequest(pendingFailureRecord, apiKey);
+                                pendingFailureRecord = null;
+                                releaseOutcome = { cancelled: true, breakSticky: true };
                                 exposeHeaders(reply.code(upstreamRes.status), attemptsTrace.length, prepared.effectiveReasoning || '')
                                     .send(typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet));
                                 return;
+                            }
+                            if (lease.channelId !== 'custom-api' && isModelOrEndpointError(upstreamRes.status, errSnippet)) {
+                                for (const chAcc of deps.accountRepo.listByChannel(lease.channelId)) {
+                                    excludedAccountIds.add(chAcc.id);
+                                }
                             }
                             if (lease.channelId === 'custom-api' &&
                                 Number(prepared.totalKeys || 1) > 1 &&
                                 (errKind === 'quota_limited' || errKind === 'token_expired')) {
                                 markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, upstreamRes.status, parsedErr, upstreamRes.headers, errKind, globalSettings), errSnippet, upstreamRes.status);
-                                if (Number(prepared.healthyKeysRemaining || 0) > 0) {
+                                if (countHealthyCustomApiKeys(lease.account) > 0) {
                                     lastErrorStatus = upstreamRes.status || 502;
                                     lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
                                     releaseOutcome = { cancelled: true, breakSticky: true };
-                                    if (!shouldRetryError(upstreamRes.status, errKind, attempt, lease, errSnippet))
+                                    if (!shouldRetryError(upstreamRes.status, errKind, attempt, lease, errSnippet, true))
                                         break;
                                     await waitBeforeRetry();
                                     continue;
                                 }
                             }
                             excludedAccountIds.add(lease.account.id);
+                            if (errKind === 'concurrency_limited')
+                                concurrencyExcludedIds.add(lease.account.id);
                             lastErrorStatus = upstreamRes.status || 502;
                             lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
                             if (!isTest && errKind === 'token_expired') {
@@ -1217,11 +1489,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     // ignore db write error
                                 }
                             }
+                            const isConc = errKind === 'concurrency_limited';
                             releaseOutcome = isTest
                                 ? { cancelled: true }
                                 : {
-                                    rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
-                                    is429: upstreamRes.status === 429 || errKind === 'quota_limited',
+                                    rateLimited: !isConc && (errKind === 'quota_limited' || errKind === 'token_expired'),
+                                    is429: !isConc && (upstreamRes.status === 429 || errKind === 'quota_limited'),
+                                    transientConcurrency: isConc,
+                                    accountWide: errKind === 'token_expired',
                                     failed: true,
                                     cooldownMs: errKind === 'fatal' && upstreamRes.status === 404 ? 15_000 : resolveUpstreamCooldownMs(pod, upstreamRes.status, parsedErr, upstreamRes.headers, errKind, globalSettings),
                                     reason: errSnippet.slice(0, 120),
@@ -1229,7 +1504,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 };
                             if (!shouldRetryError(upstreamRes.status, errKind, attempt, lease, errSnippet))
                                 break;
-                            await waitBeforeRetry();
+                            await waitBeforeRetry(errKind);
                             continue;
                         }
                     }
@@ -1269,10 +1544,12 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     });
                                     if (upstreamRes.status >= 200 && upstreamRes.status < 300)
                                         continue;
-                                    throw new UpstreamStreamError(String(upstreamRes.rawErrorText || `HTTP ${upstreamRes.status}`).slice(0, 300), upstreamRes.status || 502);
+                                    let retryPayload = null;
+                                    try { retryPayload = JSON.parse(upstreamRes.rawErrorText || ''); } catch { retryPayload = upstreamRes.rawErrorText || null; }
+                                    throw new UpstreamStreamError(String(upstreamRes.rawErrorText || `HTTP ${upstreamRes.status}`).slice(0, 300), upstreamRes.status || 502, retryPayload);
                                 }
                                 if (gateKind === 'token_expired' && (await tryRefreshToken())) {
-                                    prepared = streamPrepared(buildPrepared(false));
+                                    prepared = streamPrepared(buildPrepared(degradedAttempted));
                                     currentPrepared = prepared;
                                     upstreamRes = await deps.transport.requestStream(lease.account, {
                                         method: prepared.method,
@@ -1284,7 +1561,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     });
                                     if (upstreamRes.status >= 200 && upstreamRes.status < 300)
                                         continue;
-                                    throw new UpstreamStreamError(String(upstreamRes.rawErrorText || `HTTP ${upstreamRes.status}`).slice(0, 300), upstreamRes.status || 502);
+                                    let retryPayload = null;
+                                    try { retryPayload = JSON.parse(upstreamRes.rawErrorText || ''); } catch { retryPayload = upstreamRes.rawErrorText || null; }
+                                    throw new UpstreamStreamError(String(upstreamRes.rawErrorText || `HTTP ${upstreamRes.status}`).slice(0, 300), upstreamRes.status || 502, retryPayload);
                                 }
                             }
                             throw gateErr;
@@ -1413,10 +1692,25 @@ export function registerProxyGatewayRoutes(app, deps) {
                     if (r.data.error)
                         return true;
                     const hasCompletion = Boolean(r.data.choices || r.data.content || r.data.output || r.data.data);
+                    if (!hasCompletion && typeof r.data.error_code === 'string' && r.data.error_code.trim())
+                        return true;
                     if (!hasCompletion && r.data.code != null && Number(r.data.code) !== 0 && Number(r.data.code) !== 200)
+                        return true;
+                    if (!hasCompletion && typeof (r.data.message ?? r.data.msg) === 'string' && String(r.data.message ?? r.data.msg).trim())
                         return true;
                     return false;
                 };
+                const resolvePathCStatus = (r) => {
+                    if (r.status >= 400)
+                        return r.status;
+                    const payload = r.data && typeof r.data === 'object' ? r.data : null;
+                    const msg = payload ? String(payload.error?.message || payload.error_msg || payload.message || payload.msg || '') : String(r.rawText || '');
+                    return payload ? inferJsonErrorStatus(payload, msg) : 502;
+                };
+                if (typeof pod.signPreparedRequest === 'function') {
+                    prepared = pod.signPreparedRequest(lease.account, prepared);
+                    currentPrepared = prepared;
+                }
                 let res = await deps.transport.requestJson(lease.account, {
                     method: prepared.method,
                     url: prepared.url,
@@ -1426,10 +1720,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                     signal: abortController.signal,
                 });
                 if (isPathCError(res)) {
-                    const effectiveStatus = res.status >= 200 && res.status < 300 ? 502 : res.status;
+                    const effectiveStatus = resolvePathCStatus(res);
                     let errKind = pod.classifyUpstreamError(effectiveStatus, res.data ?? res.rawText);
                     if (errKind === 'content_blocked') {
+                        degradedAttempted = true;
                         prepared = buildPrepared(true);
+                        if (typeof pod.signPreparedRequest === 'function') {
+                            prepared = pod.signPreparedRequest(lease.account, prepared);
+                        }
                         currentPrepared = prepared;
                         res = await deps.transport.requestJson(lease.account, {
                             method: prepared.method,
@@ -1441,7 +1739,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                         });
                     }
                     else if (errKind === 'token_expired' && (await tryRefreshToken())) {
-                        prepared = buildPrepared(false);
+                        prepared = buildPrepared(degradedAttempted);
+                        if (typeof pod.signPreparedRequest === 'function') {
+                            prepared = pod.signPreparedRequest(lease.account, prepared);
+                        }
                         currentPrepared = prepared;
                         res = await deps.transport.requestJson(lease.account, {
                             method: prepared.method,
@@ -1453,7 +1754,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         });
                     }
                     if (isPathCError(res)) {
-                        const finalErrStatus = res.status >= 200 && res.status < 300 ? 502 : (res.status || 502);
+                        const finalErrStatus = resolvePathCStatus(res) || 502;
                         errKind = pod.classifyUpstreamError(finalErrStatus, res.data ?? res.rawText);
                         const errSnippet = res.rawText.slice(0, 300);
                         attemptsTrace.push({
@@ -1467,7 +1768,19 @@ export function registerProxyGatewayRoutes(app, deps) {
                             error: errSnippet,
                             stickyHit: lease.stickyHit,
                         });
-                        safeRecordRequest({
+                        const attemptLatencyMs = Date.now() - startMs;
+                        const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
+                            Number(prepared.totalKeys || 1) > 1 &&
+                            (errKind === 'quota_limited' || errKind === 'token_expired');
+                        if (lease.channelId === 'custom-api' && prepared?.selectedKey && !willMarkCustomKeyPool) {
+                            recordCustomApiKeyResult(lease.account.id, prepared.selectedKey, {
+                                ok: false,
+                                latencyMs: attemptLatencyMs,
+                                statusCode: finalErrStatus,
+                                errorMsg: errSnippet,
+                            });
+                        }
+                        pendingFailureRecord = {
                             channelId: lease.channelId,
                             accountId: lease.account.id,
                             proxyId: lease.account.proxyId,
@@ -1479,7 +1792,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             inputTokens: 0,
                             outputTokens: 0,
                             cachedTokens: 0,
-                            latencyMs: Date.now() - startMs,
+                            latencyMs: attemptLatencyMs,
                             apiKeyId: apiKey?.id ?? null,
                             apiKeyName: auth?.keyLabel ?? null,
                             isTest,
@@ -1489,39 +1802,49 @@ export function registerProxyGatewayRoutes(app, deps) {
                             trace: [...attemptsTrace],
                             disguiseReport: prepared.disguiseReport,
                             _customApiKey: prepared?.selectedKey || undefined,
+                            _skipKeyRecord: true,
                             errorMsg: errSnippet,
                             outputTps: null,
                             debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
                             debugResJson: shouldCaptureDebug(true)
                                 ? buildRedactedDebugRes(finalErrStatus, res.data ?? res.rawText)
                                 : null,
-                        }, apiKey);
+                        };
                         if (errKind === 'fatal' &&
                             finalErrStatus >= 400 &&
                             finalErrStatus < 500 &&
                             finalErrStatus !== 408 &&
                             finalErrStatus !== 429 &&
                             !(attempt + 1 < maxAttempts && hasCustomApiFailoverCandidate(lease, finalErrStatus, errSnippet))) {
-                            releaseOutcome = { cancelled: true };
+                            safeRecordRequest(pendingFailureRecord, apiKey);
+                            pendingFailureRecord = null;
+                            releaseOutcome = { cancelled: true, breakSticky: true };
                             exposeHeaders(reply.code(finalErrStatus), attemptsTrace.length, prepared.effectiveReasoning || '')
                                 .send(res.data ?? formatProtocolError(protocol, errSnippet));
                             return;
+                        }
+                        if (lease.channelId !== 'custom-api' && isModelOrEndpointError(finalErrStatus, errSnippet)) {
+                            for (const chAcc of deps.accountRepo.listByChannel(lease.channelId)) {
+                                excludedAccountIds.add(chAcc.id);
+                            }
                         }
                         if (lease.channelId === 'custom-api' &&
                             Number(prepared.totalKeys || 1) > 1 &&
                             (errKind === 'quota_limited' || errKind === 'token_expired')) {
                             markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, finalErrStatus, res.data ?? res.rawText, res.headers, errKind, globalSettings), errSnippet, finalErrStatus);
-                            if (Number(prepared.healthyKeysRemaining || 0) > 0) {
+                            if (countHealthyCustomApiKeys(lease.account) > 0) {
                                 lastErrorStatus = finalErrStatus;
                                 lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
                                 releaseOutcome = { cancelled: true, breakSticky: true };
-                                if (!shouldRetryError(finalErrStatus, errKind, attempt, lease, errSnippet))
+                                if (!shouldRetryError(finalErrStatus, errKind, attempt, lease, errSnippet, true))
                                     break;
                                 await waitBeforeRetry();
                                 continue;
                             }
                         }
                         excludedAccountIds.add(lease.account.id);
+                        if (errKind === 'concurrency_limited')
+                            concurrencyExcludedIds.add(lease.account.id);
                         lastErrorStatus = finalErrStatus;
                         lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
                         if (!isTest && errKind === 'token_expired') {
@@ -1534,11 +1857,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 // ignore db write error
                             }
                         }
+                        const isConcC = errKind === 'concurrency_limited';
                         releaseOutcome = isTest
                             ? { cancelled: true }
                             : {
-                                rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
-                                is429: finalErrStatus === 429 || errKind === 'quota_limited',
+                                rateLimited: !isConcC && (errKind === 'quota_limited' || errKind === 'token_expired'),
+                                is429: !isConcC && (finalErrStatus === 429 || errKind === 'quota_limited'),
+                                transientConcurrency: isConcC,
+                                accountWide: errKind === 'token_expired',
                                 failed: true,
                                 cooldownMs: errKind === 'fatal' && finalErrStatus === 404 ? 15_000 : resolveUpstreamCooldownMs(pod, finalErrStatus, res.data ?? res.rawText, res.headers, errKind, globalSettings),
                                 reason: errSnippet.slice(0, 120),
@@ -1546,7 +1872,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             };
                         if (!shouldRetryError(finalErrStatus, errKind, attempt, lease, errSnippet))
                             break;
-                        await waitBeforeRetry();
+                        await waitBeforeRetry(errKind);
                         continue;
                     }
                 }
@@ -1647,6 +1973,28 @@ export function registerProxyGatewayRoutes(app, deps) {
                     : err instanceof UpstreamStreamError || err instanceof UncertainImageChargeError
                         ? err.statusCode
                         : 502;
+                const attemptLatencyMs = Date.now() - startMs;
+                const catchErrKind = isIdleStall
+                    ? 'transient'
+                    : err instanceof UpstreamStreamError
+                        ? pod.classifyUpstreamError(statusCode, err.rawPayload ?? msg)
+                        : statusCode === 429
+                            ? 'quota_limited'
+                            : (statusCode === 401 || statusCode === 403)
+                                ? 'token_expired'
+                                : 'upstream_error';
+                const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
+                    currentPrepared &&
+                    Number(currentPrepared.totalKeys || 1) > 1 &&
+                    (statusCode === 401 || statusCode === 402 || statusCode === 403 || statusCode === 429 || catchErrKind === 'quota_limited' || catchErrKind === 'token_expired');
+                if (lease.channelId === 'custom-api' && currentPrepared?.selectedKey && !willMarkCustomKeyPool) {
+                    recordCustomApiKeyResult(lease.account.id, currentPrepared.selectedKey, {
+                        ok: false,
+                        latencyMs: attemptLatencyMs,
+                        statusCode,
+                        errorMsg: msg,
+                    });
+                }
                 attemptsTrace.push({
                     attempt: attempt + 1,
                     channelId: lease.channelId,
@@ -1654,11 +2002,11 @@ export function registerProxyGatewayRoutes(app, deps) {
                     accountName: lease.account.name,
                     proxyLabel,
                     statusCode,
-                    latencyMs: Date.now() - startMs,
+                    latencyMs: attemptLatencyMs,
                     error: msg,
                     stickyHit: lease.stickyHit,
                 });
-                safeRecordRequest({
+                pendingFailureRecord = {
                     channelId: lease.channelId,
                     accountId: lease.account.id,
                     proxyId: lease.account.proxyId,
@@ -1670,7 +2018,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     inputTokens: 0,
                     outputTokens: 0,
                     cachedTokens: 0,
-                    latencyMs: Date.now() - startMs,
+                    latencyMs: attemptLatencyMs,
                     outputTps: null,
                     apiKeyId: apiKey?.id ?? null,
                     apiKeyName: auth?.keyLabel ?? null,
@@ -1680,65 +2028,88 @@ export function registerProxyGatewayRoutes(app, deps) {
                     creditMultiplier: resolveCreditMultiplier(lease),
                     trace: [...attemptsTrace],
                     disguiseReport: currentPrepared?.disguiseReport ?? null,
+                    _customApiKey: currentPrepared?.selectedKey || undefined,
+                    _skipKeyRecord: true,
                     errorMsg: msg,
                     debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(currentPrepared, inboundSnapshot) : null,
                     debugResJson: shouldCaptureDebug(true)
                         ? buildRedactedDebugRes(statusCode, err?.rawPayload ?? null, { error: msg, errorName: err?.name || 'Error' })
                         : null,
-                }, apiKey);
+                };
                 // Anti-double-charge guard: NEVER retry an uncertain image generation/edit task!
                 if (err instanceof UncertainImageChargeError) {
+                    safeRecordRequest(pendingFailureRecord, apiKey);
+                    pendingFailureRecord = null;
                     releaseOutcome = { cancelled: true };
                     reply.code(502).send(formatProtocolError(protocol, msg));
                     return;
                 }
-                // Fast-fail deterministic in-stream client errors, unless custom-api has another candidate
-                if (err instanceof UpstreamStreamError && [400, 404, 413, 422].includes(err.statusCode) && !(attempt + 1 < maxAttempts && hasCustomApiFailoverCandidate(lease, err.statusCode, msg))) {
-                    releaseOutcome = { cancelled: true };
+                // Fast-fail deterministic in-stream client errors, unless quota-limited or another failover candidate exists
+                if (err instanceof UpstreamStreamError &&
+                    catchErrKind === 'fatal' &&
+                    [400, 404, 413, 422].includes(err.statusCode) &&
+                    !(attempt + 1 < maxAttempts && hasCustomApiFailoverCandidate(lease, err.statusCode, msg))) {
+                    safeRecordRequest(pendingFailureRecord, apiKey);
+                    pendingFailureRecord = null;
+                    releaseOutcome = { cancelled: true, breakSticky: true };
                     exposeHeaders(reply.code(err.statusCode), attemptsTrace.length)
                         .send(formatProtocolError(protocol, msg, err.statusCode === 404 ? 'not_found_error' : 'invalid_request_error'));
                     return;
                 }
-                const catchErrKind = statusCode === 429
-                    ? 'quota_limited'
-                    : (statusCode === 401 || statusCode === 403)
-                        ? 'token_expired'
-                        : 'upstream_error';
-                if (lease.channelId === 'custom-api' &&
-                    currentPrepared &&
-                    Number(currentPrepared.totalKeys || 1) > 1 &&
-                    (statusCode === 401 || statusCode === 402 || statusCode === 403 || statusCode === 429)) {
-                    markCustomApiKeyFailed(lease.account, currentPrepared.selectedKey ?? currentPrepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, statusCode, err?.rawPayload ?? null, undefined, catchErrKind, globalSettings));
-                    if (Number(currentPrepared.healthyKeysRemaining || 0) > 0) {
+                if (lease.channelId !== 'custom-api' && isModelOrEndpointError(statusCode, msg)) {
+                    for (const chAcc of deps.accountRepo.listByChannel(lease.channelId)) {
+                        excludedAccountIds.add(chAcc.id);
+                    }
+                }
+                if (willMarkCustomKeyPool) {
+                    markCustomApiKeyFailed(lease.account, currentPrepared.selectedKey ?? currentPrepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, statusCode, err?.rawPayload ?? msg, undefined, catchErrKind, globalSettings), msg, statusCode);
+                    if (countHealthyCustomApiKeys(lease.account) > 0) {
                         lastErrorStatus = statusCode;
                         lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
                         releaseOutcome = { cancelled: true, breakSticky: true };
-                        if (!shouldRetryError(statusCode, catchErrKind, attempt, lease, msg))
+                        if (!shouldRetryError(statusCode, catchErrKind, attempt, lease, msg, true))
                             break;
                         await waitBeforeRetry();
                         continue;
                     }
                 }
                 excludedAccountIds.add(lease.account.id);
+                if (catchErrKind === 'concurrency_limited')
+                    concurrencyExcludedIds.add(lease.account.id);
                 lastErrorStatus = statusCode;
                 lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
+                if (!isTest && catchErrKind === 'token_expired') {
+                    try {
+                        deps.accountRepo.update(lease.channelId, lease.account.id, {
+                            lastError: `令牌失效/鉴权拒绝 (HTTP ${statusCode}): ${msg.slice(0, 160)}`,
+                        });
+                    }
+                    catch {
+                        // ignore db write error
+                    }
+                }
+                const catchIsConc = catchErrKind === 'concurrency_limited';
                 releaseOutcome = isTest
                     ? { cancelled: true }
                     : {
                         failed: true,
-                        is429: statusCode === 429,
-                        rateLimited: statusCode === 429 ||
-                            statusCode === 401 ||
-                            statusCode === 403 ||
+                        is429: !catchIsConc && (statusCode === 429 || catchErrKind === 'quota_limited'),
+                        rateLimited: !catchIsConc && (statusCode === 429 ||
+                            catchErrKind === 'quota_limited' ||
+                            catchErrKind === 'token_expired' ||
+                            err?.name === 'EgressProxyUnreachableError' ||
+                            err?.name === 'EgressProxyMissingError'),
+                        transientConcurrency: catchIsConc,
+                        accountWide: catchErrKind === 'token_expired' ||
                             err?.name === 'EgressProxyUnreachableError' ||
                             err?.name === 'EgressProxyMissingError',
-                        cooldownMs: resolveUpstreamCooldownMs(pod, statusCode, err?.rawPayload ?? null, undefined, catchErrKind, globalSettings),
+                        cooldownMs: resolveUpstreamCooldownMs(pod, statusCode, err?.rawPayload ?? msg, undefined, catchErrKind, globalSettings),
                         reason: msg.slice(0, 120),
                         breakSticky: true,
                     };
                 if (!shouldRetryError(statusCode, catchErrKind, attempt, lease, msg))
                     break;
-                await waitBeforeRetry();
+                await waitBeforeRetry(catchErrKind);
             }
             finally {
                 if (!leaseTransferredToStream) {
@@ -1748,12 +2119,24 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
             }
         }
-        reply.code(lastErrorStatus).send(lastErrorBody);
+        if (pendingFailureRecord) {
+            safeRecordRequest(pendingFailureRecord, apiKey);
+            pendingFailureRecord = null;
+        }
+        reply
+            .code(lastErrorStatus)
+            .header('X-CPH-Attempts', String(Math.max(1, attemptsTrace.length)))
+            .header('Access-Control-Expose-Headers', 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache')
+            .send(lastErrorBody);
     }
     async function pipeFormattedStreamToReply(ctx) {
         const { stream, req, reply, abortController, detachPreStreamListeners, getAbortState, inFlightId, lease, proxyLabel, requestedModel, protocol, routeSource, disguiseReport, effectiveReasoning, preparedForDebug, inboundForDebug, streamCapture, shouldCaptureDebug, startMs, ttftMs, usageState, apiKey, keyLabel, isTest, priorAttempts, idleStallMs = STREAM_IDLE_STALL_MS, keepaliveSec = 15, creditMultiplier = null, } = ctx;
         const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-        const isApiPath = String(req.url || '').startsWith('/api/');
+        const rawReqPath = String(req.url || '').split('?')[0];
+        let normReqPath = rawReqPath;
+        try { normReqPath = decodeURIComponent(rawReqPath); } catch {}
+        normReqPath = normReqPath.replace(/\/{2,}/g, '/');
+        const isApiPath = normReqPath === '/api' || normReqPath.startsWith('/api/');
         let streamStatusCode = 200;
         let streamErr = null;
         let streamAdminAborted = false;
@@ -1842,7 +2225,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 streamErr = '请求已被管理员中止';
             }
             else if (!st.clientDisconnected && !abortController.signal.aborted) {
-                streamStatusCode = 502;
+                streamStatusCode = Number(err?.statusCode || 502) || 502;
                 streamErr = err?.message || String(err);
             }
         }
@@ -1875,6 +2258,21 @@ export function registerProxyGatewayRoutes(app, deps) {
             }
             const totalLatency = Date.now() - startMs;
             const outputTps = computeOutputTps(usageState.output, totalLatency, ttftMs);
+            const finalSt = getAbortState?.() || {};
+            const wasClientAborted = !streamErr &&
+                !streamAdminAborted &&
+                !finalSt.idleStalled &&
+                Boolean(finalSt.clientDisconnected || abortController.signal.aborted);
+            if ((streamErr || wasClientAborted) && !abortController.signal.aborted) {
+                try {
+                    abortController.abort();
+                }
+                catch {
+                    // ignore abort race
+                }
+            }
+            const finalStatusCode = streamErr ? streamStatusCode : (wasClientAborted ? 499 : 200);
+            const finalErrMsg = streamErr || (wasClientAborted ? '客户端中途断开连接' : null);
             const finalTrace = [
                 ...priorAttempts,
                 {
@@ -1883,13 +2281,13 @@ export function registerProxyGatewayRoutes(app, deps) {
                     accountId: lease.account.id,
                     accountName: lease.account.name,
                     proxyLabel,
-                    statusCode: streamErr ? streamStatusCode : 200,
+                    statusCode: finalStatusCode,
                     latencyMs: totalLatency,
-                    error: streamErr,
+                    error: finalErrMsg,
                     stickyHit: lease.stickyHit,
                 },
             ];
-            if (!streamErr && lease.account.lastError) {
+            if (!streamErr && !wasClientAborted && lease.account.lastError) {
                 try {
                     deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null });
                 }
@@ -1897,11 +2295,35 @@ export function registerProxyGatewayRoutes(app, deps) {
                     // ignore db write error
                 }
             }
-            deps.router.releaseLease(lease, streamErr
-                ? (isTest || streamAdminAborted)
-                    ? { cancelled: true }
-                    : { failed: true, breakSticky: true, reason: streamErr.slice(0, 120) }
-                : undefined);
+            let streamReleaseOutcome;
+            if (streamErr) {
+                if (isTest || streamAdminAborted) {
+                    streamReleaseOutcome = { cancelled: true };
+                }
+                else {
+                    const streamPod = deps.registry?.[lease.channelId];
+                    const streamErrKind = streamPod?.classifyUpstreamError?.(streamStatusCode, streamErr) || '';
+                    const isConcStream = streamErrKind === 'concurrency_limited';
+                    const isQuota = !isConcStream && (streamStatusCode === 429 || streamErrKind === 'quota_limited');
+                    const isAuth = streamErrKind === 'token_expired';
+                    const effKind = streamErrKind || (isQuota ? 'quota_limited' : isAuth ? 'token_expired' : 'transient');
+                    const cooldownMs = resolveUpstreamCooldownMs(streamPod, streamStatusCode, streamErr, undefined, effKind, deps.globalSettingsRepo?.get?.());
+                    streamReleaseOutcome = {
+                        failed: true,
+                        is429: isQuota,
+                        rateLimited: isQuota || isAuth,
+                        transientConcurrency: isConcStream,
+                        accountWide: isAuth,
+                        cooldownMs,
+                        breakSticky: true,
+                        reason: streamErr.slice(0, 120),
+                    };
+                }
+            }
+            else if (wasClientAborted) {
+                streamReleaseOutcome = { cancelled: true };
+            }
+            deps.router.releaseLease(lease, streamReleaseOutcome);
             safeRecordRequest({
                 channelId: lease.channelId,
                 accountId: lease.account.id,
@@ -1910,7 +2332,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 model: requestedModel,
                 upstreamModel: lease.upstreamModel,
                 routeSource,
-                statusCode: streamErr ? streamStatusCode : 200,
+                statusCode: finalStatusCode,
                 inputTokens: usageState.input,
                 outputTokens: usageState.output,
                 cachedTokens: usageState.cached,
@@ -1926,32 +2348,80 @@ export function registerProxyGatewayRoutes(app, deps) {
                 trace: finalTrace,
                 disguiseReport,
                 _customApiKey: preparedForDebug?.selectedKey || undefined,
-                errorMsg: streamErr,
-                debugReqJson: shouldCaptureDebug?.(Boolean(streamErr))
+                errorMsg: finalErrMsg,
+                debugReqJson: shouldCaptureDebug?.(Boolean(finalErrMsg))
                     ? buildRedactedDebugReq(preparedForDebug, inboundForDebug)
                     : null,
-                debugResJson: shouldCaptureDebug?.(Boolean(streamErr))
-                    ? buildRedactedDebugRes(streamErr ? streamStatusCode : 200, undefined, {
+                debugResJson: shouldCaptureDebug?.(Boolean(finalErrMsg))
+                    ? buildRedactedDebugRes(finalStatusCode, undefined, {
                         streamed: true,
                         chunks: streamChunks,
                         ttftMs,
                         totalLatency,
                         outputTps,
                         reasoningPolicy: effectiveReasoning || 'upstream-default',
-                        finishReason: streamCapture?.finishReason || (streamErr ? 'error' : 'stop'),
+                        finishReason: streamCapture?.finishReason || (finalErrMsg ? 'error' : 'stop'),
                         usage: usageState,
                         reconstructed: {
                             text: streamCapture?.text || '',
                             reasoning: streamCapture?.reasoning || '',
                             toolCalls: streamCapture?.toolCalls || [],
                         },
-                        error: streamErr,
+                        error: finalErrMsg,
                         rawStreamPreview: streamPreview,
                     })
                     : null,
             }, apiKey);
         }
     }
+    const getUsableAccountsForModel = (cid, modelHint, accountId, now) => {
+        const accs = deps.accountRepo
+            .listByChannel(cid)
+            .filter((a) => a.enabled && (!accountId || a.id === accountId));
+        if (!accs.length)
+            return [];
+        const matched = cid === 'custom-api'
+            ? accs.filter((a) => Boolean(matchCustomApiAccountModel(a, modelHint)))
+            : accs;
+        const mRec = cid === 'custom-api' ? null : deps.modelRepo.findAnyByModelOrAlias(cid, modelHint);
+        const canonModel = mRec?.upstreamId || modelHint;
+        return matched.filter((a) => {
+            if (a.cooldownUntil && a.cooldownUntil > now)
+                return false;
+            if (a.remainCredits !== null && a.remainCredits <= 0 && !a.quotaDetail?.unlimited)
+                return false;
+            if (deps.cooldownRepo?.isBlocked?.(a.id, canonModel, now))
+                return false;
+            if (canonModel !== modelHint && deps.cooldownRepo?.isBlocked?.(a.id, modelHint, now))
+                return false;
+            if (deps.accountLimiter?.evaluate?.(a, false, now, canonModel)?.limited)
+                return false;
+            return true;
+        });
+    };
+    const isCatalogModelEnabled = (cid, modelHint) => {
+        if (cid === 'custom-api')
+            return true;
+        const catalog = deps.modelRepo.listByChannel(cid);
+        if (!catalog.length)
+            return true;
+        const mRec = deps.modelRepo.findAnyByModelOrAlias(cid, modelHint);
+        return Boolean(mRec && mRec.enabled !== false);
+    };
+    const isRouteTargetUsable = (t, allowedCh, now) => {
+        if (!t || t.enabled === false)
+            return false;
+        if (allowedCh && !allowedCh.has(t.channelId))
+            return false;
+        if (!isCatalogModelEnabled(t.channelId, t.upstreamModel))
+            return false;
+        return getUsableAccountsForModel(t.channelId, t.upstreamModel, t.accountId, now).length > 0;
+    };
+    const isChannelModelUsable = (cid, m, now) => {
+        if (!m || m.enabled === false)
+            return false;
+        return getUsableAccountsForModel(cid, m.upstreamId || m.modelId, undefined, now).length > 0;
+    };
     // ── 1. Unified Global Smart Router Gateway (/v1/*) ──────────────────
     app.get('/v1/models', async (req, reply) => {
         const auth = authenticateGlobalGateway(req, reply);
@@ -1959,6 +2429,8 @@ export function registerProxyGatewayRoutes(app, deps) {
             return;
         const q = req.query || {};
         const includeChannels = q.includeChannels === '1' || q.includeChannels === 'true' || q.scope === 'all';
+        const includeUnusable = q.includeUnusable === '1' || q.includeUnusable === 'true';
+        const now = Date.now();
         const seen = new Set();
         const list = [];
         const allowedCh = auth.apiKey && auth.apiKey.allowedChannels.length > 0 ? new Set(auth.apiKey.allowedChannels) : null;
@@ -1967,19 +2439,25 @@ export function registerProxyGatewayRoutes(app, deps) {
         for (const r of allRoutes) {
             if (!r.enabled)
                 continue;
-            if (allowedCh && !r.targets.some((t) => t.enabled && allowedCh.has(t.channelId)))
+            const candidateTargets = (r.targets || [])
+                .filter((t) => t.enabled && (!allowedCh || allowedCh.has(t.channelId)))
+                .sort((a, b) => a.priority - b.priority);
+            if (candidateTargets.length === 0)
                 continue;
-            if (allowedModelPats &&
-                !matchesAllowedModelList(allowedModelPats, r.unifiedModel) &&
-                !(r.aliases || []).some((a) => matchesAllowedModelList(allowedModelPats, String(a))))
+            const usableTargets = includeUnusable
+                ? candidateTargets
+                : candidateTargets.filter((t) => isRouteTargetUsable(t, allowedCh, now));
+            if (usableTargets.length === 0)
                 continue;
-            if (!seen.has(r.unifiedModel)) {
-                seen.add(r.unifiedModel);
+            const exposeId = !allowedModelPats || matchesAllowedModelList(allowedModelPats, r.unifiedModel)
+                ? r.unifiedModel
+                : (r.aliases || []).map(String).find((a) => matchesAllowedModelList(allowedModelPats, a));
+            if (!exposeId)
+                continue;
+            if (!seen.has(exposeId)) {
+                seen.add(exposeId);
                 let primaryCaps = {};
-                const enabledTargets = (r.targets || [])
-                    .filter((t) => t.enabled && (!allowedCh || allowedCh.has(t.channelId)))
-                    .sort((a, b) => a.priority - b.priority);
-                for (const t of enabledTargets) {
+                for (const t of usableTargets) {
                     const mRec = deps.modelRepo.findAnyByModelOrAlias(t.channelId, t.upstreamModel);
                     if (mRec && mRec.capabilities) {
                         primaryCaps = mRec.capabilities;
@@ -1987,10 +2465,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                 }
                 list.push({
-                    id: r.unifiedModel,
+                    id: exposeId,
                     object: 'model',
                     created: Math.floor(r.createdAt / 1000),
-                    owned_by: 'channel-proxy-hub',
+                    owned_by: 'zyapi',
                     ...(r.displayName && r.displayName !== r.unifiedModel ? { name: r.displayName } : {}),
                     ...(primaryCaps.credits ? { credits: primaryCaps.credits } : {}),
                     ...(primaryCaps.maxInputTokens ? { max_input_tokens: primaryCaps.maxInputTokens } : {}),
@@ -2001,21 +2479,30 @@ export function registerProxyGatewayRoutes(app, deps) {
                 });
             }
         }
-        // Only fall back to scanning all channel catalogs when no global routes exist (or caller explicitly asks ?includeChannels=1)
-        if (includeChannels || allRoutes.length === 0) {
+        // Fall back to scanning channel catalogs with usable accounts when no global routes are usable (or caller explicitly asks ?includeChannels=1)
+        if (includeChannels || allRoutes.length === 0 || list.length === 0) {
             for (const cid of CHANNEL_IDS) {
                 if (allowedCh && !allowedCh.has(cid))
+                    continue;
+                if (!includeUnusable && !deps.accountRepo.listByChannel(cid).some((a) => a.enabled))
                     continue;
                 for (const m of deps.modelRepo.listByChannel(cid)) {
                     if (!m.enabled)
                         continue;
-                    if (allowedModelPats && !matchesAllowedModelList(allowedModelPats, m.modelId))
+                    if (!includeUnusable && !isChannelModelUsable(cid, m, now))
                         continue;
-                    if (!seen.has(m.modelId)) {
-                        seen.add(m.modelId);
+                    const aliasMatch = allowedModelPats
+                        ? (matchesAllowedModelList(allowedModelPats, m.modelId)
+                            ? m.modelId
+                            : (m.aliases || []).map(String).find((a) => matchesAllowedModelList(allowedModelPats, a)))
+                        : m.modelId;
+                    if (!aliasMatch)
+                        continue;
+                    if (!seen.has(aliasMatch)) {
+                        seen.add(aliasMatch);
                         const caps = m.capabilities || {};
                         list.push({
-                            id: m.modelId,
+                            id: aliasMatch,
                             object: 'model',
                             created: Math.floor(Date.now() / 1000),
                             owned_by: cid,
@@ -2068,35 +2555,49 @@ export function registerProxyGatewayRoutes(app, deps) {
         if (allowedModelPats && !matchesAllowedModelList(allowedModelPats, targetId, suffixEffort ? lookupId : undefined)) {
             return reply.code(403).send(formatProtocolError('openai', `当前 API Key 未授权查看模型 "${targetId}"`, 'permission_error'));
         }
+        const q = req.query || {};
+        const includeUnusable = q.includeUnusable === '1' || q.includeUnusable === 'true';
+        const now = Date.now();
         const route = deps.routerRepo.findByModelOrAlias(lookupId);
-        if (route && route.enabled && (!allowedCh || route.targets.some((t) => t.enabled && allowedCh.has(t.channelId)))) {
-            let primaryCaps = {};
-            for (const t of [...(route.targets || [])].filter((x) => x.enabled && (!allowedCh || allowedCh.has(x.channelId))).sort((a, b) => a.priority - b.priority)) {
-                const mRec = deps.modelRepo.findAnyByModelOrAlias(t.channelId, t.upstreamModel);
-                if (mRec?.capabilities) {
-                    primaryCaps = mRec.capabilities;
-                    break;
+        if (route && route.enabled) {
+            const candidateTargets = [...(route.targets || [])]
+                .filter((x) => x.enabled && (!allowedCh || allowedCh.has(x.channelId)))
+                .sort((a, b) => a.priority - b.priority);
+            const usableTargets = includeUnusable
+                ? candidateTargets
+                : candidateTargets.filter((t) => isRouteTargetUsable(t, allowedCh, now));
+            if (usableTargets.length > 0) {
+                let primaryCaps = {};
+                for (const t of usableTargets) {
+                    const mRec = deps.modelRepo.findAnyByModelOrAlias(t.channelId, t.upstreamModel);
+                    if (mRec?.capabilities) {
+                        primaryCaps = mRec.capabilities;
+                        break;
+                    }
                 }
+                return {
+                    id: route.unifiedModel,
+                    object: 'model',
+                    created: Math.floor(route.createdAt / 1000),
+                    owned_by: 'zyapi',
+                    ...(route.displayName && route.displayName !== route.unifiedModel ? { name: route.displayName } : {}),
+                    ...(primaryCaps.credits ? { credits: primaryCaps.credits } : {}),
+                    ...(primaryCaps.maxInputTokens ? { max_input_tokens: primaryCaps.maxInputTokens } : {}),
+                    ...(primaryCaps.maxOutputTokens ? { max_output_tokens: primaryCaps.maxOutputTokens } : {}),
+                    ...(typeof primaryCaps.vision === 'boolean' ? { supports_images: primaryCaps.vision } : {}),
+                    ...(typeof primaryCaps.reasoning === 'boolean' ? { supports_reasoning: primaryCaps.reasoning } : {}),
+                    ...(typeof primaryCaps.tools === 'boolean' ? { supports_tool_call: primaryCaps.tools } : {}),
+                };
             }
-            return {
-                id: route.unifiedModel,
-                object: 'model',
-                created: Math.floor(route.createdAt / 1000),
-                owned_by: 'channel-proxy-hub',
-                ...(route.displayName && route.displayName !== route.unifiedModel ? { name: route.displayName } : {}),
-                ...(primaryCaps.credits ? { credits: primaryCaps.credits } : {}),
-                ...(primaryCaps.maxInputTokens ? { max_input_tokens: primaryCaps.maxInputTokens } : {}),
-                ...(primaryCaps.maxOutputTokens ? { max_output_tokens: primaryCaps.maxOutputTokens } : {}),
-                ...(typeof primaryCaps.vision === 'boolean' ? { supports_images: primaryCaps.vision } : {}),
-                ...(typeof primaryCaps.reasoning === 'boolean' ? { supports_reasoning: primaryCaps.reasoning } : {}),
-                ...(typeof primaryCaps.tools === 'boolean' ? { supports_tool_call: primaryCaps.tools } : {}),
-            };
+            if (!includeUnusable) {
+                return reply.code(404).send(formatProtocolError('openai', `模型 "${targetId}" 当前无可用账号或处于限速冷却中`, 'not_found_error'));
+            }
         }
         for (const cid of CHANNEL_IDS) {
             if (allowedCh && !allowedCh.has(cid))
                 continue;
             const m = deps.modelRepo.findAnyByModelOrAlias(cid, lookupId);
-            if (m && m.enabled) {
+            if (m && m.enabled && (includeUnusable || isChannelModelUsable(cid, m, now))) {
                 const caps = m.capabilities || {};
                 return {
                     id: m.modelId,
@@ -2113,7 +2614,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 };
             }
         }
-        if ((!allowedCh || allowedCh.has('custom-api')) && hasEnabledCustomApiMatch(lookupId)) {
+        if ((!allowedCh || allowedCh.has('custom-api')) && (includeUnusable ? hasEnabledCustomApiMatch(lookupId) : getUsableAccountsForModel('custom-api', lookupId, undefined, now).length > 0)) {
             return {
                 id: targetId,
                 object: 'model',
@@ -2204,9 +2705,12 @@ export function registerProxyGatewayRoutes(app, deps) {
                 .send(formatProtocolError('openai', `当前 API Key (${auth.apiKey.name}) 未授权访问专区 "${cid}"`, 'permission_error'));
         }
         const allowedModelPats = auth.apiKey && auth.apiKey.allowedModels.length > 0 ? auth.apiKey.allowedModels : null;
+        const q = req.query || {};
+        const includeUnusable = q.includeUnusable === '1' || q.includeUnusable === 'true';
+        const now = Date.now();
         const models = deps.modelRepo
             .listByChannel(cid)
-            .filter((m) => m.enabled && (!allowedModelPats || matchesAllowedModelList(allowedModelPats, m.modelId)));
+            .filter((m) => m.enabled && (includeUnusable || isChannelModelUsable(cid, m, now)) && (!allowedModelPats || matchesAllowedModelList(allowedModelPats, m.modelId) || (m.aliases || []).some((a) => matchesAllowedModelList(allowedModelPats, String(a)))));
         return {
             object: 'list',
             data: models.map((m) => {
@@ -2257,9 +2761,12 @@ export function registerProxyGatewayRoutes(app, deps) {
         if (allowedModelPats && !matchesAllowedModelList(allowedModelPats, targetId, suffixEffort ? lookupId : undefined)) {
             return reply.code(403).send(formatProtocolError('openai', `当前 API Key 未授权查看模型 "${targetId}"`, 'permission_error'));
         }
+        const q = req.query || {};
+        const includeUnusable = q.includeUnusable === '1' || q.includeUnusable === 'true';
+        const now = Date.now();
         const m = deps.modelRepo.findAnyByModelOrAlias(cid, lookupId);
-        if (!m || !m.enabled) {
-            if (!m && cid === 'custom-api' && hasEnabledCustomApiMatch(lookupId)) {
+        if (!m || !m.enabled || (!includeUnusable && !isChannelModelUsable(cid, m, now))) {
+            if (!m && cid === 'custom-api' && (includeUnusable ? hasEnabledCustomApiMatch(lookupId) : getUsableAccountsForModel('custom-api', lookupId, undefined, now).length > 0)) {
                 return {
                     id: targetId,
                     object: 'model',
@@ -2267,7 +2774,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     owned_by: 'custom-api',
                 };
             }
-            return reply.code(404).send(formatProtocolError('openai', `模型 "${targetId}" 在专区 [${cid}] 中不存在或已禁用`, 'not_found_error'));
+            return reply.code(404).send(formatProtocolError('openai', `模型 "${targetId}" 在专区 [${cid}] 中不存在、已禁用或无可用账号`, 'not_found_error'));
         }
         const caps = m.capabilities || {};
         return {

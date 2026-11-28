@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import cron from 'node-cron';
 import { CHANNEL_IDS } from '../../types/channel.js';
 import { redactProxyUrl } from '../egress/proxy-agent-factory.js';
+import { classifyActivity, getPrimaryCheckinActivity, isWithinScheduleWindow } from './activity-catalog.js';
 const TRAE_IAT_REFRESH_AGE_MS = 15 * 86400_000; // 15 days
 const TRAE_EXPIRY_LEAD_MS = 24 * 3600_000; // 24 hours
 const STANDARD_EXPIRY_LEAD_MS = 30 * 60_000; // 30 minutes
@@ -27,10 +28,10 @@ function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
 }
 function getAccountTokenFingerprint(acc) {
-    return String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || '');
+    return String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || acc?.credentials?.securityToken || acc?.credentials?.accessKey || '');
 }
 function isActivityAuthFailure(msg) {
-    return /\b401\b|\b403\b|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
+    return /\b401\b|\b403\b|APIG\.030[13]|APIG\.0602|STS5\.180[46]|invalid_grant|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|凭据.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
 }
 function isTransientCheckinFailure(msg) {
     const s = String(msg || '');
@@ -48,7 +49,15 @@ function isRetryableScheduledFailure(msg) {
     return /\b5\d\d\b|\b429\b|HTTP 5\d\d|请稍后重试|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up|fetch failed|network|aborted|繁忙|稍后/i.test(s);
 }
 function getDailySuiteActivities(pod) {
-    const acts = (pod?.meta?.activities || []).filter((a) => a.category === 'claim' || a.category === 'growth');
+    const cid = pod?.meta?.id || '';
+    const acts = (pod?.meta?.activities || []).filter((a) => {
+        const c = classifyActivity(cid, a);
+        if (c.isPrimaryCheckin || c.includedInPrimaryCheckin) return false;
+        if (c.scheduleKind === 'one_time' || c.scheduleKind === 'query') return false;
+        if (c.scheduleKind === 'daily_checkin') return true;
+        if (c.scheduleKind === 'scheduled_recurring') return c.frequency === 'daily';
+        return false;
+    });
     return [...acts].sort((a, b) => {
         const ia = DAILY_SUITE_ORDER.indexOf(a.id);
         const ib = DAILY_SUITE_ORDER.indexOf(b.id);
@@ -85,6 +94,26 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
     const refreshToken = String(account.credentials?.refreshToken || account.credentials?.refresh_token || '').trim();
     const personalToken = String(account.credentials?.personalToken || account.credentials?.personal_token || '').trim();
     const accessToken = String(account.credentials?.accessToken || account.credentials?.access_token || '').trim();
+    if (channelId === 'codearts') {
+        const credKind = String(account.credentials?.credentialKind || account.credentials?.credential_kind || '').trim().toLowerCase();
+        if (credKind === 'aksk')
+            return false;
+        const codeVerifier = String(account.credentials?.codeVerifier || account.credentials?.code_verifier || '').trim();
+        const dpopPriv = account.credentials?.dpopPrivateKeyJwk || account.credentials?.dpop_private_key_jwk || account.credentials?.dpopPrivateJwk || account.credentials?.dpop_private_jwk;
+        if (!refreshToken || !codeVerifier || !dpopPriv)
+            return false;
+        const rawExpCa = account.credentials?.expiresAt ?? account.credentials?.expires_at;
+        let expMsCa;
+        if (typeof rawExpCa === 'number' && Number.isFinite(rawExpCa) && rawExpCa > 0) {
+            expMsCa = rawExpCa < 1e11 ? rawExpCa * 1000 : rawExpCa;
+        }
+        else if (typeof rawExpCa === 'string' && rawExpCa.trim()) {
+            const parsed = /^\d+$/.test(rawExpCa.trim()) ? Number(rawExpCa.trim()) : Date.parse(rawExpCa.trim());
+            if (Number.isFinite(parsed) && parsed > 0)
+                expMsCa = parsed < 1e11 ? parsed * 1000 : parsed;
+        }
+        return !expMsCa || expMsCa - now <= STANDARD_EXPIRY_LEAD_MS;
+    }
     const isQoderPat = (channelId === 'qoder-cn' || channelId === 'qoder-intl') &&
         (/^pt-/i.test(personalToken) || /^pt-/i.test(accessToken));
     if (!refreshToken && !isQoderPat)
@@ -121,6 +150,102 @@ function mergeQuotaDetail(prevDetail, quotaUpdate) {
         updatedAt: Date.now(),
     };
 }
+
+function parseCronField(field, min, max, isDow = false) {
+    const out = new Set();
+    const parts = String(field || "*").trim().split(",");
+    for (const rawPart of parts) {
+        const part = rawPart.trim();
+        if (!part) return null;
+        let step = 1;
+        let range = part;
+        if (part.includes("/")) {
+            const sp = part.split("/");
+            if (sp.length !== 2) return null;
+            range = sp[0];
+            step = Number(sp[1]);
+            if (!Number.isInteger(step) || step <= 0) return null;
+        }
+        let start = min;
+        let end = max;
+        if (range === "*" || range === "?") {
+            start = min;
+            end = max;
+        } else if (range.includes("-")) {
+            const rp = range.split("-");
+            if (rp.length !== 2) return null;
+            start = Number(rp[0]);
+            end = Number(rp[1]);
+            if (!Number.isInteger(start) || !Number.isInteger(end) || start > end) return null;
+        } else {
+            const n = Number(range);
+            if (!Number.isInteger(n)) return null;
+            start = n;
+            end = part.includes("/") ? max : n;
+        }
+        for (let v = start; v <= end; v += step) {
+            const norm = isDow && v === 7 ? 0 : v;
+            if (norm < min || norm > (isDow ? 6 : max)) return null;
+            out.add(norm);
+        }
+    }
+    return out.size > 0 ? out : null;
+}
+
+/**
+ * Compute up to `count` upcoming trigger timestamps (epoch ms) for a 5-field
+ * Beijing Time (UTC+8) cron expression. Pure JS, zero dependencies.
+ */
+export function computeNextCronRunsMs(expr, count = 3, fromMs = Date.now(), windowMeta = null) {
+    const fields = String(expr || "").trim().split(/\s+/);
+    if (fields.length !== 5) return [];
+    const mins = parseCronField(fields[0], 0, 59);
+    const hrs = parseCronField(fields[1], 0, 23);
+    const doms = parseCronField(fields[2], 1, 31);
+    const mons = parseCronField(fields[3], 1, 12);
+    const dows = parseCronField(fields[4], 0, 7, true);
+    if (!mins || !hrs || !doms || !mons || !dows) return [];
+    const domAny = fields[2].trim() === "*" || fields[2].trim() === "?";
+    const dowAny = fields[4].trim() === "*" || fields[4].trim() === "?";
+    const BJ_OFFSET = 8 * 3600_000;
+    // Start from the next whole minute in Beijing time
+    let cursor = Math.floor((fromMs + BJ_OFFSET) / 60_000) * 60_000 + 60_000;
+    const maxLimit = cursor + 366 * 86400_000;
+    const hits = [];
+    let guard = 0;
+    while (hits.length < count && cursor <= maxLimit && guard < 600_000) {
+        guard++;
+        const d = new Date(cursor);
+        const mon = d.getUTCMonth() + 1;
+        if (!mons.has(mon)) {
+            const nextMon = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1, 0, 0, 0);
+            cursor = nextMon;
+            continue;
+        }
+        const dom = d.getUTCDate();
+        const dow = d.getUTCDay();
+        const dayOk = (!domAny && !dowAny) ? (doms.has(dom) || dows.has(dow)) : (doms.has(dom) && dows.has(dow));
+        if (!dayOk) {
+            cursor = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), dom + 1, 0, 0, 0);
+            continue;
+        }
+        const hr = d.getUTCHours();
+        if (!hrs.has(hr)) {
+            cursor = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), dom, hr + 1, 0, 0);
+            continue;
+        }
+        const min = d.getUTCMinutes();
+        if (mins.has(min)) {
+            const epoch = cursor - BJ_OFFSET;
+            if (!windowMeta || isWithinScheduleWindow(windowMeta, epoch)) {
+                hits.push(epoch);
+            }
+        }
+        cursor += 60_000;
+    }
+    return hits;
+}
+
 export class ChannelScheduler {
     registry;
     accountRepo;
@@ -138,6 +263,8 @@ export class ChannelScheduler {
     runningActivities = new Set();
     proactiveRefreshJob = null;
     logRetentionJob = null;
+    proxyProbeJob = null;
+    proxyProber = null;
     proactiveRefreshRunning = false;
     stopped = false;
     constructor(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier) {
@@ -151,6 +278,9 @@ export class ChannelScheduler {
         this.cooldownRepo = cooldownRepo;
         this.notifier = notifier;
     }
+    setProxyProber(fn) {
+        this.proxyProber = typeof fn === 'function' ? fn : null;
+    }
     startAll() {
         this.stopped = false;
         for (const channelId of CHANNEL_IDS) {
@@ -158,6 +288,37 @@ export class ChannelScheduler {
         }
         this.startProactiveRefreshKeepalive();
         this.startLogRetentionCleanup();
+        this.startProxyHealthMonitor();
+    }
+    startProxyHealthMonitor() {
+        if (this.proxyProbeJob) {
+            this.proxyProbeJob.stop();
+            this.proxyProbeJob = null;
+        }
+        const runProbePass = async (onlyUntested = false) => {
+            if (this.stopped || !this.proxyProber || !this.proxyRepo)
+                return;
+            const list = this.proxyRepo.listAll().filter((p) => !onlyUntested || p.probeOk == null);
+            for (const p of list) {
+                if (this.stopped)
+                    break;
+                try {
+                    await this.proxyProber(p.id);
+                }
+                catch {
+                    // probeProxy already records failure & alerts
+                }
+            }
+        };
+        this.proxyProbeJob = cron.schedule('15 */6 * * *', () => {
+            void runProbePass(false);
+        }, { timezone: 'Asia/Shanghai' });
+        if (!isTestEnv()) {
+            const bootTimer = setTimeout(() => {
+                void runProbePass(true);
+            }, 8_000);
+            bootTimer.unref?.();
+        }
     }
     /** Daily automatic log retention cleanup at 03:30 Asia/Shanghai */
     startLogRetentionCleanup() {
@@ -198,6 +359,7 @@ export class ChannelScheduler {
         let refreshed = 0;
         let failed = 0;
         const now = Date.now();
+        const activeAccountIds = new Set();
         try {
             for (const channelId of CHANNEL_IDS) {
                 if (this.stopped)
@@ -207,6 +369,7 @@ export class ChannelScheduler {
                     continue;
                 const accounts = shuffleInPlace(this.accountRepo.listByChannel(channelId).filter((a) => a.enabled));
                 for (const acc of accounts) {
+                    activeAccountIds.add(acc.id);
                     if (this.stopped)
                         break;
                     checked++;
@@ -218,8 +381,15 @@ export class ChannelScheduler {
                     if (isScheduled && !isTestEnv()) {
                         await sleep(1000 + crypto.randomInt(0, 2500));
                     }
+                    const latestAcc = this.accountRepo.getById(channelId, acc.id);
+                    if (!latestAcc || !latestAcc.enabled) {
+                        continue;
+                    }
                     try {
-                        const result = await this.refreshAccountLocked(channelId, pod, acc, { requireEnabled: true });
+                        const result = await this.refreshAccountLocked(channelId, pod, latestAcc, { requireEnabled: true });
+                        if (result?.skippedDisabled) {
+                            continue;
+                        }
                         if (result?.credentials) {
                             refreshed++;
                             this.proactiveRefreshBackoffUntil.delete(acc.id);
@@ -235,8 +405,8 @@ export class ChannelScheduler {
                                 level: 'critical',
                                 targetId: acc.id,
                                 title: `[${channelId}] 自动续期失败，需要人工重登`,
-                                message: `账号 ${acc.name} (${acc.id}) 自动续期返回空令牌，请尽快前往面板重新登录。`,
-                                details: { channelId, accountId: acc.id, accountName: acc.name },
+                                message: `账号 ${latestAcc.name} (${acc.id}) 自动续期返回空令牌，请尽快前往面板重新登录。`,
+                                details: { channelId, accountId: acc.id, accountName: latestAcc.name },
                             });
                         }
                     }
@@ -260,6 +430,12 @@ export class ChannelScheduler {
             return { checked, refreshed, failed };
         }
         finally {
+            const pruneNow = Date.now();
+            for (const [accId, until] of this.proactiveRefreshBackoffUntil.entries()) {
+                if (until <= pruneNow || !activeAccountIds.has(accId)) {
+                    this.proactiveRefreshBackoffUntil.delete(accId);
+                }
+            }
             try { this.cooldownRepo?.pruneExpired?.(); } catch {}
             this.proactiveRefreshRunning = false;
         }
@@ -297,7 +473,7 @@ export class ChannelScheduler {
         timer.unref?.();
         this.retryTimers.set(retryKey, timer);
     }
-    scheduleActivityCron(key, expr, channelId, activityId) {
+    scheduleActivityCron(key, expr, channelId, activityId, windowMeta = null) {
         const prev = this.jobs.get(key);
         if (prev) {
             prev.stop();
@@ -305,12 +481,18 @@ export class ChannelScheduler {
         }
         const task = cron.schedule(expr, () => {
             void (async () => {
+                if (windowMeta && !isWithinScheduleWindow(windowMeta, Date.now())) {
+                    return;
+                }
                 if (!isTestEnv()) {
                     const jitterMs = crypto.randomInt(3_000, 90_000);
                     await sleep(jitterMs);
                 }
                 if (this.stopped || this.jobs.get(key) !== task)
                     return;
+                if (windowMeta && !isWithinScheduleWindow(windowMeta, Date.now())) {
+                    return;
+                }
                 await this.runBatchActivity(channelId, activityId, undefined, { isScheduled: true, retryRound: 0 });
             })();
         }, { timezone: 'Asia/Shanghai' });
@@ -344,7 +526,7 @@ export class ChannelScheduler {
             defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
         });
         if (cfg.autoCheckinEnabled && cron.validate(cfg.checkinCron)) {
-            const checkinActivity = pod.meta.activities.find((a) => a.category === 'checkin');
+            const checkinActivity = getPrimaryCheckinActivity(pod);
             if (checkinActivity) {
                 this.scheduleActivityCron(`${channelId}:checkin`, cfg.checkinCron, channelId, checkinActivity.id);
             }
@@ -355,13 +537,13 @@ export class ChannelScheduler {
                 this.scheduleDailySuiteCron(`${channelId}:claim-suite`, cfg.claimCron, channelId);
             }
         }
-        // Expanded custom scheduled activities (unique key per index so same activityId can have multiple crons)
+        // Expanded custom scheduled activities (unique key per index, supports optional windowStart/windowEnd)
         (cfg.extraSchedules || []).forEach((extra, idx) => {
             if (!extra?.enabled || !extra.activityId || !cron.validate(extra.cron))
                 return;
             if (!pod.meta.activities.some((a) => a.id === extra.activityId))
                 return;
-            this.scheduleActivityCron(`${channelId}:extra:${idx}:${extra.activityId}`, extra.cron, channelId, extra.activityId);
+            this.scheduleActivityCron(`${channelId}:extra:${idx}:${extra.activityId}`, extra.cron, channelId, extra.activityId, extra);
         });
     }
     async runDailySuite(channelId, opts) {
@@ -369,8 +551,13 @@ export class ChannelScheduler {
         const suiteActs = getDailySuiteActivities(pod);
         const allResults = [];
         for (let i = 0; i < suiteActs.length; i++) {
-            if (this.stopped && opts?.isScheduled)
-                break;
+            if (opts?.isScheduled) {
+                if (this.stopped)
+                    break;
+                const liveCfg = this.configRepo.getOrCreate(channelId);
+                if (!liveCfg.autoClaimEnabled)
+                    break;
+            }
             const act = suiteActs[i];
             if (i > 0 && !isTestEnv()) {
                 await sleep(2_000 + crypto.randomInt(0, 3_000));
@@ -392,9 +579,9 @@ export class ChannelScheduler {
         const doRefresh = async () => {
             const fresh = this.accountRepo.getById(channelId, acc.id);
             if (!fresh || (requireEnabled && !fresh.enabled))
-                return null;
+                return { skippedDisabled: true };
             const freshToken = getAccountTokenFingerprint(fresh);
-            if (staleToken && freshToken && freshToken !== staleToken) {
+            if (freshToken && freshToken !== staleToken) {
                 return { account: fresh, credentials: fresh.credentials, alreadyRotated: true };
             }
             const r = await pod.refreshCredentials(fresh);
@@ -404,14 +591,23 @@ export class ChannelScheduler {
                     cooldownUntil: null,
                     lastError: null,
                 }) || { ...fresh, credentials: r.credentials };
-                this.cooldownRepo?.clearAccountCooldowns(acc.id);
+                (this.cooldownRepo?.clearAuthCooldowns ?? this.cooldownRepo?.clearAccountCooldowns)?.call(this.cooldownRepo, acc.id);
                 return { account: updated, credentials: updated.credentials, alreadyRotated: false };
             }
             return null;
         };
-        return this.refreshMutex
-            ? this.refreshMutex.runExclusive(acc.id, doRefresh)
-            : doRefresh();
+        const res = this.refreshMutex
+            ? await this.refreshMutex.runExclusive(acc.id, doRefresh)
+            : await doRefresh();
+        if (res && typeof res === 'object')
+            return res;
+        // Defensive fallback if another caller returned truthy boolean after updating repo
+        if (res === true) {
+            const latest = this.accountRepo.getById(channelId, acc.id);
+            if (latest)
+                return { account: latest, credentials: latest.credentials, alreadyRotated: true };
+        }
+        return null;
     }
     async refreshAccountQuotaBestEffort(channelId, pod, acc) {
         const quotaAct = pod?.meta?.activities?.find((a) => a.category === 'quota');
@@ -475,8 +671,13 @@ export class ChannelScheduler {
     async runBatchActivity(channelId, activityId, params, opts) {
         const lockKey = `${channelId}:${activityId}`;
         if (this.runningActivities.has(lockKey)) {
-            if (opts?.isScheduled && Array.isArray(opts.onlyAccountIds) && opts.onlyAccountIds.length > 0) {
-                this.scheduleDelayedRetry(channelId, activityId, opts.onlyAccountIds, opts.retryRound ?? 0, isTestEnv() ? 40 : 60_000);
+            if (opts?.isScheduled) {
+                const retryIds = Array.isArray(opts.onlyAccountIds) && opts.onlyAccountIds.length > 0
+                    ? opts.onlyAccountIds
+                    : this.accountRepo.listByChannel(channelId).filter((a) => a.enabled).map((a) => a.id);
+                if (retryIds.length > 0) {
+                    this.scheduleDelayedRetry(channelId, activityId, retryIds, opts.retryRound ?? 0, isTestEnv() ? 40 : 60_000);
+                }
             }
             return [];
         }
@@ -487,23 +688,34 @@ export class ChannelScheduler {
             const filterIds = Array.isArray(opts?.onlyAccountIds) && opts.onlyAccountIds.length > 0
                 ? new Set(opts.onlyAccountIds)
                 : null;
-            const latestByAcc = opts?.isScheduled && this.statsRepo.getLatestActivitiesByChannel
+            const actMeta = classifyActivity(channelId, actSpec || { id: activityId });
+            const needHistoryFilter = Boolean(opts?.isScheduled || opts?.onlyPending);
+            const latestByAcc = needHistoryFilter && this.statsRepo.getLatestActivitiesByChannel
                 ? this.statsRepo.getLatestActivitiesByChannel(channelId)
                 : {};
             let accounts = this.accountRepo.listByChannel(channelId).filter((a) => a.enabled);
             if (filterIds) {
                 accounts = accounts.filter((a) => filterIds.has(a.id));
             }
-            if (opts?.isScheduled) {
+            if (needHistoryFilter) {
                 accounts = accounts.filter((a) => {
                     const last = latestByAcc?.[a.id]?.[activityId];
                     if (!last)
                         return true;
-                    // On delayed retries, skip accounts that already succeeded today
-                    if ((opts.retryRound ?? 0) > 0 && last.isToday && last.success)
+                    // One-time activities: once permanently succeeded, always skip on scheduled or onlyPending runs
+                    if (actMeta.scheduleKind === 'one_time' || ONE_TIME_ACTIVITY_IDS.has(activityId)) {
+                        if (last.everSucceeded || (last.success && last.alreadyCompleted)) {
+                            return false;
+                        }
+                    }
+                    // Manual onlyPending or delayed retries or scheduled daily check-in: skip accounts already succeeded today
+                    if (opts?.onlyPending && (last.isTodaySuccess || (last.isToday && last.success))) {
                         return false;
-                    // On recurring daily suite runs, skip permanently-claimed one-time newbie gifts
-                    if (opts.isSuiteStep && ONE_TIME_ACTIVITY_IDS.has(activityId) && last.success && last.alreadyCompleted) {
+                    }
+                    if (opts?.isScheduled && actMeta.scheduleKind === 'daily_checkin' && (last.isTodaySuccess || (last.isToday && last.success))) {
+                        return false;
+                    }
+                    if (opts?.isScheduled && (opts.retryRound ?? 0) > 0 && (last.isTodaySuccess || (last.isToday && last.success))) {
                         return false;
                     }
                     return true;
@@ -564,11 +776,14 @@ export class ChannelScheduler {
                         res = await pod.executeActivity(activityId, acc, params);
                     }
                     if (res.quotaUpdate) {
+                        const nowQuo = Date.now();
                         const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : acc.remainCredits;
-                        const nextDetail = mergeQuotaDetail(acc.quotaDetail, res.quotaUpdate);
+                        const cleanedPrevExp = acc.nearestExpiryAt && acc.nearestExpiryAt > nowQuo ? acc.nearestExpiryAt : null;
+                        const nextExpiry = res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : cleanedPrevExp;
+                        const nextDetail = mergeQuotaDetail(acc.quotaDetail, { ...res.quotaUpdate, nearestExpiryAt: nextExpiry });
                         this.accountRepo.update(channelId, acc.id, {
                             remainCredits: nextRemain,
-                            nearestExpiryAt: res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : acc.nearestExpiryAt,
+                            nearestExpiryAt: nextExpiry,
                             quotaDetail: nextDetail,
                             lastError: res.success ? null : res.message,
                         });
@@ -581,6 +796,9 @@ export class ChannelScheduler {
                     }
                     else if (res.success && acc.lastError) {
                         this.accountRepo.update(channelId, acc.id, { lastError: null });
+                    }
+                    else if (!res.success && res.message) {
+                        this.accountRepo.update(channelId, acc.id, { lastError: res.message });
                     }
                     const isCheckinAct = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin');
                     if (isCheckinAct) {
@@ -664,6 +882,288 @@ export class ChannelScheduler {
             this.runningActivities.delete(lockKey);
         }
     }
+
+    getChannelScheduleStatus(channelId) {
+        const pod = this.registry[channelId];
+        if (!pod) return { now: Date.now(), jobs: [], running: [], pendingRetries: [], taskPlan: { daily: [], recurring: [], oneTime: [], query: [], unconfiguredRecommendedCount: 0 } };
+        const cfg = this.configRepo.getOrCreate(channelId, {
+            checkinCron: pod.meta.defaultCheckinCron,
+            claimCron: pod.meta.defaultClaimCron,
+            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+        });
+        const now = Date.now();
+        const jobs = [];
+        const primaryCheckin = getPrimaryCheckinActivity(pod);
+        let checkinJob = null;
+        if (primaryCheckin) {
+            const valid = cron.validate(cfg.checkinCron || "");
+            const mounted = this.jobs.has(`${channelId}:checkin`);
+            const nextRuns = cfg.autoCheckinEnabled && valid ? computeNextCronRunsMs(cfg.checkinCron, 3, now) : [];
+            checkinJob = {
+                key: `${channelId}:checkin`,
+                kind: "checkin",
+                activityId: primaryCheckin.id,
+                activityName: primaryCheckin.name,
+                cron: cfg.checkinCron || "",
+                validCron: valid,
+                enabled: Boolean(cfg.autoCheckinEnabled),
+                mounted,
+                inWindow: true,
+                nextRunAt: nextRuns[0] || null,
+                nextRuns,
+            };
+            jobs.push(checkinJob);
+        }
+        const suiteActs = getDailySuiteActivities(pod);
+        let suiteJob = null;
+        if (suiteActs.length > 0) {
+            const valid = cron.validate(cfg.claimCron || "");
+            const mounted = this.jobs.has(`${channelId}:claim-suite`);
+            const nextRuns = cfg.autoClaimEnabled && valid ? computeNextCronRunsMs(cfg.claimCron, 3, now) : [];
+            suiteJob = {
+                key: `${channelId}:claim-suite`,
+                kind: "claim-suite",
+                activityId: "__daily_suite__",
+                activityName: `每日周期套件 (${suiteActs.length} 项)`,
+                suiteActivityIds: suiteActs.map((a) => a.id),
+                suiteActivityNames: suiteActs.map((a) => a.name),
+                cron: cfg.claimCron || "",
+                validCron: valid,
+                enabled: Boolean(cfg.autoClaimEnabled),
+                mounted,
+                inWindow: true,
+                nextRunAt: nextRuns[0] || null,
+                nextRuns,
+            };
+            jobs.push(suiteJob);
+        }
+        const extraJobsByAct = new Map();
+        (cfg.extraSchedules || []).forEach((extra, idx) => {
+            if (!extra || !extra.activityId) return;
+            const act = (pod.meta.activities || []).find((a) => a.id === extra.activityId);
+            const key = `${channelId}:extra:${idx}:${extra.activityId}`;
+            const valid = cron.validate(extra.cron || "");
+            const inWindow = isWithinScheduleWindow(extra, now);
+            const mounted = this.jobs.has(key);
+            const nextRuns = extra.enabled && valid ? computeNextCronRunsMs(extra.cron, 3, now, extra) : [];
+            const jobObj = {
+                key,
+                extraIndex: idx,
+                kind: "extra",
+                activityId: extra.activityId,
+                activityName: act?.name || extra.activityId,
+                label: extra.label || "",
+                cron: extra.cron || "",
+                validCron: valid,
+                enabled: Boolean(extra.enabled),
+                mounted,
+                inWindow,
+                windowStart: extra.windowStart || "",
+                windowEnd: extra.windowEnd || "",
+                nextRunAt: nextRuns[0] || null,
+                nextRuns,
+            };
+            jobs.push(jobObj);
+            if (!extraJobsByAct.has(extra.activityId)) extraJobsByAct.set(extra.activityId, []);
+            extraJobsByAct.get(extra.activityId).push(jobObj);
+        });
+
+        // Build 4-track lifecycle taskPlan
+        const enabledAccounts = this.accountRepo.listByChannel(channelId).filter((a) => a.enabled);
+        const latestByAcc = this.statsRepo?.getLatestActivitiesByChannel?.(channelId) || {};
+        const taskPlan = { daily: [], recurring: [], oneTime: [], query: [], unconfiguredRecommendedCount: 0 };
+        const suiteIdSet = new Set(suiteActs.map((a) => a.id));
+
+        for (const rawAct of (pod.meta.activities || [])) {
+            const meta = classifyActivity(channelId, rawAct);
+            const act = { ...rawAct, ...meta };
+            const extras = extraJobsByAct.get(act.id) || [];
+            if (meta.scheduleKind === "one_time") {
+                const claimedAccounts = [];
+                const unclaimedAccounts = [];
+                for (const acc of enabledAccounts) {
+                    const last = latestByAcc[acc.id]?.[act.id] || null;
+                    if (last && (last.everSucceeded || last.success)) {
+                        claimedAccounts.push({ id: acc.id, name: acc.name, at: last.lastSuccessAt || last.createdAt, reward: last.rewardSummary || "" });
+                    } else {
+                        unclaimedAccounts.push({ id: acc.id, name: acc.name, lastError: last && !last.success ? last.message : "" });
+                    }
+                }
+                taskPlan.oneTime.push({
+                    activityId: act.id,
+                    name: act.name,
+                    description: act.description || "",
+                    windowHint: act.windowHint || "",
+                    policyLabel: "单号仅领一次 · 新号入库自动领 · 领完永久归档",
+                    totalEnabled: enabledAccounts.length,
+                    claimedCount: claimedAccounts.length,
+                    unclaimedCount: unclaimedAccounts.length,
+                    allClaimed: enabledAccounts.length > 0 && unclaimedAccounts.length === 0,
+                    claimedAccounts,
+                    unclaimedAccounts,
+                });
+            } else if (meta.scheduleKind === "query") {
+                taskPlan.query.push({
+                    activityId: act.id,
+                    name: act.name,
+                    description: act.description || "",
+                    frequencyLabel: act.frequencyLabel || "按需查询",
+                    policyLabel: "只读运维探测 · 按需手动执行",
+                    extras,
+                });
+            } else if (meta.scheduleKind === "daily_checkin" || (meta.scheduleKind === "scheduled_recurring" && meta.frequency === "daily")) {
+                const isPrimary = Boolean(meta.isPrimaryCheckin);
+                const incPrimary = Boolean(meta.includedInPrimaryCheckin);
+                const inSuite = suiteIdSet.has(act.id);
+                const activeExtra = extras.find((x) => x.enabled) || extras[0] || null;
+                const boundJob = isPrimary ? checkinJob : (activeExtra || (inSuite ? suiteJob : null));
+                const active = incPrimary ? Boolean(checkinJob?.enabled) : Boolean(boundJob?.enabled);
+                if (!incPrimary && !active) taskPlan.unconfiguredRecommendedCount++;
+                taskPlan.daily.push({
+                    activityId: act.id,
+                    name: act.name,
+                    description: act.description || "",
+                    frequency: meta.frequency,
+                    frequencyLabel: act.frequencyLabel || "每日任务",
+                    windowHint: act.windowHint || "",
+                    recommendedCron: act.recommendedCron || cfg.checkinCron || "10 9 * * *",
+                    isPrimaryCheckin: isPrimary,
+                    includedInPrimaryCheckin: incPrimary,
+                    inDailySuite: inSuite,
+                    policyLabel: incPrimary ? "已随每日主签到自动执行" : (isPrimary ? "每日 00:00 重置 · 主定时打卡" : "每日固定时段执行"),
+                    boundJob,
+                    extras,
+                    active,
+                });
+            } else {
+                // Long-term weekly / seasonal event-window tasks
+                const primaryExtra = extras.find((x) => x.enabled) || extras[0] || null;
+                const isEvent = meta.frequency === "event";
+                const active = Boolean(primaryExtra?.enabled && primaryExtra?.mounted);
+                if (!isEvent && !active) taskPlan.unconfiguredRecommendedCount++;
+                taskPlan.recurring.push({
+                    activityId: act.id,
+                    name: act.name,
+                    description: act.description || "",
+                    frequency: meta.frequency,
+                    frequencyLabel: act.frequencyLabel || (isEvent ? "限时窗口活动" : "每周周期活动"),
+                    windowHint: act.windowHint || "",
+                    recommendedCron: act.recommendedCron || "10 19 * * 1",
+                    isEventWindow: isEvent,
+                    policyLabel: isEvent ? "阶段性限时活动 · 需配置起止日期窗口（过期自动休眠）" : "长期周期任务 · 按周/固定周期独立调度",
+                    boundJob: primaryExtra,
+                    extras,
+                    active,
+                });
+            }
+        }
+
+        const prefix = `${channelId}:`;
+        const running = Array.from(this.runningActivities)
+            .filter((k) => k.startsWith(prefix))
+            .map((k) => k.slice(prefix.length));
+        const pendingRetries = [];
+        for (const [k, ids] of this.pendingRetryIds.entries()) {
+            if (k.startsWith(prefix)) {
+                pendingRetries.push({ activityId: k.slice(prefix.length).replace(/:retry$/, ""), accountCount: ids.size });
+            }
+        }
+        return { now, jobs, running, pendingRetries, taskPlan };
+    }
+
+    applyRecommendedSchedules(channelId) {
+        const pod = this.registry[channelId];
+        if (!pod) throw new Error(`未知专区: ${channelId}`);
+        const cfg = this.configRepo.getOrCreate(channelId, {
+            checkinCron: pod.meta.defaultCheckinCron,
+            claimCron: pod.meta.defaultClaimCron,
+            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+        });
+        const primaryCheckin = getPrimaryCheckinActivity(pod);
+        const suiteActs = getDailySuiteActivities(pod);
+        const actions = [];
+
+        const nextPatch = {};
+        if (primaryCheckin) {
+            const targetCron = cron.validate(cfg.checkinCron || "") ? cfg.checkinCron : (classifyActivity(channelId, primaryCheckin).recommendedCron || pod.meta.defaultCheckinCron || "10 9 * * *");
+            nextPatch.autoCheckinEnabled = true;
+            nextPatch.checkinCron = targetCron;
+            actions.push(`每日主签到 (${targetCron})`);
+        }
+        if (suiteActs.length > 0) {
+            const targetCron = cron.validate(cfg.claimCron || "") ? cfg.claimCron : (pod.meta.defaultClaimCron || "15 9 * * *");
+            nextPatch.autoClaimEnabled = true;
+            nextPatch.claimCron = targetCron;
+            actions.push(`每日日常套件 ${suiteActs.length} 项 (${targetCron})`);
+        }
+
+        // Remove any stale cron mistakenly bound to one_time activities, and ensure weekly recurring tasks get dedicated independent schedules
+        const curExtras = Array.isArray(cfg.extraSchedules) ? [...cfg.extraSchedules] : [];
+        const cleanExtras = curExtras.filter((ex) => {
+            if (!ex || !ex.activityId) return false;
+            const rawAct = (pod.meta.activities || []).find((a) => a.id === ex.activityId);
+            if (!rawAct) return false;
+            return classifyActivity(channelId, rawAct).scheduleKind !== "one_time";
+        });
+        for (const rawAct of (pod.meta.activities || [])) {
+            const meta = classifyActivity(channelId, rawAct);
+            if (meta.scheduleKind !== "scheduled_recurring" || meta.frequency === "daily") continue;
+            const existingIdx = cleanExtras.findIndex((x) => x.activityId === rawAct.id);
+            const recCron = meta.recommendedCron || (meta.frequency === "weekly" ? "10 19 * * 1" : "30 9 * * *");
+            if (existingIdx >= 0) {
+                if (meta.frequency === "weekly" && !cleanExtras[existingIdx].enabled) {
+                    cleanExtras[existingIdx] = { ...cleanExtras[existingIdx], enabled: true };
+                    actions.push(`已重新启用周期任务 ${rawAct.name}`);
+                }
+            } else {
+                const isEvent = meta.frequency === "event";
+                cleanExtras.push({
+                    activityId: rawAct.id,
+                    cron: recCron,
+                    enabled: !isEvent, // Weekly recurring enabled immediately; seasonal event pre-created paused until user confirms date window
+                    label: isEvent ? `${rawAct.name}（请确认生效日期窗口后开启）` : `${rawAct.name}（推荐周期）`,
+                });
+                actions.push(isEvent ? `已预置限时任务模板 ${rawAct.name}（待设窗口）` : `独立周期任务 ${rawAct.name} (${recCron})`);
+            }
+        }
+        nextPatch.extraSchedules = cleanExtras;
+        const updatedConfig = this.configRepo.update(channelId, nextPatch);
+        this.reloadChannel(channelId);
+        return {
+            config: updatedConfig,
+            scheduleStatus: this.getChannelScheduleStatus(channelId),
+            appliedSummary: actions,
+        };
+    }
+
+    triggerOneTimeActivitiesForAccount(channelId, accountId) {
+        if (isTestEnv() || this.stopped) return;
+        const pod = this.registry[channelId];
+        if (!pod) return;
+        const oneTimes = (pod.meta.activities || []).filter((a) => classifyActivity(channelId, a).scheduleKind === "one_time");
+        if (oneTimes.length === 0) return;
+        const timer = setTimeout(() => {
+            void (async () => {
+                if (this.stopped) return;
+                const latestByAcc = this.statsRepo?.getLatestActivitiesByChannel?.(channelId) || {};
+                for (const act of oneTimes) {
+                    const last = latestByAcc[accountId]?.[act.id];
+                    if (last && (last.everSucceeded || last.success)) continue;
+                    try {
+                        await this.runBatchActivity(channelId, act.id, {}, {
+                            isScheduled: false,
+                            onlyAccountIds: [accountId],
+                            onlyPending: true,
+                        });
+                    } catch {
+                        // best-effort on account add
+                    }
+                }
+            })();
+        }, 2500);
+        timer.unref?.();
+    }
+
     stopChannel(channelId) {
         const prefix = `${channelId}:`;
         for (const [key, job] of Array.from(this.jobs.entries())) {
@@ -678,6 +1178,11 @@ export class ChannelScheduler {
                 this.retryTimers.delete(key);
             }
         }
+        for (const key of Array.from(this.pendingRetryIds.keys())) {
+            if (key.startsWith(prefix)) {
+                this.pendingRetryIds.delete(key);
+            }
+        }
     }
     stopAll() {
         this.stopped = true;
@@ -689,6 +1194,10 @@ export class ChannelScheduler {
             this.logRetentionJob.stop();
             this.logRetentionJob = null;
         }
+        if (this.proxyProbeJob) {
+            this.proxyProbeJob.stop();
+            this.proxyProbeJob = null;
+        }
         for (const job of this.jobs.values()) {
             job.stop();
         }
@@ -697,5 +1206,6 @@ export class ChannelScheduler {
             clearTimeout(timer);
         }
         this.retryTimers.clear();
+        this.pendingRetryIds.clear();
     }
 }

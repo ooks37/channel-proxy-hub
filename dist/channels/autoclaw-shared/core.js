@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 export const AUTOCLAW_AUTH_APP_ID = '100003';
 export const AUTOCLAW_AUTH_APP_KEY = '38d2391985e2369a5fb8227d8e6cd5e5';
 export const AUTOCLAW_CHAT_VERSION = '1.17.8';
@@ -422,6 +423,14 @@ export function normalizeAutoClawBody(rawBody, bodyModelId, degraded = false) {
             out.reasoning_effort = 'none';
             delete out.thinking;
         }
+        else if (rawEff === 'max' || rawEff === 'xhigh') {
+            out.reasoning_effort = 'high';
+            delete out.thinking;
+        }
+        else if (rawEff === 'minimal') {
+            out.reasoning_effort = 'low';
+            delete out.thinking;
+        }
         else {
             out.reasoning_effort = rawEff;
             delete out.thinking;
@@ -470,15 +479,13 @@ export function classifyAutoClawError(status, body) {
     if (status === 403) {
         return 'token_expired';
     }
+    if (status >= 500 || status === 408) {
+        return 'transient';
+    }
     return 'fatal';
 }
-export function getAutoClawCooldownMs(_status, body) {
-    const { code, msg } = extractAutoClawCodeAndMsg(body);
-    // Daily free model quota exhausted (resets after 24h): back off this specific model for 15m instead of hammering every 60s
-    if (AUTOCLAW_QUOTA_EXHAUSTED_CODES.has(code) || (msg.includes('免费额度') && msg.includes('24'))) {
-        return 15 * 60_000;
-    }
-    return undefined;
+export function getAutoClawCooldownMs(status, body, headers) {
+    return parseUpstreamQuotaCooldownMs(status, body, headers);
 }
 export function describeAutoClawUpstreamCode(code, fallbackMsg) {
     const map = {
@@ -492,6 +499,7 @@ export function describeAutoClawUpstreamCode(code, fallbackMsg) {
         631001: 'OAuth 授权码无效或已过期，请重新登录',
         631002: '缺少风控滑块验证参数，请先完成滑块验证',
         630014: '阿里云滑块验证未通过，请重试',
+        633009: '该 Google 账号已迁移至 Z.AI 账号体系，请改用「Z.AI 账号登录」',
     };
     return map[code] || fallbackMsg || `上游返回错误码 ${code}`;
 }
@@ -756,6 +764,12 @@ export function createAutoClawChannel(transport, region) {
                     ...(typeof body.stream_options === 'object' && body.stream_options ? body.stream_options : {}),
                     include_usage: true,
                 };
+                if (Array.isArray(body.tools) && body.tools.length > 0 && body.tool_stream === undefined) {
+                    body.tool_stream = true;
+                }
+            }
+            else {
+                delete body.tool_stream;
             }
             const base = String(account.credentials.endpoint || cfg.upstreamBaseUrl).replace(/\/+$/, '');
             return {
@@ -788,7 +802,7 @@ export function createAutoClawChannel(transport, region) {
             });
             let res = await postRefresh('/userapi/v1/refresh');
             const firstCode = Number(res.data?.code ?? -1);
-            if (res.status !== 401 && !AUTH_EXPIRED_CODES.has(firstCode) && (res.status < 200 || res.status >= 300 || firstCode !== 0)) {
+            if (res.status < 200 || res.status >= 300 || firstCode !== 0) {
                 res = await postRefresh('/userapi/v1/agent-refresh');
             }
             if (res.status < 200 || res.status >= 300 || Number(res.data?.code ?? -1) !== 0) {

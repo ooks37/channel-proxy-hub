@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { ensureAccountFingerprint } from '../../core/disguise/fingerprint-store.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 export const RACCOON_ORIGIN = (process.env.RACCOON_MAIN_SITE_URL || 'https://xiaohuanxiong.com').replace(/\/+$/, '');
 export const RACCOON_AUTH_BASE = (process.env.RACCOON_AUTH_API_BASE || `${RACCOON_ORIGIN}/api/web/auth/v1`).replace(/\/+$/, '');
 export const RACCOON_CHAT_ENDPOINT = (process.env.RACCOON_LLM_BASE_URL || `${RACCOON_ORIGIN}/api/web/llm/v2`).replace(/\/+$/, '');
@@ -164,8 +165,18 @@ export function createRaccoonChannel(transport) {
             if (canonicalModel.startsWith('raccoon/')) {
                 canonicalModel = canonicalModel.slice('raccoon/'.length);
             }
-            if (['deepseek-v4-flash-1017', 'deepseek-v4-flash', 'deepseek-v4.1-flash', 'deepseek v4 flash 1017'].includes(canonicalModel.toLowerCase())) {
+            const lowerCanonical = canonicalModel.toLowerCase();
+            if (['deepseek-v4-flash-1017', 'deepseek-v4-flash', 'deepseek-v4.1-flash', 'deepseek v4 flash 1017'].includes(lowerCanonical)) {
                 canonicalModel = 'sn-deepseek-v4-1-flash-1017';
+            }
+            else if (['glm-5.3', 'zaicoding_glm-5.3', 'glm-5-3'].includes(lowerCanonical)) {
+                canonicalModel = 'sn-glm-5-3';
+            }
+            else if (['glm-5.3-flash', 'zai_glm-5.3-flash', 'glm-5-3-flash'].includes(lowerCanonical)) {
+                canonicalModel = 'sn-glm-5-3-flash';
+            }
+            else if (['kimi-k3.1-pro', 'kimi-k3-1-pro'].includes(lowerCanonical)) {
+                canonicalModel = 'sn-kimi-k3-1-pro';
             }
             const body = { ...req.body, model: canonicalModel, stream: req.stream };
             if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
@@ -206,16 +217,27 @@ export function createRaccoonChannel(transport) {
             };
         },
         classifyUpstreamError(status, body) {
+            const rawCode = Number(body?.code ?? body?.error?.code ?? 0);
+            if (rawCode === 100004)
+                return 'fatal';
             if (status === 429 || status === 402)
                 return 'quota_limited';
-            if (status === 401 || status === 403)
+            if (status === 401)
                 return 'token_expired';
             const msg = typeof body === 'string' ? body.toLowerCase() : JSON.stringify(body ?? '').toLowerCase();
-            if (msg.includes('quota') || msg.includes('insufficient') || msg.includes('points') || msg.includes('balance') || msg.includes('积分不足') || msg.includes('余额不足') || msg.includes('额度不足')) {
+            if (msg.includes('param model unsupport') || msg.includes('model unsupport')) {
+                return 'fatal';
+            }
+            if (msg.includes('quota') || msg.includes('insufficient') || msg.includes('points') || msg.includes('balance') || msg.includes('积分不足') || msg.includes('余额不足') || msg.includes('额度')) {
                 return 'quota_limited';
             }
+            if (status === 403)
+                return 'token_expired';
+            if (status >= 500 || status === 408)
+                return 'transient';
             return 'fatal';
         },
+        getUpstreamCooldownMs: parseUpstreamQuotaCooldownMs,
         async executeActivity(activityId, account) {
             const token = stripBearerPrefix(String(account.credentials.accessToken || account.credentials.access_token || account.credentials.apiKey || ''));
             if (!token)

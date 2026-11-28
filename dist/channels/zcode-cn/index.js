@@ -1,7 +1,8 @@
-import { applyZCodeEndpointMapping, buildZCodeCodingHeaders, buildZCodeStartPlanRequest, getEffectiveZCodeAppVersion, isGlm53Model, isGlmThinkingRequiredModel, normalizeGlmReasoningEffort, ZCODE_APP_VERSION, ZCODE_REGIONS, } from '../zcode-shared/disguise.js';
+import { applyZCodeEndpointMapping, buildZCodeCodingHeaders, buildZCodeStartPlanRequest, classifyZCodeUpstreamError, getEffectiveZCodeAppVersion, getZCodeUpstreamCooldownMs, isGlm53Model, isGlmThinkingRequiredModel, normalizeGlmReasoningEffort, ZCODE_APP_VERSION, ZCODE_REGIONS, } from '../zcode-shared/disguise.js';
 import { ZCodeActivityRunner } from '../zcode-shared/claims.js';
 import { zcodeCaptchaPool } from '../zcode-shared/captcha-pool.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 function formatOwnedPlanDetail(p) {
     const rawEnd = p.ends_at ?? p.endsAt;
     if (typeof rawEnd === 'number' && rawEnd > 0) {
@@ -24,7 +25,7 @@ export function createZCodeCnChannel(transport) {
             badge: 'bigmodel.cn',
             description: 'ZCode / 智谱国内版独立专区：zcode.z.ai 统一控制面、coding-plan / start-plan 双通道 1:1 伪装、阿里云滑块验证码池、动态端点映射与 Start Plan / 活动套餐领取',
             defaultEndpoint: ZCODE_REGIONS.cn.openaiBase,
-            defaultMaxConcurrency: 3,
+            defaultMaxConcurrency: 1,
             defaultCheckinCron: '1 19 * * *',
             defaultClaimCron: '5 19 * * *',
             loginModes: [
@@ -168,20 +169,9 @@ export function createZCodeCnChannel(transport) {
             };
         },
         classifyUpstreamError(status, body) {
-            const code = Number(body?.code ?? body?.error?.code ?? 0);
-            if (code === 3007) {
-                zcodeCaptchaPool.noteChallenge('cn');
-                return 'quota_limited';
-            }
-            if (status === 429 || code === 1005 || code === 1302)
-                return 'quota_limited';
-            if (status === 401 || status === 403 || code === 1006)
-                return 'token_expired';
-            const msg = JSON.stringify(body ?? '').toLowerCase();
-            if (msg.includes('quota') || msg.includes('limit') || msg.includes('1302'))
-                return 'quota_limited';
-            return 'fatal';
+            return classifyZCodeUpstreamError('cn', status, body);
         },
+        getUpstreamCooldownMs: getZCodeUpstreamCooldownMs,
         async executeActivity(activityId, account, params = {}) {
             const appVersion = typeof params.appVersion === 'string' && params.appVersion.trim() ? params.appVersion.trim() : undefined;
             if (activityId === 'daily_claim') {

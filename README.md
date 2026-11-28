@@ -1,14 +1,16 @@
 # Channel Proxy Hub
 
-13-Channel Physically Isolated Node.js Reverse Proxy Hub with `socks5h` per-account egress binding, 1:1 native client disguise, remote browser/OAuth login, global smart routing (FEFO credit priority, sticky sessions, concurrency limiter), bidirectional OpenAI / Anthropic / Responses protocol translation (including **Codex Remote Compaction v2**), Prometheus metrics, and Webhook alerts.
+15-Channel Physically Isolated Node.js Reverse Proxy Hub with `socks5h` per-account egress binding, 1:1 native client disguise, remote browser/OAuth login, global smart routing (FEFO credit priority, sticky sessions, concurrency limiter), bespoke per-channel Pod Studios (including OpenCode Proxy-Pool Rotation Studio), 4-track activity & check-in scheduler, bidirectional OpenAI / Anthropic / Responses protocol translation (including **Codex Remote Compaction v2**), Prometheus metrics, and Webhook alerts.
 
 ## Features
 
-- **13 Isolated Channel Pods**:
-  - `workbuddy-cn` / `workbuddy-intl`
-  - `zcode-cn` / `zcode-intl`
-  - `autoclaw-cn` / `autoclaw-intl`
+- **15 Isolated Channel Pods & Bespoke Pod Studios**:
+  - `workbuddy-cn` / `workbuddy-intl` (CodeArts/WorkBuddy account matrix & concurrency tuning)
+  - `zcode-cn` / `zcode-intl` (4-track daily/weekly/permanent task matrix & `3008` concurrency rate-limit protection)
+  - `autoclaw-cn` / `autoclaw-intl` (OpenClaw multi-gateway cluster & skill-check scheduler)
   - `qoder-cn` / `qoder-intl` (PKCE OAuth + PAT auto-refresh)
+  - `codearts` (Huawei Cloud CodeArts Doer signing & quota matrix)
+  - `opencode` (OpenCode `opencode2api` proxy-pool rotation studio: global egress pool sync, live exit probing, WARP pool, SOTA failover chain, & `zen/*` / `go/*` gateway)
   - `raccoon`
   - `trae`
   - `modelscope-cn` / `modelscope-intl` (including async image generation/edits)

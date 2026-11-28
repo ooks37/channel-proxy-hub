@@ -11,6 +11,8 @@ export const CHANNEL_IDS = [
     'modelscope-intl',
     'qoder-cn',
     'qoder-intl',
+    'codearts',
+    'opencode',
     'custom-api',
 ];
 export function isChannelId(value) {

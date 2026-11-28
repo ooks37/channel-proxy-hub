@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { buildWorkBuddyBillingHeaders, buildWorkBuddyChatHeaders, classifyWorkBuddyError, getWorkBuddyEndpoint, getWorkBuddyToken, getWorkBuddyUid, WB_CN_BILLING_ORIGIN, WB_CN_CHAT_ORIGIN, WB_CN_WEB_ORIGIN, WB_GROWTH_CLI_UA, WB_MP_UA, WB_WEB_UA, } from '../workbuddy-shared/disguise.js';
+import { buildWorkBuddyBillingHeaders, buildWorkBuddyChatHeaders, classifyWorkBuddyError, getWorkBuddyCooldownMs, getWorkBuddyEndpoint, getWorkBuddyToken, getWorkBuddyUid, WB_CN_BILLING_ORIGIN, WB_CN_CHAT_ORIGIN, WB_CN_WEB_ORIGIN, WB_GROWTH_CLI_UA, WB_MP_UA, WB_WEB_UA, } from '../workbuddy-shared/disguise.js';
 import { buildWorkBuddyChatReportEvent, fetchWorkBuddyQuota, refreshWorkBuddyCredentials, syncWorkBuddyModels, } from '../workbuddy-shared/billing.js';
 import { normalizeWorkBuddyOutbound } from '../workbuddy-shared/normalize.js';
 export const GROWTH_WRITE_GAP_MS = 1200;
@@ -100,6 +100,7 @@ export function createWorkBuddyCnChannel(transport) {
             };
         },
         classifyUpstreamError: classifyWorkBuddyError,
+        getUpstreamCooldownMs: getWorkBuddyCooldownMs,
         async executeActivity(activityId, account) {
             const token = getWorkBuddyToken(account);
             if (!token) {

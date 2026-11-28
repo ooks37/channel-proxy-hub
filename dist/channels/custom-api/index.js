@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 
 const multiKeyCursors = new Map();
 const multiKeyCooldowns = new Map();
@@ -134,6 +135,21 @@ export function pickCustomApiKey(account) {
     }
     multiKeyCursors.set(accId, (bestIdx + 1) % keys.length);
     return { key: keys[bestIdx], index: bestIdx, total: keys.length, healthyRemaining: 0 };
+}
+
+export function countHealthyCustomApiKeys(account) {
+    const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
+    if (keys.length <= 1)
+        return 0;
+    const now = Date.now();
+    const accId = String(account?.id || 'default');
+    let count = 0;
+    for (const k of keys) {
+        const until = multiKeyCooldowns.get(`${accId}::${hashApiKey(k)}`) ?? 0;
+        if (until <= now)
+            count++;
+    }
+    return count;
 }
 
 function maskSingleCustomKey(key) {
@@ -500,7 +516,7 @@ export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, key
     const headers = {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'User-Agent': 'ChannelProxyHub/2.0',
+        'User-Agent': 'ZYAPI/2.0',
     };
     if (apiKey) {
         if (authStyle === 'x-api-key' || (authStyle === 'auto' && upstreamProto === 'anthropic-messages')) {
@@ -547,13 +563,13 @@ export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, key
 
 function normalizeOpenAiReasoningEffort(raw) {
     const s = String(raw || '').trim().toLowerCase();
-    if (!s || s === 'auto' || s === 'default' || s === 'none' || s === 'off' || s === 'disabled')
+    if (!s || s === 'auto' || s === 'default')
         return '';
-    if (s === 'max' || s === 'xhigh')
-        return 'high';
-    if (s === 'minimal')
-        return 'low';
-    if (s === 'low' || s === 'medium' || s === 'high')
+    if (s === 'none' || s === 'off' || s === 'disabled')
+        return 'none';
+    if (s === 'max')
+        return 'xhigh';
+    if (s === 'minimal' || s === 'low' || s === 'medium' || s === 'high' || s === 'xhigh')
         return s;
     return s;
 }
@@ -664,6 +680,7 @@ function openAiChatToResponsesBody(chatBody, model, stream) {
                     name: t.function.name,
                     description: t.function.description || '',
                     parameters: t.function.parameters || { type: 'object', properties: {} },
+                    ...(t.function.strict !== undefined ? { strict: t.function.strict } : {}),
                 };
             }
             return t;
@@ -679,6 +696,18 @@ function openAiChatToResponsesBody(chatBody, model, stream) {
         else {
             out.tool_choice = chatBody.tool_choice;
         }
+    }
+    if (typeof chatBody.parallel_tool_calls === 'boolean')
+        out.parallel_tool_calls = chatBody.parallel_tool_calls;
+    if (typeof chatBody.prompt_cache_key === 'string' && chatBody.prompt_cache_key.trim())
+        out.prompt_cache_key = chatBody.prompt_cache_key;
+    if (typeof chatBody.previous_response_id === 'string' && chatBody.previous_response_id.trim())
+        out.previous_response_id = chatBody.previous_response_id;
+    if (chatBody.text && typeof chatBody.text === 'object') {
+        out.text = chatBody.text;
+    }
+    else if (chatBody.response_format && typeof chatBody.response_format === 'object') {
+        out.text = { format: chatBody.response_format };
     }
     return out;
 }
@@ -875,39 +904,83 @@ export function createCustomApiChannel(transport) {
                 };
             }
             if (upstreamProto === 'anthropic-messages') {
-                const anthBody = applyExtraBody(openAiChatToAnthropicBody({ ...req.body, model: mappedModel }, mappedModel));
+                const useNativeAnth = req.rawProtocol === 'anthropic' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
+                const anthBody = applyExtraBody(useNativeAnth
+                    ? { ...req.rawBody, model: mappedModel }
+                    : openAiChatToAnthropicBody({ ...req.body, model: mappedModel }, mappedModel));
                 anthBody.stream = Boolean(req.stream);
+                if (useNativeAnth && req.applyReasoningOverrideToRaw) {
+                    const effRaw = req.body?.reasoning_effort;
+                    const sEff = typeof effRaw === 'string' ? effRaw.trim().toLowerCase() : '';
+                    if (sEff === 'none' || sEff === 'off' || sEff === 'disabled') {
+                        anthBody.thinking = { type: 'disabled' };
+                    }
+                    else if (sEff) {
+                        const budgetMap = { minimal: 1024, low: 4096, medium: 10240, high: 20480, xhigh: 32768, max: 32768 };
+                        const budget = budgetMap[sEff] ?? 10240;
+                        anthBody.thinking = { type: 'enabled', budget_tokens: budget };
+                        // Anthropic rejects temperature/top_p/top_k when extended thinking is enabled, and requires max_tokens > budget_tokens
+                        delete anthBody.temperature;
+                        delete anthBody.top_p;
+                        delete anthBody.top_k;
+                        const curMax = Number(anthBody.max_tokens ?? 0);
+                        if (!Number.isFinite(curMax) || curMax <= budget) {
+                            anthBody.max_tokens = budget + 4096;
+                        }
+                    }
+                }
                 return {
                     url,
                     method: 'POST',
                     headers,
                     body: anthBody,
-                    disguiseReport: `自定义 API 直连 [Anthropic Messages → ${mappedModel}${keyTag}]`,
+                    disguiseReport: `自定义 API 直连 [Anthropic Messages${useNativeAnth ? ' 原生透传' : ''} → ${mappedModel}${keyTag}]`,
                     upstreamProtocol: 'anthropic-messages',
                     ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
                     ...keyMeta,
                 };
             }
             if (upstreamProto === 'openai-responses') {
-                const respBody = applyExtraBody(openAiChatToResponsesBody(req.body, mappedModel, req.stream));
+                const useNativeResp = req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
+                let respBody;
+                if (useNativeResp) {
+                    respBody = { ...req.rawBody, model: mappedModel, stream: Boolean(req.stream) };
+                    if (req.applyReasoningOverrideToRaw) {
+                        const normEff = normalizeOpenAiReasoningEffort(req.body?.reasoning_effort);
+                        if (normEff)
+                            respBody.reasoning = { ...(typeof respBody.reasoning === 'object' && respBody.reasoning ? respBody.reasoning : {}), effort: normEff };
+                    }
+                    applyExtraBody(respBody);
+                }
+                else {
+                    respBody = applyExtraBody(openAiChatToResponsesBody(req.body, mappedModel, req.stream));
+                }
                 return {
                     url,
                     method: 'POST',
                     headers,
                     body: respBody,
-                    disguiseReport: `自定义 API 直连 [OpenAI Responses → ${mappedModel}${keyTag}]`,
+                    disguiseReport: `自定义 API 直连 [OpenAI Responses${useNativeResp ? ' 原生透传' : ''} → ${mappedModel}${keyTag}]`,
                     upstreamProtocol: 'openai-responses',
                     ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
                     ...keyMeta,
                 };
             }
             const body = { ...req.body, model: mappedModel, stream: Boolean(req.stream) };
+            if (req.rawProtocol && req.rawProtocol !== 'openai') {
+                delete body.prompt_cache_key;
+                delete body.output_config;
+                if (req.rawProtocol === 'anthropic' || req.rawProtocol === 'responses') {
+                    delete body.metadata;
+                }
+            }
             if (Array.isArray(body.messages)) {
                 body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
-                    if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m)) {
+                    if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m || '_thinking_blocks' in m)) {
                         const copy = { ...m };
                         delete copy.thinking_signature;
                         delete copy._redacted_thinking;
+                        delete copy._thinking_blocks;
                         return copy;
                     }
                     return m;
@@ -943,13 +1016,19 @@ export function createCustomApiChannel(transport) {
             };
         },
         classifyUpstreamError(status, body) {
-            if (status === 401 || status === 403)
+            if (status === 401)
                 return 'token_expired';
             if (status === 429 || status === 402)
                 return 'quota_limited';
+            const txt = JSON.stringify(body || '').toLowerCase();
+            if (status === 403) {
+                if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('额度') || txt.includes('credit')) {
+                    return 'quota_limited';
+                }
+                return 'token_expired';
+            }
             if (status === 400 || status === 404 || status === 413 || status === 422) {
-                const txt = JSON.stringify(body || '').toLowerCase();
-                if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('credit')) {
+                if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('额度') || txt.includes('credit')) {
                     return 'quota_limited';
                 }
                 return 'fatal';
@@ -958,6 +1037,7 @@ export function createCustomApiChannel(transport) {
                 return 'transient';
             return 'fatal';
         },
+        getUpstreamCooldownMs: parseUpstreamQuotaCooldownMs,
         async executeActivity(activityId, account) {
             if (activityId !== 'probe_balance') {
                 return { success: false, message: `自定义 API 专区不支持动作: ${activityId}` };
@@ -1238,7 +1318,7 @@ export function createCustomApiChannel(transport) {
                 });
             }
             for (const [aliasKey, targetId] of mapping.entries()) {
-                if (seen.has(aliasKey))
+                if (aliasKey.includes('*') || seen.has(aliasKey))
                     continue;
                 seen.add(aliasKey);
                 out.push({

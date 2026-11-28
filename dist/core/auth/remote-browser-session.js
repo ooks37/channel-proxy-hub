@@ -7,6 +7,12 @@ import { spawn } from 'node:child_process';
 import { startBrowserProxyBridge } from './browser-proxy-bridge.js';
 const VIEWPORT_WIDTH = 1080;
 const VIEWPORT_HEIGHT = 760;
+const SCREENCAST_QUALITY = 52;
+const SCREENCAST_MAX_WIDTH = 972;
+const SCREENCAST_MAX_HEIGHT = 684;
+const ACTIVE_FRAME_INTERVAL_MS = 180;
+const IDLE_FRAME_INTERVAL_MS = 450;
+const INPUT_ACTIVE_WINDOW_MS = 3500;
 const MAX_CONCURRENT_BROWSERS = 3;
 const BROWSER_TTL_MS = 10 * 60_000;
 const SPECIAL_KEYS = {
@@ -112,6 +118,36 @@ function buildStealthInitScript(channelId, lang) {
           ? Promise.resolve({ state: Notification.permission })
           : origQuery(p);
     }
+    const recordCb = (u) => {
+      if (typeof u !== 'string') return;
+      const s = u.trim();
+      if (/^(office-raccoon|zcode|trae|cursor|codearts-agent):\\/\\//i.test(s) || /^https?:\\/\\/(localhost|127\\.0\\.0\\.1)(:\\d+)?\\/(authorize|auth\\/callback|oauth\\/callback)/i.test(s)) {
+        window.__cphCaughtCallbackUrl = s;
+      }
+    };
+    document.addEventListener('click', (ev) => {
+      try {
+        const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+        if (a && a.href) recordCb(a.href);
+      } catch {}
+    }, true);
+    const origOpen = window.open;
+    if (typeof origOpen === 'function') {
+      window.open = function(u, ...rest) {
+        recordCb(typeof u === 'string' ? u : String(u || ''));
+        return origOpen.call(this, u, ...rest);
+      };
+    }
+    if (window.location) {
+      const origAssign = window.location.assign?.bind(window.location);
+      if (origAssign) {
+        window.location.assign = (u) => { recordCb(String(u || '')); return origAssign(u); };
+      }
+      const origReplace = window.location.replace?.bind(window.location);
+      if (origReplace) {
+        window.location.replace = (u) => { recordCb(String(u || '')); return origReplace(u); };
+      }
+    }
   } catch {}
   ${workbuddySocialRestore}
 })();`;
@@ -169,6 +205,8 @@ class CdpClient {
                 }
             });
             ws.addEventListener('close', () => {
+                if (this.ws === ws)
+                    this.ws = null;
                 for (const p of this.pending.values()) {
                     clearTimeout(p.timer);
                     p.reject(new Error('CDP 连接已关闭'));
@@ -176,6 +214,9 @@ class CdpClient {
                 this.pending.clear();
             });
         });
+    }
+    get isOpen() {
+        return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
     }
     on(method, handler) {
         let set = this.listeners.get(method);
@@ -238,17 +279,27 @@ export class RemoteBrowserSession {
     lastFrame = null;
     frameListeners = new Set();
     closeListeners = new Set();
+    diagnosticListeners = new Set();
+    googleDiagnostic = null;
+    allowGoogleOAuth = false;
     callbackFired = false;
     closed = false;
     ttlTimer = null;
     targetWatchTimer = null;
     screenshotTimer = null;
     lastScreencastTs = 0;
+    lastInputTs = 0;
+    lastFrameEmitTs = 0;
+    lastFrameSig = '';
+    ackTimer = null;
+    pendingAck = null;
+    inputFrameTimer = null;
     syncingTarget = false;
     constructor(opts) {
         this.opts = opts;
         this.loginId = opts.loginId;
         this.channelId = opts.channelId;
+        this.allowGoogleOAuth = Boolean(opts.allowGoogleOAuth) || opts.proxy?.protocol === 'https';
         this.exitLabel = opts.proxy
             ? `[${opts.proxy.protocol}] ${opts.proxy.label}${opts.proxy.exitIp ? ` (${opts.proxy.exitIp})` : ''}`
             : '服务器直连 (Direct)';
@@ -268,7 +319,46 @@ export class RemoteBrowserSession {
             title: this.currentTitle,
             exitLabel: this.exitLabel,
             hasFrame: Boolean(this.lastFrame),
+            allowGoogleOAuth: this.bridge ? this.bridge.getAllowGoogleOAuth() : this.allowGoogleOAuth,
+            googleDiagnostic: this.googleDiagnostic,
         };
+    }
+    onDiagnostic(listener) {
+        this.diagnosticListeners.add(listener);
+        if (this.googleDiagnostic) {
+            try {
+                listener(this.googleDiagnostic);
+            }
+            catch {
+                // ignore
+            }
+        }
+        return () => this.diagnosticListeners.delete(listener);
+    }
+    emitDiagnostic(diag) {
+        this.googleDiagnostic = diag;
+        for (const fn of this.diagnosticListeners) {
+            try {
+                fn(diag);
+            }
+            catch {
+                // ignore
+            }
+        }
+    }
+    setAllowGoogleOAuth(allow) {
+        const next = Boolean(allow);
+        this.allowGoogleOAuth = next;
+        this.bridge?.setAllowGoogleOAuth?.(next);
+        if (next && this.googleDiagnostic?.type === 'blocked_local') {
+            this.emitDiagnostic({
+                type: 'info',
+                host: 'accounts.google.com',
+                message: '已放行 Google OAuth 域名，正在刷新/重试页面。如仍受 Google 安全策略拦截，请点「外部链接兜底」使用本地浏览器完成授权。',
+                ts: Date.now(),
+            });
+        }
+        return this.getSnapshot();
     }
     onFrame(listener) {
         this.frameListeners.add(listener);
@@ -285,6 +375,86 @@ export class RemoteBrowserSession {
     onClose(listener) {
         this.closeListeners.add(listener);
         return () => this.closeListeners.delete(listener);
+    }
+    computeFrameSig(data) {
+        const len = data.length;
+        if (len <= 192)
+            return `${len}:${data}`;
+        const mid = len >> 1;
+        return `${len}:${data.slice(0, 64)}:${data.slice(mid, mid + 64)}:${data.slice(-64)}`;
+    }
+    clearScreencastAck() {
+        if (this.ackTimer) {
+            clearTimeout(this.ackTimer);
+            this.ackTimer = null;
+        }
+        this.pendingAck = null;
+    }
+    scheduleScreencastAck(client, sessionId, delayMs) {
+        this.clearScreencastAck();
+        const flush = () => {
+            this.ackTimer = null;
+            this.pendingAck = null;
+            if (this.closed || this.cdp !== client || !client.isOpen)
+                return;
+            void client.send('Page.screencastFrameAck', { sessionId }).catch(() => { });
+        };
+        if (delayMs <= 0) {
+            flush();
+            return;
+        }
+        this.pendingAck = { flush, scheduledAt: Date.now() };
+        this.ackTimer = setTimeout(flush, delayMs);
+    }
+    markInputActivity() {
+        this.lastInputTs = Date.now();
+        if (this.pendingAck && (this.lastInputTs - this.pendingAck.scheduledAt) >= ACTIVE_FRAME_INTERVAL_MS) {
+            const fn = this.pendingAck.flush;
+            this.clearScreencastAck();
+            fn();
+        }
+    }
+    async ensureEditableIframeFocus() {
+        if (this.closed || !this.cdp || !this.cdp.isOpen)
+            return;
+        try {
+            await this.cdp.send('Runtime.evaluate', {
+                expression: `(() => {
+  try {
+    const ae = document.activeElement;
+    if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'IFRAME' || ae.isContentEditable)) return false;
+    const iframes = Array.from(document.querySelectorAll('iframe'));
+    for (const fr of iframes) {
+      try {
+        const rect = fr.getBoundingClientRect();
+        if (rect.width < 100 || rect.height < 100) continue;
+        const st = window.getComputedStyle(fr);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+        const doc = fr.contentDocument;
+        if (!doc) continue;
+        const iae = doc.activeElement;
+        if (iae && (iae.tagName === 'INPUT' || iae.tagName === 'TEXTAREA' || iae.isContentEditable)) {
+          fr.focus();
+          if (typeof iae.focus === 'function') iae.focus();
+          return true;
+        }
+        const first = doc.querySelector('input:not([type="hidden"]):not([disabled]), textarea:not([disabled]), [contenteditable="true"]');
+        if (first) {
+          fr.focus();
+          if (typeof first.focus === 'function') first.focus();
+          return true;
+        }
+      } catch {}
+    }
+  } catch {}
+  return false;
+})()`,
+                returnByValue: true,
+            }, 500);
+        }
+        catch {
+            // best effort
+        }
     }
     emitFrame(frame) {
         this.lastFrame = frame;
@@ -315,19 +485,39 @@ export class RemoteBrowserSession {
         if (!exe) {
             throw new Error('服务器未找到 Chromium/Chrome 可执行文件，无法启动云端隔离浏览器');
         }
+        const assertNotClosed = () => {
+            if (this.closed) {
+                throw new Error('云端隔离浏览器会话已在启动过程中关闭');
+            }
+        };
         const region = this.opts.region ?? (this.channelId.endsWith('-intl') ? 'intl' : 'cn');
         const lang = region === 'intl' ? 'en-US' : 'zh-CN';
         const tz = inferTimezoneFromProxy(this.opts.proxy, region);
         try {
+            assertNotClosed();
             // 1. Start Fail-Closed local proxy bridge bound to the exact same ProxyRecord
             if (this.opts.proxy) {
-                this.bridge = await startBrowserProxyBridge(this.opts.proxy);
+                this.bridge = await startBrowserProxyBridge(this.opts.proxy, {
+                    allowGoogleOAuth: Boolean(this.allowGoogleOAuth),
+                    onGoogleEvent: (ev) => {
+                        this.emitDiagnostic(ev);
+                    },
+                });
+                this.allowGoogleOAuth = this.bridge.getAllowGoogleOAuth();
+                assertNotClosed();
             }
             // 2. Fresh isolated temporary profile dir (zero cross-account cookie/fingerprint contamination)
             this.userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `cph-login-${crypto.randomBytes(4).toString('hex')}-`));
             this.debugPort = await getFreePort();
+            assertNotClosed();
             // 3. On Linux, launch real headed Chromium under Xvfb so there is NO HeadlessChrome UA/fingerprint!
-            const env = { ...process.env, TZ: tz, LANG: region === 'intl' ? 'en_US.UTF-8' : 'zh_CN.UTF-8' };
+            const env = {
+                ...process.env,
+                TZ: tz,
+                LANG: 'C.UTF-8',
+                LC_ALL: 'C.UTF-8',
+                DBUS_SESSION_BUS_ADDRESS: '/dev/null',
+            };
             let useHeadlessFallback = true;
             if (process.platform === 'linux' && fs.existsSync('/usr/bin/Xvfb')) {
                 let displayNum = 110 + crypto.randomInt(0, 80);
@@ -348,14 +538,15 @@ export class RemoteBrowserSession {
                     xvfbFailed = true;
                 });
                 await new Promise((r) => setTimeout(r, 350));
-                if (!xvfbFailed && this.xvfbProc.exitCode === null) {
+                assertNotClosed();
+                if (!xvfbFailed && this.xvfbProc && this.xvfbProc.exitCode === null) {
                     env.DISPLAY = displayStr;
                     useHeadlessFallback = false;
                 }
             }
             const args = [
                 ...(useHeadlessFallback ? ['--headless=new'] : []),
-                ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+                ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-setuid-sandbox', '--password-store=basic', '--use-mock-keychain'] : []),
                 '--disable-gpu',
                 '--disable-dev-shm-usage',
                 '--no-first-run',
@@ -365,8 +556,14 @@ export class RemoteBrowserSession {
                 '--disable-extensions',
                 '--disable-component-update',
                 '--disable-background-networking',
+                '--disable-component-extensions-with-background-pages',
+                '--disable-domain-reliability',
+                '--disable-client-side-phishing-detection',
+                '--disable-breakpad',
+                '--metrics-recording-only',
+                '--no-pings',
                 '--disable-blink-features=AutomationControlled',
-                '--disable-features=BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults',
+                '--disable-features=BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults,NetworkTimeServiceQuerying,OptimizationHints,MediaRouter',
                 '--webrtc-ip-handling-policy=disable_non_proxied_udp',
                 '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
                 `--lang=${lang}`,
@@ -378,10 +575,11 @@ export class RemoteBrowserSession {
             if (this.bridge) {
                 args.push(`--proxy-server=${this.bridge.proxyUrl}`);
                 // Prevent any local DNS leak while still allowing loopback debugging & 127.0.0.1/localhost OAuth callback interception
-                args.push('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost');
-                args.push('--proxy-bypass-list=127.0.0.1,localhost');
+                args.push('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE ::1 , EXCLUDE localhost');
+                args.push('--proxy-bypass-list=127.0.0.1,[::1],localhost');
             }
             args.push('about:blank');
+            assertNotClosed();
             this.chromeProc = spawn(exe, args, { env, stdio: 'ignore', detached: process.platform === 'linux' });
             this.chromeProc.on('error', (err) => {
                 if (!this.closed) {
@@ -395,27 +593,41 @@ export class RemoteBrowserSession {
             });
             // 4. Wait for CDP endpoint to be ready and attach to initial page target
             const pageTarget = await this.waitForFirstPageTarget();
+            assertNotClosed();
             this.mainTargetId = pageTarget.id;
             await this.attachToTarget(pageTarget, lang, tz);
+            assertNotClosed();
             // 5. Navigate to official auth URL AFTER stealth & callback hooks are armed
-            await this.cdp.send('Page.navigate', { url: this.opts.url });
+            // Never kill Chromium on slow/proxied initial navigation; return within 4s so SSE shows live loading
             this.currentUrl = this.opts.url;
+            await Promise.race([
+                this.cdp.send('Page.navigate', { url: this.opts.url }, 30_000).catch((err) => {
+                    if (!this.closed) {
+                        console.warn(`[remote-browser] initial Page.navigate warning (${this.channelId}):`, err?.message || err);
+                    }
+                }),
+                new Promise((r) => setTimeout(r, 4_000)),
+            ]);
+            assertNotClosed();
             // 6. Auto-follow OAuth popups (e.g. WeChat/Google popup windows) & fallback screenshot heartbeat
             this.targetWatchTimer = setInterval(() => {
                 void this.syncActiveTarget(lang, tz);
             }, 1200);
             this.screenshotTimer = setInterval(() => {
-                if (this.closed || !this.cdp)
+                if (this.closed || !this.cdp || !this.cdp.isOpen)
                     return;
-                if (Date.now() - this.lastScreencastTs > 2200) {
+                if (Date.now() - this.lastScreencastTs > 3500) {
                     void this.captureSingleFrame();
                 }
-            }, 2000);
+            }, 3000);
             this.ttlTimer = setTimeout(() => {
                 void this.close('云端隔离浏览器会话已超时自动关闭');
             }, BROWSER_TTL_MS);
-            // Grab first frame quickly after initial navigation starts
-            setTimeout(() => void this.captureSingleFrame(), 900);
+            // Grab first frame quickly after initial navigation starts (tracked for cleanup)
+            this.initialFrameTimer = setTimeout(() => {
+                this.initialFrameTimer = null;
+                void this.captureSingleFrame();
+            }, 900);
         }
         catch (err) {
             await this.close('启动失败清理');
@@ -450,6 +662,8 @@ export class RemoteBrowserSession {
     async attachToTarget(target, lang, tz) {
         if (!target.webSocketDebuggerUrl || this.closed)
             return;
+        this.clearScreencastAck();
+        this.lastFrameSig = '';
         if (this.cdp) {
             this.cdp.close();
             this.cdp = null;
@@ -467,6 +681,7 @@ export class RemoteBrowserSession {
         await client.send('Page.enable');
         await client.send('Network.enable');
         await client.send('Runtime.enable');
+        await client.send('Page.bringToFront').catch(() => { });
         await client
             .send('Emulation.setDeviceMetricsOverride', {
             width: VIEWPORT_WIDTH,
@@ -486,6 +701,14 @@ export class RemoteBrowserSession {
             const u = String(p?.frame?.url || '');
             if (u && !p?.frame?.parentId) {
                 this.currentUrl = u;
+                if (/accounts\.google\.com\/.*(rejected|denied|signin\/v2\/deniedsigninrejected)/i.test(u)) {
+                    this.emitDiagnostic({
+                        type: 'google_rejected',
+                        host: 'accounts.google.com',
+                        message: 'Google 主动拒绝了云端受控浏览器登录（「此浏览器或应用可能不安全」）。这是 Google 官方安全策略，请点击右上角「外部链接兜底 → 外部打开」在您本机正常浏览器完成 Google 授权并回传回调链接。',
+                        ts: Date.now(),
+                    });
+                }
             }
             if (u)
                 this.checkCallbackUrl(u);
@@ -511,29 +734,38 @@ export class RemoteBrowserSession {
                 this.checkCallbackUrl(redir);
         });
         client.on('Page.screencastFrame', (p) => {
-            this.lastScreencastTs = Date.now();
+            const now = Date.now();
+            this.lastScreencastTs = now;
             const sid = p?.sessionId;
-            if (sid != null) {
-                void client.send('Page.screencastFrameAck', { sessionId: sid }).catch(() => { });
-            }
+            const minInterval = (now - this.lastInputTs < INPUT_ACTIVE_WINDOW_MS)
+                ? ACTIVE_FRAME_INTERVAL_MS
+                : IDLE_FRAME_INTERVAL_MS;
             if (typeof p?.data === 'string' && p.data) {
-                this.emitFrame({
-                    data: p.data,
-                    width: Number(p?.metadata?.deviceWidth || VIEWPORT_WIDTH),
-                    height: Number(p?.metadata?.deviceHeight || VIEWPORT_HEIGHT),
-                    url: this.currentUrl,
-                    title: this.currentTitle,
-                    ts: Date.now(),
-                });
+                const sig = this.computeFrameSig(p.data);
+                if (sig !== this.lastFrameSig || !this.lastFrame || (now - this.lastFrameEmitTs >= 6000)) {
+                    this.lastFrameSig = sig;
+                    this.lastFrameEmitTs = now;
+                    this.emitFrame({
+                        data: p.data,
+                        width: VIEWPORT_WIDTH,
+                        height: VIEWPORT_HEIGHT,
+                        url: this.currentUrl,
+                        title: this.currentTitle,
+                        ts: now,
+                    });
+                }
+            }
+            if (sid != null) {
+                this.scheduleScreencastAck(client, sid, minInterval);
             }
         });
         await client
             .send('Page.startScreencast', {
             format: 'jpeg',
-            quality: 74,
-            maxWidth: VIEWPORT_WIDTH,
-            maxHeight: VIEWPORT_HEIGHT,
-            everyNthFrame: 1,
+            quality: SCREENCAST_QUALITY,
+            maxWidth: SCREENCAST_MAX_WIDTH,
+            maxHeight: SCREENCAST_MAX_HEIGHT,
+            everyNthFrame: 2,
         })
             .catch(() => { });
     }
@@ -551,7 +783,22 @@ export class RemoteBrowserSession {
                 if (p.url)
                     this.checkCallbackUrl(p.url);
             }
-            // If a popup page opened (e.g. OAuth popup), focus the newest one automatically; if active target closed, return to main
+            const cdpAlive = Boolean(this.cdp && this.cdp.isOpen);
+            if (!this.callbackFired && this.opts.callbackMatcher && cdpAlive) {
+                try {
+                    const evalRes = await this.cdp.send('Runtime.evaluate', {
+                        expression: 'window.__cphCaughtCallbackUrl || window.location.href || ""',
+                        returnByValue: true,
+                    }, 1200);
+                    const caught = String(evalRes?.result?.value || '').trim();
+                    if (caught)
+                        this.checkCallbackUrl(caught);
+                }
+                catch {
+                    // ignore transient eval error during navigation
+                }
+            }
+            // If a popup page opened (e.g. OAuth popup), focus the newest one automatically; if active target or CDP WS dropped, re-attach
             const current = pages.find((p) => p.id === this.activeTargetId);
             const popups = pages.filter((p) => p.id !== this.mainTargetId && p.url && p.url !== 'about:blank');
             const popup = popups.length > 0 ? popups[popups.length - 1] : undefined;
@@ -559,8 +806,8 @@ export class RemoteBrowserSession {
                 await this.attachToTarget(popup, lang, tz);
                 await this.captureSingleFrame();
             }
-            else if (!current) {
-                const fallback = pages.find((p) => p.id === this.mainTargetId) || pages[0];
+            else if (!current || !cdpAlive) {
+                const fallback = current || pages.find((p) => p.id === this.mainTargetId) || pages[0];
                 if (fallback) {
                     await this.attachToTarget(fallback, lang, tz);
                     await this.captureSingleFrame();
@@ -581,18 +828,24 @@ export class RemoteBrowserSession {
         }
     }
     async captureSingleFrame() {
-        if (this.closed || !this.cdp)
+        if (this.closed || !this.cdp || !this.cdp.isOpen)
             return;
         try {
-            const res = await this.cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 74 });
+            const res = await this.cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: SCREENCAST_QUALITY });
             if (typeof res?.data === 'string' && res.data) {
+                const sig = this.computeFrameSig(res.data);
+                if (sig === this.lastFrameSig && this.lastFrame)
+                    return;
+                const now = Date.now();
+                this.lastFrameSig = sig;
+                this.lastFrameEmitTs = now;
                 this.emitFrame({
                     data: res.data,
                     width: VIEWPORT_WIDTH,
                     height: VIEWPORT_HEIGHT,
                     url: this.currentUrl,
                     title: this.currentTitle,
-                    ts: Date.now(),
+                    ts: now,
                 });
             }
         }
@@ -607,7 +860,7 @@ export class RemoteBrowserSession {
         return run;
     }
     async _dispatchInputInner(cmd) {
-        if (this.closed || !this.cdp) {
+        if (this.closed || !this.cdp || !this.cdp.isOpen) {
             throw new Error('云端浏览器会话未就绪或已关闭');
         }
         const x = Math.max(0, Math.min(VIEWPORT_WIDTH, Math.round(Number(cmd.x ?? 0))));
@@ -620,7 +873,10 @@ export class RemoteBrowserSession {
             await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: count, buttons: 0 });
         }
         else if (cmd.type === 'mousedown') {
-            await this.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: 1, buttons: 1 });
+            const count = Math.max(1, Number(cmd.clickCount || 1));
+            const btns = button === 'right' ? 2 : button === 'middle' ? 4 : 1;
+            await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
+            await this.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: count, buttons: btns });
         }
         else if (cmd.type === 'mousemove') {
             const moveBtn = cmd.button || 'none';
@@ -628,7 +884,8 @@ export class RemoteBrowserSession {
             await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: moveBtn, buttons: moveButtons });
         }
         else if (cmd.type === 'mouseup') {
-            await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: 1, buttons: 0 });
+            const count = Math.max(1, Number(cmd.clickCount || 1));
+            await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: count, buttons: 0 });
         }
         else if (cmd.type === 'wheel') {
             await this.cdp.send('Input.dispatchMouseEvent', {
@@ -640,19 +897,55 @@ export class RemoteBrowserSession {
             });
         }
         else if (cmd.type === 'text' && typeof cmd.text === 'string' && cmd.text.length > 0) {
-            await this.cdp.send('Input.insertText', { text: cmd.text });
+            await this.ensureEditableIframeFocus();
+            if (cmd.text.length <= 24 && /^[\x20-\x7e]+$/.test(cmd.text)) {
+                for (const ch of cmd.text) {
+                    const upper = ch.toUpperCase();
+                    const vk = ch === ' ' ? 32 : upper.charCodeAt(0);
+                    const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(ch) ? `Digit${ch}` : ch === ' ' ? 'Space' : undefined;
+                    await this.cdp.send('Input.dispatchKeyEvent', {
+                        type: 'rawKeyDown',
+                        key: ch,
+                        ...(code ? { code } : {}),
+                        windowsVirtualKeyCode: vk,
+                        nativeVirtualKeyCode: vk,
+                    });
+                    await this.cdp.send('Input.dispatchKeyEvent', {
+                        type: 'char',
+                        text: ch,
+                        unmodifiedText: ch,
+                        key: ch,
+                        ...(code ? { code } : {}),
+                        windowsVirtualKeyCode: vk,
+                    });
+                    await this.cdp.send('Input.dispatchKeyEvent', {
+                        type: 'keyUp',
+                        key: ch,
+                        ...(code ? { code } : {}),
+                        windowsVirtualKeyCode: vk,
+                        nativeVirtualKeyCode: vk,
+                    });
+                }
+            }
+            else {
+                await this.cdp.send('Input.insertText', { text: cmd.text });
+            }
         }
         else if (cmd.type === 'key' && typeof cmd.key === 'string' && cmd.key) {
+            await this.ensureEditableIframeFocus();
+            const modifiers = Number(cmd.modifiers || 0) ||
+                ((cmd.altKey ? 1 : 0) | (cmd.ctrlKey ? 2 : 0) | (cmd.metaKey ? 4 : 0) | (cmd.shiftKey ? 8 : 0));
             const spec = SPECIAL_KEYS[cmd.key];
             if (spec) {
                 await this.cdp.send('Input.dispatchKeyEvent', {
                     type: 'rawKeyDown',
                     key: cmd.key,
                     code: spec.code,
+                    modifiers,
                     windowsVirtualKeyCode: spec.keyCode,
                     nativeVirtualKeyCode: spec.keyCode,
                 });
-                if (cmd.key === 'Enter' || cmd.key === 'Space' || cmd.key === ' ') {
+                if (!modifiers && (cmd.key === 'Enter' || cmd.key === 'Space' || cmd.key === ' ')) {
                     const ch = cmd.key === 'Enter' ? '\r' : ' ';
                     await this.cdp.send('Input.dispatchKeyEvent', {
                         type: 'char',
@@ -667,8 +960,38 @@ export class RemoteBrowserSession {
                     type: 'keyUp',
                     key: cmd.key,
                     code: spec.code,
+                    modifiers,
                     windowsVirtualKeyCode: spec.keyCode,
                     nativeVirtualKeyCode: spec.keyCode,
+                });
+            }
+            else if (modifiers && cmd.key.length === 1) {
+                const upper = cmd.key.toUpperCase();
+                const vk = upper.charCodeAt(0);
+                const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(upper) ? `Digit${upper}` : undefined;
+                const commands = [];
+                if ((modifiers & 2) || (modifiers & 4)) {
+                    if (upper === 'A') commands.push('selectAll');
+                    else if (upper === 'C') commands.push('copy');
+                    else if (upper === 'X') commands.push('cut');
+                    else if (upper === 'Z') commands.push((modifiers & 8) ? 'redo' : 'undo');
+                }
+                await this.cdp.send('Input.dispatchKeyEvent', {
+                    type: 'rawKeyDown',
+                    key: cmd.key,
+                    ...(code ? { code } : {}),
+                    modifiers,
+                    windowsVirtualKeyCode: vk,
+                    nativeVirtualKeyCode: vk,
+                    ...(commands.length ? { commands } : {}),
+                });
+                await this.cdp.send('Input.dispatchKeyEvent', {
+                    type: 'keyUp',
+                    key: cmd.key,
+                    ...(code ? { code } : {}),
+                    modifiers,
+                    windowsVirtualKeyCode: vk,
+                    nativeVirtualKeyCode: vk,
                 });
             }
             else if (cmd.key.length === 1) {
@@ -685,15 +1008,30 @@ export class RemoteBrowserSession {
                 await this.cdp.send('Page.navigateToHistoryEntry', { entryId: hist.entries[idx - 1].id });
             }
         }
-        // Trigger an immediate fresh frame for snappy visual feedback on non-mousemove events
+        // Wake paced screencast & schedule a single debounced fallback frame on non-mousemove events
         if (cmd.type !== 'mousemove') {
-            setTimeout(() => void this.captureSingleFrame(), 180);
+            this.markInputActivity();
+            if (this.inputFrameTimer) {
+                clearTimeout(this.inputFrameTimer);
+            }
+            this.inputFrameTimer = setTimeout(() => {
+                this.inputFrameTimer = null;
+                if (!this.closed && Date.now() - this.lastFrameEmitTs > 260) {
+                    void this.captureSingleFrame();
+                }
+            }, 300);
         }
     }
-    async close(reason = 'closed') {
-        if (this.closed)
-            return;
-        this.closed = true;
+    async cleanupResources() {
+        this.clearScreencastAck();
+        if (this.inputFrameTimer) {
+            clearTimeout(this.inputFrameTimer);
+            this.inputFrameTimer = null;
+        }
+        if (this.initialFrameTimer) {
+            clearTimeout(this.initialFrameTimer);
+            this.initialFrameTimer = null;
+        }
         if (this.ttlTimer) {
             clearTimeout(this.ttlTimer);
             this.ttlTimer = null;
@@ -780,6 +1118,13 @@ export class RemoteBrowserSession {
             this.bridge = null;
             await b.close().catch(() => { });
         }
+    }
+    async close(reason = 'closed') {
+        const alreadyClosed = this.closed;
+        this.closed = true;
+        await this.cleanupResources();
+        if (alreadyClosed)
+            return;
         for (const fn of this.closeListeners) {
             try {
                 fn(reason);
@@ -790,6 +1135,7 @@ export class RemoteBrowserSession {
         }
         this.frameListeners.clear();
         this.closeListeners.clear();
+        this.diagnosticListeners.clear();
     }
 }
 export class RemoteBrowserManager {

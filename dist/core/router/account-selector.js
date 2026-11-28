@@ -107,7 +107,7 @@ export function sortEligibleAccounts(accounts, strategy, inFlightMap, rrCursor, 
         rrOrder.set(list[i].id, (i - offset + len) % len);
     }
     list.sort((a, b) => {
-        if (strategy === 'priority-failover') {
+        if (strategy === 'priority-failover' || strategy === 'priority') {
             if (a.priority !== b.priority)
                 return a.priority - b.priority;
             const aLoad = (inFlightMap.get(a.id) ?? 0) / Math.max(1, a.maxConcurrency || 2);
@@ -125,7 +125,7 @@ export function sortEligibleAccounts(accounts, strategy, inFlightMap, rrCursor, 
             if (aLat !== bLat)
                 return aLat - bLat;
         }
-        else if (strategy === 'least-load') {
+        else if (strategy === 'least-load' || strategy === 'least-used') {
             const aLoad = (inFlightMap.get(a.id) ?? 0) / Math.max(1, a.maxConcurrency || 2);
             const bLoad = (inFlightMap.get(b.id) ?? 0) / Math.max(1, b.maxConcurrency || 2);
             if (aLoad !== bLoad)

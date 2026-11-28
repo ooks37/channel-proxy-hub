@@ -1,4 +1,4 @@
-import { assertSafeOutboundUrl, assertSafeProxyHost } from './ssrf-guard.js';
+import { assertSafeOutboundUrl, assertSafeProxyHost, isAllowLocalProxy } from './ssrf-guard.js';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -7,12 +7,13 @@ export function tcpPingHost(host, port, timeoutMs = 3500) {
     const t0 = Date.now();
     return new Promise((resolve) => {
         let settled = false;
+        let sock = null;
         const done = (res) => {
             if (settled)
                 return;
             settled = true;
             try {
-                sock.destroy();
+                sock?.destroy();
             }
             catch {
                 // ignore
@@ -28,7 +29,9 @@ export function tcpPingHost(host, port, timeoutMs = 3500) {
             return;
         }
         const ipVer = net.isIP(cleanHost);
-        const sock = net.connect(ipVer ? { host: cleanHost, port, family: ipVer } : { host: cleanHost, port });
+        sock = net.connect(ipVer
+            ? { host: cleanHost, port, family: ipVer }
+            : { host: cleanHost, port, lookup: createSafeDnsLookup(isAllowLocalProxy()) });
         sock.setNoDelay(true);
         const timer = setTimeout(() => done({ ok: false, latencyMs: Date.now() - t0, error: `TCP 连接超时 (${timeoutMs}ms)` }), timeoutMs);
         sock.once('connect', () => {
@@ -155,13 +158,13 @@ function unwrapCompressedStream(res) {
         return res;
     let decoder = null;
     if (enc === 'gzip' || enc === 'x-gzip') {
-        decoder = zlib.createGunzip();
+        decoder = zlib.createGunzip({ flush: zlib.constants.Z_SYNC_FLUSH });
     }
     else if (enc === 'deflate') {
-        decoder = zlib.createInflate();
+        decoder = zlib.createInflate({ flush: zlib.constants.Z_SYNC_FLUSH });
     }
     else if (enc === 'br') {
-        decoder = zlib.createBrotliDecompress();
+        decoder = zlib.createBrotliDecompress({ flush: zlib.constants.BROTLI_OPERATION_FLUSH });
     }
     if (!decoder)
         return res;
@@ -180,11 +183,25 @@ function unwrapCompressedStream(res) {
     });
     return res.pipe(decoder);
 }
-async function readAllUtf8(res) {
+const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+async function readAllUtf8(res, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) {
     const stream = unwrapCompressedStream(res);
     const chunks = [];
+    let total = 0;
     for await (const chunk of stream) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (maxBytes > 0 && total > maxBytes) {
+            try {
+                stream.destroy?.();
+                res.destroy?.();
+            }
+            catch {
+                // ignore
+            }
+            throw new Error(`上游响应体超过上限 (${Math.round(maxBytes / (1024 * 1024))}MB)`);
+        }
+        chunks.push(buf);
     }
     return Buffer.concat(chunks).toString('utf-8');
 }

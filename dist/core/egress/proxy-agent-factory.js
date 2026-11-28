@@ -1,4 +1,4 @@
-import { assertSafeProxyHost, isAllowLocalUpstream, isResolvedIpSafe } from './ssrf-guard.js';
+import { assertSafeProxyHost, isAllowLocalProxy, isAllowLocalUpstream, isResolvedIpSafe } from './ssrf-guard.js';
 import http from 'node:http';
 import https from 'node:https';
 import dns from 'node:dns';
@@ -121,18 +121,23 @@ export function buildAgentForProxyUrl(proxyUrl, targetProtocol = 'https:') {
     assertSafeProxyHost(parsed.hostname);
     const proto = parsed.protocol.toLowerCase();
     if (proto === 'socks5h:' || proto === 'socks5:' || proto === 'socks4:' || proto === 'socks4a:' || proto === 'socks:') {
-        // Auto-upgrade socks5:// -> socks5h:// so remote DNS is ALWAYS performed on the SOCKS5 server (zero local DNS leaks).
+        // Auto-upgrade socks5:// -> socks5h:// and socks4:// -> socks4a:// so remote DNS is ALWAYS performed on the SOCKS proxy (zero local DNS leaks).
         // IMPORTANT: Do NOT set `timeout` on SocksProxyAgent because socks-proxy-agent leaves socket.setTimeout
         // armed permanently after handshake, which silently destroys long LLM streams (>30s) and pooled sockets.
         const effectiveUrl = proto === 'socks5:' || proto === 'socks:'
             ? trimmed.replace(/^socks5?:/i, 'socks5h:')
-            : trimmed;
+            : proto === 'socks4:'
+                ? trimmed.replace(/^socks4:/i, 'socks4a:')
+                : trimmed;
         return new SocksProxyAgent(effectiveUrl, {
             keepAlive: true,
             keepAliveMsecs: 15_000,
             maxSockets: 32,
             maxFreeSockets: 10,
             scheduling: 'lifo',
+            socketOptions: {
+                lookup: createSafeDnsLookup(isAllowLocalProxy()),
+            },
         });
     }
     if (proto === 'http:' || proto === 'https:') {
@@ -142,7 +147,7 @@ export function buildAgentForProxyUrl(proxyUrl, targetProtocol = 'https:') {
             maxSockets: 32,
             maxFreeSockets: 10,
             scheduling: 'lifo',
-            lookup: createSafeDnsLookup(),
+            lookup: createSafeDnsLookup(isAllowLocalProxy()),
         };
         if (targetProtocol === 'http:') {
             return new HttpProxyAgent(trimmed, poolOpts);

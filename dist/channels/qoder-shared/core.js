@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 
 export const QODER_CLIENT_ID = 'ecaf4a7a-5e5b-4659-9a95-7a1570012a41';
 export const QODER_OAUTH_SOURCE_TYPE = 'QwenCode';
@@ -666,15 +667,16 @@ export function openAiChatToQoderResponsesBody(chatBody, model, degraded = false
 
 const QODER_QUOTA_HINTS = [
     'quota',
-    'exceeded',
     'insufficient',
     'credit',
     'rate limit',
+    'rate_limit',
     'too many requests',
     '10605',
     '额度',
     '积分',
     '余额',
+    '套餐',
     '超限',
     '限流',
 ];
@@ -683,12 +685,19 @@ const QODER_AUTH_HINTS = [
     'token_invalid',
     'invalid token',
     'token expired',
+    'token_expired',
     'unauthorized',
     'invalid_grant',
     'missing authorization',
     'authentication',
-    '登录',
-    '过期',
+    '登录过期',
+    '登录已过期',
+    '登录失效',
+    '令牌过期',
+    '令牌失效',
+    '凭证过期',
+    '凭证失效',
+    '未登录',
 ];
 
 export function classifyQoderUpstreamError(status, body) {
@@ -701,11 +710,12 @@ export function classifyQoderUpstreamError(status, body) {
     if (status === 406) {
         return 'content_blocked';
     }
+    const isContextOrParamErr = status === 400 && /context.?length|max_tokens|too.?long|token.?limit|input.?length|prompt.?too.?long/i.test(msg);
     if (status === 429 ||
         status === 402 ||
         (status === 403 && rawCode === '10605') ||
         rawCode === '122' ||
-        QODER_QUOTA_HINTS.some((h) => msg.includes(h))) {
+        (!isContextOrParamErr && QODER_QUOTA_HINTS.some((h) => msg.includes(h)))) {
         return 'quota_limited';
     }
     if (status === 403) {
@@ -717,7 +727,11 @@ export function classifyQoderUpstreamError(status, body) {
     return 'fatal';
 }
 
-export function getQoderCooldownMs(status, body) {
+export function getQoderCooldownMs(status, body, headers) {
+    const parsed = parseUpstreamQuotaCooldownMs(status, body, headers);
+    if (parsed !== undefined) {
+        return parsed;
+    }
     const rec = body && typeof body === 'object' ? body : null;
     const rawCode = String(rec?.code ?? rec?.error?.code ?? '').trim();
     if (rawCode === '122') {
@@ -788,6 +802,116 @@ export function getQoderAccountAccessToken(account) {
         account?.credentials?.jwt ||
         ''
     );
+}
+
+// ── 每日签到（campaign 领取链路，抓包结论来自参考实现 qoder/checkin.rs）──
+// GET {sash-openapi}/sash/api/v1/me/campaigns?forceRefresh=true 找
+// actionType == "CLAIM_BENEFIT" 且 claimStatus == "CLAIMABLE" 的活动，
+// 再 POST .../{campaignId}/claim 领取。奖励落在 addOnQuota（credits）。
+// 顶层的 claimable 标志不能当判据（领完仍是 true）；legacy daily-check-in
+// 两个地区均已停用。最小头束、无签名；cosy-clienttype 必须是 10（桌面
+// QoderWork 形态）—— 13（IDE 形态）实测活动列表为空。UA 抓包就是 "Qoder"。
+const QODER_SASH_CLIENT_TYPE = '10';
+const QODER_SASH_USER_AGENT = 'Qoder';
+const QODER_CAMPAIGNS_PATH = '/sash/api/v1/me/campaigns';
+const QODER_SASH_OPENAPI = { cn: 'https://openapi.qoder.com.cn', intl: 'https://openapi.qoder.sh' };
+
+export function buildQoderSashHeaders(accessToken) {
+    const clean = stripQoderBearer(accessToken);
+    return {
+        authorization: `Bearer ${clean}`,
+        'cosy-clienttype': QODER_SASH_CLIENT_TYPE,
+        accept: 'application/json',
+        'accept-language': 'zh-CN',
+        'user-agent': QODER_SASH_USER_AGENT,
+    };
+}
+
+export async function claimQoderDailyCheckin(transport, account, region, token, refreshFn = null) {
+    const base = QODER_SASH_OPENAPI[region === 'intl' ? 'intl' : 'cn'];
+    let curToken = String(token || '').trim();
+    const fetchList = (tok) => transport.requestJson(account, {
+        method: 'GET',
+        url: `${base}${QODER_CAMPAIGNS_PATH}?forceRefresh=true`,
+        headers: buildQoderSashHeaders(tok),
+        timeoutMs: 15_000,
+    });
+    let res = await fetchList(curToken);
+    if (res.status === 401 && typeof refreshFn === 'function') {
+        try {
+            const fresh = await refreshFn(account);
+            const nextTok = fresh?.credentials
+                ? stripQoderBearer(fresh.credentials.accessToken || fresh.credentials.access_token || '')
+                : '';
+            if (nextTok && !isQoderPatToken(nextTok)) {
+                curToken = nextTok;
+                res = await fetchList(curToken);
+            }
+        }
+        catch {
+            // fall through with the original failure
+        }
+    }
+    if (res.status === 401) {
+        return { success: false, message: '签到活动查询鉴权失败 (401)：令牌可能已过期，请刷新令牌或重新登录' };
+    }
+    if (res.status < 200 || res.status >= 300) {
+        return { success: false, message: `签到活动查询失败 (HTTP ${res.status}): ${String(res.rawText || '').slice(0, 120)}` };
+    }
+    const data = res.data && typeof res.data === 'object' ? res.data : {};
+    const campaigns = Array.isArray(data.campaigns) ? data.campaigns : [];
+    let claimedSeen = false;
+    let target = null;
+    for (const row of campaigns) {
+        if (!row || typeof row !== 'object') continue;
+        if (String(row.actionType || '') !== 'CLAIM_BENEFIT') continue;
+        const st = String(row.claimStatus || '');
+        if (st === 'CLAIMABLE' && !target) target = row;
+        else if (st === 'CLAIMED') claimedSeen = true;
+    }
+    if (!target) {
+        if (claimedSeen) {
+            return { success: true, alreadyCompleted: true, message: '今日已领取签到奖励', rewardSummary: '今日已签', data: { campaignsTotal: campaigns.length } };
+        }
+        const note = region === 'intl'
+            ? '国际版未检测到可领取的签到活动（国际版活动下发依赖 UMID 设备风控组件，网关侧未部署该组件时上游不下发可领活动）'
+            : '当前账号暂无可领取的签到活动（Free 套餐通常不下发活动，Pro/试用账号才有）';
+        return { success: false, message: note, data: { campaignsTotal: campaigns.length } };
+    }
+    const campaignId = String(target.campaignId ?? target.campaignKey ?? '').trim();
+    if (!campaignId) {
+        return { success: false, message: '签到活动缺少活动标识，无法领取' };
+    }
+    const claimRes = await transport.requestJson(account, {
+        method: 'POST',
+        url: `${base}${QODER_CAMPAIGNS_PATH}/${encodeURIComponent(campaignId)}/claim`,
+        headers: buildQoderSashHeaders(curToken),
+        body: {},
+        timeoutMs: 15_000,
+    });
+    // 上游并发/重放时回 409 或 result: "ALREADY_CLAIMED" —— 不是失败，是今日已领
+    if (claimRes.status === 409 || (claimRes.data && claimRes.data.result === 'ALREADY_CLAIMED')) {
+        return { success: true, alreadyCompleted: true, message: '今日已领取签到奖励', rewardSummary: '今日已签' };
+    }
+    if (claimRes.status < 200 || claimRes.status >= 300) {
+        return { success: false, message: `签到领取失败 (HTTP ${claimRes.status}): ${String(claimRes.rawText || '').slice(0, 120)}` };
+    }
+    const body = claimRes.data && typeof claimRes.data === 'object' ? claimRes.data : {};
+    if (String(body.status || '') !== 'CLAIMED') {
+        return { success: false, message: `签到未完成（上游状态 ${body.status || '未知'}）` };
+    }
+    if (body.replayed === true) {
+        return { success: true, alreadyCompleted: true, message: '今日已领取签到奖励', rewardSummary: '今日已签' };
+    }
+    const amount = Number(body?.benefit?.amount ?? 100);
+    const days = Number(body?.benefit?.validity?.days ?? 0);
+    const message = days > 0 ? `签到成功：获得 ${amount} credits，${days} 天有效（计入 addOnQuota）` : `签到成功：获得 ${amount} credits（计入 addOnQuota）`;
+    return {
+        success: true,
+        message,
+        rewardSummary: `+${amount} credits`,
+        data: { amount, days, addOnQuota: true, campaignId },
+    };
 }
 
 function getQoderGatewayBaseUrl(account, cfg) {
@@ -893,6 +1017,13 @@ export function createQoderChannel(transport, region) {
                 },
             ],
             activities: [
+                {
+                    id: 'checkin',
+                    name: '每日签到（campaign 领取）',
+                    description: 'GET /sash/api/v1/me/campaigns 找 CLAIM_BENEFIT 可领取活动并 POST claim 领取 credits（国内版直领；国际版活动下发依赖 UMID 设备风控组件，缺失时返回中性说明）',
+                    category: 'checkin',
+                    supportsBatch: true,
+                },
                 {
                     id: 'get_balance',
                     name: '探测账号额度、套餐与模型通道',
@@ -1008,6 +1139,9 @@ export function createQoderChannel(transport, region) {
             }
             const doReq = (req) => transport.requestJson(account, req);
 
+            if (activityId === 'checkin') {
+                return claimQoderDailyCheckin(transport, account, region, token, typeof this?.refreshCredentials === 'function' ? this.refreshCredentials : null);
+            }
             if (activityId === 'user_profile') {
                 const infoRes = await fetchQoderUserInfo(doReq, region, token);
                 if (!infoRes.ok) {

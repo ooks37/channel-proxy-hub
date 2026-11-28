@@ -1,4 +1,5 @@
 import { generateTraceIds } from '../../core/disguise/fingerprint-store.js';
+import { extractErrorTextAndCode, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 export const WB_CN_CHAT_UA = 'WorkBuddy/5.5.4 WorkBuddy/5.5.4 CLI/2.137.1';
 export const WB_INTL_CHAT_UA = 'WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0';
 export const WB_INTL_CONFIG_UA = 'WorkBuddy/5.5.2 WorkBuddy AI/5.5.2 CLI/2.137.1';
@@ -143,13 +144,22 @@ export function classifyWorkBuddyError(status, body) {
     const code = obj.code ?? obj.error?.code;
     const codeStr = String(code ?? '').trim();
     const codeNum = typeof code === 'number' ? code : Number(code);
+    const { lowerText } = extractErrorTextAndCode(body);
     const isWaf = codeNum === -117 || codeNum === 11128 || codeStr === '11-128' || codeStr === '11128';
-    if (status === 429 || codeNum === 6004)
+    if (status === 429 ||
+        status === 402 ||
+        codeNum === 6004 ||
+        /超出频率限制|使用量已超出|额度已用完|额度不足|积分不足|余额不足|quota|rate.?limit|too many requests/i.test(lowerText))
         return 'quota_limited';
-    if (status === 401 || status === 403)
-        return 'token_expired';
     if (isWaf)
         return 'content_blocked';
+    if (status === 401 || status === 403)
+        return 'token_expired';
+    if (status >= 500 || status === 408)
+        return 'transient';
     return 'fatal';
+}
+export function getWorkBuddyCooldownMs(status, body, headers) {
+    return parseUpstreamQuotaCooldownMs(status, body, headers);
 }
 //# sourceMappingURL=disguise.js.map
