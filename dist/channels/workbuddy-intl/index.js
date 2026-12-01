@@ -10,7 +10,7 @@ export function createWorkBuddyIntlChannel(transport) {
             shortName: 'WB 国际',
             region: 'intl',
             badge: 'workbuddy.ai',
-            description: 'WorkBuddy 国际版 (workbuddy.ai) 独立专区：5.8.4 原生客户端伪装、/v2 每日打卡、桌面流式 + Web 会话双保活与真实周期配额读数',
+            description: 'WorkBuddy 国际版 (workbuddy.ai) 独立专区：5.9.4 原生客户端伪装、/v2 每日打卡、桌面流式 + Web 会话双保活与真实周期配额读数',
             defaultEndpoint: WB_INTL_ORIGIN,
             defaultMaxConcurrency: 2,
             defaultCheckinCron: '10 9 * * *',
@@ -48,7 +48,7 @@ export function createWorkBuddyIntlChannel(transport) {
                 method: 'POST',
                 headers,
                 body,
-                disguiseReport: report || 'WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0 国际版伪装',
+                disguiseReport: report || 'workbuddy-ai/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0 国际版伪装',
                 upstreamProtocol: 'openai-chat',
                 forceUpstreamStream: true,
             };
@@ -65,7 +65,7 @@ export function createWorkBuddyIntlChannel(transport) {
             const runKeepaliveProbes = async () => {
                 let desktopModel = null;
                 let webConvId = null;
-                // 1. Minimal desktop stream chat (with full 5.8.4 disguise)
+                // 1. Minimal desktop stream chat (with full 5.9.4 disguise)
                 for (const model of DEFAULT_INTL_KEEPALIVE_MODELS) {
                     try {
                         const chatHeaders = buildWorkBuddyChatHeaders(account, 'intl');
