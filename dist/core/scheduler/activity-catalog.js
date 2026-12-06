@@ -280,8 +280,23 @@ const ACTIVITY_CLASSIFICATION = {
         caller_identity: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '身份校验', windowHint: '校验华为云账号身份', recommendedCron: '' },
     },
     loomy: {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '积分余额', windowHint: '查询个人/团队积分余额、身份及桌宠打工进度', recommendedCron: '' },
+        daily_checkin: {
+            scheduleKind: 'daily_checkin',
+            frequency: 'daily',
+            frequencyLabel: '每日签到',
+            windowHint: '每日 00:00（北京时间）重置，签到领取 5000 每日积分（当日有效），建议 09:10 自动执行',
+            recommendedCron: '10 9 * * *',
+            isPrimaryCheckin: true,
+        },
+        onboarding_tasks: {
+            scheduleKind: 'one_time',
+            frequency: 'once',
+            frequencyLabel: '一次性任务',
+            windowHint: '新手引导任务自动领取可直领奖励，单号领完即永久跳过',
+            recommendedCron: '',
+        },
         first_login_grant: { scheduleKind: 'one_time', frequency: 'once', frequencyLabel: '一次性活动', windowHint: '新账号首次登录积分初始化，单号仅触发一次', recommendedCron: '' },
+        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '积分余额', windowHint: '查询个人永久/每日积分、团队积分、签到状态及桌宠打工进度', recommendedCron: '' },
     },
     opencode: {
         probe_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '连通性校验', windowHint: '校验官方 OpenCode Zen API Key 与可用模型目录', recommendedCron: '' },

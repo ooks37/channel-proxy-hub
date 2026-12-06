@@ -7,7 +7,7 @@ const TRAE_IAT_REFRESH_AGE_MS = 15 * 86400_000; // 15 days
 const TRAE_EXPIRY_LEAD_MS = 24 * 3600_000; // 24 hours
 const STANDARD_EXPIRY_LEAD_MS = 30 * 60_000; // 30 minutes
 const RETRY_DELAYS_MS = [10 * 60_000, 30 * 60_000, 90 * 60_000];
-const ONE_TIME_ACTIVITY_IDS = new Set(['claim_rewards', 'first_login_grant']);
+const ONE_TIME_ACTIVITY_IDS = new Set(['claim_rewards', 'first_login_grant', 'onboarding_tasks']);
 const DAILY_SUITE_ORDER = [
     'growth_daily',
     'growth_tasks',
