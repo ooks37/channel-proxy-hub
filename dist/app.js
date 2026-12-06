@@ -273,7 +273,7 @@ export async function buildApp(options = {}) {
             reply.header('Pragma', 'no-cache');
         }
         else if (!pathname.startsWith('/v1/') && !/^\/[^/]+\/v1(?:\/|$)/.test(pathname)) {
-            reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-eval' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; style-src 'self' 'unsafe-inline' https://*.alicdn.com; img-src 'self' data: blob: https:; font-src 'self' data: https://*.alicdn.com; connect-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.mmstat.com; frame-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
+            reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-eval' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.geetest.com https://*.geevisit.com; style-src 'self' 'unsafe-inline' https://*.alicdn.com https://*.geetest.com https://*.geevisit.com; img-src 'self' data: blob: https:; font-src 'self' data: https://*.alicdn.com https://*.geetest.com https://*.geevisit.com; media-src 'self' blob: https://*.geetest.com https://*.geevisit.com; connect-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.mmstat.com https://*.geetest.com https://*.geevisit.com; frame-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.geetest.com https://*.geevisit.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
         }
         return payload;
     });

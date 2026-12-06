@@ -1,4 +1,4 @@
-import { LOOMY_APP_VERSION, LOOMY_AUTH_ORIGIN, LOOMY_DESKTOP_CLIENT_ID, LOOMY_DESKTOP_REDIRECT_URI, buildLoomyDesktopUserAgent, generateLoomyTraceparent, parseLoomySessionInput, parseLoomyTokenExchangePayload } from '../../channels/loomy/index.js';
+import { LOOMY_APP_VERSION, LOOMY_AUTH_ORIGIN, LOOMY_CAPTCHA_DEFAULT, LOOMY_DESKTOP_CLIENT_ID, LOOMY_DESKTOP_REDIRECT_URI, buildLoomyDesktopUserAgent, generateLoomyTraceparent, maskLoomyPhone, normalizeLoomyPhone, parseLoomySessionInput, parseLoomyTokenExchangePayload } from '../../channels/loomy/index.js';
 import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../../channels/opencode/index.js';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -1532,6 +1532,9 @@ export class RemoteLoginManager {
             return this.startCodeArtsOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel);
         }
         if (input.channelId === 'loomy') {
+            if (input.mode === 'sms') {
+                throw new Error('讯飞 Loomy 短信登录请使用本机滑块发码 (/login/sms/send + /login/sms/verify)');
+            }
             return this.startLoomyDesktopOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
         if (input.channelId === 'autoclaw-cn') {
@@ -2389,6 +2392,333 @@ export class RemoteLoginManager {
         }
         throw new Error(`专区 ${channelId} 不需要回调 URL 粘贴`);
     }
+    async getLoomyCaptchaConfig(proxyMode = 'direct', proxyId = null) {
+        const effMode = proxyMode === 'bound' || proxyId ? 'bound' : 'direct';
+        const proxy = this.resolveProxyStrict('loomy', effMode, effMode === 'bound' ? proxyId : null);
+        const now = Date.now();
+        if (this.loomyCaptchaCache && this.loomyCaptchaCache.expiresAt > now) {
+            return this.loomyCaptchaCache.value;
+        }
+        let cfg = { ...LOOMY_CAPTCHA_DEFAULT };
+        try {
+            const res = await this.transport.requestWithExplicitProxy(effMode, proxy, {
+                method: 'GET',
+                url: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/sms-verification`,
+                headers: {
+                    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                    'Accept-Language': 'zh-CN,zh;q=0.9',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
+                },
+                timeoutMs: 8_000,
+            });
+            const html = res.rawText || '';
+            const m = html.match(/captchaId\s*:\s*["']([a-f0-9]{16,64})["']/i);
+            if (m && m[1]) {
+                cfg = { ...LOOMY_CAPTCHA_DEFAULT, captchaId: m[1].trim() };
+            }
+        }
+        catch {
+            // fallback to verified official defaults
+        }
+        this.loomyCaptchaCache = { value: cfg, expiresAt: now + 6 * 3600_000 };
+        return cfg;
+    }
+    extractCookieHeaderFromResponse(resHeaders, existingJar = new Map()) {
+        const rawSet = resHeaders?.['set-cookie'];
+        const list = Array.isArray(rawSet) ? rawSet : (typeof rawSet === 'string' && rawSet ? [rawSet] : []);
+        for (const item of list) {
+            const pair = String(item || '').split(';')[0] || '';
+            const eq = pair.indexOf('=');
+            if (eq > 0) {
+                existingJar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+            }
+        }
+        return Array.from(existingJar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+    }
+    async sendLoomySms(input) {
+        this.pruneOldSessions();
+        const proxy = this.resolveProxyStrict('loomy', input.proxyMode, input.proxyId);
+        const phone = normalizeLoomyPhone(input.phone);
+        const cap = input.captcha && typeof input.captcha === 'object' ? input.captcha : {};
+        const lotNumber = String(cap.lot_number || input.lot_number || '').trim();
+        const captchaOutput = String(cap.captcha_output || input.captcha_output || '').trim();
+        const passToken = String(cap.pass_token || input.pass_token || '').trim();
+        const genTime = String(cap.gen_time ?? input.gen_time ?? '').trim();
+        if (!lotNumber || !captchaOutput || !passToken || !genTime) {
+            const err = new Error('请先在弹出的极验滑块中完成人机验证');
+            err.captchaFailed = true;
+            throw err;
+        }
+        const browserUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+        const codeVerifier = crypto.randomBytes(32).toString('base64url');
+        const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+        const state = crypto.randomBytes(32).toString('base64url');
+        const deviceId = crypto.randomUUID();
+        const clientId = LOOMY_DESKTOP_CLIENT_ID;
+        const redirectUri = LOOMY_DESKTOP_REDIRECT_URI;
+        const jar = new Map();
+
+        // Step 1: Create official desktop PKCE auth request via selected proxy
+        const initRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+            method: 'POST',
+            url: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/requests`,
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                'Accept-Language': 'zh-CN',
+                'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
+                'loomy-version': LOOMY_APP_VERSION,
+                traceparent: generateLoomyTraceparent(),
+            },
+            body: {
+                clientId,
+                redirectUri,
+                state,
+                codeChallenge,
+                codeChallengeMethod: 'S256',
+            },
+            timeoutMs: 20_000,
+        });
+        const initData = initRes.data?.data ?? initRes.data ?? {};
+        const requestId = String(initData.requestId || initData.request_id || '').trim();
+        const authorizeUrl = String(initData.authorizeUrl || initData.authorize_url || '').trim() ||
+            (requestId ? `${LOOMY_AUTH_ORIGIN}/auth/desktop/authorize?request_id=${encodeURIComponent(requestId)}` : '');
+        if (initRes.status < 200 || initRes.status >= 300 || initRes.data?.success === false || !requestId || !authorizeUrl) {
+            const errMsg = initRes.data?.error || initRes.data?.message || initRes.rawText.slice(0, 180);
+            throw new Error(`讯飞 Loomy 发起桌面端授权失败 (HTTP ${initRes.status}): ${errMsg}`);
+        }
+
+        // Step 2: Preview desktop auth request to obtain loomy_desktop_browser HttpOnly cookie
+        const prevRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+            method: 'POST',
+            url: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/preview`,
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                'Accept-Language': 'zh-CN,zh;q=0.9',
+                Origin: LOOMY_AUTH_ORIGIN,
+                Referer: authorizeUrl,
+                'User-Agent': browserUa,
+            },
+            body: { requestId },
+            timeoutMs: 20_000,
+        });
+        let cookieHeader = this.extractCookieHeaderFromResponse(prevRes.headers, jar);
+        if (prevRes.status < 200 || prevRes.status >= 300 || prevRes.data?.success === false) {
+            const errMsg = prevRes.data?.error || prevRes.data?.message || prevRes.rawText.slice(0, 180);
+            throw new Error(`讯飞 Loomy 预览登录会话失败 (HTTP ${prevRes.status}): ${errMsg}`);
+        }
+
+        // Step 3: Create SMS challenge and extract pageToken
+        const chRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+            method: 'POST',
+            url: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/sms-challenges`,
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                'Accept-Language': 'zh-CN,zh;q=0.9',
+                Origin: LOOMY_AUTH_ORIGIN,
+                Referer: authorizeUrl,
+                'User-Agent': browserUa,
+                ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+            },
+            body: { requestId, phone, purpose: 'sms_login', agreed: true },
+            timeoutMs: 20_000,
+        });
+        cookieHeader = this.extractCookieHeaderFromResponse(chRes.headers, jar);
+        const chData = chRes.data?.data ?? {};
+        const challengeId = String(chData.challengeId || '').trim();
+        const claimToken = String(chData.claimToken || '').trim();
+        const verUrl = String(chData.verificationUrl || '').trim();
+        const hashPart = verUrl.includes('#') ? verUrl.slice(verUrl.indexOf('#') + 1) : '';
+        const pageToken = String(new URLSearchParams(hashPart).get('pageToken') || '').trim();
+        if (chRes.status < 200 || chRes.status >= 300 || chRes.data?.success === false || !challengeId || !claimToken || !pageToken) {
+            const errMsg = chRes.data?.error || chRes.data?.message || chRes.rawText.slice(0, 180);
+            throw new Error(`创建 Loomy 短信安全挑战失败 (HTTP ${chRes.status}): ${errMsg}`);
+        }
+
+        const cancelChallengeBestEffort = () => {
+            void this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                method: 'POST',
+                url: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/sms-challenges/${encodeURIComponent(challengeId)}/cancel`,
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    Origin: LOOMY_AUTH_ORIGIN,
+                    Referer: authorizeUrl,
+                    'User-Agent': browserUa,
+                    ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+                },
+                body: { claimToken },
+                timeoutMs: 5_000,
+            }).catch(() => { });
+        };
+
+        // Step 4: Submit Geetest v4 validation token to /sms-challenges/:id/verify
+        const verRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+            method: 'POST',
+            url: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/sms-challenges/${encodeURIComponent(challengeId)}/verify`,
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                'Accept-Language': 'zh-CN,zh;q=0.9',
+                Origin: LOOMY_AUTH_ORIGIN,
+                Referer: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/sms-verification`,
+                'User-Agent': browserUa,
+            },
+            body: {
+                pageToken,
+                lot_number: lotNumber,
+                captcha_output: captchaOutput,
+                pass_token: passToken,
+                gen_time: genTime,
+            },
+            timeoutMs: 20_000,
+        });
+        if (verRes.status < 200 || verRes.status >= 300 || verRes.data?.success === false) {
+            cancelChallengeBestEffort();
+            const code = String(verRes.data?.code || '').trim();
+            const errMsg = verRes.data?.error || verRes.data?.message || verRes.rawText.slice(0, 180);
+            const isCapErr = code === 'CAPTCHA_REJECTED' || code === 'CAPTCHA_RESTART_REQUIRED' || verRes.status === 400 || /安全验证|滑块|captcha/i.test(errMsg);
+            const err = new Error(isCapErr ? `极验滑块校验未通过，请重新滑动 (${errMsg})` : `Loomy 滑块验证提交失败 (HTTP ${verRes.status}): ${errMsg}`);
+            if (isCapErr)
+                err.captchaFailed = true;
+            throw err;
+        }
+
+        // Step 5: Send official SMS code via /api/auth/desktop/sms-code
+        const sendSmsOnce = () => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+            method: 'POST',
+            url: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/sms-code`,
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                'Accept-Language': 'zh-CN,zh;q=0.9',
+                Origin: LOOMY_AUTH_ORIGIN,
+                Referer: authorizeUrl,
+                'User-Agent': browserUa,
+                ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+            },
+            body: { requestId, phone, challengeId, claimToken, agreed: true },
+            timeoutMs: 25_000,
+        });
+        let smsRes = await sendSmsOnce();
+        if (smsRes.status === 409 && /pending|verifying|未完成/i.test(smsRes.rawText || '')) {
+            await new Promise((r) => setTimeout(r, 450));
+            smsRes = await sendSmsOnce();
+        }
+        cookieHeader = this.extractCookieHeaderFromResponse(smsRes.headers, jar);
+        const smsData = smsRes.data?.data ?? {};
+        const messageId = String(smsData.messageId || '').trim();
+        if (smsRes.status < 200 || smsRes.status >= 300 || smsRes.data?.success === false || !messageId) {
+            const code = String(smsRes.data?.code || '').trim();
+            const errMsg = smsRes.data?.error || smsRes.data?.message || smsRes.rawText.slice(0, 180);
+            if (smsRes.status === 429 || code === 'SMS_RATE_LIMITED' || /频繁|限流|limit/i.test(errMsg)) {
+                throw new Error(`短信发送过于频繁，请稍后再试 (${errMsg})`);
+            }
+            const err = new Error(`发送 Loomy 短信验证码失败 (HTTP ${smsRes.status}): ${errMsg}`);
+            if (/安全验证|captcha/i.test(errMsg))
+                err.captchaFailed = true;
+            throw err;
+        }
+
+        const loginId = `login-loomy-${crypto.randomBytes(6).toString('hex')}`;
+        const now = Date.now();
+        const ttlSec = Number(initData.expiresIn);
+        const sessionExpiresAt = Number.isFinite(ttlSec) && ttlSec > 60 ? now + Math.trunc(ttlSec * 1000) : now + 10 * 60_000;
+        const exitLabel = formatExitLabel(input.proxyMode, proxy);
+        const phoneMasked = maskLoomyPhone(phone);
+        const session = {
+            loginId,
+            channelId: 'loomy',
+            mode: 'sms',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: (input.accountName || '').trim() || `Loomy-${phoneMasked}`,
+            status: 'pending',
+            state,
+            exitLabel,
+            hint: `验证码已通过 ${exitLabel} 发送至 ${phoneMasked}，请输入 6 位短信验证码完成登录`,
+            createdAt: now,
+            expiresAt: sessionExpiresAt,
+            _internal: {
+                requestId,
+                codeVerifier,
+                clientId,
+                redirectUri,
+                deviceId,
+                cookieHeader,
+                authorizeUrl,
+                browserUa,
+                phone,
+                messageId,
+                endpoint: String(input.endpoint || '').trim(),
+                upstreamProtocol: String(input.upstreamProtocol || '').trim(),
+                submitting: false,
+            },
+        };
+        this.sessions.set(loginId, session);
+        return { loginId, phoneMasked, deviceId, exitLabel };
+    }
+    async verifyLoomySms(input) {
+        const session = this.sessions.get(input.loginId);
+        if (!session || session.channelId !== 'loomy' || session.mode !== 'sms') {
+            throw new Error('讯飞 Loomy 短信登录会话不存在或已失效，请重新获取验证码');
+        }
+        if (session.status !== 'pending' || Date.now() > session.expiresAt) {
+            session.status = 'failed';
+            session._internal = undefined;
+            throw new Error('讯飞 Loomy 短信登录会话已过期，请重新获取验证码');
+        }
+        if (session._internal?.submitting) {
+            throw new Error('验证码正在核验中，请勿重复提交');
+        }
+        const cleanCode = String(input.code || '').trim();
+        if (!/^\d{6}$/.test(cleanCode)) {
+            throw new Error('请输入有效的 6 位数字短信验证码');
+        }
+        session._internal.submitting = true;
+        try {
+            const proxy = this.resolveProxyStrict('loomy', session.proxyMode, session.proxyId);
+            const internal = session._internal;
+            const loginRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                method: 'POST',
+                url: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/login`,
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    'Accept-Language': 'zh-CN,zh;q=0.9',
+                    Origin: LOOMY_AUTH_ORIGIN,
+                    Referer: internal.authorizeUrl || `${LOOMY_AUTH_ORIGIN}/auth/desktop/authorize?request_id=${encodeURIComponent(internal.requestId)}`,
+                    'User-Agent': internal.browserUa || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
+                    ...(internal.cookieHeader ? { Cookie: internal.cookieHeader } : {}),
+                },
+                body: {
+                    requestId: internal.requestId,
+                    phone: internal.phone,
+                    code: cleanCode,
+                    messageId: internal.messageId,
+                    agreed: true,
+                },
+                timeoutMs: 25_000,
+            });
+            const ld = loginRes.data?.data ?? {};
+            const callbackUrl = String(ld.callbackUrl || '').trim();
+            if (loginRes.status < 200 || loginRes.status >= 300 || loginRes.data?.success === false || !callbackUrl) {
+                const errMsg = loginRes.data?.error || loginRes.data?.message || loginRes.rawText.slice(0, 180);
+                throw new Error(`Loomy 短信验证码核验失败 (HTTP ${loginRes.status}): ${errMsg}`);
+            }
+            if (input.accountName && String(input.accountName).trim()) {
+                session.accountName = String(input.accountName).trim();
+            }
+            return await this.completeLoomyCallback(session.loginId, session, proxy, callbackUrl);
+        }
+        finally {
+            if (session._internal) {
+                session._internal.submitting = false;
+            }
+        }
+    }
     async startLoomyDesktopOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
         const codeVerifier = crypto.randomBytes(32).toString('base64url');
         const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
@@ -2509,6 +2839,7 @@ export class RemoteLoginManager {
             }
             const parsedLoomy = parseLoomyTokenExchangePayload(payload, {
                 deviceId: internal.deviceId,
+                phone: internal.phone || '',
                 endpoint: internal.endpoint,
                 upstreamProtocol: internal.upstreamProtocol,
                 appVersion: LOOMY_APP_VERSION,

@@ -10,6 +10,30 @@ export const LOOMY_DESKTOP_CLIENT_ID = 'loomy-desktop';
 export const LOOMY_DESKTOP_REDIRECT_URI = 'loomy-desktop://auth/callback';
 export const LOOMY_APP_VERSION = (process.env.LOOMY_APP_VERSION || '2.0.0').trim() || '2.0.0';
 export const LOOMY_SESSION_TTL_MS = 14 * 86400_000;
+export const LOOMY_CAPTCHA_DEFAULT = {
+    enabled: true,
+    supplier: 'geetest4',
+    captchaId: '6087cc8cc54476ea2a92967c4510dcbe',
+    apiServers: ['gcaptcha4.geetest.com'],
+    staticServers: ['static.geetest.com', 'static.geevisit.com'],
+};
+export function normalizeLoomyPhone(raw) {
+    let digits = String(raw || '').trim().replace(/[\s\-()]+/g, '');
+    if (digits.startsWith('+86'))
+        digits = digits.slice(3);
+    else if (digits.startsWith('86') && digits.length === 13 && digits[2] === '1')
+        digits = digits.slice(2);
+    if (!/^1[3-9]\d{9}$/.test(digits)) {
+        throw new Error('请输入有效的 11 位中国大陆手机号');
+    }
+    return digits;
+}
+export function maskLoomyPhone(phone) {
+    const clean = String(phone || '').trim();
+    if (clean.length >= 7)
+        return `${clean.slice(0, 3)}****${clean.slice(-4)}`;
+    return clean ? `****${clean.slice(-2)}` : '****';
+}
 
 export function buildLoomyDesktopUserAgent(appVer = LOOMY_APP_VERSION, platform = 'macos') {
     const v = String(appVer || LOOMY_APP_VERSION).trim() || LOOMY_APP_VERSION;
@@ -495,8 +519,13 @@ export function createLoomyChannel(transport) {
             defaultMaxConcurrency: 3,
             loginModes: [
                 {
+                    id: 'sms',
+                    label: '手机号 + 短信验证码直登（推荐，本机原生滑块）',
+                    description: '在您本机浏览器流畅完成官方极验滑块后，由后端通过所选代理发码、核验短信并自动完成 PKCE 换证入库',
+                },
+                {
                     id: 'paste_callback',
-                    label: '云端隔离浏览器官方登录（推荐 · 手机验证码 / 微信扫码）',
+                    label: '云端隔离浏览器官方登录（微信扫码 / 手机验证码）',
                     description: '通过所选代理出口发起 Loomy 桌面端官方 PKCE OAuth 授权，支持手机号短信验证码（含滑块校验）与微信扫码（已绑手机免滑块），授权完成后自动拦截 loomy-desktop:// 回调并换取 Session 入库',
                 },
                 {

@@ -2284,6 +2284,71 @@ export function registerAdminChannelRoutes(app, deps) {
             });
         }
     });
+    app.get('/api/channels/loomy/login/captcha-config', async (req, reply) => {
+        const q = req.query || {};
+        const proxyMode = q.proxyMode === 'bound' || q.proxyId ? 'bound' : 'direct';
+        const proxyId = proxyMode === 'bound' && q.proxyId ? String(q.proxyId) : null;
+        try {
+            return await deps.loginManager.getLoomyCaptchaConfig(proxyMode, proxyId);
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '拉取 Loomy 极验滑块配置失败' });
+        }
+    });
+    app.post('/api/channels/loomy/login/captcha-config', async (req, reply) => {
+        const body = req.body || {};
+        const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
+        const proxyId = proxyMode === 'bound' && body.proxyId ? String(body.proxyId) : null;
+        try {
+            return await deps.loginManager.getLoomyCaptchaConfig(proxyMode, proxyId);
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '拉取 Loomy 极验滑块配置失败' });
+        }
+    });
+    app.post('/api/channels/loomy/login/sms/send', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            const res = await deps.loginManager.sendLoomySms({
+                proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
+                proxyId: body.proxyId ? String(body.proxyId) : null,
+                phone: String(body.phone || ''),
+                captcha: body.captcha,
+                lot_number: body.lot_number,
+                captcha_output: body.captcha_output,
+                pass_token: body.pass_token,
+                gen_time: body.gen_time,
+                accountName: body.accountName ? String(body.accountName) : undefined,
+                endpoint: body.endpoint ? String(body.endpoint) : undefined,
+                upstreamProtocol: body.upstreamProtocol ? String(body.upstreamProtocol) : undefined,
+            });
+            return res;
+        }
+        catch (err) {
+            return reply.code(400).send({
+                error: err?.message || '发送讯飞 Loomy 短信验证码失败',
+                captchaFailed: Boolean(err?.captchaFailed),
+            });
+        }
+    });
+    app.post('/api/channels/loomy/login/sms/verify', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            const res = await deps.loginManager.verifyLoomySms({
+                loginId: String(body.loginId || ''),
+                code: String(body.code || ''),
+                accountName: body.accountName ? String(body.accountName) : undefined,
+            });
+            triggerBestEffortQuotaProbe('loomy', res.account.id);
+            return {
+                session: res.session,
+                account: deps.accountRepo.toPublicAccount(res.account),
+            };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '讯飞 Loomy 短信验证码登录失败' });
+        }
+    });
     app.post('/api/channels/raccoon/login/sms/verify', async (req, reply) => {
         const body = req.body || {};
         try {
