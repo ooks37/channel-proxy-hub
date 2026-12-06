@@ -4969,3 +4969,172 @@ test('Loomy Native SMS + Geetest v4 PKCE E2E (2026-12-06c)', async () => {
     assert.ok(appSrc.includes('https://*.geetest.com') && appSrc.includes('https://*.geevisit.com'), 'CSP must allow Geetest v4');
     assert.ok(webJs.includes('/api/channels/loomy/login/captcha-config') && webJs.includes('/api/channels/loomy/login/sms/send'), 'frontend must wire Loomy native Geetest SMS flow');
 });
+
+
+test('Loomy 2.0.0 Website Cookie + model-session + Auto-Refresh + Official Headers (2026-12-06d)', async () => {
+    const { RemoteLoginManager } = await import('../dist/core/auth/remote-login-manager.js');
+    const {
+        createLoomyChannel,
+        buildLoomyHeaders,
+        LOOMY_KERNEL_HEADER,
+        mergeLoomySetCookies,
+    } = await import('../dist/channels/loomy/index.js');
+    const { evaluateAccountRenewal } = await import('../dist/db/repos/account-repo.js');
+    const { shouldProactivelyRefreshAccount } = await import('../dist/core/scheduler/channel-scheduler.js');
+
+    // 1. mergeLoomySetCookies handles multiple Set-Cookie headers & Max-Age=0 deletion
+    const ck1 = mergeLoomySetCookies({ 'set-cookie': ['loomy_web_session=abc123; Path=/; HttpOnly', 'foo=bar; Path=/'] });
+    assert.equal(ck1.hasWebSession, true);
+    assert.match(ck1.cookieHeader, /loomy_web_session=abc123/);
+    const ck2 = mergeLoomySetCookies({ 'set-cookie': ['foo=; Max-Age=0; Path=/', 'loomy_web_session=rotated999; Path=/'] }, ck1.cookieHeader);
+    assert.equal(ck2.cookieHeader, 'loomy_web_session=rotated999');
+
+    // 2. Full Loomy 2.0.0 SMS PKCE flow returning website_cookie (Set-Cookie) -> /workspace/auth/me -> /workspace/auth/model-session -> /desktop/complete
+    const createdAccounts = [];
+    const fakeRepo = {
+        listByChannel: () => createdAccounts,
+        create: (_ch, x) => { const a = { id: 'acc-loomy-v2-1', channelId: 'loomy', ...x }; createdAccounts.push(a); return a; },
+        update: (_ch, id, patch) => {
+            const idx = createdAccounts.findIndex((a) => a.id === id);
+            if (idx >= 0) createdAccounts[idx] = { ...createdAccounts[idx], ...patch };
+            return createdAccounts[idx];
+        },
+    };
+    let savedState = '';
+    const mockReqId = 'req-v2-abcdef123456';
+    const completionTok = 'A'.repeat(43);
+    const seenUrls = [];
+    const coreExpMs = Date.now() + 3600_000;
+    const mockTransport = {
+        async requestWithExplicitProxy(_mode, _proxy, req) {
+            seenUrls.push(req.url);
+            if (req.url.endsWith('/api/auth/desktop/requests')) {
+                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+                savedState = req.body.state;
+                return { status: 200, headers: {}, data: { success: true, data: { requestId: mockReqId, authorizeUrl: `https://loomy.xunfei.cn/auth/desktop/authorize?request_id=${mockReqId}`, expiresIn: 600 } }, rawText: '{}' };
+            }
+            if (req.url.endsWith('/api/auth/desktop/preview')) {
+                return { status: 200, headers: { 'set-cookie': ['loomy_desktop_browser=prev-ck; Path=/; HttpOnly'] }, data: { success: true, data: { requestId: mockReqId } }, rawText: '{}' };
+            }
+            if (req.url.endsWith('/api/auth/desktop/sms-challenges')) {
+                return { status: 200, headers: {}, data: { success: true, data: { challengeId: 'ch-v2', claimToken: 'cl-v2', verificationUrl: '/api/auth/desktop/sms-verification#challengeId=ch-v2&pageToken=pt-v2' } }, rawText: '{}' };
+            }
+            if (req.url.includes('/sms-challenges/ch-v2/verify')) {
+                return { status: 200, headers: {}, data: { success: true, data: { status: 'verified' } }, rawText: '{}' };
+            }
+            if (req.url.endsWith('/api/auth/desktop/sms-code')) {
+                return { status: 200, headers: {}, data: { success: true, data: { messageId: 'msg-v2-1', expiresIn: 60 } }, rawText: '{}' };
+            }
+            if (req.url.endsWith('/api/auth/desktop/login')) {
+                return { status: 200, headers: {}, data: { success: true, data: { callbackUrl: `loomy-desktop://auth/callback?code=codev2xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&state=${encodeURIComponent(savedState)}&request_id=${mockReqId}` } }, rawText: '{}' };
+            }
+            if (req.url.endsWith('/api/auth/desktop/token')) {
+                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+                return {
+                    status: 200,
+                    headers: { 'set-cookie': ['loomy_web_session=web-sess-v2-secret; Path=/; HttpOnly; Secure'] },
+                    data: { success: true, data: { credentialType: 'website_cookie', userId: 'uid-v2-200', phone: '13800138000', completionToken: completionTok } },
+                    rawText: '{"success":true,"data":{"credentialType":"website_cookie","userId":"uid-v2-200","phone":"13800138000"}}',
+                };
+            }
+            if (req.url.endsWith('/api/workspace/auth/me')) {
+                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+                assert.match(req.headers.Cookie || '', /loomy_web_session=web-sess-v2-secret/);
+                return { status: 200, headers: {}, data: { success: true, data: { userId: 'uid-v2-200', phone: '13800138000' } }, rawText: '{}' };
+            }
+            if (req.url.endsWith('/api/workspace/auth/model-session')) {
+                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+                assert.equal(req.headers.Origin, 'https://loomy.xunfei.cn');
+                assert.match(req.headers.Cookie || '', /loomy_web_session=web-sess-v2-secret/);
+                return {
+                    status: 200,
+                    headers: {},
+                    data: { success: true, data: { userId: 'uid-v2-200', session: 'core-bearer-v2-initial', baseUrl: 'https://loomyad.xunfei.cn/api/v1', expiresAt: coreExpMs, deviceId: 'dev-official-v2' } },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.endsWith('/api/auth/desktop/complete')) {
+                assert.equal(req.body.completionToken, completionTok);
+                return { status: 200, headers: {}, data: { success: true, data: { completed: true } }, rawText: '{}' };
+            }
+            throw new Error(`Unexpected URL: ${req.url}`);
+        },
+        async requestJson(_acc, req) {
+            if (req.url.endsWith('/api/workspace/auth/model-session')) {
+                return {
+                    status: 200,
+                    headers: { 'set-cookie': ['loomy_web_session=web-sess-v2-rotated; Path=/; HttpOnly'] },
+                    data: { success: true, data: { userId: 'uid-v2-200', session: 'core-bearer-v2-refreshed', baseUrl: 'https://loomyad.xunfei.cn/api/v1', expiresAt: Date.now() + 7200_000, deviceId: 'dev-official-v2' } },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.endsWith('/desktop/models')) {
+                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+                assert.equal(req.headers['X-Loomy-Device-ID'], 'dev-official-v2');
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        data: [
+                            { id: 'spark-x', name: 'Spark X', protocol: 'openai', contextWindow: 131072, outputTokenLimit: 16384, inputTypes: ['text', 'image'], outputTypes: ['text'] },
+                            { id: 'loomy-image-gen', name: 'Image Only', outputTypes: ['image'] },
+                        ],
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.endsWith('/api/workspace/auth/points-summary')) {
+                return { status: 200, headers: {}, data: { success: true, data: { permanent: 120, daily: 30, dailyCheckIn: { status: 'claimed', amount: 30, businessDate: '2026-12-06', resetsAt: '2026-12-07T00:00:00+08:00' } } }, rawText: '{}' };
+            }
+            if (req.url.endsWith('/api/workspace/auth/team-identity')) {
+                return { status: 200, headers: {}, data: { success: true, data: { currentTeamId: '', teams: [] } }, rawText: '{}' };
+            }
+            throw new Error(`Unexpected requestJson URL: ${req.url}`);
+        },
+    };
+    const mgr = new RemoteLoginManager(mockTransport, fakeRepo, { getById: () => null });
+    const sent = await mgr.sendLoomySms({
+        proxyMode: 'direct',
+        proxyId: null,
+        phone: '13800138000',
+        captcha: { lot_number: 'lot-v2', captcha_output: 'out-v2', pass_token: 'pass-v2', gen_time: '1700000000' },
+    });
+    const verified = await mgr.verifyLoomySms({ loginId: sent.loginId, code: '123456' });
+    assert.equal(verified.session.status, 'completed');
+    assert.equal(verified.account.credentials.accessToken, 'core-bearer-v2-initial');
+    assert.equal(verified.account.credentials.webSessionCookie, 'loomy_web_session=web-sess-v2-secret');
+    assert.equal(verified.account.credentials.deviceId, 'dev-official-v2');
+    assert.equal(verified.account.name, 'Loomy-138****8000');
+    assert.ok(seenUrls.some((u) => u.endsWith('/api/workspace/auth/model-session')));
+    assert.ok(seenUrls.some((u) => u.endsWith('/api/auth/desktop/complete')));
+
+    // 3. Renewal evaluation & proactive refresh
+    const renewal = evaluateAccountRenewal(verified.account);
+    assert.equal(renewal.renewable, true);
+    assert.equal(renewal.status, 'renewable');
+    assert.equal(renewal.badge, '可续期·Cookie');
+    assert.equal(shouldProactivelyRefreshAccount('loomy', verified.account, Date.now()), false);
+    assert.equal(shouldProactivelyRefreshAccount('loomy', { ...verified.account, credentials: { ...verified.account.credentials, expiresAt: Date.now() + 60_000 } }, Date.now()), true);
+
+    // 4. Official 1:1 Loomy 2.0.0 Core headers + refreshCredentials + /desktop/models + workspace points-summary
+    const chatHdrs = buildLoomyHeaders(verified.account, { isChat: true, stream: true });
+    assert.equal(chatHdrs['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+    assert.equal(chatHdrs['X-Loomy-Kernel'], LOOMY_KERNEL_HEADER);
+    assert.equal(chatHdrs['X-Loomy-Device-ID'], 'dev-official-v2');
+
+    const lmPod = createLoomyChannel(mockTransport);
+    const refreshed = await lmPod.refreshCredentials(verified.account);
+    assert.equal(refreshed.credentials.accessToken, 'core-bearer-v2-refreshed');
+    assert.equal(refreshed.credentials.webSessionCookie, 'loomy_web_session=web-sess-v2-rotated');
+
+    const models = await lmPod.syncModels(verified.account);
+    assert.equal(models.length, 1, 'non-text image-only models should be excluded from chat catalog');
+    assert.equal(models[0].modelId, 'spark-x');
+    assert.equal(models[0].capabilities.vision, true);
+    assert.equal(models[0].capabilities.maxInputTokens, 131072);
+
+    const bal = await lmPod.executeActivity('get_balance', verified.account);
+    assert.equal(bal.success, true);
+    assert.equal(bal.quotaUpdate.remainCredits, 150);
+    assert.match(bal.message, /永久积分 120.*每日积分 30/);
+});

@@ -1,4 +1,4 @@
-import { LOOMY_APP_VERSION, LOOMY_AUTH_ORIGIN, LOOMY_CAPTCHA_DEFAULT, LOOMY_DESKTOP_CLIENT_ID, LOOMY_DESKTOP_REDIRECT_URI, buildLoomyDesktopUserAgent, generateLoomyTraceparent, maskLoomyPhone, normalizeLoomyPhone, parseLoomySessionInput, parseLoomyTokenExchangePayload } from '../../channels/loomy/index.js';
+import { LOOMY_APP_VERSION, LOOMY_AUTH_ORIGIN, LOOMY_CAPTCHA_DEFAULT, LOOMY_DESKTOP_CLIENT_ID, LOOMY_DESKTOP_REDIRECT_URI, buildLoomyClientHeader, buildLoomyDesktopUserAgent, buildLoomyWorkspaceHeaders, exchangeLoomyModelSession, generateLoomyTraceparent, maskLoomyPhone, mergeLoomySetCookies, normalizeLoomyPhone, parseLoomySessionInput, parseLoomyTokenExchangePayload } from '../../channels/loomy/index.js';
 import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../../channels/opencode/index.js';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -668,7 +668,7 @@ export class RemoteLoginManager {
             s._internal.callbackServer = undefined;
         }
     }
-    handleDirectTokenMode(input, loginId, defaultName, now, expiresAt) {
+    async handleDirectTokenMode(input, loginId, defaultName, now, expiresAt, proxy = null) {
         const rawToken = (input.accessToken || input.apiKey || input.jwt || input.sessionJson || '').trim();
         if (!rawToken) {
             throw new Error('请输入有效的访问令牌 / API Key / JWT');
@@ -783,14 +783,33 @@ export class RemoteLoginManager {
             const parsedLoomy = parseLoomySessionInput({
                 sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
                 accessToken: rawToken.startsWith('{') ? '' : rawToken,
+                webSessionCookie: input.webSessionCookie || input.cookie || '',
                 userId: input.uid || input.userId || '',
                 phone: input.phone || '',
                 endpoint: input.endpoint || '',
                 upstreamProtocol: input.upstreamProtocol || '',
             });
             credentials = parsedLoomy.credentials;
+            if (!credentials.accessToken && credentials.webSessionCookie) {
+                const resolvedProxy = proxy ?? this.resolveProxyStrict('loomy', input.proxyMode, input.proxyId);
+                const exchanged = await exchangeLoomyModelSession(
+                    (req) => this.transport.requestWithExplicitProxy(input.proxyMode, resolvedProxy, req),
+                    credentials.webSessionCookie,
+                    { appVersion: credentials.appVersion || LOOMY_APP_VERSION }
+                );
+                credentials.accessToken = exchanged.session;
+                credentials.webSessionCookie = exchanged.cookieHeader || credentials.webSessionCookie;
+                credentials.webSessionUpdatedAt = Date.now();
+                credentials.expiresAt = exchanged.expiresAt;
+                if (exchanged.baseUrl && !credentials.endpoint)
+                    credentials.endpoint = exchanged.baseUrl;
+                if (exchanged.userId && !credentials.userId)
+                    credentials.userId = exchanged.userId;
+                if (exchanged.deviceId)
+                    credentials.deviceId = exchanged.deviceId;
+            }
             if (!credentials.accessToken) {
-                throw new Error('请输入有效的 Loomy Session Token 或完整的 auth-session.json 内容');
+                throw new Error('请输入有效的 Loomy Session Token、loomy_web_session Cookie 或完整的 auth-session.json 内容');
             }
             if (!input.accountName?.trim()) {
                 const p = credentials.phone || '';
@@ -887,7 +906,7 @@ export class RemoteLoginManager {
         if (input.mode === 'token' &&
             input.channelId !== 'modelscope-cn' &&
             input.channelId !== 'modelscope-intl') {
-            return this.handleDirectTokenMode(input, loginId, defaultName, now, expiresAt);
+            return this.handleDirectTokenMode(input, loginId, defaultName, now, expiresAt, proxy);
         }
         // 1. WorkBuddy CN / Intl: Cloud OAuth State Polling (CN hits copilot.tencent.com + platform=workbuddy!)
         if (input.channelId === 'workbuddy-cn' || input.channelId === 'workbuddy-intl') {
@@ -2466,6 +2485,7 @@ export class RemoteLoginManager {
                 'Content-Type': 'application/json',
                 Accept: 'application/json',
                 'Accept-Language': 'zh-CN',
+                'X-Loomy-Client': buildLoomyClientHeader(LOOMY_APP_VERSION),
                 'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
                 'loomy-version': LOOMY_APP_VERSION,
                 traceparent: generateLoomyTraceparent(),
@@ -2733,6 +2753,7 @@ export class RemoteLoginManager {
                 'Content-Type': 'application/json',
                 Accept: 'application/json',
                 'Accept-Language': 'zh-CN',
+                'X-Loomy-Client': buildLoomyClientHeader(LOOMY_APP_VERSION),
                 'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
                 'loomy-version': LOOMY_APP_VERSION,
                 traceparent: generateLoomyTraceparent(),
@@ -2819,6 +2840,7 @@ export class RemoteLoginManager {
                     'Content-Type': 'application/json',
                     Accept: 'application/json',
                     'Accept-Language': 'zh-CN',
+                    'X-Loomy-Client': buildLoomyClientHeader(LOOMY_APP_VERSION),
                     'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
                     'loomy-version': LOOMY_APP_VERSION,
                     traceparent: generateLoomyTraceparent(),
@@ -2830,23 +2852,93 @@ export class RemoteLoginManager {
                     code,
                     codeVerifier: internal.codeVerifier,
                 },
-                timeoutMs: 20_000,
+                timeoutMs: 30_000,
             });
             const payload = exRes.data?.data ?? exRes.data ?? {};
             if (exRes.status < 200 || exRes.status >= 300 || exRes.data?.success === false) {
                 const errMsg = exRes.data?.error || exRes.data?.message || exRes.rawText.slice(0, 180);
                 throw new Error(`Loomy PKCE 换证失败 (HTTP ${exRes.status}): ${errMsg}`);
             }
+            const webCookieRes = mergeLoomySetCookies(exRes.headers, '');
+            let activeWebCookie = webCookieRes.cookieHeader;
             const parsedLoomy = parseLoomyTokenExchangePayload(payload, {
                 deviceId: internal.deviceId,
                 phone: internal.phone || '',
                 endpoint: internal.endpoint,
                 upstreamProtocol: internal.upstreamProtocol,
                 appVersion: LOOMY_APP_VERSION,
+                webSessionCookie: activeWebCookie,
             });
             const creds = parsedLoomy.credentials;
+            const completionToken = parsedLoomy.meta?.completionToken || '';
+            const isWebsiteCookieFlow = parsedLoomy.meta?.credentialType === 'website_cookie' || Boolean(activeWebCookie);
+            if (!creds.accessToken && isWebsiteCookieFlow) {
+                if (!activeWebCookie) {
+                    throw new Error('Loomy 换证返回 website_cookie 但响应头缺少 Set-Cookie (loomy_web_session)');
+                }
+                const doReq = (req) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, req);
+                // Loomy 2.0.0: verify Website cookie via /api/workspace/auth/me (best-effort identity enrich)
+                try {
+                    const meRes = await doReq({
+                        method: 'GET',
+                        url: `${LOOMY_AUTH_ORIGIN}/api/workspace/auth/me`,
+                        headers: buildLoomyWorkspaceHeaders({ method: 'GET', cookieHeader: activeWebCookie, appVersion: LOOMY_APP_VERSION }),
+                        timeoutMs: 12_000,
+                    });
+                    activeWebCookie = mergeLoomySetCookies(meRes.headers, activeWebCookie).cookieHeader || activeWebCookie;
+                    const meData = meRes.data?.data ?? {};
+                    if (meRes.status >= 200 && meRes.status < 300 && meRes.data?.success !== false) {
+                        if (!creds.userId && typeof meData.userId === 'string' && meData.userId.trim()) {
+                            creds.userId = meData.userId.trim();
+                        }
+                        if (!creds.phone && typeof meData.phone === 'string' && meData.phone.trim()) {
+                            creds.phone = meData.phone.trim();
+                        }
+                    }
+                }
+                catch {
+                    // non-fatal; proceed to model-session exchange
+                }
+                // Loomy 2.0.0: exchange loomy_web_session Cookie for short-lived Core Bearer credential
+                const modelSess = await exchangeLoomyModelSession(doReq, activeWebCookie, { appVersion: LOOMY_APP_VERSION });
+                activeWebCookie = modelSess.cookieHeader || activeWebCookie;
+                creds.accessToken = modelSess.session;
+                creds.webSessionCookie = activeWebCookie;
+                creds.webSessionUpdatedAt = Date.now();
+                creds.expiresAt = modelSess.expiresAt;
+                if (modelSess.baseUrl && !creds.endpoint) {
+                    creds.endpoint = modelSess.baseUrl;
+                }
+                if (modelSess.userId && !creds.userId) {
+                    creds.userId = modelSess.userId;
+                }
+                if (modelSess.deviceId) {
+                    creds.deviceId = modelSess.deviceId;
+                }
+                // Advisory completion receipt (mirrors BrowserLoginService.confirmInstalled; best-effort)
+                if (completionToken && /^[A-Za-z0-9_-]{20,128}$/.test(completionToken)) {
+                    void doReq({
+                        method: 'POST',
+                        url: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/complete`,
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Accept: 'application/json',
+                            'X-Loomy-Client': buildLoomyClientHeader(LOOMY_APP_VERSION),
+                            'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
+                            ...(activeWebCookie ? { Cookie: activeWebCookie } : {}),
+                        },
+                        body: {
+                            requestId,
+                            codeVerifier: internal.codeVerifier,
+                            completionToken,
+                        },
+                        timeoutMs: 5_000,
+                    }).catch(() => { });
+                }
+            }
             if (!creds.accessToken) {
-                throw new Error(`Loomy 换证响应未包含有效 Session Token: ${exRes.rawText.slice(0, 180)}`);
+                const keys = payload && typeof payload === 'object' ? Object.keys(payload).join(',') : 'unknown';
+                throw new Error(`Loomy 换证响应未包含有效 Session Token (credentialType=${parsedLoomy.meta?.credentialType || 'none'}, fields=${keys})`);
             }
             if (session.status !== 'pending') {
                 throw new Error('Loomy 登录会话已结束，拒绝重复写入账号');
@@ -2868,11 +2960,13 @@ export class RemoteLoginManager {
                 proxyId: session.proxyId,
                 maxConcurrency: 3,
                 credentials: creds,
-                fingerprint: { deviceId: internal.deviceId || crypto.randomUUID() },
+                fingerprint: { deviceId: creds.deviceId || internal.deviceId || crypto.randomUUID() },
             });
             session.status = 'completed';
             session.accountId = account.id;
-            session.hint = 'Loomy 官方 PKCE 授权换证成功，账号已绑定所选代理入库';
+            session.hint = creds.webSessionCookie
+                ? 'Loomy 2.0 登录成功，已保存 Website 会话与 Core 推理凭证（支持自动续期）'
+                : 'Loomy 官方 PKCE 授权换证成功，账号已绑定所选代理入库';
             session._internal = undefined;
             void this.browserManager.close(loginId, 'Loomy 登录成功');
             this.onAccountCreated?.('loomy', account.id);
