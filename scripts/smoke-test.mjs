@@ -4416,7 +4416,8 @@ test('Deep Audit 2026-12-06 Regressions: Loomy PKCE OAuth & sessionJson, canonMo
         },
     };
     const lmPod = createLoomyChannel(fakeLoomyTransport);
-    assert.equal(lmPod.meta.loginModes[0].id, 'paste_callback');
+    assert.equal(lmPod.meta.loginModes[0].id, 'sms');
+    assert.ok(lmPod.meta.loginModes.some((m) => m.id === 'paste_callback'));
     const balRes = await lmPod.executeActivity('get_balance', lmAcc);
     assert.equal(balRes.success, true);
     assert.equal(balRes.quotaUpdate.remainCredits, 500);
@@ -4833,5 +4834,138 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261206b') && webJs.includes('?v=20261206b'));
+    assert.ok(webHtml.includes('?v=20261206c') && webJs.includes('?v=20261206c'));
+});
+
+
+test('Loomy Native SMS + Geetest v4 PKCE E2E (2026-12-06c)', async () => {
+    const fsMod = await import('node:fs');
+    const { RemoteLoginManager } = await import('../dist/core/auth/remote-login-manager.js');
+    const { normalizeLoomyPhone, maskLoomyPhone, LOOMY_CAPTCHA_DEFAULT } = await import('../dist/channels/loomy/index.js');
+
+    // 1. Phone normalization & masking
+    assert.equal(normalizeLoomyPhone('+86 138-0013-8000'), '13800138000');
+    assert.equal(normalizeLoomyPhone('8613900001234'), '13900001234');
+    assert.equal(maskLoomyPhone('13800138000'), '138****8000');
+    assert.throws(() => normalizeLoomyPhone('12345'), /11 位中国大陆手机号/);
+
+    // 2. Full 6-step desktop PKCE SMS flow (captcha-config -> sendLoomySms -> verifyLoomySms) + captchaFailed retry path
+    const createdAccounts = [];
+    const mockAccountRepo = {
+        listByChannel: () => createdAccounts,
+        create: (_ch, x) => { const a = { id: 'acc-loomy-sms-1', ...x }; createdAccounts.push(a); return a; },
+        update: (id, x) => ({ id, ...x }),
+        getById: (id) => createdAccounts.find((a) => a.id === id) || null,
+    };
+    const mockProxyRepo = { getById: () => null };
+    let savedState = '';
+    const mockReqId = 'A'.repeat(43);
+    const mockChId = 'B'.repeat(43);
+    const mockClaim = 'C'.repeat(43);
+    const mockPageTok = 'D'.repeat(43);
+    const seenUrls = [];
+    let rejectCaptcha = false;
+
+    const mockTransport = {
+        requestWithExplicitProxy: async (_mode, _proxy, req) => {
+            seenUrls.push(req.url);
+            if (req.url.endsWith('/api/auth/desktop/sms-verification')) {
+                return { status: 200, headers: {}, data: null, rawText: 'initGeetest4({ captchaId: "6087cc8cc54476ea2a92967c4510dcbe" })' };
+            }
+            if (req.url.endsWith('/api/auth/desktop/requests')) {
+                savedState = req.body.state;
+                return { status: 200, headers: {}, data: { success: true, data: { requestId: mockReqId, authorizeUrl: `https://loomy.xunfei.cn/auth/desktop/authorize?request_id=${mockReqId}`, expiresIn: 600 } }, rawText: '{}' };
+            }
+            if (req.url.endsWith('/api/auth/desktop/preview')) {
+                assert.equal(req.headers.Origin, 'https://loomy.xunfei.cn');
+                return { status: 200, headers: { 'set-cookie': ['loomy_desktop_browser=mock-cookie-xyz; Path=/; HttpOnly'] }, data: { success: true, data: { requestId: mockReqId, phase: 'login' } }, rawText: '{}' };
+            }
+            if (req.url.endsWith('/api/auth/desktop/sms-challenges')) {
+                assert.match(req.headers.Cookie || '', /loomy_desktop_browser=mock-cookie-xyz/);
+                assert.equal(req.body.purpose, 'sms_login');
+                assert.equal(req.body.agreed, true);
+                return { status: 200, headers: {}, data: { success: true, data: { challengeId: mockChId, claimToken: mockClaim, verificationUrl: `/api/auth/desktop/sms-verification#challengeId=${mockChId}&pageToken=${mockPageTok}` } }, rawText: '{}' };
+            }
+            if (req.url.includes(`/sms-challenges/${mockChId}/verify`)) {
+                assert.equal(req.body.pageToken, mockPageTok);
+                if (rejectCaptcha) {
+                    return { status: 400, headers: {}, data: { success: false, code: 'CAPTCHA_REJECTED', error: '安全验证未通过' }, rawText: '{}' };
+                }
+                return { status: 200, headers: {}, data: { success: true, data: { status: 'verified' } }, rawText: '{}' };
+            }
+            if (req.url.includes(`/sms-challenges/${mockChId}/cancel`)) {
+                return { status: 200, headers: {}, data: { success: true }, rawText: '{}' };
+            }
+            if (req.url.endsWith('/api/auth/desktop/sms-code')) {
+                assert.match(req.headers.Cookie || '', /loomy_desktop_browser=mock-cookie-xyz/);
+                assert.equal(req.body.challengeId, mockChId);
+                assert.equal(req.body.claimToken, mockClaim);
+                return { status: 200, headers: {}, data: { success: true, data: { messageId: 'msg-loomy-999', expiresIn: 60 } }, rawText: '{}' };
+            }
+            if (req.url.endsWith('/api/auth/desktop/login')) {
+                assert.match(req.headers.Cookie || '', /loomy_desktop_browser=mock-cookie-xyz/);
+                assert.equal(req.body.messageId, 'msg-loomy-999');
+                assert.equal(req.body.code, '654321');
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        success: true,
+                        data: {
+                            status: 'authenticated',
+                            requestId: mockReqId,
+                            callbackUrl: `loomy-desktop://auth/callback?code=authcode43charsxxxxxxxxxxxxxxxxxxxxxxxxxxxx&state=${encodeURIComponent(savedState)}&request_id=${mockReqId}`,
+                            maskedPhone: '138****8000',
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.endsWith('/api/auth/desktop/token')) {
+                assert.deepEqual(Object.keys(req.body).sort(), ['clientId', 'code', 'codeVerifier', 'redirectUri', 'requestId']);
+                return { status: 200, headers: {}, data: { success: true, data: { session: 'loomy-sms-sess-token-xyz', userid: 'uid-sms-888', phone: '13800138000', expiresIn: 86400 } }, rawText: '{}' };
+            }
+            return { status: 404, headers: {}, data: null, rawText: '' };
+        },
+    };
+
+    const mgr = new RemoteLoginManager(mockTransport, mockAccountRepo, mockProxyRepo);
+    const capCfg = await mgr.getLoomyCaptchaConfig('direct', null);
+    assert.equal(capCfg.captchaId, LOOMY_CAPTCHA_DEFAULT.captchaId);
+    assert.equal(capCfg.supplier, 'geetest4');
+
+    // Negative test: rejected Geetest token marks captchaFailed=true & cancels challenge
+    rejectCaptcha = true;
+    await assert.rejects(
+        () => mgr.sendLoomySms({
+            proxyMode: 'direct',
+            proxyId: null,
+            phone: '13800138000',
+            captcha: { lot_number: 'l1', captcha_output: 'o1', pass_token: 'p1', gen_time: '1796568000' },
+        }),
+        (err) => err && err.captchaFailed === true
+    );
+    assert.ok(seenUrls.some((u) => u.includes('/cancel')), 'rejected challenge must be cancelled cleanly');
+
+    // Happy path: send SMS -> verify SMS -> PKCE exchange -> account stored
+    rejectCaptcha = false;
+    const sent = await mgr.sendLoomySms({
+        proxyMode: 'direct',
+        proxyId: null,
+        phone: '13800138000',
+        captcha: { lot_number: 'l2', captcha_output: 'o2', pass_token: 'p2', gen_time: '1796568001' },
+    });
+    assert.equal(sent.phoneMasked, '138****8000');
+    assert.match(sent.loginId, /^login-loomy-/);
+
+    const verified = await mgr.verifyLoomySms({ loginId: sent.loginId, code: '654321' });
+    assert.equal(verified.session.status, 'completed');
+    assert.equal(verified.account.credentials.accessToken, 'loomy-sms-sess-token-xyz');
+    assert.equal(verified.account.credentials.userId, 'uid-sms-888');
+
+    // 3. CSP & frontend bundle invariants for native Geetest v4
+    const appSrc = fsMod.readFileSync('dist/app.js', 'utf8');
+    const webJs = fsMod.readFileSync('dist/web/assets/index-BFEKiyvp.js', 'utf8');
+    assert.ok(appSrc.includes('https://*.geetest.com') && appSrc.includes('https://*.geevisit.com'), 'CSP must allow Geetest v4');
+    assert.ok(webJs.includes('/api/channels/loomy/login/captcha-config') && webJs.includes('/api/channels/loomy/login/sms/send'), 'frontend must wire Loomy native Geetest SMS flow');
 });
