@@ -1,5 +1,5 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261202a';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261206a';
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -45,11 +45,14 @@ const CphIcon = (props) => {
 
 const emit = __emit;
 
-function parseHashTab() {
-  if (__props.initialTab && VALID_TABS.includes(__props.initialTab)) return __props.initialTab;
+function parseHashFromUrl() {
   if (typeof window === 'undefined') return 'summary';
   const parts = window.location.hash.replace(/^#\/?/, '').split('/');
   return parts[0] === 'overview' && VALID_TABS.includes(parts[1]) ? parts[1] : 'summary';
+}
+function parseHashTab() {
+  if (__props.initialTab && VALID_TABS.includes(__props.initialTab)) return __props.initialTab;
+  return parseHashFromUrl();
 }
 
 const activeTab = ref(parseHashTab());
@@ -406,8 +409,8 @@ function renderCharts() {
               `<div style="font-size:11px;color:#475569">净输入 ${fmtTok(p.uncachedInputTokens)} · 缓存节省 ${fmtTok(p.cachedTokens)} (${cr}%) · 输出 ${fmtTok(p.outputTokens)}</div>`;
           },
         },
-        legend: { textStyle: { color: '#475569', fontSize: 11.5 }, top: 2, left: 'center', itemGap: 12 },
-        grid: { left: 50, right: 48, top: 52, bottom: 24 },
+        legend: { textStyle: { color: '#475569', fontSize: 11 }, top: 0, left: 'center', itemWidth: 12, itemHeight: 8, itemGap: 10 },
+        grid: { left: 54, right: 48, top: 62, bottom: 24 },
         xAxis: {
           type: 'category',
           data: pts.map((m) => String(m.hourKey || '').slice(11, 16)),
@@ -418,12 +421,16 @@ function renderCharts() {
           {
             type: 'value',
             name: 'Tokens',
+            nameGap: 12,
+            nameTextStyle: { color: '#64748B', fontSize: 10.5 },
             axisLabel: { color: '#64748B', fontSize: 11, formatter: compactYAxis },
             splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } },
           },
           {
             type: 'value',
             name: '缓存%',
+            nameGap: 12,
+            nameTextStyle: { color: '#64748B', fontSize: 10.5 },
             max: 100,
             axisLabel: { color: '#64748B', fontSize: 11, formatter: '{value}%' },
             splitLine: { show: false },
@@ -495,8 +502,8 @@ function renderCharts() {
               `<div style="font-size:11px;color:#475569">净输入 ${fmtTok(p.uncachedInputTokens)} · 缓存 ${fmtTok(p.cachedTokens)} · 输出 ${fmtTok(p.outputTokens)}</div>`;
           },
         },
-        legend: { textStyle: { color: '#475569', fontSize: 11.5 }, top: 2, left: 'center', itemGap: 12 },
-        grid: { left: 50, right: 48, top: 52, bottom: 24 },
+        legend: { textStyle: { color: '#475569', fontSize: 11 }, top: 0, left: 'center', itemWidth: 12, itemHeight: 8, itemGap: 10 },
+        grid: { left: 54, right: 48, top: 62, bottom: 24 },
         xAxis: {
           type: 'category',
           data: xLabels,
@@ -504,8 +511,8 @@ function renderCharts() {
           axisLabel: { color: '#64748B', fontSize: 11, rotate: gran === 'weekly12' ? 18 : 0 },
         },
         yAxis: [
-          { type: 'value', name: 'Tokens (亿)', axisLabel: { color: '#64748B', fontSize: 11, formatter: compactYAxis }, splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } } },
-          { type: 'value', name: '积分', axisLabel: { color: '#64748B', fontSize: 11 }, splitLine: { show: false } },
+          { type: 'value', name: 'Tokens (亿)', nameGap: 12, nameTextStyle: { color: '#64748B', fontSize: 10.5 }, axisLabel: { color: '#64748B', fontSize: 11, formatter: compactYAxis }, splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } } },
+          { type: 'value', name: '积分', nameGap: 12, nameTextStyle: { color: '#64748B', fontSize: 10.5 }, axisLabel: { color: '#64748B', fontSize: 11 }, splitLine: { show: false } },
         ],
         series: [
           {
@@ -1008,13 +1015,15 @@ const onHashChange = () => {
   if (typeof window === 'undefined') return;
   const h = window.location.hash;
   if (!h || h === '#' || h === '#overview' || h.startsWith('#overview/')) {
-    activeTab.value = parseHashTab();
+    const next = parseHashFromUrl();
+    if (activeTab.value !== next) activeTab.value = next;
   }
 };
 
 onMounted(() => {
   window.addEventListener('resize', resizeCharts);
   window.addEventListener('hashchange', onHashChange);
+  window.addEventListener('popstate', onHashChange);
   secTimer = setInterval(() => {
     nowTick.value = Date.now();
   }, 5000);
@@ -1024,6 +1033,7 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('resize', resizeCharts);
   window.removeEventListener('hashchange', onHashChange);
+  window.removeEventListener('popstate', onHashChange);
   if (secTimer) clearInterval(secTimer);
   if (autoTimer) clearInterval(autoTimer);
   disposeCharts();
@@ -2064,8 +2074,131 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                           _createElementVNode("div", _hoisted_46, null, 512)
                         ])
                       ])
+                    ])
+                  ]),
+
+                  /* RIGHT OPS RAIL: Server Telemetry + Quick Ops + Recent Feed */
+                  _createElementVNode("div", { class: "cph-home-aside" }, [
+                    ($setup.srv)
+                      ? (_openBlock(), _createElementBlock("section", { key: "srv-card", class: "panel", style: { "margin-bottom": "0" } }, [
+                          _createElementVNode("div", { class: "panel-header", style: { padding: "11px 14px" } }, [
+                            _createElementVNode("div", { class: "panel-title" }, "主机与进程状态"),
+                            _createElementVNode("span", { class: _normalizeClass(["pill", $setup.srv.proactiveRefreshActive ? "green" : ""]) }, "自动续签 " + _toDisplayString($setup.srv.proactiveRefreshActive ? "已开" : "关") + " · 任务 " + _toDisplayString($setup.srv.cronJobsCount), 1)
+                          ]),
+                          _createElementVNode("div", { class: "panel-body", style: { padding: "12px 14px" } }, [
+                            _createElementVNode("div", { class: "cph-meter-list" }, [
+                              _createElementVNode("div", { class: "cph-meter-row" }, [
+                                _createElementVNode("div", { class: "cph-meter-top" }, [
+                                  _createElementVNode("span", { class: "cph-meter-k" }, "CPU (" + _toDisplayString($setup.srv.cpuCores) + " 核)", 1),
+                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.cpuPercent) + "%", 1)
+                                ]),
+                                _createElementVNode("div", { class: "cph-srv-bar" }, [
+                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.cpuPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.cpuPercent || 0) + "%" }) }, null, 6)
+                                ]),
+                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "Load " + _toDisplayString(($setup.srv.loadAvg || []).join(" / ")), 1)
+                              ]),
+                              _createElementVNode("div", { class: "cph-meter-row" }, [
+                                _createElementVNode("div", { class: "cph-meter-top" }, [
+                                  _createElementVNode("span", { class: "cph-meter-k" }, "服务器内存"),
+                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.memPercent) + "% · " + _toDisplayString($setup.fmtBytes($setup.srv.memUsedBytes)) + " / " + _toDisplayString($setup.fmtBytes($setup.srv.memTotalBytes)), 1)
+                                ]),
+                                _createElementVNode("div", { class: "cph-srv-bar" }, [
+                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.memPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.memPercent || 0) + "%" }) }, null, 6)
+                                ]),
+                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "可用 " + _toDisplayString($setup.fmtBytes($setup.srv.memFreeBytes)) + " · 进程 RSS " + _toDisplayString($setup.fmtBytes($setup.srv.processRssBytes)), 1)
+                              ]),
+                              _createElementVNode("div", { class: "cph-meter-row" }, [
+                                _createElementVNode("div", { class: "cph-meter-top" }, [
+                                  _createElementVNode("span", { class: "cph-meter-k" }, "磁盘与数据库"),
+                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.diskPercent != null ? $setup.srv.diskPercent + "%" : "—") + " · " + _toDisplayString($setup.srv.diskTotalBytes ? $setup.fmtBytes($setup.srv.diskUsedBytes) + " / " + $setup.fmtBytes($setup.srv.diskTotalBytes) : $setup.fmtBytes($setup.srv.dbSizeBytes)), 1)
+                                ]),
+                                _createElementVNode("div", { class: "cph-srv-bar" }, [
+                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.diskPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.diskPercent || 0) + "%" }) }, null, 6)
+                                ]),
+                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "余 " + _toDisplayString($setup.srv.diskTotalBytes ? $setup.fmtBytes($setup.srv.diskFreeBytes) : "—") + " · SQLite " + _toDisplayString($setup.fmtBytes($setup.srv.dbSizeBytes)) + " · 堆 " + _toDisplayString($setup.fmtBytes($setup.srv.heapUsedBytes)), 1)
+                              ])
+                            ]),
+                            _createElementVNode("div", { class: "cph-srv-meta mono" }, [
+                              _createElementVNode("span", null, _toDisplayString($setup.srv.platform) + "/" + _toDisplayString($setup.srv.arch) + " · PID " + _toDisplayString($setup.srv.pid), 1),
+                              _createElementVNode("span", null, "OS 已跑 " + _toDisplayString($setup.fmtDuration($setup.srv.osUptimeSec)), 1)
+                            ])
+                          ])
+                        ]))
+                      : _createCommentVNode("v-if", true),
+
+                    _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
+                      _createElementVNode("div", { class: "panel-header", style: { padding: "11px 14px" } }, [
+                        _createElementVNode("div", { class: "panel-title" }, "网关资源与快捷入口"),
+                        _createElementVNode("span", { class: "text-muted", style: { "font-size": "11px" } }, "一键直达")
+                      ]),
+                      _createElementVNode("div", { class: "panel-body", style: { padding: "10px 12px" } }, [
+                        _createElementVNode("div", { class: "cph-ops-grid" }, [
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#pods") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (" + _toDisplayString(($setup.data && Array.isArray($setup.data.channels) ? $setup.data.channels.filter(c => c.channelId !== "custom-api").length : 14)) + ")", 1),
+                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.enabledAccounts + "/" + $setup.srv.totalAccounts + " 活跃号" : "进入分舱"), 1)
+                          ]),
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#custom-api") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "自定义 API"),
+                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.capiTotalCount) + " 个三协议池", 1)
+                          ]),
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#router") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "全局路由 /v1"),
+                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.routesEnabled + "/" + $setup.srv.routesTotal + " 条启用" : "管理路由"), 1)
+                          ]),
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#proxies") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "全局代理池"),
+                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.proxyHealthy + "/" + $setup.srv.proxyTotal + " 连通" : "管理代理"), 1)
+                          ]),
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#settings/keys") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "API 鉴权与密钥"),
+                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv && ($setup.srv.effectiveRequireApiKey ?? $setup.srv.requireApiKey) ? "已强制 · " : "开放 · ") + _toDisplayString($setup.srv ? $setup.srv.keysEnabled : 1) + " 密钥", 1)
+                          ]),
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#router/playground") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "全站实测台"),
+                            _createElementVNode("span", { class: "cph-op-v text-accent" }, "在线调试 /v1 →")
+                          ])
+                        ])
+                      ])
                     ]),
 
+                    _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
+                      _createElementVNode("div", { class: "panel-header", style: { padding: "11px 14px" } }, [
+                        _createElementVNode("div", { class: "panel-title" }, "最近调用动态"),
+                        _createElementVNode("button", { type: "button", class: "cph-link-btn", style: { "font-size": "12px", color: "var(--accent)" }, onClick: () => $setup.switchTab("live") }, "全部流水 →")
+                      ]),
+                      _createElementVNode("div", { class: "panel-body", style: { padding: "10px 12px" } }, [
+                        ($setup.recentPreview.length > 0)
+                          ? (_openBlock(), _createElementBlock("div", { key: "feed-list", class: "cph-feed-list" }, [
+                              (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.recentPreview, (item) => {
+                                return (_openBlock(), _createElementBlock("button", {
+                                  key: item.id,
+                                  type: "button",
+                                  class: "cph-feed-item",
+                                  onClick: () => $setup.openDetailRow(item)
+                                }, [
+                                  _createElementVNode("div", { class: "cph-feed-left" }, [
+                                    _createElementVNode("span", { class: _normalizeClass(["pill mono", item.status_code >= 200 && item.status_code < 300 ? "green" : "red"]), style: { padding: "1px 6px", "font-size": "10.5px" } }, _toDisplayString(item.status_code), 3),
+                                    _createElementVNode("span", { class: "cph-feed-model mono" }, _toDisplayString(item.model), 1)
+                                  ]),
+                                  _createElementVNode("div", { class: "cph-feed-right" }, [
+                                    _createElementVNode("span", null, _toDisplayString($setup.brand(item.channel_id).icon), 1),
+                                    _createElementVNode("span", { class: "mono" }, _toDisplayString(item.latency_ms || 0) + "ms", 1),
+                                    _createElementVNode("span", null, _toDisplayString($setup.fmtRelTime(item.created_at)), 1)
+                                  ])
+                                ]));
+                              }), 128))
+                            ]))
+                          : (_openBlock(), _createElementBlock("div", { key: "feed-empty", class: "empty-state", style: { padding: "18px 10px" } }, [
+                              _createElementVNode("div", { class: "empty-title", style: { "font-size": "13px" } }, "暂无实时调用流水"),
+                              _createElementVNode("div", { class: "empty-desc", style: { "font-size": "12px" } }, "在反代专区添加账号或自定义 API 后，可在全局实测台发起验证"),
+                              _createElementVNode("button", { type: "button", class: "btn primary sm", style: { "margin-top": "4px" }, onClick: () => $setup.goHash("#router/playground") }, "前往在线实测")
+                            ]))
+                      ])
+                    ])
+                  ])
+                ]),
+                /* ZONE 4: Full-Width Consumption Rankings & Channels Breakdown */
+                _createElementVNode("div", { class: "cph-home-wide-stack" }, [
                     /* Period Scoped Top Breakdowns (Models / Keys / Channels) */
                     _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
                       _createElementVNode("div", { class: "panel-header", style: { "flex-wrap": "wrap", gap: "8px" } }, [
@@ -2365,127 +2498,6 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                         ])
                       ])
                     ])
-                  ]),
-
-                  /* RIGHT OPS RAIL: Server Telemetry + Quick Ops + Recent Feed */
-                  _createElementVNode("div", { class: "cph-home-aside" }, [
-                    ($setup.srv)
-                      ? (_openBlock(), _createElementBlock("section", { key: "srv-card", class: "panel", style: { "margin-bottom": "0" } }, [
-                          _createElementVNode("div", { class: "panel-header", style: { padding: "11px 14px" } }, [
-                            _createElementVNode("div", { class: "panel-title" }, "主机与进程状态"),
-                            _createElementVNode("span", { class: _normalizeClass(["pill", $setup.srv.proactiveRefreshActive ? "green" : ""]) }, "自动续签 " + _toDisplayString($setup.srv.proactiveRefreshActive ? "已开" : "关") + " · 任务 " + _toDisplayString($setup.srv.cronJobsCount), 1)
-                          ]),
-                          _createElementVNode("div", { class: "panel-body", style: { padding: "12px 14px" } }, [
-                            _createElementVNode("div", { class: "cph-meter-list" }, [
-                              _createElementVNode("div", { class: "cph-meter-row" }, [
-                                _createElementVNode("div", { class: "cph-meter-top" }, [
-                                  _createElementVNode("span", { class: "cph-meter-k" }, "CPU (" + _toDisplayString($setup.srv.cpuCores) + " 核)", 1),
-                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.cpuPercent) + "%", 1)
-                                ]),
-                                _createElementVNode("div", { class: "cph-srv-bar" }, [
-                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.cpuPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.cpuPercent || 0) + "%" }) }, null, 6)
-                                ]),
-                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "Load " + _toDisplayString(($setup.srv.loadAvg || []).join(" / ")), 1)
-                              ]),
-                              _createElementVNode("div", { class: "cph-meter-row" }, [
-                                _createElementVNode("div", { class: "cph-meter-top" }, [
-                                  _createElementVNode("span", { class: "cph-meter-k" }, "服务器内存"),
-                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.memPercent) + "% · " + _toDisplayString($setup.fmtBytes($setup.srv.memUsedBytes)) + " / " + _toDisplayString($setup.fmtBytes($setup.srv.memTotalBytes)), 1)
-                                ]),
-                                _createElementVNode("div", { class: "cph-srv-bar" }, [
-                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.memPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.memPercent || 0) + "%" }) }, null, 6)
-                                ]),
-                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "可用 " + _toDisplayString($setup.fmtBytes($setup.srv.memFreeBytes)) + " · 进程 RSS " + _toDisplayString($setup.fmtBytes($setup.srv.processRssBytes)), 1)
-                              ]),
-                              _createElementVNode("div", { class: "cph-meter-row" }, [
-                                _createElementVNode("div", { class: "cph-meter-top" }, [
-                                  _createElementVNode("span", { class: "cph-meter-k" }, "磁盘与数据库"),
-                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.diskPercent != null ? $setup.srv.diskPercent + "%" : "—") + " · " + _toDisplayString($setup.srv.diskTotalBytes ? $setup.fmtBytes($setup.srv.diskUsedBytes) + " / " + $setup.fmtBytes($setup.srv.diskTotalBytes) : $setup.fmtBytes($setup.srv.dbSizeBytes)), 1)
-                                ]),
-                                _createElementVNode("div", { class: "cph-srv-bar" }, [
-                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.diskPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.diskPercent || 0) + "%" }) }, null, 6)
-                                ]),
-                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "余 " + _toDisplayString($setup.srv.diskTotalBytes ? $setup.fmtBytes($setup.srv.diskFreeBytes) : "—") + " · SQLite " + _toDisplayString($setup.fmtBytes($setup.srv.dbSizeBytes)) + " · 堆 " + _toDisplayString($setup.fmtBytes($setup.srv.heapUsedBytes)), 1)
-                              ])
-                            ]),
-                            _createElementVNode("div", { class: "cph-srv-meta mono" }, [
-                              _createElementVNode("span", null, _toDisplayString($setup.srv.platform) + "/" + _toDisplayString($setup.srv.arch) + " · PID " + _toDisplayString($setup.srv.pid), 1),
-                              _createElementVNode("span", null, "OS 已跑 " + _toDisplayString($setup.fmtDuration($setup.srv.osUptimeSec)), 1)
-                            ])
-                          ])
-                        ]))
-                      : _createCommentVNode("v-if", true),
-
-                    _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
-                      _createElementVNode("div", { class: "panel-header", style: { padding: "11px 14px" } }, [
-                        _createElementVNode("div", { class: "panel-title" }, "网关资源与快捷入口"),
-                        _createElementVNode("span", { class: "text-muted", style: { "font-size": "11px" } }, "一键直达")
-                      ]),
-                      _createElementVNode("div", { class: "panel-body", style: { padding: "10px 12px" } }, [
-                        _createElementVNode("div", { class: "cph-ops-grid" }, [
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#pods") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (" + _toDisplayString(($setup.data && Array.isArray($setup.data.channels) ? $setup.data.channels.filter(c => c.channelId !== "custom-api").length : 14)) + ")", 1),
-                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.enabledAccounts + "/" + $setup.srv.totalAccounts + " 活跃号" : "进入分舱"), 1)
-                          ]),
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#custom-api") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "自定义 API"),
-                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.capiTotalCount) + " 个三协议池", 1)
-                          ]),
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#router") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "全局路由 /v1"),
-                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.routesEnabled + "/" + $setup.srv.routesTotal + " 条启用" : "管理路由"), 1)
-                          ]),
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#proxies") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "全局代理池"),
-                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.proxyHealthy + "/" + $setup.srv.proxyTotal + " 连通" : "管理代理"), 1)
-                          ]),
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#settings/keys") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "API 鉴权与密钥"),
-                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv && ($setup.srv.effectiveRequireApiKey ?? $setup.srv.requireApiKey) ? "已强制 · " : "开放 · ") + _toDisplayString($setup.srv ? $setup.srv.keysEnabled : 1) + " 密钥", 1)
-                          ]),
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#router/playground") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "全站实测台"),
-                            _createElementVNode("span", { class: "cph-op-v text-accent" }, "在线调试 /v1 →")
-                          ])
-                        ])
-                      ])
-                    ]),
-
-                    _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
-                      _createElementVNode("div", { class: "panel-header", style: { padding: "11px 14px" } }, [
-                        _createElementVNode("div", { class: "panel-title" }, "最近调用动态"),
-                        _createElementVNode("button", { type: "button", class: "cph-link-btn", style: { "font-size": "12px", color: "var(--accent)" }, onClick: () => $setup.switchTab("live") }, "全部流水 →")
-                      ]),
-                      _createElementVNode("div", { class: "panel-body", style: { padding: "10px 12px" } }, [
-                        ($setup.recentPreview.length > 0)
-                          ? (_openBlock(), _createElementBlock("div", { key: "feed-list", class: "cph-feed-list" }, [
-                              (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.recentPreview, (item) => {
-                                return (_openBlock(), _createElementBlock("button", {
-                                  key: item.id,
-                                  type: "button",
-                                  class: "cph-feed-item",
-                                  onClick: () => $setup.openDetailRow(item)
-                                }, [
-                                  _createElementVNode("div", { class: "cph-feed-left" }, [
-                                    _createElementVNode("span", { class: _normalizeClass(["pill mono", item.status_code >= 200 && item.status_code < 300 ? "green" : "red"]), style: { padding: "1px 6px", "font-size": "10.5px" } }, _toDisplayString(item.status_code), 3),
-                                    _createElementVNode("span", { class: "cph-feed-model mono" }, _toDisplayString(item.model), 1)
-                                  ]),
-                                  _createElementVNode("div", { class: "cph-feed-right" }, [
-                                    _createElementVNode("span", null, _toDisplayString($setup.brand(item.channel_id).icon), 1),
-                                    _createElementVNode("span", { class: "mono" }, _toDisplayString(item.latency_ms || 0) + "ms", 1),
-                                    _createElementVNode("span", null, _toDisplayString($setup.fmtRelTime(item.created_at)), 1)
-                                  ])
-                                ]));
-                              }), 128))
-                            ]))
-                          : (_openBlock(), _createElementBlock("div", { key: "feed-empty", class: "empty-state", style: { padding: "18px 10px" } }, [
-                              _createElementVNode("div", { class: "empty-title", style: { "font-size": "13px" } }, "暂无实时调用流水"),
-                              _createElementVNode("div", { class: "empty-desc", style: { "font-size": "12px" } }, "在反代专区添加账号或自定义 API 后，可在全局实测台发起验证"),
-                              _createElementVNode("button", { type: "button", class: "btn primary sm", style: { "margin-top": "4px" }, onClick: () => $setup.goHash("#router/playground") }, "前往在线实测")
-                            ]))
-                      ])
-                    ])
-                  ])
                 ])
               ]))
             : ($setup.activeTab === 'credits')
@@ -6322,6 +6334,7 @@ export function create_AiAssistantView() {
                   h('div', { class: 'panel-body', style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } }, chsWithOneTime.length ? chsWithOneTime.map((ch) => {
                     const ots = ch.activities.filter((a) => a.scheduleKind === 'one_time');
                     const pending = ots.reduce((s, a) => s + a.pendingCount, 0);
+                    const noAcc = Number(ch.enabledAccountCount || 0) === 0;
                     return h('button', {
                       key: ch.channelId,
                       type: 'button',
@@ -6329,7 +6342,7 @@ export function create_AiAssistantView() {
                       onClick: () => sendMessage(`帮我检查 ${ch.name} (${ch.channelId}) 的一次性活动领取情况，找出未领取的账号并生成领取方案`),
                     }, [
                       h('span', { class: 'cph-feed-left' }, [h('strong', { style: { 'font-size': '12px' } }, ch.name)]),
-                      h('span', { class: `pill ${pending > 0 ? 'purple' : 'green'}`, style: { 'font-size': '10.5px' } }, pending > 0 ? `待领 ${pending}` : '已领完'),
+                      h('span', { class: `pill ${noAcc ? '' : pending > 0 ? 'purple' : 'green'}`, style: { 'font-size': '10.5px' } }, noAcc ? '暂无账号' : pending > 0 ? `待领 ${pending}` : '已领完'),
                     ]);
                   }) : [h('div', { class: 'text-muted', style: { 'font-size': '12px' } }, '暂无一次性活动')]),
                 ]),

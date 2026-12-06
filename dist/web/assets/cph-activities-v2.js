@@ -641,6 +641,7 @@ export function create_ActivitiesTabProV2() {
         const retryList = scheduleStatus.value.pendingRetries || [];
         const recurringActive = plan.recurring.filter((x) => x.active).length;
         const oneTimeUnclaimed = plan.oneTime.reduce((s, x) => s + Number(x.unclaimedCount || 0), 0);
+        const oneTimeTotalEnabled = plan.oneTime.reduce((s, x) => s + Number(x.totalEnabled || 0), 0);
         const uncfgCount = Number(plan.unconfiguredRecommendedCount || 0);
 
         return h('div', { class: 'cph-av2-root' }, [
@@ -663,7 +664,7 @@ export function create_ActivitiesTabProV2() {
               h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
                 plan.daily.length > 0 ? h('span', { class: 'pill green' }, `每日任务 ${plan.daily.length} 项`) : null,
                 plan.recurring.length > 0 ? h('span', { class: wt(['pill', recurringActive > 0 ? 'blue' : 'amber']) }, `长期/周期 ${recurringActive}/${plan.recurring.length} 运行`) : null,
-                plan.oneTime.length > 0 ? h('span', { class: wt(['pill', oneTimeUnclaimed > 0 ? 'purple' : 'green']) }, oneTimeUnclaimed > 0 ? `一次性待领 ${oneTimeUnclaimed} 号` : '一次性已领完') : null,
+                plan.oneTime.length > 0 ? h('span', { class: wt(['pill', oneTimeTotalEnabled === 0 ? '' : oneTimeUnclaimed > 0 ? 'purple' : 'green']) }, oneTimeTotalEnabled === 0 ? '一次性 · 暂无账号' : oneTimeUnclaimed > 0 ? `一次性待领 ${oneTimeUnclaimed} 号` : '一次性已领完') : null,
               ]),
             ]),
             h('div', { class: 'cph-av2-hero-actions' }, [
@@ -914,9 +915,11 @@ export function create_ActivitiesTabProV2() {
                             h('div', { style: { flex: '1', 'min-width': '220px' } }, [
                               h('div', { class: 'row', style: { gap: '7px', 'flex-wrap': 'wrap' } }, [
                                 h('strong', { style: { 'font-size': '13.5px', color: 'var(--ink)' } }, item.name),
-                                item.allClaimed
-                                  ? h('span', { class: 'pill green' }, `✓ 全员已领完 (${item.claimedCount}/${item.totalEnabled}) · 已归档`)
-                                  : h('span', { class: 'pill purple tabular' }, `已永久领 ${item.claimedCount} / ${item.totalEnabled} · 尚有 ${item.unclaimedCount} 号未领`),
+                                Number(item.totalEnabled || 0) === 0
+                                  ? h('span', { class: 'pill' }, '暂无启用账号 · 入库新号后自动补领')
+                                  : item.allClaimed
+                                    ? h('span', { class: 'pill green' }, `✓ 全员已领完 (${item.claimedCount}/${item.totalEnabled}) · 已归档`)
+                                    : h('span', { class: 'pill purple tabular' }, `已永久领 ${item.claimedCount} / ${item.totalEnabled} · 尚有 ${item.unclaimedCount} 号未领`),
                               ]),
                               h('div', { class: 'text-muted', style: { 'font-size': '12px', 'margin-top': '3px' } }, item.windowHint || item.description),
                               h('div', { class: 'cph-av2-prog-track', style: { 'max-width': '340px', 'margin-top': '7px' } }, [

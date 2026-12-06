@@ -653,15 +653,25 @@ export function create_CreditTokenRatioTab() {
               ),
             ]),
             h('div', { class: 'kpi-card' }, [
-              h('div', { class: 'kpi-label' }, `当前测算：${kpi.curCh?.name || '—'}`),
+              h('div', { class: 'kpi-label' }, [
+                h('span', null, `当前测算：${kpi.curCh?.name || '—'}`),
+                selCalc?.available && selCalc.basisLabel
+                  ? h('span', { class: 'pill blue', style: { 'font-size': '10px', padding: '1px 6px' } }, selCalc.basisLabel)
+                  : null,
+              ]),
               h('div', { class: 'kpi-value tabular', style: { color: 'var(--accent)' } },
-                kpi.curBase
-                  ? (kpi.curBase.isFree ? '免费通道 (0 积分)' : `1 积分 ≈ ${fmtCompactTok(kpi.curBase.tokensPerCredit)}`)
-                  : '待校准'
+                selCalc?.available
+                  ? (selCalc.isFree ? '免费通道 (0 积分)' : `1 积分 ≈ ${fmtCompactTok(selCalc.tokensPerCredit)}`)
+                  : (kpi.curBase
+                    ? (kpi.curBase.isFree ? '免费通道 (0 积分)' : `1 积分 ≈ ${fmtCompactTok(kpi.curBase.tokensPerCredit)}`)
+                    : '待校准')
               ),
               h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } },
-                kpi.curBase && !kpi.curBase.isFree
-                  ? `1M Tokens ≈ ${fmtExactNum(kpi.curBase.creditsPer1MTokens)} ${kpi.curCh?.billingUnit || '积分'}`
+                selCalc?.available && !selCalc.isFree
+                  ? `1M Tokens ≈ ${fmtExactNum(selCalc.creditsPer1MTokens)} ${kpi.curCh?.billingUnit || '积分'}` +
+                    (kpi.curBase && !kpi.curBase.isFree && Math.abs(selCalc.tokensPerCredit - kpi.curBase.tokensPerCredit) / Math.max(1, kpi.curBase.tokensPerCredit) > 0.05
+                      ? ` · 原始均比 ${fmtCompactTok(kpi.curBase.tokensPerCredit)}`
+                      : '')
                   : (kpi.curCh?.note?.slice(0, 32) || '请在下方选择或校准')
               ),
             ]),
