@@ -13,6 +13,7 @@ import { redactProxyUrl, buildAgentForProxyUrl } from '../core/egress/proxy-agen
 import { normalizeFlexibleProxyLine } from '../db/repos/proxy-repo.js';
 import { tcpPingHost } from '../core/egress/account-transport.js';
 import { parseCodeArtsSessionInput } from '../channels/codearts/index.js';
+import { parseLoomySessionInput } from '../channels/loomy/index.js';
 import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 import {
     parseCustomApiKeys,
@@ -1292,7 +1293,7 @@ export function registerAdminChannelRoutes(app, deps) {
         if (items.length === 0) {
             return reply.code(400).send({ error: '请先选择至少一个要发布到 /v1 全局路由的模型' });
         }
-        const strategy = ['channel-then-expiry', 'global-expiry-first', 'balance-first', 'weighted-rr'].includes(body.strategy)
+        const strategy = ['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr'].includes(body.strategy)
             ? body.strategy
             : 'channel-then-expiry';
         const pinAccount = Boolean(body.pinAccount);
@@ -1356,6 +1357,11 @@ export function registerAdminChannelRoutes(app, deps) {
                 createdCount++;
                 touched.push(saved);
             }
+        }
+        if (touched.length > 0) {
+            deps.responseCache?.clear?.();
+            for (const saved of touched)
+                deps.router?.clearStickyForRoute?.(saved);
         }
         return {
             ok: true,
@@ -1675,7 +1681,7 @@ export function registerAdminChannelRoutes(app, deps) {
         const body = req.body || {};
         const items = Array.isArray(body.models) ? body.models : [];
         if (items.length === 0) return reply.code(400).send({ error: '请先选择至少一个要发布到 /v1 全局路由的模型' });
-        const strategy = ['channel-then-expiry', 'global-expiry-first', 'balance-first', 'weighted-rr'].includes(body.strategy)
+        const strategy = ['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr'].includes(body.strategy)
             ? body.strategy
             : 'channel-then-expiry';
         const pinAccount = Boolean(body.pinAccount);
@@ -1719,6 +1725,11 @@ export function registerAdminChannelRoutes(app, deps) {
                 }));
                 createdCount++;
             }
+        }
+        if (touched.length > 0) {
+            deps.responseCache?.clear?.();
+            for (const saved of touched)
+                deps.router?.clearStickyForRoute?.(saved);
         }
         return { ok: true, createdCount, appendedCount, skippedCount, routes: deps.routerRepo.listAll(), touched };
     });
@@ -1822,6 +1833,20 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || '华为码道凭据解析失败' });
             }
         }
+        if (channelId === 'loomy') {
+            try {
+                const parsedLoomy = parseLoomySessionInput(rawCreds);
+                if (!parsedLoomy.credentials.accessToken) {
+                    return reply.code(400).send({ error: 'Loomy 账号必须提供有效的 Session Token 或完整 auth-session.json 内容' });
+                }
+                for (const k of Object.keys(rawCreds))
+                    delete rawCreds[k];
+                Object.assign(rawCreds, parsedLoomy.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'Loomy 凭据解析失败' });
+            }
+        }
         const created = deps.accountRepo.create(channelId, {
             name: cleanName,
             enabled: body.enabled !== false,
@@ -1841,8 +1866,8 @@ export function registerAdminChannelRoutes(app, deps) {
             materializeCustomApiSeedModels(updated);
             triggerBestEffortCustomApiModelSync(updated.id);
         }
-        else if (channelId === 'opencode') {
-            triggerBestEffortChannelModelSync('opencode', updated.id);
+        else if (channelId === 'opencode' || channelId === 'loomy') {
+            triggerBestEffortChannelModelSync(channelId, updated.id);
         }
         triggerBestEffortQuotaProbe(channelId, updated.id);
         deps.scheduler.triggerOneTimeActivitiesForAccount?.(channelId, updated.id);
@@ -1951,6 +1976,24 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || '华为码道 Session JSON 解析失败' });
             }
         }
+        if (channelId === 'loomy' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const hasJsonInput = ['sessionJson', 'session_json', 'accessToken', 'access_token', 'session', 'token'].some((k) => typeof body.credentials[k] === 'string' && body.credentials[k].trim().startsWith('{'));
+                const parsedLoomy = parseLoomySessionInput(body.credentials);
+                if (hasJsonInput && !parsedLoomy.credentials.accessToken) {
+                    return reply.code(400).send({ error: 'Loomy Session JSON 中未找到有效的 session / accessToken' });
+                }
+                delete nextCreds.sessionJson;
+                delete nextCreds.session_json;
+                delete nextCreds.session;
+                delete nextCreds.access_token;
+                delete nextCreds.token;
+                Object.assign(nextCreds, parsedLoomy.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'Loomy Session JSON 解析失败' });
+            }
+        }
         const credsChanged = Boolean(nextCreds && JSON.stringify(nextCreds) !== JSON.stringify(existing.credentials));
         const parsedMaxConc = parseOptionalNumber(body.maxConcurrency);
         const parsedPrio = parseOptionalNumber(body.priority);
@@ -1976,8 +2019,8 @@ export function registerAdminChannelRoutes(app, deps) {
                 clearCustomApiKeyCooldowns(accountId);
                 materializeCustomApiSeedModels(updated);
             }
-            else if (channelId === 'opencode') {
-                triggerBestEffortChannelModelSync('opencode', updated.id);
+            else if (channelId === 'opencode' || channelId === 'loomy') {
+                triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
         }
@@ -2139,8 +2182,8 @@ export function registerAdminChannelRoutes(app, deps) {
                 orgId: body.orgId ? String(body.orgId) : undefined,
             });
             if (result.account) {
-                if (channelId === 'opencode') {
-                    triggerBestEffortChannelModelSync('opencode', result.account.id);
+                if (channelId === 'opencode' || channelId === 'loomy') {
+                    triggerBestEffortChannelModelSync(channelId, result.account.id);
                 }
                 triggerBestEffortQuotaProbe(channelId, result.account.id);
             }
@@ -3090,8 +3133,8 @@ export function registerAdminChannelRoutes(app, deps) {
     const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
         deps.scheduler.triggerOneTimeActivitiesForAccount?.(cid, aid);
-        if (cid === 'opencode') {
-            triggerBestEffortChannelModelSync('opencode', aid);
+        if (cid === 'opencode' || cid === 'loomy') {
+            triggerBestEffortChannelModelSync(cid, aid);
         }
         triggerBestEffortQuotaProbe(cid, aid);
     };

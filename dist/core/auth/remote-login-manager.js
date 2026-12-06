@@ -1,3 +1,4 @@
+import { LOOMY_APP_VERSION, LOOMY_AUTH_ORIGIN, LOOMY_DESKTOP_CLIENT_ID, LOOMY_DESKTOP_REDIRECT_URI, buildLoomyDesktopUserAgent, parseLoomySessionInput, parseLoomyTokenExchangePayload } from '../../channels/loomy/index.js';
 import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../../channels/opencode/index.js';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -7,7 +8,7 @@ import crypto from 'node:crypto';
 import { randomDesktopDeviceName, randomDesktopModel, randomDigits, } from '../disguise/fingerprint-store.js';
 import { decodeWorkBuddyJwtMeta, WB_CN_CHAT_ORIGIN, WB_CN_CHAT_UA, WB_CN_IDE_VERSION, WB_INTL_CONFIG_UA, WB_INTL_IDE_VERSION, WB_INTL_ORIGIN, } from '../../channels/workbuddy-shared/disguise.js';
 import { decodeJwtUserId, resolveZCodeCodingKey, ZCODE_APP_VERSION, ZCODE_REGIONS, } from '../../channels/zcode-shared/disguise.js';
-import { decodeRaccoonJwtClaims, encryptRaccoonPhone, maskRaccoonPhone, normalizeRaccoonNationCode, normalizeRaccoonPhone, RACCOON_CAPTCHA_DEFAULT, RACCOON_CLIENT_VERSION, RACCOON_DESKTOP_UA, RACCOON_ORIGIN, RACCOON_PLATFORM, stripBearerPrefix, } from '../../channels/raccoon/index.js';
+import { decodeRaccoonJwtClaims, encryptRaccoonPhone, maskRaccoonPhone, normalizeRaccoonNationCode, normalizeRaccoonPhone, RACCOON_CAPTCHA_DEFAULT, RACCOON_CLIENT_NAME, RACCOON_CLIENT_VERSION, RACCOON_DESKTOP_UA, RACCOON_ORIGIN, RACCOON_PLATFORM, stripBearerPrefix, } from '../../channels/raccoon/index.js';
 import { buildTraeDeviceProof, parseTraeExchangeResult, TRAE_CLIENT_UA, TRAE_DEVICE_BRAND, TRAE_DEVICE_NAME, TRAE_IDE_VERSION, TRAE_OS_VERSION, TRAE_PLUGIN_VERSION, TRAE_SOLO_CLIENT_ID, } from '../../channels/trae/index.js';
 import { extractModelScopeIdentity, isModelScopeEnvelopeFailed, MODELSCOPE_SITES, MODELSCOPE_WEB_UA, probeModelScopeSdkToken, } from '../../channels/modelscope-shared/core.js';
 import { AUTOCLAW_CALLBACK_PORTS, buildAutoClawSignedHeaders, decodeAutoClawJwt, describeAutoClawUpstreamCode, fetchAutoClawUserProfile, generateAutoClawDeviceId, getAutoClawRegionConfig, maskPhoneShort, normalizeAutoClawPhone, stripAutoClawBearer, } from '../../channels/autoclaw-shared/core.js';
@@ -338,7 +339,8 @@ export class RemoteLoginManager {
                     const isAutoName = (n) => !n ||
                         n.startsWith(`${channelId}-`) ||
                         n.startsWith('小浣熊-') ||
-                        n.startsWith('AutoClaw-');
+                        n.startsWith('AutoClaw-') ||
+                        n.startsWith('Loomy-');
                     const nextName = isAutoName(existing.name) && createPayload.name
                         ? createPayload.name
                         : existing.name;
@@ -536,6 +538,24 @@ export class RemoteLoginManager {
                 });
             };
         }
+        else if (channelId === 'loomy') {
+            callbackMatcher = (u) => /^(loomy-desktop|loomy):\/\/auth\/callback\b/i.test(u) && /[?&]code=/i.test(u);
+            onCallbackUrl = (caughtUrl) => {
+                if (session.status !== 'pending' || session._internal?.submitting)
+                    return;
+                session.hint = '已自动拦截讯飞 Loomy 授权回调，正在通过同出口代理完成 PKCE 换证…';
+                void this.submitCallback('loomy', loginId, caughtUrl).catch((err) => {
+                    const msg = String(err?.message || '');
+                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理|已结束|无法重复提交/.test(msg))
+                        return;
+                    session.status = 'failed';
+                    session.error = msg || '自动拦截 Loomy 回调换证失败';
+                    this.stopTimer(session);
+                    session._internal = undefined;
+                    void this.browserManager.close(loginId, '回调换证失败');
+                });
+            };
+        }
         else if (channelId === 'codearts') {
             // Only trigger on the final ?code= hop so the first ?secret=&redirect= hop flows naturally through our loopback server
             callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/oauth\/callback\b/i.test(u) && /[?&]code=/i.test(u);
@@ -634,7 +654,7 @@ export class RemoteLoginManager {
         }
     }
     handleDirectTokenMode(input, loginId, defaultName, now, expiresAt) {
-        const rawToken = (input.accessToken || input.apiKey || input.jwt || '').trim();
+        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.sessionJson || '').trim();
         if (!rawToken) {
             throw new Error('请输入有效的访问令牌 / API Key / JWT');
         }
@@ -743,6 +763,31 @@ export class RemoteLoginManager {
             if (!input.accountName?.trim() && claims.displayName) {
                 derivedName = claims.displayName;
             }
+        }
+        else if (input.channelId === 'loomy') {
+            const parsedLoomy = parseLoomySessionInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                accessToken: rawToken.startsWith('{') ? '' : rawToken,
+                userId: input.uid || input.userId || '',
+                phone: input.phone || '',
+                endpoint: input.endpoint || '',
+                upstreamProtocol: input.upstreamProtocol || '',
+            });
+            credentials = parsedLoomy.credentials;
+            if (!credentials.accessToken) {
+                throw new Error('请输入有效的 Loomy Session Token 或完整的 auth-session.json 内容');
+            }
+            if (!input.accountName?.trim()) {
+                const p = credentials.phone || '';
+                const uid = credentials.userId || '';
+                if (p.length >= 7) {
+                    derivedName = `Loomy-${p.slice(0, 3)}****${p.slice(-4)}`;
+                }
+                else if (uid) {
+                    derivedName = `Loomy-${uid.slice(-6)}`;
+                }
+            }
+            maxConcurrency = 3;
         }
         else if (input.channelId === 'opencode') {
             const engineMode = input.engineMode === 'opencode2api' || input.transport === 'opencode2api' || input.useLocalEngine === true;
@@ -1076,10 +1121,11 @@ export class RemoteLoginManager {
                         'Content-Type': 'application/json',
                         Accept: 'application/json',
                         'User-Agent': RACCOON_DESKTOP_UA,
-                        'x-device-id': deviceId,
-                        'x-client-version': RACCOON_CLIENT_VERSION,
-                        'x-platform': RACCOON_PLATFORM,
-                        'x-channel': 'official',
+                        'X-Client-Name': RACCOON_CLIENT_NAME,
+                        'X-Client-Platform': RACCOON_PLATFORM,
+                        'X-Client-Version': RACCOON_CLIENT_VERSION,
+                        'X-Client-Page': 'login',
+                        'X-Raccoon-Language': 'zh',
                     },
                     body: { nation_code: nationCode, phone: encryptedPhone, password: encryptedPassword },
                     timeoutMs: 20_000,
@@ -1470,6 +1516,9 @@ export class RemoteLoginManager {
         if (input.channelId === 'codearts') {
             return this.startCodeArtsOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel);
         }
+        if (input.channelId === 'loomy') {
+            return this.startLoomyDesktopOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
         if (input.channelId === 'autoclaw-cn') {
             throw new Error('AutoClaw 国内版请使用短信验证码登录 (/login/sms/send + /login/sms/verify) 或切换为手动粘贴 JWT');
         }
@@ -1679,10 +1728,11 @@ export class RemoteLoginManager {
                 'Content-Type': 'application/json',
                 Accept: 'application/json',
                 'User-Agent': RACCOON_DESKTOP_UA,
-                'x-device-id': deviceId,
-                'x-client-version': RACCOON_CLIENT_VERSION,
-                'x-platform': RACCOON_PLATFORM,
-                'x-channel': 'official',
+                'X-Client-Name': RACCOON_CLIENT_NAME,
+                'X-Client-Platform': RACCOON_PLATFORM,
+                'X-Client-Version': RACCOON_CLIENT_VERSION,
+                'X-Client-Page': 'login',
+                'X-Raccoon-Language': 'zh',
             },
             body: {
                 nation_code: nationCode,
@@ -1761,10 +1811,11 @@ export class RemoteLoginManager {
                     'Content-Type': 'application/json',
                     Accept: 'application/json',
                     'User-Agent': RACCOON_DESKTOP_UA,
-                    'x-device-id': deviceId,
-                    'x-client-version': RACCOON_CLIENT_VERSION,
-                    'x-platform': RACCOON_PLATFORM,
-                    'x-channel': 'official',
+                    'X-Client-Name': RACCOON_CLIENT_NAME,
+                    'X-Client-Platform': RACCOON_PLATFORM,
+                    'X-Client-Version': RACCOON_CLIENT_VERSION,
+                    'X-Client-Page': 'login',
+                    'X-Raccoon-Language': 'zh',
                 },
                 body: {
                     nation_code: nationCode,
@@ -2185,10 +2236,11 @@ export class RemoteLoginManager {
                     'Content-Type': 'application/json',
                     Accept: 'application/json',
                     'User-Agent': RACCOON_DESKTOP_UA,
-                    'x-device-id': deviceId,
-                    'x-client-version': RACCOON_CLIENT_VERSION,
-                    'x-platform': RACCOON_PLATFORM,
-                    'x-channel': 'official',
+                    'X-Client-Name': RACCOON_CLIENT_NAME,
+                    'X-Client-Platform': RACCOON_PLATFORM,
+                    'X-Client-Version': RACCOON_CLIENT_VERSION,
+                    'X-Client-Page': 'login',
+                    'X-Raccoon-Language': 'zh',
                 },
                 body: { authorization_code: code },
                 timeoutMs: 20_000,
@@ -2316,7 +2368,162 @@ export class RemoteLoginManager {
         if (channelId === 'codearts') {
             return this.completeCodeArtsCallback(loginId, session, proxy, trimmed);
         }
+        if (channelId === 'loomy') {
+            return this.completeLoomyCallback(loginId, session, proxy, trimmed);
+        }
         throw new Error(`专区 ${channelId} 不需要回调 URL 粘贴`);
+    }
+    async startLoomyDesktopOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        const codeVerifier = crypto.randomBytes(32).toString('base64url');
+        const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+        const state = crypto.randomBytes(32).toString('base64url');
+        const deviceId = crypto.randomUUID();
+        const clientId = LOOMY_DESKTOP_CLIENT_ID;
+        const redirectUri = LOOMY_DESKTOP_REDIRECT_URI;
+        const initRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+            method: 'POST',
+            url: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/requests`,
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
+            },
+            body: {
+                clientId,
+                redirectUri,
+                state,
+                codeChallenge,
+                codeChallengeMethod: 'S256',
+            },
+            timeoutMs: 20_000,
+        });
+        const resp = initRes.data?.data ?? initRes.data ?? {};
+        const requestId = String(resp.requestId || resp.request_id || '').trim();
+        const authorizeUrl = String(resp.authorizeUrl || resp.authorize_url || '').trim() ||
+            (requestId ? `${LOOMY_AUTH_ORIGIN}/auth/desktop/authorize?request_id=${encodeURIComponent(requestId)}` : '');
+        if (initRes.status < 200 || initRes.status >= 300 || initRes.data?.success === false || !requestId || !authorizeUrl) {
+            const errMsg = initRes.data?.error || initRes.data?.message || initRes.rawText.slice(0, 180);
+            throw new Error(`讯飞 Loomy 发起桌面端 OAuth 授权失败 (HTTP ${initRes.status}): ${errMsg}`);
+        }
+        const ttlSec = Number(resp.expiresIn);
+        const sessionExpiresAt = Number.isFinite(ttlSec) && ttlSec > 30 ? now + Math.trunc(ttlSec * 1000) : expiresAt;
+        const session = {
+            loginId,
+            channelId: 'loomy',
+            mode: 'paste_callback',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: authorizeUrl,
+            state,
+            exitLabel,
+            hint: `请在下方云端隔离浏览器（或同代理无痕浏览器）中完成 Loomy 手机验证码/微信扫码登录，授权完成后将自动拦截 loomy-desktop:// 回调并换取 Session 入库`,
+            createdAt: now,
+            expiresAt: sessionExpiresAt,
+            _internal: {
+                requestId,
+                codeVerifier,
+                clientId,
+                redirectUri,
+                deviceId,
+                endpoint: String(input.endpoint || '').trim(),
+                upstreamProtocol: String(input.upstreamProtocol || '').trim(),
+            },
+        };
+        this.sessions.set(loginId, session);
+        await this.maybeLaunchCloudBrowser(input, session);
+        return this.publicSession(session);
+    }
+    async completeLoomyCallback(loginId, session, proxy, trimmed) {
+        let parsed;
+        try {
+            parsed = new URL(trimmed);
+        }
+        catch {
+            throw new Error('Loomy 回调地址无效，需要 loomy-desktop://auth/callback?code=...&state=...&request_id=...');
+        }
+        const proto = parsed.protocol.toLowerCase();
+        if ((proto !== 'loomy-desktop:' && proto !== 'loomy:') || parsed.hostname.toLowerCase() !== 'auth' || parsed.pathname !== '/callback') {
+            throw new Error('回调地址协议不匹配，必须是 loomy-desktop://auth/callback');
+        }
+        const code = (parsed.searchParams.get('code') || '').trim();
+        const state = (parsed.searchParams.get('state') || '').trim();
+        const reqIdParam = (parsed.searchParams.get('request_id') || parsed.searchParams.get('requestId') || '').trim();
+        if (!code) {
+            throw new Error('回调地址缺少授权码 code');
+        }
+        if (state !== session.state) {
+            throw new Error('回调 state 校验不匹配，拒绝写入凭证（防止跨会话注入）');
+        }
+        const internal = session._internal || {};
+        const requestId = internal.requestId || reqIdParam;
+        if (reqIdParam && internal.requestId && reqIdParam !== internal.requestId) {
+            throw new Error('回调 request_id 与当前登录会话不匹配');
+        }
+        {
+            const exRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                method: 'POST',
+                url: `${LOOMY_AUTH_ORIGIN}/api/auth/desktop/token`,
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
+                },
+                body: {
+                    clientId: internal.clientId || LOOMY_DESKTOP_CLIENT_ID,
+                    redirectUri: internal.redirectUri || LOOMY_DESKTOP_REDIRECT_URI,
+                    requestId,
+                    code,
+                    codeVerifier: internal.codeVerifier,
+                },
+                timeoutMs: 20_000,
+            });
+            const payload = exRes.data?.data ?? exRes.data ?? {};
+            if (exRes.status < 200 || exRes.status >= 300 || exRes.data?.success === false) {
+                const errMsg = exRes.data?.error || exRes.data?.message || exRes.rawText.slice(0, 180);
+                throw new Error(`Loomy PKCE 换证失败 (HTTP ${exRes.status}): ${errMsg}`);
+            }
+            const parsedLoomy = parseLoomyTokenExchangePayload(payload, {
+                deviceId: internal.deviceId,
+                endpoint: internal.endpoint,
+                upstreamProtocol: internal.upstreamProtocol,
+                appVersion: LOOMY_APP_VERSION,
+            });
+            const creds = parsedLoomy.credentials;
+            if (!creds.accessToken) {
+                throw new Error(`Loomy 换证响应未包含有效 Session Token: ${exRes.rawText.slice(0, 180)}`);
+            }
+            if (session.status !== 'pending') {
+                throw new Error('Loomy 登录会话已结束，拒绝重复写入账号');
+            }
+            let derivedName = session.accountName;
+            if (!derivedName || derivedName.startsWith('loomy-')) {
+                const p = creds.phone || '';
+                const uid = creds.userId || '';
+                if (p.length >= 7) {
+                    derivedName = `Loomy-${p.slice(0, 3)}****${p.slice(-4)}`;
+                }
+                else if (uid) {
+                    derivedName = `Loomy-${uid.slice(-6)}`;
+                }
+            }
+            const account = this.upsertAccountByIdentity('loomy', {
+                name: derivedName,
+                proxyMode: session.proxyMode,
+                proxyId: session.proxyId,
+                maxConcurrency: 3,
+                credentials: creds,
+                fingerprint: { deviceId: internal.deviceId || crypto.randomUUID() },
+            });
+            session.status = 'completed';
+            session.accountId = account.id;
+            session.hint = 'Loomy 官方 PKCE 授权换证成功，账号已绑定所选代理入库';
+            session._internal = undefined;
+            void this.browserManager.close(loginId, 'Loomy 登录成功');
+            this.onAccountCreated?.('loomy', account.id);
+            return { session: this.publicSession(session), account };
+        }
     }
     async handleCodeArtsTokenMode(input, loginId, defaultName, now, expiresAt, proxy) {
         const parsed = parseCodeArtsSessionInput({

@@ -1,4 +1,5 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261202a';
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -35,7 +36,8 @@ const __sfc__ = {
   setup(__props, { expose: __expose, emit: __emit }) {
   __expose();
 
-const VALID_TABS = ['summary', 'credits', 'cache', 'reliability', 'live'];
+const VALID_TABS = ['summary', 'credits', 'ratio', 'cache', 'reliability', 'live'];
+const CreditTokenRatioTab = create_CreditTokenRatioTab();
 const CphIcon = (props) => {
   const R = globalThis.__CPH_RUNTIME__;
   return R.vue.createVNode(R.Icon, props);
@@ -324,6 +326,7 @@ const globalRetryNum = computed(() => Number(inlineSettings.value.maxRetries ?? 
 const SUB_TABS = computed(() => [
   { id: 'summary', label: '总览与趋势', icon: 'chart', badge: null },
   { id: 'credits', label: '积分消耗与配额', icon: 'gift', badge: ov.value.totalRemainCredits != null ? fmtNum(ov.value.totalRemainCredits) : null },
+  { id: 'ratio', label: '积分与Token比例', icon: 'cpu', badge: null },
   { id: 'cache', label: '缓存与粘性', icon: 'key', badge: stickyList.value.length || null },
   { id: 'reliability', label: '重试与冷却', icon: 'shield', badge: cooldownList.value.length || null },
   { id: 'live', label: '实时与流水', icon: 'log', badge: data.value?.recentLogsTotal ?? null },
@@ -1026,7 +1029,7 @@ onUnmounted(() => {
   disposeCharts();
 });
 
-const __returned__ = { selectedPeriod, analyticsChannelId, intradayMode, historyGranularity, rankingTab, channelTableScope, periodsInfo, pMeta, pToday, pYesterday, pWeek, pLast7d, pPrev7d, pMonth, pPrevMonth, pPrevMonthSame, scopedOv, fmtTok, deltaBadge, monthDailyAvgTokens, monthProjectedTokens, PERIOD_LABELS, activePeriodLabel, setGlobalPeriod, effectiveChannelScope, getChannelMetrics, sortedPeriodChannels, maxRankModelTok, maxRankKeyTok, maxRankChTok, srv, runningProactive, copiedHomeEp, fmtBytes, fmtDuration, fmtRelTime, usageTone, goHash, copyHomeV1, triggerProactiveRefresh, sortedChannels, recentPreview, podActiveCount, capiTotalCount, VALID_TABS, LOG_LIMIT, CphIcon, emit, parseHashTab, activeTab, data, loading, errorMsg, syncingQuotas, savingSettings, syncStickyToChannels, clearRetryOverridesOnSave, detailRow, openDetailRow, inFlightList, logOffset, nowTick, filters, inlineSettings, trendEl, dailyEl, cacheChartEl, creditChartEl, creditChartMode, creditChannelFilter, creditSort, filteredAccountList, automationChannels, autoRefreshSec, runningCheckins, togglingAutoCid, runAllCheckins, toggleChannelAutoCheckin, copyCurlReplay, get trendChart() { return trendChart }, set trendChart(v) { trendChart = v }, get dailyChart() { return dailyChart }, set dailyChart(v) { dailyChart = v }, get cacheChart() { return cacheChart }, set cacheChart(v) { cacheChart = v }, get secTimer() { return secTimer }, set secTimer(v) { secTimer = v }, rt, fmtNum, brand, expiryInfo, rowTps, fmtDebug, pct, fmtCredits, fmtTime, parseTrace, ov, channelsCount, stickyList, cooldownList, modelList, accountList, apiKeyList, logRows, failoverInfo, globalRetryNum, SUB_TABS, switchTab, disposeCharts, resizeCharts, CHART_TOOLTIP_STYLE, renderCharts, loadOverview, resetLogQuery, pageLogs, refreshInFlight, abortInFlight, syncAllQuotas, saveInlineSettings, cacheStats, evictSticky, clearAllSticky, clearResponseCache, clearCooldown, exportLogs, clearLogs, onHashChange, ref, computed, watch, onMounted, onUnmounted, nextTick }
+const __returned__ = { CreditTokenRatioTab, selectedPeriod, analyticsChannelId, intradayMode, historyGranularity, rankingTab, channelTableScope, periodsInfo, pMeta, pToday, pYesterday, pWeek, pLast7d, pPrev7d, pMonth, pPrevMonth, pPrevMonthSame, scopedOv, fmtTok, deltaBadge, monthDailyAvgTokens, monthProjectedTokens, PERIOD_LABELS, activePeriodLabel, setGlobalPeriod, effectiveChannelScope, getChannelMetrics, sortedPeriodChannels, maxRankModelTok, maxRankKeyTok, maxRankChTok, srv, runningProactive, copiedHomeEp, fmtBytes, fmtDuration, fmtRelTime, usageTone, goHash, copyHomeV1, triggerProactiveRefresh, sortedChannels, recentPreview, podActiveCount, capiTotalCount, VALID_TABS, LOG_LIMIT, CphIcon, emit, parseHashTab, activeTab, data, loading, errorMsg, syncingQuotas, savingSettings, syncStickyToChannels, clearRetryOverridesOnSave, detailRow, openDetailRow, inFlightList, logOffset, nowTick, filters, inlineSettings, trendEl, dailyEl, cacheChartEl, creditChartEl, creditChartMode, creditChannelFilter, creditSort, filteredAccountList, automationChannels, autoRefreshSec, runningCheckins, togglingAutoCid, runAllCheckins, toggleChannelAutoCheckin, copyCurlReplay, get trendChart() { return trendChart }, set trendChart(v) { trendChart = v }, get dailyChart() { return dailyChart }, set dailyChart(v) { dailyChart = v }, get cacheChart() { return cacheChart }, set cacheChart(v) { cacheChart = v }, get secTimer() { return secTimer }, set secTimer(v) { secTimer = v }, rt, fmtNum, brand, expiryInfo, rowTps, fmtDebug, pct, fmtCredits, fmtTime, parseTrace, ov, channelsCount, stickyList, cooldownList, modelList, accountList, apiKeyList, logRows, failoverInfo, globalRetryNum, SUB_TABS, switchTab, disposeCharts, resizeCharts, CHART_TOOLTIP_STYLE, renderCharts, loadOverview, resetLogQuery, pageLogs, refreshInFlight, abortInFlight, syncAllQuotas, saveInlineSettings, cacheStats, evictSticky, clearAllSticky, clearResponseCache, clearCooldown, exportLogs, clearLogs, onHashChange, ref, computed, watch, onMounted, onUnmounted, nextTick }
 Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true })
 return __returned__
 }
@@ -1875,6 +1878,13 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                       : _createCommentVNode("v-if", true)
                   ]),
                   _createElementVNode("div", { class: "cph-health-right" }, [
+                    _createElementVNode("button", {
+                      type: "button",
+                      class: "btn sm",
+                      style: { height: "28px" },
+                      title: "测算各个客户端的积分与 Token 换算比例",
+                      onClick: () => $setup.switchTab("ratio")
+                    }, "积分/Token 比例测算 →"),
                     _createElementVNode("button", {
                       type: "button",
                       class: "btn sm",
@@ -2780,6 +2790,15 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                     ])
                   ])
                 ], 2112 /* STABLE_FRAGMENT, DEV_ROOT_FRAGMENT */))
+              : ($setup.activeTab === 'ratio')
+                ? (_openBlock(), _createElementBlock("div", { key: "ratio-wrap" }, [
+                    _createVNode($setup.CreditTokenRatioTab, {
+                      overviewData: $setup.data,
+                      onNotify: (m, l) => $setup.emit('notify', m, l),
+                      onOpenChannel: (cid, tab) => $setup.emit('open-channel', cid, tab),
+                      onRefresh: () => $setup.loadOverview(false)
+                    }, null, 8, ['overviewData'])
+                  ]))
               : ($setup.activeTab === 'cache')
                 ? (_openBlock(), _createElementBlock(_Fragment, { key: 2 }, [
                     _createCommentVNode(" ════════════════════ TAB 3: CACHE & STICKY ════════════════════ "),

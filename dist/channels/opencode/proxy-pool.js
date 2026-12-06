@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { assertSafeProxyHost } from '../../core/egress/ssrf-guard.js';
 import { normalizeFlexibleProxyLine } from '../../db/repos/proxy-repo.js';
@@ -8,6 +8,86 @@ import { normalizeFlexibleProxyLine } from '../../db/repos/proxy-repo.js';
 const execFileAsync = promisify(execFile);
 
 let journalCache = { ts: 0, byHost: new Map(), hops: [] };
+let journalRefreshInFlight = null;
+function parseOpenCodeJournalLines(raw, globalByHostPort) {
+    const byHost = new Map();
+    const hops = [];
+    const lines = String(raw || '').split('\n');
+    const reqModelMap = new Map();
+    const parsedLines = [];
+    for (const line of lines) {
+        if (!line || line[0] !== '{')
+            continue;
+        if (!line.includes('"proxy"') && !line.includes('"request_complete"') && !line.includes('"request_routed"'))
+            continue;
+        try {
+            const obj = JSON.parse(line);
+            if (obj.request_id && obj.model) {
+                reqModelMap.set(String(obj.request_id), String(obj.model));
+            }
+            parsedLines.push(obj);
+        }
+        catch {
+            continue;
+        }
+    }
+    for (const obj of parsedLines) {
+        const ev = String(obj.event || '');
+        if (ev !== 'anonymous_attempt_succeeded' && ev !== 'anonymous_attempt_response_failed' && ev !== 'attempt_succeeded' && ev !== 'attempt_rejected') {
+            continue;
+        }
+        const hostPort = normalizeJournalProxyHostPort(obj.proxy);
+        const status = Number(obj.status || 0);
+        const ok = status >= 200 && status < 300;
+        const durationMs = Number(obj.duration_ms || 0);
+        const time = obj.time || null;
+        const model = String(obj.model || (obj.request_id ? reqModelMap.get(String(obj.request_id)) : '') || '');
+        const attempt = Number(obj.attempt || 1);
+        const prev = byHost.get(hostPort) || { okCount: 0, failCount: 0, lastStatus: null, lastLatencyMs: null, lastUsedAt: null, lastModel: '' };
+        if (ok)
+            prev.okCount += 1;
+        else
+            prev.failCount += 1;
+        prev.lastStatus = status || prev.lastStatus;
+        prev.lastLatencyMs = durationMs || prev.lastLatencyMs;
+        prev.lastUsedAt = time || prev.lastUsedAt;
+        prev.lastModel = model || prev.lastModel;
+        byHost.set(hostPort, prev);
+        const matched = hostPort === 'direct' ? null : globalByHostPort.get(hostPort);
+        hops.push({
+            time,
+            model,
+            hostPort,
+            label: hostPort === 'direct' ? '本机直连 (direct)' : (matched?.label || hostPort),
+            proxyDisplay: hostPort === 'direct' ? 'direct' : String(obj.proxy || hostPort).replace(/\/\/[^/@]+@/, '//***@'),
+            status,
+            ok,
+            attempt,
+            durationMs,
+            event: ev,
+        });
+    }
+    return { byHost, hops: hops.slice(-30).reverse() };
+}
+function triggerOpenCodeJournalRefresh(globalByHostPort) {
+    if (journalRefreshInFlight)
+        return journalRefreshInFlight;
+    journalRefreshInFlight = execFileAsync('journalctl', ['-u', 'opencode2api', '-n', '600', '--no-pager', '-o', 'cat'], {
+        encoding: 'utf8',
+        timeout: 2500,
+        maxBuffer: 2 * 1024 * 1024,
+    }).then(({ stdout }) => {
+        const parsed = parseOpenCodeJournalLines(stdout, globalByHostPort);
+        journalCache = { ts: Date.now(), byHost: parsed.byHost, hops: parsed.hops };
+        return parsed;
+    }).catch(() => {
+        journalCache = { ...journalCache, ts: Date.now() };
+        return { byHost: journalCache.byHost, hops: journalCache.hops };
+    }).finally(() => {
+        journalRefreshInFlight = null;
+    });
+    return journalRefreshInFlight;
+}
 
 export function getOpenCodeStateDir() {
     return process.env.OPENCODE2API_STATE_DIR || '/opt/opencode2api/prod';
@@ -119,80 +199,10 @@ export function readOpenCodeJournalTelemetry(globalByHostPort = new Map(), opts 
         return { byHost: new Map(), hops: [] };
     }
     const now = Date.now();
-    if (!opts.forceRefresh && now - journalCache.ts < 5_000) {
-        return { byHost: journalCache.byHost, hops: journalCache.hops };
+    if (opts.forceRefresh || now - journalCache.ts >= 5_000) {
+        void triggerOpenCodeJournalRefresh(globalByHostPort);
     }
-    const byHost = new Map();
-    const hops = [];
-    try {
-        const raw = execFileSync('journalctl', ['-u', 'opencode2api', '-n', '600', '--no-pager', '-o', 'cat'], {
-            encoding: 'utf8',
-            timeout: 1800,
-            maxBuffer: 2 * 1024 * 1024,
-        });
-        const lines = raw.split('\n');
-        const reqModelMap = new Map();
-        const parsedLines = [];
-        for (const line of lines) {
-            if (!line || line[0] !== '{')
-                continue;
-            if (!line.includes('"proxy"') && !line.includes('"request_complete"') && !line.includes('"request_routed"'))
-                continue;
-            try {
-                const obj = JSON.parse(line);
-                if (obj.request_id && obj.model) {
-                    reqModelMap.set(String(obj.request_id), String(obj.model));
-                }
-                parsedLines.push(obj);
-            }
-            catch {
-                continue;
-            }
-        }
-        for (const obj of parsedLines) {
-            const ev = String(obj.event || '');
-            if (ev !== 'anonymous_attempt_succeeded' && ev !== 'anonymous_attempt_response_failed' && ev !== 'attempt_succeeded' && ev !== 'attempt_rejected') {
-                continue;
-            }
-            const hostPort = normalizeJournalProxyHostPort(obj.proxy);
-            const status = Number(obj.status || 0);
-            const ok = status >= 200 && status < 300;
-            const durationMs = Number(obj.duration_ms || 0);
-            const time = obj.time || null;
-            const model = String(obj.model || (obj.request_id ? reqModelMap.get(String(obj.request_id)) : '') || '');
-            const attempt = Number(obj.attempt || 1);
-            const prev = byHost.get(hostPort) || { okCount: 0, failCount: 0, lastStatus: null, lastLatencyMs: null, lastUsedAt: null, lastModel: '' };
-            if (ok)
-                prev.okCount += 1;
-            else
-                prev.failCount += 1;
-            prev.lastStatus = status || prev.lastStatus;
-            prev.lastLatencyMs = durationMs || prev.lastLatencyMs;
-            prev.lastUsedAt = time || prev.lastUsedAt;
-            prev.lastModel = model || prev.lastModel;
-            byHost.set(hostPort, prev);
-
-            const matched = hostPort === 'direct' ? null : globalByHostPort.get(hostPort);
-            hops.push({
-                time,
-                model,
-                hostPort,
-                label: hostPort === 'direct' ? '本机直连 (direct)' : (matched?.label || hostPort),
-                proxyDisplay: hostPort === 'direct' ? 'direct' : String(obj.proxy || hostPort).replace(/\/\/[^/@]+@/, '//***@'),
-                status,
-                ok,
-                attempt,
-                durationMs,
-                event: ev,
-            });
-        }
-    }
-    catch {
-        // journalctl unavailable or no permission — fail open with empty telemetry
-    }
-    const recentHops = hops.slice(-30).reverse();
-    journalCache = { ts: now, byHost, hops: recentHops };
-    return { byHost, hops: recentHops };
+    return { byHost: journalCache.byHost, hops: journalCache.hops };
 }
 
 export function readOpenCodeProxyPoolState(globalProxies = [], opts = {}) {

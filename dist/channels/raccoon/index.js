@@ -5,8 +5,9 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 export const RACCOON_ORIGIN = (process.env.RACCOON_MAIN_SITE_URL || 'https://xiaohuanxiong.com').replace(/\/+$/, '');
 export const RACCOON_AUTH_BASE = (process.env.RACCOON_AUTH_API_BASE || `${RACCOON_ORIGIN}/api/web/auth/v1`).replace(/\/+$/, '');
 export const RACCOON_CHAT_ENDPOINT = (process.env.RACCOON_LLM_BASE_URL || `${RACCOON_ORIGIN}/api/web/llm/v2`).replace(/\/+$/, '');
-export const RACCOON_DESKTOP_UA = '@raccoon/office-desktop/1.1.3';
-export const RACCOON_CLIENT_VERSION = '1.1.3';
+export const RACCOON_CLIENT_VERSION = '1.2.6';
+export const RACCOON_CLIENT_NAME = 'raccoon-work';
+export const RACCOON_DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) RaccoonWork/1.2.6 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36';
 export const RACCOON_PLATFORM = 'desktop-windows';
 export const RACCOON_PHONE_AES_KEY = 'senseraccoon2023';
 export const RACCOON_CAPTCHA_DEFAULT = {
@@ -80,10 +81,11 @@ export function buildRaccoonHeaders(account) {
         Accept: 'application/json, text/event-stream',
         Authorization: `Bearer ${token}`,
         'User-Agent': RACCOON_DESKTOP_UA,
-        'x-device-id': fp.deviceId,
-        'x-client-version': RACCOON_CLIENT_VERSION,
-        'x-platform': RACCOON_PLATFORM,
-        'x-channel': 'official',
+        'X-Client-Name': RACCOON_CLIENT_NAME,
+        'X-Client-Platform': RACCOON_PLATFORM,
+        'X-Client-Version': RACCOON_CLIENT_VERSION,
+        'X-Client-Device-ID': fp.deviceId,
+        'X-Raccoon-Language': 'zh',
     };
 }
 function beijingTodayStr() {
@@ -127,7 +129,7 @@ export function createRaccoonChannel(transport) {
             shortName: '小浣熊',
             region: 'cn',
             badge: 'xiaohuanxiong.com',
-            description: '商汤小浣熊桌面端 1.1.3 防封独立专区：独立 UUID 设备指纹、/points/v1/balance 四钱包读数、双端首登 3000+3000 积分礼包、自动续期与 setting_info 隐形日活签到',
+            description: '商汤小浣熊桌面端 1.2.6 防封独立专区：独立 UUID 设备指纹、/points/v1/balance 四钱包读数、双端首登 3000+3000 积分礼包、自动续期与 setting_info 隐形日活签到',
             defaultEndpoint: RACCOON_CHAT_ENDPOINT,
             defaultMaxConcurrency: 2,
             defaultCheckinCron: '15 9 * * *',
@@ -213,7 +215,7 @@ export function createRaccoonChannel(transport) {
                 method: 'POST',
                 headers,
                 body,
-                disguiseReport: `@raccoon/office-desktop/1.1.3 (deviceId=${headers['x-device-id'].slice(0, 8)}...)`,
+                disguiseReport: `RaccoonWork/1.2.6 Electron/41.0.1`,
             };
         },
         classifyUpstreamError(status, body) {
@@ -248,16 +250,17 @@ export function createRaccoonChannel(transport) {
                 Authorization: `Bearer ${token}`,
                 Accept: 'application/json',
                 'User-Agent': RACCOON_DESKTOP_UA,
-                'x-device-id': fp.deviceId,
-                'x-client-version': RACCOON_CLIENT_VERSION,
-                'x-platform': RACCOON_PLATFORM,
-                'x-channel': 'official',
+                'X-Client-Name': RACCOON_CLIENT_NAME,
+                'X-Client-Platform': RACCOON_PLATFORM,
+                'X-Client-Version': RACCOON_CLIENT_VERSION,
+                'X-Client-Device-ID': fp.deviceId,
+                'X-Raccoon-Language': 'zh',
             };
             const officeHeaders = {
                 ...bearerHeaders,
                 'X-Client-Platform': RACCOON_PLATFORM,
                 'X-Client-Version': RACCOON_CLIENT_VERSION,
-                'X-Device-Id': fp.deviceId,
+                'X-Client-Device-ID': fp.deviceId,
                 'X-Raccoon-Language': 'zh',
             };
             const fetchBalance = async () => {
@@ -382,7 +385,6 @@ export function createRaccoonChannel(transport) {
                         headers: {
                             ...bearerHeaders,
                             'x-platform': 'app-android',
-                            'x-client-version': '1.0.3',
                             'X-Client-Platform': 'app-android',
                             'X-Client-Version': 'v1.0.3',
                         },
@@ -491,13 +493,10 @@ export function createRaccoonChannel(transport) {
                 Authorization: `Bearer ${token}`,
                 Accept: 'application/json',
                 'User-Agent': RACCOON_DESKTOP_UA,
-                'x-device-id': fp.deviceId,
-                'x-client-version': RACCOON_CLIENT_VERSION,
-                'x-platform': RACCOON_PLATFORM,
-                'x-channel': 'official',
+                'X-Client-Name': RACCOON_CLIENT_NAME,
                 'X-Client-Platform': RACCOON_PLATFORM,
                 'X-Client-Version': RACCOON_CLIENT_VERSION,
-                'X-Device-Id': fp.deviceId,
+                'X-Client-Device-ID': fp.deviceId,
                 'X-Raccoon-Language': 'zh',
             };
             try {
@@ -570,10 +569,11 @@ export function createRaccoonChannel(transport) {
                     'Content-Type': 'application/json',
                     Accept: 'application/json',
                     'User-Agent': RACCOON_DESKTOP_UA,
-                    'x-device-id': fp.deviceId,
-                    'x-client-version': RACCOON_CLIENT_VERSION,
-                    'x-platform': RACCOON_PLATFORM,
-                    'x-channel': 'official',
+                    'X-Client-Name': RACCOON_CLIENT_NAME,
+                    'X-Client-Platform': RACCOON_PLATFORM,
+                    'X-Client-Version': RACCOON_CLIENT_VERSION,
+                    'X-Client-Device-ID': fp.deviceId,
+                    'X-Raccoon-Language': 'zh',
                 },
                 body: { refresh_token: refreshToken },
                 timeoutMs: 30_000,
@@ -605,10 +605,11 @@ export function createRaccoonChannel(transport) {
             const headers = {
                 Accept: 'application/json',
                 'User-Agent': RACCOON_DESKTOP_UA,
-                'x-device-id': fp.deviceId,
-                'x-client-version': RACCOON_CLIENT_VERSION,
-                'x-platform': RACCOON_PLATFORM,
-                'x-channel': 'official',
+                'X-Client-Name': RACCOON_CLIENT_NAME,
+                'X-Client-Platform': RACCOON_PLATFORM,
+                'X-Client-Version': RACCOON_CLIENT_VERSION,
+                'X-Client-Device-ID': fp.deviceId,
+                'X-Raccoon-Language': 'zh',
             };
             if (token)
                 headers.Authorization = `Bearer ${token}`;

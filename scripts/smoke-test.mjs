@@ -39,7 +39,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 15);
+        assert.equal(hJson.channels, 16);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -57,7 +57,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 15);
+        assert.equal(ovJson.channels.length, 16);
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
@@ -292,8 +292,8 @@ test('Qoder CN & Intl pods: isolation, 1:1 Responses disguise, OAuth/PAT refresh
         );
         assert.equal(cnReq.url, 'https://gateway.qoder.com.cn/qsvr/api/v1/responses?AgentId=agent_common');
         assert.equal(cnReq.upstreamProtocol, 'openai-responses');
-        assert.equal(cnReq.headers['Cosy-ClientType'], '13');
-        assert.equal(cnReq.headers['Cosy-Version'], '1.1.98');
+        assert.equal(cnReq.headers['Cosy-ClientType'], '5');
+        assert.equal(cnReq.headers['Cosy-Version'], '1.1.69');
         assert.equal(cnReq.headers['X-Qoder-Region'], undefined);
         assert.equal(cnReq.body.model, 'ultimate');
         assert.equal(cnReq.body.stream, true);
@@ -3508,5 +3508,1124 @@ test('OpenCode Proxy-Pool Rotation Studio: secret-safe config mutations, SSRF gu
         }
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+
+test('Credit-to-Token Ratio Calculator: interval alignment, reward offset, 1:1 rule, API & UI render', async () => {
+    const webDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web');
+    const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
+    const proJs = fs.readFileSync(path.join(webDir, 'assets/cph-pro-views.js'), 'utf8');
+    const htmlVer = html.match(/index-BFEKiyvp\.js\?v=([a-z0-9]+)/i)?.[1];
+    const ratioVer = proJs.match(/cph-ratio-calc\.js\?v=([a-z0-9]+)/i)?.[1];
+    assert.ok(htmlVer && ratioVer, 'cph-ratio-calc.js cache-buster must exist');
+    assert.equal(htmlVer, ratioVer, 'index.html and cph-ratio-calc.js cache-busters must match');
+    assert.ok(proJs.includes("'ratio'"), 'GlobalOverviewView must include ratio tab');
+
+    // Hydrated UI render smoke
+    const prevRt = globalThis.__CPH_RUNTIME__;
+    try {
+        const stubVnode = (...args) => ({ __vnode: args });
+        const ref = (v) => ({ value: v });
+        const computed = (fn) => ({ get value() { return fn(); } });
+        globalThis.__CPH_RUNTIME__ = {
+            vue: { defineComponent: (o) => o, ref, computed, watch: () => {}, onMounted: () => {}, createVNode: stubVnode, normalizeClass: (c) => c },
+            apiFetch: async () => ({ channels: [] }),
+            Icon: { __name: 'Icon' },
+            getChannelBrand: () => ({ icon: 'WB', color: '#2563EB', bg: '#EFF6FF', border: '#BFDBFE' }),
+        };
+        const mod = await import(`../dist/web/assets/cph-ratio-calc.js?t=${Date.now()}`);
+        const comp = mod.create_CreditTokenRatioTab();
+        const render = comp.setup({
+            overviewData: {
+                channels: [{ channelId: 'workbuddy-cn', name: 'WorkBuddy 国内版', remainCredits: 4000, accountCount: 1, enabledAccountCount: 1 }],
+                creditTokenRatios: {
+                    perChannel: {
+                        'workbuddy-cn': {
+                            channelId: 'workbuddy-cn', ratioStatus: 'verified', billingUnit: '积分',
+                            tokensPerCredit: 500000, weightedTokensPerCredit: 70000, creditsPer1MTokens: 2,
+                            cacheWeight: 0.1, outputWeight: 4, sampleCount: 1, matchedTokens: 1000000,
+                            matchedActualCredits: 2, matchedRequests: 5, models: [], samples: [],
+                        },
+                    },
+                },
+            },
+        }, { emit: () => {} });
+        assert.ok(render(), 'CreditTokenRatioTab must render VNode cleanly');
+    } finally {
+        globalThis.__CPH_RUNTIME__ = prevRt;
+    }
+
+    // Backend ratio calculation & HTTP endpoints
+    const { createDatabase } = await import('../dist/db/index.js');
+    const { StatsRepo } = await import('../dist/db/repos/stats-repo.js');
+    const { AccountRepo } = await import('../dist/db/repos/account-repo.js');
+    const tmpDbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-ratio-'));
+    const dbFile = path.join(tmpDbDir, 'ratio.db');
+    try {
+        const db = createDatabase(dbFile);
+        const accRepo = new AccountRepo(db);
+        const statsRepo = new StatsRepo(db);
+        const t0 = Date.now() - 3600_000;
+        const t1 = t0 + 1800_000;
+        const wbAcc = accRepo.create('workbuddy-cn', { name: 'wb-test', credentials: { token: 'x' }, remainCredits: 880 });
+        const acAcc = accRepo.create('autoclaw-cn', { name: 'ac-test', credentials: { token: 'y' }, remainCredits: 5200 });
+        db.prepare('INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)').run('workbuddy-cn', wbAcc.id, 1000, 10, t0);
+        db.prepare('INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)').run('workbuddy-cn', wbAcc.id, 980, 130, t1);
+        db.prepare('INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)').run('autoclaw-cn', acAcc.id, 10000, null, t0);
+        db.prepare('INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)').run('autoclaw-cn', acAcc.id, 5200, null, t1);
+        db.prepare("INSERT INTO channel_activity_logs (channel_id, account_id, account_name, activity_id, activity_name, success, reward_summary, message, created_at) VALUES (?, ?, ?, 'checkin', '每日签到', 1, '+200 积分', 'ok', ?)").run('autoclaw-cn', acAcc.id, 'ac-test', t1);
+        statsRepo.recordRequest({ channelId: 'workbuddy-cn', accountId: wbAcc.id, proxyId: null, model: 'deepseek-v4.1-flash', statusCode: 200, inputTokens: 60000000, outputTokens: 120000, cachedTokens: 59000000, latencyMs: 500, createdAt: t0 + 600_000 });
+        statsRepo.recordRequest({ channelId: 'autoclaw-cn', accountId: acAcc.id, proxyId: null, model: 'glm-5.3', statusCode: 200, inputTokens: 21500000, outputTokens: 200000, cachedTokens: 21000000, latencyMs: 500, createdAt: t0 + 600_000 });
+        db.close();
+
+        const app = await buildApp({ dbPath: dbFile, disableScheduler: true });
+        try {
+            const ov = await app.inject({ method: 'GET', url: '/api/global/overview' });
+            assert.equal(ov.statusCode, 200);
+            assert.ok(ov.json().creditTokenRatios?.perChannel?.['workbuddy-cn'], 'overview must embed creditTokenRatios');
+            const r = await app.inject({ method: 'GET', url: '/api/global/credit-token-ratios' });
+            assert.equal(r.statusCode, 200);
+            const body = r.json();
+            const wb = body.channels.find((c) => c.channelId === 'workbuddy-cn');
+            const ac = body.channels.find((c) => c.channelId === 'autoclaw-cn');
+            const zc = body.channels.find((c) => c.channelId === 'zcode-cn');
+            const oc = body.channels.find((c) => c.channelId === 'opencode');
+            assert.equal(wb.matchedActualCredits, 120);
+            assert.equal(wb.tokensPerCredit, 501000);
+            assert.equal(ac.matchedActualCredits, 5000);
+            assert.equal(ac.tokensPerCredit, 4340);
+            assert.equal(zc.tokensPerCredit, 1);
+            assert.equal(oc.isFree, true);
+        } finally {
+            await app.close();
+        }
+    } finally {
+        fs.rmSync(tmpDbDir, { recursive: true, force: true });
+    }
+});
+
+
+test('Global Router normalized model matching: Raccoon -p models, stale targets, exact hy4flash parity & UI norm', async () => {
+    const { normalizeModelKey, ModelRepo } = await import('../dist/db/repos/model-repo.js');
+    const { createDatabase } = await import('../dist/db/index.js');
+
+    assert.equal(normalizeModelKey('sn-deepseek-v4-1-flash-1017-p'), 'deepseek-v4.1-flash');
+    assert.equal(normalizeModelKey('sn-deepseek-v4-1-flash-1017'), 'deepseek-v4.1-flash');
+    assert.equal(normalizeModelKey('sn-glm-5-3-p'), 'glm-5.3');
+    assert.equal(normalizeModelKey('sn-kimi-k3-1-pro-p'), 'kimi-k3.1-pro');
+    assert.equal(normalizeModelKey('deepseek-v4.1-flash-solo'), 'deepseek-v4.1-flash');
+    assert.equal(normalizeModelKey('deepseek-v4.1-flash-free'), 'deepseek-v4.1-flash');
+
+    const mainJs = fs.readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web/assets/index-BFEKiyvp.js'), 'utf8');
+    assert.ok(mainJs.includes('-(p|sg|1017|solo|free)$'), 'GlobalRouterView _norm must strip -p/-1017-p/-solo/-free suffixes');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-grm-'));
+    const dbFile = path.join(tmpDir, 'grm.db');
+    try {
+        const db = createDatabase(dbFile);
+        const mr = new ModelRepo(db);
+        // Seed workbuddy-cn and raccoon catalog with live -p IDs
+        mr.upsert('workbuddy-cn', { modelId: 'hy4flash', upstreamId: 'hy4flash', displayName: 'hy4flash', aliases: [], enabled: true, capabilities: { chat: true } });
+        mr.upsert('workbuddy-cn', { modelId: 'hy4flash-free', upstreamId: 'hy4flash-free', displayName: 'hy4flash-free', aliases: [], enabled: true, capabilities: { chat: true } });
+        mr.upsert('workbuddy-cn', { modelId: 'deepseek-v4.1-flash', upstreamId: 'deepseek-v4.1-flash', displayName: 'DeepSeek-V4.1-Flash', aliases: [], enabled: true, capabilities: { chat: true } });
+        db.prepare("DELETE FROM channel_models WHERE channel_id = 'raccoon'").run();
+        mr.upsert('raccoon', {
+            modelId: 'sn-deepseek-v4-1-flash-1017-p',
+            upstreamId: 'sn-deepseek-v4-1-flash-1017-p',
+            displayName: 'DeepSeek-V4.1-Flash-1017',
+            aliases: [],
+            enabled: true,
+            capabilities: { chat: true },
+        });
+        assert.equal(mr.findAnyByModelOrAlias('workbuddy-cn', 'hy4flash')?.modelId, 'hy4flash');
+        assert.equal(mr.findAnyByModelOrAlias('workbuddy-cn', 'hy4flash-free')?.modelId, 'hy4flash-free');
+        assert.equal(mr.findNormalizedMatch('raccoon', 'sn-deepseek-v4-1-flash-1017')?.upstreamId, 'sn-deepseek-v4-1-flash-1017-p');
+        assert.equal(mr.findNormalizedMatch('raccoon', 'deepseek-v4.1-flash')?.upstreamId, 'sn-deepseek-v4-1-flash-1017-p');
+        db.close();
+
+        const app = await buildApp({ dbPath: dbFile, disableScheduler: true });
+        try {
+            const listRes = await app.inject({ method: 'GET', url: '/api/global-router/routes' });
+            const existing = (listRes.json().routes || []).find((r) => r.unifiedModel === 'deepseek-v4.1-flash');
+            const res = await app.inject({
+                method: 'POST',
+                url: '/api/global-router/routes',
+                payload: {
+                    ...(existing?.id ? { id: existing.id } : {}),
+                    unifiedModel: 'deepseek-v4.1-flash',
+                    displayName: 'DeepSeek V4.1 Flash',
+                    targets: [
+                        { channelId: 'workbuddy-cn', upstreamModel: 'deepseek-v4.1-flash', priority: 1, weight: 1, enabled: true },
+                        { channelId: 'raccoon', upstreamModel: 'sn-deepseek-v4-1-flash-1017', priority: 2, weight: 1, enabled: true },
+                    ],
+                },
+            });
+            assert.equal(res.statusCode, 200, res.body);
+            const saved = res.json().route;
+            const racTarget = saved.targets.find((t) => t.channelId === 'raccoon');
+            assert.equal(racTarget.upstreamModel, 'sn-deepseek-v4-1-flash-1017-p');
+
+            const res2 = await app.inject({
+                method: 'POST',
+                url: '/api/global-router/routes',
+                payload: {
+                    id: saved.id,
+                    unifiedModel: 'deepseek-v4.1-flash',
+                    displayName: 'DeepSeek V4.1 Flash',
+                    targets: [
+                        { channelId: 'workbuddy-cn', upstreamModel: 'deepseek-v4.1-flash', priority: 1, weight: 1, enabled: true },
+                        { channelId: 'raccoon', upstreamModel: 'sn-deepseek-v4-1-flash-1017-p', priority: 2, weight: 1, enabled: true },
+                    ],
+                },
+            });
+            assert.equal(res2.statusCode, 200, res2.body);
+        } finally {
+            await app.close();
+        }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('Expiring-then-channel strategy: drains short-term daily credits across clients first, respects phase-aware sticky, then returns to client priority', async () => {
+    const { getShortTermExpiringInfo, SHORT_EXPIRY_WINDOW_MS } = await import('../dist/core/router/account-selector.js');
+    const { GlobalSmartRouter } = await import('../dist/core/router/global-smart-router.js');
+    const { createDatabase } = await import('../dist/db/index.js');
+    const { AccountRepo } = await import('../dist/db/repos/account-repo.js');
+    const { ConfigRepo } = await import('../dist/db/repos/config-repo.js');
+    const { RouterRepo } = await import('../dist/db/repos/router-repo.js');
+    const { ModelRepo } = await import('../dist/db/repos/model-repo.js');
+    const { GlobalSettingsRepo } = await import('../dist/db/repos/api-key-repo.js');
+    const { CooldownRepo } = await import('../dist/db/repos/cooldown-repo.js');
+    const { AccountLimiter } = await import('../dist/core/router/account-limiter.js');
+
+    const now = Date.now();
+    const racInfo = getShortTermExpiringInfo({
+        channelId: 'raccoon',
+        remainCredits: 1000,
+        quotaDetail: {
+            packages: [
+                { name: 'daily_points', remain: 120, expiresAt: now + 2 * 3600_000 },
+                { name: 'monthly', remain: 880, expiresAt: now + 20 * 86400_000 },
+            ],
+        },
+    }, now);
+    assert.equal(racInfo.hasExpiring, true);
+    assert.equal(racInfo.remain, 120);
+    assert.ok(racInfo.expiresAt && Math.abs(racInfo.expiresAt - (now + 2 * 3600_000)) < 5000);
+
+    const wbIntlInfo = getShortTermExpiringInfo({
+        channelId: 'workbuddy-intl',
+        remainCredits: 5300,
+        quotaDetail: {
+            packages: [
+                { name: 'daily_checkin', remain: 300, expiresAt: now + 18 * 3600_000 },
+                { name: 'Free Plan Subscription', remain: 5000, expiresAt: Date.parse('2034-01-01T00:00:00Z') },
+            ],
+        },
+    }, now);
+    assert.equal(wbIntlInfo.hasExpiring, true);
+    assert.equal(wbIntlInfo.remain, 300);
+
+    const longOnly = getShortTermExpiringInfo({
+        channelId: 'codearts',
+        remainCredits: 4000,
+        quotaDetail: {
+            packages: [{ name: '基础体验包', remain: 4000, expiresAt: now + 14 * 86400_000 }],
+        },
+    }, now);
+    assert.equal(longOnly.hasExpiring, false);
+    assert.equal(longOnly.remain, 0);
+
+    const acNoTs = getShortTermExpiringInfo({
+        channelId: 'autoclaw-cn',
+        remainCredits: 900,
+        quotaDetail: { expiringRemain: 250 },
+    }, now);
+    assert.equal(acNoTs.hasExpiring, true);
+    assert.equal(acNoTs.remain, 250);
+    assert.ok(acNoTs.expiresAt && acNoTs.expiresAt <= now + SHORT_EXPIRY_WINDOW_MS + 1000);
+
+    const exhaustedDaily = getShortTermExpiringInfo({
+        channelId: 'raccoon',
+        remainCredits: 880,
+        quotaDetail: {
+            packages: [{ name: 'daily_points', remain: 0, expiresAt: now + 2 * 3600_000 }],
+        },
+    }, now);
+    assert.equal(exhaustedDaily.hasExpiring, false);
+    assert.equal(exhaustedDaily.remain, 0);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-etc-'));
+    const dbFile = path.join(tmpDir, 'etc.db');
+    try {
+        const db = createDatabase(dbFile);
+        const accountRepo = new AccountRepo(db);
+        const configRepo = new ConfigRepo(db);
+        const routerRepo = new RouterRepo(db);
+        const modelRepo = new ModelRepo(db);
+        const globalSettingsRepo = new GlobalSettingsRepo(db);
+        const cooldownRepo = new CooldownRepo(db);
+        const accountLimiter = new AccountLimiter(db);
+
+        for (const cid of ['workbuddy-cn', 'raccoon', 'autoclaw-cn']) {
+            modelRepo.upsert(cid, {
+                modelId: 'expiring-test-model',
+                upstreamId: 'expiring-test-model',
+                displayName: 'Expiring Test Model',
+                aliases: [],
+                enabled: true,
+                capabilities: { chat: true },
+            });
+        }
+
+        const wbAcc = accountRepo.create('workbuddy-cn', {
+            name: 'wb-perm',
+            enabled: true,
+            remainCredits: 5000,
+            credentials: { accessToken: 'tok-wb' },
+            quotaDetail: { packages: [{ name: 'Free Plan Subscription', remain: 5000, expiresAt: now + 365 * 86400_000 }] },
+        });
+        const racAcc = accountRepo.create('raccoon', {
+            name: 'rac-daily',
+            enabled: true,
+            remainCredits: 1000,
+            credentials: { accessToken: 'tok-rac' },
+            quotaDetail: {
+                packages: [
+                    { name: 'daily_points', remain: 120, expiresAt: now + 2 * 3600_000 },
+                    { name: 'monthly', remain: 880, expiresAt: now + 20 * 86400_000 },
+                ],
+            },
+        });
+        const acAcc = accountRepo.create('autoclaw-cn', {
+            name: 'ac-expiring',
+            enabled: true,
+            remainCredits: 900,
+            credentials: { accessToken: 'tok-ac' },
+            quotaDetail: { expiringRemain: 200 },
+        });
+
+        const createdRoute = routerRepo.upsert({
+            unifiedModel: 'expiring-test-model',
+            displayName: 'Expiring Test Model',
+            strategy: 'expiring-then-channel',
+            stickyTtlSec: 1800,
+            enabled: true,
+            targets: [
+                { channelId: 'workbuddy-cn', upstreamModel: 'expiring-test-model', priority: 1, weight: 1, enabled: true },
+                { channelId: 'raccoon', upstreamModel: 'expiring-test-model', priority: 2, weight: 1, enabled: true },
+                { channelId: 'autoclaw-cn', upstreamModel: 'expiring-test-model', priority: 3, weight: 1, enabled: true },
+            ],
+        });
+
+        const router = new GlobalSmartRouter({
+            findRoute: (model) => routerRepo.findByModelOrAlias(model),
+            listChannelAccounts: (cid) => accountRepo.listByChannel(cid),
+            getChannelConfig: (cid) => configRepo.getOrCreate(cid),
+            resolveCanonicalModel: (cid, model) => modelRepo.findAnyByModelOrAlias(cid, model)?.upstreamId || modelRepo.findNormalizedMatch?.(cid, model)?.upstreamId || model,
+            isModelEnabled: (cid, model) => {
+                const m = modelRepo.findAnyByModelOrAlias(cid, model) || modelRepo.findNormalizedMatch?.(cid, model, { includeDisabled: true });
+                return m ? m.enabled !== false : true;
+            },
+            onCooldownAccount: (cid, accountId, cooldownUntil) => {
+                accountRepo.update(cid, accountId, { cooldownUntil });
+            },
+            getGlobalSettings: () => globalSettingsRepo.get(),
+            cooldownRepo,
+            accountLimiter,
+        });
+
+        // Phase 1a: Picks earliest expiring (#2 raccoon, 2h) over #1 workbuddy-cn (no short-term expiring) and #3 autoclaw-cn (~72h)
+        const l1 = await router.acquireRouteLease('expiring-test-model', { sessionKey: 'sess-exp-1' });
+        assert.equal(l1.channelId, 'raccoon');
+        assert.equal(l1.account.id, racAcc.id);
+        router.releaseLease(l1, {});
+
+        // Exhaust #2 raccoon daily credits while preserving 880 monthly credits
+        accountRepo.update('raccoon', racAcc.id, {
+            remainCredits: 880,
+            quotaDetail: {
+                packages: [
+                    { name: 'daily_points', remain: 0, expiresAt: now + 2 * 3600_000 },
+                    { name: 'monthly', remain: 880, expiresAt: now + 20 * 86400_000 },
+                ],
+            },
+        });
+
+        // Phase 1b: Phase-aware sticky refuses #2 raccoon (daily=0) and moves to #3 autoclaw-cn (expiringRemain=200)
+        const l2 = await router.acquireRouteLease('expiring-test-model', { sessionKey: 'sess-exp-1' });
+        assert.equal(l2.channelId, 'autoclaw-cn');
+        assert.equal(l2.account.id, acAcc.id);
+        router.releaseLease(l2, {});
+
+        // Sticky stays on #3 autoclaw-cn while it still has short-term expiring credits
+        const l3 = await router.acquireRouteLease('expiring-test-model', { sessionKey: 'sess-exp-1' });
+        assert.equal(l3.channelId, 'autoclaw-cn');
+        assert.equal(l3.account.id, acAcc.id);
+        assert.equal(l3.stickyHit, true);
+        router.releaseLease(l3, {});
+
+        // Exhaust #3 autoclaw-cn expiring credits too (all channels now at 0 short-term expiring)
+        accountRepo.update('autoclaw-cn', acAcc.id, {
+            remainCredits: 700,
+            quotaDetail: { expiringRemain: 0 },
+        });
+
+        // Phase 2: All short-term credits gone -> breaks sticky on #3 autoclaw-cn and returns to #1 workbuddy-cn by client priority
+        const l4 = await router.acquireRouteLease('expiring-test-model', { sessionKey: 'sess-exp-1' });
+        assert.equal(l4.channelId, 'workbuddy-cn');
+        assert.equal(l4.account.id, wbAcc.id);
+        router.releaseLease(l4, {});
+
+        // Restore racAcc daily credits so GET /api/global-router/routes pool stats verify shortExpiringCredits/Accounts
+        accountRepo.update('raccoon', racAcc.id, {
+            remainCredits: 1000,
+            quotaDetail: {
+                packages: [
+                    { name: 'daily_points', remain: 120, expiresAt: now + 2 * 3600_000 },
+                ],
+            },
+        });
+        db.close();
+
+        const app = await buildApp({ dbPath: dbFile, disableScheduler: true });
+        try {
+            const setRes = await app.inject({
+                method: 'PATCH',
+                url: '/api/settings',
+                payload: { defaultStrategy: 'expiring-then-channel' },
+            });
+            assert.equal(setRes.statusCode, 200, setRes.body);
+            assert.equal(setRes.json().settings.defaultStrategy, 'expiring-then-channel');
+
+            const routeRes = await app.inject({
+                method: 'POST',
+                url: '/api/global-router/routes',
+                payload: {
+                    id: createdRoute.id,
+                    unifiedModel: 'expiring-test-model',
+                    displayName: 'Expiring Test Model',
+                    strategy: 'expiring-then-channel',
+                    targets: createdRoute.targets,
+                },
+            });
+            assert.equal(routeRes.statusCode, 200, routeRes.body);
+            assert.equal(routeRes.json().route.strategy, 'expiring-then-channel');
+
+            const listRes = await app.inject({ method: 'GET', url: '/api/global-router/routes' });
+            assert.equal(listRes.statusCode, 200, listRes.body);
+            const pools = listRes.json().channelPools || [];
+            const racPool = pools.find((p) => p.channelId === 'raccoon');
+            const wbPool = pools.find((p) => p.channelId === 'workbuddy-cn');
+            assert.equal(racPool?.shortExpiringCredits, 120);
+            assert.equal(racPool?.shortExpiringAccounts, 1);
+            assert.equal(wbPool?.shortExpiringCredits, 0);
+            assert.equal(wbPool?.shortExpiringAccounts, 0);
+        } finally {
+            await app.close();
+        }
+
+        const mainJs = fs.readFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web/assets/index-BFEKiyvp.js'), 'utf8');
+        assert.ok(mainJs.includes('expiring-then-channel'), 'frontend bundle must expose expiring-then-channel strategy');
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('Global Router Audit Fixes: 86_400_000 shortExpiryDays, PUT/alias-conflict/disable semantics, sticky eviction, SWRR, heterogeneous 4xx failover & SPA reorder bindings', async () => {
+    const http = await import('node:http');
+    const os = await import('node:os');
+    const pathMod = await import('node:path');
+    const { buildApp } = await import('../dist/app.js');
+    const { createDatabase } = await import('../dist/db/index.js');
+    const { AccountRepo } = await import('../dist/db/repos/account-repo.js');
+    const { ConfigRepo } = await import('../dist/db/repos/config-repo.js');
+    const { RouterRepo } = await import('../dist/db/repos/router-repo.js');
+    const { ModelRepo } = await import('../dist/db/repos/model-repo.js');
+    const { GlobalSettingsRepo } = await import('../dist/db/repos/api-key-repo.js');
+    const { CooldownRepo } = await import('../dist/db/repos/cooldown-repo.js');
+    const { GlobalSmartRouter } = await import('../dist/core/router/global-smart-router.js');
+
+    // 1. Unit check: 86_400_000 days calculation (5 days must count under 15d default, excluded under 2d) + SWRR interleaving + prefix-safe sticky eviction
+    const tmpDir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'cph-gr-audit-'));
+    const dbFile = pathMod.join(tmpDir, 'audit.db');
+    try {
+        const now = Date.now();
+        const db = createDatabase(dbFile);
+        const accountRepo = new AccountRepo(db);
+        const configRepo = new ConfigRepo(db);
+        const routerRepo = new RouterRepo(db);
+        const modelRepo = new ModelRepo(db);
+        const globalSettingsRepo = new GlobalSettingsRepo(db);
+        const cooldownRepo = new CooldownRepo(db);
+
+        modelRepo.upsert('workbuddy-cn', { modelId: 'days-model', upstreamId: 'days-model', displayName: 'days', aliases: [], enabled: true, capabilities: { chat: true } });
+        modelRepo.upsert('codearts', { modelId: 'days-model', upstreamId: 'days-model', displayName: 'days', aliases: [], enabled: true, capabilities: { chat: true } });
+
+        const wbAcc = accountRepo.create('workbuddy-cn', {
+            name: 'wb-30d', enabled: true, remainCredits: 500,
+            credentials: { accessToken: 't1' },
+            quotaDetail: { packages: [{ name: 'monthly', remain: 500, expiresAt: now + 30 * 86_400_000 }] },
+        });
+        const caAcc = accountRepo.create('codearts', {
+            name: 'ca-5d', enabled: true, remainCredits: 300,
+            credentials: { accessToken: 't2' },
+            quotaDetail: { packages: [{ name: 'five_day_pack', remain: 300, expiresAt: now + 5 * 86_400_000 }] },
+        });
+        routerRepo.upsert({
+            unifiedModel: 'days-model', displayName: 'days-model', strategy: 'expiring-then-channel', stickyTtlSec: 0, enabled: true,
+            targets: [
+                { channelId: 'workbuddy-cn', upstreamModel: 'days-model', priority: 1, weight: 1, enabled: true },
+                { channelId: 'codearts', upstreamModel: 'days-model', priority: 2, weight: 1, enabled: true },
+            ],
+        });
+        const gsr = new GlobalSmartRouter({
+            findRoute: (m) => routerRepo.findByModelOrAlias(m),
+            findAnyRoute: (m) => routerRepo.findAnyByModelOrAlias(m),
+            listChannelAccounts: (cid) => accountRepo.listByChannel(cid),
+            getChannelConfig: (cid) => configRepo.getOrCreate(cid),
+            getGlobalSettings: () => globalSettingsRepo.get(),
+            cooldownRepo,
+        });
+        // 15 days default -> 5-day codearts pack is within 15d window -> picked ahead of workbuddy-cn P1!
+        globalSettingsRepo.update({ shortExpiryDays: 15 });
+        const l15d = await gsr.acquireRouteLease('days-model', {});
+        assert.equal(l15d.channelId, 'codearts', '5-day package must be detected inside 15-day window (86_400_000 ms/day)');
+        gsr.releaseLease(l15d, {});
+
+        // 2 days window -> 5-day pack is outside 2d window -> falls back to P1 workbuddy-cn!
+        globalSettingsRepo.update({ shortExpiryDays: 2 });
+        const l2d = await gsr.acquireRouteLease('days-model', {});
+        assert.equal(l2d.channelId, 'workbuddy-cn', '5-day package must NOT match 2-day window');
+        gsr.releaseLease(l2d, {});
+        globalSettingsRepo.update({ shortExpiryDays: 15 });
+
+        // Smooth Weighted RR (weights 3:1 -> picks [A, A, B, A] or interleaved without clumping 3 A's blindly on fresh cycle? SWRR 3:1 produces A,A,B,A)
+        routerRepo.upsert({
+            unifiedModel: 'swrr-model', displayName: 'swrr-model', strategy: 'weighted-rr', stickyTtlSec: 0, enabled: true,
+            targets: [
+                { channelId: 'workbuddy-cn', upstreamModel: 'days-model', priority: 1, weight: 3, enabled: true },
+                { channelId: 'codearts', upstreamModel: 'days-model', priority: 2, weight: 1, enabled: true },
+            ],
+        });
+        gsr.rrCounter = 0;
+        const seq = [];
+        for (let i = 0; i < 4; i++) {
+            const lease = await gsr.acquireRouteLease('swrr-model', {});
+            seq.push(lease.channelId);
+            gsr.releaseLease(lease, {});
+        }
+        assert.deepEqual(seq.filter((c) => c === 'workbuddy-cn').length, 3);
+        assert.deepEqual(seq.filter((c) => c === 'codearts').length, 1);
+        assert.ok(seq.indexOf('codearts') < 3, `SWRR 3:1 must interleave codearts before the 4th request, got ${JSON.stringify(seq)}`);
+
+        // Delimiter-safe sticky eviction: glm-5.3 must NOT evict glm-5.3-flash
+        gsr.stickyMap.set('global:glm-5.3::s1', { channelId: 'autoclaw-cn', accountId: 'a1', upstreamModel: 'glm-5.3', expiresAt: Date.now() + 60_000 });
+        gsr.stickyMap.set('global:glm-5.3:key=k1::s2', { channelId: 'autoclaw-cn', accountId: 'a1', upstreamModel: 'glm-5.3', expiresAt: Date.now() + 60_000 });
+        gsr.stickyMap.set('global:glm-5.3-flash::s3', { channelId: 'zcode-cn', accountId: 'a2', upstreamModel: 'glm-5.3-flash', expiresAt: Date.now() + 60_000 });
+        const removedCount = gsr.clearStickyForRoute({ unifiedModel: 'glm-5.3', aliases: [] });
+        assert.equal(removedCount, 2);
+        assert.equal(gsr.stickyMap.has('global:glm-5.3-flash::s3'), true, 'glm-5.3 sticky clear must not touch glm-5.3-flash');
+        db.close();
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 2. Full app API + Gateway E2E check: PUT /routes/:id, alias conflicts, disable route with disabled channel model, disabled route blocks fallback, heterogeneous 4xx failover & sticky eviction
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = 'true';
+    const mockTransport = {
+        agentFactory: { evictAll() {}, evictAccount() {} },
+        async requestStream(account, opts) {
+            if (account.channelId === 'custom-api' && account.name === 'ep-a') {
+                return {
+                    status: 400,
+                    headers: { 'content-type': 'application/json' },
+                    rawErrorText: JSON.stringify({ error: { message: 'maximum context length exceeded (202k limit)' } }),
+                    stream: (async function* () {})(),
+                };
+            }
+            if (account.channelId === 'workbuddy-cn') {
+                return {
+                    status: 200,
+                    headers: { 'content-type': 'text/event-stream' },
+                    stream: (async function* () {
+                        yield 'data: {"id":"wb-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"cross-channel-ok"},"finish_reason":null}]}\n\n';
+                        yield 'data: {"id":"wb-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":4}}\n\n';
+                        yield 'data: [DONE]\n\n';
+                    })(),
+                };
+            }
+            return {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+                stream: (async function* () {
+                    yield 'data: {"id":"b-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ep-b-ok"},"finish_reason":null}]}\n\n';
+                    yield 'data: {"id":"b-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}\n\n';
+                    yield 'data: [DONE]\n\n';
+                })(),
+            };
+        },
+        async requestJson(account, opts) {
+            if (account.channelId === 'custom-api' && account.name === 'ep-a') {
+                const raw = JSON.stringify({ error: { message: 'maximum context length exceeded (202k limit)' } });
+                return { status: 400, headers: { 'content-type': 'application/json' }, data: JSON.parse(raw), rawText: raw };
+            }
+            const ok = { id: 'b', object: 'chat.completion', model: 'het-model', choices: [{ index: 0, message: { role: 'assistant', content: 'ep-b-ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 3 } };
+            return { status: 200, headers: {}, data: ok, rawText: JSON.stringify(ok) };
+        },
+    };
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
+    try {
+        const accA = (await app.inject({
+            method: 'POST', url: '/api/channels/custom-api/accounts',
+            payload: { name: 'ep-a', enabled: true, priority: 1, credentials: { baseUrl: 'https://ep-a.example.com/v1', apiKey: 'kA', upstreamProtocol: 'openai-chat', supportedModels: 'het-model' } },
+        })).json().account;
+        const accB = (await app.inject({
+            method: 'POST', url: '/api/channels/custom-api/accounts',
+            payload: { name: 'ep-b', enabled: true, priority: 2, credentials: { baseUrl: 'https://ep-b.example.com/v1', apiKey: 'kB', upstreamProtocol: 'openai-chat', supportedModels: 'het-model' } },
+        })).json().account;
+
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/models', payload: { modelId: 'wb-disabled-m', upstreamId: 'wb-disabled-m', displayName: 'wb-disabled-m', enabled: true } });
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/models', payload: { modelId: 'het-model', upstreamId: 'het-model', displayName: 'het-model', enabled: true } });
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/accounts', payload: { name: 'wb-acc', enabled: true, remainCredits: 500, credentials: { accessToken: 'tok-wb' } } });
+
+        const r1 = await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'het-model',
+                aliases: ['het-alias-1'],
+                enabled: true,
+                targets: [
+                    { channelId: 'custom-api', accountId: accA.id, upstreamModel: 'het-model', priority: 1, enabled: true },
+                    { channelId: 'custom-api', accountId: accB.id, upstreamModel: 'het-model', priority: 2, enabled: true },
+                ],
+            },
+        });
+        assert.equal(r1.statusCode, 200, r1.body);
+        const routeId = r1.json().route.id;
+
+        // PUT update partial fields returns 200 (was 404 previously!)
+        const putRes = await app.inject({
+            method: 'PUT', url: `/api/global-router/routes/${routeId}`,
+            payload: { maxRetries: 4, queueTimeoutMs: 1200 },
+        });
+        assert.equal(putRes.statusCode, 200, putRes.body);
+        assert.equal(putRes.json().route.maxRetries, 4);
+        assert.equal(putRes.json().route.queueTimeoutMs, 1200);
+        assert.equal(putRes.json().route.targets.length, 2);
+
+        // PUT unknown route returns 404
+        const put404 = await app.inject({ method: 'PUT', url: '/api/global-router/routes/gr-missing', payload: { enabled: false } });
+        assert.equal(put404.statusCode, 404);
+
+        // Alias collision detection returns 409
+        const aliasConflict1 = await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { unifiedModel: 'het-alias-1', enabled: true, targets: [{ channelId: 'custom-api', accountId: accB.id, upstreamModel: 'het-model', priority: 1, enabled: true }] },
+        });
+        assert.equal(aliasConflict1.statusCode, 409, 'new unifiedModel colliding with existing alias must return 409');
+        const aliasConflict2 = await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { unifiedModel: 'other-model', aliases: ['HET-MODEL'], enabled: true, targets: [{ channelId: 'custom-api', accountId: accB.id, upstreamModel: 'het-model', priority: 1, enabled: true }] },
+        });
+        assert.equal(aliasConflict2.statusCode, 409, 'new alias colliding with existing unifiedModel must return 409');
+
+        // Heterogeneous 400 context-length failover (custom-api P1 -> workbuddy-cn P2) + sticky eviction on reorder
+        await app.inject({
+            method: 'PUT', url: `/api/global-router/routes/${routeId}`,
+            payload: {
+                stickyTtlSec: 1800,
+                maxRetries: 3,
+                targets: [
+                    { channelId: 'custom-api', accountId: accA.id, upstreamModel: 'het-model', priority: 1, enabled: true },
+                    { channelId: 'workbuddy-cn', upstreamModel: 'het-model', priority: 2, enabled: true },
+                ],
+            },
+        });
+        const crossRes = await app.inject({
+            method: 'POST', url: '/v1/chat/completions',
+            headers: { 'x-session-id': 'sticky-reorder-sess' },
+            payload: { model: 'het-model', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(crossRes.statusCode, 200, `400 context length on P1 must failover to P2 workbuddy-cn: ${crossRes.body}`);
+        assert.equal(crossRes.headers['x-cph-channel'], 'workbuddy-cn');
+        assert.match(crossRes.json().choices[0].message.content, /cross-channel-ok/);
+
+        const st1 = (await app.inject({ method: 'GET', url: '/api/global-router/sticky' })).json().stickySessions;
+        assert.equal(st1.length, 1);
+        assert.equal(st1[0].channelId, 'workbuddy-cn');
+
+        // Reorder route so healthy custom-api ep-b is P1 -> must clear old sticky session immediately!
+        await app.inject({
+            method: 'PUT', url: `/api/global-router/routes/${routeId}`,
+            payload: {
+                targets: [
+                    { channelId: 'custom-api', accountId: accB.id, upstreamModel: 'het-model', priority: 1, enabled: true },
+                    { channelId: 'workbuddy-cn', upstreamModel: 'het-model', priority: 2, enabled: true },
+                ],
+            },
+        });
+        const stAfterUpdate = (await app.inject({ method: 'GET', url: '/api/global-router/sticky' })).json().stickySessions;
+        assert.equal(stAfterUpdate.length, 0, 'updating route priorities must evict existing sticky sessions for that route');
+
+        const postReorderRes = await app.inject({
+            method: 'POST', url: '/v1/chat/completions',
+            headers: { 'x-session-id': 'sticky-reorder-sess' },
+            payload: { model: 'het-model', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(postReorderRes.statusCode, 200);
+        assert.equal(postReorderRes.headers['x-cph-channel'], 'custom-api', 'same session must switch to new P1 custom-api immediately after reorder');
+
+        await app.inject({ method: 'DELETE', url: `/api/global-router/routes/${routeId}` });
+        const stAfterDel = (await app.inject({ method: 'GET', url: '/api/global-router/sticky' })).json().stickySessions;
+        assert.equal(stAfterDel.length, 0, 'deleting route must evict its sticky sessions');
+
+        // Disabled global route: disabling must succeed even when channel model disabled, and disabled route must block /v1/*
+        const wbRouteRes = await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { unifiedModel: 'wb-disabled-m', enabled: true, targets: [{ channelId: 'workbuddy-cn', upstreamModel: 'wb-disabled-m', priority: 1, enabled: true }] },
+        });
+        assert.equal(wbRouteRes.statusCode, 200);
+        const wbRoute = wbRouteRes.json().route;
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/models', payload: { modelId: 'wb-disabled-m', upstreamId: 'wb-disabled-m', displayName: 'wb-disabled-m', enabled: false } });
+        const disRes = await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: { ...wbRoute, enabled: false },
+        });
+        assert.equal(disRes.statusCode, 200, `disabling route with disabled channel model must succeed: ${disRes.body}`);
+        assert.equal(disRes.json().route.enabled, false);
+
+        const disabledCall = await app.inject({
+            method: 'POST', url: '/v1/chat/completions',
+            payload: { model: 'wb-disabled-m', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(disabledCall.statusCode, 404, 'disabled global route must reject instead of bypassing to channel fallback');
+
+        const modelsRes = await app.inject({ method: 'GET', url: '/v1/models' });
+        assert.equal(modelsRes.statusCode, 200);
+        assert.ok(!modelsRes.json().data.some((m) => m.id === 'wb-disabled-m'), 'disabled global route must stay hidden from /v1/models');
+    } finally {
+        await app.close();
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
+
+    // 3. Frontend GlobalRouterView bundle verification
+    const mainJs = fs.readFileSync(pathMod.resolve(pathMod.dirname(new URL(import.meta.url).pathname), '../dist/web/assets/index-BFEKiyvp.js'), 'utf8');
+    assert.ok(mainJs.includes('{key:ct._rid??xt,class:"row cph-router-target-row"}'), 'cph-router-target-row must key by stable ct._rid rather than array index xt');
+    assert.ok(mainJs.includes('key:"ep-sel"') && mainJs.includes('8,["value","onChange"]'), 'custom-api endpoint and model selects must include dynamicProps patchFlag 8');
+    assert.equal(mainJs.includes('{key:xt,class:"row cph-router-target-row"}'), false, 'must not key cph-router-target-row by bare index xt');
+    assert.equal(mainJs.includes('_fm(j.channelId,J.unifiedModel,j.accountId)'), false, 'N(J) edit loader must not silently overwrite saved upstreamModel with unifiedModel match');
+});
+
+
+test('Heterogeneous 4xx failover: BadRequest & localized model errors continue down global route without poisoning healthy endpoints', async () => {
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = 'true';
+    const seenCalls = [];
+    const mockTransport = {
+        agentFactory: { evictAll() {}, evictAccount() {} },
+        async requestStream(account) {
+            seenCalls.push(`${account.channelId}:${account.name}`);
+            if (account.channelId === 'custom-api') {
+                return {
+                    status: 400,
+                    headers: { 'content-type': 'application/json' },
+                    rawErrorText: JSON.stringify({ type: 'error', error: { type: 'BadRequest', message: 'inference request is invalid' } }),
+                    stream: (async function* () {})(),
+                };
+            }
+            if (account.channelId === 'autoclaw-cn') {
+                return {
+                    status: 400,
+                    headers: { 'content-type': 'application/json' },
+                    rawErrorText: JSON.stringify({ message: '非法模型' }),
+                    stream: (async function* () {})(),
+                };
+            }
+            if (account.channelId === 'workbuddy-cn') {
+                return {
+                    status: 200,
+                    headers: { 'content-type': 'text/event-stream' },
+                    stream: (async function* () {
+                        yield 'data: {"id":"wb-msg","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"wb-fallback-ok"},"finish_reason":null}]}\n\n';
+                        yield 'data: {"id":"wb-msg","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n';
+                        yield 'data: [DONE]\n\n';
+                    })(),
+                };
+            }
+            return {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+                stream: (async function* () {
+                    yield 'data: {"id":"rac-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"raccoon-fallback-ok"},"finish_reason":null}]}\n\n';
+                    yield 'data: {"id":"rac-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":4}}\n\n';
+                    yield 'data: [DONE]\n\n';
+                })(),
+            };
+        },
+        async requestJson(account) {
+            seenCalls.push(`${account.channelId}:${account.name}`);
+            if (account.channelId === 'autoclaw-cn') {
+                const raw = JSON.stringify({ message: '非法模型' });
+                return { status: 400, headers: { 'content-type': 'application/json' }, data: JSON.parse(raw), rawText: raw };
+            }
+            if (account.channelId === 'custom-api') {
+                const raw = JSON.stringify({ type: 'error', error: { type: 'BadRequest', message: 'inference request is invalid' } });
+                return { status: 400, headers: { 'content-type': 'application/json' }, data: JSON.parse(raw), rawText: raw };
+            }
+            const ok = {
+                id: 'msg_ok', type: 'message', role: 'assistant', model: 'glm-5.4-test',
+                content: [{ type: 'text', text: 'raccoon-fallback-ok' }],
+                stop_reason: 'end_turn',
+                usage: { input_tokens: 8, output_tokens: 4 },
+            };
+            return { status: 200, headers: {}, data: ok, rawText: JSON.stringify(ok) };
+        },
+    };
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
+    try {
+        const ca = (await app.inject({
+            method: 'POST', url: '/api/channels/custom-api/accounts',
+            payload: { name: 'ririxin', enabled: true, credentials: { baseUrl: 'https://token.sensenova.cn/v1', apiKey: 'sk-rrx', upstreamProtocol: 'anthropic-messages', supportedModels: 'deepseek-flash' } },
+        })).json().account;
+
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/models', payload: { modelId: 'deepseek-v4.1-flash', upstreamId: 'deepseek-v4.1-flash', displayName: 'DS-Flash', enabled: true } });
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/accounts', payload: { name: 'wb-1', enabled: true, remainCredits: 500, credentials: { accessToken: 'tok-wb1' } } });
+
+        await app.inject({ method: 'POST', url: '/api/channels/autoclaw-cn/models', payload: { modelId: 'glm-x-preview', upstreamId: 'zai_glm-x-preview', displayName: 'GLM-Preview', enabled: true } });
+        await app.inject({ method: 'POST', url: '/api/channels/autoclaw-cn/accounts', payload: { name: 'ac-1', enabled: true, remainCredits: 500, credentials: { accessToken: 'tok-ac1' } } });
+        await app.inject({ method: 'POST', url: '/api/channels/autoclaw-cn/accounts', payload: { name: 'ac-2', enabled: true, remainCredits: 500, credentials: { accessToken: 'tok-ac2' } } });
+
+        await app.inject({ method: 'POST', url: '/api/channels/raccoon/models', payload: { modelId: 'sn-glm-5-4-p', upstreamId: 'sn-glm-5-4-p', displayName: 'GLM-5.4', enabled: true } });
+        await app.inject({ method: 'POST', url: '/api/channels/raccoon/accounts', payload: { name: 'rac-1', enabled: true, remainCredits: 500, credentials: { accessToken: 'tok-rac1' } } });
+
+        // 1. Update seeded deepseek-v4.1-flash route: custom-api 400 BadRequest -> failover to workbuddy-cn without locking out custom-api
+        const existingRoutes = (await app.inject({ method: 'GET', url: '/api/global-router/routes' })).json().routes;
+        const dsRoute = existingRoutes.find((r) => r.unifiedModel === 'deepseek-v4.1-flash');
+        assert.ok(dsRoute, 'expected seeded deepseek-v4.1-flash route');
+        const dsPut = await app.inject({
+            method: 'PUT', url: `/api/global-router/routes/${dsRoute.id}`,
+            payload: {
+                enabled: true,
+                targets: [
+                    { channelId: 'custom-api', accountId: ca.id, upstreamModel: 'deepseek-flash', priority: 1, enabled: true },
+                    { channelId: 'workbuddy-cn', upstreamModel: 'deepseek-v4.1-flash', priority: 2, enabled: true },
+                ],
+            },
+        });
+        assert.equal(dsPut.statusCode, 200, dsPut.body);
+
+        const dsRes = await app.inject({
+            method: 'POST', url: '/v1/messages?beta=true',
+            payload: { model: 'deepseek-v4.1-flash', max_tokens: 128, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(dsRes.statusCode, 200, `custom-api 400 BadRequest must failover to workbuddy-cn: ${dsRes.body}`);
+        assert.equal(dsRes.headers['x-cph-channel'], 'workbuddy-cn');
+        assert.match(dsRes.body, /wb-fallback-ok/);
+        const caAfter = (await app.inject({ method: 'GET', url: '/api/channels/custom-api/accounts' })).json().accounts.find((a) => a.id === ca.id);
+        assert.equal(caAfter.modelLimitStatuses.filter((s) => s.inCooldown).length, 0, 'payload 400 BadRequest must not put custom-api into persistent cooldown');
+
+        // 2. autoclaw-cn Chinese 400 ("非法模型") skips remaining autoclaw-cn accounts in 1 hop and falls through to raccoon
+        seenCalls.length = 0;
+        const glmCreate = await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.4-test',
+                enabled: true,
+                targets: [
+                    { channelId: 'autoclaw-cn', upstreamModel: 'zai_glm-x-preview', priority: 1, enabled: true },
+                    { channelId: 'raccoon', upstreamModel: 'sn-glm-5-4-p', priority: 2, enabled: true },
+                ],
+            },
+        });
+        assert.equal(glmCreate.statusCode, 200, glmCreate.body);
+
+        const glmRes = await app.inject({
+            method: 'POST', url: '/v1/messages?beta=true',
+            payload: { model: 'glm-5.4-test', max_tokens: 128, stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(glmRes.statusCode, 200, `autoclaw-cn 400 非法模型 must failover to raccoon: ${glmRes.body}`);
+        assert.equal(glmRes.headers['x-cph-channel'], 'raccoon');
+        assert.equal(seenCalls.filter((c) => c.startsWith('autoclaw-cn:')).length, 1, 'channel-scoped 400 must exclude all accounts of failed channel in 1 hop');
+
+        // 3. Single-target route with no failover candidate fast-fails immediately in 1 attempt
+        seenCalls.length = 0;
+        const singleCreate = await app.inject({
+            method: 'POST', url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'only-custom-bad',
+                enabled: true,
+                targets: [{ channelId: 'custom-api', accountId: ca.id, upstreamModel: 'deepseek-flash', priority: 1, enabled: true }],
+            },
+        });
+        assert.equal(singleCreate.statusCode, 200, singleCreate.body);
+
+        const singleRes = await app.inject({
+            method: 'POST', url: '/v1/messages',
+            payload: { model: 'only-custom-bad', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(singleRes.statusCode, 400);
+        assert.equal(seenCalls.length, 1, 'single-target route with no failover candidate must fast-fail in 1 attempt');
+    } finally {
+        await app.close();
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
+});
+
+test('Deep Audit 2026-12-06 Regressions: Loomy PKCE OAuth & sessionJson, canonModel router propagation, creditRatio, third-party Anthropic sanitize, Qoder sentinel & Raccoon headers', async () => {
+    const { createLoomyChannel, buildLoomyHeaders, parseLoomyTokenExchangePayload } = await import('../dist/channels/loomy/index.js');
+    const { createCustomApiChannel } = await import('../dist/channels/custom-api/index.js');
+    const { parseQoderTimestampMs } = await import('../dist/channels/qoder-shared/core.js');
+    const { buildRaccoonHeaders } = await import('../dist/channels/raccoon/index.js');
+    const { sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } = await import('../dist/core/protocol/canonical.js');
+    const http = await import('node:http');
+
+    // 1. Qoder sentinel 946656000000 (2000-01-01) rejected, valid timestamp kept
+    assert.equal(parseQoderTimestampMs(946656000000), undefined);
+    assert.equal(parseQoderTimestampMs('946656000000'), undefined);
+    assert.equal(parseQoderTimestampMs('2000-01-01T00:00:00Z'), undefined);
+    assert.equal(parseQoderTimestampMs(1797120000000), 1797120000000);
+
+    // 2. Raccoon non-login headers omit X-Client-Page=login and include X-Client-Device-ID
+    const rcHdrs = buildRaccoonHeaders({ id: 'rc-1', credentials: { accessToken: 'tok-rc' }, fingerprint: { deviceId: 'dev-rc-1' } });
+    assert.equal(rcHdrs['X-Client-Page'], undefined);
+    assert.equal(rcHdrs['X-Client-Device-ID'], 'dev-rc-1');
+
+    // 3. Loomy headers: official UA, X-Device-Id, non-static ChatId when no sessionKey, distinct TurnId vs MsgId, sanitized anthropic-beta
+    const lmAcc = { id: 'lm-1', credentials: { accessToken: 'lm-tok', deviceId: 'lm-dev-1' }, fingerprint: {} };
+    const h1 = buildLoomyHeaders(lmAcc, { isChat: true, upstreamProtocol: 'anthropic-messages', anthropicBeta: 'claude-code-20250219,prompt-caching-2024-07-31,prompt-caching-scope-2026-01-05,context-management-2025-06-27' });
+    const h2 = buildLoomyHeaders(lmAcc, { isChat: true, upstreamProtocol: 'openai-chat' });
+    assert.match(h1['User-Agent'], /Loomy\/2\.0\.0/);
+    assert.equal(h1['X-Device-Id'], 'lm-dev-1');
+    assert.notEqual(h1.ChatId, h2.ChatId, 'unrelated Loomy requests without sessionKey must not collide on static account ChatId');
+    assert.notEqual(h1.MsgId, h1.TurnId);
+    assert.equal(h1['anthropic-beta'], 'prompt-caching-2024-07-31');
+
+    // 4. Loomy get_balance combines personal=0 + team=500 -> 500, and fails on auth error
+    const fakeLoomyTransport = {
+        async requestJson(_acc, req) {
+            if (req.url.includes('/points/balance')) return { status: 200, data: { code: '000000', data: { currentBalance: 0 } }, rawText: '' };
+            if (req.url.includes('/team-points/balance')) return { status: 200, data: { code: '000000', data: { currentBalance: 500 } }, rawText: '' };
+            return { status: 200, data: { code: '000000', data: {} }, rawText: '' };
+        },
+    };
+    const lmPod = createLoomyChannel(fakeLoomyTransport);
+    assert.equal(lmPod.meta.loginModes[0].id, 'paste_callback');
+    const balRes = await lmPod.executeActivity('get_balance', lmAcc);
+    assert.equal(balRes.success, true);
+    assert.equal(balRes.quotaUpdate.remainCredits, 500);
+
+    // Loomy modelCapabilities.upstreamProtocol routing + Anthropic body sanitization
+    const lmPrep = lmPod.prepareChatRequest(lmAcc, {
+        model: 'custom-model',
+        upstreamModel: 'custom-model',
+        rawProtocol: 'anthropic',
+        modelCapabilities: { upstreamProtocol: 'anthropic-messages' },
+        stream: true,
+        body: { messages: [{ role: 'user', content: 'hi' }] },
+        rawBody: {
+            model: 'custom-model',
+            max_tokens: 1024,
+            context_management: { edits: [] },
+            output_config: { effort: 'high' },
+            thinking: { type: 'enabled', budget_tokens: 512, display: 'omitted' },
+            system: [{ type: 'text', text: 'sys', cache_control: { type: 'ephemeral', scope: 'global' } }],
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        },
+    });
+    assert.match(lmPrep.url, /\/messages$/);
+    assert.equal(lmPrep.body.context_management, undefined);
+    assert.equal(lmPrep.body.output_config, undefined);
+    assert.equal(lmPrep.body.thinking.display, undefined);
+    assert.equal(lmPrep.body.system[0].cache_control.scope, undefined);
+
+    // 5. Custom-API third-party Anthropic sanitization vs official api.anthropic.com passthrough
+    const capiPod = createCustomApiChannel({});
+    const rawAnthReq = {
+        model: 'deepseek-flash',
+        upstreamModel: 'deepseek-flash',
+        rawProtocol: 'anthropic',
+        stream: true,
+        clientHeaders: { 'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14,prompt-caching-scope-2026-01-05,effort-2025-11-24' },
+        body: { messages: [{ role: 'user', content: 'hi' }] },
+        rawBody: {
+            model: 'deepseek-flash',
+            max_tokens: 2048,
+            context_management: { edits: [] },
+            output_config: { effort: 'medium' },
+            tools: [{ name: 't1', input_schema: { type: 'object' }, defer_loading: true, cache_control: { type: 'ephemeral', scope: 'global' } }],
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        },
+    };
+    const snPrep = capiPod.prepareChatRequest(
+        { id: 'sn-1', credentials: { apiKey: 'sk-sn', baseUrl: 'https://token.sensenova.cn/v1', upstreamProtocol: 'anthropic-messages' } },
+        rawAnthReq
+    );
+    assert.equal(snPrep.headers['anthropic-beta'], 'interleaved-thinking-2025-05-14');
+    assert.equal(snPrep.body.context_management, undefined);
+    assert.equal(snPrep.body.output_config, undefined);
+    assert.equal(snPrep.body.tools[0].defer_loading, undefined);
+    assert.equal(snPrep.body.tools[0].cache_control.scope, undefined);
+
+    const officialPrep = capiPod.prepareChatRequest(
+        { id: 'anth-1', credentials: { apiKey: 'sk-ant', baseUrl: 'https://api.anthropic.com/v1', upstreamProtocol: 'anthropic-messages' } },
+        rawAnthReq
+    );
+    assert.equal(officialPrep.headers['anthropic-beta'], rawAnthReq.clientHeaders['anthropic-beta']);
+    assert.ok(officialPrep.body.context_management, 'official api.anthropic.com keeps full native passthrough');
+
+    // 6. E2E app test: Loomy sessionJson + Loomy Desktop PKCE OAuth + Router canonModel propagation + creditRatio
+    const crypto = await import('node:crypto');
+    const capturedModels = [];
+    let savedChallenge = '';
+    let savedState = '';
+    const mockReqId = crypto.randomBytes(32).toString('base64url');
+    const mockTransport = {
+        agentFactory: { evictAccount() {} },
+        async requestWithExplicitProxy(_mode, _proxy, req) {
+            if (req.url.endsWith('/api/auth/desktop/requests')) {
+                assert.equal(req.body.clientId, 'loomy-desktop');
+                assert.equal(req.body.redirectUri, 'loomy-desktop://auth/callback');
+                assert.equal(req.body.codeChallengeMethod, 'S256');
+                assert.equal(req.body.state.length, 43);
+                assert.equal(req.body.codeChallenge.length, 43);
+                savedChallenge = req.body.codeChallenge;
+                savedState = req.body.state;
+                const d = { success: true, data: { requestId: mockReqId, authorizeUrl: `https://loomy.xunfei.cn/auth/desktop/authorize?request_id=${mockReqId}`, expiresIn: 600 } };
+                return { status: 200, headers: {}, data: d, rawText: JSON.stringify(d) };
+            }
+            if (req.url.endsWith('/api/auth/desktop/token')) {
+                assert.equal(req.body.clientId, 'loomy-desktop');
+                assert.equal(req.body.requestId, mockReqId);
+                assert.equal(req.body.code, 'mock-auth-code-43chars-xxxxxxxxxxxxxxxxxxxx');
+                const computed = crypto.createHash('sha256').update(req.body.codeVerifier).digest('base64url');
+                assert.equal(computed, savedChallenge, 'PKCE codeVerifier must match initial codeChallenge');
+                const d = { success: true, data: { session: 'loomy-oauth-sess-777', userid: 'uid-oauth-777', phone: '13600007777', expiresIn: 86400 } };
+                return { status: 200, headers: {}, data: d, rawText: JSON.stringify(d) };
+            }
+            return { status: 404, headers: {}, data: {}, rawText: '{}' };
+        },
+        async requestStream(_account, req) {
+            capturedModels.push(req.body?.model);
+            return {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+                stream: (async function* () {
+                    yield `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', model: req.body?.model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }] })}\n\n`;
+                    yield `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', model: req.body?.model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\n`;
+                    yield 'data: [DONE]\n\n';
+                })(),
+            };
+        },
+        async requestJson(_account, req) {
+            capturedModels.push(req.body?.model);
+            const ok = { id: 'chatcmpl-1', object: 'chat.completion', model: req.body?.model, choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } };
+            return { status: 200, headers: { 'content-type': 'application/json' }, data: ok, rawText: JSON.stringify(ok) };
+        },
+    };
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
+    try {
+        // 6a. Loomy sessionJson direct token login (previously failed with empty rawToken!)
+        const lmLoginRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/loomy/login/start',
+            payload: {
+                mode: 'token',
+                proxyMode: 'direct',
+                sessionJson: JSON.stringify({ session: 'sess-tok-abc', userid: 'uid-loomy-42', phone: '13900001234' }),
+            },
+        });
+        assert.equal(lmLoginRes.statusCode, 200, `Loomy sessionJson login must succeed: ${lmLoginRes.body}`);
+        const lmJson = lmLoginRes.json();
+        assert.equal(lmJson.status, 'completed');
+        assert.equal(lmJson.account.name, 'Loomy-139****1234');
+
+        // 6b. Loomy Official Desktop PKCE OAuth start + callback exchange
+        const pkceStart = await app.inject({
+            method: 'POST',
+            url: '/api/channels/loomy/login/start',
+            payload: { mode: 'paste_callback', proxyMode: 'direct', useCloudBrowser: false },
+        });
+        assert.equal(pkceStart.statusCode, 200, pkceStart.body);
+        const pkceSession = pkceStart.json();
+        assert.equal(pkceSession.status, 'pending');
+        assert.ok(pkceSession.authUrl.includes(mockReqId));
+
+        const pkceCb = await app.inject({
+            method: 'POST',
+            url: '/api/channels/loomy/login/submit-callback',
+            payload: {
+                loginId: pkceSession.loginId,
+                callbackUrl: `loomy-desktop://auth/callback?code=mock-auth-code-43chars-xxxxxxxxxxxxxxxxxxxx&state=${encodeURIComponent(savedState)}&request_id=${encodeURIComponent(mockReqId)}`,
+            },
+        });
+        assert.equal(pkceCb.statusCode, 200, pkceCb.body);
+        const pkceDone = pkceCb.json();
+        assert.equal(pkceDone.session.status, 'completed');
+        assert.equal(pkceDone.account.name, 'Loomy-136****7777');
+
+        // 6c. Router canonModel propagation (codearts catalog has deepseek-v4.1-flash-1017, route target has stale deepseek-v4.1-flash)
+        await app.inject({ method: 'DELETE', url: '/api/channels/codearts/models/deepseek-v4.1-flash' });
+        const modelUp = await app.inject({
+            method: 'POST',
+            url: '/api/channels/codearts/models',
+            payload: {
+                modelId: 'deepseek-v4.1-flash-1017',
+                upstreamId: 'deepseek-v4.1-flash-1017',
+                displayName: 'DeepSeek V4.1 Flash',
+                enabled: true,
+                capabilities: { chat: true, creditRatio: 1.5 },
+            },
+        });
+        assert.equal(modelUp.statusCode, 200, modelUp.body);
+        const caAcc = await app.inject({
+            method: 'POST',
+            url: '/api/channels/codearts/accounts',
+            payload: {
+                name: 'ca-test',
+                proxyMode: 'direct',
+                credentials: { accessKey: 'AKTEST123', secretKey: 'SKTEST123' },
+            },
+        });
+        assert.equal(caAcc.statusCode, 200, caAcc.body);
+        const routeRes = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'ds-canon-test',
+                enabled: true,
+                targets: [{ channelId: 'codearts', upstreamModel: 'deepseek-v4.1-flash', priority: 1, enabled: true }],
+            },
+        });
+        assert.equal(routeRes.statusCode, 200, routeRes.body);
+
+        const chatRes = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            payload: { model: 'ds-canon-test', stream: false, messages: [{ role: 'user', content: 'ping' }] },
+        });
+        assert.equal(chatRes.statusCode, 200, chatRes.body);
+        assert.equal(capturedModels[0], 'deepseek-v4.1-flash-1017', 'router must pass canonical upstreamId deepseek-v4.1-flash-1017 to upstream');
+
+        // Verify /v1/models exposes creditRatio fallback as credits
+        const v1m = await app.inject({ method: 'GET', url: '/v1/models' });
+        const entry = v1m.json().data.find((m) => m.id === 'ds-canon-test');
+        assert.ok(entry, 'ds-canon-test should appear in /v1/models');
+        assert.equal(entry.credits, 1.5);
+
+        // Verify parseLoomyTokenExchangePayload handles nested/flat desktop token exchange responses
+        const pEx = parseLoomyTokenExchangePayload({ session: 'ex-tok-9', user: { id: 'u-9', phone: '13812345678' }, expiresIn: 3600 }, { deviceId: 'd-9' });
+        assert.equal(pEx.credentials.accessToken, 'ex-tok-9');
+        assert.equal(pEx.credentials.userId, 'u-9');
+        assert.equal(pEx.credentials.phone, '13812345678');
+        assert.equal(pEx.credentials.deviceId, 'd-9');
+    } finally {
+        await app.close();
     }
 });

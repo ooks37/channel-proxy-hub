@@ -122,23 +122,24 @@ export async function buildApp(options = {}) {
         setMetaSentinel('initial_global_route_seeded');
     }
     const router = new GlobalSmartRouter({
+        getGlobalSettings: () => globalSettingsRepo.get(),
         findRoute: (model) => routerRepo.findByModelOrAlias(model),
+        findAnyRoute: (model) => routerRepo.findAnyByModelOrAlias(model),
         listChannelAccounts: (cid) => accountRepo.listByChannel(cid),
         getChannelConfig: (cid) => configRepo.getOrCreate(cid),
-        resolveCanonicalModel: (cid, model) => modelRepo.findAnyByModelOrAlias(cid, model)?.upstreamId || model,
+        resolveCanonicalModel: (cid, model) => { const ex = modelRepo.findAnyByModelOrAlias(cid, model); return (ex && ex.enabled ? ex.upstreamId : null) || modelRepo.findNormalizedMatch?.(cid, model)?.upstreamId || ex?.upstreamId || model; },
         isModelEnabled: (cid, model) => {
-            const m = modelRepo.findAnyByModelOrAlias(cid, model);
+            const m = modelRepo.findAnyByModelOrAlias(cid, model) || modelRepo.findNormalizedMatch?.(cid, model, { includeDisabled: true });
             return m ? m.enabled !== false : true;
         },
         onCooldownAccount: (cid, accountId, cooldownUntil) => {
             accountRepo.update(cid, accountId, { cooldownUntil });
         },
-        getGlobalSettings: () => globalSettingsRepo.get(),
         cooldownRepo,
         accountLimiter,
     });
     accountLimiter.setRuntimeHooks({
-        resolveCanonicalModel: (cid, model) => modelRepo.findAnyByModelOrAlias(cid, model)?.upstreamId || model,
+        resolveCanonicalModel: (cid, model) => { const ex = modelRepo.findAnyByModelOrAlias(cid, model); return (ex && ex.enabled ? ex.upstreamId : null) || modelRepo.findNormalizedMatch?.(cid, model)?.upstreamId || ex?.upstreamId || model; },
         getInFlightCount: (accId, modelScope, cid) => router.getInFlightCountForModel(accId, modelScope, cid),
     });
     const refreshMutex = new SingleFlightRefreshMutex();
@@ -327,6 +328,7 @@ export async function buildApp(options = {}) {
         isAllowedAdminOrigin,
     });
     registerAdminGlobalRouterRoutes(app, {
+        globalSettingsRepo,
         routerRepo,
         accountRepo,
         modelRepo,

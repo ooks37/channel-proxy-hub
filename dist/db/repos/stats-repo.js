@@ -1,3 +1,4 @@
+import { computeCreditTokenRatios } from './credit-token-ratios.js';
 export function computeOutputTps(outputTokens, latencyMs, ttftMs) {
     const out = Number(outputTokens || 0);
     const lat = Number(latencyMs || 0);
@@ -1216,10 +1217,11 @@ export class StatsRepo {
         for (const mr of modelMetaRows) {
             const caps = safeJsonParse(mr.capabilities_json, {});
             const cid = String(mr.channel_id);
+            const rawCreditTag = caps?.credits ?? caps?.creditRatio ?? null;
             const info = {
                 displayName: String(mr.display_name || mr.model_id),
-                creditsTag: caps?.credits != null ? String(caps.credits).trim() : '',
-                creditMultiplier: parseCreditMultiplier(caps?.credits),
+                creditsTag: rawCreditTag != null ? String(rawCreditTag).trim() : '',
+                creditMultiplier: parseCreditMultiplier(rawCreditTag),
             };
             modelMetaMap.set(`${cid}::${String(mr.model_id).toLowerCase()}`, info);
             if (mr.upstream_id)
@@ -1805,6 +1807,10 @@ export class StatsRepo {
                 avgOutputTps: Math.round(Number(r.avg_output_tps ?? 0) * 10) / 10,
             })),
         };
+    }
+    /** Compute per-channel credit-to-token conversion ratios */
+    getCreditTokenRatios() {
+        return computeCreditTokenRatios(this.db);
     }
     /** Fast per-channel rollup totals for Prometheus /metrics without full report scans */
     getChannelTotalsForMetrics() {

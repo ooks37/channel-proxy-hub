@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
-import { getEffectiveNearestExpiryAt, isAccountEligible, sortEligibleAccounts } from './account-selector.js';
+import { getEffectiveNearestExpiryAt, getShortTermExpiringInfo, isAccountEligible, sortEligibleAccounts } from './account-selector.js';
 import { matchCustomApiAccountModel, getCustomApiMatchTier, getCustomApiWeight, getCustomApiLatencyMs } from '../../channels/custom-api/index.js';
 const MAX_WAITERS = 256;
+
+function shortWindowMs(deps, fallbackDays = 15) {
+    const d = Number(deps?.getGlobalSettings?.()?.shortExpiryDays);
+    return (Number.isFinite(d) && d > 0 ? d : fallbackDays) * 86_400_000;
+}
 export class NoAvailableAccountError extends Error {
     statusCode;
     retryAfterSec;
@@ -139,6 +144,31 @@ export class GlobalSmartRouter {
         this.stickyMap.clear();
         return count;
     }
+    clearStickyForRoute(routeOrModels) {
+        const names = [];
+        if (typeof routeOrModels === 'string') {
+            names.push(routeOrModels);
+        }
+        else if (routeOrModels && typeof routeOrModels === 'object') {
+            if (routeOrModels.unifiedModel)
+                names.push(routeOrModels.unifiedModel);
+            if (Array.isArray(routeOrModels.aliases))
+                names.push(...routeOrModels.aliases);
+        }
+        const prefixes = Array.from(new Set(names.map((n) => String(n || '').trim().toLowerCase()).filter(Boolean)))
+            .flatMap((n) => [`global:${n}::`, `global:${n}:key=`]);
+        if (prefixes.length === 0)
+            return 0;
+        let removed = 0;
+        for (const stickyKey of Array.from(this.stickyMap.keys())) {
+            const lowerKey = String(stickyKey || '').toLowerCase();
+            if (prefixes.some((p) => lowerKey.startsWith(p))) {
+                this.stickyMap.delete(stickyKey);
+                removed++;
+            }
+        }
+        return removed;
+    }
     getRuntimeSnapshot() {
         const now = Date.now();
         for (const [k, v] of this.stickyMap.entries()) {
@@ -271,6 +301,12 @@ export class GlobalSmartRouter {
     }
     async acquireRouteLease(requestedModel, context = {}) {
         let route = this.deps.findRoute(requestedModel);
+        if (!route) {
+            const anyRoute = this.deps.findAnyRoute?.(requestedModel);
+            if (anyRoute && anyRoute.enabled === false) {
+                throw new NoAvailableAccountError(`全局路由 "${anyRoute.unifiedModel}" 当前已停用，请在「全局路由」启用后再调用`, 404);
+            }
+        }
         if (!route && context.fallbackTargets && context.fallbackTargets.length > 0) {
             route = {
                 id: `auto-${requestedModel}`,
@@ -580,6 +616,47 @@ export class GlobalSmartRouter {
         if (enabledTargets.length === 0)
             return null;
         let preserveExistingSticky = false;
+        const collectCandidates = () => {
+            const list = [];
+            for (const target of enabledTargets) {
+                const pinnedAcc = target.accountId ? String(target.accountId).trim() : '';
+                const accs = this.deps.listChannelAccounts(target.channelId);
+                for (const acc of accs) {
+                    if (pinnedAcc && acc.id !== pinnedAcc)
+                        continue;
+                    if (this.isEligibleForModel(acc, target.upstreamModel, now, excludeAccountIds)) {
+                        const canon = this.canonicalModel(target.channelId, target.upstreamModel);
+                        list.push({
+                            target,
+                            account: acc,
+                            expInfo: getShortTermExpiringInfo(acc, now, shortWindowMs(this.deps)),
+                            sunk: Boolean(this.deps.cooldownRepo?.isIn429Sink(acc.id, canon, now) ||
+                                (canon !== target.upstreamModel && this.deps.cooldownRepo?.isIn429Sink(acc.id, target.upstreamModel, now))),
+                        });
+                    }
+                }
+            }
+            return list;
+        };
+        let cachedCandidates = null;
+        const getCandidates = () => {
+            if (!cachedCandidates)
+                cachedCandidates = collectCandidates();
+            return cachedCandidates;
+        };
+        const allowStickyForExpiringStrategy = (target, acc) => {
+            if (route.strategy !== 'expiring-then-channel')
+                return true;
+            const cands = getCandidates();
+            const expCands = cands.filter((c) => c.expInfo.hasExpiring);
+            if (expCands.length > 0) {
+                return getShortTermExpiringInfo(acc, now, shortWindowMs(this.deps)).hasExpiring;
+            }
+            if (cands.length === 0)
+                return true;
+            const bestPrio = Math.min(...cands.map((c) => c.target.priority));
+            return target.priority <= bestPrio;
+        };
         // 1. Sticky Session Affinity
         if (sessionKey && route.stickyTtlSec > 0) {
             const stickyKey = `${stickyScope}::${sessionKey}`;
@@ -593,7 +670,7 @@ export class GlobalSmartRouter {
                 if (target) {
                     const accounts = this.deps.listChannelAccounts(sticky.channelId);
                     const acc = accounts.find((a) => a.id === sticky.accountId);
-                    if (acc && this.isEligibleForModel(acc, target.upstreamModel, now, excludeAccountIds)) {
+                    if (acc && this.isEligibleForModel(acc, target.upstreamModel, now, excludeAccountIds) && allowStickyForExpiringStrategy(target, acc)) {
                         sticky.expiresAt = now + route.stickyTtlSec * 1000;
                         return this.reserveSlot(route, stickyScope, target, acc, true, sessionKey, false);
                     }
@@ -611,7 +688,34 @@ export class GlobalSmartRouter {
                 this.stickyMap.delete(stickyKey);
             }
         }
-        // 2. Global FEFO across all targets
+        // 2a. Global short-term/daily expiring credits first across all clients -> then fall back to client priority
+        if (route.strategy === 'expiring-then-channel') {
+            const expiringCandidates = getCandidates().filter((c) => c.expInfo.hasExpiring);
+            if (expiringCandidates.length > 0) {
+                const rrSeed = this.rrCounter++;
+                expiringCandidates.sort((a, b) => {
+                    if (a.sunk !== b.sunk)
+                        return a.sunk ? 1 : -1;
+                    const aExp = a.expInfo.expiresAt ?? Number.MAX_SAFE_INTEGER;
+                    const bExp = b.expInfo.expiresAt ?? Number.MAX_SAFE_INTEGER;
+                    if (aExp !== bExp)
+                        return aExp - bExp;
+                    if (a.target.priority !== b.target.priority)
+                        return a.target.priority - b.target.priority;
+                    const expRemDiff = (b.expInfo.remain || 0) - (a.expInfo.remain || 0);
+                    if (expRemDiff !== 0)
+                        return expRemDiff;
+                    const loadDiff = this.getInFlightCount(a.account.id) - this.getInFlightCount(b.account.id);
+                    if (loadDiff !== 0)
+                        return loadDiff;
+                    return ((a.account.id.charCodeAt(a.account.id.length - 1) + rrSeed) % 17) -
+                        ((b.account.id.charCodeAt(b.account.id.length - 1) + rrSeed) % 17);
+                });
+                const chosen = expiringCandidates[0];
+                return this.reserveSlot(route, stickyScope, chosen.target, chosen.account, false, sessionKey, preserveExistingSticky);
+            }
+        }
+        // 2b. Global FEFO across all targets
         if (route.strategy === 'global-expiry-first') {
             const candidates = [];
             for (const target of enabledTargets) {
@@ -670,11 +774,20 @@ export class GlobalSmartRouter {
                     : 'expiry-first');
         const orderedTargets = route.strategy === 'weighted-rr' && enabledTargets.length > 1
             ? (() => {
+                const weights = enabledTargets.map((t) => Math.max(1, Math.min(20, Math.round(t.weight ?? 1))));
+                const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+                const currentWeights = new Array(enabledTargets.length).fill(0);
                 const expanded = [];
-                for (const t of enabledTargets) {
-                    const w = Math.max(1, Math.min(20, Math.round(t.weight ?? 1)));
-                    for (let i = 0; i < w; i++)
-                        expanded.push(t);
+                for (let step = 0; step < totalWeight; step++) {
+                    let bestIdx = 0;
+                    for (let idx = 0; idx < enabledTargets.length; idx++) {
+                        currentWeights[idx] += weights[idx];
+                        if (currentWeights[idx] > currentWeights[bestIdx]) {
+                            bestIdx = idx;
+                        }
+                    }
+                    currentWeights[bestIdx] -= totalWeight;
+                    expanded.push(enabledTargets[bestIdx]);
                 }
                 const start = this.rrCounter % expanded.length;
                 const rotated = [...expanded.slice(start), ...expanded.slice(0, start)];
@@ -779,10 +892,14 @@ export class GlobalSmartRouter {
                 expiresAt: now + route.stickyTtlSec * 1000,
             });
         }
+        const resolvedUpstreamModel = target.channelId === 'custom-api'
+            ? target.upstreamModel
+            : (canonModel && canonModel !== '*' ? canonModel : target.upstreamModel);
         return {
             leaseId,
             channelId: target.channelId,
-            upstreamModel: target.upstreamModel,
+            upstreamModel: resolvedUpstreamModel,
+            routeTargetModel: target.upstreamModel,
             unifiedModel: route.unifiedModel,
             stickyScope,
             account,

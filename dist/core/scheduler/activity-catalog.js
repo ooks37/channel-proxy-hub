@@ -279,6 +279,10 @@ const ACTIVITY_CLASSIFICATION = {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '余额查询', windowHint: '查询积分套餐余额与模型目录', recommendedCron: '' },
         caller_identity: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '身份校验', windowHint: '校验华为云账号身份', recommendedCron: '' },
     },
+    loomy: {
+        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '积分余额', windowHint: '查询个人/团队积分余额、身份及桌宠打工进度', recommendedCron: '' },
+        first_login_grant: { scheduleKind: 'one_time', frequency: 'once', frequencyLabel: '一次性活动', windowHint: '新账号首次登录积分初始化，单号仅触发一次', recommendedCron: '' },
+    },
     opencode: {
         probe_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '连通性校验', windowHint: '校验官方 OpenCode Zen API Key 与可用模型目录', recommendedCron: '' },
     },

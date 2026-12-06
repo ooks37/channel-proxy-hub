@@ -1,5 +1,5 @@
 import { CHANNEL_IDS, isChannelId } from '../types/channel.js';
-import { getEffectiveNearestExpiryAt } from '../core/router/account-selector.js';
+import { getEffectiveNearestExpiryAt, getShortTermExpiringInfo } from '../core/router/account-selector.js';
 import { getCustomApiKeyCount, getCustomApiWeight, getCustomApiLatencyMs } from '../channels/custom-api/index.js';
 function redactEndpointBaseUrl(rawUrl) {
     const s = String(rawUrl || '').trim();
@@ -95,6 +95,17 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                 else if (a.cooldownUntil && a.cooldownUntil > now)
                     activeCooldownCount += 1;
             }
+            let shortExpiringCredits = 0;
+            let shortExpiringAccounts = 0;
+            const _sed = Number(deps.globalSettingsRepo?.get()?.shortExpiryDays);
+            const _wMs = (Number.isFinite(_sed) && _sed > 0 ? _sed : 15) * 86_400_000;
+            for (const a of enabled) {
+                const expInfo = getShortTermExpiringInfo(a, now, _wMs);
+                if (expInfo.hasExpiring) {
+                    shortExpiringAccounts++;
+                    shortExpiringCredits += Number(expInfo.remain || 0);
+                }
+            }
             return {
                 channelId: cid,
                 channelName: deps.registry[cid].meta.name,
@@ -102,6 +113,9 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                 totalAccounts: accounts.length,
                 probedAccounts: probed.length,
                 totalRemainCredits,
+                shortExpiringCredits: Math.round(shortExpiringCredits * 100) / 100,
+                shortExpiringAccounts,
+                shortExpiryDays: Number.isFinite(_sed) && _sed > 0 ? _sed : 15,
                 inFlightTotal,
                 maxCapTotal,
                 soonestExpiry,
@@ -132,12 +146,12 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             stickySessions: enrichStickySessions(deps.router.listStickySessions()),
         };
     });
-    app.post('/api/global-router/routes', async (req, reply) => {
-        const body = req.body || {};
+    const upsertRouteHandler = async (body, reply, forcedEditingId) => {
         const unifiedModel = String(body.unifiedModel || '').trim();
         if (!unifiedModel) {
             return reply.code(400).send({ error: 'unifiedModel 不能为空' });
         }
+        const routeEnabled = body.enabled !== false;
         const rawTargets = Array.isArray(body.targets) ? body.targets : [];
         const targets = [];
         for (let idx = 0; idx < rawTargets.length; idx++) {
@@ -150,10 +164,12 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             const accId = typeof t?.accountId === 'string' && t.accountId.trim() ? t.accountId.trim() : undefined;
             let upstreamModel = String(t.upstreamModel || unifiedModel).trim() || unifiedModel;
             const targetEnabled = t.enabled !== false;
-            if (targetEnabled && cid !== 'custom-api' && deps.modelRepo) {
+            if (routeEnabled && targetEnabled && cid !== 'custom-api' && deps.modelRepo) {
                 const chModels = deps.modelRepo.listByChannel(cid);
                 if (chModels.length > 0) {
-                    const matched = deps.modelRepo.findAnyByModelOrAlias(cid, upstreamModel);
+                    const matched = deps.modelRepo.findAnyByModelOrAlias(cid, upstreamModel) ||
+                        deps.modelRepo.findNormalizedMatch?.(cid, upstreamModel) ||
+                        (unifiedModel !== upstreamModel ? deps.modelRepo.findNormalizedMatch?.(cid, unifiedModel) : null);
                     if (!matched || matched.enabled === false) {
                         const sample = chModels.filter((m) => m.enabled !== false).slice(0, 6).map((m) => m.upstreamId || m.modelId).join(', ');
                         return reply.code(400).send({
@@ -172,11 +188,10 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                 enabled: targetEnabled,
             });
         }
-        const routeEnabled = body.enabled !== false;
         if (routeEnabled && !targets.some((t) => t.enabled)) {
             return reply.code(400).send({ error: '启用的全局路由至少需要配置一个启用状态的目标渠道' });
         }
-        const VALID_ROUTE_STRATEGIES = new Set(['channel-then-expiry', 'global-expiry-first', 'balance-first', 'weighted-rr']);
+        const VALID_ROUTE_STRATEGIES = new Set(['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr']);
         const strategy = typeof body.strategy === 'string' && VALID_ROUTE_STRATEGIES.has(body.strategy)
             ? body.strategy
             : 'channel-then-expiry';
@@ -191,27 +206,44 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                 maxRetries = Math.min(15, Math.max(0, Math.round(parsedRetries)));
             }
         }
-        const editingId = body.id ? String(body.id) : undefined;
-        const conflict = deps.routerRepo.listAll().find((r) => r.unifiedModel.toLowerCase() === unifiedModel.toLowerCase() && r.id !== editingId);
-        if (conflict) {
-            return reply.code(409).send({ error: `统一模型名 "${unifiedModel}" 与已有规则 "${conflict.unifiedModel}" 冲突，请修改名称或直接编辑已有规则` });
+        const editingId = forcedEditingId ?? (body.id ? String(body.id) : undefined);
+        const seenAliases = new Set([unifiedModel.toLowerCase()]);
+        const aliases = [];
+        for (const rawAlias of Array.isArray(body.aliases) ? body.aliases : []) {
+            const a = String(rawAlias || '').trim();
+            const low = a.toLowerCase();
+            if (!a || seenAliases.has(low))
+                continue;
+            seenAliases.add(low);
+            aliases.push(a);
         }
+        const incomingKeys = [unifiedModel, ...aliases];
+        const otherRoutes = deps.routerRepo.listAll().filter((r) => r.id !== editingId);
+        for (const r of otherRoutes) {
+            const existingKeys = new Set([r.unifiedModel, ...(r.aliases || [])].map((k) => String(k || '').trim().toLowerCase()).filter(Boolean));
+            const collided = incomingKeys.find((k) => existingKeys.has(k.toLowerCase()));
+            if (collided) {
+                return reply.code(409).send({ error: `模型名或别名 "${collided}" 与已有规则 "${r.unifiedModel}" 冲突，请修改名称或直接编辑已有规则` });
+            }
+        }
+        const prevRoute = editingId ? deps.routerRepo.getById(editingId) : null;
         try {
             const route = deps.routerRepo.upsert({
                 id: editingId,
                 unifiedModel,
                 displayName: body.displayName ? String(body.displayName).trim() : unifiedModel,
-                aliases: Array.isArray(body.aliases)
-                    ? Array.from(new Set(body.aliases.map((a) => String(a).trim()).filter(Boolean)))
-                    : [],
+                aliases,
                 strategy,
                 stickyTtlSec,
                 queueTimeoutMs,
                 maxRetries,
-                enabled: body.enabled !== false,
+                enabled: routeEnabled,
                 targets,
             });
             deps.responseCache?.clear?.();
+            if (prevRoute)
+                deps.router.clearStickyForRoute?.(prevRoute);
+            deps.router.clearStickyForRoute?.(route);
             return { route };
         }
         catch (err) {
@@ -221,12 +253,34 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                 : msg;
             return reply.code(400).send({ error: friendly });
         }
+    };
+    app.post('/api/global-router/routes', async (req, reply) => {
+        return upsertRouteHandler(req.body || {}, reply);
+    });
+    app.put('/api/global-router/routes/:id', async (req, reply) => {
+        const id = String(req.params.id);
+        const existing = deps.routerRepo.getById(id);
+        if (!existing) {
+            return reply.code(404).send({ error: '全局路由规则不存在' });
+        }
+        const patch = req.body && typeof req.body === 'object' ? req.body : {};
+        const merged = {
+            ...existing,
+            ...patch,
+            id,
+            maxRetries: Object.prototype.hasOwnProperty.call(patch, 'maxRetries') ? patch.maxRetries : existing.maxRetries,
+        };
+        return upsertRouteHandler(merged, reply, id);
     });
     app.delete('/api/global-router/routes/:id', async (req) => {
         const id = String(req.params.id);
+        const prevRoute = deps.routerRepo.getById(id);
         const deleted = deps.routerRepo.delete(id);
-        if (deleted)
+        if (deleted) {
             deps.responseCache?.clear?.();
+            if (prevRoute)
+                deps.router.clearStickyForRoute?.(prevRoute);
+        }
         return { deleted };
     });
     app.post('/api/global-router/routes/:id/probe', async (req, reply) => {

@@ -681,8 +681,39 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             stickySessions,
             activeCooldowns,
             creditHistory: deps.statsRepo.getCreditSnapshots?.({ days: 14 }) ?? { days: 14, totalPoints: 0, dailySeries: [], timelineSeries: [] },
+            creditTokenRatios: deps.statsRepo.getCreditTokenRatios?.() ?? { generatedAt: Date.now(), perChannel: {} },
             cacheStats: deps.responseCache?.getStats?.() ?? { size: 0, hits: 0, misses: 0, stores: 0, hitRate: 0 },
             globalSettings: deps.globalSettingsRepo.get(),
+        };
+    });
+    app.get('/api/global/credit-token-ratios', async () => {
+        const raw = deps.statsRepo.getCreditTokenRatios?.() ?? { generatedAt: Date.now(), perChannel: {} };
+        const channels = CHANNEL_IDS.map((cid) => {
+            const pod = deps.registry[cid];
+            const accounts = deps.accountRepo.listByChannel(cid);
+            const probed = accounts.filter((a) => a.remainCredits !== null && Number.isFinite(Number(a.remainCredits)));
+            const remainCredits = probed.length > 0
+                ? Math.round(probed.reduce((s, a) => s + Number(a.remainCredits || 0), 0) * 100) / 100
+                : null;
+            const usedKnown = accounts.filter((a) => a.quotaDetail?.used != null && Number.isFinite(Number(a.quotaDetail.used)));
+            const usedCredits = usedKnown.length > 0
+                ? Math.round(usedKnown.reduce((s, a) => s + Number(a.quotaDetail.used || 0), 0) * 100) / 100
+                : null;
+            const entry = raw.perChannel?.[cid] || {};
+            return {
+                channelId: cid,
+                name: pod?.meta?.name || cid,
+                badge: pod?.meta?.badge || cid,
+                accountCount: accounts.length,
+                enabledAccountCount: accounts.filter((a) => a.enabled).length,
+                remainCredits,
+                usedCredits,
+                ...entry,
+            };
+        });
+        return {
+            generatedAt: raw.generatedAt,
+            channels,
         };
     });
     app.post('/api/global/refresh-quotas', async (req) => {
@@ -1080,6 +1111,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             defaultStickyTtlSec: optNum(body.defaultStickyTtlSec),
             defaultQueueTimeoutMs: optNum(body.defaultQueueTimeoutMs),
             defaultStrategy: body.defaultStrategy,
+            shortExpiryDays: optNum(body.shortExpiryDays),
             debugCaptureMode: body.debugCaptureMode,
             logRetentionDays: retentionExplicit,
             stickyEnabled: optBool(body.stickyEnabled),
@@ -1157,6 +1189,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     ...(syncRouteRetries ? { maxRetries: settings.maxRetries } : {}),
                 });
             }
+            deps.responseCache?.clear?.();
+            deps.router?.clearStickySessions?.();
         }
         return { settings };
     });
@@ -1479,6 +1513,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(400).send({ error: `全量备份导入失败（已回滚）: ${err?.message || String(err)}` });
         }
         deps.responseCache?.clear?.();
+        deps.router?.clearStickySessions?.();
         for (const cid of channelsToReload) {
             deps.scheduler?.reloadChannel(cid);
         }

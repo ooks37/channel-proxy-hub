@@ -21,6 +21,17 @@ function mapRow(row) {
         capabilities: capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities) ? capabilities : {},
     };
 }
+export function normalizeModelKey(raw) {
+    let s = String(raw || '').trim().toLowerCase();
+    if (!s)
+        return '';
+    s = s.replace(/^(pro\/|sn-|trae-|zaicoding_|zai_|anthropic\/|openai\/|google\/|deepseek-ai\/|qwen\/|meta-llama\/|z-ai\/|raccoon\/|workbuddy-cn\/|workbuddy-intl\/|zcode-cn\/|zcode-intl\/|autoclaw-cn\/|autoclaw-intl\/|modelscope-cn\/|modelscope-intl\/|qoder-cn\/|qoder-intl\/|codearts\/|huawei\/|loomy\/|imodel\/|imodel-anthropic\/|opencode\/)/, '');
+    for (let prev = ''; prev !== s;) {
+        prev = s;
+        s = s.replace(/-(p|sg|1017|solo|free)$/, '');
+    }
+    return s.replace(/(\d)-(\d)/g, '$1.$2').replace(/_/g, '-');
+}
 export class ModelRepo {
     db;
     channelCache = new Map();
@@ -111,6 +122,25 @@ export class ModelRepo {
         }
         for (const m of models) {
             if (m.upstreamId.toLowerCase() === target) {
+                return m;
+            }
+        }
+        return null;
+    }
+    findNormalizedMatch(channelId, requestedModel, options = {}) {
+        const key = normalizeModelKey(requestedModel);
+        if (!key)
+            return null;
+        const includeDisabled = Boolean(options?.includeDisabled);
+        const models = this.listByChannel(channelId);
+        const pool = includeDisabled ? models : models.filter((m) => m.enabled);
+        for (const m of pool) {
+            if (normalizeModelKey(m.upstreamId) === key || normalizeModelKey(m.modelId) === key) {
+                return m;
+            }
+        }
+        for (const m of pool) {
+            if (m.aliases.some((a) => normalizeModelKey(a) === key)) {
                 return m;
             }
         }

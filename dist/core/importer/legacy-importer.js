@@ -1,6 +1,7 @@
 import { normalizeFlexibleProxyLine } from '../../db/repos/proxy-repo.js';
 import { isChannelId } from '../../types/channel.js';
 import { parseCodeArtsSessionInput } from '../../channels/codearts/index.js';
+import { parseLoomySessionInput } from '../../channels/loomy/index.js';
 function getLegacyCredFingerprint(creds) {
     if (!creds || typeof creds !== 'object')
         return '';
@@ -87,6 +88,16 @@ export function classifyLegacyAccountChannel(raw) {
         if (region === 'intl' || region === 'global')
             return 'qoder-intl';
         return 'qoder-cn';
+    }
+    if (provider === 'loomy' ||
+        provider === 'imodel' ||
+        provider === 'imodel-anthropic' ||
+        provider === 'xunfei' ||
+        provider === 'xfyun' ||
+        endpoint.includes('loomyad.xunfei.cn') ||
+        endpoint.includes('loomy.xunfei.cn') ||
+        (Boolean(raw.session || nested.session) && Boolean(raw.userid || raw.userId || nested.userid || nested.userId))) {
+        return 'loomy';
     }
     if (provider === 'opencode' || provider === 'opencode-zen' || endpoint.includes('opencode.ai')) {
         return 'opencode';
@@ -197,6 +208,15 @@ function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, e
         try {
             const parsedCa = parseCodeArtsSessionInput(merged);
             Object.assign(credentials, parsedCa.credentials);
+        }
+        catch {
+            // fallback to copied keys
+        }
+    }
+    if (targetChannel === 'loomy') {
+        try {
+            const parsedLoomy = parseLoomySessionInput(merged);
+            Object.assign(credentials, parsedLoomy.credentials);
         }
         catch {
             // fallback to copied keys

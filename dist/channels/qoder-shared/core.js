@@ -4,8 +4,13 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 
 export const QODER_CLIENT_ID = 'ecaf4a7a-5e5b-4659-9a95-7a1570012a41';
 export const QODER_OAUTH_SOURCE_TYPE = 'QwenCode';
-export const QODER_COSY_CLIENT_TYPE = '13';
-export const QODER_COSY_VERSION = '1.1.98';
+export const QODER_COSY_CLIENT_TYPE = '5';
+export const QODER_COSY_VERSION_CN = '1.1.69';
+export const QODER_COSY_VERSION_INTL = '1.1.79-hotfix.18';
+export const QODER_COSY_VERSION = QODER_COSY_VERSION_INTL;
+export function getQoderCosyVersion(region) {
+    return region === 'cn' ? QODER_COSY_VERSION_CN : QODER_COSY_VERSION_INTL;
+}
 export const QODER_AGENT_ID = 'agent_common';
 export const QODER_SESSION_TYPE = 'qcode';
 export const QODER_DEFAULT_TOKEN_TTL_MS = 30 * 86400_000;
@@ -152,7 +157,7 @@ export function buildQoderGatewayHeaders(region, targetUrl, accessToken, options
     const headers = {
         Accept: options.accept || 'application/json',
         'Cosy-ClientType': QODER_COSY_CLIENT_TYPE,
-        'Cosy-Version': QODER_COSY_VERSION,
+        'Cosy-Version': getQoderCosyVersion(region),
         'X-Request-Id': options.requestId || crypto.randomUUID(),
         ...buildQoderRegionHeaders(region, targetUrl),
     };
@@ -189,21 +194,29 @@ export function buildQoderAuthUrl(region, challenge, nonce, clientId = QODER_CLI
     return `${cfg.websiteBaseUrl}/device/selectAccounts?${params.toString()}`;
 }
 
+const QODER_MIN_VALID_TS_MS = Date.UTC(2020, 0, 1);
+const QODER_MAX_VALID_TS_MS = Date.UTC(2100, 0, 1);
 export function parseQoderTimestampMs(rawExpiresAt, rawExpiresIn, now = Date.now()) {
+    const toMs = (n) => (n >= 1e11 ? n : n >= 1e8 ? n * 1000 : n);
+    const validMs = (ms) => (Number.isFinite(ms) && ms >= QODER_MIN_VALID_TS_MS && ms <= QODER_MAX_VALID_TS_MS ? Math.trunc(ms) : undefined);
     if (rawExpiresAt !== undefined && rawExpiresAt !== null && rawExpiresAt !== '') {
         if (typeof rawExpiresAt === 'number' && Number.isFinite(rawExpiresAt) && rawExpiresAt > 0) {
-            return rawExpiresAt > 1e12 ? Math.trunc(rawExpiresAt) : rawExpiresAt > 1e9 ? Math.trunc(rawExpiresAt * 1000) : Math.trunc(rawExpiresAt);
+            const ok = validMs(toMs(rawExpiresAt));
+            if (ok !== undefined)
+                return ok;
         }
         const s = String(rawExpiresAt).trim();
         if (s) {
             const num = Number(s);
             if (Number.isFinite(num) && num > 0) {
-                return num > 1e12 ? Math.trunc(num) : num > 1e9 ? Math.trunc(num * 1000) : Math.trunc(num);
+                const ok = validMs(toMs(num));
+                if (ok !== undefined)
+                    return ok;
             }
             const parsed = Date.parse(s);
-            if (Number.isFinite(parsed) && parsed > 0) {
-                return parsed;
-            }
+            const ok = validMs(parsed);
+            if (ok !== undefined)
+                return ok;
         }
     }
     const sec = Number(rawExpiresIn);
@@ -1060,7 +1073,7 @@ export function createQoderChannel(transport, region) {
                 method: 'POST',
                 headers,
                 body,
-                disguiseReport: `QoderCLI/${QODER_COSY_VERSION} (${region.toUpperCase()}, qcode responses, model=${upstreamModel}${req.degraded ? ', degraded' : ''})`,
+                disguiseReport: `QoderCLI/${getQoderCosyVersion(region)} (${region.toUpperCase()}, qcode responses, model=${upstreamModel}${req.degraded ? ', degraded' : ''})`,
                 upstreamProtocol: 'openai-responses',
                 forceUpstreamStream: true,
             };

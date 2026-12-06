@@ -750,3 +750,41 @@ input[type="checkbox"]{width:15px;height:15px;accent-color:var(--accent);cursor:
 .cph-oc-bridge-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 11px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--surface-subtle)}
 @media(max-width:1180px){.cph-oc-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:720px){.cph-oc-kpi-grid,.cph-oc-form-3{grid-template-columns:1fr}}
+
+/* Credit-to-Token Ratio Calculator (20261129a) */
+.cph-ratio-root{display:flex;flex-direction:column;gap:14px}
+.cph-ratio-split{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1.15fr);gap:16px;padding:16px}
+.cph-ratio-inputs,.cph-ratio-results{display:flex;flex-direction:column;gap:12px;min-width:0}
+.cph-ratio-form-stack{display:flex;flex-direction:column;gap:12px}
+.cph-ratio-field-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.cph-ratio-field-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.cph-ratio-field{display:flex;flex-direction:column;gap:5px;min-width:0}
+.cph-ratio-lbl{font-size:12px;font-weight:600;color:var(--ink-secondary)}
+.cph-ratio-lbl-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.cph-ratio-chip{border:1px solid var(--border);background:var(--surface-subtle);color:var(--ink-secondary);border-radius:6px;padding:2px 7px;font-size:11px;font-weight:600;cursor:pointer;line-height:1.4;transition:all .12s}
+.cph-ratio-chip:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.cph-ratio-chip.active{background:var(--accent);border-color:var(--accent);color:#fff}
+.cph-ratio-chip.accent{border-color:var(--accent-border);color:var(--accent);background:var(--accent-soft)}
+.cph-ratio-sliders{padding:10px 12px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:8px}
+.cph-ratio-static{height:34px;display:flex;align-items:center;padding:0 10px;border-radius:8px;background:var(--surface);border:1px solid var(--border-subtle);font-size:11.5px;color:var(--ink-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cph-ratio-basis-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.cph-ratio-hero-box{padding:14px 16px;border-radius:12px;background:linear-gradient(135deg,#f8faff 0%,#f5f3ff 100%);border:1px solid #dbe4ff;display:flex;flex-direction:column;gap:6px}
+.cph-ratio-hero-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cph-ratio-hero-num{font-size:26px;font-weight:800;letter-spacing:-0.02em;color:var(--ink);line-height:1.2;margin-top:2px}
+.cph-ratio-hero-sub{font-size:13px;font-weight:600;color:var(--ink-secondary)}
+.cph-ratio-hero-meta{font-size:12px;color:var(--muted)}
+.cph-ratio-breakdown{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:4px;padding-top:8px;border-top:1px dashed #cbd5e1;font-size:12px;color:var(--ink-secondary)}
+.cph-ratio-bars-box{padding:12px 14px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--surface-subtle);display:flex;flex-direction:column;gap:8px}
+.cph-ratio-bars-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.cph-ratio-bars-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto}
+.cph-ratio-bar-row{display:grid;grid-template-columns:minmax(130px,155px) 1fr auto;align-items:center;gap:8px;padding:4px 6px;border-radius:7px;cursor:pointer;transition:background .12s}
+.cph-ratio-bar-row:hover{background:#eef2ff}
+.cph-ratio-bar-row.active{background:#e0e7ff}
+.cph-ratio-bar-label{display:flex;align-items:center;gap:6px;min-width:0}
+.cph-ratio-bar-name{font-size:12px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cph-ratio-bar-track{height:8px;border-radius:999px;background:#e2e8f0;overflow:hidden}
+.cph-ratio-bar-fill{height:100%;border-radius:999px;transition:width .2s ease}
+.cph-ratio-bar-val{font-size:11.5px;font-weight:600;color:var(--ink-secondary);white-space:nowrap}
+.cph-ratio-row-active{background:#f5f7ff}
+@media(max-width:980px){.cph-ratio-split{grid-template-columns:1fr}}
+@media(max-width:640px){.cph-ratio-field-grid,.cph-ratio-field-3{grid-template-columns:1fr}.cph-ratio-bar-row{grid-template-columns:120px 1fr}}
