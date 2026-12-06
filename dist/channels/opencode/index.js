@@ -336,7 +336,7 @@ export function buildOpenCodeHeaders(apiKey, protocol, clientHeaders, orgId) {
     const headers = {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'User-Agent': 'ZYAPI/2.0',
+        'User-Agent': openCodeV1ModelUserAgent(protocol),
     };
     if (protocol === 'anthropic-messages') {
         headers['x-api-key'] = cleanKey;

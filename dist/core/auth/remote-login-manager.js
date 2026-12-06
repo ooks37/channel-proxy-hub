@@ -1530,7 +1530,7 @@ export class RemoteLoginManager {
         const res = await this.transport.requestWithExplicitProxy(proxyMode, proxy, {
             method: 'POST',
             url: `${cfg.userapiBaseUrl}/userapi/overseasv1/oauth-captcha-config`,
-            headers: buildAutoClawSignedHeaders(''),
+            headers: buildAutoClawSignedHeaders('', 'intl'),
             body: {},
             timeoutMs: 15_000,
         });

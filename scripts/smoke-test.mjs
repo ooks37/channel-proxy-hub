@@ -4629,3 +4629,69 @@ test('Deep Audit 2026-12-06 Regressions: Loomy PKCE OAuth & sessionJson, canonMo
         await app.close();
     }
 });
+
+test('Disguise Hardening 2026-12-06: no ZYAPI/2.0 UA leaks, Qoder/CodeArts UA & session isolation, AutoClaw version/lang parity, WorkBuddy multi-turn conversation stickiness', async () => {
+    const { buildOpenCodeHeaders } = await import('../dist/channels/opencode/index.js');
+    const { createCustomApiChannel } = await import('../dist/channels/custom-api/index.js');
+    const { createQoderChannel, buildQoderGatewayHeaders, buildQoderIdentityHeaders } = await import('../dist/channels/qoder-shared/core.js');
+    const { buildCodeArtsBaseHeaders } = await import('../dist/channels/codearts/index.js');
+    const { AUTOCLAW_CHAT_VERSION, AUTOCLAW_USERAPI_VERSION, buildAutoClawChatHeaders, buildAutoClawSignedHeaders } = await import('../dist/channels/autoclaw-shared/core.js');
+    const { buildWorkBuddyChatHeaders } = await import('../dist/channels/workbuddy-shared/disguise.js');
+
+    // 1. OpenCode buildOpenCodeHeaders no longer leaks ZYAPI/2.0
+    const ocHdrs = buildOpenCodeHeaders('sk-zen-valid-key-123456', 'openai-chat');
+    assert.ok(!/ZYAPI/i.test(ocHdrs['User-Agent']), `OpenCode /models UA must not leak ZYAPI: ${ocHdrs['User-Agent']}`);
+    assert.match(ocHdrs['User-Agent'], /^opencode\//);
+
+    // 2. Custom-API uses neutral SDK UA (no ZYAPI/2.0)
+    const capiPod = createCustomApiChannel({});
+    const capiAnth = capiPod.prepareChatRequest(
+        { id: 'ca-1', credentials: { apiKey: 'sk-1', baseUrl: 'https://example.com/v1', upstreamProtocol: 'anthropic-messages' } },
+        { model: 'm1', upstreamModel: 'm1', stream: false, body: { messages: [{ role: 'user', content: 'hi' }] } }
+    );
+    const capiOai = capiPod.prepareChatRequest(
+        { id: 'ca-2', credentials: { apiKey: 'sk-2', baseUrl: 'https://example.com/v1', upstreamProtocol: 'openai-chat' } },
+        { model: 'm1', upstreamModel: 'm1', stream: false, body: { messages: [{ role: 'user', content: 'hi' }] } }
+    );
+    assert.ok(!/ZYAPI/i.test(capiAnth.headers['User-Agent']));
+    assert.ok(!/ZYAPI/i.test(capiOai.headers['User-Agent']));
+    assert.match(capiAnth.headers['User-Agent'], /anthropic-sdk/);
+    assert.match(capiOai.headers['User-Agent'], /OpenAI\/JS/);
+
+    // 3. Qoder UA present & X-Session-Id does not statically collide on deviceId
+    const qIdHdr = buildQoderIdentityHeaders('cn', 'https://openapi.qoder.com.cn/api/v1/userinfo', 'tok');
+    const qGwHdr = buildQoderGatewayHeaders('intl', 'https://api.qoder.sh/api/v1/responses', 'tok');
+    assert.match(qIdHdr['User-Agent'], /^QoderCLI\/1\.1\.69/);
+    assert.match(qGwHdr['User-Agent'], /^QoderCLI\/1\.1\.79/);
+    const qPod = createQoderChannel({}, 'cn');
+    const qAcc = { id: 'q-1', credentials: { accessToken: 'tok' }, fingerprint: { deviceId: 'static-dev-id' } };
+    const qReqA1 = qPod.prepareChatRequest(qAcc, { model: 'auto', upstreamModel: 'auto', stream: true, body: { messages: [{ role: 'user', content: 'topic alpha' }] } });
+    const qReqA2 = qPod.prepareChatRequest(qAcc, { model: 'auto', upstreamModel: 'auto', stream: true, body: { messages: [{ role: 'user', content: 'topic alpha' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'turn 2' }] } });
+    const qReqB = qPod.prepareChatRequest(qAcc, { model: 'auto', upstreamModel: 'auto', stream: true, body: { messages: [{ role: 'user', content: 'topic beta' }] } });
+    assert.notEqual(qReqA1.headers['X-Session-Id'], 'static-dev-id');
+    assert.equal(qReqA1.headers['X-Session-Id'], qReqA2.headers['X-Session-Id'], 'Qoder multi-turn conversation keeps same X-Session-Id');
+    assert.notEqual(qReqA1.headers['X-Session-Id'], qReqB.headers['X-Session-Id'], 'unrelated Qoder conversations get distinct X-Session-Id');
+
+    // 4. CodeArts includes user-agent
+    const caHdr = buildCodeArtsBaseHeaders({ id: 'ca-1' }, { accessKey: 'AK1' }, 'glm-5.3');
+    assert.match(caHdr['user-agent'], /^CodeArtsAgent\//);
+
+    // 5. AutoClaw chat version matches userapi version & intl uses en-US
+    assert.equal(AUTOCLAW_CHAT_VERSION, AUTOCLAW_USERAPI_VERSION);
+    const acCn = buildAutoClawChatHeaders('tok', 'zai_glm-5.4', undefined, 'cn');
+    const acIntl = buildAutoClawChatHeaders('tok', 'zai_glm-5.4', undefined, 'intl');
+    const acIntlSigned = buildAutoClawSignedHeaders('tok', 'intl');
+    assert.equal(acCn['X-Version'], AUTOCLAW_USERAPI_VERSION);
+    assert.equal(acCn['X-Lang'], 'zh-CN');
+    assert.equal(acIntl['X-Lang'], 'en-US');
+    assert.equal(acIntlSigned['X-Lang'], 'en-US');
+
+    // 6. WorkBuddy multi-turn X-Conversation-ID stickiness
+    const wbAcc = { id: 'wb-1', credentials: { accessToken: 'tok' } };
+    const wb1 = buildWorkBuddyChatHeaders(wbAcc, 'cn', { body: { messages: [{ role: 'user', content: 'conv one' }] } });
+    const wb2 = buildWorkBuddyChatHeaders(wbAcc, 'cn', { body: { messages: [{ role: 'user', content: 'conv one' }, { role: 'assistant', content: 'hi' }, { role: 'user', content: 'follow up' }] } });
+    const wbOther = buildWorkBuddyChatHeaders(wbAcc, 'cn', { body: { messages: [{ role: 'user', content: 'conv two' }] } });
+    assert.equal(wb1['X-Conversation-ID'], wb2['X-Conversation-ID']);
+    assert.notEqual(wb1['X-Conversation-ID'], wbOther['X-Conversation-ID']);
+    assert.notEqual(wb1['X-Request-ID'], wb2['X-Request-ID']);
+});

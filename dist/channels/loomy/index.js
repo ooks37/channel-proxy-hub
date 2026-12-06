@@ -242,6 +242,22 @@ function getLoomyToken(account) {
         .trim();
 }
 
+function deriveLoomyConversationSeed(body) {
+    const msgs = Array.isArray(body?.messages) ? body.messages : [];
+    const parts = [];
+    for (const m of msgs) {
+        if (!m || typeof m !== 'object') continue;
+        const role = String(m.role || '');
+        if (role === 'system' || role === 'developer') {
+            parts.push(typeof m.content === 'string' ? m.content.slice(0, 512) : JSON.stringify(m.content || '').slice(0, 512));
+        }
+        else if (role === 'user') {
+            parts.push(typeof m.content === 'string' ? m.content.slice(0, 512) : JSON.stringify(m.content || '').slice(0, 512));
+            break;
+        }
+    }
+    return parts.length > 0 ? parts.join('|\n|') : '';
+}
 function stableShortHash(input) {
     return crypto.createHash('sha256').update(String(input || '')).digest('hex').slice(0, 12);
 }
@@ -483,7 +499,7 @@ export function createLoomyChannel(transport) {
                 upstreamProtocol: upstreamProto,
                 isChat: true,
                 stream: Boolean(req.stream),
-                sessionKey: req.clientHeaders?.['x-session-id'] || req.body?.user,
+                sessionKey: req.clientHeaders?.['x-session-id'] || req.clientHeaders?.['x-session-affinity'] || req.body?.user || deriveLoomyConversationSeed(req.body),
                 anthropicBeta: req.clientHeaders?.['anthropic-beta'],
             });
 

@@ -513,10 +513,13 @@ export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, key
         ? String(keyOverride || '').trim()
         : pickCustomApiKey(account).key;
     const authStyle = String(account?.credentials?.authStyle || 'auto').trim().toLowerCase();
+    const defaultUa = upstreamProto === 'anthropic-messages'
+        ? 'anthropic-sdk-typescript/0.39.0'
+        : 'OpenAI/JS 4.89.0';
     const headers = {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'User-Agent': 'ZYAPI/2.0',
+        'User-Agent': defaultUa,
     };
     if (apiKey) {
         if (authStyle === 'x-api-key' || (authStyle === 'auto' && upstreamProto === 'anthropic-messages')) {

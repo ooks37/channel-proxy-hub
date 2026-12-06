@@ -40,7 +40,7 @@ export function createWorkBuddyIntlChannel(transport) {
             ],
         },
         prepareChatRequest(account, req) {
-            const headers = buildWorkBuddyChatHeaders(account, 'intl');
+            const headers = buildWorkBuddyChatHeaders(account, 'intl', { clientHeaders: req.clientHeaders, body: req.body });
             const { body, report } = normalizeWorkBuddyOutbound({ ...req.body, model: req.upstreamModel, stream: true }, account, req.degraded);
             const base = getWorkBuddyEndpoint(account, 'intl');
             return {

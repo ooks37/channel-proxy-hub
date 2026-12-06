@@ -414,6 +414,7 @@ export function buildCodeArtsBaseHeaders(account, creds, model = '') {
     const sid = deriveCodeArtsSessionId(creds, account?.id || '');
     const headers = {
         'content-type': 'application/json',
+        'user-agent': `CodeArtsAgent/${CODEARTS_PLUGIN_VERSION} (VSCode/${CODEARTS_IDE_VERSION})`,
         'app-id': CODEARTS_APP_ID,
         'x-ot-function': 'agent-general',
         'x-ot-trace-id': traceId,
@@ -798,7 +799,8 @@ function scrubForeignCodeArtsText(text) {
         return text;
     return text
         .replace(/You are Claude Code[^.\n]*\.?/gi, 'You are CodeArts Agent, an interactive coding assistant.')
-        .replace(/You are (?:a coding agent running in )?the Codex CLI[^.\n]*\.?/gi, 'You are CodeArts Agent, an interactive coding assistant.');
+        .replace(/You are (?:a coding agent running in |running as a coding agent in )?the Codex CLI[^.\n]*\.?/gi, 'You are CodeArts Agent, an interactive coding assistant.')
+        .replace(/You are (?:ZCode|Cline|Roo Code|Cursor|Windsurf|Trae|OpenClaw|a personal assistant running inside OpenClaw)[^.\n]*\.?/gi, 'You are CodeArts Agent, an interactive coding assistant.');
 }
 
 function stripCodeArtsModelPrefix(rawModel) {

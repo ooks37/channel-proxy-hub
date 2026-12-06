@@ -3,7 +3,7 @@ import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 export const AUTOCLAW_AUTH_APP_ID = '100003';
 export const AUTOCLAW_AUTH_APP_KEY = '38d2391985e2369a5fb8227d8e6cd5e5';
-export const AUTOCLAW_CHAT_VERSION = '1.17.8';
+export const AUTOCLAW_CHAT_VERSION = '1.18.5';
 export const AUTOCLAW_USERAPI_VERSION = '1.18.5';
 export const AUTOCLAW_DESKTOP_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AutoClaw/${AUTOCLAW_USERAPI_VERSION} Chrome/134.0.0.0 Electron/35.0.0 Safari/537.36`;
 export const AUTOCLAW_MAX_TOKENS_FLOOR = 10_000;
@@ -217,7 +217,7 @@ export function resolveAutoClawRoute(region, rawModel) {
 /**
  * Header Set A: LLM Proxy Chat Forwarding headers (NEVER include X-Harness-Type, NEVER send X-Tm: linux!).
  */
-export function buildAutoClawChatHeaders(accessToken, routeModelId, clientHeaders) {
+export function buildAutoClawChatHeaders(accessToken, routeModelId, clientHeaders, region = 'cn') {
     const clean = stripAutoClawBearer(accessToken);
     const headers = {
         'Content-Type': 'application/json',
@@ -227,7 +227,7 @@ export function buildAutoClawChatHeaders(accessToken, routeModelId, clientHeader
         'X-Client-Type': 'pc',
         'X-Tm': 'win',
         'X-Version': AUTOCLAW_CHAT_VERSION,
-        'X-Lang': 'zh-CN',
+        'X-Lang': region === 'intl' ? 'en-US' : 'zh-CN',
         'X-Channel': 'official',
         x_trace_id: 'autoclaw-desktop',
         'X-Authorization': `Bearer ${clean}`,
@@ -242,7 +242,7 @@ export function buildAutoClawChatHeaders(accessToken, routeModelId, clientHeader
             }
             return '';
         };
-        const sid = pick('x-autoclaw-session-id');
+        const sid = pick('x-autoclaw-session-id') || pick('x-session-id') || pick('x-session-affinity');
         if (sid)
             headers['X-Session-Id'] = sid;
         const aid = pick('x-autoclaw-agent-id');
@@ -257,7 +257,7 @@ export function buildAutoClawChatHeaders(accessToken, routeModelId, clientHeader
 /**
  * Header Set B: Userapi / Catalog / Auth signed headers (MD5 timestamp sign, X-Version 1.18.5, X-Harness-Type: zcode).
  */
-export function buildAutoClawSignedHeaders(accessToken) {
+export function buildAutoClawSignedHeaders(accessToken, region = 'cn') {
     const ts = String(Math.max(0, Math.floor(Date.now() / 1000)));
     const sign = crypto
         .createHash('md5')
@@ -272,7 +272,7 @@ export function buildAutoClawSignedHeaders(accessToken) {
         'X-Client-Type': 'pc',
         'X-Harness-Type': 'zcode',
         'X-Tm': 'win',
-        'X-Lang': 'zh-CN',
+        'X-Lang': region === 'intl' ? 'en-US' : 'zh-CN',
         'X-Channel': 'official',
         'X-Auth-Appid': AUTOCLAW_AUTH_APP_ID,
         'X-Auth-TimeStamp': ts,
@@ -568,7 +568,7 @@ async function queryTodayPromotions(transport, account, cfg, token) {
     const res = await transport.requestJson(account, {
         method: 'GET',
         url: `${cfg.userapiBaseUrl}/agent-assetmgr/api/v1/ledgers_std?asset_type=point&wallet_type=all&cursor=&page_size=50&flow_direction=income`,
-        headers: buildAutoClawSignedHeaders(token),
+        headers: buildAutoClawSignedHeaders(token, cfg.region),
         timeoutMs: 20_000,
     });
     const code = Number(res.data?.code ?? (res.status >= 200 && res.status < 300 ? 0 : res.status));
@@ -616,7 +616,7 @@ export async function fetchAutoClawUserProfile(transport, proxyMode, proxy, regi
         const res = await transport.requestWithExplicitProxy(proxyMode, proxy, {
             method: 'POST',
             url: `${cfg.userapiBaseUrl}/userapi/v1/user-profile`,
-            headers: buildAutoClawSignedHeaders(token),
+            headers: buildAutoClawSignedHeaders(token, region),
             body: { source_id: 'autotyper', ...(deviceId ? { device_id: deviceId } : {}) },
             timeoutMs: 15_000,
         });
@@ -757,7 +757,7 @@ export function createAutoClawChannel(transport, region) {
         prepareChatRequest(account, req) {
             const token = getAccountAccessToken(account);
             const route = resolveAutoClawRoute(region, req.upstreamModel || req.model);
-            const headers = buildAutoClawChatHeaders(token, route.routeModelId, req.clientHeaders);
+            const headers = buildAutoClawChatHeaders(token, route.routeModelId, req.clientHeaders, region);
             const body = normalizeAutoClawBody({ ...req.body, stream: req.stream }, route.bodyModelId, Boolean(req.degraded));
             if (req.stream) {
                 body.stream_options = {
@@ -792,7 +792,7 @@ export function createAutoClawChannel(transport, region) {
             const postRefresh = (pathSuffix) => transport.requestJson(account, {
                 method: 'POST',
                 url: `${cfg.userapiBaseUrl}${pathSuffix}`,
-                headers: buildAutoClawSignedHeaders(oldAccessToken),
+                headers: buildAutoClawSignedHeaders(oldAccessToken, region),
                 body: {
                     refresh_token: refreshToken,
                     source_id: 'autoclaw',
@@ -833,7 +833,7 @@ export function createAutoClawChannel(transport, region) {
             const res = await transport.requestJson(account, {
                 method: 'GET',
                 url: `${cfg.configBaseUrl}autoclaw-model-config`,
-                headers: buildAutoClawSignedHeaders(token),
+                headers: buildAutoClawSignedHeaders(token, region),
                 timeoutMs: 15_000,
             });
             if (res.status < 200 || res.status >= 300) {
@@ -902,7 +902,7 @@ export function createAutoClawChannel(transport, region) {
                 const res = await transport.requestJson(account, {
                     method: 'POST',
                     url: `${cfg.userapiBaseUrl}/autoclaw-proxy/proxy/autoclaw-task-complete`,
-                    headers: buildAutoClawSignedHeaders(token),
+                    headers: buildAutoClawSignedHeaders(token, region),
                     body: { task_id: 'daily_signin' },
                     timeoutMs: 20_000,
                 });
@@ -928,7 +928,7 @@ export function createAutoClawChannel(transport, region) {
                         const tl = await transport.requestJson(account, {
                             method: 'GET',
                             url: `${cfg.userapiBaseUrl}/autoclaw-proxy/proxy/autoclaw-task-list`,
-                            headers: buildAutoClawSignedHeaders(token),
+                            headers: buildAutoClawSignedHeaders(token, region),
                             timeoutMs: 15_000,
                         });
                         const list = Array.isArray(tl.data?.data) ? tl.data.data : [];
@@ -946,7 +946,7 @@ export function createAutoClawChannel(transport, region) {
                         await transport.requestJson(account, {
                             method: 'POST',
                             url: `${cfg.userapiBaseUrl}/userapi/v1/user-info`,
-                            headers: buildAutoClawSignedHeaders(token),
+                            headers: buildAutoClawSignedHeaders(token, region),
                             body: { source_id: 'autoclaw', ...(deviceId ? { device_id: deviceId } : {}) },
                             timeoutMs: 15_000,
                         });
@@ -1003,7 +1003,7 @@ export function createAutoClawChannel(transport, region) {
                     await transport.requestJson(account, {
                         method: 'POST',
                         url: `${cfg.userapiBaseUrl}/userapi/v1/user-info`,
-                        headers: buildAutoClawSignedHeaders(token),
+                        headers: buildAutoClawSignedHeaders(token, region),
                         body: { source_id: 'autoclaw', ...(deviceId ? { device_id: deviceId } : {}) },
                         timeoutMs: 15_000,
                     });
@@ -1031,7 +1031,7 @@ export function createAutoClawChannel(transport, region) {
                 };
             }
             if (activityId === 'get_balance') {
-                const headers = buildAutoClawSignedHeaders(token);
+                const headers = buildAutoClawSignedHeaders(token, region);
                 let totalBalance = null;
                 const packages = [];
                 const items = [];
@@ -1079,7 +1079,7 @@ export function createAutoClawChannel(transport, region) {
                     const v1 = await transport.requestJson(account, {
                         method: 'GET',
                         url: `${cfg.userapiBaseUrl}/agent-assetmgr/api/v1/wallet-instances?wallet_type=all&wallet_scope=all`,
-                        headers: buildAutoClawSignedHeaders(token),
+                        headers: buildAutoClawSignedHeaders(token, region),
                         timeoutMs: 20_000,
                     });
                     const v1Code = Number(v1.data?.code ?? (v1.status >= 200 && v1.status < 300 ? 0 : v1.status));
@@ -1123,7 +1123,7 @@ export function createAutoClawChannel(transport, region) {
                     const exRes = await transport.requestJson(account, {
                         method: 'GET',
                         url: `${cfg.userapiBaseUrl}/agent-assetmgr/api/v1/points/expiring?biz_app_id=autoclaw`,
-                        headers: buildAutoClawSignedHeaders(token),
+                        headers: buildAutoClawSignedHeaders(token, region),
                         timeoutMs: 15_000,
                     });
                     if (exRes.status >= 200 && exRes.status < 300 && Number(exRes.data?.code ?? -1) === 0 && exRes.data?.data) {
@@ -1163,7 +1163,7 @@ export function createAutoClawChannel(transport, region) {
                     const subRes = await transport.requestJson(account, {
                         method: 'POST',
                         url: `${cfg.userapiBaseUrl}${cfg.subscribeInfoPath}`,
-                        headers: buildAutoClawSignedHeaders(token),
+                        headers: buildAutoClawSignedHeaders(token, region),
                         body: { source_id: 'autoclaw', ...(deviceId ? { device_id: deviceId } : {}) },
                         timeoutMs: 15_000,
                     });
@@ -1220,7 +1220,7 @@ export function createAutoClawChannel(transport, region) {
                 const res = await transport.requestJson(account, {
                     method: 'POST',
                     url: `${cfg.userapiBaseUrl}/userapi/v1/user-profile`,
-                    headers: buildAutoClawSignedHeaders(token),
+                    headers: buildAutoClawSignedHeaders(token, region),
                     body: { source_id: 'autotyper', ...(deviceId ? { device_id: deviceId } : {}) },
                     timeoutMs: 15_000,
                 });
@@ -1262,7 +1262,7 @@ export function createAutoClawChannel(transport, region) {
                 const res = await transport.requestJson(account, {
                     method: 'GET',
                     url: `${cfg.userapiBaseUrl}/agent-assetmgr/api/v1/ledgers_std?asset_type=point&wallet_type=all&cursor=&page_size=50&flow_direction=income`,
-                    headers: buildAutoClawSignedHeaders(token),
+                    headers: buildAutoClawSignedHeaders(token, region),
                     timeoutMs: 15_000,
                 });
                 const resCode = Number(res.data?.code ?? 0);
@@ -1304,7 +1304,7 @@ export function createAutoClawChannel(transport, region) {
                         const tl = await transport.requestJson(account, {
                             method: 'GET',
                             url: `${cfg.userapiBaseUrl}/autoclaw-proxy/proxy/autoclaw-task-list`,
-                            headers: buildAutoClawSignedHeaders(token),
+                            headers: buildAutoClawSignedHeaders(token, region),
                             timeoutMs: 12_000,
                         });
                         const tlist = Array.isArray(tl.data?.data) ? tl.data.data : [];

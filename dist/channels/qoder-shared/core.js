@@ -11,6 +11,32 @@ export const QODER_COSY_VERSION = QODER_COSY_VERSION_INTL;
 export function getQoderCosyVersion(region) {
     return region === 'cn' ? QODER_COSY_VERSION_CN : QODER_COSY_VERSION_INTL;
 }
+export function buildQoderUserAgent(region) {
+    return `QoderCLI/${getQoderCosyVersion(region)}`;
+}
+function deriveQoderConversationSessionId(req) {
+    const explicit = String(req?.clientHeaders?.['x-session-id'] || req?.clientHeaders?.['x-session-affinity'] || '').trim();
+    if (explicit)
+        return explicit;
+    const msgs = Array.isArray(req?.body?.messages) ? req.body.messages : [];
+    const parts = [];
+    for (const m of msgs) {
+        if (!m || typeof m !== 'object') continue;
+        const role = String(m.role || '');
+        if (role === 'system' || role === 'developer') {
+            parts.push(typeof m.content === 'string' ? m.content.slice(0, 512) : JSON.stringify(m.content || '').slice(0, 512));
+        }
+        else if (role === 'user') {
+            parts.push(typeof m.content === 'string' ? m.content.slice(0, 512) : JSON.stringify(m.content || '').slice(0, 512));
+            break;
+        }
+    }
+    if (parts.length > 0) {
+        const h = crypto.createHash('sha256').update(parts.join('|\n|')).digest('hex');
+        return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+    }
+    return crypto.randomUUID();
+}
 export const QODER_AGENT_ID = 'agent_common';
 export const QODER_SESSION_TYPE = 'qcode';
 export const QODER_DEFAULT_TOKEN_TTL_MS = 30 * 86400_000;
@@ -140,6 +166,7 @@ export function buildQoderRegionHeaders(region, targetUrl) {
 export function buildQoderIdentityHeaders(region, targetUrl, accessToken, hasJsonBody = false) {
     const headers = {
         Accept: 'application/json',
+        'User-Agent': buildQoderUserAgent(region),
         ...buildQoderRegionHeaders(region, targetUrl),
     };
     if (hasJsonBody) {
@@ -156,6 +183,7 @@ export function buildQoderGatewayHeaders(region, targetUrl, accessToken, options
     const clean = stripQoderBearer(accessToken);
     const headers = {
         Accept: options.accept || 'application/json',
+        'User-Agent': buildQoderUserAgent(region),
         'Cosy-ClientType': QODER_COSY_CLIENT_TYPE,
         'Cosy-Version': getQoderCosyVersion(region),
         'X-Request-Id': options.requestId || crypto.randomUUID(),
@@ -1059,7 +1087,7 @@ export function createQoderChannel(transport, region) {
             const upstreamModel = resolveQoderRouteModel(region, req.upstreamModel || req.model);
             const gwBase = getQoderGatewayBaseUrl(account, cfg);
             const url = `${gwBase}/api/v1/responses?AgentId=${encodeURIComponent(QODER_AGENT_ID)}`;
-            const sessionId = String(req.clientHeaders?.['x-session-id'] || account?.fingerprint?.deviceId || crypto.randomUUID()).trim();
+            const sessionId = deriveQoderConversationSessionId(req);
             const requestSetId = crypto.randomUUID();
             const headers = buildQoderGatewayHeaders(region, url, token, {
                 accept: 'text/event-stream',

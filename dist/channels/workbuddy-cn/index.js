@@ -86,7 +86,7 @@ export function createWorkBuddyCnChannel(transport) {
             ],
         },
         prepareChatRequest(account, req) {
-            const headers = buildWorkBuddyChatHeaders(account, 'cn');
+            const headers = buildWorkBuddyChatHeaders(account, 'cn', { clientHeaders: req.clientHeaders, body: req.body });
             const { body, report } = normalizeWorkBuddyOutbound({ ...req.body, model: req.upstreamModel, stream: true }, account, req.degraded);
             const base = getWorkBuddyEndpoint(account, 'cn');
             return {

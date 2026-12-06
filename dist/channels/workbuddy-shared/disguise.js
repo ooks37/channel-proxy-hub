@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { generateTraceIds } from '../../core/disguise/fingerprint-store.js';
 import { extractErrorTextAndCode, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 export const WB_CN_CHAT_UA = 'WorkBuddy/5.9.4 WorkBuddy/5.9.4 CLI/2.165.0';
@@ -59,12 +60,37 @@ export function getWorkBuddyDomain(account, edition) {
         return edition === 'intl' ? 'www.workbuddy.ai' : 'copilot.tencent.com';
     }
 }
-export function buildWorkBuddyChatHeaders(account, edition) {
+function deriveWorkBuddyConversationId(opts, fallbackId) {
+    const explicit = String(opts?.sessionKey || opts?.clientHeaders?.['x-session-id'] || opts?.clientHeaders?.['x-session-affinity'] || '').trim();
+    let seed = explicit;
+    if (!seed && Array.isArray(opts?.body?.messages)) {
+        const parts = [];
+        for (const m of opts.body.messages) {
+            if (!m || typeof m !== 'object') continue;
+            const role = String(m.role || '');
+            if (role === 'system' || role === 'developer') {
+                parts.push(typeof m.content === 'string' ? m.content.slice(0, 512) : JSON.stringify(m.content || '').slice(0, 512));
+            }
+            else if (role === 'user') {
+                parts.push(typeof m.content === 'string' ? m.content.slice(0, 512) : JSON.stringify(m.content || '').slice(0, 512));
+                break;
+            }
+        }
+        if (parts.length > 0)
+            seed = parts.join('|\n|');
+    }
+    if (!seed)
+        return fallbackId;
+    const h = crypto.createHash('sha256').update(seed).digest('hex');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+export function buildWorkBuddyChatHeaders(account, edition, opts = {}) {
     const token = getWorkBuddyToken(account);
     const uid = getWorkBuddyUid(account);
     const enterpriseId = String(account.credentials.enterpriseId || '').trim();
     const departmentInfo = String(account.credentials.departmentFullName || '').trim();
     const trace = generateTraceIds();
+    trace.conversationId = deriveWorkBuddyConversationId(opts, trace.conversationId);
     const origin = getWorkBuddyEndpoint(account, edition);
     const domain = getWorkBuddyDomain(account, edition);
     const headers = {
