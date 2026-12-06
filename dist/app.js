@@ -404,10 +404,12 @@ export async function buildApp(options = {}) {
             cacheControl: false,
             setHeaders: (res, filePath) => {
                 if (filePath.includes('/assets/')) {
-                    res.setHeader('Cache-Control', 'public, max-age=3600, must-revalidate');
+                    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
                 }
                 else if (filePath.endsWith('index.html')) {
-                    res.setHeader('Cache-Control', 'no-cache');
+                    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+                    res.setHeader('Pragma', 'no-cache');
+                    res.setHeader('Expires', '0');
                 }
             },
         });
@@ -419,7 +421,7 @@ export async function buildApp(options = {}) {
                 /^\/[^/]+\/v1(?:\/|$)/.test(urlPath)) {
                 return reply.code(404).send({ error: 'Not Found' });
             }
-            return reply.header('Cache-Control', 'no-cache').sendFile('index.html');
+            return reply.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0').header('Pragma', 'no-cache').sendFile('index.html');
         });
     }
     if (!options.disableScheduler) {
