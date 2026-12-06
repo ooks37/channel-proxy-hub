@@ -5136,5 +5136,103 @@ test('Loomy 2.0.0 Website Cookie + model-session + Auto-Refresh + Official Heade
     const bal = await lmPod.executeActivity('get_balance', verified.account);
     assert.equal(bal.success, true);
     assert.equal(bal.quotaUpdate.remainCredits, 150);
+    assert.equal(bal.quotaUpdate.expiringRemain, 30);
+    assert.ok(bal.quotaUpdate.nearestExpiryAt > 0, 'daily points must populate nearestExpiryAt for expiry-first routing');
     assert.match(bal.message, /永久积分 120.*每日积分 30/);
+
+    // 5. Loomy daily_checkin + onboarding_tasks + real /desktop/models capabilities.output_modalities filtering
+    let checkedIn = false;
+    const completedKeys = [];
+    const activityPod = createLoomyChannel({
+        async requestJson(_acc, req) {
+            if (req.url.endsWith('/desktop/models')) {
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        data: [
+                            { id: 'spark-x2.6', name: 'Spark X2.6', type: 'chat', protocol: 'openai_chat', context_length: 1048576, max_output_tokens: 131072, capabilities: { reasoning: true, vision: false, function_calling: true, input_modalities: ['text'], output_modalities: ['text'] } },
+                            { id: 'doubao-seedream-5.5', name: 'Seedream', type: 'image', capabilities: { input_modalities: ['text', 'image'], output_modalities: ['image'] } },
+                            { id: 'seedance-2-5', name: 'Seedance', type: 'video', capabilities: { input_modalities: ['text'], output_modalities: ['video'] } },
+                        ],
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.endsWith('/api/workspace/auth/points-summary')) {
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        success: true,
+                        data: {
+                            permanent: 1000,
+                            daily: checkedIn ? 5000 : 0,
+                            dailyCheckIn: { status: checkedIn ? 'claimed' : 'available', amount: 5000, businessDate: '2026-12-07', resetsAt: '2026-12-07T16:00:00.000Z' },
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.endsWith('/api/workspace/points/daily-check-in')) {
+                assert.equal(req.body.businessDate, '2026-12-07');
+                checkedIn = true;
+                return {
+                    status: 200,
+                    headers: {},
+                    data: { success: true, data: { dailyCheckIn: { status: 'claimed', amount: 5000, businessDate: '2026-12-07', resetsAt: '2026-12-07T16:00:00.000Z' } } },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.endsWith('/api/workspace/onboarding/tasks')) {
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        success: true,
+                        data: {
+                            tasks: {
+                                first_message: true,
+                                pick_skill: false,
+                                generate_ppt: false,
+                                set_schedule: completedKeys.includes('set_schedule'),
+                                install_skill: completedKeys.includes('install_skill'),
+                                configure_remote: true,
+                            },
+                            earned: 1500 + completedKeys.length * 1000,
+                            total: 6500,
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.endsWith('/api/workspace/onboarding/tasks/complete')) {
+                completedKeys.push(req.body.key);
+                return { status: 200, headers: {}, data: { success: true, data: { alreadyCompleted: false, balance: 1000 } }, rawText: '{}' };
+            }
+            throw new Error(`Unexpected activity URL: ${req.url}`);
+        },
+    });
+    const syncedChatModels = await activityPod.syncModels(verified.account);
+    assert.deepEqual(syncedChatModels.map((m) => m.modelId), ['spark-x2.6']);
+    assert.equal(syncedChatModels[0].capabilities.reasoning, true);
+    assert.equal(syncedChatModels[0].capabilities.maxInputTokens, 1048576);
+
+    const chk1 = await activityPod.executeActivity('daily_checkin', verified.account);
+    assert.equal(chk1.success, true);
+    assert.equal(chk1.alreadyCompleted, false);
+    assert.equal(chk1.rewardSummary, '+5000 每日积分');
+    assert.equal(chk1.quotaUpdate.remainCredits, 6000);
+    assert.equal(chk1.quotaUpdate.expiringRemain, 5000);
+    const chk2 = await activityPod.executeActivity('daily_checkin', verified.account);
+    assert.equal(chk2.success, true);
+    assert.equal(chk2.alreadyCompleted, true);
+
+    const ob1 = await activityPod.executeActivity('onboarding_tasks', verified.account);
+    assert.equal(ob1.success, true);
+    assert.equal(ob1.alreadyCompleted, false);
+    assert.deepEqual(completedKeys, ['set_schedule', 'install_skill']);
+    const ob2 = await activityPod.executeActivity('onboarding_tasks', verified.account);
+    assert.equal(ob2.success, true);
+    assert.equal(ob2.alreadyCompleted, true);
 });

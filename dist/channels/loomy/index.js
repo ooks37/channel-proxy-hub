@@ -745,6 +745,7 @@ export function createLoomyChannel(transport) {
             description: '科大讯飞 Loomy 2.0 独立专区：1:1 官方客户端 X-Loomy-Client + X-Loomy-Kernel + X-Loomy-Device-ID + W3C traceparent 鉴权、loomy_web_session 自动续期短效 Core 推理凭证、OpenAI/Anthropic 双协议自适应路由与 /desktop/models 同步',
             defaultEndpoint: LOOMY_DEFAULT_BASE_URL,
             defaultMaxConcurrency: 3,
+            defaultCheckinCron: '10 9 * * *',
             loginModes: [
                 {
                     id: 'sms',
@@ -770,41 +771,62 @@ export function createLoomyChannel(transport) {
             ],
             activities: [
                 {
+                    id: 'daily_checkin',
+                    name: '每日签到领积分 (+5000/日)',
+                    description: '每日北京时间 00:00 重置，自动查询当日签到状态并领取 5000 每日积分（当日有效，自动写入到期时间以优先消耗）',
+                    category: 'checkin',
+                    supportsBatch: true,
+                },
+                {
                     id: 'get_balance',
                     name: '查询积分余额与签到状态',
-                    description: '查询个人永久/每日积分余额、团队积分余额以及每日签到状态（同步至账号配额面板）',
+                    description: '查询个人永久/每日积分余额、团队积分余额、当日签到状态及桌宠打工进度（同步至账号配额面板）',
                     category: 'quota',
+                    supportsBatch: true,
+                },
+                {
+                    id: 'onboarding_tasks',
+                    name: '新手引导任务一键领积分',
+                    description: '查询 6 项新手引导任务状态，自动领取客户端可直领任务奖励（最高 +3500~10000 永久积分，单号一次性）',
+                    category: 'claim',
                     supportsBatch: true,
                 },
                 {
                     id: 'first_login_grant',
                     name: '检查/触发首次登录积分初始化',
-                    description: '调用 Loomy 首次登录积分接口检查或领取新账号首次登录积分',
+                    description: '调用 Loomy 首次登录积分接口检查或领取新账号首次登录积分（单号一次性）',
                     category: 'claim',
                     supportsBatch: true,
                 },
             ],
             defaultModels: [
                 {
-                    modelId: 'spark-x',
-                    upstreamId: 'spark-x',
-                    displayName: 'Spark-X (Loomy)',
-                    aliases: ['loomy/spark-x', 'imodel/spark-x'],
-                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 128000, maxOutputTokens: 16384 },
+                    modelId: 'spark-x2.6',
+                    upstreamId: 'spark-x2.6',
+                    displayName: 'Spark X2.6 (Loomy)',
+                    aliases: ['loomy/spark-x2.6', 'imodel/spark-x2.6'],
+                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 1048576, maxOutputTokens: 131072 },
                 },
                 {
-                    modelId: 'doubao-seed-2.0-mini',
-                    upstreamId: 'doubao-seed-2.0-mini',
-                    displayName: 'Doubao-Seed-2.0-Mini (Loomy)',
-                    aliases: ['loomy/doubao-seed-2.0-mini', 'imodel/doubao-seed-2.0-mini'],
-                    capabilities: { chat: true, vision: true, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 128000, maxOutputTokens: 16384 },
+                    modelId: 'DeepSeek-V4.1-Flash',
+                    upstreamId: 'DeepSeek-V4.1-Flash',
+                    displayName: 'DeepSeek V4.1 Flash (Loomy)',
+                    aliases: ['loomy/DeepSeek-V4.1-Flash', 'imodel/DeepSeek-V4.1-Flash'],
+                    capabilities: { chat: true, vision: true, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 1048576, maxOutputTokens: 384000 },
                 },
                 {
-                    modelId: 'qwen3.5-flash',
-                    upstreamId: 'qwen3.5-flash',
-                    displayName: 'Qwen3.5-Flash (Loomy)',
-                    aliases: ['loomy/qwen3.5-flash', 'imodel/qwen3.5-flash'],
-                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 128000, maxOutputTokens: 16384 },
+                    modelId: 'GLM-5.3-Flash',
+                    upstreamId: 'GLM-5.3-Flash',
+                    displayName: 'GLM 5.3 Flash (Loomy)',
+                    aliases: ['loomy/GLM-5.3-Flash', 'imodel/GLM-5.3-Flash'],
+                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 128000, maxOutputTokens: 32768 },
+                },
+                {
+                    modelId: 'qwen3.8-flash',
+                    upstreamId: 'qwen3.8-flash',
+                    displayName: 'Qwen 3.8 Flash (Loomy)',
+                    aliases: ['loomy/qwen3.8-flash', 'imodel/qwen3.8-flash'],
+                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 128000, maxOutputTokens: 32768 },
                 },
             ],
         },
@@ -1000,29 +1022,48 @@ export function createLoomyChannel(transport) {
                 const modelId = stripLoomyModelPrefix(rawObj?.id);
                 if (!modelId || seen.has(modelId.toLowerCase()))
                     continue;
-                const outputTypes = Array.isArray(rawObj?.outputTypes)
-                    ? rawObj.outputTypes.map((x) => String(x).toLowerCase())
-                    : Array.isArray(rawObj?.modalities?.output)
-                        ? rawObj.modalities.output.map((x) => String(x).toLowerCase())
-                        : null;
+                const modelType = String(rawObj?.type || '').trim().toLowerCase();
+                if (modelType === 'image' || modelType === 'video' || modelType === 'audio' || modelType === 'embedding')
+                    continue;
+                const capObj = rawObj?.capabilities && typeof rawObj.capabilities === 'object' ? rawObj.capabilities : null;
+                const rawOutputMods = Array.isArray(capObj?.output_modalities)
+                    ? capObj.output_modalities
+                    : Array.isArray(rawObj?.outputTypes)
+                        ? rawObj.outputTypes
+                        : Array.isArray(rawObj?.modalities?.output)
+                            ? rawObj.modalities.output
+                            : null;
+                const outputTypes = rawOutputMods ? rawOutputMods.map((x) => String(x).toLowerCase()) : null;
                 if (outputTypes && outputTypes.length > 0 && !outputTypes.includes('text'))
                     continue;
                 seen.add(modelId.toLowerCase());
                 const rawProto = String(rawObj?.protocol || '').trim().toLowerCase();
-                const upstreamProtocol = rawProto === 'anthropic' || rawProto === 'anthropic-messages' || (!rawProto && modelId.toLowerCase().includes('claude'))
+                const upstreamProtocol = rawProto === 'anthropic' || rawProto === 'anthropic-messages' || rawProto === 'anthropic_messages' || (!rawProto && modelId.toLowerCase().includes('claude'))
                     ? 'anthropic-messages'
                     : 'openai-chat';
                 syncedProtocolCache.set(modelId.toLowerCase(), upstreamProtocol);
                 const maxInputTokens = Number(rawObj?.contextWindow ?? rawObj?.context_window ?? rawObj?.context_length ?? rawObj?.inputTokenLimit ?? rawObj?.limit?.context);
                 const maxOutputTokens = Number(rawObj?.outputTokenLimit ?? rawObj?.max_output_tokens ?? rawObj?.max_tokens ?? rawObj?.limit?.output);
-                const inputTypes = Array.isArray(rawObj?.inputTypes)
-                    ? rawObj.inputTypes
-                    : Array.isArray(rawObj?.modalities?.input)
-                        ? rawObj.modalities.input
-                        : null;
-                const vision = inputTypes
-                    ? inputTypes.some((m) => String(m).toLowerCase() === 'image')
-                    : Boolean(rawObj?.attachment);
+                const inputTypes = Array.isArray(capObj?.input_modalities)
+                    ? capObj.input_modalities
+                    : Array.isArray(rawObj?.inputTypes)
+                        ? rawObj.inputTypes
+                        : Array.isArray(rawObj?.modalities?.input)
+                            ? rawObj.modalities.input
+                            : null;
+                const vision = typeof capObj?.vision === 'boolean'
+                    ? capObj.vision
+                    : inputTypes
+                        ? inputTypes.some((m) => String(m).toLowerCase() === 'image')
+                        : Boolean(rawObj?.attachment);
+                const reasoning = typeof capObj?.reasoning === 'boolean'
+                    ? capObj.reasoning
+                    : Boolean(rawObj?.reasoning);
+                const tools = typeof capObj?.function_calling === 'boolean'
+                    ? capObj.function_calling
+                    : rawObj?.tool_call !== undefined
+                        ? Boolean(rawObj.tool_call)
+                        : true;
                 out.push({
                     modelId,
                     upstreamId: modelId,
@@ -1034,8 +1075,8 @@ export function createLoomyChannel(transport) {
                     capabilities: {
                         chat: true,
                         vision,
-                        reasoning: Boolean(rawObj?.reasoning),
-                        tools: rawObj?.tool_call !== undefined ? Boolean(rawObj.tool_call) : true,
+                        reasoning,
+                        tools,
                         upstreamProtocol,
                         ...(Number.isFinite(maxInputTokens) && maxInputTokens > 0 ? { maxInputTokens } : {}),
                         ...(Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? { maxOutputTokens } : {}),
@@ -1048,6 +1089,210 @@ export function createLoomyChannel(transport) {
         async executeActivity(activityId, account, params = {}) {
             const { rootBaseUrl } = resolveLoomyEndpoints(account);
             const hasWebCookie = Boolean(getLoomyWebCookie(account));
+            const formatBeijingDate = () => {
+                const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+                return ['year', 'month', 'day'].map((t) => parts.find((p) => p.type === t)?.value || '').join('-');
+            };
+            const buildWorkspaceQuota = (summaryData, teamIdentityData = null, teamBalData = null, petWorkData = null) => {
+                const permanent = pickFirstFiniteNumber(summaryData, ['permanent']);
+                const daily = pickFirstFiniteNumber(summaryData, ['daily']);
+                const personalRemain = (permanent !== null || daily !== null)
+                    ? Number(((permanent ?? 0) + (daily ?? 0)).toFixed(4))
+                    : extractLoomyBalance(summaryData);
+                const teamRemain = extractLoomyBalance(teamBalData);
+                const dailyResetMs = parseTimestampMs(summaryData?.dailyCheckIn?.resetsAt);
+                const packages = [];
+                if (permanent !== null)
+                    packages.push({ name: '永久积分', remain: permanent });
+                if (daily !== null)
+                    packages.push({ name: '每日积分', remain: daily, ...(dailyResetMs ? { expiresAt: dailyResetMs } : {}) });
+                if (teamRemain !== null)
+                    packages.push({ name: '团队积分', remain: teamRemain });
+                const effectiveRemain = personalRemain !== null && teamRemain !== null
+                    ? Number((personalRemain + teamRemain).toFixed(4))
+                    : (personalRemain ?? teamRemain);
+                const summaryParts = [];
+                if (permanent !== null)
+                    summaryParts.push(`永久积分 ${permanent}`);
+                if (daily !== null)
+                    summaryParts.push(`每日积分 ${daily}`);
+                if (teamRemain !== null)
+                    summaryParts.push(`团队积分 ${teamRemain}`);
+                if (summaryData?.dailyCheckIn?.status) {
+                    const stMap = { claimed: '今日已签到', available: `可签到 +${summaryData.dailyCheckIn.amount ?? 0}`, inactive: '签到未开启' };
+                    summaryParts.push(stMap[summaryData.dailyCheckIn.status] || summaryData.dailyCheckIn.status);
+                }
+                const petEarned = pickFirstFiniteNumber(petWorkData?.status, ['earnedPointsToday']);
+                const petCap = pickFirstFiniteNumber(petWorkData?.config, ['dailyMaxPoints']);
+                if (petEarned !== null && petCap !== null) {
+                    summaryParts.push(`桌宠打工 ${petEarned}/${petCap}`);
+                }
+                const nearestExpiryAt = daily !== null && daily > 0 && dailyResetMs ? dailyResetMs : null;
+                const expiringRemain = daily !== null && daily > 0 ? daily : 0;
+                const quotaUpdate = effectiveRemain !== null ? {
+                    remainCredits: effectiveRemain,
+                    remain: effectiveRemain,
+                    remainKnown: true,
+                    nearestExpiryAt,
+                    expiringRemain,
+                    planName: teamIdentityData?.currentTeamId ? 'Loomy 团队积分' : 'Loomy 个人积分',
+                    ...(packages.length > 0 ? { packages } : {}),
+                } : null;
+                return { permanent, daily, personalRemain, teamRemain, effectiveRemain, summaryParts, quotaUpdate };
+            };
+
+            if (activityId === 'daily_checkin') {
+                if (!hasWebCookie) {
+                    return {
+                        success: false,
+                        message: '每日签到需要 Loomy 2.0 Website Cookie，请通过手机号短信验证码重新登录该账号',
+                    };
+                }
+                try {
+                    const beforeSummary = await requestWorkspaceJson(account, 'auth/points-summary', { method: 'GET' });
+                    const checkInInfo = beforeSummary?.dailyCheckIn && typeof beforeSummary.dailyCheckIn === 'object' ? beforeSummary.dailyCheckIn : null;
+                    const businessDate = (typeof checkInInfo?.businessDate === 'string' && /^d{4}-d{2}-d{2}$/.test(checkInInfo.businessDate))
+                        ? checkInInfo.businessDate
+                        : formatBeijingDate();
+                    if (checkInInfo?.status === 'claimed') {
+                        const q = buildWorkspaceQuota(beforeSummary);
+                        return {
+                            success: true,
+                            alreadyCompleted: true,
+                            message: `今日已签到 (+${checkInInfo.amount ?? 5000} 每日积分，${businessDate})${q.effectiveRemain !== null ? ` · 当前可用 ${q.effectiveRemain}` : ''}`,
+                            ...(q.quotaUpdate ? { quotaUpdate: q.quotaUpdate } : {}),
+                            data: { beforeSummary },
+                        };
+                    }
+                    if (checkInInfo?.status === 'inactive') {
+                        const q = buildWorkspaceQuota(beforeSummary);
+                        return {
+                            success: true,
+                            alreadyCompleted: true,
+                            message: '当前账号每日签到活动未开启',
+                            ...(q.quotaUpdate ? { quotaUpdate: q.quotaUpdate } : {}),
+                            data: { beforeSummary },
+                        };
+                    }
+                    const checkRes = await requestWorkspaceJson(account, 'points/daily-check-in', {
+                        method: 'POST',
+                        body: { businessDate },
+                    });
+                    const afterSummary = await requestWorkspaceJson(account, 'auth/points-summary', { method: 'GET' }).catch(() => beforeSummary);
+                    const claimedState = checkRes?.dailyCheckIn || afterSummary?.dailyCheckIn || checkInInfo;
+                    const amount = pickFirstFiniteNumber(claimedState, ['amount']) ?? pickFirstFiniteNumber(checkRes, ['amount', 'points', 'grantedPoints']) ?? 5000;
+                    const q = buildWorkspaceQuota(afterSummary);
+                    return {
+                        success: true,
+                        alreadyCompleted: false,
+                        rewardSummary: `+${amount} 每日积分`,
+                        message: `每日签到成功 (+${amount} 每日积分，${businessDate})${q.effectiveRemain !== null ? ` · 当前可用 ${q.effectiveRemain}` : ''}`,
+                        ...(q.quotaUpdate ? { quotaUpdate: q.quotaUpdate } : {}),
+                        data: { checkRes, afterSummary },
+                    };
+                }
+                catch (err) {
+                    if (err?.code === 'FREE_REWARD_VERIFICATION_REQUIRED') {
+                        return {
+                            success: false,
+                            message: '每日签到触发极验验证码复核 (FREE_REWARD_VERIFICATION_REQUIRED)，请在 Loomy 官方客户端或网页手动完成本次验证',
+                            data: err.payload,
+                        };
+                    }
+                    if (err?.code === 'FREE_REWARD_REJECTED') {
+                        return {
+                            success: false,
+                            message: '当前账号暂不满足每日签到领取条件 (FREE_REWARD_REJECTED)',
+                        };
+                    }
+                    if (err?.status === 401 || err?.code === 'UNAUTHENTICATED') {
+                        return {
+                            success: false,
+                            message: `Loomy Workspace 登录态已失效 (${err.code || 'HTTP_401'}): ${err.message}`,
+                        };
+                    }
+                    return { success: false, message: `每日签到失败: ${err?.message || err}` };
+                }
+            }
+
+            if (activityId === 'onboarding_tasks') {
+                if (!hasWebCookie) {
+                    return {
+                        success: false,
+                        message: '新手任务查询与领取需要 Loomy 2.0 Website Cookie，请通过手机号短信验证码重新登录',
+                    };
+                }
+                try {
+                    const statusData = await requestWorkspaceJson(account, 'onboarding/tasks', { method: 'GET' });
+                    const tasks = statusData?.tasks && typeof statusData.tasks === 'object' ? statusData.tasks : {};
+                    const allKeys = ['first_message', 'pick_skill', 'generate_ppt', 'set_schedule', 'install_skill', 'configure_remote'];
+                    const clientClaimable = ['set_schedule', 'install_skill', 'configure_remote'];
+                    const pendingClient = clientClaimable.filter((k) => tasks[k] !== true);
+                    const claimed = [];
+                    let stoppedByVerification = false;
+                    for (const key of pendingClient) {
+                        try {
+                            const r = await requestWorkspaceJson(account, 'onboarding/tasks/complete', { method: 'POST', body: { key } });
+                            if (!r?.alreadyCompleted) {
+                                claimed.push({ key, balance: r?.balance });
+                            }
+                            tasks[key] = true;
+                        }
+                        catch (taskErr) {
+                            if (taskErr?.code === 'FREE_REWARD_VERIFICATION_REQUIRED') {
+                                stoppedByVerification = true;
+                                break;
+                            }
+                            if (taskErr?.status === 401 || taskErr?.code === 'UNAUTHENTICATED') {
+                                throw taskErr;
+                            }
+                        }
+                    }
+                    const doneCount = allKeys.filter((k) => tasks[k] === true).length;
+                    const afterTasks = claimed.length > 0
+                        ? await requestWorkspaceJson(account, 'onboarding/tasks', { method: 'GET' }).catch(() => statusData)
+                        : statusData;
+                    const afterSummary = claimed.length > 0
+                        ? await requestWorkspaceJson(account, 'auth/points-summary', { method: 'GET' }).catch(() => null)
+                        : null;
+                    const earnedNow = pickFirstFiniteNumber(afterTasks, ['earned']) ?? pickFirstFiniteNumber(statusData, ['earned']) ?? 0;
+                    const earnedBefore = pickFirstFiniteNumber(statusData, ['earned']) ?? 0;
+                    const delta = Math.max(0, earnedNow - earnedBefore);
+                    const q = afterSummary ? buildWorkspaceQuota(afterSummary) : null;
+                    if (claimed.length > 0) {
+                        return {
+                            success: true,
+                            alreadyCompleted: false,
+                            ...(delta > 0 ? { rewardSummary: `+${delta} 永久积分` } : {}),
+                            message: `新手任务自动领取 ${claimed.length} 项 (${claimed.map((c) => c.key).join(', ')})${delta > 0 ? ` +${delta} 永久积分` : ''} · 总进度 ${doneCount}/6 (累计 ${earnedNow} 积分)`,
+                            ...(q?.quotaUpdate ? { quotaUpdate: q.quotaUpdate } : {}),
+                            data: { claimed, tasks: afterTasks },
+                        };
+                    }
+                    if (stoppedByVerification) {
+                        return {
+                            success: false,
+                            message: `新手任务领取触发极验验证码复核 (${doneCount}/6 已完成)，请在官方客户端完成`,
+                            data: { tasks: statusData },
+                        };
+                    }
+                    return {
+                        success: true,
+                        alreadyCompleted: true,
+                        message: doneCount >= 6
+                            ? `新手任务已全部完成 (6/6，累计已获 ${earnedNow} 积分)`
+                            : `可自动领取的新手任务已完成 (${doneCount}/6，累计已获 ${earnedNow} 积分；其余需真实对话/技能/PPT 触发)`,
+                        data: { tasks: statusData },
+                    };
+                }
+                catch (err) {
+                    if (err?.status === 401 || err?.code === 'UNAUTHENTICATED') {
+                        return { success: false, message: `Loomy Workspace 登录态已失效 (${err.code || 'HTTP_401'}): ${err.message}` };
+                    }
+                    return { success: false, message: `新手任务查询/领取失败: ${err?.message || err}` };
+                }
+            }
+
             if (activityId === 'first_login_grant') {
                 if (hasWebCookie) {
                     try {
@@ -1113,53 +1358,22 @@ export function createLoomyChannel(transport) {
             if (activityId === 'get_balance') {
                 if (hasWebCookie) {
                     try {
-                        const [summaryData, teamIdentityData] = await Promise.all([
+                        const [summaryData, teamIdentityData, petWorkData] = await Promise.all([
                             requestWorkspaceJson(account, 'auth/points-summary', { method: 'GET' }),
                             requestWorkspaceJson(account, 'auth/team-identity', { method: 'GET' }).catch(() => null),
+                            requestWorkspaceJson(account, 'pet-work', { method: 'GET' }).catch(() => null),
                         ]);
                         let teamBalData = null;
                         if (teamIdentityData?.currentTeamId) {
                             teamBalData = await requestWorkspaceJson(account, 'team/points/balance', { method: 'GET' }).catch(() => null);
                         }
-                        const permanent = pickFirstFiniteNumber(summaryData, ['permanent']);
-                        const daily = pickFirstFiniteNumber(summaryData, ['daily']);
-                        const personalRemain = (permanent !== null || daily !== null)
-                            ? Number(((permanent ?? 0) + (daily ?? 0)).toFixed(4))
-                            : extractLoomyBalance(summaryData);
-                        const teamRemain = extractLoomyBalance(teamBalData);
-                        const packages = [];
-                        if (permanent !== null)
-                            packages.push({ name: '永久积分', remain: permanent });
-                        if (daily !== null)
-                            packages.push({ name: '每日积分', remain: daily });
-                        if (teamRemain !== null)
-                            packages.push({ name: '团队积分', remain: teamRemain });
-                        const effectiveRemain = personalRemain !== null && teamRemain !== null
-                            ? Number((personalRemain + teamRemain).toFixed(4))
-                            : (personalRemain ?? teamRemain);
-                        const summaryParts = [];
-                        if (permanent !== null)
-                            summaryParts.push(`永久积分 ${permanent}`);
-                        if (daily !== null)
-                            summaryParts.push(`每日积分 ${daily}`);
-                        if (teamRemain !== null)
-                            summaryParts.push(`团队积分 ${teamRemain}`);
-                        if (summaryData?.dailyCheckIn?.status) {
-                            const stMap = { claimed: '今日已签到', available: `可签到 +${summaryData.dailyCheckIn.amount ?? 0}`, inactive: '签到未开启' };
-                            summaryParts.push(stMap[summaryData.dailyCheckIn.status] || summaryData.dailyCheckIn.status);
-                        }
-                        if (effectiveRemain !== null) {
+                        const q = buildWorkspaceQuota(summaryData, teamIdentityData, teamBalData, petWorkData);
+                        if (q.effectiveRemain !== null && q.quotaUpdate) {
                             return {
                                 success: true,
-                                message: summaryParts.length > 0 ? summaryParts.join(' · ') : `可用积分 ${effectiveRemain}`,
-                                quotaUpdate: {
-                                    remainCredits: effectiveRemain,
-                                    remain: effectiveRemain,
-                                    remainKnown: true,
-                                    planName: teamIdentityData?.currentTeamId ? 'Loomy 团队积分' : 'Loomy 个人积分',
-                                    ...(packages.length > 0 ? { packages } : {}),
-                                },
-                                data: { summaryData, teamIdentityData, teamBalData },
+                                message: q.summaryParts.length > 0 ? q.summaryParts.join(' · ') : `可用积分 ${q.effectiveRemain}`,
+                                quotaUpdate: q.quotaUpdate,
+                                data: { summaryData, teamIdentityData, teamBalData, petWorkData },
                             };
                         }
                     }
