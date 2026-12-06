@@ -11,6 +11,32 @@ export const QODER_COSY_VERSION = QODER_COSY_VERSION_INTL;
 export function getQoderCosyVersion(region) {
     return region === 'cn' ? QODER_COSY_VERSION_CN : QODER_COSY_VERSION_INTL;
 }
+export function buildQoderUserAgent(region) {
+    return `QoderCLI/${getQoderCosyVersion(region)}`;
+}
+function deriveQoderConversationSessionId(req) {
+    const explicit = String(req?.clientHeaders?.['x-session-id'] || req?.clientHeaders?.['x-session-affinity'] || '').trim();
+    if (explicit)
+        return explicit;
+    const msgs = Array.isArray(req?.body?.messages) ? req.body.messages : [];
+    const parts = [];
+    for (const m of msgs) {
+        if (!m || typeof m !== 'object') continue;
+        const role = String(m.role || '');
+        if (role === 'system' || role === 'developer') {
+            parts.push(typeof m.content === 'string' ? m.content.slice(0, 512) : JSON.stringify(m.content || '').slice(0, 512));
+        }
+        else if (role === 'user') {
+            parts.push(typeof m.content === 'string' ? m.content.slice(0, 512) : JSON.stringify(m.content || '').slice(0, 512));
+            break;
+        }
+    }
+    if (parts.length > 0) {
+        const h = crypto.createHash('sha256').update(parts.join('|\n|')).digest('hex');
+        return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+    }
+    return crypto.randomUUID();
+}
 export const QODER_AGENT_ID = 'agent_common';
 export const QODER_SESSION_TYPE = 'qcode';
 export const QODER_DEFAULT_TOKEN_TTL_MS = 30 * 86400_000;
@@ -140,6 +166,7 @@ export function buildQoderRegionHeaders(region, targetUrl) {
 export function buildQoderIdentityHeaders(region, targetUrl, accessToken, hasJsonBody = false) {
     const headers = {
         Accept: 'application/json',
+        'User-Agent': buildQoderUserAgent(region),
         ...buildQoderRegionHeaders(region, targetUrl),
     };
     if (hasJsonBody) {
@@ -156,6 +183,7 @@ export function buildQoderGatewayHeaders(region, targetUrl, accessToken, options
     const clean = stripQoderBearer(accessToken);
     const headers = {
         Accept: options.accept || 'application/json',
+        'User-Agent': buildQoderUserAgent(region),
         'Cosy-ClientType': QODER_COSY_CLIENT_TYPE,
         'Cosy-Version': getQoderCosyVersion(region),
         'X-Request-Id': options.requestId || crypto.randomUUID(),
@@ -194,21 +222,29 @@ export function buildQoderAuthUrl(region, challenge, nonce, clientId = QODER_CLI
     return `${cfg.websiteBaseUrl}/device/selectAccounts?${params.toString()}`;
 }
 
+const QODER_MIN_VALID_TS_MS = Date.UTC(2020, 0, 1);
+const QODER_MAX_VALID_TS_MS = Date.UTC(2100, 0, 1);
 export function parseQoderTimestampMs(rawExpiresAt, rawExpiresIn, now = Date.now()) {
+    const toMs = (n) => (n >= 1e11 ? n : n >= 1e8 ? n * 1000 : n);
+    const validMs = (ms) => (Number.isFinite(ms) && ms >= QODER_MIN_VALID_TS_MS && ms <= QODER_MAX_VALID_TS_MS ? Math.trunc(ms) : undefined);
     if (rawExpiresAt !== undefined && rawExpiresAt !== null && rawExpiresAt !== '') {
         if (typeof rawExpiresAt === 'number' && Number.isFinite(rawExpiresAt) && rawExpiresAt > 0) {
-            return rawExpiresAt > 1e12 ? Math.trunc(rawExpiresAt) : rawExpiresAt > 1e9 ? Math.trunc(rawExpiresAt * 1000) : Math.trunc(rawExpiresAt);
+            const ok = validMs(toMs(rawExpiresAt));
+            if (ok !== undefined)
+                return ok;
         }
         const s = String(rawExpiresAt).trim();
         if (s) {
             const num = Number(s);
             if (Number.isFinite(num) && num > 0) {
-                return num > 1e12 ? Math.trunc(num) : num > 1e9 ? Math.trunc(num * 1000) : Math.trunc(num);
+                const ok = validMs(toMs(num));
+                if (ok !== undefined)
+                    return ok;
             }
             const parsed = Date.parse(s);
-            if (Number.isFinite(parsed) && parsed > 0) {
-                return parsed;
-            }
+            const ok = validMs(parsed);
+            if (ok !== undefined)
+                return ok;
         }
     }
     const sec = Number(rawExpiresIn);
@@ -1051,7 +1087,7 @@ export function createQoderChannel(transport, region) {
             const upstreamModel = resolveQoderRouteModel(region, req.upstreamModel || req.model);
             const gwBase = getQoderGatewayBaseUrl(account, cfg);
             const url = `${gwBase}/api/v1/responses?AgentId=${encodeURIComponent(QODER_AGENT_ID)}`;
-            const sessionId = String(req.clientHeaders?.['x-session-id'] || account?.fingerprint?.deviceId || crypto.randomUUID()).trim();
+            const sessionId = deriveQoderConversationSessionId(req);
             const requestSetId = crypto.randomUUID();
             const headers = buildQoderGatewayHeaders(region, url, token, {
                 accept: 'text/event-stream',

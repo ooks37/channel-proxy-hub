@@ -108,8 +108,12 @@ function buildStealthInitScript(channelId, lang) {
   try {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });
     Object.defineProperty(navigator, 'languages', { get: () => ${langs}, configurable: true });
+    Object.defineProperty(navigator, 'vendor', { get: () => 'Google Inc.', configurable: true });
+    if (!navigator.plugins || navigator.plugins.length === 0) {
+      Object.defineProperty(navigator, 'plugins', { get: () => [{ name: 'Chrome PDF Plugin' }, { name: 'Chrome PDF Viewer' }, { name: 'Native Client' }], configurable: true });
+    }
     if (!window.chrome) {
-      Object.defineProperty(window, 'chrome', { value: { runtime: {} }, configurable: true });
+      Object.defineProperty(window, 'chrome', { value: { runtime: {}, app: { isInstalled: false } }, configurable: true });
     }
     const origQuery = window.navigator.permissions?.query?.bind(window.navigator.permissions);
     if (origQuery) {
@@ -121,7 +125,7 @@ function buildStealthInitScript(channelId, lang) {
     const recordCb = (u) => {
       if (typeof u !== 'string') return;
       const s = u.trim();
-      if (/^(office-raccoon|zcode|trae|cursor|codearts-agent):\\/\\//i.test(s) || /^https?:\\/\\/(localhost|127\\.0\\.0\\.1)(:\\d+)?\\/(authorize|auth\\/callback|oauth\\/callback)/i.test(s)) {
+      if (/^(office-raccoon|zcode|trae|cursor|codearts-agent|loomy-desktop|loomy):\\/\\//i.test(s) || /^https?:\\/\\/(localhost|127\\.0\\.0\\.1)(:\\d+)?\\/(authorize|auth\\/callback|oauth\\/callback)/i.test(s)) {
         window.__cphCaughtCallbackUrl = s;
       }
     };
@@ -147,6 +151,14 @@ function buildStealthInitScript(channelId, lang) {
       if (origReplace) {
         window.location.replace = (u) => { recordCb(String(u || '')); return origReplace(u); };
       }
+    }
+    if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+      window.navigation.addEventListener('navigate', (ev) => {
+        try {
+          const destUrl = ev && ev.destination && ev.destination.url;
+          if (destUrl) recordCb(String(destUrl));
+        } catch {}
+      });
     }
   } catch {}
   ${workbuddySocialRestore}
@@ -612,7 +624,7 @@ export class RemoteBrowserSession {
             // 6. Auto-follow OAuth popups (e.g. WeChat/Google popup windows) & fallback screenshot heartbeat
             this.targetWatchTimer = setInterval(() => {
                 void this.syncActiveTarget(lang, tz);
-            }, 1200);
+            }, 450);
             this.screenshotTimer = setInterval(() => {
                 if (this.closed || !this.cdp || !this.cdp.isOpen)
                     return;
@@ -680,7 +692,6 @@ export class RemoteBrowserSession {
         this.currentTitle = target.title || '';
         await client.send('Page.enable');
         await client.send('Network.enable');
-        await client.send('Runtime.enable');
         await client.send('Page.bringToFront').catch(() => { });
         await client
             .send('Emulation.setDeviceMetricsOverride', {
@@ -999,7 +1010,7 @@ export class RemoteBrowserSession {
             }
         }
         else if (cmd.type === 'reload') {
-            await this.cdp.send('Page.reload', {});
+            await this.cdp.send('Page.reload', { ignoreCache: true });
         }
         else if (cmd.type === 'back') {
             const hist = await this.cdp.send('Page.getNavigationHistory', {});

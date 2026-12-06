@@ -51,7 +51,7 @@ export function inferJsonErrorStatus(obj, msg) {
         return 401;
     if (errType.includes('permission'))
         return 403;
-    if (errType.includes('invalid_request') || /param model unsupport|model unsupport|model.*not.?found|does not exist/.test(lowMsg))
+    if (errType.includes('invalid_request') || errType.includes('bad_request') || errType === 'badrequest' || /非法模型|模型不存在|param model unsupport|model unsupport|model.*not.?found|does not exist/.test(lowMsg))
         return 400;
     if (hwCode)
         return 400;

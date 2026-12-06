@@ -300,6 +300,8 @@ export const DEFAULT_GLOBAL_SETTINGS = {
     defaultStickyTtlSec: 1800,
     defaultQueueTimeoutMs: 3000,
     defaultStrategy: 'channel-then-expiry',
+    // Short-term window (days, supports decimals) for expiring-then-channel strategy & GR pool badges
+    shortExpiryDays: 15,
     debugCaptureMode: 'all',
     logRetentionDays: 30,
     // Session sticky settings
@@ -336,6 +338,7 @@ export const DEFAULT_GLOBAL_SETTINGS = {
 
 const VALID_STRATEGIES = new Set([
     'channel-then-expiry',
+    'expiring-then-channel',
     'global-expiry-first',
     'balance-first',
     'weighted-rr',
@@ -353,6 +356,15 @@ function clampInt(val, min, max, fallback) {
     return Math.min(max, Math.max(min, Math.round(n)));
 }
 
+function clampFloat(val, min, max, fallback) {
+    if (val === undefined || val === null || val === '')
+        return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n))
+        return fallback;
+    return Math.min(max, Math.max(min, Math.round(n * 100) / 100));
+}
+
 function normalizeSettings(parsed, base = DEFAULT_GLOBAL_SETTINGS) {
     return {
         requireApiKey: parsed.requireApiKey !== undefined ? Boolean(parsed.requireApiKey) : base.requireApiKey,
@@ -362,6 +374,7 @@ function normalizeSettings(parsed, base = DEFAULT_GLOBAL_SETTINGS) {
         defaultStrategy: parsed.defaultStrategy && VALID_STRATEGIES.has(parsed.defaultStrategy)
             ? parsed.defaultStrategy
             : base.defaultStrategy,
+        shortExpiryDays: clampFloat(parsed.shortExpiryDays, 0.5, 365, base.shortExpiryDays ?? 15),
         debugCaptureMode: parsed.debugCaptureMode && VALID_DEBUG_MODES.has(parsed.debugCaptureMode)
             ? parsed.debugCaptureMode
             : base.debugCaptureMode,

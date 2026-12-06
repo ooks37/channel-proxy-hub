@@ -92,6 +92,16 @@ export class RouterRepo {
             : input.id || `gr-${crypto.randomBytes(6).toString('hex')}`;
         const createdAt = existing ? Number(existing.created_at) : now;
         const sortedTargets = [...input.targets].sort((a, b) => a.priority - b.priority);
+        const seenAliases = new Set([trimmedModel.toLowerCase()]);
+        const dedupedAliases = [];
+        for (const rawAlias of Array.isArray(input.aliases) ? input.aliases : []) {
+            const a = String(rawAlias || '').trim();
+            const low = a.toLowerCase();
+            if (!a || seenAliases.has(low))
+                continue;
+            seenAliases.add(low);
+            dedupedAliases.push(a);
+        }
         const safeSticky = Number.isFinite(Number(input.stickyTtlSec)) ? Math.max(0, Math.round(Number(input.stickyTtlSec))) : 1800;
         const safeQueue = Number.isFinite(Number(input.queueTimeoutMs)) ? Math.max(0, Math.round(Number(input.queueTimeoutMs))) : 3000;
         let safeRetries = null;
@@ -106,7 +116,7 @@ export class RouterRepo {
             unified_model = ?, display_name = ?, aliases_json = ?, strategy = ?,
             sticky_ttl_sec = ?, queue_timeout_ms = ?, max_retries = ?, enabled = ?, targets_json = ?, updated_at = ?
            WHERE id = ?`)
-                .run(trimmedModel, (input.displayName || trimmedModel).trim(), JSON.stringify(input.aliases ?? []), input.strategy ?? 'channel-then-expiry', safeSticky, safeQueue, safeRetries, input.enabled === false ? 0 : 1, JSON.stringify(sortedTargets), now, id);
+                .run(trimmedModel, (input.displayName || trimmedModel).trim(), JSON.stringify(dedupedAliases), input.strategy ?? 'channel-then-expiry', safeSticky, safeQueue, safeRetries, input.enabled === false ? 0 : 1, JSON.stringify(sortedTargets), now, id);
             this.invalidate();
             return this.getById(id);
         }
@@ -114,7 +124,7 @@ export class RouterRepo {
             .prepare(`INSERT INTO global_model_routes
          (id, unified_model, display_name, aliases_json, strategy, sticky_ttl_sec, queue_timeout_ms, max_retries, enabled, targets_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-            .run(id, trimmedModel, (input.displayName || trimmedModel).trim(), JSON.stringify(input.aliases ?? []), input.strategy ?? 'channel-then-expiry', safeSticky, safeQueue, safeRetries, input.enabled === false ? 0 : 1, JSON.stringify(sortedTargets), createdAt, now);
+            .run(id, trimmedModel, (input.displayName || trimmedModel).trim(), JSON.stringify(dedupedAliases), input.strategy ?? 'channel-then-expiry', safeSticky, safeQueue, safeRetries, input.enabled === false ? 0 : 1, JSON.stringify(sortedTargets), createdAt, now);
         this.invalidate();
         return this.getById(id);
     }

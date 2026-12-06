@@ -104,6 +104,17 @@ export function evaluateAccountRenewal(acc) {
     const tokenExpiresAt = parseCredTimestampMs(c.expiresAt ?? c.expires_at ?? c.expiration) ??
         decodeJwtExpMsSafe(accessToken);
 
+    if (channelId === 'loomy') {
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: 'manual',
+            badge: '需手动换证',
+            method: 'Loomy Session',
+            detail: 'Loomy 桌面端 Session Token（约 14 天有效）不支持无私钥后台自动续期，过期后请重新导入客户端 auth-session.json 或 Session Token',
+            tokenExpiresAt,
+        };
+    }
     if (channelId === 'opencode') {
         return {
             channelSupportsRefresh: false,

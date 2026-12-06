@@ -1,6 +1,21 @@
 /* ZYAPI Bespoke Pod Studio Views (OpenCode Zen / ModelScope Studio / Huawei CodeArts Console) */
 /* Breaks out of the legacy ChannelPodView template with domain-native architectures */
 
+function fmtCronShort(expr) {
+  const raw = String(expr || '').trim();
+  if (!raw) return '每日定时';
+  const parts = raw.split(/\s+/);
+  if (parts.length !== 5) return raw;
+  const [m, h, dom, mon, dow] = parts;
+  if (/^\d+$/.test(m) && /^\d+$/.test(h) && dom === '*' && mon === '*' && dow === '*') {
+    return `每日 ${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  }
+  if (/^\d+$/.test(m) && /^\*\/\d+$/.test(h) && dom === '*' && mon === '*' && dow === '*') {
+    return `每 ${h.slice(2)} 小时`;
+  }
+  return raw;
+}
+
 function getRuntime() {
   const R = globalThis.__CPH_RUNTIME__;
   if (!R || !R.vue) throw new Error('CPH_RUNTIME not initialized');
@@ -243,8 +258,16 @@ export function create_OpenCodePodView() {
     setup(props, { emit }) {
       const comps = R.components || {};
       const activeTab = ref(VALID_TABS.includes(props.initialTab) ? props.initialTab : 'accounts');
+      if (props.initialTab && !VALID_TABS.includes(props.initialTab)) {
+        emit('tab-change', 'accounts');
+      }
       watch(() => props.initialTab, (v) => {
-        if (VALID_TABS.includes(v) && activeTab.value !== v) activeTab.value = v;
+        if (VALID_TABS.includes(v)) {
+          if (activeTab.value !== v) activeTab.value = v;
+        } else if (v) {
+          activeTab.value = 'accounts';
+          emit('tab-change', 'accounts');
+        }
       });
       function setTab(t) {
         activeTab.value = t;
@@ -896,7 +919,7 @@ export function create_OpenCodePodView() {
                         onClick: () => emit('open-router'),
                       }, `/v1 路由 ${linkedCount} 条 →`),
                     ]),
-                    h('p', { class: 'cph-st-subtitle' }, '免账号匿名代理池架构：由本机 opencode2api 引擎自动轮询多出口 IP（异常 403/429 秒切下一出口），内置 Bun/TLS 1:1 官方客户端伪装'),
+                    h('p', { class: 'cph-st-subtitle', title: '免账号匿名代理池架构：由本机 opencode2api 引擎自动轮询多出口 IP（异常 403/429 秒切下一出口），内置 Bun/TLS 1:1 官方客户端伪装' }, '免账号匿名代理池架构：由本机 opencode2api 引擎自动轮询多出口 IP（异常 403/429 秒切下一出口），内置 Bun/TLS 1:1 官方客户端伪装'),
                   ]),
                 ]),
                 h('div', { class: 'cph-st-actions' }, [
@@ -1548,8 +1571,8 @@ export function create_OpenCodePodView() {
                           })),
                     ])
                   : activeTab.value === 'reports'
-                    ? (comps.ReportsTab ? h(comps.ReportsTab, { channelId: 'opencode', onNotify: (m) => emit('notify', m) }) : null)
-                    : (comps.LogsTab ? h(comps.LogsTab, { channelId: 'opencode', onNotify: (m) => emit('notify', m) }) : null),
+                    ? (comps.ReportsTab ? h(comps.ReportsTab, { channelId: 'opencode', onNotify: (m, lv) => emit('notify', m, lv) }) : null)
+                    : (comps.LogsTab ? h(comps.LogsTab, { channelId: 'opencode', onNotify: (m, lv) => emit('notify', m, lv) }) : null),
           ]),
 
           /* ── Add Custom Proxy Modal ── */
@@ -1760,7 +1783,7 @@ export function create_OpenCodePodView() {
               { id: 'python', label: 'Python SDK' },
             ],
             getCode: getSnippet,
-            onNotify: (m) => emit('notify', m),
+            onNotify: (m, lv) => emit('notify', m, lv),
           }),
         ]);
       };
@@ -1805,8 +1828,16 @@ export function create_ModelScopePodView() {
       const cid = computed(() => props.channelMeta?.id || 'modelscope-cn');
       const isIntl = computed(() => cid.value === 'modelscope-intl');
       const activeTab = ref(VALID_TABS.includes(props.initialTab) ? props.initialTab : 'accounts');
+      if (props.initialTab && !VALID_TABS.includes(props.initialTab)) {
+        emit('tab-change', 'accounts');
+      }
       watch(() => props.initialTab, (v) => {
-        if (VALID_TABS.includes(v) && activeTab.value !== v) activeTab.value = v;
+        if (VALID_TABS.includes(v)) {
+          if (activeTab.value !== v) activeTab.value = v;
+        } else if (v) {
+          activeTab.value = 'accounts';
+          emit('tab-change', 'accounts');
+        }
       });
       function setTab(t) { activeTab.value = t; emit('tab-change', t); }
 
@@ -2094,7 +2125,7 @@ export function create_ModelScopePodView() {
                       totalQuota.value != null ? h('span', { class: 'cph-st-chip emerald tabular' }, `总余量 ${fmtNum(totalQuota.value)}`) : null,
                       h('button', { type: 'button', class: wt(['cph-st-chip clickable', linkedCount > 0 ? 'emerald' : 'amber']), onClick: () => emit('open-router') }, `/v1 路由 ${linkedCount} 条 →`),
                     ]),
-                    h('p', { class: 'cph-st-subtitle' }, '开源大模型与异步生图推理画廊：支持 ms- SDK 推理令牌多行批量探活与 m_session_id 网页魔粒签到双模式'),
+                    h('p', { class: 'cph-st-subtitle', title: '开源大模型与异步生图推理画廊：支持 ms- SDK 推理令牌多行批量探活与 m_session_id 网页魔粒签到双模式' }, '开源大模型与异步生图推理画廊：支持 ms- SDK 推理令牌多行批量探活与 m_session_id 网页魔粒签到双模式'),
                   ]),
                 ]),
                 h('div', { class: 'cph-st-actions' }, [
@@ -2142,7 +2173,7 @@ export function create_ModelScopePodView() {
                             h('div', { class: 'cph-st-card-title' }, '双凭据接入说明与自动签到'),
                             h('div', { class: 'cph-st-card-sub' }, 'ms- SDK 令牌侧重每日免费推理额度；m_session_id Cookie 额外支持每日魔粒签到'),
                           ]),
-                          h('button', { type: 'button', class: wt(['btn sm', config.value.autoCheckinEnabled ? 'success' : '']), onClick: toggleAutoCheckin }, config.value.autoCheckinEnabled ? `✓ 自动签到 ${config.value.checkinCron || '09:25'}` : '开启自动签到'),
+                          h('button', { type: 'button', class: wt(['btn sm', config.value.autoCheckinEnabled ? 'success' : '']), onClick: toggleAutoCheckin }, config.value.autoCheckinEnabled ? `✓ 自动签到 ${fmtCronShort(config.value.checkinCron || '25 9 * * *')}` : '开启自动签到'),
                         ]),
                         h('div', { class: 'cph-st-stat-row' }, [
                           h('div', { class: 'cph-st-stat-cell' }, [h('span', { class: 'k' }, '活跃令牌'), h('strong', { class: 'v tabular' }, `${accounts.value.filter((a) => a.enabled).length} / ${accounts.value.length}`)]),
@@ -2236,7 +2267,7 @@ export function create_ModelScopePodView() {
                               ]),
                               h('div', { class: 'row', style: { gap: '4px' } }, [
                                 h('button', { type: 'button', class: 'btn ghost sm', onClick: () => toggleAccount(acc) }, acc.enabled ? '停用' : '启用'),
-                                h('button', { type: 'button', class: 'btn ghost sm text-rose', onClick: () => deleteAccount(acc) }, [h(Icon, { name: 'trash', size: 12 })]),
+                                h('button', { type: 'button', class: 'btn sm danger', title: '删除', onClick: () => deleteAccount(acc) }, [h(Icon, { name: 'trash', size: 12 }), ' 删除']),
                               ]),
                             ]),
                           ]);
@@ -2317,10 +2348,10 @@ export function create_ModelScopePodView() {
                       })),
                     ])
                   : activeTab.value === 'activities'
-                    ? (ActPro ? h(ActPro, { channelMeta: props.channelMeta, accounts: accounts.value, config: config.value, onRefresh: () => loadAll(true), onNotify: (m) => emit('notify', m) }) : null)
+                    ? (ActPro ? h(ActPro, { channelMeta: props.channelMeta, accounts: accounts.value, config: config.value, onRefresh: () => loadAll(true), onNotify: (m, lv) => emit('notify', m, lv) }) : null)
                     : activeTab.value === 'reports'
-                      ? (comps.ReportsTab ? h(comps.ReportsTab, { channelId: cid.value, onNotify: (m) => emit('notify', m) }) : null)
-                      : (comps.LogsTab ? h(comps.LogsTab, { channelId: cid.value, onNotify: (m) => emit('notify', m) }) : null),
+                      ? (comps.ReportsTab ? h(comps.ReportsTab, { channelId: cid.value, onNotify: (m, lv) => emit('notify', m, lv) }) : null)
+                      : (comps.LogsTab ? h(comps.LogsTab, { channelId: cid.value, onNotify: (m, lv) => emit('notify', m, lv) }) : null),
           ]),
 
           /* Batch Import Modal */
@@ -2390,7 +2421,7 @@ export function create_ModelScopePodView() {
               { id: 'python', label: 'Python SDK' },
             ],
             getCode: getSnippet,
-            onNotify: (m) => emit('notify', m),
+            onNotify: (m, lv) => emit('notify', m, lv),
           }),
         ]);
       };
@@ -2443,8 +2474,16 @@ export function create_CodeArtsPodView() {
     setup(props, { emit }) {
       const comps = R.components || {};
       const activeTab = ref(VALID_TABS.includes(props.initialTab) ? props.initialTab : 'accounts');
+      if (props.initialTab && !VALID_TABS.includes(props.initialTab)) {
+        emit('tab-change', 'accounts');
+      }
       watch(() => props.initialTab, (v) => {
-        if (VALID_TABS.includes(v) && activeTab.value !== v) activeTab.value = v;
+        if (VALID_TABS.includes(v)) {
+          if (activeTab.value !== v) activeTab.value = v;
+        } else if (v) {
+          activeTab.value = 'accounts';
+          emit('tab-change', 'accounts');
+        }
       });
       function setTab(t) { activeTab.value = t; emit('tab-change', t); }
 
@@ -2779,7 +2818,7 @@ export function create_CodeArtsPodView() {
                       h('span', { class: 'cph-st-chip emerald tabular' }, `总余 ${fmtNum(agg.totalRemain)} 积分`),
                       h('button', { type: 'button', class: wt(['cph-st-chip clickable', linkedCount > 0 ? 'emerald' : 'amber']), onClick: () => emit('open-router') }, `/v1 路由 ${linkedCount} 条 →`),
                     ]),
-                    h('p', { class: 'cph-st-subtitle' }, '华为云 CodeArts Agent 26.9 专属工程台：OAuth PKCE+DPoP 自动续期 · 多积分包 FEFO 到期可视化 · 0.07x~2.38x 倍率矩阵'),
+                    h('p', { class: 'cph-st-subtitle', title: '华为云 CodeArts Agent 26.9 专属工程台：OAuth PKCE+DPoP 自动续期 · 多积分包 FEFO 到期可视化 · 0.07x~2.38x 倍率矩阵' }, '华为云 CodeArts Agent 26.9 专属工程台：OAuth PKCE+DPoP 自动续期 · 多积分包 FEFO 到期可视化 · 0.07x~2.38x 倍率矩阵'),
                   ]),
                 ]),
                 h('div', { class: 'cph-st-actions' }, [
@@ -2827,7 +2866,7 @@ export function create_CodeArtsPodView() {
                           h('div', { class: 'cph-st-card-sub' }, `已探活 ${agg.probed}/${accounts.value.length} 个华为云凭据 · 优先消耗最快到期积分包`),
                         ]),
                         h('div', { class: 'row', style: { gap: '6px' } }, [
-                          h('button', { type: 'button', class: wt(['btn sm', config.value.autoCheckinEnabled ? 'success' : '']), onClick: toggleAutoCheckin }, config.value.autoCheckinEnabled ? `✓ 自动签到 ${config.value.checkinCron || '09:18'}` : '开启自动签到'),
+                          h('button', { type: 'button', class: wt(['btn sm', config.value.autoCheckinEnabled ? 'success' : '']), onClick: toggleAutoCheckin }, config.value.autoCheckinEnabled ? `✓ 自动签到 ${fmtCronShort(config.value.checkinCron || '18 9 * * *')}` : '开启自动签到'),
                           h('button', { type: 'button', class: 'btn sm', disabled: isBusy('act:caller_identity:all'), onClick: () => runActivity('caller_identity') }, '全员身份校验'),
                         ]),
                       ]),
@@ -2927,7 +2966,7 @@ export function create_CodeArtsPodView() {
                           ]),
                           h('div', { class: 'row', style: { gap: '4px' } }, [
                             h('button', { type: 'button', class: 'btn ghost sm', onClick: () => toggleAccount(acc) }, acc.enabled ? '停用' : '启用'),
-                            h('button', { type: 'button', class: 'btn ghost sm text-rose', onClick: () => deleteAccount(acc) }, [h(Icon, { name: 'trash', size: 12 })]),
+                            h('button', { type: 'button', class: 'btn sm danger', title: '删除', onClick: () => deleteAccount(acc) }, [h(Icon, { name: 'trash', size: 12 }), ' 删除']),
                           ]),
                         ]),
                       ]);
@@ -3007,10 +3046,10 @@ export function create_CodeArtsPodView() {
                       })),
                     ])
                   : activeTab.value === 'activities'
-                    ? (ActPro ? h(ActPro, { channelMeta: props.channelMeta, accounts: accounts.value, config: config.value, onRefresh: () => loadAll(true), onNotify: (m) => emit('notify', m) }) : null)
+                    ? (ActPro ? h(ActPro, { channelMeta: props.channelMeta, accounts: accounts.value, config: config.value, onRefresh: () => loadAll(true), onNotify: (m, lv) => emit('notify', m, lv) }) : null)
                     : activeTab.value === 'reports'
-                      ? (comps.ReportsTab ? h(comps.ReportsTab, { channelId: 'codearts', onNotify: (m) => emit('notify', m) }) : null)
-                      : (comps.LogsTab ? h(comps.LogsTab, { channelId: 'codearts', onNotify: (m) => emit('notify', m) }) : null),
+                      ? (comps.ReportsTab ? h(comps.ReportsTab, { channelId: 'codearts', onNotify: (m, lv) => emit('notify', m, lv) }) : null)
+                      : (comps.LogsTab ? h(comps.LogsTab, { channelId: 'codearts', onNotify: (m, lv) => emit('notify', m, lv) }) : null),
           ]),
 
           /* ── 3-Mode CodeArts Credential Wizard Modal ── */
@@ -3126,7 +3165,7 @@ export function create_CodeArtsPodView() {
               { id: 'python', label: 'Python SDK' },
             ],
             getCode: getSnippet,
-            onNotify: (m) => emit('notify', m),
+            onNotify: (m, lv) => emit('notify', m, lv),
           }),
         ]);
       };

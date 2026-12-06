@@ -1,0 +1,782 @@
+import crypto from 'node:crypto';
+import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { openAiChatToAnthropicBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
+import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+
+export const LOOMY_DEFAULT_BASE_URL = (process.env.LOOMY_BASE_URL || 'https://loomyad.xunfei.cn/api/v1').replace(/\/+$/, '');
+export const LOOMY_AUTH_ORIGIN = (process.env.LOOMY_AUTH_ORIGIN || 'https://loomy.xunfei.cn').replace(/\/+$/, '');
+export const LOOMY_DESKTOP_CLIENT_ID = 'loomy-desktop';
+export const LOOMY_DESKTOP_REDIRECT_URI = 'loomy-desktop://auth/callback';
+export const LOOMY_APP_VERSION = (process.env.LOOMY_APP_VERSION || '2.0.0').trim() || '2.0.0';
+export const LOOMY_SESSION_TTL_MS = 14 * 86400_000;
+
+export function buildLoomyDesktopUserAgent(appVer = LOOMY_APP_VERSION) {
+    const v = String(appVer || LOOMY_APP_VERSION).trim() || LOOMY_APP_VERSION;
+    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Loomy/${v} Chrome/136.0.7103.149 Electron/36.4.0 Safari/537.36`;
+}
+
+const TRACEPARENT_RE = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/i;
+const syncedProtocolCache = new Map();
+
+function strVal(...candidates) {
+    for (const v of candidates) {
+        if (typeof v === 'string' && v.trim())
+            return v.trim();
+    }
+    return '';
+}
+
+function parseTimestampMs(raw) {
+    if (raw === undefined || raw === null || raw === '')
+        return null;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        return raw < 1e11 ? Math.trunc(raw * 1000) : Math.trunc(raw);
+    }
+    const s = String(raw).trim();
+    if (!s)
+        return null;
+    if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        if (Number.isFinite(n) && n > 0)
+            return n < 1e11 ? Math.trunc(n * 1000) : Math.trunc(n);
+        return null;
+    }
+    const parsed = Date.parse(s);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function generateLoomyTraceparent(override) {
+    const raw = String(override || '').trim().toLowerCase();
+    if (TRACEPARENT_RE.test(raw))
+        return raw;
+    return `00-${crypto.randomBytes(16).toString('hex')}-${crypto.randomBytes(8).toString('hex')}-01`;
+}
+
+export function stripLoomyModelPrefix(modelId) {
+    let s = String(modelId || '').trim();
+    for (const prefix of ['loomy/', 'imodel-anthropic/', 'imodel/']) {
+        if (s.toLowerCase().startsWith(prefix)) {
+            s = s.slice(prefix.length);
+            break;
+        }
+    }
+    return s;
+}
+
+export function resolveLoomyEndpoints(account) {
+    let raw = strVal(account?.credentials?.endpoint, account?.credentials?.baseUrl, account?.credentials?.base_url) ||
+        LOOMY_DEFAULT_BASE_URL;
+    raw = raw.replace(/\/+$/, '');
+    raw = raw.replace(/\/(chat\/completions|messages|models)$/i, '').replace(/\/+$/, '');
+    if (/\/api\/v1$/i.test(raw)) {
+        return {
+            apiBaseUrl: raw,
+            rootBaseUrl: raw.slice(0, -'/api/v1'.length),
+        };
+    }
+    return {
+        apiBaseUrl: `${raw}/api/v1`,
+        rootBaseUrl: raw,
+    };
+}
+
+export function parseLoomySessionInput(raw) {
+    let obj = {};
+    let fallbackToken = '';
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith('{')) {
+            try {
+                const parsed = JSON.parse(trimmed);
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    throw new Error('not an object');
+                }
+                obj = parsed;
+            }
+            catch {
+                throw new Error('Loomy Session JSON 格式无效，请粘贴完整的 auth-session.json 内容或纯 Session Token');
+            }
+        }
+        else {
+            fallbackToken = trimmed;
+        }
+    }
+    else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const jsonCandidateKeys = ['sessionJson', 'session_json', 'accessToken', 'access_token', 'session', 'token'];
+        let jsonStr = '';
+        for (const k of jsonCandidateKeys) {
+            const v = typeof raw[k] === 'string' ? raw[k].trim() : '';
+            if (v.startsWith('{')) {
+                jsonStr = v;
+                break;
+            }
+        }
+        if (jsonStr) {
+            try {
+                const parsed = JSON.parse(jsonStr);
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    throw new Error('not an object');
+                }
+                obj = { ...parsed };
+                for (const [k, v] of Object.entries(raw)) {
+                    if (k === 'sessionJson' || k === 'session_json')
+                        continue;
+                    if (v === undefined || v === null)
+                        continue;
+                    const s = String(v).trim();
+                    if (!s || s.startsWith('{'))
+                        continue;
+                    obj[k] = v;
+                }
+            }
+            catch {
+                throw new Error('Loomy Session JSON 格式无效，请粘贴完整的 auth-session.json 内容或纯 Session Token');
+            }
+        }
+        else {
+            obj = raw;
+            const plainSessionJson = strVal(raw.sessionJson, raw.session_json);
+            if (plainSessionJson)
+                fallbackToken = plainSessionJson;
+        }
+    }
+    const rawToken = strVal(obj.session, obj.accessToken, obj.access_token, obj.token, fallbackToken)
+        .replace(/^Bearer\s+/i, '')
+        .trim();
+    const userId = strVal(obj.userid, obj.userId, obj.user_id, obj.uid);
+    const phone = strVal(obj.phone, obj.mobile);
+    const endpoint = strVal(obj.endpoint, obj.baseUrl, obj.base_url);
+    const appVersion = strVal(obj.appVersion, obj.app_version, obj.loomyVersion);
+    const upstreamProtocol = strVal(obj.upstreamProtocol, obj.upstream_protocol);
+    const deviceId = strVal(obj.deviceId, obj.device_id);
+    const updatedAt = parseTimestampMs(obj.updatedAt ?? obj.updated_at);
+    const explicitExpires = parseTimestampMs(obj.expiresAt ?? obj.expires_at ?? obj.expiration);
+    const expiresAt = explicitExpires ?? (updatedAt ? updatedAt + LOOMY_SESSION_TTL_MS : null);
+    const credentials = {};
+    if (rawToken)
+        credentials.accessToken = rawToken;
+    if (userId)
+        credentials.userId = userId;
+    if (phone)
+        credentials.phone = phone;
+    if (endpoint)
+        credentials.endpoint = endpoint;
+    if (appVersion)
+        credentials.appVersion = appVersion;
+    if (upstreamProtocol === 'anthropic-messages' || upstreamProtocol === 'openai-chat') {
+        credentials.upstreamProtocol = upstreamProtocol;
+    }
+    if (deviceId)
+        credentials.deviceId = deviceId;
+    if (updatedAt)
+        credentials.updatedAt = updatedAt;
+    if (expiresAt)
+        credentials.expiresAt = expiresAt;
+    return {
+        credentials,
+        meta: {
+            userId,
+            phone,
+            updatedAt,
+            expiresAt,
+        },
+    };
+}
+
+export function parseLoomyTokenExchangePayload(rawData, extras = {}) {
+    const d = rawData && typeof rawData === 'object' ? rawData : {};
+    const nestedSession = d.session && typeof d.session === 'object' ? d.session : null;
+    const nestedUser = d.user && typeof d.user === 'object' ? d.user : (d.profile && typeof d.profile === 'object' ? d.profile : null);
+    const token = strVal(
+        typeof d.session === 'string' ? d.session : '',
+        nestedSession?.session,
+        nestedSession?.token,
+        nestedSession?.accessToken,
+        nestedSession?.access_token,
+        d.sessionToken,
+        d.session_token,
+        d.accessToken,
+        d.access_token,
+        d.token
+    );
+    const userId = strVal(
+        d.userid,
+        d.userId,
+        d.user_id,
+        d.uid,
+        nestedSession?.userid,
+        nestedSession?.userId,
+        nestedUser?.userid,
+        nestedUser?.userId,
+        nestedUser?.id,
+        extras.userId
+    );
+    const phone = strVal(
+        d.phone,
+        d.mobile,
+        d.maskedPhone,
+        nestedSession?.phone,
+        nestedUser?.phone,
+        nestedUser?.mobile,
+        extras.phone
+    );
+    const expiresInSec = Number(d.expiresIn ?? d.expires_in ?? nestedSession?.expiresIn ?? nestedSession?.expires_in);
+    const explicitExp = parseTimestampMs(d.expiresAt ?? d.expires_at ?? nestedSession?.expiresAt ?? nestedSession?.expires_at);
+    const expiresAt = explicitExp ?? (Number.isFinite(expiresInSec) && expiresInSec > 0 ? Date.now() + Math.trunc(expiresInSec * 1000) : Date.now() + LOOMY_SESSION_TTL_MS);
+    return parseLoomySessionInput({
+        session: token,
+        userid: userId,
+        phone,
+        endpoint: extras.endpoint || '',
+        upstreamProtocol: extras.upstreamProtocol || '',
+        deviceId: extras.deviceId || strVal(d.deviceId, nestedSession?.deviceId),
+        appVersion: extras.appVersion || LOOMY_APP_VERSION,
+        updatedAt: Date.now(),
+        expiresAt,
+    });
+}
+
+function getLoomyToken(account) {
+    return strVal(account?.credentials?.accessToken, account?.credentials?.access_token, account?.credentials?.session, account?.credentials?.token)
+        .replace(/^Bearer\s+/i, '')
+        .trim();
+}
+
+function deriveLoomyConversationSeed(body) {
+    const msgs = Array.isArray(body?.messages) ? body.messages : [];
+    const parts = [];
+    for (const m of msgs) {
+        if (!m || typeof m !== 'object') continue;
+        const role = String(m.role || '');
+        if (role === 'system' || role === 'developer') {
+            parts.push(typeof m.content === 'string' ? m.content.slice(0, 512) : JSON.stringify(m.content || '').slice(0, 512));
+        }
+        else if (role === 'user') {
+            parts.push(typeof m.content === 'string' ? m.content.slice(0, 512) : JSON.stringify(m.content || '').slice(0, 512));
+            break;
+        }
+    }
+    return parts.length > 0 ? parts.join('|\n|') : '';
+}
+function stableShortHash(input) {
+    return crypto.createHash('sha256').update(String(input || '')).digest('hex').slice(0, 12);
+}
+
+export function buildLoomyHeaders(account, opts = {}) {
+    const token = getLoomyToken(account);
+    const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || LOOMY_APP_VERSION;
+    const deviceId = strVal(opts.deviceId, account?.credentials?.deviceId, account?.fingerprint?.deviceId);
+    const isAnthropic = opts.upstreamProtocol === 'anthropic-messages';
+    const isChat = Boolean(opts.isChat);
+    const isStream = Boolean(opts.stream);
+    const headers = {
+        Accept: isStream ? 'text/event-stream' : 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': buildLoomyDesktopUserAgent(appVer),
+        traceparent: generateLoomyTraceparent(opts.traceparent),
+        'loomy-version': appVer,
+    };
+    if (deviceId) {
+        headers['X-Device-Id'] = deviceId;
+    }
+    if (token) {
+        headers.Authorization = `Bearer ${token}`;
+        headers.token = token;
+    }
+    if (isAnthropic) {
+        headers['anthropic-version'] = '2023-06-01';
+        if (opts.anthropicBeta) {
+            const safeBeta = sanitizeThirdPartyAnthropicBeta(opts.anthropicBeta);
+            if (safeBeta) {
+                headers['anthropic-beta'] = safeBeta;
+            }
+        }
+    }
+    if (isChat) {
+        const msgId = `msg-${crypto.randomUUID()}`;
+        const turnId = `turn-${crypto.randomUUID()}`;
+        const explicitSession = strVal(opts.sessionKey);
+        headers.ChatId = explicitSession ? `chat-${stableShortHash(explicitSession)}` : `chat-${crypto.randomUUID()}`;
+        headers.MsgId = msgId;
+        headers.TurnId = turnId;
+        headers['X-Loomy-Request-Purpose'] = strVal(opts.purpose) || 'chat.message';
+        headers.InvokeOrigin = 'user';
+    }
+    return headers;
+}
+
+export function classifyLoomyUpstreamError(status, body) {
+    const bizCode = String(body?.code ?? body?.error?.code ?? '').trim();
+    const rawStr = typeof body === 'string' ? body : JSON.stringify(body ?? {});
+    const low = rawStr.toLowerCase();
+    if (bizCode === '100002' ||
+        bizCode === '020002' ||
+        bizCode === '20002' ||
+        bizCode === 'NO_TOKEN' ||
+        bizCode === 'UNAUTHENTICATED' ||
+        status === 401 ||
+        status === 403 ||
+        /缺少\s*token|未登录|登录已?失效|登录已?过期|invalid.?token|token.?expired|unauthor/i.test(low)) {
+        return 'token_expired';
+    }
+    const isParamErr = status === 400 && /param|invalid.?request|context.?length|max_tokens|too.?long|model/i.test(low);
+    if (status === 429 ||
+        status === 402 ||
+        bizCode === '100005' ||
+        (!isParamErr && /rate.?limit|too many requests|quota|exceed|余额不足|积分不足|积分已用完|额度不足|限流/i.test(low))) {
+        return 'quota_limited';
+    }
+    if (status >= 500 || status === 408 || bizCode === '900000') {
+        return 'transient';
+    }
+    return 'fatal';
+}
+
+function resolveUpstreamProtocol(account, req, cleanModelId) {
+    const credProto = strVal(account?.credentials?.upstreamProtocol);
+    if (credProto === 'anthropic-messages' || credProto === 'openai-chat')
+        return credProto;
+    const capProto = strVal(req?.modelCapabilities?.upstreamProtocol);
+    if (capProto === 'anthropic-messages' || capProto === 'openai-chat')
+        return capProto;
+    const cachedProto = syncedProtocolCache.get(cleanModelId.toLowerCase());
+    if (cachedProto === 'anthropic-messages' || cachedProto === 'openai-chat')
+        return cachedProto;
+    const lowModel = cleanModelId.toLowerCase();
+    if (lowModel.includes('claude') || String(req?.model || '').toLowerCase().startsWith('imodel-anthropic/')) {
+        return 'anthropic-messages';
+    }
+    return 'openai-chat';
+}
+
+function unwrapLoomyEnvelope(data, fallbackMsg) {
+    if (!data || typeof data !== 'object') {
+        throw new Error(fallbackMsg);
+    }
+    if (data.code != null && String(data.code) !== '000000' && Number(data.code) !== 0 && Number(data.code) !== 200) {
+        const err = new Error(`[${data.code}] ${data.desc || data.message || fallbackMsg}`);
+        err.code = String(data.code);
+        throw err;
+    }
+    return data.data !== undefined ? data.data : data;
+}
+
+function pickFirstFiniteNumber(obj, keys) {
+    if (!obj || typeof obj !== 'object')
+        return null;
+    for (const k of keys) {
+        if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') {
+            const n = Number(obj[k]);
+            if (Number.isFinite(n))
+                return n;
+        }
+    }
+    return null;
+}
+
+function extractLoomyBalance(data) {
+    const keys = [
+        'currentBalance',
+        'availablePoints',
+        'availableBalance',
+        'balance',
+        'points',
+        'remainPoints',
+        'remainingPoints',
+        'totalBalance',
+        'remain',
+    ];
+    const direct = pickFirstFiniteNumber(data, keys);
+    if (direct !== null)
+        return direct;
+    if (data?.summary && typeof data.summary === 'object') {
+        const fromSummary = pickFirstFiniteNumber(data.summary, keys);
+        if (fromSummary !== null)
+            return fromSummary;
+    }
+    if (data?.account && typeof data.account === 'object') {
+        const fromAccount = pickFirstFiniteNumber(data.account, keys);
+        if (fromAccount !== null)
+            return fromAccount;
+    }
+    return null;
+}
+
+export function createLoomyChannel(transport) {
+    async function requestLoomyJson(account, url, { method = 'GET', body } = {}) {
+        const res = await transport.requestJson(account, {
+            method,
+            url,
+            headers: buildLoomyHeaders(account, { isChat: false }),
+            ...(body !== undefined ? { body } : {}),
+            timeoutMs: 20_000,
+        });
+        if (res.status < 200 || res.status >= 300) {
+            const desc = res.data?.desc || res.data?.error?.message || res.data?.message || res.rawText.slice(0, 200);
+            const err = new Error(`HTTP ${res.status}${desc ? `: ${desc}` : ''}`);
+            err.status = res.status;
+            err.code = res.data?.code ? String(res.data.code) : `HTTP_${res.status}`;
+            throw err;
+        }
+        return unwrapLoomyEnvelope(res.data, `${url} 返回格式异常`);
+    }
+
+    return {
+        meta: {
+            id: 'loomy',
+            name: '讯飞 Loomy',
+            shortName: 'Loomy',
+            region: 'cn',
+            badge: 'loomyad.xunfei.cn',
+            description: '科大讯飞 Loomy (imodel / imodel-anthropic) 独立专区：1:1 客户端 W3C traceparent + loomy-version + token/Bearer 双重鉴权、OpenAI/Anthropic 双协议自适应路由、/api/v1/models 动态同步与积分/桌宠状态探测',
+            defaultEndpoint: LOOMY_DEFAULT_BASE_URL,
+            defaultMaxConcurrency: 3,
+            loginModes: [
+                {
+                    id: 'paste_callback',
+                    label: '云端隔离浏览器官方登录（推荐 · 手机验证码 / 微信扫码）',
+                    description: '通过所选代理出口发起 Loomy 桌面端官方 PKCE OAuth 授权，支持手机号短信验证码与微信扫码，登录完成后自动拦截 loomy-desktop:// 回调并换取 Session 入库',
+                },
+                {
+                    id: 'token',
+                    label: '导入客户端 Auth Session (auth-session.json / Session Token)',
+                    description: '粘贴 Loomy 桌面客户端 auth-session.json 完整内容或其中的 session 令牌直接入库（macOS: ~/Library/Application Support/loomy/auth-session.json；Win: C:\\Users\\Public\\Loomy\\<hash>\\userData\\auth-session.json；Linux: ~/.config/loomy/auth-session.json）',
+                },
+            ],
+            authFields: [
+                { key: 'accessToken', label: 'Session Token (或直接粘贴 auth-session.json)', type: 'password', required: true, placeholder: 'Loomy session token 或 {"session":"...","userid":"..."}' },
+                { key: 'userId', label: 'User ID (可选)', type: 'text', required: false, placeholder: '自动从 auth-session.json 解析' },
+                { key: 'phone', label: '绑定手机号 (可选)', type: 'text', required: false, placeholder: '仅用于账号识别与备注' },
+                { key: 'endpoint', label: '上游地址 (可选，默认 https://loomyad.xunfei.cn/api/v1)', type: 'text', required: false, placeholder: LOOMY_DEFAULT_BASE_URL },
+            ],
+            activities: [
+                {
+                    id: 'get_balance',
+                    name: '查询积分余额与桌宠状态',
+                    description: '查询个人积分余额、团队积分余额、用户身份以及当日桌宠打工进度（同步至账号配额面板）',
+                    category: 'quota',
+                    supportsBatch: true,
+                },
+                {
+                    id: 'first_login_grant',
+                    name: '检查/触发首次登录积分初始化',
+                    description: '调用 /api/v1/points/first-login 检查或领取新账号首次登录积分',
+                    category: 'claim',
+                    supportsBatch: true,
+                },
+            ],
+            defaultModels: [
+                {
+                    modelId: 'spark-x',
+                    upstreamId: 'spark-x',
+                    displayName: 'Spark-X (Loomy)',
+                    aliases: ['loomy/spark-x', 'imodel/spark-x'],
+                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 128000, maxOutputTokens: 16384 },
+                },
+                {
+                    modelId: 'doubao-seed-2.0-mini',
+                    upstreamId: 'doubao-seed-2.0-mini',
+                    displayName: 'Doubao-Seed-2.0-Mini (Loomy)',
+                    aliases: ['loomy/doubao-seed-2.0-mini', 'imodel/doubao-seed-2.0-mini'],
+                    capabilities: { chat: true, vision: true, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 128000, maxOutputTokens: 16384 },
+                },
+                {
+                    modelId: 'qwen3.5-flash',
+                    upstreamId: 'qwen3.5-flash',
+                    displayName: 'Qwen3.5-Flash (Loomy)',
+                    aliases: ['loomy/qwen3.5-flash', 'imodel/qwen3.5-flash'],
+                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 128000, maxOutputTokens: 16384 },
+                },
+            ],
+        },
+
+        prepareChatRequest(account, req) {
+            const { apiBaseUrl } = resolveLoomyEndpoints(account);
+            const cleanModel = stripLoomyModelPrefix(req.upstreamModel || req.model);
+            const upstreamProto = resolveUpstreamProtocol(account, req, cleanModel);
+            const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || LOOMY_APP_VERSION;
+            const headers = buildLoomyHeaders(account, {
+                upstreamProtocol: upstreamProto,
+                isChat: true,
+                stream: Boolean(req.stream),
+                sessionKey: req.clientHeaders?.['x-session-id'] || req.clientHeaders?.['x-session-affinity'] || req.body?.user || deriveLoomyConversationSeed(req.body),
+                anthropicBeta: req.clientHeaders?.['anthropic-beta'],
+            });
+
+            if (upstreamProto === 'anthropic-messages') {
+                const useNativeAnth = req.rawProtocol === 'anthropic' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
+                const anthBody = useNativeAnth
+                    ? sanitizeThirdPartyAnthropicBody({ ...req.rawBody, model: cleanModel })
+                    : openAiChatToAnthropicBody({ ...req.body, model: cleanModel });
+                anthBody.model = cleanModel;
+                anthBody.stream = Boolean(req.stream);
+                if (!anthBody.max_tokens || !Number.isFinite(Number(anthBody.max_tokens))) {
+                    anthBody.max_tokens = 8192;
+                }
+                if (useNativeAnth && req.applyReasoningOverrideToRaw) {
+                    const eff = typeof req.body?.reasoning_effort === 'string' ? req.body.reasoning_effort.trim().toLowerCase() : '';
+                    if (eff === 'none' || eff === 'off' || eff === 'disabled') {
+                        anthBody.thinking = { type: 'disabled' };
+                    }
+                    else if (eff) {
+                        const budgetMap = { minimal: 1024, low: 4096, medium: 10240, high: 20480, xhigh: 32768, max: 32768 };
+                        const budget = budgetMap[eff] ?? 10240;
+                        anthBody.thinking = { type: 'enabled', budget_tokens: budget };
+                        delete anthBody.temperature;
+                        delete anthBody.top_p;
+                        delete anthBody.top_k;
+                        if (Number(anthBody.max_tokens) <= budget) {
+                            anthBody.max_tokens = budget + 4096;
+                        }
+                    }
+                }
+                return {
+                    url: `${apiBaseUrl}/messages`,
+                    method: 'POST',
+                    headers,
+                    body: anthBody,
+                    upstreamProtocol: 'anthropic-messages',
+                    disguiseReport: `Loomy/${appVer} imodel-anthropic (/messages + traceparent + token)`,
+                };
+            }
+
+            const body = { ...req.body, model: cleanModel, stream: Boolean(req.stream) };
+            delete body.prompt_cache_key;
+            delete body.output_config;
+            if (req.rawProtocol === 'anthropic' || req.rawProtocol === 'responses') {
+                delete body.metadata;
+            }
+            if (Array.isArray(body.messages)) {
+                body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
+                    if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m || '_thinking_blocks' in m)) {
+                        const copy = { ...m };
+                        delete copy.thinking_signature;
+                        delete copy._redacted_thinking;
+                        delete copy._thinking_blocks;
+                        return copy;
+                    }
+                    return m;
+                });
+            }
+            if (body.reasoning && typeof body.reasoning === 'object') {
+                const eff = body.reasoning.effort;
+                if (body.reasoning_effort === undefined && typeof eff === 'string' && eff.trim()) {
+                    body.reasoning_effort = eff.trim();
+                }
+                delete body.reasoning;
+            }
+            const rawEff = typeof body.reasoning_effort === 'string' ? body.reasoning_effort.trim().toLowerCase() : '';
+            if (!rawEff || rawEff === 'auto' || rawEff === 'default') {
+                delete body.reasoning_effort;
+            }
+            else if (['none', 'off', 'disabled'].includes(rawEff)) {
+                delete body.reasoning_effort;
+                body.enable_thinking = false;
+                body.chat_template_kwargs = { ...(typeof body.chat_template_kwargs === 'object' && body.chat_template_kwargs ? body.chat_template_kwargs : {}), enable_thinking: false };
+            }
+            if (req.stream && !body.stream_options) {
+                body.stream_options = { include_usage: true };
+            }
+            else if (!req.stream) {
+                delete body.stream_options;
+            }
+            return {
+                url: `${apiBaseUrl}/chat/completions`,
+                method: 'POST',
+                headers,
+                body,
+                upstreamProtocol: 'openai-chat',
+                disguiseReport: `Loomy/${appVer} imodel (/chat/completions + traceparent + token)`,
+            };
+        },
+
+        classifyUpstreamError: classifyLoomyUpstreamError,
+        getUpstreamCooldownMs: parseUpstreamQuotaCooldownMs,
+
+        async syncModels(account) {
+            const { apiBaseUrl } = resolveLoomyEndpoints(account);
+            const res = await transport.requestJson(account, {
+                method: 'GET',
+                url: `${apiBaseUrl}/models`,
+                headers: buildLoomyHeaders(account, { isChat: false }),
+                timeoutMs: 15_000,
+            });
+            if (res.status < 200 || res.status >= 300) {
+                const msg = res.data?.desc || res.data?.error?.message || res.data?.message || res.rawText.slice(0, 200);
+                throw new Error(`Loomy /models 拉取失败 (HTTP ${res.status}): ${msg}`);
+            }
+            if (res.data?.code != null && String(res.data.code) !== '000000' && Number(res.data.code) !== 0 && Number(res.data.code) !== 200) {
+                throw new Error(`Loomy /models 返回业务错误 (${res.data.code}): ${res.data.desc || res.data.message || '请检查 Session Token'}`);
+            }
+            const rawList = Array.isArray(res.data?.data) ? res.data.data : Array.isArray(res.data) ? res.data : [];
+            if (rawList.length === 0) {
+                throw new Error('Loomy /models 返回模型列表为空');
+            }
+            const seen = new Set();
+            const out = [];
+            for (const item of rawList) {
+                const rawObj = typeof item === 'string' ? { id: item } : item;
+                const modelId = stripLoomyModelPrefix(rawObj?.id);
+                if (!modelId || seen.has(modelId.toLowerCase()))
+                    continue;
+                seen.add(modelId.toLowerCase());
+                const rawProto = String(rawObj?.protocol || '').trim().toLowerCase();
+                const upstreamProtocol = rawProto === 'anthropic' || (!rawProto && modelId.toLowerCase().includes('claude'))
+                    ? 'anthropic-messages'
+                    : 'openai-chat';
+                syncedProtocolCache.set(modelId.toLowerCase(), upstreamProtocol);
+                const maxInputTokens = Number(rawObj?.limit?.context);
+                const maxOutputTokens = Number(rawObj?.limit?.output);
+                const vision = Array.isArray(rawObj?.modalities?.input)
+                    ? rawObj.modalities.input.some((m) => String(m).toLowerCase() === 'image')
+                    : Boolean(rawObj?.attachment);
+                out.push({
+                    modelId,
+                    upstreamId: modelId,
+                    displayName: String(rawObj?.name || modelId).trim() || modelId,
+                    aliases: Array.from(new Set([
+                        `loomy/${modelId}`,
+                        upstreamProtocol === 'anthropic-messages' ? `imodel-anthropic/${modelId}` : `imodel/${modelId}`,
+                    ])),
+                    capabilities: {
+                        chat: true,
+                        vision,
+                        reasoning: Boolean(rawObj?.reasoning),
+                        tools: rawObj?.tool_call !== undefined ? Boolean(rawObj.tool_call) : true,
+                        upstreamProtocol,
+                        ...(Number.isFinite(maxInputTokens) && maxInputTokens > 0 ? { maxInputTokens } : {}),
+                        ...(Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? { maxOutputTokens } : {}),
+                    },
+                });
+            }
+            return out;
+        },
+
+        async executeActivity(activityId, account, params = {}) {
+            const { rootBaseUrl } = resolveLoomyEndpoints(account);
+            if (activityId === 'first_login_grant') {
+                const body = {};
+                const devId = strVal(params.deviceId, account?.credentials?.deviceId, account?.fingerprint?.deviceId);
+                if (devId)
+                    body.deviceId = devId;
+                try {
+                    const data = await requestLoomyJson(account, `${rootBaseUrl}/api/v1/points/first-login`, { method: 'POST', body });
+                    const granted = pickFirstFiniteNumber(data, ['grantedPoints', 'points', 'rewardPoints', 'amount']);
+                    const bal = extractLoomyBalance(data);
+                    return {
+                        success: true,
+                        alreadyCompleted: data?.alreadyCompleted === true || granted === 0,
+                        message: granted && granted > 0
+                            ? `首次登录积分初始化完成 (+${granted} 积分)`
+                            : '已完成首次登录积分初始化',
+                        ...(granted && granted > 0 ? { rewardSummary: `+${granted} 积分` } : {}),
+                        ...(bal !== null ? { quotaUpdate: { remainCredits: bal, remain: bal, remainKnown: true } } : {}),
+                        data,
+                    };
+                }
+                catch (err) {
+                    return { success: false, message: `首次登录初始化失败: ${err?.message || err}` };
+                }
+            }
+
+            if (activityId === 'get_balance') {
+                const errors = [];
+                const queryOptional = async (path) => {
+                    try {
+                        return await requestLoomyJson(account, `${rootBaseUrl}${path}`, { method: 'GET' });
+                    }
+                    catch (err) {
+                        errors.push({ path, code: err?.code, message: err?.message || String(err) });
+                        return null;
+                    }
+                };
+                const [personalBalData, teamBalData, identityData, petWorkData, recordsData] = await Promise.all([
+                    queryOptional('/api/v1/points/balance'),
+                    queryOptional('/api/v1/team-points/balance'),
+                    queryOptional('/api/v1/user/identity'),
+                    queryOptional('/api/v1/pet-work'),
+                    queryOptional('/api/v1/points/records?pageNo=1&pageSize=1&recordType=all'),
+                ]);
+
+                const authErr = errors.find((e) => e.code === '100002' || e.code === '020002' || e.code === 'HTTP_401' || e.code === 'HTTP_403');
+                if (authErr && !personalBalData && !teamBalData) {
+                    return {
+                        success: false,
+                        message: `Loomy Session 鉴权失效 (${authErr.code}): ${authErr.message}`,
+                    };
+                }
+
+                const personalRemain = extractLoomyBalance(personalBalData) ?? extractLoomyBalance(recordsData);
+                const teamRemain = extractLoomyBalance(teamBalData);
+                const totalField = pickFirstFiniteNumber(personalBalData, ['totalPoints', 'total', 'grantedTotal']);
+                const usedField = pickFirstFiniteNumber(personalBalData, ['usedPoints', 'used', 'consumedPoints']);
+                const petEarned = pickFirstFiniteNumber(petWorkData?.status, ['earnedPointsToday']);
+                const petCap = pickFirstFiniteNumber(petWorkData?.config, ['dailyMaxPoints']);
+                const bizDate = typeof petWorkData?.businessDate === 'string' ? petWorkData.businessDate : '';
+                const identityType = strVal(identityData?.userType, identityData?.identityType, identityData?.role) ||
+                    (identityData?.isInternal ? '内部用户' : '');
+                const packages = [];
+                if (personalRemain !== null) {
+                    packages.push({
+                        name: '个人积分',
+                        remain: personalRemain,
+                        ...(totalField !== null ? { total: totalField } : {}),
+                        ...(usedField !== null ? { used: usedField } : {}),
+                    });
+                }
+                if (teamRemain !== null) {
+                    packages.push({
+                        name: '团队积分',
+                        remain: teamRemain,
+                    });
+                }
+                const effectiveRemain = personalRemain !== null && teamRemain !== null
+                    ? Number((personalRemain + teamRemain).toFixed(4))
+                    : (personalRemain ?? teamRemain);
+                if (effectiveRemain === null && errors.length > 0) {
+                    const msg = errors.map((e) => `${e.path}: ${e.message}`).join('; ') || '未能从 Loomy 获取余额信息';
+                    return { success: false, message: msg };
+                }
+
+                const summaryParts = [];
+                if (personalRemain !== null)
+                    summaryParts.push(`个人积分 ${personalRemain}`);
+                if (teamRemain !== null)
+                    summaryParts.push(`团队积分 ${teamRemain}`);
+                if (identityType)
+                    summaryParts.push(`身份: ${identityType}`);
+                if (petEarned !== null && petCap !== null)
+                    summaryParts.push(`今日桌宠打工 ${petEarned}/${petCap}${bizDate ? ` (${bizDate})` : ''}`);
+                else if (bizDate)
+                    summaryParts.push(`业务日 ${bizDate}`);
+
+                return {
+                    success: true,
+                    message: summaryParts.length > 0 ? summaryParts.join(' · ') : 'Loomy 账号连接正常',
+                    ...(effectiveRemain !== null
+                        ? {
+                            quotaUpdate: {
+                                remainCredits: effectiveRemain,
+                                remain: effectiveRemain,
+                                remainKnown: true,
+                                ...(totalField !== null ? { total: totalField } : {}),
+                                ...(usedField !== null ? { used: usedField } : {}),
+                                ...(identityType ? { planName: `Loomy (${identityType})` } : { planName: 'Loomy 积分' }),
+                                ...(packages.length > 0 ? { packages } : {}),
+                            },
+                        }
+                        : {}),
+                    data: {
+                        personalBalData,
+                        teamBalData,
+                        identityData,
+                        petWorkData,
+                        recordsData,
+                    },
+                };
+            }
+
+            return { success: false, message: `Loomy 不支持动作: ${activityId}` };
+        },
+    };
+}

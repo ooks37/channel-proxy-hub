@@ -12,6 +12,7 @@ export const CHANNEL_IDS = [
     'qoder-cn',
     'qoder-intl',
     'codearts',
+    'loomy',
     'opencode',
     'custom-api',
 ];

@@ -750,3 +750,106 @@ input[type="checkbox"]{width:15px;height:15px;accent-color:var(--accent);cursor:
 .cph-oc-bridge-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 11px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--surface-subtle)}
 @media(max-width:1180px){.cph-oc-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:720px){.cph-oc-kpi-grid,.cph-oc-form-3{grid-template-columns:1fr}}
+
+/* Credit-to-Token Ratio Calculator (20261129a) */
+.cph-ratio-root{display:flex;flex-direction:column;gap:14px}
+.cph-ratio-split{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1.15fr);gap:16px;padding:16px}
+.cph-ratio-inputs,.cph-ratio-results{display:flex;flex-direction:column;gap:12px;min-width:0}
+.cph-ratio-form-stack{display:flex;flex-direction:column;gap:12px}
+.cph-ratio-field-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.cph-ratio-field-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.cph-ratio-field{display:flex;flex-direction:column;gap:5px;min-width:0}
+.cph-ratio-lbl{font-size:12px;font-weight:600;color:var(--ink-secondary)}
+.cph-ratio-lbl-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.cph-ratio-chip{border:1px solid var(--border);background:var(--surface-subtle);color:var(--ink-secondary);border-radius:6px;padding:2px 7px;font-size:11px;font-weight:600;cursor:pointer;line-height:1.4;transition:all .12s}
+.cph-ratio-chip:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.cph-ratio-chip.active{background:var(--accent);border-color:var(--accent);color:#fff}
+.cph-ratio-chip.accent{border-color:var(--accent-border);color:var(--accent);background:var(--accent-soft)}
+.cph-ratio-sliders{padding:10px 12px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:8px}
+.cph-ratio-static{height:34px;display:flex;align-items:center;padding:0 10px;border-radius:8px;background:var(--surface);border:1px solid var(--border-subtle);font-size:11.5px;color:var(--ink-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cph-ratio-basis-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.cph-ratio-hero-box{padding:14px 16px;border-radius:12px;background:linear-gradient(135deg,#f8faff 0%,#f5f3ff 100%);border:1px solid #dbe4ff;display:flex;flex-direction:column;gap:6px}
+.cph-ratio-hero-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cph-ratio-hero-num{font-size:26px;font-weight:800;letter-spacing:-0.02em;color:var(--ink);line-height:1.2;margin-top:2px}
+.cph-ratio-hero-sub{font-size:13px;font-weight:600;color:var(--ink-secondary)}
+.cph-ratio-hero-meta{font-size:12px;color:var(--muted)}
+.cph-ratio-breakdown{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:4px;padding-top:8px;border-top:1px dashed #cbd5e1;font-size:12px;color:var(--ink-secondary)}
+.cph-ratio-bars-box{padding:12px 14px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--surface-subtle);display:flex;flex-direction:column;gap:8px}
+.cph-ratio-bars-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.cph-ratio-bars-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto}
+.cph-ratio-bar-row{display:grid;grid-template-columns:minmax(130px,155px) 1fr auto;align-items:center;gap:8px;padding:4px 6px;border-radius:7px;cursor:pointer;transition:background .12s}
+.cph-ratio-bar-row:hover{background:#eef2ff}
+.cph-ratio-bar-row.active{background:#e0e7ff}
+.cph-ratio-bar-label{display:flex;align-items:center;gap:6px;min-width:0}
+.cph-ratio-bar-name{font-size:12px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cph-ratio-bar-track{height:8px;border-radius:999px;background:#e2e8f0;overflow:hidden}
+.cph-ratio-bar-fill{height:100%;border-radius:999px;transition:width .2s ease}
+.cph-ratio-bar-val{font-size:11.5px;font-weight:600;color:var(--ink-secondary);white-space:nowrap}
+.cph-ratio-row-active{background:#f5f7ff}
+@media(max-width:980px){.cph-ratio-split{grid-template-columns:1fr}}
+@media(max-width:640px){.cph-ratio-field-grid,.cph-ratio-field-3{grid-template-columns:1fr}.cph-ratio-bar-row{grid-template-columns:120px 1fr}}
+
+/* CPH Layout & Responsive Polish (20261206a) */
+/* 1. Homepage Bento: balanced top split (charts + ops rail) + full-width tables below */
+.cph-home-grid{grid-template-columns:minmax(0,1.68fr) minmax(310px,1fr);gap:14px;align-items:start;margin-bottom:14px}
+.cph-home-charts{grid-template-columns:1fr;gap:12px}
+.cph-home-wide-stack{display:flex;flex-direction:column;gap:14px;min-width:0}
+.cph-home-wide-stack .panel{margin-bottom:0}
+.cph-home-wide-stack table th,.cph-home-wide-stack table td{padding:9px 11px;white-space:nowrap}
+.cph-home-wide-stack table td button.row{flex-wrap:nowrap!important}
+@media(max-width:1180px){
+  .cph-home-grid{grid-template-columns:1fr}
+}
+@media(min-width:1660px){
+  .cph-home-charts{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+
+/* 2. Medium desktop (961px~1240px): prevent silent clipping of 6-tab bar */
+@media(max-width:1240px) and (min-width:961px){
+  .tabs-bar{gap:2px;flex-wrap:wrap;overflow:visible}
+  .tab-btn{padding:7px 9px 8px;font-size:12px;gap:4px}
+  .cph-st-tabs{gap:2px;flex-wrap:wrap;overflow:visible}
+  .cph-st-tab{padding:8px 9px 9px;font-size:12px;gap:5px}
+}
+
+/* 3. KPI cards & segmented controls: prevent mobile horizontal blowout (vw > 390px) */
+.cph-kpi-compact .kpi-card{min-width:0;overflow:hidden}
+.cph-kpi-compact .kpi-label,.cph-kpi-top{flex-wrap:wrap;row-gap:4px;white-space:normal;min-width:0}
+.cph-kpi-compact .kpi-label .pill,.cph-kpi-top .pill{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10.5px}
+.cph-ratio-calc-panel .panel-body,.cph-ratio-split{min-width:0}
+@media(max-width:640px){
+  .cph-seg-sm{flex-wrap:wrap;max-width:100%}
+  .cph-seg-sm-btn{white-space:normal;line-height:1.3;padding:4px 8px;font-size:11px}
+  .cph-kpi-compact .kpi-label{font-size:11.5px;gap:4px}
+  .cph-kpi-compact .kpi-label .pill,.cph-kpi-top .pill{font-size:10px;padding:1px 6px}
+}
+
+/* 4. Bespoke Pod Studios (.cph-st-hero & cards): slim desktop sticky header + proper mobile adaptation */
+.cph-st-hero{background:rgba(255,255,255,.94);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
+.cph-st-hero-inner{padding:13px 24px 0}
+.cph-st-hero-top{align-items:center;gap:8px 14px}
+.cph-st-ident{flex:1 1 320px;align-items:center;gap:10px}
+.cph-st-back{margin-top:0;width:30px;height:30px}
+.cph-st-emblem{width:34px;height:34px;font-size:12.5px}
+.cph-st-title{font-size:17px;line-height:1.2}
+.cph-st-subtitle{margin:2px 0 0;font-size:12px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.cph-st-tabs{margin-top:9px}
+.cph-st-tab{padding:8px 11px 9px}
+.cph-st-node-card{height:100%}
+.cph-st-node-foot{margin-top:auto}
+@media(max-width:960px){
+  .cph-st-hero{position:static;border-top-width:2px}
+  .cph-st-hero-inner{padding:8px 12px 0}
+  .cph-st-ident{display:none!important}
+  .cph-st-actions{width:100%;gap:6px}
+  .cph-st-ep-btn,.cph-st-btn{height:30px;padding:0 8px;font-size:11.5px}
+  .cph-st-tabs{margin-top:6px;padding:4px 0 8px;flex-wrap:wrap;overflow:visible;gap:6px}
+  .cph-st-tab{padding:5px 10px;font-size:12px;line-height:1.3;gap:5px;margin-bottom:0;border:1px solid var(--border);border-radius:8px;background:var(--surface-subtle);color:var(--ink-secondary)}
+  .cph-st-tab.active{background:var(--pod-tint);border-color:var(--pod-accent);border-bottom-color:var(--pod-accent);color:var(--pod-accent);font-weight:600}
+}
+
+/* 5. Pods directory footer & Global router action buttons */
+.pod-tile-foot{gap:6px}
+.pod-tile-foot > .row,.pod-tile-foot > div{min-width:0;flex-wrap:wrap}
+.pod-tile-enter{white-space:nowrap;flex-shrink:0}
+.cph-router-ops{display:flex;flex-wrap:wrap;gap:5px;max-width:152px}

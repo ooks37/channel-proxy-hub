@@ -897,4 +897,134 @@ export function estimateAnthropicInputTokens(body) {
     const messageOverhead = Array.isArray(body.messages) ? body.messages.length * 4 + 8 : 8;
     return Math.max(1, textTokens + messageOverhead + imageCount * 1600);
 }
+
+const STANDARD_THIRD_PARTY_ANTHROPIC_BETAS = new Set([
+    "prompt-caching-2024-07-31",
+    "max-tokens-3-5-sonnet-2024-07-15",
+    "token-efficient-tools-2025-02-19",
+    "interleaved-thinking-2025-05-14",
+    "fine-grained-tool-streaming-2025-05-14",
+    "extended-cache-ttl-2025-04-11",
+    "pdfs-2024-09-25",
+    "output-128k-2025-02-19",
+]);
+export function isOfficialAnthropicEndpoint(urlOrBase) {
+    const raw = String(urlOrBase || "").trim();
+    if (!raw)
+        return false;
+    try {
+        const u = new URL(raw);
+        return u.hostname.toLowerCase() === "api.anthropic.com";
+    }
+    catch {
+        return /^https?:\/\/api\.anthropic\.com(?:\/|$)/i.test(raw);
+    }
+}
+export function sanitizeThirdPartyAnthropicBeta(rawBeta) {
+    const raw = String(rawBeta || "").trim();
+    if (!raw)
+        return "";
+    const kept = [];
+    const seen = new Set();
+    for (const part of raw.split(",")) {
+        const tok = part.trim().toLowerCase();
+        if (!tok || seen.has(tok))
+            continue;
+        if (STANDARD_THIRD_PARTY_ANTHROPIC_BETAS.has(tok)) {
+            seen.add(tok);
+            kept.push(tok);
+        }
+    }
+    return kept.join(",");
+}
+function cleanCacheControl(cc) {
+    if (!cc || typeof cc !== "object" || Array.isArray(cc))
+        return cc;
+    if (!("scope" in cc) && !("ttl" in cc))
+        return cc;
+    const copy = { ...cc };
+    delete copy.scope;
+    return copy;
+}
+function cleanAnthropicBlock(blk) {
+    if (!blk || typeof blk !== "object" || Array.isArray(blk))
+        return blk;
+    let changed = false;
+    const copy = { ...blk };
+    if (copy.cache_control && typeof copy.cache_control === "object") {
+        const nextCc = cleanCacheControl(copy.cache_control);
+        if (nextCc !== copy.cache_control) {
+            copy.cache_control = nextCc;
+            changed = true;
+        }
+    }
+    if (copy.type === "tool_use" && "caller" in copy) {
+        delete copy.caller;
+        changed = true;
+    }
+    if (copy.type === "tool_result" && Array.isArray(copy.content)) {
+        copy.content = copy.content.map(cleanAnthropicBlock);
+        changed = true;
+    }
+    return changed ? copy : blk;
+}
+export function sanitizeThirdPartyAnthropicBody(rawBody) {
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody))
+        return rawBody;
+    const body = { ...rawBody };
+    delete body.context_management;
+    delete body.output_config;
+    delete body.container;
+    delete body.mcp_servers;
+    delete body.service_tier;
+    delete body.speed;
+    if (body.thinking && typeof body.thinking === "object" && !Array.isArray(body.thinking)) {
+        const th = { ...body.thinking };
+        delete th.display;
+        if (String(th.type || "").toLowerCase() === "adaptive") {
+            const curMax = Number(body.max_tokens);
+            const safeMax = Number.isFinite(curMax) && curMax > 0 ? curMax : 16384;
+            const budget = Math.min(10240, Math.max(1024, Math.floor(safeMax / 2)));
+            th.type = "enabled";
+            if (!Number.isFinite(Number(th.budget_tokens)) || Number(th.budget_tokens) <= 0) {
+                th.budget_tokens = budget;
+            }
+            if (safeMax <= Number(th.budget_tokens)) {
+                body.max_tokens = Number(th.budget_tokens) + 4096;
+            }
+            delete body.temperature;
+            delete body.top_p;
+            delete body.top_k;
+        }
+        body.thinking = th;
+    }
+    if (Array.isArray(body.system)) {
+        body.system = body.system.map(cleanAnthropicBlock);
+    }
+    if (Array.isArray(body.tools)) {
+        body.tools = body.tools.map((tool) => {
+            if (!tool || typeof tool !== "object")
+                return tool;
+            const copy = { ...tool };
+            delete copy.defer_loading;
+            delete copy.input_examples;
+            delete copy.allowed_callers;
+            if (copy.cache_control && typeof copy.cache_control === "object") {
+                copy.cache_control = cleanCacheControl(copy.cache_control);
+            }
+            return copy;
+        });
+    }
+    if (Array.isArray(body.messages)) {
+        body.messages = body.messages.map((m) => {
+            if (!m || typeof m !== "object")
+                return m;
+            if (!Array.isArray(m.content))
+                return m;
+            return { ...m, content: m.content.map(cleanAnthropicBlock) };
+        });
+    }
+    return body;
+}
+
 //# sourceMappingURL=canonical.js.map

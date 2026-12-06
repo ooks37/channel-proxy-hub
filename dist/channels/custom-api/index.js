@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
+import { isOfficialAnthropicEndpoint, openAiChatToAnthropicBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 
@@ -513,10 +513,13 @@ export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, key
         ? String(keyOverride || '').trim()
         : pickCustomApiKey(account).key;
     const authStyle = String(account?.credentials?.authStyle || 'auto').trim().toLowerCase();
+    const defaultUa = upstreamProto === 'anthropic-messages'
+        ? 'anthropic-sdk-typescript/0.39.0'
+        : 'OpenAI/JS 4.89.0';
     const headers = {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'User-Agent': 'ZYAPI/2.0',
+        'User-Agent': defaultUa,
     };
     if (apiKey) {
         if (authStyle === 'x-api-key' || (authStyle === 'auto' && upstreamProto === 'anthropic-messages')) {
@@ -532,7 +535,16 @@ export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, key
     if (upstreamProto === 'anthropic-messages') {
         headers['anthropic-version'] = '2023-06-01';
         if (clientHeaders?.['anthropic-beta']) {
-            headers['anthropic-beta'] = clientHeaders['anthropic-beta'];
+            const ep = account?.credentials?.baseUrl || account?.credentials?.endpoint || '';
+            if (isOfficialAnthropicEndpoint(ep)) {
+                headers['anthropic-beta'] = clientHeaders['anthropic-beta'];
+            }
+            else {
+                const safeBeta = sanitizeThirdPartyAnthropicBeta(clientHeaders['anthropic-beta']);
+                if (safeBeta) {
+                    headers['anthropic-beta'] = safeBeta;
+                }
+            }
         }
     }
     const rawCustom = String(account?.credentials?.customHeaders || '').trim();
@@ -905,9 +917,12 @@ export function createCustomApiChannel(transport) {
             }
             if (upstreamProto === 'anthropic-messages') {
                 const useNativeAnth = req.rawProtocol === 'anthropic' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
-                const anthBody = applyExtraBody(useNativeAnth
-                    ? { ...req.rawBody, model: mappedModel }
-                    : openAiChatToAnthropicBody({ ...req.body, model: mappedModel }, mappedModel));
+                const rawAnthBase = useNativeAnth
+                    ? (isOfficialAnthropicEndpoint(url)
+                        ? { ...req.rawBody, model: mappedModel }
+                        : sanitizeThirdPartyAnthropicBody({ ...req.rawBody, model: mappedModel }))
+                    : openAiChatToAnthropicBody({ ...req.body, model: mappedModel }, mappedModel);
+                const anthBody = applyExtraBody(rawAnthBase);
                 anthBody.stream = Boolean(req.stream);
                 if (useNativeAnth && req.applyReasoningOverrideToRaw) {
                     const effRaw = req.body?.reasoning_effort;

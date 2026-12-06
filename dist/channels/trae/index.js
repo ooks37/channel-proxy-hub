@@ -355,8 +355,8 @@ export function createTraeChannel(transport) {
             const headers = buildTraeSoloHeaders({
                 accessToken: token,
                 uid: String(account.credentials.uid || ''),
-                machineId: String(account.credentials.machineId || ''),
-                deviceId: String(account.credentials.deviceId || ''),
+                machineId: String(account.credentials.machineId || account.fingerprint?.machineId || ''),
+                deviceId: String(account.credentials.deviceId || account.fingerprint?.deviceId || ''),
                 deviceBrand: typeof account.fingerprint?.deviceModel === 'string' ? account.fingerprint.deviceModel : undefined,
             }, true);
             const base = TRAE_CHAT_HOST;

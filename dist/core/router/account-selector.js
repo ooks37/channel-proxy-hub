@@ -1,19 +1,103 @@
 export function getEffectiveNearestExpiryAt(account, now = Date.now()) {
-    if (account?.nearestExpiryAt && Number.isFinite(account.nearestExpiryAt) && account.nearestExpiryAt > now) {
-        return account.nearestExpiryAt;
-    }
     const pkgs = Array.isArray(account?.quotaDetail?.packages) ? account.quotaDetail.packages : [];
     let earliest = null;
+    let hasFutureDatedPkg = false;
     for (const p of pkgs) {
         if (!p || typeof p.expiresAt !== 'number' || !Number.isFinite(p.expiresAt) || p.expiresAt <= now)
             continue;
+        hasFutureDatedPkg = true;
         if (typeof p.remain === 'number' && p.remain <= 0)
             continue;
         if (earliest === null || p.expiresAt < earliest) {
             earliest = p.expiresAt;
         }
     }
-    return earliest;
+    if (hasFutureDatedPkg) {
+        return earliest;
+    }
+    if (account?.nearestExpiryAt && Number.isFinite(account.nearestExpiryAt) && account.nearestExpiryAt > now) {
+        return account.nearestExpiryAt;
+    }
+    return null;
+}
+
+export const SHORT_EXPIRY_WINDOW_MS = 72 * 3600_000;
+const DAILY_PACK_RE = /(daily_points|daily_checkin|每日积分|每日免费额度|今日|限时|Bonus Pack|裂变包)/i;
+
+/**
+ * Detects whether an account currently holds short-term / daily check-in credits
+ * (packages expiring within `windowMs` or explicit daily/check-in packages or upstream expiringRemain > 0).
+ */
+export function getShortTermExpiringInfo(account, now = Date.now(), windowMs = SHORT_EXPIRY_WINDOW_MS) {
+    const pkgs = Array.isArray(account?.quotaDetail?.packages) ? account.quotaDetail.packages : [];
+    let matchedCount = 0;
+    let earliestExp = null;
+    let remainSum = 0;
+    let hasItemizedExpiryPkg = false;
+    for (const p of pkgs) {
+        if (!p)
+            continue;
+        const pRemain = p.remain == null ? null : Number(p.remain);
+        const hasNumericExp = typeof p.expiresAt === 'number' && Number.isFinite(p.expiresAt);
+        const label = `${String(p.id || '')} ${String(p.name || '')}`;
+        if ((hasNumericExp && p.expiresAt > now) || DAILY_PACK_RE.test(label)) {
+            hasItemizedExpiryPkg = true;
+        }
+        if (pRemain !== null && (!Number.isFinite(pRemain) || pRemain <= 0))
+            continue;
+        if (hasNumericExp) {
+            if (p.expiresAt <= now)
+                continue;
+            if (p.expiresAt - now <= windowMs) {
+                matchedCount++;
+                if (earliestExp === null || p.expiresAt < earliestExp)
+                    earliestExp = p.expiresAt;
+                if (pRemain !== null)
+                    remainSum += pRemain;
+            }
+            continue;
+        }
+        if (DAILY_PACK_RE.test(label) && (pRemain === null || pRemain > 0)) {
+            matchedCount++;
+            if (pRemain !== null)
+                remainSum += pRemain;
+        }
+    }
+    if (matchedCount > 0) {
+        const effRemain = remainSum > 0
+            ? remainSum
+            : Number(account?.quotaDetail?.expiringRemain ?? account?.remainCredits ?? 0) || 0;
+        if (effRemain > 0 || account?.remainCredits == null) {
+            return {
+                hasExpiring: true,
+                expiresAt: earliestExp ?? (now + windowMs),
+                remain: Math.round(effRemain * 100) / 100,
+            };
+        }
+    }
+    const effExp = getEffectiveNearestExpiryAt(account, now);
+    const explicitExpRem = account?.quotaDetail?.expiringRemain;
+    if (effExp !== null && effExp > now && (effExp - now) <= windowMs) {
+        if (explicitExpRem == null || Number(explicitExpRem) > 0) {
+            const rem = Number(explicitExpRem ?? account?.remainCredits ?? 0) || 0;
+            return {
+                hasExpiring: true,
+                expiresAt: effExp,
+                remain: Math.round(rem * 100) / 100,
+            };
+        }
+    }
+    if (!hasItemizedExpiryPkg && effExp === null && explicitExpRem != null && Number(explicitExpRem) > 0) {
+        const rem = Number(explicitExpRem);
+        if (account?.remainCredits == null || Number(account.remainCredits) > 0) {
+            return {
+                hasExpiring: true,
+                expiresAt: now + windowMs,
+                remain: Math.round(rem * 100) / 100,
+            };
+        }
+    }
+    return { hasExpiring: false, expiresAt: null, remain: 0 };
 }
 export function isAccountEligible(account, inFlightCount, now, excludedIds) {
     if (!account.enabled)
