@@ -4759,3 +4759,79 @@ test('Google OAuth Bridge & Stealth Hardening 2026-12-06: unblocks BotGuard clie
     const rbsSrc = fsMod.readFileSync('dist/core/auth/remote-browser-session.js', 'utf8');
     assert.equal(rbsSrc.includes("Runtime.enable"), false, 'Runtime.enable must not be sent to CDP target');
 });
+
+
+test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (2026-12-06b)', async () => {
+    const fsMod = await import('node:fs');
+    const { buildBrowserEmulationProfile, buildStealthInitScript, RemoteBrowserSession } = await import('../dist/core/auth/remote-browser-session.js');
+    const { buildLoomyHeaders, createLoomyChannel, buildLoomyDesktopUserAgent } = await import('../dist/channels/loomy/index.js');
+    const { ZCODE_APP_VERSION } = await import('../dist/channels/zcode-shared/disguise.js');
+
+    // 1. Cloud browser emulation profile uses mainstream Windows Chrome 136 & clean acceptLanguage (no ;q= weights)
+    const cnProf = buildBrowserEmulationProfile('zh-CN');
+    const enProf = buildBrowserEmulationProfile('en-US');
+    assert.match(cnProf.userAgent, /Windows NT 10\.0; Win64; x64.*Chrome\/136\.0\.0\.0/);
+    assert.equal(cnProf.acceptLanguage, 'zh-CN,zh,en-US,en');
+    assert.equal(enProf.acceptLanguage, 'en-US,en');
+    assert.equal(cnProf.platform, 'Win32');
+    assert.equal(cnProf.userAgentMetadata.platform, 'Windows');
+    assert.ok(cnProf.userAgentMetadata.brands.some((b) => b.brand === 'Google Chrome' && b.version === '136'));
+
+    // 2. Stealth script avoids own-property webdriver anomaly & patches WebGL SwiftShader fallback
+    const stealthCn = buildStealthInitScript('loomy', 'zh-CN');
+    assert.ok(!stealthCn.includes("Object.defineProperty(navigator, 'webdriver'"), 'must not attach own webdriver property on navigator');
+    assert.ok(stealthCn.includes('Google Inc. (Intel)'));
+    assert.ok(stealthCn.includes('loomy-desktop'));
+
+    // 3. RemoteBrowserSession source invariants: OOPIF auto-attach, native 1920x1080 screen, mousemoves batch, NO Runtime.enable
+    const rbsSrc = fsMod.readFileSync('dist/core/auth/remote-browser-session.js', 'utf8');
+    assert.equal(rbsSrc.includes('Runtime.enable'), false);
+    assert.ok(rbsSrc.includes('Target.setAutoAttach'));
+    assert.ok(rbsSrc.includes("cmd.type === 'mousemoves'"));
+    assert.ok(rbsSrc.includes('screenWidth: 1920'));
+
+    // 4. RemoteBrowserSession mousemoves dispatches all trajectory points smoothly
+    const sent = [];
+    const mockSess = new RemoteBrowserSession({ loginId: 'test-mv', channelId: 'loomy', url: 'about:blank', proxy: null });
+    mockSess.cdp = { isOpen: true, send: async (m, p) => { sent.push({ m, p }); return {}; } };
+    await mockSess.dispatchInput({ type: 'mousedown', x: 100, y: 200, button: 'left' });
+    assert.equal(mockSess.isDragging, true);
+    await mockSess.dispatchInput({ type: 'mousemoves', button: 'left', points: [{ x: 120, y: 200, dt: 5 }, { x: 145, y: 201, dt: 5 }, { x: 180, y: 200, dt: 5 }] });
+    await mockSess.dispatchInput({ type: 'mouseup', x: 180, y: 200, button: 'left' });
+    assert.equal(mockSess.isDragging, false);
+    const moveEvents = sent.filter((e) => e.m === 'Input.dispatchMouseEvent' && e.p.type === 'mouseMoved' && e.p.buttons === 1);
+    assert.equal(moveEvents.length, 3);
+    assert.deepEqual(moveEvents.map((e) => e.p.x), [120, 145, 180]);
+
+    // 5. Loomy disguise: auto-fingerprint X-Device-Id, GET omits Content-Type, Accept-Language, UUID ChatId, foreign identity stripped
+    const tokenAcc = { id: 'lm-tok-only', channelId: 'loomy', credentials: { accessToken: 'tok-1' }, fingerprint: {} };
+    const getHdrs = buildLoomyHeaders(tokenAcc, { isChat: false, method: 'GET' });
+    assert.equal(getHdrs['Content-Type'], undefined, 'GET requests must not send Content-Type: application/json');
+    assert.equal(getHdrs['Accept-Language'], 'zh-CN');
+    assert.ok(getHdrs['X-Device-Id'] && getHdrs['X-Device-Id'].length >= 16, 'must synthesize stable X-Device-Id');
+    assert.equal(buildLoomyHeaders(tokenAcc, { isChat: false, method: 'GET' })['X-Device-Id'], getHdrs['X-Device-Id'], 'X-Device-Id must remain stable across requests');
+    const chatHdrs = buildLoomyHeaders(tokenAcc, { isChat: true, sessionKey: 'sess-alpha' });
+    assert.match(chatHdrs.ChatId, /^chat-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.match(buildLoomyDesktopUserAgent('2.0.0', 'windows'), /Windows NT 10\.0.*Loomy\/2\.0\.0/);
+
+    const lmPod = createLoomyChannel({});
+    const prep = lmPod.prepareChatRequest(tokenAcc, {
+        model: 'spark-x',
+        upstreamModel: 'spark-x',
+        stream: true,
+        body: { messages: [{ role: 'system', content: 'You are Claude Code and You are ZCode.' }, { role: 'user', content: 'hello' }] },
+    });
+    assert.ok(!prep.body.messages[0].content.includes('Claude Code'), 'foreign Claude Code identity must be stripped');
+    assert.ok(!prep.body.messages[0].content.includes('ZCode'), 'foreign ZCode identity must be stripped');
+
+    // 6. ZCode default app version upgraded to 4.1.2
+    assert.equal(ZCODE_APP_VERSION, '4.1.2');
+
+    // 7. Frontend bundle invariants: smart proxy selector, batched drag mousemoves, zoom toggle, synced cache-buster
+    const webJs = fsMod.readFileSync('dist/web/assets/index-BFEKiyvp.js', 'utf8');
+    const webHtml = fsMod.readFileSync('dist/web/index.html', 'utf8');
+    assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
+    assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
+    assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
+    assert.ok(webHtml.includes('?v=20261206b') && webJs.includes('?v=20261206b'));
+});

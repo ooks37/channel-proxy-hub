@@ -1,4 +1,4 @@
-import { LOOMY_APP_VERSION, LOOMY_AUTH_ORIGIN, LOOMY_DESKTOP_CLIENT_ID, LOOMY_DESKTOP_REDIRECT_URI, buildLoomyDesktopUserAgent, parseLoomySessionInput, parseLoomyTokenExchangePayload } from '../../channels/loomy/index.js';
+import { LOOMY_APP_VERSION, LOOMY_AUTH_ORIGIN, LOOMY_DESKTOP_CLIENT_ID, LOOMY_DESKTOP_REDIRECT_URI, buildLoomyDesktopUserAgent, generateLoomyTraceparent, parseLoomySessionInput, parseLoomyTokenExchangePayload } from '../../channels/loomy/index.js';
 import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../../channels/opencode/index.js';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -918,7 +918,7 @@ export class RemoteLoginManager {
                 authUrl,
                 state,
                 exitLabel,
-                hint: '请优先在云端同代理隔离浏览器中完成登录（若使用本地浏览器，请开启无痕模式并挂同一代理），服务器正通过所选代理轮询取证…',
+                hint: edition === 'intl' ? '请优先在云端隔离浏览器完成登录（国际版首次加载官方 OneID 脚本约 4MB，空白等待 10-20 秒属正常现象），服务器正通过所选代理轮询取证…' : '请优先在云端同代理隔离浏览器中完成登录（若使用本地浏览器，请开启无痕模式并挂同一代理），服务器正通过所选代理轮询取证…',
                 createdAt: now,
                 expiresAt,
                 _internal: { endpoint },
@@ -965,7 +965,7 @@ export class RemoteLoginManager {
                 authUrl,
                 state: flowId,
                 exitLabel,
-                hint: '请优先在云端同代理隔离浏览器中完成授权（上游授权会话约 5 分钟有效，超时请重新发起），服务器正通过所选代理轮询换取 coding_key + JWT…',
+                hint: region === 'cn' ? '请优先在云端同代理隔离浏览器完成授权（微信扫码需约 6-8 秒加载二维码，上游会话约 5 分钟有效），服务器正通过所选代理轮询换取 coding_key + JWT…' : '请优先在云端同代理隔离浏览器完成授权（上游授权会话约 5 分钟有效，Google 登录如遇明文 SOCKS5 断流可切外部链接或 HTTPS 代理），服务器正通过所选代理轮询换取 coding_key + JWT…',
                 createdAt: now,
                 expiresAt,
                 _internal: { pollToken: effectivePollToken, flowId },
@@ -1707,7 +1707,8 @@ export class RemoteLoginManager {
                 url: `${RACCOON_ORIGIN}/login`,
                 headers: {
                     Accept: 'text/html',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.7204.251 Safari/537.36',
+                    'Accept-Language': 'zh-CN,zh;q=0.9',
                 },
                 timeoutMs: 6_000,
             });
@@ -2401,7 +2402,10 @@ export class RemoteLoginManager {
             headers: {
                 'Content-Type': 'application/json',
                 Accept: 'application/json',
+                'Accept-Language': 'zh-CN',
                 'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
+                'loomy-version': LOOMY_APP_VERSION,
+                traceparent: generateLoomyTraceparent(),
             },
             body: {
                 clientId,
@@ -2433,7 +2437,7 @@ export class RemoteLoginManager {
             authUrl: authorizeUrl,
             state,
             exitLabel,
-            hint: `请在下方云端隔离浏览器（或同代理无痕浏览器）中完成 Loomy 手机验证码/微信扫码登录，授权完成后将自动拦截 loomy-desktop:// 回调并换取 Session 入库`,
+            hint: `请在下方云端隔离浏览器完成 Loomy 登录（支持手机验证码滑块或微信扫码；已绑手机微信扫码可免滑块；手机端操作滑块可点上方「放大画面」或「外部链接兜底」），完成后将自动拦截 loomy-desktop:// 回调换证入库`,
             createdAt: now,
             expiresAt: sessionExpiresAt,
             _internal: {
@@ -2451,9 +2455,10 @@ export class RemoteLoginManager {
         return this.publicSession(session);
     }
     async completeLoomyCallback(loginId, session, proxy, trimmed) {
+        const cleanedUrl = String(trimmed || '').trim().replace(/^[<"'\s]+|[>"'\s]+$/g, '');
         let parsed;
         try {
-            parsed = new URL(trimmed);
+            parsed = new URL(cleanedUrl);
         }
         catch {
             throw new Error('Loomy 回调地址无效，需要 loomy-desktop://auth/callback?code=...&state=...&request_id=...');
@@ -2483,7 +2488,10 @@ export class RemoteLoginManager {
                 headers: {
                     'Content-Type': 'application/json',
                     Accept: 'application/json',
+                    'Accept-Language': 'zh-CN',
                     'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
+                    'loomy-version': LOOMY_APP_VERSION,
+                    traceparent: generateLoomyTraceparent(),
                 },
                 body: {
                     clientId: internal.clientId || LOOMY_DESKTOP_CLIENT_ID,
