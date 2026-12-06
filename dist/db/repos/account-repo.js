@@ -105,13 +105,25 @@ export function evaluateAccountRenewal(acc) {
         decodeJwtExpMsSafe(accessToken);
 
     if (channelId === 'loomy') {
+        const webCookie = str('webSessionCookie', 'web_session_cookie', 'cookie', 'loomyWebSession');
+        if (webCookie) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: true,
+                status: 'renewable',
+                badge: '可续期·Cookie',
+                method: 'Workspace Cookie 换证',
+                detail: '已保存 loomy_web_session 会话 Cookie，短效 Core 推理凭证临期自动续期（每 15 分钟巡检 + 401 单飞刷新）',
+                tokenExpiresAt,
+            };
+        }
         return {
-            channelSupportsRefresh: false,
+            channelSupportsRefresh: true,
             renewable: false,
-            status: 'manual',
-            badge: '需手动换证',
-            method: 'Loomy Session',
-            detail: 'Loomy 桌面端 Session Token（约 14 天有效）不支持无私钥后台自动续期，过期后请重新导入客户端 auth-session.json 或 Session Token',
+            status: 'missing_material',
+            badge: '缺Web Cookie',
+            method: '仅 Core Token',
+            detail: '仅保存了推理 Session Token，缺少 loomy_web_session Cookie；建议使用手机号短信验证码重新登录以支持自动续期',
             tokenExpiresAt,
         };
     }

@@ -9,6 +9,8 @@ export const LOOMY_AUTH_ORIGIN = (process.env.LOOMY_AUTH_ORIGIN || 'https://loom
 export const LOOMY_DESKTOP_CLIENT_ID = 'loomy-desktop';
 export const LOOMY_DESKTOP_REDIRECT_URI = 'loomy-desktop://auth/callback';
 export const LOOMY_APP_VERSION = (process.env.LOOMY_APP_VERSION || '2.0.0').trim() || '2.0.0';
+export const LOOMY_KERNEL_VERSION = (process.env.LOOMY_KERNEL_VERSION || '1.4.0').trim() || '1.4.0';
+export const LOOMY_KERNEL_HEADER = `pi/${LOOMY_KERNEL_VERSION}`;
 export const LOOMY_SESSION_TTL_MS = 14 * 86400_000;
 export const LOOMY_CAPTCHA_DEFAULT = {
     enabled: true,
@@ -17,6 +19,19 @@ export const LOOMY_CAPTCHA_DEFAULT = {
     apiServers: ['gcaptcha4.geetest.com'],
     staticServers: ['static.geetest.com', 'static.geevisit.com'],
 };
+const LOOMY_CLIENT_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const LOOMY_DEVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$/;
+
+export function buildLoomyClientHeader(appVer = LOOMY_APP_VERSION) {
+    const v = String(appVer || LOOMY_APP_VERSION).trim();
+    return `loomy-desktop/${LOOMY_CLIENT_VERSION_RE.test(v) ? v : LOOMY_APP_VERSION}`;
+}
+
+export function normalizeLoomyDeviceId(value) {
+    const s = typeof value === 'string' ? value.trim() : '';
+    return LOOMY_DEVICE_ID_RE.test(s) ? s : '';
+}
+
 export function normalizeLoomyPhone(raw) {
     let digits = String(raw || '').trim().replace(/[\s\-()]+/g, '');
     if (digits.startsWith('+86'))
@@ -35,6 +50,48 @@ export function maskLoomyPhone(phone) {
     return clean ? `****${clean.slice(-2)}` : '****';
 }
 
+export function mergeLoomySetCookies(resHeaders, existingCookieHeader = '') {
+    const jar = new Map();
+    if (typeof existingCookieHeader === 'string' && existingCookieHeader.trim()) {
+        for (const seg of existingCookieHeader.split(';')) {
+            const trimmed = seg.trim();
+            const eq = trimmed.indexOf('=');
+            if (eq > 0) {
+                const k = trimmed.slice(0, eq).trim();
+                const v = trimmed.slice(eq + 1).trim();
+                if (k && v)
+                    jar.set(k, v);
+            }
+        }
+    }
+    const rawSet = resHeaders?.['set-cookie'] ?? resHeaders?.['Set-Cookie'];
+    const list = Array.isArray(rawSet) ? rawSet : (typeof rawSet === 'string' && rawSet ? [rawSet] : []);
+    for (const item of list) {
+        const parts = String(item || '').split(';');
+        const pair = (parts[0] || '').trim();
+        const eq = pair.indexOf('=');
+        if (eq <= 0)
+            continue;
+        const name = pair.slice(0, eq).trim();
+        const val = pair.slice(eq + 1).trim();
+        const expired = parts.slice(1).some((attr) => /^max-age\s*=\s*0$/i.test(attr.trim()));
+        if (!name)
+            continue;
+        if (expired || !val) {
+            jar.delete(name);
+        }
+        else {
+            jar.set(name, val);
+        }
+    }
+    const cookieHeader = Array.from(jar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+    return {
+        cookieHeader,
+        jar,
+        hasWebSession: jar.has('loomy_web_session'),
+    };
+}
+
 export function buildLoomyDesktopUserAgent(appVer = LOOMY_APP_VERSION, platform = 'macos') {
     const v = String(appVer || LOOMY_APP_VERSION).trim() || LOOMY_APP_VERSION;
     const osToken = String(platform || '').toLowerCase() === 'windows'
@@ -42,6 +99,27 @@ export function buildLoomyDesktopUserAgent(appVer = LOOMY_APP_VERSION, platform 
         : 'Macintosh; Intel Mac OS X 10_15_7';
     return `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Loomy/${v} Chrome/136.0.7103.149 Electron/36.4.0 Safari/537.36`;
 }
+
+export function buildLoomyWorkspaceHeaders(opts = {}) {
+    const appVer = strVal(opts.appVersion, opts.loomyVersion) || LOOMY_APP_VERSION;
+    const method = String(opts.method || 'GET').toUpperCase();
+    const cookieHeader = String(opts.cookieHeader || '').trim();
+    const headers = {
+        Accept: 'application/json',
+        'Accept-Language': 'zh-CN',
+        'X-Loomy-Client': buildLoomyClientHeader(appVer),
+        'User-Agent': buildLoomyDesktopUserAgent(appVer, opts.platform || 'macos'),
+    };
+    if (method !== 'GET' && method !== 'HEAD') {
+        headers['Content-Type'] = 'application/json';
+        headers.Origin = LOOMY_AUTH_ORIGIN;
+    }
+    if (cookieHeader) {
+        headers.Cookie = cookieHeader;
+    }
+    return headers;
+}
+
 const LOOMY_FOREIGN_IDENTITIES = [
     ['You are ZCode, an interactive coding agent', 'You are an interactive AI assistant'],
     ['You are a coding agent running in the Codex CLI tool', 'You are an AI assistant'],
@@ -148,7 +226,7 @@ export function resolveLoomyEndpoints(account) {
     let raw = strVal(account?.credentials?.endpoint, account?.credentials?.baseUrl, account?.credentials?.base_url) ||
         LOOMY_DEFAULT_BASE_URL;
     raw = raw.replace(/\/+$/, '');
-    raw = raw.replace(/\/(chat\/completions|messages|models)$/i, '').replace(/\/+$/, '');
+    raw = raw.replace(/\/(chat\/completions|messages|desktop\/models|models)$/i, '').replace(/\/+$/, '');
     if (/\/api\/v1$/i.test(raw)) {
         return {
             apiBaseUrl: raw,
@@ -159,6 +237,15 @@ export function resolveLoomyEndpoints(account) {
         apiBaseUrl: `${raw}/api/v1`,
         rootBaseUrl: raw,
     };
+}
+
+function normalizeWebSessionCookieValue(raw) {
+    const s = String(raw || '').trim();
+    if (!s)
+        return '';
+    if (s.includes('='))
+        return s;
+    return `loomy_web_session=${s}`;
 }
 
 export function parseLoomySessionInput(raw) {
@@ -221,21 +308,35 @@ export function parseLoomySessionInput(raw) {
                 fallbackToken = plainSessionJson;
         }
     }
-    const rawToken = strVal(obj.session, obj.accessToken, obj.access_token, obj.token, fallbackToken)
+    let rawToken = strVal(obj.session, obj.accessToken, obj.access_token, obj.token, fallbackToken)
         .replace(/^Bearer\s+/i, '')
         .trim();
+    let webSessionCookie = normalizeWebSessionCookieValue(strVal(
+        obj.webSessionCookie,
+        obj.web_session_cookie,
+        obj.cookie,
+        obj.loomyWebSession,
+        obj.loomy_web_session
+    ));
+    if (!webSessionCookie && /(?:^|;\s*)loomy_web_session=/.test(rawToken)) {
+        webSessionCookie = rawToken;
+        rawToken = '';
+    }
     const userId = strVal(obj.userid, obj.userId, obj.user_id, obj.uid);
     const phone = strVal(obj.phone, obj.mobile);
     const endpoint = strVal(obj.endpoint, obj.baseUrl, obj.base_url);
     const appVersion = strVal(obj.appVersion, obj.app_version, obj.loomyVersion);
     const upstreamProtocol = strVal(obj.upstreamProtocol, obj.upstream_protocol);
-    const deviceId = strVal(obj.deviceId, obj.device_id);
+    const deviceId = strVal(obj.deviceId, obj.device_id, obj.loomyId, obj.loomy_id);
     const updatedAt = parseTimestampMs(obj.updatedAt ?? obj.updated_at);
+    const webSessionUpdatedAt = parseTimestampMs(obj.webSessionUpdatedAt ?? obj.web_session_updated_at);
     const explicitExpires = parseTimestampMs(obj.expiresAt ?? obj.expires_at ?? obj.expiration);
     const expiresAt = explicitExpires ?? (updatedAt ? updatedAt + LOOMY_SESSION_TTL_MS : null);
     const credentials = {};
     if (rawToken)
         credentials.accessToken = rawToken;
+    if (webSessionCookie)
+        credentials.webSessionCookie = webSessionCookie;
     if (userId)
         credentials.userId = userId;
     if (phone)
@@ -251,6 +352,8 @@ export function parseLoomySessionInput(raw) {
         credentials.deviceId = deviceId;
     if (updatedAt)
         credentials.updatedAt = updatedAt;
+    if (webSessionUpdatedAt)
+        credentials.webSessionUpdatedAt = webSessionUpdatedAt;
     if (expiresAt)
         credentials.expiresAt = expiresAt;
     return {
@@ -260,6 +363,7 @@ export function parseLoomySessionInput(raw) {
             phone,
             updatedAt,
             expiresAt,
+            hasWebSessionCookie: Boolean(webSessionCookie),
         },
     };
 }
@@ -268,6 +372,8 @@ export function parseLoomyTokenExchangePayload(rawData, extras = {}) {
     const d = rawData && typeof rawData === 'object' ? rawData : {};
     const nestedSession = d.session && typeof d.session === 'object' ? d.session : null;
     const nestedUser = d.user && typeof d.user === 'object' ? d.user : (d.profile && typeof d.profile === 'object' ? d.profile : null);
+    const credentialType = strVal(d.credentialType, d.credential_type);
+    const completionToken = strVal(d.completionToken, d.completion_token);
     const token = strVal(
         typeof d.session === 'string' ? d.session : '',
         nestedSession?.session,
@@ -304,23 +410,105 @@ export function parseLoomyTokenExchangePayload(rawData, extras = {}) {
     const expiresInSec = Number(d.expiresIn ?? d.expires_in ?? nestedSession?.expiresIn ?? nestedSession?.expires_in);
     const explicitExp = parseTimestampMs(d.expiresAt ?? d.expires_at ?? nestedSession?.expiresAt ?? nestedSession?.expires_at);
     const expiresAt = explicitExp ?? (Number.isFinite(expiresInSec) && expiresInSec > 0 ? Date.now() + Math.trunc(expiresInSec * 1000) : Date.now() + LOOMY_SESSION_TTL_MS);
-    return parseLoomySessionInput({
+    const parsed = parseLoomySessionInput({
         session: token,
+        webSessionCookie: extras.webSessionCookie || '',
         userid: userId,
         phone,
-        endpoint: extras.endpoint || '',
+        endpoint: extras.endpoint || strVal(d.baseUrl, d.base_url, d.endpoint),
         upstreamProtocol: extras.upstreamProtocol || '',
-        deviceId: extras.deviceId || strVal(d.deviceId, nestedSession?.deviceId),
+        deviceId: extras.deviceId || strVal(d.deviceId, d.loomyId, d.loomy_id, nestedSession?.deviceId),
         appVersion: extras.appVersion || LOOMY_APP_VERSION,
         updatedAt: Date.now(),
         expiresAt,
     });
+    return {
+        credentials: parsed.credentials,
+        meta: {
+            ...parsed.meta,
+            credentialType,
+            completionToken,
+        },
+    };
+}
+
+export async function exchangeLoomyModelSession(requestFn, webSessionCookie, opts = {}) {
+    const cleanCookie = normalizeWebSessionCookieValue(webSessionCookie);
+    if (!cleanCookie) {
+        const err = new Error('缺少 Loomy Website 会话 Cookie (loomy_web_session)，无法换取官方模型凭证');
+        err.status = 401;
+        err.code = 'MISSING_WEB_COOKIE';
+        throw err;
+    }
+    const appVer = strVal(opts.appVersion) || LOOMY_APP_VERSION;
+    const url = `${LOOMY_AUTH_ORIGIN}/api/workspace/auth/model-session`;
+    const runOnce = () => requestFn({
+        method: 'POST',
+        url,
+        headers: buildLoomyWorkspaceHeaders({ method: 'POST', cookieHeader: cleanCookie, appVersion: appVer }),
+        body: {},
+        timeoutMs: 20_000,
+    });
+    let res;
+    try {
+        res = await runOnce();
+        if (res.status >= 500 && res.status < 600) {
+            await new Promise((r) => setTimeout(r, 500));
+            res = await runOnce();
+        }
+    }
+    catch (firstErr) {
+        await new Promise((r) => setTimeout(r, 500));
+        res = await runOnce().catch(() => { throw firstErr; });
+    }
+    const mergedCookies = mergeLoomySetCookies(res.headers, cleanCookie);
+    const rawData = res.data?.data ?? res.data ?? {};
+    if (res.status < 200 || res.status >= 300 || res.data?.success === false) {
+        const code = strVal(res.data?.code, `HTTP_${res.status}`);
+        const errMsg = strVal(res.data?.error, res.data?.message, res.data?.desc) || (res.rawText || '').slice(0, 180);
+        const err = new Error(`Loomy 换取官方模型凭证失败 (HTTP ${res.status}${code ? `/${code}` : ''}): ${errMsg}`);
+        err.status = res.status;
+        err.code = code;
+        throw err;
+    }
+    const session = strVal(rawData.session, rawData.accessToken, rawData.access_token, rawData.token);
+    if (!session) {
+        const keys = rawData && typeof rawData === 'object' ? Object.keys(rawData).join(',') : 'non-object';
+        const err = new Error(`Loomy model-session 未返回有效 Core 凭证 (fields=${keys || 'empty'})`);
+        err.status = res.status;
+        err.code = 'CREDENTIAL_MISSING';
+        throw err;
+    }
+    const baseUrl = strVal(rawData.baseUrl, rawData.base_url, rawData.endpoint).replace(/\/+$/, '');
+    const userId = strVal(rawData.userId, rawData.userid, rawData.user_id);
+    const deviceId = normalizeLoomyDeviceId(rawData.deviceId ?? rawData.loomyId ?? rawData.loomy_id);
+    const expiresAt = parseTimestampMs(rawData.expiresAt ?? rawData.expires_at) ??
+        (Number.isFinite(Number(rawData.expiresIn)) && Number(rawData.expiresIn) > 0
+            ? Date.now() + Math.trunc(Number(rawData.expiresIn) * 1000)
+            : Date.now() + 3600_000);
+    return {
+        session,
+        baseUrl,
+        userId,
+        deviceId,
+        expiresAt,
+        cookieHeader: mergedCookies.cookieHeader || cleanCookie,
+    };
 }
 
 function getLoomyToken(account) {
     return strVal(account?.credentials?.accessToken, account?.credentials?.access_token, account?.credentials?.session, account?.credentials?.token)
         .replace(/^Bearer\s+/i, '')
         .trim();
+}
+
+function getLoomyWebCookie(account) {
+    return normalizeWebSessionCookieValue(strVal(
+        account?.credentials?.webSessionCookie,
+        account?.credentials?.web_session_cookie,
+        account?.credentials?.cookie,
+        account?.credentials?.loomyWebSession
+    ));
 }
 
 function deriveLoomyConversationSeed(body) {
@@ -359,10 +547,15 @@ export function buildLoomyHeaders(account, opts = {}) {
         ...(method === 'GET' ? {} : { 'Content-Type': 'application/json' }),
         'Accept-Language': 'zh-CN',
         'User-Agent': buildLoomyDesktopUserAgent(appVer, uaPlatform),
+        'X-Loomy-Client': buildLoomyClientHeader(appVer),
         traceparent: generateLoomyTraceparent(opts.traceparent),
         'loomy-version': appVer,
     };
     if (deviceId) {
+        const officialDevId = normalizeLoomyDeviceId(deviceId);
+        if (officialDevId) {
+            headers['X-Loomy-Device-ID'] = officialDevId;
+        }
         headers['X-Device-Id'] = deviceId;
     }
     if (token) {
@@ -382,6 +575,7 @@ export function buildLoomyHeaders(account, opts = {}) {
         const msgId = `msg-${crypto.randomUUID()}`;
         const turnId = `turn-${crypto.randomUUID()}`;
         const explicitSession = strVal(opts.sessionKey);
+        headers['X-Loomy-Kernel'] = LOOMY_KERNEL_HEADER;
         headers.ChatId = explicitSession ? `chat-${stableLoomyUuid(explicitSession)}` : `chat-${crypto.randomUUID()}`;
         headers.MsgId = msgId;
         headers.TurnId = turnId;
@@ -439,6 +633,11 @@ function unwrapLoomyEnvelope(data, fallbackMsg) {
     if (!data || typeof data !== 'object') {
         throw new Error(fallbackMsg);
     }
+    if (data.success === false) {
+        const err = new Error(`[${data.code || 'WORKSPACE_ERR'}] ${data.error || data.message || fallbackMsg}`);
+        err.code = String(data.code || 'WORKSPACE_ERR');
+        throw err;
+    }
     if (data.code != null && String(data.code) !== '000000' && Number(data.code) !== 0 && Number(data.code) !== 200) {
         const err = new Error(`[${data.code}] ${data.desc || data.message || fallbackMsg}`);
         err.code = String(data.code);
@@ -465,6 +664,7 @@ function extractLoomyBalance(data) {
         'currentBalance',
         'availablePoints',
         'availableBalance',
+        'available',
         'balance',
         'points',
         'remainPoints',
@@ -498,13 +698,41 @@ export function createLoomyChannel(transport) {
             timeoutMs: 20_000,
         });
         if (res.status < 200 || res.status >= 300) {
-            const desc = res.data?.desc || res.data?.error?.message || res.data?.message || res.rawText.slice(0, 200);
+            const desc = res.data?.desc || res.data?.error?.message || res.data?.error || res.data?.message || res.rawText.slice(0, 200);
             const err = new Error(`HTTP ${res.status}${desc ? `: ${desc}` : ''}`);
             err.status = res.status;
             err.code = res.data?.code ? String(res.data.code) : `HTTP_${res.status}`;
             throw err;
         }
         return unwrapLoomyEnvelope(res.data, `${url} 返回格式异常`);
+    }
+
+    async function requestWorkspaceJson(account, path, { method = 'GET', body } = {}) {
+        const webCookie = getLoomyWebCookie(account);
+        if (!webCookie) {
+            const err = new Error('缺少 Loomy Workspace Cookie');
+            err.status = 401;
+            err.code = 'MISSING_WEB_COOKIE';
+            throw err;
+        }
+        const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || LOOMY_APP_VERSION;
+        const url = `${LOOMY_AUTH_ORIGIN}/api/workspace/${String(path).replace(/^\/+/, '')}`;
+        const res = await transport.requestJson(account, {
+            method,
+            url,
+            headers: buildLoomyWorkspaceHeaders({ method, cookieHeader: webCookie, appVersion: appVer }),
+            ...(body !== undefined ? { body } : {}),
+            timeoutMs: 20_000,
+        });
+        if (res.status < 200 || res.status >= 300 || res.data?.success === false) {
+            const desc = res.data?.error || res.data?.desc || res.data?.message || res.rawText.slice(0, 200);
+            const err = new Error(`HTTP ${res.status}${desc ? `: ${desc}` : ''}`);
+            err.status = res.status;
+            err.code = res.data?.code ? String(res.data.code) : `HTTP_${res.status}`;
+            err.payload = res.data;
+            throw err;
+        }
+        return res.data?.data !== undefined ? res.data.data : res.data;
     }
 
     return {
@@ -514,44 +742,44 @@ export function createLoomyChannel(transport) {
             shortName: 'Loomy',
             region: 'cn',
             badge: 'loomyad.xunfei.cn',
-            description: '科大讯飞 Loomy (imodel / imodel-anthropic) 独立专区：1:1 客户端 W3C traceparent + loomy-version + token/Bearer 双重鉴权、OpenAI/Anthropic 双协议自适应路由、/api/v1/models 动态同步与积分/桌宠状态探测',
+            description: '科大讯飞 Loomy 2.0 独立专区：1:1 官方客户端 X-Loomy-Client + X-Loomy-Kernel + X-Loomy-Device-ID + W3C traceparent 鉴权、loomy_web_session 自动续期短效 Core 推理凭证、OpenAI/Anthropic 双协议自适应路由与 /desktop/models 同步',
             defaultEndpoint: LOOMY_DEFAULT_BASE_URL,
             defaultMaxConcurrency: 3,
             loginModes: [
                 {
                     id: 'sms',
                     label: '手机号 + 短信验证码直登（推荐，本机原生滑块）',
-                    description: '在您本机浏览器流畅完成官方极验滑块后，由后端通过所选代理发码、核验短信并自动完成 PKCE 换证入库',
+                    description: '在您本机浏览器流畅完成官方极验滑块后，由后端通过所选代理发码、核验短信并自动换取 loomy_web_session 与 Core 推理凭证（支持自动续期）',
                 },
                 {
                     id: 'paste_callback',
                     label: '云端隔离浏览器官方登录（微信扫码 / 手机验证码）',
-                    description: '通过所选代理出口发起 Loomy 桌面端官方 PKCE OAuth 授权，支持手机号短信验证码（含滑块校验）与微信扫码（已绑手机免滑块），授权完成后自动拦截 loomy-desktop:// 回调并换取 Session 入库',
+                    description: '通过所选代理出口发起 Loomy 桌面端官方 PKCE OAuth 授权，支持手机号短信验证码与微信扫码，授权完成后自动拦截 loomy-desktop:// 回调并换证入库',
                 },
                 {
                     id: 'token',
-                    label: '导入客户端 Auth Session (auth-session.json / Session Token)',
-                    description: '粘贴 Loomy 桌面客户端 auth-session.json 完整内容或其中的 session 令牌直接入库（macOS: ~/Library/Application Support/loomy/auth-session.json；Win: C:\\Users\\Public\\Loomy\\<hash>\\userData\\auth-session.json；Linux: ~/.config/loomy/auth-session.json）',
+                    label: '导入客户端 Auth Session / Web Cookie',
+                    description: '粘贴 Loomy 桌面端 auth-session.json、Session Token 或 loomy_web_session=... Cookie 直接入库',
                 },
             ],
             authFields: [
-                { key: 'accessToken', label: 'Session Token (或直接粘贴 auth-session.json)', type: 'password', required: true, placeholder: 'Loomy session token 或 {"session":"...","userid":"..."}' },
-                { key: 'userId', label: 'User ID (可选)', type: 'text', required: false, placeholder: '自动从 auth-session.json 解析' },
+                { key: 'accessToken', label: 'Session Token / Web Cookie (或粘贴 auth-session.json)', type: 'password', required: true, placeholder: 'Loomy token / loomy_web_session=... 或 {"session":"...","userid":"..."}' },
+                { key: 'userId', label: 'User ID (可选)', type: 'text', required: false, placeholder: '自动从登录响应解析' },
                 { key: 'phone', label: '绑定手机号 (可选)', type: 'text', required: false, placeholder: '仅用于账号识别与备注' },
                 { key: 'endpoint', label: '上游地址 (可选，默认 https://loomyad.xunfei.cn/api/v1)', type: 'text', required: false, placeholder: LOOMY_DEFAULT_BASE_URL },
             ],
             activities: [
                 {
                     id: 'get_balance',
-                    name: '查询积分余额与桌宠状态',
-                    description: '查询个人积分余额、团队积分余额、用户身份以及当日桌宠打工进度（同步至账号配额面板）',
+                    name: '查询积分余额与签到状态',
+                    description: '查询个人永久/每日积分余额、团队积分余额以及每日签到状态（同步至账号配额面板）',
                     category: 'quota',
                     supportsBatch: true,
                 },
                 {
                     id: 'first_login_grant',
                     name: '检查/触发首次登录积分初始化',
-                    description: '调用 /api/v1/points/first-login 检查或领取新账号首次登录积分',
+                    description: '调用 Loomy 首次登录积分接口检查或领取新账号首次登录积分',
                     category: 'claim',
                     supportsBatch: true,
                 },
@@ -579,6 +807,35 @@ export function createLoomyChannel(transport) {
                     capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 128000, maxOutputTokens: 16384 },
                 },
             ],
+        },
+
+        async refreshCredentials(account) {
+            const webCookie = getLoomyWebCookie(account);
+            if (!webCookie)
+                return null;
+            const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || LOOMY_APP_VERSION;
+            const exchanged = await exchangeLoomyModelSession(
+                (req) => transport.requestJson(account, req),
+                webCookie,
+                { appVersion: appVer }
+            );
+            const nextCreds = {
+                ...(account.credentials || {}),
+                accessToken: exchanged.session,
+                webSessionCookie: exchanged.cookieHeader || webCookie,
+                expiresAt: exchanged.expiresAt,
+                refreshedAt: Date.now(),
+            };
+            if (exchanged.baseUrl && !account.credentials?.endpoint) {
+                nextCreds.endpoint = exchanged.baseUrl;
+            }
+            if (exchanged.userId && !nextCreds.userId) {
+                nextCreds.userId = exchanged.userId;
+            }
+            if (exchanged.deviceId) {
+                nextCreds.deviceId = exchanged.deviceId;
+            }
+            return { credentials: nextCreds };
         },
 
         prepareChatRequest(account, req) {
@@ -628,7 +885,7 @@ export function createLoomyChannel(transport) {
                     headers,
                     body: anthBody,
                     upstreamProtocol: 'anthropic-messages',
-                    disguiseReport: `Loomy/${appVer} imodel-anthropic (/messages + traceparent + token)`,
+                    disguiseReport: `Loomy/${appVer} imodel-anthropic (/messages + X-Loomy-Client + ${LOOMY_KERNEL_HEADER})`,
                 };
             }
 
@@ -679,7 +936,7 @@ export function createLoomyChannel(transport) {
                 headers,
                 body,
                 upstreamProtocol: 'openai-chat',
-                disguiseReport: `Loomy/${appVer} imodel (/chat/completions + traceparent + token)`,
+                disguiseReport: `Loomy/${appVer} imodel (/chat/completions + X-Loomy-Client + ${LOOMY_KERNEL_HEADER})`,
             };
         },
 
@@ -688,22 +945,53 @@ export function createLoomyChannel(transport) {
 
         async syncModels(account) {
             const { apiBaseUrl } = resolveLoomyEndpoints(account);
-            const res = await transport.requestJson(account, {
+            const extractModelList = (res) => {
+                if (res.status < 200 || res.status >= 300)
+                    return null;
+                if (res.data?.code != null && String(res.data.code) !== '000000' && Number(res.data.code) !== 0 && Number(res.data.code) !== 200)
+                    return null;
+                const candidate = Array.isArray(res.data?.data)
+                    ? res.data.data
+                    : Array.isArray(res.data?.models)
+                        ? res.data.models
+                        : Array.isArray(res.data)
+                            ? res.data
+                            : [];
+                return candidate.length > 0 ? candidate : null;
+            };
+            // Loomy 2.0.0 official Core endpoint is /desktop/models; fall back to /models for legacy compatibility
+            let res = await transport.requestJson(account, {
                 method: 'GET',
-                url: `${apiBaseUrl}/models`,
+                url: `${apiBaseUrl}/desktop/models`,
                 headers: buildLoomyHeaders(account, { isChat: false, method: 'GET' }),
                 timeoutMs: 15_000,
             });
+            let rawList = extractModelList(res);
+            if (!rawList && (res.status === 404 || res.status === 405 || res.status === 200)) {
+                const legacyRes = await transport.requestJson(account, {
+                    method: 'GET',
+                    url: `${apiBaseUrl}/models`,
+                    headers: buildLoomyHeaders(account, { isChat: false, method: 'GET' }),
+                    timeoutMs: 15_000,
+                });
+                const legacyList = extractModelList(legacyRes);
+                if (legacyList) {
+                    res = legacyRes;
+                    rawList = legacyList;
+                }
+                else if (res.status === 404 || res.status === 405) {
+                    res = legacyRes;
+                }
+            }
             if (res.status < 200 || res.status >= 300) {
-                const msg = res.data?.desc || res.data?.error?.message || res.data?.message || res.rawText.slice(0, 200);
-                throw new Error(`Loomy /models 拉取失败 (HTTP ${res.status}): ${msg}`);
+                const msg = res.data?.desc || res.data?.error?.message || res.data?.error || res.data?.message || res.rawText.slice(0, 200);
+                throw new Error(`Loomy /desktop/models 拉取失败 (HTTP ${res.status}): ${msg}`);
             }
             if (res.data?.code != null && String(res.data.code) !== '000000' && Number(res.data.code) !== 0 && Number(res.data.code) !== 200) {
-                throw new Error(`Loomy /models 返回业务错误 (${res.data.code}): ${res.data.desc || res.data.message || '请检查 Session Token'}`);
+                throw new Error(`Loomy /desktop/models 返回业务错误 (${res.data.code}): ${res.data.desc || res.data.message || '请检查 Session Token'}`);
             }
-            const rawList = Array.isArray(res.data?.data) ? res.data.data : Array.isArray(res.data) ? res.data : [];
-            if (rawList.length === 0) {
-                throw new Error('Loomy /models 返回模型列表为空');
+            if (!rawList || rawList.length === 0) {
+                throw new Error('Loomy 模型目录返回为空');
             }
             const seen = new Set();
             const out = [];
@@ -712,16 +1000,28 @@ export function createLoomyChannel(transport) {
                 const modelId = stripLoomyModelPrefix(rawObj?.id);
                 if (!modelId || seen.has(modelId.toLowerCase()))
                     continue;
+                const outputTypes = Array.isArray(rawObj?.outputTypes)
+                    ? rawObj.outputTypes.map((x) => String(x).toLowerCase())
+                    : Array.isArray(rawObj?.modalities?.output)
+                        ? rawObj.modalities.output.map((x) => String(x).toLowerCase())
+                        : null;
+                if (outputTypes && outputTypes.length > 0 && !outputTypes.includes('text'))
+                    continue;
                 seen.add(modelId.toLowerCase());
                 const rawProto = String(rawObj?.protocol || '').trim().toLowerCase();
-                const upstreamProtocol = rawProto === 'anthropic' || (!rawProto && modelId.toLowerCase().includes('claude'))
+                const upstreamProtocol = rawProto === 'anthropic' || rawProto === 'anthropic-messages' || (!rawProto && modelId.toLowerCase().includes('claude'))
                     ? 'anthropic-messages'
                     : 'openai-chat';
                 syncedProtocolCache.set(modelId.toLowerCase(), upstreamProtocol);
-                const maxInputTokens = Number(rawObj?.limit?.context);
-                const maxOutputTokens = Number(rawObj?.limit?.output);
-                const vision = Array.isArray(rawObj?.modalities?.input)
-                    ? rawObj.modalities.input.some((m) => String(m).toLowerCase() === 'image')
+                const maxInputTokens = Number(rawObj?.contextWindow ?? rawObj?.context_window ?? rawObj?.context_length ?? rawObj?.inputTokenLimit ?? rawObj?.limit?.context);
+                const maxOutputTokens = Number(rawObj?.outputTokenLimit ?? rawObj?.max_output_tokens ?? rawObj?.max_tokens ?? rawObj?.limit?.output);
+                const inputTypes = Array.isArray(rawObj?.inputTypes)
+                    ? rawObj.inputTypes
+                    : Array.isArray(rawObj?.modalities?.input)
+                        ? rawObj.modalities.input
+                        : null;
+                const vision = inputTypes
+                    ? inputTypes.some((m) => String(m).toLowerCase() === 'image')
                     : Boolean(rawObj?.attachment);
                 out.push({
                     modelId,
@@ -747,7 +1047,45 @@ export function createLoomyChannel(transport) {
 
         async executeActivity(activityId, account, params = {}) {
             const { rootBaseUrl } = resolveLoomyEndpoints(account);
+            const hasWebCookie = Boolean(getLoomyWebCookie(account));
             if (activityId === 'first_login_grant') {
+                if (hasWebCookie) {
+                    try {
+                        const data = await requestWorkspaceJson(account, 'points/first-login', { method: 'POST', body: {} });
+                        const already = data?.alreadyProcessed === true || data?.alreadyCompleted === true;
+                        const verification = data?.rewardProtection?.rewardVerification;
+                        const rewardGranted = data?.rewardProtection?.rewardGranted;
+                        const granted = pickFirstFiniteNumber(data, ['grantedPoints', 'points', 'rewardPoints', 'amount']);
+                        const bal = extractLoomyBalance(data);
+                        if (verification) {
+                            return {
+                                success: true,
+                                alreadyCompleted: false,
+                                message: '首次登录积分奖励需要极验安全复核（请按需在官网完成）',
+                                data,
+                            };
+                        }
+                        return {
+                            success: true,
+                            alreadyCompleted: already || rewardGranted === false || granted === 0,
+                            message: granted && granted > 0
+                                ? `首次登录积分初始化完成 (+${granted} 积分)`
+                                : (already ? '已完成首次登录积分初始化' : '首次登录积分状态已同步'),
+                            ...(granted && granted > 0 ? { rewardSummary: `+${granted} 积分` } : {}),
+                            ...(bal !== null ? { quotaUpdate: { remainCredits: bal, remain: bal, remainKnown: true } } : {}),
+                            data,
+                        };
+                    }
+                    catch (err) {
+                        if (err?.code === 'FREE_REWARD_VERIFICATION_REQUIRED') {
+                            return { success: true, alreadyCompleted: false, message: '首次登录奖励触发人机复核，不影响正常模型使用' };
+                        }
+                        if (err?.status === 401 || err?.code === 'UNAUTHENTICATED') {
+                            return { success: false, message: `Loomy Workspace 登录态已失效 (${err.code}): ${err.message}` };
+                        }
+                        return { success: false, message: `首次登录初始化失败: ${err?.message || err}` };
+                    }
+                }
                 const body = {};
                 const devId = strVal(params.deviceId, account?.credentials?.deviceId, account?.fingerprint?.deviceId);
                 if (devId)
@@ -773,6 +1111,68 @@ export function createLoomyChannel(transport) {
             }
 
             if (activityId === 'get_balance') {
+                if (hasWebCookie) {
+                    try {
+                        const [summaryData, teamIdentityData] = await Promise.all([
+                            requestWorkspaceJson(account, 'auth/points-summary', { method: 'GET' }),
+                            requestWorkspaceJson(account, 'auth/team-identity', { method: 'GET' }).catch(() => null),
+                        ]);
+                        let teamBalData = null;
+                        if (teamIdentityData?.currentTeamId) {
+                            teamBalData = await requestWorkspaceJson(account, 'team/points/balance', { method: 'GET' }).catch(() => null);
+                        }
+                        const permanent = pickFirstFiniteNumber(summaryData, ['permanent']);
+                        const daily = pickFirstFiniteNumber(summaryData, ['daily']);
+                        const personalRemain = (permanent !== null || daily !== null)
+                            ? Number(((permanent ?? 0) + (daily ?? 0)).toFixed(4))
+                            : extractLoomyBalance(summaryData);
+                        const teamRemain = extractLoomyBalance(teamBalData);
+                        const packages = [];
+                        if (permanent !== null)
+                            packages.push({ name: '永久积分', remain: permanent });
+                        if (daily !== null)
+                            packages.push({ name: '每日积分', remain: daily });
+                        if (teamRemain !== null)
+                            packages.push({ name: '团队积分', remain: teamRemain });
+                        const effectiveRemain = personalRemain !== null && teamRemain !== null
+                            ? Number((personalRemain + teamRemain).toFixed(4))
+                            : (personalRemain ?? teamRemain);
+                        const summaryParts = [];
+                        if (permanent !== null)
+                            summaryParts.push(`永久积分 ${permanent}`);
+                        if (daily !== null)
+                            summaryParts.push(`每日积分 ${daily}`);
+                        if (teamRemain !== null)
+                            summaryParts.push(`团队积分 ${teamRemain}`);
+                        if (summaryData?.dailyCheckIn?.status) {
+                            const stMap = { claimed: '今日已签到', available: `可签到 +${summaryData.dailyCheckIn.amount ?? 0}`, inactive: '签到未开启' };
+                            summaryParts.push(stMap[summaryData.dailyCheckIn.status] || summaryData.dailyCheckIn.status);
+                        }
+                        if (effectiveRemain !== null) {
+                            return {
+                                success: true,
+                                message: summaryParts.length > 0 ? summaryParts.join(' · ') : `可用积分 ${effectiveRemain}`,
+                                quotaUpdate: {
+                                    remainCredits: effectiveRemain,
+                                    remain: effectiveRemain,
+                                    remainKnown: true,
+                                    planName: teamIdentityData?.currentTeamId ? 'Loomy 团队积分' : 'Loomy 个人积分',
+                                    ...(packages.length > 0 ? { packages } : {}),
+                                },
+                                data: { summaryData, teamIdentityData, teamBalData },
+                            };
+                        }
+                    }
+                    catch (err) {
+                        if (err?.status === 401 || err?.code === 'UNAUTHENTICATED') {
+                            return {
+                                success: false,
+                                message: `Loomy Workspace 登录态已失效 (${err.code || 'HTTP_401'}): ${err.message}`,
+                            };
+                        }
+                        // Non-auth workspace error falls through to legacy v1 endpoints below
+                    }
+                }
                 const errors = [];
                 const queryOptional = async (path) => {
                     try {

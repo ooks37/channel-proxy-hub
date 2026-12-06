@@ -1836,8 +1836,8 @@ export function registerAdminChannelRoutes(app, deps) {
         if (channelId === 'loomy') {
             try {
                 const parsedLoomy = parseLoomySessionInput(rawCreds);
-                if (!parsedLoomy.credentials.accessToken) {
-                    return reply.code(400).send({ error: 'Loomy 账号必须提供有效的 Session Token 或完整 auth-session.json 内容' });
+                if (!parsedLoomy.credentials.accessToken && !parsedLoomy.credentials.webSessionCookie) {
+                    return reply.code(400).send({ error: 'Loomy 账号必须提供有效的 Session Token、loomy_web_session Cookie 或完整 auth-session.json 内容' });
                 }
                 for (const k of Object.keys(rawCreds))
                     delete rawCreds[k];
@@ -2325,6 +2325,8 @@ export function registerAdminChannelRoutes(app, deps) {
             return res;
         }
         catch (err) {
+            const safeMsg = String(err?.message || '发送讯飞 Loomy 短信验证码失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
+            console.warn(`[LoomyLogin] sms/send failed: ${safeMsg}`);
             return reply.code(400).send({
                 error: err?.message || '发送讯飞 Loomy 短信验证码失败',
                 captchaFailed: Boolean(err?.captchaFailed),
@@ -2346,6 +2348,8 @@ export function registerAdminChannelRoutes(app, deps) {
             };
         }
         catch (err) {
+            const safeMsg = String(err?.message || '讯飞 Loomy 短信验证码登录失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
+            console.warn(`[LoomyLogin] sms/verify failed: ${safeMsg}`);
             return reply.code(400).send({ error: err?.message || '讯飞 Loomy 短信验证码登录失败' });
         }
     });

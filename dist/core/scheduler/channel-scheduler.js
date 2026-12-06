@@ -114,6 +114,16 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
         }
         return !expMsCa || expMsCa - now <= STANDARD_EXPIRY_LEAD_MS;
     }
+    if (channelId === 'loomy') {
+        const webCookie = String(account.credentials?.webSessionCookie || account.credentials?.web_session_cookie || account.credentials?.cookie || '').trim();
+        if (!webCookie)
+            return false;
+        if (!accessToken)
+            return true;
+        const rawExpLm = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
+        const expMsLm = rawExpLm > 0 ? (rawExpLm < 1e11 ? rawExpLm * 1000 : rawExpLm) : decodeJwtIatAndExp(accessToken).expMs;
+        return !expMsLm || expMsLm - now <= STANDARD_EXPIRY_LEAD_MS;
+    }
     const isQoderPat = (channelId === 'qoder-cn' || channelId === 'qoder-intl') &&
         (/^pt-/i.test(personalToken) || /^pt-/i.test(accessToken));
     if (!refreshToken && !isQoderPat)
