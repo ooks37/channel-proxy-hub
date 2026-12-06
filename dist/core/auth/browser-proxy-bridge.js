@@ -54,6 +54,14 @@ export const GOOGLE_OAUTH_HOSTS = new Set([
     'apis.google.com',
     'lh3.googleusercontent.com',
     'gds.google.com',
+    'myaccount.google.com',
+    'ogs.google.com',
+    'consent.google.com',
+    'identitytoolkit.googleapis.com',
+    'securetoken.googleapis.com',
+    'waa-pa.clients6.google.com',
+    'signaler-pa.clients6.google.com',
+    'people-pa.clients6.google.com',
 ]);
 const BLOCKED_NON_GOOGLE_OAUTH_EXACT = GOOGLE_OAUTH_HOSTS;
 export function isGoogleOAuthHost(rawHost) {
@@ -64,6 +72,8 @@ export function isBlockedBrowserTelemetryHost(rawHost, options = {}) {
     const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
     if (!host)
         return false;
+    if (GOOGLE_OAUTH_HOSTS.has(host))
+        return !options?.allowGoogleOAuth;
     if (BLOCKED_BROWSER_TELEMETRY_EXACT.has(host))
         return true;
     if (host === 'gvt1.com' || host === 'gvt2.com')
@@ -72,8 +82,6 @@ export function isBlockedBrowserTelemetryHost(rawHost, options = {}) {
         if (host.endsWith(suf))
             return true;
     }
-    if (!options?.allowGoogleOAuth && BLOCKED_NON_GOOGLE_OAUTH_EXACT.has(host))
-        return true;
     return false;
 }
 function formatAuthorityHost(host) {
@@ -337,7 +345,56 @@ export async function startBrowserProxyBridge(proxy, options = {}) {
             .then(({ socket: upstreamSocket, leftover }) => {
             activeSockets.add(upstreamSocket);
             upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
-            const cleanup = () => {
+            let upstreamBytes = leftover ? leftover.length : 0;
+            let tlsDiagEmitted = false;
+            const isGoogleTarget = isGoogleOAuthHost(host);
+            const emitTlsBlackhole = (reason) => {
+                if (!isGoogleTarget || tlsDiagEmitted || upstreamBytes > 0)
+                    return;
+                tlsDiagEmitted = true;
+                try {
+                    onGoogleEvent?.({
+                        type: 'upstream_failed',
+                        host,
+                        proxyProtocol: proxy.protocol,
+                        message: proxy.protocol !== 'https'
+                            ? `通过明文 ${proxy.protocol.toUpperCase()} 代理连接 ${host} 时在 TLS 握手阶段无响应/被中断（${reason}）。国内机房明文 SOCKS5/HTTP 代理发出的 Google SNI 会被阻断，请直接点击下方「在本地浏览器打开授权页」完成登录，或在全局代理池换用加密 https:// 代理。`
+                            : `通过代理连接 ${host} TLS 握手失败（${reason}），请检查代理节点状态或改用本地浏览器授权。`,
+                        ts: Date.now(),
+                    });
+                }
+                catch {
+                    // ignore
+                }
+            };
+            let tlsWatchdog = null;
+            const clearWatchdog = () => {
+                if (tlsWatchdog) {
+                    clearTimeout(tlsWatchdog);
+                    tlsWatchdog = null;
+                }
+            };
+            if (isGoogleTarget && upstreamBytes === 0) {
+                const watchdogMs = Number(options?.googleTlsWatchdogMs) > 0 ? Number(options.googleTlsWatchdogMs) : 5500;
+                tlsWatchdog = setTimeout(() => {
+                    tlsWatchdog = null;
+                    if (upstreamBytes === 0 && !upstreamSocket.destroyed) {
+                        emitTlsBlackhole('TLS 握手超时无回包');
+                    }
+                }, watchdogMs);
+                tlsWatchdog.unref?.();
+                upstreamSocket.on('data', (chunk) => {
+                    if (chunk && chunk.length > 0) {
+                        upstreamBytes += chunk.length;
+                        clearWatchdog();
+                    }
+                });
+            }
+            const cleanup = (err) => {
+                clearWatchdog();
+                if (upstreamBytes === 0) {
+                    emitTlsBlackhole(err?.message || '上游连接在 TLS 首包前断开');
+                }
                 if (!clientSocket.destroyed)
                     clientSocket.destroy();
                 if (!upstreamSocket.destroyed)
@@ -345,6 +402,7 @@ export async function startBrowserProxyBridge(proxy, options = {}) {
             };
             upstreamSocket.on('error', cleanup);
             if (clientSocket.destroyed) {
+                clearWatchdog();
                 upstreamSocket.destroy();
                 return;
             }
@@ -356,6 +414,10 @@ export async function startBrowserProxyBridge(proxy, options = {}) {
                 upstreamSocket.write(head);
             }
             if (upstreamSocket.readableEnded) {
+                clearWatchdog();
+                if (upstreamBytes === 0) {
+                    emitTlsBlackhole('上游连接立即关闭');
+                }
                 clientSocket.end();
             }
             else {
@@ -363,8 +425,12 @@ export async function startBrowserProxyBridge(proxy, options = {}) {
                 upstreamSocket.resume();
             }
             clientSocket.pipe(upstreamSocket);
-            upstreamSocket.once('close', cleanup);
-            clientSocket.once('close', cleanup);
+            upstreamSocket.once('close', () => cleanup());
+            clientSocket.once('close', () => {
+                clearWatchdog();
+                if (!upstreamSocket.destroyed)
+                    upstreamSocket.destroy();
+            });
         })
             .catch((err) => {
             console.warn(`[browser-proxy-bridge] CONNECT ${host}:${port} via ${proxy.host}:${proxy.port} failed: ${err?.message || err}`);

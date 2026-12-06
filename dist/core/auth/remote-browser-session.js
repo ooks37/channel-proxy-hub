@@ -108,8 +108,12 @@ function buildStealthInitScript(channelId, lang) {
   try {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });
     Object.defineProperty(navigator, 'languages', { get: () => ${langs}, configurable: true });
+    Object.defineProperty(navigator, 'vendor', { get: () => 'Google Inc.', configurable: true });
+    if (!navigator.plugins || navigator.plugins.length === 0) {
+      Object.defineProperty(navigator, 'plugins', { get: () => [{ name: 'Chrome PDF Plugin' }, { name: 'Chrome PDF Viewer' }, { name: 'Native Client' }], configurable: true });
+    }
     if (!window.chrome) {
-      Object.defineProperty(window, 'chrome', { value: { runtime: {} }, configurable: true });
+      Object.defineProperty(window, 'chrome', { value: { runtime: {}, app: { isInstalled: false } }, configurable: true });
     }
     const origQuery = window.navigator.permissions?.query?.bind(window.navigator.permissions);
     if (origQuery) {
@@ -620,7 +624,7 @@ export class RemoteBrowserSession {
             // 6. Auto-follow OAuth popups (e.g. WeChat/Google popup windows) & fallback screenshot heartbeat
             this.targetWatchTimer = setInterval(() => {
                 void this.syncActiveTarget(lang, tz);
-            }, 1200);
+            }, 450);
             this.screenshotTimer = setInterval(() => {
                 if (this.closed || !this.cdp || !this.cdp.isOpen)
                     return;
@@ -688,7 +692,6 @@ export class RemoteBrowserSession {
         this.currentTitle = target.title || '';
         await client.send('Page.enable');
         await client.send('Network.enable');
-        await client.send('Runtime.enable');
         await client.send('Page.bringToFront').catch(() => { });
         await client
             .send('Emulation.setDeviceMetricsOverride', {
@@ -1007,7 +1010,7 @@ export class RemoteBrowserSession {
             }
         }
         else if (cmd.type === 'reload') {
-            await this.cdp.send('Page.reload', {});
+            await this.cdp.send('Page.reload', { ignoreCache: true });
         }
         else if (cmd.type === 'back') {
             const hist = await this.cdp.send('Page.getNavigationHistory', {});

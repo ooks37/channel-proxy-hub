@@ -4695,3 +4695,67 @@ test('Disguise Hardening 2026-12-06: no ZYAPI/2.0 UA leaks, Qoder/CodeArts UA & 
     assert.notEqual(wb1['X-Conversation-ID'], wbOther['X-Conversation-ID']);
     assert.notEqual(wb1['X-Request-ID'], wb2['X-Request-ID']);
 });
+
+test('Google OAuth Bridge & Stealth Hardening 2026-12-06: unblocks BotGuard clients6 hosts, detects post-CONNECT TLS blackhole, removes Runtime.enable leak', async () => {
+    const { isBlockedBrowserTelemetryHost, startBrowserProxyBridge } = await import('../dist/core/auth/browser-proxy-bridge.js');
+    const http = await import('node:http');
+    const net = await import('node:net');
+    const fsMod = await import('node:fs');
+
+    // 1. BotGuard / Google Sign-In aux hosts unblocked when allowGoogleOAuth=true, blocked otherwise
+    for (const h of [
+        'waa-pa.clients6.google.com',
+        'signaler-pa.clients6.google.com',
+        'people-pa.clients6.google.com',
+        'myaccount.google.com',
+        'ogs.google.com',
+        'consent.google.com',
+        'identitytoolkit.googleapis.com',
+    ]) {
+        assert.equal(isBlockedBrowserTelemetryHost(h, { allowGoogleOAuth: false }), true, `${h} should be blocked when allowGoogleOAuth=false`);
+        assert.equal(isBlockedBrowserTelemetryHost(h, { allowGoogleOAuth: true }), false, `${h} must be allowed when allowGoogleOAuth=true`);
+    }
+    // Unrelated telemetry clients6 host still blocked even when allowGoogleOAuth=true
+    assert.equal(isBlockedBrowserTelemetryHost('telemetry-pa.clients6.google.com', { allowGoogleOAuth: true }), true);
+
+    // 2. Post-CONNECT 0-byte TLS blackhole watchdog emits upstream_failed diagnostic
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = 'true';
+    const blackholeProxy = http.createServer((_req, res) => { res.writeHead(404).end(); });
+    blackholeProxy.unref();
+    blackholeProxy.on('connect', (_req, sock) => {
+        // Accept CONNECT 200 (just like plaintext SOCKS5), then blackhole TLS ClientHello with 0 response bytes
+        sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        sock.on('data', () => { /* drop ClientHello silently */ });
+    });
+    await new Promise((r) => blackholeProxy.listen(0, '127.0.0.1', r));
+    const bhPort = blackholeProxy.address().port;
+    const diagEvents = [];
+    const bridge = await startBrowserProxyBridge(
+        { id: 'px-bh', url: `http://127.0.0.1:${bhPort}`, protocol: 'http', host: '127.0.0.1', port: bhPort },
+        { allowGoogleOAuth: true, googleTlsWatchdogMs: 180, onGoogleEvent: (ev) => diagEvents.push(ev) }
+    );
+    try {
+        const cli = net.connect(bridge.port, '127.0.0.1', () => {
+            cli.write('CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n');
+        });
+        await new Promise((resolve) => {
+            cli.once('data', (chunk) => {
+                assert.match(chunk.toString('latin1'), /^HTTP\/1\.1 200 /);
+                cli.write(Buffer.from([0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00]));
+                setTimeout(resolve, 350);
+            });
+        });
+        cli.destroy();
+        assert.equal(diagEvents.some((e) => e.type === 'upstream_failed' && e.host === 'accounts.google.com'), true, 'post-CONNECT 0-byte TLS blackhole must emit upstream_failed diagnostic');
+    } finally {
+        await bridge.close();
+        blackholeProxy.closeAllConnections?.(); blackholeProxy.close();
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
+
+    // 3. RemoteBrowserSession no longer calls Runtime.enable (avoids CDP detection by Google BotGuard)
+    const rbsSrc = fsMod.readFileSync('dist/core/auth/remote-browser-session.js', 'utf8');
+    assert.equal(rbsSrc.includes("Runtime.enable"), false, 'Runtime.enable must not be sent to CDP target');
+});

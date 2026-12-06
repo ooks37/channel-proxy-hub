@@ -624,14 +624,29 @@ export class RemoteLoginManager {
         return { session: this.publicSession(session), browser: snapshot };
     }
     async maybeLaunchCloudBrowser(input, session) {
-        if (input?.allowGoogleOAuth) {
+        const isGoogleSelected = Boolean(
+            input?.allowGoogleOAuth ||
+            session.allowGoogleOAuth ||
+            (session.channelId === 'autoclaw-intl' && session._internal?.oauthVendor === 'google')
+        );
+        if (isGoogleSelected) {
             session.allowGoogleOAuth = true;
             if (session._internal) session._internal.allowGoogleOAuth = true;
         }
         if (!input.useCloudBrowser || !session.authUrl || !this.browserManager.isAvailable())
             return;
+        if (isGoogleSelected) {
+            const proxy = this.resolveProxyStrict(session.channelId, session.proxyMode, session.proxyId);
+            if (!proxy || proxy.protocol !== 'https') {
+                session.cloudBrowserActive = false;
+                session.hint = session.mode === 'paste_callback'
+                    ? `检测到当前节点为明文代理（国内机房明文 SOCKS5/HTTP 连接 accounts.google.com 会在 TLS 握手阶段被中断），已自动为您切换为本机浏览器 Google 授权：1. 点击下方「打开登录页」完成 Google 登录；2. 授权跳转至 http://localhost:... 后复制地址栏完整 URL 粘贴到下方提交，后端将走所选节点自动换证。（配置加密 https:// 代理可直接点击「改用云端同代理浏览器打开」）`
+                    : `检测到当前节点为明文代理，已自动为您切换为本机浏览器 Google 授权：点击下方「打开登录页」完成 Google 登录即可，后端正通过所选节点自动轮询入库，无需手动复制粘贴。（配置加密 https:// 代理可直接点击「改用云端同代理浏览器打开」）`;
+                return;
+            }
+        }
         try {
-            await this.openCloudBrowser(session.channelId, session.loginId, { allowGoogleOAuth: Boolean(input.allowGoogleOAuth) });
+            await this.openCloudBrowser(session.channelId, session.loginId, { allowGoogleOAuth: isGoogleSelected });
         }
         catch (err) {
             session.cloudBrowserActive = false;
@@ -1426,7 +1441,7 @@ export class RemoteLoginManager {
                 const oauthRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
                     method: 'POST',
                     url: `${cfg.userapiBaseUrl}/userapi/overseasv1/${vendor}-oauth-url`,
-                    headers: buildAutoClawSignedHeaders(''),
+                    headers: buildAutoClawSignedHeaders('', 'intl'),
                     body: {
                         source_id: 'autoclaw',
                         device_id: deviceId,
@@ -2315,7 +2330,7 @@ export class RemoteLoginManager {
             const exRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
                 method: 'POST',
                 url: `${cfg.userapiBaseUrl}/userapi/overseasv1/${vendor}-oauth-login`,
-                headers: buildAutoClawSignedHeaders(''),
+                headers: buildAutoClawSignedHeaders('', 'intl'),
                 body: {
                     source_id: 'autoclaw',
                     device_id: deviceId,
