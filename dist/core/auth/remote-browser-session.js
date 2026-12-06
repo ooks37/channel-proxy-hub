@@ -10,8 +10,39 @@ const VIEWPORT_HEIGHT = 760;
 const SCREENCAST_QUALITY = 52;
 const SCREENCAST_MAX_WIDTH = 972;
 const SCREENCAST_MAX_HEIGHT = 684;
-const ACTIVE_FRAME_INTERVAL_MS = 180;
+const DRAG_FRAME_INTERVAL_MS = 55;
+const ACTIVE_FRAME_INTERVAL_MS = 100;
 const IDLE_FRAME_INTERVAL_MS = 450;
+const CHROME_DISGUISE_MAJOR = '136';
+const CHROME_DISGUISE_FULL = '136.0.7103.114';
+export function buildBrowserEmulationProfile(lang) {
+    const isEn = String(lang || '').toLowerCase().startsWith('en');
+    return {
+        userAgent: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_DISGUISE_MAJOR}.0.0.0 Safari/537.36`,
+        acceptLanguage: isEn ? 'en-US,en' : 'zh-CN,zh,en-US,en',
+        platform: 'Win32',
+        userAgentMetadata: {
+            brands: [
+                { brand: 'Chromium', version: CHROME_DISGUISE_MAJOR },
+                { brand: 'Google Chrome', version: CHROME_DISGUISE_MAJOR },
+                { brand: 'Not.A/Brand', version: '99' },
+            ],
+            fullVersionList: [
+                { brand: 'Chromium', version: CHROME_DISGUISE_FULL },
+                { brand: 'Google Chrome', version: CHROME_DISGUISE_FULL },
+                { brand: 'Not.A/Brand', version: '99.0.0.0' },
+            ],
+            fullVersion: CHROME_DISGUISE_FULL,
+            platform: 'Windows',
+            platformVersion: '15.0.0',
+            architecture: 'x86',
+            model: '',
+            mobile: false,
+            bitness: '64',
+            wow64: false,
+        },
+    };
+}
 const INPUT_ACTIVE_WINDOW_MS = 3500;
 const MAX_CONCURRENT_BROWSERS = 3;
 const BROWSER_TTL_MS = 10 * 60_000;
@@ -89,8 +120,10 @@ function inferTimezoneFromProxy(proxy, region) {
         return 'Europe/Berlin';
     return region === 'intl' ? 'America/Los_Angeles' : 'Asia/Shanghai';
 }
-function buildStealthInitScript(channelId, lang) {
-    const langs = lang.startsWith('en') ? "['en-US', 'en']" : "['zh-CN', 'zh', 'en-US', 'en']";
+export function buildStealthInitScript(channelId, lang) {
+    const isEn = String(lang || '').toLowerCase().startsWith('en');
+    const primaryLang = isEn ? 'en-US' : 'zh-CN';
+    const langs = isEn ? "['en-US', 'en']" : "['zh-CN', 'zh', 'en-US', 'en']";
     const workbuddySocialRestore = channelId === 'workbuddy-intl'
         ? `
   try {
@@ -106,15 +139,69 @@ function buildStealthInitScript(channelId, lang) {
         : '';
     return `(() => {
   try {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });
-    Object.defineProperty(navigator, 'languages', { get: () => ${langs}, configurable: true });
-    Object.defineProperty(navigator, 'vendor', { get: () => 'Google Inc.', configurable: true });
-    if (!navigator.plugins || navigator.plugins.length === 0) {
-      Object.defineProperty(navigator, 'plugins', { get: () => [{ name: 'Chrome PDF Plugin' }, { name: 'Chrome PDF Viewer' }, { name: 'Native Client' }], configurable: true });
+    const navProto = Object.getPrototypeOf(navigator);
+    const defineProto = (obj, prop, getter) => {
+      try {
+        if (!obj) return;
+        Object.defineProperty(obj, prop, { get: getter, configurable: true, enumerable: true });
+      } catch {}
+    };
+    if (navigator.webdriver === true) {
+      defineProto(navProto, 'webdriver', () => false);
+    }
+    defineProto(navProto, 'language', () => '${primaryLang}');
+    defineProto(navProto, 'languages', () => ${langs});
+    defineProto(navProto, 'platform', () => 'Win32');
+    defineProto(navProto, 'vendor', () => 'Google Inc.');
+    if (!navigator.hardwareConcurrency || navigator.hardwareConcurrency < 4) {
+      defineProto(navProto, 'hardwareConcurrency', () => 8);
+    }
+    if (!navigator.deviceMemory || navigator.deviceMemory < 4) {
+      defineProto(navProto, 'deviceMemory', () => 8);
+    }
+    if (typeof navigator.maxTouchPoints !== 'number') {
+      defineProto(navProto, 'maxTouchPoints', () => 0);
+    }
+    if (window.screen && (window.screen.width <= 1200 || window.screen.height <= 800)) {
+      const scrProto = Object.getPrototypeOf(window.screen);
+      defineProto(scrProto, 'width', () => 1920);
+      defineProto(scrProto, 'height', () => 1080);
+      defineProto(scrProto, 'availWidth', () => 1920);
+      defineProto(scrProto, 'availHeight', () => 1040);
+      defineProto(scrProto, 'colorDepth', () => 24);
+      defineProto(scrProto, 'pixelDepth', () => 24);
+    }
+    if (window.outerWidth <= window.innerWidth) {
+      defineProto(window, 'outerWidth', () => Math.max(window.innerWidth + 16, 1096));
+    }
+    if (window.outerHeight <= window.innerHeight) {
+      defineProto(window, 'outerHeight', () => Math.max(window.innerHeight + 88, 848));
     }
     if (!window.chrome) {
       Object.defineProperty(window, 'chrome', { value: { runtime: {}, app: { isInstalled: false } }, configurable: true });
     }
+    const patchWebGL = (Ctor) => {
+      try {
+        if (!Ctor || !Ctor.prototype || Ctor.prototype.__cphGlPatched) return;
+        const origGetParam = Ctor.prototype.getParameter;
+        if (typeof origGetParam !== 'function') return;
+        Ctor.prototype.getParameter = function(param) {
+          const val = origGetParam.call(this, param);
+          if (param === 37445) {
+            const s = String(val || '');
+            if (!s || /swiftshader|llvmpipe|mesa|google inc\. \(google\)/i.test(s)) return 'Google Inc. (Intel)';
+          }
+          if (param === 37446) {
+            const s = String(val || '');
+            if (!s || /swiftshader|llvmpipe|mesa|subzero|software/i.test(s)) return 'ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E9B) Direct3D11 vs_5_0 ps_5_0, D3D11)';
+          }
+          return val;
+        };
+        Object.defineProperty(Ctor.prototype, '__cphGlPatched', { value: true, enumerable: false });
+      } catch {}
+    };
+    patchWebGL(window.WebGLRenderingContext);
+    patchWebGL(window.WebGL2RenderingContext);
     const origQuery = window.navigator.permissions?.query?.bind(window.navigator.permissions);
     if (origQuery) {
       window.navigator.permissions.query = (p) =>
@@ -135,6 +222,15 @@ function buildStealthInitScript(channelId, lang) {
         if (a && a.href) recordCb(a.href);
       } catch {}
     }, true);
+    if (window.HTMLAnchorElement && HTMLAnchorElement.prototype) {
+      const origAClick = HTMLAnchorElement.prototype.click;
+      if (typeof origAClick === 'function') {
+        HTMLAnchorElement.prototype.click = function(...rest) {
+          try { if (this && this.href) recordCb(this.href); } catch {}
+          return origAClick.apply(this, rest);
+        };
+      }
+    }
     const origOpen = window.open;
     if (typeof origOpen === 'function') {
       window.open = function(u, ...rest) {
@@ -145,11 +241,11 @@ function buildStealthInitScript(channelId, lang) {
     if (window.location) {
       const origAssign = window.location.assign?.bind(window.location);
       if (origAssign) {
-        window.location.assign = (u) => { recordCb(String(u || '')); return origAssign(u); };
+        try { window.location.assign = (u) => { recordCb(String(u || '')); return origAssign(u); }; } catch {}
       }
       const origReplace = window.location.replace?.bind(window.location);
       if (origReplace) {
-        window.location.replace = (u) => { recordCb(String(u || '')); return origReplace(u); };
+        try { window.location.replace = (u) => { recordCb(String(u || '')); return origReplace(u); }; } catch {}
       }
     }
     if (window.navigation && typeof window.navigation.addEventListener === 'function') {
@@ -238,7 +334,7 @@ class CdpClient {
         }
         set.add(handler);
     }
-    send(method, params = {}, timeoutMs = 10_000) {
+    send(method, params = {}, timeoutMs = 10_000, sessionId = undefined) {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
             return Promise.reject(new Error('CDP 未连接'));
         }
@@ -249,7 +345,8 @@ class CdpClient {
                 reject(new Error(`CDP ${method} 超时`));
             }, timeoutMs);
             this.pending.set(id, { resolve, reject, timer });
-            this.ws.send(JSON.stringify({ id, method, params }));
+            const payload = sessionId ? { id, sessionId, method, params } : { id, method, params };
+            this.ws.send(JSON.stringify(payload));
         });
     }
     close() {
@@ -307,6 +404,7 @@ export class RemoteBrowserSession {
     pendingAck = null;
     inputFrameTimer = null;
     syncingTarget = false;
+    isDragging = false;
     constructor(opts) {
         this.opts = opts;
         this.loginId = opts.loginId;
@@ -420,7 +518,8 @@ export class RemoteBrowserSession {
     }
     markInputActivity() {
         this.lastInputTs = Date.now();
-        if (this.pendingAck && (this.lastInputTs - this.pendingAck.scheduledAt) >= ACTIVE_FRAME_INTERVAL_MS) {
+        const minGap = this.isDragging ? DRAG_FRAME_INTERVAL_MS : ACTIVE_FRAME_INTERVAL_MS;
+        if (this.pendingAck && (this.lastInputTs - this.pendingAck.scheduledAt) >= minGap) {
             const fn = this.pendingAck.flush;
             this.clearScreencastAck();
             fn();
@@ -541,7 +640,7 @@ export class RemoteBrowserSession {
                     }
                 }
                 const displayStr = `:${displayNum}`;
-                this.xvfbProc = spawn('/usr/bin/Xvfb', [displayStr, '-screen', '0', `${VIEWPORT_WIDTH}x${VIEWPORT_HEIGHT}x24`, '-nolisten', 'tcp'], {
+                this.xvfbProc = spawn('/usr/bin/Xvfb', [displayStr, '-screen', '0', '1920x1080x24', '-nolisten', 'tcp'], {
                     stdio: 'ignore',
                     detached: true,
                 });
@@ -579,6 +678,7 @@ export class RemoteBrowserSession {
                 '--webrtc-ip-handling-policy=disable_non_proxied_udp',
                 '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
                 `--lang=${lang}`,
+                `--accept-lang=${buildBrowserEmulationProfile(lang).acceptLanguage}`,
                 `--window-size=${VIEWPORT_WIDTH},${VIEWPORT_HEIGHT}`,
                 `--user-data-dir=${this.userDataDir}`,
                 '--remote-debugging-address=127.0.0.1',
@@ -697,17 +797,31 @@ export class RemoteBrowserSession {
             .send('Emulation.setDeviceMetricsOverride', {
             width: VIEWPORT_WIDTH,
             height: VIEWPORT_HEIGHT,
+            screenWidth: 1920,
+            screenHeight: 1080,
             deviceScaleFactor: 1,
             mobile: false,
         })
             .catch(() => { });
-        await client.send('Emulation.setTimezoneOverride', { timezoneId: tz }).catch(() => { });
-        await client.send('Emulation.setLocaleOverride', { locale: lang.replace('-', '_') }).catch(() => { });
-        await client
-            .send('Page.addScriptToEvaluateOnNewDocument', {
-            source: buildStealthInitScript(this.channelId, lang),
-        })
-            .catch(() => { });
+        const emuProfile = buildBrowserEmulationProfile(lang);
+        const stealthSource = buildStealthInitScript(this.channelId, lang);
+        const applyTargetEmulation = async (sid) => {
+            await client.send('Emulation.setUserAgentOverride', emuProfile, 5000, sid).catch(() => { });
+            await client.send('Emulation.setTimezoneOverride', { timezoneId: tz }, 5000, sid).catch(() => { });
+            await client.send('Emulation.setLocaleOverride', { locale: lang.replace('-', '_') }, 5000, sid).catch(() => { });
+            await client.send('Page.addScriptToEvaluateOnNewDocument', { source: stealthSource }, 5000, sid).catch(() => { });
+        };
+        await applyTargetEmulation(undefined);
+        client.on('Target.attachedToTarget', (p) => {
+            const sid = p?.sessionId;
+            const tType = p?.targetInfo?.type;
+            if (!sid || (tType !== 'iframe' && tType !== 'page'))
+                return;
+            void applyTargetEmulation(sid);
+            if (p?.targetInfo?.url)
+                this.checkCallbackUrl(String(p.targetInfo.url));
+        });
+        await client.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => { });
         client.on('Page.frameNavigated', (p) => {
             const u = String(p?.frame?.url || '');
             if (u && !p?.frame?.parentId) {
@@ -748,9 +862,11 @@ export class RemoteBrowserSession {
             const now = Date.now();
             this.lastScreencastTs = now;
             const sid = p?.sessionId;
-            const minInterval = (now - this.lastInputTs < INPUT_ACTIVE_WINDOW_MS)
-                ? ACTIVE_FRAME_INTERVAL_MS
-                : IDLE_FRAME_INTERVAL_MS;
+            const minInterval = this.isDragging
+                ? DRAG_FRAME_INTERVAL_MS
+                : (now - this.lastInputTs < INPUT_ACTIVE_WINDOW_MS)
+                    ? ACTIVE_FRAME_INTERVAL_MS
+                    : IDLE_FRAME_INTERVAL_MS;
             if (typeof p?.data === 'string' && p.data) {
                 const sig = this.computeFrameSig(p.data);
                 if (sig !== this.lastFrameSig || !this.lastFrame || (now - this.lastFrameEmitTs >= 6000)) {
@@ -776,7 +892,7 @@ export class RemoteBrowserSession {
             quality: SCREENCAST_QUALITY,
             maxWidth: SCREENCAST_MAX_WIDTH,
             maxHeight: SCREENCAST_MAX_HEIGHT,
-            everyNthFrame: 2,
+            everyNthFrame: 1,
         })
             .catch(() => { });
     }
@@ -884,6 +1000,7 @@ export class RemoteBrowserSession {
             await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: count, buttons: 0 });
         }
         else if (cmd.type === 'mousedown') {
+            this.isDragging = button === 'left';
             const count = Math.max(1, Number(cmd.clickCount || 1));
             const btns = button === 'right' ? 2 : button === 'middle' ? 4 : 1;
             await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
@@ -894,7 +1011,27 @@ export class RemoteBrowserSession {
             const moveButtons = moveBtn === 'left' ? 1 : moveBtn === 'right' ? 2 : moveBtn === 'middle' ? 4 : 0;
             await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: moveBtn, buttons: moveButtons });
         }
+        else if (cmd.type === 'mousemoves' && Array.isArray(cmd.points) && cmd.points.length > 0) {
+            const moveBtn = cmd.button || 'left';
+            const moveButtons = moveBtn === 'left' ? 1 : moveBtn === 'right' ? 2 : moveBtn === 'middle' ? 4 : 0;
+            const pts = cmd.points.slice(0, 60);
+            let totalWait = 0;
+            for (let i = 0; i < pts.length; i++) {
+                if (this.closed || !this.cdp || !this.cdp.isOpen)
+                    break;
+                const pt = pts[i] || {};
+                const dt = i === 0 ? 0 : Math.min(45, Math.max(0, Math.round(Number(pt.dt ?? 0))));
+                if (dt > 0 && totalWait + dt <= 360) {
+                    totalWait += dt;
+                    await new Promise((r) => setTimeout(r, dt));
+                }
+                const px = Math.max(0, Math.min(VIEWPORT_WIDTH, Math.round(Number(pt.x ?? x))));
+                const py = Math.max(0, Math.min(VIEWPORT_HEIGHT, Math.round(Number(pt.y ?? y))));
+                await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, button: moveBtn, buttons: moveButtons });
+            }
+        }
         else if (cmd.type === 'mouseup') {
+            this.isDragging = false;
             const count = Math.max(1, Number(cmd.clickCount || 1));
             await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: count, buttons: 0 });
         }
@@ -1019,9 +1156,9 @@ export class RemoteBrowserSession {
                 await this.cdp.send('Page.navigateToHistoryEntry', { entryId: hist.entries[idx - 1].id });
             }
         }
-        // Wake paced screencast & schedule a single debounced fallback frame on non-mousemove events
-        if (cmd.type !== 'mousemove') {
-            this.markInputActivity();
+        // Keep screencast responsive during pointer drags too; debounce fallback screenshot on non-move events
+        this.markInputActivity();
+        if (cmd.type !== 'mousemove' && cmd.type !== 'mousemoves') {
             if (this.inputFrameTimer) {
                 clearTimeout(this.inputFrameTimer);
             }

@@ -4,7 +4,7 @@ import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
 import { zcodeCaptchaPool } from './captcha-pool.js';
 import { extractErrorTextAndCode, parseQuotaHeaderCooldownMs, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 const ENV_ZCODE_APP_VERSION = (process.env.ZCODE_APP_VERSION || '').trim();
-export const ZCODE_APP_VERSION = ENV_ZCODE_APP_VERSION || '4.0.0';
+export const ZCODE_APP_VERSION = ENV_ZCODE_APP_VERSION || '4.1.2';
 let dynamicZCodeAppVersion = null;
 export function getEffectiveZCodeAppVersion(override) {
     const o = (override || '').trim();
@@ -587,7 +587,7 @@ export async function resolveZCodeCodingKey(transport, region, proxyMode, proxy,
             headers: {
                 'Content-Type': 'application/json',
                 Accept: 'application/json',
-                'User-Agent': `ZCode/${ZCODE_APP_VERSION}`,
+                'User-Agent': `ZCode/${getEffectiveZCodeAppVersion()}`,
                 'HTTP-Referer': ZCODE_REFERER,
             },
             body: { token },
@@ -606,8 +606,7 @@ export async function resolveZCodeCodingKey(transport, region, proxyMode, proxy,
     const bizHeaders = {
         Authorization: authHeader,
         Accept: 'application/json',
-        'Content-Type': 'application/json',
-        'User-Agent': `ZCode/${ZCODE_APP_VERSION}`,
+        'User-Agent': `ZCode/${getEffectiveZCodeAppVersion()}`,
         'HTTP-Referer': ZCODE_REFERER,
     };
     // Step 2: Default org & project

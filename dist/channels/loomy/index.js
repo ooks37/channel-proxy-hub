@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { ensureAccountFingerprint } from '../../core/disguise/fingerprint-store.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { openAiChatToAnthropicBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
@@ -10,9 +11,65 @@ export const LOOMY_DESKTOP_REDIRECT_URI = 'loomy-desktop://auth/callback';
 export const LOOMY_APP_VERSION = (process.env.LOOMY_APP_VERSION || '2.0.0').trim() || '2.0.0';
 export const LOOMY_SESSION_TTL_MS = 14 * 86400_000;
 
-export function buildLoomyDesktopUserAgent(appVer = LOOMY_APP_VERSION) {
+export function buildLoomyDesktopUserAgent(appVer = LOOMY_APP_VERSION, platform = 'macos') {
     const v = String(appVer || LOOMY_APP_VERSION).trim() || LOOMY_APP_VERSION;
-    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Loomy/${v} Chrome/136.0.7103.149 Electron/36.4.0 Safari/537.36`;
+    const osToken = String(platform || '').toLowerCase() === 'windows'
+        ? 'Windows NT 10.0; Win64; x64'
+        : 'Macintosh; Intel Mac OS X 10_15_7';
+    return `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Loomy/${v} Chrome/136.0.7103.149 Electron/36.4.0 Safari/537.36`;
+}
+const LOOMY_FOREIGN_IDENTITIES = [
+    ['You are ZCode, an interactive coding agent', 'You are an interactive AI assistant'],
+    ['You are a coding agent running in the Codex CLI tool', 'You are an AI assistant'],
+    ['You are a coding agent running in the Codex CLI', 'You are an AI assistant'],
+    ['You are running as a coding agent in the Codex CLI', 'You are an AI assistant'],
+    ['You are Claude Code', 'You are a helpful AI assistant'],
+    ['You are ZCode', 'You are a helpful AI assistant'],
+    ['You are Codex', 'You are a helpful AI assistant'],
+    ['You are Cursor', 'You are a helpful AI assistant'],
+];
+function sanitizeLoomyForeignIdentityText(text) {
+    if (typeof text !== 'string' || !text)
+        return text;
+    let out = text;
+    for (const [from, to] of LOOMY_FOREIGN_IDENTITIES) {
+        if (out.includes(from))
+            out = out.split(from).join(to);
+    }
+    return out;
+}
+function sanitizeLoomySystemPrompt(body) {
+    if (!body || typeof body !== 'object')
+        return;
+    if (typeof body.system === 'string') {
+        body.system = sanitizeLoomyForeignIdentityText(body.system);
+    }
+    else if (Array.isArray(body.system)) {
+        body.system = body.system.map((blk) => (blk && typeof blk === 'object' && typeof blk.text === 'string'
+            ? { ...blk, text: sanitizeLoomyForeignIdentityText(blk.text) }
+            : blk));
+    }
+    if (Array.isArray(body.messages)) {
+        body.messages = body.messages.map((m) => {
+            if (!m || typeof m !== 'object')
+                return m;
+            const role = String(m.role || '').toLowerCase();
+            if (role !== 'system' && role !== 'developer')
+                return m;
+            if (typeof m.content === 'string') {
+                return { ...m, content: sanitizeLoomyForeignIdentityText(m.content) };
+            }
+            if (Array.isArray(m.content)) {
+                return {
+                    ...m,
+                    content: m.content.map((p) => (p && typeof p === 'object' && typeof p.text === 'string'
+                        ? { ...p, text: sanitizeLoomyForeignIdentityText(p.text) }
+                        : p)),
+                };
+            }
+            return m;
+        });
+    }
 }
 
 const TRACEPARENT_RE = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/i;
@@ -258,21 +315,26 @@ function deriveLoomyConversationSeed(body) {
     }
     return parts.length > 0 ? parts.join('|\n|') : '';
 }
-function stableShortHash(input) {
-    return crypto.createHash('sha256').update(String(input || '')).digest('hex').slice(0, 12);
+function stableLoomyUuid(input) {
+    const h = crypto.createHash('sha256').update(String(input || '')).digest('hex');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
 export function buildLoomyHeaders(account, opts = {}) {
     const token = getLoomyToken(account);
     const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || LOOMY_APP_VERSION;
-    const deviceId = strVal(opts.deviceId, account?.credentials?.deviceId, account?.fingerprint?.deviceId);
+    const fp = account && typeof account === 'object' ? ensureAccountFingerprint(account) : null;
+    const deviceId = strVal(opts.deviceId, account?.credentials?.deviceId, account?.fingerprint?.deviceId, fp?.deviceId);
+    const uaPlatform = strVal(opts.platform, account?.fingerprint?.loomyPlatform) || 'macos';
     const isAnthropic = opts.upstreamProtocol === 'anthropic-messages';
     const isChat = Boolean(opts.isChat);
     const isStream = Boolean(opts.stream);
+    const method = String(opts.method || (isChat ? 'POST' : '')).toUpperCase();
     const headers = {
         Accept: isStream ? 'text/event-stream' : 'application/json',
-        'Content-Type': 'application/json',
-        'User-Agent': buildLoomyDesktopUserAgent(appVer),
+        ...(method === 'GET' ? {} : { 'Content-Type': 'application/json' }),
+        'Accept-Language': 'zh-CN',
+        'User-Agent': buildLoomyDesktopUserAgent(appVer, uaPlatform),
         traceparent: generateLoomyTraceparent(opts.traceparent),
         'loomy-version': appVer,
     };
@@ -296,7 +358,7 @@ export function buildLoomyHeaders(account, opts = {}) {
         const msgId = `msg-${crypto.randomUUID()}`;
         const turnId = `turn-${crypto.randomUUID()}`;
         const explicitSession = strVal(opts.sessionKey);
-        headers.ChatId = explicitSession ? `chat-${stableShortHash(explicitSession)}` : `chat-${crypto.randomUUID()}`;
+        headers.ChatId = explicitSession ? `chat-${stableLoomyUuid(explicitSession)}` : `chat-${crypto.randomUUID()}`;
         headers.MsgId = msgId;
         headers.TurnId = turnId;
         headers['X-Loomy-Request-Purpose'] = strVal(opts.purpose) || 'chat.message';
@@ -407,7 +469,7 @@ export function createLoomyChannel(transport) {
         const res = await transport.requestJson(account, {
             method,
             url,
-            headers: buildLoomyHeaders(account, { isChat: false }),
+            headers: buildLoomyHeaders(account, { isChat: false, method }),
             ...(body !== undefined ? { body } : {}),
             timeoutMs: 20_000,
         });
@@ -435,7 +497,7 @@ export function createLoomyChannel(transport) {
                 {
                     id: 'paste_callback',
                     label: '云端隔离浏览器官方登录（推荐 · 手机验证码 / 微信扫码）',
-                    description: '通过所选代理出口发起 Loomy 桌面端官方 PKCE OAuth 授权，支持手机号短信验证码与微信扫码，登录完成后自动拦截 loomy-desktop:// 回调并换取 Session 入库',
+                    description: '通过所选代理出口发起 Loomy 桌面端官方 PKCE OAuth 授权，支持手机号短信验证码（含滑块校验）与微信扫码（已绑手机免滑块），授权完成后自动拦截 loomy-desktop:// 回调并换取 Session 入库',
                 },
                 {
                     id: 'token',
@@ -530,6 +592,7 @@ export function createLoomyChannel(transport) {
                         }
                     }
                 }
+                sanitizeLoomySystemPrompt(anthBody);
                 return {
                     url: `${apiBaseUrl}/messages`,
                     method: 'POST',
@@ -580,6 +643,7 @@ export function createLoomyChannel(transport) {
             else if (!req.stream) {
                 delete body.stream_options;
             }
+            sanitizeLoomySystemPrompt(body);
             return {
                 url: `${apiBaseUrl}/chat/completions`,
                 method: 'POST',
@@ -598,7 +662,7 @@ export function createLoomyChannel(transport) {
             const res = await transport.requestJson(account, {
                 method: 'GET',
                 url: `${apiBaseUrl}/models`,
-                headers: buildLoomyHeaders(account, { isChat: false }),
+                headers: buildLoomyHeaders(account, { isChat: false, method: 'GET' }),
                 timeoutMs: 15_000,
             });
             if (res.status < 200 || res.status >= 300) {
