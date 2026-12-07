@@ -983,6 +983,107 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         }
         return { ok: true, id, aborted: true };
     });
+    app.get('/api/logs', async (req) => {
+        const q = req.query || {};
+        const rawFilter = String(q.channelId || '').trim();
+        const filterChannel = isChannelId(rawFilter) ? rawFilter : undefined;
+        const logQuery = deps.statsRepo.queryRequestLogs({
+            channelId: filterChannel,
+            statusGroup: q.statusGroup || q.status,
+            onlyErrors: q.onlyErrors === 'true' || q.onlyErrors === '1',
+            onlyFailover: q.onlyFailover === 'true' || q.onlyFailover === '1',
+            stickyHit: q.stickyHit,
+            isTest: q.isTest,
+            model: q.model,
+            accountId: q.accountId,
+            apiKeyId: q.apiKeyId,
+            q: q.q,
+            limit: Number(q.limit || 50),
+            offset: Number(q.offset || 0),
+        });
+        return {
+            items: logQuery.items,
+            total: logQuery.total,
+            limit: logQuery.limit,
+            offset: logQuery.offset,
+            inFlightRequests: deps.router?.listInFlightRequests() ?? [],
+        };
+    });
+    app.get('/api/global/reliability', async () => {
+        const now = Date.now();
+        const modelCooldownMap = deps.cooldownRepo?.listAllActive?.(now) ?? {};
+        const accountLookup = new Map();
+        const cooldownCountByChannel = {};
+        const channels = CHANNEL_IDS.map((cid) => {
+            const pod = deps.registry[cid];
+            const accounts = deps.accountRepo.listByChannel(cid);
+            let cdCount = 0;
+            for (const a of accounts) {
+                accountLookup.set(a.id, a);
+                const mc = modelCooldownMap[a.id]?.length ?? 0;
+                cdCount += mc > 0 ? mc : (a.cooldownUntil && a.cooldownUntil > now ? 1 : 0);
+            }
+            cooldownCountByChannel[cid] = cdCount;
+            const config = deps.configRepo.getOrCreate(cid, {
+                checkinCron: pod.meta.defaultCheckinCron,
+                claimCron: pod.meta.defaultClaimCron,
+                defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+            });
+            return {
+                channelId: cid,
+                name: pod.meta.name,
+                loadBalanceStrategy: config.loadBalanceStrategy,
+                sessionAffinityTtlSec: config.sessionAffinityTtlSec,
+                maxRetries: config.maxRetries,
+                accountCount: accounts.length,
+                enabledAccountCount: accounts.filter((a) => a.enabled).length,
+                activeCooldownCount: cdCount,
+            };
+        });
+        const activeCooldowns = [];
+        for (const [accId, list] of Object.entries(modelCooldownMap)) {
+            const acc = accountLookup.get(accId);
+            const chId = acc?.channelId || 'unknown';
+            for (const item of list) {
+                activeCooldowns.push({
+                    accountId: accId,
+                    accountName: acc?.name || accId,
+                    channelId: chId,
+                    channelName: deps.registry[chId]?.meta?.name || chId,
+                    model: item.model,
+                    cooldownUntil: item.cooldownUntil,
+                    remainingSec: Math.max(0, Math.ceil((item.cooldownUntil - now) / 1000)),
+                    consecutiveFailures: item.consecutiveFailures,
+                    last429At: item.last429At,
+                    reason: item.reason,
+                });
+            }
+        }
+        for (const acc of accountLookup.values()) {
+            if (acc.cooldownUntil && acc.cooldownUntil > now && !(modelCooldownMap[acc.id] || []).some((m) => m.model === '*')) {
+                activeCooldowns.push({
+                    accountId: acc.id,
+                    accountName: acc.name,
+                    channelId: acc.channelId,
+                    channelName: deps.registry[acc.channelId]?.meta?.name || acc.channelId,
+                    model: '*',
+                    cooldownUntil: acc.cooldownUntil,
+                    remainingSec: Math.max(0, Math.ceil((acc.cooldownUntil - now) / 1000)),
+                    consecutiveFailures: 1,
+                    last429At: null,
+                    reason: acc.lastError || null,
+                });
+            }
+        }
+        activeCooldowns.sort((a, b) => a.cooldownUntil - b.cooldownUntil);
+        const report = deps.statsRepo.getGlobalReport({ period: 'all' });
+        return {
+            globalSettings: deps.globalSettingsRepo.get(),
+            activeCooldowns,
+            failoverSummary: report.failoverSummary,
+            channels,
+        };
+    });
     app.get('/api/logs/:logId', async (req, reply) => {
         const log = deps.statsRepo.getRequestLogById(req.params.logId);
         if (!log)
