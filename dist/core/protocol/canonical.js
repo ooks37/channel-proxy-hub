@@ -1016,13 +1016,33 @@ export function sanitizeThirdPartyAnthropicBody(rawBody) {
         });
     }
     if (Array.isArray(body.messages)) {
-        body.messages = body.messages.map((m) => {
-            if (!m || typeof m !== "object")
-                return m;
-            if (!Array.isArray(m.content))
-                return m;
-            return { ...m, content: m.content.map(cleanAnthropicBlock) };
-        });
+        const toBlocks = (c) => {
+            if (Array.isArray(c)) return c.map(cleanAnthropicBlock).filter(Boolean);
+            if (typeof c === "string" && c.length > 0) return [{ type: "text", text: c }];
+            return [];
+        };
+        const normalized = [];
+        for (const rawMsg of body.messages) {
+            if (!rawMsg || typeof rawMsg !== "object")
+                continue;
+            const rawRole = String(rawMsg.role || "").trim().toLowerCase();
+            if (!rawRole)
+                continue;
+            const role = (rawRole === "system" || rawRole === "developer") ? "user" : rawRole;
+            const msg = Array.isArray(rawMsg.content)
+                ? { ...rawMsg, role, content: rawMsg.content.map(cleanAnthropicBlock) }
+                : { ...rawMsg, role };
+            const prev = normalized[normalized.length - 1];
+            if (prev && prev.role === role && role === "user") {
+                const merged = [...toBlocks(prev.content), ...toBlocks(msg.content)];
+                if (merged.length > 0) {
+                    normalized[normalized.length - 1] = { ...prev, content: merged };
+                }
+            } else {
+                normalized.push(msg);
+            }
+        }
+        body.messages = normalized;
     }
     return body;
 }

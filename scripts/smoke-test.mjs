@@ -4834,7 +4834,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261207a') && webJs.includes('?v=20261207a'));
+    assert.ok(webHtml.includes('?v=20261207b') && webJs.includes('?v=20261207b'));
 });
 
 
@@ -5263,7 +5263,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
         await app.close();
     }
 
-    // 2. Frontend invariants: Retry moved to Settings, Homepage clean 5 tabs, Live Logs dedicated /api/logs polling, synced 20261207a cache-buster
+    // 2. Frontend invariants: Retry moved to Settings, Homepage clean 5 tabs, Live Logs dedicated /api/logs polling, synced 20261207b cache-buster
     const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
     const mainJs = fsMod.readFileSync('dist/web/assets/index-BFEKiyvp.js', 'utf8');
     const css = fsMod.readFileSync('dist/web/assets/index-Ceh0eB5Q.css', 'utf8');
@@ -5276,5 +5276,221 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261207a") && mainJs.includes("?v=20261207a") && proJs.includes("?v=20261207a"));
+    assert.ok(html.includes("?v=20261207b") && mainJs.includes("?v=20261207b") && proJs.includes("?v=20261207b"));
+});
+
+test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
+    const http = await import('node:http');
+    const fsMod = await import('node:fs');
+    const {
+        parseCustomHeaders,
+        buildCustomApiHeaders,
+    } = await import('../dist/channels/custom-api/index.js');
+    const { sanitizeThirdPartyAnthropicBody } = await import('../dist/core/protocol/canonical.js');
+
+    // 1. parseCustomHeaders supports BOTH JSON and multiline Key: Value
+    assert.deepEqual(parseCustomHeaders('{"X-Title":"Hub","HTTP-Referer":"https://example.com"}'), { 'X-Title': 'Hub', 'HTTP-Referer': 'https://example.com' });
+    assert.deepEqual(parseCustomHeaders('X-Foo: bar\nX-Custom-Org: acme-123\n# comment'), { 'X-Foo': 'bar', 'X-Custom-Org': 'acme-123' });
+    const hdrs = buildCustomApiHeaders({ credentials: { apiKey: 'sk-kv-1', customHeaders: 'X-Tenant: demo-org\nX-Trace: 42' } }, 'openai-chat');
+    assert.equal(hdrs['X-Tenant'], 'demo-org');
+    assert.equal(hdrs['X-Trace'], '42');
+
+    // 2. sanitizeThirdPartyAnthropicBody normalizes inline role:system/developer inside messages[] & merges consecutive user turns
+    const cleanAnth = sanitizeThirdPartyAnthropicBody({
+        model: 'deepseek-flash',
+        max_tokens: 4096,
+        messages: [
+            { role: 'user', content: 'Hello' },
+            { role: 'system', content: '<system-reminder>ctx</system-reminder>' },
+            { role: 'assistant', content: [{ type: 'text', text: 'Hi' }] },
+            { role: 'developer', content: 'rule' },
+            { role: 'user', content: 'Next' },
+        ],
+    });
+    assert.equal(cleanAnth.messages.some((m) => m.role === 'system' || m.role === 'developer'), false, 'must not leave system/developer roles in messages[]');
+    assert.equal(cleanAnth.messages.length, 3, 'adjacent user + system turns must merge cleanly');
+    assert.equal(cleanAnth.messages[0].role, 'user');
+    assert.equal(cleanAnth.messages[1].role, 'assistant');
+    assert.equal(cleanAnth.messages[2].role, 'user');
+
+    // 3. Live mock server testing /detect (auto auth fallback + accountId reuse + full models), /keys CRUD, /clone, enriched /runtime, and /test-chat resolvedUrl
+    const mockSrv = http.createServer((req, res) => {
+        const auth = String(req.headers.authorization || '');
+        const xKey = String(req.headers['x-api-key'] || '');
+        let raw = '';
+        req.on('data', (c) => { raw += c; });
+        req.on('end', () => {
+            if (req.url === '/v1/models') {
+                // Simulate third-party Anthropic relay accepting Bearer even when protocol is anthropic-messages
+                if (auth.includes('sk-bearer-ok') || xKey.includes('sk-xkey-ok')) {
+                    const models = Array.from({ length: 25 }, (_, i) => ({ id: `relay-model-${i + 1}` }));
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ data: models }));
+                    return;
+                }
+                res.writeHead(401, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: { message: 'Unauthorized key' } }));
+                return;
+            }
+            if (req.url === '/v1/messages') {
+                const body = raw ? JSON.parse(raw) : {};
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    id: 'msg_test',
+                    type: 'message',
+                    role: 'assistant',
+                    model: body.model || 'relay-model-1',
+                    content: [{ type: 'text', text: 'Anthropic OK' }],
+                    usage: { input_tokens: 9, output_tokens: 3 },
+                }));
+                return;
+            }
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Not Found' }));
+        });
+    });
+    await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+    const port = mockSrv.address().port;
+    const prevAllowLocalUp = process.env.ALLOW_LOCAL_UPSTREAM;
+    process.env.ALLOW_LOCAL_UPSTREAM = 'true';
+
+    try {
+        const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+        try {
+            // Detect with anthropic-messages + auto authStyle + Bearer-only key -> auto-fallback detects bearer & returns all 25 models + resolvedUrls
+            const detRes = await app.inject({
+                method: 'POST',
+                url: '/api/channels/custom-api/detect',
+                payload: {
+                    baseUrl: `http://127.0.0.1:${port}/v1`,
+                    apiKey: 'sk-bearer-ok-1',
+                    upstreamProtocol: 'anthropic-messages',
+                    authStyle: 'auto',
+                },
+            });
+            assert.equal(detRes.statusCode, 200);
+            const det = detRes.json();
+            assert.equal(det.ok, true);
+            assert.equal(det.detectedAuthStyle, 'bearer');
+            assert.equal(det.models.length, 25);
+            assert.equal(det.sampleModels.length, 20);
+            assert.equal(det.resolvedUrls.chat, `http://127.0.0.1:${port}/v1/messages`);
+
+            // Create endpoint with authStyle='auto' & Key: Value customHeaders -> verify toPublicAccount keeps authStyle unredacted!
+            const createRes = await app.inject({
+                method: 'POST',
+                url: '/api/channels/custom-api/accounts',
+                payload: {
+                    name: 'RelayAlpha',
+                    credentials: {
+                        baseUrl: `http://127.0.0.1:${port}/v1`,
+                        apiKey: 'sk-bearer-ok-1',
+                        upstreamProtocol: 'anthropic-messages',
+                        authStyle: 'auto',
+                        modelMapping: 'alias-1=relay-model-1',
+                        customHeaders: 'X-App: CPH-Test\nX-Secret-Token: super-secret-9999',
+                    },
+                },
+            });
+            assert.equal(createRes.statusCode, 200);
+            const acc = createRes.json().account;
+            assert.equal(acc.credentialsSummary.authStyle, 'auto', 'authStyle enum must not be redacted');
+            const parsedSummaryHdrs = JSON.parse(acc.credentialsSummary.customHeaders);
+            assert.equal(parsedSummaryHdrs['X-App'], 'CPH-Test');
+            assert.notEqual(parsedSummaryHdrs['X-Secret-Token'], 'super-secret-9999', 'secret header value must stay redacted');
+
+            // Detect using accountId without re-sending apiKey
+            const editDetRes = await app.inject({
+                method: 'POST',
+                url: '/api/channels/custom-api/detect',
+                payload: { accountId: acc.id, baseUrl: `http://127.0.0.1:${port}/v1`, upstreamProtocol: 'anthropic-messages', authStyle: 'auto' },
+            });
+            assert.equal(editDetRes.statusCode, 200);
+            assert.equal(editDetRes.json().ok, true);
+
+            // /keys CRUD: append (with dedup), probe-one, clear-cooldown, remove, guard last key
+            const appKeyRes = await app.inject({
+                method: 'POST',
+                url: `/api/channels/custom-api/accounts/${acc.id}/keys`,
+                payload: { action: 'append', apiKeysText: 'sk-bearer-ok-1\nsk-dead-key-2' },
+            });
+            assert.equal(appKeyRes.statusCode, 200);
+            const appKeyJson = appKeyRes.json();
+            assert.equal(appKeyJson.addedCount, 1);
+            assert.equal(appKeyJson.duplicateCount, 1);
+            assert.equal(appKeyJson.totalKeys, 2);
+
+            const deadFp = appKeyJson.keyStatuses[1].fingerprint;
+            const probeOneRes = await app.inject({
+                method: 'POST',
+                url: `/api/channels/custom-api/accounts/${acc.id}/keys`,
+                payload: { action: 'probe-one', fingerprint: deadFp },
+            });
+            assert.equal(probeOneRes.statusCode, 200);
+            assert.equal(probeOneRes.json().ok, false);
+            assert.equal(probeOneRes.json().statusCode, 401);
+
+            const clrOneRes = await app.inject({
+                method: 'POST',
+                url: `/api/channels/custom-api/accounts/${acc.id}/keys`,
+                payload: { action: 'clear-cooldown', fingerprint: deadFp },
+            });
+            assert.equal(clrOneRes.statusCode, 200);
+            assert.equal(clrOneRes.json().keyStatuses[1].inCooldown, false);
+
+            const rmOneRes = await app.inject({
+                method: 'POST',
+                url: `/api/channels/custom-api/accounts/${acc.id}/keys`,
+                payload: { action: 'remove', fingerprint: deadFp },
+            });
+            assert.equal(rmOneRes.statusCode, 200);
+            assert.equal(rmOneRes.json().remainingKeys, 1);
+
+            const rmLastRes = await app.inject({
+                method: 'POST',
+                url: `/api/channels/custom-api/accounts/${acc.id}/keys`,
+                payload: { action: 'remove', index: 0 },
+            });
+            assert.equal(rmLastRes.statusCode, 400, 'must refuse removing last remaining key');
+
+            // /clone duplicates endpoint + keys cleanly
+            const cloneRes = await app.inject({
+                method: 'POST',
+                url: `/api/channels/custom-api/accounts/${acc.id}/clone`,
+                payload: {},
+            });
+            assert.equal(cloneRes.statusCode, 200);
+            assert.ok(cloneRes.json().account.name.includes('副本'));
+
+            // /test-chat returns resolvedUrl & mappedModel
+            const tcRes = await app.inject({
+                method: 'POST',
+                url: `/api/channels/custom-api/accounts/${acc.id}/test-chat`,
+                payload: { model: 'alias-1', protocol: 'anthropic', keyIndex: 0, prompt: 'hi' },
+            });
+            assert.equal(tcRes.statusCode, 200);
+            assert.equal(tcRes.json().ok, true);
+            assert.equal(tcRes.json().mappedModel, 'relay-model-1');
+            assert.equal(tcRes.json().resolvedUrl, `http://127.0.0.1:${port}/v1/messages`);
+
+            // /runtime includes proxyLabel, customHeaders & routeCount
+            const rt = (await app.inject({ method: 'GET', url: '/api/channels/custom-api/runtime' })).json();
+            assert.equal(rt.endpoints[0].proxyLabel, '直连');
+            assert.equal(typeof rt.endpoints[0].routeCount, 'number');
+            assert.ok(rt.endpoints[0].customHeaders.includes('CPH-Test'));
+        } finally {
+            await app.close();
+        }
+    } finally {
+        if (prevAllowLocalUp === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocalUp;
+        await new Promise((r) => mockSrv.close(r));
+    }
+
+    // 4. Frontend invariants: unified Custom API Workbench (no duplicate AccountsTab), visual editors & synced 20261207b cache-buster
+    const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
+    const capiSlice = proJs.slice(proJs.indexOf('export function create_CustomApiHubView()'), proJs.indexOf('export function create_ActivitiesTabPro()'));
+    assert.equal(capiSlice.includes('comps.AccountsTab'), false, 'CustomApiHubView must not render duplicate AccountsTab table');
+    assert.ok(capiSlice.includes('previewCustomApiUrl') && capiSlice.includes('evalLocalMappingSandbox'), 'CustomApiHubView must include live URL preview & mapping sandbox');
+    assert.ok(capiSlice.includes('/accounts/${accId}/keys') || capiSlice.includes('/keys'), 'CustomApiHubView must wire per-key CRUD actions');
+    assert.ok(capiSlice.includes('/clone'), 'CustomApiHubView must wire endpoint clone action');
 });
