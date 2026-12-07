@@ -6470,3 +6470,83 @@ test('Deep Error Sweep (2026-12-07h): CreditsHub refresh-quotas route, CodeArts 
     const prev2 = await acPod2.previewActivities({ id: 'ac-p2', credentials: { accessToken: 'tok' } });
     assert.equal(prev2.checkin?.status, 'completed', JSON.stringify(prev2));
 });
+
+test('In-stream context overflow status, Gemini 400 API_KEY_INVALID key rotation & OpenCode invalid JSON config guard (2026-12-07i)', async () => {
+    const fsMod = await import('node:fs');
+    const osMod = await import('node:os');
+    const pathMod = await import('node:path');
+    const { inferJsonErrorStatus } = await import('../dist/core/protocol/stream-translator.js');
+    const { isContextLengthError } = await import('../dist/core/router/context-window.js');
+    const { createCustomApiChannel } = await import('../dist/channels/custom-api/index.js');
+    const { mutateOpenCodeProxyPool, probeOpenCodeProxyExits } = await import('../dist/channels/opencode/proxy-pool.js');
+    const { buildApp } = await import('../dist/app.js');
+
+    // 1. In-stream JSON context overflow infers HTTP 400 -> isContextLengthError triggers failover/learning
+    const st1 = inferJsonErrorStatus({ error: { type: 'context_length_exceeded', message: 'This model maximum context length is 300000 tokens' } }, 'This model maximum context length is 300000 tokens');
+    assert.equal(st1, 400);
+    assert.equal(isContextLengthError(st1, 'maximum context length is 300000 tokens'), true);
+
+    // 2. Custom API HTTP 400 API_KEY_INVALID (e.g. Gemini) classified as token_expired & rotates to healthy key #2
+    const capiPod = createCustomApiChannel(null);
+    assert.equal(capiPod.classifyUpstreamError(400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'API key not valid.', details: [{ reason: 'API_KEY_INVALID' }] } }), 'token_expired');
+
+    let seenKeys = [];
+    const app = await buildApp({
+        dbPath: ':memory:',
+        disableScheduler: true,
+        transportOverride: {
+            async requestJson(_acc, opts) {
+                const auth = String(opts.headers?.Authorization || opts.headers?.['x-goog-api-key'] || '');
+                seenKeys.push(auth);
+                if (seenKeys.length === 1) {
+                    const errBody = { error: { code: 400, message: 'API key not valid.', details: [{ reason: 'API_KEY_INVALID' }] } };
+                    return { status: 400, headers: {}, data: errBody, rawText: JSON.stringify(errBody) };
+                }
+                const okBody = { choices: [{ message: { role: 'assistant', content: 'gemini-key2-ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } };
+                return { status: 200, headers: {}, data: okBody, rawText: JSON.stringify(okBody) };
+            },
+            async requestStream(_acc, opts) {
+                const auth = String(opts.headers?.Authorization || opts.headers?.['x-goog-api-key'] || '');
+                seenKeys.push(auth);
+                if (seenKeys.length === 1) {
+                    return { status: 400, headers: {}, rawErrorText: JSON.stringify({ error: { code: 400, message: 'API key not valid.', details: [{ reason: 'API_KEY_INVALID' }] } }) };
+                }
+                const sse = 'data: {"choices":[{"delta":{"content":"gemini-key2-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}\n\ndata: [DONE]\n\n';
+                async function* gen() { yield Buffer.from(sse); }
+                return { status: 200, headers: {}, stream: gen() };
+            },
+        },
+    });
+    try {
+        await app.inject({
+            method: 'POST',
+            url: '/api/channels/custom-api/accounts',
+            payload: {
+                name: 'capi-gem-pool',
+                enabled: true,
+                credentials: { apiKey: 'AIza-bad-1,AIza-good-2', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', upstreamProtocol: 'openai-chat', keyStrategy: 'priority' },
+            },
+        });
+        const chatRes = await app.inject({
+            method: 'POST',
+            url: '/custom-api/v1/chat/completions',
+            payload: { model: 'gemini-2.5-flash', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(chatRes.statusCode, 200, chatRes.body);
+        assert.equal(chatRes.json().choices?.[0]?.message?.content, 'gemini-key2-ok');
+        assert.equal(seenKeys.length, 2);
+    } finally {
+        await app.close();
+    }
+
+    // 3. OpenCode proxy-pool malformed config.json yields contextual error instead of raw SyntaxError
+    const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), 'oc-bad-cfg-'));
+    const badCfg = pathMod.join(tmpDir, 'config.json');
+    fsMod.writeFileSync(badCfg, '{ bad json');
+    try {
+        await assert.rejects(() => mutateOpenCodeProxyPool('sync-global', {}, [], { configPath: badCfg }), /读取 opencode2api 配置文件失败/);
+        await assert.rejects(() => probeOpenCodeProxyExits(null, {}, [], { configPath: badCfg }), /读取 opencode2api 配置文件失败/);
+    } finally {
+        fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

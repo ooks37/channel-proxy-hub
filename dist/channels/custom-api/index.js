@@ -1332,6 +1332,9 @@ export function createCustomApiChannel(transport) {
                 return 'token_expired';
             }
             if (status === 400 || status === 404 || status === 413 || status === 422) {
+                if (txt.includes('api_key_invalid') || txt.includes('api key not valid') || txt.includes('invalid api key') || txt.includes('invalid_api_key') || txt.includes('api key expired') || txt.includes('api_key_expired') || txt.includes('expired api key') || txt.includes('key suspended')) {
+                    return 'token_expired';
+                }
                 if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('额度') || txt.includes('credit')) {
                     return 'quota_limited';
                 }

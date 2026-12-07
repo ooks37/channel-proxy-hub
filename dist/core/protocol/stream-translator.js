@@ -51,7 +51,7 @@ export function inferJsonErrorStatus(obj, msg) {
         return 401;
     if (errType.includes('permission'))
         return 403;
-    if (errType.includes('invalid_request') || errType.includes('bad_request') || errType === 'badrequest' || /非法模型|模型不存在|param model unsupport|model unsupport|model.*not.?found|does not exist/.test(lowMsg))
+    if (errType.includes('context') || errType.includes('invalid_request') || errType.includes('bad_request') || errType === 'badrequest' || /context.?length|context.?window|maximum context|prompt is too long|input is too long|too many tokens|max_tokens_exceeded|token limit|上下文.*超|超过最大|非法模型|模型不存在|param model unsupport|model unsupport|model.*not.?found|does not exist/.test(lowMsg))
         return 400;
     if (hwCode)
         return 400;

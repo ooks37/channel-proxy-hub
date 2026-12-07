@@ -434,8 +434,13 @@ export async function mutateOpenCodeProxyPool(action, payload = {}, globalProxie
     if (!fs.existsSync(configPath)) {
         throw new Error(`未找到 opencode2api 配置文件 (${configPath})`);
     }
-    const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    const curList = Array.isArray(cfg.proxies) ? [...cfg.proxies] : [];
+    let cfg;
+    try {
+        cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    } catch (err) {
+        throw new Error(`读取 opencode2api 配置文件失败 (${configPath}): ${err?.message || 'JSON 格式无效'}`);
+    }
+    const curList = Array.isArray(cfg?.proxies) ? [...cfg.proxies] : [];
     const globalById = new Map((globalProxies || []).map((p) => [p.id, p]));
     const globalHostPorts = new Set((globalProxies || []).map((p) => `${String(p.host || '').trim().toLowerCase()}:${Number(p.port || 0)}`));
     let message = '配置已更新';
@@ -633,8 +638,13 @@ export async function probeOpenCodeProxyExits(transport, payload = {}, globalPro
     if (!fs.existsSync(configPath)) {
         throw new Error(`未找到 opencode2api 配置文件 (${configPath})`);
     }
-    const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    const rawProxies = Array.isArray(cfg.proxies) ? cfg.proxies : [];
+    let cfg;
+    try {
+        cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    } catch (err) {
+        throw new Error(`读取 opencode2api 配置文件失败 (${configPath}): ${err?.message || 'JSON 格式无效'}`);
+    }
+    const rawProxies = Array.isArray(cfg?.proxies) ? cfg.proxies : [];
     const targetKeys = Array.isArray(payload.keys) && payload.keys.length > 0
         ? new Set(payload.keys.map(String))
         : (payload.key ? new Set([String(payload.key)]) : null);
