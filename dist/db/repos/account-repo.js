@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { randomDesktopDeviceName, randomDesktopModel, randomDigits, randomScreenResolution, } from '../../core/disguise/fingerprint-store.js';
 import { getEffectiveNearestExpiryAt } from '../../core/router/account-selector.js';
+import { decryptCredentialsJson, encryptCredentialsJson, isCredentialEncryptionEnabled, isEncryptedCredentialsString } from '../../core/security/credential-crypto.js';
 function safeJsonParse(raw, fallback) {
     if (typeof raw !== 'string' || !raw.trim())
         return fallback;
@@ -33,7 +34,7 @@ function mapRow(row) {
         priority: Number.isFinite(prio) ? prio : 100,
         remainCredits: row.remain_credits != null && Number.isFinite(Number(row.remain_credits)) ? Number(row.remain_credits) : null,
         nearestExpiryAt: effectiveNearestExpiry,
-        credentials: safeJsonParse(row.credentials_json, {}),
+        credentials: decryptCredentialsJson(row.credentials_json),
         fingerprint: safeJsonParse(row.fingerprint_json, {}),
         quotaDetail,
         checkinState: safeJsonParse(row.checkin_state_json, {}),
@@ -355,7 +356,7 @@ export class AccountRepo {
           remain_credits, nearest_expiry_at, credentials_json, fingerprint_json, quota_detail_json,
           checkin_state_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-            .run(id, channelId, input.name.trim() || id, input.enabled === false ? 0 : 1, proxyMode, proxyId, safeMaxConc, safePrio, input.remainCredits ?? null, input.nearestExpiryAt ?? null, JSON.stringify(creds), JSON.stringify(fp), input.quotaDetail ? JSON.stringify(input.quotaDetail) : null, '{}', now, now);
+            .run(id, channelId, input.name.trim() || id, input.enabled === false ? 0 : 1, proxyMode, proxyId, safeMaxConc, safePrio, input.remainCredits ?? null, input.nearestExpiryAt ?? null, encryptCredentialsJson(creds), JSON.stringify(fp), input.quotaDetail ? JSON.stringify(input.quotaDetail) : null, '{}', now, now);
         return this.getById(channelId, id);
     }
     updateProxyBinding(channelId, accountId, proxyMode, proxyId) {
@@ -389,7 +390,13 @@ export class AccountRepo {
           credentials_json = ?, fingerprint_json = ?, quota_detail_json = ?,
           checkin_state_json = ?, cooldown_until = ?, last_error = ?, updated_at = ?
          WHERE channel_id = ? AND id = ?`)
-            .run(patch.name ?? existing.name, (patch.enabled ?? existing.enabled) ? 1 : 0, nextProxyMode, nextProxyMode === 'bound' ? nextProxyId : null, safeMaxConc, safePrio, patch.remainCredits !== undefined ? patch.remainCredits : existing.remainCredits, patch.nearestExpiryAt !== undefined ? patch.nearestExpiryAt : existing.nearestExpiryAt, JSON.stringify(patch.credentials ?? existing.credentials), JSON.stringify(patch.fingerprint ?? existing.fingerprint), patch.quotaDetail !== undefined
+            .run(patch.name ?? existing.name, (patch.enabled ?? existing.enabled) ? 1 : 0, nextProxyMode, nextProxyMode === 'bound' ? nextProxyId : null, safeMaxConc, safePrio, patch.remainCredits !== undefined ? patch.remainCredits : existing.remainCredits, patch.nearestExpiryAt !== undefined ? patch.nearestExpiryAt : existing.nearestExpiryAt, (() => {
+            if (patch.credentials === undefined && existing.credentials?.__decryptionError) {
+                const rawRow = this.db.prepare('SELECT credentials_json FROM channel_accounts WHERE channel_id = ? AND id = ?').get(channelId, accountId);
+                if (rawRow?.credentials_json) return rawRow.credentials_json;
+            }
+            return encryptCredentialsJson(patch.credentials ?? existing.credentials);
+        })(), JSON.stringify(patch.fingerprint ?? existing.fingerprint), patch.quotaDetail !== undefined
             ? patch.quotaDetail
                 ? JSON.stringify(patch.quotaDetail)
                 : null
@@ -574,5 +581,49 @@ export class AccountRepo {
         const renewal = evaluateAccountRenewal(acc);
         return { ...rest, nearestExpiryAt, fingerprint: safeFingerprint, credentialsSummary: summary, renewal };
     }
+    getCredentialEncryptionStats() {
+        const rows = this.db.prepare('SELECT credentials_json FROM channel_accounts').all();
+        let encryptedCount = 0;
+        let plaintextCount = 0;
+        for (const r of rows) {
+            if (isEncryptedCredentialsString(r.credentials_json))
+                encryptedCount++;
+            else
+                plaintextCount++;
+        }
+        return {
+            enabled: isCredentialEncryptionEnabled(),
+            algorithm: 'aes-256-gcm-v1',
+            totalAccounts: rows.length,
+            encryptedCount,
+            plaintextCount,
+        };
+    }
+    migrateCredentialsEncryption() {
+        if (!isCredentialEncryptionEnabled()) {
+            throw new Error('未配置环境变量 CREDENTIAL_MASTER_KEY，无法启用凭证静态加密');
+        }
+        const rows = this.db.prepare('SELECT id, channel_id, credentials_json FROM channel_accounts').all();
+        let migrated = 0;
+        let alreadyEncrypted = 0;
+        const upd = this.db.prepare('UPDATE channel_accounts SET credentials_json = ?, updated_at = ? WHERE channel_id = ? AND id = ?');
+        const now = Date.now();
+        const tx = this.db.transaction(() => {
+            for (const r of rows) {
+                if (isEncryptedCredentialsString(r.credentials_json)) {
+                    alreadyEncrypted++;
+                    continue;
+                }
+                const plainObj = decryptCredentialsJson(r.credentials_json);
+                if (plainObj && plainObj.__decryptionError)
+                    continue;
+                upd.run(encryptCredentialsJson(plainObj), now, r.channel_id, r.id);
+                migrated++;
+            }
+        });
+        if (typeof tx === 'function') tx();
+        return { ok: true, migrated, alreadyEncrypted, total: rows.length };
+    }
+
 }
 //# sourceMappingURL=account-repo.js.map
