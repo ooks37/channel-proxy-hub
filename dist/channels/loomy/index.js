@@ -805,28 +805,28 @@ export function createLoomyChannel(transport) {
                     upstreamId: 'spark-x2.6',
                     displayName: 'Spark X2.6 (Loomy)',
                     aliases: ['loomy/spark-x2.6', 'imodel/spark-x2.6'],
-                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 1048576, maxOutputTokens: 131072 },
+                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', credits: 'x1', maxInputTokens: 1048576, maxOutputTokens: 131072 },
                 },
                 {
                     modelId: 'DeepSeek-V4.1-Flash',
                     upstreamId: 'DeepSeek-V4.1-Flash',
                     displayName: 'DeepSeek V4.1 Flash (Loomy)',
                     aliases: ['loomy/DeepSeek-V4.1-Flash', 'imodel/DeepSeek-V4.1-Flash'],
-                    capabilities: { chat: true, vision: true, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 1048576, maxOutputTokens: 384000 },
+                    capabilities: { chat: true, vision: true, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', credits: 'x2', maxInputTokens: 1048576, maxOutputTokens: 384000 },
                 },
                 {
                     modelId: 'GLM-5.3-Flash',
                     upstreamId: 'GLM-5.3-Flash',
                     displayName: 'GLM 5.3 Flash (Loomy)',
                     aliases: ['loomy/GLM-5.3-Flash', 'imodel/GLM-5.3-Flash'],
-                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 128000, maxOutputTokens: 32768 },
+                    capabilities: { chat: true, vision: true, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', credits: 'x0.8', maxInputTokens: 1048576, maxOutputTokens: 131072 },
                 },
                 {
                     modelId: 'qwen3.8-flash',
                     upstreamId: 'qwen3.8-flash',
                     displayName: 'Qwen 3.8 Flash (Loomy)',
                     aliases: ['loomy/qwen3.8-flash', 'imodel/qwen3.8-flash'],
-                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', maxInputTokens: 128000, maxOutputTokens: 32768 },
+                    capabilities: { chat: true, vision: true, reasoning: true, tools: true, upstreamProtocol: 'openai-chat', credits: 'x1', maxInputTokens: 1000000, maxOutputTokens: 131072 },
                 },
             ],
         },
@@ -1064,6 +1064,26 @@ export function createLoomyChannel(transport) {
                     : rawObj?.tool_call !== undefined
                         ? Boolean(rawObj.tool_call)
                         : true;
+                const rawMult = rawObj?.display_multiplier ?? rawObj?.displayMultiplier ?? rawObj?.multiplier ?? rawObj?.credit_ratio ?? rawObj?.credits;
+                let credits;
+                if (typeof rawMult === 'number' && Number.isFinite(rawMult) && rawMult >= 0) {
+                    credits = rawMult === 0 ? 'Free' : `x${rawMult}`;
+                } else if (typeof rawMult === 'string' && rawMult.trim()) {
+                    const trimmed = rawMult.trim();
+                    const num = Number(trimmed.replace(/^x|x$/gi, ''));
+                    credits = Number.isFinite(num) && num >= 0 ? (num === 0 ? 'Free' : `x${num}`) : trimmed;
+                }
+                const reasoningEfforts = Array.isArray(rawObj?.reasoning_efforts) && rawObj.reasoning_efforts.length > 0
+                    ? rawObj.reasoning_efforts.map((x) => String(x).trim()).filter(Boolean)
+                    : undefined;
+                const defaultEffort = typeof rawObj?.default_reasoning_effort === 'string' && rawObj.default_reasoning_effort.trim()
+                    ? rawObj.default_reasoning_effort.trim()
+                    : undefined;
+                const tp = rawObj?.token_pricing && typeof rawObj.token_pricing === 'object' ? rawObj.token_pricing : null;
+                const desc = String(rawObj?.description || '').trim() || (tp && Number.isFinite(Number(tp.input_points_per_million_tokens)) ? `输入 ${Math.round(Number(tp.input_points_per_million_tokens))} / 输出 ${Math.round(Number(tp.output_points_per_million_tokens || 0))} 积分/M` : undefined);
+                const tags = Array.isArray(rawObj?.tags)
+                    ? rawObj.tags.map((t) => (typeof t === 'string' ? t : String(t?.label || ''))).filter(Boolean)
+                    : undefined;
                 out.push({
                     modelId,
                     upstreamId: modelId,
@@ -1078,8 +1098,15 @@ export function createLoomyChannel(transport) {
                         reasoning,
                         tools,
                         upstreamProtocol,
+                        ...(credits ? { credits } : {}),
+                        ...(reasoningEfforts ? { reasoningEfforts } : {}),
+                        ...(defaultEffort ? { defaultEffort } : {}),
+                        ...(tp ? { tokenPricing: tp } : {}),
+                        ...(desc ? { description: desc } : {}),
+                        ...(tags && tags.length ? { tags } : {}),
                         ...(Number.isFinite(maxInputTokens) && maxInputTokens > 0 ? { maxInputTokens } : {}),
                         ...(Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? { maxOutputTokens } : {}),
+                        syncedAt: Date.now(),
                     },
                 });
             }

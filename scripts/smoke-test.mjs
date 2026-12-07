@@ -293,7 +293,7 @@ test('Qoder CN & Intl pods: isolation, 1:1 Responses disguise, OAuth/PAT refresh
         assert.equal(cnReq.url, 'https://gateway.qoder.com.cn/qsvr/api/v1/responses?AgentId=agent_common');
         assert.equal(cnReq.upstreamProtocol, 'openai-responses');
         assert.equal(cnReq.headers['Cosy-ClientType'], '5');
-        assert.equal(cnReq.headers['Cosy-Version'], '1.1.69');
+        assert.equal(cnReq.headers['Cosy-Version'], '1.1.106');
         assert.equal(cnReq.headers['X-Qoder-Region'], undefined);
         assert.equal(cnReq.body.model, 'ultimate');
         assert.equal(cnReq.body.stream, true);
@@ -2858,7 +2858,7 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
     assert.equal(chatPrep.url, 'https://opencode.ai/zen/v1/chat/completions');
     // Direct mode disguises as the official OpenCode 1.x CLI: AI-SDK User-Agent
     // + canonical session/request/project headers (captured 1.19.3 constants).
-    assert.match(chatPrep.headers['User-Agent'], /^opencode\/1\.19\.3 ai-sdk\/provider-utils\/4\.0\.23 runtime\/bun\/1\.3\.14$/);
+    assert.match(chatPrep.headers['User-Agent'], /^opencode\/1\.19\.6 ai-sdk\/provider-utils\/4\.0\.23 runtime\/bun\/1\.4\.4$/);
     assert.equal(chatPrep.headers['x-opencode-client'], 'cli');
     assert.match(chatPrep.headers['x-opencode-session'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
     assert.match(chatPrep.headers['x-opencode-session-id'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
@@ -4662,8 +4662,8 @@ test('Disguise Hardening 2026-12-06: no ZYAPI/2.0 UA leaks, Qoder/CodeArts UA & 
     // 3. Qoder UA present & X-Session-Id does not statically collide on deviceId
     const qIdHdr = buildQoderIdentityHeaders('cn', 'https://openapi.qoder.com.cn/api/v1/userinfo', 'tok');
     const qGwHdr = buildQoderGatewayHeaders('intl', 'https://api.qoder.sh/api/v1/responses', 'tok');
-    assert.match(qIdHdr['User-Agent'], /^QoderCLI\/1\.1\.69/);
-    assert.match(qGwHdr['User-Agent'], /^QoderCLI\/1\.1\.79/);
+    assert.match(qIdHdr['User-Agent'], /^QoderCLI\/1\.1\.106/);
+    assert.match(qGwHdr['User-Agent'], /^QoderCLI\/1\.1\.106/);
     const qPod = createQoderChannel({}, 'cn');
     const qAcc = { id: 'q-1', credentials: { accessToken: 'tok' }, fingerprint: { deviceId: 'static-dev-id' } };
     const qReqA1 = qPod.prepareChatRequest(qAcc, { model: 'auto', upstreamModel: 'auto', stream: true, body: { messages: [{ role: 'user', content: 'topic alpha' }] } });
@@ -4834,7 +4834,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261207d') && webJs.includes('?v=20261207d'));
+    assert.ok(webHtml.includes('?v=20261207e') && webJs.includes('?v=20261207e'));
 });
 
 
@@ -5276,7 +5276,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261207d") && mainJs.includes("?v=20261207d") && proJs.includes("?v=20261207d"));
+    assert.ok(html.includes("?v=20261207e") && mainJs.includes("?v=20261207e") && proJs.includes("?v=20261207e"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -6000,4 +6000,146 @@ test('Global Overhaul: Context-Window Smart Routing (300K Free -> 1M Overflow ->
     const baseSwitchMatches = css.match(/\.cph-switch\{/g) || [];
     assert.equal(baseSwitchMatches.length, 1, `Expected exactly 1 .cph-switch{ rule (no Custom API collision), got ${baseSwitchMatches.length}`);
     assert.ok(css.includes('.cph-capi-switch{') && css.includes('.cph-ctx-badge{'));
+});
+
+test('Disguise Refresh & Universal Model Multiplier Parity (2026-12-07e): zero ZYAPI UA leaks, updated client versions & Loomy/Raccoon/Trae/CodeArts/Qoder/OpenCode credits', async () => {
+    const fsMod = await import('node:fs');
+    const pathMod = await import('node:path');
+    const { buildOpenCodeEngineHeaders, OPENCODE_V1_CLIENT_VERSION, OPENCODE_V1_BUN_VERSION, createOpenCodeChannel } = await import('../dist/channels/opencode/index.js');
+    const { QODER_COSY_VERSION_CN, QODER_COSY_VERSION_INTL, buildQoderUserAgent, createQoderChannel } = await import('../dist/channels/qoder-shared/core.js');
+    const { WB_CN_CHAT_UA, WB_INTL_CHAT_UA, WB_CN_IDE_VERSION } = await import('../dist/channels/workbuddy-shared/disguise.js');
+    const { buildCustomApiHeaders } = await import('../dist/channels/custom-api/index.js');
+    const { createLoomyChannel } = await import('../dist/channels/loomy/index.js');
+    const { createRaccoonChannel } = await import('../dist/channels/raccoon/index.js');
+    const { createTraeChannel } = await import('../dist/channels/trae/index.js');
+    const { createCodeArtsChannel } = await import('../dist/channels/codearts/index.js');
+    const { parseCreditMultiplier } = await import('../dist/db/repos/stats-repo.js');
+
+    // 1. Disguise audit: ZERO ZYAPI/2.0 UA leaks in any channel directory + verified latest client versions
+    const chRoot = 'dist/channels';
+    for (const d of fsMod.readdirSync(chRoot)) {
+        const full = pathMod.join(chRoot, d);
+        if (!fsMod.statSync(full).isDirectory()) continue;
+        for (const f of fsMod.readdirSync(full).filter((x) => x.endsWith('.js'))) {
+            const src = fsMod.readFileSync(pathMod.join(full, f), 'utf8');
+            assert.equal(src.includes('ZYAPI/2.0'), false, `ZYAPI/2.0 leak found in ${d}/${f}`);
+        }
+    }
+    const ocEngH = buildOpenCodeEngineHeaders('sk-oc-engine-test', 'openai-chat');
+    assert.ok(ocEngH['User-Agent'].startsWith(`opencode/${OPENCODE_V1_CLIENT_VERSION}`) && ocEngH['User-Agent'].includes(`runtime/bun/${OPENCODE_V1_BUN_VERSION}`));
+    assert.equal(OPENCODE_V1_CLIENT_VERSION, '1.19.6');
+    assert.equal(QODER_COSY_VERSION_CN, '1.1.106');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.1.106');
+    assert.equal(buildQoderUserAgent('cn'), 'QoderCLI/1.1.106');
+    assert.equal(WB_CN_IDE_VERSION, '5.11.4');
+    assert.ok(WB_CN_CHAT_UA.includes('WorkBuddy/5.11.4') && WB_CN_CHAT_UA.includes('CLI/2.189.0'));
+    assert.ok(WB_INTL_CHAT_UA.includes('workbuddy-ai/5.11.4') && WB_INTL_CHAT_UA.includes('CLI/2.189.0'));
+
+    const capiOai = buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'openai-chat');
+    const capiAnt = buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'anthropic-messages');
+    const capiGem = buildCustomApiHeaders({ credentials: { apiKey: 'AIza1' } }, 'google-gemini');
+    assert.ok(capiOai['User-Agent'].startsWith('OpenAI/JS 7.'));
+    assert.ok(capiAnt['User-Agent'].startsWith('anthropic-sdk-typescript/1.'));
+    assert.ok(capiGem['User-Agent'].startsWith('google-genai-sdk/3.'));
+
+    // 2. Loomy syncModels extracts display_multiplier + token_pricing + reasoning_efforts
+    const loomyPod = createLoomyChannel({
+        async requestJson() {
+            return {
+                status: 200,
+                data: [
+                    { id: 'DeepSeek-V4.1-Flash', name: 'DeepSeek V4.1 Flash', type: 'chat', protocol: 'openai_chat', context_length: 1048576, max_output_tokens: 384000, display_multiplier: 2, reasoning_efforts: ['none', 'low', 'high'], default_reasoning_effort: 'low', token_pricing: { input_points_per_million_tokens: 500, output_points_per_million_tokens: 2000 }, capabilities: { reasoning: true, vision: true, function_calling: true } },
+                    { id: 'Hy4-Flash', name: 'Hy4 Flash', type: 'chat', protocol: 'openai_chat', context_length: 1000000, max_output_tokens: 64000, display_multiplier: 0.5, capabilities: { reasoning: true, vision: true, function_calling: true } },
+                ],
+                rawText: '',
+            };
+        },
+    });
+    const loomyModels = await loomyPod.syncModels({ id: 'lm1', credentials: { sessionToken: 'tok-1' } });
+    assert.equal(loomyModels.find((m) => m.modelId === 'DeepSeek-V4.1-Flash')?.capabilities?.credits, 'x2');
+    assert.equal(loomyModels.find((m) => m.modelId === 'Hy4-Flash')?.capabilities?.credits, 'x0.5');
+    assert.deepEqual(loomyModels.find((m) => m.modelId === 'DeepSeek-V4.1-Flash')?.capabilities?.reasoningEfforts, ['none', 'low', 'high']);
+
+    // 3. Raccoon syncModels extracts billing_effective_multiplier & limited_free
+    const racPod = createRaccoonChannel({
+        async requestJson() {
+            return {
+                status: 200,
+                data: {
+                    code: 0,
+                    data: {
+                        categories: [{
+                            models: [
+                                { name: 'sn-sensenova-6-8-flash', visible: true, billing_multiplier: 0.5, billing_effective_multiplier: 0, billing_status: 'limited_free', billing_status_note: '限免至12.30', params: { context_window: 1000000 } },
+                                { name: 'sn-deepseek-v4-1-flash-1017', visible: true, billing_multiplier: 0.25, billing_effective_multiplier: 0.25, billing_status: 'normal', params: { context_window: 1000000 } },
+                            ],
+                        }],
+                    },
+                },
+                rawText: '',
+            };
+        },
+    });
+    const racModels = await racPod.syncModels({ id: 'rc1', credentials: { accessToken: 'tok-rc' } });
+    assert.equal(racModels.find((m) => m.modelId === 'sn-sensenova-6-8-flash')?.capabilities?.credits, '免费 (限免至12.30)');
+    assert.equal(racModels.find((m) => m.modelId === 'sn-deepseek-v4-1-flash-1017')?.capabilities?.credits, 'x0.25');
+
+    // 4. Trae syncModels parses display_contact_config (discount / consumption_rate / activity_free)
+    const traePod = createTraeChannel({
+        async requestJson() {
+            return {
+                status: 200,
+                data: {
+                    config_info_list: [
+                        { config_name: 'Doubao-Seed-2.1-Turbo', config_switch: true, display_config: { display_name: 'Seed-2.1-Turbo' }, display_contact_config: JSON.stringify({ activity_discount: { enable: true, data: { current: { consumption_rate: 0.2 } } }, consumption_rate: { enable: true, data: { rate: 0.4 } } }), context_window_tokens: { dev: 256000 } },
+                        { config_name: 'deepseek-v4.1-flash', config_switch: true, display_config: { display_name: 'DeepSeek V4.1 Flash' }, display_contact_config: JSON.stringify({ consumption_rate: { enable: true, data: { rate: 0.12 } } }), context_window_tokens: { dev: 1000000 } },
+                    ],
+                },
+                rawText: '',
+            };
+        },
+    });
+    const traeModels = await traePod.syncModels({ id: 'tr1', credentials: { accessToken: 'tok-tr' } });
+    assert.equal(traeModels.find((m) => m.modelId === 'Doubao-Seed-2.1-Turbo-solo')?.capabilities?.credits, 'x0.2');
+    assert.equal(traeModels.find((m) => m.modelId === 'deepseek-v4.1-flash-solo')?.capabilities?.credits, 'x0.12');
+
+    // 5. Qoder syncModels extracts price_factor & active promotion discount
+    const qPod = createQoderChannel({
+        async requestJson() {
+            return {
+                status: 200,
+                data: {
+                    qcode: [
+                        { key: 'qmodel_latest', display_name: 'Qwen4-Max', enable: true, price_factor: 0.4, max_input_tokens: 1000000 },
+                        { key: 'qmodel_38max', display_name: 'Qwen3.8-Max', enable: true, price_factor: 0.5, promotion: { active: true, discount_factor: 0.4 }, max_input_tokens: 1000000 },
+                    ],
+                },
+                rawText: '',
+            };
+        },
+    }, 'cn');
+    const qModels = await qPod.syncModels({ id: 'qd1', credentials: { accessToken: 'tok-qd' } });
+    assert.equal(qModels.find((m) => m.modelId === 'qmodel_latest')?.capabilities?.credits, 'x0.4');
+    assert.equal(qModels.find((m) => m.modelId === 'qmodel_38max')?.capabilities?.credits, 'x0.2');
+
+    // 6. CodeArts defaultModels carries BOTH credits and creditRatio, OpenCode Free models carry credits='Free'
+    const caPod = createCodeArtsChannel({ async requestJson() { return { status: 200, data: {} }; } });
+    assert.ok(caPod.meta.defaultModels.every((m) => !m.capabilities.creditRatio || m.capabilities.credits === m.capabilities.creditRatio));
+    const ocPod = createOpenCodeChannel({
+        async requestJson() {
+            return {
+                status: 200,
+                data: { data: [{ id: 'deepseek-v4.1-flash-free', type: 'chat', limit: { context: 200000 }, cost: { text: { input: { price: 0 }, output: { price: 0 } } } }] },
+                rawText: '',
+            };
+        },
+    });
+    const ocModels = await ocPod.syncModels({ id: 'oc1', credentials: { apiKey: 'sk-oc-real-valid-key-123456' } });
+    assert.equal(ocModels[0]?.capabilities?.credits, 'Free');
+
+    // 7. parseCreditMultiplier handles 0x / 限免 / 0.7x / x2 cleanly
+    assert.equal(parseCreditMultiplier('免费 (限免至12.30)'), 0);
+    assert.equal(parseCreditMultiplier('0x'), 0);
+    assert.equal(parseCreditMultiplier('0.7x'), 0.7);
+    assert.equal(parseCreditMultiplier('x2'), 2);
 });
