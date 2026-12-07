@@ -154,20 +154,22 @@ socks5h://u:p@9.9.9.9:1080 节点备注`},null,512),[[Ot,f.value]]),p("div",Aht,
   emits:["notify","refresh-sidebar","open-proxies","open-pod","tab-change"],
   setup(r,{emit:e}){
     const t=r,n=e;
+    const _SET_TABS=["keys","defaults","retry","guardrails","system"];
     const _parseSetTab=()=>{
-      if(["keys","defaults","guardrails","system"].includes(r.initialTab))return r.initialTab;
+      if(_SET_TABS.includes(r.initialTab))return r.initialTab;
       if(typeof window>"u")return"keys";
       const H=window.location.hash.replace(/^#\/?/,"").split("/");
       if(H[0]==="settings"){
         if(H[1]==="import")return"system";
-        if(["keys","defaults","guardrails","system"].includes(H[1]))return H[1];
+        if(_SET_TABS.includes(H[1]))return H[1];
       }
       return"keys";
     };
     const a=lt(_parseSetTab());
+    const retryCooldownCount=lt(0);
     const focusImport=lt(!!r.focusImportProp||(typeof window<"u"&&window.location.hash.includes("/import")));
     function _setTab(tb,imp=!1){a.value=tb;focusImport.value=!!imp;n("tab-change",tb,!!imp);}
-    ji(()=>r.initialTab,tb=>{if(["keys","defaults","guardrails","system"].includes(tb)&&a.value!==tb)a.value=tb;});
+    ji(()=>r.initialTab,tb=>{if(_SET_TABS.includes(tb)&&a.value!==tb)a.value=tb;});
     ji(()=>r.focusImportProp,v=>{focusImport.value=!!v;if(v)a.value="system";});
     const _onOpenSec=()=>{a.value="system";focusImport.value=!1;};
     const _onOpenImp=()=>{a.value="system";focusImport.value=!0;};
@@ -483,7 +485,8 @@ print(resp.choices[0].message.content)`;
           ]),
           yt("nav",{class:"tabs-bar"},[
             yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="keys"}]),onClick:()=>_setTab("keys")},[yt(St,{name:"key",size:14}),yt("span",null,"密钥与接口鉴权"),yt("span",{class:"tab-count"},String(o.value.length))]),
-            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="defaults"}]),onClick:()=>_setTab("defaults")},[yt(St,{name:"settings",size:14}),yt("span",null,"调度、缓存与容灾策略")]),
+            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="defaults"}]),onClick:()=>_setTab("defaults")},[yt(St,{name:"settings",size:14}),yt("span",null,"调度、粘性与缓存")]),
+            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="retry"}]),onClick:()=>_setTab("retry")},[yt(St,{name:"refresh",size:14}),yt("span",null,"重试与冷却"),retryCooldownCount.value>0?yt("span",{class:"tab-count",style:{background:"#fee2e2",color:"#b91c1c"}},String(retryCooldownCount.value)):ot("",!0)]),
             yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="guardrails"}]),onClick:()=>_setTab("guardrails")},[yt(St,{name:"shield",size:14}),yt("span",null,"安全护栏与巡检"),yt("span",{class:"tab-count"},String(u.value.length+c.value.length))]),
             yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="system"}]),onClick:()=>_setTab("system")},[yt(St,{name:"server",size:14}),yt("span",null,"备份导入与登录保护")])
           ])
@@ -619,7 +622,7 @@ print(resp.choices[0].message.content)`;
           ]),
           yt("section",{class:"cph-cfg-card"},[
             yt("div",{class:"cph-cfg-head"},[
-              yt("div",null,[yt("div",{class:"cph-cfg-title"},"3. 容灾重试、SSE 心跳保活与精确响应缓存"),yt("div",{class:"cph-cfg-sub"},"保障慢推理流不断连、遇错自动切号以及低温度重复请求零消耗秒回")]),
+              yt("div",null,[yt("div",{class:"cph-cfg-title"},"3. SSE 心跳保活、精确响应缓存与日志留存"),yt("div",{class:"cph-cfg-sub"},"保障慢推理流不断连、低温度重复请求零消耗秒回以及调试报文保留周期")]),
               yt("div",{class:"row",style:{gap:"8px"}},[
                 yt("span",{class:wt(["pill",x.value.responseCacheEnabled?"green":""])},`缓存 ${cacheStats.value.size||0} 条 · 命中 ${cacheStats.value.hits||0} 次${(cacheStats.value.hits||0)+(cacheStats.value.misses||0)>0?` (${Math.round((cacheStats.value.hitRate||0)*100)}%)`:""}`),
                 yt("button",{type:"button",class:"btn sm",disabled:clearingCache.value||!cacheStats.value.size,onClick:clearGatewayCache},clearingCache.value?"清空中...":"清空缓存")
@@ -627,7 +630,6 @@ print(resp.choices[0].message.content)`;
             ]),
             yt("div",{class:"cph-cfg-body"},[
               yt("div",{style:{display:"grid","grid-template-columns":"repeat(auto-fit, minmax(185px, 1fr))",gap:"12px","align-items":"end"}},[
-                yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"全局默认最大重试 (0~15)"),yt("input",{class:"input tabular",type:"number",min:"0",max:"15",value:x.value.maxRetries,onInput:ev=>{x.value.maxRetries=ev.target.value===""?"":Number(ev.target.value);}})]),
                 yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"SSE 流式心跳保活 (秒, 0=关)"),yt("input",{class:"input tabular",type:"number",min:"0",max:"120",value:x.value.streamKeepaliveSec,onInput:ev=>{x.value.streamKeepaliveSec=ev.target.value===""?"":Number(ev.target.value);}})]),
                 yt("div",{class:"field",style:{"margin-bottom":"0"}},[
                   yt("label",null,"非流式响应缓存 (开关 / TTL 秒)"),
@@ -638,40 +640,32 @@ print(resp.choices[0].message.content)`;
                 ]),
                 yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"LRU 最大缓存条数 (16~2048)"),yt("input",{class:"input tabular",type:"number",min:"16",max:"2048",value:x.value.responseCacheMaxEntries,onInput:ev=>{x.value.responseCacheMaxEntries=ev.target.value===""?"":Number(ev.target.value);}})])
               ]),
-              yt("div",{class:"row",style:{gap:"18px","flex-wrap":"wrap","padding-top":"2px"}},[
-                yt("label",{class:"row",style:{cursor:"pointer",gap:"6px","font-size":"12px"}},[yt("input",{type:"checkbox",checked:x.value.retryOn429,onChange:ev=>{x.value.retryOn429=ev.target.checked;}}),"遇 429 限流自动换号重试"]),
-                yt("label",{class:"row",style:{cursor:"pointer",gap:"6px","font-size":"12px"}},[yt("input",{type:"checkbox",checked:x.value.retryOn5xx,onChange:ev=>{x.value.retryOn5xx=ev.target.checked;}}),"遇 5xx / 网络超时自动换号重试"])
-              ]),
-              yt("div",{class:"cph-fold",style:{margin:"2px 0 0"}},[
-                yt("button",{type:"button",class:"cph-fold-btn",onClick:()=>{defAdvOpen.value=!defAdvOpen.value;}},[
-                  yt("span",null,defAdvOpen.value?"▾ 收起底层超时毫秒、冷却时长与日志抓包":"▸ 4. 高级微调：请求超时 (ms)、异常冷却基数、报文抓包与日志保留（可选）"),
-                  yt("span",{class:"text-muted mono",style:{"font-size":"11px"}},`${Math.round((x.value.requestTimeoutMs||6e4)/1e3)}s超时 · 429冷${x.value.rateLimitCooldownSec||60}s · 留${x.value.logRetentionDays||30}天`)
-                ]),
-                defAdvOpen.value?yt("div",{class:"cph-fold-body"},[
-                  yt("div",{class:"grid-3",style:{gap:"10px"}},[
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"重试退避间隔 (ms)"),yt("input",{class:"input tabular",type:"number",min:"0",max:"10000",value:x.value.retryDelayMs,onInput:ev=>{x.value.retryDelayMs=ev.target.value===""?"":Number(ev.target.value);}})]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"非流式请求超时 (ms)"),yt("input",{class:"input tabular",type:"number",min:"5000",max:"1800000",step:"1000",value:x.value.requestTimeoutMs,onInput:ev=>{x.value.requestTimeoutMs=ev.target.value===""?"":Number(ev.target.value);}})]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"流式首包响应头超时 (ms)"),yt("input",{class:"input tabular",type:"number",min:"5000",max:"1200000",step:"1000",value:x.value.streamHeaderTimeoutMs,onInput:ev=>{x.value.streamHeaderTimeoutMs=ev.target.value===""?"":Number(ev.target.value);}})]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"流式输出假死熔断 (ms)"),yt("input",{class:"input tabular",type:"number",min:"10000",max:"1800000",step:"1000",value:x.value.streamIdleStallMs,onInput:ev=>{x.value.streamIdleStallMs=ev.target.value===""?"":Number(ev.target.value);}})]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"429 限流冷却基数 (秒)"),yt("input",{class:"input tabular",type:"number",min:"1",max:"3600",value:x.value.rateLimitCooldownSec,onInput:ev=>{x.value.rateLimitCooldownSec=ev.target.value===""?"":Number(ev.target.value);}})]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"401/403 鉴权失效冷却 (秒)"),yt("input",{class:"input tabular",type:"number",min:"5",max:"86400",value:x.value.authErrorCooldownSec,onInput:ev=>{x.value.authErrorCooldownSec=ev.target.value===""?"":Number(ev.target.value);}})]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"通用异常冷却基数 (秒)"),yt("input",{class:"input tabular",type:"number",min:"1",max:"3600",value:x.value.errorCooldownSec,onInput:ev=>{x.value.errorCooldownSec=ev.target.value===""?"":Number(ev.target.value);}})]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[
-                      yt("label",null,"上游报文抓包 (Debug Capture)"),
-                      yt("select",{class:"select",value:x.value.debugCaptureMode,onChange:ev=>{x.value.debugCaptureMode=ev.target.value;}},[
-                        yt("option",{value:"all"},"全部请求抓包 (上限64KB)"),
-                        yt("option",{value:"errors-only"},"仅报错请求抓包"),
-                        yt("option",{value:"off"},"关闭抓包")
-                      ])
-                    ]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"流水日志保留天数 (1~365)"),yt("input",{class:"input tabular",type:"number",min:"1",max:"365",value:x.value.logRetentionDays,onInput:ev=>{x.value.logRetentionDays=ev.target.value===""?"":Number(ev.target.value);}})]),
-                    yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"成功请求抓包留存 (小时, 1~720)"),yt("input",{class:"input tabular",type:"number",min:"1",max:"720",value:x.value.debugOkRetentionHours,onInput:ev=>{x.value.debugOkRetentionHours=ev.target.value===""?"":Number(ev.target.value);}})])
+              yt("div",{class:"grid-3",style:{gap:"10px","padding-top":"4px"}},[
+                yt("div",{class:"field",style:{"margin-bottom":"0"}},[
+                  yt("label",null,"上游报文抓包 (Debug Capture)"),
+                  yt("select",{class:"select",value:x.value.debugCaptureMode,onChange:ev=>{x.value.debugCaptureMode=ev.target.value;}},[
+                    yt("option",{value:"all"},"全部请求抓包 (上限64KB)"),
+                    yt("option",{value:"errors-only"},"仅报错请求抓包"),
+                    yt("option",{value:"off"},"关闭抓包")
                   ])
-                ]):ot("",!0)
+                ]),
+                yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"流水日志保留天数 (1~365)"),yt("input",{class:"input tabular",type:"number",min:"1",max:"365",value:x.value.logRetentionDays,onInput:ev=>{x.value.logRetentionDays=ev.target.value===""?"":Number(ev.target.value);}})]),
+                yt("div",{class:"field",style:{"margin-bottom":"0"}},[yt("label",null,"成功请求抓包留存 (小时, 1~720)"),yt("input",{class:"input tabular",type:"number",min:"1",max:"720",value:x.value.debugOkRetentionHours,onInput:ev=>{x.value.debugOkRetentionHours=ev.target.value===""?"":Number(ev.target.value);}})])
+              ]),
+              yt("div",{class:"cph-compact-bar",style:{margin:"4px 0 0",background:"var(--surface-subtle)"}},[
+                yt("span",{style:{"font-size":"12px",color:"var(--ink-secondary)"}},`故障重试（当前默认 ${x.value.maxRetries??3} 次）、请求超时毫秒与 429/401 冷却解封已归属至「重试与冷却」专页。`),
+                yt("button",{type:"button",class:"btn sm",onClick:()=>_setTab("retry")},"管理重试与冷却 →")
               ])
             ])
           ])
         ]):ot("",!0),
+
+        a.value==="retry"&&(globalThis.__CPH_PRO__&&globalThis.__CPH_PRO__.SettingsRetryPanel)?yt(globalThis.__CPH_PRO__.SettingsRetryPanel,{
+          onNotify:(msg,lv)=>n("notify",msg,lv),
+          onOpenPod:(cid)=>n("open-pod",cid),
+          onSettingsUpdated:(st)=>{if(st&&typeof st==="object")x.value={...x.value,...st};},
+          onCooldownCount:(cnt)=>{retryCooldownCount.value=Number(cnt||0);}
+        }):ot("",!0),
 
         a.value==="guardrails"?yt("div",{style:{display:"flex","flex-direction":"column",gap:"14px"}},[
           yt("div",{class:"cph-compact-bar"},[
@@ -1420,11 +1414,11 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
       n.value="overview",a.value=null,_ovTab.value="summary";return;
     }
     n.value=$;
-    $==="overview"?(a.value=null,_ovTab.value=["summary","credits","ratio","cache","reliability","live"].includes(P[1])?P[1]:"summary"):
+    $==="overview"&&P[1]==="reliability"?(n.value="settings",a.value=null,_setImportFocus.value=!1,_setTab.value="retry",window.history.replaceState(null,"","#settings/retry")):$==="overview"?(a.value=null,_ovTab.value=["summary","live","credits","ratio","cache"].includes(P[1])?P[1]:"summary"):
     $==="pods"?P[1]?(a.value=P[1],i.value=(P[1]==="opencode"&&!["accounts","models","reports","logs"].includes(P[2]))?(P[2]&&window.history.replaceState(null,"","#pods/opencode/accounts"),"accounts"):(P[2]||"accounts")):a.value=null:
     $==="custom-api"?(a.value=null,_capiTab.value=["accounts","models","reports","logs"].includes(P[1])?P[1]:"accounts"):
     $==="router"?(a.value=null,_routerTab.value=["routes","playground"].includes(P[1])?P[1]:"routes"):
-    $==="settings"?(a.value=null,_setImportFocus.value=P[1]==="import",_setTab.value=P[1]==="import"?"system":["keys","defaults","guardrails","system"].includes(P[1])?P[1]:"keys"):
+    $==="settings"?(a.value=null,_setImportFocus.value=P[1]==="import",_setTab.value=P[1]==="import"?"system":["keys","defaults","retry","guardrails","system"].includes(P[1])?P[1]:"keys"):
     a.value=null;
   }
   async function y(){
@@ -1660,7 +1654,7 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
             ]),
             p("span",{class:wt(["nav-count",{live:t.value>0}])},k(t.value),3)
           ],2),
-          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="settings"}]),style:{"--item-accent":"#334155"},title:"系统设置（密钥 · 调度策略 · 安全护栏 · 备份）","data-tip":"系统设置",onClick:()=>x("settings")},[
+          p("button",{type:"button",class:wt(["nav-item",{active:n.value==="settings"}]),style:{"--item-accent":"#334155"},title:"系统设置（密钥 · 调度缓存 · 重试冷却 · 安全护栏 · 备份）","data-tip":"系统设置",onClick:()=>x("settings")},[
             p("div",w1t,[
               p("div",S1t,[yt(St,{name:"settings",size:14})]),
               p("div",{class:"nav-meta"},[p("div",{class:"nav-name"},"系统设置")])
@@ -1718,4 +1712,4 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
       ):ot("",!0)
     ],2)
   );
-}});globalThis.__CPH_BUNDLE_VER__="20261206e";globalThis.__CPH_RUNTIME__={vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct,ModelPlayground:Ik}};try{const _pro=await import("./cph-pro-views.js?v=20261206e");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}try{const _st=await import("./cph-pod-studios.js?v=20261206e");const _reg=_st.createPodStudioRegistry();globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{getPodView:_reg.getPodView,studioIds:_reg.studioIds});}catch(_se){console.error("[CPH-STUDIOS] load failed:",_se);}try{const _av2=await import("./cph-activities-v2.js?v=20261206e");globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{ActivitiesTabPro:_av2.create_ActivitiesTabProV2()});}catch(_ae){console.error("[CPH-ACT-V2] load failed:",_ae);}F3(k1t).mount("#app");
+}});globalThis.__CPH_BUNDLE_VER__="20261207a";globalThis.__CPH_RUNTIME__={vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct,ModelPlayground:Ik}};try{const _pro=await import("./cph-pro-views.js?v=20261207a");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),SettingsRetryPanel:_pro.create_SettingsRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}try{const _st=await import("./cph-pod-studios.js?v=20261207a");const _reg=_st.createPodStudioRegistry();globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{getPodView:_reg.getPodView,studioIds:_reg.studioIds});}catch(_se){console.error("[CPH-STUDIOS] load failed:",_se);}try{const _av2=await import("./cph-activities-v2.js?v=20261207a");globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{ActivitiesTabPro:_av2.create_ActivitiesTabProV2()});}catch(_ae){console.error("[CPH-ACT-V2] load failed:",_ae);}F3(k1t).mount("#app");

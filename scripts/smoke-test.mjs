@@ -4834,7 +4834,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261206e') && webJs.includes('?v=20261206e'));
+    assert.ok(webHtml.includes('?v=20261207a') && webJs.includes('?v=20261207a'));
 });
 
 
@@ -5235,4 +5235,46 @@ test('Loomy 2.0.0 Website Cookie + model-session + Auto-Refresh + Official Heade
     const ob2 = await activityPod.executeActivity('onboarding_tasks', verified.account);
     assert.equal(ob2.success, true);
     assert.equal(ob2.alreadyCompleted, true);
+});
+
+
+test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settings (/api/global/reliability) (2026-12-07a)', async () => {
+    const fsMod = await import('node:fs');
+    const { buildApp } = await import('../dist/app.js');
+
+    // 1. Backend /api/logs & /api/global/reliability fast endpoints
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        const logsRes = await app.inject({ method: 'GET', url: '/api/logs?limit=25&offset=0' });
+        assert.equal(logsRes.statusCode, 200);
+        const logsJson = logsRes.json();
+        assert.ok(Array.isArray(logsJson.items));
+        assert.equal(typeof logsJson.total, 'number');
+        assert.ok(Array.isArray(logsJson.inFlightRequests));
+
+        const relRes = await app.inject({ method: 'GET', url: '/api/global/reliability' });
+        assert.equal(relRes.statusCode, 200);
+        const relJson = relRes.json();
+        assert.ok(relJson.globalSettings && typeof relJson.globalSettings.maxRetries === 'number');
+        assert.ok(Array.isArray(relJson.activeCooldowns));
+        assert.ok(relJson.failoverSummary && typeof relJson.failoverSummary.totalFailovers === 'number');
+        assert.ok(Array.isArray(relJson.channels) && relJson.channels.length >= 15);
+    } finally {
+        await app.close();
+    }
+
+    // 2. Frontend invariants: Retry moved to Settings, Homepage clean 5 tabs, Live Logs dedicated /api/logs polling, synced 20261207a cache-buster
+    const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
+    const mainJs = fsMod.readFileSync('dist/web/assets/index-BFEKiyvp.js', 'utf8');
+    const css = fsMod.readFileSync('dist/web/assets/index-Ceh0eB5Q.css', 'utf8');
+    const html = fsMod.readFileSync('dist/web/index.html', 'utf8');
+
+    assert.ok(proJs.includes("const VALID_TABS = ['summary', 'live', 'credits', 'ratio', 'cache'];"), 'Homepage must exclude reliability tab and promote live logs');
+    assert.ok(proJs.includes("export function create_SettingsRetryPanel()"), 'SettingsRetryPanel must be exported');
+    assert.ok(proJs.includes("/api/logs?") && proJs.includes("/api/global/reliability"), 'Live logs and SettingsRetryPanel must use dedicated fast endpoints');
+    assert.ok(proJs.includes("cph-unified-bar") && proJs.includes("cph-live-strip") && proJs.includes("cph-policy-strip"), 'Homepage unified bar, live strip & cache policy strip must exist');
+    assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
+    assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
+    assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
+    assert.ok(html.includes("?v=20261207a") && mainJs.includes("?v=20261207a") && proJs.includes("?v=20261207a"));
 });

@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261206e';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207a';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261206e'&&!sessionStorage.getItem('cph_bver_20261206e')){sessionStorage.setItem('cph_bver_20261206e','1');window.location.replace(window.location.pathname+'?_v=20261206e'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207a'&&!sessionStorage.getItem('cph_bver_20261207a')){sessionStorage.setItem('cph_bver_20261207a','1');window.location.replace(window.location.pathname+'?_v=20261207a'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -38,7 +38,7 @@ const __sfc__ = {
   setup(__props, { expose: __expose, emit: __emit }) {
   __expose();
 
-const VALID_TABS = ['summary', 'credits', 'ratio', 'cache', 'reliability', 'live'];
+const VALID_TABS = ['summary', 'live', 'credits', 'ratio', 'cache'];
 const CreditTokenRatioTab = create_CreditTokenRatioTab();
 const CphIcon = (props) => {
   const R = globalThis.__CPH_RUNTIME__;
@@ -74,7 +74,17 @@ const clearRetryOverridesOnSave = ref(false);
 const detailRow = ref(null);
 const inFlightList = ref([]);
 const logOffset = ref(0);
+const logLimit = ref(50);
+const liveLogs = ref([]);
+const liveLogsTotal = ref(0);
+const liveLogsLoading = ref(false);
+const liveStreaming = ref(true);
+const liveLastUpdatedAt = ref(0);
+const detailTab = ref('overview');
 const nowTick = ref(Date.now());
+let liveTimer = null;
+let searchDebounce = null;
+let _liveSeq = 0;
 const filters = ref({
   channelId: '',
   statusGroup: '',
@@ -142,6 +152,40 @@ const fmtCredits = (v) => {
   return n >= 1000 ? fmtNum(Math.round(n)) : n.toFixed(2).replace(/\.00$/, '');
 };
 const fmtTime = (ts) => new Date(ts).toLocaleString('zh-CN', { hour12: false });
+const fmtShortTime = (ts) => {
+  if (!ts) return '—';
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+};
+const fmtShortDate = (ts) => {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+const fmtCompactTok = (n) => {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return '0';
+  if (v >= 1e6) return (v / 1e6).toFixed(2).replace(/\.?0+$/, '') + 'M';
+  if (v >= 1e3) return (v / 1e3).toFixed(v >= 1e5 ? 0 : 1).replace(/\.0$/, '') + 'K';
+  return String(Math.round(v));
+};
+const fmtMs = (ms) => {
+  const v = Number(ms || 0);
+  if (!Number.isFinite(v) || v <= 0) return '0ms';
+  if (v >= 10000) return (v / 1000).toFixed(1) + 's';
+  if (v >= 1000) return (v / 1000).toFixed(2).replace(/0$/, '') + 's';
+  return Math.round(v) + 'ms';
+};
+const fmtStrategy = (st) => ({
+  'expiry-first': '到期优先',
+  'balance-first': '余额优先',
+  'round-robin': '均衡轮询',
+  'least-used': '最少使用',
+  'channel-then-expiry': '渠道→到期',
+  'expiring-then-channel': '限时优先',
+}[st] || st || '到期优先');
 
 function parseTrace(raw) {
   if (!raw) return [];
@@ -322,7 +366,45 @@ const recentPreview = computed(() => (data.value?.recentLogs || []).slice(0, 6))
 const podActiveCount = computed(() => (data.value?.channels || []).filter(c => c.channelId !== 'custom-api' && c.enabledAccountCount > 0).length);
 const capiTotalCount = computed(() => Number(((data.value?.channels || []).find(c => c.channelId === 'custom-api')?.accountCount) || 0));
 const apiKeyList = computed(() => data.value?.byApiKey || []);
-const logRows = computed(() => data.value?.recentLogs || []);
+const hasActiveLogFilters = computed(() => Boolean(
+  filters.value.channelId || filters.value.statusGroup || filters.value.stickyHit ||
+  filters.value.onlyErrors || filters.value.onlyFailover || filters.value.q.trim()
+));
+const logRows = computed(() => (liveLastUpdatedAt.value > 0 ? liveLogs.value : (data.value?.recentLogs || [])));
+const logTotalCount = computed(() => (liveLastUpdatedAt.value > 0 ? liveLogsTotal.value : (data.value?.recentLogsTotal ?? logRows.value.length)));
+const logTotalPages = computed(() => Math.max(1, Math.ceil(logTotalCount.value / Math.max(1, logLimit.value))));
+const logCurrentPage = computed(() => Math.floor(logOffset.value / Math.max(1, logLimit.value)) + 1);
+const liveStats = computed(() => {
+  const rows = logRows.value || [];
+  const count = rows.length;
+  if (!count) {
+    return { count: 0, okRate: 100, errCount: 0, avgLatencyMs: 0, avgTtftMs: 0, avgTps: 0, totalTokens: 0, cachedTokens: 0, cacheRate: 0, failoverCount: 0 };
+  }
+  let ok = 0, latSum = 0, ttftSum = 0, ttftCnt = 0, tpsSum = 0, tpsCnt = 0, inTok = 0, outTok = 0, cacheTok = 0, fo = 0;
+  for (const r of rows) {
+    if (r.status_code >= 200 && r.status_code < 300) ok++;
+    latSum += Number(r.latency_ms || 0);
+    if (r.ttft_ms != null && Number(r.ttft_ms) > 0) { ttftSum += Number(r.ttft_ms); ttftCnt++; }
+    const t = rowTps(r);
+    if (t && t > 0) { tpsSum += t; tpsCnt++; }
+    inTok += Number(r.input_tokens || 0);
+    outTok += Number(r.output_tokens || 0);
+    cacheTok += Number(r.cached_tokens || 0);
+    if ((r.attempts_count || 1) > 1) fo++;
+  }
+  return {
+    count,
+    okRate: Math.round((ok / count) * 1000) / 10,
+    errCount: count - ok,
+    avgLatencyMs: Math.round(latSum / count),
+    avgTtftMs: ttftCnt ? Math.round(ttftSum / ttftCnt) : 0,
+    avgTps: tpsCnt ? Math.round((tpsSum / tpsCnt) * 10) / 10 : 0,
+    totalTokens: inTok + outTok,
+    cachedTokens: cacheTok,
+    cacheRate: inTok > 0 ? Math.round(Math.min(1, cacheTok / inTok) * 1000) / 10 : 0,
+    failoverCount: fo,
+  };
+});
 const failoverInfo = computed(
   () => data.value?.failoverSummary || { totalFailovers: 0, recoveredFailovers: 0, failedRequests: 0, topErrors: [] }
 );
@@ -330,14 +412,17 @@ const globalRetryNum = computed(() => Number(inlineSettings.value.maxRetries ?? 
 
 const SUB_TABS = computed(() => [
   { id: 'summary', label: '总览与趋势', icon: 'chart', badge: null },
-  { id: 'credits', label: '积分消耗与配额', icon: 'gift', badge: ov.value.totalRemainCredits != null ? fmtNum(ov.value.totalRemainCredits) : null },
-  { id: 'ratio', label: '积分与Token比例', icon: 'cpu', badge: null },
+  { id: 'live', label: '实时流水', icon: 'log', badge: logTotalCount.value || null },
+  { id: 'credits', label: '积分与配额', icon: 'gift', badge: ov.value.totalRemainCredits != null ? fmtNum(ov.value.totalRemainCredits) : null },
+  { id: 'ratio', label: '积分/Token比例', icon: 'cpu', badge: null },
   { id: 'cache', label: '缓存与粘性', icon: 'key', badge: stickyList.value.length || null },
-  { id: 'reliability', label: '重试与冷却', icon: 'shield', badge: cooldownList.value.length || null },
-  { id: 'live', label: '实时与流水', icon: 'log', badge: data.value?.recentLogsTotal ?? null },
 ]);
 
 function switchTab(id) {
+  if (id === 'reliability') {
+    goHash('#settings/retry');
+    return;
+  }
   if (!VALID_TABS.includes(id)) return;
   activeTab.value = id;
   emit('tab-change', id);
@@ -690,6 +775,10 @@ async function loadOverview(silent = false) {
     if (seq !== _ovSeq) return;
     data.value = res;
     inFlightList.value = res.inFlightRequests || [];
+    if (liveLastUpdatedAt.value === 0) {
+      liveLogs.value = res.recentLogs || [];
+      liveLogsTotal.value = Number(res.recentLogsTotal ?? (res.recentLogs || []).length);
+    }
     if (res.globalSettings && (!silent || !settingsDirty.value)) {
       _syncingSettings = true;
       inlineSettings.value = { ...inlineSettings.value, ...res.globalSettings };
@@ -708,17 +797,93 @@ async function loadOverview(silent = false) {
   }
 }
 
+async function loadLiveLogs(silent = false) {
+  if (!silent) liveLogsLoading.value = true;
+  const seq = ++_liveSeq;
+  try {
+    const qs = new URLSearchParams();
+    qs.set('limit', String(logLimit.value || 50));
+    qs.set('offset', String(logOffset.value || 0));
+    if (filters.value.channelId) qs.set('channelId', filters.value.channelId);
+    if (filters.value.statusGroup) qs.set('statusGroup', filters.value.statusGroup);
+    if (filters.value.stickyHit === '1' || filters.value.stickyHit === '0') qs.set('stickyHit', filters.value.stickyHit);
+    if (filters.value.onlyErrors) qs.set('onlyErrors', '1');
+    if (filters.value.onlyFailover) qs.set('onlyFailover', '1');
+    if (filters.value.q.trim()) qs.set('q', filters.value.q.trim());
+    const res = await rt().apiFetch(`/api/logs?${qs.toString()}`);
+    if (seq !== _liveSeq) return;
+    liveLogs.value = Array.isArray(res?.items) ? res.items : [];
+    liveLogsTotal.value = Number(res?.total ?? liveLogs.value.length);
+    if (Array.isArray(res?.inFlightRequests)) inFlightList.value = res.inFlightRequests;
+    liveLastUpdatedAt.value = Date.now();
+  } catch (err) {
+    if (!silent) emit('notify', err?.message || '刷新实时流水失败', 'error');
+  } finally {
+    if (!silent && seq === _liveSeq) liveLogsLoading.value = false;
+  }
+}
+
 function resetLogQuery() {
   logOffset.value = 0;
-  loadOverview();
+  loadLiveLogs(false);
+}
+
+function onSearchInput(val) {
+  filters.value.q = val;
+  if (searchDebounce) clearTimeout(searchDebounce);
+  searchDebounce = setTimeout(() => {
+    logOffset.value = 0;
+    loadLiveLogs(false);
+  }, 280);
+}
+
+function clearAllFilters() {
+  filters.value = { channelId: '', statusGroup: '', stickyHit: '', onlyErrors: false, onlyFailover: false, q: '' };
+  logOffset.value = 0;
+  loadLiveLogs(false);
+}
+
+function setQuickFilter(mode) {
+  if (mode === 'all') {
+    filters.value.statusGroup = '';
+    filters.value.onlyErrors = false;
+    filters.value.onlyFailover = false;
+    filters.value.stickyHit = '';
+  } else if (mode === '2xx' || mode === '4xx' || mode === '5xx') {
+    filters.value.statusGroup = filters.value.statusGroup === mode ? '' : mode;
+    if (filters.value.statusGroup === '2xx') filters.value.onlyErrors = false;
+  } else if (mode === 'errors') {
+    filters.value.onlyErrors = !filters.value.onlyErrors;
+    if (filters.value.onlyErrors && filters.value.statusGroup === '2xx') filters.value.statusGroup = '';
+  } else if (mode === 'failover') {
+    filters.value.onlyFailover = !filters.value.onlyFailover;
+  } else if (mode === 'sticky') {
+    filters.value.stickyHit = filters.value.stickyHit === '1' ? '' : '1';
+  }
+  logOffset.value = 0;
+  loadLiveLogs(false);
+}
+
+function changeLogLimit(n) {
+  const v = Math.min(200, Math.max(10, Number(n) || 50));
+  logLimit.value = v;
+  logOffset.value = 0;
+  loadLiveLogs(false);
+}
+
+function goFirstLogPage() {
+  if (logOffset.value === 0) return;
+  logOffset.value = 0;
+  loadLiveLogs(false);
 }
 
 function pageLogs(delta) {
-  const nextOff = Math.max(0, logOffset.value + delta * LOG_LIMIT);
-  const total = Number(data.value?.recentLogsTotal || 0);
+  const lim = Math.max(1, logLimit.value || 50);
+  const nextOff = Math.max(0, logOffset.value + delta * lim);
+  const total = Number(logTotalCount.value || 0);
   if (delta > 0 && nextOff >= total) return;
   logOffset.value = nextOff;
-  loadOverview();
+  loadLiveLogs(false);
 }
 
 async function refreshInFlight() {
@@ -805,8 +970,15 @@ async function toggleChannelAutoCheckin(ch) {
   }
 }
 
+async function copyDetailText(text, label) {
+  if (!text) return;
+  const ok = await rt().copyToClipboard(String(text));
+  emit('notify', ok ? `已复制${label}` : '复制失败', ok ? 'success' : 'error');
+}
+
 async function openDetailRow(row) {
   if (!row) return;
+  detailTab.value = 'overview';
   const needFetch = Boolean(row.has_debug && !row.debug_req_json && !row.debug_res_json);
   detailRow.value = { ...row, _loadingDebug: needFetch };
   if (!needFetch) return;
@@ -977,15 +1149,38 @@ async function clearLogs() {
     const res = await rt().apiFetch(`/api/logs${qs}`, { method: 'DELETE' });
     emit('notify', `已清理请求流水 ${res.deletedRequests} 条`);
     logOffset.value = 0;
-    await loadOverview();
+    await Promise.all([loadLiveLogs(false), loadOverview(true)]);
   } catch (err) {
     emit('notify', err?.message || '清理失败', 'error');
   }
 }
 
-watch(activeTab, async () => {
+function syncLiveTimer() {
+  if (liveTimer) {
+    clearInterval(liveTimer);
+    liveTimer = null;
+  }
+  if (activeTab.value === 'live' && liveStreaming.value) {
+    liveTimer = setInterval(() => {
+      if (detailRow.value) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (logOffset.value > 0) return;
+      loadLiveLogs(true);
+    }, 3000);
+  }
+}
+
+watch(activeTab, async (tab) => {
+  syncLiveTimer();
+  if (tab === 'live') {
+    loadLiveLogs(false);
+  }
   await nextTick();
   renderCharts();
+});
+watch(liveStreaming, () => {
+  syncLiveTimer();
+  if (liveStreaming.value && activeTab.value === 'live') loadLiveLogs(true);
 });
 watch([selectedPeriod, analyticsChannelId], () => {
   loadOverview(true);
@@ -1027,9 +1222,14 @@ onMounted(() => {
   window.addEventListener('hashchange', onHashChange);
   window.addEventListener('popstate', onHashChange);
   secTimer = setInterval(() => {
-    nowTick.value = Date.now();
-  }, 5000);
-  loadOverview();
+    if (activeTab.value === 'live' || inFlightList.value.length > 0) nowTick.value = Date.now();
+  }, 1000);
+  loadOverview().then(() => {
+    if (activeTab.value === 'live') {
+      syncLiveTimer();
+      loadLiveLogs(true);
+    }
+  });
 });
 
 onUnmounted(() => {
@@ -1038,10 +1238,12 @@ onUnmounted(() => {
   window.removeEventListener('popstate', onHashChange);
   if (secTimer) clearInterval(secTimer);
   if (autoTimer) clearInterval(autoTimer);
+  if (liveTimer) clearInterval(liveTimer);
+  if (searchDebounce) clearTimeout(searchDebounce);
   disposeCharts();
 });
 
-const __returned__ = { CreditTokenRatioTab, selectedPeriod, analyticsChannelId, intradayMode, historyGranularity, rankingTab, channelTableScope, periodsInfo, pMeta, pToday, pYesterday, pWeek, pLast7d, pPrev7d, pMonth, pPrevMonth, pPrevMonthSame, scopedOv, fmtTok, deltaBadge, monthDailyAvgTokens, monthProjectedTokens, PERIOD_LABELS, activePeriodLabel, setGlobalPeriod, effectiveChannelScope, getChannelMetrics, sortedPeriodChannels, maxRankModelTok, maxRankKeyTok, maxRankChTok, srv, runningProactive, copiedHomeEp, fmtBytes, fmtDuration, fmtRelTime, usageTone, goHash, copyHomeV1, triggerProactiveRefresh, sortedChannels, recentPreview, podActiveCount, capiTotalCount, VALID_TABS, LOG_LIMIT, CphIcon, emit, parseHashTab, activeTab, data, loading, errorMsg, syncingQuotas, savingSettings, syncStickyToChannels, clearRetryOverridesOnSave, detailRow, openDetailRow, inFlightList, logOffset, nowTick, filters, inlineSettings, trendEl, dailyEl, cacheChartEl, creditChartEl, creditChartMode, creditChannelFilter, creditSort, filteredAccountList, automationChannels, autoRefreshSec, runningCheckins, togglingAutoCid, runAllCheckins, toggleChannelAutoCheckin, copyCurlReplay, get trendChart() { return trendChart }, set trendChart(v) { trendChart = v }, get dailyChart() { return dailyChart }, set dailyChart(v) { dailyChart = v }, get cacheChart() { return cacheChart }, set cacheChart(v) { cacheChart = v }, get secTimer() { return secTimer }, set secTimer(v) { secTimer = v }, rt, fmtNum, brand, expiryInfo, rowTps, fmtDebug, pct, fmtCredits, fmtTime, parseTrace, ov, channelsCount, stickyList, cooldownList, modelList, accountList, apiKeyList, logRows, failoverInfo, globalRetryNum, SUB_TABS, switchTab, disposeCharts, resizeCharts, CHART_TOOLTIP_STYLE, renderCharts, loadOverview, resetLogQuery, pageLogs, refreshInFlight, abortInFlight, syncAllQuotas, saveInlineSettings, cacheStats, evictSticky, clearAllSticky, clearResponseCache, clearCooldown, exportLogs, clearLogs, onHashChange, ref, computed, watch, onMounted, onUnmounted, nextTick }
+const __returned__ = { logLimit, liveLogs, liveLogsTotal, liveLogsLoading, liveStreaming, liveLastUpdatedAt, detailTab, hasActiveLogFilters, logTotalCount, logTotalPages, logCurrentPage, liveStats, fmtShortTime, fmtShortDate, fmtCompactTok, fmtMs, fmtStrategy, loadLiveLogs, onSearchInput, clearAllFilters, setQuickFilter, changeLogLimit, goFirstLogPage, copyDetailText, CreditTokenRatioTab, selectedPeriod, analyticsChannelId, intradayMode, historyGranularity, rankingTab, channelTableScope, periodsInfo, pMeta, pToday, pYesterday, pWeek, pLast7d, pPrev7d, pMonth, pPrevMonth, pPrevMonthSame, scopedOv, fmtTok, deltaBadge, monthDailyAvgTokens, monthProjectedTokens, PERIOD_LABELS, activePeriodLabel, setGlobalPeriod, effectiveChannelScope, getChannelMetrics, sortedPeriodChannels, maxRankModelTok, maxRankKeyTok, maxRankChTok, srv, runningProactive, copiedHomeEp, fmtBytes, fmtDuration, fmtRelTime, usageTone, goHash, copyHomeV1, triggerProactiveRefresh, sortedChannels, recentPreview, podActiveCount, capiTotalCount, VALID_TABS, LOG_LIMIT, CphIcon, emit, parseHashTab, activeTab, data, loading, errorMsg, syncingQuotas, savingSettings, syncStickyToChannels, clearRetryOverridesOnSave, detailRow, openDetailRow, inFlightList, logOffset, nowTick, filters, inlineSettings, trendEl, dailyEl, cacheChartEl, creditChartEl, creditChartMode, creditChannelFilter, creditSort, filteredAccountList, automationChannels, autoRefreshSec, runningCheckins, togglingAutoCid, runAllCheckins, toggleChannelAutoCheckin, copyCurlReplay, get trendChart() { return trendChart }, set trendChart(v) { trendChart = v }, get dailyChart() { return dailyChart }, set dailyChart(v) { dailyChart = v }, get cacheChart() { return cacheChart }, set cacheChart(v) { cacheChart = v }, get secTimer() { return secTimer }, set secTimer(v) { secTimer = v }, rt, fmtNum, brand, expiryInfo, rowTps, fmtDebug, pct, fmtCredits, fmtTime, parseTrace, ov, channelsCount, stickyList, cooldownList, modelList, accountList, apiKeyList, logRows, failoverInfo, globalRetryNum, SUB_TABS, switchTab, disposeCharts, resizeCharts, CHART_TOOLTIP_STYLE, renderCharts, loadOverview, resetLogQuery, pageLogs, refreshInFlight, abortInFlight, syncAllQuotas, saveInlineSettings, cacheStats, evictSticky, clearAllSticky, clearResponseCache, clearCooldown, exportLogs, clearLogs, onHashChange, ref, computed, watch, onMounted, onUnmounted, nextTick }
 Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true })
 return __returned__
 }
@@ -1872,66 +2074,53 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
           _createCommentVNode(" ════════════════════ TAB 1: SUMMARY ════════════════════ "),
           ($setup.activeTab === 'summary')
             ? (_openBlock(), _createElementBlock("div", _hoisted_22, [
-                /* ZONE 1: Slim Health & Action Banner */
-                _createElementVNode("section", { class: "cph-health-strip" }, [
-                  _createElementVNode("div", { class: "cph-health-left" }, [
+                /* ZONE 1: Unified Slim Telemetry + Period Toolbar */
+                _createElementVNode("section", { class: "cph-unified-bar" }, [
+                  _createElementVNode("div", { class: "cph-unified-left" }, [
                     _createElementVNode("span", { class: "pill green tabular" }, "● 网关在线" + ($setup.srv ? " · " + _toDisplayString($setup.fmtDuration($setup.srv.processUptimeSec)) : ""), 1),
                     ($setup.srv)
-                      ? _createElementVNode("span", { class: "mono" }, _toDisplayString($setup.srv.hostname) + " · Node " + _toDisplayString($setup.srv.nodeVersion) + " · 库 " + _toDisplayString($setup.fmtBytes($setup.srv.dbSizeBytes)), 1)
+                      ? _createElementVNode("span", { class: "mono cph-hide-sm", style: { "font-size": "11.5px", color: "var(--muted)" } }, _toDisplayString($setup.srv.hostname) + " · 库 " + _toDisplayString($setup.fmtBytes($setup.srv.dbSizeBytes)), 1)
+                      : _createCommentVNode("v-if", true),
+                    ($setup.inFlightList.length > 0)
+                      ? _createElementVNode("button", { key: "hl-if", type: "button", class: "pill blue", style: { cursor: "pointer" }, onClick: () => $setup.switchTab("live") }, [
+                          _createElementVNode("span", { class: "cph-live-dot" }),
+                          _createTextVNode("在途 " + _toDisplayString($setup.inFlightList.length), 1)
+                        ])
                       : _createCommentVNode("v-if", true),
                     ($setup.srv && !$setup.srv.passwordEnabled)
-                      ? _createElementVNode("button", { key: "hl-pwd", type: "button", class: "pill amber", style: { cursor: "pointer" }, onClick: () => $setup.goHash("#settings/system") }, "⚠ 控制台未设密 · 点此加固")
+                      ? _createElementVNode("button", { key: "hl-pwd", type: "button", class: "pill amber", style: { cursor: "pointer" }, onClick: () => $setup.goHash("#settings/system") }, "⚠ 未设密 · 加固")
                       : _createCommentVNode("v-if", true),
                     ($setup.cooldownList.length > 0)
-                      ? _createElementVNode("button", { key: "hl-cd", type: "button", class: "pill red", style: { cursor: "pointer" }, onClick: () => $setup.switchTab("reliability") }, "❄ " + _toDisplayString($setup.cooldownList.length) + " 冷却中", 1)
+                      ? _createElementVNode("button", { key: "hl-cd", type: "button", class: "pill red", style: { cursor: "pointer" }, onClick: () => $setup.goHash("#settings/retry") }, "❄ " + _toDisplayString($setup.cooldownList.length) + " 冷却中", 1)
                       : _createCommentVNode("v-if", true),
                     ($setup.srv && $setup.srv.proxyFailed > 0)
                       ? _createElementVNode("button", { key: "hl-px", type: "button", class: "pill red", style: { cursor: "pointer" }, onClick: () => $setup.goHash("#proxies") }, "✗ " + _toDisplayString($setup.srv.proxyFailed) + " 代理异常", 1)
-                      : _createCommentVNode("v-if", true)
-                  ]),
-                  _createElementVNode("div", { class: "cph-health-right" }, [
-                    _createElementVNode("button", {
-                      type: "button",
-                      class: "btn sm",
-                      style: { height: "28px" },
-                      title: "测算各个客户端的积分与 Token 换算比例",
-                      onClick: () => $setup.switchTab("ratio")
-                    }, "积分/Token 比例测算 →"),
-                    _createElementVNode("button", {
-                      type: "button",
-                      class: "btn sm",
-                      style: { height: "28px" },
-                      disabled: $setup.runningProactive,
-                      title: "立即扫描所有可刷新凭据并触发后台保活续签",
-                      onClick: $setup.triggerProactiveRefresh
-                    }, _toDisplayString($setup.runningProactive ? "续签扫描中..." : "立即主动续签"), 9, ["disabled"]),
+                      : _createCommentVNode("v-if", true),
                     _createElementVNode("button", {
                       type: "button",
                       class: _normalizeClass(["pill mono", $setup.copiedHomeEp ? "green" : "blue"]),
                       style: { cursor: "pointer" },
                       title: "点击复制统一 API Base URL",
                       onClick: $setup.copyHomeV1
-                    }, _toDisplayString($setup.copiedHomeEp ? "✓ 已复制 /v1" : "复制 /v1 入口"), 3)
-                  ])
-                ]),
-
-                /* ZONE 2: Multi-Period Consumption Matrix (Day / Week / Month / All) */
-                _createElementVNode("section", { class: "cph-period-bar" }, [
-                  _createElementVNode("div", { class: "cph-period-left" }, [
-                    _createElementVNode("strong", { style: { "font-size": "12.5px", color: "var(--ink)" } }, "日 / 周 / 月消耗总览"),
-                    _createElementVNode("span", { class: "pill blue tabular" }, "榜单与分布：" + _toDisplayString($setup.activePeriodLabel) + " · 耗时均 " + _toDisplayString($setup.scopedOv.avgLatencyMs || 0) + "ms", 1),
-                    ($setup.pMeta.todayKey)
-                      ? _createElementVNode("span", { class: "text-muted mono", style: { "font-size": "11px" } }, "北京时间 " + _toDisplayString($setup.pMeta.todayKey), 1)
-                      : _createCommentVNode("v-if", true)
+                    }, _toDisplayString($setup.copiedHomeEp ? "✓ 已复制 /v1" : "复制 /v1"), 3),
+                    _createElementVNode("button", {
+                      type: "button",
+                      class: "btn sm ghost",
+                      style: { height: "26px", padding: "0 8px", "font-size": "11.5px" },
+                      disabled: $setup.runningProactive,
+                      title: "立即扫描所有可刷新凭据并触发后台保活续签",
+                      onClick: $setup.triggerProactiveRefresh
+                    }, _toDisplayString($setup.runningProactive ? "续签中..." : "主动续签"), 9, ["disabled"])
                   ]),
-                  _createElementVNode("div", { class: "cph-period-right" }, [
+                  _createElementVNode("div", { class: "cph-unified-right" }, [
+                    _createElementVNode("span", { class: "pill blue tabular cph-hide-sm", style: { "font-size": "11px" } }, "均耗 " + _toDisplayString($setup.fmtMs($setup.scopedOv.avgLatencyMs || 0)), 1),
                     _createElementVNode("select", {
                       class: "select cph-select-inline",
                       style: { height: "28px", "font-size": "12px", padding: "2px 8px" },
                       value: $setup.analyticsChannelId,
                       onChange: ($event) => { $setup.analyticsChannelId = $event.target.value; }
                     }, [
-                      _createElementVNode("option", { value: "" }, "全部通道合并"),
+                      _createElementVNode("option", { value: "" }, "全部通道"),
                       (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.data.channels || [], (ch) => {
                         return (_openBlock(), _createElementBlock("option", { key: "ac-" + ch.channelId, value: ch.channelId }, _toDisplayString(ch.name), 1));
                       }), 128))
@@ -1941,7 +2130,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                         { id: "today", label: "今日" },
                         { id: "week", label: "本周" },
                         { id: "month", label: "本月" },
-                        { id: "all", label: "全部累计" }
+                        { id: "all", label: "全部" }
                       ], (per) => {
                         return (_openBlock(), _createElementBlock("button", {
                           key: per.id,
@@ -2076,131 +2265,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                           _createElementVNode("div", _hoisted_46, null, 512)
                         ])
                       ])
-                    ])
-                  ]),
-
-                  /* RIGHT OPS RAIL: Server Telemetry + Quick Ops + Recent Feed */
-                  _createElementVNode("div", { class: "cph-home-aside" }, [
-                    ($setup.srv)
-                      ? (_openBlock(), _createElementBlock("section", { key: "srv-card", class: "panel", style: { "margin-bottom": "0" } }, [
-                          _createElementVNode("div", { class: "panel-header", style: { padding: "11px 14px" } }, [
-                            _createElementVNode("div", { class: "panel-title" }, "主机与进程状态"),
-                            _createElementVNode("span", { class: _normalizeClass(["pill", $setup.srv.proactiveRefreshActive ? "green" : ""]) }, "自动续签 " + _toDisplayString($setup.srv.proactiveRefreshActive ? "已开" : "关") + " · 任务 " + _toDisplayString($setup.srv.cronJobsCount), 1)
-                          ]),
-                          _createElementVNode("div", { class: "panel-body", style: { padding: "12px 14px" } }, [
-                            _createElementVNode("div", { class: "cph-meter-list" }, [
-                              _createElementVNode("div", { class: "cph-meter-row" }, [
-                                _createElementVNode("div", { class: "cph-meter-top" }, [
-                                  _createElementVNode("span", { class: "cph-meter-k" }, "CPU (" + _toDisplayString($setup.srv.cpuCores) + " 核)", 1),
-                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.cpuPercent) + "%", 1)
-                                ]),
-                                _createElementVNode("div", { class: "cph-srv-bar" }, [
-                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.cpuPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.cpuPercent || 0) + "%" }) }, null, 6)
-                                ]),
-                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "Load " + _toDisplayString(($setup.srv.loadAvg || []).join(" / ")), 1)
-                              ]),
-                              _createElementVNode("div", { class: "cph-meter-row" }, [
-                                _createElementVNode("div", { class: "cph-meter-top" }, [
-                                  _createElementVNode("span", { class: "cph-meter-k" }, "服务器内存"),
-                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.memPercent) + "% · " + _toDisplayString($setup.fmtBytes($setup.srv.memUsedBytes)) + " / " + _toDisplayString($setup.fmtBytes($setup.srv.memTotalBytes)), 1)
-                                ]),
-                                _createElementVNode("div", { class: "cph-srv-bar" }, [
-                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.memPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.memPercent || 0) + "%" }) }, null, 6)
-                                ]),
-                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "可用 " + _toDisplayString($setup.fmtBytes($setup.srv.memFreeBytes)) + " · 进程 RSS " + _toDisplayString($setup.fmtBytes($setup.srv.processRssBytes)), 1)
-                              ]),
-                              _createElementVNode("div", { class: "cph-meter-row" }, [
-                                _createElementVNode("div", { class: "cph-meter-top" }, [
-                                  _createElementVNode("span", { class: "cph-meter-k" }, "磁盘与数据库"),
-                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.diskPercent != null ? $setup.srv.diskPercent + "%" : "—") + " · " + _toDisplayString($setup.srv.diskTotalBytes ? $setup.fmtBytes($setup.srv.diskUsedBytes) + " / " + $setup.fmtBytes($setup.srv.diskTotalBytes) : $setup.fmtBytes($setup.srv.dbSizeBytes)), 1)
-                                ]),
-                                _createElementVNode("div", { class: "cph-srv-bar" }, [
-                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.diskPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.diskPercent || 0) + "%" }) }, null, 6)
-                                ]),
-                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "余 " + _toDisplayString($setup.srv.diskTotalBytes ? $setup.fmtBytes($setup.srv.diskFreeBytes) : "—") + " · SQLite " + _toDisplayString($setup.fmtBytes($setup.srv.dbSizeBytes)) + " · 堆 " + _toDisplayString($setup.fmtBytes($setup.srv.heapUsedBytes)), 1)
-                              ])
-                            ]),
-                            _createElementVNode("div", { class: "cph-srv-meta mono" }, [
-                              _createElementVNode("span", null, _toDisplayString($setup.srv.platform) + "/" + _toDisplayString($setup.srv.arch) + " · PID " + _toDisplayString($setup.srv.pid), 1),
-                              _createElementVNode("span", null, "OS 已跑 " + _toDisplayString($setup.fmtDuration($setup.srv.osUptimeSec)), 1)
-                            ])
-                          ])
-                        ]))
-                      : _createCommentVNode("v-if", true),
-
-                    _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
-                      _createElementVNode("div", { class: "panel-header", style: { padding: "11px 14px" } }, [
-                        _createElementVNode("div", { class: "panel-title" }, "网关资源与快捷入口"),
-                        _createElementVNode("span", { class: "text-muted", style: { "font-size": "11px" } }, "一键直达")
-                      ]),
-                      _createElementVNode("div", { class: "panel-body", style: { padding: "10px 12px" } }, [
-                        _createElementVNode("div", { class: "cph-ops-grid" }, [
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#pods") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (" + _toDisplayString(($setup.data && Array.isArray($setup.data.channels) ? $setup.data.channels.filter(c => c.channelId !== "custom-api").length : 14)) + ")", 1),
-                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.enabledAccounts + "/" + $setup.srv.totalAccounts + " 活跃号" : "进入分舱"), 1)
-                          ]),
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#custom-api") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "自定义 API"),
-                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.capiTotalCount) + " 个三协议池", 1)
-                          ]),
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#router") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "全局路由 /v1"),
-                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.routesEnabled + "/" + $setup.srv.routesTotal + " 条启用" : "管理路由"), 1)
-                          ]),
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#proxies") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "全局代理池"),
-                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.proxyHealthy + "/" + $setup.srv.proxyTotal + " 连通" : "管理代理"), 1)
-                          ]),
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#settings/keys") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "API 鉴权与密钥"),
-                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv && ($setup.srv.effectiveRequireApiKey ?? $setup.srv.requireApiKey) ? "已强制 · " : "开放 · ") + _toDisplayString($setup.srv ? $setup.srv.keysEnabled : 1) + " 密钥", 1)
-                          ]),
-                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#router/playground") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "全站实测台"),
-                            _createElementVNode("span", { class: "cph-op-v text-accent" }, "在线调试 /v1 →")
-                          ])
-                        ])
-                      ])
                     ]),
-
-                    _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
-                      _createElementVNode("div", { class: "panel-header", style: { padding: "11px 14px" } }, [
-                        _createElementVNode("div", { class: "panel-title" }, "最近调用动态"),
-                        _createElementVNode("button", { type: "button", class: "cph-link-btn", style: { "font-size": "12px", color: "var(--accent)" }, onClick: () => $setup.switchTab("live") }, "全部流水 →")
-                      ]),
-                      _createElementVNode("div", { class: "panel-body", style: { padding: "10px 12px" } }, [
-                        ($setup.recentPreview.length > 0)
-                          ? (_openBlock(), _createElementBlock("div", { key: "feed-list", class: "cph-feed-list" }, [
-                              (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.recentPreview, (item) => {
-                                return (_openBlock(), _createElementBlock("button", {
-                                  key: item.id,
-                                  type: "button",
-                                  class: "cph-feed-item",
-                                  onClick: () => $setup.openDetailRow(item)
-                                }, [
-                                  _createElementVNode("div", { class: "cph-feed-left" }, [
-                                    _createElementVNode("span", { class: _normalizeClass(["pill mono", item.status_code >= 200 && item.status_code < 300 ? "green" : "red"]), style: { padding: "1px 6px", "font-size": "10.5px" } }, _toDisplayString(item.status_code), 3),
-                                    _createElementVNode("span", { class: "cph-feed-model mono" }, _toDisplayString(item.model), 1)
-                                  ]),
-                                  _createElementVNode("div", { class: "cph-feed-right" }, [
-                                    _createElementVNode("span", null, _toDisplayString($setup.brand(item.channel_id).icon), 1),
-                                    _createElementVNode("span", { class: "mono" }, _toDisplayString(item.latency_ms || 0) + "ms", 1),
-                                    _createElementVNode("span", null, _toDisplayString($setup.fmtRelTime(item.created_at)), 1)
-                                  ])
-                                ]));
-                              }), 128))
-                            ]))
-                          : (_openBlock(), _createElementBlock("div", { key: "feed-empty", class: "empty-state", style: { padding: "18px 10px" } }, [
-                              _createElementVNode("div", { class: "empty-title", style: { "font-size": "13px" } }, "暂无实时调用流水"),
-                              _createElementVNode("div", { class: "empty-desc", style: { "font-size": "12px" } }, "在反代专区添加账号或自定义 API 后，可在全局实测台发起验证"),
-                              _createElementVNode("button", { type: "button", class: "btn primary sm", style: { "margin-top": "4px" }, onClick: () => $setup.goHash("#router/playground") }, "前往在线实测")
-                            ]))
-                      ])
-                    ])
-                  ])
-                ]),
-                /* ZONE 4: Full-Width Consumption Rankings & Channels Breakdown */
-                _createElementVNode("div", { class: "cph-home-wide-stack" }, [
                     /* Period Scoped Top Breakdowns (Models / Keys / Channels) */
                     _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
                       _createElementVNode("div", { class: "panel-header", style: { "flex-wrap": "wrap", gap: "8px" } }, [
@@ -2343,8 +2408,140 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                 ])
                               ]))
                       ])
+                    ])
+                  ]),
+
+                  /* RIGHT OPS RAIL: Live Feed + Server Telemetry + Quick Ops */
+                  _createElementVNode("div", { class: "cph-home-aside" }, [
+                    _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
+                      _createElementVNode("div", { class: "panel-header", style: { padding: "10px 14px" } }, [
+                        _createElementVNode("div", { class: "row", style: { gap: "6px" } }, [
+                          _createElementVNode("div", { class: "panel-title" }, "最近调用动态"),
+                          ($setup.inFlightList.length > 0)
+                            ? _createElementVNode("span", { class: "pill blue", style: { "font-size": "10px", padding: "1px 6px" } }, [
+                                _createElementVNode("span", { class: "cph-live-dot" }),
+                                _createTextVNode("在途 " + _toDisplayString($setup.inFlightList.length), 1)
+                              ])
+                            : _createCommentVNode("v-if", true)
+                        ]),
+                        _createElementVNode("button", { type: "button", class: "cph-link-btn", style: { "font-size": "12px", color: "var(--accent)" }, onClick: () => $setup.switchTab("live") }, "实时流水 →")
+                      ]),
+                      _createElementVNode("div", { class: "panel-body", style: { padding: "9px 11px" } }, [
+                        ($setup.recentPreview.length > 0)
+                          ? (_openBlock(), _createElementBlock("div", { key: "feed-list", class: "cph-feed-list" }, [
+                              (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.recentPreview, (item) => {
+                                return (_openBlock(), _createElementBlock("button", {
+                                  key: item.id,
+                                  type: "button",
+                                  class: _normalizeClass(["cph-feed-item", item.status_code >= 400 ? "is-err" : ""]),
+                                  onClick: () => $setup.openDetailRow(item)
+                                }, [
+                                  _createElementVNode("div", { class: "cph-feed-left" }, [
+                                    _createElementVNode("span", { class: _normalizeClass(["pill mono", item.status_code >= 200 && item.status_code < 300 ? "green" : item.status_code === 429 ? "amber" : "red"]), style: { padding: "1px 6px", "font-size": "10.5px" } }, _toDisplayString(item.status_code), 3),
+                                    _createElementVNode("span", { class: "pill", style: _normalizeStyle({ padding: "0 5px", "font-size": "10px", background: $setup.brand(item.channel_id).bg, color: $setup.brand(item.channel_id).color, borderColor: $setup.brand(item.channel_id).border }) }, _toDisplayString($setup.brand(item.channel_id).icon), 5),
+                                    _createElementVNode("span", { class: "cph-feed-model mono" }, _toDisplayString(item.model), 1)
+                                  ]),
+                                  _createElementVNode("div", { class: "cph-feed-right" }, [
+                                    _createElementVNode("span", { class: "mono cph-hide-sm", style: { "font-size": "10.5px" } }, $setup.fmtCompactTok((item.input_tokens || 0) + (item.output_tokens || 0)) + "t", 1),
+                                    _createElementVNode("span", { class: "mono" }, _toDisplayString($setup.fmtMs(item.latency_ms || 0)), 1),
+                                    _createElementVNode("span", null, _toDisplayString($setup.fmtRelTime(item.created_at)), 1)
+                                  ])
+                                ], 2));
+                              }), 128))
+                            ]))
+                          : (_openBlock(), _createElementBlock("div", { key: "feed-empty", class: "empty-state", style: { padding: "16px 10px" } }, [
+                              _createElementVNode("div", { class: "empty-title", style: { "font-size": "13px" } }, "暂无实时调用流水"),
+                              _createElementVNode("div", { class: "empty-desc", style: { "font-size": "12px" } }, "发起请求或在实测台验证后将实时展示"),
+                              _createElementVNode("button", { type: "button", class: "btn primary sm", style: { "margin-top": "4px" }, onClick: () => $setup.goHash("#router/playground") }, "前往在线实测")
+                            ]))
+                      ])
                     ]),
 
+                    ($setup.srv)
+                      ? (_openBlock(), _createElementBlock("section", { key: "srv-card", class: "panel", style: { "margin-bottom": "0" } }, [
+                          _createElementVNode("div", { class: "panel-header", style: { padding: "10px 14px" } }, [
+                            _createElementVNode("div", { class: "panel-title" }, "主机与进程状态"),
+                            _createElementVNode("span", { class: _normalizeClass(["pill", $setup.srv.proactiveRefreshActive ? "green" : ""]) }, "续签 " + _toDisplayString($setup.srv.proactiveRefreshActive ? "已开" : "关") + " · " + _toDisplayString($setup.srv.cronJobsCount) + " 任务", 1)
+                          ]),
+                          _createElementVNode("div", { class: "panel-body", style: { padding: "11px 14px" } }, [
+                            _createElementVNode("div", { class: "cph-meter-list" }, [
+                              _createElementVNode("div", { class: "cph-meter-row" }, [
+                                _createElementVNode("div", { class: "cph-meter-top" }, [
+                                  _createElementVNode("span", { class: "cph-meter-k" }, "CPU (" + _toDisplayString($setup.srv.cpuCores) + " 核)", 1),
+                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.cpuPercent) + "%", 1)
+                                ]),
+                                _createElementVNode("div", { class: "cph-srv-bar" }, [
+                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.cpuPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.cpuPercent || 0) + "%" }) }, null, 6)
+                                ]),
+                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "Load " + _toDisplayString(($setup.srv.loadAvg || []).join(" / ")), 1)
+                              ]),
+                              _createElementVNode("div", { class: "cph-meter-row" }, [
+                                _createElementVNode("div", { class: "cph-meter-top" }, [
+                                  _createElementVNode("span", { class: "cph-meter-k" }, "服务器内存"),
+                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.memPercent) + "% · " + _toDisplayString($setup.fmtBytes($setup.srv.memUsedBytes)) + " / " + _toDisplayString($setup.fmtBytes($setup.srv.memTotalBytes)), 1)
+                                ]),
+                                _createElementVNode("div", { class: "cph-srv-bar" }, [
+                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.memPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.memPercent || 0) + "%" }) }, null, 6)
+                                ]),
+                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "可用 " + _toDisplayString($setup.fmtBytes($setup.srv.memFreeBytes)) + " · RSS " + _toDisplayString($setup.fmtBytes($setup.srv.processRssBytes)), 1)
+                              ]),
+                              _createElementVNode("div", { class: "cph-meter-row" }, [
+                                _createElementVNode("div", { class: "cph-meter-top" }, [
+                                  _createElementVNode("span", { class: "cph-meter-k" }, "磁盘与数据库"),
+                                  _createElementVNode("span", { class: "cph-meter-v" }, _toDisplayString($setup.srv.diskPercent != null ? $setup.srv.diskPercent + "%" : "—") + " · " + _toDisplayString($setup.srv.diskTotalBytes ? $setup.fmtBytes($setup.srv.diskUsedBytes) + " / " + $setup.fmtBytes($setup.srv.diskTotalBytes) : $setup.fmtBytes($setup.srv.dbSizeBytes)), 1)
+                                ]),
+                                _createElementVNode("div", { class: "cph-srv-bar" }, [
+                                  _createElementVNode("div", { class: _normalizeClass(["cph-srv-fill", $setup.usageTone($setup.srv.diskPercent)]), style: _normalizeStyle({ width: Math.min(100, $setup.srv.diskPercent || 0) + "%" }) }, null, 6)
+                                ]),
+                                _createElementVNode("div", { class: "cph-meter-sub mono tabular" }, "余 " + _toDisplayString($setup.srv.diskTotalBytes ? $setup.fmtBytes($setup.srv.diskFreeBytes) : "—") + " · SQLite " + _toDisplayString($setup.fmtBytes($setup.srv.dbSizeBytes)), 1)
+                              ])
+                            ]),
+                            _createElementVNode("div", { class: "cph-srv-meta mono" }, [
+                              _createElementVNode("span", null, _toDisplayString($setup.srv.platform) + "/" + _toDisplayString($setup.srv.arch) + " · PID " + _toDisplayString($setup.srv.pid), 1),
+                              _createElementVNode("span", null, "OS " + _toDisplayString($setup.fmtDuration($setup.srv.osUptimeSec)), 1)
+                            ])
+                          ])
+                        ]))
+                      : _createCommentVNode("v-if", true),
+
+                    _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
+                      _createElementVNode("div", { class: "panel-header", style: { padding: "10px 14px" } }, [
+                        _createElementVNode("div", { class: "panel-title" }, "快捷直达"),
+                        _createElementVNode("span", { class: "text-muted", style: { "font-size": "11px" } }, "核心入口")
+                      ]),
+                      _createElementVNode("div", { class: "panel-body", style: { padding: "9px 11px" } }, [
+                        _createElementVNode("div", { class: "cph-ops-grid" }, [
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#pods") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (" + _toDisplayString(($setup.data && Array.isArray($setup.data.channels) ? $setup.data.channels.filter(c => c.channelId !== "custom-api").length : 15)) + ")", 1),
+                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.enabledAccounts + "/" + $setup.srv.totalAccounts + " 活跃号" : "进入分舱"), 1)
+                          ]),
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#router") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "全局路由 /v1"),
+                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.routesEnabled + "/" + $setup.srv.routesTotal + " 条启用" : "管理路由"), 1)
+                          ]),
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#proxies") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "全局代理池"),
+                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.proxyHealthy + "/" + $setup.srv.proxyTotal + " 连通" : "管理代理"), 1)
+                          ]),
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#settings/retry") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "重试与冷却"),
+                            _createElementVNode("span", { class: _normalizeClass(["cph-op-v", $setup.cooldownList.length > 0 ? "text-danger" : ""]) }, _toDisplayString($setup.cooldownList.length > 0 ? "❄ " + $setup.cooldownList.length + " 冷却中" : "重试 " + $setup.globalRetryNum + " 次 · 正常"), 3)
+                          ]),
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#settings/keys") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "密钥与鉴权"),
+                            _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv && ($setup.srv.effectiveRequireApiKey ?? $setup.srv.requireApiKey) ? "已强制 · " : "开放 · ") + _toDisplayString($setup.srv ? $setup.srv.keysEnabled : 1) + " 密钥", 1)
+                          ]),
+                          _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#router/playground") }, [
+                            _createElementVNode("span", { class: "cph-op-k" }, "全站实测台"),
+                            _createElementVNode("span", { class: "cph-op-v text-accent" }, "在线调试 /v1 →")
+                          ])
+                        ])
+                      ])
+                    ])
+                  ])
+                ]),
+                /* ZONE 4: Full-Width Consumption Rankings & Channels Breakdown */
+                _createElementVNode("div", { class: "cph-home-wide-stack" }, [
                     ($setup.automationChannels.length > 0)
                       ? (_openBlock(), _createElementBlock("section", { key: "auto-health-sec", class: "panel", style: { "margin-bottom": "0" } }, [
                           _createElementVNode("div", { class: "panel-header" }, [
@@ -2465,9 +2662,9 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                     : _createCommentVNode("v-if", true)
                                 ]),
                                 _createElementVNode("td", _hoisted_55, [
-                                  _createElementVNode("span", _hoisted_56, _toDisplayString(ch.loadBalanceStrategy || 'expiry-first'), 1),
+                                  _createElementVNode("span", _hoisted_56, _toDisplayString($setup.fmtStrategy(ch.loadBalanceStrategy)), 1),
                                   _createElementVNode("span", _hoisted_57, _toDisplayString(Number(ch.sessionAffinityTtlSec || 0) === 0 ? '无粘性' : ch.sessionAffinityTtlSec + 's'), 1),
-                                  _createElementVNode("span", _hoisted_58, _toDisplayString(ch.maxRetries != null ? ch.maxRetries + '次' : '全局(' + $setup.globalRetryNum + ')'), 1)
+                                  _createElementVNode("button", { type: "button", class: "pill", style: { cursor: "pointer", "font-size": "10.5px" }, title: "前往「系统设置 → 重试与冷却」管理", onClick: () => $setup.goHash("#settings/retry") }, _toDisplayString(ch.maxRetries != null ? "重试" + ch.maxRetries + "次" : "全局(" + $setup.globalRetryNum + ")"), 1)
                                 ]),
                                 _createElementVNode("td", _hoisted_59, [
                                   (ch.remainCredits != null)
@@ -2850,155 +3047,15 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                           _createElementVNode("div", _hoisted_141, null, 512 /* NEED_PATCH */)
                         ])
                       ]),
-                      _createElementVNode("section", _hoisted_142, [
-                        _createElementVNode("div", _hoisted_143, [
-                          _cache[65] || (_cache[65] = _createElementVNode("div", null, [
-                            _createElementVNode("div", { class: "panel-title" }, "会话粘性引擎设置 (Session Sticky & Prompt Cache)"),
-                            _createElementVNode("div", { class: "panel-subtitle" }, "保护多轮工具调用不断触 Prompt Cache；保存后全局路由与各分舱即时生效")
-                          ], -1 /* CACHED */)),
-                          _createElementVNode("button", {
-                            type: "button",
-                            class: "btn primary sm",
-                            disabled: $setup.savingSettings,
-                            onClick: _cache[0] || (_cache[0] = $event => ($setup.saveInlineSettings(false)))
-                          }, _toDisplayString($setup.savingSettings ? '保存中...' : '保存粘性配置'), 9 /* TEXT, PROPS */, _hoisted_144)
+                      _createElementVNode("section", { class: "cph-policy-strip" }, [
+                        _createElementVNode("div", { class: "cph-policy-left" }, [
+                          _createElementVNode("span", { class: _normalizeClass(["pill", $setup.inlineSettings.stickyEnabled ? "green" : ""]) }, "会话粘性：" + _toDisplayString($setup.inlineSettings.stickyEnabled ? "已开启 (" + ($setup.inlineSettings.defaultStickyTtlSec || 1800) + "s)" : "已关闭"), 3),
+                          _createElementVNode("span", { class: _normalizeClass(["pill", $setup.inlineSettings.responseCacheEnabled ? "green" : ""]) }, "精确响应缓存：" + _toDisplayString($setup.inlineSettings.responseCacheEnabled ? $setup.cacheStats.size + " 条 · 命中 " + $setup.cacheStats.hits + " 次 (" + $setup.pct($setup.cacheStats.hitRate) + "%)" : "未开启"), 3),
+                          _createElementVNode("span", { class: "pill blue" }, "SSE 心跳：" + _toDisplayString($setup.inlineSettings.streamKeepaliveSec ? $setup.inlineSettings.streamKeepaliveSec + "s" : "关"), 1)
                         ]),
-                        _createElementVNode("div", _hoisted_145, [
-                          _createElementVNode("div", _hoisted_146, [
-                            _cache[66] || (_cache[66] = _createElementVNode("div", null, [
-                              _createElementVNode("strong", { style: {"color":"var(--ink)"} }, "启用全局会话粘性路由 (stickyEnabled)"),
-                              _createElementVNode("div", { style: {"font-size":"12px","color":"var(--muted)"} }, "关闭后全局与分舱均逐次按策略选号（适合压测或完全均摊）")
-                            ], -1 /* CACHED */)),
-                            _createElementVNode("label", _hoisted_147, [
-                              _withDirectives(_createElementVNode("input", {
-                                "onUpdate:modelValue": _cache[1] || (_cache[1] = $event => (($setup.inlineSettings.stickyEnabled) = $event)),
-                                type: "checkbox"
-                              }, null, 512 /* NEED_PATCH */), [
-                                [_vModelCheckbox, $setup.inlineSettings.stickyEnabled]
-                              ]),
-                              _createElementVNode("span", null, _toDisplayString($setup.inlineSettings.stickyEnabled ? '已启用' : '已关闭'), 1 /* TEXT */)
-                            ])
-                          ]),
-                          _createElementVNode("div", _hoisted_148, [
-                            _createElementVNode("div", _hoisted_149, [
-                              _cache[68] || (_cache[68] = _createElementVNode("label", null, "会话识别模式", -1 /* CACHED */)),
-                              _withDirectives(_createElementVNode("select", {
-                                "onUpdate:modelValue": _cache[2] || (_cache[2] = $event => (($setup.inlineSettings.stickyMode) = $event)),
-                                class: "select"
-                              }, [...(_cache[67] || (_cache[67] = [
-                                _createElementVNode("option", { value: "header-or-hash" }, "显式头 + 对话首轮指纹自动哈希 (推荐)", -1 /* CACHED */),
-                                _createElementVNode("option", { value: "header-only" }, "仅显式 Session 头 (x-session-id 等)", -1 /* CACHED */)
-                              ]))], 512 /* NEED_PATCH */), [
-                                [_vModelSelect, $setup.inlineSettings.stickyMode]
-                              ])
-                            ]),
-                            _createElementVNode("div", _hoisted_150, [
-                              _cache[69] || (_cache[69] = _createElementVNode("label", null, "默认粘性 TTL (秒, 0~86400)", -1 /* CACHED */)),
-                              _withDirectives(_createElementVNode("input", {
-                                "onUpdate:modelValue": _cache[3] || (_cache[3] = $event => (($setup.inlineSettings.defaultStickyTtlSec) = $event)),
-                                type: "number",
-                                min: "0",
-                                max: "86400",
-                                class: "input tabular"
-                              }, null, 512 /* NEED_PATCH */), [
-                                [
-                                  _vModelText,
-                                  $setup.inlineSettings.defaultStickyTtlSec,
-                                  void 0,
-                                  { number: true }
-                                ]
-                              ])
-                            ]),
-                            _createElementVNode("div", _hoisted_151, [
-                              _cache[70] || (_cache[70] = _createElementVNode("label", null, "粘性账号满载等待窗口 (ms, 0~10000)", -1 /* CACHED */)),
-                              _withDirectives(_createElementVNode("input", {
-                                "onUpdate:modelValue": _cache[4] || (_cache[4] = $event => (($setup.inlineSettings.stickyBusyWaitMs) = $event)),
-                                type: "number",
-                                min: "0",
-                                max: "10000",
-                                class: "input tabular"
-                              }, null, 512 /* NEED_PATCH */), [
-                                [
-                                  _vModelText,
-                                  $setup.inlineSettings.stickyBusyWaitMs,
-                                  void 0,
-                                  { number: true }
-                                ]
-                              ])
-                            ])
-                          ]),
-                          _createElementVNode("div", _hoisted_152, [
-                            _createElementVNode("label", _hoisted_153, [
-                              _withDirectives(_createElementVNode("input", {
-                                "onUpdate:modelValue": _cache[5] || (_cache[5] = $event => (($setup.inlineSettings.stickyPreserveOnOverflow) = $event)),
-                                type: "checkbox"
-                              }, null, 512 /* NEED_PATCH */), [
-                                [_vModelCheckbox, $setup.inlineSettings.stickyPreserveOnOverflow]
-                              ]),
-                              _cache[71] || (_cache[71] = _createElementVNode("span", null, "并发满载被迫换号时保留原粘性绑定（后续请求回归主号继续命中缓存）", -1 /* CACHED */))
-                            ]),
-                            _createElementVNode("label", _hoisted_154, [
-                              _withDirectives(_createElementVNode("input", {
-                                "onUpdate:modelValue": _cache[6] || (_cache[6] = $event => (($setup.inlineSettings.stickyScopeByApiKey) = $event)),
-                                type: "checkbox"
-                              }, null, 512 /* NEED_PATCH */), [
-                                [_vModelCheckbox, $setup.inlineSettings.stickyScopeByApiKey]
-                              ]),
-                              _cache[72] || (_cache[72] = _createElementVNode("span", null, "按 API Key 隔离粘性作用域", -1 /* CACHED */))
-                            ]),
-                            _createElementVNode("label", _hoisted_155, [
-                              _withDirectives(_createElementVNode("input", {
-                                "onUpdate:modelValue": _cache[7] || (_cache[7] = $event => (($setup.syncStickyToChannels) = $event)),
-                                type: "checkbox"
-                              }, null, 512 /* NEED_PATCH */), [
-                                [_vModelCheckbox, $setup.syncStickyToChannels]
-                              ]),
-                              _cache[73] || (_cache[73] = _createElementVNode("span", null, "保存时同时更新全部非直连专区的默认粘性 TTL", -1 /* CACHED */))
-                            ])
-                          ])
-                        ])
-                      ]),
-                      _createElementVNode("section", { class: "panel", style: { "margin-bottom": "14px" } }, [
-                        _createElementVNode("div", { class: "panel-header", style: { "flex-wrap": "wrap", gap: "10px" } }, [
-                          _createElementVNode("div", null, [
-                            _createElementVNode("div", { class: "panel-title" }, "网关精确响应缓存与流式心跳 (Response Cache & SSE Keepalive)"),
-                            _createElementVNode("div", { class: "panel-subtitle" }, "开启后，对确定性低温度非流式请求按完整请求签名缓存应答（X-CPH-Cache: HIT，0 上游消耗）；流式心跳防止慢推理模型断连")
-                          ]),
-                          _createElementVNode("div", { class: "row", style: { gap: "8px" } }, [
-                            _createElementVNode("span", { class: _normalizeClass(["pill", $setup.inlineSettings.responseCacheEnabled ? "green" : ""]) }, "缓存 " + _toDisplayString($setup.cacheStats.size) + " 条 · 命中 " + _toDisplayString($setup.cacheStats.hits) + " 次 (" + _toDisplayString($setup.pct($setup.cacheStats.hitRate)) + "%)", 3),
-                            _createElementVNode("button", { type: "button", class: "btn sm", disabled: !$setup.cacheStats.size, onClick: $setup.clearResponseCache }, "清空缓存", 8, ["disabled"]),
-                            _createElementVNode("button", { type: "button", class: "btn primary sm", disabled: $setup.savingSettings, onClick: $event => ($setup.saveInlineSettings(false)) }, "保存缓存设置", 8, ["disabled"])
-                          ])
-                        ]),
-                        _createElementVNode("div", { class: "panel-body", style: { display: "grid", "grid-template-columns": "repeat(auto-fit, minmax(210px, 1fr))", gap: "12px", "align-items": "end" } }, [
-                          _createElementVNode("label", { class: "row", style: { cursor: "pointer", "font-weight": "600", gap: "8px", "padding-bottom": "6px" } }, [
-                            _withDirectives(_createElementVNode("input", {
-                              "onUpdate:modelValue": $event => (($setup.inlineSettings.responseCacheEnabled) = $event),
-                              type: "checkbox"
-                            }, null, 512), [[_vModelCheckbox, $setup.inlineSettings.responseCacheEnabled]]),
-                            _createElementVNode("span", null, "启用非流式精确响应缓存")
-                          ]),
-                          _createElementVNode("div", { class: "field", style: { "margin-bottom": "0" } }, [
-                            _createElementVNode("label", null, "缓存 TTL (秒, 10~86400)"),
-                            _withDirectives(_createElementVNode("input", {
-                              "onUpdate:modelValue": $event => (($setup.inlineSettings.responseCacheTtlSec) = $event),
-                              type: "number", min: "10", max: "86400", class: "input tabular"
-                            }, null, 512), [[_vModelText, $setup.inlineSettings.responseCacheTtlSec, void 0, { number: true }]])
-                          ]),
-                          _createElementVNode("div", { class: "field", style: { "margin-bottom": "0" } }, [
-                            _createElementVNode("label", null, "最大 LRU 缓存条数 (16~2048)"),
-                            _withDirectives(_createElementVNode("input", {
-                              "onUpdate:modelValue": $event => (($setup.inlineSettings.responseCacheMaxEntries) = $event),
-                              type: "number", min: "16", max: "2048", class: "input tabular"
-                            }, null, 512), [[_vModelText, $setup.inlineSettings.responseCacheMaxEntries, void 0, { number: true }]])
-                          ]),
-                          _createElementVNode("div", { class: "field", style: { "margin-bottom": "0" } }, [
-                            _createElementVNode("label", null, "SSE 心跳保活间隔 (秒, 0=关)"),
-                            _withDirectives(_createElementVNode("input", {
-                              "onUpdate:modelValue": $event => (($setup.inlineSettings.streamKeepaliveSec) = $event),
-                              type: "number", min: "0", max: "120", class: "input tabular"
-                            }, null, 512), [[_vModelText, $setup.inlineSettings.streamKeepaliveSec, void 0, { number: true }]])
-                          ])
+                        _createElementVNode("div", { class: "row", style: { gap: "8px", "flex-wrap": "wrap" } }, [
+                          _createElementVNode("button", { type: "button", class: "btn sm", disabled: !$setup.cacheStats.size, onClick: $setup.clearResponseCache }, "清空响应缓存", 8, ["disabled"]),
+                          _createElementVNode("button", { type: "button", class: "btn primary sm", onClick: () => $setup.goHash("#settings/defaults") }, "在系统设置中修改策略 →")
                         ])
                       ]),
                       _createElementVNode("section", _hoisted_156, [
@@ -3111,788 +3168,470 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                       ])
                     ])
                   ], 2112 /* STABLE_FRAGMENT, DEV_ROOT_FRAGMENT */))
-                : ($setup.activeTab === 'reliability')
-                  ? (_openBlock(), _createElementBlock(_Fragment, { key: 3 }, [
-                      _createCommentVNode(" ════════════════════ TAB 4: RELIABILITY & RETRIES ════════════════════ "),
-                      _createElementVNode("div", null, [
-                        _createElementVNode("div", _hoisted_181, [
-                          _createElementVNode("div", _hoisted_182, [
-                            _cache[79] || (_cache[79] = _createElementVNode("div", { class: "kpi-label" }, "发生重试/故障切换请求数", -1 /* CACHED */)),
-                            _createElementVNode("div", _hoisted_183, _toDisplayString($setup.failoverInfo.totalFailovers), 1 /* TEXT */),
-                            _cache[80] || (_cache[80] = _createElementVNode("div", {
-                              class: "text-muted tabular",
-                              style: {"font-size":"11px","margin-top":"4px"}
-                            }, "attempts_count > 1 的请求总数", -1 /* CACHED */))
-                          ]),
-                          _createElementVNode("div", _hoisted_184, [
-                            _cache[81] || (_cache[81] = _createElementVNode("div", { class: "kpi-label" }, "切换后最终成功恢复", -1 /* CACHED */)),
-                            _createElementVNode("div", _hoisted_185, [
-                              _createTextVNode(_toDisplayString($setup.failoverInfo.recoveredFailovers) + " ", 1 /* TEXT */),
-                              _createElementVNode("span", _hoisted_186, " (" + _toDisplayString($setup.failoverInfo.totalFailovers > 0 ? $setup.pct($setup.failoverInfo.recoveredFailovers / $setup.failoverInfo.totalFailovers) + '%' : '100%') + ") ", 1 /* TEXT */)
-                            ])
-                          ]),
-                          _createElementVNode("div", _hoisted_187, [
-                            _cache[82] || (_cache[82] = _createElementVNode("div", { class: "kpi-label" }, "当前处于冷却中记录", -1 /* CACHED */)),
-                            _createElementVNode("div", _hoisted_188, _toDisplayString($setup.cooldownList.length), 1 /* TEXT */),
-                            _cache[83] || (_cache[83] = _createElementVNode("div", {
-                              class: "text-muted",
-                              style: {"font-size":"11px","margin-top":"4px"}
-                            }, "429/401/5xx 自动指数退避冷却", -1 /* CACHED */))
-                          ]),
-                          _createElementVNode("div", _hoisted_189, [
-                            _cache[84] || (_cache[84] = _createElementVNode("div", { class: "kpi-label" }, "全站失败请求总数 (非2xx)", -1 /* CACHED */)),
-                            _createElementVNode("div", _hoisted_190, _toDisplayString($setup.failoverInfo.failedRequests), 1 /* TEXT */),
-                            _createElementVNode("div", _hoisted_191, "当前全局默认重试 " + _toDisplayString($setup.inlineSettings.maxRetries) + " 次", 1 /* TEXT */)
-                          ])
-                        ]),
-                        _createElementVNode("section", _hoisted_192, [
-                          _createElementVNode("div", _hoisted_193, [
-                            _cache[85] || (_cache[85] = _createElementVNode("div", null, [
-                              _createElementVNode("div", { class: "panel-title" }, "重试策略、超时阈值与冷却时间全局设置"),
-                              _createElementVNode("div", { class: "panel-subtitle" }, " 控制单次网关请求允许的最大重试换号次数（总尝试 = 1 + 重试次数）、HTTP 429/5xx 重试开关、流式假死熔断与故障冷却时长 ")
-                            ], -1 /* CACHED */)),
+                : ($setup.activeTab === 'live')
+                  ? (_openBlock(), _createElementBlock(_Fragment, { key: 4 }, [
+                      _createCommentVNode(" ════════════════════ TAB: LIVE STREAM & REQUEST LOGS ════════════════════ "),
+                      _createElementVNode("div", { class: "cph-live-wrap" }, [
+                        /* Live Telemetry & Streaming Control Strip */
+                        _createElementVNode("section", { class: "cph-live-strip" }, [
+                          _createElementVNode("div", { class: "cph-live-strip-left" }, [
                             _createElementVNode("button", {
                               type: "button",
-                              class: "btn primary sm",
-                              disabled: $setup.savingSettings,
-                              onClick: _cache[8] || (_cache[8] = $event => ($setup.saveInlineSettings(true)))
-                            }, _toDisplayString($setup.savingSettings ? '保存中...' : '保存重试与超时配置'), 9 /* TEXT, PROPS */, _hoisted_194)
+                              class: _normalizeClass(["cph-live-toggle", { active: $setup.liveStreaming }]),
+                              title: $setup.liveStreaming ? "点击暂停 3 秒实时轮询" : "点击恢复 3 秒实时轮询",
+                              onClick: () => { $setup.liveStreaming = !$setup.liveStreaming; }
+                            }, [
+                              _createElementVNode("span", { class: _normalizeClass(["cph-live-pulse", { paused: !$setup.liveStreaming }]) }),
+                              _createElementVNode("span", null, _toDisplayString($setup.liveStreaming ? ($setup.logOffset > 0 ? "实时暂停 (翻页中)" : "实时追踪 · 3s") : "已暂停追踪"), 1)
+                            ], 2),
+                            _createElementVNode("span", {
+                              class: _normalizeClass(["pill tabular", $setup.inFlightList.length ? "blue" : "green"])
+                            }, "在途 " + _toDisplayString($setup.inFlightList.length), 3),
+                            _createElementVNode("div", { class: "cph-live-metrics tabular" }, [
+                              _createElementVNode("span", { class: "cph-lm-item" }, [
+                                _createElementVNode("span", { class: "cph-lm-k" }, "本页成功"),
+                                _createElementVNode("strong", { class: _normalizeClass([$setup.liveStats.okRate >= 95 ? "text-emerald" : $setup.liveStats.okRate >= 80 ? "text-amber" : "text-danger"]) }, _toDisplayString($setup.liveStats.okRate) + "%", 3)
+                              ]),
+                              _createElementVNode("span", { class: "cph-lm-item" }, [
+                                _createElementVNode("span", { class: "cph-lm-k" }, "均首字"),
+                                _createElementVNode("strong", { class: "mono" }, _toDisplayString($setup.liveStats.avgTtftMs ? $setup.fmtMs($setup.liveStats.avgTtftMs) : "—"), 1)
+                              ]),
+                              _createElementVNode("span", { class: "cph-lm-item" }, [
+                                _createElementVNode("span", { class: "cph-lm-k" }, "均耗时"),
+                                _createElementVNode("strong", { class: "mono" }, _toDisplayString($setup.fmtMs($setup.liveStats.avgLatencyMs)), 1)
+                              ]),
+                              _createElementVNode("span", { class: "cph-lm-item cph-hide-sm" }, [
+                                _createElementVNode("span", { class: "cph-lm-k" }, "均流速"),
+                                _createElementVNode("strong", { class: "mono" }, _toDisplayString($setup.liveStats.avgTps ? $setup.liveStats.avgTps + " t/s" : "—"), 1)
+                              ]),
+                              _createElementVNode("span", { class: "cph-lm-item cph-hide-sm" }, [
+                                _createElementVNode("span", { class: "cph-lm-k" }, "缓存省"),
+                                _createElementVNode("strong", { class: "text-emerald mono" }, _toDisplayString($setup.liveStats.cacheRate) + "%", 1)
+                              ]),
+                              ($setup.liveStats.failoverCount > 0)
+                                ? _createElementVNode("span", { class: "cph-lm-item" }, [
+                                    _createElementVNode("span", { class: "cph-lm-k" }, "切号"),
+                                    _createElementVNode("strong", { style: { color: "#b45309" } }, _toDisplayString($setup.liveStats.failoverCount) + "次", 1)
+                                  ])
+                                : _createCommentVNode("v-if", true)
+                            ])
                           ]),
-                          _createElementVNode("div", _hoisted_195, [
-                            _createElementVNode("div", _hoisted_196, [
-                              _createElementVNode("div", _hoisted_197, [
-                                _cache[86] || (_cache[86] = _createElementVNode("label", null, "全局默认最大重试次数 (0=不重试, 0~15)", -1 /* CACHED */)),
-                                _withDirectives(_createElementVNode("input", {
-                                  "onUpdate:modelValue": _cache[9] || (_cache[9] = $event => (($setup.inlineSettings.maxRetries) = $event)),
-                                  type: "number",
-                                  min: "0",
-                                  max: "15",
-                                  class: "input tabular"
-                                }, null, 512 /* NEED_PATCH */), [
-                                  [
-                                    _vModelText,
-                                    $setup.inlineSettings.maxRetries,
-                                    void 0,
-                                    { number: true }
-                                  ]
-                                ])
-                              ]),
-                              _createElementVNode("div", _hoisted_198, [
-                                _cache[87] || (_cache[87] = _createElementVNode("label", null, "重试退避间隔 (ms, 0~10000)", -1 /* CACHED */)),
-                                _withDirectives(_createElementVNode("input", {
-                                  "onUpdate:modelValue": _cache[10] || (_cache[10] = $event => (($setup.inlineSettings.retryDelayMs) = $event)),
-                                  type: "number",
-                                  min: "0",
-                                  max: "10000",
-                                  class: "input tabular"
-                                }, null, 512 /* NEED_PATCH */), [
-                                  [
-                                    _vModelText,
-                                    $setup.inlineSettings.retryDelayMs,
-                                    void 0,
-                                    { number: true }
-                                  ]
-                                ])
-                              ]),
-                              _createElementVNode("div", _hoisted_199, [
-                                _createElementVNode("label", _hoisted_200, [
-                                  _withDirectives(_createElementVNode("input", {
-                                    "onUpdate:modelValue": _cache[11] || (_cache[11] = $event => (($setup.inlineSettings.retryOn429) = $event)),
-                                    type: "checkbox"
-                                  }, null, 512 /* NEED_PATCH */), [
-                                    [_vModelCheckbox, $setup.inlineSettings.retryOn429]
-                                  ]),
-                                  _cache[88] || (_cache[88] = _createElementVNode("span", null, "遇 HTTP 429 限流时自动换号重试", -1 /* CACHED */))
+                          _createElementVNode("div", { class: "cph-live-strip-right" }, [
+                            ($setup.liveLastUpdatedAt)
+                              ? _createElementVNode("span", { class: "mono text-muted cph-hide-sm", style: { "font-size": "11px" } }, "更新 " + _toDisplayString($setup.fmtShortTime($setup.liveLastUpdatedAt)), 1)
+                              : _createCommentVNode("v-if", true),
+                            _createElementVNode("button", {
+                              type: "button",
+                              class: "btn sm",
+                              disabled: $setup.liveLogsLoading,
+                              onClick: () => $setup.loadLiveLogs(false)
+                            }, _toDisplayString($setup.liveLogsLoading ? "拉取中..." : "立即刷新"), 9, ["disabled"])
+                          ])
+                        ]),
+
+                        /* Active In-Flight Requests (Auto-expands ONLY when requests are actively running!) */
+                        ($setup.inFlightList.length > 0)
+                          ? (_openBlock(), _createElementBlock("section", { key: "inflight-active", class: "panel cph-inflight-panel" }, [
+                              _createElementVNode("div", { class: "panel-header", style: { padding: "10px 14px" } }, [
+                                _createElementVNode("div", { class: "row", style: { gap: "8px" } }, [
+                                  _createElementVNode("span", { class: "cph-live-dot" }),
+                                  _createElementVNode("div", { class: "panel-title" }, "正在进行的在途请求 (" + _toDisplayString($setup.inFlightList.length) + ")", 1)
                                 ]),
-                                _createElementVNode("label", _hoisted_201, [
-                                  _withDirectives(_createElementVNode("input", {
-                                    "onUpdate:modelValue": _cache[12] || (_cache[12] = $event => (($setup.inlineSettings.retryOn5xx) = $event)),
-                                    type: "checkbox"
-                                  }, null, 512 /* NEED_PATCH */), [
-                                    [_vModelCheckbox, $setup.inlineSettings.retryOn5xx]
+                                _createElementVNode("button", { type: "button", class: "btn sm", onClick: $setup.refreshInFlight }, "刷新在途")
+                              ]),
+                              _createElementVNode("div", { class: "table-wrap" }, [
+                                _createElementVNode("table", null, [
+                                  _createElementVNode("thead", null, [
+                                    _createElementVNode("tr", null, [
+                                      _createElementVNode("th", null, "请求 ID"),
+                                      _createElementVNode("th", null, "专区 / 账号"),
+                                      _createElementVNode("th", null, "模型 → 上游"),
+                                      _createElementVNode("th", null, "代理出口"),
+                                      _createElementVNode("th", null, "已耗时"),
+                                      _createElementVNode("th", { style: { width: "92px" } }, "操作")
+                                    ])
                                   ]),
-                                  _cache[89] || (_cache[89] = _createElementVNode("span", null, "遇 5xx / 网络异常时自动换号重试", -1 /* CACHED */))
-                                ])
-                              ]),
-                              _createElementVNode("div", _hoisted_202, [
-                                _cache[90] || (_cache[90] = _createElementVNode("label", null, "非流式请求超时 (ms)", -1 /* CACHED */)),
-                                _withDirectives(_createElementVNode("input", {
-                                  "onUpdate:modelValue": _cache[13] || (_cache[13] = $event => (($setup.inlineSettings.requestTimeoutMs) = $event)),
-                                  type: "number",
-                                  min: "5000",
-                                  max: "1800000",
-                                  step: "1000",
-                                  class: "input tabular"
-                                }, null, 512 /* NEED_PATCH */), [
-                                  [
-                                    _vModelText,
-                                    $setup.inlineSettings.requestTimeoutMs,
-                                    void 0,
-                                    { number: true }
-                                  ]
-                                ])
-                              ]),
-                              _createElementVNode("div", _hoisted_203, [
-                                _cache[91] || (_cache[91] = _createElementVNode("label", null, "流式首包/响应头超时 (ms)", -1 /* CACHED */)),
-                                _withDirectives(_createElementVNode("input", {
-                                  "onUpdate:modelValue": _cache[14] || (_cache[14] = $event => (($setup.inlineSettings.streamHeaderTimeoutMs) = $event)),
-                                  type: "number",
-                                  min: "5000",
-                                  max: "1200000",
-                                  step: "1000",
-                                  class: "input tabular"
-                                }, null, 512 /* NEED_PATCH */), [
-                                  [
-                                    _vModelText,
-                                    $setup.inlineSettings.streamHeaderTimeoutMs,
-                                    void 0,
-                                    { number: true }
-                                  ]
-                                ])
-                              ]),
-                              _createElementVNode("div", _hoisted_204, [
-                                _cache[92] || (_cache[92] = _createElementVNode("label", null, "流式输出假死熔断阈值 (ms)", -1 /* CACHED */)),
-                                _withDirectives(_createElementVNode("input", {
-                                  "onUpdate:modelValue": _cache[15] || (_cache[15] = $event => (($setup.inlineSettings.streamIdleStallMs) = $event)),
-                                  type: "number",
-                                  min: "5000",
-                                  max: "1800000",
-                                  step: "1000",
-                                  class: "input tabular"
-                                }, null, 512 /* NEED_PATCH */), [
-                                  [
-                                    _vModelText,
-                                    $setup.inlineSettings.streamIdleStallMs,
-                                    void 0,
-                                    { number: true }
-                                  ]
-                                ])
-                              ]),
-                              _createElementVNode("div", _hoisted_205, [
-                                _cache[93] || (_cache[93] = _createElementVNode("label", null, "429 限流默认冷却 (秒)", -1 /* CACHED */)),
-                                _withDirectives(_createElementVNode("input", {
-                                  "onUpdate:modelValue": _cache[16] || (_cache[16] = $event => (($setup.inlineSettings.rateLimitCooldownSec) = $event)),
-                                  type: "number",
-                                  min: "1",
-                                  max: "3600",
-                                  class: "input tabular"
-                                }, null, 512 /* NEED_PATCH */), [
-                                  [
-                                    _vModelText,
-                                    $setup.inlineSettings.rateLimitCooldownSec,
-                                    void 0,
-                                    { number: true }
-                                  ]
-                                ])
-                              ]),
-                              _createElementVNode("div", _hoisted_206, [
-                                _cache[94] || (_cache[94] = _createElementVNode("label", null, "401/403 鉴权失效冷却 (秒)", -1 /* CACHED */)),
-                                _withDirectives(_createElementVNode("input", {
-                                  "onUpdate:modelValue": _cache[17] || (_cache[17] = $event => (($setup.inlineSettings.authErrorCooldownSec) = $event)),
-                                  type: "number",
-                                  min: "5",
-                                  max: "86400",
-                                  class: "input tabular"
-                                }, null, 512 /* NEED_PATCH */), [
-                                  [
-                                    _vModelText,
-                                    $setup.inlineSettings.authErrorCooldownSec,
-                                    void 0,
-                                    { number: true }
-                                  ]
-                                ])
-                              ]),
-                              _createElementVNode("div", _hoisted_207, [
-                                _cache[95] || (_cache[95] = _createElementVNode("label", null, "通用异常冷却基数 (秒)", -1 /* CACHED */)),
-                                _withDirectives(_createElementVNode("input", {
-                                  "onUpdate:modelValue": _cache[18] || (_cache[18] = $event => (($setup.inlineSettings.errorCooldownSec) = $event)),
-                                  type: "number",
-                                  min: "1",
-                                  max: "3600",
-                                  class: "input tabular"
-                                }, null, 512 /* NEED_PATCH */), [
-                                  [
-                                    _vModelText,
-                                    $setup.inlineSettings.errorCooldownSec,
-                                    void 0,
-                                    { number: true }
-                                  ]
+                                  _createElementVNode("tbody", null, [
+                                    (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.inFlightList, (reqItem) => {
+                                      return (_openBlock(), _createElementBlock("tr", { key: reqItem.id }, [
+                                        _createElementVNode("td", { class: "mono", style: { "font-size": "11.5px" } }, _toDisplayString(reqItem.id), 1),
+                                        _createElementVNode("td", null, [
+                                          _createElementVNode("span", { class: "pill blue", style: { "margin-right": "6px", "font-size": "10.5px" } }, _toDisplayString(reqItem.channelId), 1),
+                                          _createElementVNode("strong", null, _toDisplayString(reqItem.accountName), 1)
+                                        ]),
+                                        _createElementVNode("td", { class: "mono", style: { "font-size": "12px" } }, _toDisplayString(reqItem.model) + (reqItem.upstreamModel && reqItem.upstreamModel !== reqItem.model ? " → " + reqItem.upstreamModel : ""), 1),
+                                        _createElementVNode("td", { class: "mono text-muted", style: { "font-size": "11.5px" } }, _toDisplayString(reqItem.proxyLabel || "direct"), 1),
+                                        _createElementVNode("td", { class: "mono tabular", style: { "font-weight": "600", color: "var(--accent)" } }, _toDisplayString($setup.fmtMs((reqItem.startedAt ? Math.max(0, $setup.nowTick - reqItem.startedAt) : reqItem.elapsedMs) || 0)), 1),
+                                        _createElementVNode("td", null, [
+                                          _createElementVNode("button", { type: "button", class: "btn sm danger", onClick: () => $setup.abortInFlight(reqItem.id) }, "强杀中止")
+                                        ])
+                                      ]));
+                                    }), 128))
+                                  ])
                                 ])
                               ])
+                            ]))
+                          : _createCommentVNode("v-if", true),
+
+                        /* Main Live Request Stream Panel */
+                        _createElementVNode("section", { class: "panel", style: { "margin-bottom": "0" } }, [
+                          /* 2-Tier Clean Filter Bar */
+                          _createElementVNode("div", { class: "cph-live-toolbar" }, [
+                            _createElementVNode("div", { class: "cph-live-chips" }, [
+                              _createElementVNode("button", {
+                                type: "button",
+                                class: _normalizeClass(["cph-filter-chip", { active: !$setup.filters.statusGroup && !$setup.filters.onlyErrors && !$setup.filters.onlyFailover && !$setup.filters.stickyHit }]),
+                                onClick: () => $setup.setQuickFilter("all")
+                              }, "全部 (" + _toDisplayString($setup.fmtNum($setup.logTotalCount)) + ")", 3),
+                              _createElementVNode("button", {
+                                type: "button",
+                                class: _normalizeClass(["cph-filter-chip ok", { active: $setup.filters.statusGroup === "2xx" }]),
+                                onClick: () => $setup.setQuickFilter("2xx")
+                              }, "2xx 成功", 2),
+                              _createElementVNode("button", {
+                                type: "button",
+                                class: _normalizeClass(["cph-filter-chip warn", { active: $setup.filters.statusGroup === "4xx" }]),
+                                onClick: () => $setup.setQuickFilter("4xx")
+                              }, "4xx 异常", 2),
+                              _createElementVNode("button", {
+                                type: "button",
+                                class: _normalizeClass(["cph-filter-chip err", { active: $setup.filters.statusGroup === "5xx" }]),
+                                onClick: () => $setup.setQuickFilter("5xx")
+                              }, "5xx 故障", 2),
+                              _createElementVNode("button", {
+                                type: "button",
+                                class: _normalizeClass(["cph-filter-chip err", { active: $setup.filters.onlyErrors }]),
+                                onClick: () => $setup.setQuickFilter("errors")
+                              }, "仅报错", 2),
+                              _createElementVNode("button", {
+                                type: "button",
+                                class: _normalizeClass(["cph-filter-chip warn", { active: $setup.filters.onlyFailover }]),
+                                onClick: () => $setup.setQuickFilter("failover")
+                              }, "仅切号重试", 2),
+                              _createElementVNode("button", {
+                                type: "button",
+                                class: _normalizeClass(["cph-filter-chip info", { active: $setup.filters.stickyHit === "1" }]),
+                                onClick: () => $setup.setQuickFilter("sticky")
+                              }, "仅粘性命中", 2),
+                              ($setup.hasActiveLogFilters)
+                                ? _createElementVNode("button", { type: "button", class: "cph-filter-chip reset", onClick: $setup.clearAllFilters }, "× 重置筛选")
+                                : _createCommentVNode("v-if", true)
                             ]),
-                            _createElementVNode("label", _hoisted_208, [
-                              _withDirectives(_createElementVNode("input", {
-                                "onUpdate:modelValue": _cache[19] || (_cache[19] = $event => (($setup.clearRetryOverridesOnSave) = $event)),
-                                type: "checkbox"
-                              }, null, 512 /* NEED_PATCH */), [
-                                [_vModelCheckbox, $setup.clearRetryOverridesOnSave]
-                              ]),
-                              _cache[96] || (_cache[96] = _createElementVNode("span", null, "保存时清除所有分舱与路由规则的单独重试覆盖，使全站统一继承上述「最大重试次数」", -1 /* CACHED */))
-                            ])
-                          ])
-                        ]),
-                        _createElementVNode("section", _hoisted_209, [
-                          _createElementVNode("div", _hoisted_210, [
-                            _createElementVNode("div", null, [
-                              _createElementVNode("div", _hoisted_211, "当前处于冷却期的账号/模型 (" + _toDisplayString($setup.cooldownList.length) + ")", 1 /* TEXT */),
-                              _cache[97] || (_cache[97] = _createElementVNode("div", { class: "panel-subtitle" }, "当账号触发限流或上游报错时进入冷却并启用半开探测，支持人工立即解封", -1 /* CACHED */))
-                            ]),
-                            _createElementVNode("button", {
-                              type: "button",
-                              class: "btn danger sm",
-                              disabled: !$setup.cooldownList.length,
-                              onClick: _cache[20] || (_cache[20] = $event => ($setup.clearCooldown()))
-                            }, " 一键全部解封 ", 8 /* PROPS */, _hoisted_212)
-                          ]),
-                          _createElementVNode("div", _hoisted_213, [
-                            _createElementVNode("table", null, [
-                              _cache[99] || (_cache[99] = _createElementVNode("thead", null, [
-                                _createElementVNode("tr", null, [
-                                  _createElementVNode("th", null, "专区 / 账号"),
-                                  _createElementVNode("th", null, "受限模型"),
-                                  _createElementVNode("th", null, "连续失败"),
-                                  _createElementVNode("th", null, "剩余冷却"),
-                                  _createElementVNode("th", null, "最近错误原因"),
-                                  _createElementVNode("th", { style: {"width":"95px"} }, "操作")
+                            _createElementVNode("div", { class: "cph-live-controls" }, [
+                              _createElementVNode("div", { class: "cph-live-search-group" }, [
+                                _createElementVNode("select", {
+                                  class: "select",
+                                  style: { width: "145px", padding: "4px 8px", height: "30px", "font-size": "12px" },
+                                  value: $setup.filters.channelId,
+                                  onChange: ($event) => { $setup.filters.channelId = $event.target.value; $setup.resetLogQuery(); }
+                                }, [
+                                  _createElementVNode("option", { value: "" }, "全部 " + _toDisplayString($setup.channelsCount) + " 个专区", 1),
+                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.data.channels || [], (ch) => {
+                                    return (_openBlock(), _createElementBlock("option", { key: "flt-" + ch.channelId, value: ch.channelId }, _toDisplayString(ch.name), 1));
+                                  }), 128))
+                                ], 40, ["value"]),
+                                _createElementVNode("div", { class: "cph-search-box" }, [
+                                  _createElementVNode("input", {
+                                    class: "input",
+                                    style: { width: "210px", height: "30px", padding: "4px 26px 4px 10px", "font-size": "12px" },
+                                    placeholder: "搜模型 / 账号 / 密钥 / 错误...",
+                                    value: $setup.filters.q,
+                                    onInput: ($event) => $setup.onSearchInput($event.target.value),
+                                    onKeyup: _withKeys($setup.resetLogQuery, ["enter"])
+                                  }, null, 40, ["value"]),
+                                  ($setup.filters.q)
+                                    ? _createElementVNode("button", { type: "button", class: "cph-search-clear", title: "清空关键词", onClick: () => { $setup.filters.q = ""; $setup.resetLogQuery(); } }, "×")
+                                    : _createCommentVNode("v-if", true)
                                 ])
-                              ], -1 /* CACHED */)),
+                              ]),
+                              _createElementVNode("div", { class: "row", style: { gap: "6px", "flex-wrap": "wrap" } }, [
+                                _createElementVNode("select", {
+                                  class: "select",
+                                  style: { width: "86px", height: "30px", padding: "2px 6px", "font-size": "12px" },
+                                  title: "每页展示条数",
+                                  value: String($setup.logLimit),
+                                  onChange: ($event) => $setup.changeLogLimit(Number($event.target.value))
+                                }, [
+                                  _createElementVNode("option", { value: "25" }, "25/页"),
+                                  _createElementVNode("option", { value: "50" }, "50/页"),
+                                  _createElementVNode("option", { value: "100" }, "100/页")
+                                ], 40, ["value"]),
+                                _createElementVNode("button", { type: "button", class: "btn sm", onClick: () => $setup.exportLogs("csv") }, "CSV"),
+                                _createElementVNode("button", { type: "button", class: "btn sm", onClick: () => $setup.exportLogs("json") }, "JSON"),
+                                _createElementVNode("button", { type: "button", class: "btn sm danger", onClick: $setup.clearLogs }, "清空")
+                              ])
+                            ])
+                          ]),
+
+                          /* Scannable High-Density Table */
+                          _createElementVNode("div", { class: "table-wrap" }, [
+                            _createElementVNode("table", { class: "cph-live-table" }, [
+                              _createElementVNode("thead", null, [
+                                _createElementVNode("tr", null, [
+                                  _createElementVNode("th", { style: { width: "92px" } }, "时间"),
+                                  _createElementVNode("th", null, "专区 / 账号 / 密钥"),
+                                  _createElementVNode("th", null, "模型与路由"),
+                                  _createElementVNode("th", null, "状态 / 性能 / 异常预览"),
+                                  _createElementVNode("th", null, "Tokens 与缓存"),
+                                  _createElementVNode("th", { style: { width: "78px" } }, "积分"),
+                                  _createElementVNode("th", { style: { width: "64px" } }, "操作")
+                                ])
+                              ]),
                               _createElementVNode("tbody", null, [
-                                (!$setup.cooldownList.length)
-                                  ? (_openBlock(), _createElementBlock("tr", _hoisted_214, [...(_cache[98] || (_cache[98] = [
-                                      _createElementVNode("td", {
-                                        colspan: "6",
-                                        class: "text-muted",
-                                        style: {"text-align":"center","padding":"22px"}
-                                      }, " 当前全站无冷却账号，所有节点健康在线 ", -1 /* CACHED */)
-                                    ]))]))
+                                (!$setup.logRows.length)
+                                  ? (_openBlock(), _createElementBlock("tr", { key: "live-empty" }, [
+                                      _createElementVNode("td", { colspan: "7", class: "text-muted", style: { "text-align": "center", padding: "32px" } }, _toDisplayString($setup.liveLogsLoading ? "正在拉取实时流水..." : "暂无匹配的请求流水"), 1)
+                                    ]))
                                   : _createCommentVNode("v-if", true),
-                                (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.cooldownList, (cd) => {
+                                (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.logRows, (row) => {
+                                  const isErr = row.status_code >= 400;
+                                  const attempts = row.attempts_count || $setup.parseTrace(row.trace_json).length || 1;
+                                  const isFailover = attempts > 1;
+                                  const cachePct = row.input_tokens > 0 && row.cached_tokens > 0 ? Math.round(Math.min(1, row.cached_tokens / row.input_tokens) * 100) : 0;
+                                  const tps = $setup.rowTps(row);
                                   return (_openBlock(), _createElementBlock("tr", {
-                                    key: cd.accountId + '::' + cd.model
+                                    key: row.id,
+                                    class: _normalizeClass(["cph-log-row", { "is-err": isErr, "is-failover": !isErr && isFailover }]),
+                                    onClick: () => $setup.openDetailRow(row)
                                   }, [
+                                    /* Col 1: Time */
+                                    _createElementVNode("td", { class: "cph-time-cell tabular", title: $setup.fmtTime(row.created_at) }, [
+                                      _createElementVNode("div", { class: "mono cph-time-main" }, _toDisplayString($setup.fmtShortTime(row.created_at)), 1),
+                                      _createElementVNode("div", { class: "cph-time-sub" }, _toDisplayString($setup.fmtShortDate(row.created_at)) + " · " + _toDisplayString($setup.fmtRelTime(row.created_at)), 1)
+                                    ], 8, ["title"]),
+
+                                    /* Col 2: Channel / Account / Key & Proxy */
                                     _createElementVNode("td", null, [
-                                      _createElementVNode("span", _hoisted_215, _toDisplayString(cd.channelName || cd.channelId), 1 /* TEXT */),
-                                      _createElementVNode("strong", _hoisted_216, _toDisplayString(cd.accountName), 1 /* TEXT */)
+                                      _createElementVNode("div", { class: "row", style: { gap: "5px", "flex-wrap": "nowrap" } }, [
+                                        _createElementVNode("span", {
+                                          class: "pill",
+                                          style: _normalizeStyle({ padding: "0 6px", "font-size": "10.5px", background: $setup.brand(row.channel_id).bg, color: $setup.brand(row.channel_id).color, borderColor: $setup.brand(row.channel_id).border })
+                                        }, _toDisplayString($setup.brand(row.channel_id).icon || row.channel_id), 5),
+                                        (row.account_id === "router-blocked")
+                                          ? _createElementVNode("span", { class: "pill red", style: { "font-size": "10.5px" } }, "路由拦截")
+                                          : _createElementVNode("strong", { class: "cph-log-acc" }, _toDisplayString(row.account_name || row.account_id), 1)
+                                      ]),
+                                      _createElementVNode("div", { class: "cph-log-sub mono" }, _toDisplayString(row.api_key_name || "默认") + " · " + _toDisplayString(row.proxy_label || "direct"), 1)
                                     ]),
-                                    _createElementVNode("td", _hoisted_217, _toDisplayString(cd.model), 1 /* TEXT */),
-                                    _createElementVNode("td", _hoisted_218, [
-                                      _createElementVNode("span", _hoisted_219, _toDisplayString(cd.consecutiveFailures) + " 次", 1 /* TEXT */)
+
+                                    /* Col 3: Model + Badges */
+                                    _createElementVNode("td", null, [
+                                      _createElementVNode("div", { class: "row", style: { gap: "4px", "flex-wrap": "wrap" } }, [
+                                        _createElementVNode("span", { class: "mono cph-log-model" }, _toDisplayString(row.model), 1),
+                                        (row.is_test)
+                                          ? _createElementVNode("span", { class: "pill purple", style: { "font-size": "10px", padding: "0 5px" } }, "实测")
+                                          : _createElementVNode("span", { class: "pill", style: { "font-size": "10px", padding: "0 5px" } }, _toDisplayString(row.route_source === "global" ? "全局" : row.route_source === "channel" ? "直连" : (row.route_source || "全局")), 1),
+                                        (Number(row.sticky_hit) === 1)
+                                          ? _createElementVNode("span", { class: "pill green", style: { "font-size": "10px", padding: "0 5px" } }, "粘性")
+                                          : _createCommentVNode("v-if", true),
+                                        (isFailover)
+                                          ? _createElementVNode("span", { class: "pill amber", style: { "font-size": "10px", padding: "0 5px" } }, "切号×" + _toDisplayString(attempts), 1)
+                                          : _createCommentVNode("v-if", true)
+                                      ]),
+                                      (row.upstream_model && row.upstream_model !== row.model)
+                                        ? _createElementVNode("div", { class: "cph-log-sub mono" }, "→ " + _toDisplayString(row.upstream_model), 1)
+                                        : _createCommentVNode("v-if", true)
                                     ]),
-                                    _createElementVNode("td", _hoisted_220, _toDisplayString($setup.fmtDuration(Math.max(0, Math.ceil((cd.cooldownUntil - $setup.nowTick) / 1000)))), 1 /* TEXT */),
-                                    _createElementVNode("td", {
-                                      class: "mono text-muted",
-                                      style: {"font-size":"11.5px","max-width":"280px","overflow":"hidden","text-overflow":"ellipsis"},
-                                      title: cd.reason || ''
-                                    }, _toDisplayString(cd.reason || '—'), 9 /* TEXT, PROPS */, _hoisted_221),
+
+                                    /* Col 4: Status + Perf + Inline Error Preview */
+                                    _createElementVNode("td", { class: "tabular" }, [
+                                      _createElementVNode("div", { class: "row", style: { gap: "6px", "flex-wrap": "wrap" } }, [
+                                        _createElementVNode("span", {
+                                          class: _normalizeClass(["pill mono", row.status_code >= 200 && row.status_code < 300 ? "green" : row.status_code === 429 ? "amber" : "red"]),
+                                          style: { "font-size": "11px", padding: "1px 6px" }
+                                        }, _toDisplayString(row.status_code), 3),
+                                        _createElementVNode("span", { class: "mono", style: { "font-size": "12px", "font-weight": "600", color: "var(--ink)" } }, _toDisplayString($setup.fmtMs(row.latency_ms)), 1),
+                                        (row.ttft_ms != null && row.ttft_ms > 0)
+                                          ? _createElementVNode("span", { class: "mono text-muted", style: { "font-size": "11px" } }, "首字 " + _toDisplayString($setup.fmtMs(row.ttft_ms)), 1)
+                                          : _createCommentVNode("v-if", true),
+                                        (tps)
+                                          ? _createElementVNode("span", { class: "pill blue mono", style: { "font-size": "10px", padding: "0 5px" } }, _toDisplayString(tps.toFixed(1)) + " t/s", 1)
+                                          : _createCommentVNode("v-if", true)
+                                      ]),
+                                      (isErr && row.error_msg)
+                                        ? _createElementVNode("div", { class: "cph-err-inline mono", title: row.error_msg }, _toDisplayString(row.error_msg), 9, ["title"])
+                                        : _createCommentVNode("v-if", true)
+                                    ]),
+
+                                    /* Col 5: Tokens & Cache */
+                                    _createElementVNode("td", { class: "tabular", title: `输入 ${row.input_tokens || 0} / 输出 ${row.output_tokens || 0} / 缓存命中 ${row.cached_tokens || 0}` }, [
+                                      _createElementVNode("div", { class: "cph-tok-cell mono" }, [
+                                        _createElementVNode("span", null, "↑" + _toDisplayString($setup.fmtCompactTok(row.input_tokens)), 1),
+                                        _createElementVNode("span", { class: "text-muted" }, " / "),
+                                        _createElementVNode("strong", null, "↓" + _toDisplayString($setup.fmtCompactTok(row.output_tokens)), 1)
+                                      ]),
+                                      (cachePct > 0)
+                                        ? _createElementVNode("span", { class: "cph-cache-tag mono" }, "缓 " + _toDisplayString(cachePct) + "% (" + _toDisplayString($setup.fmtCompactTok(row.cached_tokens)) + ")", 1)
+                                        : _createCommentVNode("v-if", true)
+                                    ], 8, ["title"]),
+
+                                    /* Col 6: Credits */
+                                    _createElementVNode("td", { class: "tabular mono" }, [
+                                      (Number(row.credits_cost || 0) > 0)
+                                        ? _createElementVNode("strong", { style: { color: "var(--ink)" } }, _toDisplayString($setup.fmtCredits(row.credits_cost)), 1)
+                                        : _createElementVNode("span", { class: "text-muted" }, "—")
+                                    ]),
+
+                                    /* Col 7: Action */
                                     _createElementVNode("td", null, [
                                       _createElementVNode("button", {
                                         type: "button",
                                         class: "btn sm",
-                                        onClick: $event => ($setup.clearCooldown(cd.accountId, cd.model))
-                                      }, "立即解封", 8 /* PROPS */, _hoisted_222)
+                                        onClick: _withModifiers(() => $setup.openDetailRow(row), ["stop"])
+                                      }, "详情")
                                     ])
-                                  ]))
-                                }), 128 /* KEYED_FRAGMENT */))
-                              ])
-                            ])
-                          ])
-                        ]),
-                        _createElementVNode("div", _hoisted_223, [
-                          _createElementVNode("section", _hoisted_224, [
-                            _createElementVNode("div", _hoisted_225, [
-                              _createElementVNode("div", null, [
-                                _createElementVNode("div", _hoisted_226, "高频上游错误聚合 (" + _toDisplayString(($setup.failoverInfo.topErrors || []).length) + ")", 1 /* TEXT */),
-                                _cache[100] || (_cache[100] = _createElementVNode("div", { class: "panel-subtitle" }, "按专区、模型与 HTTP 状态码归类最近异常", -1 /* CACHED */))
-                              ])
-                            ]),
-                            _createElementVNode("div", _hoisted_227, [
-                              _createElementVNode("table", null, [
-                                _cache[102] || (_cache[102] = _createElementVNode("thead", null, [
-                                  _createElementVNode("tr", null, [
-                                    _createElementVNode("th", null, "状态 / 专区"),
-                                    _createElementVNode("th", null, "模型"),
-                                    _createElementVNode("th", null, "错误次数"),
-                                    _createElementVNode("th", null, "错误摘要")
-                                  ])
-                                ], -1 /* CACHED */)),
-                                _createElementVNode("tbody", null, [
-                                  (!($setup.failoverInfo.topErrors || []).length)
-                                    ? (_openBlock(), _createElementBlock("tr", _hoisted_228, [...(_cache[101] || (_cache[101] = [
-                                        _createElementVNode("td", {
-                                          colspan: "4",
-                                          class: "text-muted",
-                                          style: {"text-align":"center","padding":"20px"}
-                                        }, "暂无错误聚合记录", -1 /* CACHED */)
-                                      ]))]))
-                                    : _createCommentVNode("v-if", true),
-                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.failoverInfo.topErrors || [], (err, idx) => {
-                                    return (_openBlock(), _createElementBlock("tr", { key: idx }, [
-                                      _createElementVNode("td", null, [
-                                        _createElementVNode("span", _hoisted_229, _toDisplayString(err.statusCode), 1 /* TEXT */),
-                                        _createElementVNode("span", _hoisted_230, _toDisplayString(err.channelId), 1 /* TEXT */)
-                                      ]),
-                                      _createElementVNode("td", _hoisted_231, _toDisplayString(err.model), 1 /* TEXT */),
-                                      _createElementVNode("td", _hoisted_232, [
-                                        _createElementVNode("strong", null, _toDisplayString(err.count), 1 /* TEXT */)
-                                      ]),
-                                      _createElementVNode("td", {
-                                        class: "mono text-muted",
-                                        style: {"font-size":"11.5px","max-width":"240px","overflow":"hidden","text-overflow":"ellipsis"},
-                                        title: err.errorSample
-                                      }, _toDisplayString(err.errorSample), 9 /* TEXT, PROPS */, _hoisted_233)
-                                    ]))
-                                  }), 128 /* KEYED_FRAGMENT */))
-                                ])
+                                  ], 2));
+                                }), 128))
                               ])
                             ])
                           ]),
-                          _createElementVNode("section", _hoisted_234, [
-                            _cache[104] || (_cache[104] = _createElementVNode("div", { class: "panel-header" }, [
-                              _createElementVNode("div", null, [
-                                _createElementVNode("div", { class: "panel-title" }, "各分舱重试与粘性策略配置总览"),
-                                _createElementVNode("div", { class: "panel-subtitle" }, "可点击专区直接前往对应分舱修改该分舱重试上限与选号策略")
-                              ])
-                            ], -1 /* CACHED */)),
-                            _createElementVNode("div", _hoisted_235, [
-                              _createElementVNode("table", null, [
-                                _cache[103] || (_cache[103] = _createElementVNode("thead", null, [
-                                  _createElementVNode("tr", null, [
-                                    _createElementVNode("th", null, "反代专区"),
-                                    _createElementVNode("th", null, "最大重试"),
-                                    _createElementVNode("th", null, "粘性 TTL"),
-                                    _createElementVNode("th", null, "默认并发"),
-                                    _createElementVNode("th", null, "切换请求")
-                                  ])
-                                ], -1 /* CACHED */)),
-                                _createElementVNode("tbody", null, [
-                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.data.channels, (ch) => {
-                                    return (_openBlock(), _createElementBlock("tr", {
-                                      key: 'rel-' + ch.channelId
-                                    }, [
-                                      _createElementVNode("td", null, [
-                                        _createElementVNode("button", {
-                                          type: "button",
-                                          style: {"background":"none","border":"none","cursor":"pointer","padding":"0","font-weight":"600","color":"var(--ink)"},
-                                          onClick: $event => ($setup.emit('open-channel', ch.channelId))
-                                        }, _toDisplayString(ch.name), 9 /* TEXT, PROPS */, _hoisted_236)
-                                      ]),
-                                      _createElementVNode("td", _hoisted_237, _toDisplayString(ch.maxRetries != null ? ch.maxRetries + ' 次' : '继承 (' + $setup.globalRetryNum + ')'), 1 /* TEXT */),
-                                      _createElementVNode("td", _hoisted_238, _toDisplayString(Number(ch.sessionAffinityTtlSec || 0) === 0 ? '关闭' : ch.sessionAffinityTtlSec + 's'), 1 /* TEXT */),
-                                      _createElementVNode("td", _hoisted_239, _toDisplayString(ch.defaultMaxConcurrency), 1 /* TEXT */),
-                                      _createElementVNode("td", _hoisted_240, _toDisplayString(ch.failoverCount || 0), 1 /* TEXT */)
-                                    ]))
-                                  }), 128 /* KEYED_FRAGMENT */))
-                                ])
-                              ])
+
+                          /* Clean Pagination Bar */
+                          _createElementVNode("div", { class: "cph-live-pager" }, [
+                            _createElementVNode("span", { class: "text-muted tabular", style: { "font-size": "12px" } }, _toDisplayString($setup.logRows.length
+                              ? `第 ${$setup.logCurrentPage} / ${$setup.logTotalPages} 页 · 显示 ${$setup.logOffset + 1}–${$setup.logOffset + $setup.logRows.length} / 共 ${$setup.fmtNum($setup.logTotalCount)} 条`
+                              : "共 0 条记录"), 1),
+                            _createElementVNode("div", { class: "row", style: { gap: "6px" } }, [
+                              _createElementVNode("button", { type: "button", class: "btn sm", disabled: $setup.logOffset <= 0, onClick: $setup.goFirstLogPage }, "首页", 8, ["disabled"]),
+                              _createElementVNode("button", { type: "button", class: "btn sm", disabled: $setup.logOffset <= 0, onClick: () => $setup.pageLogs(-1) }, "上一页", 8, ["disabled"]),
+                              _createElementVNode("button", { type: "button", class: "btn sm", disabled: $setup.logOffset + $setup.logLimit >= $setup.logTotalCount, onClick: () => $setup.pageLogs(1) }, "下一页", 8, ["disabled"])
                             ])
                           ])
                         ])
                       ])
-                    ], 2112 /* STABLE_FRAGMENT, DEV_ROOT_FRAGMENT */))
-                  : ($setup.activeTab === 'live')
-                    ? (_openBlock(), _createElementBlock(_Fragment, { key: 4 }, [
-                        _createCommentVNode(" ════════════════════ TAB 5: LIVE & LOGS ════════════════════ "),
-                        _createElementVNode("div", null, [
-                          _createElementVNode("section", _hoisted_241, [
-                            _createElementVNode("div", _hoisted_242, [
-                              _cache[105] || (_cache[105] = _createElementVNode("div", null, [
-                                _createElementVNode("div", { class: "panel-title" }, "实时在途请求监控 (In-Flight Requests)"),
-                                _createElementVNode("div", { class: "panel-subtitle" }, "实时追踪当前正在生成的上游请求、绑定代理与耗时，支持一键强杀并释放并发槽位")
-                              ], -1 /* CACHED */)),
-                              _createElementVNode("div", _hoisted_243, [
-                                _createElementVNode("span", {
-                                  class: _normalizeClass(['pill', $setup.inFlightList.length ? 'blue' : 'green'])
-                                }, [
-                                  $setup.inFlightList.length ? _createElementVNode("span", { class: "cph-live-dot" }) : _createCommentVNode("v-if", true),
-                                  _createTextVNode("当前在途 " + _toDisplayString($setup.inFlightList.length) + " 个", 1)
-                                ], 2),
-                                _createElementVNode("button", {
-                                  type: "button",
-                                  class: "btn sm",
-                                  onClick: $setup.refreshInFlight
-                                }, "刷新在途")
-                              ])
-                            ]),
-                            ($setup.inFlightList.length)
-                              ? (_openBlock(), _createElementBlock("div", _hoisted_244, [
-                                  _createElementVNode("table", null, [
-                                    _cache[106] || (_cache[106] = _createElementVNode("thead", null, [
-                                      _createElementVNode("tr", null, [
-                                        _createElementVNode("th", null, "请求 ID"),
-                                        _createElementVNode("th", null, "专区 / 账号"),
-                                        _createElementVNode("th", null, "模型 → 上游"),
-                                        _createElementVNode("th", null, "代理出口"),
-                                        _createElementVNode("th", null, "已耗时"),
-                                        _createElementVNode("th", { style: {"width":"110px"} }, "操作")
-                                      ])
-                                    ], -1 /* CACHED */)),
-                                    _createElementVNode("tbody", null, [
-                                      (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.inFlightList, (reqItem) => {
-                                        return (_openBlock(), _createElementBlock("tr", {
-                                          key: reqItem.id
-                                        }, [
-                                          _createElementVNode("td", _hoisted_245, _toDisplayString(reqItem.id), 1 /* TEXT */),
-                                          _createElementVNode("td", null, [
-                                            _createElementVNode("span", _hoisted_246, _toDisplayString(reqItem.channelId), 1 /* TEXT */),
-                                            _createElementVNode("strong", _hoisted_247, _toDisplayString(reqItem.accountName), 1 /* TEXT */)
-                                          ]),
-                                          _createElementVNode("td", _hoisted_248, _toDisplayString(reqItem.model) + " → " + _toDisplayString(reqItem.upstreamModel), 1 /* TEXT */),
-                                          _createElementVNode("td", _hoisted_249, _toDisplayString(reqItem.proxyLabel), 1 /* TEXT */),
-                                          _createElementVNode("td", _hoisted_250, _toDisplayString(reqItem.elapsedMs) + "ms", 1 /* TEXT */),
-                                          _createElementVNode("td", null, [
-                                            _createElementVNode("button", {
-                                              type: "button",
-                                              class: "btn sm danger",
-                                              onClick: $event => ($setup.abortInFlight(reqItem.id))
-                                            }, "强杀中止", 8 /* PROPS */, _hoisted_251)
-                                          ])
-                                        ]))
-                                      }), 128 /* KEYED_FRAGMENT */))
-                                    ])
-                                  ])
-                                ]))
-                              : _createCommentVNode("v-if", true)
-                          ]),
-                          _createElementVNode("section", _hoisted_252, [
-                            _createElementVNode("div", _hoisted_253, [
-                              _createElementVNode("div", null, [
-                                _createElementVNode("div", _hoisted_254, "全站反代请求流水 (" + _toDisplayString($setup.data.recentLogsTotal ?? $setup.logRows.length) + ")", 1 /* TEXT */),
-                                _cache[107] || (_cache[107] = _createElementVNode("div", { class: "panel-subtitle" }, "支持按专区、状态码、粘性命中、切换与关键词多维过滤，点击「详情」回放报文与轨迹", -1 /* CACHED */))
-                              ]),
-                              _createElementVNode("div", _hoisted_255, [
-                                _withDirectives(_createElementVNode("select", {
-                                  "onUpdate:modelValue": _cache[21] || (_cache[21] = $event => (($setup.filters.channelId) = $event)),
-                                  class: "select",
-                                  style: {"width":"145px","padding":"4px 8px"},
-                                  onChange: $setup.resetLogQuery
-                                }, [
-                                  _createElementVNode("option", _hoisted_256, "全部 " + _toDisplayString($setup.channelsCount) + " 个专区", 1 /* TEXT */),
-                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.data.channels, (ch) => {
-                                    return (_openBlock(), _createElementBlock("option", {
-                                      key: 'flt-' + ch.channelId,
-                                      value: ch.channelId
-                                    }, _toDisplayString(ch.name), 9 /* TEXT, PROPS */, _hoisted_257))
-                                  }), 128 /* KEYED_FRAGMENT */))
-                                ], 544 /* NEED_HYDRATION, NEED_PATCH */), [
-                                  [_vModelSelect, $setup.filters.channelId]
-                                ]),
-                                _withDirectives(_createElementVNode("select", {
-                                  "onUpdate:modelValue": _cache[22] || (_cache[22] = $event => (($setup.filters.statusGroup) = $event)),
-                                  class: "select",
-                                  style: {"width":"98px","padding":"4px 8px"},
-                                  onChange: $setup.resetLogQuery
-                                }, [...(_cache[108] || (_cache[108] = [
-                                  _createElementVNode("option", { value: "" }, "全部状态", -1 /* CACHED */),
-                                  _createElementVNode("option", { value: "2xx" }, "2xx 成功", -1 /* CACHED */),
-                                  _createElementVNode("option", { value: "4xx" }, "4xx 错误", -1 /* CACHED */),
-                                  _createElementVNode("option", { value: "5xx" }, "5xx 错误", -1 /* CACHED */)
-                                ]))], 544 /* NEED_HYDRATION, NEED_PATCH */), [
-                                  [_vModelSelect, $setup.filters.statusGroup]
-                                ]),
-                                _withDirectives(_createElementVNode("select", {
-                                  "onUpdate:modelValue": _cache[23] || (_cache[23] = $event => (($setup.filters.stickyHit) = $event)),
-                                  class: "select",
-                                  style: {"width":"112px","padding":"4px 8px"},
-                                  onChange: $setup.resetLogQuery
-                                }, [...(_cache[109] || (_cache[109] = [
-                                  _createElementVNode("option", { value: "" }, "全部粘性", -1 /* CACHED */),
-                                  _createElementVNode("option", { value: "1" }, "仅粘性命中", -1 /* CACHED */),
-                                  _createElementVNode("option", { value: "0" }, "未命中粘性", -1 /* CACHED */)
-                                ]))], 544 /* NEED_HYDRATION, NEED_PATCH */), [
-                                  [_vModelSelect, $setup.filters.stickyHit]
-                                ]),
-                                _createElementVNode("label", _hoisted_258, [
-                                  _withDirectives(_createElementVNode("input", {
-                                    "onUpdate:modelValue": _cache[24] || (_cache[24] = $event => (($setup.filters.onlyErrors) = $event)),
-                                    type: "checkbox",
-                                    onChange: $setup.resetLogQuery
-                                  }, null, 544 /* NEED_HYDRATION, NEED_PATCH */), [
-                                    [_vModelCheckbox, $setup.filters.onlyErrors]
-                                  ]),
-                                  _cache[110] || (_cache[110] = _createElementVNode("span", null, "仅报错", -1 /* CACHED */))
-                                ]),
-                                _createElementVNode("label", _hoisted_259, [
-                                  _withDirectives(_createElementVNode("input", {
-                                    "onUpdate:modelValue": _cache[25] || (_cache[25] = $event => (($setup.filters.onlyFailover) = $event)),
-                                    type: "checkbox",
-                                    onChange: $setup.resetLogQuery
-                                  }, null, 544 /* NEED_HYDRATION, NEED_PATCH */), [
-                                    [_vModelCheckbox, $setup.filters.onlyFailover]
-                                  ]),
-                                  _cache[111] || (_cache[111] = _createElementVNode("span", null, "仅切换", -1 /* CACHED */))
-                                ]),
-                                _withDirectives(_createElementVNode("input", {
-                                  "onUpdate:modelValue": _cache[26] || (_cache[26] = $event => (($setup.filters.q) = $event)),
-                                  class: "input",
-                                  style: {"width":"145px","padding":"4px 8px"},
-                                  placeholder: "搜模型/账号/错误...",
-                                  onKeyup: _withKeys($setup.resetLogQuery, ["enter"])
-                                }, null, 544 /* NEED_HYDRATION, NEED_PATCH */), [
-                                  [_vModelText, $setup.filters.q]
-                                ]),
-                                _createElementVNode("button", {
-                                  type: "button",
-                                  class: "btn sm",
-                                  onClick: $setup.resetLogQuery
-                                }, "查询"),
-                                _createElementVNode("button", {
-                                  type: "button",
-                                  class: "btn sm",
-                                  onClick: _cache[27] || (_cache[27] = $event => ($setup.exportLogs('json')))
-                                }, "导出 JSON"),
-                                _createElementVNode("button", {
-                                  type: "button",
-                                  class: "btn sm",
-                                  onClick: _cache[28] || (_cache[28] = $event => ($setup.exportLogs('csv')))
-                                }, "导出 CSV"),
-                                _createElementVNode("button", {
-                                  type: "button",
-                                  class: "btn sm danger",
-                                  onClick: $setup.clearLogs
-                                }, "清空日志")
-                              ])
-                            ]),
-                            _createElementVNode("div", _hoisted_260, [
-                              _createElementVNode("table", null, [
-                                _cache[113] || (_cache[113] = _createElementVNode("thead", null, [
-                                  _createElementVNode("tr", null, [
-                                    _createElementVNode("th", null, "时间"),
-                                    _createElementVNode("th", null, "专区 / 账号"),
-                                    _createElementVNode("th", null, "模型 / 来源 / 粘性"),
-                                    _createElementVNode("th", null, "状态 / 首字 / 耗时 / 流速"),
-                                    _createElementVNode("th", null, "Tokens (入/出/缓)"),
-                                    _createElementVNode("th", null, "消耗积分"),
-                                    _createElementVNode("th", null, "代理出口"),
-                                    _createElementVNode("th", { style: {"width":"72px"} }, "详情")
-                                  ])
-                                ], -1 /* CACHED */)),
-                                _createElementVNode("tbody", null, [
-                                  (!$setup.logRows.length)
-                                    ? (_openBlock(), _createElementBlock("tr", _hoisted_261, [...(_cache[112] || (_cache[112] = [
-                                        _createElementVNode("td", {
-                                          colspan: "8",
-                                          class: "text-muted",
-                                          style: {"text-align":"center","padding":"26px"}
-                                        }, "暂无匹配的反代请求记录", -1 /* CACHED */)
-                                      ]))]))
-                                    : _createCommentVNode("v-if", true),
-                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.logRows, (row) => {
-                                    return (_openBlock(), _createElementBlock("tr", {
-                                      key: row.id
-                                    }, [
-                                      _createElementVNode("td", _hoisted_262, _toDisplayString($setup.fmtTime(row.created_at)), 1 /* TEXT */),
-                                      _createElementVNode("td", null, [
-                                        _createElementVNode("span", {
-                                          class: "pill",
-                                          style: _normalizeStyle({
-                        background: $setup.brand(row.channel_id).bg,
-                        color: $setup.brand(row.channel_id).color,
-                        borderColor: $setup.brand(row.channel_id).border,
-                      })
-                                        }, _toDisplayString(row.channel_id), 5 /* TEXT, STYLE */),
-                                        (row.account_id === "router-blocked")
-                                          ? (_openBlock(), _createElementBlock("span", { key: 0, class: "pill red", style: {"margin-left":"6px"} }, "路由拦截"))
-                                          : _createElementVNode("span", _hoisted_263, _toDisplayString(row.account_name || row.account_id), 1 /* TEXT */)
-                                      ]),
-                                      _createElementVNode("td", null, [
-                                        _createElementVNode("span", _hoisted_264, _toDisplayString(row.model), 1 /* TEXT */),
-                                        (row.is_test)
-                                          ? (_openBlock(), _createElementBlock("span", _hoisted_265, "实测"))
-                                          : (_openBlock(), _createElementBlock("span", _hoisted_266, _toDisplayString(row.route_source), 1 /* TEXT */)),
-                                        (Number(row.sticky_hit) === 1)
-                                          ? (_openBlock(), _createElementBlock("span", _hoisted_267, "粘性"))
-                                          : _createCommentVNode("v-if", true),
-                                        ((row.attempts_count || $setup.parseTrace(row.trace_json).length) > 1)
-                                          ? (_openBlock(), _createElementBlock("span", _hoisted_268, " 尝试 " + _toDisplayString(row.attempts_count || $setup.parseTrace(row.trace_json).length) + " 次 ", 1 /* TEXT */))
-                                          : _createCommentVNode("v-if", true)
-                                      ]),
-                                      _createElementVNode("td", _hoisted_269, [
-                                        _createElementVNode("span", {
-                                          class: _normalizeClass(['pill', row.status_code >= 200 && row.status_code < 300 ? 'green' : 'red'])
-                                        }, _toDisplayString(row.status_code), 3 /* TEXT, CLASS */),
-                                        (row.ttft_ms != null)
-                                          ? (_openBlock(), _createElementBlock("span", _hoisted_270, " 首字 " + _toDisplayString(row.ttft_ms) + "ms · ", 1 /* TEXT */))
-                                          : _createCommentVNode("v-if", true),
-                                        _createElementVNode("span", _hoisted_271, _toDisplayString(row.latency_ms) + "ms", 1 /* TEXT */),
-                                        ($setup.rowTps(row))
-                                          ? (_openBlock(), _createElementBlock("span", _hoisted_272, _toDisplayString($setup.rowTps(row).toFixed(1)) + " tok/s ", 1 /* TEXT */))
-                                          : _createCommentVNode("v-if", true)
-                                      ]),
-                                      _createElementVNode("td", _hoisted_273, _toDisplayString(row.input_tokens) + " / " + _toDisplayString(row.output_tokens) + " / " + _toDisplayString(row.cached_tokens), 1 /* TEXT */),
-                                      _createElementVNode("td", _hoisted_274, [
-                                        (Number(row.credits_cost || 0) > 0)
-                                          ? (_openBlock(), _createElementBlock("strong", _hoisted_275, _toDisplayString($setup.fmtCredits(row.credits_cost)), 1 /* TEXT */))
-                                          : (_openBlock(), _createElementBlock("span", _hoisted_276, "—"))
-                                      ]),
-                                      _createElementVNode("td", _hoisted_277, _toDisplayString(row.proxy_label || 'direct'), 1 /* TEXT */),
-                                      _createElementVNode("td", null, [
-                                        _createElementVNode("button", {
-                                          type: "button",
-                                          class: "btn sm",
-                                          onClick: () => $setup.openDetailRow(row)
-                                        }, "详情", 8 /* PROPS */, _hoisted_278)
-                                      ])
-                                    ]))
-                                  }), 128 /* KEYED_FRAGMENT */))
-                                ])
-                              ])
-                            ]),
-                            _createElementVNode("div", _hoisted_279, [
-                              _createElementVNode("span", _hoisted_280, _toDisplayString($setup.logRows.length
-                  ? `第 ${$setup.logOffset + 1} - ${$setup.logOffset + $setup.logRows.length} 条 / 共 ${$setup.data.recentLogsTotal ?? $setup.logRows.length} 条`
-                  : '共 0 条记录'), 1 /* TEXT */),
-                              _createElementVNode("div", _hoisted_281, [
-                                _createElementVNode("button", {
-                                  type: "button",
-                                  class: "btn sm",
-                                  disabled: $setup.logOffset <= 0,
-                                  onClick: _cache[29] || (_cache[29] = $event => ($setup.pageLogs(-1)))
-                                }, "上一页", 8 /* PROPS */, _hoisted_282),
-                                _createElementVNode("button", {
-                                  type: "button",
-                                  class: "btn sm",
-                                  disabled: $setup.logOffset + $setup.LOG_LIMIT >= ($setup.data.recentLogsTotal ?? 0),
-                                  onClick: _cache[30] || (_cache[30] = $event => ($setup.pageLogs(1)))
-                                }, " 下一页 ", 8 /* PROPS */, _hoisted_283)
-                              ])
-                            ])
-                          ])
-                        ])
-                      ], 2112 /* STABLE_FRAGMENT, DEV_ROOT_FRAGMENT */))
-                    : _createCommentVNode("v-if", true)
+                    ], 2112))
+                  : _createCommentVNode("v-if", true)
         ])),
-    _createCommentVNode(" ════════════════════ REQUEST DETAIL MODAL ════════════════════ "),
+
+    _createCommentVNode(" ════════════════════ REQUEST DETAIL MODAL (TABBED) ════════════════════ "),
     ($setup.detailRow)
       ? (_openBlock(), _createElementBlock("div", {
           key: 2,
           class: "modal-mask",
-          onClick: _cache[32] || (_cache[32] = _withModifiers($event => ($setup.detailRow = null), ["self"]))
+          onClick: _withModifiers(() => { $setup.detailRow = null; }, ["self"])
         }, [
-          _createElementVNode("div", _hoisted_284, [
-            _createElementVNode("div", _hoisted_285, [
-              _cache[114] || (_cache[114] = _createElementVNode("div", { class: "modal-title" }, "全站请求追踪与故障切换回放", -1 /* CACHED */)),
-              _createElementVNode("div", { class: "row", style: {"gap":"6px"} }, [
-                _createElementVNode("button", {
-                  type: "button",
-                  class: "btn sm",
-                  onClick: () => $setup.copyCurlReplay($setup.detailRow)
-                }, "复制脱敏 cURL"),
+          _createElementVNode("div", { class: "modal-card cph-detail-modal" }, [
+            _createElementVNode("div", { class: "modal-head" }, [
+              _createElementVNode("div", { class: "row", style: { gap: "8px" } }, [
+                _createElementVNode("span", {
+                  class: _normalizeClass(["pill mono", $setup.detailRow.status_code >= 200 && $setup.detailRow.status_code < 300 ? "green" : $setup.detailRow.status_code === 429 ? "amber" : "red"])
+                }, "HTTP " + _toDisplayString($setup.detailRow.status_code), 3),
+                _createElementVNode("div", { class: "modal-title" }, "请求追踪 #" + _toDisplayString($setup.detailRow.id), 1)
+              ]),
+              _createElementVNode("div", { class: "row", style: { gap: "6px" } }, [
+                _createElementVNode("button", { type: "button", class: "btn sm", onClick: () => $setup.copyCurlReplay($setup.detailRow) }, "复制 cURL"),
                 ($setup.detailRow.channel_id && $setup.detailRow.channel_id !== "global")
-                  ? (_openBlock(), _createElementBlock("button", {
-                      key: 0,
-                      type: "button",
-                      class: "btn sm",
-                      onClick: () => { const cid = $setup.detailRow.channel_id; $setup.detailRow = null; $setup.emit("open-channel", cid); }
-                    }, "前往专区"))
+                  ? _createElementVNode("button", { type: "button", class: "btn sm", onClick: () => { const cid = $setup.detailRow.channel_id; $setup.detailRow = null; $setup.emit("open-channel", cid); } }, "前往专区")
                   : _createCommentVNode("v-if", true),
-                _createElementVNode("button", {
-                  type: "button",
-                  class: "btn ghost icon-only",
-                  "aria-label": "关闭",
-                  onClick: _cache[31] || (_cache[31] = $event => ($setup.detailRow = null))
-                }, [
-                  _createVNode($setup["CphIcon"], {
-                    name: "close",
-                    size: 16
-                  })
+                _createElementVNode("button", { type: "button", class: "btn ghost icon-only", "aria-label": "关闭", onClick: () => { $setup.detailRow = null; } }, [
+                  _createVNode($setup["CphIcon"], { name: "close", size: 16 })
                 ])
               ])
             ]),
-            _createElementVNode("div", _hoisted_286, [
-              _createElementVNode("div", _hoisted_287, [
-                _cache[115] || (_cache[115] = _createElementVNode("div", { style: {"font-size":"11px","color":"var(--muted)"} }, "专区 / 账号 / 模型", -1 /* CACHED */)),
-                _createElementVNode("div", _hoisted_288, " [" + _toDisplayString($setup.detailRow.channel_id) + "] " + _toDisplayString($setup.detailRow.account_name || $setup.detailRow.account_id), 1 /* TEXT */),
-                _createElementVNode("div", _hoisted_289, _toDisplayString($setup.detailRow.model) + " → " + _toDisplayString($setup.detailRow.upstream_model || $setup.detailRow.model), 1 /* TEXT */)
+
+            /* Metadata Strip */
+            _createElementVNode("div", { class: "cph-detail-meta-grid" }, [
+              _createElementVNode("div", { class: "cph-detail-meta-box" }, [
+                _createElementVNode("div", { class: "cph-dm-label" }, "专区 / 账号 / 模型"),
+                _createElementVNode("div", { class: "cph-dm-val" }, "[" + _toDisplayString($setup.detailRow.channel_id) + "] " + _toDisplayString($setup.detailRow.account_name || $setup.detailRow.account_id), 1),
+                _createElementVNode("div", { class: "cph-dm-sub mono" }, _toDisplayString($setup.detailRow.model) + ($setup.detailRow.upstream_model && $setup.detailRow.upstream_model !== $setup.detailRow.model ? " → " + $setup.detailRow.upstream_model : ""), 1)
               ]),
-              _createElementVNode("div", _hoisted_290, [
-                _cache[116] || (_cache[116] = _createElementVNode("div", { style: {"font-size":"11px","color":"var(--muted)"} }, "代理出口 / API Key", -1 /* CACHED */)),
-                _createElementVNode("div", _hoisted_291, _toDisplayString($setup.detailRow.proxy_label || 'direct'), 1 /* TEXT */),
-                _createElementVNode("div", _hoisted_292, " 密钥：" + _toDisplayString($setup.detailRow.api_key_name || '公开 / 默认') + " · " + _toDisplayString($setup.fmtTime($setup.detailRow.created_at)), 1 /* TEXT */)
+              _createElementVNode("div", { class: "cph-detail-meta-box" }, [
+                _createElementVNode("div", { class: "cph-dm-label" }, "代理出口 / 密钥 / 时间"),
+                _createElementVNode("div", { class: "cph-dm-val mono" }, _toDisplayString($setup.detailRow.proxy_label || "direct"), 1),
+                _createElementVNode("div", { class: "cph-dm-sub" }, "密钥：" + _toDisplayString($setup.detailRow.api_key_name || "默认") + " · " + _toDisplayString($setup.fmtTime($setup.detailRow.created_at)), 1)
               ])
             ]),
-            _createElementVNode("div", _hoisted_293, [
-              _createElementVNode("span", {
-                class: _normalizeClass(['pill', $setup.detailRow.status_code >= 200 && $setup.detailRow.status_code < 300 ? 'green' : 'red'])
-              }, " HTTP " + _toDisplayString($setup.detailRow.status_code), 3 /* TEXT, CLASS */),
-              ($setup.detailRow.ttft_ms != null)
-                ? (_openBlock(), _createElementBlock("span", _hoisted_294, "TTFT " + _toDisplayString($setup.detailRow.ttft_ms) + "ms", 1 /* TEXT */))
+
+            /* Performance Pills */
+            _createElementVNode("div", { class: "row", style: { gap: "6px", "flex-wrap": "wrap", "margin-bottom": "10px" } }, [
+              ($setup.detailRow.ttft_ms != null) ? _createElementVNode("span", { class: "pill blue mono" }, "TTFT " + _toDisplayString($setup.fmtMs($setup.detailRow.ttft_ms)), 1) : _createCommentVNode("v-if", true),
+              _createElementVNode("span", { class: "pill mono" }, "总耗时 " + _toDisplayString($setup.fmtMs($setup.detailRow.latency_ms)), 1),
+              ($setup.rowTps($setup.detailRow)) ? _createElementVNode("span", { class: "pill green mono" }, _toDisplayString($setup.rowTps($setup.detailRow).toFixed(1)) + " tok/s", 1) : _createCommentVNode("v-if", true),
+              (Number($setup.detailRow.sticky_hit) === 1) ? _createElementVNode("span", { class: "pill green" }, "粘性命中") : _createCommentVNode("v-if", true),
+              (($setup.detailRow.attempts_count || 1) > 1) ? _createElementVNode("span", { class: "pill amber" }, "切号尝试 " + _toDisplayString($setup.detailRow.attempts_count) + " 次", 1) : _createCommentVNode("v-if", true),
+              _createElementVNode("span", { class: "pill mono" }, "入 " + _toDisplayString($setup.fmtNum($setup.detailRow.input_tokens)) + " · 出 " + _toDisplayString($setup.fmtNum($setup.detailRow.output_tokens)) + ($setup.detailRow.cached_tokens ? " · 缓 " + $setup.fmtNum($setup.detailRow.cached_tokens) : ""), 1),
+              (Number($setup.detailRow.credits_cost || 0) > 0) ? _createElementVNode("span", { class: "pill amber mono" }, "积分 " + _toDisplayString($setup.fmtCredits($setup.detailRow.credits_cost)) + ($setup.detailRow.credit_multiplier != null ? " (×" + $setup.detailRow.credit_multiplier + ")" : ""), 1) : _createCommentVNode("v-if", true)
+            ]),
+
+            /* Inner Modal Tabs */
+            _createElementVNode("div", { class: "cph-modal-tabs" }, [
+              _createElementVNode("button", { type: "button", class: _normalizeClass(["cph-mtab", { active: $setup.detailTab === "overview" }]), onClick: () => { $setup.detailTab = "overview"; } }, "概览与轨迹 (" + _toDisplayString($setup.parseTrace($setup.detailRow.trace_json).length || 1) + ")", 3),
+              ($setup.detailRow.debug_req_json || $setup.detailRow._loadingDebug)
+                ? _createElementVNode("button", { type: "button", class: _normalizeClass(["cph-mtab", { active: $setup.detailTab === "req" }]), onClick: () => { $setup.detailTab = "req"; } }, "请求快照", 2)
                 : _createCommentVNode("v-if", true),
-              _createElementVNode("span", _hoisted_295, "总耗时 " + _toDisplayString($setup.detailRow.latency_ms) + "ms", 1 /* TEXT */),
-              ($setup.rowTps($setup.detailRow))
-                ? (_openBlock(), _createElementBlock("span", _hoisted_296, _toDisplayString($setup.rowTps($setup.detailRow).toFixed(1)) + " tok/s", 1 /* TEXT */))
-                : _createCommentVNode("v-if", true),
-              (Number($setup.detailRow.sticky_hit) === 1)
-                ? (_openBlock(), _createElementBlock("span", _hoisted_297, "粘性命中"))
-                : _createCommentVNode("v-if", true),
-              (($setup.detailRow.attempts_count || 1) > 1)
-                ? (_openBlock(), _createElementBlock("span", _hoisted_298, "尝试 " + _toDisplayString($setup.detailRow.attempts_count) + " 次", 1 /* TEXT */))
-                : _createCommentVNode("v-if", true),
-              _createElementVNode("span", _hoisted_299, " Tokens " + _toDisplayString($setup.detailRow.input_tokens) + " / " + _toDisplayString($setup.detailRow.output_tokens) + " / 缓 " + _toDisplayString($setup.detailRow.cached_tokens), 1 /* TEXT */),
-              (Number($setup.detailRow.credits_cost || 0) > 0)
-                ? (_openBlock(), _createElementBlock("span", _hoisted_300, " 预估消耗 " + _toDisplayString($setup.fmtCredits($setup.detailRow.credits_cost)) + " (倍率 " + _toDisplayString($setup.detailRow.credit_multiplier ?? '—') + ") ", 1 /* TEXT */))
+              ($setup.detailRow.debug_res_json || $setup.detailRow._loadingDebug)
+                ? _createElementVNode("button", { type: "button", class: _normalizeClass(["cph-mtab", { active: $setup.detailTab === "res" }]), onClick: () => { $setup.detailTab = "res"; } }, "响应快照", 2)
                 : _createCommentVNode("v-if", true)
             ]),
-            ($setup.detailRow.disguise_report)
-              ? (_openBlock(), _createElementBlock("div", _hoisted_301, [
-                  _cache[117] || (_cache[117] = _createElementVNode("label", null, "1:1 客户端伪装报告", -1 /* CACHED */)),
-                  _createElementVNode("div", _hoisted_302, _toDisplayString($setup.detailRow.disguise_report), 1 /* TEXT */)
-                ]))
-              : _createCommentVNode("v-if", true),
-            ($setup.detailRow.error_msg)
-              ? (_openBlock(), _createElementBlock("div", _hoisted_303, [
-                  _cache[118] || (_cache[118] = _createElementVNode("label", null, "错误详情", -1 /* CACHED */)),
-                  _createElementVNode("div", _hoisted_304, _toDisplayString($setup.detailRow.error_msg), 1 /* TEXT */)
-                ]))
-              : _createCommentVNode("v-if", true),
-            ($setup.detailRow._loadingDebug)
-              ? (_openBlock(), _createElementBlock("div", { key: "dbg-loading", class: "text-muted", style: {"padding":"10px 12px","background":"var(--surface-subtle)","border-radius":"8px","font-size":"12px"} }, "正在按需拉取完整脱敏请求/响应快照..."))
-              : _createCommentVNode("v-if", true),
-            ($setup.detailRow.debug_req_json)
-              ? (_openBlock(), _createElementBlock("div", _hoisted_305, [
-                  _cache[119] || (_cache[119] = _createElementVNode("label", null, "完整脱敏请求快照 (Inbound + Upstream)", -1 /* CACHED */)),
-                  _createElementVNode("div", _hoisted_306, _toDisplayString($setup.fmtDebug($setup.detailRow.debug_req_json)), 1 /* TEXT */)
-                ]))
-              : _createCommentVNode("v-if", true),
-            ($setup.detailRow.debug_res_json)
-              ? (_openBlock(), _createElementBlock("div", _hoisted_307, [
-                  _cache[120] || (_cache[120] = _createElementVNode("label", null, "完整响应与回复快照 (Reply + Reasoning + Raw)", -1 /* CACHED */)),
-                  _createElementVNode("div", _hoisted_308, _toDisplayString($setup.fmtDebug($setup.detailRow.debug_res_json)), 1 /* TEXT */)
-                ]))
-              : _createCommentVNode("v-if", true),
-            ($setup.parseTrace($setup.detailRow.trace_json).length)
-              ? (_openBlock(), _createElementBlock("div", _hoisted_309, [
-                  _createElementVNode("label", null, "路由尝试与故障切换轨迹 (" + _toDisplayString($setup.parseTrace($setup.detailRow.trace_json).length) + " 步)", 1 /* TEXT */),
-                  _createElementVNode("div", _hoisted_310, [
-                    (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.parseTrace($setup.detailRow.trace_json), (step, idx) => {
-                      return (_openBlock(), _createElementBlock("div", {
-                        key: idx,
-                        class: "trace-step"
-                      }, [
-                        _createElementVNode("div", null, [
-                          _createElementVNode("div", _hoisted_311, [
-                            _createElementVNode("span", _hoisted_312, "#" + _toDisplayString(step.attempt), 1 /* TEXT */),
-                            _createElementVNode("strong", null, _toDisplayString(step.channelId), 1 /* TEXT */),
-                            _createElementVNode("span", _hoisted_313, _toDisplayString(step.accountName), 1 /* TEXT */),
-                            (step.stickyHit)
-                              ? (_openBlock(), _createElementBlock("span", _hoisted_314, "粘性命中"))
-                              : _createCommentVNode("v-if", true)
-                          ]),
-                          _createElementVNode("div", _hoisted_315, "出口：" + _toDisplayString(step.proxyLabel), 1 /* TEXT */),
-                          (step.error)
-                            ? (_openBlock(), _createElementBlock("div", _hoisted_316, _toDisplayString(step.error), 1 /* TEXT */))
-                            : _createCommentVNode("v-if", true)
+
+            /* Tab: Overview & Trace */
+            ($setup.detailTab === "overview")
+              ? (_openBlock(), _createElementBlock("div", { key: "dt-ov", class: "cph-detail-scroll" }, [
+                  ($setup.detailRow.error_msg)
+                    ? _createElementVNode("div", { class: "field" }, [
+                        _createElementVNode("div", { class: "row", style: { "justify-content": "space-between", "margin-bottom": "4px" } }, [
+                          _createElementVNode("label", { style: { margin: 0, color: "var(--danger)" } }, "错误详情"),
+                          _createElementVNode("button", { type: "button", class: "btn ghost sm", style: { height: "22px", padding: "0 6px" }, onClick: () => $setup.copyDetailText($setup.detailRow.error_msg, "错误信息") }, "复制错误")
                         ]),
-                        _createElementVNode("div", _hoisted_317, [
-                          _createElementVNode("span", {
-                            class: _normalizeClass(['pill', step.statusCode >= 200 && step.statusCode < 300 ? 'green' : 'red'])
-                          }, _toDisplayString(step.statusCode), 3 /* TEXT, CLASS */),
-                          _createElementVNode("span", _hoisted_318, _toDisplayString(step.latencyMs) + "ms", 1 /* TEXT */)
+                        _createElementVNode("div", { class: "cph-detail-err mono" }, _toDisplayString($setup.detailRow.error_msg), 1)
+                      ])
+                    : _createCommentVNode("v-if", true),
+                  ($setup.detailRow.disguise_report)
+                    ? _createElementVNode("div", { class: "field" }, [
+                        _createElementVNode("label", null, "1:1 客户端伪装报告"),
+                        _createElementVNode("div", { class: "cph-detail-pre mono" }, _toDisplayString($setup.detailRow.disguise_report), 1)
+                      ])
+                    : _createCommentVNode("v-if", true),
+                  ($setup.parseTrace($setup.detailRow.trace_json).length)
+                    ? _createElementVNode("div", { class: "field" }, [
+                        _createElementVNode("label", null, "路由尝试与故障切换轨迹 (" + _toDisplayString($setup.parseTrace($setup.detailRow.trace_json).length) + " 步)", 1),
+                        _createElementVNode("div", { class: "trace-list" }, [
+                          (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.parseTrace($setup.detailRow.trace_json), (step, idx) => {
+                            return (_openBlock(), _createElementBlock("div", { key: idx, class: "trace-step" }, [
+                              _createElementVNode("div", null, [
+                                _createElementVNode("div", { class: "row", style: { gap: "6px" } }, [
+                                  _createElementVNode("span", { class: "pill mono" }, "#" + _toDisplayString(step.attempt), 1),
+                                  _createElementVNode("strong", null, _toDisplayString(step.channelId), 1),
+                                  _createElementVNode("span", { class: "text-muted" }, _toDisplayString(step.accountName), 1),
+                                  (step.stickyHit) ? _createElementVNode("span", { class: "pill green", style: { "font-size": "10px" } }, "粘性命中") : _createCommentVNode("v-if", true)
+                                ]),
+                                _createElementVNode("div", { class: "text-muted mono", style: { "font-size": "11px", "margin-top": "3px" } }, "出口：" + _toDisplayString(step.proxyLabel || "direct"), 1),
+                                (step.error) ? _createElementVNode("div", { class: "mono", style: { "font-size": "11.5px", color: "var(--danger)", "margin-top": "3px", "word-break": "break-all" } }, _toDisplayString(step.error), 1) : _createCommentVNode("v-if", true)
+                              ]),
+                              _createElementVNode("div", { class: "row", style: { gap: "6px", "flex-shrink": "0" } }, [
+                                _createElementVNode("span", { class: _normalizeClass(["pill mono", step.statusCode >= 200 && step.statusCode < 300 ? "green" : "red"]) }, _toDisplayString(step.statusCode), 3),
+                                _createElementVNode("span", { class: "mono text-muted", style: { "font-size": "11.5px" } }, _toDisplayString($setup.fmtMs(step.latencyMs)), 1)
+                              ])
+                            ]));
+                          }), 128))
                         ])
-                      ]))
-                    }), 128 /* KEYED_FRAGMENT */))
-                  ])
+                      ])
+                    : _createCommentVNode("v-if", true)
                 ]))
-              : _createCommentVNode("v-if", true)
+              : ($setup.detailTab === "req")
+                ? (_openBlock(), _createElementBlock("div", { key: "dt-req", class: "cph-detail-scroll" }, [
+                    ($setup.detailRow._loadingDebug)
+                      ? _createElementVNode("div", { class: "text-muted", style: { padding: "14px", "text-align": "center" } }, "正在拉取脱敏请求快照...")
+                      : _createElementVNode("div", null, [
+                          _createElementVNode("div", { class: "row", style: { "justify-content": "space-between", "margin-bottom": "6px" } }, [
+                            _createElementVNode("span", { class: "text-muted", style: { "font-size": "11.5px" } }, "完整脱敏请求快照 (Inbound + Upstream)"),
+                            _createElementVNode("button", { type: "button", class: "btn sm", onClick: () => $setup.copyDetailText($setup.fmtDebug($setup.detailRow.debug_req_json), "请求快照") }, "复制 JSON")
+                          ]),
+                          _createElementVNode("pre", { class: "cph-detail-code mono" }, _toDisplayString($setup.fmtDebug($setup.detailRow.debug_req_json)), 1)
+                        ])
+                  ]))
+                : (_openBlock(), _createElementBlock("div", { key: "dt-res", class: "cph-detail-scroll" }, [
+                    ($setup.detailRow._loadingDebug)
+                      ? _createElementVNode("div", { class: "text-muted", style: { padding: "14px", "text-align": "center" } }, "正在拉取脱敏响应快照...")
+                      : _createElementVNode("div", null, [
+                          _createElementVNode("div", { class: "row", style: { "justify-content": "space-between", "margin-bottom": "6px" } }, [
+                            _createElementVNode("span", { class: "text-muted", style: { "font-size": "11.5px" } }, "完整响应与回复快照 (Reply + Reasoning + Raw)"),
+                            _createElementVNode("button", { type: "button", class: "btn sm", onClick: () => $setup.copyDetailText($setup.fmtDebug($setup.detailRow.debug_res_json), "响应快照") }, "复制 JSON")
+                          ]),
+                          _createElementVNode("pre", { class: "cph-detail-code mono" }, _toDisplayString($setup.fmtDebug($setup.detailRow.debug_res_json)), 1)
+                        ])
+                  ]))
           ])
         ]))
       : _createCommentVNode("v-if", true)
@@ -6363,6 +6102,381 @@ export function create_AiAssistantView() {
                     ]);
                   })),
                 ]) : null,
+              ]),
+            ]),
+          ]),
+        ]);
+      };
+    },
+  });
+}
+
+export function create_SettingsRetryPanel() {
+  const V = globalThis.__CPH_RUNTIME__.vue;
+  const { ref, computed, onMounted, onUnmounted } = V;
+  const defineComponent = V.defineComponent || ((x) => x);
+  const h = V.h || ((tag, props, children) => V.createVNode(tag, props, children));
+  const rt = () => globalThis.__CPH_RUNTIME__;
+
+  function fmtDur(sec) {
+    const s = Math.max(0, Math.round(Number(sec || 0)));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m ${s % 60}s`;
+    const hr = Math.floor(m / 60);
+    return `${hr}h ${m % 60}m`;
+  }
+  function fmtStrat(st) {
+    const map = {
+      'expiry-first': '到期优先',
+      'balance-first': '余额优先',
+      'round-robin': '均衡轮询',
+      'least-used': '最少使用',
+      'channel-then-expiry': '渠道→到期',
+      'expiring-then-channel': '限时优先',
+    };
+    return map[st] || st || '到期优先';
+  }
+
+  return defineComponent({
+    name: 'SettingsRetryPanel',
+    emits: ['notify', 'open-pod', 'settings-updated', 'cooldown-count'],
+    setup(_props, { emit }) {
+      const loading = ref(false);
+      const saving = ref(false);
+      const clearing = ref(false);
+      const clearOverrides = ref(false);
+      const nowTick = ref(Date.now());
+      const cooldowns = ref([]);
+      const failover = ref({ totalFailovers: 0, recoveredFailovers: 0, failedRequests: 0, topErrors: [] });
+      const channels = ref([]);
+      const form = ref({
+        maxRetries: 3,
+        retryDelayMs: 0,
+        retryOn429: true,
+        retryOn5xx: true,
+        requestTimeoutMs: 300000,
+        streamHeaderTimeoutMs: 300000,
+        streamIdleStallMs: 300000,
+        rateLimitCooldownSec: 60,
+        authErrorCooldownSec: 300,
+        errorCooldownSec: 30,
+      });
+      let tickTimer = null;
+
+      const recoveryRate = computed(() => {
+        const t = Number(failover.value.totalFailovers || 0);
+        const r = Number(failover.value.recoveredFailovers || 0);
+        return t > 0 ? Math.round((r / t) * 1000) / 10 : 100;
+      });
+
+      async function loadData(silent = false) {
+        if (!silent) loading.value = true;
+        try {
+          const res = await rt().apiFetch('/api/global/reliability');
+          if (res?.globalSettings) {
+            const gs = res.globalSettings;
+            form.value = {
+              maxRetries: gs.maxRetries ?? 3,
+              retryDelayMs: gs.retryDelayMs ?? 0,
+              retryOn429: gs.retryOn429 !== false,
+              retryOn5xx: gs.retryOn5xx !== false,
+              requestTimeoutMs: gs.requestTimeoutMs ?? 300000,
+              streamHeaderTimeoutMs: gs.streamHeaderTimeoutMs ?? 300000,
+              streamIdleStallMs: gs.streamIdleStallMs ?? 300000,
+              rateLimitCooldownSec: gs.rateLimitCooldownSec ?? 60,
+              authErrorCooldownSec: gs.authErrorCooldownSec ?? 300,
+              errorCooldownSec: gs.errorCooldownSec ?? 30,
+            };
+          }
+          cooldowns.value = Array.isArray(res?.activeCooldowns) ? res.activeCooldowns : [];
+          failover.value = res?.failoverSummary || { totalFailovers: 0, recoveredFailovers: 0, failedRequests: 0, topErrors: [] };
+          channels.value = Array.isArray(res?.channels) ? res.channels : [];
+          emit('cooldown-count', cooldowns.value.length);
+        } catch (err) {
+          if (!silent) emit('notify', err?.message || '加载重试与冷却数据失败', 'error');
+        } finally {
+          if (!silent) loading.value = false;
+        }
+      }
+
+      async function saveConfig() {
+        if (saving.value) return;
+        saving.value = true;
+        const ni = (v, fb) => { const n = Number(v); return v === '' || v == null || !Number.isFinite(n) ? fb : n; };
+        try {
+          const payload = {
+            maxRetries: ni(form.value.maxRetries, 3),
+            retryDelayMs: ni(form.value.retryDelayMs, 0),
+            retryOn429: !!form.value.retryOn429,
+            retryOn5xx: !!form.value.retryOn5xx,
+            requestTimeoutMs: ni(form.value.requestTimeoutMs, 300000),
+            streamHeaderTimeoutMs: ni(form.value.streamHeaderTimeoutMs, 300000),
+            streamIdleStallMs: ni(form.value.streamIdleStallMs, 300000),
+            rateLimitCooldownSec: ni(form.value.rateLimitCooldownSec, 60),
+            authErrorCooldownSec: ni(form.value.authErrorCooldownSec, 300),
+            errorCooldownSec: ni(form.value.errorCooldownSec, 30),
+            ...(clearOverrides.value ? { applyRetriesOverride: 'clear', applyRetriesToRoutes: true } : {}),
+          };
+          const res = await rt().apiFetch('/api/settings', { method: 'PATCH', body: JSON.stringify(payload) });
+          if (res?.settings) {
+            emit('settings-updated', res.settings);
+          }
+          emit('notify', clearOverrides.value ? '重试与冷却配置已保存，并已重置各分舱/路由重试覆盖' : '重试、超时与冷却配置已保存并即时生效');
+          await loadData(true);
+        } catch (err) {
+          emit('notify', err?.message || '保存重试配置失败', 'error');
+        } finally {
+          saving.value = false;
+        }
+      }
+
+      async function clearCooldown(accountId, model) {
+        if (clearing.value) return;
+        clearing.value = true;
+        try {
+          const body = accountId ? { accountId, ...(model && model !== '*' ? { model } : {}) } : {};
+          const res = await rt().apiFetch('/api/global/cooldowns/clear', { method: 'POST', body: JSON.stringify(body) });
+          emit('notify', `已解除冷却 ${res?.cleared ?? 0} 条记录`);
+          await loadData(true);
+        } catch (err) {
+          emit('notify', err?.message || '解除冷却失败', 'error');
+        } finally {
+          clearing.value = false;
+        }
+      }
+
+      onMounted(() => {
+        loadData();
+        tickTimer = setInterval(() => { nowTick.value = Date.now(); }, 1000);
+      });
+      onUnmounted(() => {
+        if (tickTimer) clearInterval(tickTimer);
+      });
+
+      const numField = (label, key, min, max, step) => h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+        h('label', null, label),
+        h('input', {
+          class: 'input tabular',
+          type: 'number',
+          min: String(min),
+          max: String(max),
+          ...(step ? { step: String(step) } : {}),
+          value: form.value[key],
+          onInput: (ev) => { form.value[key] = ev.target.value === '' ? '' : Number(ev.target.value); },
+        }),
+      ]);
+
+      return () => {
+        const brand = (cid) => rt().getChannelBrand(cid);
+        const topErrs = failover.value.topErrors || [];
+        return h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+          // Action Bar
+          h('div', { class: 'cph-compact-bar' }, [
+            h('div', null, [
+              h('strong', { style: { 'font-size': '13px', color: 'var(--ink)' } }, '全局重试策略、超时阈值与冷却容灾中心'),
+              h('div', { style: { 'font-size': '11.5px', color: 'var(--muted)' } }, '统一管理换号重试上限、429/5xx 故障切换、流式假死熔断与账号冷却解封'),
+            ]),
+            h('div', { class: 'row', style: { gap: '8px' } }, [
+              h('button', { type: 'button', class: 'btn sm', disabled: loading.value, onClick: () => loadData(false) }, loading.value ? '刷新中...' : '刷新状态'),
+              h('button', { type: 'button', class: 'btn primary sm', disabled: saving.value, onClick: saveConfig }, saving.value ? '保存中...' : '保存重试与冷却配置'),
+            ]),
+          ]),
+
+          // 4 KPI Cards
+          h('div', { class: 'cph-kpi-compact', style: { 'margin-bottom': '0' } }, [
+            h('div', { class: 'kpi-card' }, [
+              h('div', { class: 'kpi-label' }, '故障切换总次数'),
+              h('div', { class: 'kpi-value tabular' }, String(failover.value.totalFailovers || 0)),
+              h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '遇限流/异常自动切换节点次数'),
+            ]),
+            h('div', { class: 'kpi-card' }, [
+              h('div', { class: 'kpi-label' }, '切号恢复成功率'),
+              h('div', { class: 'kpi-value tabular text-emerald' }, `${recoveryRate.value}%`),
+              h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, `成功兜底 ${failover.value.recoveredFailovers || 0} 次`),
+            ]),
+            h('div', { class: 'kpi-card' }, [
+              h('div', { class: 'kpi-label' }, '当前冷却中节点'),
+              h('div', { class: `kpi-value tabular ${cooldowns.value.length ? 'text-danger' : 'text-emerald'}` }, String(cooldowns.value.length)),
+              h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '429 / 401 / 5xx 自动退避冷却'),
+            ]),
+            h('div', { class: 'kpi-card' }, [
+              h('div', { class: 'kpi-label' }, '全站失败请求 (非2xx)'),
+              h('div', { class: 'kpi-value tabular' }, String(failover.value.failedRequests || 0)),
+              h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, `当前全局默认重试 ${form.value.maxRetries ?? 3} 次`),
+            ]),
+          ]),
+
+          // Two Config Cards Side by Side
+          h('div', { class: 'grid-2', style: { gap: '14px' } }, [
+            h('section', { class: 'cph-cfg-card' }, [
+              h('div', { class: 'cph-cfg-head' }, [
+                h('div', null, [
+                  h('div', { class: 'cph-cfg-title' }, '1. 重试次数与触发条件'),
+                  h('div', { class: 'cph-cfg-sub' }, '总尝试次数 = 1 + 最大重试次数；支持跨账号/跨通道无感兜底'),
+                ]),
+              ]),
+              h('div', { class: 'cph-cfg-body' }, [
+                h('div', { class: 'grid-2', style: { gap: '10px' } }, [
+                  numField('全局默认最大重试 (0=不重试, 0~15)', 'maxRetries', 0, 15),
+                  numField('重试退避间隔 (ms, 0~10000)', 'retryDelayMs', 0, 10000),
+                ]),
+                h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px', 'padding-top': '4px' } }, [
+                  h('label', { class: 'row', style: { cursor: 'pointer', gap: '7px', 'font-size': '12.5px' } }, [
+                    h('input', { type: 'checkbox', checked: !!form.value.retryOn429, onChange: (ev) => { form.value.retryOn429 = ev.target.checked; } }),
+                    h('span', null, '遇 HTTP 429 限流 / 额度受限时自动换号重试'),
+                  ]),
+                  h('label', { class: 'row', style: { cursor: 'pointer', gap: '7px', 'font-size': '12.5px' } }, [
+                    h('input', { type: 'checkbox', checked: !!form.value.retryOn5xx, onChange: (ev) => { form.value.retryOn5xx = ev.target.checked; } }),
+                    h('span', null, '遇 5xx / 网络异常 / 超时假死时自动换号重试'),
+                  ]),
+                  h('label', { class: 'row', style: { cursor: 'pointer', gap: '7px', 'font-size': '12px', color: 'var(--muted)', 'padding-top': '4px', 'border-top': '1px dashed var(--border)' } }, [
+                    h('input', { type: 'checkbox', checked: !!clearOverrides.value, onChange: (ev) => { clearOverrides.value = ev.target.checked; } }),
+                    h('span', null, '保存时清除所有分舱与路由规则的单独重试覆盖，全站统一继承全局值'),
+                  ]),
+                ]),
+              ]),
+            ]),
+
+            h('section', { class: 'cph-cfg-card' }, [
+              h('div', { class: 'cph-cfg-head' }, [
+                h('div', null, [
+                  h('div', { class: 'cph-cfg-title' }, '2. 请求超时与异常冷却基数'),
+                  h('div', { class: 'cph-cfg-sub' }, '防止上游长耗时挂起与频繁撞墙，按错误类别分级退避'),
+                ]),
+              ]),
+              h('div', { class: 'cph-cfg-body' }, [
+                h('div', { class: 'grid-3', style: { gap: '10px' } }, [
+                  numField('非流式超时 (ms)', 'requestTimeoutMs', 5000, 1800000, 1000),
+                  numField('流式首包超时 (ms)', 'streamHeaderTimeoutMs', 5000, 1200000, 1000),
+                  numField('流式假死熔断 (ms)', 'streamIdleStallMs', 5000, 1800000, 1000),
+                  numField('429 冷却基数 (秒)', 'rateLimitCooldownSec', 1, 3600),
+                  numField('401/403 鉴权冷却 (秒)', 'authErrorCooldownSec', 5, 86400),
+                  numField('通用异常冷却 (秒)', 'errorCooldownSec', 1, 3600),
+                ]),
+              ]),
+            ]),
+          ]),
+
+          // Active Cooldowns Table
+          h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+            h('div', { class: 'panel-header' }, [
+              h('div', null, [
+                h('div', { class: 'panel-title' }, `当前处于冷却期的账号 / 模型 (${cooldowns.value.length})`),
+                h('div', { class: 'panel-subtitle' }, '账号触发限流或上游报错后进入指数退避冷却，支持人工一键立即解封'),
+              ]),
+              h('button', {
+                type: 'button',
+                class: 'btn danger sm',
+                disabled: !cooldowns.value.length || clearing.value,
+                onClick: () => clearCooldown(),
+              }, '一键全部解封'),
+            ]),
+            h('div', { class: 'table-wrap' }, [
+              h('table', null, [
+                h('thead', null, [
+                  h('tr', null, [
+                    h('th', null, '专区 / 账号'),
+                    h('th', null, '受限模型'),
+                    h('th', null, '连续失败'),
+                    h('th', null, '剩余冷却'),
+                    h('th', null, '最近错误原因'),
+                    h('th', { style: { width: '92px' } }, '操作'),
+                  ]),
+                ]),
+                h('tbody', null, cooldowns.value.length === 0
+                  ? [h('tr', null, [h('td', { colspan: '6', class: 'text-muted', style: { 'text-align': 'center', padding: '20px' } }, '当前全站无冷却账号，所有节点健康在线')])]
+                  : cooldowns.value.map((cd) => {
+                      const b = brand(cd.channelId);
+                      const remSec = Math.max(0, Math.ceil((cd.cooldownUntil - nowTick.value) / 1000));
+                      return h('tr', { key: `${cd.accountId}::${cd.model}` }, [
+                        h('td', null, [
+                          h('span', { class: 'pill', style: { background: b.bg, color: b.color, borderColor: b.border, 'margin-right': '6px', 'font-size': '10.5px' } }, cd.channelName || cd.channelId),
+                          h('strong', null, cd.accountName),
+                        ]),
+                        h('td', { class: 'mono', style: { 'font-size': '12px' } }, cd.model === '*' ? '全部模型 (*)' : cd.model),
+                        h('td', { class: 'tabular' }, [h('span', { class: 'pill red' }, `${cd.consecutiveFailures} 次`)]),
+                        h('td', { class: 'mono tabular', style: { 'font-weight': '600', color: 'var(--danger)' } }, fmtDur(remSec)),
+                        h('td', { class: 'mono text-muted', style: { 'font-size': '11.5px', 'max-width': '280px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: cd.reason || '' }, cd.reason || '—'),
+                        h('td', null, [
+                          h('button', { type: 'button', class: 'btn sm', disabled: clearing.value, onClick: () => clearCooldown(cd.accountId, cd.model) }, '立即解封'),
+                        ]),
+                      ]);
+                    })
+                ),
+              ]),
+            ]),
+          ]),
+
+          // Bottom 2-col: Top Errors + Per-Channel Retry Overrides
+          h('div', { class: 'grid-2', style: { gap: '14px' } }, [
+            h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+              h('div', { class: 'panel-header' }, [
+                h('div', null, [
+                  h('div', { class: 'panel-title' }, `高频上游错误聚合 (${topErrs.length})`),
+                  h('div', { class: 'panel-subtitle' }, '按状态码、专区与模型归类最近异常样本'),
+                ]),
+              ]),
+              h('div', { class: 'table-wrap' }, [
+                h('table', null, [
+                  h('thead', null, [
+                    h('tr', null, [
+                      h('th', null, '状态 / 专区'),
+                      h('th', null, '模型'),
+                      h('th', null, '次数'),
+                      h('th', null, '错误摘要'),
+                    ]),
+                  ]),
+                  h('tbody', null, topErrs.length === 0
+                    ? [h('tr', null, [h('td', { colspan: '4', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无高频错误记录')])]
+                    : topErrs.map((err, idx) => h('tr', { key: idx }, [
+                        h('td', null, [
+                          h('span', { class: 'pill red mono', style: { 'margin-right': '5px', 'font-size': '10.5px' } }, String(err.statusCode)),
+                          h('span', { class: 'mono', style: { 'font-size': '11.5px' } }, err.channelId),
+                        ]),
+                        h('td', { class: 'mono', style: { 'font-size': '11.5px' } }, err.model),
+                        h('td', { class: 'tabular' }, [h('strong', null, String(err.count))]),
+                        h('td', { class: 'mono text-muted', style: { 'font-size': '11px', 'max-width': '220px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: err.errorSample || '' }, err.errorSample || '—'),
+                      ]))
+                  ),
+                ]),
+              ]),
+            ]),
+
+            h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+              h('div', { class: 'panel-header' }, [
+                h('div', null, [
+                  h('div', { class: 'panel-title' }, `各分舱重试与策略覆盖 (${channels.value.length})`),
+                  h('div', { class: 'panel-subtitle' }, '点击专区直达该分舱调整独立重试上限或选号策略'),
+                ]),
+              ]),
+              h('div', { class: 'table-wrap' }, [
+                h('table', null, [
+                  h('thead', null, [
+                    h('tr', null, [
+                      h('th', null, '专区'),
+                      h('th', null, '选号策略'),
+                      h('th', null, '粘性 TTL'),
+                      h('th', null, '重试上限'),
+                    ]),
+                  ]),
+                  h('tbody', null, channels.value.map((ch) => {
+                    const b = brand(ch.channelId);
+                    const hasCustomRetry = ch.maxRetries != null;
+                    return h('tr', { key: ch.channelId, style: { cursor: 'pointer' }, onClick: () => emit('open-pod', ch.channelId) }, [
+                      h('td', null, [
+                        h('span', { class: 'pill', style: { background: b.bg, color: b.color, borderColor: b.border, 'margin-right': '6px', 'font-size': '10px', padding: '0 5px' } }, b.icon),
+                        h('strong', { style: { 'font-size': '12.5px' } }, ch.name),
+                        ch.activeCooldownCount > 0 ? h('span', { class: 'pill red', style: { 'margin-left': '5px', 'font-size': '10px' } }, `❄${ch.activeCooldownCount}`) : null,
+                      ]),
+                      h('td', null, [h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, fmtStrat(ch.loadBalanceStrategy))]),
+                      h('td', { class: 'mono text-muted', style: { 'font-size': '11.5px' } }, Number(ch.sessionAffinityTtlSec || 0) === 0 ? '关闭' : `${ch.sessionAffinityTtlSec}s`),
+                      h('td', null, [
+                        h('span', { class: `pill ${hasCustomRetry ? 'amber' : ''}`, style: { 'font-size': '10.5px' } }, hasCustomRetry ? `独立 ${ch.maxRetries} 次` : `继承全局 (${form.value.maxRetries ?? 3})`),
+                      ]),
+                    ]);
+                  })),
+                ]),
               ]),
             ]),
           ]),
