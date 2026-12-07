@@ -958,11 +958,11 @@ input[type="checkbox"]{width:15px;height:15px;accent-color:var(--accent);cursor:
 .cph-capi-dot.warn{background:#f59e0b;box-shadow:0 0 0 3px rgba(245,158,11,.18)}
 .cph-capi-dot.err{background:#ef4444;box-shadow:0 0 0 3px rgba(239,68,68,.18)}
 .cph-capi-dot.off{background:#94a3b8}
-.cph-switch{position:relative;width:30px;height:17px;border-radius:999px;border:none;background:#cbd5e1;cursor:pointer;padding:0;flex-shrink:0;transition:background .15s ease}
-.cph-switch.on{background:#0f766e}
-.cph-switch:disabled{opacity:.5;cursor:not-allowed}
-.cph-switch-thumb{position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:999px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .15s ease}
-.cph-switch.on .cph-switch-thumb{transform:translateX(13px)}
+.cph-capi-switch{position:relative;width:30px;height:17px;border-radius:999px;border:none;background:#cbd5e1;cursor:pointer;padding:0;flex-shrink:0;transition:background .15s ease}
+.cph-capi-switch.on{background:#0f766e}
+.cph-capi-switch:disabled{opacity:.5;cursor:not-allowed}
+.cph-capi-switch-thumb{position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:999px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .15s ease}
+.cph-capi-switch.on .cph-capi-switch-thumb{transform:translateX(13px)}
 .cph-capi-url-row{display:flex;align-items:center;gap:6px;min-width:0}
 .cph-capi-url{font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
 .cph-mini-icon-btn{border:none;background:transparent;color:var(--muted);padding:2px 4px;border-radius:5px;cursor:pointer;display:inline-flex;align-items:center}
@@ -1038,9 +1038,9 @@ input[type="checkbox"]{width:15px;height:15px;accent-color:var(--accent);cursor:
 .cph-capi-autoassign-box{padding:10px 12px;margin-bottom:10px;border-radius:9px;background:#f5f3ff;border:1px solid #ddd6fe}
 .cph-capi-kp-table td{vertical-align:middle;padding:8px 9px}
 .cph-capi-kp-table tr.cph-kp-muted{opacity:.62;background:var(--surface-subtle)}
-.cph-switch.sm{width:26px;height:15px}
-.cph-switch.sm .cph-switch-thumb{width:11px;height:11px}
-.cph-switch.sm.on .cph-switch-thumb{transform:translateX(11px)}
+.cph-capi-switch.sm{width:26px;height:15px}
+.cph-capi-switch.sm .cph-capi-switch-thumb{width:11px;height:11px}
+.cph-capi-switch.sm.on .cph-capi-switch-thumb{transform:translateX(11px)}
 .cph-kp-proxy-sel{height:27px;font-size:11.5px;padding:0 24px 0 8px;width:100%;max-width:240px}
 .cph-kp-proxy-sel.dedicated{border-color:#8b5cf6;background:#f5f3ff;color:#5b21b6;font-weight:600}
 .cph-kp-proxy-sel.direct{border-color:#0f766e;background:#f0fdfa;color:#0f766e;font-weight:600}
@@ -1052,3 +1052,15 @@ input[type="checkbox"]{width:15px;height:15px;accent-color:var(--accent);cursor:
   .cph-capi-kp-bar{flex-direction:column;align-items:stretch}
   .cph-kp-proxy-sel{max-width:none}
 }
+
+/* 20261207d: Context-window smart routing badges, CreditsHub & SettingsCacheStickyPanel */
+.cph-ctx-badge{display:inline-flex;align-items:center;padding:0 5px;height:18px;border-radius:5px;font-size:10px;font-weight:700;font-family:var(--font-mono,monospace);background:#f1f5f9;color:#475569;border:1px solid #cbd5e1;line-height:1;white-space:nowrap}
+.cph-ctx-badge.is-long{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
+.cph-ctx-badge.is-short{background:#fffbeb;color:#b45309;border-color:#fde68a}
+.cph-ctx-tier-pill{display:inline-flex;align-items:center;gap:4px;margin-top:4px;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:600;background:#ecfdf5;color:#047857;border:1px solid #a7f3d0;white-space:nowrap}
+.cph-credits-two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.cph-ctx-learned-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 14px;border-radius:10px;background:var(--surface-subtle,#f8fafc);border:1px solid var(--border,#e2e8f0)}
+.cph-ctx-learned-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:8px;background:#fff;border:1px solid #e2e8f0;font-size:11.5px}
+.cph-kpi-inline-link{border:none;background:transparent;color:var(--accent,#4f46e5);font-size:11px;font-weight:600;cursor:pointer;padding:0 2px;text-decoration:none}
+.cph-kpi-inline-link:hover{text-decoration:underline}
+@media (max-width: 960px){.cph-credits-two-col{grid-template-columns:1fr}}

@@ -132,6 +132,11 @@ export async function buildApp(options = {}) {
             const m = modelRepo.findAnyByModelOrAlias(cid, model) || modelRepo.findNormalizedMatch?.(cid, model, { includeDisabled: true });
             return m ? m.enabled !== false : true;
         },
+        resolveModelContextLimit: (cid, model) => {
+            const m = modelRepo.findAnyByModelOrAlias(cid, model) || modelRepo.findNormalizedMatch?.(cid, model, { includeDisabled: true });
+            const cap = Number(m?.capabilities?.maxInputTokens || 0);
+            return Number.isFinite(cap) && cap > 0 ? cap : null;
+        },
         onCooldownAccount: (cid, accountId, cooldownUntil) => {
             accountRepo.update(cid, accountId, { cooldownUntil });
         },

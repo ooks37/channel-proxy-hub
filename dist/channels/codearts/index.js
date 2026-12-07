@@ -1240,7 +1240,7 @@ export function createCodeArtsChannel(transport) {
                     vision: m.supportsImages,
                     tools: true,
                     ...(m.creditRatio ? { creditRatio: m.creditRatio } : {}),
-                    ...(m.maxInputTokens ? { maxInputTokens: m.maxInputTokens } : {}),
+                    maxInputTokens: m.maxInputTokens || (/deepseek|kimi/i.test(String(m.id || '')) ? 262_144 : 202_752),
                     ...(m.maxOutputTokens ? { maxOutputTokens: m.maxOutputTokens } : {}),
                     syncedAt,
                 },

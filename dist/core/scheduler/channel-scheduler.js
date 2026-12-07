@@ -795,7 +795,7 @@ export class ChannelScheduler {
                             remainCredits: nextRemain,
                             nearestExpiryAt: nextExpiry,
                             quotaDetail: nextDetail,
-                            lastError: res.success ? null : res.message,
+                            lastError: res.success ? null : (/暂无可领取|未开放新的|暂不支持|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|ineligible/i.test(String(res.message || '')) ? acc.lastError : res.message),
                         });
                         this.statsRepo?.recordCreditSnapshot?.({
                             channelId,
@@ -807,7 +807,7 @@ export class ChannelScheduler {
                     else if (res.success && acc.lastError) {
                         this.accountRepo.update(channelId, acc.id, { lastError: null });
                     }
-                    else if (!res.success && res.message) {
+                    else if (!res.success && res.message && !/暂无可领取|未开放新的|暂不支持|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|ineligible/i.test(String(res.message))) {
                         this.accountRepo.update(channelId, acc.id, { lastError: res.message });
                     }
                     const isCheckinAct = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin');

@@ -8,6 +8,7 @@ import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, inferJs
 import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core/protocol/modelscope-images.js';
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
 import { parseUpstreamQuotaCooldownMs } from '../core/router/quota-cooldown.js';
+import { parseContextSuffix, estimateInboundInputTokens, isContextLengthError } from '../core/router/context-window.js';
 const STREAM_IDLE_STALL_MS = 300_000;
 const SENSITIVE_HEADER_RE = /^(authorization|x-authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|x-security-token|dpop|proxy-authorization|x-aliyun-captcha-verify-param)$/i;
 const JWT_TOKEN_RE = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
@@ -607,34 +608,55 @@ export function registerProxyGatewayRoutes(app, deps) {
         const canonicalBody = isImageReq
             ? rawBody
             : normalizeInboundToCanonicalChat(protocol, rawBody);
-        // Optional virtual thinking suffix fallback (e.g. model:off / model:low / model:high / model:max)
+        // Optional virtual context suffix (e.g. Claude Code model[1m] / model[200k]) AND thinking suffix (e.g. model:high)
         // Only activates when the exact model string is NOT registered verbatim in routes or channel models.
         let lookupModel = requestedModel;
         let suffixReasoningEffort = '';
+        let clientContextTag = '';
         if (!isImageReq) {
-            const parsedSuffix = parseThinkingSuffix(requestedModel);
-            if (parsedSuffix) {
-                const exactExists = forcedChannelId
-                    ? Boolean(deps.modelRepo.findAnyByModelOrAlias(forcedChannelId, requestedModel))
-                    : Boolean(deps.routerRepo.findByModelOrAlias(requestedModel)) ||
-                        CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, requestedModel)));
-                if (!exactExists) {
-                    const baseExists = forcedChannelId
-                        ? Boolean(deps.modelRepo.findAnyByModelOrAlias(forcedChannelId, parsedSuffix.baseModel)) ||
-                            (forcedChannelId === 'custom-api' && hasEnabledCustomApiMatch(parsedSuffix.baseModel))
-                        : Boolean(deps.routerRepo.findByModelOrAlias(parsedSuffix.baseModel)) ||
-                            CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, parsedSuffix.baseModel))) ||
-                            hasEnabledCustomApiMatch(parsedSuffix.baseModel);
-                    if (baseExists) {
-                        lookupModel = parsedSuffix.baseModel;
-                        suffixReasoningEffort = parsedSuffix.effort;
+            const modelExists = (mStr) => forcedChannelId
+                ? Boolean(deps.modelRepo.findAnyByModelOrAlias(forcedChannelId, mStr)) ||
+                    (forcedChannelId === 'custom-api' && hasEnabledCustomApiMatch(mStr))
+                : Boolean(deps.routerRepo.findByModelOrAlias(mStr)) ||
+                    CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, mStr))) ||
+                    hasEnabledCustomApiMatch(mStr);
+            const exactModelExists = forcedChannelId
+                ? Boolean(deps.modelRepo.findAnyByModelOrAlias(forcedChannelId, requestedModel))
+                : Boolean(deps.routerRepo.findByModelOrAlias(requestedModel)) ||
+                    CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, requestedModel)));
+            if (!exactModelExists) {
+                let work = requestedModel;
+                const ctxFirst = parseContextSuffix(work);
+                if (ctxFirst) {
+                    work = ctxFirst.baseModel;
+                    clientContextTag = ctxFirst.tag;
+                }
+                const thinkParsed = parseThinkingSuffix(work);
+                if (thinkParsed) {
+                    work = thinkParsed.baseModel;
+                    suffixReasoningEffort = thinkParsed.effort;
+                }
+                if (!clientContextTag) {
+                    const ctxSecond = parseContextSuffix(work);
+                    if (ctxSecond) {
+                        work = ctxSecond.baseModel;
+                        clientContextTag = ctxSecond.tag;
                     }
+                }
+                if (work !== requestedModel && modelExists(work)) {
+                    lookupModel = work;
+                } else {
+                    suffixReasoningEffort = '';
+                    clientContextTag = '';
                 }
             }
         }
+        const ctxEst = !isImageReq
+            ? estimateInboundInputTokens(protocol, rawBody, canonicalBody)
+            : { estInputTokens: 0, requestedMaxOutputTokens: 0 };
         // Enforce API Key model allowlist scope (supports wildcard globs like deepseek-*)
         const apiKey = auth?.apiKey ?? null;
-        if (apiKey && !matchesAllowedModelList(apiKey.allowedModels, requestedModel, suffixReasoningEffort ? lookupModel : undefined)) {
+        if (apiKey && !matchesAllowedModelList(apiKey.allowedModels, requestedModel, (suffixReasoningEffort || clientContextTag) ? lookupModel : undefined)) {
             reply
                 .code(403)
                 .send(formatProtocolError(protocol, `当前 API Key (${apiKey.name}) 未授权调用模型 "${requestedModel}"`, 'permission_error'));
@@ -795,9 +817,9 @@ export function registerProxyGatewayRoutes(app, deps) {
             ? Math.min(12, enabledRouteTargets.length + 2)
             : 0;
         const maxAttempts = pinnedAccountId ? 1 : (configuredRetries === 0 ? 1 : Math.min(20, Math.max(1 + configuredRetries, minCustomPool, minRouteFloor)));
-        const isModelOrEndpointError = (statusCode, errSnippet = '') => statusCode === 404 ||
+        const isModelOrEndpointError = (statusCode, errSnippet = '') => !isContextLengthError(statusCode, errSnippet) && (statusCode === 404 ||
             ([400, 403, 422].includes(statusCode) &&
-                /非法模型|模型不存在|不支持该?模型|无.*模型|param model unsupport|model.*(not.?found|not.?exist|unsupport|invalid|unknown)|invalid.?model|unknown.?model|does not exist|100004|forbidden.*model|not.*authorized.*model/i.test(String(errSnippet)));
+                /非法模型|模型不存在|不支持该?模型|无权调用|无.*模型|TM\.000010051|param model unsupport|model[^"}\n]{0,40}(not.?found|not.?exist|unsupport|invalid|unknown)|invalid.?model|unknown.?model|does not exist|100004|forbidden.*model|not.*authorized.*model/i.test(String(errSnippet))));
         const isFatal4xxError = (statusCode, errKind) => errKind === 'fatal' &&
             statusCode >= 400 &&
             statusCode < 500 &&
@@ -842,7 +864,18 @@ export function registerProxyGatewayRoutes(app, deps) {
                     (!allowedChannels || allowedChannels.has(t.channelId))));
             return !hasAltUpstreamModel;
         };
-        const excludeChannelIfScopedFatal = (failedLease, statusCode, errKind) => {
+        const excludeChannelIfScopedFatal = (failedLease, statusCode, errKind, errSnippet = '') => {
+            if (failedLease && isContextLengthError(statusCode, errSnippet)) {
+                deps.router?.recordContextOverflow?.(failedLease.channelId, failedLease.upstreamModel, ctxEst.estInputTokens, errSnippet, failedLease.account?.id || '');
+                if (failedLease.channelId === 'custom-api') {
+                    if (failedLease.account?.id) excludedAccountIds.add(failedLease.account.id);
+                } else {
+                    for (const chAcc of deps.accountRepo.listByChannel(failedLease.channelId)) {
+                        excludedAccountIds.add(chAcc.id);
+                    }
+                }
+                return;
+            }
             if (!shouldExcludeChannelOnFatal4xx(failedLease, statusCode, errKind))
                 return;
             for (const chAcc of deps.accountRepo.listByChannel(failedLease.channelId)) {
@@ -891,6 +924,9 @@ export function registerProxyGatewayRoutes(app, deps) {
         const buildFailureReleaseOutcome = (podRef, statusCode, errKind, errPayload, headers, errSnippet, isProxyErr = false) => {
             if (isTest)
                 return { cancelled: true };
+            if (!isProxyErr && isContextLengthError(statusCode, errSnippet)) {
+                return { cancelled: true, breakSticky: true };
+            }
             if (!isProxyErr && isFatal4xxError(statusCode, errKind) && !isModelOrEndpointError(statusCode, errSnippet)) {
                 return { cancelled: true, breakSticky: true };
             }
@@ -905,7 +941,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 transientConcurrency: isConc,
                 accountWide: errKind === 'token_expired' || isProxyErr,
                 cooldownMs: errKind === 'fatal' && isModelOrEndpointError(statusCode, errSnippet)
-                    ? 15_000
+                    ? (podRef?.meta?.id === 'custom-api' ? 15_000 : 15 * 60_000)
                     : resolveUpstreamCooldownMs(podRef, statusCode, errPayload, headers, errKind, globalSettings),
                 reason: errSnippet.slice(0, 120),
                 breakSticky: true,
@@ -1002,6 +1038,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                         excludeAccountIds: excludedAccountIds,
                         allowedChannels,
                         fallbackTargets,
+                        estimatedInputTokens: ctxEst.estInputTokens,
+                        requestedMaxOutputTokens: ctxEst.requestedMaxOutputTokens,
                         fallbackDefaults: {
                             strategy: globalSettings.defaultStrategy,
                             stickyTtlSec: globalSettings.stickyEnabled === false ? 0 : globalSettings.defaultStickyTtlSec,
@@ -1234,6 +1272,15 @@ export function registerProxyGatewayRoutes(app, deps) {
                 if (totalSanitizeHits > 0) {
                     p.disguiseReport = `${p.disguiseReport} [脱敏命中 ${totalSanitizeHits} 处]`;
                 }
+                if (lease.contextRouting?.mode === 'overflow-long' && lease.contextRouting.skippedCount > 0) {
+                    const estK = Math.round(lease.contextRouting.estimatedInputTokens / 1000);
+                    const minSkipped = Math.min(...lease.contextRouting.skippedTargets.map((s) => Number(s.maxContextTokens || 0)).filter((n) => n > 0));
+                    const capLabel = minSkipped ? `${Math.round(minSkipped / 1000)}K` : '短上下文';
+                    p.disguiseReport = `${p.disguiseReport} [上下文 ~${estK}K · 自动跳过 ${capLabel}→长上下文]`;
+                }
+                if (clientContextTag) {
+                    p.disguiseReport = `${p.disguiseReport} [后缀 ${clientContextTag}]`;
+                }
                 if (isResponsesCompactionV2) {
                     p.disguiseReport = `${p.disguiseReport} [Remote Compaction v2]`;
                 }
@@ -1300,7 +1347,13 @@ export function registerProxyGatewayRoutes(app, deps) {
                     .header('X-CPH-Upstream-Model', encodeURIComponent(lease.upstreamModel))
                     .header('X-CPH-Sticky', lease.stickyHit ? 'hit' : 'miss')
                     .header('X-CPH-Attempts', String(attemptsCount))
-                    .header('Access-Control-Expose-Headers', 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache');
+                    .header('Access-Control-Expose-Headers', 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache,X-CPH-Context-Est,X-CPH-Context-Routed');
+                if (ctxEst.estInputTokens > 0) {
+                    base = base.header('X-CPH-Context-Est', String(ctxEst.estInputTokens));
+                }
+                if (lease.contextRouting?.mode) {
+                    base = base.header('X-CPH-Context-Routed', lease.contextRouting.skippedCount > 0 ? `${lease.contextRouting.mode}:skip-${lease.contextRouting.skippedCount}` : lease.contextRouting.mode);
+                }
                 if (cacheKey) {
                     base = base.header('X-CPH-Cache', 'MISS');
                 }
@@ -1561,7 +1614,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     .send(typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet));
                                 return;
                             }
-                            excludeChannelIfScopedFatal(lease, upstreamRes.status, errKind);
+                            excludeChannelIfScopedFatal(lease, upstreamRes.status, errKind, errSnippet);
                             if (lease.channelId === 'custom-api' &&
                                 Number(prepared.totalKeys || 1) > 1 &&
                                 (errKind === 'quota_limited' || errKind === 'token_expired' || errKind === 'transient')) {
@@ -1915,7 +1968,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 .send(res.data ?? formatProtocolError(protocol, errSnippet));
                             return;
                         }
-                        excludeChannelIfScopedFatal(lease, finalErrStatus, errKind);
+                        excludeChannelIfScopedFatal(lease, finalErrStatus, errKind, errSnippet);
                         if (lease.channelId === 'custom-api' &&
                             Number(prepared.totalKeys || 1) > 1 &&
                             (errKind === 'quota_limited' || errKind === 'token_expired' || errKind === 'transient')) {
@@ -2132,7 +2185,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         .send(formatProtocolError(protocol, msg, err.statusCode === 404 ? 'not_found_error' : 'invalid_request_error'));
                     return;
                 }
-                excludeChannelIfScopedFatal(lease, statusCode, catchErrKind);
+                excludeChannelIfScopedFatal(lease, statusCode, catchErrKind, msg);
                 if (willMarkCustomKeyPool) {
                     const keyCoolMs = catchKeyProxyFailed ? 90_000 : resolveUpstreamCooldownMs(pod, statusCode, err?.rawPayload ?? msg, undefined, catchErrKind, globalSettings);
                     markCustomApiKeyFailed(lease.account, currentPrepared.selectedKey ?? currentPrepared.selectedKeyIndex, keyCoolMs, msg, statusCode);

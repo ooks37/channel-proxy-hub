@@ -144,6 +144,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             blockedModelsByChannel,
             customApiEndpoints,
             stickySessions: enrichStickySessions(deps.router.listStickySessions()),
+            learnedContextLimits: deps.router.listLearnedContextLimits?.() || [],
         };
     });
     const upsertRouteHandler = async (body, reply, forcedEditingId) => {
@@ -179,12 +180,15 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                     upstreamModel = matched.upstreamId || matched.modelId;
                 }
             }
+            const rawMaxCtx = t.maxContextTokens != null && String(t.maxContextTokens).trim() !== '' ? Number(t.maxContextTokens) : NaN;
+            const maxContextTokens = Number.isFinite(rawMaxCtx) && rawMaxCtx >= 4000 ? Math.min(10_000_000, Math.round(rawMaxCtx)) : undefined;
             targets.push({
                 channelId: cid,
                 ...(accId ? { accountId: accId } : {}),
                 upstreamModel,
                 priority: Number.isFinite(rawPrio) ? Math.round(rawPrio) : idx + 1,
                 weight: t.weight != null && Number.isFinite(Number(t.weight)) ? Math.max(1, Number(t.weight)) : 1,
+                ...(maxContextTokens ? { maxContextTokens } : {}),
                 enabled: targetEnabled,
             });
         }
