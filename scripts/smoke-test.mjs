@@ -2858,7 +2858,7 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
     assert.equal(chatPrep.url, 'https://opencode.ai/zen/v1/chat/completions');
     // Direct mode disguises as the official OpenCode 1.x CLI: AI-SDK User-Agent
     // + canonical session/request/project headers (captured 1.19.3 constants).
-    assert.match(chatPrep.headers['User-Agent'], /^opencode\/1\.19\.6 ai-sdk\/provider-utils\/4\.0\.23 runtime\/bun\/1\.4\.4$/);
+    assert.match(chatPrep.headers['User-Agent'], /^opencode\/2\.4\.5 ai-sdk\/provider-utils\/5\.0\.88 runtime\/bun\/1\.4\.5$/);
     assert.equal(chatPrep.headers['x-opencode-client'], 'cli');
     assert.match(chatPrep.headers['x-opencode-session'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
     assert.match(chatPrep.headers['x-opencode-session-id'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
@@ -4771,12 +4771,12 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     // 1. Cloud browser emulation profile uses mainstream Windows Chrome 136 & clean acceptLanguage (no ;q= weights)
     const cnProf = buildBrowserEmulationProfile('zh-CN');
     const enProf = buildBrowserEmulationProfile('en-US');
-    assert.match(cnProf.userAgent, /Windows NT 10\.0; Win64; x64.*Chrome\/136\.0\.0\.0/);
+    assert.match(cnProf.userAgent, /Windows NT 10\.0; Win64; x64.*Chrome\/158\.0\.0\.0/);
     assert.equal(cnProf.acceptLanguage, 'zh-CN,zh,en-US,en');
     assert.equal(enProf.acceptLanguage, 'en-US,en');
     assert.equal(cnProf.platform, 'Win32');
     assert.equal(cnProf.userAgentMetadata.platform, 'Windows');
-    assert.ok(cnProf.userAgentMetadata.brands.some((b) => b.brand === 'Google Chrome' && b.version === '136'));
+    assert.ok(cnProf.userAgentMetadata.brands.some((b) => b.brand === 'Google Chrome' && b.version === '158'));
 
     // 2. Stealth script avoids own-property webdriver anomaly & patches WebGL SwiftShader fallback
     const stealthCn = buildStealthInitScript('loomy', 'zh-CN');
@@ -6027,13 +6027,13 @@ test('Disguise Refresh & Universal Model Multiplier Parity (2026-12-07e): zero Z
     }
     const ocEngH = buildOpenCodeEngineHeaders('sk-oc-engine-test', 'openai-chat');
     assert.ok(ocEngH['User-Agent'].startsWith(`opencode/${OPENCODE_V1_CLIENT_VERSION}`) && ocEngH['User-Agent'].includes(`runtime/bun/${OPENCODE_V1_BUN_VERSION}`));
-    assert.equal(OPENCODE_V1_CLIENT_VERSION, '1.19.6');
+    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.4.5');
     assert.equal(QODER_COSY_VERSION_CN, '1.1.106');
     assert.equal(QODER_COSY_VERSION_INTL, '1.1.106');
     assert.equal(buildQoderUserAgent('cn'), 'QoderCLI/1.1.106');
-    assert.equal(WB_CN_IDE_VERSION, '5.11.4');
-    assert.ok(WB_CN_CHAT_UA.includes('WorkBuddy/5.11.4') && WB_CN_CHAT_UA.includes('CLI/2.189.0'));
-    assert.ok(WB_INTL_CHAT_UA.includes('workbuddy-ai/5.11.4') && WB_INTL_CHAT_UA.includes('CLI/2.189.0'));
+    assert.equal(WB_CN_IDE_VERSION, '5.12.3');
+    assert.ok(WB_CN_CHAT_UA.includes('WorkBuddy/5.12.3') && WB_CN_CHAT_UA.includes('CLI/2.189.0'));
+    assert.ok(WB_INTL_CHAT_UA.includes('workbuddy-ai/5.12.3') && WB_INTL_CHAT_UA.includes('CLI/2.189.0'));
 
     const capiOai = buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'openai-chat');
     const capiAnt = buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'anthropic-messages');
@@ -6794,4 +6794,71 @@ test('Per-key proxy retry preservation, SSE proxyId logging, [1m] model lookup &
     } finally {
         await app.close();
     }
+});
+
+test('All channel & browser disguises upgraded to latest verified client versions (2026-12-07k)', async () => {
+    const { WB_CN_IDE_VERSION, WB_INTL_IDE_VERSION, WB_CN_CHAT_UA, WB_INTL_CHAT_UA, WB_GROWTH_CLI_UA, WB_WEB_UA } = await import('../dist/channels/workbuddy-shared/disguise.js');
+    const { AUTOCLAW_CN_VERSION, AUTOCLAW_INTL_VERSION, getAutoClawVersion, buildAutoClawChatHeaders, buildAutoClawSignedHeaders } = await import('../dist/channels/autoclaw-shared/core.js');
+    const { RACCOON_CLIENT_VERSION, RACCOON_DESKTOP_UA } = await import('../dist/channels/raccoon/index.js');
+    const { CODEARTS_PLUGIN_VERSION, CODEARTS_IDE_VERSION } = await import('../dist/channels/codearts/index.js');
+    const { MODELSCOPE_SDK_UA, MODELSCOPE_WEB_UA } = await import('../dist/channels/modelscope-shared/core.js');
+    const { TRAE_IDE_VERSION, TRAE_IDE_VERSION_CODE, TRAE_CLIENT_UA, buildTraeUgHeaders } = await import('../dist/channels/trae/index.js');
+    const { OPENCODE_V1_CLIENT_VERSION, OPENCODE_V1_BUN_VERSION, openCodeV1ModelUserAgent } = await import('../dist/channels/opencode/index.js');
+    const { ZCODE_APP_VERSION, ZCODE_AI_SDK_UA_SUFFIX } = await import('../dist/channels/zcode-shared/disguise.js');
+    const { LOOMY_APP_VERSION, LOOMY_KERNEL_VERSION, buildLoomyDesktopUserAgent } = await import('../dist/channels/loomy/index.js');
+    const { QODER_COSY_VERSION_CN, QODER_COSY_VERSION_INTL } = await import('../dist/channels/qoder-shared/core.js');
+    const { buildCustomApiHeaders } = await import('../dist/channels/custom-api/index.js');
+    const { buildBrowserEmulationProfile } = await import('../dist/core/auth/remote-browser-session.js');
+
+    assert.equal(WB_CN_IDE_VERSION, '5.12.3');
+    assert.equal(WB_INTL_IDE_VERSION, '5.12.3');
+    assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.189.0');
+    assert.equal(WB_INTL_CHAT_UA, 'workbuddy-ai/5.12.3 workbuddy-ai/5.12.3 CLI/2.189.0');
+    assert.equal(WB_GROWTH_CLI_UA, 'CLI/2.189.0 CodeBuddy/2.189.0');
+    assert.ok(WB_WEB_UA.includes('Chrome/158.0.8127.107'));
+
+    assert.equal(AUTOCLAW_CN_VERSION, '2.7.0');
+    assert.equal(AUTOCLAW_INTL_VERSION, '2.7.1');
+    assert.equal(getAutoClawVersion('cn'), '2.7.0');
+    assert.equal(getAutoClawVersion('intl'), '2.7.1');
+    const acCnH = buildAutoClawChatHeaders('tok', 'zai_auto', undefined, 'cn');
+    const acIntlH = buildAutoClawSignedHeaders('tok', 'intl');
+    assert.equal(acCnH['X-Version'], '2.7.0');
+    assert.ok(acCnH['User-Agent'].includes('AutoClaw/2.7.0') && acCnH['User-Agent'].includes('Electron/45.6.1'));
+    assert.equal(acIntlH['X-Version'], '2.7.1');
+    assert.ok(acIntlH['User-Agent'].includes('AutoClaw/2.7.1') && acIntlH['User-Agent'].includes('Electron/45.6.1'));
+
+    assert.equal(RACCOON_CLIENT_VERSION, '1.2.9');
+    assert.ok(RACCOON_DESKTOP_UA.includes('RaccoonWork/1.2.9') && RACCOON_DESKTOP_UA.includes('Electron/45.6.1'));
+
+    assert.equal(CODEARTS_PLUGIN_VERSION, '26.11.400');
+    assert.equal(CODEARTS_IDE_VERSION, '26.11.400');
+
+    assert.equal(MODELSCOPE_SDK_UA, 'OpenAI/JS 7.71.0 ModelScope-SDK/1.40.3');
+    assert.ok(MODELSCOPE_WEB_UA.includes('Chrome/158.0.8127.107'));
+
+    assert.equal(TRAE_IDE_VERSION, '3.4.21');
+    assert.equal(TRAE_IDE_VERSION_CODE, '20261117');
+    assert.equal(TRAE_CLIENT_UA, 'Trae/3.4.21');
+    assert.ok(buildTraeUgHeaders('tok')['User-Agent'].includes('Trae/3.4.21') && buildTraeUgHeaders('tok')['User-Agent'].includes('Electron/45.6.1'));
+
+    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.4.5');
+    assert.equal(OPENCODE_V1_BUN_VERSION, '1.4.5');
+    assert.equal(openCodeV1ModelUserAgent('anthropic-messages'), 'opencode/2.4.5 ai-sdk/provider-utils/5.0.88 runtime/bun/1.4.5');
+
+    assert.equal(ZCODE_APP_VERSION, '4.1.2');
+    assert.equal(ZCODE_AI_SDK_UA_SUFFIX, 'ai-sdk/anthropic/4.0.115');
+
+    assert.equal(LOOMY_APP_VERSION, '2.0.0');
+    assert.equal(LOOMY_KERNEL_VERSION, '1.4.0');
+    assert.ok(buildLoomyDesktopUserAgent().includes('Loomy/2.0.0') && buildLoomyDesktopUserAgent().includes('Electron/45.6.1'));
+
+    assert.equal(QODER_COSY_VERSION_CN, '1.1.106');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.1.106');
+
+    assert.equal(buildCustomApiHeaders({ credentials: { apiKey: 'AIza1' } }, 'google-gemini')['User-Agent'], 'google-genai-sdk/3.7.0 gl-node/24.22.1');
+
+    const bp = buildBrowserEmulationProfile('zh-CN');
+    assert.ok(bp.userAgent.includes('Chrome/158.0.0.0'));
+    assert.equal(bp.userAgentMetadata.fullVersion, '158.0.8127.107');
 });

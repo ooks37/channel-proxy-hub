@@ -2,14 +2,14 @@ import crypto from 'node:crypto';
 import { randomDigits } from '../../core/disguise/fingerprint-store.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
-export const TRAE_IDE_VERSION = '0.1.61';
-export const TRAE_IDE_VERSION_CODE = '20260820';
+export const TRAE_IDE_VERSION = '3.4.21';
+export const TRAE_IDE_VERSION_CODE = '20261117';
 export const TRAE_PLUGIN_VERSION = '1.0.0';
 export const TRAE_APP_ID = '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8';
 export const TRAE_DEVICE_BRAND = '83DG';
 export const TRAE_DEVICE_NAME = 'DESKTOP-CPASOLO';
 export const TRAE_OS_VERSION = 'Windows 11 Pro';
-export const TRAE_CLIENT_UA = 'Trae/0.1.61';
+export const TRAE_CLIENT_UA = 'Trae/3.4.21';
 export const TRAE_CHAT_HOST = 'https://trae-api-cn.mchost.guru';
 export const TRAE_UG_HOST = 'https://api.trae.cn';
 export const TRAE_SOLO_CLIENT_ID = 'en1oxy7wnw8j9n';
@@ -258,7 +258,7 @@ export function buildTraeUgHeaders(accessToken, authScheme = 'jwt', checkinDevic
     const headers = {
         Accept: 'application/json, text/plain, */*',
         'Content-Type': 'application/json',
-        'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Trae/${TRAE_IDE_VERSION} Chrome/138.0.7204.251 Electron/37.2.0 Safari/537.36`,
+        'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Trae/${TRAE_IDE_VERSION} Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36`,
         Authorization: authScheme === 'jwt' ? `Cloud-IDE-JWT ${accessToken}` : `Bearer ${accessToken}`,
         'Package-Type': 'stable',
         'X-User-Region': 'CN',
