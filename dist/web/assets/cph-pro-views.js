@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207h';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207m';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207h'&&!sessionStorage.getItem('cph_bver_20261207h')){sessionStorage.setItem('cph_bver_20261207h','1');window.location.replace(window.location.pathname+'?_v=20261207h'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207m'&&!sessionStorage.getItem('cph_bver_20261207m')){sessionStorage.setItem('cph_bver_20261207m','1');window.location.replace(window.location.pathname+'?_v=20261207m'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -8194,6 +8194,191 @@ export function create_SettingsCacheStickyPanel() {
               ]),
             ]),
           ]) : null,
+        ]),
+      ]);
+    },
+  });
+}
+
+
+export function create_SettingsSystemOpsPanel() {
+  const R = globalThis.__CPH_RUNTIME__;
+  const { defineComponent, ref, computed, onMounted, createVNode: h, normalizeClass: wt } = R.vue;
+
+  function fmtTimeBj(ts) {
+    if (!ts) return '尚未检测';
+    const d = new Date(Number(ts) + 8 * 3600_000);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+  }
+  function fmtMb(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return '0 KB';
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  return defineComponent({
+    name: 'SettingsSystemOpsPanel',
+    emits: ['notify'],
+    setup(_props, { emit }) {
+      const verSnap = ref({ lastFullSyncAt: null, clients: {} });
+      const loadingVer = ref(false);
+      const refreshingVer = ref(false);
+
+      const snapData = ref({ dir: null, items: [], credentialEncryption: { enabled: false, totalAccounts: 0, encryptedCount: 0, plaintextCount: 0 } });
+      const loadingSnap = ref(false);
+      const creatingSnap = ref(false);
+      const migratingEnc = ref(false);
+
+      const clientRows = computed(() => Object.entries(verSnap.value?.clients || {}).map(([key, info]) => ({ key, ...info })));
+      const encInfo = computed(() => snapData.value?.credentialEncryption || { enabled: false, totalAccounts: 0, encryptedCount: 0, plaintextCount: 0 });
+
+      async function loadVersions() {
+        loadingVer.value = true;
+        try {
+          verSnap.value = await R.apiFetch('/api/global/client-versions');
+        } catch (err) {
+          emit('notify', err?.message || '加载伪装版本信息失败', 'error');
+        } finally {
+          loadingVer.value = false;
+        }
+      }
+
+      async function refreshVersionsNow() {
+        if (refreshingVer.value) return;
+        refreshingVer.value = true;
+        try {
+          const res = await R.apiFetch('/api/global/client-versions/refresh', { method: 'POST', body: '{}', timeoutMs: 30000 });
+          verSnap.value = { lastFullSyncAt: res.lastFullSyncAt, clients: res.clients || {} };
+          emit('notify', `伪装版本检测完成：成功 ${res.okCount || 0}/${res.checkedCount || 0}，自动升级 ${res.updatedCount || 0} 项`);
+        } catch (err) {
+          emit('notify', err?.message || '刷新伪装版本失败', 'error');
+        } finally {
+          refreshingVer.value = false;
+        }
+      }
+
+      async function loadSnapshots() {
+        loadingSnap.value = true;
+        try {
+          snapData.value = await R.apiFetch('/api/backup/snapshots');
+        } catch (err) {
+          emit('notify', err?.message || '加载热备快照列表失败', 'error');
+        } finally {
+          loadingSnap.value = false;
+        }
+      }
+
+      async function createSnapshotNow() {
+        if (creatingSnap.value) return;
+        creatingSnap.value = true;
+        try {
+          const res = await R.apiFetch('/api/backup/snapshot', { method: 'POST', body: '{}', timeoutMs: 60000 });
+          if (res?.ok) {
+            emit('notify', `已生成 SQLite 一致性热备：${res.fileName}（${fmtMb(res.sizeBytes)}）`);
+            await loadSnapshots();
+          } else {
+            emit('notify', res?.skipped ? `已跳过热备 (${res.skipped})` : '热备未执行', 'warn');
+          }
+        } catch (err) {
+          emit('notify', err?.message || '热备生成失败', 'error');
+        } finally {
+          creatingSnap.value = false;
+        }
+      }
+
+      async function migrateEncryptionNow() {
+        if (migratingEnc.value) return;
+        migratingEnc.value = true;
+        try {
+          const res = await R.apiFetch('/api/backup/encrypt-credentials', { method: 'POST', body: '{}' });
+          emit('notify', `凭证加密迁移完成：新加密 ${res.migrated || 0} 个，已加密 ${res.alreadyEncrypted || 0} 个`);
+          await loadSnapshots();
+        } catch (err) {
+          emit('notify', err?.message || '凭证加密迁移失败', 'error');
+        } finally {
+          migratingEnc.value = false;
+        }
+      }
+
+      onMounted(() => {
+        loadVersions();
+        loadSnapshots();
+      });
+
+      return () => h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+        h('section', { class: 'cph-cfg-card' }, [
+          h('div', { class: 'cph-cfg-head' }, [
+            h('div', null, [
+              h('div', { class: 'cph-cfg-title' }, '客户端伪装版本自动同步'),
+              h('div', { class: 'cph-cfg-sub' }, `每 12 小时静默巡检 11 个官方发布源并热更新伪装头 · 上次同步：${fmtTimeBj(verSnap.value?.lastFullSyncAt)}`),
+            ]),
+            h('button', { type: 'button', class: 'btn primary sm', disabled: refreshingVer.value || loadingVer.value, onClick: refreshVersionsNow }, refreshingVer.value ? '检测中...' : '立即检测官方最新版'),
+          ]),
+          h('div', { class: 'cph-cfg-body' }, [
+            clientRows.value.length === 0
+              ? h('div', { class: 'text-muted', style: { 'font-size': '12px' } }, loadingVer.value ? '正在加载版本状态...' : '暂无版本数据')
+              : h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fill, minmax(220px, 1fr))', gap: '8px' } },
+                  clientRows.value.map((c) => h('div', {
+                    key: c.key,
+                    style: { padding: '8px 10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' },
+                  }, [
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
+                      h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, c.label || c.key),
+                      h('span', { class: wt(['pill', c.lastOk === false ? 'red' : c.upgraded ? 'blue' : 'green']), style: { 'font-size': '10.5px' } },
+                        c.lastOk === false ? '探测异常' : c.upgraded ? '已热升级' : '已对齐'),
+                    ]),
+                    h('div', { class: 'mono', style: { 'font-size': '12px', 'margin-top': '4px', color: 'var(--ink)' } }, `v${c.activeVersion}${c.upgraded ? ` (内置 ${c.defaultVersion})` : ''}`),
+                    h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } }, c.lastError ? `错误：${c.lastError}` : `检测：${fmtTimeBj(c.checkedAt)}`),
+                  ]))
+                ),
+          ]),
+        ]),
+
+        h('section', { class: 'cph-cfg-card' }, [
+          h('div', { class: 'cph-cfg-head' }, [
+            h('div', null, [
+              h('div', { class: 'cph-cfg-title' }, 'SQLite 自动热备快照与凭证加密'),
+              h('div', { class: 'cph-cfg-sub' }, '每日 03:30 自动执行 VACUUM INTO 在线热备（默认保留 7 天 / 至少 3 份）'),
+            ]),
+            h('div', { class: 'row', style: { gap: '6px' } }, [
+              h('button', { type: 'button', class: 'btn sm', disabled: loadingSnap.value, onClick: loadSnapshots }, '刷新'),
+              h('button', { type: 'button', class: 'btn primary sm', disabled: creatingSnap.value, onClick: createSnapshotNow }, creatingSnap.value ? '热备中...' : '立即生成热备'),
+            ]),
+          ]),
+          h('div', { class: 'cph-cfg-body', style: { display: 'flex', 'flex-direction': 'column', gap: '10px' } }, [
+            h('div', {
+              class: 'row',
+              style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap', padding: '8px 10px', 'border-radius': '8px', background: 'var(--surface-subtle)', border: '1px solid var(--border)' },
+            }, [
+              h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                h('span', { class: wt(['pill', encInfo.value.enabled ? 'green' : 'amber']) }, encInfo.value.enabled ? '凭证静态加密：AES-256-GCM 已启用' : '凭证静态加密：未启用（明文存储）'),
+                h('span', { class: 'text-muted', style: { 'font-size': '12px' } },
+                  encInfo.value.enabled
+                    ? `已加密 ${encInfo.value.encryptedCount}/${encInfo.value.totalAccounts} 个账号`
+                    : '在环境变量设置 CREDENTIAL_MASTER_KEY 后重启即可启用透明加密'),
+              ]),
+              encInfo.value.enabled && encInfo.value.plaintextCount > 0
+                ? h('button', { type: 'button', class: 'btn sm primary', disabled: migratingEnc.value, onClick: migrateEncryptionNow }, migratingEnc.value ? '迁移中...' : `迁移加密剩余 ${encInfo.value.plaintextCount} 个明文号`)
+                : null,
+            ]),
+            (snapData.value?.items || []).length === 0
+              ? h('div', { class: 'text-muted', style: { 'font-size': '12px' } }, '暂无本地热备文件，点击右上角「立即生成热备」可马上创建首份一致性快照。')
+              : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } },
+                  (snapData.value.items || []).slice(0, 10).map((it) => h('div', {
+                    key: it.fileName,
+                    class: 'row',
+                    style: { 'justify-content': 'space-between', padding: '6px 10px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '12px' },
+                  }, [
+                    h('span', { class: 'mono', style: { color: 'var(--ink)', 'font-weight': '600' } }, it.fileName),
+                    h('div', { class: 'row', style: { gap: '10px' } }, [
+                      h('span', { class: 'pill blue tabular', style: { 'font-size': '11px' } }, fmtMb(it.sizeBytes)),
+                      h('span', { class: 'text-muted mono', style: { 'font-size': '11.5px' } }, fmtTimeBj(it.createdAt)),
+                    ]),
+                  ]))
+                ),
+          ]),
         ]),
       ]);
     },

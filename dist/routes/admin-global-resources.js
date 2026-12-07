@@ -1398,10 +1398,19 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         return refreshAllClientVersions({ force: true, keys });
     });
     app.get('/api/backup/snapshots', async () => {
+        const credentialEncryption = deps.accountRepo.getCredentialEncryptionStats?.() ?? { enabled: false, totalAccounts: 0, encryptedCount: 0, plaintextCount: 0 };
         if (!deps.dbPath || deps.dbPath === ':memory:')
-            return { dir: null, items: [] };
+            return { dir: null, items: [], credentialEncryption };
         const dir = path.join(path.dirname(deps.dbPath), 'backups');
-        return { dir, items: deps.statsRepo.listHotBackups?.(dir) ?? [] };
+        return { dir, items: deps.statsRepo.listHotBackups?.(dir) ?? [], credentialEncryption };
+    });
+    app.post('/api/backup/encrypt-credentials', async (_req, reply) => {
+        try {
+            return deps.accountRepo.migrateCredentialsEncryption();
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '加密迁移失败' });
+        }
     });
     app.post('/api/backup/snapshot', async (req, reply) => {
         if (!deps.dbPath || deps.dbPath === ':memory:')

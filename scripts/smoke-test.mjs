@@ -4834,7 +4834,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261207h') && webJs.includes('?v=20261207h'));
+    assert.ok(webHtml.includes('?v=20261207m') && webJs.includes('?v=20261207m'));
 });
 
 
@@ -5276,7 +5276,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261207h") && mainJs.includes("?v=20261207h") && proJs.includes("?v=20261207h"));
+    assert.ok(html.includes("?v=20261207m") && mainJs.includes("?v=20261207m") && proJs.includes("?v=20261207m"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7153,4 +7153,101 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
     finally {
         await app.close();
     }
+});
+
+test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close guard, SettingsSystemOpsPanel, ZCode v2 slider UI & CI workflow', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { createDatabase } = await import('../dist/db/index.js');
+    const { AccountRepo } = await import('../dist/db/repos/account-repo.js');
+    const { encryptCredentialsJson, decryptCredentialsJson, isEncryptedCredentialsString } = await import('../dist/core/security/credential-crypto.js');
+
+    const prevKey = process.env.CREDENTIAL_MASTER_KEY;
+    try {
+        // 1. Plaintext mode when CREDENTIAL_MASTER_KEY is unset
+        delete process.env.CREDENTIAL_MASTER_KEY;
+        const db = createDatabase(':memory:');
+        const accRepo = new AccountRepo(db);
+        const plainAcc = accRepo.create('workbuddy-cn', {
+            name: 'PlainAcc',
+            proxyMode: 'direct',
+            credentials: { accessToken: 'tok-plain-1', refreshToken: 'rt-plain-1' },
+        });
+        const rawPlain = db.prepare('SELECT credentials_json FROM channel_accounts WHERE id = ?').get(plainAcc.id).credentials_json;
+        assert.equal(isEncryptedCredentialsString(rawPlain), false);
+        assert.equal(accRepo.getCredentialEncryptionStats().enabled, false);
+        assert.equal(accRepo.getCredentialEncryptionStats().plaintextCount, 1);
+
+        // 2. Enable CREDENTIAL_MASTER_KEY -> new accounts encrypted, legacy plaintext still readable, migrate encrypts all
+        process.env.CREDENTIAL_MASTER_KEY = 'unit-test-strong-master-key-2026';
+        assert.equal(accRepo.getById('workbuddy-cn', plainAcc.id).credentials.accessToken, 'tok-plain-1', 'legacy plaintext must remain readable when encryption enabled');
+        const encAcc = accRepo.create('zcode-cn', {
+            name: 'EncAcc',
+            proxyMode: 'direct',
+            credentials: { jwt: 'jwt-secret-xyz', apiKey: 'k.s' },
+        });
+        const rawEnc = db.prepare('SELECT credentials_json FROM channel_accounts WHERE id = ?').get(encAcc.id).credentials_json;
+        assert.equal(isEncryptedCredentialsString(rawEnc), true, 'new account credentials_json must be AES-256-GCM encrypted');
+        assert.ok(!rawEnc.includes('jwt-secret-xyz'), 'encrypted column must not contain plaintext token');
+        assert.equal(accRepo.getById('zcode-cn', encAcc.id).credentials.jwt, 'jwt-secret-xyz');
+
+        const mig = accRepo.migrateCredentialsEncryption();
+        assert.equal(mig.ok, true);
+        assert.equal(mig.migrated, 1);
+        assert.equal(mig.alreadyEncrypted, 1);
+        const rawAfterMig = db.prepare('SELECT credentials_json FROM channel_accounts WHERE id = ?').get(plainAcc.id).credentials_json;
+        assert.equal(isEncryptedCredentialsString(rawAfterMig), true);
+        assert.equal(accRepo.getById('workbuddy-cn', plainAcc.id).credentials.refreshToken, 'rt-plain-1');
+
+        // 3. Preserves raw encrypted blob if non-credential fields updated while key is temporarily missing
+        delete process.env.CREDENTIAL_MASTER_KEY;
+        const unreadable = accRepo.getById('zcode-cn', encAcc.id);
+        assert.equal(unreadable.credentials.__decryptionError, 'CREDENTIAL_MASTER_KEY_MISSING');
+        accRepo.update('zcode-cn', encAcc.id, { lastError: 'temp network err' });
+        process.env.CREDENTIAL_MASTER_KEY = 'unit-test-strong-master-key-2026';
+        assert.equal(accRepo.getById('zcode-cn', encAcc.id).credentials.jwt, 'jwt-secret-xyz', 'non-credential update must preserve encrypted blob');
+
+        // Crypto round-trip & wrong-key guard
+        const ct = encryptCredentialsJson({ secret: 'abc123' });
+        assert.equal(decryptCredentialsJson(ct).secret, 'abc123');
+        process.env.CREDENTIAL_MASTER_KEY = 'wrong-key';
+        assert.equal(decryptCredentialsJson(ct).__decryptionError, 'CREDENTIAL_DECRYPT_FAILED');
+        db.close();
+
+        // 4. App endpoints: /api/backup/snapshots reports credentialEncryption & /api/backup/encrypt-credentials rejects when key unset
+        delete process.env.CREDENTIAL_MASTER_KEY;
+        const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+        try {
+            const snapRes = await app.inject({ method: 'GET', url: '/api/backup/snapshots' });
+            assert.equal(snapRes.statusCode, 200);
+            assert.equal(snapRes.json().credentialEncryption.enabled, false);
+            const encErr = await app.inject({ method: 'POST', url: '/api/backup/encrypt-credentials', payload: {} });
+            assert.equal(encErr.statusCode, 400);
+        }
+        finally {
+            await app.close();
+        }
+    }
+    finally {
+        if (prevKey === undefined) delete process.env.CREDENTIAL_MASTER_KEY;
+        else process.env.CREDENTIAL_MASTER_KEY = prevKey;
+    }
+
+    // 5. Graceful close timeout guard, Frontend UI closure & CI workflow verification
+    const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    const idxJs = fs.readFileSync(path.join(root, 'dist/index.js'), 'utf8');
+    assert.ok(idxJs.includes('CLOSE_TIMEOUT_MS') && idxJs.includes("process.on('uncaughtException'"), 'dist/index.js must include close timeout guard & uncaughtException');
+
+    const mainJs = fs.readFileSync(path.join(root, 'dist/web/assets/index-BFEKiyvp.js'), 'utf8');
+    const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
+    const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
+    const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
+    assert.ok(html.includes('20261207m') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
+    assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
+
+    const ciPath = path.join(root, '.github/workflows/ci.yml');
+    assert.equal(fs.existsSync(ciPath), true, '.github/workflows/ci.yml must exist');
+    const ciYml = fs.readFileSync(ciPath, 'utf8');
+    assert.ok(ciYml.includes('node --test scripts/smoke-test.mjs'));
 });
