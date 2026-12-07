@@ -326,6 +326,25 @@ function parseThinkingSuffix(rawModel) {
         return null;
     return { baseModel, effort: mapped };
 }
+function resolveVirtualModelSuffixes(requestedModel, exactExistsFn, modelExistsFn) {
+    const ctxFirst = parseContextSuffix(requestedModel);
+    const afterCtx = ctxFirst ? ctxFirst.baseModel : requestedModel;
+    const thinkParsed = parseThinkingSuffix(afterCtx);
+    const afterThink = thinkParsed ? thinkParsed.baseModel : afterCtx;
+    const ctxSecond = !ctxFirst ? parseContextSuffix(afterThink) : null;
+    const stripped = ctxSecond ? ctxSecond.baseModel : afterThink;
+    if (stripped === requestedModel) {
+        return { lookupModel: requestedModel, suffixReasoningEffort: '', clientContextTag: '' };
+    }
+    if (!exactExistsFn() && modelExistsFn(stripped)) {
+        return {
+            lookupModel: stripped,
+            suffixReasoningEffort: thinkParsed ? thinkParsed.effort : '',
+            clientContextTag: ctxFirst ? ctxFirst.tag : (ctxSecond ? ctxSecond.tag : ''),
+        };
+    }
+    return { lookupModel: requestedModel, suffixReasoningEffort: '', clientContextTag: '' };
+}
 function describeClientReasoning(body) {
     if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.trim()) {
         return body.reasoning_effort.trim().toLowerCase();
@@ -620,36 +639,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                 : Boolean(deps.routerRepo.findByModelOrAlias(mStr)) ||
                     CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, mStr))) ||
                     hasEnabledCustomApiMatch(mStr);
-            const exactModelExists = forcedChannelId
+            const exactModelExistsFn = () => (forcedChannelId
                 ? Boolean(deps.modelRepo.findAnyByModelOrAlias(forcedChannelId, requestedModel))
                 : Boolean(deps.routerRepo.findByModelOrAlias(requestedModel)) ||
-                    CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, requestedModel)));
-            if (!exactModelExists) {
-                let work = requestedModel;
-                const ctxFirst = parseContextSuffix(work);
-                if (ctxFirst) {
-                    work = ctxFirst.baseModel;
-                    clientContextTag = ctxFirst.tag;
-                }
-                const thinkParsed = parseThinkingSuffix(work);
-                if (thinkParsed) {
-                    work = thinkParsed.baseModel;
-                    suffixReasoningEffort = thinkParsed.effort;
-                }
-                if (!clientContextTag) {
-                    const ctxSecond = parseContextSuffix(work);
-                    if (ctxSecond) {
-                        work = ctxSecond.baseModel;
-                        clientContextTag = ctxSecond.tag;
-                    }
-                }
-                if (work !== requestedModel && modelExists(work)) {
-                    lookupModel = work;
-                } else {
-                    suffixReasoningEffort = '';
-                    clientContextTag = '';
-                }
-            }
+                    CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, requestedModel))));
+            const resolved = resolveVirtualModelSuffixes(requestedModel, exactModelExistsFn, modelExists);
+            lookupModel = resolved.lookupModel;
+            suffixReasoningEffort = resolved.suffixReasoningEffort;
+            clientContextTag = resolved.clientContextTag;
         }
         const ctxEst = !isImageReq
             ? estimateInboundInputTokens(protocol, rawBody, canonicalBody)
@@ -1536,7 +1533,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                         else if (errKind === 'token_expired' && (await tryRefreshToken())) {
                             prepared = streamPrepared(buildPrepared(false));
                             currentPrepared = prepared;
-                            upstreamRes = await deps.transport.requestStream(lease.account, {
+                            syncEffectiveProxyInfo(prepared);
+                            upstreamRes = await deps.transport.requestStream(getEffTransportAccount(prepared), {
                                 method: prepared.method,
                                 url: prepared.url,
                                 headers: prepared.headers,
@@ -1803,6 +1801,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         getAbortState: () => ({ clientDisconnected, adminAborted, idleStalled }),
                         inFlightId,
                         lease,
+                        effectiveProxyId,
                         proxyLabel,
                         requestedModel,
                         protocol,
@@ -1878,7 +1877,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                             prepared = pod.signPreparedRequest(lease.account, prepared);
                         }
                         currentPrepared = prepared;
-                        res = await deps.transport.requestJson(lease.account, {
+                        syncEffectiveProxyInfo(prepared);
+                        res = await deps.transport.requestJson(getEffTransportAccount(prepared), {
                             method: prepared.method,
                             url: prepared.url,
                             headers: prepared.headers,
@@ -1893,7 +1893,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                             prepared = pod.signPreparedRequest(lease.account, prepared);
                         }
                         currentPrepared = prepared;
-                        res = await deps.transport.requestJson(lease.account, {
+                        syncEffectiveProxyInfo(prepared);
+                        res = await deps.transport.requestJson(getEffTransportAccount(prepared), {
                             method: prepared.method,
                             url: prepared.url,
                             headers: prepared.headers,
@@ -1932,7 +1933,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         pendingFailureRecord = {
                             channelId: lease.channelId,
                             accountId: lease.account.id,
-                            proxyId: lease.account.proxyId,
+                            proxyId: effectiveProxyId,
                             proxyLabel,
                             model: requestedModel,
                             upstreamModel: lease.upstreamModel,
@@ -2139,7 +2140,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 pendingFailureRecord = {
                     channelId: lease.channelId,
                     accountId: lease.account.id,
-                    proxyId: lease.account.proxyId,
+                    proxyId: effectiveProxyId,
                     proxyLabel,
                     model: requestedModel,
                     upstreamModel: lease.upstreamModel,
@@ -2239,7 +2240,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             .send(lastErrorBody);
     }
     async function pipeFormattedStreamToReply(ctx) {
-        const { stream, req, reply, abortController, detachPreStreamListeners, getAbortState, inFlightId, lease, proxyLabel, requestedModel, protocol, routeSource, disguiseReport, effectiveReasoning, preparedForDebug, inboundForDebug, streamCapture, shouldCaptureDebug, startMs, ttftMs, usageState, apiKey, keyLabel, isTest, priorAttempts, idleStallMs = STREAM_IDLE_STALL_MS, keepaliveSec = 15, creditMultiplier = null, } = ctx;
+        const { stream, req, reply, abortController, detachPreStreamListeners, getAbortState, inFlightId, lease, effectiveProxyId, proxyLabel, requestedModel, protocol, routeSource, disguiseReport, effectiveReasoning, preparedForDebug, inboundForDebug, streamCapture, shouldCaptureDebug, startMs, ttftMs, usageState, apiKey, keyLabel, isTest, priorAttempts, idleStallMs = STREAM_IDLE_STALL_MS, keepaliveSec = 15, creditMultiplier = null, } = ctx;
         const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
         const rawReqPath = String(req.url || '').split('?')[0];
         let normReqPath = rawReqPath;
@@ -2436,7 +2437,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             safeRecordRequest({
                 channelId: lease.channelId,
                 accountId: lease.account.id,
-                proxyId: lease.account.proxyId,
+                proxyId: effectiveProxyId !== undefined ? effectiveProxyId : lease.account.proxyId,
                 proxyLabel,
                 model: requestedModel,
                 upstreamModel: lease.upstreamModel,
@@ -2656,23 +2657,11 @@ export function registerProxyGatewayRoutes(app, deps) {
         }
         const allowedCh = auth.apiKey && auth.apiKey.allowedChannels.length > 0 ? new Set(auth.apiKey.allowedChannels) : null;
         const allowedModelPats = auth.apiKey && auth.apiKey.allowedModels.length > 0 ? auth.apiKey.allowedModels : null;
-        let lookupId = targetId;
-        let suffixEffort = '';
-        const parsedSuffix = parseThinkingSuffix(targetId);
-        if (parsedSuffix) {
-            const exactExists = Boolean(deps.routerRepo.findByModelOrAlias(targetId)) ||
-                CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, targetId)));
-            if (!exactExists) {
-                const baseExists = Boolean(deps.routerRepo.findByModelOrAlias(parsedSuffix.baseModel)) ||
-                    CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, parsedSuffix.baseModel))) ||
-                    hasEnabledCustomApiMatch(parsedSuffix.baseModel);
-                if (baseExists) {
-                    lookupId = parsedSuffix.baseModel;
-                    suffixEffort = parsedSuffix.effort;
-                }
-            }
-        }
-        if (allowedModelPats && !matchesAllowedModelList(allowedModelPats, targetId, suffixEffort ? lookupId : undefined)) {
+        const { lookupModel: lookupId, suffixReasoningEffort: suffixEffort, clientContextTag } = resolveVirtualModelSuffixes(targetId, () => Boolean(deps.routerRepo.findByModelOrAlias(targetId)) ||
+            CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, targetId))), (base) => Boolean(deps.routerRepo.findByModelOrAlias(base)) ||
+            CHANNEL_IDS.some((cid) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, base))) ||
+            hasEnabledCustomApiMatch(base));
+        if (allowedModelPats && !matchesAllowedModelList(allowedModelPats, targetId, (suffixEffort || clientContextTag) ? lookupId : undefined)) {
             return reply.code(403).send(formatProtocolError('openai', `当前 API Key 未授权查看模型 "${targetId}"`, 'permission_error'));
         }
         const q = req.query || {};
@@ -2874,17 +2863,9 @@ export function registerProxyGatewayRoutes(app, deps) {
             return reply.code(400).send(formatProtocolError('openai', 'Invalid URL encoding in model id', 'invalid_request_error'));
         }
         const allowedModelPats = auth.apiKey && auth.apiKey.allowedModels.length > 0 ? auth.apiKey.allowedModels : null;
-        let lookupId = targetId;
-        let suffixEffort = '';
-        const parsedSuffix = parseThinkingSuffix(targetId);
-        if (parsedSuffix &&
-            !deps.modelRepo.findAnyByModelOrAlias(cid, targetId) &&
-            (deps.modelRepo.findAnyByModelOrAlias(cid, parsedSuffix.baseModel) ||
-                (cid === 'custom-api' && hasEnabledCustomApiMatch(parsedSuffix.baseModel)))) {
-            lookupId = parsedSuffix.baseModel;
-            suffixEffort = parsedSuffix.effort;
-        }
-        if (allowedModelPats && !matchesAllowedModelList(allowedModelPats, targetId, suffixEffort ? lookupId : undefined)) {
+        const { lookupModel: lookupId, suffixReasoningEffort: suffixEffort, clientContextTag } = resolveVirtualModelSuffixes(targetId, () => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, targetId)), (base) => Boolean(deps.modelRepo.findAnyByModelOrAlias(cid, base)) ||
+            (cid === 'custom-api' && hasEnabledCustomApiMatch(base)));
+        if (allowedModelPats && !matchesAllowedModelList(allowedModelPats, targetId, (suffixEffort || clientContextTag) ? lookupId : undefined)) {
             return reply.code(403).send(formatProtocolError('openai', `当前 API Key 未授权查看模型 "${targetId}"`, 'permission_error'));
         }
         const q = req.query || {};

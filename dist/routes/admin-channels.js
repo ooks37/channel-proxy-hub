@@ -3337,9 +3337,11 @@ export function registerAdminChannelRoutes(app, deps) {
         let disabledAccountCount = 0;
         for (const cid of CHANNEL_IDS) {
             for (const acc of deps.accountRepo.listByChannel(cid)) {
-                if (acc.proxyId === proxyId) {
+                const profiles = cid === 'custom-api' ? acc?.credentials?._keyProfiles : null;
+                const matchesKeyProxy = Boolean(profiles && typeof profiles === 'object' && !Array.isArray(profiles) && Object.values(profiles).some((p) => p && p.proxyMode === 'bound' && p.proxyId === proxyId));
+                if (acc.proxyId === proxyId || matchesKeyProxy) {
                     deps.transport.agentFactory.evictAccount(acc.id);
-                    if (acc.proxyMode === 'bound') {
+                    if (acc.proxyId === proxyId && acc.proxyMode === 'bound') {
                         deps.accountRepo.update(cid, acc.id, {
                             enabled: false,
                             lastError: '绑定的代理节点已被删除，已自动停用并保持 Fail-Closed 防止直连泄漏',
