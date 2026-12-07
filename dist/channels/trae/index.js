@@ -249,7 +249,7 @@ export function buildTraeUgHeaders(accessToken, authScheme = 'jwt', checkinDevic
     const headers = {
         Accept: 'application/json, text/plain, */*',
         'Content-Type': 'application/json',
-        'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Trae/${TRAE_IDE_VERSION} Chrome/128.0.0.0 Electron/32.0.0 Safari/537.36`,
+        'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Trae/${TRAE_IDE_VERSION} Chrome/138.0.7204.251 Electron/37.2.0 Safari/537.36`,
         Authorization: authScheme === 'jwt' ? `Cloud-IDE-JWT ${accessToken}` : `Bearer ${accessToken}`,
         'Package-Type': 'stable',
         'X-User-Region': 'CN',
@@ -842,17 +842,32 @@ export function createTraeChannel(transport) {
                         // default true
                     }
                 }
+                let dcc = null;
+                if (typeof item.display_contact_config === 'string' && item.display_contact_config.trim()) {
+                    try { dcc = JSON.parse(item.display_contact_config); } catch {}
+                } else if (item.display_contact_config && typeof item.display_contact_config === 'object') {
+                    dcc = item.display_contact_config;
+                }
                 const rawCredits = item?.display_config?.credits ??
                     item?.display_config?.credit_cost ??
                     item?.display_config?.multiplier ??
                     item?.display_config?.billing_tag ??
                     item?.credits ??
                     item?.credit_cost;
-                const credits = typeof rawCredits === 'string' && rawCredits.trim()
-                    ? rawCredits.trim()
-                    : typeof rawCredits === 'number' && Number.isFinite(rawCredits)
-                        ? `x${rawCredits}`
-                        : undefined;
+                let credits;
+                if (dcc?.activity_free?.enable === true) {
+                    credits = '免费 (限免)';
+                } else if (dcc?.activity_discount?.enable === true && Number.isFinite(Number(dcc?.activity_discount?.data?.current?.consumption_rate))) {
+                    const r = Number(dcc.activity_discount.data.current.consumption_rate);
+                    credits = r === 0 ? 'Free' : `x${r}`;
+                } else if (dcc?.consumption_rate?.enable !== false && Number.isFinite(Number(dcc?.consumption_rate?.data?.rate))) {
+                    const r = Number(dcc.consumption_rate.data.rate);
+                    credits = r === 0 ? 'Free' : `x${r}`;
+                } else if (typeof rawCredits === 'string' && rawCredits.trim()) {
+                    credits = rawCredits.trim();
+                } else if (typeof rawCredits === 'number' && Number.isFinite(rawCredits)) {
+                    credits = rawCredits === 0 ? 'Free' : `x${rawCredits}`;
+                }
                 const description = String(item?.display_config?.description || item?.display_config?.desc || '').trim() || undefined;
                 out.push({
                     modelId: `${cfgName}-solo`,

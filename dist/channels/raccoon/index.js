@@ -649,16 +649,24 @@ export function createRaccoonChannel(transport) {
                     const supportsReasoning = tags.some((t) => ['reasoning', 'thinking', 'think', 'r1'].includes(t)) || /r1|reason|think|v4/i.test(id);
                     const maxInput = Number(entry.context_window ?? entry.params?.context_window ?? entry.contextWindow ?? entry.params?.contextWindow ?? 0);
                     const maxOutput = Number(entry.max_tokens ?? entry.params?.max_tokens ?? entry.maxTokens ?? entry.params?.maxTokens ?? 0);
+                    const effMult = entry.billing_effective_multiplier ?? entry.billing_multiplier;
+                    const billingStatus = String(entry.billing_status || '').trim().toLowerCase();
+                    const billingNote = String(entry.billing_status_note || '').trim();
                     const rawCredits = entry.credits ??
                         entry.credit_cost ??
                         entry.points_per_call ??
                         entry.multiplier ??
                         entry.cost_ratio;
-                    const credits = typeof rawCredits === 'string' && rawCredits.trim()
-                        ? rawCredits.trim()
-                        : typeof rawCredits === 'number' && Number.isFinite(rawCredits)
-                            ? `${rawCredits} 积分`
-                            : undefined;
+                    let credits;
+                    if (billingStatus === 'limited_free' || (typeof effMult === 'number' && Number.isFinite(effMult) && effMult === 0)) {
+                        credits = billingNote ? `免费 (${billingNote})` : '免费 (限免)';
+                    } else if (typeof effMult === 'number' && Number.isFinite(effMult) && effMult > 0) {
+                        credits = `x${effMult}`;
+                    } else if (typeof rawCredits === 'string' && rawCredits.trim()) {
+                        credits = rawCredits.trim();
+                    } else if (typeof rawCredits === 'number' && Number.isFinite(rawCredits)) {
+                        credits = rawCredits === 0 ? 'Free' : `x${rawCredits}`;
+                    }
                     out.push({
                         modelId: id,
                         upstreamId: id,

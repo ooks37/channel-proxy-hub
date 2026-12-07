@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { assertSafeProxyHost } from '../../core/egress/ssrf-guard.js';
 import { normalizeFlexibleProxyLine } from '../../db/repos/proxy-repo.js';
+import { openCodeV1ModelUserAgent } from './index.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -662,7 +663,7 @@ export async function probeOpenCodeProxyExits(transport, payload = {}, globalPro
                 url: 'https://opencode.ai/zen/v1/models',
                 headers: {
                     Accept: 'application/json',
-                    'User-Agent': 'opencode/1.19.3 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14',
+                    'User-Agent': openCodeV1ModelUserAgent('openai-chat'),
                 },
                 timeoutMs: 6500,
             });

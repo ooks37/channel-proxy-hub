@@ -5,8 +5,8 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 export const QODER_CLIENT_ID = 'ecaf4a7a-5e5b-4659-9a95-7a1570012a41';
 export const QODER_OAUTH_SOURCE_TYPE = 'QwenCode';
 export const QODER_COSY_CLIENT_TYPE = '5';
-export const QODER_COSY_VERSION_CN = '1.1.69';
-export const QODER_COSY_VERSION_INTL = '1.1.79-hotfix.18';
+export const QODER_COSY_VERSION_CN = '1.1.106';
+export const QODER_COSY_VERSION_INTL = '1.1.106';
 export const QODER_COSY_VERSION = QODER_COSY_VERSION_INTL;
 export function getQoderCosyVersion(region) {
     return region === 'cn' ? QODER_COSY_VERSION_CN : QODER_COSY_VERSION_INTL;
@@ -819,12 +819,28 @@ export function parseQoderCatalogResponse(region, rawData) {
         const maxOutput = Number.isSafeInteger(item.max_output_tokens) && item.max_output_tokens > 0
             ? item.max_output_tokens
             : undefined;
+        const pf = Number(item.price_factor);
+        const promoActive = Boolean(item.promotion?.active);
+        const promoFactor = Number(item.promotion?.discount_factor);
+        let credits;
+        if (item.is_free === true || pf === 0) {
+            credits = 'Free';
+        } else if (promoActive && Number.isFinite(promoFactor) && promoFactor > 0 && Number.isFinite(pf) && pf > 0) {
+            const eff = Math.round(pf * promoFactor * 1000) / 1000;
+            credits = `x${eff}`;
+        } else if (Number.isFinite(pf) && pf > 0) {
+            credits = `x${pf}`;
+        }
+        const effortsObj = item.thinking_config?.enabled?.efforts;
+        const reasoningEfforts = effortsObj && typeof effortsObj === 'object' ? Object.keys(effortsObj) : undefined;
         out.push({
             id: key,
             name: displayName,
             supportsReasoning: item.is_reasoning !== undefined ? Boolean(item.is_reasoning) : true,
             supportsImages: Boolean(item.is_vl),
             supportsToolCall: true,
+            ...(credits ? { credits } : {}),
+            ...(reasoningEfforts && reasoningEfforts.length ? { reasoningEfforts } : {}),
             ...(maxInputFromConfig ? { maxInputTokens: maxInputFromConfig } : {}),
             ...(maxOutput ? { maxOutputTokens: maxOutput } : {}),
         });
@@ -1161,6 +1177,8 @@ export function createQoderChannel(transport, region) {
                     reasoning: m.supportsReasoning,
                     vision: m.supportsImages,
                     tools: true,
+                    ...(m.credits ? { credits: m.credits } : {}),
+                    ...(m.reasoningEfforts ? { reasoningEfforts: m.reasoningEfforts } : {}),
                     ...(m.maxInputTokens ? { maxInputTokens: m.maxInputTokens } : {}),
                     ...(m.maxOutputTokens ? { maxOutputTokens: m.maxOutputTokens } : {}),
                     syncedAt,

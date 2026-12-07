@@ -20,7 +20,7 @@ export function parseCreditMultiplier(rawCredits) {
     const s = String(rawCredits).trim().toLowerCase();
     if (!s)
         return null;
-    if (/^(free|免费|0|0\.0+|x0(\.0+)?)$/.test(s))
+    if (/^(free|免费|限免|0|0\.0+|x0(\.0+)?|0(\.0+)?x)$/.test(s) || s.includes('免费') || s.includes('限免'))
         return 0;
     const m = s.match(/(\d+(?:\.\d+)?)/);
     if (m) {

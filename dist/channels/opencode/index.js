@@ -70,8 +70,8 @@ export function buildOpenCodeEngineUrl(baseUrl, protocol, model = '', stream = t
 // (internal/httpx/client.go): the AI-SDK User-Agent per wire protocol, the Bun
 // runtime version, and the canonical session/msg-id encodings the Zen free-tier
 // gate fingerprints (ses_ + descending timestamp + base62).
-export const OPENCODE_V1_CLIENT_VERSION = '1.19.3';
-export const OPENCODE_V1_BUN_VERSION = '1.3.14';
+export const OPENCODE_V1_CLIENT_VERSION = '1.19.6';
+export const OPENCODE_V1_BUN_VERSION = '1.4.4';
 export const OPENCODE_V1_SDK_BY_PROTOCOL = {
     'openai-chat': '4.0.23',
     'google-gemini': '4.0.23',
@@ -192,7 +192,7 @@ export function buildOpenCodeEngineHeaders(apiKey, protocol) {
     const headers = {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'User-Agent': 'ZYAPI/2.0',
+        'User-Agent': openCodeV1ModelUserAgent(protocol),
     };
     if (protocol === 'anthropic-messages') {
         headers['x-api-key'] = cleanKey;
@@ -687,7 +687,14 @@ function inferOpenCodeCapabilities(m) {
         ? inputModalities.some((x) => String(x).toLowerCase().startsWith('image/'))
         : /vision|4o|4\.1|gpt-[5-9]|claude-|gemini-|vl/i.test(low);
     const mappedProto = mapRecommendedApiToProtocol(m?.recommended_api, m?.api);
-    const isFree = m?.cost?.text?.input?.price === 0 && m?.cost?.text?.output?.price === 0;
+    const inPrice = m?.cost?.text?.input?.price;
+    const outPrice = m?.cost?.text?.output?.price;
+    const isFree = (inPrice === 0 && outPrice === 0) || /-free$/i.test(id);
+    const credits = isFree
+        ? 'Free'
+        : (Number.isFinite(Number(inPrice)) && Number.isFinite(Number(outPrice)) && (Number(inPrice) > 0 || Number(outPrice) > 0))
+            ? `$${inPrice}/$${outPrice}`
+            : undefined;
     return {
         chat: true,
         tools: toolsSupported,
@@ -695,6 +702,7 @@ function inferOpenCodeCapabilities(m) {
         reasoning: isReasoning,
         ...(mappedProto ? { upstreamProtocol: mappedProto } : {}),
         ...(isFree ? { free: true } : {}),
+        ...(credits ? { credits } : {}),
         ...(maxInput ? { maxInputTokens: maxInput } : {}),
         ...(maxOutput ? { maxOutputTokens: maxOutput } : {}),
         syncedAt: Date.now(),
@@ -1081,7 +1089,12 @@ export function createOpenCodeChannel(transport) {
                     const maxOut = Number(m.max_output ?? meta.max_output ?? 0);
                     const maxIn = Number(m.metadata?.max_input ?? 0);
                     const cost = m.cost && typeof m.cost === 'object' ? m.cost : {};
-                    const isFree = Number(cost.input ?? 0) === 0 && Number(cost.output ?? 0) === 0;
+                    const isFree = (Number(cost.input ?? 0) === 0 && Number(cost.output ?? 0) === 0) || /-free$/i.test(id);
+                    const engineCredits = isFree
+                        ? 'Free'
+                        : (Number(cost.input || 0) > 0 || Number(cost.output || 0) > 0)
+                            ? `$${cost.input ?? 0}/$${cost.output ?? 0}`
+                            : undefined;
                     out.push({
                         modelId: id,
                         upstreamId: id,
@@ -1093,6 +1106,7 @@ export function createOpenCodeChannel(transport) {
                             reasoning: meta.reasoning !== false,
                             vision: modalities.some((x) => { const s = String(x).toLowerCase(); return s === 'image' || s.startsWith('image/'); }),
                             free: isFree,
+                            ...(engineCredits ? { credits: engineCredits } : {}),
                             upstreamProtocol: 'openai-chat',
                             ...(ctxFinal > 0 ? { maxInputTokens: Math.trunc(ctxFinal) } : {}),
                             ...(maxIn > 0 ? { maxPromptTokens: Math.trunc(maxIn) } : {}),
