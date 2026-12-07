@@ -4834,7 +4834,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261207g') && webJs.includes('?v=20261207g'));
+    assert.ok(webHtml.includes('?v=20261207h') && webJs.includes('?v=20261207h'));
 });
 
 
@@ -5276,7 +5276,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261207g") && mainJs.includes("?v=20261207g") && proJs.includes("?v=20261207g"));
+    assert.ok(html.includes("?v=20261207h") && mainJs.includes("?v=20261207h") && proJs.includes("?v=20261207h"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -6362,7 +6362,7 @@ test('Auto-Checkin & Activity Fixes (2026-12-07g): Trae flat JSON, WorkBuddy tie
     assert.equal(isRetryableScheduledFailure('FREE_REWARD_REJECTED'), false);
     assert.equal(isNonFatalActivityMessage('当前账号暂无可领取的签到活动（Free 套餐通常不下发活动）'), true);
 
-    // 6. E2E app check: non-checkin activity retries immediately on proxy timeout + CreditsHubView uses /api/global/run-checkins + 20261207g cache-buster
+    // 6. E2E app check: non-checkin activity retries immediately on proxy timeout + CreditsHubView uses /api/global/run-checkins + 20261207h cache-buster
     let mainGrowthAttempts = 0;
     let mpGrowthAttempts = 0;
     const app = await buildApp({
@@ -6404,4 +6404,69 @@ test('Auto-Checkin & Activity Fixes (2026-12-07g): Trae flat JSON, WorkBuddy tie
     assert.ok(!proJs.includes('/api/global/checkins/run'), 'broken 404 checkins/run route must be gone');
     assert.ok(proJs.includes('/api/global/run-checkins'), 'CreditsHubView must call /api/global/run-checkins');
     assert.ok(av2Js.includes('FREE_REWARD_REJECTED') && av2Js.includes('暂不可领'), 'ActivitiesTabProV2 must mark ineligible reasons distinctly');
+});
+
+test('Deep Error Sweep (2026-12-07h): CreditsHub refresh-quotas route, CodeArts STS v5 caller_identity & AutoClaw previewActivities occurred_at/status', async () => {
+    const fsMod = await import('node:fs');
+    const { createCodeArtsChannel } = await import('../dist/channels/codearts/index.js');
+    const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
+
+    // 1. Frontend CreditsHubView no longer calls dead /api/global/quotas/sync (404), uses /api/global/refresh-quotas
+    const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
+    const av2Js = fsMod.readFileSync('dist/web/assets/cph-activities-v2.js', 'utf8');
+    assert.ok(!proJs.includes('/api/global/quotas/sync'), 'dead 404 /api/global/quotas/sync must be gone');
+    assert.ok(proJs.includes('/api/global/refresh-quotas'), 'CreditsHubView syncAllQuotas must call /api/global/refresh-quotas');
+    assert.ok(av2Js.includes('todayAlreadySucceeded'), 'cph-activities-v2 must preserve today success over ineligible probe');
+
+    // 2. CodeArts STS v5 caller_identity returns account_id / principal_urn / principal_id -> ok:true
+    const caPod = createCodeArtsChannel({
+        async requestJson() {
+            return {
+                status: 200,
+                data: {
+                    account_id: 'acc_sts_123',
+                    principal_urn: 'iam::acc_sts_123:user:hid_demo_user',
+                    principal_id: 'pid_456',
+                },
+            };
+        },
+    });
+    const caRes = await caPod.executeActivity('caller_identity', { id: 'ca-sts', credentials: { accessKey: 'AKTEST', secretKey: 'SKTEST' } });
+    assert.equal(caRes.success, true, caRes.message);
+    assert.ok(caRes.message.includes('hid_demo_user'), caRes.message);
+    assert.equal(caRes.data?.domainId, 'acc_sts_123');
+
+    // 3. AutoClaw previewActivities recognizes occurred_at + metadata.grant_id AND task-list status==="completed"
+    const nowBj = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+    const acPod1 = createAutoClawChannel({
+        async requestJson(_acc, opts) {
+            if (opts.url.includes('ledgers_std')) {
+                return {
+                    status: 200,
+                    data: {
+                        code: 0,
+                        data: {
+                            list: [{ amount: 200, description: '每日签到', metadata: { grant_id: `daily:daily_signin:1:${nowBj}` }, occurred_at: `${nowBj}T09:12:56+08:00` }],
+                        },
+                    },
+                };
+            }
+            return { status: 200, data: { code: 0, data: [] } };
+        },
+    }, 'cn');
+    const prev1 = await acPod1.previewActivities({ id: 'ac-p1', credentials: { accessToken: 'tok' } });
+    assert.equal(prev1.checkin?.status, 'completed', JSON.stringify(prev1));
+
+    const acPod2 = createAutoClawChannel({
+        async requestJson(_acc, opts) {
+            if (opts.url.includes('ledgers_std')) return { status: 200, data: { code: 0, data: { list: [] } } };
+            if (opts.url.includes('autoclaw-task-list')) {
+                assert.equal(opts.headers?.['X-Lang'], 'zh-CN');
+                return { status: 200, data: { code: 0, data: [{ task_id: 'daily_signin', status: 'completed' }] } };
+            }
+            return { status: 200, data: { code: 0, data: [] } };
+        },
+    }, 'intl');
+    const prev2 = await acPod2.previewActivities({ id: 'ac-p2', credentials: { accessToken: 'tok' } });
+    assert.equal(prev2.checkin?.status, 'completed', JSON.stringify(prev2));
 });

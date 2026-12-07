@@ -319,12 +319,13 @@ export function create_ActivitiesTabProV2() {
             ? { state: 'done', short: fmtBjClock(last.createdAt).replace('今日 ', ''), label: '正常', cls: 'green', detail: last.rewardSummary || last.message, ts: last.createdAt }
             : { state: 'failed', short: '失败', label: '失败', cls: 'red', detail: last.message, ts: last.createdAt };
         }
+        const todayAlreadySucceeded = Boolean(last && (last.isTodaySuccess || (last.isToday && last.success)));
         if (prev && prev.checkedAt && (!last || !last.isToday || prev.checkedAt >= last.createdAt)) {
           if (prev.status === 'completed') return { state: 'done', short: '已完成', label: prev.label || '今日已完成', cls: 'green', detail: prev.detail || '', ts: prev.checkedAt };
           if (prev.status === 'claimable') return { state: 'pending', short: '待领', label: prev.label || '可领取', cls: 'amber', detail: prev.detail || '', ts: prev.checkedAt };
-          if (prev.status === 'ineligible') return { state: 'ineligible', short: '未开窗', label: prev.label || '暂未开窗', cls: '', detail: prev.detail || '', ts: prev.checkedAt };
+          if (prev.status === 'ineligible' && !todayAlreadySucceeded) return { state: 'ineligible', short: '未开窗', label: prev.label || '暂未开窗', cls: '', detail: prev.detail || '', ts: prev.checkedAt };
         }
-        if (last && (last.isTodaySuccess || (last.isToday && last.success))) {
+        if (todayAlreadySucceeded) {
           return { state: 'done', short: fmtBjClock(last.createdAt).replace('今日 ', ''), label: '今日已完成', cls: 'green', detail: last.rewardSummary || last.message, ts: last.createdAt };
         }
         if (last && last.isToday && !last.success) {

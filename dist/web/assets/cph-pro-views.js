@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207g';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207h';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207g'&&!sessionStorage.getItem('cph_bver_20261207g')){sessionStorage.setItem('cph_bver_20261207g','1');window.location.replace(window.location.pathname+'?_v=20261207g'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207h'&&!sessionStorage.getItem('cph_bver_20261207h')){sessionStorage.setItem('cph_bver_20261207h','1');window.location.replace(window.location.pathname+'?_v=20261207h'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -7543,8 +7543,13 @@ export function create_CreditsHubView() {
         if (syncingQuotas.value) return;
         syncingQuotas.value = true;
         try {
-          const res = await R.apiFetch('/api/global/quotas/sync', { method: 'POST', body: '{}' });
-          emit('notify', `全站积分同步完成：成功 ${res.probed ?? 0} 个账号`);
+          const res = await R.apiFetch('/api/global/refresh-quotas', {
+            method: 'POST',
+            body: '{}',
+            timeoutMs: 90000,
+          });
+          const failCnt = res.failed ?? res.totalFailed ?? 0;
+          emit('notify', `全站官方积分同步完成：成功 ${res.refreshed ?? 0} / ${res.totalTargets ?? 0} 个账号${failCnt ? `（失败 ${failCnt} 个）` : ''}`);
           await loadData(true);
           emit('refresh-sidebar');
         } catch (err) {

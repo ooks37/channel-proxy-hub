@@ -590,7 +590,11 @@ async function queryTodayPromotions(transport, account, cfg, token) {
     const matched = [];
     for (const e of rawEntries) {
         const meta = e?.metadata && typeof e.metadata === 'object' ? e.metadata : {};
-        if (String(meta.grant_date || '') !== today)
+        const entryDate = String(meta.grant_date || '') || (() => {
+            const ms = parseAutoClawExpireMs(e.occurred_at ?? e.created_at ?? e.create_time ?? e.timestamp);
+            return ms ? new Date(ms + 8 * 3600_000).toISOString().slice(0, 10) : '';
+        })();
+        if (entryDate !== today)
             continue;
         const evType = String(meta.event_type || '');
         const actId = String(meta.activity_id || '');
@@ -930,7 +934,7 @@ export function createAutoClawChannel(transport, region) {
                         const tl = await transport.requestJson(account, {
                             method: 'GET',
                             url: `${cfg.userapiBaseUrl}/autoclaw-proxy/proxy/autoclaw-task-list`,
-                            headers: buildAutoClawSignedHeaders(token, region),
+                            headers: taskHeaders,
                             timeoutMs: 15_000,
                         });
                         const list = Array.isArray(tl.data?.data) ? tl.data.data : [];
@@ -1317,15 +1321,16 @@ export function createAutoClawChannel(transport, region) {
                             : [];
                 const todayEntries = list.filter((e) => {
                     const meta = e?.metadata && typeof e.metadata === 'object' ? e.metadata : {};
-                    if (String(meta.grant_date || '') === today)
+                    if (String(meta.grant_date || '') === today || String(meta.grant_id || '').endsWith(`:${today}`))
                         return true;
-                    const ms = parseAutoClawExpireMs(e.created_at ?? e.create_time ?? e.timestamp);
+                    const ms = parseAutoClawExpireMs(e.occurred_at ?? e.created_at ?? e.create_time ?? e.timestamp);
                     if (!ms)
                         return false;
                     return new Date(ms + 8 * 3600_000).toISOString().slice(0, 10) === today;
                 });
                 const signinEntry = todayEntries.find((e) => {
-                    const text = `${e.description || ''} ${e.remark || ''} ${e.activity_id || ''} ${e.biz_type || ''}`.toLowerCase();
+                    const meta = e?.metadata && typeof e.metadata === 'object' ? e.metadata : {};
+                    const text = `${e.description || ''} ${e.remark || ''} ${e.activity_id || ''} ${e.biz_type || ''} ${meta.grant_id || ''}`.toLowerCase();
                     return text.includes('signin') || text.includes('sign_in') || text.includes('签到');
                 });
                 let taskCompleted = false;
@@ -1334,11 +1339,12 @@ export function createAutoClawChannel(transport, region) {
                         const tl = await transport.requestJson(account, {
                             method: 'GET',
                             url: `${cfg.userapiBaseUrl}/autoclaw-proxy/proxy/autoclaw-task-list`,
-                            headers: buildAutoClawSignedHeaders(token, region),
+                            headers: { ...buildAutoClawSignedHeaders(token, region), 'X-Lang': 'zh-CN' },
                             timeoutMs: 12_000,
                         });
                         const tlist = Array.isArray(tl.data?.data) ? tl.data.data : [];
-                        taskCompleted = Boolean(tlist.find((x) => x?.task_id === 'daily_signin')?.completed);
+                        const item = tlist.find((x) => x?.task_id === 'daily_signin');
+                        taskCompleted = Boolean(item?.completed || String(item?.status || '').toLowerCase() === 'completed');
                     }
                     catch {
                         // best effort
