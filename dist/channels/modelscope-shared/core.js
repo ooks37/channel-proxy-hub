@@ -1,7 +1,7 @@
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
-export const MODELSCOPE_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.7680.72 Safari/537.36';
-export const MODELSCOPE_SDK_UA = 'OpenAI/JS 7.71.0 ModelScope-SDK/1.34.0';
+export const MODELSCOPE_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.8127.107 Safari/537.36';
+export const MODELSCOPE_SDK_UA = 'OpenAI/JS 7.71.0 ModelScope-SDK/1.40.3';
 const MODELSCOPE_IMAGE_GEN_IDS = new Set([
     'qwen/qwen-image',
     'qwen/qwen-image-2512',

@@ -28,7 +28,7 @@ export const ZCODE_TIMEZONE = 'Asia/Shanghai';
 export const ZCODE_OS_CATEGORY = 'windows';
 export const ZCODE_OS_VERSION = '10.0.26100';
 export const ZCODE_REFERER = 'https://zcode.z.ai';
-export const ZCODE_AI_SDK_UA_SUFFIX = 'ai-sdk/anthropic/3.0.81';
+export const ZCODE_AI_SDK_UA_SUFFIX = 'ai-sdk/anthropic/4.0.115';
 // Control plane (OAuth CLI, event/report, billing preview/claim/balance, client/configs, agent/configs)
 // is unified on https://zcode.z.ai for BOTH CN and Intl; only coding-plan inference & bizHost differ.
 export const ZCODE_REGIONS = {

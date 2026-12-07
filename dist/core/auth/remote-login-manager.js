@@ -1729,7 +1729,7 @@ export class RemoteLoginManager {
                 url: `${RACCOON_ORIGIN}/login`,
                 headers: {
                     Accept: 'text/html',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.7204.251 Safari/537.36',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.8127.107 Safari/537.36',
                     'Accept-Language': 'zh-CN,zh;q=0.9',
                 },
                 timeoutMs: 6_000,
@@ -2426,7 +2426,7 @@ export class RemoteLoginManager {
                 headers: {
                     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                     'Accept-Language': 'zh-CN,zh;q=0.9',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
                 },
                 timeoutMs: 8_000,
             });
@@ -2468,7 +2468,7 @@ export class RemoteLoginManager {
             err.captchaFailed = true;
             throw err;
         }
-        const browserUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+        const browserUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
         const codeVerifier = crypto.randomBytes(32).toString('base64url');
         const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
         const state = crypto.randomBytes(32).toString('base64url');
@@ -2710,7 +2710,7 @@ export class RemoteLoginManager {
                     'Accept-Language': 'zh-CN,zh;q=0.9',
                     Origin: LOOMY_AUTH_ORIGIN,
                     Referer: internal.authorizeUrl || `${LOOMY_AUTH_ORIGIN}/auth/desktop/authorize?request_id=${encodeURIComponent(internal.requestId)}`,
-                    'User-Agent': internal.browserUa || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
+                    'User-Agent': internal.browserUa || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
                     ...(internal.cookieHeader ? { Cookie: internal.cookieHeader } : {}),
                 },
                 body: {

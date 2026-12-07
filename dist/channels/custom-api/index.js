@@ -778,7 +778,7 @@ export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, key
     const defaultUa = upstreamProto === 'anthropic-messages'
         ? 'anthropic-sdk-typescript/1.17.0'
         : upstreamProto === 'google-gemini'
-            ? 'google-genai-sdk/3.7.0 gl-node/24.0.0'
+            ? 'google-genai-sdk/3.7.0 gl-node/24.22.1'
             : 'OpenAI/JS 7.71.0';
     const headers = {
         'Content-Type': 'application/json',

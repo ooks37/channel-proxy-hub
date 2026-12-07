@@ -5,9 +5,9 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 export const RACCOON_ORIGIN = (process.env.RACCOON_MAIN_SITE_URL || 'https://xiaohuanxiong.com').replace(/\/+$/, '');
 export const RACCOON_AUTH_BASE = (process.env.RACCOON_AUTH_API_BASE || `${RACCOON_ORIGIN}/api/web/auth/v1`).replace(/\/+$/, '');
 export const RACCOON_CHAT_ENDPOINT = (process.env.RACCOON_LLM_BASE_URL || `${RACCOON_ORIGIN}/api/web/llm/v2`).replace(/\/+$/, '');
-export const RACCOON_CLIENT_VERSION = '1.2.6';
+export const RACCOON_CLIENT_VERSION = '1.2.9';
 export const RACCOON_CLIENT_NAME = 'raccoon-work';
-export const RACCOON_DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) RaccoonWork/1.2.6 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36';
+export const RACCOON_DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) RaccoonWork/1.2.9 Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36';
 export const RACCOON_PLATFORM = 'desktop-windows';
 export const RACCOON_PHONE_AES_KEY = 'senseraccoon2023';
 export const RACCOON_CAPTCHA_DEFAULT = {
@@ -215,7 +215,7 @@ export function createRaccoonChannel(transport) {
                 method: 'POST',
                 headers,
                 body,
-                disguiseReport: `RaccoonWork/1.2.6 Electron/41.0.1`,
+                disguiseReport: `RaccoonWork/${RACCOON_CLIENT_VERSION} Electron/45.6.1`,
             };
         },
         classifyUpstreamError(status, body) {

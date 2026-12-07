@@ -3,9 +3,17 @@ import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 export const AUTOCLAW_AUTH_APP_ID = '100003';
 export const AUTOCLAW_AUTH_APP_KEY = '38d2391985e2369a5fb8227d8e6cd5e5';
-export const AUTOCLAW_CHAT_VERSION = '1.18.5';
-export const AUTOCLAW_USERAPI_VERSION = '1.18.5';
-export const AUTOCLAW_DESKTOP_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AutoClaw/${AUTOCLAW_USERAPI_VERSION} Chrome/138.0.7204.251 Electron/37.2.0 Safari/537.36`;
+export const AUTOCLAW_CN_VERSION = '2.7.0';
+export const AUTOCLAW_INTL_VERSION = '2.7.1';
+export const AUTOCLAW_CHAT_VERSION = AUTOCLAW_CN_VERSION;
+export const AUTOCLAW_USERAPI_VERSION = AUTOCLAW_CN_VERSION;
+export function getAutoClawVersion(region = 'cn') {
+    return region === 'intl' ? AUTOCLAW_INTL_VERSION : AUTOCLAW_CN_VERSION;
+}
+export function buildAutoClawDesktopUa(region = 'cn') {
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AutoClaw/${getAutoClawVersion(region)} Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36`;
+}
+export const AUTOCLAW_DESKTOP_UA = buildAutoClawDesktopUa('cn');
 export const AUTOCLAW_MAX_TOKENS_FLOOR = 10_000;
 export const AUTOCLAW_CALLBACK_PORTS = [18432, 19654, 19723, 53699];
 export const AUTOCLAW_IDENTITY_LINE = 'You are a personal assistant running inside OpenClaw.';
@@ -222,11 +230,11 @@ export function buildAutoClawChatHeaders(accessToken, routeModelId, clientHeader
     const headers = {
         'Content-Type': 'application/json',
         Accept: '*/*',
-        'User-Agent': AUTOCLAW_DESKTOP_UA,
+        'User-Agent': buildAutoClawDesktopUa(region),
         'X-Product': 'autoclaw',
         'X-Client-Type': 'pc',
         'X-Tm': 'win',
-        'X-Version': AUTOCLAW_CHAT_VERSION,
+        'X-Version': getAutoClawVersion(region),
         'X-Lang': region === 'intl' ? 'en-US' : 'zh-CN',
         'X-Channel': 'official',
         x_trace_id: 'autoclaw-desktop',
@@ -266,8 +274,8 @@ export function buildAutoClawSignedHeaders(accessToken, region = 'cn') {
     const headers = {
         'Content-Type': 'application/json',
         Accept: '*/*',
-        'User-Agent': AUTOCLAW_DESKTOP_UA,
-        'X-Version': AUTOCLAW_USERAPI_VERSION,
+        'User-Agent': buildAutoClawDesktopUa(region),
+        'X-Version': getAutoClawVersion(region),
         'X-Product': 'autoclaw',
         'X-Client-Type': 'pc',
         'X-Harness-Type': 'zcode',
@@ -781,7 +789,7 @@ export function createAutoClawChannel(transport, region) {
                 method: 'POST',
                 headers,
                 body,
-                disguiseReport: `AutoClaw/${AUTOCLAW_CHAT_VERSION} (${region.toUpperCase()}, route=${route.routeModelId}, body=${route.bodyModelId}${req.degraded ? ', degraded' : ''})`,
+                disguiseReport: `AutoClaw/${getAutoClawVersion(region)} (${region.toUpperCase()}, route=${route.routeModelId}, body=${route.bodyModelId}${req.degraded ? ', degraded' : ''})`,
                 upstreamProtocol: 'openai-chat',
             };
         },

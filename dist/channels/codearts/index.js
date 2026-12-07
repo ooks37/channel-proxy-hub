@@ -22,9 +22,9 @@ export const CODEARTS_LOGIN_PLUGIN_NAME = 'snap_AIIDE';
 export const CODEARTS_MIN_CALLBACK_PORT = 10_000;
 
 export const CODEARTS_PLUGIN_NAME = 'codemate_vscode';
-export const CODEARTS_PLUGIN_VERSION = '26.9.902';
+export const CODEARTS_PLUGIN_VERSION = '26.11.400';
 export const CODEARTS_IDE_NAME = 'VSCode';
-export const CODEARTS_IDE_VERSION = '26.9.902';
+export const CODEARTS_IDE_VERSION = '26.11.400';
 export const CODEARTS_APP_ID = 'CodeAgent3.0';
 export const CODEARTS_DEFAULT_MODEL = 'glm-5.3';
 export const CODEARTS_DEFAULT_CREDENTIAL_TTL_MS = 110 * 60_000; // 1h50m conservative STS TTL

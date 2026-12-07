@@ -70,13 +70,13 @@ export function buildOpenCodeEngineUrl(baseUrl, protocol, model = '', stream = t
 // (internal/httpx/client.go): the AI-SDK User-Agent per wire protocol, the Bun
 // runtime version, and the canonical session/msg-id encodings the Zen free-tier
 // gate fingerprints (ses_ + descending timestamp + base62).
-export const OPENCODE_V1_CLIENT_VERSION = '1.19.6';
-export const OPENCODE_V1_BUN_VERSION = '1.4.4';
+export const OPENCODE_V1_CLIENT_VERSION = '2.4.5';
+export const OPENCODE_V1_BUN_VERSION = '1.4.5';
 export const OPENCODE_V1_SDK_BY_PROTOCOL = {
-    'openai-chat': '4.0.23',
-    'google-gemini': '4.0.23',
-    'openai-responses': '4.0.40',
-    'anthropic-messages': '4.0.46',
+    'openai-chat': '5.0.88',
+    'google-gemini': '5.0.88',
+    'openai-responses': '5.0.88',
+    'anthropic-messages': '5.0.88',
 };
 // Input limits measured against the live upstream (2026-11-28, token-boundary
 // probes through the engine): the catalog metadata for these models is stale.
