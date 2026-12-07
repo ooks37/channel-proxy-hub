@@ -208,10 +208,12 @@ export class ProxyAgentFactory {
         return targetProtocol === 'http:' ? httpAgent : httpsAgent;
     }
     evictAccount(accountId) {
-        const existing = this.accountPool.get(accountId);
-        if (existing) {
-            this.destroyEntry(existing);
-            this.accountPool.delete(accountId);
+        const prefix = `${accountId}::key:`;
+        for (const [k, entry] of Array.from(this.accountPool.entries())) {
+            if (k === accountId || k.startsWith(prefix)) {
+                this.destroyEntry(entry);
+                this.accountPool.delete(k);
+            }
         }
     }
     evictAll() {

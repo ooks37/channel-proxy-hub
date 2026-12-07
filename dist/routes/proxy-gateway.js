@@ -432,6 +432,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         latencyMs: sample,
                         statusCode: entry.statusCode,
                         errorMsg: entry.errorMsg,
+                        tokens: Number(entry.inputTokens || 0) + Number(entry.outputTokens || 0),
                     });
                 }
             }
@@ -1092,7 +1093,8 @@ export function registerProxyGatewayRoutes(app, deps) {
             const proxy = lease.account.proxyMode === 'bound' && lease.account.proxyId
                 ? deps.proxyRepo.getById(lease.account.proxyId)
                 : null;
-            const proxyLabel = proxy
+            let effectiveProxyId = lease.account.proxyId;
+            let proxyLabel = proxy
                 ? `${proxy.label} (${proxy.protocol})`
                 : lease.account.proxyMode === 'bound'
                     ? 'missing-proxy'
@@ -1309,6 +1311,20 @@ export function registerProxyGatewayRoutes(app, deps) {
             try {
                 let prepared = buildPrepared(false);
                 currentPrepared = prepared;
+                const getEffTransportAccount = (p) => (p && p.transportAccount) || lease.account;
+                const syncEffectiveProxyInfo = (p) => {
+                    const ta = getEffTransportAccount(p);
+                    if (ta !== lease.account) {
+                        effectiveProxyId = ta.proxyId ?? null;
+                        const kPx = ta.proxyMode === 'bound' && ta.proxyId ? deps.proxyRepo.getById(ta.proxyId) : null;
+                        proxyLabel = kPx
+                            ? `${kPx.label} (${kPx.protocol})`
+                            : ta.proxyMode === 'bound'
+                                ? 'missing-proxy'
+                                : 'direct';
+                    }
+                };
+                syncEffectiveProxyInfo(prepared);
                 const effReqTimeoutMs = prepared.timeoutMsOverride || requestTimeoutMs;
                 const upstreamProto = prepared.upstreamProtocol ?? 'openai-chat';
                 // ── Path A: ModelScope Official Async Image Generation / Edit ──────────
@@ -1430,7 +1446,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     };
                     prepared = streamPrepared(prepared);
                     currentPrepared = prepared;
-                    let upstreamRes = await deps.transport.requestStream(lease.account, {
+                    syncEffectiveProxyInfo(prepared);
+                    let upstreamRes = await deps.transport.requestStream(getEffTransportAccount(prepared), {
                         method: prepared.method,
                         url: prepared.url,
                         headers: prepared.headers,
@@ -1453,7 +1470,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                             degradedAttempted = true;
                             prepared = streamPrepared(buildPrepared(true));
                             currentPrepared = prepared;
-                            upstreamRes = await deps.transport.requestStream(lease.account, {
+                            syncEffectiveProxyInfo(prepared);
+                            upstreamRes = await deps.transport.requestStream(getEffTransportAccount(prepared), {
                                 method: prepared.method,
                                 url: prepared.url,
                                 headers: prepared.headers,
@@ -1492,7 +1510,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             const attemptLatencyMs = Date.now() - startMs;
                             const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
                                 Number(prepared.totalKeys || 1) > 1 &&
-                                (errKind === 'quota_limited' || errKind === 'token_expired');
+                                (errKind === 'quota_limited' || errKind === 'token_expired' || errKind === 'transient');
                             if (lease.channelId === 'custom-api' && prepared?.selectedKey && !willMarkCustomKeyPool) {
                                 recordCustomApiKeyResult(lease.account.id, prepared.selectedKey, {
                                     ok: false,
@@ -1504,7 +1522,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             pendingFailureRecord = {
                                 channelId: lease.channelId,
                                 accountId: lease.account.id,
-                                proxyId: lease.account.proxyId,
+                                proxyId: effectiveProxyId,
                                 proxyLabel,
                                 model: requestedModel,
                                 upstreamModel: lease.upstreamModel,
@@ -1546,7 +1564,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             excludeChannelIfScopedFatal(lease, upstreamRes.status, errKind);
                             if (lease.channelId === 'custom-api' &&
                                 Number(prepared.totalKeys || 1) > 1 &&
-                                (errKind === 'quota_limited' || errKind === 'token_expired')) {
+                                (errKind === 'quota_limited' || errKind === 'token_expired' || errKind === 'transient')) {
                                 markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, upstreamRes.status, parsedErr, upstreamRes.headers, errKind, globalSettings), errSnippet, upstreamRes.status);
                                 if (countHealthyCustomApiKeys(lease.account) > 0) {
                                     lastErrorStatus = upstreamRes.status || 502;
@@ -1660,7 +1678,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         safeRecordRequest({
                             channelId: lease.channelId,
                             accountId: lease.account.id,
-                            proxyId: lease.account.proxyId,
+                            proxyId: effectiveProxyId,
                             proxyLabel,
                             model: requestedModel,
                             upstreamModel: lease.upstreamModel,
@@ -1788,7 +1806,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     prepared = pod.signPreparedRequest(lease.account, prepared);
                     currentPrepared = prepared;
                 }
-                let res = await deps.transport.requestJson(lease.account, {
+                syncEffectiveProxyInfo(prepared);
+                let res = await deps.transport.requestJson(getEffTransportAccount(prepared), {
                     method: prepared.method,
                     url: prepared.url,
                     headers: prepared.headers,
@@ -1848,7 +1867,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         const attemptLatencyMs = Date.now() - startMs;
                         const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
                             Number(prepared.totalKeys || 1) > 1 &&
-                            (errKind === 'quota_limited' || errKind === 'token_expired');
+                            (errKind === 'quota_limited' || errKind === 'token_expired' || errKind === 'transient');
                         if (lease.channelId === 'custom-api' && prepared?.selectedKey && !willMarkCustomKeyPool) {
                             recordCustomApiKeyResult(lease.account.id, prepared.selectedKey, {
                                 ok: false,
@@ -1899,7 +1918,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         excludeChannelIfScopedFatal(lease, finalErrStatus, errKind);
                         if (lease.channelId === 'custom-api' &&
                             Number(prepared.totalKeys || 1) > 1 &&
-                            (errKind === 'quota_limited' || errKind === 'token_expired')) {
+                            (errKind === 'quota_limited' || errKind === 'token_expired' || errKind === 'transient')) {
                             markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, finalErrStatus, res.data ?? res.rawText, res.headers, errKind, globalSettings), errSnippet, finalErrStatus);
                             if (countHealthyCustomApiKeys(lease.account) > 0) {
                                 lastErrorStatus = finalErrStatus;
@@ -1953,7 +1972,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 safeRecordRequest({
                     channelId: lease.channelId,
                     accountId: lease.account.id,
-                    proxyId: lease.account.proxyId,
+                    proxyId: effectiveProxyId,
                     proxyLabel,
                     model: requestedModel,
                     upstreamModel: lease.upstreamModel,
@@ -2040,10 +2059,11 @@ export function registerProxyGatewayRoutes(app, deps) {
                             : (statusCode === 401 || statusCode === 403)
                                 ? 'token_expired'
                                 : 'upstream_error';
+                const catchKeyProxyFailed = Boolean(currentPrepared?.selectedKeyHasOwnProxy && (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError'));
                 const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
                     currentPrepared &&
                     Number(currentPrepared.totalKeys || 1) > 1 &&
-                    (statusCode === 401 || statusCode === 402 || statusCode === 403 || statusCode === 429 || catchErrKind === 'quota_limited' || catchErrKind === 'token_expired');
+                    (catchKeyProxyFailed || statusCode === 401 || statusCode === 402 || statusCode === 403 || statusCode === 429 || catchErrKind === 'quota_limited' || catchErrKind === 'token_expired' || catchErrKind === 'transient');
                 if (lease.channelId === 'custom-api' && currentPrepared?.selectedKey && !willMarkCustomKeyPool) {
                     recordCustomApiKeyResult(lease.account.id, currentPrepared.selectedKey, {
                         ok: false,
@@ -2114,7 +2134,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
                 excludeChannelIfScopedFatal(lease, statusCode, catchErrKind);
                 if (willMarkCustomKeyPool) {
-                    markCustomApiKeyFailed(lease.account, currentPrepared.selectedKey ?? currentPrepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, statusCode, err?.rawPayload ?? msg, undefined, catchErrKind, globalSettings), msg, statusCode);
+                    const keyCoolMs = catchKeyProxyFailed ? 90_000 : resolveUpstreamCooldownMs(pod, statusCode, err?.rawPayload ?? msg, undefined, catchErrKind, globalSettings);
+                    markCustomApiKeyFailed(lease.account, currentPrepared.selectedKey ?? currentPrepared.selectedKeyIndex, keyCoolMs, msg, statusCode);
                     if (countHealthyCustomApiKeys(lease.account) > 0) {
                         lastErrorStatus = statusCode;
                         lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');

@@ -4834,7 +4834,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261207b') && webJs.includes('?v=20261207b'));
+    assert.ok(webHtml.includes('?v=20261207c') && webJs.includes('?v=20261207c'));
 });
 
 
@@ -5263,7 +5263,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
         await app.close();
     }
 
-    // 2. Frontend invariants: Retry moved to Settings, Homepage clean 5 tabs, Live Logs dedicated /api/logs polling, synced 20261207b cache-buster
+    // 2. Frontend invariants: Retry moved to Settings, Homepage clean 5 tabs, Live Logs dedicated /api/logs polling, synced 20261207c cache-buster
     const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
     const mainJs = fsMod.readFileSync('dist/web/assets/index-BFEKiyvp.js', 'utf8');
     const css = fsMod.readFileSync('dist/web/assets/index-Ceh0eB5Q.css', 'utf8');
@@ -5276,7 +5276,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261207b") && mainJs.includes("?v=20261207b") && proJs.includes("?v=20261207b"));
+    assert.ok(html.includes("?v=20261207c") && mainJs.includes("?v=20261207c") && proJs.includes("?v=20261207c"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -5486,11 +5486,246 @@ test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inl
         await new Promise((r) => mockSrv.close(r));
     }
 
-    // 4. Frontend invariants: unified Custom API Workbench (no duplicate AccountsTab), visual editors & synced 20261207b cache-buster
+    // 4. Frontend invariants: unified Custom API Workbench (no duplicate AccountsTab), visual editors & synced 20261207c cache-buster
     const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
     const capiSlice = proJs.slice(proJs.indexOf('export function create_CustomApiHubView()'), proJs.indexOf('export function create_ActivitiesTabPro()'));
     assert.equal(capiSlice.includes('comps.AccountsTab'), false, 'CustomApiHubView must not render duplicate AccountsTab table');
     assert.ok(capiSlice.includes('previewCustomApiUrl') && capiSlice.includes('evalLocalMappingSandbox'), 'CustomApiHubView must include live URL preview & mapping sandbox');
     assert.ok(capiSlice.includes('/accounts/${accId}/keys') || capiSlice.includes('/keys'), 'CustomApiHubView must wire per-key CRUD actions');
     assert.ok(capiSlice.includes('/clone'), 'CustomApiHubView must wire endpoint clone action');
+});
+
+test('Custom API Deep Upgrade v2: Per-Key Isolated Proxy Channels, Fail-Closed Failover, Key Strategies, Daily Limit, Gemini Native & JSON Backup/Restore', async () => {
+    const fsMod = await import('node:fs');
+    const {
+        createCustomApiChannel,
+        hashCustomApiKey,
+        resolveCustomApiTransportAccount,
+        pickCustomApiKey,
+        recordCustomApiKeyResult,
+        buildCustomApiUrl,
+        buildCustomApiHeaders,
+    } = await import('../dist/channels/custom-api/index.js');
+    const { EgressProxyUnreachableError } = await import('../dist/core/egress/proxy-agent-factory.js');
+
+    // 1. Unit checks: Google Gemini 4th protocol + stripFields + extraBodyMode override
+    assert.equal(
+        buildCustomApiUrl('https://generativelanguage.googleapis.com', 'google-gemini', 'gemini-2.5-flash', true),
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse'
+    );
+    const gemHdrs = buildCustomApiHeaders({ credentials: { apiKey: 'AIzaTestKey123', authStyle: 'auto' } }, 'google-gemini');
+    assert.equal(gemHdrs['x-goog-api-key'], 'AIzaTestKey123');
+
+    const dummyPod = createCustomApiChannel({ async requestJson() { throw new Error('unused'); }, async requestStream() { throw new Error('unused'); } });
+    const strippedPrep = dummyPod.prepareChatRequest({
+        id: 'capi-strip',
+        proxyMode: 'direct',
+        proxyId: null,
+        credentials: {
+            baseUrl: 'https://api.example.com/v1',
+            apiKey: 'sk-strip-1',
+            upstreamProtocol: 'openai-chat',
+            stripFields: 'frequency_penalty, store',
+            extraBodyJson: '{"temperature":0.2}',
+            extraBodyMode: 'override',
+        },
+    }, {
+        model: 'gpt-4o',
+        upstreamModel: 'gpt-4o',
+        protocol: 'openai',
+        stream: false,
+        body: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }], temperature: 0.9, frequency_penalty: 0.5, store: true },
+    });
+    assert.equal(strippedPrep.body.frequency_penalty, undefined, 'stripFields must remove frequency_penalty');
+    assert.equal(strippedPrep.body.store, undefined, 'stripFields must remove store');
+    assert.equal(strippedPrep.body.temperature, 0.2, 'extraBodyMode=override must overwrite client temperature');
+
+    const gemPrep = dummyPod.prepareChatRequest({
+        id: 'capi-gem',
+        proxyMode: 'direct',
+        proxyId: null,
+        credentials: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', apiKey: 'AIzaGem1', upstreamProtocol: 'google-gemini', authStyle: 'auto' },
+    }, {
+        model: 'gemini-2.5-flash',
+        upstreamModel: 'gemini-2.5-flash',
+        protocol: 'openai',
+        stream: true,
+        body: { model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hello' }] },
+    });
+    assert.equal(gemPrep.upstreamProtocol, 'google-gemini');
+    assert.ok(Array.isArray(gemPrep.body.contents) && gemPrep.body.contents.length === 1);
+    assert.ok(gemPrep.url.includes(':streamGenerateContent?alt=sse'));
+
+    // 2. Unit checks: keyStrategy (priority / muted / dailyReqLimit)
+    const fpA = hashCustomApiKey('sk-pool-a');
+    const fpB = hashCustomApiKey('sk-pool-b');
+    const fpC = hashCustomApiKey('sk-pool-c');
+    const stratAcc = {
+        id: 'capi-strat-1',
+        proxyMode: 'direct',
+        proxyId: null,
+        credentials: {
+            baseUrl: 'https://api.example.com/v1',
+            apiKey: 'sk-pool-a\nsk-pool-b\nsk-pool-c',
+            keyStrategy: 'priority',
+            _keyProfiles: {
+                [fpA]: { label: '主号A', enabled: true, dailyReqLimit: 1, weight: 50, proxyMode: 'bound', proxyId: 'px-1' },
+                [fpB]: { label: '停用B', enabled: false, weight: 10, proxyMode: 'inherit', proxyId: null },
+                [fpC]: { label: '备用C', enabled: true, weight: 10, proxyMode: 'direct', proxyId: null },
+            },
+        },
+    };
+    const p1 = pickCustomApiKey(stratAcc);
+    assert.equal(p1.key, 'sk-pool-a', 'priority strategy picks enabled Key #1 first');
+    const ta1 = resolveCustomApiTransportAccount(stratAcc, p1.key);
+    assert.equal(ta1.proxyMode, 'bound');
+    assert.equal(ta1.proxyId, 'px-1');
+    assert.equal(ta1.id, `capi-strat-1::key:${fpA}`);
+
+    // Exhaust dailyReqLimit on Key A -> skips muted Key B -> picks Key C (forced direct)!
+    recordCustomApiKeyResult(stratAcc, 'sk-pool-a', { ok: true, latencyMs: 50, statusCode: 200, tokens: 120 });
+    const p2 = pickCustomApiKey(stratAcc);
+    assert.equal(p2.key, 'sk-pool-c', 'must skip daily-limited Key A AND disabled Key B to pick Key C');
+    const ta2 = resolveCustomApiTransportAccount(stratAcc, p2.key);
+    assert.equal(ta2.proxyMode, 'direct');
+    assert.equal(ta2.id, `capi-strat-1::key:${fpC}`);
+
+    // 3. Full E2E Gateway & Admin API test: per-key proxy isolation + dead-key-proxy automatic failover to Key #2 on Proxy #2 + auto-assign + export/import!
+    const seenTransportCalls = [];
+    const mockTransport = {
+        agentFactory: { evictAccount() {}, evictAll() {} },
+        async requestJson(acc, opts) {
+            seenTransportCalls.push({ kind: 'json', id: acc.id, proxyMode: acc.proxyMode, proxyId: acc.proxyId, url: opts.url });
+            if (opts.url.endsWith('/models')) {
+                return { status: 200, headers: {}, data: { data: [{ id: 'deep-test-model' }] }, rawText: '{"data":[{"id":"deep-test-model"}]}' };
+            }
+            // Simulate Key #1's bound proxy being unreachable -> gateway MUST failover to Key #2 on Proxy #2!
+            if (acc.proxyMode === 'bound' && acc._failMe) {
+                throw new EgressProxyUnreachableError('绑定代理不可达');
+            }
+            return {
+                status: 200,
+                headers: {},
+                data: { id: 'cmpl-1', model: 'deep-test-model', choices: [{ index: 0, message: { role: 'assistant', content: 'via-' + (acc.proxyId || 'direct') }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } },
+                rawText: '',
+            };
+        },
+        async requestStream(acc, opts) {
+            seenTransportCalls.push({ kind: 'stream', id: acc.id, proxyMode: acc.proxyMode, proxyId: acc.proxyId, url: opts.url });
+            if (acc.proxyId === pxDeadId) {
+                throw new EgressProxyUnreachableError('Key #1 专属代理 [节点1-故障] 不可达');
+            }
+            async function* gen() {
+                yield `data: ${JSON.stringify({ id: 'cmpl-s', choices: [{ index: 0, delta: { role: 'assistant', content: 'ok-from-' + (acc.proxyId || 'direct') }, finish_reason: null }] })}\n\n`;
+                yield `data: ${JSON.stringify({ id: 'cmpl-s', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 } })}\n\n`;
+                yield 'data: [DONE]\n\n';
+            }
+            return { status: 200, headers: {}, stream: gen() };
+        },
+    };
+    let pxDeadId = '';
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = 'true';
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
+    try {
+        const px1 = (await app.inject({ method: 'POST', url: '/api/proxies', payload: { label: '美西节点', url: 'socks5h://127.0.0.1:10801' } })).json().proxy;
+        const px2 = (await app.inject({ method: 'POST', url: '/api/proxies', payload: { label: '日本节点', url: 'http://127.0.0.1:10802' } })).json().proxy;
+        pxDeadId = px1.id;
+
+        // Create endpoint with structured Key | Label | ProxyName | Weight syntax!
+        const cRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/custom-api/accounts',
+            payload: {
+                name: 'MultiProxyPool',
+                credentials: {
+                    baseUrl: 'https://relay.example.com/v1',
+                    apiKey: 'sk-key-us-111111 | 美西主号 | 美西节点 | 50\nsk-key-jp-222222 | 日区备号 | 日本节点 | 20',
+                    upstreamProtocol: 'openai-chat',
+                    keyStrategy: 'priority',
+                    supportedModels: 'deep-test-model',
+                },
+            },
+        });
+        assert.equal(cRes.statusCode, 200, cRes.body);
+        const accId = cRes.json().account.id;
+
+        // Verify runtime reports dedicatedProxyKeys === 2 & exact per-key proxyLabels
+        const rt1 = (await app.inject({ method: 'GET', url: '/api/channels/custom-api/runtime' })).json();
+        const ep = rt1.endpoints.find((e) => e.id === accId);
+        assert.equal(ep.dedicatedProxyKeys, 2);
+        assert.equal(ep.keyStatuses[0].label, '美西主号');
+        assert.equal(ep.keyStatuses[0].proxyId, px1.id);
+        assert.equal(ep.keyStatuses[1].label, '日区备号');
+        assert.equal(ep.keyStatuses[1].proxyId, px2.id);
+
+        // Fail-Closed check: update-profile with nonexistent proxyId must 400
+        const badProf = await app.inject({
+            method: 'POST',
+            url: `/api/channels/custom-api/accounts/${accId}/keys`,
+            payload: { action: 'update-profile', fingerprint: ep.keyStatuses[0].fingerprint, proxyMode: 'bound', proxyId: 'no-such-proxy' },
+        });
+        assert.equal(badProf.statusCode, 400);
+
+        // E2E streaming call: Key #1 hits px1 (fails with EgressProxyUnreachableError) -> auto-fails over to Key #2 on px2 -> 200 OK!
+        const chatRes = await app.inject({
+            method: 'POST',
+            url: '/custom-api/v1/chat/completions',
+            payload: { model: 'deep-test-model', stream: true, messages: [{ role: 'user', content: 'ping' }] },
+        });
+        assert.equal(chatRes.statusCode, 200, `Key #1 proxy failure must failover to Key #2 on px2: ${chatRes.body}`);
+        assert.ok(chatRes.body.includes(`ok-from-${px2.id}`), 'must deliver reply via Key #2 own proxy px2');
+        const streamCalls = seenTransportCalls.filter((c) => c.kind === 'stream');
+        assert.equal(streamCalls.length, 2, 'must attempt Key #1 (px1) then Key #2 (px2)');
+        assert.equal(streamCalls[0].proxyId, px1.id);
+        assert.equal(streamCalls[1].proxyId, px2.id);
+        assert.ok(decodeURIComponent(String(chatRes.headers['x-cph-proxy'] || '')).includes('日本节点'), 'X-CPH-Proxy header must report winning per-key proxy');
+
+        // Auto-assign proxies: clear-all -> round-robin
+        const clrAssign = await app.inject({
+            method: 'POST',
+            url: `/api/channels/custom-api/accounts/${accId}/keys`,
+            payload: { action: 'auto-assign-proxies', mode: 'clear-all' },
+        });
+        assert.equal(clrAssign.statusCode, 200);
+        assert.equal(clrAssign.json().keyStatuses.every((k) => k.proxyMode === 'inherit'), true);
+
+        const rrAssign = await app.inject({
+            method: 'POST',
+            url: `/api/channels/custom-api/accounts/${accId}/keys`,
+            payload: { action: 'auto-assign-proxies', mode: 'round-robin', proxyIds: [px1.id, px2.id] },
+        });
+        assert.equal(rrAssign.statusCode, 200);
+        assert.equal(rrAssign.json().assignedCount, 2);
+        assert.equal(rrAssign.json().keyStatuses[0].proxyId, px1.id);
+        assert.equal(rrAssign.json().keyStatuses[1].proxyId, px2.id);
+
+        // Export (masked & full) + Import JSON round-trip
+        const expMasked = (await app.inject({ method: 'GET', url: '/api/channels/custom-api/export?includeSecrets=0' })).json();
+        assert.equal(expMasked.format, 'cph-custom-api-bundle-v2');
+        assert.ok(expMasked.endpoints[0].keys[0].key.includes('***'), 'masked export must redact raw keys');
+
+        const expFull = (await app.inject({ method: 'GET', url: '/api/channels/custom-api/export?includeSecrets=1' })).json();
+        assert.equal(expFull.endpoints[0].keys[0].key, 'sk-key-us-111111');
+        assert.equal(expFull.endpoints[0].keys[0].proxyLabel, '美西节点');
+
+        // Clear proxyId in export payload to prove import-json auto-rebinds by proxyLabel!
+        const importPayload = JSON.parse(JSON.stringify(expFull));
+        importPayload.endpoints[0].name = 'RestoredPool';
+        importPayload.endpoints[0].keys[0].proxyId = null;
+        const impRes = await app.inject({ method: 'POST', url: '/api/channels/custom-api/import-json', payload: importPayload });
+        assert.equal(impRes.statusCode, 200);
+        assert.equal(impRes.json().importedCount, 1);
+        const rtAfter = (await app.inject({ method: 'GET', url: '/api/channels/custom-api/runtime' })).json();
+        const restored = rtAfter.endpoints.find((e) => e.name === 'RestoredPool');
+        assert.ok(restored && restored.keyStatuses[0].proxyId === px1.id, 'import-json must auto-rebind per-key proxy by proxyLabel');
+    } finally {
+        await app.close();
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
+
+    // 4. Frontend invariants: 20261207c + per-key proxy UI + 4-protocol + backup/import
+    const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
+    assert.ok(proJs.includes('auto-assign-proxies') && proJs.includes('update-profile') && proJs.includes('google-gemini') && proJs.includes('/api/channels/custom-api/export'));
 });

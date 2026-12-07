@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { isOfficialAnthropicEndpoint, openAiChatToAnthropicBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
+import { openAiChatToGeminiBody } from '../opencode/index.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 
@@ -74,8 +75,104 @@ export function recordCustomApiLatency(accountId, sampleMs) {
 }
 
 const LATENCY_TTL_MS = 60 * 60_000;
+function bjDayKey(now = Date.now()) {
+    return new Date(now + 8 * 3600_000).toISOString().slice(0, 10);
+}
 function hashApiKey(key) {
     return crypto.createHash('sha256').update(String(key || '')).digest('hex').slice(0, 12);
+}
+export function hashCustomApiKey(key) {
+    return hashApiKey(key);
+}
+export function normalizeKeyProfile(raw) {
+    const p = raw && typeof raw === 'object' ? raw : {};
+    const pm = p.proxyMode === 'bound' || p.proxyMode === 'direct' ? p.proxyMode : 'inherit';
+    const pid = pm === 'bound' && p.proxyId ? String(p.proxyId).trim() : null;
+    const rawW = Number(p.weight ?? 10);
+    const weight = Number.isFinite(rawW) ? Math.min(100, Math.max(1, Math.round(rawW))) : 10;
+    const rawLim = p.dailyReqLimit === '' || p.dailyReqLimit == null ? null : Number(p.dailyReqLimit);
+    const dailyReqLimit = rawLim != null && Number.isFinite(rawLim) && rawLim > 0 ? Math.round(rawLim) : null;
+    return {
+        label: String(p.label || '').trim().slice(0, 48),
+        enabled: p.enabled !== false,
+        proxyMode: pm,
+        proxyId: pid,
+        weight,
+        dailyReqLimit,
+    };
+}
+export function getCustomApiKeyProfiles(account) {
+    const raw = account?.credentials?._keyProfiles;
+    const out = {};
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [fp, val] of Object.entries(raw)) {
+            const cleanFp = String(fp || '').trim().toLowerCase();
+            if (cleanFp) out[cleanFp] = normalizeKeyProfile(val);
+        }
+    }
+    return out;
+}
+export function getCustomApiKeyProfile(account, keyOrFp) {
+    const s = String(keyOrFp || '').trim();
+    if (!s) return normalizeKeyProfile(null);
+    const profiles = getCustomApiKeyProfiles(account);
+    const low = s.toLowerCase();
+    if (profiles[low]) return profiles[low];
+    const fp = hashApiKey(s);
+    return profiles[fp] || normalizeKeyProfile(null);
+}
+export function resolveCustomApiTransportAccount(account, keyOrFp) {
+    if (!account) return account;
+    const s = String(keyOrFp || '').trim();
+    if (!s) return account;
+    const fp = /^[a-f0-9]{12}$/i.test(s) && account?.credentials?._keyProfiles?.[s.toLowerCase()] ? s.toLowerCase() : hashApiKey(s);
+    const profile = getCustomApiKeyProfile(account, s);
+    if (profile.proxyMode === 'bound') {
+        return {
+            ...account,
+            id: `${account.id}::key:${fp}`,
+            proxyMode: 'bound',
+            proxyId: profile.proxyId || null,
+            _keyProxyOverride: true,
+            _keyFingerprint: fp,
+        };
+    }
+    if (profile.proxyMode === 'direct') {
+        return {
+            ...account,
+            id: `${account.id}::key:${fp}`,
+            proxyMode: 'direct',
+            proxyId: null,
+            _keyProxyOverride: true,
+            _keyFingerprint: fp,
+        };
+    }
+    return account;
+}
+export function parseCustomApiStructuredKeys(rawText) {
+    const lines = String(rawText || '').split(/[\r\n]+/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    const out = [];
+    const seen = new Set();
+    for (const line of lines) {
+        if (line.includes('|') || line.includes('\t')) {
+            const cols = line.split(/\s*[|\t]\s*/).map((c) => c.trim());
+            const key = cols[0] || '';
+            if (!key || seen.has(key)) continue;
+            seen.add(key);
+            const label = cols[1] || '';
+            const proxySpec = cols[2] || '';
+            const weight = cols[3] && Number.isFinite(Number(cols[3])) ? Math.min(100, Math.max(1, Math.round(Number(cols[3])))) : null;
+            const dailyReqLimit = cols[4] && Number.isFinite(Number(cols[4])) && Number(cols[4]) > 0 ? Math.round(Number(cols[4])) : null;
+            out.push({ key, label, proxySpec, weight, dailyReqLimit });
+        } else {
+            for (const part of line.split(/[,;]+/).map((x) => x.trim()).filter(Boolean)) {
+                if (seen.has(part)) continue;
+                seen.add(part);
+                out.push({ key: part, label: '', proxySpec: '', weight: null, dailyReqLimit: null });
+            }
+        }
+    }
+    return out;
 }
 
 export function getCustomApiLatencyMs(accountId) {
@@ -92,49 +189,91 @@ export function getCustomApiLatencySnapshot(accountId) {
     return endpointLatencyMap.get(accountId) ?? null;
 }
 
+const multiKeySwrr = new Map();
+function isKeyDailyLimited(accId, fp, profile, today) {
+    if (!profile.dailyReqLimit) return false;
+    const m = multiKeyMetrics.get(`${accId}::${fp}`);
+    if (!m || m.todayDay !== today) return false;
+    return Number(m.todayRequests || 0) >= profile.dailyReqLimit;
+}
 export function pickCustomApiKey(account) {
     const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
     if (keys.length === 0) {
-        return { key: '', index: 0, total: 0, healthyRemaining: 0 };
-    }
-    if (keys.length === 1) {
-        return { key: keys[0], index: 0, total: 1, healthyRemaining: 0 };
+        return { key: '', index: 0, fingerprint: '', label: '', total: 0, enabledCount: 0, healthyRemaining: 0, profile: normalizeKeyProfile(null) };
     }
     const now = Date.now();
+    const today = bjDayKey(now);
     const accId = String(account?.id || 'default');
-    const cursor = multiKeyCursors.get(accId) ?? 0;
-    const healthyIndices = [];
-    for (let i = 0; i < keys.length; i++) {
-        const until = multiKeyCooldowns.get(`${accId}::${hashApiKey(keys[i])}`) ?? 0;
-        if (until <= now) {
-            healthyIndices.push(i);
-        }
-    }
-    let chosenIdx = 0;
-    if (healthyIndices.length > 0) {
-        // Pick first healthy index >= cursor % keys.length (wrap around)
-        const start = cursor % keys.length;
-        chosenIdx = healthyIndices.find((idx) => idx >= start) ?? healthyIndices[0];
-        multiKeyCursors.set(accId, (chosenIdx + 1) % keys.length);
+    const items = keys.map((key, index) => {
+        const fp = hashApiKey(key);
+        const profile = getCustomApiKeyProfile(account, fp);
+        const mapKey = `${accId}::${fp}`;
+        const until = Number(multiKeyCooldowns.get(mapKey) ?? 0);
+        const inCooldown = until > now;
+        const dailyLimited = isKeyDailyLimited(accId, fp, profile, today);
+        const m = multiKeyMetrics.get(mapKey);
+        return { key, index, fp, profile, mapKey, until, inCooldown, dailyLimited, lastLatencyMs: m?.lastLatencyMs ?? null };
+    });
+    const enabledItems = items.filter((it) => it.profile.enabled);
+    const pool = enabledItems.length > 0 ? enabledItems : items;
+    if (pool.length === 1) {
+        const only = pool[0];
         return {
-            key: keys[chosenIdx],
-            index: chosenIdx,
-            total: keys.length,
-            healthyRemaining: Math.max(0, healthyIndices.length - 1),
+            key: only.key, index: only.index, fingerprint: only.fp, label: only.profile.label,
+            total: keys.length, enabledCount: enabledItems.length, healthyRemaining: 0, profile: only.profile,
         };
     }
-    // All keys cooled down: choose the one expiring earliest
-    let bestIdx = 0;
-    let earliest = Number.MAX_SAFE_INTEGER;
-    for (let i = 0; i < keys.length; i++) {
-        const until = multiKeyCooldowns.get(`${accId}::${hashApiKey(keys[i])}`) ?? 0;
-        if (until < earliest) {
-            earliest = until;
-            bestIdx = i;
+    const healthyItems = pool.filter((it) => !it.inCooldown && !it.dailyLimited);
+    const strategy = String(account?.credentials?.keyStrategy || 'round-robin').trim().toLowerCase();
+    let chosen = pool[0];
+    if (healthyItems.length > 0) {
+        if (strategy === 'priority') {
+            chosen = healthyItems[0];
+        } else if (strategy === 'random') {
+            chosen = healthyItems[Math.floor(Math.random() * healthyItems.length)];
+        } else if (strategy === 'least-latency') {
+            const unprobed = healthyItems.find((it) => it.lastLatencyMs == null);
+            if (unprobed) {
+                chosen = unprobed;
+            } else {
+                chosen = healthyItems.reduce((best, cur) => (cur.lastLatencyMs < best.lastLatencyMs ? cur : best), healthyItems[0]);
+            }
+        } else if (strategy === 'weighted-rr') {
+            let state = multiKeySwrr.get(accId);
+            if (!state) { state = new Map(); multiKeySwrr.set(accId, state); }
+            let totalW = 0;
+            let best = healthyItems[0];
+            let bestScore = -Infinity;
+            for (const it of healthyItems) {
+                const w = Math.max(1, it.profile.weight || 10);
+                totalW += w;
+                const next = (state.get(it.fp) || 0) + w;
+                state.set(it.fp, next);
+                if (next > bestScore) { bestScore = next; best = it; }
+            }
+            state.set(best.fp, (state.get(best.fp) || 0) - totalW);
+            chosen = best;
+        } else {
+            const cursor = multiKeyCursors.get(accId) ?? 0;
+            const start = cursor % keys.length;
+            chosen = healthyItems.find((it) => it.index >= start) ?? healthyItems[0];
+            multiKeyCursors.set(accId, (chosen.index + 1) % keys.length);
         }
+        return {
+            key: chosen.key, index: chosen.index, fingerprint: chosen.fp, label: chosen.profile.label,
+            total: keys.length, enabledCount: enabledItems.length,
+            healthyRemaining: Math.max(0, healthyItems.length - 1), profile: chosen.profile,
+        };
     }
-    multiKeyCursors.set(accId, (bestIdx + 1) % keys.length);
-    return { key: keys[bestIdx], index: bestIdx, total: keys.length, healthyRemaining: 0 };
+    // All enabled keys cooled or daily-limited: prefer non-daily-limited with earliest cooldown expiry
+    const nonLimited = pool.filter((it) => !it.dailyLimited);
+    const fallbackPool = nonLimited.length > 0 ? nonLimited : pool;
+    chosen = fallbackPool.reduce((best, cur) => (cur.until < best.until ? cur : best), fallbackPool[0]);
+    multiKeyCursors.set(accId, (chosen.index + 1) % keys.length);
+    return {
+        key: chosen.key, index: chosen.index, fingerprint: chosen.fp, label: chosen.profile.label,
+        total: keys.length, enabledCount: enabledItems.length, healthyRemaining: 0, profile: chosen.profile,
+    };
 }
 
 export function countHealthyCustomApiKeys(account) {
@@ -142,10 +281,15 @@ export function countHealthyCustomApiKeys(account) {
     if (keys.length <= 1)
         return 0;
     const now = Date.now();
+    const today = bjDayKey(now);
     const accId = String(account?.id || 'default');
     let count = 0;
     for (const k of keys) {
-        const until = multiKeyCooldowns.get(`${accId}::${hashApiKey(k)}`) ?? 0;
+        const fp = hashApiKey(k);
+        const profile = getCustomApiKeyProfile(account, fp);
+        if (!profile.enabled) continue;
+        if (isKeyDailyLimited(accId, fp, profile, today)) continue;
+        const until = multiKeyCooldowns.get(`${accId}::${fp}`) ?? 0;
         if (until <= now)
             count++;
     }
@@ -173,14 +317,20 @@ function resolveRawKeyArg(accountOrId, keyOrIndex) {
 export function pickSpecificCustomApiKey(account, keyIndex = 0) {
     const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
     if (keys.length === 0) {
-        return { key: '', index: 0, total: 0, healthyRemaining: 0 };
+        return { key: '', index: 0, fingerprint: '', label: '', total: 0, enabledCount: 0, healthyRemaining: 0, profile: normalizeKeyProfile(null) };
     }
     const idx = Math.max(0, Math.min(keys.length - 1, Math.round(Number(keyIndex) || 0)));
+    const fp = hashApiKey(keys[idx]);
+    const profile = getCustomApiKeyProfile(account, fp);
     return {
         key: keys[idx],
         index: idx,
+        fingerprint: fp,
+        label: profile.label,
         total: keys.length,
+        enabledCount: keys.length,
         healthyRemaining: Math.max(0, keys.length - 1),
+        profile,
     };
 }
 
@@ -191,17 +341,35 @@ export function recordCustomApiKeyResult(accountOrId, keyOrIndex, info = {}) {
     if (!rawKey) return;
     pruneCustomApiRuntimeMaps();
     const mapKey = `${accId}::${hashApiKey(rawKey)}`;
+    const now = Date.now();
+    const today = bjDayKey(now);
     const prev = multiKeyMetrics.get(mapKey) || {
         successCount: 0,
         failCount: 0,
+        todayDay: today,
+        todayRequests: 0,
+        todayTokens: 0,
+        totalTokens: 0,
         lastLatencyMs: null,
         lastStatus: null,
         lastError: null,
         lastUsedAt: null,
     };
-    const now = Date.now();
+    if (prev.todayDay !== today) {
+        prev.todayDay = today;
+        prev.todayRequests = 0;
+        prev.todayTokens = 0;
+    }
     const ok = Boolean(info.ok);
     const lat = Number(info.latencyMs || 0);
+    const toks = Math.max(0, Math.round(Number(info.tokens || 0) || 0));
+    if (info.countUsage !== false) {
+        prev.todayRequests += 1;
+        if (toks > 0) {
+            prev.todayTokens += toks;
+            prev.totalTokens = Number(prev.totalTokens || 0) + toks;
+        }
+    }
     if (ok) {
         prev.successCount += 1;
         prev.lastLatencyMs = Number.isFinite(lat) && lat > 0 ? Math.round(lat) : prev.lastLatencyMs;
@@ -268,26 +436,54 @@ export function clearSingleCustomApiKeyCooldown(accountOrId, fpOrKeyOrIndex) {
     return existed;
 }
 
-export function getCustomApiKeyPoolStatus(account) {
+export function getCustomApiKeyPoolStatus(account, proxyMap = null) {
     const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
     const accId = String(account?.id || '').trim();
     const now = Date.now();
+    const today = bjDayKey(now);
+    const epProxyObj = account?.proxyMode === 'bound' && account?.proxyId && proxyMap ? proxyMap.get(account.proxyId) : null;
+    const epProxyLabel = account?.proxyMode === 'bound' ? (epProxyObj ? epProxyObj.label : '已删代理') : '直连';
     return keys.map((key, index) => {
         const fp = hashApiKey(key);
+        const profile = getCustomApiKeyProfile(account, fp);
         const mapKey = `${accId}::${fp}`;
         const until = Number(multiKeyCooldowns.get(mapKey) ?? 0);
         const inCooldown = until > now;
         const m = multiKeyMetrics.get(mapKey);
+        const todayRequests = m && m.todayDay === today ? Number(m.todayRequests || 0) : 0;
+        const todayTokens = m && m.todayDay === today ? Number(m.todayTokens || 0) : 0;
+        const dailyLimited = Boolean(profile.dailyReqLimit && todayRequests >= profile.dailyReqLimit);
+        const effectiveProxyMode = profile.proxyMode === 'inherit' ? (account?.proxyMode === 'bound' ? 'bound' : 'direct') : profile.proxyMode;
+        const effectiveProxyId = profile.proxyMode === 'inherit' ? (account?.proxyId || null) : (profile.proxyMode === 'bound' ? profile.proxyId : null);
+        let proxyLabel = `继承 (${epProxyLabel})`;
+        if (profile.proxyMode === 'direct') proxyLabel = '强制直连';
+        else if (profile.proxyMode === 'bound') {
+            const pObj = proxyMap && profile.proxyId ? proxyMap.get(profile.proxyId) : null;
+            proxyLabel = pObj ? pObj.label : (profile.proxyId ? '已删代理' : '未选代理');
+        }
         return {
             index,
             maskedKey: maskSingleCustomKey(key),
             fingerprint: fp,
-            healthy: !inCooldown,
+            label: profile.label,
+            enabled: profile.enabled,
+            weight: profile.weight,
+            dailyReqLimit: profile.dailyReqLimit,
+            proxyMode: profile.proxyMode,
+            proxyId: profile.proxyId,
+            effectiveProxyMode,
+            effectiveProxyId,
+            proxyLabel,
+            healthy: profile.enabled && !inCooldown && !dailyLimited,
             inCooldown,
+            dailyLimited,
             cooldownUntil: inCooldown ? until : null,
             cooldownRemainingSec: inCooldown ? Math.max(1, Math.ceil((until - now) / 1000)) : 0,
             successCount: Number(m?.successCount ?? 0),
             failCount: Number(m?.failCount ?? 0),
+            todayRequests,
+            todayTokens,
+            totalTokens: Number(m?.totalTokens ?? 0),
             lastLatencyMs: m?.lastLatencyMs ?? null,
             lastStatus: m?.lastStatus ?? null,
             lastError: m?.lastError ?? null,
@@ -465,13 +661,18 @@ export function resolveCustomApiMappedModel(account, requestedModel) {
     return requestedModel;
 }
 
-export function buildCustomApiUrl(rawBaseUrl, kind) {
+export function buildCustomApiUrl(rawBaseUrl, kind, model = '', stream = false) {
     const trimmed = String(rawBaseUrl || '').trim();
     if (!trimmed) {
         throw new Error('自定义 API 端点缺少 Base URL，请先在账号设置中填写接口地址');
     }
     const rawOverride = trimmed.endsWith('#');
     const withoutHash = rawOverride ? trimmed.slice(0, -1) : trimmed;
+    const isGem = kind === 'google-gemini';
+    const cleanModel = encodeURIComponent(String(model || '').trim().replace(/^models\//i, ''));
+    const gemSuffix = isGem
+        ? (stream ? `/models/${cleanModel}:streamGenerateContent` : `/models/${cleanModel}:generateContent`)
+        : '';
     let parsed;
     try {
         parsed = new URL(withoutHash);
@@ -480,8 +681,9 @@ export function buildCustomApiUrl(rawBaseUrl, kind) {
         const clean = withoutHash.replace(/\/+$/, '');
         if (rawOverride && kind !== 'models')
             return clean;
-        const suffix = kind === 'anthropic-messages' ? '/messages' : kind === 'openai-responses' ? '/responses' : kind === 'images' ? '/images/generations' : kind === 'images-edits' ? '/images/edits' : kind === 'models' ? '/models' : '/chat/completions';
-        return /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(clean) ? `${clean}${suffix}` : `${clean}/v1${suffix}`;
+        const suffix = isGem ? gemSuffix : kind === 'anthropic-messages' ? '/messages' : kind === 'openai-responses' ? '/responses' : kind === 'images' ? '/images/generations' : kind === 'images-edits' ? '/images/edits' : kind === 'models' ? '/models' : '/chat/completions';
+        const verPref = /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(clean) ? clean : (isGem ? `${clean}/v1beta` : `${clean}/v1`);
+        return `${verPref}${suffix}${isGem && stream ? '?alt=sse' : ''}`;
     }
     const search = parsed.search || '';
     const pathname = parsed.pathname.replace(/\/+$/, '');
@@ -496,9 +698,9 @@ export function buildCustomApiUrl(rawBaseUrl, kind) {
         '/images/edits',
         '/models',
     ];
-    let rootPath = pathname;
+    let rootPath = pathname.replace(/\/models\/[^/]+:(?:stream)?generateContent$/i, '');
     for (const suf of endpointSuffixes) {
-        if (pathname.toLowerCase().endsWith(suf)) {
+        if (rootPath.toLowerCase().endsWith(suf)) {
             if (
                 (kind === 'openai-chat' && suf === '/chat/completions') ||
                 (kind === 'anthropic-messages' && suf === '/messages') ||
@@ -509,12 +711,18 @@ export function buildCustomApiUrl(rawBaseUrl, kind) {
             ) {
                 return `${parsed.origin}${pathname}${search}`;
             }
-            rootPath = pathname.slice(0, -suf.length).replace(/\/+$/, '');
+            rootPath = rootPath.slice(0, -suf.length).replace(/\/+$/, '');
             break;
         }
     }
     const hasVersion = /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(rootPath);
-    const prefix = hasVersion ? rootPath : `${rootPath}/v1`;
+    const prefix = hasVersion ? rootPath : (isGem ? `${rootPath}/v1beta` : `${rootPath}/v1`);
+    if (isGem) {
+        const q = stream
+            ? (search ? (search.includes('alt=') ? search : `${search}&alt=sse`) : '?alt=sse')
+            : search;
+        return `${parsed.origin}${prefix}${gemSuffix}${q}`;
+    }
     const suffix = kind === 'anthropic-messages'
         ? '/messages'
         : kind === 'openai-responses'
@@ -576,7 +784,10 @@ export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, key
         'User-Agent': defaultUa,
     };
     if (apiKey) {
-        if (authStyle === 'x-api-key' || (authStyle === 'auto' && upstreamProto === 'anthropic-messages')) {
+        if (authStyle === 'x-goog-api-key' || (authStyle === 'auto' && upstreamProto === 'google-gemini')) {
+            headers['x-goog-api-key'] = apiKey;
+        }
+        else if (authStyle === 'x-api-key' || (authStyle === 'auto' && upstreamProto === 'anthropic-messages')) {
             headers['x-api-key'] = apiKey;
         }
         else if (authStyle === 'raw') {
@@ -792,7 +1003,8 @@ export function createCustomApiChannel(transport) {
     const fetchModelsWithKeyRotation = async (account, upstreamProto, baseUrl, timeoutMs) => {
         const poolKeys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
         const probeKeys = poolKeys.length > 0 ? poolKeys : [''];
-        const candidateUrls = [buildCustomApiUrl(baseUrl, 'models')];
+        const modelsBase = upstreamProto === 'google-gemini' && !/\/v\d/i.test(String(baseUrl || '')) ? `${String(baseUrl || '').replace(/\/+$/, '')}/v1beta` : baseUrl;
+        const candidateUrls = [buildCustomApiUrl(modelsBase, 'models')];
         if (String(baseUrl || '').trim().endsWith('#')) {
             const rawClean = String(baseUrl).trim().slice(0, -1).replace(/\/+$/, '');
             if (rawClean && !rawClean.toLowerCase().endsWith('/models')) {
@@ -811,8 +1023,9 @@ export function createCustomApiChannel(transport) {
         let res = null;
         for (const modelsUrl of candidateUrls) {
             for (let ki = 0; ki < probeKeys.length; ki++) {
+                const effAcc = resolveCustomApiTransportAccount(account, probeKeys[ki]);
                 const candidateHeaders = buildCustomApiHeaders(account, upstreamProto, undefined, probeKeys[ki]);
-                res = await transport.requestJson(account, {
+                res = await transport.requestJson(effAcc, {
                     method: 'GET',
                     url: modelsUrl,
                     headers: candidateHeaders,
@@ -821,7 +1034,7 @@ export function createCustomApiChannel(transport) {
                 headers = candidateHeaders;
                 if ((res.status === 401 || res.status === 403) && authStyle === 'auto' && upstreamProto === 'anthropic-messages' && probeKeys[ki]) {
                     const bearerHeaders = buildCustomApiHeaders({ ...account, credentials: { ...(account.credentials || {}), authStyle: 'bearer' } }, 'openai-chat', undefined, probeKeys[ki]);
-                    const retryRes = await transport.requestJson(account, {
+                    const retryRes = await transport.requestJson(effAcc, {
                         method: 'GET',
                         url: modelsUrl,
                         headers: bearerHeaders,
@@ -907,17 +1120,20 @@ export function createCustomApiChannel(transport) {
         },
         prepareChatRequest(account, req) {
             const rawProto = String(account.credentials?.upstreamProtocol || 'openai-chat').trim();
-            const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses'
+            const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' || rawProto === 'google-gemini'
                 ? rawProto
                 : 'openai-chat';
             const mappedModel = resolveCustomApiMappedModel(account, req.upstreamModel);
             const isImg = req.protocol === 'images' || req.protocol === 'images-edits';
             const kind = isImg ? req.protocol : upstreamProto;
-            const url = buildCustomApiUrl(account.credentials?.baseUrl || account.credentials?.endpoint, kind);
+            const url = buildCustomApiUrl(account.credentials?.baseUrl || account.credentials?.endpoint, kind, mappedModel, Boolean(req.stream));
             const pickedKey = req?.keyIndex != null && Number.isInteger(Number(req.keyIndex))
                 ? pickSpecificCustomApiKey(account, Number(req.keyIndex))
                 : pickCustomApiKey(account);
+            const transportAccount = resolveCustomApiTransportAccount(account, pickedKey.key);
             const rawExtraBody = String(account.credentials?.extraBodyJson || '').trim();
+            const extraBodyMode = String(account.credentials?.extraBodyMode || 'default').trim().toLowerCase();
+            const stripFieldList = String(account.credentials?.stripFields || '').split(/[,，;\r\n]+/).map((x) => x.trim()).filter(Boolean);
             let extraBodyDefaults = null;
             if (rawExtraBody) {
                 try {
@@ -932,24 +1148,49 @@ export function createCustomApiChannel(transport) {
                 ? Math.round(rawTimeoutMs)
                 : undefined;
             const applyExtraBody = (targetObj) => {
-                if (!extraBodyDefaults || !targetObj || typeof targetObj !== 'object')
+                if (!targetObj || typeof targetObj !== 'object')
                     return targetObj;
-                for (const [k, v] of Object.entries(extraBodyDefaults)) {
-                    if (k === 'model' || k === 'messages' || k === 'input' || k === 'stream')
-                        continue;
-                    if (targetObj[k] === undefined)
-                        targetObj[k] = v;
+                for (const sf of stripFieldList) {
+                    if (sf !== 'model' && sf !== 'messages' && sf !== 'input' && sf !== 'contents') {
+                        delete targetObj[sf];
+                    }
+                }
+                if (extraBodyDefaults) {
+                    for (const [k, v] of Object.entries(extraBodyDefaults)) {
+                        if (k === 'model' || k === 'messages' || k === 'input' || k === 'contents' || k === 'stream')
+                            continue;
+                        if (extraBodyMode === 'override' || targetObj[k] === undefined)
+                            targetObj[k] = v;
+                    }
                 }
                 return targetObj;
             };
             const headers = buildCustomApiHeaders(account, upstreamProto, req.clientHeaders, pickedKey.key);
-            const keyTag = pickedKey.total > 1 ? ` · Key #${pickedKey.index + 1}/${pickedKey.total}` : '';
+            const lblPart = pickedKey.label ? `(${pickedKey.label})` : '';
+            const keyTag = pickedKey.total > 1 ? ` · Key #${pickedKey.index + 1}/${pickedKey.total}${lblPart}` : (lblPart ? ` · ${pickedKey.label}` : '');
             const keyMeta = {
                 selectedKey: pickedKey.key,
                 selectedKeyIndex: pickedKey.index,
+                selectedKeyFingerprint: pickedKey.fingerprint || '',
+                selectedKeyLabel: pickedKey.label || '',
+                selectedKeyHasOwnProxy: Boolean(transportAccount && transportAccount._keyProxyOverride),
+                transportAccount,
                 totalKeys: pickedKey.total,
                 healthyKeysRemaining: pickedKey.healthyRemaining,
             };
+            if (!isImg && upstreamProto === 'google-gemini') {
+                const gemBody = applyExtraBody(openAiChatToGeminiBody({ ...req.body, model: mappedModel }));
+                return {
+                    url,
+                    method: 'POST',
+                    headers,
+                    body: gemBody,
+                    disguiseReport: `自定义 API 直连 [Google Gemini → ${mappedModel}${keyTag}]`,
+                    upstreamProtocol: 'google-gemini',
+                    ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
+                    ...keyMeta,
+                };
+            }
             if (isImg) {
                 return {
                     url,
@@ -1108,7 +1349,7 @@ export function createCustomApiChannel(transport) {
                 return { success: false, message: '请先填写 Base URL / 接口地址' };
             }
             const rawProto = String(account.credentials?.upstreamProtocol || 'openai-chat').trim();
-            const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' ? rawProto : 'openai-chat';
+            const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' || rawProto === 'google-gemini' ? rawProto : 'openai-chat';
             let headers = buildCustomApiHeaders(account, upstreamProto);
             const t0 = Date.now();
             // 1. Check /models connectivity & latency (rotate keys if pool has multiple keys and one hits 401/403)
@@ -1128,7 +1369,7 @@ export function createCustomApiChannel(transport) {
                     modelsOk = true;
                     const arr = Array.isArray(mRes.data?.data) ? mRes.data.data : Array.isArray(mRes.data?.models) ? mRes.data.models : Array.isArray(mRes.data) ? mRes.data : [];
                     modelsCount = arr.length;
-                    rotatedModelsList = arr.map((m) => String(m?.id || m?.model || '').trim()).filter(Boolean);
+                    rotatedModelsList = arr.map((m) => String(m?.id || m?.model || m?.name || '').trim().replace(/^models\//i, '')).filter(Boolean);
                 }
                 else if (mRes.status === 401 || mRes.status === 403) {
                     return {
@@ -1321,7 +1562,7 @@ export function createCustomApiChannel(transport) {
                 throw new Error('自定义 API 端点缺少 Base URL，无法同步模型');
             }
             const rawProto = String(account.credentials?.upstreamProtocol || 'openai-chat').trim();
-            const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' ? rawProto : 'openai-chat';
+            const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' || rawProto === 'google-gemini' ? rawProto : 'openai-chat';
             const supportedFilter = parseSupportedModels(account.credentials?.supportedModels);
             const mapping = parseModelMapping(account.credentials?.modelMapping);
 
@@ -1352,7 +1593,9 @@ export function createCustomApiChannel(transport) {
             const out = [];
             const seen = new Set();
             for (const m of list) {
-                const id = String(m?.id || m?.model || '').trim();
+                if (upstreamProto === 'google-gemini' && Array.isArray(m?.supportedGenerationMethods) && !m.supportedGenerationMethods.includes('generateContent'))
+                    continue;
+                const id = String(m?.id || m?.model || m?.name || '').trim().replace(/^models\//i, '');
                 if (!id || seen.has(id.toLowerCase()))
                     continue;
                 if (supportedFilter.length > 0 && !supportedFilter.some((pat) => globMatch(pat, id)))
