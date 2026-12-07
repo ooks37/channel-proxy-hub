@@ -944,6 +944,7 @@ function cleanCacheControl(cc) {
         return cc;
     const copy = { ...cc };
     delete copy.scope;
+    delete copy.ttl;
     return copy;
 }
 function cleanAnthropicBlock(blk) {

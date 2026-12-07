@@ -3583,7 +3583,7 @@ export function registerAdminChannelRoutes(app, deps) {
                     remainCredits: nextRemain,
                     nearestExpiryAt: nextExpiry,
                     quotaDetail: nextDetail,
-                    lastError: res.success ? null : (/暂无可领取|未开放新的|暂不支持|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|ineligible/i.test(String(res.message || '')) ? account.lastError : res.message),
+                    lastError: res.success ? null : (/暂无可领取|未开放新的|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|9074|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|ineligible/i.test(String(res.message || '')) ? account.lastError : res.message),
                 });
                 deps.statsRepo?.recordCreditSnapshot?.({
                     channelId,
