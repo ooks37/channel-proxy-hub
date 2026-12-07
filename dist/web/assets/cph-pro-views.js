@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207c';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207d';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207c'&&!sessionStorage.getItem('cph_bver_20261207c')){sessionStorage.setItem('cph_bver_20261207c','1');window.location.replace(window.location.pathname+'?_v=20261207c'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207d'&&!sessionStorage.getItem('cph_bver_20261207d')){sessionStorage.setItem('cph_bver_20261207d','1');window.location.replace(window.location.pathname+'?_v=20261207d'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -38,7 +38,7 @@ const __sfc__ = {
   setup(__props, { expose: __expose, emit: __emit }) {
   __expose();
 
-const VALID_TABS = ['summary', 'live', 'credits', 'ratio', 'cache'];
+const VALID_TABS = ['summary', 'live'];
 const CreditTokenRatioTab = create_CreditTokenRatioTab();
 const CphIcon = (props) => {
   const R = globalThis.__CPH_RUNTIME__;
@@ -411,18 +411,15 @@ const failoverInfo = computed(
 const globalRetryNum = computed(() => Number(inlineSettings.value.maxRetries ?? 3));
 
 const SUB_TABS = computed(() => [
-  { id: 'summary', label: '总览与趋势', icon: 'chart', badge: null },
+  { id: 'summary', label: '运行总览', icon: 'chart', badge: null },
   { id: 'live', label: '实时流水', icon: 'log', badge: logTotalCount.value || null },
-  { id: 'credits', label: '积分与配额', icon: 'gift', badge: ov.value.totalRemainCredits != null ? fmtNum(ov.value.totalRemainCredits) : null },
-  { id: 'ratio', label: '积分/Token比例', icon: 'cpu', badge: null },
-  { id: 'cache', label: '缓存与粘性', icon: 'key', badge: stickyList.value.length || null },
 ]);
 
 function switchTab(id) {
-  if (id === 'reliability') {
-    goHash('#settings/retry');
-    return;
-  }
+  if (id === 'reliability') { goHash('#settings/retry'); return; }
+  if (id === 'credits') { goHash('#credits/quota'); return; }
+  if (id === 'ratio') { goHash('#credits/ratio'); return; }
+  if (id === 'cache') { goHash('#settings/defaults'); return; }
   if (!VALID_TABS.includes(id)) return;
   activeTab.value = id;
   emit('tab-change', id);
@@ -1975,7 +1972,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                 _createElementVNode("span", _hoisted_9, "全站 " + _toDisplayString($setup.channelsCount) + " 通道汇总", 1 /* TEXT */),
                 _createCommentVNode("trimmed pill")
               ]),
-              _cache[35] || (_cache[35] = _createElementVNode("p", { class: "page-desc" }, " 全站运行态势、服务器负载、流量趋势与通道调度指挥中心。 ", -1 /* CACHED */))
+              _cache[35] || (_cache[35] = _createElementVNode("p", { class: "page-desc" }, " 全站运行态势、消耗趋势与实时请求流水指挥中心。 ", -1 /* CACHED */))
             ])
           ]),
           _createElementVNode("div", _hoisted_10, [
@@ -2007,15 +2004,15 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
               type: "button",
               class: "btn sm",
               style: {"height":"32px"},
-              disabled: $setup.syncingQuotas,
-              onClick: $setup.syncAllQuotas
+              title: "进入独立「积分与性价比」中心查看余额走势、临期配额与 Token 性价比",
+              onClick: () => $setup.goHash("#credits")
             }, [
               _createVNode($setup["CphIcon"], {
                 name: "gift",
                 size: 14
               }),
-              _createTextVNode(" " + _toDisplayString($setup.syncingQuotas ? ' 同步积分中...' : ' 同步全站积分'), 1 /* TEXT */)
-            ], 8 /* PROPS */, _hoisted_11),
+              _createTextVNode(" 积分中心")
+            ]),
             _createElementVNode("button", {
               type: "button",
               class: "btn primary sm",
@@ -2208,7 +2205,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                     onClick: () => $setup.setGlobalPeriod("all")
                   }, [
                     _createElementVNode("div", { class: "cph-kpi-top" }, [
-                      _createElementVNode("span", { class: "kpi-label" }, "剩余积分 / 历史累计"),
+                      _createElementVNode("span", { class: "kpi-label", style: { display: "inline-flex", "align-items": "center", gap: "6px" } }, [_createTextVNode("剩余积分 / 历史累计"), _createElementVNode("button", { type: "button", class: "cph-kpi-inline-link", title: "进入积分与性价比中心", onClick: (ev) => { ev.stopPropagation(); $setup.goHash("#credits"); } }, "详情 →")]),
                       _createElementVNode("span", { class: "pill amber", style: { "font-size": "10.5px" } }, "粘性 " + _toDisplayString($setup.pct($setup.ov.stickyHitRate)) + "% · 恢复 " + _toDisplayString($setup.ov.failoverRecovered), 1)
                     ]),
                     _createElementVNode("div", { class: "kpi-value text-emerald" }, [
@@ -2699,476 +2696,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                     ])
                 ])
               ]))
-            : ($setup.activeTab === 'credits')
-              ? (_openBlock(), _createElementBlock(_Fragment, { key: 1 }, [
-                  _createCommentVNode(" ════════════════════ TAB 2: CREDITS ════════════════════ "),
-                  _createElementVNode("div", null, [
-                    _createElementVNode("div", _hoisted_69, [
-                      _createElementVNode("div", _hoisted_70, [
-                        _cache[45] || (_cache[45] = _createElementVNode("div", { class: "kpi-label" }, "全站总剩余官方积分", -1 /* CACHED */)),
-                        _createElementVNode("div", _hoisted_71, _toDisplayString($setup.fmtNum($setup.ov.totalRemainCredits)), 1 /* TEXT */),
-                        _createElementVNode("div", _hoisted_72, " 来自最近已同步的 " + _toDisplayString($setup.ov.probedAccountCount) + "/" + _toDisplayString($setup.ov.totalAccountCount) + " 个账号配额快照 ", 1 /* TEXT */)
-                      ]),
-                      _createElementVNode("div", _hoisted_73, [
-                        _cache[46] || (_cache[46] = _createElementVNode("div", { class: "kpi-label" }, "反代加权预估总消耗", -1 /* CACHED */)),
-                        _createElementVNode("div", _hoisted_74, _toDisplayString($setup.fmtCredits($setup.ov.totalCreditsCost)), 1 /* TEXT */),
-                        _createElementVNode("div", _hoisted_75, " 官方接口已上报已用 " + _toDisplayString($setup.fmtNum($setup.ov.totalUsedCredits)) + "（部分渠道不上报 used） ", 1 /* TEXT */)
-                      ]),
-                      _createElementVNode("div", _hoisted_76, [
-                        _cache[47] || (_cache[47] = _createElementVNode("div", { class: "kpi-label" }, "24 小时内即将到期积分", -1 /* CACHED */)),
-                        _createElementVNode("div", _hoisted_77, _toDisplayString($setup.fmtNum($setup.ov.expiringCredits24h)), 1 /* TEXT */),
-                        _cache[48] || (_cache[48] = _createElementVNode("div", {
-                          class: "text-muted tabular",
-                          style: {"font-size":"11px","margin-top":"4px"}
-                        }, "FEFO 策略优先消耗最临期额度", -1 /* CACHED */))
-                      ]),
-                      _createElementVNode("div", _hoisted_78, [
-                        _cache[49] || (_cache[49] = _createElementVNode("div", { class: "kpi-label" }, "7 天内即将到期积分", -1 /* CACHED */)),
-                        _createElementVNode("div", _hoisted_79, _toDisplayString($setup.fmtNum($setup.ov.expiringCredits7d)), 1 /* TEXT */),
-                        _cache[50] || (_cache[50] = _createElementVNode("div", {
-                          class: "text-muted",
-                          style: {"font-size":"11px","margin-top":"4px"}
-                        }, "建议开启每日自动签到与领奖续航", -1 /* CACHED */))
-                      ])
-                    ]),
-                    _createElementVNode("section", { class: "panel" }, [
-                      _createElementVNode("div", { class: "panel-header", style: {"flex-wrap":"wrap","gap":"8px"} }, [
-                        _createElementVNode("div", null, [
-                          _createElementVNode("div", { class: "panel-title" }, "全站与分舱官方积分余额变化趋势 (近 14 天快照)"),
-                          _createElementVNode("div", { class: "panel-subtitle" }, "自动记录每次定时签到与手动刷新的官方积分快照（共 " + _toDisplayString(($setup.data.creditHistory && $setup.data.creditHistory.totalPoints) || 0) + " 次采样），追踪日均净消耗与签到回血走势", 1)
-                        ]),
-                        _createElementVNode("div", { class: "segmented" }, [
-                          _createElementVNode("button", {
-                            type: "button",
-                            class: _normalizeClass(["seg-btn", { active: $setup.creditChartMode === "auto" || ($setup.creditChartMode === "timeline" && (($setup.data.creditHistory?.dailySeries?.length || 0) < 2)) }]),
-                            onClick: () => { $setup.creditChartMode = "auto"; }
-                          }, "智能视图", 2),
-                          _createElementVNode("button", {
-                            type: "button",
-                            class: _normalizeClass(["seg-btn", { active: $setup.creditChartMode === "timeline" }]),
-                            onClick: () => { $setup.creditChartMode = "timeline"; }
-                          }, "逐次采样轨迹", 2),
-                          _createElementVNode("button", {
-                            type: "button",
-                            class: _normalizeClass(["seg-btn", { active: $setup.creditChartMode === "daily" }]),
-                            onClick: () => { $setup.creditChartMode = "daily"; }
-                          }, "按日结余", 2)
-                        ])
-                      ]),
-                      _createElementVNode("div", { class: "panel-body" }, [
-                        (($setup.data.creditHistory?.totalPoints || 0) > 0)
-                          ? _createElementVNode("div", { ref: "creditChartEl", style: {"height":"245px","width":"100%"} }, null, 512)
-                          : _createElementVNode("div", { class: "text-muted", style: {"text-align":"center","padding":"32px","font-size":"13px"} }, "暂无积分历史快照，点击右侧「一键全站刷新官方余额」立即采集首组快照")
-                      ])
-                    ]),
-                    _createElementVNode("section", _hoisted_80, [
-                      _createElementVNode("div", _hoisted_81, [
-                        _createElementVNode("div", null, [
-                          _createElementVNode("div", _hoisted_82, "各账号实时配额与积分消耗排行 (" + _toDisplayString($setup.filteredAccountList.length) + ")", 1 /* TEXT */),
-                          _cache[51] || (_cache[51] = _createElementVNode("div", { class: "panel-subtitle" }, " 区分展示上游「官方剩余 / 官方已用 / 最近到期包」与网关侧按模型倍率测算的「预估消耗 (未缓存入 + 0.1×缓存 + 4×输出)/1K × 倍率」 ", -1 /* CACHED */))
-                        ]),
-                        _createElementVNode("div", { class: "row", style: {"gap":"8px","flex-wrap":"wrap"} }, [
-                          _createElementVNode("select", {
-                            class: "select cph-select-inline",
-                            value: $setup.creditChannelFilter,
-                            onChange: ($event) => { $setup.creditChannelFilter = $event.target.value; }
-                          }, [
-                            _createElementVNode("option", { value: "" }, "全部专区"),
-                            (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.data.channels, (ch) => {
-                              return (_openBlock(), _createElementBlock("option", { key: "cf-" + ch.channelId, value: ch.channelId }, _toDisplayString(ch.name), 1));
-                            }), 128))
-                          ]),
-                          _createElementVNode("select", {
-                            class: "select cph-select-inline",
-                            value: $setup.creditSort,
-                            onChange: ($event) => { $setup.creditSort = $event.target.value; }
-                          }, [
-                            _createElementVNode("option", { value: "remain-desc" }, "剩余积分从高到低"),
-                            _createElementVNode("option", { value: "cost-desc" }, "预估消耗从高到低"),
-                            _createElementVNode("option", { value: "expiry-asc" }, "最快到期优先")
-                          ]),
-                          _createElementVNode("button", {
-                            type: "button",
-                            class: "btn primary sm",
-                            disabled: $setup.syncingQuotas,
-                            onClick: $setup.syncAllQuotas
-                          }, _toDisplayString($setup.syncingQuotas ? '正在并发同步全站...' : '一键全站刷新官方余额'), 9 /* TEXT, PROPS */, _hoisted_83)
-                        ])
-                      ]),
-                      _createElementVNode("div", _hoisted_84, [
-                        _createElementVNode("table", null, [
-                          _cache[53] || (_cache[53] = _createElementVNode("thead", null, [
-                            _createElementVNode("tr", null, [
-                              _createElementVNode("th", null, "专区 / 账号"),
-                              _createElementVNode("th", null, "状态 / 套餐"),
-                              _createElementVNode("th", null, "官方剩余 / 已用 / 总额"),
-                              _createElementVNode("th", null, "临期额度 / 到期倒计时"),
-                              _createElementVNode("th", null, "反代请求 (24h / 累计)"),
-                              _createElementVNode("th", null, "预估消耗 (24h / 累计)"),
-                              _createElementVNode("th", null, "最近使用 / 同步")
-                            ])
-                          ], -1 /* CACHED */)),
-                          _createElementVNode("tbody", null, [
-                            (!$setup.filteredAccountList.length)
-                              ? (_openBlock(), _createElementBlock("tr", _hoisted_85, [...(_cache[52] || (_cache[52] = [
-                                  _createElementVNode("td", {
-                                    colspan: "7",
-                                    class: "text-muted",
-                                    style: {"text-align":"center","padding":"24px"}
-                                  }, "暂无匹配账号数据", -1 /* CACHED */)
-                                ]))]))
-                              : _createCommentVNode("v-if", true),
-                            (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.filteredAccountList, (acc) => {
-                              return (_openBlock(), _createElementBlock("tr", {
-                                key: acc.accountId
-                              }, [
-                                _createElementVNode("td", null, [
-                                  _createElementVNode("span", {
-                                    class: "pill",
-                                    style: _normalizeStyle({
-                        background: $setup.brand(acc.channelId).bg,
-                        color: $setup.brand(acc.channelId).color,
-                        borderColor: $setup.brand(acc.channelId).border,
-                      })
-                                  }, _toDisplayString(acc.channelId), 5 /* TEXT, STYLE */),
-                                  _createElementVNode("button", {
-                                    type: "button",
-                                    class: "cph-link-btn",
-                                    style: {"margin-left":"6px"},
-                                    title: "跳转到该专区账号列表",
-                                    onClick: () => $setup.emit("open-channel", acc.channelId)
-                                  }, _toDisplayString(acc.accountName), 1 /* TEXT */)
-                                ]),
-                                _createElementVNode("td", null, [
-                                  _createElementVNode("span", {
-                                    class: _normalizeClass(['pill', acc.enabled ? 'green' : 'red'])
-                                  }, _toDisplayString(acc.enabled ? '启用' : '停用'), 3 /* TEXT, CLASS */),
-                                  (acc.renewal)
-                                    ? (_openBlock(), _createElementBlock("span", {
-                                        key: "rn-" + acc.accountId,
-                                        class: _normalizeClass(['pill', acc.renewal.renewable ? 'green' : acc.renewal.status === 'permanent' ? 'blue' : acc.renewal.status === 'missing_material' ? 'amber' : 'slate']),
-                                        style: {"margin-left":"4px","font-size":"10px","padding":"0 5px"},
-                                        title: (acc.renewal.method || '') + '：' + (acc.renewal.detail || '')
-                                      }, _toDisplayString((acc.renewal.renewable ? '⟳ ' : acc.renewal.status === 'missing_material' ? '⚠ ' : '') + acc.renewal.badge), 11, ["title"]))
-                                    : _createCommentVNode("v-if", true),
-                                  (acc.planName)
-                                    ? (_openBlock(), _createElementBlock("span", _hoisted_87, _toDisplayString(acc.planName), 1 /* TEXT */))
-                                    : _createCommentVNode("v-if", true)
-                                ]),
-                                _createElementVNode("td", _hoisted_88, [
-                                  (acc.unlimited)
-                                    ? (_openBlock(), _createElementBlock("span", _hoisted_89, "无限额"))
-                                    : (acc.remainCredits != null)
-                                      ? (_openBlock(), _createElementBlock("strong", _hoisted_90, _toDisplayString($setup.fmtNum(acc.remainCredits)), 1 /* TEXT */))
-                                      : (_openBlock(), _createElementBlock("span", _hoisted_91, "待同步")),
-                                  (acc.usedCredits != null)
-                                    ? (_openBlock(), _createElementBlock("span", _hoisted_92, " / 用 " + _toDisplayString($setup.fmtNum(acc.usedCredits)), 1 /* TEXT */))
-                                    : _createCommentVNode("v-if", true),
-                                  (acc.totalCredits != null)
-                                    ? (_openBlock(), _createElementBlock("span", _hoisted_93, " / 总 " + _toDisplayString($setup.fmtNum(acc.totalCredits)), 1 /* TEXT */))
-                                    : _createCommentVNode("v-if", true)
-                                ]),
-                                _createElementVNode("td", _hoisted_94, [
-                                  (acc.expiringRemain > 0)
-                                    ? (_openBlock(), _createElementBlock("span", _hoisted_95, _toDisplayString($setup.fmtNum(acc.expiringRemain)) + " · ", 1 /* TEXT */))
-                                    : _createCommentVNode("v-if", true),
-                                  _createElementVNode("span", {
-                                    class: _normalizeClass($setup.expiryInfo(acc.nearestExpiryAt).urgent ? 'text-rose' : 'text-muted')
-                                  }, _toDisplayString($setup.expiryInfo(acc.nearestExpiryAt).text), 3 /* TEXT, CLASS */)
-                                ]),
-                                _createElementVNode("td", _hoisted_96, [
-                                  _createTextVNode(_toDisplayString(acc.requests24h) + " / ", 1 /* TEXT */),
-                                  _createElementVNode("strong", null, _toDisplayString(acc.requests), 1 /* TEXT */),
-                                  _createElementVNode("span", _hoisted_97, "(" + _toDisplayString($setup.pct(acc.successRate)) + "%)", 1 /* TEXT */)
-                                ]),
-                                _createElementVNode("td", _hoisted_98, [
-                                  _createElementVNode("span", _hoisted_99, _toDisplayString($setup.fmtCredits(acc.creditsCost24h)), 1 /* TEXT */),
-                                  _createElementVNode("span", _hoisted_100, " / " + _toDisplayString($setup.fmtCredits(acc.creditsCost)), 1 /* TEXT */)
-                                ]),
-                                _createElementVNode("td", _hoisted_101, [
-                                  _createElementVNode("div", null, "调 " + _toDisplayString(acc.lastUsedAt ? $setup.fmtTime(acc.lastUsedAt) : '—'), 1 /* TEXT */),
-                                  _createElementVNode("div", null, "刷 " + _toDisplayString(acc.quotaUpdatedAt ? $setup.fmtTime(acc.quotaUpdatedAt) : '—'), 1 /* TEXT */)
-                                ])
-                              ]))
-                            }), 128 /* KEYED_FRAGMENT */))
-                          ])
-                        ])
-                      ])
-                    ]),
-                    _createElementVNode("div", _hoisted_102, [
-                      _createElementVNode("section", _hoisted_103, [
-                        _createElementVNode("div", _hoisted_104, [
-                          _createElementVNode("div", null, [
-                            _createElementVNode("div", _hoisted_105, "按模型倍率与积分消耗排行 (" + _toDisplayString($setup.modelList.length) + ")", 1 /* TEXT */),
-                            _cache[54] || (_cache[54] = _createElementVNode("div", { class: "panel-subtitle" }, "展示各模型计费倍率、Token 构成与累计预估积分", -1 /* CACHED */))
-                          ])
-                        ]),
-                        _createElementVNode("div", _hoisted_106, [
-                          _createElementVNode("table", null, [
-                            _cache[56] || (_cache[56] = _createElementVNode("thead", null, [
-                              _createElementVNode("tr", null, [
-                                _createElementVNode("th", null, "模型 / 渠道"),
-                                _createElementVNode("th", null, "倍率"),
-                                _createElementVNode("th", null, "请求数"),
-                                _createElementVNode("th", null, "Tokens (净入/缓存/出)"),
-                                _createElementVNode("th", null, "预估消耗")
-                              ])
-                            ], -1 /* CACHED */)),
-                            _createElementVNode("tbody", null, [
-                              (!$setup.modelList.length)
-                                ? (_openBlock(), _createElementBlock("tr", _hoisted_107, [...(_cache[55] || (_cache[55] = [
-                                    _createElementVNode("td", {
-                                      colspan: "5",
-                                      class: "text-muted",
-                                      style: {"text-align":"center","padding":"20px"}
-                                    }, "暂无模型调用记录", -1 /* CACHED */)
-                                  ]))]))
-                                : _createCommentVNode("v-if", true),
-                              (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.modelList, (m) => {
-                                return (_openBlock(), _createElementBlock("tr", {
-                                  key: m.channelId + '::' + m.model
-                                }, [
-                                  _createElementVNode("td", null, [
-                                    _createElementVNode("div", _hoisted_108, _toDisplayString(m.model), 1 /* TEXT */),
-                                    _createElementVNode("span", _hoisted_109, _toDisplayString(m.channelId), 1 /* TEXT */)
-                                  ]),
-                                  _createElementVNode("td", _hoisted_110, [
-                                    (m.creditsTag)
-                                      ? (_openBlock(), _createElementBlock("span", _hoisted_111, _toDisplayString(m.creditsTag), 1 /* TEXT */))
-                                      : (_openBlock(), _createElementBlock("span", _hoisted_112, "—"))
-                                  ]),
-                                  _createElementVNode("td", _hoisted_113, _toDisplayString(m.requests) + " (" + _toDisplayString($setup.pct(m.successRate)) + "%)", 1 /* TEXT */),
-                                  _createElementVNode("td", _hoisted_114, _toDisplayString($setup.fmtTok(m.uncachedInputTokens)) + " / " + _toDisplayString($setup.fmtTok(m.cachedTokens)) + " / " + _toDisplayString($setup.fmtTok(m.outputTokens)), 1 /* TEXT */),
-                                  _createElementVNode("td", _hoisted_115, [
-                                    _createElementVNode("strong", null, _toDisplayString($setup.fmtCredits(m.creditsCost)), 1 /* TEXT */)
-                                  ])
-                                ]))
-                              }), 128 /* KEYED_FRAGMENT */))
-                            ])
-                          ])
-                        ])
-                      ]),
-                      _createElementVNode("section", _hoisted_116, [
-                        _createElementVNode("div", _hoisted_117, [
-                          _createElementVNode("div", null, [
-                            _createElementVNode("div", _hoisted_118, "按 API Key 积分与 Token 归因 (" + _toDisplayString($setup.apiKeyList.length) + ")", 1 /* TEXT */),
-                            _cache[57] || (_cache[57] = _createElementVNode("div", { class: "panel-subtitle" }, "各分发密钥的消耗分摊与缓存效率审计", -1 /* CACHED */))
-                          ])
-                        ]),
-                        _createElementVNode("div", _hoisted_119, [
-                          _createElementVNode("table", null, [
-                            _cache[59] || (_cache[59] = _createElementVNode("thead", null, [
-                              _createElementVNode("tr", null, [
-                                _createElementVNode("th", null, "API Key 名称"),
-                                _createElementVNode("th", null, "请求 (粘性)"),
-                                _createElementVNode("th", null, "缓存命中率"),
-                                _createElementVNode("th", null, "累计 Tokens"),
-                                _createElementVNode("th", null, "预估积分")
-                              ])
-                            ], -1 /* CACHED */)),
-                            _createElementVNode("tbody", null, [
-                              (!$setup.apiKeyList.length)
-                                ? (_openBlock(), _createElementBlock("tr", _hoisted_120, [...(_cache[58] || (_cache[58] = [
-                                    _createElementVNode("td", {
-                                      colspan: "5",
-                                      class: "text-muted",
-                                      style: {"text-align":"center","padding":"20px"}
-                                    }, "暂无 API Key 调用统计", -1 /* CACHED */)
-                                  ]))]))
-                                : _createCommentVNode("v-if", true),
-                              (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.apiKeyList, (ak) => {
-                                return (_openBlock(), _createElementBlock("tr", {
-                                  key: ak.keyName
-                                }, [
-                                  _createElementVNode("td", null, [
-                                    _createElementVNode("strong", null, _toDisplayString(ak.keyName), 1 /* TEXT */)
-                                  ]),
-                                  _createElementVNode("td", _hoisted_121, [
-                                    _createTextVNode(_toDisplayString(ak.requests) + " ", 1 /* TEXT */),
-                                    _createElementVNode("span", _hoisted_122, "(粘 " + _toDisplayString(ak.stickyHits) + ")", 1 /* TEXT */)
-                                  ]),
-                                  _createElementVNode("td", _hoisted_123, _toDisplayString($setup.pct(ak.cacheHitRate)) + "%", 1 /* TEXT */),
-                                  _createElementVNode("td", _hoisted_124, _toDisplayString($setup.fmtTok(ak.totalTokens)), 1 /* TEXT */),
-                                  _createElementVNode("td", _hoisted_125, [
-                                    _createElementVNode("strong", null, _toDisplayString($setup.fmtCredits(ak.creditsCost)), 1 /* TEXT */)
-                                  ])
-                                ]))
-                              }), 128 /* KEYED_FRAGMENT */))
-                            ])
-                          ])
-                        ])
-                      ])
-                    ])
-                  ])
-                ], 2112 /* STABLE_FRAGMENT, DEV_ROOT_FRAGMENT */))
-              : ($setup.activeTab === 'ratio')
-                ? (_openBlock(), _createElementBlock("div", { key: "ratio-wrap" }, [
-                    _createVNode($setup.CreditTokenRatioTab, {
-                      overviewData: $setup.data,
-                      onNotify: (m, l) => $setup.emit('notify', m, l),
-                      onOpenChannel: (cid, tab) => $setup.emit('open-channel', cid, tab),
-                      onRefresh: () => $setup.loadOverview(false)
-                    }, null, 8, ['overviewData'])
-                  ]))
-              : ($setup.activeTab === 'cache')
-                ? (_openBlock(), _createElementBlock(_Fragment, { key: 2 }, [
-                    _createCommentVNode(" ════════════════════ TAB 3: CACHE & STICKY ════════════════════ "),
-                    _createElementVNode("div", null, [
-                      _createElementVNode("div", _hoisted_126, [
-                        _createElementVNode("div", _hoisted_127, [
-                          _cache[60] || (_cache[60] = _createElementVNode("div", { class: "kpi-label" }, "Prompt Cache Token 命中率", -1 /* CACHED */)),
-                          _createElementVNode("div", _hoisted_128, _toDisplayString($setup.pct($setup.ov.cacheHitRate)) + "%", 1 /* TEXT */),
-                          _createElementVNode("div", _hoisted_129, " 累计已省输入 " + _toDisplayString($setup.fmtTok($setup.ov.totalCachedTokens)) + " / " + _toDisplayString($setup.fmtTok($setup.ov.totalInputTokens)) + " Tokens ", 1 /* TEXT */)
-                        ]),
-                        _createElementVNode("div", _hoisted_130, [
-                          _cache[61] || (_cache[61] = _createElementVNode("div", { class: "kpi-label" }, "请求级缓存命中占比", -1 /* CACHED */)),
-                          _createElementVNode("div", _hoisted_131, _toDisplayString($setup.pct($setup.ov.cacheRequestHitRate)) + "%", 1 /* TEXT */),
-                          _createElementVNode("div", _hoisted_132, _toDisplayString($setup.ov.cachedRequests) + " / " + _toDisplayString($setup.ov.successRequests) + " 次成功请求实际触发了缓存读 ", 1 /* TEXT */)
-                        ]),
-                        _createElementVNode("div", _hoisted_133, [
-                          _cache[62] || (_cache[62] = _createElementVNode("div", { class: "kpi-label" }, "会话粘性路由命中率", -1 /* CACHED */)),
-                          _createElementVNode("div", _hoisted_134, _toDisplayString($setup.pct($setup.ov.stickyHitRate)) + "%", 1 /* TEXT */),
-                          _createElementVNode("div", _hoisted_135, _toDisplayString($setup.ov.stickyHits) + " / " + _toDisplayString($setup.ov.totalRequests) + " 次请求固定在同一上游账号 ", 1 /* TEXT */)
-                        ]),
-                        _createElementVNode("div", _hoisted_136, [
-                          _cache[63] || (_cache[63] = _createElementVNode("div", { class: "kpi-label" }, "当前活跃粘性会话数", -1 /* CACHED */)),
-                          _createElementVNode("div", _hoisted_137, _toDisplayString($setup.stickyList.length), 1 /* TEXT */),
-                          _createElementVNode("div", _hoisted_138, " 模式：" + _toDisplayString($setup.inlineSettings.stickyEnabled ? $setup.inlineSettings.stickyMode : '全局关闭') + " · 等待 " + _toDisplayString($setup.inlineSettings.stickyBusyWaitMs) + "ms ", 1 /* TEXT */)
-                        ])
-                      ]),
-                      _createElementVNode("section", _hoisted_139, [
-                        _cache[64] || (_cache[64] = _createElementVNode("div", { class: "panel-header" }, [
-                          _createElementVNode("div", null, [
-                            _createElementVNode("div", { class: "panel-title" }, "24 小时缓存节省 Token 分布与粘性命中率"),
-                            _createElementVNode("div", { class: "panel-subtitle" }, "绿色柱状为缓存命中节省量，蓝色柱状为未缓存实付输入量，橙色曲线为小时粘性亲和率")
-                          ])
-                        ], -1 /* CACHED */)),
-                        _createElementVNode("div", _hoisted_140, [
-                          _createElementVNode("div", _hoisted_141, null, 512 /* NEED_PATCH */)
-                        ])
-                      ]),
-                      _createElementVNode("section", { class: "cph-policy-strip" }, [
-                        _createElementVNode("div", { class: "cph-policy-left" }, [
-                          _createElementVNode("span", { class: _normalizeClass(["pill", $setup.inlineSettings.stickyEnabled ? "green" : ""]) }, "会话粘性：" + _toDisplayString($setup.inlineSettings.stickyEnabled ? "已开启 (" + ($setup.inlineSettings.defaultStickyTtlSec || 1800) + "s)" : "已关闭"), 3),
-                          _createElementVNode("span", { class: _normalizeClass(["pill", $setup.inlineSettings.responseCacheEnabled ? "green" : ""]) }, "精确响应缓存：" + _toDisplayString($setup.inlineSettings.responseCacheEnabled ? $setup.cacheStats.size + " 条 · 命中 " + $setup.cacheStats.hits + " 次 (" + $setup.pct($setup.cacheStats.hitRate) + "%)" : "未开启"), 3),
-                          _createElementVNode("span", { class: "pill blue" }, "SSE 心跳：" + _toDisplayString($setup.inlineSettings.streamKeepaliveSec ? $setup.inlineSettings.streamKeepaliveSec + "s" : "关"), 1)
-                        ]),
-                        _createElementVNode("div", { class: "row", style: { gap: "8px", "flex-wrap": "wrap" } }, [
-                          _createElementVNode("button", { type: "button", class: "btn sm", disabled: !$setup.cacheStats.size, onClick: $setup.clearResponseCache }, "清空响应缓存", 8, ["disabled"]),
-                          _createElementVNode("button", { type: "button", class: "btn primary sm", onClick: () => $setup.goHash("#settings/defaults") }, "在系统设置中修改策略 →")
-                        ])
-                      ]),
-                      _createElementVNode("section", _hoisted_156, [
-                        _createElementVNode("div", _hoisted_157, [
-                          _createElementVNode("div", null, [
-                            _createElementVNode("div", _hoisted_158, "当前活跃粘性会话绑定 (" + _toDisplayString($setup.stickyList.length) + ")", 1 /* TEXT */),
-                            _cache[74] || (_cache[74] = _createElementVNode("div", { class: "panel-subtitle" }, "展示当前内存中的会话与账号亲和映射；支持单条精准驱逐或一键全部重置", -1 /* CACHED */))
-                          ]),
-                          _createElementVNode("button", {
-                            type: "button",
-                            class: "btn danger sm",
-                            disabled: !$setup.stickyList.length,
-                            onClick: $setup.clearAllSticky
-                          }, " 清空全部粘性会话 ", 8 /* PROPS */, _hoisted_159)
-                        ]),
-                        _createElementVNode("div", _hoisted_160, [
-                          _createElementVNode("table", null, [
-                            _cache[76] || (_cache[76] = _createElementVNode("thead", null, [
-                              _createElementVNode("tr", null, [
-                                _createElementVNode("th", null, "会话键 (Scope::Session)"),
-                                _createElementVNode("th", null, "绑定专区 / 账号名称"),
-                                _createElementVNode("th", null, "上游模型"),
-                                _createElementVNode("th", null, "实时并发 / 剩余积分"),
-                                _createElementVNode("th", null, "剩余有效期"),
-                                _createElementVNode("th", { style: {"width":"90px"} }, "操作")
-                              ])
-                            ], -1 /* CACHED */)),
-                            _createElementVNode("tbody", null, [
-                              (!$setup.stickyList.length)
-                                ? (_openBlock(), _createElementBlock("tr", _hoisted_161, [...(_cache[75] || (_cache[75] = [
-                                    _createElementVNode("td", {
-                                      colspan: "6",
-                                      class: "text-muted",
-                                      style: {"text-align":"center","padding":"22px"}
-                                    }, "当前无活跃粘性会话", -1 /* CACHED */)
-                                  ]))]))
-                                : _createCommentVNode("v-if", true),
-                              (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.stickyList, (s) => {
-                                return (_openBlock(), _createElementBlock("tr", {
-                                  key: s.stickyKey
-                                }, [
-                                  _createElementVNode("td", {
-                                    class: "mono",
-                                    style: {"font-size":"11.5px","max-width":"280px","overflow":"hidden","text-overflow":"ellipsis"},
-                                    title: s.stickyKey
-                                  }, _toDisplayString(s.stickyKey), 9 /* TEXT, PROPS */, _hoisted_162),
-                                  _createElementVNode("td", null, [
-                                    _createElementVNode("span", _hoisted_163, _toDisplayString(s.channelName || s.channelId), 1 /* TEXT */),
-                                    _createElementVNode("strong", _hoisted_164, _toDisplayString(s.accountName || s.accountId), 1 /* TEXT */)
-                                  ]),
-                                  _createElementVNode("td", _hoisted_165, _toDisplayString(s.upstreamModel), 1 /* TEXT */),
-                                  _createElementVNode("td", _hoisted_166, [
-                                    _createTextVNode(_toDisplayString(s.inFlight ?? 0) + " / " + _toDisplayString(s.maxConcurrency ?? '—') + " ", 1 /* TEXT */),
-                                    (s.remainCredits != null)
-                                      ? (_openBlock(), _createElementBlock("span", _hoisted_167, " · 余 " + _toDisplayString($setup.fmtNum(s.remainCredits)), 1 /* TEXT */))
-                                      : _createCommentVNode("v-if", true)
-                                  ]),
-                                  _createElementVNode("td", _hoisted_168, _toDisplayString(Math.max(1, Math.round((s.expiresAt - $setup.nowTick) / 1000))) + "s", 1 /* TEXT */),
-                                  _createElementVNode("td", null, [
-                                    _createElementVNode("button", {
-                                      type: "button",
-                                      class: "btn sm danger",
-                                      onClick: $event => ($setup.evictSticky(s.stickyKey))
-                                    }, "驱逐", 8 /* PROPS */, _hoisted_169)
-                                  ])
-                                ]))
-                              }), 128 /* KEYED_FRAGMENT */))
-                            ])
-                          ])
-                        ])
-                      ]),
-                      _createElementVNode("section", _hoisted_170, [
-                        _createElementVNode("div", _hoisted_171, [
-                          _createElementVNode("div", null, [
-                            _createElementVNode("div", _hoisted_172, "各模型 Prompt Cache 与粘性命中对比 (" + _toDisplayString($setup.modelList.length) + ")", 1 /* TEXT */),
-                            _cache[77] || (_cache[77] = _createElementVNode("div", { class: "panel-subtitle" }, "评估各上游模型在真实长对话下的缓存效率", -1 /* CACHED */))
-                          ])
-                        ]),
-                        _createElementVNode("div", _hoisted_173, [
-                          _createElementVNode("table", null, [
-                            _cache[78] || (_cache[78] = _createElementVNode("thead", null, [
-                              _createElementVNode("tr", null, [
-                                _createElementVNode("th", null, "模型 / 渠道"),
-                                _createElementVNode("th", null, "总输入 Tokens"),
-                                _createElementVNode("th", null, "缓存命中 Tokens"),
-                                _createElementVNode("th", null, "Token 缓存命中率"),
-                                _createElementVNode("th", null, "粘性命中数 (比例)")
-                              ])
-                            ], -1 /* CACHED */)),
-                            _createElementVNode("tbody", null, [
-                              (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.modelList, (m) => {
-                                return (_openBlock(), _createElementBlock("tr", {
-                                  key: 'cache-' + m.channelId + '::' + m.model
-                                }, [
-                                  _createElementVNode("td", null, [
-                                    _createElementVNode("strong", _hoisted_174, _toDisplayString(m.model), 1 /* TEXT */),
-                                    _createElementVNode("span", _hoisted_175, _toDisplayString(m.channelId), 1 /* TEXT */)
-                                  ]),
-                                  _createElementVNode("td", _hoisted_176, _toDisplayString($setup.fmtTok(m.inputTokens)), 1 /* TEXT */),
-                                  _createElementVNode("td", _hoisted_177, _toDisplayString($setup.fmtTok(m.cachedTokens)), 1 /* TEXT */),
-                                  _createElementVNode("td", _hoisted_178, [
-                                    _createElementVNode("strong", _hoisted_179, _toDisplayString($setup.pct(m.cacheHitRate)) + "%", 1 /* TEXT */)
-                                  ]),
-                                  _createElementVNode("td", _hoisted_180, _toDisplayString(m.stickyHits) + " / " + _toDisplayString(m.requests) + " (" + _toDisplayString($setup.pct(m.stickyHitRate)) + "%)", 1 /* TEXT */)
-                                ]))
-                              }), 128 /* KEYED_FRAGMENT */))
-                            ])
-                          ])
-                        ])
-                      ])
-                    ])
-                  ], 2112 /* STABLE_FRAGMENT, DEV_ROOT_FRAGMENT */))
-                : ($setup.activeTab === 'live')
+            : ($setup.activeTab === 'live')
                   ? (_openBlock(), _createElementBlock(_Fragment, { key: 4 }, [
                       _createCommentVNode(" ════════════════════ TAB: LIVE STREAM & REQUEST LOGS ════════════════════ "),
                       _createElementVNode("div", { class: "cph-live-wrap" }, [
@@ -5481,11 +5009,11 @@ return defineComponent({
               type: 'button',
               role: 'switch',
               'aria-checked': String(Boolean(ep.enabled)),
-              class: wt(['cph-switch', { on: ep.enabled }]),
+              class: wt(['cph-capi-switch', { on: ep.enabled }]),
               disabled: Boolean(busyMap.value[`${ep.id}:toggle`]),
               title: ep.enabled ? '点击停用端点' : '点击启用端点',
               onClick: () => toggleEndpointEnabled(ep),
-            }, [h('span', { class: 'cph-switch-thumb' })]),
+            }, [h('span', { class: 'cph-capi-switch-thumb' })]),
           ]),
           h('div', { class: 'cph-capi-badges' }, [
             h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, protoBadge(ep.upstreamProtocol)),
@@ -5595,7 +5123,7 @@ return defineComponent({
                 h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, `${ep.todayRequests || 0}次 · ${fmtTokCompact(ep.todayTokens)}`),
               ]),
               h('td', null, [
-                h('button', { type: 'button', role: 'switch', 'aria-checked': String(Boolean(ep.enabled)), class: wt(['cph-switch', { on: ep.enabled }]), onClick: () => toggleEndpointEnabled(ep) }, [h('span', { class: 'cph-switch-thumb' })]),
+                h('button', { type: 'button', role: 'switch', 'aria-checked': String(Boolean(ep.enabled)), class: wt(['cph-capi-switch', { on: ep.enabled }]), onClick: () => toggleEndpointEnabled(ep) }, [h('span', { class: 'cph-capi-switch-thumb' })]),
               ]),
               h('td', { style: { 'text-align': 'right', 'white-space': 'nowrap' } }, [
                 h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '4px' } }, [
@@ -6247,11 +5775,11 @@ return defineComponent({
                         type: 'button',
                         role: 'switch',
                         'aria-checked': String(Boolean(k.enabled)),
-                        class: wt(['cph-switch sm', { on: k.enabled }]),
+                        class: wt(['cph-capi-switch sm', { on: k.enabled }]),
                         disabled: rowBusy,
                         title: k.enabled ? '点击暂停使用该把 Key' : '点击重新启用该把 Key',
                         onClick: () => updateSingleKeyProfile(keyPoolEndpoint.value.id, k, { enabled: !k.enabled }),
-                      }, [h('span', { class: 'cph-switch-thumb' })]),
+                      }, [h('span', { class: 'cph-capi-switch-thumb' })]),
                       h('span', { class: 'mono', style: { 'font-weight': '600', 'font-size': '12px' } }, `#${k.index + 1}`),
                     ]),
                   ]),
@@ -7833,6 +7361,828 @@ export function create_SettingsRetryPanel() {
           ]),
         ]);
       };
+    },
+  });
+}
+
+export function create_CreditsHubView() {
+  const R = globalThis.__CPH_RUNTIME__;
+  const {
+    defineComponent,
+    ref,
+    computed,
+    watch,
+    onMounted,
+    onUnmounted,
+    nextTick,
+    createVNode: h,
+    normalizeClass: wt,
+  } = R.vue;
+  const CreditTokenRatioTab = create_CreditTokenRatioTab();
+  const VALID_TABS = ['quota', 'ratio'];
+
+  return defineComponent({
+    name: 'CreditsHubView',
+    props: { initialTab: { type: String, default: 'quota' } },
+    emits: ['notify', 'open-channel', 'tab-change', 'refresh-sidebar'],
+    setup(props, { emit }) {
+      const parseTab = (tb) => (VALID_TABS.includes(tb) ? tb : 'quota');
+      const activeTab = ref(parseTab(props.initialTab));
+      watch(() => props.initialTab, (tb) => {
+        const next = parseTab(tb);
+        if (activeTab.value !== next) activeTab.value = next;
+      });
+
+      const data = ref(null);
+      const loading = ref(false);
+      const errorMsg = ref('');
+      const syncingQuotas = ref(false);
+      const runningCheckins = ref(false);
+      const creditChartMode = ref('auto');
+      const creditChannelFilter = ref('');
+      const creditSort = ref('remain-desc');
+      const creditChartEl = ref(null);
+      let creditChart = null;
+
+      const fmtNum = (n) => (n == null ? '—' : R.formatNumber(n));
+      const fmtTok = (n) => R.formatTokens(n);
+      const pct = (v) => `${(Math.max(0, Math.min(1, Number(v || 0))) * 100).toFixed(1)}%`;
+      const fmtCredits = (v) => {
+        const n = Number(v || 0);
+        if (!Number.isFinite(n) || n === 0) return '0';
+        return n >= 100 ? n.toFixed(1) : n >= 1 ? n.toFixed(2) : n.toFixed(3);
+      };
+      const fmtTime = (ms) => {
+        if (!ms) return '—';
+        try {
+          return new Date(Number(ms)).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+        } catch {
+          return '—';
+        }
+      };
+      const brand = (cid) => R.getChannelBrand(cid) || { icon: '?', color: '#475569', bg: '#F1F5F9', border: '#CBD5E1' };
+      const expiryInfo = (ts) => R.formatExpiryCountdown(ts);
+
+      const ov = computed(() => data.value?.overview || {});
+      const channels = computed(() => Array.isArray(data.value?.channels) ? data.value.channels : []);
+      const modelList = computed(() => Array.isArray(data.value?.modelBreakdown) ? data.value.modelBreakdown : []);
+      const apiKeyList = computed(() => Array.isArray(data.value?.apiKeyBreakdown) ? data.value.apiKeyBreakdown : []);
+      const filteredAccountList = computed(() => {
+        let rows = Array.isArray(data.value?.accountQuotas) ? data.value.accountQuotas.slice() : [];
+        if (creditChannelFilter.value) {
+          rows = rows.filter((a) => a.channelId === creditChannelFilter.value);
+        }
+        if (creditSort.value === 'cost-desc') {
+          rows.sort((a, b) => Number(b.creditsCost || 0) - Number(a.creditsCost || 0));
+        } else if (creditSort.value === 'expiry-asc') {
+          rows.sort((a, b) => (Number(a.nearestExpiryAt) || 9e15) - (Number(b.nearestExpiryAt) || 9e15));
+        } else {
+          rows.sort((a, b) => {
+            if (Boolean(a.unlimited) !== Boolean(b.unlimited)) return a.unlimited ? -1 : 1;
+            return Number(b.remainCredits ?? -1) - Number(a.remainCredits ?? -1);
+          });
+        }
+        return rows;
+      });
+
+      function disposeChart() {
+        if (creditChart) {
+          try { creditChart.dispose(); } catch {}
+          creditChart = null;
+        }
+      }
+      function resizeChart() {
+        try { creditChart?.resize(); } catch {}
+      }
+
+      function renderCreditChart() {
+        disposeChart();
+        if (activeTab.value !== 'quota' || !creditChartEl.value || !data.value) return;
+        const hist = data.value.creditHistory || {};
+        const daily = Array.isArray(hist.dailySeries) ? hist.dailySeries : [];
+        const timeline = Array.isArray(hist.timelineSeries) ? hist.timelineSeries : [];
+        const useDaily = creditChartMode.value === 'daily' || (creditChartMode.value === 'auto' && daily.length >= 2);
+        const pts = useDaily ? daily : (timeline.length ? timeline : daily);
+        if (!pts.length) return;
+        creditChart = R.echartsInit(creditChartEl.value);
+        const chTotals = {};
+        for (const p of pts) {
+          for (const [cid, val] of Object.entries(p.byChannel || {})) {
+            chTotals[cid] = Math.max(chTotals[cid] || 0, Number(val || 0));
+          }
+        }
+        const topCids = Object.entries(chTotals).sort((a, b) => b[1] - a[1]).slice(0, 4).map((x) => x[0]);
+        const series = [
+          {
+            name: '全站总剩余积分',
+            type: 'line',
+            smooth: true,
+            symbolSize: 6,
+            areaStyle: {
+              color: new R.LinearGradient(0, 0, 0, 1, [
+                { offset: 0, color: 'rgba(5, 150, 105, 0.18)' },
+                { offset: 1, color: 'rgba(5, 150, 105, 0.01)' },
+              ]),
+            },
+            itemStyle: { color: '#059669' },
+            lineStyle: { width: 2.5 },
+            data: pts.map((p) => p.totalRemainCredits),
+          },
+          ...topCids.map((cid) => ({
+            name: (channels.value.find((c) => c.channelId === cid)?.name) || cid,
+            type: 'line',
+            smooth: true,
+            symbolSize: 4,
+            lineStyle: { width: 1.6, type: 'dashed' },
+            itemStyle: { color: brand(cid).color || '#64748B' },
+            data: pts.map((p) => p.byChannel?.[cid] ?? 0),
+          })),
+        ];
+        creditChart.setOption({
+          backgroundColor: 'transparent',
+          tooltip: {
+            trigger: 'axis',
+            backgroundColor: '#FFFFFF',
+            borderColor: '#E2E8F0',
+            borderWidth: 1,
+            textStyle: { color: '#0F172A', fontSize: 12 },
+          },
+          legend: { textStyle: { color: '#475569', fontSize: 12 }, top: 2, left: 'center', itemGap: 14 },
+          grid: { left: 56, right: 20, top: 54, bottom: 26 },
+          xAxis: {
+            type: 'category',
+            data: pts.map((p) => (useDaily ? String(p.dayKey || '').slice(5) : String(p.label || ''))),
+            axisLine: { lineStyle: { color: '#E2E8F0' } },
+            axisLabel: { color: '#64748B', fontSize: 11 },
+          },
+          yAxis: {
+            type: 'value',
+            name: '积分',
+            axisLabel: { color: '#64748B', fontSize: 11 },
+            splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } },
+          },
+          series,
+        });
+      }
+
+      async function loadData(silent = false) {
+        if (!silent) loading.value = true;
+        errorMsg.value = '';
+        try {
+          data.value = await R.apiFetch('/api/global/overview?limit=1');
+          await nextTick();
+          renderCreditChart();
+        } catch (err) {
+          errorMsg.value = err?.message || '加载积分数据失败';
+        } finally {
+          loading.value = false;
+        }
+      }
+
+      async function syncAllQuotas() {
+        if (syncingQuotas.value) return;
+        syncingQuotas.value = true;
+        try {
+          const res = await R.apiFetch('/api/global/quotas/sync', { method: 'POST', body: '{}' });
+          emit('notify', `全站积分同步完成：成功 ${res.probed ?? 0} 个账号`);
+          await loadData(true);
+          emit('refresh-sidebar');
+        } catch (err) {
+          emit('notify', err?.message || '同步全站积分失败', 'error');
+        } finally {
+          syncingQuotas.value = false;
+        }
+      }
+
+      async function runAllCheckins() {
+        if (runningCheckins.value) return;
+        runningCheckins.value = true;
+        try {
+          const res = await R.apiFetch('/api/global/checkins/run', { method: 'POST', body: '{}' });
+          emit('notify', `全站补签完成：触发 ${res.triggered ?? res.total ?? 0} 项任务`);
+          await loadData(true);
+          emit('refresh-sidebar');
+        } catch (err) {
+          emit('notify', err?.message || '补签触发失败', 'error');
+        } finally {
+          runningCheckins.value = false;
+        }
+      }
+
+      function switchTab(id) {
+        if (!VALID_TABS.includes(id)) return;
+        activeTab.value = id;
+        emit('tab-change', id);
+      }
+
+      watch([activeTab, creditChartMode], async () => {
+        await nextTick();
+        renderCreditChart();
+      });
+
+      onMounted(() => {
+        window.addEventListener('resize', resizeChart);
+        loadData(false);
+      });
+      onUnmounted(() => {
+        window.removeEventListener('resize', resizeChart);
+        disposeChart();
+      });
+
+      return () => h('div', { class: 'page' }, [
+        h('header', { class: 'page-header' }, [
+          h('div', { class: 'page-header-inner' }, [
+            h('div', { class: 'page-head-top' }, [
+              h('div', { class: 'page-title-block' }, [
+                h('div', { class: 'page-title-icon', style: { background: '#FEF3C7', color: '#D97706', borderColor: '#FDE68A' } }, [
+                  h(R.Icon, { name: 'gift', size: 18 }),
+                ]),
+                h('div', { style: { 'min-width': '0', flex: '1' } }, [
+                  h('div', { class: 'page-title-row' }, [
+                    h('h1', { class: 'page-title' }, '积分与性价比'),
+                    h('span', { class: 'pill amber' }, 'FEFO 临期优先'),
+                  ]),
+                  h('p', { class: 'page-desc' }, '全站官方积分余额、14 天结余趋势、账号临期配额、模型/密钥归因及积分与 Token 性价比测算。'),
+                ]),
+              ]),
+              h('div', { class: 'page-head-actions' }, [
+                h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, disabled: runningCheckins.value, onClick: runAllCheckins }, [
+                  h(R.Icon, { name: 'check', size: 14 }),
+                  runningCheckins.value ? ' 补签中...' : ' 一键补签',
+                ]),
+                h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, disabled: syncingQuotas.value, onClick: syncAllQuotas }, [
+                  h(R.Icon, { name: 'gift', size: 14 }),
+                  syncingQuotas.value ? ' 同步中...' : ' 同步全站积分',
+                ]),
+                h('button', { type: 'button', class: 'btn primary sm', style: { height: '32px' }, disabled: loading.value, onClick: () => loadData(false) }, [
+                  h(R.Icon, { name: 'refresh', size: 14 }),
+                  loading.value ? ' 刷新中...' : ' 刷新',
+                ]),
+              ]),
+            ]),
+            h('nav', { class: 'tabs-bar' }, [
+              h('button', {
+                type: 'button',
+                class: wt(['tab-btn', { active: activeTab.value === 'quota' }]),
+                onClick: () => switchTab('quota'),
+              }, [
+                h(R.Icon, { name: 'gift', size: 14 }),
+                h('span', null, '积分与配额监控'),
+                ov.value.totalRemainCredits != null ? h('span', { class: 'tab-count' }, fmtNum(ov.value.totalRemainCredits)) : null,
+              ]),
+              h('button', {
+                type: 'button',
+                class: wt(['tab-btn', { active: activeTab.value === 'ratio' }]),
+                onClick: () => switchTab('ratio'),
+              }, [
+                h(R.Icon, { name: 'cpu', size: 14 }),
+                h('span', null, '积分 / Token 性价比'),
+              ]),
+            ]),
+          ]),
+        ]),
+
+        h('div', { class: 'page-body' }, [
+          !data.value
+            ? h('section', { class: 'panel' }, [
+                h('div', { class: 'panel-body', style: { 'text-align': 'center', padding: '36px 16px' } }, [
+                  loading.value
+                    ? h('div', { class: 'row', style: { 'justify-content': 'center', gap: '10px' } }, [
+                        h('span', { class: 'cph-spinner' }),
+                        h('span', { class: 'text-muted' }, '正在加载全站积分与配额数据...'),
+                      ])
+                    : h('div', null, [
+                        h('div', { class: 'text-rose', style: { 'margin-bottom': '10px' } }, errorMsg.value || '暂无数据'),
+                        h('button', { type: 'button', class: 'btn primary sm', onClick: () => loadData(false) }, '重试加载'),
+                      ]),
+                ]),
+              ])
+            : activeTab.value === 'ratio'
+              ? h('div', { key: 'credits-ratio' }, [
+                  h(CreditTokenRatioTab, {
+                    overviewData: data.value,
+                    onNotify: (m, l) => emit('notify', m, l),
+                    onOpenChannel: (cid, tab) => emit('open-channel', cid, tab),
+                    onRefresh: () => loadData(false),
+                  }),
+                ])
+              : h('div', { key: 'credits-quota', style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+                  h('div', { class: 'kpi-grid' }, [
+                    h('div', { class: 'kpi-card' }, [
+                      h('div', { class: 'kpi-label' }, '全站总剩余官方积分'),
+                      h('div', { class: 'kpi-value text-emerald tabular' }, fmtNum(ov.value.totalRemainCredits)),
+                      h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } }, `已同步 ${ov.value.probedAccountCount ?? 0}/${ov.value.totalAccountCount ?? 0} 个账号配额快照`),
+                    ]),
+                    h('div', { class: 'kpi-card' }, [
+                      h('div', { class: 'kpi-label' }, '反代加权预估总消耗'),
+                      h('div', { class: 'kpi-value tabular' }, fmtCredits(ov.value.totalCreditsCost)),
+                      h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } }, `官方接口已上报已用 ${fmtNum(ov.value.totalUsedCredits)}`),
+                    ]),
+                    h('div', { class: 'kpi-card' }, [
+                      h('div', { class: 'kpi-label' }, '24 小时内即将到期积分'),
+                      h('div', { class: 'kpi-value text-rose tabular' }, fmtNum(ov.value.expiringCredits24h)),
+                      h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '4px' } }, 'FEFO 策略自动优先消耗最临期额度'),
+                    ]),
+                    h('div', { class: 'kpi-card' }, [
+                      h('div', { class: 'kpi-label' }, '7 天内即将到期积分'),
+                      h('div', { class: 'kpi-value text-amber tabular' }, fmtNum(ov.value.expiringCredits7d)),
+                      h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '4px' } }, '建议配合每日自动签到与活动领奖续航'),
+                    ]),
+                  ]),
+
+                  h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+                    h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
+                      h('div', null, [
+                        h('div', { class: 'panel-title' }, '全站与分舱官方积分余额变化趋势 (近 14 天快照)'),
+                        h('div', { class: 'panel-subtitle' }, `共 ${data.value.creditHistory?.totalPoints || 0} 次采样，追踪日均净消耗与签到回血走势`),
+                      ]),
+                      h('div', { class: 'segmented' }, [
+                        ['auto', '智能视图'],
+                        ['timeline', '逐次采样'],
+                        ['daily', '按日结余'],
+                      ].map(([m, label]) => h('button', {
+                        key: m,
+                        type: 'button',
+                        class: wt(['seg-btn', { active: creditChartMode.value === m }]),
+                        onClick: () => { creditChartMode.value = m; },
+                      }, label))),
+                    ]),
+                    h('div', { class: 'panel-body' }, [
+                      (data.value.creditHistory?.totalPoints || 0) > 0
+                        ? h('div', { ref: (el) => { creditChartEl.value = el; }, style: { height: '240px', width: '100%' } })
+                        : h('div', { class: 'text-muted', style: { 'text-align': 'center', padding: '28px', 'font-size': '13px' } }, '暂无积分历史快照，点击右上角「同步全站积分」立即采集首组快照'),
+                    ]),
+                  ]),
+
+                  h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+                    h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
+                      h('div', null, [
+                        h('div', { class: 'panel-title' }, `各账号实时配额与积分消耗排行 (${filteredAccountList.value.length})`),
+                        h('div', { class: 'panel-subtitle' }, '点击账号名称直达所属分舱账号列表；临期额度会按 FEFO 自动优先耗尽'),
+                      ]),
+                      h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                        h('select', {
+                          class: 'select cph-select-inline',
+                          value: creditChannelFilter.value,
+                          onChange: (ev) => { creditChannelFilter.value = ev.target.value; },
+                        }, [
+                          h('option', { value: '' }, '全部专区'),
+                          ...channels.value.map((ch) => h('option', { key: ch.channelId, value: ch.channelId }, ch.name)),
+                        ]),
+                        h('select', {
+                          class: 'select cph-select-inline',
+                          value: creditSort.value,
+                          onChange: (ev) => { creditSort.value = ev.target.value; },
+                        }, [
+                          h('option', { value: 'remain-desc' }, '剩余积分从高到低'),
+                          h('option', { value: 'cost-desc' }, '预估消耗从高到低'),
+                          h('option', { value: 'expiry-asc' }, '最快到期优先'),
+                        ]),
+                      ]),
+                    ]),
+                    h('div', { class: 'table-wrap' }, [
+                      h('table', null, [
+                        h('thead', null, [
+                          h('tr', null, [
+                            h('th', null, '专区 / 账号'),
+                            h('th', null, '状态 / 套餐'),
+                            h('th', null, '官方剩余 / 已用 / 总额'),
+                            h('th', null, '临期额度 / 到期倒计时'),
+                            h('th', null, '反代请求 (24h / 累计)'),
+                            h('th', null, '预估消耗 (24h / 累计)'),
+                            h('th', null, '最近使用 / 同步'),
+                          ]),
+                        ]),
+                        h('tbody', null, filteredAccountList.value.length === 0
+                          ? [h('tr', null, [h('td', { colspan: '7', class: 'text-muted', style: { 'text-align': 'center', padding: '22px' } }, '暂无匹配账号数据')])]
+                          : filteredAccountList.value.map((acc) => {
+                              const b = brand(acc.channelId);
+                              const exp = expiryInfo(acc.nearestExpiryAt);
+                              return h('tr', { key: acc.accountId }, [
+                                h('td', null, [
+                                  h('span', { class: 'pill', style: { background: b.bg, color: b.color, borderColor: b.border, 'font-size': '10.5px' } }, acc.channelId),
+                                  h('button', { type: 'button', class: 'cph-link-btn', style: { 'margin-left': '6px' }, onClick: () => emit('open-channel', acc.channelId) }, acc.accountName),
+                                ]),
+                                h('td', null, [
+                                  h('span', { class: wt(['pill', acc.enabled ? 'green' : 'red']) }, acc.enabled ? '启用' : '停用'),
+                                  acc.planName ? h('span', { class: 'text-muted', style: { 'margin-left': '6px', 'font-size': '11.5px' } }, acc.planName) : null,
+                                ]),
+                                h('td', { class: 'tabular mono' }, [
+                                  acc.unlimited
+                                    ? h('span', { class: 'pill green' }, '无限额')
+                                    : acc.remainCredits != null
+                                      ? h('strong', { class: 'text-emerald' }, fmtNum(acc.remainCredits))
+                                      : h('span', { class: 'text-muted' }, '待同步'),
+                                  acc.usedCredits != null ? h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, ` / 用 ${fmtNum(acc.usedCredits)}`) : null,
+                                  acc.totalCredits != null ? h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, ` / 总 ${fmtNum(acc.totalCredits)}`) : null,
+                                ]),
+                                h('td', { class: 'tabular' }, [
+                                  acc.expiringRemain > 0 ? h('span', { class: 'text-amber', style: { 'font-weight': '600' } }, `${fmtNum(acc.expiringRemain)} · `) : null,
+                                  h('span', { class: exp.urgent ? 'text-rose' : 'text-muted', style: { 'font-size': '12px' } }, exp.text),
+                                ]),
+                                h('td', { class: 'tabular' }, `${acc.requests24h ?? 0} / ${acc.requests ?? 0} (${pct(acc.successRate)})`),
+                                h('td', { class: 'tabular mono' }, `${fmtCredits(acc.creditsCost24h)} / ${fmtCredits(acc.creditsCost)}`),
+                                h('td', { class: 'text-muted', style: { 'font-size': '11px', 'line-height': '1.4' } }, [
+                                  h('div', null, `调 ${fmtTime(acc.lastUsedAt)}`),
+                                  h('div', null, `刷 ${fmtTime(acc.quotaUpdatedAt)}`),
+                                ]),
+                              ]);
+                            })),
+                      ]),
+                    ]),
+                  ]),
+
+                  h('div', { class: 'cph-credits-two-col' }, [
+                    h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+                      h('div', { class: 'panel-header' }, [
+                        h('div', null, [
+                          h('div', { class: 'panel-title' }, `按模型倍率与积分消耗排行 (${modelList.value.length})`),
+                          h('div', { class: 'panel-subtitle' }, '展示各模型计费倍率、Token 构成与累计预估积分'),
+                        ]),
+                      ]),
+                      h('div', { class: 'table-wrap' }, [
+                        h('table', null, [
+                          h('thead', null, [h('tr', null, [
+                            h('th', null, '模型 / 渠道'),
+                            h('th', null, '倍率'),
+                            h('th', null, '请求'),
+                            h('th', null, '净入 / 缓存 / 出'),
+                            h('th', null, '预估积分'),
+                          ])]),
+                          h('tbody', null, modelList.value.length === 0
+                            ? [h('tr', null, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无模型调用记录')])]
+                            : modelList.value.slice(0, 20).map((m) => h('tr', { key: `${m.channelId}::${m.model}` }, [
+                                h('td', null, [
+                                  h('div', { class: 'mono', style: { 'font-weight': '600', 'font-size': '12px' } }, m.model),
+                                  h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, m.channelId),
+                                ]),
+                                h('td', null, m.creditsTag ? h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, m.creditsTag) : h('span', { class: 'text-muted' }, '—')),
+                                h('td', { class: 'tabular', style: { 'font-size': '12px' } }, `${m.requests} (${pct(m.successRate)})`),
+                                h('td', { class: 'tabular mono', style: { 'font-size': '11px' } }, `${fmtTok(m.uncachedInputTokens)} / ${fmtTok(m.cachedTokens)} / ${fmtTok(m.outputTokens)}`),
+                                h('td', { class: 'tabular mono' }, [h('strong', null, fmtCredits(m.creditsCost))]),
+                              ]))),
+                        ]),
+                      ]),
+                    ]),
+
+                    h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+                      h('div', { class: 'panel-header' }, [
+                        h('div', null, [
+                          h('div', { class: 'panel-title' }, `按 API Key 积分与 Token 归因 (${apiKeyList.value.length})`),
+                          h('div', { class: 'panel-subtitle' }, '各分发密钥的消耗分摊与缓存效率审计'),
+                        ]),
+                      ]),
+                      h('div', { class: 'table-wrap' }, [
+                        h('table', null, [
+                          h('thead', null, [h('tr', null, [
+                            h('th', null, 'API Key 名称'),
+                            h('th', null, '请求 (粘性)'),
+                            h('th', null, '缓存命中'),
+                            h('th', null, '累计 Tokens'),
+                            h('th', null, '预估积分'),
+                          ])]),
+                          h('tbody', null, apiKeyList.value.length === 0
+                            ? [h('tr', null, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无 API Key 调用统计')])]
+                            : apiKeyList.value.map((ak) => h('tr', { key: ak.keyName }, [
+                                h('td', null, [h('strong', null, ak.keyName)]),
+                                h('td', { class: 'tabular' }, `${ak.requests} (粘 ${ak.stickyHits})`),
+                                h('td', { class: 'tabular text-emerald' }, pct(ak.cacheHitRate)),
+                                h('td', { class: 'tabular mono' }, fmtTok(ak.totalTokens)),
+                                h('td', { class: 'tabular mono' }, [h('strong', null, fmtCredits(ak.creditsCost))]),
+                              ]))),
+                        ]),
+                      ]),
+                    ]),
+                  ]),
+                ]),
+        ]),
+      ]);
+    },
+  });
+}
+
+export function create_SettingsCacheStickyPanel() {
+  const R = globalThis.__CPH_RUNTIME__;
+  const {
+    defineComponent,
+    ref,
+    computed,
+    onMounted,
+    onUnmounted,
+    nextTick,
+    createVNode: h,
+    normalizeClass: wt,
+  } = R.vue;
+
+  return defineComponent({
+    name: 'SettingsCacheStickyPanel',
+    emits: ['notify', 'open-pod'],
+    setup(_props, { emit }) {
+      const ovData = ref(null);
+      const learnedCtx = ref([]);
+      const loading = ref(false);
+      const nowTick = ref(Date.now());
+      const showModelTable = ref(false);
+      const cacheChartEl = ref(null);
+      let cacheChart = null;
+      let secTimer = null;
+
+      const fmtNum = (n) => (n == null ? '—' : R.formatNumber(n));
+      const fmtTok = (n) => R.formatTokens(n);
+      const pct = (v) => `${(Math.max(0, Math.min(1, Number(v || 0))) * 100).toFixed(1)}%`;
+      const fmtCtx = (tok) => {
+        const n = Number(tok || 0);
+        if (n <= 0) return '—';
+        if (n >= 990000 && n <= 1060000) return '1M';
+        if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
+        return `${Math.round(n / 1000)}K`;
+      };
+
+      const ov = computed(() => ovData.value?.overview || {});
+      const cacheStats = computed(() => ovData.value?.cacheStats || { size: 0, hits: 0, misses: 0, stores: 0, hitRate: 0 });
+      const stickyList = computed(() => Array.isArray(ovData.value?.stickySessions) ? ovData.value.stickySessions : []);
+      const modelList = computed(() => Array.isArray(ovData.value?.modelBreakdown) ? ovData.value.modelBreakdown : []);
+
+      function disposeChart() {
+        if (cacheChart) {
+          try { cacheChart.dispose(); } catch {}
+          cacheChart = null;
+        }
+      }
+      function resizeChart() {
+        try { cacheChart?.resize(); } catch {}
+      }
+
+      function renderChart() {
+        disposeChart();
+        if (!cacheChartEl.value || !ovData.value) return;
+        const h24 = Array.isArray(ovData.value.hourly24) ? ovData.value.hourly24 : [];
+        if (!h24.length) return;
+        cacheChart = R.echartsInit(cacheChartEl.value);
+        cacheChart.setOption({
+          backgroundColor: 'transparent',
+          tooltip: {
+            trigger: 'axis',
+            backgroundColor: '#FFFFFF',
+            borderColor: '#E2E8F0',
+            borderWidth: 1,
+            textStyle: { color: '#0F172A', fontSize: 12 },
+          },
+          legend: { textStyle: { color: '#475569', fontSize: 12 }, top: 2 },
+          grid: { left: 52, right: 48, top: 44, bottom: 26 },
+          xAxis: {
+            type: 'category',
+            data: h24.map((m) => String(m.hour || '').slice(11, 16) || m.hour),
+            axisLine: { lineStyle: { color: '#E2E8F0' } },
+            axisLabel: { color: '#64748B', fontSize: 11 },
+          },
+          yAxis: [
+            {
+              type: 'value',
+              name: 'Tokens',
+              axisLabel: { color: '#64748B', fontSize: 11, formatter: (v) => fmtTok(v) },
+              splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } },
+            },
+            {
+              type: 'value',
+              name: '粘性 %',
+              min: 0,
+              max: 100,
+              axisLabel: { color: '#64748B', fontSize: 11, formatter: '{value}%' },
+              splitLine: { show: false },
+            },
+          ],
+          series: [
+            {
+              name: '缓存节省 Tokens',
+              type: 'bar',
+              stack: 'cache',
+              itemStyle: { color: '#10B981', borderRadius: [0, 0, 0, 0] },
+              data: h24.map((m) => m.cachedTokens || 0),
+            },
+            {
+              name: '未缓存输入 Tokens',
+              type: 'bar',
+              stack: 'cache',
+              itemStyle: { color: '#6366F1', borderRadius: [3, 3, 0, 0] },
+              data: h24.map((m) => m.uncachedInputTokens || 0),
+            },
+            {
+              name: '粘性命中率',
+              type: 'line',
+              yAxisIndex: 1,
+              smooth: true,
+              symbolSize: 5,
+              itemStyle: { color: '#F59E0B' },
+              lineStyle: { width: 2 },
+              data: h24.map((m) => Math.round((m.stickyHitRate || 0) * 100)),
+            },
+          ],
+        });
+      }
+
+      async function loadRuntime() {
+        loading.value = true;
+        try {
+          const [ovRes, rtRes] = await Promise.all([
+            R.apiFetch('/api/global/overview?limit=1'),
+            R.apiFetch('/api/global-router/routes').catch(() => null),
+          ]);
+          ovData.value = ovRes;
+          learnedCtx.value = Array.isArray(rtRes?.learnedContextLimits) ? rtRes.learnedContextLimits : [];
+          await nextTick();
+          renderChart();
+        } catch (err) {
+          emit('notify', err?.message || '加载缓存与粘性运行态失败', 'error');
+        } finally {
+          loading.value = false;
+        }
+      }
+
+      async function clearResponseCache() {
+        try {
+          const res = await R.apiFetch('/api/global/cache', { method: 'DELETE' });
+          emit('notify', `已清空 ${res.cleared || 0} 条网关响应缓存`);
+          await loadRuntime();
+        } catch (err) {
+          emit('notify', err?.message || '清空响应缓存失败', 'error');
+        }
+      }
+
+      async function clearAllSticky() {
+        try {
+          const res = await R.apiFetch('/api/global-router/sticky', { method: 'DELETE' });
+          emit('notify', `已清空 ${res.cleared || 0} 条活跃粘性会话`);
+          await loadRuntime();
+        } catch (err) {
+          emit('notify', err?.message || '清空粘性会话失败', 'error');
+        }
+      }
+
+      async function evictSticky(stickyKey) {
+        try {
+          await R.apiFetch(`/api/global-router/sticky/${encodeURIComponent(stickyKey)}`, { method: 'DELETE' });
+          emit('notify', '已驱逐该条粘性会话');
+          await loadRuntime();
+        } catch (err) {
+          emit('notify', err?.message || '驱逐失败', 'error');
+        }
+      }
+
+      onMounted(() => {
+        window.addEventListener('resize', resizeChart);
+        secTimer = setInterval(() => { nowTick.value = Date.now(); }, 1000);
+        loadRuntime();
+      });
+      onUnmounted(() => {
+        window.removeEventListener('resize', resizeChart);
+        if (secTimer) clearInterval(secTimer);
+        disposeChart();
+      });
+
+      return () => h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+        h('div', { class: 'kpi-grid' }, [
+          h('div', { class: 'kpi-card' }, [
+            h('div', { class: 'kpi-label' }, 'Prompt Cache Token 命中率'),
+            h('div', { class: 'kpi-value text-emerald tabular' }, pct(ov.value.cacheHitRate)),
+            h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } }, `已省 ${fmtTok(ov.value.totalCachedTokens)} / ${fmtTok(ov.value.totalInputTokens)}`),
+          ]),
+          h('div', { class: 'kpi-card' }, [
+            h('div', { class: 'kpi-label' }, '请求级缓存命中占比'),
+            h('div', { class: 'kpi-value text-accent tabular' }, pct(ov.value.cacheRequestHitRate)),
+            h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } }, `${ov.value.cachedRequests ?? 0} / ${ov.value.successRequests ?? 0} 次成功请求命中`),
+          ]),
+          h('div', { class: 'kpi-card' }, [
+            h('div', { class: 'kpi-label' }, '会话粘性路由命中率'),
+            h('div', { class: 'kpi-value tabular' }, pct(ov.value.stickyHitRate)),
+            h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } }, `${ov.value.stickyHits ?? 0} / ${ov.value.totalRequests ?? 0} 次固定同号`),
+          ]),
+          h('div', { class: 'kpi-card' }, [
+            h('div', { class: 'kpi-label' }, '活跃粘性 / 响应缓存'),
+            h('div', { class: 'kpi-value tabular' }, `${stickyList.value.length} 粘性 · ${cacheStats.value.size} 缓`),
+            h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } }, `缓存命中 ${cacheStats.value.hits} 次 (${pct(cacheStats.value.hitRate)})`),
+          ]),
+        ]),
+
+        h('section', { class: 'cph-policy-strip' }, [
+          h('div', { class: 'cph-policy-left' }, [
+            h('span', { class: 'pill green' }, `活跃粘性会话：${stickyList.value.length}`),
+            h('span', { class: wt(['pill', cacheStats.value.size > 0 ? 'blue' : '']) }, `精确响应缓存：${cacheStats.value.size} 条 · 命中 ${cacheStats.value.hits} 次`),
+            h('span', { class: 'pill purple' }, '上下文分层粘性：已启用 (短轮回落免费)'),
+          ]),
+          h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+            h('button', { type: 'button', class: 'btn sm', disabled: !cacheStats.value.size, onClick: clearResponseCache }, '清空响应缓存'),
+            h('button', { type: 'button', class: 'btn danger sm', disabled: !stickyList.value.length, onClick: clearAllSticky }, '清空全部粘性'),
+            h('button', { type: 'button', class: 'btn sm', disabled: loading.value, onClick: loadRuntime }, loading.value ? '刷新中...' : '刷新运行态'),
+          ]),
+        ]),
+
+        h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+          h('div', { class: 'panel-header' }, [
+            h('div', null, [
+              h('div', { class: 'panel-title' }, '上下文窗口感知调度与动态上限自学习'),
+              h('div', { class: 'panel-subtitle' }, '免费短上下文（如 300K）与长上下文（如 1M）同模型混编时：短轮优先消耗免费额度；超长自动跳过并走独立长上下文粘性（:ctx=long）；缩短或 /compact 后自动切回免费顺位；兼容 [1m]/[200k] 后缀。'),
+            ]),
+            h('span', { class: 'pill green' }, `已学习覆盖 ${learnedCtx.value.length} 项`),
+          ]),
+          h('div', { class: 'panel-body' }, [
+            learnedCtx.value.length === 0
+              ? h('div', { class: 'cph-ctx-learned-bar' }, [
+                  h('span', { class: 'pill blue' }, '目录驱动运行中'),
+                  h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '当前均按模型目录 maxInputTokens 或路由自定义上限直接预判分流；当遇到未标注上限的上游返回 context_length_exceeded 时，网关将自动学习并记录 6 小时（不触发账号冷却）。'),
+                ])
+              : h('div', { class: 'cph-ctx-learned-bar' }, learnedCtx.value.map((item) => h('span', { key: `${item.channelId}::${item.upstreamModel}`, class: 'cph-ctx-learned-chip' }, [
+                  h('strong', null, item.channelId),
+                  h('span', { class: 'mono text-muted' }, item.upstreamModel),
+                  h('span', { class: 'cph-ctx-badge is-short' }, fmtCtx(item.maxInputTokens)),
+                  h('span', { class: 'text-muted', style: { 'font-size': '10.5px' } }, `余 ${Math.max(1, Math.round((item.ttlMs || 0) / 60000))}m`),
+                ]))),
+          ]),
+        ]),
+
+        h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+          h('div', { class: 'panel-header' }, [
+            h('div', null, [
+              h('div', { class: 'panel-title' }, '24 小时缓存节省 Token 分布与粘性命中率'),
+              h('div', { class: 'panel-subtitle' }, '绿色为缓存节省量，紫色为未缓存实付输入，橙线为小时粘性亲和率'),
+            ]),
+          ]),
+          h('div', { class: 'panel-body' }, [
+            h('div', { ref: (el) => { cacheChartEl.value = el; }, style: { height: '220px', width: '100%' } }),
+          ]),
+        ]),
+
+        h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+          h('div', { class: 'panel-header' }, [
+            h('div', null, [
+              h('div', { class: 'panel-title' }, `当前活跃粘性会话绑定 (${stickyList.value.length})`),
+              h('div', { class: 'panel-subtitle' }, '展示内存中实时会话-账号亲和映射（含长上下文独立分层键）；支持单条驱逐'),
+            ]),
+          ]),
+          h('div', { class: 'table-wrap' }, [
+            h('table', null, [
+              h('thead', null, [h('tr', null, [
+                h('th', null, '会话键 (Scope::Session)'),
+                h('th', null, '绑定专区 / 账号'),
+                h('th', null, '上游模型'),
+                h('th', null, '并发 / 余量'),
+                h('th', null, '剩余有效'),
+                h('th', { style: { width: '76px' } }, '操作'),
+              ])]),
+              h('tbody', null, stickyList.value.length === 0
+                ? [h('tr', null, [h('td', { colspan: '6', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '当前无活跃粘性会话')])]
+                : stickyList.value.map((s) => {
+                    const isLongTier = String(s.stickyKey || '').includes(':ctx=long');
+                    return h('tr', { key: s.stickyKey }, [
+                      h('td', { class: 'mono', style: { 'font-size': '11.5px', 'max-width': '260px', overflow: 'hidden', 'text-overflow': 'ellipsis' }, title: s.stickyKey }, [
+                        isLongTier ? h('span', { class: 'cph-ctx-badge is-long', style: { 'margin-right': '5px' } }, '长窗分层') : null,
+                        s.stickyKey,
+                      ]),
+                      h('td', null, [
+                        h('button', { type: 'button', class: 'cph-link-btn', onClick: () => emit('open-pod', s.channelId) }, `${s.channelName || s.channelId} · ${s.accountName || s.accountId}`),
+                      ]),
+                      h('td', { class: 'mono', style: { 'font-size': '11.5px' } }, s.upstreamModel),
+                      h('td', { class: 'tabular', style: { 'font-size': '12px' } }, `${s.inFlight ?? 0}/${s.maxConcurrency ?? '—'}${s.remainCredits != null ? ` · 余 ${fmtNum(s.remainCredits)}` : ''}`),
+                      h('td', { class: 'tabular mono' }, `${Math.max(1, Math.round((s.expiresAt - nowTick.value) / 1000))}s`),
+                      h('td', null, [
+                        h('button', { type: 'button', class: 'btn sm danger', onClick: () => evictSticky(s.stickyKey) }, '驱逐'),
+                      ]),
+                    ]);
+                  })),
+            ]),
+          ]),
+        ]),
+
+        h('div', { class: 'cph-fold' }, [
+          h('button', { type: 'button', class: 'cph-fold-btn', onClick: () => { showModelTable.value = !showModelTable.value; } }, [
+            h('span', null, `${showModelTable.value ? '▾ 收起' : '▸ 展开'}各模型 Prompt Cache 与粘性命中明细 (${modelList.value.length})`),
+            h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, '模型缓存效率对比'),
+          ]),
+          showModelTable.value ? h('div', { class: 'cph-fold-body' }, [
+            h('div', { class: 'table-wrap' }, [
+              h('table', null, [
+                h('thead', null, [h('tr', null, [
+                  h('th', null, '模型 / 渠道'),
+                  h('th', null, '总输入 Tokens'),
+                  h('th', null, '缓存命中 Tokens'),
+                  h('th', null, '缓存命中率'),
+                  h('th', null, '粘性命中 (比例)'),
+                ])]),
+                h('tbody', null, modelList.value.map((m) => h('tr', { key: `sc-${m.channelId}::${m.model}` }, [
+                  h('td', null, [
+                    h('strong', { class: 'mono', style: { 'font-size': '12px' } }, m.model),
+                    h('span', { class: 'text-muted', style: { 'margin-left': '6px', 'font-size': '11px' } }, m.channelId),
+                  ]),
+                  h('td', { class: 'tabular mono' }, fmtTok(m.inputTokens)),
+                  h('td', { class: 'tabular mono text-emerald' }, fmtTok(m.cachedTokens)),
+                  h('td', { class: 'tabular' }, [h('strong', null, pct(m.cacheHitRate))]),
+                  h('td', { class: 'tabular' }, `${m.stickyHits} / ${m.requests} (${pct(m.stickyHitRate)})`),
+                ]))),
+              ]),
+            ]),
+          ]) : null,
+        ]),
+      ]);
     },
   });
 }

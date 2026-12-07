@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { getEffectiveNearestExpiryAt, getShortTermExpiringInfo, isAccountEligible, sortEligibleAccounts } from './account-selector.js';
 import { matchCustomApiAccountModel, getCustomApiMatchTier, getCustomApiWeight, getCustomApiLatencyMs } from '../../channels/custom-api/index.js';
+import { computeSafeInputBudget, ContextLimitLearner } from './context-window.js';
 const MAX_WAITERS = 256;
 
 function shortWindowMs(deps, fallbackDays = 15) {
@@ -29,6 +30,7 @@ export class GlobalSmartRouter {
     waiters = [];
     activeLeases = new Set();
     rrCounter = 0;
+    contextLimits = new ContextLimitLearner();
     constructor(deps) {
         this.deps = deps;
     }
@@ -156,7 +158,7 @@ export class GlobalSmartRouter {
                 names.push(...routeOrModels.aliases);
         }
         const prefixes = Array.from(new Set(names.map((n) => String(n || '').trim().toLowerCase()).filter(Boolean)))
-            .flatMap((n) => [`global:${n}::`, `global:${n}:key=`]);
+            .flatMap((n) => [`global:${n}::`, `global:${n}:key=`, `global:${n}:ctx=`]);
         if (prefixes.length === 0)
             return 0;
         let removed = 0;
@@ -299,6 +301,21 @@ export class GlobalSmartRouter {
             signal: options.signal,
         }, `channel:${channelId}:${upstreamModel}`, options.strategy);
     }
+    getTargetMaxContextTokens(target) {
+        if (!target) return null;
+        const explicit = Number(target.maxContextTokens || 0);
+        if (Number.isFinite(explicit) && explicit > 0) return Math.round(explicit);
+        const learned = this.contextLimits.getLearnedLimit(target.channelId, target.upstreamModel, target.accountId || '');
+        const catalog = this.deps.resolveModelContextLimit?.(target.channelId, target.upstreamModel) ?? null;
+        if (learned && catalog) return Math.min(learned, catalog);
+        return learned || catalog || null;
+    }
+    recordContextOverflow(channelId, upstreamModel, estInputTokens, errText = '', accountId = '') {
+        return this.contextLimits.recordOverflow(channelId, upstreamModel, estInputTokens, errText, accountId);
+    }
+    listLearnedContextLimits() {
+        return this.contextLimits.listAll();
+    }
     async acquireRouteLease(requestedModel, context = {}) {
         let route = this.deps.findRoute(requestedModel);
         if (!route) {
@@ -332,7 +349,58 @@ export class GlobalSmartRouter {
             }
             route = { ...route, targets: scopedTargets };
         }
-        return this.acquireForRoute(route, context, `global:${route.unifiedModel}`);
+        let stickyScope = `global:${route.unifiedModel}`;
+        let contextRouting = null;
+        const estTokens = Number(context.estimatedInputTokens || 0);
+        const reqMaxOut = Number(context.requestedMaxOutputTokens || 4096);
+        const enabledNow = route.targets.filter((t) => t.enabled);
+        if (estTokens > 0 && enabledNow.length > 1) {
+            const fitting = [];
+            const overflowed = [];
+            for (const t of enabledNow) {
+                const maxCtx = this.getTargetMaxContextTokens(t);
+                const safeCap = maxCtx ? computeSafeInputBudget(maxCtx, reqMaxOut) : null;
+                if (safeCap !== null && estTokens > safeCap) {
+                    overflowed.push({ target: t, maxContextTokens: maxCtx, safeCap });
+                } else {
+                    fitting.push(t);
+                }
+            }
+            if (overflowed.length > 0 && fitting.length > 0) {
+                route = { ...route, targets: fitting };
+                // Separate sticky tier for long-context overflow so prompt cache stays hot on 1M channels
+                // while shorter turns (e.g. post-/compact) instantly return to FREE P1 short-context channels!
+                stickyScope = `global:${route.unifiedModel}:ctx=long`;
+                contextRouting = {
+                    estimatedInputTokens: estTokens,
+                    skippedCount: overflowed.length,
+                    skippedTargets: overflowed.map((o) => ({
+                        channelId: o.target.channelId,
+                        upstreamModel: o.target.upstreamModel,
+                        maxContextTokens: o.maxContextTokens,
+                    })),
+                    mode: 'overflow-long',
+                };
+            } else if (fitting.length === 0 && overflowed.length > 0) {
+                // Fail-safe: never artificially reject when estimation exceeds all known caps — try largest context first!
+                const reordered = [...overflowed]
+                    .sort((a, b) => (b.maxContextTokens || 0) - (a.maxContextTokens || 0))
+                    .map((o, idx) => ({ ...o.target, priority: idx + 1 }));
+                route = { ...route, targets: reordered };
+                stickyScope = `global:${route.unifiedModel}:ctx=long`;
+                contextRouting = {
+                    estimatedInputTokens: estTokens,
+                    skippedCount: 0,
+                    skippedTargets: [],
+                    mode: 'largest-fallback',
+                };
+            }
+        }
+        const lease = await this.acquireForRoute(route, context, stickyScope);
+        if (contextRouting && lease) {
+            lease.contextRouting = contextRouting;
+        }
+        return lease;
     }
     acquirePinnedLease(channelId, upstreamModel, accountId) {
         const acc = this.deps.listChannelAccounts(channelId).find((a) => a.id === accountId);

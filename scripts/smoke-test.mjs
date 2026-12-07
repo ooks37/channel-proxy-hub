@@ -4834,7 +4834,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261207c') && webJs.includes('?v=20261207c'));
+    assert.ok(webHtml.includes('?v=20261207d') && webJs.includes('?v=20261207d'));
 });
 
 
@@ -5269,14 +5269,14 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     const css = fsMod.readFileSync('dist/web/assets/index-Ceh0eB5Q.css', 'utf8');
     const html = fsMod.readFileSync('dist/web/index.html', 'utf8');
 
-    assert.ok(proJs.includes("const VALID_TABS = ['summary', 'live', 'credits', 'ratio', 'cache'];"), 'Homepage must exclude reliability tab and promote live logs');
+    assert.ok(proJs.includes("const VALID_TABS = ['summary', 'live'];"), 'Homepage must be slimmed to summary + live logs');
     assert.ok(proJs.includes("export function create_SettingsRetryPanel()"), 'SettingsRetryPanel must be exported');
     assert.ok(proJs.includes("/api/logs?") && proJs.includes("/api/global/reliability"), 'Live logs and SettingsRetryPanel must use dedicated fast endpoints');
     assert.ok(proJs.includes("cph-unified-bar") && proJs.includes("cph-live-strip") && proJs.includes("cph-policy-strip"), 'Homepage unified bar, live strip & cache policy strip must exist');
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261207c") && mainJs.includes("?v=20261207c") && proJs.includes("?v=20261207c"));
+    assert.ok(html.includes("?v=20261207d") && mainJs.includes("?v=20261207d") && proJs.includes("?v=20261207d"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -5728,4 +5728,276 @@ test('Custom API Deep Upgrade v2: Per-Key Isolated Proxy Channels, Fail-Closed F
     // 4. Frontend invariants: 20261207c + per-key proxy UI + 4-protocol + backup/import
     const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
     assert.ok(proJs.includes('auto-assign-proxies') && proJs.includes('update-profile') && proJs.includes('google-gemini') && proJs.includes('/api/channels/custom-api/export'));
+});
+
+test('Global Overhaul: Context-Window Smart Routing (300K Free -> 1M Overflow -> Auto-Downshift), [1m] Suffix, Dynamic Context Learner & IA Reorganization', async () => {
+    const fsMod = await import('node:fs');
+    const {
+        parseContextSuffix,
+        estimateInboundInputTokens,
+        isContextLengthError,
+        parseContextLimitFromError,
+        computeSafeInputBudget,
+    } = await import('../dist/core/router/context-window.js');
+
+    // 1. Unit tests for context-window utilities
+    const suf1 = parseContextSuffix('deepseek-v4.1-flash[1m]');
+    assert.equal(suf1.baseModel, 'deepseek-v4.1-flash');
+    assert.equal(suf1.requestedContextTokens, 1_000_000);
+    const suf2 = parseContextSuffix('claude-opus-4-6[200k]:max');
+    assert.equal(suf2.baseModel, 'claude-opus-4-6:max');
+    assert.equal(suf2.requestedContextTokens, 200_000);
+
+    const shortEst = estimateInboundInputTokens('openai-chat', {
+        messages: [{ role: 'user', content: 'Hello world! 你好世界' }],
+    });
+    assert.ok(shortEst.estInputTokens > 0 && shortEst.estInputTokens < 1000, `short prompt est=${shortEst.estInputTokens}`);
+
+    // Base64 image must NOT inflate token count as raw text
+    const imgPayload = 'data:image/png;base64,' + 'A'.repeat(400_000);
+    const imgEst = estimateInboundInputTokens('openai-chat', {
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: imgPayload } }] }],
+    });
+    assert.ok(imgEst.estInputTokens < 5000, `base64 image must not bloat estInputTokens, got ${imgEst.estInputTokens}`);
+
+    const longText = 'word '.repeat(272_000); // ~1.36M chars -> ~340K tokens
+    const longEst = estimateInboundInputTokens('openai-chat', {
+        messages: [{ role: 'user', content: longText }],
+    });
+    assert.ok(longEst.estInputTokens >= 300_000 && longEst.estInputTokens <= 400_000, `long est=${longEst.estInputTokens}`);
+
+    assert.equal(isContextLengthError(400, 'maximum context length is 128000 tokens'), true);
+    assert.equal(parseContextLimitFromError('maximum context length is 128000 tokens'), 128_000);
+    assert.equal(parseContextLimitFromError('Prompt is too long: 320000 > 300k'), 300_000);
+    const safe316k = computeSafeInputBudget(316_160, 8192);
+    assert.ok(safe316k >= 270_000 && safe316k <= 295_000, `safe316k=${safe316k}`);
+
+    // 2. E2E Gateway Context-Window Smart Routing + [1m] Suffix + Dynamic Learning
+    let free300kHits = 0;
+    let paid1mHits = 0;
+    let unknownShortHits = 0;
+
+    const mockTransport = {
+        agentFactory: { evictAccount() {}, evictAll() {} },
+        async requestJson(_acc, opts) {
+            const body = typeof opts.body === 'string' ? JSON.parse(opts.body) : (opts.body || {});
+            const url = String(opts.url || '');
+            if (url.includes('free300k.example.com')) {
+                free300kHits++;
+                return {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                    data: {
+                        id: 'chatcmpl-free300k',
+                        object: 'chat.completion',
+                        model: body.model,
+                        choices: [{ index: 0, message: { role: 'assistant', content: 'FROM_FREE_300K' }, finish_reason: 'stop' }],
+                        usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+                    },
+                    rawText: '',
+                };
+            }
+            if (url.includes('paid1m.example.com')) {
+                paid1mHits++;
+                return {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                    data: {
+                        id: 'chatcmpl-paid1m',
+                        object: 'chat.completion',
+                        model: body.model,
+                        choices: [{ index: 0, message: { role: 'assistant', content: 'FROM_PAID_1M' }, finish_reason: 'stop' }],
+                        usage: { prompt_tokens: 340000, completion_tokens: 10, total_tokens: 340010 },
+                    },
+                    rawText: '',
+                };
+            }
+            if (url.includes('unknownshort.example.com')) {
+                unknownShortHits++;
+                const len = JSON.stringify(body.messages || []).length;
+                if (len > 500_000) {
+                    const errObj = { error: { message: 'This model maximum context length is 128000 tokens. Please reduce prompt length.', type: 'invalid_request_error' } };
+                    return {
+                        status: 400,
+                        headers: { 'content-type': 'application/json' },
+                        data: errObj,
+                        rawText: JSON.stringify(errObj),
+                    };
+                }
+                return {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                    data: {
+                        id: 'chatcmpl-short',
+                        object: 'chat.completion',
+                        model: body.model,
+                        choices: [{ index: 0, message: { role: 'assistant', content: 'FROM_UNKNOWN_SHORT' }, finish_reason: 'stop' }],
+                        usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 },
+                    },
+                    rawText: '',
+                };
+            }
+            throw new Error(`Unexpected mock URL: ${url}`);
+        },
+        async requestStream(acc, opts) {
+            return this.requestJson(acc, opts);
+        },
+    };
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
+    try {
+        const addEp = async (name, host, modelId) => {
+            const r = await app.inject({
+                method: 'POST',
+                url: '/api/channels/custom-api/accounts',
+                payload: {
+                    name,
+                    enabled: true,
+                    credentials: {
+                        baseUrl: `https://${host}/v1`,
+                        apiKey: 'sk-test-ctx',
+                        upstreamProtocol: 'openai-chat',
+                        supportedModels: modelId,
+                    },
+                },
+            });
+            assert.equal(r.statusCode, 200, r.body);
+            return r.json().account;
+        };
+
+        const epFree = await addEp('Free300K', 'free300k.example.com', 'ds-free-300k');
+        const ep1m = await addEp('Paid1M', 'paid1m.example.com', 'ds-paid-1m');
+        const epUnk = await addEp('UnknownShort', 'unknownshort.example.com', 'ds-unk-short');
+
+        // Route 1: Free 316K (P1) -> Paid 1M (P2) with stickyTtlSec=1800
+        const saveR1 = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'ds-ctx-test',
+                displayName: 'DeepSeek Context Tier Test',
+                strategy: 'channel-then-expiry',
+                stickyTtlSec: 1800,
+                queueTimeoutMs: 3000,
+                enabled: true,
+                targets: [
+                    { channelId: 'custom-api', accountId: epFree.id, upstreamModel: 'ds-free-300k', maxContextTokens: 316160, priority: 1, weight: 1, enabled: true },
+                    { channelId: 'custom-api', accountId: ep1m.id, upstreamModel: 'ds-paid-1m', maxContextTokens: 1000000, priority: 2, weight: 1, enabled: true },
+                ],
+            },
+        });
+        assert.equal(saveR1.statusCode, 200, saveR1.body);
+        assert.equal(saveR1.json().route.targets[0].maxContextTokens, 316160, 'maxContextTokens must persist on route target');
+
+        const sessHeaders = { 'x-session-id': 'sess-ctx-tier-001' };
+
+        // Turn 1: Short prompt using Claude Code [1m] suffix -> MUST strip [1m] and hit P1 FREE 300K!
+        const t1 = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            headers: sessHeaders,
+            payload: { model: 'ds-ctx-test[1m]', stream: false, messages: [{ role: 'user', content: 'Short turn 1' }] },
+        });
+        assert.equal(t1.statusCode, 200, t1.body);
+        assert.equal(t1.json().choices[0].message.content, 'FROM_FREE_300K', 'Short prompt with [1m] suffix must use free 300K P1');
+        assert.equal(free300kHits, 1);
+        assert.equal(paid1mHits, 0);
+
+        // Turn 2: 340K prompt, SAME session -> MUST 0ms skip P1 FREE 300K and route straight to P2 Paid 1M!
+        const t2 = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            headers: sessHeaders,
+            payload: { model: 'ds-ctx-test[1m]', stream: false, messages: [{ role: 'user', content: longText }] },
+        });
+        assert.equal(t2.statusCode, 200, t2.body);
+        assert.equal(t2.json().choices[0].message.content, 'FROM_PAID_1M', '340K prompt must skip 316K P1 and route to 1M P2');
+        assert.equal(free300kHits, 1, 'Free 300K must NOT be hit for 340K overflow turn (0ms pre-flight skip!)');
+        assert.equal(paid1mHits, 1);
+        assert.ok(String(t2.headers['x-cph-context-routed'] || '').includes('overflow-long'), `expected overflow-long header, got ${t2.headers['x-cph-context-routed']}`);
+
+        // Turn 3: Short prompt again (after /compact), SAME session -> MUST return to P1 FREE 300K!
+        const t3 = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            headers: sessHeaders,
+            payload: { model: 'ds-ctx-test', stream: false, messages: [{ role: 'user', content: 'Compacted short turn 3' }] },
+        });
+        assert.equal(t3.statusCode, 200, t3.body);
+        assert.equal(t3.json().choices[0].message.content, 'FROM_FREE_300K', 'Post-compact short turn must return to FREE 300K P1!');
+        assert.equal(free300kHits, 2);
+        assert.equal(paid1mHits, 1);
+
+        // Route 2: Dynamic ContextLimitLearner (P1 unknown cap -> returns 400 max 128000 -> learns & fails over to P2 1M)
+        const saveR2 = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'ds-learn-test',
+                displayName: 'Dynamic Context Learn Test',
+                strategy: 'channel-then-expiry',
+                stickyTtlSec: 1800,
+                queueTimeoutMs: 3000,
+                enabled: true,
+                targets: [
+                    { channelId: 'custom-api', accountId: epUnk.id, upstreamModel: 'ds-unk-short', priority: 1, weight: 1, enabled: true },
+                    { channelId: 'custom-api', accountId: ep1m.id, upstreamModel: 'ds-paid-1m', maxContextTokens: 1000000, priority: 2, weight: 1, enabled: true },
+                ],
+            },
+        });
+        assert.equal(saveR2.statusCode, 200, saveR2.body);
+
+        const medText = 'token '.repeat(145_000); // ~870K chars -> ~160K-235K tokens (> 128K)
+        const l1 = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            payload: { model: 'ds-learn-test', stream: false, messages: [{ role: 'user', content: medText }] },
+        });
+        assert.equal(l1.statusCode, 200, l1.body);
+        assert.equal(l1.json().choices[0].message.content, 'FROM_PAID_1M', 'Overflow on unknown-cap P1 must failover seamlessly to P2 1M');
+        assert.equal(unknownShortHits, 1);
+        assert.equal(paid1mHits, 2);
+
+        // Verify learnedContextLimits is exposed via admin API
+        const routesRes = await app.inject({ method: 'GET', url: '/api/global-router/routes' });
+        assert.equal(routesRes.statusCode, 200);
+        const learned = routesRes.json().learnedContextLimits || [];
+        assert.ok(learned.some((x) => x.upstreamModel === 'ds-unk-short' && x.maxInputTokens === 128000), `expected learned 128000, got ${JSON.stringify(learned)}`);
+
+        // Second 160K request MUST pre-flight skip UnknownShort (0 extra hits!)
+        const l2 = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            payload: { model: 'ds-learn-test', stream: false, messages: [{ role: 'user', content: medText }] },
+        });
+        assert.equal(l2.statusCode, 200, l2.body);
+        assert.equal(l2.json().choices[0].message.content, 'FROM_PAID_1M');
+        assert.equal(unknownShortHits, 1, 'After learning 128K limit, 160K request must 0ms skip UnknownShort');
+
+        // Short 10K request MUST still hit UnknownShort (proving context overflow did NOT cool down UnknownShort!)
+        const l3 = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            payload: { model: 'ds-learn-test', stream: false, messages: [{ role: 'user', content: 'Tiny prompt fits in 128K' }] },
+        });
+        assert.equal(l3.statusCode, 200, l3.body);
+        assert.equal(l3.json().choices[0].message.content, 'FROM_UNKNOWN_SHORT', 'UnknownShort must remain un-cooled for short prompts');
+        assert.equal(unknownShortHits, 2);
+    } finally {
+        await app.close();
+    }
+
+    // 3. Frontend IA Reorganization & Hidden Bug Regression Invariants
+    const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
+    const mainJs = fsMod.readFileSync('dist/web/assets/index-BFEKiyvp.js', 'utf8');
+    const css = fsMod.readFileSync('dist/web/assets/index-Ceh0eB5Q.css', 'utf8');
+
+    assert.ok(proJs.includes("const VALID_TABS = ['summary', 'live'];"), 'Homepage must be slimmed to 2 tabs');
+    assert.ok(proJs.includes('export function create_CreditsHubView()'), 'CreditsHubView must be exported');
+    assert.ok(proJs.includes('export function create_SettingsCacheStickyPanel()'), 'SettingsCacheStickyPanel must be exported');
+    assert.ok(mainJs.includes('CreditsHubView:_pro.create_CreditsHubView()') && mainJs.includes('SettingsCacheStickyPanel:_pro.create_SettingsCacheStickyPanel()'));
+    assert.ok(mainJs.includes('积分与性价比') && mainJs.includes('跨上下文分层') && mainJs.includes('maxContextTokens'));
+    const baseSwitchMatches = css.match(/\.cph-switch\{/g) || [];
+    assert.equal(baseSwitchMatches.length, 1, `Expected exactly 1 .cph-switch{ rule (no Custom API collision), got ${baseSwitchMatches.length}`);
+    assert.ok(css.includes('.cph-capi-switch{') && css.includes('.cph-ctx-badge{'));
 });
