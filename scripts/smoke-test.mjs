@@ -4834,7 +4834,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261207f') && webJs.includes('?v=20261207f'));
+    assert.ok(webHtml.includes('?v=20261207g') && webJs.includes('?v=20261207g'));
 });
 
 
@@ -5276,7 +5276,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261207f") && mainJs.includes("?v=20261207f") && proJs.includes("?v=20261207f"));
+    assert.ok(html.includes("?v=20261207g") && mainJs.includes("?v=20261207g") && proJs.includes("?v=20261207g"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -6201,4 +6201,207 @@ test('Bug Hunt 2026-12-07f: AutoClaw Intl zh-CN task-complete & status=completed
     });
     assert.deepEqual(cleaned.system[0].cache_control, { type: 'ephemeral' });
     assert.deepEqual(cleaned.messages[0].content[0].cache_control, { type: 'ephemeral' });
+});
+
+test('Auto-Checkin & Activity Fixes (2026-12-07g): Trae flat JSON, WorkBuddy tier available, AutoClaw bonusPoints, Loomy date regex, proxy timeout retry & CreditsHub route', async () => {
+    const fsMod = await import('node:fs');
+    const { createTraeChannel } = await import('../dist/channels/trae/index.js');
+    const { createWorkBuddyCnChannel } = await import('../dist/channels/workbuddy-cn/index.js');
+    const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
+    const { createLoomyChannel } = await import('../dist/channels/loomy/index.js');
+    const { isTransientCheckinFailure, isRetryableScheduledFailure, isNonFatalActivityMessage } = await import('../dist/core/scheduler/channel-scheduler.js');
+    const { buildApp } = await import('../dist/app.js');
+
+    // 1. Trae flat JSON (no inner .data wrapper): checkin already-done, checkin claim flip, enable:false, usage total & previewActivities
+    const traeAcc = { id: 'tr-1', channelId: 'trae', name: 'trae-test', credentials: { accessToken: 'jwt-tr' } };
+    let claimCalls = 0;
+    const traeAlreadyPod = createTraeChannel({
+        async requestJson(_acc, opts) {
+            if (opts.url.includes('checkin_credits/claim')) { claimCalls++; throw new Error('must not call claim when already checked in'); }
+            return { status: 200, data: { code: 0, checked_in: true, did_checked_in: true, enable: true, credits: 100 } };
+        },
+    });
+    const stAlreadyPrev = await traeAlreadyPod.previewActivities(traeAcc);
+    assert.equal(stAlreadyPrev.checkin?.status, 'completed');
+    const resAlready = await traeAlreadyPod.executeActivity('checkin', traeAcc);
+    assert.equal(resAlready.success, true);
+    assert.equal(resAlready.alreadyCompleted, true);
+    assert.equal(claimCalls, 0);
+
+    let statusCall = 0;
+    const traeClaimPod = createTraeChannel({
+        async requestJson(_acc, opts) {
+            if (opts.url.includes('checkin_credits/status')) {
+                statusCall++;
+                return statusCall === 1
+                    ? { status: 200, data: { code: 0, checked_in: false, did_checked_in: false, enable: true, credits: 100, extra_credits: 100 } }
+                    : { status: 200, data: { code: 0, checked_in: true, did_checked_in: true, enable: true, credits: 100, extra_credits: 100 } };
+            }
+            if (opts.url.includes('checkin_credits/claim')) {
+                return { status: 200, data: { code: 0, message: 'success' } };
+            }
+            if (opts.url.includes('ide_user_ent_usage')) {
+                return {
+                    status: 200,
+                    data: {
+                        total_balance: 1700,
+                        usage_summary: { consumed_amount: 0, total_amount: 1700 },
+                        user_entitlement_pack_list: [
+                            { group_name: '每月登录积分', entitlement_base_info: { entitlement_id: 'e1', quota: { credits_limit: 500 }, expire_time: 1999999999 } },
+                            { display_desc: '每日签到', entitlement_base_info: { entitlement_id: 'e2', product_extra: { package_extra: { package_name: '签到积分包', quota: { credits_limit: 1200 } } }, expire_time: 1999999999 }, usage: { credits_usage: 0 } },
+                        ],
+                    },
+                };
+            }
+            return { status: 200, data: {} };
+        },
+    });
+    const resClaim = await traeClaimPod.executeActivity('checkin', traeAcc);
+    assert.equal(resClaim.success, true, resClaim.message);
+    assert.equal(resClaim.rewardSummary, '+100 点');
+    const resUsage = await traeClaimPod.executeActivity('usage', traeAcc);
+    assert.equal(resUsage.success, true, resUsage.message);
+    assert.equal(resUsage.quotaUpdate?.remainCredits, 1700);
+    assert.equal(resUsage.quotaUpdate?.packages?.length, 2);
+    assert.equal(resUsage.quotaUpdate?.packages?.[0]?.name, '每月登录积分');
+
+    const traeDisabledPod = createTraeChannel({
+        async requestJson() {
+            return { status: 200, data: { code: 0, checked_in: false, did_checked_in: false, enable: false } };
+        },
+    });
+    assert.equal((await traeDisabledPod.previewActivities(traeAcc)).checkin?.status, 'ineligible');
+    assert.equal((await traeDisabledPod.executeActivity('checkin', traeAcc)).success, false);
+
+    // 2. WorkBuddy CN streak_manager & previewActivities recognize available tiers and claim unlocked lottery draw
+    let redeemedTier = null;
+    const wbPod = createWorkBuddyCnChannel({
+        async requestJson(_acc, opts) {
+            if (opts.url.includes('/activity/growth/heatmap')) {
+                return { status: 200, data: { code: 0, data: { cells: [] } } };
+            }
+            if (opts.url.includes('/activity/growth/streak')) {
+                return {
+                    status: 200,
+                    data: {
+                        code: 0,
+                        data: {
+                            streak: { days: 7, next_tier: '14d', next_tier_remaining: 7 },
+                            makeup_cards: { balance: 1 },
+                            redemption_status: {
+                                tier_7d_status: 'available',
+                                tier_14d_status: 'locked',
+                                tier_28d_status: 'locked',
+                                tiers: [{ tier: '7d', days: 7, credit: 0, energy: 2, cards: 1, chances: 1 }, { tier: '14d', days: 14 }, { tier: '28d', days: 28 }],
+                            },
+                        },
+                    },
+                };
+            }
+            if (opts.url.includes('/activity/growth/redeem')) {
+                redeemedTier = opts.body?.tier;
+                return { status: 200, data: { code: 0, data: { redeemed: true } } };
+            }
+            if (opts.url.includes('/activity/growth/lottery/summary')) {
+                return { status: 200, data: { code: 0, data: { chances: redeemedTier ? 1 : 0 } } };
+            }
+            if (opts.url.includes('/activity/growth/lottery/draw')) {
+                return { status: 200, data: { code: 0, data: { credit: 18 } } };
+            }
+            return { status: 200, data: { code: 0, data: {} } };
+        },
+    });
+    const wbAcc = { id: 'wb-s1', channelId: 'workbuddy-cn', name: 'wb-s1', credentials: { accessToken: 'tok-wb' } };
+    const wbPrev = await wbPod.previewActivities(wbAcc);
+    assert.equal(wbPrev.streak_manager?.status, 'claimable');
+    assert.ok(wbPrev.streak_manager?.label.includes('7d'));
+    const wbStreakRes = await wbPod.executeActivity('streak_manager', wbAcc);
+    assert.equal(wbStreakRes.success, true, wbStreakRes.message);
+    assert.equal(redeemedTier, '7d');
+    assert.equal(wbStreakRes.data?.redeemed, 1);
+    assert.equal(wbStreakRes.data?.drawn, 1);
+    assert.equal(wbStreakRes.rewardSummary, '+18 积分');
+
+    // 3. AutoClaw bonusPoints included in rewardSummary & alreadyCompleted:false when earned
+    const acPod = createAutoClawChannel({
+        async requestJson(_acc, opts) {
+            if (opts.url.includes('autoclaw-task-complete') && opts.body?.task_id === 'daily_signin') {
+                return { status: 200, data: { code: 0, data: { already_completed: true, reward_points: 0 } } };
+            }
+            if (opts.url.includes('autoclaw-task-complete') && opts.body?.task_id === 'daily_inspiration_center') {
+                return { status: 200, data: { code: 0, data: { already_completed: false, success: true, reward_points: 200 } } };
+            }
+            return { status: 200, data: { code: 0, data: [] } };
+        },
+    }, 'cn');
+    const acBonus = await acPod.executeActivity('checkin', { id: 'ac-b1', credentials: { accessToken: 'tok' } });
+    assert.equal(acBonus.success, true);
+    assert.equal(acBonus.alreadyCompleted, false);
+    assert.equal(acBonus.rewardSummary, '+200 积分');
+
+    // 4. Loomy workspace daily_checkin preserves valid YYYY-MM-DD businessDate (fixed ^d regex)
+    const lmPod = createLoomyChannel({
+        async requestJson(_acc, opts) {
+            if (opts.url.includes('points-summary')) {
+                return { status: 200, headers: {}, data: { success: true, data: { availablePoints: 5000, dailyCheckIn: { status: 'claimed', amount: 5000, businessDate: '2026-12-07' } } } };
+            }
+            return { status: 200, headers: {}, data: { success: true, data: {} } };
+        },
+    });
+    const lmRes = await lmPod.executeActivity('daily_checkin', { id: 'lm-1', credentials: { webSessionCookie: 'loomy_web_session=abc' } });
+    assert.equal(lmRes.success, true);
+    assert.ok(lmRes.message.includes('2026-12-07'), lmRes.message);
+
+    // 5. Scheduler transient/retryable matchers cover "Proxy connection timed out" + EHOSTUNREACH while excluding 9074 / FREE_REWARD_REJECTED / ineligible
+    assert.equal(isTransientCheckinFailure('绑定代理 [玖云] 出站失败: Proxy connection timed out'), true);
+    assert.equal(isTransientCheckinFailure('connect EHOSTUNREACH 1.2.3.4:443'), true);
+    assert.equal(isTransientCheckinFailure('领取时触发上游 9074，按防封策略立即止损'), false);
+    assert.equal(isTransientCheckinFailure('当前账号暂不满足每日签到领取条件 (FREE_REWARD_REJECTED)'), false);
+    assert.equal(isRetryableScheduledFailure('Proxy connection timed out'), true);
+    assert.equal(isRetryableScheduledFailure('connect ENETUNREACH'), true);
+    assert.equal(isRetryableScheduledFailure('FREE_REWARD_REJECTED'), false);
+    assert.equal(isNonFatalActivityMessage('当前账号暂无可领取的签到活动（Free 套餐通常不下发活动）'), true);
+
+    // 6. E2E app check: non-checkin activity retries immediately on proxy timeout + CreditsHubView uses /api/global/run-checkins + 20261207g cache-buster
+    let mainGrowthAttempts = 0;
+    let mpGrowthAttempts = 0;
+    const app = await buildApp({
+        dbPath: ':memory:',
+        disableScheduler: true,
+        transportOverride: {
+            async requestJson(_acc, opts) {
+                if (opts.url.includes('/v2/activity/growth/tasks')) {
+                    if (opts.headers?.['X-Client-Platform'] === 'miniprogram') {
+                        mpGrowthAttempts++;
+                        return { status: 200, data: { code: 0, data: { tasks: [] } } };
+                    }
+                    mainGrowthAttempts++;
+                    if (mainGrowthAttempts === 1) throw new Error('绑定代理 出站失败: Proxy connection timed out');
+                    return { status: 200, data: { code: 0, data: { tasks: [] } } };
+                }
+                if (opts.url.includes('/billing/meter')) return { status: 200, data: { code: 0, data: { packages: [] } } };
+                return { status: 200, data: { code: 0, data: {} } };
+            },
+        },
+    });
+    try {
+        await app.inject({
+            method: 'POST',
+            url: '/api/channels/workbuddy-cn/accounts',
+            payload: { name: 'wb-retry', enabled: true, credentials: { accessToken: 'tok', uid: 'u1' } },
+        });
+        const runRes = await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/activities/growth_tasks/run', payload: {} });
+        assert.equal(runRes.statusCode, 200);
+        assert.equal(runRes.json().results?.[0]?.success, true, runRes.body);
+        assert.equal(mainGrowthAttempts, 2, 'non-checkin activity growth_tasks must immediately retry main list once on Proxy connection timed out');
+        assert.equal(mpGrowthAttempts, 1, 'growth_tasks proceeds to miniprogram tasks list after retry succeeds');
+    } finally {
+        await app.close();
+    }
+
+    const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
+    const av2Js = fsMod.readFileSync('dist/web/assets/cph-activities-v2.js', 'utf8');
+    assert.ok(!proJs.includes('/api/global/checkins/run'), 'broken 404 checkins/run route must be gone');
+    assert.ok(proJs.includes('/api/global/run-checkins'), 'CreditsHubView must call /api/global/run-checkins');
+    assert.ok(av2Js.includes('FREE_REWARD_REJECTED') && av2Js.includes('暂不可领'), 'ActivitiesTabProV2 must mark ineligible reasons distinctly');
 });

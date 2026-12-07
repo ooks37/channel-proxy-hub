@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207f';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207g';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207f'&&!sessionStorage.getItem('cph_bver_20261207f')){sessionStorage.setItem('cph_bver_20261207f','1');window.location.replace(window.location.pathname+'?_v=20261207f'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207g'&&!sessionStorage.getItem('cph_bver_20261207g')){sessionStorage.setItem('cph_bver_20261207g','1');window.location.replace(window.location.pathname+'?_v=20261207g'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -7558,8 +7558,16 @@ export function create_CreditsHubView() {
         if (runningCheckins.value) return;
         runningCheckins.value = true;
         try {
-          const res = await R.apiFetch('/api/global/checkins/run', { method: 'POST', body: '{}' });
-          emit('notify', `全站补签完成：触发 ${res.triggered ?? res.total ?? 0} 项任务`);
+          const res = await R.apiFetch('/api/global/run-checkins', {
+            method: 'POST',
+            body: JSON.stringify({ onlyPending: true }),
+            timeoutMs: 90000,
+          });
+          if (res.triggeredChannels === 0) {
+            emit('notify', res.skippedAlreadyDone > 0 ? `今日全部 ${res.skippedAlreadyDone} 个活跃账号均已完成签到` : '当前暂无可执行签到的活跃账号');
+          } else {
+            emit('notify', `全站补签完成：处理 ${res.triggeredChannels} 个专区，成功 ${res.totalSucceeded} 号${res.totalFailed ? `（失败 ${res.totalFailed}）` : ''}`);
+          }
           await loadData(true);
           emit('refresh-sidebar');
         } catch (err) {
