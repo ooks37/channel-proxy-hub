@@ -1,7 +1,11 @@
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 export const MODELSCOPE_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.8127.107 Safari/537.36';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export const MODELSCOPE_SDK_UA = 'OpenAI/JS 7.71.0 ModelScope-SDK/1.40.3';
+export function getModelScopeSdkUa() {
+    return `OpenAI/JS 7.71.0 ModelScope-SDK/${getDynamicClientVersion('modelscopeSdk', '1.40.3')}`;
+}
 const MODELSCOPE_IMAGE_GEN_IDS = new Set([
     'qwen/qwen-image',
     'qwen/qwen-image-2512',
@@ -80,7 +84,7 @@ export async function probeModelScopeSdkToken(doRequest, site, token, endpointOv
     const sdkHeaders = {
         Accept: 'application/json',
         'Content-Type': 'application/json',
-        'User-Agent': MODELSCOPE_SDK_UA,
+        'User-Agent': getModelScopeSdkUa(),
         Authorization: `Bearer ${token}`,
     };
     let probeModel = 'Qwen/Qwen3.5-27B';
@@ -88,7 +92,7 @@ export async function probeModelScopeSdkToken(doRequest, site, token, endpointOv
         const modelsRes = await doRequest({
             method: 'GET',
             url: `${base}/models`,
-            headers: { Accept: 'application/json', 'User-Agent': MODELSCOPE_SDK_UA, Authorization: `Bearer ${token}` },
+            headers: { Accept: 'application/json', 'User-Agent': getModelScopeSdkUa(), Authorization: `Bearer ${token}` },
             timeoutMs: 12_000,
         });
         const rows = Array.isArray(modelsRes.data?.data) ? modelsRes.data.data : [];
@@ -208,7 +212,7 @@ export function createModelScopeChannel(transport, region) {
                     'Content-Type': 'application/json',
                     Accept: !isImg && req.stream ? 'text/event-stream' : 'application/json',
                     Authorization: `Bearer ${token}`,
-                    'User-Agent': MODELSCOPE_SDK_UA,
+                    'User-Agent': getModelScopeSdkUa(),
                 },
                 body,
                 disguiseReport: `${site.name} SDK 原生伪装 (${site.badge})`,
@@ -402,7 +406,7 @@ export function createModelScopeChannel(transport, region) {
                 url: `${base}/models`,
                 headers: {
                     Accept: 'application/json',
-                    'User-Agent': MODELSCOPE_SDK_UA,
+                    'User-Agent': getModelScopeSdkUa(),
                     Authorization: `Bearer ${token}`,
                 },
                 timeoutMs: 20_000,

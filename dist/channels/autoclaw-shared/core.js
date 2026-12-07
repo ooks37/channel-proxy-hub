@@ -7,8 +7,9 @@ export const AUTOCLAW_CN_VERSION = '2.7.0';
 export const AUTOCLAW_INTL_VERSION = '2.7.1';
 export const AUTOCLAW_CHAT_VERSION = AUTOCLAW_CN_VERSION;
 export const AUTOCLAW_USERAPI_VERSION = AUTOCLAW_CN_VERSION;
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export function getAutoClawVersion(region = 'cn') {
-    return region === 'intl' ? AUTOCLAW_INTL_VERSION : AUTOCLAW_CN_VERSION;
+    return getDynamicClientVersion(region === 'intl' ? 'autoclawIntl' : 'autoclawCn', region === 'intl' ? AUTOCLAW_INTL_VERSION : AUTOCLAW_CN_VERSION);
 }
 export function buildAutoClawDesktopUa(region = 'cn') {
     return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AutoClaw/${getAutoClawVersion(region)} Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36`;

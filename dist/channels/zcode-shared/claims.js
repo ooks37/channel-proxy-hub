@@ -30,7 +30,7 @@ function parseTimestamp(raw) {
 }
 function classifyPlanPeriod(raw) {
     const text = `${raw.name || ''} ${raw.description || ''} ${raw.plan_id || raw.planId || ''} ${JSON.stringify(raw.entitlements || [])}`.toLowerCase();
-    if (text.includes('weekly') || text.includes('每周') || text.includes('周特惠') || text.includes('周套餐')) {
+    if (text.includes('weekly') || text.includes('weekend') || text.includes('每周') || text.includes('周末') || text.includes('周特惠') || text.includes('周套餐')) {
         return 'weekly';
     }
     if (text.includes('daily') ||
@@ -84,9 +84,36 @@ function isOwnedPlanActiveOrPending(plan, nowMs) {
         return false;
     return true;
 }
+const MARKETING_CLAIM_ACTION_RE = /^(?:claim|free_plan_claim|zcode_claim)(?:[_-]?(?:plan|zcode[_-]?plan|gift|pack|package|reward|benefit|activity|campaign))?$/i;
+function extractPlanIdFromDeepLink(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    if (!s || (!s.includes('plan_id=') && !s.includes('planId=')))
+        return '';
+    if (!/zcode:\/\//i.test(s) && !/claim/i.test(s))
+        return '';
+    const m = /[?&](?:plan_id|planId)=([A-Za-z0-9._-]{3,96})/.exec(s);
+    return m?.[1] ? m[1].trim() : '';
+}
 function extractMarketingClaimPlans(root) {
     const found = [];
     const seen = new Set();
+    const addFound = (pid, title, desc, rawObj) => {
+        const cleanId = String(pid || '').trim();
+        if (!cleanId || seen.has(cleanId))
+            return;
+        seen.add(cleanId);
+        const parsed = parseZCodePlan({
+            plan_id: cleanId,
+            name: title || cleanId,
+            description: desc || '营销弹窗可领取套餐',
+            priority: Number(rawObj?.priority ?? 100),
+            starts_at: rawObj?.starts_at ?? rawObj?.startsAt,
+            ends_at: rawObj?.ends_at ?? rawObj?.endsAt,
+            entitlements: Array.isArray(rawObj?.entitlements) ? rawObj.entitlements : undefined,
+        }, 'marketing_touch');
+        if (parsed)
+            found.push(parsed);
+    };
     const walk = (node, titleHint = '') => {
         if (!node || typeof node !== 'object')
             return;
@@ -97,20 +124,31 @@ function extractMarketingClaimPlans(root) {
         }
         const obj = node;
         const nextTitle = String(obj.title || obj.headline || obj.name || titleHint || '').trim();
-        const actionType = String(obj.type || obj.action_type || '').trim().toLowerCase();
-        if (actionType === 'claim_plan' || actionType === 'claim_zcode_plan') {
-            const pid = String(obj.planId ?? obj.plan_id ?? obj.args?.plan_id ?? obj.args?.planId ?? '').trim();
-            if (pid && !seen.has(pid)) {
-                seen.add(pid);
-                const parsed = parseZCodePlan({
-                    plan_id: pid,
-                    name: nextTitle || pid,
-                    description: String(obj.subtitle || obj.description || '营销弹窗可领取套餐'),
-                    priority: 100,
-                }, 'marketing_touch');
-                if (parsed)
-                    found.push(parsed);
-            }
+        const desc = String(obj.subtitle || obj.description || obj.desc || '').trim();
+        const actionType = String(obj.type || obj.action_type || obj.actionType || obj.action || '').trim().toLowerCase();
+        const isClaimAction = actionType === 'claim_plan' ||
+            actionType === 'claim_zcode_plan' ||
+            MARKETING_CLAIM_ACTION_RE.test(actionType) ||
+            (actionType.includes('claim') && /(plan|gift|pack|reward|benefit)/i.test(actionType));
+        if (isClaimAction) {
+            const pid = String(obj.planId ??
+                obj.plan_id ??
+                obj.args?.plan_id ??
+                obj.args?.planId ??
+                obj.params?.plan_id ??
+                obj.params?.planId ??
+                obj.payload?.plan_id ??
+                obj.payload?.planId ??
+                obj.data?.plan_id ??
+                obj.data?.planId ??
+                '').trim();
+            if (pid)
+                addFound(pid, nextTitle, desc, obj);
+        }
+        for (const linkField of ['url', 'link', 'deep_link', 'deepLink', 'href']) {
+            const linkPid = extractPlanIdFromDeepLink(obj[linkField]);
+            if (linkPid)
+                addFound(linkPid, nextTitle, desc, obj);
         }
         for (const val of Object.values(obj)) {
             if (val && typeof val === 'object')
@@ -375,20 +413,22 @@ export class ZCodeActivityRunner {
             data: d,
         };
     }
-    /** Best-effort probe of GET https://zcode.z.ai/api/v1/marketing/touch?seq=1 for active campaign plan claims */
+    /** Best-effort probe of GET https://zcode.z.ai/api/v1/marketing/touch for active campaign plan claims */
     async fetchMarketingClaimPlans(account, appVersionOverride) {
         try {
             const appVer = await this.resolveAppVersion(account, appVersionOverride);
+            const url = `${this.bases.oauthBase}/marketing/touch?seq=1&app_version=${encodeURIComponent(appVer)}&platform=${encodeURIComponent(ZCODE_CLIENT_PLATFORM)}`;
             const res = await this.transport.requestJson(account, {
                 method: 'GET',
-                url: `${this.bases.oauthBase}/marketing/touch?seq=1`,
+                url,
                 headers: buildZCodeBillingHeaders(account, undefined, appVer),
                 timeoutMs: 10_000,
             });
             if (res.status >= 200 && res.status < 300 && (res.data?.code === undefined || Number(res.data.code) === 0)) {
-                const deliveries = res.data?.data?.deliveries;
-                if (Array.isArray(deliveries) && deliveries.length > 0) {
-                    return extractMarketingClaimPlans(deliveries);
+                const root = res.data?.data;
+                if (root && typeof root === 'object') {
+                    const roots = [root.deliveries, root.campaigns, root.items, root.popups, root.cards].filter((x) => Array.isArray(x) && x.length > 0);
+                    return extractMarketingClaimPlans(roots.length > 0 ? roots : root);
                 }
             }
         }
@@ -452,8 +492,19 @@ export class ZCodeActivityRunner {
         const err1 = checkPreviewErr(res);
         if (err1?.error)
             return { plans: [], ownedPlans, appVersion: appVer, error: err1.error };
+        const extractPreviewPlanArray = (payload) => {
+            const d = payload?.data;
+            if (!d || typeof d !== 'object')
+                return [];
+            const out = [];
+            for (const key of ['plans', 'available_plans', 'claimable_plans', 'gift_plans', 'campaigns']) {
+                if (Array.isArray(d[key]))
+                    out.push(...d[key]);
+            }
+            return out;
+        };
         let previewNotDeployed = Boolean(err1?.notDeployed);
-        let rawPreviewPlans = Array.isArray(res.data?.data?.plans) ? res.data.data.plans : [];
+        let rawPreviewPlans = extractPreviewPlanArray(res.data);
         if (Array.isArray(res.data?.data?.owned_plans) && res.data.data.owned_plans.length > 0 && ownedPlans.length === 0) {
             ownedPlans = res.data.data.owned_plans;
         }
@@ -478,7 +529,7 @@ export class ZCodeActivityRunner {
                 return { plans: [], ownedPlans, appVersion: appVer, error: err2.error };
             if (err2?.notDeployed)
                 previewNotDeployed = true;
-            rawPreviewPlans = Array.isArray(res.data?.data?.plans) ? res.data.data.plans : [];
+            rawPreviewPlans = extractPreviewPlanArray(res.data);
         }
         const merged = [];
         const seenIds = new Set();
@@ -510,9 +561,12 @@ export class ZCodeActivityRunner {
         if (!hasInlineCaptcha) {
             await this.reportActivation(account, appVer);
         }
-        let targetPlan = null;
-        let targetPlanId = (params?.planId || '').trim();
-        if (!targetPlanId) {
+        const explicitPlanId = (params?.planId || '').trim();
+        let candidates = [];
+        if (explicitPlanId) {
+            candidates = [{ planId: explicitPlanId, name: explicitPlanId, description: '', priority: 100, startsAt: null, endsAt: null, period: params?.periodFilter || 'other', totalUnits: 0, source: 'manual' }];
+        }
+        else {
             const preview = await this.previewPlans(account, { skipAutoActivate: true, appVersion: appVer });
             if (preview.error)
                 return { success: false, message: preview.error };
@@ -522,12 +576,23 @@ export class ZCodeActivityRunner {
                     message: `上游当前未开放活动领取窗口（ZCode/${appVer}，HTTP 404）；如有专属活动码可在参数中手动指定 planId`,
                 };
             }
-            const pool = params?.periodFilter === 'weekly'
-                ? preview.plans.filter((p) => p.period === 'weekly')
-                : params?.periodFilter === 'daily'
-                    ? preview.plans.filter((p) => p.period === 'daily' || p.period === 'other')
-                    : preview.plans;
-            if (pool.length === 0) {
+            const sortedAll = [...preview.plans].sort((a, b) => b.priority - a.priority);
+            if (params?.periodFilter === 'weekly') {
+                // Prioritize weekly-tagged plans, then include marketing_touch campaign drops (e.g. Friday Weekend Build)
+                const primary = sortedAll.filter((p) => p.period === 'weekly');
+                const marketingFallback = sortedAll.filter((p) => p.period !== 'weekly' && p.source === 'marketing_touch');
+                candidates = [...primary, ...marketingFallback];
+            }
+            else if (params?.periodFilter === 'daily') {
+                // Prioritize daily/other plans, then include unclaimed weekly drops so open weekend packs are never missed
+                const primary = sortedAll.filter((p) => p.period === 'daily' || p.period === 'other' || !p.period);
+                const weeklyFallback = sortedAll.filter((p) => p.period === 'weekly');
+                candidates = [...primary, ...weeklyFallback];
+            }
+            else {
+                candidates = sortedAll;
+            }
+            if (candidates.length === 0) {
                 const activeOwned = preview.ownedPlans.filter((p) => isOwnedPlanActiveOrPending(p, Date.now()));
                 if (activeOwned.length > 0 && params?.periodFilter !== 'weekly') {
                     const names = activeOwned
@@ -547,66 +612,151 @@ export class ZCodeActivityRunner {
                     data: { plans: preview.plans, ownedPlans: preview.ownedPlans, appVersion: appVer },
                 };
             }
-            pool.sort((a, b) => b.priority - a.priority);
-            targetPlan = pool[0];
-            targetPlanId = targetPlan.planId;
         }
-        const extraHeaders = {};
-        let captchaParam = (params?.captchaVerifyParam || '').trim();
-        let captchaRegion = (params?.captchaRegion || '').trim();
-        if (!captchaParam) {
-            const pooled = zcodeCaptchaPool.take(this.region);
-            if (pooled) {
-                captchaParam = pooled.param;
-                captchaRegion = pooled.region;
+
+        const attemptQueue = candidates.slice(0, 6);
+        let inlineCaptchaParam = (params?.captchaVerifyParam || '').trim();
+        let inlineCaptchaRegion = (params?.captchaRegion || '').trim();
+        const claimed = [];
+        const alreadyClaimed = [];
+        const skippedFailures = [];
+        let captchaHit = null;
+        let fatalFailure = null;
+
+        for (let idx = 0; idx < attemptQueue.length; idx++) {
+            const targetPlan = attemptQueue[idx];
+            const targetPlanId = targetPlan.planId;
+            if (idx > 0 && !this.isTestEnv) {
+                await sleep(250);
             }
-        }
-        if (captchaParam) {
-            const resolvedRegion = captchaRegion ||
-                zcodeCaptchaPool.getConfig(this.region)?.region ||
-                (this.region === 'intl' ? 'ga' : 'cn');
-            extraHeaders['X-Aliyun-Captcha-Verify-Param'] = captchaParam;
-            if (resolvedRegion) {
-                extraHeaders['X-Aliyun-Captcha-Verify-Region'] = resolvedRegion;
+            const extraHeaders = {};
+            let captchaParam = '';
+            let captchaRegion = '';
+            if (inlineCaptchaParam) {
+                captchaParam = inlineCaptchaParam;
+                captchaRegion = inlineCaptchaRegion;
+                inlineCaptchaParam = ''; // Single-use token: consume once
             }
+            else {
+                const pooled = zcodeCaptchaPool.take(this.region);
+                if (pooled) {
+                    captchaParam = pooled.param;
+                    captchaRegion = pooled.region;
+                }
+            }
+            if (captchaParam) {
+                const resolvedRegion = captchaRegion ||
+                    zcodeCaptchaPool.getConfig(this.region)?.region ||
+                    (this.region === 'intl' ? 'ga' : 'cn');
+                extraHeaders['X-Aliyun-Captcha-Verify-Param'] = captchaParam;
+                if (resolvedRegion) {
+                    extraHeaders['X-Aliyun-Captcha-Verify-Region'] = resolvedRegion;
+                }
+            }
+            const res = await this.requestJsonWith429Retry(account, {
+                method: 'POST',
+                url: `${this.bases.billingBase}/billing/claim`,
+                headers: buildZCodeBillingHeaders(account, extraHeaders, appVer),
+                body: { plan_id: targetPlanId },
+                timeoutMs: 15_000,
+            }, !captchaParam);
+            const rawCode = res.data?.code;
+            const code = typeof rawCode === 'number'
+                ? rawCode
+                : typeof rawCode === 'string' && /^\d+$/.test(rawCode)
+                    ? Number(rawCode)
+                    : res.status >= 200 && res.status < 300
+                        ? 0
+                        : res.status;
+            const planResp = res.data?.data?.plan;
+            // Match official ZCode 3.18.2+ claimManualPlan: success requires code === 0 AND data.plan present
+            if (res.status >= 200 && res.status < 300 && code === 0 && planResp) {
+                claimed.push({ plan: targetPlan, planResp, raw: res.data ?? undefined });
+                zcodeCaptchaPool.resolvePendingClaim(account.channelId, targetPlanId, account.id);
+                continue;
+            }
+            if (code === 1003) {
+                alreadyClaimed.push(targetPlan);
+                zcodeCaptchaPool.resolvePendingClaim(account.channelId, targetPlanId, account.id);
+                continue;
+            }
+            if (code === 3007) {
+                zcodeCaptchaPool.noteChallenge(this.region, { forClaim: true });
+                zcodeCaptchaPool.recordPendingClaim({
+                    channelId: account.channelId,
+                    region: this.region,
+                    planId: targetPlanId,
+                    planName: targetPlan?.name || targetPlanId,
+                    accountId: account.id,
+                });
+                let captchaConfig = zcodeCaptchaPool.getConfig(this.region);
+                if (!captchaConfig) {
+                    try {
+                        const cfgRes = await this.getCaptchaConfig(account);
+                        if (cfgRes.data?.prefix && cfgRes.data?.sceneId) {
+                            captchaConfig = {
+                                enabled: Boolean(cfgRes.data.enabled),
+                                prefix: String(cfgRes.data.prefix),
+                                sceneId: String(cfgRes.data.sceneId),
+                                region: String(cfgRes.data.region || (this.region === 'intl' ? 'ga' : 'cn')),
+                                skipModelRequest: Boolean(cfgRes.data.skipModelRequest),
+                            };
+                        }
+                    }
+                    catch {
+                        // ignore
+                    }
+                }
+                captchaHit = {
+                    plan: targetPlan,
+                    planId: targetPlanId,
+                    captchaConfig,
+                    raw: res.data ?? null,
+                };
+                break;
+            }
+            if (res.status === 429 || code === 3002) {
+                fatalFailure = {
+                    success: false,
+                    message: `套餐领取受限 [${targetPlanId}] (HTTP ${res.status}): 请求过于频繁，请 5~10 秒后重试`,
+                    data: res.data ?? undefined,
+                };
+                break;
+            }
+            if (res.status === 401 || res.status === 403 || code === 1006) {
+                fatalFailure = {
+                    success: false,
+                    message: `套餐领取失败 [${targetPlanId}] (${code}): ${PLAN_FAIL_LABEL[code] || '登录状态已失效，请重新登录'}`,
+                    data: res.data ?? undefined,
+                };
+                break;
+            }
+            const upstreamDetail = String(res.data?.data?.message || res.data?.msg || res.data?.message || '').trim();
+            const label = PLAN_FAIL_LABEL[code] || upstreamDetail || (code === 0 ? '上游未返回有效套餐数据' : `code=${code}`);
+            const detail = upstreamDetail && upstreamDetail !== label ? `${label} (${upstreamDetail})` : label;
+            skippedFailures.push({ planId: targetPlanId, code, detail, raw: res.data ?? undefined });
+            if (explicitPlanId)
+                break;
         }
-        const res = await this.requestJsonWith429Retry(account, {
-            method: 'POST',
-            url: `${this.bases.billingBase}/billing/claim`,
-            headers: buildZCodeBillingHeaders(account, extraHeaders, appVer),
-            body: { plan_id: targetPlanId },
-            timeoutMs: 15_000,
-        }, !captchaParam);
-        const rawCode = res.data?.code;
-        const code = typeof rawCode === 'number'
-            ? rawCode
-            : typeof rawCode === 'string' && /^\d+$/.test(rawCode)
-                ? Number(rawCode)
-                : res.status >= 200 && res.status < 300
-                    ? 0
-                    : res.status;
-        const planResp = res.data?.data?.plan;
-        // Match official ZCode 3.18.2 claimManualPlan: success requires code === 0 AND data.plan present
-        if (res.status >= 200 && res.status < 300 && code === 0 && planResp) {
-            const fallbackExpiry = parseTimestamp(planResp?.ends_at) ??
-                targetPlan?.endsAt ??
+
+        if (claimed.length > 0) {
+            const firstClaimed = claimed[0];
+            const fallbackExpiry = parseTimestamp(firstClaimed.planResp?.ends_at) ??
+                firstClaimed.plan?.endsAt ??
                 (params?.periodFilter === 'weekly' ? Date.now() + 7 * 86400_000 : Date.now() + 24 * 3600_000);
-            const packages = targetPlan
-                ? [
-                    {
-                        id: targetPlan.planId,
-                        name: targetPlan.name,
-                        total: targetPlan.totalUnits || 100,
-                        remain: targetPlan.totalUnits || 100,
-                        used: 0,
-                        expiresAt: fallbackExpiry,
-                    },
-                ]
-                : [];
+            const packages = claimed.map(({ plan, planResp }) => ({
+                id: plan.planId,
+                name: plan.name || String(planResp?.name || plan.planId),
+                total: plan.totalUnits || 100,
+                remain: plan.totalUnits || 100,
+                used: 0,
+                expiresAt: parseTimestamp(planResp?.ends_at) ?? plan.endsAt ?? fallbackExpiry,
+            }));
+            const totalUnits = claimed.reduce((s, c) => s + (c.plan?.totalUnits || 0), 0);
             let mergedQuota = {
                 nearestExpiryAt: fallbackExpiry,
-                remainCredits: targetPlan?.totalUnits || undefined,
-                planName: targetPlan?.name || String(planResp.plan_id || targetPlanId),
+                remainCredits: totalUnits || undefined,
+                planName: claimed.map((c) => c.plan?.name || String(c.planResp?.plan_id || c.plan.planId)).join('、'),
                 packages: packages.length > 0 ? packages : undefined,
                 updatedAt: Date.now(),
             };
@@ -625,15 +775,39 @@ export class ZCodeActivityRunner {
             const modeTip = curMode !== 'start-plan'
                 ? '（提示：若该号无付费 Coding Plan，请将账号「默认对话通道」切为 start-plan 以使用免费额度）'
                 : '';
+            const claimedNames = claimed.map((c) => c.plan?.name || c.plan.planId).join('、');
+            const extraNote = captchaHit ? `；另有待验证套餐 [${captchaHit.plan?.name || captchaHit.planId}] 需滑块验证` : '';
             return {
                 success: true,
-                message: `成功领取套餐：${targetPlan?.name || targetPlanId}${modeTip}`,
-                rewardSummary: targetPlan?.name || targetPlanId,
+                message: `成功领取套餐：${claimedNames}${extraNote}${modeTip}`,
+                rewardSummary: claimedNames,
                 quotaUpdate: mergedQuota,
-                data: res.data ?? undefined,
+                data: claimed.length === 1 && !captchaHit
+                    ? firstClaimed.raw
+                    : {
+                        claimedPlanIds: claimed.map((c) => c.plan.planId),
+                        ...(captchaHit ? { pendingCaptchaPlanId: captchaHit.planId, captchaConfig: captchaHit.captchaConfig } : {}),
+                        raw: firstClaimed.raw,
+                    },
             };
         }
-        if (code === 1003) {
+
+        if (captchaHit) {
+            return {
+                success: false,
+                message: `领取 [${captchaHit.plan?.name || captchaHit.planId}] 需要完成阿里云滑块验证 (3007)`,
+                data: {
+                    code: 3007,
+                    captchaRequired: true,
+                    planId: captchaHit.planId,
+                    planName: captchaHit.plan?.name || captchaHit.planId,
+                    captchaConfig: captchaHit.captchaConfig,
+                    raw: captchaHit.raw,
+                },
+            };
+        }
+
+        if (alreadyClaimed.length > 0) {
             let quotaUpdate;
             try {
                 const bal = await this.fetchBalance(account, { skipCodingPlanMonitor: true });
@@ -643,59 +817,26 @@ export class ZCodeActivityRunner {
             catch {
                 // best-effort
             }
+            const names = alreadyClaimed.map((p) => p.name || p.planId).join('、');
             return {
                 success: true,
                 alreadyCompleted: true,
-                message: `套餐 [${targetPlan?.name || targetPlanId}] 已经领取过 (1003)`,
+                message: `套餐 [${names}] 已经领取过 (1003)`,
                 quotaUpdate,
             };
         }
-        if (code === 3007) {
-            zcodeCaptchaPool.noteChallenge(this.region);
-            let captchaConfig = zcodeCaptchaPool.getConfig(this.region);
-            if (!captchaConfig) {
-                try {
-                    const cfgRes = await this.getCaptchaConfig(account);
-                    if (cfgRes.data?.prefix && cfgRes.data?.sceneId) {
-                        captchaConfig = {
-                            enabled: Boolean(cfgRes.data.enabled),
-                            prefix: String(cfgRes.data.prefix),
-                            sceneId: String(cfgRes.data.sceneId),
-                            region: String(cfgRes.data.region || (this.region === 'intl' ? 'ga' : 'cn')),
-                            skipModelRequest: Boolean(cfgRes.data.skipModelRequest),
-                        };
-                    }
-                }
-                catch {
-                    // ignore
-                }
-            }
-            return {
-                success: false,
-                message: `领取 [${targetPlan?.name || targetPlanId}] 需要完成阿里云滑块验证 (3007)`,
-                data: {
-                    code: 3007,
-                    captchaRequired: true,
-                    planId: targetPlanId,
-                    captchaConfig,
-                    raw: res.data ?? null,
-                },
-            };
+
+        if (fatalFailure) {
+            return fatalFailure;
         }
-        if (res.status === 429 || code === 3002) {
-            return {
-                success: false,
-                message: `套餐领取受限 [${targetPlanId}] (HTTP ${res.status}): 请求过于频繁，请 5~10 秒后重试`,
-                data: res.data ?? undefined,
-            };
-        }
-        const upstreamDetail = String(res.data?.data?.message || res.data?.msg || res.data?.message || '').trim();
-        const label = PLAN_FAIL_LABEL[code] || upstreamDetail || (code === 0 ? '上游未返回有效套餐数据' : `code=${code}`);
-        const detail = upstreamDetail && upstreamDetail !== label ? `${label} (${upstreamDetail})` : label;
+
+        const primaryFail = skippedFailures[0];
         return {
             success: false,
-            message: `套餐领取失败 [${targetPlanId}] (${code}): ${detail}`,
-            data: res.data ?? undefined,
+            message: primaryFail
+                ? `套餐领取失败 [${primaryFail.planId}] (${primaryFail.code}): ${primaryFail.detail}`
+                : `套餐领取失败：未找到可领取套餐`,
+            data: primaryFail?.raw ?? undefined,
         };
     }
     /** Queries real https://zcode.z.ai/api/v1/zcode-plan/billing/balance + optional coding-plan monitor quota enrichment */

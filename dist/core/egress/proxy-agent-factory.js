@@ -152,13 +152,14 @@ export function buildAgentForProxyUrl(proxyUrl, targetProtocol = 'https:') {
         if (targetProtocol === 'http:') {
             return new HttpProxyAgent(trimmed, poolOpts);
         }
-        return new HttpsProxyAgent(trimmed, { ...poolOpts, maxCachedSessions: 200 });
+        return new HttpsProxyAgent(trimmed, { ...poolOpts, maxCachedSessions: 48 });
     }
     throw new Error(`不支持的代理协议: ${proto}`);
 }
 export class ProxyAgentFactory {
     accountPool = new Map();
     getAgentForAccount(account, proxy, targetProtocol = 'https:') {
+        const now = Date.now();
         if (account.proxyMode === 'bound') {
             if (!account.proxyId || !proxy) {
                 throw new EgressProxyMissingError(`账号 [${account.id}] 已设为绑定代理模式，但未找到对应代理节点 (${account.proxyId ?? 'null'})，已触发 Fail-Closed 阻断，禁止回退直连`);
@@ -166,6 +167,7 @@ export class ProxyAgentFactory {
             const cacheKey = `${proxy.id}|${proxy.url}`;
             const existing = this.accountPool.get(account.id);
             if (existing && existing.cacheKey === cacheKey) {
+                existing.lastUsedAt = now;
                 return targetProtocol === 'http:' ? existing.httpAgent : existing.httpsAgent;
             }
             if (existing) {
@@ -175,13 +177,14 @@ export class ProxyAgentFactory {
             const httpAgent = proxy.protocol === 'http' || proxy.protocol === 'https'
                 ? buildAgentForProxyUrl(proxy.url, 'http:')
                 : httpsAgent;
-            this.accountPool.set(account.id, { cacheKey, httpsAgent, httpAgent });
+            this.accountPool.set(account.id, { cacheKey, httpsAgent, httpAgent, lastUsedAt: now });
             return targetProtocol === 'http:' ? httpAgent : httpsAgent;
         }
         // Explicit direct mode: still isolate Keep-Alive pool per accountId
         const cacheKey = 'direct';
         const existing = this.accountPool.get(account.id);
         if (existing && existing.cacheKey === cacheKey) {
+            existing.lastUsedAt = now;
             return targetProtocol === 'http:' ? existing.httpAgent : existing.httpsAgent;
         }
         if (existing) {
@@ -193,7 +196,7 @@ export class ProxyAgentFactory {
             maxSockets: 32,
             maxFreeSockets: 10,
             scheduling: 'lifo',
-            maxCachedSessions: 200,
+            maxCachedSessions: 48,
             lookup: createSafeDnsLookup(),
         });
         const httpAgent = new http.Agent({
@@ -204,8 +207,46 @@ export class ProxyAgentFactory {
             scheduling: 'lifo',
             lookup: createSafeDnsLookup(),
         });
-        this.accountPool.set(account.id, { cacheKey, httpsAgent, httpAgent });
+        this.accountPool.set(account.id, { cacheKey, httpsAgent, httpAgent, lastUsedAt: now });
         return targetProtocol === 'http:' ? httpAgent : httpsAgent;
+    }
+    hasActiveSockets(agent) {
+        if (!agent || typeof agent !== 'object')
+            return false;
+        const sockets = agent.sockets;
+        if (sockets && typeof sockets === 'object') {
+            for (const list of Object.values(sockets)) {
+                if (Array.isArray(list) && list.length > 0)
+                    return true;
+            }
+        }
+        return false;
+    }
+    pruneIdle(maxIdleMs = 30 * 60_000, now = Date.now()) {
+        const threshold = Math.max(1_000, Number(maxIdleMs || 30 * 60_000));
+        let evicted = 0;
+        for (const [k, entry] of Array.from(this.accountPool.entries())) {
+            const idleMs = now - Number(entry.lastUsedAt || 0);
+            if (idleMs < threshold)
+                continue;
+            if (this.hasActiveSockets(entry.httpsAgent) || (entry.httpAgent !== entry.httpsAgent && this.hasActiveSockets(entry.httpAgent))) {
+                entry.lastUsedAt = now;
+                continue;
+            }
+            this.destroyEntry(entry);
+            this.accountPool.delete(k);
+            evicted++;
+        }
+        return { evicted, remaining: this.accountPool.size };
+    }
+    getPoolStats() {
+        let activeSocketEntries = 0;
+        for (const entry of this.accountPool.values()) {
+            if (this.hasActiveSockets(entry.httpsAgent) || (entry.httpAgent !== entry.httpsAgent && this.hasActiveSockets(entry.httpAgent))) {
+                activeSocketEntries++;
+            }
+        }
+        return { totalEntries: this.accountPool.size, activeSocketEntries };
     }
     evictAccount(accountId) {
         const prefix = `${accountId}::key:`;

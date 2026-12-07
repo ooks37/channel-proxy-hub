@@ -9,9 +9,17 @@ export const WB_DESKTOP_EVENT_UA = 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.189.
 export const WB_GROWTH_CLI_UA = 'CLI/2.189.0 CodeBuddy/2.189.0';
 export const WB_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.8127.107 Safari/537.36';
 export const WB_MP_UA = 'Mozilla/5.0 (Linux; Android 14; MicroMessenger/8.0.49 WeChat/0.8.0 MiniProgramEnv/android; wkbrowser xweb)';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export const WB_CN_IDE_VERSION = '5.12.3';
 export const WB_INTL_IDE_VERSION = '5.12.3';
 export const WB_IDE_VERSION = WB_CN_IDE_VERSION;
+export function getWorkBuddyIdeVersion(edition = 'cn') {
+    return getDynamicClientVersion(edition === 'intl' ? 'workbuddyIntl' : 'workbuddyCn', edition === 'intl' ? WB_INTL_IDE_VERSION : WB_CN_IDE_VERSION);
+}
+export function getWorkBuddyChatUa(edition = 'cn') {
+    const v = getWorkBuddyIdeVersion(edition);
+    return edition === 'intl' ? `workbuddy-ai/${v} workbuddy-ai/${v} CLI/2.189.0` : `WorkBuddy/${v} WorkBuddy/${v} CLI/2.189.0`;
+}
 export const WB_CN_CHAT_ORIGIN = 'https://copilot.tencent.com';
 export const WB_CN_BILLING_ORIGIN = 'https://www.codebuddy.cn';
 export const WB_CN_WEB_ORIGIN = 'https://www.workbuddy.cn';
@@ -96,11 +104,11 @@ export function buildWorkBuddyChatHeaders(account, edition, opts = {}) {
     const headers = {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
-        'User-Agent': edition === 'intl' ? WB_INTL_CHAT_UA : WB_CN_CHAT_UA,
+        'User-Agent': getWorkBuddyChatUa(edition),
         Authorization: `Bearer ${token}`,
         'X-IDE-Type': 'WorkBuddy',
         'X-IDE-Name': 'WorkBuddy',
-        'X-IDE-Version': edition === 'intl' ? WB_INTL_IDE_VERSION : WB_CN_IDE_VERSION,
+        'X-IDE-Version': getWorkBuddyIdeVersion(edition),
         'X-Product': 'SaaS',
         'X-Agent-Intent': 'craft',
         'X-Agent-Purpose': 'conversation',
@@ -143,7 +151,7 @@ export function buildWorkBuddyBillingHeaders(account, edition, includeWhitelist 
     const headers = {
         Accept: 'application/json',
         'Content-Type': 'application/json',
-        'User-Agent': edition === 'intl' ? WB_INTL_CONFIG_UA : WB_CN_CHAT_UA,
+        'User-Agent': getWorkBuddyChatUa(edition),
         Authorization: `Bearer ${token}`,
     };
     if (uid) {
@@ -157,10 +165,10 @@ export function buildWorkBuddyBillingHeaders(account, edition, includeWhitelist 
         headers['X-Tenant-Id'] = enterpriseId;
     }
     if (includeWhitelist) {
-        headers['User-Agent'] = edition === 'intl' ? WB_INTL_CONFIG_UA : WB_CN_CHAT_UA;
+        headers['User-Agent'] = getWorkBuddyChatUa(edition);
         headers['X-IDE-Type'] = 'WorkBuddy';
         headers['X-IDE-Name'] = 'WorkBuddy';
-        headers['X-IDE-Version'] = edition === 'intl' ? WB_INTL_IDE_VERSION : WB_CN_IDE_VERSION;
+        headers['X-IDE-Version'] = getWorkBuddyIdeVersion(edition);
         headers['X-Product'] = edition === 'intl' ? 'WorkBuddy AI' : 'WorkBuddy';
     }
     return headers;

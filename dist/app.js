@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import dns from 'node:dns';
 import net from 'node:net';
 try {
@@ -150,6 +151,8 @@ export async function buildApp(options = {}) {
     const refreshMutex = new SingleFlightRefreshMutex();
     const notifier = new WebhookNotifier({ getSettings: () => globalSettingsRepo.get() });
     const scheduler = new ChannelScheduler(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier);
+    scheduler.setAgentFactory?.(transport.agentFactory);
+    scheduler.setDbPath?.(dbPath);
     const loginManager = new RemoteLoginManager(transport, accountRepo, proxyRepo);
     loginManager.onAccountRefreshed = (_cid, accountId) => {
         cooldownRepo.clearAuthCooldowns(accountId);
@@ -280,6 +283,60 @@ export async function buildApp(options = {}) {
         else if (!pathname.startsWith('/v1/') && !/^\/[^/]+\/v1(?:\/|$)/.test(pathname)) {
             reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-eval' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.geetest.com https://*.geevisit.com; style-src 'self' 'unsafe-inline' https://*.alicdn.com https://*.geetest.com https://*.geevisit.com; img-src 'self' data: blob: https:; font-src 'self' data: https://*.alicdn.com https://*.geetest.com https://*.geevisit.com; media-src 'self' blob: https://*.geetest.com https://*.geevisit.com; connect-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.mmstat.com https://*.geetest.com https://*.geevisit.com; frame-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.geetest.com https://*.geevisit.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
         }
+        // Safe non-SSE HTTP compression (br / gzip) for static assets & JSON responses >= 1024 bytes
+        if (req.method !== 'HEAD' &&
+            !req.headers.range &&
+            reply.statusCode >= 200 &&
+            reply.statusCode < 300 &&
+            reply.statusCode !== 204 &&
+            reply.statusCode !== 206 &&
+            !reply.getHeader('content-encoding') &&
+            payload != null) {
+            const ct = String(reply.getHeader('content-type') || '').toLowerCase();
+            const isCompressible = ct &&
+                !ct.includes('text/event-stream') &&
+                /^(?:text\/(?:html|css|plain|javascript|xml)|application\/(?:javascript|x-javascript|json|xml|rss\+xml)|image\/svg\+xml)\b/.test(ct);
+            if (isCompressible) {
+                const ae = String(req.headers['accept-encoding'] || '').toLowerCase();
+                const enc = ae.includes('br') ? 'br' : ae.includes('gzip') ? 'gzip' : '';
+                if (enc) {
+                    const markCompressedHeaders = () => {
+                        reply.header('Content-Encoding', enc);
+                        const prevVary = String(reply.getHeader('vary') || '');
+                        if (!/\baccept-encoding\b/i.test(prevVary)) {
+                            reply.header('Vary', prevVary ? `${prevVary}, Accept-Encoding` : 'Accept-Encoding');
+                        }
+                        const etag = reply.getHeader('etag');
+                        if (typeof etag === 'string' && etag.startsWith('"')) {
+                            reply.header('ETag', `W/${etag}`);
+                        }
+                    };
+                    if (typeof payload === 'string' || Buffer.isBuffer(payload)) {
+                        const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
+                        if (buf.length >= 1024) {
+                            const compressed = enc === 'br'
+                                ? zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } })
+                                : zlib.gzipSync(buf, { level: 5 });
+                            markCompressedHeaders();
+                            reply.header('Content-Length', String(compressed.length));
+                            return compressed;
+                        }
+                    }
+                    else if (typeof payload === 'object' && typeof payload.pipe === 'function') {
+                        const rawLen = Number(reply.getHeader('content-length') || 0);
+                        if (rawLen === 0 || rawLen >= 1024) {
+                            const compressor = enc === 'br'
+                                ? zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } })
+                                : zlib.createGzip({ level: 5 });
+                            reply.removeHeader('content-length');
+                            markCompressedHeaders();
+                            payload.on('error', (err) => compressor.destroy(err));
+                            return payload.pipe(compressor);
+                        }
+                    }
+                }
+            }
+        }
         return payload;
     });
     registerAdminAuthRoutes(app);
@@ -408,8 +465,15 @@ export async function buildApp(options = {}) {
             wildcard: false,
             cacheControl: false,
             setHeaders: (res, filePath) => {
-                if (filePath.includes('/assets/')) {
-                    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+                if (filePath.includes('/assets/') || filePath.includes('\\assets\\')) {
+                    const baseName = path.basename(filePath);
+                    if (/^index-[A-Za-z0-9_-]{6,}\.(?:js|css|woff2?|svg|png|webp)$/i.test(baseName) ||
+                        /-[A-Za-z0-9_-]{8}\.(?:js|css|woff2?|svg|png|webp)$/i.test(baseName)) {
+                        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                    }
+                    else {
+                        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+                    }
                 }
                 else if (filePath.endsWith('index.html')) {
                     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');

@@ -5,7 +5,14 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 export const RACCOON_ORIGIN = (process.env.RACCOON_MAIN_SITE_URL || 'https://xiaohuanxiong.com').replace(/\/+$/, '');
 export const RACCOON_AUTH_BASE = (process.env.RACCOON_AUTH_API_BASE || `${RACCOON_ORIGIN}/api/web/auth/v1`).replace(/\/+$/, '');
 export const RACCOON_CHAT_ENDPOINT = (process.env.RACCOON_LLM_BASE_URL || `${RACCOON_ORIGIN}/api/web/llm/v2`).replace(/\/+$/, '');
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export const RACCOON_CLIENT_VERSION = '1.2.9';
+export function getRaccoonClientVersion() {
+    return getDynamicClientVersion('raccoon', RACCOON_CLIENT_VERSION);
+}
+export function getRaccoonDesktopUa() {
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) RaccoonWork/${getRaccoonClientVersion()} Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36`;
+}
 export const RACCOON_CLIENT_NAME = 'raccoon-work';
 export const RACCOON_DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) RaccoonWork/1.2.9 Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36';
 export const RACCOON_PLATFORM = 'desktop-windows';
@@ -80,10 +87,10 @@ export function buildRaccoonHeaders(account) {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
         Authorization: `Bearer ${token}`,
-        'User-Agent': RACCOON_DESKTOP_UA,
+        'User-Agent': getRaccoonDesktopUa(),
         'X-Client-Name': RACCOON_CLIENT_NAME,
         'X-Client-Platform': RACCOON_PLATFORM,
-        'X-Client-Version': RACCOON_CLIENT_VERSION,
+        'X-Client-Version': getRaccoonClientVersion(),
         'X-Client-Device-ID': fp.deviceId,
         'X-Raccoon-Language': 'zh',
     };
@@ -215,7 +222,7 @@ export function createRaccoonChannel(transport) {
                 method: 'POST',
                 headers,
                 body,
-                disguiseReport: `RaccoonWork/${RACCOON_CLIENT_VERSION} Electron/45.6.1`,
+                disguiseReport: `RaccoonWork/${getRaccoonClientVersion()} Electron/45.6.1`,
             };
         },
         classifyUpstreamError(status, body) {
@@ -249,17 +256,17 @@ export function createRaccoonChannel(transport) {
             const bearerHeaders = {
                 Authorization: `Bearer ${token}`,
                 Accept: 'application/json',
-                'User-Agent': RACCOON_DESKTOP_UA,
+                'User-Agent': getRaccoonDesktopUa(),
                 'X-Client-Name': RACCOON_CLIENT_NAME,
                 'X-Client-Platform': RACCOON_PLATFORM,
-                'X-Client-Version': RACCOON_CLIENT_VERSION,
+                'X-Client-Version': getRaccoonClientVersion(),
                 'X-Client-Device-ID': fp.deviceId,
                 'X-Raccoon-Language': 'zh',
             };
             const officeHeaders = {
                 ...bearerHeaders,
                 'X-Client-Platform': RACCOON_PLATFORM,
-                'X-Client-Version': RACCOON_CLIENT_VERSION,
+                'X-Client-Version': getRaccoonClientVersion(),
                 'X-Client-Device-ID': fp.deviceId,
                 'X-Raccoon-Language': 'zh',
             };
@@ -492,10 +499,10 @@ export function createRaccoonChannel(transport) {
             const officeHeaders = {
                 Authorization: `Bearer ${token}`,
                 Accept: 'application/json',
-                'User-Agent': RACCOON_DESKTOP_UA,
+                'User-Agent': getRaccoonDesktopUa(),
                 'X-Client-Name': RACCOON_CLIENT_NAME,
                 'X-Client-Platform': RACCOON_PLATFORM,
-                'X-Client-Version': RACCOON_CLIENT_VERSION,
+                'X-Client-Version': getRaccoonClientVersion(),
                 'X-Client-Device-ID': fp.deviceId,
                 'X-Raccoon-Language': 'zh',
             };
@@ -568,10 +575,10 @@ export function createRaccoonChannel(transport) {
                 headers: {
                     'Content-Type': 'application/json',
                     Accept: 'application/json',
-                    'User-Agent': RACCOON_DESKTOP_UA,
+                    'User-Agent': getRaccoonDesktopUa(),
                     'X-Client-Name': RACCOON_CLIENT_NAME,
                     'X-Client-Platform': RACCOON_PLATFORM,
-                    'X-Client-Version': RACCOON_CLIENT_VERSION,
+                    'X-Client-Version': getRaccoonClientVersion(),
                     'X-Client-Device-ID': fp.deviceId,
                     'X-Raccoon-Language': 'zh',
                 },
@@ -604,10 +611,10 @@ export function createRaccoonChannel(transport) {
             const fp = ensureAccountFingerprint(account);
             const headers = {
                 Accept: 'application/json',
-                'User-Agent': RACCOON_DESKTOP_UA,
+                'User-Agent': getRaccoonDesktopUa(),
                 'X-Client-Name': RACCOON_CLIENT_NAME,
                 'X-Client-Platform': RACCOON_PLATFORM,
-                'X-Client-Version': RACCOON_CLIENT_VERSION,
+                'X-Client-Version': getRaccoonClientVersion(),
                 'X-Client-Device-ID': fp.deviceId,
                 'X-Raccoon-Language': 'zh',
             };
