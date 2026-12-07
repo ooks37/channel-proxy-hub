@@ -328,6 +328,9 @@ export function create_ActivitiesTabProV2() {
           return { state: 'done', short: fmtBjClock(last.createdAt).replace('今日 ', ''), label: '今日已完成', cls: 'green', detail: last.rewardSummary || last.message, ts: last.createdAt };
         }
         if (last && last.isToday && !last.success) {
+          if (/暂无可领取|未开放新的|暂不支持|暂不满足|FREE_REWARD_REJECTED|Free 套餐|未开启签到|活动未开始|活动已结束|ineligible/i.test(String(last.message || ''))) {
+            return { state: 'ineligible', short: '暂不可领', label: '暂不可领', cls: '', detail: last.message, ts: last.createdAt };
+          }
           return { state: 'failed', short: '失败', label: '今日失败', cls: 'red', detail: last.message, ts: last.createdAt };
         }
         return { state: 'pending', short: '待签', label: '今日待执行', cls: 'amber', detail: last ? `上次 ${fmtBjClock(last.createdAt)}` : '尚未执行', ts: last?.createdAt || null };

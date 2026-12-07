@@ -979,23 +979,32 @@ export function createAutoClawChannel(transport, region) {
                         // best effort
                     }
                 }
-                const signinOk = claimed || alreadyCompleted || taskListCompleted;
+                const didEarnBonus = bonusPoints > 0;
+                const signinOk = claimed || alreadyCompleted || taskListCompleted || didEarnBonus;
                 const baseMsg = claimed
                     ? rewardPoints > 0
                         ? `签到成功，获得 ${rewardPoints} 积分`
                         : '签到成功'
                     : alreadyCompleted || taskListCompleted
                         ? '今日已签到'
-                        : '签到未返回积分（可能暂未开放或需客户端活跃）';
-                const bonusSuffix = bonusPoints > 0 ? `（灵感中心 +${bonusPoints} 积分）` : '';
+                        : didEarnBonus
+                            ? '每日灵感中心已领取'
+                            : '签到未返回积分（可能暂未开放或需客户端活跃）';
+                const bonusSuffix = didEarnBonus ? `（灵感中心 +${bonusPoints} 积分）` : '';
                 const promoSuffix = (promo.granted && promo.points > 0 ? `（活动福利 +${promo.points} 已到账）` : '') + bonusSuffix;
                 const items = [
                     {
                         name: '每日签到',
-                        passed: signinOk,
-                        status: claimed ? (rewardPoints > 0 ? `+${rewardPoints} 积分` : '本次签到') : signinOk ? '今日已签' : '未完成',
+                        passed: claimed || alreadyCompleted || taskListCompleted,
+                        status: claimed ? (rewardPoints > 0 ? `+${rewardPoints} 积分` : '本次签到') : (alreadyCompleted || taskListCompleted) ? '今日已签' : '未完成',
                         detail: baseMsg,
                     },
+                    ...(didEarnBonus ? [{
+                        name: '灵感中心每日奖励',
+                        passed: true,
+                        status: `+${bonusPoints} 积分`,
+                        detail: 'daily_inspiration_center 已领取',
+                    }] : []),
                     {
                         name: '登录活动福利',
                         passed: promo.granted,
@@ -1005,13 +1014,13 @@ export function createAutoClawChannel(transport, region) {
                             : promo.error || '当前无新入账活动奖励',
                     },
                 ];
-                const totalReward = rewardPoints + (promo.granted ? promo.points : 0);
+                const totalReward = rewardPoints + bonusPoints + (promo.granted ? promo.points : 0);
                 return {
                     success: signinOk,
-                    alreadyCompleted: !claimed && (alreadyCompleted || taskListCompleted),
+                    alreadyCompleted: !claimed && !didEarnBonus && (alreadyCompleted || taskListCompleted),
                     message: `${baseMsg}${promoSuffix}`,
                     rewardSummary: totalReward > 0 ? `+${totalReward} 积分` : signinOk ? '今日已签' : undefined,
-                    data: { rewardPoints, alreadyCompleted, promotionReward: promo, items },
+                    data: { rewardPoints, bonusPoints, alreadyCompleted, promotionReward: promo, items },
                 };
             }
             if (activityId === 'promotion_probe') {

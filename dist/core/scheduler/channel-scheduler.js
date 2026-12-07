@@ -33,20 +33,26 @@ function getAccountTokenFingerprint(acc) {
 function isActivityAuthFailure(msg) {
     return /\b401\b|\b403\b|APIG\.030[13]|APIG\.0602|STS5\.180[46]|invalid_grant|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|凭据.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
 }
-function isTransientCheckinFailure(msg) {
-    const s = String(msg || '');
-    if (/\b9074\b/.test(s))
-        return false;
-    return /\b50[0234]\b|HTTP 5\d\d|请稍后重试|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed/i.test(s);
+const NON_FATAL_ACTIVITY_RE = /暂无可领取|未开放新的|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|\b9074\b|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|未开启签到|ineligible/i;
+export function isNonFatalActivityMessage(msg) {
+    return NON_FATAL_ACTIVITY_RE.test(String(msg || ''));
 }
-function isRetryableScheduledFailure(msg) {
+export function isTransientCheckinFailure(msg) {
+    const s = String(msg || '');
+    if (!s || /\b9074\b|\b3007\b|验证码|captcha|FREE_REWARD_REJECTED|暂无可领取|未开放新的|暂不支持|暂不满足|已达上限|未在开放期|活动已结束|Free 套餐|今日已签|已签过|已全部领取|无可领|防封/i.test(s))
+        return false;
+    if (isActivityAuthFailure(s))
+        return false;
+    return /\b50[0234]\b|HTTP 5\d\d|请稍后重试|timeout|timed\s*out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|fetch failed|出站失败/i.test(s);
+}
+export function isRetryableScheduledFailure(msg) {
     const s = String(msg || '');
     if (!s)
         return false;
-    if (/\b9074\b|\b3007\b|验证码|captcha|每人限领|已领取|已达上限|未在开放期|活动已结束|企业账号不支持|缺少.*token|缺少.*jwt|缺少.*uid|不支持动作|防封/i.test(s)) {
+    if (/\b9074\b|\b3007\b|验证码|captcha|每人限领|已领取|已达上限|未在开放期|活动已结束|企业账号不支持|缺少.*token|缺少.*jwt|缺少.*uid|不支持动作|防封|FREE_REWARD_REJECTED|暂无可领取|未开放新的|暂不支持|暂不满足|Free 套餐|今日已签|已签过|已全部领取|无可领/i.test(s)) {
         return false;
     }
-    return /\b5\d\d\b|\b429\b|HTTP 5\d\d|请稍后重试|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up|fetch failed|network|aborted|繁忙|稍后/i.test(s);
+    return /\b5\d\d\b|\b429\b|HTTP 5\d\d|请稍后重试|timeout|timed\s*out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|fetch failed|出站失败|network|aborted|繁忙|稍后/i.test(s);
 }
 function getDailySuiteActivities(pod) {
     const cid = pod?.meta?.id || '';
@@ -760,6 +766,7 @@ export class ChannelScheduler {
                     }
                     return false;
                 };
+                const canImmediateRetry = actSpec?.category !== 'query' && actSpec?.category !== 'maintenance';
                 try {
                     let res;
                     try {
@@ -770,7 +777,7 @@ export class ChannelScheduler {
                         if (isActivityAuthFailure(firstMsg) && (await tryRefreshAcc())) {
                             res = await pod.executeActivity(activityId, acc, params);
                         }
-                        else if (activityId.includes('checkin') && isTransientCheckinFailure(firstMsg)) {
+                        else if (canImmediateRetry && isTransientCheckinFailure(firstMsg)) {
                             await sleep(isTestEnv() ? 30 : 1500 + crypto.randomInt(0, 1000));
                             res = await pod.executeActivity(activityId, acc, params);
                         }
@@ -781,7 +788,7 @@ export class ChannelScheduler {
                     if (!res.success && isActivityAuthFailure(res.message) && (await tryRefreshAcc())) {
                         res = await pod.executeActivity(activityId, acc, params);
                     }
-                    else if (!res.success && activityId.includes('checkin') && isTransientCheckinFailure(res.message)) {
+                    else if (!res.success && canImmediateRetry && isTransientCheckinFailure(res.message)) {
                         await sleep(isTestEnv() ? 30 : 1500 + crypto.randomInt(0, 1000));
                         res = await pod.executeActivity(activityId, acc, params);
                     }
@@ -854,7 +861,9 @@ export class ChannelScheduler {
                 }
                 catch (err) {
                     const message = err?.message || String(err);
-                    this.accountRepo.update(channelId, acc.id, { lastError: message });
+                    if (!isNonFatalActivityMessage(message)) {
+                        this.accountRepo.update(channelId, acc.id, { lastError: message });
+                    }
                     const isCheckinActErr = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin');
                     if (isCheckinActErr) {
                         this.accountRepo.update(channelId, acc.id, {
