@@ -491,6 +491,14 @@ export class AccountRepo {
                 summary._discoveredModels = v.map(String).filter(Boolean).slice(0, 500);
                 continue;
             }
+            if (k === '_keyProfiles' && v && typeof v === 'object' && !Array.isArray(v)) {
+                summary._keyProfiles = v;
+                continue;
+            }
+            if (k === 'keyStrategy' || k === 'stripFields' || k === 'extraBodyMode') {
+                summary[k] = String(v);
+                continue;
+            }
             const lower = k.toLowerCase();
             const str = String(v);
             if (k === 'customHeaders' || k === 'extraBodyJson') {

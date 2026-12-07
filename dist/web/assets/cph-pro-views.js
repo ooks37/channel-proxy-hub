@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207b';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207c';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207b'&&!sessionStorage.getItem('cph_bver_20261207b')){sessionStorage.setItem('cph_bver_20261207b','1');window.location.replace(window.location.pathname+'?_v=20261207b'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207c'&&!sessionStorage.getItem('cph_bver_20261207c')){sessionStorage.setItem('cph_bver_20261207c','1');window.location.replace(window.location.pathname+'?_v=20261207c'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -4142,6 +4142,13 @@ const CAPI_STRATEGIES = [
   { value: 'least-used', short: '最空闲优先', label: 'Least-Used 最低并发占位优先' },
   { value: 'priority', short: '主备顺位', label: 'Priority 按 P 顺位主备兜底' },
 ];
+const CAPI_KEY_STRATEGIES = [
+  { value: 'round-robin', short: '轮询均衡', label: 'Round-Robin 轮询（每把 Key 均匀轮转）' },
+  { value: 'weighted-rr', short: '按Key权重', label: 'Weighted-RR 按单把 Key 权重分配' },
+  { value: 'least-latency', short: '低延迟Key', label: 'Least-Latency 最低延迟 Key/代理优先' },
+  { value: 'priority', short: '主备顺位', label: 'Priority 顺位主备（先用 #1 再切 #2）' },
+  { value: 'random', short: '随机打散', label: 'Random 随机打散（抗规律风控）' },
+];
 const CAPI_STICKY_OPTS = [
   { value: 0, label: '关闭粘性（每次独立轮询）' },
   { value: 300, label: '5 分钟粘性（同会话固定端点）' },
@@ -4160,6 +4167,7 @@ const CAPI_PRESETS = [
   { label: '智谱 GLM', tag: '国内', prefix: 'BigModel', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', proto: 'openai-chat', auth: 'bearer', models: 'glm-*' },
   { label: 'Moonshot Kimi', tag: '国内', prefix: 'Kimi', baseUrl: 'https://api.moonshot.cn/v1', proto: 'openai-chat', auth: 'bearer', models: 'moonshot-*,kimi-*' },
   { label: '通义百炼', tag: '国内', prefix: 'DashScope', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', proto: 'openai-chat', auth: 'bearer', models: 'qwen*' },
+  { label: 'Gemini 原生', tag: 'Google', prefix: 'Gemini-Native', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', proto: 'google-gemini', auth: 'x-goog-api-key', models: 'gemini-*' },
   { label: 'Gemini 兼容', tag: 'Google', prefix: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', proto: 'openai-chat', auth: 'bearer', models: 'gemini-*' },
   { label: 'Groq', tag: '极速', prefix: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
   { label: 'NewAPI / OneAPI', tag: '中转', prefix: 'NewAPI', baseUrl: 'https://your-relay.example.com/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
@@ -4181,7 +4189,8 @@ function previewCustomApiUrl(rawBaseUrl, kind) {
   if (!trimmed) return '';
   const rawOverride = trimmed.endsWith('#');
   const withoutHash = rawOverride ? trimmed.slice(0, -1) : trimmed;
-  const suffix = kind === 'anthropic-messages' ? '/messages' : kind === 'openai-responses' ? '/responses' : kind === 'models' ? '/models' : '/chat/completions';
+  const isGem = kind === 'google-gemini';
+  const suffix = isGem ? '/models/<model>:streamGenerateContent?alt=sse' : kind === 'anthropic-messages' ? '/messages' : kind === 'openai-responses' ? '/responses' : kind === 'models' ? '/models' : '/chat/completions';
   let parsed;
   try {
     parsed = new URL(withoutHash);
@@ -4189,7 +4198,7 @@ function previewCustomApiUrl(rawBaseUrl, kind) {
     const clean = withoutHash.replace(/\/+$/, '');
     if (!clean) return '';
     if (rawOverride && kind !== 'models') return clean;
-    return /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(clean) ? `${clean}${suffix}` : `${clean}/v1${suffix}`;
+    return /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(clean) ? `${clean}${suffix}` : `${clean}/${isGem ? 'v1beta' : 'v1'}${suffix}`;
   }
   const search = parsed.search || '';
   const pathname = parsed.pathname.replace(/\/+$/, '');
@@ -4211,8 +4220,8 @@ function previewCustomApiUrl(rawBaseUrl, kind) {
     }
   }
   const hasVersion = /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(rootPath);
-  const prefix = hasVersion ? rootPath : `${rootPath}/v1`;
-  return `${parsed.origin}${prefix}${suffix}${search}`;
+  const prefix = hasVersion ? rootPath : (isGem ? `${rootPath}/v1beta` : `${rootPath}/v1`);
+  return `${parsed.origin}${prefix}${suffix}${isGem ? '' : search}`;
 }
 
 let _rowUid = 1;
@@ -4455,6 +4464,9 @@ return defineComponent({
       mappingRows: [],
       headerRows: [],
       headersDirty: false,
+      keyStrategy: 'round-robin',
+      stripFields: '',
+      extraBodyMode: 'default',
       extraBodyJson: '',
       extraBodyDirty: false,
       weight: 10,
@@ -4474,7 +4486,21 @@ return defineComponent({
     const keyPoolAppendText = ref('');
     const keyPoolAppendBusy = ref(false);
     const keyPoolSingleBusy = ref('');
+    const keyPoolAutoAssignOpen = ref(false);
+    const keyPoolAutoAssignIds = ref(new Set());
+    const keyPoolAutoBusy = ref(false);
+    const keyPoolSavingStrategy = ref(false);
+    const keyPoolEditingFp = ref('');
+    const keyPoolEditDraft = ref({ label: '', weight: 10, dailyReqLimit: '' });
     const keyPoolEndpoint = computed(() => (runtime.value.endpoints || []).find((e) => e.id === keyPoolAccId.value) || null);
+
+    // Backup / Restore JSON Modal
+    const backupModalOpen = ref(false);
+    const backupTab = ref('export');
+    const backupIncludeSecrets = ref(false);
+    const backupExportJson = ref('');
+    const backupBusy = ref(false);
+    const backupImportText = ref('');
 
     // Interactive Test-Chat Modal
     const testModalOpen = ref(false);
@@ -4689,6 +4715,9 @@ return defineComponent({
         mappingRows: [],
         headerRows: [],
         headersDirty: false,
+        keyStrategy: 'round-robin',
+        stripFields: '',
+        extraBodyMode: 'default',
         extraBodyJson: '',
         extraBodyDirty: false,
         weight: 10,
@@ -4727,6 +4756,9 @@ return defineComponent({
         mappingRows: parseMappingRows(ep.modelMapping),
         headerRows: parseHeaderRows(ep.customHeaders),
         headersDirty: false,
+        keyStrategy: ep.keyStrategy || 'round-robin',
+        stripFields: ep.stripFields || '',
+        extraBodyMode: ep.extraBodyMode || 'default',
         extraBodyJson: ep.extraBodyJson || '',
         extraBodyDirty: false,
         weight: Number(ep.weight || 10),
@@ -4900,6 +4932,9 @@ return defineComponent({
             customHeaders: headersStr,
             weight: String(Math.min(100, Math.max(1, Math.round(Number(f.weight || 10))))),
             balanceEndpoint: f.balanceEndpoint.trim(),
+            keyStrategy: f.keyStrategy || 'round-robin',
+            stripFields: String(f.stripFields || '').trim(),
+            extraBodyMode: f.extraBodyMode === 'override' ? 'override' : 'default',
             timeoutMs: f.timeoutMs ? String(f.timeoutMs).trim() : '',
             extraBodyJson: f.extraBodyJson.trim(),
           };
@@ -4936,6 +4971,8 @@ return defineComponent({
             baseUrl: f.baseUrl.trim(),
             upstreamProtocol: f.upstreamProtocol,
             authStyle: f.authStyle,
+            keyStrategy: f.keyStrategy || 'round-robin',
+            extraBodyMode: f.extraBodyMode === 'override' ? 'override' : 'default',
             weight: String(Math.min(100, Math.max(1, Math.round(Number(f.weight || 10))))),
           };
           const clearKeys = [];
@@ -4948,6 +4985,7 @@ return defineComponent({
           setOrClear('modelMapping', mappingStr);
           setOrClear('balanceEndpoint', f.balanceEndpoint);
           setOrClear('timeoutMs', f.timeoutMs);
+          setOrClear('stripFields', f.stripFields);
           if (f.headersDirty) setOrClear('customHeaders', headersStr);
           if (f.extraBodyDirty) setOrClear('extraBodyJson', f.extraBodyJson);
           if (f.apiKeyMode === 'replace') credsPatch.apiKey = parsedStudioKeys.value.join('\n');
@@ -5089,6 +5127,109 @@ return defineComponent({
       keyPoolAccId.value = epId;
       keyPoolAppendOpen.value = openAppend;
       keyPoolAppendText.value = '';
+      keyPoolAutoAssignOpen.value = false;
+      keyPoolEditingFp.value = '';
+      keyPoolAutoAssignIds.value = new Set(proxies.value.filter((p) => p.probeOk !== false).map((p) => p.id));
+    }
+    async function savePoolKeyStrategy(accId, nextStrategy) {
+      if (!accId || keyPoolSavingStrategy.value) return;
+      keyPoolSavingStrategy.value = true;
+      try {
+        await zt(`/api/channels/custom-api/accounts/${accId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ credentials: { keyStrategy: nextStrategy } }),
+        });
+        const metaS = CAPI_KEY_STRATEGIES.find((x) => x.value === nextStrategy);
+        emit('notify', `池内密钥调度已切换为：${metaS ? metaS.short : nextStrategy}`);
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '切换密钥调度策略失败');
+      } finally {
+        keyPoolSavingStrategy.value = false;
+      }
+    }
+    async function updateSingleKeyProfile(accId, k, patch) {
+      if (!accId || !k) return;
+      keyPoolSingleBusy.value = k.fingerprint;
+      try {
+        await zt(`/api/channels/custom-api/accounts/${accId}/keys`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'update-profile', fingerprint: k.fingerprint, ...patch }),
+        });
+        emit('notify', `Key #${k.index + 1} 独立配置已生效`);
+        keyPoolEditingFp.value = '';
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '更新单 Key 配置失败');
+      } finally {
+        keyPoolSingleBusy.value = '';
+      }
+    }
+    async function runAutoAssignKeyProxies(accId, mode) {
+      if (!accId || keyPoolAutoBusy.value) return;
+      keyPoolAutoBusy.value = true;
+      try {
+        const pickedIds = Array.from(keyPoolAutoAssignIds.value);
+        const res = await zt(`/api/channels/custom-api/accounts/${accId}/keys`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'auto-assign-proxies', mode, ...(mode !== 'clear-all' && pickedIds.length > 0 ? { proxyIds: pickedIds } : {}) }),
+        });
+        emit('notify', mode === 'clear-all' ? `已将 ${res.assignedCount} 把 Key 恢复为继承端点代理` : `已自动为 ${res.assignedCount} 把 Key 独立派发代理通道`);
+        keyPoolAutoAssignOpen.value = false;
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '一键分配代理失败');
+      } finally {
+        keyPoolAutoBusy.value = false;
+      }
+    }
+    async function openBackupModal(startTab = 'export') {
+      backupTab.value = startTab;
+      backupModalOpen.value = true;
+      if (startTab === 'export') await loadBackupExport();
+    }
+    async function loadBackupExport() {
+      backupBusy.value = true;
+      try {
+        const res = await zt(`/api/channels/custom-api/export?includeSecrets=${backupIncludeSecrets.value ? '1' : '0'}`);
+        backupExportJson.value = JSON.stringify(res, null, 2);
+      } catch (err) {
+        emit('notify', err.message || '导出配置失败');
+      } finally {
+        backupBusy.value = false;
+      }
+    }
+    function downloadBackupJson() {
+      if (!backupExportJson.value || typeof document === 'undefined') return;
+      const blob = new Blob([backupExportJson.value], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `custom-api-backup-${backupIncludeSecrets.value ? 'full' : 'masked'}-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      emit('notify', '已下载自定义 API 备份文件');
+    }
+    async function submitBackupImport() {
+      if (backupBusy.value || !backupImportText.value.trim()) return;
+      let parsed;
+      try { parsed = JSON.parse(backupImportText.value); } catch (e) { emit('notify', `JSON 格式错误：${e.message}`); return; }
+      backupBusy.value = true;
+      try {
+        const res = await zt('/api/channels/custom-api/import-json', { method: 'POST', body: JSON.stringify(parsed) });
+        emit('notify', `JSON 导入完成：成功 ${res.importedCount} 个${res.errorCount ? ` · 跳过 ${res.errorCount} 个（${(res.errors || []).slice(0, 2).join('; ')}）` : ''}`);
+        if (res.importedCount > 0) {
+          backupModalOpen.value = false;
+          backupImportText.value = '';
+          await loadAll();
+        }
+      } catch (err) {
+        emit('notify', err.message || '导入失败');
+      } finally {
+        backupBusy.value = false;
+      }
     }
     async function probeKeyPool(accId) {
       if (!accId || keyPoolProbeBusy.value) return;
@@ -5152,7 +5293,7 @@ return defineComponent({
       keyPoolSingleBusy.value = k.fingerprint;
       try {
         const res = await zt(`/api/channels/custom-api/accounts/${accId}/keys`, { method: 'POST', body: JSON.stringify({ action: 'probe-one', fingerprint: k.fingerprint }) });
-        emit('notify', res.ok ? `Key #${k.index + 1} 正常 (${res.latencyMs}ms · HTTP ${res.statusCode})` : `Key #${k.index + 1} 异常 (HTTP ${res.statusCode})：${res.error || ''}`);
+        emit('notify', res.ok ? `Key #${k.index + 1} 正常 (${res.latencyMs}ms · ${res.proxyLabel || 'direct'})` : `Key #${k.index + 1} 异常 [${res.proxyLabel || 'direct'}] (HTTP ${res.statusCode})：${res.error || ''}`);
         await loadAll();
       } catch (err) {
         emit('notify', err.message || '单 Key 检测失败');
@@ -5319,7 +5460,8 @@ return defineComponent({
     onMounted(loadAll);
 
     const latTone = (ms) => (ms == null ? '' : ms <= 280 ? 'green' : ms <= 800 ? 'amber' : 'red');
-    const protoBadge = (p) => p === 'anthropic-messages' ? 'Anthropic' : p === 'openai-responses' ? 'Responses' : 'OpenAI';
+    const protoBadge = (p) => p === 'anthropic-messages' ? 'Anthropic' : p === 'openai-responses' ? 'Responses' : p === 'google-gemini' ? 'Gemini' : 'OpenAI';
+    const keyStrategyShort = (s) => (CAPI_KEY_STRATEGIES.find((x) => x.value === s)?.short) || '轮询';
     const epHealthDot = (ep) => !ep.enabled ? 'off' : (ep.lastError || (ep.keyCount > 0 && ep.healthyKeys === 0)) ? 'err' : ep.cooledKeys > 0 ? 'warn' : 'ok';
 
     function renderEndpointCard(ep) {
@@ -5360,17 +5502,25 @@ return defineComponent({
           h('span', null, `权重 ${ep.weight || 10} · P${ep.priority ?? 100}`),
           h('span', null, `今日 ${ep.todayRequests || 0}次 (${Math.round((ep.todaySuccessRate ?? 1) * 100)}%) · ${fmtTokCompact(ep.todayTokens)} tok`),
           ep.remainCredits != null ? h('span', { class: 'pill green', style: { 'font-size': '10.5px', padding: '0 6px' } }, `余额 ${ep.remainCredits}`) : null,
+          ep.dedicatedProxyKeys > 0 ? h('span', { class: 'pill purple', style: { 'font-size': '10.5px', padding: '0 6px', cursor: 'pointer' }, title: '点击管理每把 Key 的独立代理通道', onClick: () => openKeyPoolDrawer(ep.id, false) }, `🌐 独享代理 ${ep.dedicatedProxyKeys}/${ep.keyCount} Key`) : null,
+          ep.keyCount > 1 && ep.keyStrategy && ep.keyStrategy !== 'round-robin' ? h('span', { class: 'pill blue', style: { 'font-size': '10.5px', padding: '0 6px', cursor: 'pointer' }, onClick: () => openKeyPoolDrawer(ep.id, false) }, `池:${keyStrategyShort(ep.keyStrategy)}`) : null,
           ep.routeCount > 0 ? h('span', { class: 'pill blue', style: { 'font-size': '10.5px', padding: '0 6px', cursor: 'pointer' }, onClick: () => emit('open-router') }, `入 /v1 · ${ep.routeCount}`) : null,
           mapCount > 0 ? h('span', { class: 'pill amber', style: { 'font-size': '10.5px', padding: '0 6px', cursor: 'pointer' }, onClick: () => openEditStudio(ep, 'models') }, `映射 ${mapCount} 条`) : null,
         ]),
         h('div', { class: 'cph-capi-keys-strip' }, [
-          ...ks.slice(0, 6).map((k) => h('button', {
-            key: k.fingerprint,
-            type: 'button',
-            class: wt(['cph-key-chip mono', k.inCooldown ? 'cool' : (k.lastStatus === 401 || k.lastStatus === 403 ? 'bad' : 'ok')]),
-            title: `Key #${k.index + 1} (${k.maskedKey}) · 成功 ${k.successCount} / 失败 ${k.failCount}${k.lastError ? ' · ' + k.lastError : ''} · 点击管理密钥池`,
-            onClick: () => openKeyPoolDrawer(ep.id, false),
-          }, k.inCooldown ? `#${k.index + 1} ❄${k.cooldownRemainingSec}s` : (k.lastStatus === 401 || k.lastStatus === 403) ? `#${k.index + 1} ✗${k.lastStatus}` : `#${k.index + 1} ✓${k.lastLatencyMs ? ' ' + k.lastLatencyMs + 'ms' : ''}`)),
+          ...ks.slice(0, 6).map((k) => {
+            const hasOwnPx = k.proxyMode === 'bound' || k.proxyMode === 'direct';
+            const tagName = k.label ? `#${k.index + 1} ${k.label}` : `#${k.index + 1}`;
+            const pxIcon = k.proxyMode === 'bound' ? '🌐' : k.proxyMode === 'direct' ? '⚡' : '';
+            const stateTxt = !k.enabled ? '⏸' : k.dailyLimited ? '限' : k.inCooldown ? `❄${k.cooldownRemainingSec}s` : (k.lastStatus === 401 || k.lastStatus === 403) ? `✗${k.lastStatus}` : `✓${k.lastLatencyMs ? k.lastLatencyMs + 'ms' : ''}`;
+            return h('button', {
+              key: k.fingerprint,
+              type: 'button',
+              class: wt(['cph-key-chip mono', !k.enabled ? 'muted' : k.dailyLimited || k.inCooldown ? 'cool' : (k.lastStatus === 401 || k.lastStatus === 403 ? 'bad' : 'ok')]),
+              title: `${tagName} (${k.maskedKey}) · 出口: ${k.proxyLabel || '继承'} · 权重 ${k.weight || 10}${k.dailyReqLimit ? ` · 今日 ${k.todayRequests}/${k.dailyReqLimit}` : ''} · 成功 ${k.successCount}/失败 ${k.failCount}${k.lastError ? ' · ' + k.lastError : ''}`,
+              onClick: () => openKeyPoolDrawer(ep.id, false),
+            }, `${tagName}${pxIcon ? ' ' + pxIcon : ''} ${stateTxt}`);
+          }),
           ks.length > 6 ? h('button', { type: 'button', class: 'cph-key-chip', onClick: () => openKeyPoolDrawer(ep.id, false) }, `+${ks.length - 6} 把`) : null,
           h('button', { type: 'button', class: 'cph-key-chip add', title: '向该端点密钥池追加新 Key（不覆盖旧 Key）', onClick: () => openKeyPoolDrawer(ep.id, true) }, '+ 加 Key'),
         ]),
@@ -5470,10 +5620,10 @@ return defineComponent({
               h('div', { style: { 'min-width': '0', flex: '1' } }, [
                 h('div', { class: 'page-title-row' }, [
                   h('h1', { class: 'page-title' }, '自定义 API 池'),
-                  h('span', { class: 'pill', style: { background: '#CCFBF1', color: '#0F766E', 'border-color': '#99F6E4' } }, '三协议统一 /v1'),
+                  h('span', { class: 'pill', style: { background: '#CCFBF1', color: '#0F766E', 'border-color': '#99F6E4' } }, '四协议统一 /v1'),
                   h('button', { type: 'button', class: wt(['pill', linkedRoutes.value.length > 0 ? 'green' : 'amber']), style: { cursor: 'pointer', border: '1px solid currentColor' }, title: '跳转全局路由管理', onClick: () => emit('open-router') }, `已入全局路由 ${linkedRoutes.value.length} 条 →`),
                 ]),
-                h('p', { class: 'page-desc' }, '一站式管理官方与三方中转上游，支持智能探测、单池多 Key 追加/单测、可视化模型映射与三协议无损互转。'),
+                h('p', { class: 'page-desc' }, '一站式管理官方与三方中转上游：支持 OpenAI / Anthropic / Responses / Gemini 四协议互转、每把 Key 独立派发代理通道与权重日限保护。'),
               ]),
             ]),
             h('div', { class: 'header-actions' }, [
@@ -5484,6 +5634,7 @@ return defineComponent({
               h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, onClick: () => openCreateStudio('batch') }, [h(St, { name: 'upload', size: 13 }), ' 批量导入']),
               h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, onClick: () => openPublishModal('') }, [h(St, { name: 'route', size: 13 }), ' 发布到 /v1']),
               h('button', { type: 'button', class: 'btn success sm', style: { height: '32px' }, disabled: probingAll.value || endpoints.value.length === 0, onClick: runProbeAll }, [h(St, { name: 'refresh', size: 13 }), probingAll.value ? ' 测速中…' : ' 全池测速']),
+              h('button', { type: 'button', class: 'btn ghost sm', style: { height: '32px' }, onClick: () => openBackupModal('export') }, [h(St, { name: 'external', size: 13 }), ' 备份/恢复']),
               h('button', { type: 'button', class: 'btn ghost sm', style: { height: '32px' }, onClick: () => { showSnippets.value = true; } }, [h(St, { name: 'code', size: 13 }), ' 接入代码']),
             ]),
           ]),
@@ -5699,6 +5850,7 @@ return defineComponent({
                       h('option', { value: 'openai-chat' }, 'OpenAI 兼容 (/chat/completions)'),
                       h('option', { value: 'anthropic-messages' }, 'Anthropic 原生 (/v1/messages)'),
                       h('option', { value: 'openai-responses' }, 'OpenAI Responses (/v1/responses)'),
+                      h('option', { value: 'google-gemini' }, 'Google Gemini 原生 (:generateContent)'),
                     ]),
                   ]),
                   h('div', { class: 'field' }, [
@@ -5770,11 +5922,12 @@ return defineComponent({
                 ]) : null,
 
                 h('div', { class: 'field' }, [
-                  h('label', null, '上游协议格式（网关自动兼容入站 OpenAI / Anthropic / Responses 三协议互转）'),
-                  h('div', { class: 'cph-capi-proto-grid' }, [
-                    { v: 'openai-chat', t: 'OpenAI Chat', s: '/chat/completions · 最常见' },
-                    { v: 'anthropic-messages', t: 'Anthropic 原生', s: '/v1/messages · Claude 生态' },
-                    { v: 'openai-responses', t: 'OpenAI Responses', s: '/v1/responses · Codex/新接口' },
+                  h('label', null, '上游协议格式（网关自动兼容入站 OpenAI / Anthropic / Responses 无损互转）'),
+                  h('div', { class: 'cph-capi-proto-grid cph-capi-proto-4' }, [
+                    { v: 'openai-chat', t: 'OpenAI Chat', s: '/chat/completions' },
+                    { v: 'anthropic-messages', t: 'Anthropic 原生', s: '/v1/messages' },
+                    { v: 'openai-responses', t: 'Responses', s: '/v1/responses' },
+                    { v: 'google-gemini', t: 'Google Gemini', s: ':generateContent' },
                   ].map((po) => h('button', {
                     key: po.v,
                     type: 'button',
@@ -5787,14 +5940,15 @@ return defineComponent({
                   h('div', { class: 'field' }, [
                     h('label', null, '鉴权 Header 方式'),
                     h('select', { class: 'select', value: studioForm.value.authStyle, onChange: (ev) => { studioForm.value.authStyle = ev.target.value; } }, [
-                      h('option', { value: 'auto' }, '自动适配（OpenAI 用 Bearer，Anthropic 用 x-api-key）'),
+                      h('option', { value: 'auto' }, '自动适配（OpenAI→Bearer / Anthropic→x-api-key / Gemini→x-goog-api-key）'),
                       h('option', { value: 'bearer' }, 'Authorization: Bearer <key>'),
                       h('option', { value: 'x-api-key' }, 'x-api-key: <key>'),
+                      h('option', { value: 'x-goog-api-key' }, 'x-goog-api-key: <key>（Gemini 原生）'),
                       h('option', { value: 'raw' }, 'Authorization: <key>（无 Bearer 前缀）'),
                     ]),
                   ]),
                   h('div', { class: 'field' }, [
-                    h('label', null, '出口网络（支持全局代理强绑）'),
+                    h('label', null, '端点默认出口网络（每把 Key 还可在密钥池单独派代理）'),
                     h('select', { class: 'select', value: studioForm.value.proxyMode === 'bound' ? studioForm.value.proxyId : '__direct__', onChange: (ev) => { ev.target.value === '__direct__' ? (studioForm.value.proxyMode = 'direct', studioForm.value.proxyId = '') : (studioForm.value.proxyMode = 'bound', studioForm.value.proxyId = ev.target.value); } }, [
                       h('option', { value: '__direct__' }, '服务器直连'),
                       ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}${px.probeOk === false ? ' [离线]' : px.latencyMs ? ` · ${px.latencyMs}ms` : ''}`)),
@@ -5824,8 +5978,8 @@ return defineComponent({
                         value: studioForm.value.apiKeysText,
                         onInput: (ev) => { studioForm.value.apiKeysText = ev.target.value; },
                         placeholder: studioIsEdit.value && studioForm.value.apiKeyMode === 'append'
-                          ? '粘贴要追加的新 Key（每行或逗号分隔，自动去重，不覆盖已有密钥）'
-                          : 'sk-key-1\nsk-key-2（支持单把或多把 Key 自动轮询）',
+                          ? '粘贴新 Key，或按行指定独立代理：sk-xxx | 备注 | 代理名或direct | 权重 | 日限次'
+                          : 'sk-key-1\nsk-key-2 | 美西主号 | 代理名 | 20（也支持直接粘贴纯 Key 列表）',
                       }),
                 ]),
 
@@ -5919,8 +6073,12 @@ return defineComponent({
               ]) :
 
               h('div', null, [
+                h('div', { class: 'field' }, [
+                  h('label', null, '池内多 Key 调度算法（单端点多把 Key 之间的流量分配方式）'),
+                  h('select', { class: 'select', value: studioForm.value.keyStrategy, onChange: (ev) => { studioForm.value.keyStrategy = ev.target.value; } }, CAPI_KEY_STRATEGIES.map((ks) => h('option', { key: ks.value, value: ks.value }, ks.label))),
+                ]),
                 h('div', { class: 'cph-capi-form-grid-3' }, [
-                  h('div', { class: 'field' }, [h('label', null, '轮询权重 (1-100)'), h('input', { class: 'input tabular', type: 'number', min: '1', max: '100', value: studioForm.value.weight, onInput: (ev) => { studioForm.value.weight = Number(ev.target.value) || 10; } })]),
+                  h('div', { class: 'field' }, [h('label', null, '端点权重 (1-100)'), h('input', { class: 'input tabular', type: 'number', min: '1', max: '100', value: studioForm.value.weight, onInput: (ev) => { studioForm.value.weight = Number(ev.target.value) || 10; } })]),
                   h('div', { class: 'field' }, [h('label', null, '主备优先级 (越小越先)'), h('input', { class: 'input tabular', type: 'number', min: '1', max: '9999', value: studioForm.value.priority, onInput: (ev) => { studioForm.value.priority = Number(ev.target.value) || 100; } })]),
                   h('div', { class: 'field' }, [h('label', null, '最大并发上限'), h('input', { class: 'input tabular', type: 'number', min: '1', max: '200', value: studioForm.value.maxConcurrency, onInput: (ev) => { studioForm.value.maxConcurrency = Number(ev.target.value) || 10; } })]),
                 ]),
@@ -5929,9 +6087,13 @@ return defineComponent({
                   h('div', { class: 'field' }, [h('label', null, '自定义余额查询路径（留空自动探测）'), h('input', { class: 'input mono', value: studioForm.value.balanceEndpoint, onInput: (ev) => { studioForm.value.balanceEndpoint = ev.target.value; }, placeholder: '如 /user/balance 或完整 URL' })]),
                 ]),
                 h('div', { class: 'field' }, [
-                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px' } }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px', gap: '6px', 'flex-wrap': 'wrap' } }, [
                     h('label', { style: { margin: 0 } }, '可视化自定义请求头（可选）'),
-                    h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11.5px' }, onClick: () => { studioForm.value.headerRows = [...studioForm.value.headerRows, { id: _rowUid++, key: '', value: '' }]; studioForm.value.headersDirty = true; } }, '+ 添加 Header'),
+                    h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } }, [
+                      h('button', { type: 'button', class: 'cph-capi-pchip', onClick: () => { studioForm.value.headerRows = [...studioForm.value.headerRows, { id: _rowUid++, key: 'HTTP-Referer', value: origin }, { id: _rowUid++, key: 'X-Title', value: 'ChannelProxyHub' }]; studioForm.value.headersDirty = true; } }, '+ OpenRouter 归因头'),
+                      h('button', { type: 'button', class: 'cph-capi-pchip', onClick: () => { studioForm.value.headerRows = [...studioForm.value.headerRows, { id: _rowUid++, key: 'anthropic-beta', value: 'prompt-caching-2024-07-31' }]; studioForm.value.headersDirty = true; } }, '+ Anthropic Beta'),
+                      h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11.5px' }, onClick: () => { studioForm.value.headerRows = [...studioForm.value.headerRows, { id: _rowUid++, key: '', value: '' }]; studioForm.value.headersDirty = true; } }, '+ 添加 Header'),
+                    ]),
                   ]),
                   studioForm.value.headerRows.length === 0
                     ? h('div', { class: 'cph-capi-empty-mini' }, '未设置自定义请求头（例如 OpenRouter 的 HTTP-Referer / X-Title 可在此添加）。')
@@ -5942,12 +6104,35 @@ return defineComponent({
                         h('button', { type: 'button', class: 'btn ghost sm text-rose', style: { padding: '0 7px' }, onClick: () => { studioForm.value.headerRows.splice(idx, 1); studioForm.value.headersDirty = true; } }, [h(St, { name: 'trash', size: 12 })]),
                       ]))),
                 ]),
+                h('div', { class: 'field' }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px', gap: '6px', 'flex-wrap': 'wrap' } }, [
+                    h('label', { style: { margin: 0 } }, '请求体字段剥离 stripFields（兼容严格上游防 400）'),
+                    h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } }, ['frequency_penalty', 'presence_penalty', 'store', 'parallel_tool_calls', 'reasoning'].map((sf) => h('button', {
+                      key: sf,
+                      type: 'button',
+                      class: 'cph-capi-pchip mono',
+                      onClick: () => {
+                        const arr = String(studioForm.value.stripFields || '').split(/[,，;\r\n]+/).map((x) => x.trim()).filter(Boolean);
+                        const i = arr.indexOf(sf);
+                        if (i >= 0) arr.splice(i, 1); else arr.push(sf);
+                        studioForm.value.stripFields = arr.join(', ');
+                      },
+                    }, sf))),
+                  ]),
+                  h('input', { class: 'input mono', value: studioForm.value.stripFields, onInput: (ev) => { studioForm.value.stripFields = ev.target.value; }, placeholder: '逗号分隔需要发往上游前自动删除的字段，如 frequency_penalty, store' }),
+                ]),
                 h('div', { class: 'field', style: { 'margin-bottom': 0 } }, [
-                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px', gap: '6px' } }, [
-                    h('label', { style: { margin: 0 } }, '默认请求体附加参数 JSON（仅当客户端未传时缺省填充）'),
-                    !studioExtraBodyValidation.value.empty
-                      ? h('span', { class: wt(['pill', studioExtraBodyValidation.value.valid ? 'green' : 'red']), style: { 'font-size': '10.5px' } }, studioExtraBodyValidation.value.valid ? `✓ ${studioExtraBodyValidation.value.msg}` : `✗ ${studioExtraBodyValidation.value.msg}`)
-                      : null,
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '5px', gap: '6px', 'flex-wrap': 'wrap' } }, [
+                    h('label', { style: { margin: 0 } }, '请求体附加参数 JSON'),
+                    h('div', { class: 'row', style: { gap: '6px' } }, [
+                      h('div', { class: 'segmented' }, [
+                        h('button', { type: 'button', class: ['seg-btn', { active: studioForm.value.extraBodyMode !== 'override' }], onClick: () => { studioForm.value.extraBodyMode = 'default'; } }, '缺省填充'),
+                        h('button', { type: 'button', class: ['seg-btn', { active: studioForm.value.extraBodyMode === 'override' }], onClick: () => { studioForm.value.extraBodyMode = 'override'; } }, '强制覆盖'),
+                      ]),
+                      !studioExtraBodyValidation.value.empty
+                        ? h('span', { class: wt(['pill', studioExtraBodyValidation.value.valid ? 'green' : 'red']), style: { 'font-size': '10.5px' } }, studioExtraBodyValidation.value.valid ? `✓ ${studioExtraBodyValidation.value.msg}` : `✗ ${studioExtraBodyValidation.value.msg}`)
+                        : null,
+                    ]),
                   ]),
                   h('textarea', {
                     class: 'textarea mono',
@@ -5969,67 +6154,172 @@ return defineComponent({
         ]),
       ]) : null,
 
-      /* MODAL 2: Upgraded Multi-Key Pool Manager Drawer */
+      /* MODAL 2: Per-Key Proxy & Traffic Command Center Drawer */
       keyPoolEndpoint.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) keyPoolAccId.value = ''; } }, [
-        h('div', { class: 'modal-box', style: { 'max-width': '760px' } }, [
+        h('div', { class: 'modal-box cph-capi-kp-modal' }, [
           h('div', { class: 'modal-header' }, [
-            h('div', { class: 'modal-title' }, `${keyPoolEndpoint.value.name} — 多 Key 密钥池管理 (${keyPoolEndpoint.value.keyCount} 把)`),
+            h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+              h('div', { class: 'modal-title' }, `${keyPoolEndpoint.value.name} — 密钥池与独立代理调度 (${keyPoolEndpoint.value.keyCount} 把)`),
+              h('span', { class: 'pill green' }, `健康 ${keyPoolEndpoint.value.healthyKeys}/${keyPoolEndpoint.value.enabledKeys ?? keyPoolEndpoint.value.keyCount}`),
+              keyPoolEndpoint.value.dedicatedProxyKeys > 0 ? h('span', { class: 'pill purple' }, `🌐 独享代理 ${keyPoolEndpoint.value.dedicatedProxyKeys} 把`) : null,
+              keyPoolEndpoint.value.cooledKeys > 0 ? h('span', { class: 'pill red' }, `❄ 冷却 ${keyPoolEndpoint.value.cooledKeys}`) : null,
+            ]),
             h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { keyPoolAccId.value = ''; } }, [h(St, { name: 'close', size: 16 })]),
           ]),
-          h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'margin-bottom': '10px', 'justify-content': 'space-between' } }, [
+
+          h('div', { class: 'cph-capi-kp-bar' }, [
             h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
-              h('span', { class: 'pill green' }, `健康 ${keyPoolEndpoint.value.healthyKeys}`),
-              keyPoolEndpoint.value.cooledKeys > 0 ? h('span', { class: 'pill red' }, `冷却 ${keyPoolEndpoint.value.cooledKeys}`) : null,
-              h('span', { class: 'text-muted mono', style: { 'font-size': '11.5px' } }, keyPoolEndpoint.value.baseUrl),
+              h('select', {
+                class: 'select',
+                style: { height: '28px', 'font-size': '12px', width: 'auto', 'min-width': '165px', padding: '0 24px 0 8px' },
+                title: '单端点多把 Key 之间的调度算法',
+                disabled: keyPoolSavingStrategy.value,
+                value: keyPoolEndpoint.value.keyStrategy || 'round-robin',
+                onChange: (ev) => savePoolKeyStrategy(keyPoolEndpoint.value.id, ev.target.value),
+              }, CAPI_KEY_STRATEGIES.map((ks) => h('option', { key: ks.value, value: ks.value }, `池内策略：${ks.short}`))),
+              h('button', { type: 'button', class: 'btn primary sm', style: { height: '28px' }, onClick: () => { keyPoolAppendOpen.value = !keyPoolAppendOpen.value; if (keyPoolAppendOpen.value) keyPoolAutoAssignOpen.value = false; } }, [h(St, { name: 'plus', size: 12 }), keyPoolAppendOpen.value ? ' 收起追加' : ' 追加新 Key']),
+              h('button', { type: 'button', class: wt(['btn sm', { primary: keyPoolAutoAssignOpen.value }]), style: { height: '28px' }, onClick: () => { keyPoolAutoAssignOpen.value = !keyPoolAutoAssignOpen.value; if (keyPoolAutoAssignOpen.value) keyPoolAppendOpen.value = false; } }, [h(St, { name: 'shield', size: 12 }), ' 一键派发代理']),
             ]),
             h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
-              h('button', { type: 'button', class: 'btn primary sm', onClick: () => { keyPoolAppendOpen.value = !keyPoolAppendOpen.value; } }, [h(St, { name: 'plus', size: 12 }), keyPoolAppendOpen.value ? ' 收起追加' : ' 追加新 Key']),
-              h('button', { type: 'button', class: 'btn success sm', disabled: keyPoolProbeBusy.value, onClick: () => probeKeyPool(keyPoolEndpoint.value.id) }, keyPoolProbeBusy.value ? '检测中…' : '全池并发探活'),
-              h('button', { type: 'button', class: 'btn sm', onClick: () => clearKeyPoolCooldown(keyPoolEndpoint.value.id) }, '全池解冻'),
-              h('button', { type: 'button', class: 'btn danger sm', disabled: keyPoolPruneBusy.value, onClick: () => pruneDeadKeys(keyPoolEndpoint.value.id) }, keyPoolPruneBusy.value ? '清理中…' : '清理失效 Key'),
+              h('button', { type: 'button', class: 'btn success sm', style: { height: '28px' }, disabled: keyPoolProbeBusy.value, onClick: () => probeKeyPool(keyPoolEndpoint.value.id) }, keyPoolProbeBusy.value ? '并发检测中…' : '全池按各自代理探活'),
+              h('button', { type: 'button', class: 'btn sm', style: { height: '28px' }, onClick: () => clearKeyPoolCooldown(keyPoolEndpoint.value.id) }, '全池解冻'),
+              h('button', { type: 'button', class: 'btn danger sm', style: { height: '28px' }, disabled: keyPoolPruneBusy.value, onClick: () => pruneDeadKeys(keyPoolEndpoint.value.id) }, keyPoolPruneBusy.value ? '清理中…' : '清理失效 Key'),
             ]),
           ]),
+
+          /* 1-Click Auto-Assign Proxies Panel */
+          keyPoolAutoAssignOpen.value ? h('div', { class: 'cph-capi-autoassign-box' }, [
+            h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px', gap: '8px', 'flex-wrap': 'wrap' } }, [
+              h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, `🌐 选择要参与自动派发的全局代理节点（已选 ${keyPoolAutoAssignIds.value.size} / ${proxies.value.length} 个）`),
+              h('div', { class: 'row', style: { gap: '5px' } }, [
+                h('button', { type: 'button', class: 'cph-capi-pchip', onClick: () => { keyPoolAutoAssignIds.value = new Set(proxies.value.filter((p) => p.probeOk !== false).map((p) => p.id)); } }, '选全部在线'),
+                h('button', { type: 'button', class: 'cph-capi-pchip', onClick: () => { keyPoolAutoAssignIds.value = new Set(proxies.value.map((p) => p.id)); } }, '全选'),
+                h('button', { type: 'button', class: 'cph-capi-pchip', onClick: () => emit('open-global-proxies') }, '管理全局代理池 →'),
+              ]),
+            ]),
+            proxies.value.length === 0
+              ? h('div', { class: 'text-muted', style: { 'font-size': '12px', 'margin-bottom': '8px' } }, '全局代理池为空，请先点击右上角「管理全局代理池」添加 SOCKS5 / HTTP 节点。')
+              : h('div', { class: 'cph-capi-model-chips', style: { 'margin-bottom': '8px', 'max-height': '84px', 'overflow-y': 'auto' } }, proxies.value.map((px) => {
+                  const picked = keyPoolAutoAssignIds.value.has(px.id);
+                  return h('button', {
+                    key: px.id,
+                    type: 'button',
+                    class: wt(['cph-capi-mchip', { picked }]),
+                    onClick: () => { const s = new Set(keyPoolAutoAssignIds.value); s.has(px.id) ? s.delete(px.id) : s.add(px.id); keyPoolAutoAssignIds.value = s; },
+                  }, `${picked ? '✓ ' : ''}[${px.protocol}] ${px.label}${px.probeOk === false ? ' (离线)' : px.latencyMs ? ` · ${px.latencyMs}ms` : ''}`);
+                })),
+            h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+              h('button', { type: 'button', class: 'btn primary sm', disabled: keyPoolAutoBusy.value || proxies.value.length === 0, onClick: () => runAutoAssignKeyProxies(keyPoolEndpoint.value.id, 'round-robin') }, keyPoolAutoBusy.value ? '分配中…' : '全池按序轮询派发（1对1隔离IP）'),
+              h('button', { type: 'button', class: 'btn sm', disabled: keyPoolAutoBusy.value || proxies.value.length === 0, onClick: () => runAutoAssignKeyProxies(keyPoolEndpoint.value.id, 'only-unassigned') }, '仅为未绑代理的 Key 补派'),
+              h('button', { type: 'button', class: 'btn ghost sm', disabled: keyPoolAutoBusy.value, onClick: () => runAutoAssignKeyProxies(keyPoolEndpoint.value.id, 'clear-all') }, '全部恢复继承端点默认'),
+            ]),
+          ]) : null,
+
+          /* Inline Append Key Box (supports structured Key | Label | Proxy | Weight | DailyLimit!) */
           keyPoolAppendOpen.value ? h('div', { class: 'cph-capi-append-box' }, [
-            h('div', { style: { 'font-size': '12px', 'font-weight': '600', 'margin-bottom': '6px', color: 'var(--ink)' } }, '追加新 Key 到当前池（保留原有全部 Key，自动去重）：'),
+            h('div', { style: { 'font-size': '12px', 'font-weight': '600', 'margin-bottom': '5px', color: 'var(--ink)' } }, '追加新 Key 到当前池（保留已有密钥并自动去重 · 支持顺手指定独立代理与权重）：'),
             h('div', { class: 'row', style: { gap: '8px', 'align-items': 'stretch' } }, [
-              h('textarea', { class: 'textarea mono', rows: '2', style: { flex: '1', 'font-size': '12px' }, value: keyPoolAppendText.value, onInput: (ev) => { keyPoolAppendText.value = ev.target.value; }, placeholder: '每行或逗号粘贴 1 把或多把新 API Key…' }),
+              h('textarea', { class: 'textarea mono', rows: '3', style: { flex: '1', 'font-size': '11.5px' }, value: keyPoolAppendText.value, onInput: (ev) => { keyPoolAppendText.value = ev.target.value; }, placeholder: '支持纯 Key（每行一把），也支持结构化格式：\nsk-key-a | 美西主号 | 节点名称或ID | 20 | 500\nsk-key-b | 直连备用 | direct | 10' }),
               h('button', { type: 'button', class: 'btn primary sm', style: { 'align-self': 'flex-end', height: '32px' }, disabled: keyPoolAppendBusy.value || !keyPoolAppendText.value.trim(), onClick: () => appendKeysToPool(keyPoolEndpoint.value.id) }, keyPoolAppendBusy.value ? '追加中…' : '确认追加'),
             ]),
           ]) : null,
-          h('div', { class: 'table-wrap', style: { 'max-height': '370px', 'overflow-y': 'auto' } }, [
-            h('table', null, [
+
+          /* Per-Key Interactive Table */
+          h('div', { class: 'table-wrap', style: { 'max-height': '430px', 'overflow-y': 'auto' } }, [
+            h('table', { class: 'cph-capi-kp-table' }, [
               h('thead', null, [
                 h('tr', null, [
-                  h('th', null, '#'),
-                  h('th', null, '密钥脱敏'),
-                  h('th', null, '状态'),
-                  h('th', null, '成功 / 失败'),
-                  h('th', null, '延迟'),
-                  h('th', null, '最近异常 / 单 Key 操作'),
+                  h('th', { style: { width: '74px' } }, '启停 / #'),
+                  h('th', null, '密钥 / 备注 / 权重日限'),
+                  h('th', { style: { 'min-width': '195px' } }, '独立代理通道（Fail-Closed）'),
+                  h('th', null, '健康状态与今日用量'),
+                  h('th', { style: { 'text-align': 'right' } }, '单 Key 操作'),
                 ]),
               ]),
-              h('tbody', null, (keyPoolEndpoint.value.keyStatuses || []).map((k) => h('tr', { key: k.fingerprint }, [
-                h('td', { class: 'mono' }, `#${k.index + 1}`),
-                h('td', { class: 'mono' }, k.maskedKey),
-                h('td', null, k.inCooldown
-                  ? h('span', { class: 'pill red' }, `冷却 ${k.cooldownRemainingSec}s`)
-                  : (k.lastStatus === 401 || k.lastStatus === 403)
-                    ? h('span', { class: 'pill red' }, `HTTP ${k.lastStatus}`)
-                    : h('span', { class: 'pill green' }, '健康')),
-                h('td', { class: 'tabular' }, `${k.successCount} / ${k.failCount}`),
-                h('td', { class: 'tabular mono' }, k.lastLatencyMs != null ? `${k.lastLatencyMs}ms` : '—'),
-                h('td', null, [
-                  h('div', { class: 'row', style: { gap: '5px', 'justify-content': 'space-between', 'flex-wrap': 'nowrap' } }, [
-                    h('span', { class: 'text-rose', style: { 'font-size': '11px', 'max-width': '160px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: k.lastError || '' }, k.lastError || '—'),
-                    h('div', { class: 'row', style: { gap: '4px', 'flex-shrink': '0' } }, [
-                      h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, disabled: keyPoolSingleBusy.value === k.fingerprint, onClick: () => probeSingleKey(keyPoolEndpoint.value.id, k) }, keyPoolSingleBusy.value === k.fingerprint ? '测中' : '单测'),
+              h('tbody', null, (keyPoolEndpoint.value.keyStatuses || []).map((k) => {
+                const isEditing = keyPoolEditingFp.value === k.fingerprint;
+                const pxSelectVal = k.proxyMode === 'direct' ? '__direct__' : (k.proxyMode === 'bound' && k.proxyId ? k.proxyId : '__inherit__');
+                const rowBusy = keyPoolSingleBusy.value === k.fingerprint;
+                return h('tr', { key: k.fingerprint, class: { 'cph-kp-muted': !k.enabled } }, [
+                  h('td', null, [
+                    h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'nowrap' } }, [
+                      h('button', {
+                        type: 'button',
+                        role: 'switch',
+                        'aria-checked': String(Boolean(k.enabled)),
+                        class: wt(['cph-switch sm', { on: k.enabled }]),
+                        disabled: rowBusy,
+                        title: k.enabled ? '点击暂停使用该把 Key' : '点击重新启用该把 Key',
+                        onClick: () => updateSingleKeyProfile(keyPoolEndpoint.value.id, k, { enabled: !k.enabled }),
+                      }, [h('span', { class: 'cph-switch-thumb' })]),
+                      h('span', { class: 'mono', style: { 'font-weight': '600', 'font-size': '12px' } }, `#${k.index + 1}`),
+                    ]),
+                  ]),
+                  h('td', null, [
+                    h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                      h('span', { class: 'mono', style: { 'font-size': '12px', 'font-weight': '600' } }, k.maskedKey),
+                      k.label && !isEditing ? h('span', { class: 'pill blue', style: { 'font-size': '10.5px', padding: '0 6px' } }, k.label) : null,
+                    ]),
+                    !isEditing ? h('div', { class: 'row text-muted tabular', style: { gap: '6px', 'font-size': '11px', 'margin-top': '3px', 'flex-wrap': 'wrap' } }, [
+                      h('span', null, `权重 ${k.weight || 10}`),
+                      h('span', null, k.dailyReqLimit ? `日限 ${k.todayRequests || 0}/${k.dailyReqLimit} 次` : '不限日次数'),
+                      h('button', {
+                        type: 'button',
+                        class: 'cph-inline-link',
+                        onClick: () => { keyPoolEditingFp.value = k.fingerprint; keyPoolEditDraft.value = { label: k.label || '', weight: k.weight || 10, dailyReqLimit: k.dailyReqLimit ? String(k.dailyReqLimit) : '' }; },
+                      }, '编辑备注/权重'),
+                    ]) : h('div', { class: 'cph-kp-inline-edit' }, [
+                      h('input', { class: 'input', style: { width: '100px', height: '24px', 'font-size': '11.5px', padding: '0 6px' }, placeholder: '备注名', value: keyPoolEditDraft.value.label, onInput: (ev) => { keyPoolEditDraft.value.label = ev.target.value; } }),
+                      h('input', { class: 'input tabular', type: 'number', min: '1', max: '100', style: { width: '58px', height: '24px', 'font-size': '11.5px', padding: '0 5px' }, title: '权重(1-100)', value: keyPoolEditDraft.value.weight, onInput: (ev) => { keyPoolEditDraft.value.weight = Number(ev.target.value) || 10; } }),
+                      h('input', { class: 'input tabular', type: 'number', min: '0', style: { width: '68px', height: '24px', 'font-size': '11.5px', padding: '0 5px' }, placeholder: '日限次', title: '每日请求上限（留空不限）', value: keyPoolEditDraft.value.dailyReqLimit, onInput: (ev) => { keyPoolEditDraft.value.dailyReqLimit = ev.target.value; } }),
+                      h('button', { type: 'button', class: 'btn primary sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, disabled: rowBusy, onClick: () => updateSingleKeyProfile(keyPoolEndpoint.value.id, k, { label: keyPoolEditDraft.value.label, weight: keyPoolEditDraft.value.weight, dailyReqLimit: keyPoolEditDraft.value.dailyReqLimit === '' ? null : Number(keyPoolEditDraft.value.dailyReqLimit) }) }, '保存'),
+                      h('button', { type: 'button', class: 'btn ghost sm', style: { height: '24px', 'font-size': '11px', padding: '0 6px' }, onClick: () => { keyPoolEditingFp.value = ''; } }, '取消'),
+                    ]),
+                  ]),
+                  h('td', null, [
+                    h('select', {
+                      class: wt(['select cph-kp-proxy-sel', { dedicated: k.proxyMode === 'bound', direct: k.proxyMode === 'direct' }]),
+                      disabled: rowBusy,
+                      value: pxSelectVal,
+                      title: '为该把 Key 单独指定出口代理通道（Fail-Closed 严禁回退裸连）',
+                      onChange: (ev) => {
+                        const v = ev.target.value;
+                        if (v === '__inherit__') updateSingleKeyProfile(keyPoolEndpoint.value.id, k, { proxyMode: 'inherit', proxyId: null });
+                        else if (v === '__direct__') updateSingleKeyProfile(keyPoolEndpoint.value.id, k, { proxyMode: 'direct', proxyId: null });
+                        else updateSingleKeyProfile(keyPoolEndpoint.value.id, k, { proxyMode: 'bound', proxyId: v });
+                      },
+                    }, [
+                      h('option', { value: '__inherit__' }, `继承端点 (${keyPoolEndpoint.value.proxyLabel || '直连'})`),
+                      h('option', { value: '__direct__' }, '⚡ 强制服务器直连'),
+                      ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `🌐 [${px.protocol}] ${px.label}${px.probeOk === false ? ' [离线]' : px.latencyMs ? ` · ${px.latencyMs}ms` : ''}`)),
+                    ]),
+                  ]),
+                  h('td', null, [
+                    h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'wrap' } }, [
+                      !k.enabled
+                        ? h('span', { class: 'pill' }, '已停用')
+                        : k.dailyLimited
+                          ? h('span', { class: 'pill amber' }, '今日达限')
+                          : k.inCooldown
+                            ? h('span', { class: 'pill red' }, `❄ ${k.cooldownRemainingSec}s`)
+                            : (k.lastStatus === 401 || k.lastStatus === 403)
+                              ? h('span', { class: 'pill red' }, `HTTP ${k.lastStatus}`)
+                              : h('span', { class: 'pill green' }, '健康'),
+                      k.lastLatencyMs != null ? h('span', { class: 'mono text-muted', style: { 'font-size': '11px' } }, `${k.lastLatencyMs}ms`) : null,
+                    ]),
+                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '2px' } }, `今 ${k.todayRequests || 0}次 · ${fmtTokCompact(k.todayTokens)} tok · ✓${k.successCount}/✗${k.failCount}`),
+                    k.lastError ? h('div', { class: 'text-rose', style: { 'font-size': '10.5px', 'max-width': '190px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: k.lastError }, k.lastError) : null,
+                  ]),
+                  h('td', { style: { 'text-align': 'right', 'white-space': 'nowrap' } }, [
+                    h('div', { class: 'row', style: { gap: '4px', 'justify-content': 'flex-end' } }, [
+                      h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, disabled: rowBusy, title: '通过该 Key 专属代理通道探测连通性', onClick: () => probeSingleKey(keyPoolEndpoint.value.id, k) }, rowBusy ? '测中' : '单测'),
                       h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, onClick: () => { const ep = keyPoolEndpoint.value; keyPoolAccId.value = ''; openTestModal(ep, k.index); } }, '对话'),
                       k.inCooldown ? h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, onClick: () => clearKeyPoolCooldown(keyPoolEndpoint.value.id, k.fingerprint) }, '解冻') : null,
                       (keyPoolEndpoint.value.keyCount || 0) > 1 ? h('button', { type: 'button', class: 'btn ghost sm text-rose', style: { height: '24px', padding: '0 6px' }, title: '移除该把 Key', onClick: () => removeSingleKey(keyPoolEndpoint.value.id, k) }, [h(St, { name: 'trash', size: 11 })]) : null,
                     ]),
                   ]),
-                ]),
-              ]))),
+                ]);
+              })),
             ]),
           ]),
         ]),
@@ -6069,7 +6359,7 @@ return defineComponent({
               h('label', null, `指定 Key（共 ${testModalEndpoint.value.keyCount || 1} 把）`),
               h('select', { class: 'select', value: testForm.value.keyIndex, onChange: (ev) => { testForm.value.keyIndex = ev.target.value; } }, [
                 h('option', { value: '' }, '自动轮询选取健康 Key'),
-                ...(testModalEndpoint.value.keyStatuses || []).map((k) => h('option', { key: k.index, value: String(k.index) }, `Key #${k.index + 1} (${k.maskedKey})${k.inCooldown ? ' [冷却中]' : ''}`)),
+                ...(testModalEndpoint.value.keyStatuses || []).map((k) => h('option', { key: k.index, value: String(k.index) }, `Key #${k.index + 1}${k.label ? '·' + k.label : ''} (${k.maskedKey}) [${k.proxyLabel || '继承'}]${!k.enabled ? ' [停用]' : k.inCooldown ? ' [冷却中]' : ''}`)),
               ]),
             ]),
             h('div', { class: 'field', style: { margin: 0 } }, [
@@ -6093,7 +6383,8 @@ return defineComponent({
               h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
                 h('span', { class: wt(['pill', testResult.value.ok ? 'green' : 'red']) }, testResult.value.ok ? `HTTP ${testResult.value.statusCode} · 成功` : `HTTP ${testResult.value.statusCode} · 失败`),
                 h('span', { class: 'pill mono' }, `${testResult.value.latencyMs}ms`),
-                testResult.value.keyIndex != null ? h('span', { class: 'pill blue mono' }, `Key #${testResult.value.keyIndex + 1}`) : null,
+                testResult.value.keyIndex != null ? h('span', { class: 'pill blue mono' }, `Key #${testResult.value.keyIndex + 1}${testResult.value.keyLabel ? ' · ' + testResult.value.keyLabel : ''}`) : null,
+                testResult.value.proxyLabel ? h('span', { class: 'pill purple mono' }, `出口：${testResult.value.proxyLabel}`) : null,
                 testResult.value.mappedModel && testResult.value.mappedModel !== testResult.value.model ? h('span', { class: 'pill amber mono' }, `映射→${testResult.value.mappedModel}`) : null,
                 testResult.value.usage ? h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `in=${testResult.value.usage.prompt_tokens ?? testResult.value.usage.input_tokens ?? 0} out=${testResult.value.usage.completion_tokens ?? testResult.value.usage.output_tokens ?? 0}`) : null,
               ]),
@@ -6176,6 +6467,42 @@ return defineComponent({
           h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px', 'margin-top': '12px' } }, [
             h('button', { type: 'button', class: 'btn', onClick: () => { showPublish.value = false; } }, '取消'),
             h('button', { type: 'button', class: 'btn primary', disabled: pubBusy.value || pubSelected.value.size === 0, onClick: submitPublish }, pubBusy.value ? '发布中…' : `确认发布 ${pubSelected.value.size} 个模型到 /v1`),
+          ]),
+        ]),
+      ]) : null,
+
+      /* MODAL 6: Portable JSON Backup & Restore Modal */
+      backupModalOpen.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) backupModalOpen.value = false; } }, [
+        h('div', { class: 'modal-box', style: { 'max-width': '680px' } }, [
+          h('div', { class: 'modal-header' }, [
+            h('div', { class: 'row', style: { gap: '10px', 'flex-wrap': 'wrap' } }, [
+              h('div', { class: 'modal-title' }, '自定义 API 池备份与 JSON 迁移恢复'),
+              h('div', { class: 'segmented' }, [
+                h('button', { type: 'button', class: ['seg-btn', { active: backupTab.value === 'export' }], onClick: () => { backupTab.value = 'export'; loadBackupExport(); } }, '导出配置'),
+                h('button', { type: 'button', class: ['seg-btn', { active: backupTab.value === 'import' }], onClick: () => { backupTab.value = 'import'; } }, 'JSON 导入恢复'),
+              ]),
+            ]),
+            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { backupModalOpen.value = false; } }, [h(St, { name: 'close', size: 16 })]),
+          ]),
+          backupTab.value === 'export' ? h('div', null, [
+            h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap', 'margin-bottom': '10px' } }, [
+              h('label', { class: 'row', style: { gap: '7px', cursor: 'pointer', 'font-size': '12.5px', 'font-weight': '600' } }, [
+                h('input', { type: 'checkbox', checked: backupIncludeSecrets.value, onChange: (ev) => { backupIncludeSecrets.value = ev.target.checked; loadBackupExport(); } }),
+                h('span', null, '包含完整未脱敏 API Key（用于本人迁移恢复；分享模板请勿勾选）'),
+              ]),
+              h('div', { class: 'row', style: { gap: '6px' } }, [
+                h('button', { type: 'button', class: 'btn sm', disabled: backupBusy.value, onClick: () => copyAny(backupExportJson.value, '配置 JSON') }, [h(St, { name: 'copy', size: 12 }), ' 复制']),
+                h('button', { type: 'button', class: 'btn primary sm', disabled: backupBusy.value, onClick: downloadBackupJson }, '下载 .json'),
+              ]),
+            ]),
+            h('textarea', { class: 'textarea mono', rows: '12', readonly: true, style: { 'font-size': '11.5px', background: '#0f172a', color: '#e2e8f0' }, value: backupBusy.value ? '正在生成导出包…' : backupExportJson.value }),
+          ]) : h('div', null, [
+            h('div', { class: 'text-muted', style: { 'font-size': '12px', 'margin-bottom': '8px' } }, '粘贴此前导出的 JSON 备份（包含端点、每把 Key 的备注/权重/日限与代理名称），系统将自动按代理名称重新匹配绑定：'),
+            h('textarea', { class: 'textarea mono', rows: '11', style: { 'font-size': '11.5px' }, value: backupImportText.value, onInput: (ev) => { backupImportText.value = ev.target.value; }, placeholder: '{"format":"cph-custom-api-bundle-v2","endpoints":[...]}' }),
+            h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px', 'margin-top': '10px' } }, [
+              h('button', { type: 'button', class: 'btn', onClick: () => { backupModalOpen.value = false; } }, '取消'),
+              h('button', { type: 'button', class: 'btn primary', disabled: backupBusy.value || !backupImportText.value.trim(), onClick: submitBackupImport }, backupBusy.value ? '正在导入…' : '一键恢复导入'),
+            ]),
           ]),
         ]),
       ]) : null,
