@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207a';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261207b';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207a'&&!sessionStorage.getItem('cph_bver_20261207a')){sessionStorage.setItem('cph_bver_20261207a','1');window.location.replace(window.location.pathname+'?_v=20261207a'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261207b'&&!sessionStorage.getItem('cph_bver_20261207b')){sessionStorage.setItem('cph_bver_20261207b','1');window.location.replace(window.location.pathname+'?_v=20261207b'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -4143,37 +4143,192 @@ const CAPI_STRATEGIES = [
   { value: 'priority', short: '主备顺位', label: 'Priority 按 P 顺位主备兜底' },
 ];
 const CAPI_STICKY_OPTS = [
-  { value: 0, label: '关闭粘性（每次独立轮询多端点/Key）' },
+  { value: 0, label: '关闭粘性（每次独立轮询）' },
   { value: 300, label: '5 分钟粘性（同会话固定端点）' },
   { value: 1800, label: '30 分钟粘性' },
   { value: 7200, label: '2 小时粘性' },
 ];
 const CAPI_PRESETS = [
-  { label: 'OpenAI', prefix: 'OpenAI', baseUrl: 'https://api.openai.com/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
-  { label: 'Anthropic', prefix: 'Anthropic', baseUrl: 'https://api.anthropic.com', proto: 'anthropic-messages', auth: 'x-api-key', models: 'claude-*' },
-  { label: 'Responses', prefix: 'OpenAI-Resp', baseUrl: 'https://api.openai.com/v1', proto: 'openai-responses', auth: 'bearer', models: '' },
-  { label: 'DeepSeek', prefix: 'DeepSeek', baseUrl: 'https://api.deepseek.com', proto: 'openai-chat', auth: 'bearer', models: 'deepseek-*' },
-  { label: 'OpenRouter', prefix: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
-  { label: 'OpenCode Zen', prefix: 'OpenCode', baseUrl: 'https://opencode.ai/zen/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
-  { label: '硅基流动', prefix: 'SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
-  { label: '智谱 BigModel', prefix: 'BigModel', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', proto: 'openai-chat', auth: 'bearer', models: 'glm-*' },
-  { label: 'Moonshot Kimi', prefix: 'Kimi', baseUrl: 'https://api.moonshot.cn/v1', proto: 'openai-chat', auth: 'bearer', models: 'moonshot-*,kimi-*' },
-  { label: '通义百炼', prefix: 'DashScope', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', proto: 'openai-chat', auth: 'bearer', models: 'qwen*' },
-  { label: 'Gemini 兼容', prefix: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', proto: 'openai-chat', auth: 'bearer', models: 'gemini-*' },
-  { label: '火山方舟', prefix: 'Ark', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', proto: 'openai-chat', auth: 'bearer', models: '' },
-  { label: 'NewAPI / OneAPI', prefix: 'NewAPI', baseUrl: 'https://your-relay.example.com/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: 'DeepSeek', tag: '官方', prefix: 'DeepSeek', baseUrl: 'https://api.deepseek.com', proto: 'openai-chat', auth: 'bearer', models: 'deepseek-*' },
+  { label: 'OpenAI', tag: '官方', prefix: 'OpenAI', baseUrl: 'https://api.openai.com/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: 'Anthropic', tag: '原生', prefix: 'Anthropic', baseUrl: 'https://api.anthropic.com', proto: 'anthropic-messages', auth: 'x-api-key', models: 'claude-*' },
+  { label: 'OpenAI Responses', tag: 'Resp', prefix: 'OpenAI-Resp', baseUrl: 'https://api.openai.com/v1', proto: 'openai-responses', auth: 'bearer', models: '' },
+  { label: 'OpenRouter', tag: '聚合', prefix: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: '硅基流动', tag: '国内', prefix: 'SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: '商汤日日新', tag: '国内', prefix: '日日新', baseUrl: 'https://token.sensenova.cn/v1', proto: 'anthropic-messages', auth: 'auto', models: '' },
+  { label: '火山方舟', tag: '国内', prefix: 'Ark', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: '智谱 GLM', tag: '国内', prefix: 'BigModel', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', proto: 'openai-chat', auth: 'bearer', models: 'glm-*' },
+  { label: 'Moonshot Kimi', tag: '国内', prefix: 'Kimi', baseUrl: 'https://api.moonshot.cn/v1', proto: 'openai-chat', auth: 'bearer', models: 'moonshot-*,kimi-*' },
+  { label: '通义百炼', tag: '国内', prefix: 'DashScope', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', proto: 'openai-chat', auth: 'bearer', models: 'qwen*' },
+  { label: 'Gemini 兼容', tag: 'Google', prefix: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', proto: 'openai-chat', auth: 'bearer', models: 'gemini-*' },
+  { label: 'Groq', tag: '极速', prefix: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: 'NewAPI / OneAPI', tag: '中转', prefix: 'NewAPI', baseUrl: 'https://your-relay.example.com/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: 'Ollama 本地', tag: '本地', prefix: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
 ];
 
-function fmtTok(n) {
+function fmtTokCompact(n) {
   const v = Number(n || 0);
-  if (!Number.isFinite(v) || v === 0) return '0 亿';
-  const yi = v / 1e8;
+  if (!Number.isFinite(v) || v === 0) return '0';
   const abs = Math.abs(v);
-  if (abs >= 1e10) return yi.toFixed(1).replace(/\.0$/, '') + ' 亿';
-  if (abs >= 1e8) return yi.toFixed(2).replace(/\.00$/, '') + ' 亿';
-  if (abs >= 1e6) return yi.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
-  if (abs >= 1e4) return yi.toFixed(4).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
-  return yi.toFixed(6).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
+  if (abs >= 1e8) return (v / 1e8).toFixed(2).replace(/\.00$/, '') + ' 亿';
+  if (abs >= 1e6) return (v / 1e6).toFixed(2).replace(/\.?0+$/, '') + 'M';
+  if (abs >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
+  return String(Math.round(v));
+}
+
+function previewCustomApiUrl(rawBaseUrl, kind) {
+  const trimmed = String(rawBaseUrl || '').trim();
+  if (!trimmed) return '';
+  const rawOverride = trimmed.endsWith('#');
+  const withoutHash = rawOverride ? trimmed.slice(0, -1) : trimmed;
+  const suffix = kind === 'anthropic-messages' ? '/messages' : kind === 'openai-responses' ? '/responses' : kind === 'models' ? '/models' : '/chat/completions';
+  let parsed;
+  try {
+    parsed = new URL(withoutHash);
+  } catch {
+    const clean = withoutHash.replace(/\/+$/, '');
+    if (!clean) return '';
+    if (rawOverride && kind !== 'models') return clean;
+    return /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(clean) ? `${clean}${suffix}` : `${clean}/v1${suffix}`;
+  }
+  const search = parsed.search || '';
+  const pathname = parsed.pathname.replace(/\/+$/, '');
+  if (rawOverride && kind !== 'models') return `${parsed.origin}${pathname}${search}`;
+  const endpointSuffixes = ['/chat/completions', '/messages', '/responses', '/images/generations', '/images/edits', '/models'];
+  let rootPath = pathname;
+  for (const suf of endpointSuffixes) {
+    if (pathname.toLowerCase().endsWith(suf)) {
+      if (
+        (kind === 'openai-chat' && suf === '/chat/completions') ||
+        (kind === 'anthropic-messages' && suf === '/messages') ||
+        (kind === 'openai-responses' && suf === '/responses') ||
+        (kind === 'models' && suf === '/models')
+      ) {
+        return `${parsed.origin}${pathname}${search}`;
+      }
+      rootPath = pathname.slice(0, -suf.length).replace(/\/+$/, '');
+      break;
+    }
+  }
+  const hasVersion = /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(rootPath);
+  const prefix = hasVersion ? rootPath : `${rootPath}/v1`;
+  return `${parsed.origin}${prefix}${suffix}${search}`;
+}
+
+let _rowUid = 1;
+function parseMappingRows(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return [];
+  const rows = [];
+  if (s.startsWith('{')) {
+    try {
+      const obj = JSON.parse(s);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        for (const [k, v] of Object.entries(obj)) {
+          if (String(k).trim() || String(v).trim()) rows.push({ id: _rowUid++, from: String(k).trim(), to: String(v).trim() });
+        }
+        return rows;
+      }
+    } catch {}
+  }
+  for (const part of s.split(/[,;\r\n]+/)) {
+    const t = part.trim();
+    if (!t) continue;
+    const eq = t.indexOf('=');
+    if (eq > 0) rows.push({ id: _rowUid++, from: t.slice(0, eq).trim(), to: t.slice(eq + 1).trim() });
+  }
+  return rows;
+}
+function serializeMappingRows(rows) {
+  return (rows || [])
+    .map((r) => ({ from: String(r.from || '').trim(), to: String(r.to || '').trim() }))
+    .filter((r) => r.from && r.to)
+    .map((r) => `${r.from}=${r.to}`)
+    .join('\n');
+}
+function parseHeaderRows(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return [];
+  const rows = [];
+  if (s.startsWith('{')) {
+    try {
+      const obj = JSON.parse(s);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        for (const [k, v] of Object.entries(obj)) {
+          rows.push({ id: _rowUid++, key: String(k).trim(), value: v == null ? '' : String(v).trim() });
+        }
+        return rows;
+      }
+    } catch {}
+  }
+  for (const line of s.split(/[\r\n]+/)) {
+    const t = line.trim();
+    const ci = t.indexOf(':');
+    if (ci > 0) rows.push({ id: _rowUid++, key: t.slice(0, ci).trim(), value: t.slice(ci + 1).trim() });
+  }
+  return rows;
+}
+function serializeHeaderRows(rows) {
+  const obj = {};
+  for (const r of rows || []) {
+    const k = String(r.key || '').trim();
+    const v = String(r.value || '').trim();
+    if (k && v) obj[k] = v;
+  }
+  return Object.keys(obj).length > 0 ? JSON.stringify(obj) : '';
+}
+function localGlobMatch(pattern, value) {
+  const p = String(pattern || '').toLowerCase();
+  const v = String(value || '').toLowerCase();
+  if (p === '*' || p === v) return true;
+  if (!p.includes('*')) return false;
+  const esc = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${esc}$`, 'i').test(v);
+}
+function evalLocalMappingSandbox(supportedRaw, mappingRows, discovered, inputModel) {
+  const target = String(inputModel || '').trim();
+  if (!target) return null;
+  const lowTarget = target.toLowerCase();
+  const mapEntries = (mappingRows || []).map((r) => [String(r.from || '').trim(), String(r.to || '').trim()]).filter(([a, b]) => a && b);
+  let mapped = target;
+  let mappedBy = null;
+  for (const [alias, to] of mapEntries) {
+    if (alias.toLowerCase() === lowTarget) {
+      mapped = to;
+      mappedBy = `${alias} → ${to}`;
+      break;
+    }
+  }
+  if (!mappedBy) {
+    for (const [alias, to] of mapEntries) {
+      if (!alias.includes('*')) continue;
+      const lowA = alias.toLowerCase();
+      const idx = lowA.indexOf('*');
+      const pre = lowA.slice(0, idx);
+      const post = lowA.slice(idx + 1);
+      if (lowTarget.startsWith(pre) && lowTarget.endsWith(post) && lowTarget.length >= pre.length + post.length) {
+        const cap = target.slice(pre.length, post.length ? target.length - post.length : undefined);
+        mapped = to.includes('*') ? to.replace('*', cap) : to;
+        mappedBy = `${alias} → ${to}`;
+        break;
+      }
+    }
+  }
+  let tier = 'wildcard';
+  if (mapEntries.some(([a]) => a.toLowerCase() === lowTarget)) tier = 'exact';
+  else if (mapEntries.some(([a]) => a.includes('*') && localGlobMatch(a, target))) tier = 'glob';
+  else {
+    const sup = String(supportedRaw || '').split(/[,，;\r\n]+/).map((x) => x.trim()).filter(Boolean);
+    if (sup.length > 0) {
+      if (sup.some((p) => p.toLowerCase() === lowTarget)) tier = 'exact';
+      else if (sup.some((p) => p !== '*' && localGlobMatch(p, target))) tier = 'glob';
+      else if (sup.some((p) => p === '*')) tier = 'wildcard';
+      else tier = 'blocked';
+    } else if ((discovered || []).some((d) => String(d || '').toLowerCase() === lowTarget)) {
+      tier = 'discovered';
+    }
+  }
+  return { tier, mapped, mappedBy };
 }
 
 function parseCurlOrConfig(rawText) {
@@ -4198,12 +4353,12 @@ function parseCurlOrConfig(rawText) {
   }
 
   const keys = [];
-  const authMatch = normalized.match(/-H\s+['"]?Authorization\s*:\s*(?:Bearer\s+)?([^'"\s]+)['"]?/i);
+  const authMatch = normalized.match(/(?:-H|--header)\s+['"]?Authorization\s*:\s*(?:Bearer\s+)?([^'"\s]+)['"]?/i);
   if (authMatch && authMatch[1] && !authMatch[1].startsWith('<') && !authMatch[1].startsWith('$')) {
     keys.push(authMatch[1].trim());
     out.authStyle = /Authorization\s*:\s*Bearer/i.test(authMatch[0]) ? 'bearer' : 'raw';
   }
-  const xKeyMatch = normalized.match(/-H\s+['"]?x-api-key\s*:\s*([^'"\s]+)['"]?/i);
+  const xKeyMatch = normalized.match(/(?:-H|--header)\s+['"]?x-api-key\s*:\s*([^'"\s]+)['"]?/i);
   if (xKeyMatch && xKeyMatch[1] && !xKeyMatch[1].startsWith('<')) {
     keys.push(xKeyMatch[1].trim());
     out.authStyle = 'x-api-key';
@@ -4221,7 +4376,7 @@ function parseCurlOrConfig(rawText) {
   }
   if (keys.length > 0) out.apiKeysText = Array.from(new Set(keys)).join('\n');
 
-  const hdrMatches = [...normalized.matchAll(/-H\s+['"]([^:'"]+):\s*([^'"]+)['"]/gi)];
+  const hdrMatches = [...normalized.matchAll(/(?:-H|--header)\s+['"]([^:'"]+):\s*([^'"]+)['"]/gi)];
   for (const m of hdrMatches) {
     const hk = m[1].trim();
     const hv = m[2].trim();
@@ -4256,40 +4411,76 @@ return defineComponent({
     const cfg = ref({ loadBalanceStrategy: 'round-robin', sessionAffinityTtlSec: 0, defaultMaxConcurrency: 10, maxRetries: null });
     const runtime = ref({ totalKeys: 0, healthyKeys: 0, cooledKeys: 0, todayRequests: 0, todaySuccessRate: 1, todayTokens: 0, avgLatencyMs: null, probedLatencyCount: 0, endpoints: [], linkedGlobalRoutes: [] });
 
+    // Workbench filters, view mode & bulk selection
+    const filterStatus = ref('all');
+    const searchQ = ref('');
+    const viewMode = ref('cards');
+    const bulkMode = ref(false);
+    const selectedIds = ref(new Set());
+    const bulkProxyVal = ref('__direct__');
+    const bulkBusy = ref(false);
+    const showAdvPolicy = ref(false);
     const savingCfg = ref(false);
     const probingAll = ref(false);
     const copiedEp = ref(false);
-    const showPolicy = ref(false);
-    const showMatrix = ref(true);
+    const busyMap = ref({});
+    const setBusy = (k, v) => { busyMap.value = { ...busyMap.value, [k]: v }; };
 
-    // Batch / cURL Import & Preflight Detector Modal
-    const showBatch = ref(false);
-    const batchBusy = ref(false);
-    const batchMode = ref('split');
+    // Unified Endpoint Studio Modal (Create / Edit / Batch)
+    const studioOpen = ref(false);
+    const studioIsEdit = ref(false);
+    const studioMode = ref('single');
+    const studioTab = ref('conn');
+    const studioSaving = ref(false);
+    const studioShowCurl = ref(false);
     const curlPasteText = ref('');
     const detectingPre = ref(false);
     const preDetectResult = ref(null);
-    const batchForm = ref({
-      prefix: 'DeepSeek',
-      baseUrl: 'https://api.deepseek.com',
+    const mappingSandboxInput = ref('');
+    const batchMode = ref('merge');
+    const studioForm = ref({
+      id: '',
+      name: '',
+      baseUrl: '',
       upstreamProtocol: 'openai-chat',
-      authStyle: 'bearer',
-      supportedModels: 'deepseek-*',
-      modelMapping: '',
-      customHeaders: '',
-      weight: 10,
-      maxConcurrency: 10,
+      authStyle: 'auto',
+      apiKeyMode: 'keep',
+      apiKeysText: '',
+      existingKeyCount: 0,
+      existingMaskedKeys: [],
+      existingDiscovered: [],
       proxyMode: 'direct',
       proxyId: '',
-      apiKeysText: '',
-      fleetText: '',
+      supportedModels: '',
+      mappingRows: [],
+      headerRows: [],
+      headersDirty: false,
+      extraBodyJson: '',
+      extraBodyDirty: false,
+      weight: 10,
+      priority: 100,
+      maxConcurrency: 10,
+      timeoutMs: '',
+      balanceEndpoint: '',
       autoPublish: true,
+      fleetText: '',
     });
 
-    // Snippets Modal
-    const showSnippets = ref(false);
-    const snipTab = ref('openai');
-    const snipScope = ref('global');
+    // Key Pool Manager Drawer
+    const keyPoolAccId = ref('');
+    const keyPoolProbeBusy = ref(false);
+    const keyPoolPruneBusy = ref(false);
+    const keyPoolAppendOpen = ref(false);
+    const keyPoolAppendText = ref('');
+    const keyPoolAppendBusy = ref(false);
+    const keyPoolSingleBusy = ref('');
+    const keyPoolEndpoint = computed(() => (runtime.value.endpoints || []).find((e) => e.id === keyPoolAccId.value) || null);
+
+    // Interactive Test-Chat Modal
+    const testModalOpen = ref(false);
+    const testBusy = ref(false);
+    const testForm = ref({ accountId: '', model: '', protocol: 'openai', keyIndex: '', maxTokens: 128, prompt: '请回复 OK 并简述你的模型身份。' });
+    const testResult = ref(null);
 
     // Publish-to-Router Modal
     const showPublish = ref(false);
@@ -4299,19 +4490,14 @@ return defineComponent({
     const pubSearch = ref('');
     const pubMode = ref('create-or-append');
     const pubPinAccount = ref(false);
+    const pubPrefix = ref('');
     const pubSelected = ref(new Set());
+    const pubAliasMap = ref({});
 
-    // NEW: Multi-Key Pool Inspector Modal
-    const keyPoolAccId = ref('');
-    const keyPoolProbeBusy = ref(false);
-    const keyPoolPruneBusy = ref(false);
-    const keyPoolEndpoint = computed(() => (runtime.value.endpoints || []).find((e) => e.id === keyPoolAccId.value) || null);
-
-    // NEW: Interactive Test-Chat Modal
-    const testModalOpen = ref(false);
-    const testBusy = ref(false);
-    const testForm = ref({ accountId: '', model: '', protocol: 'openai', keyIndex: '', maxTokens: 128, prompt: '请回复 OK 并简述你的模型身份。' });
-    const testResult = ref(null);
+    // Snippets Modal
+    const showSnippets = ref(false);
+    const snipTab = ref('openai');
+    const snipScope = ref('global');
 
     const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3065';
     const meta = computed(() => props.channel?.meta || {
@@ -4319,16 +4505,74 @@ return defineComponent({
       description: '独立多 API 池：统一走 /v1 全局智能路由，支持三协议互转与多 Key 轮询。',
       defaultMaxConcurrency: 10, authFields: [], activities: [],
     });
-    const enabledCount = computed(() => accounts.value.filter((a) => a.enabled).length);
+
+    const endpoints = computed(() => Array.isArray(runtime.value.endpoints) ? runtime.value.endpoints : []);
     const linkedRoutes = computed(() => Array.isArray(runtime.value.linkedGlobalRoutes) ? runtime.value.linkedGlobalRoutes : []);
-    const totalKeys = computed(() => Math.max(Number(runtime.value.totalKeys || 0), accounts.value.reduce((s, a) => s + Number(a.keyCount ?? 0), 0)));
+    const enabledCount = computed(() => endpoints.value.filter((a) => a.enabled).length);
+    const errorOrCoolCount = computed(() => endpoints.value.filter((e) => Boolean(e.lastError) || e.cooledKeys > 0 || (e.cooldownUntil && e.cooldownUntil > Date.now())).length);
+    const boundProxyCount = computed(() => endpoints.value.filter((e) => e.proxyMode === 'bound').length);
+    const totalKeys = computed(() => Math.max(Number(runtime.value.totalKeys || 0), endpoints.value.reduce((s, a) => s + Number(a.keyCount ?? 0), 0)));
     const healthyKeys = computed(() => Number(runtime.value.healthyKeys ?? totalKeys.value));
     const cooledKeys = computed(() => Number(runtime.value.cooledKeys ?? 0));
     const strategyMeta = computed(() => CAPI_STRATEGIES.find((s) => s.value === cfg.value.loadBalanceStrategy) || CAPI_STRATEGIES[0]);
-    const parsedBatchKeys = computed(() => {
-      const raw = String(batchForm.value.apiKeysText || '').trim();
+
+    const filteredEndpoints = computed(() => {
+      const q = searchQ.value.trim().toLowerCase();
+      const now = Date.now();
+      return endpoints.value.filter((ep) => {
+        if (filterStatus.value === 'enabled' && !ep.enabled) return false;
+        if (filterStatus.value === 'disabled' && ep.enabled) return false;
+        if (filterStatus.value === 'issue' && !(ep.lastError || ep.cooledKeys > 0 || (ep.cooldownUntil && ep.cooldownUntil > now))) return false;
+        if (filterStatus.value === 'bound' && ep.proxyMode !== 'bound') return false;
+        if (q) {
+          const hay = [
+            ep.name, ep.baseUrl, ep.upstreamProtocol, ep.proxyLabel, ep.supportedModels, ep.modelMapping,
+            ...(ep.discoveredModels || []),
+          ].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    });
+
+    const parsedStudioKeys = computed(() => {
+      const raw = String(studioForm.value.apiKeysText || '').trim();
       return raw ? Array.from(new Set(raw.split(/[\r\n,;]+/).map((x) => x.trim()).filter(Boolean))) : [];
     });
+    const studioExtraBodyValidation = computed(() => {
+      const s = String(studioForm.value.extraBodyJson || '').trim();
+      if (!s) return { valid: true, empty: true, msg: '' };
+      try {
+        const obj = JSON.parse(s);
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { valid: false, empty: false, msg: '必须为 JSON 对象（例如 {"temperature":0.7}）' };
+        return { valid: true, empty: false, msg: `合法 JSON（${Object.keys(obj).length} 个参数）` };
+      } catch (e) {
+        return { valid: false, empty: false, msg: e.message || 'JSON 格式有误' };
+      }
+    });
+    const studioUrlPreview = computed(() => {
+      const b = String(studioForm.value.baseUrl || '').trim();
+      if (!b) return null;
+      return {
+        chat: previewCustomApiUrl(b, studioForm.value.upstreamProtocol),
+        models: previewCustomApiUrl(b, 'models'),
+        rawOverride: b.endsWith('#'),
+      };
+    });
+    const studioCandidateModels = computed(() => {
+      const set = new Set();
+      const out = [];
+      const add = (m) => { const s = String(m || '').trim(); if (s && !set.has(s.toLowerCase())) { set.add(s.toLowerCase()); out.push(s); } };
+      for (const m of (preDetectResult.value?.models || preDetectResult.value?.sampleModels || [])) add(m);
+      for (const m of (studioForm.value.existingDiscovered || [])) add(m);
+      return out.slice(0, 80);
+    });
+    const mappingSandboxResult = computed(() => evalLocalMappingSandbox(
+      studioForm.value.supportedModels,
+      studioForm.value.mappingRows,
+      studioCandidateModels.value,
+      mappingSandboxInput.value
+    ));
 
     const pubAvailableModels = computed(() => {
       const set = new Set();
@@ -4347,19 +4591,16 @@ return defineComponent({
         });
       };
       if (pubAccountId.value) {
-        const acc = accounts.value.find((a) => a.id === pubAccountId.value);
-        const ep = Array.isArray(runtime.value.endpoints) ? runtime.value.endpoints.find((x) => x.id === pubAccountId.value) : null;
-        const disc = (ep && ep.discoveredModels) || (acc && acc.credentialsSummary && acc.credentialsSummary._discoveredModels) || [];
-        for (const d of disc) add(d, '端点已同步');
-        const sup = String((acc && acc.credentialsSummary && acc.credentialsSummary.supportedModels) || '').split(/[,，;\r\n]+/);
-        for (const s of sup) add(s, '限定模型');
-        const mm = String((acc && acc.credentialsSummary && acc.credentialsSummary.modelMapping) || '').split(/[,;\r\n]+/);
-        for (const p of mm) { const eq = p.indexOf('='); if (eq > 0) add(p.slice(0, eq), '映射别名'); }
+        const ep = endpoints.value.find((x) => x.id === pubAccountId.value);
+        if (ep) {
+          for (const d of (ep.discoveredModels || [])) add(d, ep.name);
+          for (const s of String(ep.supportedModels || '').split(/[,，;\r\n]+/)) add(s, '限定模型');
+          for (const p of String(ep.modelMapping || '').split(/[,;\r\n]+/)) { const eq = p.indexOf('='); if (eq > 0) add(p.slice(0, eq), '映射别名'); }
+        }
       } else {
         for (const m of models.value) if (m.enabled) add(m.modelId, '已同步目录');
-        for (const acc of accounts.value) {
-          const disc = (acc.credentialsSummary && acc.credentialsSummary._discoveredModels) || [];
-          for (const d of disc) add(d, acc.name);
+        for (const ep of endpoints.value) {
+          for (const d of (ep.discoveredModels || [])) add(d, ep.name);
         }
       }
       return out;
@@ -4401,18 +4642,15 @@ return defineComponent({
       }
     }
 
-    async function savePolicy(nextStrategy, nextSticky, nextConc, nextRetries) {
+    async function savePolicy(nextStrategy, nextSticky, nextConc) {
       if (savingCfg.value) return;
       savingCfg.value = true;
       try {
-        const rawR = nextRetries !== undefined ? nextRetries : cfg.value.maxRetries;
-        const cleanR = rawR === '' || rawR == null ? null : Math.min(15, Math.max(0, Math.round(Number(rawR))));
         const cleanC = Math.min(50, Math.max(1, Math.round(Number(nextConc ?? cfg.value.defaultMaxConcurrency ?? 10))));
         const body = {
           loadBalanceStrategy: nextStrategy ?? cfg.value.loadBalanceStrategy,
           sessionAffinityTtlSec: Number(nextSticky ?? cfg.value.sessionAffinityTtlSec),
           defaultMaxConcurrency: cleanC,
-          maxRetries: cleanR,
         };
         const res = await zt('/api/channels/custom-api/config', { method: 'PATCH', body: JSON.stringify(body) });
         if (res.config) cfg.value = { ...cfg.value, ...res.config };
@@ -4426,11 +4664,380 @@ return defineComponent({
       }
     }
 
+    function openCreateStudio(mode = 'single', preset = null) {
+      studioIsEdit.value = false;
+      studioMode.value = mode;
+      studioTab.value = 'conn';
+      studioShowCurl.value = false;
+      curlPasteText.value = '';
+      preDetectResult.value = null;
+      mappingSandboxInput.value = '';
+      studioForm.value = {
+        id: '',
+        name: preset ? preset.prefix : '',
+        baseUrl: preset ? preset.baseUrl : '',
+        upstreamProtocol: preset ? preset.proto : 'openai-chat',
+        authStyle: preset ? preset.auth : 'auto',
+        apiKeyMode: 'replace',
+        apiKeysText: '',
+        existingKeyCount: 0,
+        existingMaskedKeys: [],
+        existingDiscovered: [],
+        proxyMode: 'direct',
+        proxyId: '',
+        supportedModels: preset ? preset.models : '',
+        mappingRows: [],
+        headerRows: [],
+        headersDirty: false,
+        extraBodyJson: '',
+        extraBodyDirty: false,
+        weight: 10,
+        priority: 100,
+        maxConcurrency: Number(cfg.value.defaultMaxConcurrency || 10),
+        timeoutMs: '',
+        balanceEndpoint: '',
+        autoPublish: true,
+        fleetText: '',
+      };
+      studioOpen.value = true;
+    }
+
+    function openEditStudio(ep, startTab = 'conn') {
+      studioIsEdit.value = true;
+      studioMode.value = 'single';
+      studioTab.value = startTab;
+      studioShowCurl.value = false;
+      curlPasteText.value = '';
+      preDetectResult.value = null;
+      mappingSandboxInput.value = (ep.discoveredModels && ep.discoveredModels[0]) || '';
+      studioForm.value = {
+        id: ep.id,
+        name: ep.name || '',
+        baseUrl: ep.baseUrl || '',
+        upstreamProtocol: ep.upstreamProtocol || 'openai-chat',
+        authStyle: ep.authStyle || 'auto',
+        apiKeyMode: 'keep',
+        apiKeysText: '',
+        existingKeyCount: ep.keyCount || 0,
+        existingMaskedKeys: (ep.keyStatuses || []).map((k) => k.maskedKey),
+        existingDiscovered: Array.isArray(ep.discoveredModels) ? [...ep.discoveredModels] : [],
+        proxyMode: ep.proxyMode === 'bound' ? 'bound' : 'direct',
+        proxyId: ep.proxyId || '',
+        supportedModels: ep.supportedModels || '',
+        mappingRows: parseMappingRows(ep.modelMapping),
+        headerRows: parseHeaderRows(ep.customHeaders),
+        headersDirty: false,
+        extraBodyJson: ep.extraBodyJson || '',
+        extraBodyDirty: false,
+        weight: Number(ep.weight || 10),
+        priority: Number(ep.priority ?? 100),
+        maxConcurrency: Number(ep.maxConcurrency || 10),
+        timeoutMs: ep.timeoutMs ? String(ep.timeoutMs) : '',
+        balanceEndpoint: ep.balanceEndpoint || '',
+        autoPublish: false,
+        fleetText: '',
+      };
+      studioOpen.value = true;
+    }
+
+    function applyStudioPreset(pr) {
+      studioForm.value = {
+        ...studioForm.value,
+        name: studioForm.value.name && studioIsEdit.value ? studioForm.value.name : pr.prefix,
+        baseUrl: pr.baseUrl,
+        upstreamProtocol: pr.proto,
+        authStyle: pr.auth,
+        supportedModels: pr.models,
+      };
+      preDetectResult.value = null;
+    }
+
+    function applyCurlImport() {
+      const parsed = parseCurlOrConfig(curlPasteText.value);
+      if (!parsed || (!parsed.baseUrl && !parsed.apiKeysText)) {
+        emit('notify', '未能从粘贴内容中识别出 http(s) 地址或 API Key');
+        return;
+      }
+      const next = { ...studioForm.value };
+      if (parsed.prefix && !studioIsEdit.value) next.name = parsed.prefix;
+      if (parsed.baseUrl) next.baseUrl = parsed.baseUrl;
+      if (parsed.upstreamProtocol) next.upstreamProtocol = parsed.upstreamProtocol;
+      if (parsed.authStyle) next.authStyle = parsed.authStyle;
+      if (parsed.apiKeysText) {
+        next.apiKeysText = parsed.apiKeysText;
+        if (studioIsEdit.value) next.apiKeyMode = 'append';
+      }
+      if (parsed.supportedModels) next.supportedModels = parsed.supportedModels;
+      if (parsed.customHeadersObj && Object.keys(parsed.customHeadersObj).length > 0) {
+        next.headerRows = Object.entries(parsed.customHeadersObj).map(([k, v]) => ({ id: _rowUid++, key: k, value: v }));
+        next.headersDirty = true;
+      }
+      studioForm.value = next;
+      preDetectResult.value = null;
+      studioShowCurl.value = false;
+      emit('notify', '已自动解析填入接口地址、协议与 API Key，可直接一键探测');
+    }
+
+    async function runPrecheckDetect() {
+      if (detectingPre.value) return;
+      const f = studioForm.value;
+      if (!f.baseUrl.trim()) {
+        emit('notify', '请先填写 Base URL / 接口地址');
+        return;
+      }
+      detectingPre.value = true;
+      preDetectResult.value = null;
+      try {
+        const hdrStr = f.headersDirty ? serializeHeaderRows(f.headerRows) : undefined;
+        const res = await zt('/api/channels/custom-api/detect', {
+          method: 'POST',
+          body: JSON.stringify({
+            accountId: studioIsEdit.value ? f.id : undefined,
+            baseUrl: f.baseUrl.trim(),
+            apiKey: (!studioIsEdit.value || f.apiKeyMode !== 'keep') ? f.apiKeysText : '',
+            upstreamProtocol: f.upstreamProtocol,
+            authStyle: f.authStyle,
+            ...(hdrStr !== undefined ? { customHeaders: hdrStr } : {}),
+            supportedModels: f.supportedModels,
+            balanceEndpoint: f.balanceEndpoint,
+            proxyMode: f.proxyMode,
+            proxyId: f.proxyMode === 'bound' ? f.proxyId : null,
+          }),
+        });
+        preDetectResult.value = res;
+        emit('notify', res.ok ? `探测连通 (${res.latencyMs}ms · 发现 ${res.modelsCount} 个模型)` : `探测异常：${res.message}`);
+      } catch (err) {
+        preDetectResult.value = { ok: false, message: err.message || '探测失败' };
+        emit('notify', err.message || '探测失败');
+      } finally {
+        detectingPre.value = false;
+      }
+    }
+
+    function applyDetectedProtocolAndAuth() {
+      const r = preDetectResult.value;
+      if (!r) return;
+      if (r.detectedProtocol) studioForm.value.upstreamProtocol = r.detectedProtocol;
+      if (r.detectedAuthStyle) studioForm.value.authStyle = r.detectedAuthStyle;
+      emit('notify', `已应用推荐协议 ${r.detectedProtocol} · 鉴权 ${r.detectedAuthStyle}`);
+    }
+
+    function toggleSupportedModelChip(modelId) {
+      const list = String(studioForm.value.supportedModels || '').split(/[,，;\r\n]+/).map((x) => x.trim()).filter(Boolean);
+      const idx = list.findIndex((x) => x.toLowerCase() === modelId.toLowerCase());
+      if (idx >= 0) list.splice(idx, 1);
+      else list.push(modelId);
+      studioForm.value.supportedModels = list.join(', ');
+    }
+    function isModelInSupported(modelId) {
+      return String(studioForm.value.supportedModels || '').split(/[,，;\r\n]+/).some((x) => x.trim().toLowerCase() === modelId.toLowerCase());
+    }
+
+    async function submitStudio() {
+      if (studioSaving.value) return;
+      const f = studioForm.value;
+      if (!studioIsEdit.value && studioMode.value === 'batch') {
+        studioSaving.value = true;
+        try {
+          const payload = batchMode.value === 'fleet'
+            ? { mode: 'fleet', fleetText: f.fleetText, weight: Number(f.weight || 10), maxConcurrency: Number(f.maxConcurrency || 10), proxyMode: f.proxyMode, proxyId: f.proxyMode === 'bound' ? f.proxyId : null }
+            : {
+                mode: batchMode.value,
+                namePrefix: f.name.trim() || '自定义API',
+                baseUrl: f.baseUrl.trim(),
+                upstreamProtocol: f.upstreamProtocol,
+                authStyle: f.authStyle,
+                supportedModels: f.supportedModels.trim(),
+                modelMapping: serializeMappingRows(f.mappingRows),
+                customHeaders: serializeHeaderRows(f.headerRows),
+                weight: Number(f.weight || 10),
+                maxConcurrency: Number(f.maxConcurrency || 10),
+                proxyMode: f.proxyMode,
+                proxyId: f.proxyMode === 'bound' ? f.proxyId : null,
+                apiKeysText: f.apiKeysText,
+              };
+          const res = await zt('/api/channels/custom-api/accounts/batch', { method: 'POST', body: JSON.stringify(payload) });
+          let pubNote = '';
+          if (f.autoPublish && res.createdCount > 0) {
+            await zt('/api/channels/custom-api/models/sync', { method: 'POST', body: '{}' }).catch(() => null);
+            const mRes = await zt('/api/channels/custom-api/models').catch(() => ({ models: [] }));
+            const cand = (mRes.models || []).filter((m) => m.enabled && m.modelId && !String(m.modelId).includes('*')).map((m) => m.modelId).slice(0, 40);
+            if (cand.length) {
+              const pr = await zt('/api/channels/custom-api/publish-to-router', { method: 'POST', body: JSON.stringify({ models: cand, mode: 'create-or-append' }) }).catch(() => null);
+              if (pr) pubNote = ` · 已发布 ${pr.createdCount + pr.appendedCount} 模型到 /v1`;
+            }
+          }
+          emit('notify', `批量导入成功：创建 ${res.createdCount} 个端点${pubNote}`);
+          studioOpen.value = false;
+          await loadAll();
+        } catch (err) {
+          emit('notify', err.message || '批量导入失败');
+        } finally {
+          studioSaving.value = false;
+        }
+        return;
+      }
+
+      if (!f.baseUrl.trim()) { emit('notify', '请填写 Base URL / 接口地址'); studioTab.value = 'conn'; return; }
+      if (!studioIsEdit.value && parsedStudioKeys.value.length === 0) { emit('notify', '请至少输入 1 把 API Key'); studioTab.value = 'conn'; return; }
+      if (studioIsEdit.value && f.apiKeyMode !== 'keep' && parsedStudioKeys.value.length === 0) { emit('notify', '请输入要追加或替换的 API Key，或切回「保持不变」'); studioTab.value = 'conn'; return; }
+      if (!studioExtraBodyValidation.value.valid) { emit('notify', `附加请求体 JSON 有误：${studioExtraBodyValidation.value.msg}`); studioTab.value = 'adv'; return; }
+
+      studioSaving.value = true;
+      try {
+        const mappingStr = serializeMappingRows(f.mappingRows);
+        const headersStr = serializeHeaderRows(f.headerRows);
+        const cleanName = f.name.trim() || (() => { try { return new URL(f.baseUrl.trim().replace(/#$/, '')).hostname.replace(/^api\./i, ''); } catch { return '自定义API'; } })();
+
+        if (!studioIsEdit.value) {
+          const creds = {
+            baseUrl: f.baseUrl.trim(),
+            apiKey: parsedStudioKeys.value.join('\n'),
+            upstreamProtocol: f.upstreamProtocol,
+            authStyle: f.authStyle,
+            supportedModels: f.supportedModels.trim(),
+            modelMapping: mappingStr,
+            customHeaders: headersStr,
+            weight: String(Math.min(100, Math.max(1, Math.round(Number(f.weight || 10))))),
+            balanceEndpoint: f.balanceEndpoint.trim(),
+            timeoutMs: f.timeoutMs ? String(f.timeoutMs).trim() : '',
+            extraBodyJson: f.extraBodyJson.trim(),
+          };
+          const res = await zt('/api/channels/custom-api/accounts', {
+            method: 'POST',
+            body: JSON.stringify({
+              name: cleanName,
+              enabled: true,
+              proxyMode: f.proxyMode,
+              proxyId: f.proxyMode === 'bound' ? f.proxyId : null,
+              maxConcurrency: Math.max(1, Number(f.maxConcurrency || 10)),
+              priority: Number(f.priority ?? 100),
+              credentials: creds,
+            }),
+          });
+          let pubNote = '';
+          const newId = res?.account?.id;
+          if (f.autoPublish && newId) {
+            const syncRes = await zt(`/api/channels/custom-api/accounts/${newId}/sync-models`, { method: 'POST', body: '{}' }).catch(() => null);
+            const disc = Array.isArray(syncRes?.discoveredModels) ? syncRes.discoveredModels : [];
+            const sup = f.supportedModels.split(/[,，;\r\n]+/).map((x) => x.trim()).filter((x) => x && !x.includes('*'));
+            const cand = Array.from(new Set([...disc, ...sup])).slice(0, 40);
+            if (cand.length > 0) {
+              const pr = await zt('/api/channels/custom-api/publish-to-router', {
+                method: 'POST',
+                body: JSON.stringify({ accountId: newId, pinAccount: false, models: cand, mode: 'create-or-append' }),
+              }).catch(() => null);
+              if (pr) pubNote = ` · 已发布 ${pr.createdCount + pr.appendedCount} 模型到 /v1`;
+            }
+          }
+          emit('notify', `端点「${cleanName}」创建成功${pubNote}`);
+        } else {
+          const credsPatch = {
+            baseUrl: f.baseUrl.trim(),
+            upstreamProtocol: f.upstreamProtocol,
+            authStyle: f.authStyle,
+            weight: String(Math.min(100, Math.max(1, Math.round(Number(f.weight || 10))))),
+          };
+          const clearKeys = [];
+          const setOrClear = (k, val) => {
+            const s = String(val ?? '').trim();
+            if (s) credsPatch[k] = s;
+            else clearKeys.push(k);
+          };
+          setOrClear('supportedModels', f.supportedModels);
+          setOrClear('modelMapping', mappingStr);
+          setOrClear('balanceEndpoint', f.balanceEndpoint);
+          setOrClear('timeoutMs', f.timeoutMs);
+          if (f.headersDirty) setOrClear('customHeaders', headersStr);
+          if (f.extraBodyDirty) setOrClear('extraBodyJson', f.extraBodyJson);
+          if (f.apiKeyMode === 'replace') credsPatch.apiKey = parsedStudioKeys.value.join('\n');
+
+          await zt(`/api/channels/custom-api/accounts/${f.id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              name: cleanName,
+              proxyMode: f.proxyMode,
+              proxyId: f.proxyMode === 'bound' ? f.proxyId : null,
+              maxConcurrency: Math.max(1, Number(f.maxConcurrency || 10)),
+              priority: Number(f.priority ?? 100),
+              credentials: credsPatch,
+              clearCredentialKeys: clearKeys,
+            }),
+          });
+          let keyNote = '';
+          if (f.apiKeyMode === 'append') {
+            const kRes = await zt(`/api/channels/custom-api/accounts/${f.id}/keys`, {
+              method: 'POST',
+              body: JSON.stringify({ action: 'append', apiKeysText: f.apiKeysText }),
+            });
+            keyNote = ` · 追加 ${kRes.addedCount || 0} 把 Key（共 ${kRes.totalKeys || 0} 把）`;
+          }
+          emit('notify', `端点「${cleanName}」配置已更新${keyNote}`);
+        }
+        studioOpen.value = false;
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '保存端点失败');
+      } finally {
+        studioSaving.value = false;
+      }
+    }
+
+    async function toggleEndpointEnabled(ep) {
+      setBusy(`${ep.id}:toggle`, true);
+      try {
+        await zt(`/api/channels/custom-api/accounts/${ep.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !ep.enabled }) });
+        emit('notify', `[${ep.name}] 已${!ep.enabled ? '启用' : '停用'}`);
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '切换状态失败');
+      } finally {
+        setBusy(`${ep.id}:toggle`, false);
+      }
+    }
+    async function probeSingleEndpoint(ep) {
+      setBusy(`${ep.id}:probe`, true);
+      try {
+        const res = await zt('/api/channels/custom-api/activities/probe_balance/run', { method: 'POST', body: JSON.stringify({ accountId: ep.id }) });
+        const r = res?.result || res || {};
+        emit('notify', `[${ep.name}] ${r.message || (r.success ? '探测正常' : '探测失败')}`);
+        await loadAll();
+      } catch (err) {
+        emit('notify', `[${ep.name}] 探测失败：${err.message}`);
+      } finally {
+        setBusy(`${ep.id}:probe`, false);
+      }
+    }
+    async function cloneEndpoint(ep) {
+      setBusy(`${ep.id}:clone`, true);
+      try {
+        const res = await zt(`/api/channels/custom-api/accounts/${ep.id}/clone`, { method: 'POST', body: '{}' });
+        emit('notify', `已复制新端点「${res?.account?.name || ep.name + ' (副本)'}」`);
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '复制端点失败');
+      } finally {
+        setBusy(`${ep.id}:clone`, false);
+      }
+    }
+    async function deleteEndpoint(ep) {
+      if (!confirm(`确定删除自定义 API 端点「${ep.name}」及其 ${ep.keyCount || 0} 把密钥吗？此操作不可撤销。`)) return;
+      setBusy(`${ep.id}:del`, true);
+      try {
+        await zt(`/api/channels/custom-api/accounts/${ep.id}`, { method: 'DELETE' });
+        emit('notify', `已删除端点「${ep.name}」`);
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '删除端点失败');
+      } finally {
+        setBusy(`${ep.id}:del`, false);
+      }
+    }
     async function runProbeAll() {
-      if (probingAll.value || accounts.value.length === 0) return;
+      if (probingAll.value || endpoints.value.length === 0) return;
       probingAll.value = true;
       try {
-        const res = await zt('/api/channels/custom-api/probe-all', { method: 'POST', body: JSON.stringify({}) });
+        const res = await zt('/api/channels/custom-api/probe-all', { method: 'POST', body: '{}' });
         emit('notify', `全端点测速完成：可用 ${res.okCount}/${res.total}${res.avgLatencyMs ? ` · 均延迟 ${res.avgLatencyMs}ms` : ''}`);
         await loadAll();
       } catch (err) {
@@ -4439,17 +5046,50 @@ return defineComponent({
         probingAll.value = false;
       }
     }
-
     async function syncEndpointModels(ep) {
+      setBusy(`${ep.id}:sync`, true);
       try {
         const res = await zt(`/api/channels/custom-api/accounts/${ep.id}/sync-models`, { method: 'POST', body: '{}' });
         emit('notify', `[${ep.name}] 模型同步完成：共 ${res.fetchedCount ?? (res.discoveredModels || []).length} 个（新增 ${res.addedCount || 0}）`);
         await loadAll();
       } catch (err) {
         emit('notify', `[${ep.name}] 同步失败：${err.message}`);
+      } finally {
+        setBusy(`${ep.id}:sync`, false);
       }
     }
 
+    function toggleSelectId(id) {
+      const s = new Set(selectedIds.value);
+      s.has(id) ? s.delete(id) : s.add(id);
+      selectedIds.value = s;
+    }
+    function selectAllFiltered(flag) {
+      if (!flag) { selectedIds.value = new Set(); return; }
+      selectedIds.value = new Set(filteredEndpoints.value.map((e) => e.id));
+    }
+    async function runBulkAction(action, extra = {}) {
+      const ids = Array.from(selectedIds.value);
+      if (!ids.length || bulkBusy.value) return;
+      if (action === 'delete' && !confirm(`确定批量删除选中的 ${ids.length} 个端点吗？`)) return;
+      bulkBusy.value = true;
+      try {
+        const res = await zt('/api/channels/custom-api/accounts/batch', { method: 'POST', body: JSON.stringify({ accountIds: ids, action, ...extra }) });
+        emit('notify', `批量操作已完成（影响 ${res.affected || ids.length} 个端点）`);
+        selectedIds.value = new Set();
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '批量操作失败');
+      } finally {
+        bulkBusy.value = false;
+      }
+    }
+
+    function openKeyPoolDrawer(epId, openAppend = false) {
+      keyPoolAccId.value = epId;
+      keyPoolAppendOpen.value = openAppend;
+      keyPoolAppendText.value = '';
+    }
     async function probeKeyPool(accId) {
       if (!accId || keyPoolProbeBusy.value) return;
       keyPoolProbeBusy.value = true;
@@ -4463,18 +5103,21 @@ return defineComponent({
         keyPoolProbeBusy.value = false;
       }
     }
-
-    async function clearKeyPoolCooldown(accId) {
+    async function clearKeyPoolCooldown(accId, fp = '') {
       if (!accId) return;
       try {
-        await zt(`/api/channels/custom-api/accounts/${accId}/clear-cooldown`, { method: 'POST', body: '{}' });
-        emit('notify', '已解除该端点及全部 Key 冷却状态');
+        if (fp) {
+          await zt(`/api/channels/custom-api/accounts/${accId}/keys`, { method: 'POST', body: JSON.stringify({ action: 'clear-cooldown', fingerprint: fp }) });
+          emit('notify', '已解除该把 Key 的冷却状态');
+        } else {
+          await zt(`/api/channels/custom-api/accounts/${accId}/clear-cooldown`, { method: 'POST', body: '{}' });
+          emit('notify', '已解除该端点及全部 Key 的冷却与错误状态');
+        }
         await loadAll();
       } catch (err) {
         emit('notify', err.message || '解冻失败');
       }
     }
-
     async function pruneDeadKeys(accId) {
       if (!accId || keyPoolPruneBusy.value) return;
       if (!confirm('确定从该端点密钥池中移除最近返回 401/403 鉴权失效的 Key 吗？')) return;
@@ -4489,11 +5132,52 @@ return defineComponent({
         keyPoolPruneBusy.value = false;
       }
     }
+    async function appendKeysToPool(accId) {
+      if (!accId || keyPoolAppendBusy.value || !keyPoolAppendText.value.trim()) return;
+      keyPoolAppendBusy.value = true;
+      try {
+        const res = await zt(`/api/channels/custom-api/accounts/${accId}/keys`, { method: 'POST', body: JSON.stringify({ action: 'append', apiKeysText: keyPoolAppendText.value }) });
+        emit('notify', `已追加 ${res.addedCount || 0} 把新 Key${res.duplicateCount ? `（自动跳过 ${res.duplicateCount} 把重复）` : ''}，当前共 ${res.totalKeys} 把`);
+        keyPoolAppendText.value = '';
+        keyPoolAppendOpen.value = false;
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '追加 Key 失败');
+      } finally {
+        keyPoolAppendBusy.value = false;
+      }
+    }
+    async function probeSingleKey(accId, k) {
+      if (!accId || keyPoolSingleBusy.value) return;
+      keyPoolSingleBusy.value = k.fingerprint;
+      try {
+        const res = await zt(`/api/channels/custom-api/accounts/${accId}/keys`, { method: 'POST', body: JSON.stringify({ action: 'probe-one', fingerprint: k.fingerprint }) });
+        emit('notify', res.ok ? `Key #${k.index + 1} 正常 (${res.latencyMs}ms · HTTP ${res.statusCode})` : `Key #${k.index + 1} 异常 (HTTP ${res.statusCode})：${res.error || ''}`);
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '单 Key 检测失败');
+      } finally {
+        keyPoolSingleBusy.value = '';
+      }
+    }
+    async function removeSingleKey(accId, k) {
+      if (!confirm(`确定从密钥池中移除 Key #${k.index + 1} (${k.maskedKey}) 吗？`)) return;
+      keyPoolSingleBusy.value = k.fingerprint;
+      try {
+        const res = await zt(`/api/channels/custom-api/accounts/${accId}/keys`, { method: 'POST', body: JSON.stringify({ action: 'remove', fingerprint: k.fingerprint }) });
+        emit('notify', `已移除 Key #${k.index + 1}，池内剩余 ${res.remainingKeys} 把`);
+        await loadAll();
+      } catch (err) {
+        emit('notify', err.message || '移除失败');
+      } finally {
+        keyPoolSingleBusy.value = '';
+      }
+    }
 
-    function openTestModal(ep, keyIdx = '') {
+    function openTestModal(ep, keyIdx = '', presetModel = '') {
       const firstDisc = (ep.discoveredModels && ep.discoveredModels[0]) || '';
       const firstSup = String(ep.supportedModels || '').split(/[,，;\r\n]+/).map((x) => x.trim()).find((x) => x && !x.includes('*')) || '';
-      const defModel = firstSup || firstDisc || (models.value.find((m) => m.enabled)?.modelId) || 'gpt-4o-mini';
+      const defModel = presetModel || firstSup || firstDisc || (models.value.find((m) => m.enabled)?.modelId) || 'gpt-4o-mini';
       testForm.value = {
         accountId: ep.id,
         model: defModel,
@@ -4505,8 +5189,7 @@ return defineComponent({
       testResult.value = null;
       testModalOpen.value = true;
     }
-
-    const testModalEndpoint = computed(() => (runtime.value.endpoints || []).find((e) => e.id === testForm.value.accountId) || null);
+    const testModalEndpoint = computed(() => endpoints.value.find((e) => e.id === testForm.value.accountId) || null);
     const testCandidateModels = computed(() => {
       const ep = testModalEndpoint.value;
       const set = new Set();
@@ -4519,7 +5202,6 @@ return defineComponent({
       for (const m of models.value) if (m.enabled) add(m.modelId);
       return out.slice(0, 60);
     });
-
     async function runInteractiveTestChat() {
       if (testBusy.value || !testForm.value.accountId) return;
       testBusy.value = true;
@@ -4532,10 +5214,7 @@ return defineComponent({
           maxTokens: Number(testForm.value.maxTokens || 128),
           ...(testForm.value.keyIndex !== '' ? { keyIndex: Number(testForm.value.keyIndex) } : {}),
         };
-        const res = await zt(`/api/channels/custom-api/accounts/${testForm.value.accountId}/test-chat`, {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
+        const res = await zt(`/api/channels/custom-api/accounts/${testForm.value.accountId}/test-chat`, { method: 'POST', body: JSON.stringify(payload) });
         testResult.value = res;
         emit('notify', res.ok ? `测试成功 (${res.latencyMs}ms · ${res.model})` : `测试失败 (HTTP ${res.statusCode})`);
         await loadAll();
@@ -4547,72 +5226,20 @@ return defineComponent({
       }
     }
 
-    function applyCurlImport() {
-      const parsed = parseCurlOrConfig(curlPasteText.value);
-      if (!parsed || (!parsed.baseUrl && !parsed.apiKeysText)) {
-        emit('notify', '未能从粘贴内容中识别出 http(s) 地址或 API Key');
-        return;
-      }
-      const next = { ...batchForm.value };
-      if (parsed.prefix) next.prefix = parsed.prefix;
-      if (parsed.baseUrl) next.baseUrl = parsed.baseUrl;
-      if (parsed.upstreamProtocol) next.upstreamProtocol = parsed.upstreamProtocol;
-      if (parsed.authStyle) next.authStyle = parsed.authStyle;
-      if (parsed.apiKeysText) next.apiKeysText = parsed.apiKeysText;
-      if (parsed.supportedModels) next.supportedModels = parsed.supportedModels;
-      if (parsed.customHeadersObj && Object.keys(parsed.customHeadersObj).length > 0) {
-        next.customHeaders = JSON.stringify(parsed.customHeadersObj);
-      }
-      batchForm.value = next;
-      preDetectResult.value = null;
-      emit('notify', '已自动解析填入 Base URL、协议与 API Key，可直接探测或导入');
-    }
-
-    async function runPrecheckDetect() {
-      if (detectingPre.value) return;
-      if (!batchForm.value.baseUrl.trim()) {
-        emit('notify', '请先填写 Base URL');
-        return;
-      }
-      detectingPre.value = true;
-      preDetectResult.value = null;
-      try {
-        const res = await zt('/api/channels/custom-api/detect', {
-          method: 'POST',
-          body: JSON.stringify({
-            baseUrl: batchForm.value.baseUrl,
-            apiKey: batchForm.value.apiKeysText,
-            upstreamProtocol: batchForm.value.upstreamProtocol,
-            authStyle: batchForm.value.authStyle,
-            customHeaders: batchForm.value.customHeaders,
-            supportedModels: batchForm.value.supportedModels,
-            proxyMode: batchForm.value.proxyMode,
-            proxyId: batchForm.value.proxyMode === 'bound' ? batchForm.value.proxyId : null,
-          }),
-        });
-        preDetectResult.value = res;
-        emit('notify', res.ok ? `预检连通 (${res.latencyMs}ms · ${res.modelsCount} 模型)` : `预检异常：${res.message}`);
-      } catch (err) {
-        preDetectResult.value = { ok: false, message: err.message || '预检失败' };
-        emit('notify', err.message || '预检失败');
-      } finally {
-        detectingPre.value = false;
-      }
-    }
-
     function openPublishModal(accId = '') {
       pubAccountId.value = accId;
       pubPinAccount.value = Boolean(accId);
       pubSearch.value = '';
+      pubPrefix.value = '';
+      pubAliasMap.value = {};
       const initial = new Set();
       for (const m of pubAvailableModels.value.slice(0, 30)) if (!m.routed) initial.add(m.id);
       if (initial.size === 0) for (const m of pubAvailableModels.value.slice(0, 15)) initial.add(m.id);
       pubSelected.value = initial;
       showPublish.value = true;
     }
-
     async function syncInPublish() {
-      if (pubSyncing.value || accounts.value.length === 0) return;
+      if (pubSyncing.value || endpoints.value.length === 0) return;
       pubSyncing.value = true;
       try {
         const res = pubAccountId.value
@@ -4629,15 +5256,21 @@ return defineComponent({
         pubSyncing.value = false;
       }
     }
-
+    function effectiveUnifiedName(upstreamId) {
+      const custom = String(pubAliasMap.value[upstreamId] || '').trim();
+      if (custom) return custom;
+      const pre = String(pubPrefix.value || '').trim();
+      return pre ? `${pre}${upstreamId}` : upstreamId;
+    }
     async function submitPublish() {
       const picked = Array.from(pubSelected.value);
       if (!picked.length || pubBusy.value) return;
       pubBusy.value = true;
       try {
+        const payloadModels = picked.map((up) => ({ upstreamModel: up, unifiedModel: effectiveUnifiedName(up) }));
         const res = await zt('/api/channels/custom-api/publish-to-router', {
           method: 'POST',
-          body: JSON.stringify({ accountId: pubAccountId.value || undefined, pinAccount: Boolean(pubAccountId.value && pubPinAccount.value), models: picked, mode: pubMode.value }),
+          body: JSON.stringify({ accountId: pubAccountId.value || undefined, pinAccount: Boolean(pubAccountId.value && pubPinAccount.value), models: payloadModels, mode: pubMode.value }),
         });
         emit('notify', `已同步到 /v1 全局路由：新建 ${res.createdCount} · 追加 ${res.appendedCount} · 跳过 ${res.skippedCount}`);
         showPublish.value = false;
@@ -4648,54 +5281,18 @@ return defineComponent({
         pubBusy.value = false;
       }
     }
-
     function togglePubModel(id) {
       const s = new Set(pubSelected.value);
       s.has(id) ? s.delete(id) : s.add(id);
       pubSelected.value = s;
     }
-    function selectAllPub(flag) {
-      if (!flag) { pubSelected.value = new Set(); return; }
+    function selectPubFilter(kind) {
+      if (kind === 'none') { pubSelected.value = new Set(); return; }
       const s = new Set(pubSelected.value);
-      for (const m of pubFilteredModels.value) s.add(m.id);
-      pubSelected.value = s;
-    }
-    function applyBatchPreset(pr) {
-      batchForm.value = { ...batchForm.value, prefix: pr.prefix, baseUrl: pr.baseUrl, upstreamProtocol: pr.proto, authStyle: pr.auth, supportedModels: pr.models };
-      preDetectResult.value = null;
-    }
-
-    async function submitBatch() {
-      if (batchBusy.value) return;
-      batchBusy.value = true;
-      try {
-        const f = batchForm.value;
-        const payload = batchMode.value === 'fleet'
-          ? { mode: 'fleet', fleetText: f.fleetText, weight: Number(f.weight || 10), maxConcurrency: Number(f.maxConcurrency || 10), proxyMode: f.proxyMode, proxyId: f.proxyMode === 'bound' ? f.proxyId : null }
-          : { mode: batchMode.value, namePrefix: f.prefix, baseUrl: f.baseUrl, upstreamProtocol: f.upstreamProtocol, authStyle: f.authStyle, supportedModels: f.supportedModels, modelMapping: f.modelMapping, customHeaders: f.customHeaders, weight: Number(f.weight || 10), maxConcurrency: Number(f.maxConcurrency || 10), proxyMode: f.proxyMode, proxyId: f.proxyMode === 'bound' ? f.proxyId : null, apiKeysText: f.apiKeysText };
-        const res = await zt('/api/channels/custom-api/accounts/batch', { method: 'POST', body: JSON.stringify(payload) });
-        let pubNote = '';
-        if (f.autoPublish && res.createdCount > 0) {
-          await zt('/api/channels/custom-api/models/sync', { method: 'POST', body: '{}' }).catch(() => null);
-          const mRes = await zt('/api/channels/custom-api/models').catch(() => ({ models: [] }));
-          const cand = (mRes.models || []).filter((m) => m.enabled && m.modelId && !String(m.modelId).includes('*')).map((m) => m.modelId).slice(0, 40);
-          if (cand.length) {
-            const pr = await zt('/api/channels/custom-api/publish-to-router', { method: 'POST', body: JSON.stringify({ models: cand, mode: 'create-or-append' }) }).catch(() => null);
-            if (pr) pubNote = ` · 自动发布 ${pr.createdCount + pr.appendedCount} 模型到 /v1`;
-          }
-        }
-        emit('notify', `批量导入成功 ${res.createdCount} 个端点${pubNote}`);
-        showBatch.value = false;
-        batchForm.value.apiKeysText = '';
-        batchForm.value.fleetText = '';
-        curlPasteText.value = '';
-        preDetectResult.value = null;
-        await loadAll();
-      } catch (err) {
-        emit('notify', err.message || '批量导入失败');
-      } finally {
-        batchBusy.value = false;
+      for (const m of pubFilteredModels.value) {
+        if (kind === 'all' || (kind === 'unrouted' && !m.routed)) s.add(m.id);
       }
+      pubSelected.value = s;
     }
 
     async function copyEndpoint() {
@@ -4704,7 +5301,10 @@ return defineComponent({
       emit('notify', ok ? `已复制全局统一入口 ${url}` : '复制失败');
       if (ok) { copiedEp.value = true; setTimeout(() => { copiedEp.value = false; }, 1800); }
     }
-
+    async function copyAny(txt, label) {
+      const ok = await copyText(txt);
+      emit('notify', ok ? `已复制 ${label}` : '复制失败');
+    }
     const snippetText = computed(() => {
       const ep = snipScope.value === 'custom' ? `${origin}/custom-api/v1` : `${origin}/v1`;
       const baseNoV1 = snipScope.value === 'custom' ? `${origin}/custom-api` : origin;
@@ -4716,20 +5316,150 @@ return defineComponent({
       return `export ANTHROPIC_BASE_URL="${baseNoV1}"\nexport ANTHROPIC_AUTH_TOKEN="<你的网关 API Key>"\nexport OPENAI_BASE_URL="${ep}"\nexport OPENAI_API_KEY="<你的网关 API Key>"`;
     });
 
-    async function copySnippet() {
-      const ok = await copyText(snippetText.value);
-      emit('notify', ok ? '已复制接入代码片段' : '复制失败');
-    }
-
     onMounted(loadAll);
 
-    const latTone = (ms) => {
-      if (ms == null) return '';
-      if (ms <= 280) return 'green';
-      if (ms <= 800) return 'amber';
-      return 'red';
-    };
+    const latTone = (ms) => (ms == null ? '' : ms <= 280 ? 'green' : ms <= 800 ? 'amber' : 'red');
     const protoBadge = (p) => p === 'anthropic-messages' ? 'Anthropic' : p === 'openai-responses' ? 'Responses' : 'OpenAI';
+    const epHealthDot = (ep) => !ep.enabled ? 'off' : (ep.lastError || (ep.keyCount > 0 && ep.healthyKeys === 0)) ? 'err' : ep.cooledKeys > 0 ? 'warn' : 'ok';
+
+    function renderEndpointCard(ep) {
+      const ks = Array.isArray(ep.keyStatuses) ? ep.keyStatuses : [];
+      const disc = Array.isArray(ep.discoveredModels) ? ep.discoveredModels : [];
+      const mapCount = parseMappingRows(ep.modelMapping).length;
+      const dot = epHealthDot(ep);
+      const isSel = selectedIds.value.has(ep.id);
+
+      return h('article', { key: 'ep-' + ep.id, class: wt(['cph-capi-card', { disabled: !ep.enabled, selected: isSel }]) }, [
+        h('div', { class: 'cph-capi-card-head' }, [
+          h('div', { class: 'cph-capi-card-id' }, [
+            bulkMode.value ? h('input', { type: 'checkbox', checked: isSel, style: { cursor: 'pointer', 'margin-right': '2px' }, onChange: () => toggleSelectId(ep.id) }) : null,
+            h('span', { class: `cph-capi-dot ${dot}`, title: dot === 'ok' ? '健康运行中' : dot === 'warn' ? '部分 Key 冷却中' : dot === 'err' ? '最近请求报错或全部 Key 冷却' : '已停用' }),
+            h('strong', { class: 'cph-capi-name', title: ep.name }, ep.name),
+            h('button', {
+              type: 'button',
+              role: 'switch',
+              'aria-checked': String(Boolean(ep.enabled)),
+              class: wt(['cph-switch', { on: ep.enabled }]),
+              disabled: Boolean(busyMap.value[`${ep.id}:toggle`]),
+              title: ep.enabled ? '点击停用端点' : '点击启用端点',
+              onClick: () => toggleEndpointEnabled(ep),
+            }, [h('span', { class: 'cph-switch-thumb' })]),
+          ]),
+          h('div', { class: 'cph-capi-badges' }, [
+            h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, protoBadge(ep.upstreamProtocol)),
+            ep.latencyMs != null ? h('span', { class: wt(['pill mono', latTone(ep.latencyMs)]), style: { 'font-size': '10.5px' } }, `${ep.latencyMs}ms`) : null,
+            h('span', { class: wt(['pill', ep.proxyMode === 'bound' ? 'purple' : '']), style: { 'font-size': '10.5px' }, title: ep.proxyMode === 'bound' ? `代理强绑：${ep.proxyLabel}` : '服务器直连' }, ep.proxyMode === 'bound' ? `代理·${ep.proxyLabel}` : '直连'),
+          ]),
+        ]),
+        h('div', { class: 'cph-capi-url-row' }, [
+          h('span', { class: 'mono cph-capi-url', title: ep.baseUrl }, ep.baseUrl || '未填写 Base URL'),
+          ep.baseUrl ? h('button', { type: 'button', class: 'cph-mini-icon-btn', title: '复制 Base URL', onClick: () => copyAny(ep.baseUrl, 'Base URL') }, [h(St, { name: 'copy', size: 12 })]) : null,
+        ]),
+        h('div', { class: 'cph-capi-meta-row tabular' }, [
+          h('span', null, `并发 ${ep.inFlight || 0}/${ep.maxConcurrency || 10}`),
+          h('span', null, `权重 ${ep.weight || 10} · P${ep.priority ?? 100}`),
+          h('span', null, `今日 ${ep.todayRequests || 0}次 (${Math.round((ep.todaySuccessRate ?? 1) * 100)}%) · ${fmtTokCompact(ep.todayTokens)} tok`),
+          ep.remainCredits != null ? h('span', { class: 'pill green', style: { 'font-size': '10.5px', padding: '0 6px' } }, `余额 ${ep.remainCredits}`) : null,
+          ep.routeCount > 0 ? h('span', { class: 'pill blue', style: { 'font-size': '10.5px', padding: '0 6px', cursor: 'pointer' }, onClick: () => emit('open-router') }, `入 /v1 · ${ep.routeCount}`) : null,
+          mapCount > 0 ? h('span', { class: 'pill amber', style: { 'font-size': '10.5px', padding: '0 6px', cursor: 'pointer' }, onClick: () => openEditStudio(ep, 'models') }, `映射 ${mapCount} 条`) : null,
+        ]),
+        h('div', { class: 'cph-capi-keys-strip' }, [
+          ...ks.slice(0, 6).map((k) => h('button', {
+            key: k.fingerprint,
+            type: 'button',
+            class: wt(['cph-key-chip mono', k.inCooldown ? 'cool' : (k.lastStatus === 401 || k.lastStatus === 403 ? 'bad' : 'ok')]),
+            title: `Key #${k.index + 1} (${k.maskedKey}) · 成功 ${k.successCount} / 失败 ${k.failCount}${k.lastError ? ' · ' + k.lastError : ''} · 点击管理密钥池`,
+            onClick: () => openKeyPoolDrawer(ep.id, false),
+          }, k.inCooldown ? `#${k.index + 1} ❄${k.cooldownRemainingSec}s` : (k.lastStatus === 401 || k.lastStatus === 403) ? `#${k.index + 1} ✗${k.lastStatus}` : `#${k.index + 1} ✓${k.lastLatencyMs ? ' ' + k.lastLatencyMs + 'ms' : ''}`)),
+          ks.length > 6 ? h('button', { type: 'button', class: 'cph-key-chip', onClick: () => openKeyPoolDrawer(ep.id, false) }, `+${ks.length - 6} 把`) : null,
+          h('button', { type: 'button', class: 'cph-key-chip add', title: '向该端点密钥池追加新 Key（不覆盖旧 Key）', onClick: () => openKeyPoolDrawer(ep.id, true) }, '+ 加 Key'),
+        ]),
+        disc.length > 0 ? h('div', { class: 'cph-capi-model-chips' }, [
+          ...disc.slice(0, 5).map((mId) => h('button', {
+            key: mId,
+            type: 'button',
+            class: 'cph-capi-mchip mono',
+            title: `点击立即实测模型 ${mId}`,
+            onClick: () => openTestModal(ep, '', mId),
+          }, mId)),
+          disc.length > 5 ? h('button', { type: 'button', class: 'cph-capi-mchip more', onClick: () => openPublishModal(ep.id) }, `+${disc.length - 5} 模型`) : null,
+        ]) : h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, ep.supportedModels ? `限定模型范围：${ep.supportedModels}` : '模型范围：通配全部（点击下方「模型」可拉取上游清单）'),
+        ep.lastError ? h('div', { class: 'cph-capi-err-bar' }, [
+          h('span', { class: 'cph-capi-err-text', title: ep.lastError }, `⚠ ${ep.lastError}`),
+          h('button', { type: 'button', class: 'btn sm', style: { height: '22px', 'font-size': '11px', padding: '0 7px', 'flex-shrink': '0' }, onClick: () => clearKeyPoolCooldown(ep.id) }, '清错解冻'),
+        ]) : null,
+        h('div', { class: 'cph-capi-card-foot' }, [
+          h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'wrap' } }, [
+            h('button', { type: 'button', class: 'btn primary sm', style: { height: '27px', 'font-size': '11.5px' }, onClick: () => openTestModal(ep) }, [h(St, { name: 'play', size: 11 }), ' 实测对话']),
+            h('button', { type: 'button', class: 'btn sm', style: { height: '27px', 'font-size': '11.5px' }, onClick: () => openKeyPoolDrawer(ep.id, false) }, [h(St, { name: 'key', size: 11 }), ` 密钥 (${ep.keyCount || 0})`]),
+            h('button', { type: 'button', class: 'btn sm', style: { height: '27px', 'font-size': '11.5px' }, disabled: Boolean(busyMap.value[`${ep.id}:sync`]), onClick: () => syncEndpointModels(ep) }, [h(St, { name: 'refresh', size: 11 }), busyMap.value[`${ep.id}:sync`] ? ' 同步中' : ` 模型 (${disc.length})`]),
+            h('button', { type: 'button', class: 'btn sm', style: { height: '27px', 'font-size': '11.5px' }, onClick: () => openPublishModal(ep.id) }, [h(St, { name: 'route', size: 11 }), ' 入 /v1']),
+          ]),
+          h('div', { class: 'row', style: { gap: '4px', 'flex-shrink': '0' } }, [
+            h('button', { type: 'button', class: 'btn ghost sm', style: { height: '27px', 'font-size': '11.5px', padding: '0 7px' }, disabled: Boolean(busyMap.value[`${ep.id}:probe`]), title: '探测连通性、延迟与余额', onClick: () => probeSingleEndpoint(ep) }, busyMap.value[`${ep.id}:probe`] ? '测活中…' : '测活'),
+            h('button', { type: 'button', class: 'btn ghost sm', style: { height: '27px', 'font-size': '11.5px', padding: '0 7px' }, title: '编辑连接、映射与请求头', onClick: () => openEditStudio(ep, 'conn') }, [h(St, { name: 'edit', size: 12 }), ' 编辑']),
+            h('button', { type: 'button', class: 'btn ghost sm', style: { height: '27px', 'font-size': '11.5px', padding: '0 7px' }, disabled: Boolean(busyMap.value[`${ep.id}:clone`]), title: '复制当前端点配置与密钥为新端点', onClick: () => cloneEndpoint(ep) }, [h(St, { name: 'copy', size: 12 })]),
+            h('button', { type: 'button', class: 'btn ghost sm text-rose', style: { height: '27px', 'font-size': '11.5px', padding: '0 7px' }, disabled: Boolean(busyMap.value[`${ep.id}:del`]), title: '删除端点', onClick: () => deleteEndpoint(ep) }, [h(St, { name: 'trash', size: 12 })]),
+          ]),
+        ]),
+      ]);
+    }
+
+    function renderCompactTable() {
+      return h('div', { class: 'panel', style: { overflow: 'hidden' } }, [
+        h('div', { class: 'table-wrap' }, [
+          h('table', { class: 'cph-capi-table' }, [
+            h('thead', null, [
+              h('tr', null, [
+                bulkMode.value ? h('th', { style: { width: '32px' } }, [
+                  h('input', { type: 'checkbox', checked: filteredEndpoints.value.length > 0 && filteredEndpoints.value.every((e) => selectedIds.value.has(e.id)), onChange: (ev) => selectAllFiltered(ev.target.checked) }),
+                ]) : null,
+                h('th', null, '端点名称与接口'),
+                h('th', null, '协议 / 代理'),
+                h('th', null, '密钥池'),
+                h('th', null, '延迟 / 流量'),
+                h('th', null, '状态'),
+                h('th', { style: { 'text-align': 'right' } }, '快捷操作'),
+              ]),
+            ]),
+            h('tbody', null, filteredEndpoints.value.map((ep) => h('tr', { key: 'row-' + ep.id }, [
+              bulkMode.value ? h('td', null, [h('input', { type: 'checkbox', checked: selectedIds.value.has(ep.id), onChange: () => toggleSelectId(ep.id) })]) : null,
+              h('td', null, [
+                h('div', { class: 'row', style: { gap: '6px' } }, [
+                  h('span', { class: `cph-capi-dot ${epHealthDot(ep)}` }),
+                  h('strong', { style: { 'font-size': '13px' } }, ep.name),
+                ]),
+                h('div', { class: 'mono text-muted', style: { 'font-size': '11px', 'max-width': '280px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: ep.baseUrl }, ep.baseUrl),
+              ]),
+              h('td', null, [
+                h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } }, [
+                  h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, protoBadge(ep.upstreamProtocol)),
+                  h('span', { class: wt(['pill', ep.proxyMode === 'bound' ? 'purple' : '']), style: { 'font-size': '10.5px' } }, ep.proxyMode === 'bound' ? ep.proxyLabel : '直连'),
+                ]),
+              ]),
+              h('td', { class: 'tabular' }, [
+                h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px' }, onClick: () => openKeyPoolDrawer(ep.id, false) }, `${ep.healthyKeys}/${ep.keyCount} 把${ep.cooledKeys ? ` (❄${ep.cooledKeys})` : ''}`),
+              ]),
+              h('td', { class: 'tabular' }, [
+                h('div', { class: 'mono', style: { 'font-size': '12px' } }, ep.latencyMs != null ? `${ep.latencyMs}ms` : '—'),
+                h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, `${ep.todayRequests || 0}次 · ${fmtTokCompact(ep.todayTokens)}`),
+              ]),
+              h('td', null, [
+                h('button', { type: 'button', role: 'switch', 'aria-checked': String(Boolean(ep.enabled)), class: wt(['cph-switch', { on: ep.enabled }]), onClick: () => toggleEndpointEnabled(ep) }, [h('span', { class: 'cph-switch-thumb' })]),
+              ]),
+              h('td', { style: { 'text-align': 'right', 'white-space': 'nowrap' } }, [
+                h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '4px' } }, [
+                  h('button', { type: 'button', class: 'btn primary sm', style: { height: '25px', 'font-size': '11px' }, onClick: () => openTestModal(ep) }, '实测'),
+                  h('button', { type: 'button', class: 'btn sm', style: { height: '25px', 'font-size': '11px' }, onClick: () => openEditStudio(ep, 'conn') }, '编辑'),
+                  h('button', { type: 'button', class: 'btn sm', style: { height: '25px', 'font-size': '11px' }, onClick: () => openPublishModal(ep.id) }, '入/v1'),
+                  h('button', { type: 'button', class: 'btn ghost sm text-rose', style: { height: '25px', padding: '0 6px' }, onClick: () => deleteEndpoint(ep) }, [h(St, { name: 'trash', size: 12 })]),
+                ]),
+              ]),
+            ]))),
+          ]),
+        ]),
+      ]);
+    }
 
     return () => h('div', { style: { '--pod-accent': '#0F766E', '--pod-tint': '#CCFBF1' } }, [
       h('header', { class: 'page-header' }, [
@@ -4743,200 +5473,539 @@ return defineComponent({
                   h('span', { class: 'pill', style: { background: '#CCFBF1', color: '#0F766E', 'border-color': '#99F6E4' } }, '三协议统一 /v1'),
                   h('button', { type: 'button', class: wt(['pill', linkedRoutes.value.length > 0 ? 'green' : 'amber']), style: { cursor: 'pointer', border: '1px solid currentColor' }, title: '跳转全局路由管理', onClick: () => emit('open-router') }, `已入全局路由 ${linkedRoutes.value.length} 条 →`),
                 ]),
-                h('p', { class: 'page-desc' }, '接入官方/三方中转与 OpenAI / Anthropic / Responses 上游，支持 cURL 智能识别、单端点多 Key 池探活、通配映射与统一 /v1 调度。'),
+                h('p', { class: 'page-desc' }, '一站式管理官方与三方中转上游，支持智能探测、单池多 Key 追加/单测、可视化模型映射与三协议无损互转。'),
               ]),
             ]),
             h('div', { class: 'header-actions' }, [
               h('button', { type: 'button', class: ['endpoint-pill mono', { copied: copiedEp.value }], title: `复制全局统一入口：${origin}/v1`, onClick: copyEndpoint }, [
                 h('span', { class: 'ep-label' }, '统一入口'), h('span', { class: 'ep-val' }, '/v1'), h(St, { name: copiedEp.value ? 'check' : 'copy', size: 13 }),
               ]),
-              h('button', { type: 'button', class: 'btn primary sm', style: { height: '32px' }, onClick: () => openPublishModal('') }, [h(St, { name: 'route', size: 13 }), ' 发布到全局路由']),
-              h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, onClick: () => { showBatch.value = true; } }, [h(St, { name: 'upload', size: 13 }), ' 导入 / cURL']),
-              h('button', { type: 'button', class: 'btn success sm', style: { height: '32px' }, disabled: probingAll.value || accounts.value.length === 0, onClick: runProbeAll }, [h(St, { name: 'refresh', size: 13 }), probingAll.value ? ' 测速中...' : ' 全端点测速']),
+              h('button', { type: 'button', class: 'btn primary sm', style: { height: '32px' }, onClick: () => openCreateStudio('single') }, [h(St, { name: 'plus', size: 13 }), ' 添加端点']),
+              h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, onClick: () => openCreateStudio('batch') }, [h(St, { name: 'upload', size: 13 }), ' 批量导入']),
+              h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, onClick: () => openPublishModal('') }, [h(St, { name: 'route', size: 13 }), ' 发布到 /v1']),
+              h('button', { type: 'button', class: 'btn success sm', style: { height: '32px' }, disabled: probingAll.value || endpoints.value.length === 0, onClick: runProbeAll }, [h(St, { name: 'refresh', size: 13 }), probingAll.value ? ' 测速中…' : ' 全池测速']),
               h('button', { type: 'button', class: 'btn ghost sm', style: { height: '32px' }, onClick: () => { showSnippets.value = true; } }, [h(St, { name: 'code', size: 13 }), ' 接入代码']),
             ]),
           ]),
           h('nav', { class: 'tabs-bar' }, [
-            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'accounts' }], onClick: () => setTab('accounts') }, [h(St, { name: 'users', size: 14 }), h('span', null, 'API 端点与密钥池'), h('span', { class: 'tab-count' }, String(accounts.value.length))]),
-            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'models' }], onClick: () => setTab('models') }, [h(St, { name: 'cpu', size: 14 }), h('span', null, '模型与在线对话'), h('span', { class: 'tab-count' }, String(models.value.length))]),
+            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'accounts' }], onClick: () => setTab('accounts') }, [h(St, { name: 'server', size: 14 }), h('span', null, '端点工作台'), h('span', { class: 'tab-count' }, String(endpoints.value.length))]),
+            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'models' }], onClick: () => setTab('models') }, [h(St, { name: 'cpu', size: 14 }), h('span', null, '模型与路由'), h('span', { class: 'tab-count' }, String(models.value.length))]),
             h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'reports' }], onClick: () => setTab('reports') }, [h(St, { name: 'chart', size: 14 }), h('span', null, '调用报表')]),
-            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'logs' }], onClick: () => setTab('logs') }, [h(St, { name: 'log', size: 14 }), h('span', null, '请求日志')]),
+            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'logs' }], onClick: () => setTab('logs') }, [h(St, { name: 'log', size: 14 }), h('span', null, '请求流水')]),
           ]),
         ]),
       ]),
 
       h('div', { class: 'workspace-body' }, [
-        loading.value && accounts.value.length === 0
-          ? h('div', { class: 'panel', style: { padding: '24px', 'text-align': 'center', display: 'flex', 'align-items': 'center', 'justify-content': 'center', gap: '10px' } }, [h('span', { class: 'cph-spinner' }), h('span', { class: 'text-muted' }, '正在加载自定义 API 池…')])
+        loading.value && endpoints.value.length === 0
+          ? h('div', { class: 'panel', style: { padding: '28px', 'text-align': 'center', display: 'flex', 'align-items': 'center', 'justify-content': 'center', gap: '10px' } }, [h('span', { class: 'cph-spinner' }), h('span', { class: 'text-muted' }, '正在加载自定义 API 工作台…')])
           : tab.value === 'accounts'
             ? h('div', null, [
-                /* Runtime KPI Strip */
                 h('div', { class: 'cph-capi-grid' }, [
                   h('div', { class: 'kpi-card' }, [
-                    h('div', { class: 'kpi-label' }, '启用端点 / 总端点数'),
-                    h('div', { class: 'kpi-value tabular' }, [
-                      h('span', null, String(enabledCount.value)),
-                      h('span', { class: 'kpi-sub', style: { 'margin-left': '4px' } }, `/ ${accounts.value.length}`),
-                    ]),
-                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11px' } }, `绑代理 ${accounts.value.filter(a => a.proxyMode === 'bound').length} · 报错 ${accounts.value.filter(a => Boolean(a.lastError)).length}`),
+                    h('div', { class: 'kpi-label' }, '运行端点 / 总数'),
+                    h('div', { class: 'kpi-value tabular' }, [h('span', null, String(enabledCount.value)), h('span', { class: 'kpi-sub', style: { 'margin-left': '4px' } }, `/ ${endpoints.value.length}`)]),
+                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11.5px' } }, `绑代理 ${boundProxyCount.value} · 异常/冷却 ${errorOrCoolCount.value}`),
                   ]),
                   h('div', { class: 'kpi-card' }, [
-                    h('div', { class: 'kpi-label' }, '多 Key 密钥池健康度'),
+                    h('div', { class: 'kpi-label' }, '多 Key 密钥池健康'),
                     h('div', { class: 'kpi-value tabular text-emerald' }, [
                       h('span', null, String(healthyKeys.value)),
                       h('span', { class: 'kpi-sub', style: { 'margin-left': '4px' } }, `/ ${totalKeys.value} 把`),
-                      cooledKeys.value > 0 ? h('span', { class: 'pill red', style: { 'margin-left': '6px', 'font-size': '11px' } }, `❄${cooledKeys.value} 冷却`) : null,
+                      cooledKeys.value > 0 ? h('span', { class: 'pill red', style: { 'margin-left': '6px', 'font-size': '11px' } }, `❄${cooledKeys.value}`) : null,
                     ]),
-                    h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '支持单端点多 Key 轮询与自动摘除冷却'),
+                    h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '支持单池动态追加、单 Key 探活与摘除'),
                   ]),
                   h('div', { class: 'kpi-card' }, [
-                    h('div', { class: 'kpi-label' }, '全池均延迟 / 今日流量'),
+                    h('div', { class: 'kpi-label' }, '全池延迟 & 今日流量'),
                     h('div', { class: 'kpi-value tabular text-accent' }, [
                       h('span', null, runtime.value.avgLatencyMs != null ? `${runtime.value.avgLatencyMs}ms` : '—'),
                       h('span', { class: 'pill blue', style: { 'margin-left': '6px', 'font-size': '11px' } }, `今日 ${runtime.value.todayRequests || 0}次`),
                     ]),
-                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11px' } }, `今日消耗 ${fmtTok(runtime.value.todayTokens)} tok · 成功率 ${Math.round((runtime.value.todaySuccessRate ?? 1) * 100)}%`),
+                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11.5px' } }, `消耗 ${fmtTokCompact(runtime.value.todayTokens)} tok · 成功率 ${Math.round((runtime.value.todaySuccessRate ?? 1) * 100)}%`),
                   ]),
                   h('div', { class: 'kpi-card cph-kpi-click', onClick: () => emit('open-router') }, [
-                    h('div', { class: 'kpi-label' }, '策略与 /v1 路由联动'),
-                    h('div', { class: 'kpi-value tabular' }, [
-                      h('span', { class: 'pill blue', style: { 'font-size': '13px' } }, strategyMeta.value.short),
-                    ]),
-                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11px' } }, `关联 ${linkedRoutes.value.length} 条统一路由 · 点此管理 →`),
+                    h('div', { class: 'kpi-label' }, '池内策略 & /v1 路由'),
+                    h('div', { class: 'kpi-value tabular' }, [h('span', { class: 'pill blue', style: { 'font-size': '13px' } }, strategyMeta.value.short)]),
+                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11.5px' } }, `已关联 ${linkedRoutes.value.length} 条统一路由 · 去管理 →`),
                   ]),
                 ]),
 
-                /* Compact Routing Strategy Strip */
-                h('div', { class: 'cph-compact-bar' }, [
-                  h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                    h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, '池内调度'),
-                    h('span', { class: 'pill blue' }, strategyMeta.value.short),
-                    h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, Number(cfg.value.sessionAffinityTtlSec) === 0 ? '逐次轮询' : `粘性 ${cfg.value.sessionAffinityTtlSec}s`),
-                    h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, `并发上限 ${cfg.value.defaultMaxConcurrency ?? 10}`),
+                h('div', { class: 'cph-capi-toolbar' }, [
+                  h('div', { class: 'cph-capi-toolbar-left' }, [
+                    h('div', { class: 'segmented' }, [
+                      { id: 'all', l: '全部', c: endpoints.value.length },
+                      { id: 'enabled', l: '运行中', c: enabledCount.value },
+                      { id: 'disabled', l: '停用', c: endpoints.value.length - enabledCount.value },
+                      { id: 'issue', l: '异常/冷却', c: errorOrCoolCount.value },
+                      { id: 'bound', l: '绑代理', c: boundProxyCount.value },
+                    ].map((f) => h('button', { key: f.id, type: 'button', class: ['seg-btn', { active: filterStatus.value === f.id }], onClick: () => { filterStatus.value = f.id; } }, [h('span', null, f.l), h('span', { class: 'seg-count' }, String(f.c))]))),
+                    h('div', { class: 'search-box', style: { 'min-width': '180px' } }, [
+                      h(St, { name: 'search', size: 13, class: 'search-icon' }),
+                      h('input', { class: 'input', style: { height: '30px', 'font-size': '12px' }, placeholder: '搜索端点 / 域名 / 模型…', value: searchQ.value, onInput: (ev) => { searchQ.value = ev.target.value; } }),
+                    ]),
                   ]),
-                  h('div', { class: 'row', style: { gap: '6px' } }, [
-                    h('button', { type: 'button', class: 'btn sm', onClick: () => { showMatrix.value = !showMatrix.value; } }, showMatrix.value ? '收起实时看板 ▴' : '展开实时看板 ▾'),
-                    h('button', { type: 'button', class: 'btn sm', onClick: () => { showPolicy.value = !showPolicy.value; } }, showPolicy.value ? '收起调度 ▴' : '调度调优 ▾'),
-                    h('button', { type: 'button', class: 'btn ghost sm', onClick: () => emit('open-global-settings') }, [h(St, { name: 'key', size: 13 }), ' 网关 Keys']),
+                  h('div', { class: 'cph-capi-toolbar-right' }, [
+                    h('select', { class: 'select', style: { height: '30px', 'font-size': '12px', width: 'auto', 'min-width': '118px', padding: '0 24px 0 8px' }, title: '池内多端点调度算法', disabled: savingCfg.value, value: cfg.value.loadBalanceStrategy, onChange: (ev) => { cfg.value.loadBalanceStrategy = ev.target.value; savePolicy(ev.target.value, cfg.value.sessionAffinityTtlSec); } }, CAPI_STRATEGIES.map((st) => h('option', { key: st.value, value: st.value }, `调度：${st.short}`))),
+                    h('div', { class: 'segmented' }, [
+                      h('button', { type: 'button', class: ['seg-btn', { active: viewMode.value === 'cards' }], onClick: () => { viewMode.value = 'cards'; } }, '卡片'),
+                      h('button', { type: 'button', class: ['seg-btn', { active: viewMode.value === 'table' }], onClick: () => { viewMode.value = 'table'; } }, '列表'),
+                    ]),
+                    h('button', { type: 'button', class: wt(['btn sm', { primary: bulkMode.value }]), style: { height: '30px' }, onClick: () => { bulkMode.value = !bulkMode.value; if (!bulkMode.value) selectedIds.value = new Set(); } }, bulkMode.value ? '退出批量' : '批量管理'),
+                    h('button', { type: 'button', class: 'btn ghost sm', style: { height: '30px' }, onClick: () => { showAdvPolicy.value = !showAdvPolicy.value; } }, showAdvPolicy.value ? '收起高级 ▴' : '高级 ▾'),
                   ]),
                 ]),
 
-                showPolicy.value ? h('section', { class: 'panel', style: { 'margin-bottom': '12px' } }, [
-                  h('div', { class: 'panel-body', style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(210px, 1fr))', gap: '12px', 'align-items': 'end' } }, [
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '多端点轮询算法'),
-                      h('select', { class: 'select', disabled: savingCfg.value, value: cfg.value.loadBalanceStrategy, onChange: (ev) => { cfg.value.loadBalanceStrategy = ev.target.value; savePolicy(ev.target.value, cfg.value.sessionAffinityTtlSec); } }, CAPI_STRATEGIES.map((st) => h('option', { key: st.value, value: st.value }, st.label))),
-                    ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                showAdvPolicy.value ? h('section', { class: 'panel', style: { 'margin-bottom': '12px' } }, [
+                  h('div', { class: 'panel-body cph-capi-adv-strip' }, [
+                    h('div', { class: 'field', style: { margin: 0, 'min-width': '200px' } }, [
                       h('label', null, '会话粘性 TTL'),
                       h('select', { class: 'select', disabled: savingCfg.value, value: String(cfg.value.sessionAffinityTtlSec ?? 0), onChange: (ev) => { const v = Number(ev.target.value); cfg.value.sessionAffinityTtlSec = v; savePolicy(cfg.value.loadBalanceStrategy, v); } }, CAPI_STICKY_OPTS.map((op) => h('option', { key: String(op.value), value: String(op.value) }, op.label))),
                     ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '默认并发 / 重试上限 (留空全局)'),
-                      h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'nowrap' } }, [
-                        h('input', { class: 'input tabular', type: 'number', min: '1', max: '50', style: { width: '88px' }, value: cfg.value.defaultMaxConcurrency ?? 10, onChange: (ev) => { cfg.value.defaultMaxConcurrency = Number(ev.target.value) || 10; savePolicy(); } }),
-                        h('input', { class: 'input tabular', type: 'number', min: '0', max: '15', style: { flex: '1' }, placeholder: '重试(全局)', value: cfg.value.maxRetries == null ? '' : String(cfg.value.maxRetries), onChange: (ev) => { const val = ev.target.value.trim(); cfg.value.maxRetries = val === '' ? null : Number(val); savePolicy(); } }),
-                      ]),
+                    h('div', { class: 'field', style: { margin: 0, width: '130px' } }, [
+                      h('label', null, '新端点默认并发'),
+                      h('input', { class: 'input tabular', type: 'number', min: '1', max: '50', value: cfg.value.defaultMaxConcurrency ?? 10, onChange: (ev) => { cfg.value.defaultMaxConcurrency = Number(ev.target.value) || 10; savePolicy(); } }),
+                    ]),
+                    h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'margin-left': 'auto' } }, [
+                      h('button', { type: 'button', class: 'btn sm', onClick: () => emit('open-global-proxies') }, [h(St, { name: 'shield', size: 13 }), ` 全局代理池 (${proxies.value.length})`]),
+                      h('button', { type: 'button', class: 'btn sm', onClick: () => { if (typeof window !== 'undefined') window.location.hash = '#settings/retry'; emit('open-global-settings'); } }, [h(St, { name: 'settings', size: 13 }), ' 全局重试与冷却设置 →']),
+                      h('button', { type: 'button', class: 'btn ghost sm', onClick: () => emit('open-global-settings') }, [h(St, { name: 'key', size: 13 }), ' 网关 API Keys']),
                     ]),
                   ]),
                 ]) : null,
 
-                /* NEW Live Endpoint & Multi-Key Health Matrix */
-                showMatrix.value && (runtime.value.endpoints || []).length > 0 ? h('section', { class: 'panel', style: { 'margin-bottom': '12px' } }, [
-                  h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
-                    h('div', null, [
-                      h('div', { class: 'panel-title' }, `端点运行时监控与密钥池状态 (${runtime.value.endpoints.length} 端点 · ${totalKeys.value} 把 Key)`),
-                      h('div', { class: 'panel-subtitle' }, '直观看见每个端点的多 Key 轮询健康、实时延迟、今日消耗，一键实测对话或探测整组密钥'),
-                    ]),
+                bulkMode.value && selectedIds.value.size > 0 ? h('div', { class: 'cph-capi-bulk-bar' }, [
+                  h('div', { class: 'row', style: { gap: '8px' } }, [
+                    h('span', { class: 'pill blue' }, `已选 ${selectedIds.value.size} 个端点`),
+                    h('button', { type: 'button', class: 'btn ghost sm', onClick: () => selectAllFiltered(true) }, '全选当前'),
+                    h('button', { type: 'button', class: 'btn ghost sm', onClick: () => selectAllFiltered(false) }, '清空'),
                   ]),
-                  h('div', { class: 'panel-body cph-capi-ep-grid' }, (runtime.value.endpoints || []).map((ep) => {
-                    const ks = Array.isArray(ep.keyStatuses) ? ep.keyStatuses : [];
-                    return h('div', { key: 'mat-' + ep.id, class: 'cph-capi-ep-card' }, [
-                      h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
-                        h('div', { class: 'row', style: { gap: '6px', 'min-width': '0', flex: '1' } }, [
-                          h('span', { class: wt(['pill', ep.enabled ? 'green' : 'red']), style: { 'font-size': '10.5px', padding: '0 6px' } }, ep.enabled ? '运行中' : '停用'),
-                          h('strong', { style: { 'font-size': '13px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: ep.name }, ep.name),
-                        ]),
-                        h('div', { class: 'row', style: { gap: '4px', 'flex-shrink': '0' } }, [
-                          h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, protoBadge(ep.upstreamProtocol)),
-                          ep.latencyMs != null ? h('span', { class: wt(['pill mono', latTone(ep.latencyMs)]), style: { 'font-size': '10.5px' } }, `${ep.latencyMs}ms`) : null,
-                        ]),
-                      ]),
-                      h('div', { class: 'mono text-muted', style: { 'font-size': '11px', 'word-break': 'break-all' } }, ep.baseUrl || '未填写 Base URL'),
-                      h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'font-size': '11.5px', color: 'var(--ink-secondary)' } }, [
-                        h('span', { class: 'tabular' }, `并发 ${ep.inFlight || 0}/${ep.maxConcurrency || 10}`),
-                        h('span', { class: 'tabular' }, `权重 ${ep.weight || 10} · P${ep.priority ?? 100}`),
-                        h('span', { class: 'tabular' }, `今日 ${ep.todayRequests || 0}次 · ${fmtTok(ep.todayTokens)} tok`),
-                        ep.remainCredits != null ? h('span', { class: 'pill green tabular', style: { 'font-size': '10.5px' } }, `余额 ${ep.remainCredits}`) : null,
-                      ]),
-                      ks.length > 0 ? h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } }, [
-                        ...ks.slice(0, 6).map((k) => h('button', {
-                          key: k.fingerprint,
-                          type: 'button',
-                          class: wt(['cph-key-chip mono', k.inCooldown ? 'cool' : 'ok']),
-                          style: { cursor: 'pointer' },
-                          title: `Key #${k.index + 1} (${k.maskedKey}) · 成功${k.successCount}/失败${k.failCount}${k.lastError ? ' · ' + k.lastError : ''} · 点击查详情/单Key测`,
-                          onClick: () => { keyPoolAccId.value = ep.id; },
-                        }, k.inCooldown ? `#${k.index + 1} ❄${k.cooldownRemainingSec}s` : `#${k.index + 1} ✓${k.lastLatencyMs ? ' ' + k.lastLatencyMs + 'ms' : ''}`)),
-                        ks.length > 6 ? h('button', { type: 'button', class: 'cph-key-chip', style: { cursor: 'pointer' }, onClick: () => { keyPoolAccId.value = ep.id; } }, `+${ks.length - 6} 把`) : null,
-                      ]) : null,
-                      ep.lastError ? h('div', { class: 'text-rose', style: { 'font-size': '11px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: ep.lastError }, ep.lastError) : null,
-                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'padding-top': '4px', 'border-top': '1px dashed var(--border)' } }, [
-                        h('button', { type: 'button', class: 'btn primary sm', style: { height: '26px', 'font-size': '11.5px' }, onClick: () => openTestModal(ep) }, '实测对话'),
-                        h('button', { type: 'button', class: 'btn sm', style: { height: '26px', 'font-size': '11.5px' }, onClick: () => { keyPoolAccId.value = ep.id; } }, `密钥池 (${ep.keyCount || 0})`),
-                        h('button', { type: 'button', class: 'btn sm', style: { height: '26px', 'font-size': '11.5px' }, onClick: () => syncEndpointModels(ep) }, `同步 (${(ep.discoveredModels || []).length})`),
-                        h('button', { type: 'button', class: 'btn ghost sm', style: { height: '26px', 'font-size': '11.5px' }, onClick: () => openPublishModal(ep.id) }, '入 /v1'),
-                      ]),
-                    ]);
-                  })),
+                  h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                    h('select', { class: 'select', style: { height: '28px', width: '165px', 'font-size': '12px', padding: '0 22px 0 8px' }, value: bulkProxyVal.value, onChange: (ev) => { bulkProxyVal.value = ev.target.value; } }, [
+                      h('option', { value: '__direct__' }, '批量设为：直连'),
+                      ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `绑代理：${px.label}`)),
+                    ]),
+                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value, onClick: () => runBulkAction('bind-proxy', { proxyMode: bulkProxyVal.value === '__direct__' ? 'direct' : 'bound', proxyId: bulkProxyVal.value === '__direct__' ? null : bulkProxyVal.value }) }, '应用代理'),
+                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value, onClick: () => runBulkAction('enable') }, '批量启用'),
+                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value, onClick: () => runBulkAction('disable') }, '批量停用'),
+                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value, onClick: () => runBulkAction('clear-cooldown') }, '批量解冻'),
+                    h('button', { type: 'button', class: 'btn danger sm', disabled: bulkBusy.value, onClick: () => runBulkAction('delete') }, '批量删除'),
+                  ]),
                 ]) : null,
 
-                comps.AccountsTab ? h(comps.AccountsTab, {
-                  channelMeta: meta.value,
-                  accounts: accounts.value,
-                  proxies: proxies.value,
-                  onRefresh: loadAll,
-                  onNotify: (m) => emit('notify', m),
-                  onOpenGlobalProxies: () => emit('open-global-proxies'),
-                  onOpenGlobalImport: () => { showBatch.value = true; },
-                }) : null,
+                endpoints.value.length === 0
+                  ? h('section', { class: 'panel cph-capi-onboard' }, [
+                      h('div', { class: 'cph-capi-onboard-head' }, [
+                        h('div', { class: 'ch-badge lg', style: { background: '#CCFBF1', color: '#0F766E', 'border-color': '#99F6E4' } }, 'API'),
+                        h('div', null, [
+                          h('h2', { style: { margin: 0, 'font-size': '16px', color: 'var(--ink)' } }, '接入你的第一个自定义 API 端点'),
+                          h('p', { class: 'text-muted', style: { margin: '4px 0 0', 'font-size': '12.5px' } }, '点击下方任意供应商模板快速预填，或直接粘贴 cURL / .env 一键导入，自动支持多 Key 池与三协议互转。'),
+                        ]),
+                      ]),
+                      h('div', { class: 'cph-capi-preset-grid' }, CAPI_PRESETS.slice(0, 8).map((pr) => h('button', {
+                        key: pr.label,
+                        type: 'button',
+                        class: 'cph-capi-preset-tile',
+                        onClick: () => openCreateStudio('single', pr),
+                      }, [
+                        h('div', { class: 'row', style: { 'justify-content': 'space-between', width: '100%' } }, [
+                          h('strong', { style: { 'font-size': '13px', color: 'var(--ink)' } }, pr.label),
+                          h('span', { class: 'pill blue', style: { 'font-size': '10px', padding: '0 6px' } }, pr.tag),
+                        ]),
+                        h('div', { class: 'mono text-muted', style: { 'font-size': '11px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap', width: '100%', 'text-align': 'left' } }, pr.baseUrl),
+                      ]))),
+                      h('div', { class: 'row', style: { gap: '8px', 'justify-content': 'center', 'margin-top': '14px' } }, [
+                        h('button', { type: 'button', class: 'btn primary', onClick: () => openCreateStudio('single') }, [h(St, { name: 'plus', size: 14 }), ' 自定义地址 / 粘贴 cURL']),
+                        h('button', { type: 'button', class: 'btn', onClick: () => openCreateStudio('batch') }, [h(St, { name: 'upload', size: 14 }), ' 批量导入多 Key / 多供应商']),
+                      ]),
+                    ])
+                  : filteredEndpoints.value.length === 0
+                    ? h('div', { class: 'panel' }, [
+                        h('div', { class: 'empty-state' }, [
+                          h('div', { class: 'empty-icon' }, [h(St, { name: 'search', size: 18 })]),
+                          h('div', { class: 'empty-title' }, '当前筛选条件下没有匹配端点'),
+                          h('div', { class: 'empty-desc' }, '可以清空搜索词或切回「全部」状态查看全部端点。'),
+                          h('button', { type: 'button', class: 'btn primary sm', onClick: () => { filterStatus.value = 'all'; searchQ.value = ''; } }, '重置筛选'),
+                        ]),
+                      ])
+                    : viewMode.value === 'table'
+                      ? renderCompactTable()
+                      : h('div', { class: 'cph-capi-card-grid' }, filteredEndpoints.value.map(renderEndpointCard)),
               ])
             : tab.value === 'models'
-              ? (comps.ModelsTab ? h(comps.ModelsTab, { channelMeta: meta.value, models: models.value, accounts: accounts.value, onRefresh: loadAll, onNotify: (m) => emit('notify', m) }) : null)
+              ? h('div', null, [
+                  h('section', { class: 'panel', style: { 'margin-bottom': '12px' } }, [
+                    h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
+                      h('div', null, [
+                        h('div', { class: 'panel-title' }, `已挂载到 /v1 全局智能路由 (${linkedRoutes.value.length} 条)`),
+                        h('div', { class: 'panel-subtitle' }, '发布到全局路由后，客户端只需用统一模型名调用 /v1，自动按顺位与故障转移调度'),
+                      ]),
+                      h('div', { class: 'row', style: { gap: '6px' } }, [
+                        h('button', { type: 'button', class: 'btn primary sm', onClick: () => openPublishModal('') }, [h(St, { name: 'route', size: 13 }), ' 选取模型发布到 /v1']),
+                        h('button', { type: 'button', class: 'btn sm', onClick: () => emit('open-router') }, '前往全局路由管理 →'),
+                      ]),
+                    ]),
+                    linkedRoutes.value.length > 0 ? h('div', { class: 'panel-body', style: { display: 'flex', 'flex-wrap': 'wrap', gap: '6px' } }, linkedRoutes.value.map((r) => {
+                      const capiTargets = (r.targets || []).filter((t) => t.channelId === 'custom-api');
+                      return h('button', {
+                        key: r.id,
+                        type: 'button',
+                        class: 'cph-capi-route-pill',
+                        title: `点击前往全局路由查看 ${r.unifiedModel}`,
+                        onClick: () => emit('open-router'),
+                      }, [
+                        h('span', { class: 'mono', style: { 'font-weight': '600' } }, r.unifiedModel),
+                        capiTargets[0] && capiTargets[0].upstreamModel !== r.unifiedModel ? h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `→ ${capiTargets[0].upstreamModel}`) : null,
+                        h('span', { class: wt(['pill', r.enabled ? 'green' : 'red']), style: { 'font-size': '10px', padding: '0 5px' } }, `${capiTargets.length} 目标`),
+                      ]);
+                    })) : h('div', { class: 'panel-body text-muted', style: { 'font-size': '12.5px' } }, '尚未将自定义 API 模型发布到全局 /v1 路由，点击右上角「选取模型发布到 /v1」即可一键配置。'),
+                  ]),
+                  comps.ModelsTab ? h(comps.ModelsTab, { channelMeta: meta.value, models: models.value, accounts: accounts.value, onRefresh: loadAll, onNotify: (m) => emit('notify', m) }) : null,
+                ])
               : tab.value === 'reports'
                 ? (comps.ReportsTab ? h(comps.ReportsTab, { channelId: 'custom-api', onNotify: (m) => emit('notify', m) }) : null)
                 : (comps.LogsTab ? h(comps.LogsTab, { channelId: 'custom-api', onNotify: (m) => emit('notify', m) }) : null),
       ]),
 
-      /* MODAL: Multi-Key Pool Health Drawer */
-      keyPoolEndpoint.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) keyPoolAccId.value = ''; } }, [
-        h('div', { class: 'modal-box', style: { 'max-width': '720px' } }, [
+      /* MODAL 1: Unified Add / Edit / Batch Endpoint Studio */
+      studioOpen.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) studioOpen.value = false; } }, [
+        h('div', { class: 'modal-box cph-capi-studio-modal' }, [
           h('div', { class: 'modal-header' }, [
-            h('div', { class: 'modal-title' }, `${keyPoolEndpoint.value.name} — 多 Key 密钥池健康监控 (${keyPoolEndpoint.value.keyCount} 把)`),
+            h('div', { class: 'row', style: { gap: '10px', 'flex-wrap': 'wrap' } }, [
+              h('div', { class: 'modal-title' }, studioIsEdit.value ? `编辑自定义 API 端点 — ${studioForm.value.name}` : '添加自定义 API 端点'),
+              !studioIsEdit.value ? h('div', { class: 'segmented' }, [
+                h('button', { type: 'button', class: ['seg-btn', { active: studioMode.value === 'single' }], onClick: () => { studioMode.value = 'single'; } }, '单端点配置'),
+                h('button', { type: 'button', class: ['seg-btn', { active: studioMode.value === 'batch' }], onClick: () => { studioMode.value = 'batch'; } }, '批量导入'),
+              ]) : null,
+            ]),
+            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { studioOpen.value = false; } }, [h(St, { name: 'close', size: 16 })]),
+          ]),
+
+          h('div', { class: 'cph-capi-studio-body' }, [
+            !studioIsEdit.value && studioMode.value === 'batch' ? h('div', null, [
+              h('div', { class: 'segmented', style: { 'margin-bottom': '10px' } }, [
+                h('button', { type: 'button', class: ['seg-btn', { active: batchMode.value === 'merge' }], onClick: () => { batchMode.value = 'merge'; } }, '合并单端点多 Key 池（推荐）'),
+                h('button', { type: 'button', class: ['seg-btn', { active: batchMode.value === 'split' }], onClick: () => { batchMode.value = 'split'; } }, '多 Key 拆分为独立端点'),
+                h('button', { type: 'button', class: ['seg-btn', { active: batchMode.value === 'fleet' }], onClick: () => { batchMode.value = 'fleet'; } }, '多供应商文本批导'),
+              ]),
+              batchMode.value !== 'fleet' ? h('div', null, [
+                h('div', { class: 'cph-capi-preset-bar', style: { 'margin-bottom': '10px' } }, CAPI_PRESETS.map((pr) => h('button', { key: pr.label, type: 'button', class: 'cph-capi-pchip', onClick: () => applyStudioPreset(pr) }, pr.label))),
+                h('div', { class: 'cph-capi-form-grid' }, [
+                  h('div', { class: 'field' }, [h('label', null, '端点名称 / 前缀'), h('input', { class: 'input', value: studioForm.value.name, onInput: (ev) => { studioForm.value.name = ev.target.value; }, placeholder: '如 DeepSeek' })]),
+                  h('div', { class: 'field' }, [h('label', null, 'Base URL / 接口地址'), h('input', { class: 'input mono', value: studioForm.value.baseUrl, onInput: (ev) => { studioForm.value.baseUrl = ev.target.value; }, placeholder: 'https://api.deepseek.com' })]),
+                  h('div', { class: 'field' }, [
+                    h('label', null, '上游协议'),
+                    h('select', { class: 'select', value: studioForm.value.upstreamProtocol, onChange: (ev) => { studioForm.value.upstreamProtocol = ev.target.value; } }, [
+                      h('option', { value: 'openai-chat' }, 'OpenAI 兼容 (/chat/completions)'),
+                      h('option', { value: 'anthropic-messages' }, 'Anthropic 原生 (/v1/messages)'),
+                      h('option', { value: 'openai-responses' }, 'OpenAI Responses (/v1/responses)'),
+                    ]),
+                  ]),
+                  h('div', { class: 'field' }, [
+                    h('label', null, '出口网络'),
+                    h('select', { class: 'select', value: studioForm.value.proxyMode === 'bound' ? studioForm.value.proxyId : '__direct__', onChange: (ev) => { ev.target.value === '__direct__' ? (studioForm.value.proxyMode = 'direct', studioForm.value.proxyId = '') : (studioForm.value.proxyMode = 'bound', studioForm.value.proxyId = ev.target.value); } }, [
+                      h('option', { value: '__direct__' }, '服务器直连'),
+                      ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}${px.latencyMs ? ` · ${px.latencyMs}ms` : ''}`)),
+                    ]),
+                  ]),
+                ]),
+                h('div', { class: 'field' }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px' } }, [
+                    h('label', { style: { margin: 0 } }, `粘贴多个 API Keys（已识别 ${parsedStudioKeys.value.length} 把，自动去重）`),
+                    h('button', { type: 'button', class: 'btn success sm', disabled: detectingPre.value, onClick: runPrecheckDetect }, detectingPre.value ? '探测中…' : '🔍 探测连通与模型'),
+                  ]),
+                  h('textarea', { class: 'textarea mono', rows: '4', value: studioForm.value.apiKeysText, onInput: (ev) => { studioForm.value.apiKeysText = ev.target.value; }, placeholder: 'sk-key-1\nsk-key-2\nsk-key-3' }),
+                ]),
+              ]) : h('div', { class: 'field' }, [
+                h('label', null, '多供应商列表（每行：名称 | BaseURL | APIKey | 协议(可选) | 模型(可选) | 权重(可选)）'),
+                h('textarea', { class: 'textarea mono', rows: '7', value: studioForm.value.fleetText, onInput: (ev) => { studioForm.value.fleetText = ev.target.value; }, placeholder: 'DeepSeek | https://api.deepseek.com | sk-xxx | openai-chat | deepseek-* | 20\nAnthropic | https://api.anthropic.com | sk-ant-xxx | anthropic-messages | claude-* | 15' }),
+              ]),
+              h('label', { class: 'row', style: { cursor: 'pointer', gap: '8px', 'font-size': '12.5px', 'font-weight': '600' } }, [
+                h('input', { type: 'checkbox', checked: studioForm.value.autoPublish, onChange: (ev) => { studioForm.value.autoPublish = ev.target.checked; } }),
+                h('span', null, '导入后自动同步模型并发布到 /v1 全局路由'),
+              ]),
+            ]) :
+
+            h('div', null, [
+              !studioIsEdit.value ? h('div', { class: 'cph-capi-quickfill' }, [
+                h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'margin-bottom': '6px' } }, [
+                  h('span', { style: { 'font-size': '11.5px', 'font-weight': '600', color: 'var(--ink-secondary)' } }, '一键预填常见供应商：'),
+                  h('button', { type: 'button', class: 'btn ghost sm', style: { height: '24px', 'font-size': '11.5px' }, onClick: () => { studioShowCurl.value = !studioShowCurl.value; } }, [h(St, { name: 'zap', size: 12 }), studioShowCurl.value ? ' 收起 cURL 导入' : ' 粘贴 cURL / .env 解析']),
+                ]),
+                h('div', { class: 'cph-capi-preset-bar' }, CAPI_PRESETS.map((pr) => h('button', {
+                  key: pr.label,
+                  type: 'button',
+                  class: wt(['cph-capi-pchip', { active: studioForm.value.baseUrl === pr.baseUrl && studioForm.value.upstreamProtocol === pr.proto }]),
+                  onClick: () => applyStudioPreset(pr),
+                }, pr.label))),
+                studioShowCurl.value ? h('div', { style: { 'margin-top': '8px', 'padding-top': '8px', 'border-top': '1px dashed var(--border)' } }, [
+                  h('div', { class: 'row', style: { gap: '8px', 'align-items': 'stretch' } }, [
+                    h('textarea', { class: 'textarea mono', rows: '2', style: { flex: '1', 'font-size': '11.5px' }, value: curlPasteText.value, onInput: (ev) => { curlPasteText.value = ev.target.value; }, placeholder: '粘贴 curl https://.../v1/chat/completions -H "Authorization: Bearer sk-..." 或 OPENAI_BASE_URL=... OPENAI_API_KEY=...' }),
+                    h('button', { type: 'button', class: 'btn primary sm', style: { 'align-self': 'flex-end', height: '32px' }, onClick: applyCurlImport }, '解析填入 ↓'),
+                  ]),
+                ]) : null,
+              ]) : null,
+
+              h('div', { class: 'cph-modal-tabs' }, [
+                h('button', { type: 'button', class: ['cph-mtab', { active: studioTab.value === 'conn' }], onClick: () => { studioTab.value = 'conn'; } }, '① 连接与密钥'),
+                h('button', { type: 'button', class: ['cph-mtab', { active: studioTab.value === 'models' }], onClick: () => { studioTab.value = 'models'; } }, `② 模型与映射${studioForm.value.mappingRows.length ? ` (${studioForm.value.mappingRows.length})` : ''}`),
+                h('button', { type: 'button', class: ['cph-mtab', { active: studioTab.value === 'adv' }], onClick: () => { studioTab.value = 'adv'; } }, `③ 高级与请求头${studioForm.value.headerRows.length ? ` (${studioForm.value.headerRows.length})` : ''}`),
+              ]),
+
+              studioTab.value === 'conn' ? h('div', null, [
+                h('div', { class: 'cph-capi-form-grid' }, [
+                  h('div', { class: 'field' }, [
+                    h('label', null, '端点名称'),
+                    h('input', { class: 'input', value: studioForm.value.name, onInput: (ev) => { studioForm.value.name = ev.target.value; }, placeholder: '如 DeepSeek 官方 / 日日新' }),
+                  ]),
+                  h('div', { class: 'field' }, [
+                    h('label', null, 'Base URL / 接口地址（末尾加 # 禁用自动补全）'),
+                    h('input', { class: 'input mono', value: studioForm.value.baseUrl, onInput: (ev) => { studioForm.value.baseUrl = ev.target.value; }, placeholder: 'https://api.deepseek.com 或 https://relay.com/v1' }),
+                  ]),
+                ]),
+
+                studioUrlPreview.value ? h('div', { class: 'cph-capi-url-preview mono' }, [
+                  h('div', null, [h('span', { class: 'cph-up-tag' }, 'POST 对话'), ' ', studioUrlPreview.value.chat]),
+                  h('div', null, [h('span', { class: 'cph-up-tag muted' }, 'GET 模型'), ' ', studioUrlPreview.value.models]),
+                ]) : null,
+
+                h('div', { class: 'field' }, [
+                  h('label', null, '上游协议格式（网关自动兼容入站 OpenAI / Anthropic / Responses 三协议互转）'),
+                  h('div', { class: 'cph-capi-proto-grid' }, [
+                    { v: 'openai-chat', t: 'OpenAI Chat', s: '/chat/completions · 最常见' },
+                    { v: 'anthropic-messages', t: 'Anthropic 原生', s: '/v1/messages · Claude 生态' },
+                    { v: 'openai-responses', t: 'OpenAI Responses', s: '/v1/responses · Codex/新接口' },
+                  ].map((po) => h('button', {
+                    key: po.v,
+                    type: 'button',
+                    class: wt(['cph-capi-proto-card', { active: studioForm.value.upstreamProtocol === po.v }]),
+                    onClick: () => { studioForm.value.upstreamProtocol = po.v; },
+                  }, [h('strong', null, po.t), h('span', { class: 'mono' }, po.s)]))),
+                ]),
+
+                h('div', { class: 'cph-capi-form-grid' }, [
+                  h('div', { class: 'field' }, [
+                    h('label', null, '鉴权 Header 方式'),
+                    h('select', { class: 'select', value: studioForm.value.authStyle, onChange: (ev) => { studioForm.value.authStyle = ev.target.value; } }, [
+                      h('option', { value: 'auto' }, '自动适配（OpenAI 用 Bearer，Anthropic 用 x-api-key）'),
+                      h('option', { value: 'bearer' }, 'Authorization: Bearer <key>'),
+                      h('option', { value: 'x-api-key' }, 'x-api-key: <key>'),
+                      h('option', { value: 'raw' }, 'Authorization: <key>（无 Bearer 前缀）'),
+                    ]),
+                  ]),
+                  h('div', { class: 'field' }, [
+                    h('label', null, '出口网络（支持全局代理强绑）'),
+                    h('select', { class: 'select', value: studioForm.value.proxyMode === 'bound' ? studioForm.value.proxyId : '__direct__', onChange: (ev) => { ev.target.value === '__direct__' ? (studioForm.value.proxyMode = 'direct', studioForm.value.proxyId = '') : (studioForm.value.proxyMode = 'bound', studioForm.value.proxyId = ev.target.value); } }, [
+                      h('option', { value: '__direct__' }, '服务器直连'),
+                      ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}${px.probeOk === false ? ' [离线]' : px.latencyMs ? ` · ${px.latencyMs}ms` : ''}`)),
+                    ]),
+                  ]),
+                ]),
+
+                h('div', { class: 'field' }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '5px', gap: '8px', 'flex-wrap': 'wrap' } }, [
+                    h('label', { style: { margin: 0 } }, studioIsEdit.value
+                      ? `API Key 密钥池（当前已存 ${studioForm.value.existingKeyCount} 把）`
+                      : `API Key 密钥池（已识别 ${parsedStudioKeys.value.length} 把，多行/逗号自动轮询）`),
+                    studioIsEdit.value ? h('div', { class: 'segmented' }, [
+                      h('button', { type: 'button', class: ['seg-btn', { active: studioForm.value.apiKeyMode === 'keep' }], onClick: () => { studioForm.value.apiKeyMode = 'keep'; } }, '保持不变'),
+                      h('button', { type: 'button', class: ['seg-btn', { active: studioForm.value.apiKeyMode === 'append' }], onClick: () => { studioForm.value.apiKeyMode = 'append'; } }, '追加新 Key'),
+                      h('button', { type: 'button', class: ['seg-btn', { active: studioForm.value.apiKeyMode === 'replace' }], onClick: () => { studioForm.value.apiKeyMode = 'replace'; } }, '覆盖全部'),
+                    ]) : null,
+                  ]),
+                  studioIsEdit.value && studioForm.value.apiKeyMode === 'keep'
+                    ? h('div', { class: 'cph-capi-key-keep-box' }, [
+                        h('span', { class: 'mono text-muted', style: { 'font-size': '11.5px', flex: '1', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' } }, studioForm.value.existingMaskedKeys.length ? `已存：${studioForm.value.existingMaskedKeys.join(', ')}` : '已存密钥保持不变'),
+                        h('button', { type: 'button', class: 'btn sm', onClick: () => { const id = studioForm.value.id; studioOpen.value = false; openKeyPoolDrawer(id, false); } }, '打开密钥池单把管理 →'),
+                      ])
+                    : h('textarea', {
+                        class: 'textarea mono',
+                        rows: '3',
+                        value: studioForm.value.apiKeysText,
+                        onInput: (ev) => { studioForm.value.apiKeysText = ev.target.value; },
+                        placeholder: studioIsEdit.value && studioForm.value.apiKeyMode === 'append'
+                          ? '粘贴要追加的新 Key（每行或逗号分隔，自动去重，不覆盖已有密钥）'
+                          : 'sk-key-1\nsk-key-2（支持单把或多把 Key 自动轮询）',
+                      }),
+                ]),
+
+                h('div', { class: 'cph-capi-detect-bar' }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap' } }, [
+                    h('span', { style: { 'font-size': '12px', color: 'var(--ink-secondary)' } }, '保存前验证接口连通性、自动识别协议/鉴权并拉取上游可用模型'),
+                    h('button', { type: 'button', class: 'btn success sm', disabled: detectingPre.value, onClick: runPrecheckDetect }, [h(St, { name: 'zap', size: 12 }), detectingPre.value ? ' 智能探测中…' : ' 一键智能探测']),
+                  ]),
+                  preDetectResult.value ? h('div', { class: wt(['cph-capi-detect-res', preDetectResult.value.ok ? 'ok' : 'fail']) }, [
+                    h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'justify-content': 'space-between' } }, [
+                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                        h('span', { class: wt(['pill', preDetectResult.value.ok ? 'green' : 'red']) }, preDetectResult.value.ok ? '连通正常' : '探测失败'),
+                        preDetectResult.value.latencyMs ? h('span', { class: 'pill mono' }, `${preDetectResult.value.latencyMs}ms`) : null,
+                        preDetectResult.value.modelsCount ? h('span', { class: 'pill blue' }, `${preDetectResult.value.modelsCount} 模型`) : null,
+                        preDetectResult.value.balance ? h('span', { class: 'pill green' }, `余额 ${preDetectResult.value.balance.remain} ${preDetectResult.value.balance.unit}`) : null,
+                      ]),
+                      preDetectResult.value.ok && (preDetectResult.value.detectedProtocol !== studioForm.value.upstreamProtocol || (preDetectResult.value.detectedAuthStyle && preDetectResult.value.detectedAuthStyle !== studioForm.value.authStyle && studioForm.value.authStyle !== 'auto'))
+                        ? h('button', { type: 'button', class: 'btn primary sm', style: { height: '24px', 'font-size': '11px' }, onClick: applyDetectedProtocolAndAuth }, `应用推荐：${protoBadge(preDetectResult.value.detectedProtocol)} / ${preDetectResult.value.detectedAuthStyle}`)
+                        : null,
+                    ]),
+                    h('div', { class: 'text-muted', style: { 'margin-top': '4px', 'font-size': '11.5px' } }, preDetectResult.value.message || ''),
+                    (preDetectResult.value.models || preDetectResult.value.sampleModels || []).length > 0 ? h('div', { style: { 'margin-top': '6px' } }, [
+                      h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-bottom': '4px' } }, '点击模型可加入/移出「限定支持模型」：'),
+                      h('div', { class: 'cph-capi-model-chips', style: { 'max-height': '84px', 'overflow-y': 'auto' } }, (preDetectResult.value.models || preDetectResult.value.sampleModels || []).slice(0, 30).map((mId) => h('button', {
+                        key: mId,
+                        type: 'button',
+                        class: wt(['cph-capi-mchip mono', { picked: isModelInSupported(mId) }]),
+                        onClick: () => toggleSupportedModelChip(mId),
+                      }, (isModelInSupported(mId) ? '✓ ' : '+ ') + mId))),
+                    ]) : null,
+                  ]) : null,
+                ]),
+
+                !studioIsEdit.value ? h('label', { class: 'row', style: { cursor: 'pointer', gap: '8px', 'margin-top': '10px', 'font-size': '12.5px', 'font-weight': '600' } }, [
+                  h('input', { type: 'checkbox', checked: studioForm.value.autoPublish, onChange: (ev) => { studioForm.value.autoPublish = ev.target.checked; } }),
+                  h('span', null, '保存后自动同步远端模型并发布到 /v1 全局路由（推荐）'),
+                ]) : null,
+              ]) :
+
+              studioTab.value === 'models' ? h('div', null, [
+                h('div', { class: 'field' }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px', gap: '6px', 'flex-wrap': 'wrap' } }, [
+                    h('label', { style: { margin: 0 } }, '限定支持模型（留空 = 通配全部模型，逗号分隔，支持 *）'),
+                    h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } }, [
+                      h('button', { type: 'button', class: 'cph-capi-pchip', onClick: () => { studioForm.value.supportedModels = ''; } }, '清空(全通配)'),
+                      ...['deepseek-*', 'claude-*', 'gpt-*', 'glm-*', 'gemini-*'].map((pat) => h('button', { key: pat, type: 'button', class: 'cph-capi-pchip mono', onClick: () => toggleSupportedModelChip(pat) }, pat)),
+                    ]),
+                  ]),
+                  h('input', { class: 'input mono', value: studioForm.value.supportedModels, onInput: (ev) => { studioForm.value.supportedModels = ev.target.value; }, placeholder: '例如 deepseek-*, claude-sonnet-4-6（留空表示接受全部模型）' }),
+                  studioCandidateModels.value.length > 0 ? h('div', { style: { 'margin-top': '6px' } }, [
+                    h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-bottom': '4px' } }, `已发现模型（点击勾选限定，共 ${studioCandidateModels.value.length} 个）：`),
+                    h('div', { class: 'cph-capi-model-chips', style: { 'max-height': '88px', 'overflow-y': 'auto' } }, studioCandidateModels.value.slice(0, 36).map((mId) => h('button', {
+                      key: mId,
+                      type: 'button',
+                      class: wt(['cph-capi-mchip mono', { picked: isModelInSupported(mId) }]),
+                      onClick: () => toggleSupportedModelChip(mId),
+                    }, (isModelInSupported(mId) ? '✓ ' : '+ ') + mId))),
+                  ]) : null,
+                ]),
+
+                h('div', { class: 'field', style: { 'margin-top': '12px' } }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px', gap: '6px', 'flex-wrap': 'wrap' } }, [
+                    h('label', { style: { margin: 0 } }, '可视化模型名映射（入站请求名 → 发往上游的实际模型名）'),
+                    h('div', { class: 'row', style: { gap: '4px' } }, [
+                      h('button', { type: 'button', class: 'cph-capi-pchip mono', onClick: () => { studioForm.value.mappingRows = [...studioForm.value.mappingRows, { id: _rowUid++, from: 'claude-*', to: 'anthropic/claude-*' }]; } }, '+ 通配模板'),
+                      h('button', { type: 'button', class: 'btn primary sm', style: { height: '24px', 'font-size': '11.5px' }, onClick: () => { studioForm.value.mappingRows = [...studioForm.value.mappingRows, { id: _rowUid++, from: '', to: '' }]; } }, '+ 添加映射'),
+                    ]),
+                  ]),
+                  studioForm.value.mappingRows.length === 0
+                    ? h('div', { class: 'cph-capi-empty-mini' }, '暂未配置映射规则（模型名将原样透传给上游）。如需把 claude-sonnet-4-6 映射到上游特定名称，点右上角「+ 添加映射」。')
+                    : h('div', { class: 'cph-capi-kv-list' }, studioForm.value.mappingRows.map((row, idx) => h('div', { key: row.id, class: 'cph-capi-kv-row' }, [
+                        h('input', { class: 'input mono', placeholder: '入站模型（如 claude-*）', value: row.from, onInput: (ev) => { row.from = ev.target.value; } }),
+                        h('span', { class: 'text-muted', style: { 'font-weight': '700' } }, '→'),
+                        h('input', { class: 'input mono', placeholder: '上游实际模型（如 anthropic/claude-*）', value: row.to, onInput: (ev) => { row.to = ev.target.value; } }),
+                        h('button', { type: 'button', class: 'btn ghost sm text-rose', style: { padding: '0 7px' }, onClick: () => { studioForm.value.mappingRows.splice(idx, 1); } }, [h(St, { name: 'trash', size: 12 })]),
+                      ]))),
+                ]),
+
+                h('div', { class: 'cph-capi-sandbox' }, [
+                  h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                    h('span', { style: { 'font-size': '12px', 'font-weight': '600', color: 'var(--ink)' } }, '⚡ 映射实时沙盒'),
+                    h('input', { class: 'input mono', style: { flex: '1', 'min-width': '160px', height: '28px', 'font-size': '12px' }, placeholder: '输入任意请求模型名测试匹配效果…', value: mappingSandboxInput.value, onInput: (ev) => { mappingSandboxInput.value = ev.target.value; } }),
+                  ]),
+                  mappingSandboxResult.value ? h('div', { class: 'row', style: { gap: '8px', 'margin-top': '6px', 'flex-wrap': 'wrap', 'font-size': '12px' } }, [
+                    h('span', { class: wt(['pill', mappingSandboxResult.value.tier === 'blocked' ? 'red' : mappingSandboxResult.value.tier === 'exact' ? 'green' : 'blue']) },
+                      mappingSandboxResult.value.tier === 'exact' ? '精确匹配' : mappingSandboxResult.value.tier === 'glob' ? '通配匹配' : mappingSandboxResult.value.tier === 'discovered' ? '已同步目录命中' : mappingSandboxResult.value.tier === 'wildcard' ? '全通配放行' : '未在限定模型内(拦截)'),
+                    mappingSandboxResult.value.tier !== 'blocked' ? h('span', { class: 'mono' }, `实际发往上游：${mappingSandboxResult.value.mapped}`) : null,
+                    mappingSandboxResult.value.mappedBy ? h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `(规则 ${mappingSandboxResult.value.mappedBy})`) : null,
+                  ]) : null,
+                ]),
+              ]) :
+
+              h('div', null, [
+                h('div', { class: 'cph-capi-form-grid-3' }, [
+                  h('div', { class: 'field' }, [h('label', null, '轮询权重 (1-100)'), h('input', { class: 'input tabular', type: 'number', min: '1', max: '100', value: studioForm.value.weight, onInput: (ev) => { studioForm.value.weight = Number(ev.target.value) || 10; } })]),
+                  h('div', { class: 'field' }, [h('label', null, '主备优先级 (越小越先)'), h('input', { class: 'input tabular', type: 'number', min: '1', max: '9999', value: studioForm.value.priority, onInput: (ev) => { studioForm.value.priority = Number(ev.target.value) || 100; } })]),
+                  h('div', { class: 'field' }, [h('label', null, '最大并发上限'), h('input', { class: 'input tabular', type: 'number', min: '1', max: '200', value: studioForm.value.maxConcurrency, onInput: (ev) => { studioForm.value.maxConcurrency = Number(ev.target.value) || 10; } })]),
+                ]),
+                h('div', { class: 'cph-capi-form-grid' }, [
+                  h('div', { class: 'field' }, [h('label', null, '单次上游超时上限 ms（留空跟随全局）'), h('input', { class: 'input tabular', type: 'number', min: '1000', max: '300000', value: studioForm.value.timeoutMs, onInput: (ev) => { studioForm.value.timeoutMs = ev.target.value; }, placeholder: '如 90000' })]),
+                  h('div', { class: 'field' }, [h('label', null, '自定义余额查询路径（留空自动探测）'), h('input', { class: 'input mono', value: studioForm.value.balanceEndpoint, onInput: (ev) => { studioForm.value.balanceEndpoint = ev.target.value; }, placeholder: '如 /user/balance 或完整 URL' })]),
+                ]),
+                h('div', { class: 'field' }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px' } }, [
+                    h('label', { style: { margin: 0 } }, '可视化自定义请求头（可选）'),
+                    h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11.5px' }, onClick: () => { studioForm.value.headerRows = [...studioForm.value.headerRows, { id: _rowUid++, key: '', value: '' }]; studioForm.value.headersDirty = true; } }, '+ 添加 Header'),
+                  ]),
+                  studioForm.value.headerRows.length === 0
+                    ? h('div', { class: 'cph-capi-empty-mini' }, '未设置自定义请求头（例如 OpenRouter 的 HTTP-Referer / X-Title 可在此添加）。')
+                    : h('div', { class: 'cph-capi-kv-list' }, studioForm.value.headerRows.map((row, idx) => h('div', { key: row.id, class: 'cph-capi-kv-row' }, [
+                        h('input', { class: 'input mono', placeholder: 'Header 名称（如 HTTP-Referer）', value: row.key, onInput: (ev) => { row.key = ev.target.value; studioForm.value.headersDirty = true; } }),
+                        h('span', { class: 'text-muted' }, ':'),
+                        h('input', { class: 'input mono', placeholder: 'Header 值', value: row.value, onInput: (ev) => { row.value = ev.target.value; studioForm.value.headersDirty = true; } }),
+                        h('button', { type: 'button', class: 'btn ghost sm text-rose', style: { padding: '0 7px' }, onClick: () => { studioForm.value.headerRows.splice(idx, 1); studioForm.value.headersDirty = true; } }, [h(St, { name: 'trash', size: 12 })]),
+                      ]))),
+                ]),
+                h('div', { class: 'field', style: { 'margin-bottom': 0 } }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px', gap: '6px' } }, [
+                    h('label', { style: { margin: 0 } }, '默认请求体附加参数 JSON（仅当客户端未传时缺省填充）'),
+                    !studioExtraBodyValidation.value.empty
+                      ? h('span', { class: wt(['pill', studioExtraBodyValidation.value.valid ? 'green' : 'red']), style: { 'font-size': '10.5px' } }, studioExtraBodyValidation.value.valid ? `✓ ${studioExtraBodyValidation.value.msg}` : `✗ ${studioExtraBodyValidation.value.msg}`)
+                      : null,
+                  ]),
+                  h('textarea', {
+                    class: 'textarea mono',
+                    rows: '3',
+                    value: studioForm.value.extraBodyJson,
+                    onInput: (ev) => { studioForm.value.extraBodyJson = ev.target.value; studioForm.value.extraBodyDirty = true; },
+                    placeholder: '{"temperature": 0.7, "max_tokens": 4096}',
+                  }),
+                ]),
+              ]),
+            ]),
+          ]),
+
+          h('div', { class: 'cph-capi-studio-foot' }, [
+            h('button', { type: 'button', class: 'btn', onClick: () => { studioOpen.value = false; } }, '取消'),
+            h('button', { type: 'button', class: 'btn primary', disabled: studioSaving.value, onClick: submitStudio },
+              studioSaving.value ? '正在保存…' : (studioIsEdit.value ? '保存修改' : studioMode.value === 'batch' ? (batchMode.value === 'fleet' ? '批量导入多供应商' : batchMode.value === 'merge' ? `创建多 Key 池 (${parsedStudioKeys.value.length})` : `拆分导入 ${parsedStudioKeys.value.length} 个端点`) : (studioForm.value.autoPublish ? '保存并接入 /v1' : '创建端点'))),
+          ]),
+        ]),
+      ]) : null,
+
+      /* MODAL 2: Upgraded Multi-Key Pool Manager Drawer */
+      keyPoolEndpoint.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) keyPoolAccId.value = ''; } }, [
+        h('div', { class: 'modal-box', style: { 'max-width': '760px' } }, [
+          h('div', { class: 'modal-header' }, [
+            h('div', { class: 'modal-title' }, `${keyPoolEndpoint.value.name} — 多 Key 密钥池管理 (${keyPoolEndpoint.value.keyCount} 把)`),
             h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { keyPoolAccId.value = ''; } }, [h(St, { name: 'close', size: 16 })]),
           ]),
           h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'margin-bottom': '10px', 'justify-content': 'space-between' } }, [
-            h('div', { class: 'row', style: { gap: '6px' } }, [
+            h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
               h('span', { class: 'pill green' }, `健康 ${keyPoolEndpoint.value.healthyKeys}`),
-              keyPoolEndpoint.value.cooledKeys > 0 ? h('span', { class: 'pill red' }, `冷却中 ${keyPoolEndpoint.value.cooledKeys}`) : null,
+              keyPoolEndpoint.value.cooledKeys > 0 ? h('span', { class: 'pill red' }, `冷却 ${keyPoolEndpoint.value.cooledKeys}`) : null,
               h('span', { class: 'text-muted mono', style: { 'font-size': '11.5px' } }, keyPoolEndpoint.value.baseUrl),
             ]),
             h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
-              h('button', { type: 'button', class: 'btn primary sm', disabled: keyPoolProbeBusy.value, onClick: () => probeKeyPool(keyPoolEndpoint.value.id) }, keyPoolProbeBusy.value ? '并发检测中...' : '并发探活全部 Key'),
+              h('button', { type: 'button', class: 'btn primary sm', onClick: () => { keyPoolAppendOpen.value = !keyPoolAppendOpen.value; } }, [h(St, { name: 'plus', size: 12 }), keyPoolAppendOpen.value ? ' 收起追加' : ' 追加新 Key']),
+              h('button', { type: 'button', class: 'btn success sm', disabled: keyPoolProbeBusy.value, onClick: () => probeKeyPool(keyPoolEndpoint.value.id) }, keyPoolProbeBusy.value ? '检测中…' : '全池并发探活'),
               h('button', { type: 'button', class: 'btn sm', onClick: () => clearKeyPoolCooldown(keyPoolEndpoint.value.id) }, '全池解冻'),
-              h('button', { type: 'button', class: 'btn danger sm', disabled: keyPoolPruneBusy.value, onClick: () => pruneDeadKeys(keyPoolEndpoint.value.id) }, keyPoolPruneBusy.value ? '清理中...' : '清理 401/403 Key'),
+              h('button', { type: 'button', class: 'btn danger sm', disabled: keyPoolPruneBusy.value, onClick: () => pruneDeadKeys(keyPoolEndpoint.value.id) }, keyPoolPruneBusy.value ? '清理中…' : '清理失效 Key'),
             ]),
           ]),
-          h('div', { class: 'table-wrap', style: { 'max-height': '360px', 'overflow-y': 'auto' } }, [
+          keyPoolAppendOpen.value ? h('div', { class: 'cph-capi-append-box' }, [
+            h('div', { style: { 'font-size': '12px', 'font-weight': '600', 'margin-bottom': '6px', color: 'var(--ink)' } }, '追加新 Key 到当前池（保留原有全部 Key，自动去重）：'),
+            h('div', { class: 'row', style: { gap: '8px', 'align-items': 'stretch' } }, [
+              h('textarea', { class: 'textarea mono', rows: '2', style: { flex: '1', 'font-size': '12px' }, value: keyPoolAppendText.value, onInput: (ev) => { keyPoolAppendText.value = ev.target.value; }, placeholder: '每行或逗号粘贴 1 把或多把新 API Key…' }),
+              h('button', { type: 'button', class: 'btn primary sm', style: { 'align-self': 'flex-end', height: '32px' }, disabled: keyPoolAppendBusy.value || !keyPoolAppendText.value.trim(), onClick: () => appendKeysToPool(keyPoolEndpoint.value.id) }, keyPoolAppendBusy.value ? '追加中…' : '确认追加'),
+            ]),
+          ]) : null,
+          h('div', { class: 'table-wrap', style: { 'max-height': '370px', 'overflow-y': 'auto' } }, [
             h('table', null, [
               h('thead', null, [
                 h('tr', null, [
                   h('th', null, '#'),
                   h('th', null, '密钥脱敏'),
-                  h('th', null, '健康状态'),
+                  h('th', null, '状态'),
                   h('th', null, '成功 / 失败'),
                   h('th', null, '延迟'),
-                  h('th', null, '最近异常 / 操作'),
+                  h('th', null, '最近异常 / 单 Key 操作'),
                 ]),
               ]),
               h('tbody', null, (keyPoolEndpoint.value.keyStatuses || []).map((k) => h('tr', { key: k.fingerprint }, [
@@ -4946,13 +6015,18 @@ return defineComponent({
                   ? h('span', { class: 'pill red' }, `冷却 ${k.cooldownRemainingSec}s`)
                   : (k.lastStatus === 401 || k.lastStatus === 403)
                     ? h('span', { class: 'pill red' }, `HTTP ${k.lastStatus}`)
-                    : h('span', { class: 'pill green' }, '健康可用')),
+                    : h('span', { class: 'pill green' }, '健康')),
                 h('td', { class: 'tabular' }, `${k.successCount} / ${k.failCount}`),
                 h('td', { class: 'tabular mono' }, k.lastLatencyMs != null ? `${k.lastLatencyMs}ms` : '—'),
                 h('td', null, [
-                  h('div', { class: 'row', style: { gap: '6px', 'justify-content': 'space-between' } }, [
-                    h('span', { class: 'text-rose', style: { 'font-size': '11px', 'max-width': '220px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: k.lastError || '' }, k.lastError || '—'),
-                    h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px' }, onClick: () => { const ep = keyPoolEndpoint.value; keyPoolAccId.value = ''; openTestModal(ep, k.index); } }, '单 Key 对话测试'),
+                  h('div', { class: 'row', style: { gap: '5px', 'justify-content': 'space-between', 'flex-wrap': 'nowrap' } }, [
+                    h('span', { class: 'text-rose', style: { 'font-size': '11px', 'max-width': '160px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: k.lastError || '' }, k.lastError || '—'),
+                    h('div', { class: 'row', style: { gap: '4px', 'flex-shrink': '0' } }, [
+                      h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, disabled: keyPoolSingleBusy.value === k.fingerprint, onClick: () => probeSingleKey(keyPoolEndpoint.value.id, k) }, keyPoolSingleBusy.value === k.fingerprint ? '测中' : '单测'),
+                      h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, onClick: () => { const ep = keyPoolEndpoint.value; keyPoolAccId.value = ''; openTestModal(ep, k.index); } }, '对话'),
+                      k.inCooldown ? h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, onClick: () => clearKeyPoolCooldown(keyPoolEndpoint.value.id, k.fingerprint) }, '解冻') : null,
+                      (keyPoolEndpoint.value.keyCount || 0) > 1 ? h('button', { type: 'button', class: 'btn ghost sm text-rose', style: { height: '24px', padding: '0 6px' }, title: '移除该把 Key', onClick: () => removeSingleKey(keyPoolEndpoint.value.id, k) }, [h(St, { name: 'trash', size: 11 })]) : null,
+                    ]),
                   ]),
                 ]),
               ]))),
@@ -4961,203 +6035,152 @@ return defineComponent({
         ]),
       ]) : null,
 
-      /* MODAL: Interactive Test-Chat Diagnostics */
+      /* MODAL 3: Interactive Test-Chat Diagnostics */
       testModalOpen.value && testModalEndpoint.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) testModalOpen.value = false; } }, [
-        h('div', { class: 'modal-box', style: { 'max-width': '620px' } }, [
+        h('div', { class: 'modal-box', style: { 'max-width': '650px' } }, [
           h('div', { class: 'modal-header' }, [
             h('div', { class: 'modal-title' }, `端点对话实测 — ${testModalEndpoint.value.name}`),
             h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { testModalOpen.value = false; } }, [h(St, { name: 'close', size: 16 })]),
           ]),
-          h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px', 'margin-bottom': '10px' } }, [
-            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+          testCandidateModels.value.length > 0 ? h('div', { style: { 'margin-bottom': '10px' } }, [
+            h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-bottom': '4px' } }, '快捷点选模型：'),
+            h('div', { class: 'cph-capi-model-chips', style: { 'max-height': '64px', 'overflow-y': 'auto' } }, testCandidateModels.value.slice(0, 16).map((m) => h('button', {
+              key: m,
+              type: 'button',
+              class: wt(['cph-capi-mchip mono', { picked: testForm.value.model === m }]),
+              onClick: () => { testForm.value.model = m; },
+            }, m))),
+          ]) : null,
+          h('div', { class: 'cph-capi-form-grid', style: { 'margin-bottom': '10px' } }, [
+            h('div', { class: 'field', style: { margin: 0 } }, [
               h('label', null, '测试模型（可自填）'),
               h('input', { class: 'input mono', list: 'cph-capi-test-models', value: testForm.value.model, onInput: (ev) => { testForm.value.model = ev.target.value; }, placeholder: 'deepseek-chat / claude-sonnet-4-5' }),
               h('datalist', { id: 'cph-capi-test-models' }, testCandidateModels.value.map((m) => h('option', { key: m, value: m }))),
             ]),
-            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-              h('label', null, '入站测试协议'),
+            h('div', { class: 'field', style: { margin: 0 } }, [
+              h('label', null, '入站测试协议（可测跨协议互转）'),
               h('select', { class: 'select', value: testForm.value.protocol, onChange: (ev) => { testForm.value.protocol = ev.target.value; } }, [
                 h('option', { value: 'openai' }, 'OpenAI Chat (/v1/chat/completions)'),
                 h('option', { value: 'anthropic' }, 'Anthropic (/v1/messages)'),
                 h('option', { value: 'responses' }, 'OpenAI Responses (/v1/responses)'),
               ]),
             ]),
-            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-              h('label', null, `指定测试 Key（共 ${testModalEndpoint.value.keyCount || 1} 把）`),
+            h('div', { class: 'field', style: { margin: 0 } }, [
+              h('label', null, `指定 Key（共 ${testModalEndpoint.value.keyCount || 1} 把）`),
               h('select', { class: 'select', value: testForm.value.keyIndex, onChange: (ev) => { testForm.value.keyIndex = ev.target.value; } }, [
                 h('option', { value: '' }, '自动轮询选取健康 Key'),
                 ...(testModalEndpoint.value.keyStatuses || []).map((k) => h('option', { key: k.index, value: String(k.index) }, `Key #${k.index + 1} (${k.maskedKey})${k.inCooldown ? ' [冷却中]' : ''}`)),
               ]),
             ]),
-            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+            h('div', { class: 'field', style: { margin: 0 } }, [
               h('label', null, 'Max Tokens'),
               h('input', { class: 'input tabular', type: 'number', min: '8', max: '4096', value: testForm.value.maxTokens, onInput: (ev) => { testForm.value.maxTokens = Number(ev.target.value) || 128; } }),
             ]),
           ]),
           h('div', { class: 'field' }, [
-            h('label', null, '提示词 (Prompt)'),
+            h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px' } }, [
+              h('label', { style: { margin: 0 } }, '提示词 (Prompt)'),
+              h('div', { class: 'row', style: { gap: '4px' } }, [
+                { l: '连通打招呼', p: '请回复 OK 并简述你的模型身份。' },
+                { l: 'JSON 格式', p: '请仅输出合法 JSON：{"status":"ok","model":"你的名字"}' },
+                { l: '代码测试', p: '用 Python 写一行快速排序函数。' },
+              ].map((pr) => h('button', { key: pr.l, type: 'button', class: 'cph-capi-pchip', onClick: () => { testForm.value.prompt = pr.p; } }, pr.l))),
+            ]),
             h('textarea', { class: 'textarea', rows: '3', value: testForm.value.prompt, onInput: (ev) => { testForm.value.prompt = ev.target.value; } }),
           ]),
-          testResult.value ? h('div', { style: { padding: '10px 12px', 'border-radius': '8px', border: '1px solid var(--border)', background: testResult.value.ok ? '#ecfdf5' : '#fef2f2', 'margin-bottom': '12px' } }, [
-            h('div', { class: 'row', style: { gap: '8px', 'margin-bottom': '6px', 'flex-wrap': 'wrap' } }, [
-              h('span', { class: wt(['pill', testResult.value.ok ? 'green' : 'red']) }, testResult.value.ok ? `HTTP ${testResult.value.statusCode} · 成功` : `HTTP ${testResult.value.statusCode} · 失败`),
-              h('span', { class: 'pill mono' }, `${testResult.value.latencyMs}ms`),
-              testResult.value.keyIndex != null ? h('span', { class: 'pill blue mono' }, `Key #${testResult.value.keyIndex + 1}`) : null,
-              testResult.value.usage ? h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `Tokens: in=${testResult.value.usage.prompt_tokens ?? testResult.value.usage.input_tokens ?? 0} out=${testResult.value.usage.completion_tokens ?? testResult.value.usage.output_tokens ?? 0}`) : null,
+          testResult.value ? h('div', { class: wt(['cph-capi-test-res', testResult.value.ok ? 'ok' : 'fail']) }, [
+            h('div', { class: 'row', style: { gap: '6px', 'margin-bottom': '6px', 'flex-wrap': 'wrap', 'justify-content': 'space-between' } }, [
+              h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                h('span', { class: wt(['pill', testResult.value.ok ? 'green' : 'red']) }, testResult.value.ok ? `HTTP ${testResult.value.statusCode} · 成功` : `HTTP ${testResult.value.statusCode} · 失败`),
+                h('span', { class: 'pill mono' }, `${testResult.value.latencyMs}ms`),
+                testResult.value.keyIndex != null ? h('span', { class: 'pill blue mono' }, `Key #${testResult.value.keyIndex + 1}`) : null,
+                testResult.value.mappedModel && testResult.value.mappedModel !== testResult.value.model ? h('span', { class: 'pill amber mono' }, `映射→${testResult.value.mappedModel}`) : null,
+                testResult.value.usage ? h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `in=${testResult.value.usage.prompt_tokens ?? testResult.value.usage.input_tokens ?? 0} out=${testResult.value.usage.completion_tokens ?? testResult.value.usage.output_tokens ?? 0}`) : null,
+              ]),
+              h('button', { type: 'button', class: 'btn ghost sm', style: { height: '22px', 'font-size': '11px' }, onClick: () => copyAny(testResult.value.fullReply || testResult.value.replyPreview || '', '实测回复') }, '复制'),
             ]),
-            h('pre', { class: 'mono', style: { margin: 0, 'white-space': 'pre-wrap', 'word-break': 'break-word', 'font-size': '12px', color: 'var(--ink)' } }, testResult.value.fullReply || testResult.value.replyPreview || '无文本返回'),
+            testResult.value.resolvedUrl ? h('div', { class: 'mono text-muted', style: { 'font-size': '11px', 'margin-bottom': '6px', 'word-break': 'break-all' } }, `上游请求：POST ${testResult.value.resolvedUrl}`) : null,
+            h('pre', { class: 'mono', style: { margin: 0, 'white-space': 'pre-wrap', 'word-break': 'break-word', 'font-size': '12px', color: 'var(--ink)', 'max-height': '200px', 'overflow-y': 'auto' } }, testResult.value.fullReply || testResult.value.replyPreview || '无文本返回'),
           ]) : null,
           h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px' } }, [
             h('button', { type: 'button', class: 'btn', onClick: () => { testModalOpen.value = false; } }, '关闭'),
-            h('button', { type: 'button', class: 'btn primary', disabled: testBusy.value || !testForm.value.model.trim(), onClick: runInteractiveTestChat }, testBusy.value ? '正在发送实测...' : '发送对话实测'),
+            h('button', { type: 'button', class: 'btn primary', disabled: testBusy.value || !testForm.value.model.trim(), onClick: runInteractiveTestChat }, testBusy.value ? '正在发送实测…' : '发送对话实测'),
           ]),
         ]),
       ]) : null,
 
-      /* MODAL: Publish to Router */
+      /* MODAL 4: Upgraded Publish to Router (/v1) Modal with Alias/Prefix */
       showPublish.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) showPublish.value = false; } }, [
-        h('div', { class: 'modal-box', style: { 'max-width': '680px' } }, [
+        h('div', { class: 'modal-box', style: { 'max-width': '720px' } }, [
           h('div', { class: 'modal-header' }, [
-            h('div', { class: 'modal-title' }, '一键同步并发布自定义 API 模型到 /v1 全局路由'),
+            h('div', { class: 'modal-title' }, '同步并发布自定义 API 模型到 /v1 全局路由'),
             h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { showPublish.value = false; } }, [h(St, { name: 'close', size: 16 })]),
           ]),
           h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'margin-bottom': '10px' } }, [
             h('select', { class: 'select', style: { flex: '1', 'min-width': '200px' }, value: pubAccountId.value, onChange: (ev) => { pubAccountId.value = ev.target.value; pubPinAccount.value = Boolean(ev.target.value); } }, [
               h('option', { value: '' }, '所有自定义 API 端点汇聚列表'),
-              ...accounts.value.map((a) => h('option', { key: a.id, value: a.id }, a.name)),
+              ...endpoints.value.map((a) => h('option', { key: a.id, value: a.id }, a.name)),
             ]),
-            h('button', { type: 'button', class: 'btn sm', disabled: pubSyncing.value || accounts.value.length === 0, onClick: syncInPublish }, [h(St, { name: 'refresh', size: 13 }), pubSyncing.value ? ' 拉取中...' : ' 拉取远端 /models']),
+            h('button', { type: 'button', class: 'btn sm', disabled: pubSyncing.value || endpoints.value.length === 0, onClick: syncInPublish }, [h(St, { name: 'refresh', size: 13 }), pubSyncing.value ? ' 拉取中…' : ' 拉取远端 /models']),
           ]),
-          h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px', 'margin-bottom': '10px' } }, [
-            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-              h('label', null, '路由已有同名模型时'),
+          h('div', { class: 'cph-capi-form-grid-3', style: { 'margin-bottom': '10px' } }, [
+            h('div', { class: 'field', style: { margin: 0 } }, [
+              h('label', null, '已有同名路由时'),
               h('select', { class: 'select', value: pubMode.value, onChange: (ev) => { pubMode.value = ev.target.value; } }, [
-                h('option', { value: 'create-or-append' }, '追加为该路由新顺位目标（推荐）'),
-                h('option', { value: 'create-only' }, '仅创建尚不存在的新全局路由'),
+                h('option', { value: 'create-or-append' }, '追加为新顺位目标（推荐）'),
+                h('option', { value: 'create-only' }, '仅创建尚不存在的路由'),
               ]),
             ]),
-            h('div', { class: 'field', style: { 'margin-bottom': '0', display: 'flex', 'align-items': 'flex-end', 'padding-bottom': '6px' } }, [
-              pubAccountId.value ? h('label', { class: 'row', style: { cursor: 'pointer', gap: '6px', 'font-size': '12.5px' } }, [
+            h('div', { class: 'field', style: { margin: 0 } }, [
+              h('label', null, '统一路由名前缀（可选防冲突）'),
+              h('input', { class: 'input mono', value: pubPrefix.value, onInput: (ev) => { pubPrefix.value = ev.target.value; }, placeholder: '如 relay/ 或留空' }),
+            ]),
+            h('div', { class: 'field', style: { margin: 0, display: 'flex', 'align-items': 'flex-end', 'padding-bottom': '6px' } }, [
+              pubAccountId.value ? h('label', { class: 'row', style: { cursor: 'pointer', gap: '6px', 'font-size': '12px' } }, [
                 h('input', { type: 'checkbox', checked: pubPinAccount.value, onChange: (ev) => { pubPinAccount.value = ev.target.checked; } }),
-                h('span', null, '路由目标精确绑定到此端点 (accountId)'),
-              ]) : h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '指向整个自定义 API 池（自动择优/轮询）'),
+                h('span', null, '精确绑定此端点'),
+              ]) : h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '指向整个自定义 API 池'),
             ]),
           ]),
-          h('div', { class: 'row', style: { gap: '8px', 'margin-bottom': '8px', 'flex-wrap': 'wrap' } }, [
-            h('input', { class: 'input mono', style: { flex: '1' }, placeholder: '过滤模型名...', value: pubSearch.value, onInput: (ev) => { pubSearch.value = ev.target.value; } }),
-            h('button', { type: 'button', class: 'btn sm', onClick: () => selectAllPub(true) }, '全选'),
-            h('button', { type: 'button', class: 'btn sm', onClick: () => selectAllPub(false) }, '清空'),
+          h('div', { class: 'row', style: { gap: '6px', 'margin-bottom': '8px', 'flex-wrap': 'wrap' } }, [
+            h('input', { class: 'input mono', style: { flex: '1', 'min-width': '160px' }, placeholder: '过滤模型名…', value: pubSearch.value, onInput: (ev) => { pubSearch.value = ev.target.value; } }),
+            h('button', { type: 'button', class: 'btn sm', onClick: () => selectPubFilter('unrouted') }, '仅选未入路由'),
+            h('button', { type: 'button', class: 'btn sm', onClick: () => selectPubFilter('all') }, '全选'),
+            h('button', { type: 'button', class: 'btn sm', onClick: () => selectPubFilter('none') }, '清空'),
             h('span', { class: 'pill blue' }, `已选 ${pubSelected.value.size}`),
           ]),
-          h('div', { style: { 'max-height': '260px', 'overflow-y': 'auto', border: '1px solid var(--border)', 'border-radius': '8px', padding: '8px', background: 'var(--surface-subtle)', 'margin-bottom': '12px' } }, [
+          h('div', { class: 'cph-capi-pub-list' }, [
             pubFilteredModels.value.length === 0
               ? h('div', { class: 'text-muted', style: { 'text-align': 'center', padding: '24px 12px', 'font-size': '12.5px' } }, '暂无可选模型，请先点击右上角「拉取远端 /models」')
-              : h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fill, minmax(220px, 1fr))', gap: '6px' } }, pubFilteredModels.value.map((m) =>
-                  h('label', { key: m.id, class: 'row', style: { gap: '6px', padding: '5px 8px', background: 'var(--surface)', border: '1px solid var(--border)', 'border-radius': '6px', cursor: 'pointer', 'font-size': '12px' } }, [
-                    h('input', { type: 'checkbox', checked: pubSelected.value.has(m.id), onChange: () => togglePubModel(m.id) }),
-                    h('span', { class: 'mono', style: { overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap', flex: '1' }, title: m.id }, m.id),
-                    m.routed ? h('span', { class: 'pill green', style: { 'font-size': '10px', padding: '0 5px' } }, '已入路由') : null,
-                  ])
-                )),
-          ]),
-          h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px' } }, [
-            h('button', { type: 'button', class: 'btn', onClick: () => { showPublish.value = false; } }, '取消'),
-            h('button', { type: 'button', class: 'btn primary', disabled: pubBusy.value || pubSelected.value.size === 0, onClick: submitPublish }, pubBusy.value ? '发布中...' : `确认发布 ${pubSelected.value.size} 个模型到 /v1 全局路由`),
-          ]),
-        ]),
-      ]) : null,
-
-      /* MODAL: Smart Batch Import + cURL Parser + Preflight Endpoint Detector */
-      showBatch.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) showBatch.value = false; } }, [
-        h('div', { class: 'modal-box', style: { 'max-width': '700px' } }, [
-          h('div', { class: 'modal-header' }, [
-            h('div', { class: 'modal-title' }, '批量导入多 Key / 多 API 端点（支持 cURL 识别与预检）'),
-            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { showBatch.value = false; } }, [h(St, { name: 'close', size: 16 })]),
-          ]),
-          h('div', { class: 'segmented', style: { 'margin-bottom': '10px' } }, [
-            h('button', { type: 'button', class: ['seg-btn', { active: batchMode.value === 'split' }], onClick: () => { batchMode.value = 'split'; } }, '多 Key 拆分独立端点'),
-            h('button', { type: 'button', class: ['seg-btn', { active: batchMode.value === 'merge' }], onClick: () => { batchMode.value = 'merge'; } }, '合并单端点多 Key 池'),
-            h('button', { type: 'button', class: ['seg-btn', { active: batchMode.value === 'fleet' }], onClick: () => { batchMode.value = 'fleet'; } }, '多供应商文本批导'),
-          ]),
-          batchMode.value !== 'fleet' ? h('div', null, [
-            /* cURL / Config Smart Paste Strip */
-            h('div', { style: { margin: '0 0 10px', padding: '8px 10px', background: 'var(--surface-subtle)', border: '1px solid var(--border)', 'border-radius': '8px' } }, [
-              h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px', gap: '8px' } }, [
-                h('span', { style: { 'font-size': '12px', 'font-weight': '600', color: 'var(--ink)' } }, '⚡ 粘贴 cURL 或环境变量一键解析（可选）'),
-                h('button', { type: 'button', class: 'btn sm', onClick: applyCurlImport }, '自动解析填入 ↓'),
-              ]),
-              h('textarea', { class: 'textarea mono', rows: '2', style: { 'font-size': '11.5px' }, value: curlPasteText.value, onInput: (ev) => { curlPasteText.value = ev.target.value; }, placeholder: '粘贴如 curl https://api.openai.com/v1/chat/completions -H "Authorization: Bearer sk-..." -d ...' }),
-            ]),
-            /* Vendor Presets */
-            h('div', { style: { margin: '0 0 10px', padding: '8px 10px', background: 'var(--surface-2, #f8fafc)', border: '1px solid var(--border)', 'border-radius': '8px' } }, [
-              h('div', { style: { display: 'flex', 'flex-wrap': 'wrap', gap: '5px' } }, CAPI_PRESETS.map((pr) => h('button', { key: pr.label, type: 'button', class: 'btn sm', style: { padding: '3px 8px', 'font-size': '11.5px' }, onClick: () => applyBatchPreset(pr) }, pr.label))),
-            ]),
-            h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px' } }, [
-              h('div', { class: 'field' }, [h('label', null, '端点名称前缀'), h('input', { class: 'input', value: batchForm.value.prefix, onInput: (ev) => { batchForm.value.prefix = ev.target.value; }, placeholder: '如 DeepSeek' })]),
-              h('div', { class: 'field' }, [h('label', null, 'Base URL / 接口地址'), h('input', { class: 'input mono', value: batchForm.value.baseUrl, onInput: (ev) => { batchForm.value.baseUrl = ev.target.value; }, placeholder: 'https://api.deepseek.com' })]),
-              h('div', { class: 'field' }, [
-                h('label', null, '上游协议'),
-                h('select', { class: 'select', value: batchForm.value.upstreamProtocol, onChange: (ev) => { batchForm.value.upstreamProtocol = ev.target.value; } }, [
-                  h('option', { value: 'openai-chat' }, 'OpenAI 兼容 (/chat/completions)'),
-                  h('option', { value: 'anthropic-messages' }, 'Anthropic 原生 (/v1/messages)'),
-                  h('option', { value: 'openai-responses' }, 'OpenAI Responses (/v1/responses)'),
-                ]),
-              ]),
-              h('div', { class: 'field' }, [
-                h('label', null, '鉴权 Header 方式'),
-                h('select', { class: 'select', value: batchForm.value.authStyle, onChange: (ev) => { batchForm.value.authStyle = ev.target.value; } }, [
-                  h('option', { value: 'auto' }, '自动适配'),
-                  h('option', { value: 'bearer' }, 'Authorization: Bearer'),
-                  h('option', { value: 'x-api-key' }, 'x-api-key'),
-                  h('option', { value: 'raw' }, 'Authorization (无前缀)'),
-                ]),
-              ]),
-              h('div', { class: 'field' }, [h('label', null, '限定模型（支持 *，留空通配）'), h('input', { class: 'input mono', value: batchForm.value.supportedModels, onInput: (ev) => { batchForm.value.supportedModels = ev.target.value; }, placeholder: '如 deepseek-* 或留空' })]),
-              h('div', { class: 'field' }, [h('label', null, '模型映射（支持 alias=up 或 *）'), h('input', { class: 'input mono', value: batchForm.value.modelMapping, onInput: (ev) => { batchForm.value.modelMapping = ev.target.value; }, placeholder: '如 claude-*=anthropic/claude-*' })]),
-              h('div', { class: 'field' }, [h('label', null, '自定义请求头（可选 · JSON 或 Key: Value 多行）'), h('input', { class: 'input mono', value: batchForm.value.customHeaders, onInput: (ev) => { batchForm.value.customHeaders = ev.target.value; }, placeholder: '如 {"x-custom":"1"} 或 X-Foo: bar' })]),
-              h('div', { class: 'field' }, [h('label', null, '轮询权重 (1-100)'), h('input', { class: 'input tabular', type: 'number', min: '1', max: '100', value: batchForm.value.weight, onInput: (ev) => { batchForm.value.weight = Number(ev.target.value) || 10; } })]),
-              h('div', { class: 'field' }, [
-                h('label', null, '出口网络'),
-                h('select', { class: 'select', value: batchForm.value.proxyMode === 'bound' ? batchForm.value.proxyId : '__direct__', onChange: (ev) => { ev.target.value === '__direct__' ? (batchForm.value.proxyMode = 'direct', batchForm.value.proxyId = '') : (batchForm.value.proxyMode = 'bound', batchForm.value.proxyId = ev.target.value); } }, [
-                  h('option', { value: '__direct__' }, '服务器直连'),
-                  ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}`)),
-                ]),
-              ]),
-            ]),
-            h('div', { class: 'field' }, [
-              h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px' } }, [
-                h('label', { style: { margin: 0 } }, `批量粘贴 API Keys（已识别 ${parsedBatchKeys.value.length} 把）`),
-                h('button', { type: 'button', class: 'btn sm success', disabled: detectingPre.value, onClick: runPrecheckDetect }, detectingPre.value ? '探测中...' : '🔍 保存前探测连通与模型'),
-              ]),
-              h('textarea', { class: 'textarea mono', rows: '4', value: batchForm.value.apiKeysText, onInput: (ev) => { batchForm.value.apiKeysText = ev.target.value; }, placeholder: 'sk-key-1\nsk-key-2\nsk-key-3' }),
-            ]),
-            preDetectResult.value ? h('div', { style: { padding: '8px 10px', 'border-radius': '8px', border: '1px solid var(--border)', background: preDetectResult.value.ok ? '#ecfdf5' : '#fef2f2', 'margin-bottom': '8px', 'font-size': '12px' } }, [
-              h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                h('span', { class: wt(['pill', preDetectResult.value.ok ? 'green' : 'red']) }, preDetectResult.value.ok ? '连通正常' : '探测失败'),
-                preDetectResult.value.latencyMs ? h('span', { class: 'pill mono' }, `${preDetectResult.value.latencyMs}ms`) : null,
-                preDetectResult.value.modelsCount ? h('span', { class: 'pill blue' }, `${preDetectResult.value.modelsCount} 模型`) : null,
-                preDetectResult.value.balance ? h('span', { class: 'pill green' }, `余额 ${preDetectResult.value.balance.remain} ${preDetectResult.value.balance.unit}`) : null,
-              ]),
-              h('div', { class: 'text-muted', style: { 'margin-top': '4px' } }, preDetectResult.value.message || ''),
-            ]) : null,
-          ]) : h('div', null, [
-            h('div', { class: 'field' }, [
-              h('label', null, '多供应商列表（每行：名称 | BaseURL | APIKey | 协议(可选) | 模型范围(可选) | 权重(可选)）'),
-              h('textarea', { class: 'textarea mono', rows: '7', value: batchForm.value.fleetText, onInput: (ev) => { batchForm.value.fleetText = ev.target.value; }, placeholder: 'DeepSeek | https://api.deepseek.com | sk-xxx | openai-chat | deepseek-* | 20\nAnthropic | https://api.anthropic.com | sk-ant-xxx | anthropic-messages | claude-* | 15' }),
-            ]),
-          ]),
-          h('label', { class: 'row', style: { cursor: 'pointer', gap: '8px', 'margin-top': '6px', 'font-size': '12.5px', 'font-weight': '600' } }, [
-            h('input', { type: 'checkbox', checked: batchForm.value.autoPublish, onChange: (ev) => { batchForm.value.autoPublish = ev.target.checked; } }),
-            h('span', null, '导入后自动同步模型并发布至 /v1 全局路由'),
+              : pubFilteredModels.value.map((m) => {
+                  const checked = pubSelected.value.has(m.id);
+                  return h('div', { key: m.id, class: wt(['cph-capi-pub-row', { checked }]) }, [
+                    h('label', { class: 'row', style: { gap: '7px', flex: '1', 'min-width': 0, cursor: 'pointer' } }, [
+                      h('input', { type: 'checkbox', checked, onChange: () => togglePubModel(m.id) }),
+                      h('span', { class: 'mono', style: { overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap', 'font-size': '12px' }, title: m.id }, m.id),
+                      m.routed ? h('span', { class: 'pill green', style: { 'font-size': '10px', padding: '0 5px', 'flex-shrink': '0' } }, '已入路由') : null,
+                    ]),
+                    checked ? h('div', { class: 'row', style: { gap: '5px', 'flex-shrink': '0' } }, [
+                      h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, '→ /v1'),
+                      h('input', {
+                        class: 'input mono',
+                        style: { width: '175px', height: '24px', 'font-size': '11.5px', padding: '0 6px' },
+                        placeholder: effectiveUnifiedName(m.id),
+                        value: pubAliasMap.value[m.id] ?? '',
+                        onInput: (ev) => { pubAliasMap.value = { ...pubAliasMap.value, [m.id]: ev.target.value }; },
+                      }),
+                    ]) : null,
+                  ]);
+                }),
           ]),
           h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px', 'margin-top': '12px' } }, [
-            h('button', { type: 'button', class: 'btn', onClick: () => { showBatch.value = false; } }, '取消'),
-            h('button', { type: 'button', class: 'btn primary', disabled: batchBusy.value, onClick: submitBatch }, batchBusy.value ? '正在导入...' : (batchMode.value === 'fleet' ? '批量导入多供应商' : batchMode.value === 'merge' ? `创建多 Key 池 (${parsedBatchKeys.value.length})` : `导入 ${parsedBatchKeys.value.length} 个端点`)),
+            h('button', { type: 'button', class: 'btn', onClick: () => { showPublish.value = false; } }, '取消'),
+            h('button', { type: 'button', class: 'btn primary', disabled: pubBusy.value || pubSelected.value.size === 0, onClick: submitPublish }, pubBusy.value ? '发布中…' : `确认发布 ${pubSelected.value.size} 个模型到 /v1`),
           ]),
         ]),
       ]) : null,
 
-      /* MODAL: Snippets */
+      /* MODAL 5: Snippets Modal */
       showSnippets.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) showSnippets.value = false; } }, [
         h('div', { class: 'modal-box', style: { 'max-width': '640px' } }, [
           h('div', { class: 'modal-header' }, [
@@ -5176,7 +6199,7 @@ return defineComponent({
           h('pre', { class: 'mono', style: { background: '#0f172a', color: '#e2e8f0', padding: '12px', 'border-radius': '8px', 'overflow-x': 'auto', 'font-size': '12px', margin: '0 0 12px' } }, snippetText.value),
           h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px' } }, [
             h('button', { type: 'button', class: 'btn sm', onClick: () => { showSnippets.value = false; } }, '关闭'),
-            h('button', { type: 'button', class: 'btn primary sm', onClick: copySnippet }, [h(St, { name: 'copy', size: 13 }), ' 复制代码']),
+            h('button', { type: 'button', class: 'btn primary sm', onClick: () => copyAny(snippetText.value, '接入代码') }, [h(St, { name: 'copy', size: 13 }), ' 复制代码']),
           ]),
         ]),
       ]) : null,
@@ -5184,6 +6207,7 @@ return defineComponent({
   },
 });
 }
+
 
 
 export function create_ActivitiesTabPro() {

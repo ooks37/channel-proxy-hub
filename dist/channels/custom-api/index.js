@@ -247,6 +247,27 @@ export function clearCustomApiKeyCooldowns(accountId, removeAccount = false) {
     }
 }
 
+export function clearSingleCustomApiKeyCooldown(accountOrId, fpOrKeyOrIndex) {
+    const accId = typeof accountOrId === 'string' ? accountOrId.trim() : String(accountOrId?.id || '').trim();
+    if (!accId) return false;
+    let fp = '';
+    if (typeof fpOrKeyOrIndex === 'string' && /^[a-f0-9]{12}$/i.test(fpOrKeyOrIndex.trim())) {
+        fp = fpOrKeyOrIndex.trim().toLowerCase();
+    } else {
+        const rawKey = resolveRawKeyArg(accountOrId, fpOrKeyOrIndex);
+        if (rawKey) fp = hashApiKey(rawKey);
+    }
+    if (!fp) return false;
+    const mapKey = `${accId}::${fp}`;
+    const existed = multiKeyCooldowns.delete(mapKey);
+    const m = multiKeyMetrics.get(mapKey);
+    if (m) {
+        m.lastError = null;
+        multiKeyMetrics.set(mapKey, m);
+    }
+    return existed;
+}
+
 export function getCustomApiKeyPoolStatus(account) {
     const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
     const accId = String(account?.id || '').trim();
@@ -508,6 +529,39 @@ export function buildCustomApiUrl(rawBaseUrl, kind) {
     return `${parsed.origin}${prefix}${suffix}${search}`;
 }
 
+export function parseCustomHeaders(raw) {
+    const out = {};
+    const s = String(raw || '').trim();
+    if (!s) return out;
+    if (s.startsWith('{')) {
+        try {
+            const parsed = JSON.parse(s);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                for (const [k, v] of Object.entries(parsed)) {
+                    const key = String(k || '').trim();
+                    const val = v == null ? '' : String(v).trim();
+                    if (key && val) out[key] = val;
+                }
+                return out;
+            }
+        } catch {
+            // fall through to Key: Value line parser
+        }
+    }
+    for (const line of s.split(/[\r\n]+/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const colon = trimmed.indexOf(':');
+        if (colon <= 0) continue;
+        const key = trimmed.slice(0, colon).trim();
+        const val = trimmed.slice(colon + 1).trim();
+        if (key && val && /^[A-Za-z0-9-]+$/.test(key)) {
+            out[key] = val;
+        }
+    }
+    return out;
+}
+
 export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, keyOverride) {
     const apiKey = keyOverride !== undefined
         ? String(keyOverride || '').trim()
@@ -547,27 +601,15 @@ export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, key
             }
         }
     }
-    const rawCustom = String(account?.credentials?.customHeaders || '').trim();
-    if (rawCustom) {
-        try {
-            const parsed = JSON.parse(rawCustom);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                for (const [k, v] of Object.entries(parsed)) {
-                    const key = String(k || '').trim();
-                    const val = v == null ? '' : String(v);
-                    if (key && val && !HOP_BY_HOP_HEADERS.has(key.toLowerCase())) {
-                        const lowKey = key.toLowerCase();
-                        for (const existingKey of Object.keys(headers)) {
-                            if (existingKey.toLowerCase() === lowKey)
-                                delete headers[existingKey];
-                        }
-                        headers[key] = val;
-                    }
-                }
+    const parsedCustom = parseCustomHeaders(account?.credentials?.customHeaders);
+    for (const [key, val] of Object.entries(parsedCustom)) {
+        if (key && val && !HOP_BY_HOP_HEADERS.has(key.toLowerCase())) {
+            const lowKey = key.toLowerCase();
+            for (const existingKey of Object.keys(headers)) {
+                if (existingKey.toLowerCase() === lowKey)
+                    delete headers[existingKey];
             }
-        }
-        catch {
-            // ignore malformed customHeaders JSON
+            headers[key] = val;
         }
     }
     return headers;
@@ -763,6 +805,9 @@ export function createCustomApiChannel(transport) {
         }
         const authStyle = String(account?.credentials?.authStyle || 'auto').trim().toLowerCase();
         let headers = buildCustomApiHeaders(account, upstreamProto, undefined, probeKeys[0]);
+        let detectedAuthStyle = authStyle === 'auto'
+            ? (upstreamProto === 'anthropic-messages' ? 'x-api-key' : 'bearer')
+            : authStyle;
         let res = null;
         for (const modelsUrl of candidateUrls) {
             for (let ki = 0; ki < probeKeys.length; ki++) {
@@ -785,6 +830,7 @@ export function createCustomApiChannel(transport) {
                     if (retryRes.status !== 401 && retryRes.status !== 403) {
                         res = retryRes;
                         headers = bearerHeaders;
+                        detectedAuthStyle = 'bearer';
                     }
                 }
                 if (res.status !== 401 && res.status !== 403)
@@ -793,7 +839,7 @@ export function createCustomApiChannel(transport) {
             if (res && res.status >= 200 && res.status < 300)
                 break;
         }
-        return { res, headers };
+        return { res, headers, detectedAuthStyle };
     };
     return {
         meta: {
@@ -1071,9 +1117,11 @@ export function createCustomApiChannel(transport) {
             let modelsStatus = 0;
             let modelsErr = '';
             let rotatedModelsList = [];
+            let detectedAuthStyle = String(account?.credentials?.authStyle || 'auto').trim().toLowerCase();
             try {
                 const rotated = await fetchModelsWithKeyRotation(account, upstreamProto, baseUrl, 15_000);
                 headers = rotated.headers;
+                if (rotated.detectedAuthStyle) detectedAuthStyle = rotated.detectedAuthStyle;
                 const mRes = rotated.res;
                 modelsStatus = mRes.status;
                 if (mRes.status >= 200 && mRes.status < 300) {
@@ -1233,7 +1281,7 @@ export function createCustomApiChannel(transport) {
                                 packages: [{ id: c.kind, name: `账户余额 (${unit})`, total: total ?? rounded, remain: rounded, used: 0, unit, expiresAt: null, isPaid: true }],
                                 updatedAt: Date.now(),
                             },
-                            data: { latencyMs, modelsCount, modelsStatus, sampleModels, balance: d },
+                            data: { latencyMs, modelsCount, modelsStatus, sampleModels, allModels: rotatedModelsList.slice(0, 300), detectedAuthStyle, balance: d },
                         };
                     }
                 }
@@ -1247,7 +1295,7 @@ export function createCustomApiChannel(transport) {
                     success: true,
                     message: `接口连通正常 (${latencyMs}ms · 探测到 ${modelsCount} 个模型；上游未公开余额接口)`,
                     rewardSummary: `${modelsCount} 模型 · ${latencyMs}ms`,
-                    data: { latencyMs, modelsCount, modelsStatus, sampleModels },
+                    data: { latencyMs, modelsCount, modelsStatus, sampleModels, allModels: rotatedModelsList.slice(0, 300), detectedAuthStyle },
                 };
             }
             const hasManualModels = parseSupportedModels(account?.credentials?.supportedModels).length > 0 ||
@@ -1258,7 +1306,7 @@ export function createCustomApiChannel(transport) {
                     success: true,
                     message: `服务器可达 (${latencyMs}ms · 上游未开放 GET /models，已使用手动模型规则)`,
                     rewardSummary: `可达 · ${latencyMs}ms`,
-                    data: { latencyMs, modelsCount: 0, modelsStatus, modelsEndpointUnsupported: true, sampleModels: [] },
+                    data: { latencyMs, modelsCount: 0, modelsStatus, modelsEndpointUnsupported: true, sampleModels: [], allModels: [], detectedAuthStyle },
                 };
             }
             return {

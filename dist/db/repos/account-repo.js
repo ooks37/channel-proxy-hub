@@ -494,22 +494,39 @@ export class AccountRepo {
             const lower = k.toLowerCase();
             const str = String(v);
             if (k === 'customHeaders' || k === 'extraBodyJson') {
+                let parsedObj = null;
                 try {
                     const obj = JSON.parse(str);
-                    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-                        const cleanObj = {};
-                        for (const [hk, hv] of Object.entries(obj)) {
-                            const hl = String(hk).toLowerCase();
-                            const hsv = hv == null ? '' : typeof hv === 'string' ? hv : JSON.stringify(hv);
-                            cleanObj[hk] = /(auth|key|token|secret|pass|cookie|bearer|signature)/i.test(hl) ? redactStr(hsv) : hv;
+                    if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsedObj = obj;
+                } catch {
+                    if (k === 'customHeaders') {
+                        const tmp = {};
+                        for (const line of str.split(/[\r\n]+/)) {
+                            const t = line.trim();
+                            const ci = t.indexOf(':');
+                            if (ci > 0) {
+                                const hk = t.slice(0, ci).trim();
+                                const hv = t.slice(ci + 1).trim();
+                                if (hk && hv && /^[A-Za-z0-9-]+$/.test(hk)) tmp[hk] = hv;
+                            }
                         }
-                        summary[k] = JSON.stringify(cleanObj);
-                        continue;
+                        if (Object.keys(tmp).length > 0) parsedObj = tmp;
                     }
                 }
-                catch {
-                    // fall through to generic redaction
+                if (parsedObj) {
+                    const cleanObj = {};
+                    for (const [hk, hv] of Object.entries(parsedObj)) {
+                        const hl = String(hk).toLowerCase();
+                        const hsv = hv == null ? '' : typeof hv === 'string' ? hv : JSON.stringify(hv);
+                        cleanObj[hk] = /(auth|key|token|secret|pass|cookie|bearer|signature)/i.test(hl) ? redactStr(hsv) : hv;
+                    }
+                    summary[k] = JSON.stringify(cleanObj);
+                    continue;
                 }
+            }
+            if (lower === 'authstyle') {
+                summary[k] = str;
+                continue;
             }
             if (lower === 'baseurl' || lower === 'endpoint' || lower === 'balanceendpoint' || lower.endsWith('url')) {
                 summary[k] = redactUrlSecrets(str);
