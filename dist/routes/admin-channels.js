@@ -3922,7 +3922,36 @@ export function registerAdminChannelRoutes(app, deps) {
             return reply.code(400).send({ error: '缺少验证码参数 param 或 tokens[]' });
         }
         const accepted = zcodeCaptchaPool.push(list);
-        return { accepted, ...zcodeCaptchaPool.getStats(topBucket) };
+        let autoClaim = null;
+        if (body.autoClaim === true && accepted > 0 && deps.scheduler) {
+            const targetBucket = topBucket || (list[0]?.bucket === 'intl' ? 'intl' : 'cn');
+            const targetChannelId = targetBucket === 'intl' ? 'zcode-intl' : 'zcode-cn';
+            const pendingList = zcodeCaptchaPool.getPendingClaims(targetBucket);
+            const explicitAccountIds = Array.isArray(body.accountIds) ? body.accountIds.map(String).filter(Boolean) : [];
+            const explicitPlanId = typeof body.planId === 'string' && body.planId.trim() ? body.planId.trim() : undefined;
+            const chosenPending = explicitPlanId
+                ? pendingList.find((p) => p.planId === explicitPlanId) || pendingList[0]
+                : pendingList[0];
+            const targetPlanId = explicitPlanId || chosenPending?.planId;
+            const targetAccountIds = explicitAccountIds.length > 0
+                ? explicitAccountIds
+                : (chosenPending?.accountIds?.length ? chosenPending.accountIds.slice(0, accepted) : undefined);
+            if (targetPlanId || (targetAccountIds && targetAccountIds.length > 0)) {
+                try {
+                    const results = await deps.scheduler.runBatchActivity(
+                        targetChannelId,
+                        'daily_claim',
+                        targetPlanId ? { planId: targetPlanId } : undefined,
+                        { isScheduled: false, onlyAccountIds: targetAccountIds }
+                    );
+                    autoClaim = { triggered: true, channelId: targetChannelId, planId: targetPlanId || null, results };
+                }
+                catch (err) {
+                    autoClaim = { triggered: false, channelId: targetChannelId, error: err?.message || String(err) };
+                }
+            }
+        }
+        return { accepted, ...(autoClaim ? { autoClaim } : {}), ...zcodeCaptchaPool.getStats(topBucket) };
     });
     // ── Channel-Isolated Reports & Live Audit Logs ──────────────────────
     app.get('/api/channels/:channelId/reports', async (req, reply) => {

@@ -10,6 +10,7 @@ import { tcpPingHost } from '../core/egress/account-transport.js';
 import { importLegacyAccountsAutoDispatch } from '../core/importer/legacy-importer.js';
 import { clearCustomApiKeyCooldowns } from '../channels/custom-api/index.js';
 import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
+import { getClientVersionSnapshot, refreshAllClientVersions } from '../core/disguise/version-sync.js';
 let _prevCpuSnapshot = null;
 function sampleHostCpuPercent() {
     const cpus = os.cpus() || [];
@@ -1390,9 +1391,29 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(400).send({ error: `测试告警发送失败: ${res.error || res.skipped || '未知错误'}` });
         return { ok: true, ...res };
     });
+    app.get('/api/global/client-versions', async () => getClientVersionSnapshot());
+    app.post('/api/global/client-versions/refresh', async (req) => {
+        const body = req.body || {};
+        const keys = Array.isArray(body.keys) ? body.keys.map(String) : undefined;
+        return refreshAllClientVersions({ force: true, keys });
+    });
+    app.get('/api/backup/snapshots', async () => {
+        if (!deps.dbPath || deps.dbPath === ':memory:')
+            return { dir: null, items: [] };
+        const dir = path.join(path.dirname(deps.dbPath), 'backups');
+        return { dir, items: deps.statsRepo.listHotBackups?.(dir) ?? [] };
+    });
+    app.post('/api/backup/snapshot', async (req, reply) => {
+        if (!deps.dbPath || deps.dbPath === ':memory:')
+            return reply.code(400).send({ error: '内存数据库不支持磁盘热备' });
+        const body = req.body || {};
+        const keepDays = body.keepDays != null ? Number(body.keepDays) : 7;
+        const dir = path.join(path.dirname(deps.dbPath), 'backups');
+        return deps.statsRepo.createHotBackup(dir, keepDays);
+    });
     app.post('/api/backup/vacuum', async () => {
         const gs = deps.globalSettingsRepo.get();
-        return deps.statsRepo.vacuumDatabase({ okDebugRetentionHours: gs.debugOkRetentionHours ?? 24 });
+        return deps.statsRepo.vacuumDatabase({ okDebugRetentionHours: gs.debugOkRetentionHours ?? 24, errDebugRetentionDays: 7 });
     });
     app.post('/api/settings/proactive-refresh/run', async () => {
         if (!deps.scheduler)

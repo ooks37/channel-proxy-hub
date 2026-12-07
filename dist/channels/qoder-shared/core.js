@@ -8,8 +8,9 @@ export const QODER_COSY_CLIENT_TYPE = '5';
 export const QODER_COSY_VERSION_CN = '1.1.106';
 export const QODER_COSY_VERSION_INTL = '1.1.106';
 export const QODER_COSY_VERSION = QODER_COSY_VERSION_INTL;
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export function getQoderCosyVersion(region) {
-    return region === 'cn' ? QODER_COSY_VERSION_CN : QODER_COSY_VERSION_INTL;
+    return getDynamicClientVersion('qoder', region === 'cn' ? QODER_COSY_VERSION_CN : QODER_COSY_VERSION_INTL);
 }
 export function buildQoderUserAgent(region) {
     return `QoderCLI/${getQoderCosyVersion(region)}`;

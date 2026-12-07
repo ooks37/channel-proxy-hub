@@ -470,7 +470,10 @@ CREATE INDEX IF NOT EXISTS idx_req_logs_test_time ON channel_request_logs(is_tes
 CREATE INDEX IF NOT EXISTS idx_req_logs_account_test_time ON channel_request_logs(account_id, is_test, created_at);
 CREATE INDEX IF NOT EXISTS idx_req_logs_test_channel ON channel_request_logs(is_test, channel_id);
 CREATE INDEX IF NOT EXISTS idx_req_logs_sticky_time ON channel_request_logs(is_test, sticky_hit, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_req_logs_created_id ON channel_request_logs(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_req_logs_test_channel_time ON channel_request_logs(is_test, channel_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_act_logs_created_at ON channel_activity_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_act_logs_created_id ON channel_activity_logs(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_act_logs_channel_acc_act ON channel_activity_logs(channel_id, account_id, activity_id, id DESC);
 `);
     const backfillDone = db.prepare("SELECT value FROM app_meta WHERE key = 'daily_rollup_backfill_v1'").get();

@@ -6862,3 +6862,295 @@ test('All channel & browser disguises upgraded to latest verified client version
     assert.ok(bp.userAgent.includes('Chrome/158.0.0.0'));
     assert.equal(bp.userAgentMetadata.fullVersion, '158.0.8127.107');
 });
+
+test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report cache, compression, idle eviction, hot backup & version auto-sync', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const zlib = await import('node:zlib');
+    const { ZCodeActivityRunner } = await import('../dist/channels/zcode-shared/claims.js');
+    const { zcodeCaptchaPool } = await import('../dist/channels/zcode-shared/captcha-pool.js');
+    const { ProxyAgentFactory } = await import('../dist/core/egress/proxy-agent-factory.js');
+    const { createDatabase } = await import('../dist/db/index.js');
+    const { StatsRepo } = await import('../dist/db/repos/stats-repo.js');
+    const { ChannelScheduler } = await import('../dist/core/scheduler/channel-scheduler.js');
+    const { setDynamicClientVersion, resetDynamicClientVersions, getClientVersionSnapshot, refreshAllClientVersions } = await import('../dist/core/disguise/version-sync.js');
+    const { getWorkBuddyIdeVersion, getWorkBuddyChatUa } = await import('../dist/channels/workbuddy-shared/disguise.js');
+    const { getAutoClawVersion } = await import('../dist/channels/autoclaw-shared/core.js');
+    const { getRaccoonClientVersion } = await import('../dist/channels/raccoon/index.js');
+    const { getCodeArtsVersion } = await import('../dist/channels/codearts/index.js');
+    const { getModelScopeSdkUa } = await import('../dist/channels/modelscope-shared/core.js');
+    const { getQoderCosyVersion } = await import('../dist/channels/qoder-shared/core.js');
+    const { openCodeV1ModelUserAgent } = await import('../dist/channels/opencode/index.js');
+
+    // 1. ZCode: multi-pack fallthrough (1003 on plan1 -> claims plan2 weekly/marketing pack!), expanded deep-link extraction, and non-polluting 3007
+    const zcodeClaimCalls = [];
+    const mockZCodeTransport = {
+        async requestJson(_acc, req) {
+            if (req.url.includes('/event/report')) {
+                return { status: 200, data: { code: 0 }, rawText: '{}' };
+            }
+            if (req.url.includes('/billing/balance')) {
+                return { status: 200, data: { code: 0, data: { server_time: Math.floor(Date.now() / 1000), plans: [], balances: [] } }, rawText: '{}' };
+            }
+            if (req.url.includes('/billing/preview')) {
+                return {
+                    status: 200,
+                    data: {
+                        code: 0,
+                        data: {
+                            plans: [
+                                { plan_id: 'daily-old-1', name: 'Daily Start Plan', priority: 200 },
+                                { plan_id: 'weekly-gift-2', name: '每周特惠礼包', priority: 150 },
+                            ],
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/marketing/touch')) {
+                assert.match(req.url, /app_version=/, 'marketing/touch must pass app_version query');
+                return {
+                    status: 200,
+                    data: {
+                        code: 0,
+                        data: {
+                            deliveries: [
+                                { title: 'Weekend Gift', type: 'claim_gift', params: { plan_id: 'zcode-weekend-gift-3' } },
+                                { title: 'DeepLink Bonus', deep_link: 'zcode://claim?plan_id=zcode-deeplink-4' },
+                            ],
+                        },
+                    },
+                    rawText: '{}',
+                };
+            }
+            if (req.url.includes('/billing/claim')) {
+                const pid = req.body?.plan_id;
+                zcodeClaimCalls.push({ pid, hasCaptcha: Boolean(req.headers['X-Aliyun-Captcha-Verify-Param']) });
+                if (pid === 'daily-old-1') {
+                    return { status: 200, data: { code: 1003, msg: 'already claimed' }, rawText: '{}' };
+                }
+                if (pid === 'weekly-gift-2') {
+                    return { status: 200, data: { code: 0, data: { plan: { plan_id: pid, name: '每周特惠礼包', ends_at: Math.floor(Date.now() / 1000) + 86400 } } }, rawText: '{}' };
+                }
+                if (pid === 'zcode-weekend-gift-3' && !req.headers['X-Aliyun-Captcha-Verify-Param']) {
+                    return { status: 200, data: { code: 3007, msg: 'captcha required' }, rawText: '{}' };
+                }
+                return { status: 200, data: { code: 0, data: { plan: { plan_id: pid, name: pid } } }, rawText: '{}' };
+            }
+            return { status: 200, data: { code: 0, data: {} }, rawText: '{}' };
+        },
+    };
+    zcodeCaptchaPool.setConfig({ enabled: true, prefix: 'no8xfe', sceneId: '11xygtvd', region: 'cn', skipModelRequest: true }, 'cn');
+    const zcAcc = { id: 'zc-test-acc-1', channelId: 'zcode-cn', name: 'ZC1', credentials: { jwt: 'hdr.eyJ1c2VyX2lkIjoidTEifQ.sig', zcodePlan: 'start-plan' }, fingerprint: { deviceMid: '11111111-1111-4111-8111-111111111111' } };
+    const runner = new ZCodeActivityRunner(mockZCodeTransport, 'cn');
+    const preview = await runner.previewPlans(zcAcc, { skipAutoActivate: true });
+    const previewIds = preview.plans.map((p) => p.planId);
+    assert.ok(previewIds.includes('zcode-weekend-gift-3'), 'extractMarketingClaimPlans should extract claim_gift params.plan_id');
+    assert.ok(previewIds.includes('zcode-deeplink-4'), 'extractMarketingClaimPlans should extract deep_link plan_id');
+
+    const claimRes = await runner.claimPlan(zcAcc, { periodFilter: 'daily' });
+    assert.equal(claimRes.success, true, 'daily_claim should fall through 1003 and claim weekly/marketing packs');
+    assert.ok(zcodeClaimCalls.some((c) => c.pid === 'weekly-gift-2'), 'daily_claim should include unclaimed weekly fallback');
+    assert.equal(zcodeCaptchaPool.isRequired('cn'), false, '3007 during claim MUST NOT flip requiredFlag when skipModelRequest=true');
+    const pending = zcodeCaptchaPool.getPendingClaims('cn');
+    assert.ok(pending.some((p) => p.planId === 'zcode-weekend-gift-3' && p.accountIds.includes('zc-test-acc-1')), 'pendingClaims should track 3007 plan');
+
+    // 2. Scheduled ZCode 3007 triggers zcode_captcha_required webhook notification
+    const alerted = [];
+    const mockSched = new ChannelScheduler(
+        {
+            'zcode-cn': {
+                meta: { id: 'zcode-cn', activities: [{ id: 'daily_claim', name: '每日领取', category: 'claim' }] },
+                executeActivity: async () => ({
+                    success: false,
+                    message: '领取 [zcode-v3-start-plan-1207] 需要完成阿里云滑块验证 (3007)',
+                    data: { code: 3007, captchaRequired: true, planId: 'zcode-v3-start-plan-1207', planName: 'ZCODE WEEKEND BUILD' },
+                }),
+            },
+        },
+        { listByChannel: () => [{ id: 'a1', name: 'Acc1', enabled: true, proxyMode: 'direct', proxyId: null, credentials: {} }], update: () => ({}) },
+        { getOrCreate: () => ({}) },
+        { getById: () => null },
+        { recordActivity: () => {}, getLatestActivitiesByChannel: () => ({}) },
+        null,
+        null,
+        null,
+        { notify: async (a) => { alerted.push(a); return { sent: true }; } }
+    );
+    await mockSched.runBatchActivity('zcode-cn', 'daily_claim', undefined, { isScheduled: true });
+    assert.equal(alerted.length, 1);
+    assert.equal(alerted[0].event, 'zcode_captcha_required');
+    assert.equal(alerted[0].details.planId, 'zcode-v3-start-plan-1207');
+
+    // 3. ProxyAgentFactory idle eviction
+    const paf = new ProxyAgentFactory();
+    paf.getAgentForAccount({ id: 'idle-acc', proxyMode: 'direct' }, null);
+    paf.getAgentForAccount({ id: 'fresh-acc', proxyMode: 'direct' }, null);
+    paf.accountPool.get('idle-acc').lastUsedAt = Date.now() - 45 * 60_000;
+    const pruned = paf.pruneIdle(30 * 60_000);
+    assert.equal(pruned.evicted, 1);
+    assert.equal(pruned.remaining, 1);
+    assert.equal(paf.accountPool.has('fresh-acc'), true);
+    paf.evictAll();
+
+    // 4. StatsRepo report cache + invalidation + composite index plan + error debug trim + VACUUM INTO hot backup
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-opt-test-'));
+    try {
+        const dbFile = path.join(tmpDir, 'hub.db');
+        const db = createDatabase(dbFile);
+        const statsRepo = new StatsRepo(db);
+        // Verify composite index eliminates TEMP B-TREE for ORDER BY created_at DESC, id DESC
+        const plan = db.prepare('EXPLAIN QUERY PLAN SELECT id FROM channel_request_logs ORDER BY created_at DESC, id DESC LIMIT 50').all();
+        const planText = plan.map((r) => r.detail).join(' | ');
+        assert.ok(!planText.includes('USE TEMP B-TREE'), `Expected composite index without TEMP B-TREE, got: ${planText}`);
+
+        // Record an old error debug payload (10 days ago) and a recent one (1 hour ago)
+        const tenDaysAgo = Date.now() - 10 * 86400_000;
+        statsRepo.recordRequest({
+            channelId: 'workbuddy-cn', accountId: 'acc1', proxyId: null, model: 'glm-5',
+            statusCode: 500, inputTokens: 10, outputTokens: 0, cachedTokens: 0, latencyMs: 120,
+            disguiseReport: 'test', errorMsg: 'boom', debugReqJson: '{"old":true}', debugResJson: '{"err":1}',
+            createdAt: tenDaysAgo,
+        });
+        const r1 = statsRepo.getGlobalReport({ period: 'all' });
+        assert.equal(r1.overview.totalRequests, 1);
+        assert.equal(statsRepo.reportCache.size, 1);
+        const r2 = statsRepo.getGlobalReport({ period: 'all' });
+        assert.deepStrictEqual(r2.overview, r1.overview);
+
+        // Recording another request invalidates cache immediately
+        statsRepo.recordRequest({
+            channelId: 'workbuddy-cn', accountId: 'acc1', proxyId: null, model: 'glm-5',
+            statusCode: 502, inputTokens: 20, outputTokens: 0, cachedTokens: 0, latencyMs: 100,
+            disguiseReport: 'test', errorMsg: 'recent', debugReqJson: '{"recent":true}', debugResJson: '{"err":2}',
+            createdAt: Date.now() - 3600_000,
+        });
+        const r3 = statsRepo.getGlobalReport({ period: 'all' });
+        assert.equal(r3.overview.totalRequests, 2, 'cache must invalidate immediately on recordRequest');
+
+        // trimErrorDebugPayloads prunes only >7d error payloads while keeping recent error payload
+        const trimmedErr = statsRepo.trimErrorDebugPayloads(7);
+        assert.equal(trimmedErr, 1);
+        const debugRows = db.prepare('SELECT error_msg, debug_req_json FROM channel_request_logs ORDER BY id ASC').all();
+        assert.equal(debugRows[0].debug_req_json, null);
+        assert.equal(debugRows[1].debug_req_json, '{"recent":true}');
+
+        // Hot backup via VACUUM INTO + listing
+        const bakDir = path.join(tmpDir, 'backups');
+        const bakRes = statsRepo.createHotBackup(bakDir, 7);
+        assert.equal(bakRes.ok, true);
+        assert.ok(fs.existsSync(bakRes.filePath) && bakRes.sizeBytes > 0);
+        const listed = statsRepo.listHotBackups(bakDir);
+        assert.equal(listed.length, 1);
+        assert.equal(listed[0].fileName, bakRes.fileName);
+        db.close();
+    }
+    finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 5. Dynamic client version auto-sync & downgrade protection
+    resetDynamicClientVersions();
+    try {
+        const down = setDynamicClientVersion('workbuddyCn', '4.0.0');
+        assert.equal(down.accepted, false, 'must refuse downgrading below baked-in default');
+        const mockFetcher = async (url) => {
+            if (url.includes('workbuddy.cn')) return { ok: true, json: async () => ({ version: '5.13.0.99999' }) };
+            if (url.includes('autoglm.aminer.cn')) return { ok: true, text: async () => 'version: 2.8.0\n' };
+            if (url.includes('xiaohuanxiong.com')) return { ok: false, status: 307, headers: { get: () => 'https://cdn.example/RaccoonWork-1.3.0-win.exe' } };
+            if (url.includes('marketplace.visualstudio.com')) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: '26.12.500' }] }] }] }) };
+            if (url.includes('pypi.org')) return { ok: true, json: async () => ({ info: { version: '1.41.0' } }) };
+            if (url.includes('qodercli')) return { ok: true, json: async () => ({ version: '1.2.0' }) };
+            if (url.includes('anomalyco/opencode')) return { ok: false, status: 302, headers: { get: () => 'https://github.com/anomalyco/opencode/releases/tag/v2.5.0' } };
+            throw new Error('unused');
+        };
+        const syncRes = await refreshAllClientVersions({
+            force: true,
+            keys: ['workbuddyCn', 'autoclawCn', 'raccoon', 'codearts', 'modelscopeSdk', 'qoder', 'opencode'],
+            fetcher: mockFetcher,
+        });
+        assert.equal(syncRes.okCount, 7);
+        assert.equal(getWorkBuddyIdeVersion('cn'), '5.13.0');
+        assert.ok(getWorkBuddyChatUa('cn').startsWith('WorkBuddy/5.13.0 '));
+        assert.equal(getAutoClawVersion('cn'), '2.8.0');
+        assert.equal(getRaccoonClientVersion(), '1.3.0');
+        assert.equal(getCodeArtsVersion(), '26.12.500');
+        assert.ok(getModelScopeSdkUa().includes('ModelScope-SDK/1.41.0'));
+        assert.equal(getQoderCosyVersion('cn'), '1.2.0');
+        assert.ok(openCodeV1ModelUserAgent('anthropic-messages').startsWith('opencode/2.5.0 '));
+        assert.equal(getClientVersionSnapshot().clients.workbuddyCn.upgraded, true);
+    }
+    finally {
+        resetDynamicClientVersions();
+    }
+
+    // 6. App static caching headers (immutable vs no-cache), br/gzip compression, & new admin endpoints
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        const assetFiles = fs.readdirSync(path.resolve('dist/web/assets'));
+        const hashedJs = assetFiles.find((f) => /^index-[A-Za-z0-9_-]{6,}\.js$/.test(f));
+        assert.ok(hashedJs, 'expected fingerprinted index-*.js bundle');
+
+        const rHashed = await app.inject({ method: 'GET', url: `/assets/${hashedJs}`, headers: { 'accept-encoding': 'gzip' } });
+        assert.equal(rHashed.statusCode, 200);
+        assert.equal(rHashed.headers['cache-control'], 'public, max-age=31536000, immutable');
+        assert.equal(rHashed.headers['content-encoding'], 'gzip');
+        assert.match(String(rHashed.headers['vary'] || ''), /Accept-Encoding/i);
+        const unzipped = zlib.gunzipSync(rHashed.rawPayload);
+        assert.ok(unzipped.length > rHashed.rawPayload.length * 2, 'gzip should shrink JS bundle significantly');
+
+        const rCustom = await app.inject({ method: 'GET', url: '/assets/cph-activities-v2.js', headers: { 'accept-encoding': 'br' } });
+        assert.equal(rCustom.statusCode, 200);
+        assert.equal(rCustom.headers['cache-control'], 'no-cache, must-revalidate');
+        assert.equal(rCustom.headers['content-encoding'], 'br');
+        const unbr = zlib.brotliDecompressSync(rCustom.rawPayload);
+        assert.ok(unbr.length > rCustom.rawPayload.length * 2);
+
+        const rVers = await app.inject({ method: 'GET', url: '/api/global/client-versions' });
+        assert.equal(rVers.statusCode, 200);
+        assert.equal(rVers.json().clients.zcode.defaultVersion, '4.1.2');
+
+        const rSnaps = await app.inject({ method: 'GET', url: '/api/backup/snapshots' });
+        assert.equal(rSnaps.statusCode, 200);
+        assert.deepEqual(rSnaps.json().items, []);
+
+        // Verify POST /api/zcode/captcha with autoClaim:true triggers immediate claim for pending plan
+        const appAuto = await buildApp({
+            dbPath: ':memory:',
+            disableScheduler: true,
+            transportOverride: mockZCodeTransport,
+        });
+        try {
+            const added = await appAuto.inject({
+                method: 'POST',
+                url: '/api/channels/zcode-cn/accounts',
+                payload: {
+                    name: 'AutoClaimZC',
+                    proxyMode: 'direct',
+                    credentials: { jwt: 'hdr.eyJ1c2VyX2lkIjoidTIifQ.sig', zcodePlan: 'start-plan' },
+                },
+            });
+            assert.equal(added.statusCode, 200);
+            const accId = added.json().account.id;
+            zcodeCaptchaPool.recordPendingClaim({ channelId: 'zcode-cn', region: 'cn', planId: 'zcode-weekend-gift-3', planName: 'Weekend Gift', accountId: accId });
+            const capPush = await appAuto.inject({
+                method: 'POST',
+                url: '/api/zcode/captcha',
+                payload: { bucket: 'cn', param: 'valid-slider-token', autoClaim: true, planId: 'zcode-weekend-gift-3', accountIds: [accId] },
+            });
+            assert.equal(capPush.statusCode, 200);
+            const capBody = capPush.json();
+            assert.equal(capBody.accepted, 1);
+            assert.equal(capBody.autoClaim?.triggered, true);
+            assert.equal(capBody.autoClaim?.results?.[0]?.success, true);
+            assert.ok(!zcodeCaptchaPool.getPendingClaims('cn').some((p) => p.planId === 'zcode-weekend-gift-3' && p.accountIds.includes(accId)));
+        }
+        finally {
+            await appAuto.close();
+        }
+    }
+    finally {
+        await app.close();
+    }
+});

@@ -27,7 +27,7 @@ export function createZCodeIntlChannel(transport) {
             defaultEndpoint: ZCODE_REGIONS.intl.openaiBase,
             defaultMaxConcurrency: 1,
             defaultCheckinCron: '3 19 * * *',
-            defaultClaimCron: '7 19 * * *',
+            defaultClaimCron: '7 10,19 * * *',
             loginModes: [
                 { id: 'poll', label: '国际版网页 CLI 轮询登录（走代理）', description: 'Linux 后端走所选代理调 zcode.z.ai/oauth/cli/init（自动补 redirect_uri 中转页）并经 /api/auth/z/login 换取 coding_key + JWT' },
                 { id: 'token', label: '手动填写 API Key / JWT', description: '录入 api.z.ai API Key 与 zcode.z.ai JWT' },
@@ -248,7 +248,7 @@ export function createZCodeIntlChannel(transport) {
                 };
             }
             const dailyPlans = res.plans.filter((p) => p.period === 'daily' || p.period === 'other' || !p.period);
-            const weeklyPlans = res.plans.filter((p) => p.period === 'weekly');
+            const weeklyPlans = res.plans.filter((p) => p.period === 'weekly' || p.source === 'marketing_touch');
             const items = [
                 ...res.ownedPlans.map((p) => ({
                     name: String(p.name || p.plan_name || p.plan_id || 'Owned Plan'),

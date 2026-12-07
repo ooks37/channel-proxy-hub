@@ -70,6 +70,7 @@ export function buildOpenCodeEngineUrl(baseUrl, protocol, model = '', stream = t
 // (internal/httpx/client.go): the AI-SDK User-Agent per wire protocol, the Bun
 // runtime version, and the canonical session/msg-id encodings the Zen free-tier
 // gate fingerprints (ses_ + descending timestamp + base62).
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export const OPENCODE_V1_CLIENT_VERSION = '2.4.5';
 export const OPENCODE_V1_BUN_VERSION = '1.4.5';
 export const OPENCODE_V1_SDK_BY_PROTOCOL = {
@@ -145,7 +146,7 @@ export function openCodeAscendingMsgId(nowMs = Date.now()) {
 
 export function openCodeV1ModelUserAgent(protocol) {
     const sdk = OPENCODE_V1_SDK_BY_PROTOCOL[protocol] || OPENCODE_V1_SDK_BY_PROTOCOL['openai-chat'];
-    return `opencode/${OPENCODE_V1_CLIENT_VERSION} ai-sdk/provider-utils/${sdk} runtime/bun/${OPENCODE_V1_BUN_VERSION}`;
+    return `opencode/${getDynamicClientVersion('opencode', OPENCODE_V1_CLIENT_VERSION)} ai-sdk/provider-utils/${sdk} runtime/bun/${OPENCODE_V1_BUN_VERSION}`;
 }
 
 function openCodeConversationSeed(body) {

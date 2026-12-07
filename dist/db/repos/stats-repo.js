@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { computeCreditTokenRatios } from './credit-token-ratios.js';
 export function computeOutputTps(outputTokens, latencyMs, ttftMs) {
     const out = Number(outputTokens || 0);
@@ -163,10 +165,19 @@ function safeJsonParse(raw, fallback) {
     }
 }
 
+const REPORT_CACHE_TTL_MS = 8_000;
+const REPORT_CACHE_MAX = 32;
 export class StatsRepo {
     db;
+    requestLogsEpoch = 0;
+    reportCache = new Map();
     constructor(db) {
         this.db = db;
+    }
+    invalidateReportCache() {
+        this.requestLogsEpoch++;
+        if (this.reportCache.size > 0)
+            this.reportCache.clear();
     }
     recordRequest(entry) {
         const now = entry.createdAt ?? Date.now();
@@ -236,6 +247,7 @@ export class StatsRepo {
         });
         if (typeof txRes === 'function')
             txRes();
+        this.invalidateReportCache();
     }
     recordCreditSnapshot(entry) {
         const remain = entry.remainCredits != null && Number.isFinite(Number(entry.remainCredits))
@@ -471,6 +483,8 @@ export class StatsRepo {
             const res = this.db.prepare(`DELETE FROM channel_activity_logs ${whereSql}`).run(...params);
             deletedActivities = Number(res.changes);
         }
+        if (deletedRequests > 0)
+            this.invalidateReportCache();
         return { deletedRequests, deletedActivities };
     }
     trimSuccessDebugPayloads(okDebugRetentionHours = 24) {
@@ -485,8 +499,21 @@ export class StatsRepo {
             .run(cutoffMs);
         return Number(res.changes || 0);
     }
+    trimErrorDebugPayloads(errDebugRetentionDays = 7) {
+        const days = Math.max(1, Math.min(90, Number(errDebugRetentionDays || 7)));
+        const cutoffMs = Date.now() - days * 86400_000;
+        const res = this.db
+            .prepare(`UPDATE channel_request_logs
+         SET debug_req_json = NULL, debug_res_json = NULL
+         WHERE (status_code < 200 OR status_code >= 300)
+           AND (debug_req_json IS NOT NULL OR debug_res_json IS NOT NULL)
+           AND created_at < ?`)
+            .run(cutoffMs);
+        return Number(res.changes || 0);
+    }
     runMaintenance(opts = {}) {
         let trimmedDebugRows = 0;
+        let trimmedErrDebugRows = 0;
         let prunedCooldowns = 0;
         try {
             const now = Date.now();
@@ -497,6 +524,7 @@ export class StatsRepo {
                 .run(now, sinkCutoff, staleFailCutoff, sinkCutoff);
             prunedCooldowns = Number(cdRes.changes || 0);
             trimmedDebugRows = this.trimSuccessDebugPayloads(opts.okDebugRetentionHours ?? 24);
+            trimmedErrDebugRows = this.trimErrorDebugPayloads(opts.errDebugRetentionDays ?? 7);
             const snapCutoff = now - 30 * 86400_000;
             this.db.prepare('DELETE FROM account_credit_snapshots WHERE created_at < ?').run(snapCutoff);
             this.db.exec('PRAGMA optimize');
@@ -512,27 +540,109 @@ export class StatsRepo {
         catch {
             // ignore maintenance errors
         }
-        return { trimmedDebugRows, prunedCooldowns };
+        return { trimmedDebugRows, trimmedErrDebugRows, prunedCooldowns };
     }
     vacuumDatabase(opts = {}) {
-        const pageInfo = (tag) => {
+        const pageInfo = () => {
             const pc = Number(this.db.prepare('PRAGMA page_count').get()?.page_count || 0);
             const ps = Number(this.db.prepare('PRAGMA page_size').get()?.page_size || 4096);
             return pc * ps;
         };
-        const beforeBytes = pageInfo('before');
+        const beforeBytes = pageInfo();
         const trimmedDebugRows = this.trimSuccessDebugPayloads(opts.okDebugRetentionHours ?? 24);
+        const trimmedErrDebugRows = this.trimErrorDebugPayloads(opts.errDebugRetentionDays ?? 7);
         this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
         this.db.exec('VACUUM');
         this.db.exec('PRAGMA optimize');
-        const afterBytes = pageInfo('after');
+        const afterBytes = pageInfo();
         return {
             ok: true,
             trimmedDebugRows,
+            trimmedErrDebugRows,
             beforeBytes,
             afterBytes,
             reclaimedBytes: Math.max(0, beforeBytes - afterBytes),
         };
+    }
+    createHotBackup(backupDir, keepDays = 7) {
+        if (!backupDir || typeof backupDir !== 'string')
+            return { ok: false, skipped: 'missing_dir' };
+        const dbList = this.db.prepare('PRAGMA database_list').all();
+        const mainDb = dbList.find((r) => r.name === 'main');
+        if (!mainDb?.file) {
+            return { ok: false, skipped: 'memory_db' };
+        }
+        const resolvedDir = path.resolve(backupDir);
+        fs.mkdirSync(resolvedDir, { recursive: true });
+        try {
+            fs.chmodSync(resolvedDir, 0o700);
+        }
+        catch {
+            // ignore chmod failure on non-posix fs
+        }
+        const bj = new Date(Date.now() + 8 * 3600_000);
+        const pad2 = (n) => String(n).padStart(2, '0');
+        const stamp = `${bj.getUTCFullYear()}${pad2(bj.getUTCMonth() + 1)}${pad2(bj.getUTCDate())}-${pad2(bj.getUTCHours())}${pad2(bj.getUTCMinutes())}${pad2(bj.getUTCSeconds())}`;
+        const fileName = `hub-${stamp}.db`;
+        const filePath = path.join(resolvedDir, fileName);
+        if (fs.existsSync(filePath)) {
+            fs.rmSync(filePath, { force: true });
+        }
+        const escaped = filePath.replace(/'/g, "''");
+        this.db.exec(`VACUUM INTO '${escaped}'`);
+        try {
+            fs.chmodSync(filePath, 0o600);
+        }
+        catch {
+            // ignore chmod failure
+        }
+        const stat = fs.statSync(filePath);
+        const safeKeepDays = Math.max(1, Math.min(90, Number(keepDays || 7)));
+        const cutoffMs = Date.now() - safeKeepDays * 86400_000;
+        const files = fs
+            .readdirSync(resolvedDir)
+            .filter((f) => /^hub-\d{8}-\d{6}\.db$/.test(f))
+            .map((f) => {
+                const full = path.join(resolvedDir, f);
+                const st = fs.statSync(full);
+                return { name: f, full, mtimeMs: st.mtimeMs, size: st.size };
+            })
+            .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        let prunedFiles = 0;
+        // Always retain at least the newest 3 backups regardless of age
+        for (let i = 3; i < files.length; i++) {
+            if (files[i].mtimeMs < cutoffMs) {
+                try {
+                    fs.rmSync(files[i].full, { force: true });
+                    prunedFiles++;
+                }
+                catch {
+                    // ignore unlink error
+                }
+            }
+        }
+        return {
+            ok: true,
+            fileName,
+            filePath,
+            sizeBytes: stat.size,
+            prunedFiles,
+            totalBackups: Math.max(0, files.length - prunedFiles),
+        };
+    }
+    listHotBackups(backupDir) {
+        if (!backupDir || !fs.existsSync(backupDir))
+            return [];
+        const resolvedDir = path.resolve(backupDir);
+        return fs
+            .readdirSync(resolvedDir)
+            .filter((f) => /^hub-\d{8}-\d{6}\.db$/.test(f))
+            .map((f) => {
+                const full = path.join(resolvedDir, f);
+                const st = fs.statSync(full);
+                return { fileName: f, sizeBytes: st.size, createdAt: Math.round(st.mtimeMs) };
+            })
+            .sort((a, b) => b.createdAt - a.createdAt);
     }
     listRequestLogs(channelId, limit = 100) {
         return this.queryRequestLogs({ channelId, limit }).items;
@@ -652,7 +762,13 @@ export class StatsRepo {
             scopeUntil = bounds.monthStartMs;
         }
 
+        const logCacheKey = `${period}|${filterChannel || ''}|${bounds.activeMonthKey}|${bounds.todayKey}|${bounds.h}|${this.requestLogsEpoch}`;
+        const cachedLogBundle = this.reportCache.get(logCacheKey);
+        const computeLogBundle = () => {
+        const winMemo = new Map();
         const queryWindowSummary = (sinceMs, untilMs, chId) => {
+            const mk = `${sinceMs}|${untilMs}|${chId || ""}`;
+            if (winMemo.has(mk)) return winMemo.get(mk);
             const clauses = ['is_test = 0'];
             const params = [];
             if (sinceMs > 0) {
@@ -684,7 +800,9 @@ export class StatsRepo {
                   COALESCE(AVG(CASE WHEN output_tps IS NOT NULL THEN output_tps WHEN output_tokens > 0 AND latency_ms > 0 THEN output_tokens / ((CASE WHEN ttft_ms IS NOT NULL AND latency_ms > ttft_ms + 20 THEN latency_ms - ttft_ms ELSE latency_ms END) / 1000.0) END), 0) as avg_output_tps
                  FROM channel_request_logs WHERE ${clauses.join(' AND ')}`)
                 .get(...params);
-            return finalizePeriodSummary(row);
+            const res = finalizePeriodSummary(row);
+            winMemo.set(mk, res);
+            return res;
         };
 
         const queryDailySummaryRange = (startDayKey, endDayKey, chId) => {
@@ -709,16 +827,24 @@ export class StatsRepo {
         };
 
         const allSummary = queryWindowSummary(0, Number.MAX_SAFE_INTEGER, filterChannel);
-        const scopedOverview = period === 'all' ? allSummary : queryWindowSummary(scopeSince, scopeUntil, filterChannel);
         const todaySummary = queryWindowSummary(bounds.todayStartMs, bounds.tomorrowStartMs, filterChannel);
         const yesterdaySummary = queryWindowSummary(bounds.yesterdayStartMs, bounds.todayStartMs, filterChannel);
         const weekSummary = queryWindowSummary(bounds.weekStartMs, bounds.tomorrowStartMs, filterChannel);
         const prevWeekSummary = queryWindowSummary(bounds.prevWeekStartMs, bounds.weekStartMs, filterChannel);
         const last7dSummary = queryWindowSummary(bounds.last7dStartMs, bounds.tomorrowStartMs, filterChannel);
         const prev7dSummary = queryWindowSummary(bounds.prev7dStartMs, bounds.last7dStartMs, filterChannel);
-        let monthSummary = queryWindowSummary(bounds.monthStartMs, bounds.tomorrowStartMs, filterChannel);
-        let prevMonthSummary = queryWindowSummary(bounds.prevMonthStartMs, bounds.monthStartMs, filterChannel);
+        const rawMonthSummary = queryWindowSummary(bounds.monthStartMs, bounds.tomorrowStartMs, filterChannel);
+        const rawPrevMonthSummary = queryWindowSummary(bounds.prevMonthStartMs, bounds.monthStartMs, filterChannel);
         const prevMonthSameDaySummary = queryWindowSummary(bounds.prevMonthStartMs, bounds.prevMonthSameDayEndMs, filterChannel);
+        const scopedOverview = period === 'today' ? todaySummary
+            : period === 'yesterday' ? yesterdaySummary
+                : period === 'week' ? weekSummary
+                    : period === '7d' ? last7dSummary
+                        : period === 'month' ? rawMonthSummary
+                            : period === 'prev_month' ? rawPrevMonthSummary
+                                : allSummary;
+        let monthSummary = rawMonthSummary;
+        let prevMonthSummary = rawPrevMonthSummary;
 
         // Preserve daily rollup history even if detailed logs were cleared/compacted
         const nextMonthKey = (() => {
@@ -752,14 +878,7 @@ export class StatsRepo {
             };
         }
 
-        const todayByChannel = this.getTodayActivitySummaryByChannel(now);
-        let todayActivityTotal = 0;
-        let todayCheckinOkTotal = 0;
-        for (const v of Object.values(todayByChannel)) {
-            todayActivityTotal += v.totalCount;
-            todayCheckinOkTotal += v.checkinOk;
-        }
-        const actToday = { total_cnt: todayActivityTotal, checkin_ok: todayCheckinOkTotal };
+        // todayByChannel is fetched live outside the request-log cache so activity logs are always fresh
 
         // Hourly rollups (rolling 24h + Today 00:00..23:00 Beijing)
         const chClauseDaily = filterChannel ? ' WHERE channel_id = ?' : '';
@@ -1299,6 +1418,82 @@ export class StatsRepo {
         for (const r of accStatsRows)
             accStatsMap.set(String(r.account_id), r);
 
+        const topErrors = this.db
+            .prepare(`SELECT channel_id, model, status_code,
+                SUBSTR(COALESCE(error_msg, ''), 1, 160) as error_sample,
+                COUNT(*) as cnt,
+                MAX(created_at) as last_at
+         FROM channel_request_logs
+         WHERE ${scopeSql} AND (status_code < 200 OR status_code >= 300)
+         GROUP BY channel_id, model, status_code, SUBSTR(COALESCE(error_msg, ''), 1, 160)
+         ORDER BY cnt DESC, last_at DESC
+         LIMIT 12`)
+            .all(...scopeParams)
+            .map((r) => ({
+            channelId: String(r.channel_id),
+            model: String(r.model),
+            statusCode: Number(r.status_code),
+            errorSample: String(r.error_sample || `HTTP ${r.status_code}`),
+            count: Number(r.cnt ?? 0),
+            lastAt: Number(r.last_at ?? 0),
+        }));
+
+        return {
+            allSummary,
+            scopedOverview,
+            todaySummary,
+            yesterdaySummary,
+            weekSummary,
+            prevWeekSummary,
+            last7dSummary,
+            prev7dSummary,
+            monthSummary,
+            prevMonthSummary,
+            prevMonthSameDaySummary,
+            hourly24h,
+            todayHourly,
+            daily30d,
+            monthDaily,
+            weekly12w,
+            monthly12m,
+            perChannelMap,
+            channelPeriodStats,
+            byApiKeyRows,
+            byModel,
+            accStatsMap,
+            topErrors,
+        };
+        }; // end computeLogBundle
+
+        let logBundle;
+        if (cachedLogBundle && now - cachedLogBundle.ts < REPORT_CACHE_TTL_MS) {
+            logBundle = cachedLogBundle.data;
+        }
+        else {
+            logBundle = computeLogBundle();
+            if (this.reportCache.size >= REPORT_CACHE_MAX) {
+                const oldestKey = this.reportCache.keys().next().value;
+                if (oldestKey !== undefined)
+                    this.reportCache.delete(oldestKey);
+            }
+            this.reportCache.set(logCacheKey, { ts: now, data: logBundle });
+        }
+        const {
+            allSummary, scopedOverview, todaySummary, yesterdaySummary, weekSummary, prevWeekSummary,
+            last7dSummary, prev7dSummary, monthSummary, prevMonthSummary, prevMonthSameDaySummary,
+            hourly24h, todayHourly, daily30d, monthDaily, weekly12w, monthly12m,
+            perChannelMap, channelPeriodStats, byApiKeyRows, byModel, accStatsMap, topErrors,
+        } = logBundle;
+
+        const todayByChannel = this.getTodayActivitySummaryByChannel(now);
+        let todayActivityTotal = 0;
+        let todayCheckinOkTotal = 0;
+        for (const v of Object.values(todayByChannel)) {
+            todayActivityTotal += v.totalCount;
+            todayCheckinOkTotal += v.checkinOk;
+        }
+        const actToday = { total_cnt: todayActivityTotal, checkin_ok: todayCheckinOkTotal };
+
         const allAccounts = (filterChannel
             ? this.db
                 .prepare('SELECT id, channel_id, name, enabled, remain_credits, nearest_expiry_at, quota_detail_json, last_error FROM channel_accounts WHERE channel_id = ? ORDER BY channel_id ASC, priority ASC, created_at ASC')
@@ -1386,26 +1581,6 @@ export class StatsRepo {
                 lastUsedAt: st?.last_used_at != null ? Number(st.last_used_at) : null,
             };
         });
-
-        const topErrors = this.db
-            .prepare(`SELECT channel_id, model, status_code,
-                SUBSTR(COALESCE(error_msg, ''), 1, 160) as error_sample,
-                COUNT(*) as cnt,
-                MAX(created_at) as last_at
-         FROM channel_request_logs
-         WHERE ${scopeSql} AND (status_code < 200 OR status_code >= 300)
-         GROUP BY channel_id, model, status_code, SUBSTR(COALESCE(error_msg, ''), 1, 160)
-         ORDER BY cnt DESC, last_at DESC
-         LIMIT 12`)
-            .all(...scopeParams)
-            .map((r) => ({
-            channelId: String(r.channel_id),
-            model: String(r.model),
-            statusCode: Number(r.status_code),
-            errorSample: String(r.error_sample || `HTTP ${r.status_code}`),
-            count: Number(r.cnt ?? 0),
-            lastAt: Number(r.last_at ?? 0),
-        }));
 
         return {
             period,

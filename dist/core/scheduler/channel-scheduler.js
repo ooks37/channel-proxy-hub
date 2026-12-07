@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import cron from 'node-cron';
+import { refreshAllClientVersions } from '../disguise/version-sync.js';
 import { CHANNEL_IDS } from '../../types/channel.js';
 import { redactProxyUrl } from '../egress/proxy-agent-factory.js';
 import { classifyActivity, getPrimaryCheckinActivity, isWithinScheduleWindow } from './activity-catalog.js';
@@ -280,7 +282,10 @@ export class ChannelScheduler {
     proactiveRefreshJob = null;
     logRetentionJob = null;
     proxyProbeJob = null;
+    versionSyncJob = null;
     proxyProber = null;
+    agentFactory = null;
+    dbPath = null;
     proactiveRefreshRunning = false;
     stopped = false;
     constructor(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier) {
@@ -297,6 +302,12 @@ export class ChannelScheduler {
     setProxyProber(fn) {
         this.proxyProber = typeof fn === 'function' ? fn : null;
     }
+    setAgentFactory(factory) {
+        this.agentFactory = factory || null;
+    }
+    setDbPath(dbPath) {
+        this.dbPath = typeof dbPath === 'string' ? dbPath : null;
+    }
     startAll() {
         this.stopped = false;
         for (const channelId of CHANNEL_IDS) {
@@ -305,6 +316,26 @@ export class ChannelScheduler {
         this.startProactiveRefreshKeepalive();
         this.startLogRetentionCleanup();
         this.startProxyHealthMonitor();
+        this.startClientVersionSync();
+    }
+    startClientVersionSync() {
+        if (this.versionSyncJob) {
+            this.versionSyncJob.stop();
+            this.versionSyncJob = null;
+        }
+        this.versionSyncJob = cron.schedule('30 */12 * * *', () => {
+            if (!this.stopped) {
+                void refreshAllClientVersions({ force: false }).catch(() => {});
+            }
+        }, { timezone: 'Asia/Shanghai' });
+        if (!isTestEnv()) {
+            const bootTimer = setTimeout(() => {
+                if (!this.stopped) {
+                    void refreshAllClientVersions({ force: false }).catch(() => {});
+                }
+            }, 25_000);
+            bootTimer.unref?.();
+        }
     }
     startProxyHealthMonitor() {
         if (this.proxyProbeJob) {
@@ -349,8 +380,11 @@ export class ChannelScheduler {
                     this.statsRepo.clearLogs({ olderThanDays: days });
                 }
                 const okDebugHours = this.globalSettingsRepo?.get().debugOkRetentionHours ?? 24;
-                this.statsRepo.runMaintenance?.({ okDebugRetentionHours: okDebugHours });
+                this.statsRepo.runMaintenance?.({ okDebugRetentionHours: okDebugHours, errDebugRetentionDays: 7 });
                 this.cooldownRepo?.pruneExpired?.();
+                if (this.dbPath && this.dbPath !== ':memory:') {
+                    this.statsRepo.createHotBackup?.(path.join(path.dirname(this.dbPath), 'backups'), 7);
+                }
             }
             catch {
                 // ignore retention cleanup error
@@ -453,6 +487,7 @@ export class ChannelScheduler {
                 }
             }
             try { this.cooldownRepo?.pruneExpired?.(); } catch {}
+            try { this.agentFactory?.pruneIdle?.(30 * 60_000); } catch {}
             this.proactiveRefreshRunning = false;
         }
     }
@@ -847,6 +882,17 @@ export class ChannelScheduler {
                         message: res.message,
                         rawDetail: res.data ?? null,
                     });
+                    if (!res.success && opts?.isScheduled && res.data?.captchaRequired) {
+                        const planIdLabel = String(res.data.planName || res.data.planId || activityId);
+                        void this.notifier?.notify({
+                            event: 'zcode_captcha_required',
+                            level: 'warn',
+                            targetId: `${channelId}:${res.data.planId || activityId}`,
+                            title: `[${channelId}] 发现可领礼包，等待滑块验证`,
+                            message: `账号 ${acc.name} 发现可领套餐 [${planIdLabel}]，触发上游人机验证 (3007)。请及时前往管理后台完成滑块验证并领取（或向滑块池注入验证码并开启自动领取）。`,
+                            details: { channelId, accountId: acc.id, accountName: acc.name, planId: res.data.planId || null, activityId },
+                        }, { dedupeMs: 2 * 3600_000 });
+                    }
                     if (!res.success && opts?.isScheduled && isRetryableScheduledFailure(res.message)) {
                         retryableFailedIds.push(acc.id);
                     }
@@ -1216,6 +1262,10 @@ export class ChannelScheduler {
         if (this.proxyProbeJob) {
             this.proxyProbeJob.stop();
             this.proxyProbeJob = null;
+        }
+        if (this.versionSyncJob) {
+            this.versionSyncJob.stop();
+            this.versionSyncJob = null;
         }
         for (const job of this.jobs.values()) {
             job.stop();

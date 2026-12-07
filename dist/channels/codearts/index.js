@@ -22,7 +22,11 @@ export const CODEARTS_LOGIN_PLUGIN_NAME = 'snap_AIIDE';
 export const CODEARTS_MIN_CALLBACK_PORT = 10_000;
 
 export const CODEARTS_PLUGIN_NAME = 'codemate_vscode';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export const CODEARTS_PLUGIN_VERSION = '26.11.400';
+export function getCodeArtsVersion() {
+    return getDynamicClientVersion('codearts', CODEARTS_PLUGIN_VERSION);
+}
 export const CODEARTS_IDE_NAME = 'VSCode';
 export const CODEARTS_IDE_VERSION = '26.11.400';
 export const CODEARTS_APP_ID = 'CodeAgent3.0';
@@ -414,18 +418,18 @@ export function buildCodeArtsBaseHeaders(account, creds, model = '') {
     const sid = deriveCodeArtsSessionId(creds, account?.id || '');
     const headers = {
         'content-type': 'application/json',
-        'user-agent': `CodeArtsAgent/${CODEARTS_PLUGIN_VERSION} (VSCode/${CODEARTS_IDE_VERSION})`,
+        'user-agent': `CodeArtsAgent/${getCodeArtsVersion()} (VSCode/${getCodeArtsVersion()})`,
         'app-id': CODEARTS_APP_ID,
         'x-ot-function': 'agent-general',
         'x-ot-trace-id': traceId,
         'x-ot-span-id': spanId,
         'x-snap-traceid': `${traceId}_${crypto.randomBytes(8).toString('hex')}`,
         'x-ot-client-type': 'IDE',
-        'x-ot-client-version': CODEARTS_IDE_VERSION,
+        'x-ot-client-version': getCodeArtsVersion(),
         'plugin-name': CODEARTS_PLUGIN_NAME,
-        'plugin-version': CODEARTS_PLUGIN_VERSION,
+        'plugin-version': getCodeArtsVersion(),
         'ide-name': CODEARTS_IDE_NAME,
-        'ide-version': CODEARTS_IDE_VERSION,
+        'ide-version': getCodeArtsVersion(),
         'created-time': new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
         'user-msg-id': `msg_${crypto.randomBytes(12).toString('hex')}`,
         'x-ot-session-id': sid,
