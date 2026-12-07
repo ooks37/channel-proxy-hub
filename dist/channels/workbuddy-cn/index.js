@@ -877,14 +877,10 @@ export function createWorkBuddyCnChannel(transport) {
                     ? rs.tiers
                     : [{ tier: '7d' }, { tier: '14d' }, { tier: '28d' }];
                 let redeemed = 0;
-                let totalEnergy = 0;
-                let totalCards = 0;
-                let totalChances = 0;
                 for (const t of tiers) {
                     const tierStatus = String(rs[`tier_${t.tier}_status`] || 'locked');
-                    const canRedeemTier = tierStatus === 'available' || tierStatus === 'unlocked' || tierStatus === 'claimable';
                     let tierRedeemedNow = false;
-                    if (canRedeemTier) {
+                    if (tierStatus === 'unlocked') {
                         await sleep(growthGapMs());
                         const rRes = await transport.requestJson(account, {
                             method: 'POST',
@@ -896,31 +892,16 @@ export function createWorkBuddyCnChannel(transport) {
                         if (rRes.status >= 200 && rRes.status < 300 && (rRes.data?.code === 0 || rRes.data?.code === undefined)) {
                             redeemed++;
                             tierRedeemedNow = true;
-                            const tc = Number(t.credit ?? rRes.data?.data?.credit ?? 0) || 0;
-                            const te = Number(t.energy ?? rRes.data?.data?.energy ?? 0) || 0;
-                            const tca = Number(t.cards ?? rRes.data?.data?.cards ?? 0) || 0;
-                            const tch = Number(t.chances ?? rRes.data?.data?.chances ?? 0) || 0;
-                            totalCredit += tc;
-                            totalEnergy += te;
-                            totalCards += tca;
-                            totalChances += tch;
-                            const tierRewards = [];
-                            if (tc > 0) tierRewards.push(`+${tc}积分`);
-                            if (te > 0) tierRewards.push(`+${te}算力`);
-                            if (tca > 0) tierRewards.push(`+${tca}补签卡`);
-                            if (tch > 0) tierRewards.push(`+${tch}抽奖`);
-                            notes.push(tierRewards.length ? `已兑换 ${t.tier} 档位(${tierRewards.join('/')})` : `已兑换 ${t.tier} 档位`);
+                            totalCredit += Number(t.credit ?? rRes.data?.data?.credit ?? 0);
+                            notes.push(`已兑换 ${t.tier} 档位`);
                         }
                     }
                     streakItems.push({
                         name: `${t.tier} 连登档位`,
                         passed: tierRedeemedNow || tierStatus === 'redeemed' || tierStatus === 'claimed',
-                        status: tierRedeemedNow ? '本次兑换' : tierStatus === 'redeemed' || tierStatus === 'claimed' ? '已兑换' : canRedeemTier ? '兑换失败' : '未达标',
+                        status: tierRedeemedNow ? '本次兑换' : tierStatus === 'redeemed' || tierStatus === 'claimed' ? '已兑换' : tierStatus === 'unlocked' ? '兑换失败' : '未达标',
                         detail: `状态: ${tierStatus}`,
                     });
-                }
-                if (redeemed > 0) {
-                    await sleep(growthGapMs());
                 }
                 // 3. Exhaust lottery draws (cap 20)
                 const lotRes = await transport.requestJson(account, {
@@ -954,21 +935,11 @@ export function createWorkBuddyCnChannel(transport) {
                     status: drawn > 0 ? `已抽 ${drawn} 次` : '无次数',
                     detail: `可用次数 ${chances}`,
                 });
-                const nonCreditParts = [];
-                if (totalEnergy > 0) nonCreditParts.push(`+${totalEnergy}算力`);
-                if (totalCards > 0) nonCreditParts.push(`+${totalCards}补签卡`);
-                if (drawn > 0) nonCreditParts.push(`抽奖${drawn}次`);
                 return {
                     success: true,
                     message: `连登 ${streakDays} 天（补签卡 ${makeupBalance}）${notes.length ? `：${notes.join('，')}` : '，当前无待领奖励'}`,
-                    rewardSummary: totalCredit > 0
-                        ? `+${totalCredit} 积分`
-                        : nonCreditParts.length > 0
-                            ? nonCreditParts.join(' · ')
-                            : redeemed + drawn > 0
-                                ? `领奖 ${redeemed + drawn} 次`
-                                : undefined,
-                    data: { streakDays, makeupBalance, redeemed, drawn, totalCredit, totalEnergy, totalCards, totalChances, items: streakItems },
+                    rewardSummary: totalCredit > 0 ? `+${totalCredit} 积分` : redeemed + drawn > 0 ? `领奖 ${redeemed + drawn} 次` : undefined,
+                    data: { streakDays, makeupBalance, redeemed, drawn, totalCredit, items: streakItems },
                 };
             }
             if (activityId === 'get_user_resource_summary') {
@@ -1428,10 +1399,7 @@ export function createWorkBuddyCnChannel(transport) {
                         checkedAt: Date.now(),
                     };
                 const rs = st.redemption_status ?? {};
-                const unlockedTiers = ['7d', '14d', '28d'].filter((k) => {
-                    const stTier = String(rs[`tier_${k}_status`] || '');
-                    return stTier === 'available' || stTier === 'unlocked' || stTier === 'claimable';
-                });
+                const unlockedTiers = ['7d', '14d', '28d'].filter((k) => String(rs[`tier_${k}_status`] || '') === 'unlocked');
                 const chances = Number(lotRes?.data?.data?.chances ?? 0);
                 const canMakeup = yesterdayMissed && makeupBal > 0;
                 const parts = [];

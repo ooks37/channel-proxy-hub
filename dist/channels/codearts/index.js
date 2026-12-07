@@ -637,10 +637,13 @@ export async function fetchCodeArtsCallerIdentity(doRequest, creds, accountId = 
         });
         if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
             const u = res.data.user || res.data;
-            const userId = firstStr(u.id, u.user_id, u.userId);
-            const userName = firstStr(u.name, u.user_name, u.userName);
-            const domainId = firstStr(u.domain_id, u.domainId, res.data.domain_id);
-            if (userId || userName || domainId) {
+            const principalUrn = firstStr(res.data.principal_urn, res.data.principalUrn, u.principal_urn);
+            const urnParts = principalUrn ? principalUrn.split(':') : [];
+            const urnPrincipal = urnParts.length > 0 ? urnParts[urnParts.length - 1] : '';
+            const userId = firstStr(u.id, u.user_id, u.userId, res.data.principal_id, res.data.principalId, urnPrincipal);
+            const userName = firstStr(u.name, u.user_name, u.userName, urnPrincipal);
+            const domainId = firstStr(u.domain_id, u.domainId, res.data.domain_id, res.data.account_id, res.data.accountId);
+            if (userId || userName || domainId || principalUrn) {
                 return { ok: true, status: res.status, userId, userName, domainId, raw: res.data };
             }
         }

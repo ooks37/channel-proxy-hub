@@ -25,15 +25,6 @@ const DEAD_SOLO_AGENT_MODELS = new Set([
  * - Same accessToken carried in 3 headers (Authorization: Cloud-IDE-JWT, X-Cloudide-Token, X-Ide-Token)
  * - X-Uid / X-Machine-Id / X-Device-Id OMITTED when empty (never send blank values)
  */
-function unwrapTraeData(d) {
-    if (d && typeof d === 'object' && d.data && typeof d.data === 'object' && !Array.isArray(d.data)) {
-        return d.data;
-    }
-    return d && typeof d === 'object' ? d : {};
-}
-function isTraeTestEnv() {
-    return Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
-}
 export function buildTraeSoloHeaders(identity, stream) {
     const headers = {
         Accept: stream ? 'text/event-stream' : 'application/json',
@@ -425,16 +416,9 @@ export function createTraeChannel(transport) {
                         message: `签到状态探测失败 (HTTP ${status1.status}, code=${code1})，为防风控已中止领取`,
                     };
                 }
-                const st1 = unwrapTraeData(status1.data);
-                const already1 = Boolean(st1.checked_in || st1.did_checked_in);
+                const already1 = Boolean(status1.data?.data?.checked_in || status1.data?.data?.did_checked_in);
                 if (already1) {
                     return { success: true, alreadyCompleted: true, message: 'Trae SOLO 今日已签到' };
-                }
-                if (st1.enable === false) {
-                    return { success: false, message: 'Trae SOLO 当前账号未开启签到活动或暂不具备签到资格' };
-                }
-                if (!isTraeTestEnv()) {
-                    await new Promise((r) => setTimeout(r, 700 + crypto.randomInt(0, 600)));
                 }
                 const claimRes = await transport.requestJson(account, {
                     method: 'POST',
@@ -450,9 +434,6 @@ export function createTraeChannel(transport) {
                 if (claimRes.status === 401 || claimCode === 1001) {
                     return { success: false, message: `领取时服务端已作废该 JWT (HTTP ${claimRes.status}, code=${claimCode})，请刷新令牌或重新登录` };
                 }
-                if (!isTraeTestEnv()) {
-                    await new Promise((r) => setTimeout(r, 700 + crypto.randomInt(0, 600)));
-                }
                 const status2 = await transport.requestJson(account, {
                     method: 'POST',
                     url: `${TRAE_UG_HOST}/trae/api/v2/ug/checkin_credits/status`,
@@ -460,8 +441,7 @@ export function createTraeChannel(transport) {
                     body: {},
                     timeoutMs: 20_000,
                 });
-                const st2 = unwrapTraeData(status2.data);
-                const flipped = Boolean(st2.checked_in || st2.did_checked_in);
+                const flipped = Boolean(status2.data?.data?.checked_in || status2.data?.data?.did_checked_in);
                 if (!flipped) {
                     return {
                         success: false,
@@ -469,9 +449,8 @@ export function createTraeChannel(transport) {
                         data: { claim: claimRes.data, status2: status2.data },
                     };
                 }
-                const claimPayload = unwrapTraeData(claimRes.data);
-                const checkinCredits = Number(claimPayload.checkin_credits ?? claimPayload.credits ?? st2.credits ?? st1.credits ?? 0);
-                const extraCredits = Number(claimPayload.extra_credits ?? st2.extra_credits ?? st1.extra_credits ?? 0);
+                const checkinCredits = Number(claimRes.data?.data?.checkin_credits ?? claimRes.data?.data?.credits ?? 0);
+                const extraCredits = Number(claimRes.data?.data?.extra_credits ?? 0);
                 return {
                     success: true,
                     message: `Trae SOLO 签到回查确认成功（名义奖励 ${checkinCredits}${extraCredits > 0 ? `+${extraCredits}` : ''} 点）`,
@@ -513,9 +492,8 @@ export function createTraeChannel(transport) {
                     const errMsg = String(entRes.data?.message || entRes.data?.msg || `code=${entCode}`);
                     return { success: false, message: `Trae 额度查询失败 (${errMsg})` };
                 }
-                const entPayload = unwrapTraeData(entRes.data);
-                const packs = Array.isArray(entPayload.user_entitlement_pack_list)
-                    ? entPayload.user_entitlement_pack_list
+                const packs = Array.isArray(entRes.data?.data?.user_entitlement_pack_list)
+                    ? entRes.data.data.user_entitlement_pack_list
                     : [];
                 const now = Date.now();
                 let remainKnown = false;
@@ -524,9 +502,7 @@ export function createTraeChannel(transport) {
                 let totalSum = 0;
                 const packages = [];
                 for (const p of packs) {
-                    const rawLimit = p.entitlement_base_info?.quota?.credits_limit ??
-                        p.entitlement_base_info?.product_extra?.package_extra?.quota?.credits_limit ??
-                        p.quota?.credits_limit;
+                    const rawLimit = p.entitlement_base_info?.quota?.credits_limit ?? p.quota?.credits_limit;
                     const rawUsed = p.usage?.credits_usage ?? 0;
                     const expireRaw = p.entitlement_base_info?.expire_time ?? p.expire_time;
                     const expNum = expireRaw !== null && expireRaw !== undefined && String(expireRaw).trim() !== ''
@@ -553,11 +529,7 @@ export function createTraeChannel(transport) {
                                 remainSum += rem;
                                 packages.push({
                                     id: String(p.entitlement_base_info?.entitlement_id ?? ''),
-                                    name: String(p.entitlement_base_info?.product_name ??
-                                        p.entitlement_base_info?.product_extra?.package_extra?.package_name ??
-                                        p.group_name ??
-                                        p.display_desc ??
-                                        'Trae 积分包'),
+                                    name: String(p.entitlement_base_info?.product_name ?? 'Trae 积分包'),
                                     total: limitNum,
                                     remain: rem,
                                     used: usedNum,
@@ -566,11 +538,6 @@ export function createTraeChannel(transport) {
                             }
                         }
                     }
-                }
-                if (!remainKnown && !unlimited && typeof entPayload.total_balance === 'number' && Number.isFinite(entPayload.total_balance)) {
-                    remainKnown = true;
-                    remainSum = Math.max(0, Math.trunc(entPayload.total_balance));
-                    totalSum = Math.max(remainSum, Math.trunc(Number(entPayload.usage_summary?.total_amount ?? remainSum)));
                 }
                 const expiring = packages
                     .filter((p) => p.remain > 0 && p.expiresAt && p.expiresAt > now)
@@ -648,19 +615,7 @@ export function createTraeChannel(transport) {
                         },
                     };
                 }
-                const stPayload = unwrapTraeData(st.data);
-                const already = Boolean(stPayload.checked_in || stPayload.did_checked_in);
-                if (!already && stPayload.enable === false) {
-                    return {
-                        checkin: {
-                            activityId: 'checkin',
-                            status: 'ineligible',
-                            label: '未开启签到',
-                            detail: '上游返回 enable=false，当前账号暂不具备签到资格',
-                            checkedAt: Date.now(),
-                        },
-                    };
-                }
+                const already = Boolean(st.data?.data?.checked_in || st.data?.data?.did_checked_in);
                 return {
                     checkin: already
                         ? {

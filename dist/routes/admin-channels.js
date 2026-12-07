@@ -3531,13 +3531,10 @@ export function registerAdminChannelRoutes(app, deps) {
         const isAuthFailure = (msg) => /\b401\b|\b403\b|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
         const isTransientCheckin = (msg) => {
             const s = String(msg || '');
-            if (!s || /\b9074\b|\b3007\b|验证码|captcha|FREE_REWARD_REJECTED|暂无可领取|未开放新的|暂不支持|暂不满足|已达上限|未在开放期|活动已结束|Free 套餐|今日已签|已签过|已全部领取|无可领|防封/i.test(s))
+            if (/\b9074\b/.test(s))
                 return false;
-            if (isAuthFailure(s))
-                return false;
-            return /\b50[0234]\b|HTTP 5\d\d|请稍后重试|timeout|timed\s*out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|fetch failed|出站失败/i.test(s);
+            return /\b50[0234]\b|HTTP 5\d\d|请稍后重试|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed/i.test(s);
         };
-        const canImmediateRetryAct = actSpec?.category !== 'query' && actSpec?.category !== 'maintenance';
         const tryRefreshSingle = async () => {
             try {
                 const refreshedRes = await refreshAccountLocked(channelId, pod, account, { requireEnabled: true });
@@ -3561,7 +3558,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 if (isAuthFailure(firstMsg) && (await tryRefreshSingle())) {
                     res = await pod.executeActivity(activityId, account, params);
                 }
-                else if (canImmediateRetryAct && isTransientCheckin(firstMsg)) {
+                else if (activityId.includes('checkin') && isTransientCheckin(firstMsg)) {
                     await new Promise((r) => setTimeout(r, process.env.VITEST || process.env.NODE_ENV === 'test' ? 30 : 1500));
                     res = await pod.executeActivity(activityId, account, params);
                 }
@@ -3572,7 +3569,7 @@ export function registerAdminChannelRoutes(app, deps) {
             if (!res.success && isAuthFailure(res.message) && (await tryRefreshSingle())) {
                 res = await pod.executeActivity(activityId, account, params);
             }
-            else if (!res.success && canImmediateRetryAct && isTransientCheckin(res.message)) {
+            else if (!res.success && activityId.includes('checkin') && isTransientCheckin(res.message)) {
                 await new Promise((r) => setTimeout(r, process.env.VITEST || process.env.NODE_ENV === 'test' ? 30 : 1500));
                 res = await pod.executeActivity(activityId, account, params);
             }
@@ -3670,9 +3667,7 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         catch (err) {
             const message = err?.message || String(err);
-            if (!/暂无可领取|未开放新的|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|9074|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|ineligible/i.test(message)) {
-                deps.accountRepo.update(channelId, account.id, { lastError: message });
-            }
+            deps.accountRepo.update(channelId, account.id, { lastError: message });
             if (actSpec?.category === 'checkin' || activityId.includes('checkin')) {
                 deps.accountRepo.update(channelId, account.id, {
                     checkinState: {

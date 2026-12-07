@@ -1178,7 +1178,7 @@ export function createLoomyChannel(transport) {
                 try {
                     const beforeSummary = await requestWorkspaceJson(account, 'auth/points-summary', { method: 'GET' });
                     const checkInInfo = beforeSummary?.dailyCheckIn && typeof beforeSummary.dailyCheckIn === 'object' ? beforeSummary.dailyCheckIn : null;
-                    const businessDate = (typeof checkInInfo?.businessDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(checkInInfo.businessDate))
+                    const businessDate = (typeof checkInInfo?.businessDate === 'string' && /^d{4}-d{2}-d{2}$/.test(checkInInfo.businessDate))
                         ? checkInInfo.businessDate
                         : formatBeijingDate();
                     if (checkInInfo?.status === 'claimed') {
