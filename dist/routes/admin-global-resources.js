@@ -75,10 +75,16 @@ function getDiskStatsSafe(targetDir) {
     return { diskTotalBytes: 0, diskUsedBytes: 0, diskFreeBytes: 0, diskPercent: null };
 }
 export function registerAdminGlobalResourceRoutes(app, deps) {
+    const hasBoundKeyProfileProxy = (acc, proxyId) => {
+        const profiles = acc?.credentials?._keyProfiles;
+        if (!profiles || typeof profiles !== 'object' || Array.isArray(profiles))
+            return false;
+        return Object.values(profiles).some((p) => p && p.proxyMode === 'bound' && p.proxyId === proxyId);
+    };
     const evictProxyBoundAccounts = (proxyId) => {
         for (const cid of CHANNEL_IDS) {
             for (const acc of deps.accountRepo.listByChannel(cid)) {
-                if (acc.proxyId === proxyId) {
+                if (acc.proxyId === proxyId || (cid === 'custom-api' && hasBoundKeyProfileProxy(acc, proxyId))) {
                     deps.transport.agentFactory.evictAccount(acc.id);
                 }
             }
@@ -88,9 +94,10 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         let disabledAccountCount = 0;
         for (const cid of CHANNEL_IDS) {
             for (const acc of deps.accountRepo.listByChannel(cid)) {
-                if (acc.proxyId === proxyId) {
+                const matchesKeyProxy = cid === 'custom-api' && hasBoundKeyProfileProxy(acc, proxyId);
+                if (acc.proxyId === proxyId || matchesKeyProxy) {
                     deps.transport.agentFactory.evictAccount(acc.id);
-                    if (acc.proxyMode === 'bound') {
+                    if (acc.proxyId === proxyId && acc.proxyMode === 'bound') {
                         deps.accountRepo.update(cid, acc.id, {
                             enabled: false,
                             lastError: '绑定的代理节点已被删除，已自动停用并保持 Fail-Closed 防止直连泄漏',

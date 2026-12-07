@@ -6550,3 +6550,248 @@ test('In-stream context overflow status, Gemini 400 API_KEY_INVALID key rotation
         fsMod.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('Per-key proxy retry preservation, SSE proxyId logging, [1m] model lookup & fragmented stream cleanup (2026-12-07j)', async () => {
+    const crypto = await import('node:crypto');
+    const { buildApp } = await import('../dist/app.js');
+    const { ProxyAgentFactory } = await import('../dist/core/egress/proxy-agent-factory.js');
+
+    const agentFactory = new ProxyAgentFactory();
+    let evictedIds = [];
+    const origEvict = agentFactory.evictAccount.bind(agentFactory);
+    agentFactory.evictAccount = (id) => {
+        evictedIds.push(id);
+        return origEvict(id);
+    };
+
+    let pathCCalls = [];
+    const app = await buildApp({
+        dbPath: ':memory:',
+        disableScheduler: true,
+        transportOverride: {
+            agentFactory,
+            async requestJson(acc, opts) {
+                if (acc.proxyMode === 'bound' && acc.proxyId) {
+                    agentFactory.getAgentForAccount(acc, { id: acc.proxyId, url: 'http://93.184.216.34:18080', protocol: 'http', host: '93.184.216.34', port: 18080, label: 'PxNode' });
+                }
+                pathCCalls.push({
+                    channelUrl: String(opts.url || ''),
+                    accountId: acc.id,
+                    proxyMode: acc.proxyMode,
+                    proxyId: acc.proxyId ?? null,
+                    auth: String(opts.headers?.Authorization || ''),
+                });
+                // Trigger 401 token_expired on key1 (custom-api) to verify rotation to key2's bound proxy;
+                // Trigger 406 content_blocked on autoclaw to verify Path C degraded retry uses bound proxy.
+                if (acc.id.includes('::key:') && opts.headers?.Authorization === 'Bearer sk-key-proxy-one') {
+                    const errBody = { error: { code: 'invalid_api_key', message: 'Invalid API key' } };
+                    return { status: 401, headers: {}, data: errBody, rawText: JSON.stringify(errBody) };
+                }
+                if (String(opts.url || '').includes('autoclaw') && pathCCalls.filter((c) => c.channelUrl.includes('autoclaw')).length === 1) {
+                    return { status: 406, headers: {}, data: { message: 'content blocked' }, rawText: '{"message":"content blocked"}' };
+                }
+                const okBody = {
+                    choices: [{ message: { role: 'assistant', content: 'per-key-proxy-ok' }, finish_reason: 'stop' }],
+                    usage: { prompt_tokens: 4, completion_tokens: 3 },
+                };
+                return { status: 200, headers: {}, data: okBody, rawText: JSON.stringify(okBody) };
+            },
+            async requestStream(acc, opts) {
+                if (acc.proxyMode === 'bound' && acc.proxyId) {
+                    agentFactory.getAgentForAccount(acc, { id: acc.proxyId, url: 'http://93.184.216.34:18080', protocol: 'http', host: '93.184.216.34', port: 18080, label: 'PxNode' });
+                }
+                if (String(opts.url || '').includes('chat/completions')) {
+                    const sse = [
+                        'data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: 'step 1' }, finish_reason: null }] }),
+                        'data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_t1', type: 'function', function: { name: 'read_file', arguments: '{"path":' } }] }, finish_reason: null }] }),
+                        'data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"a.ts"}' } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 12, completion_tokens: 8 } }),
+                        'data: [DONE]',
+                        '',
+                    ].join('\n\n');
+                    async function* gen() { yield Buffer.from(sse); }
+                    return { status: 200, headers: {}, stream: gen() };
+                }
+                const sse = 'data: {"choices":[{"delta":{"content":"stream-proxy-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":4}}\n\ndata: [DONE]\n\n';
+                async function* gen() { yield Buffer.from(sse); }
+                return { status: 200, headers: {}, stream: gen() };
+            },
+        },
+    });
+    try {
+        // 1. Create two global proxies & custom-api account (direct at account-level, bound to px1/px2 per key)
+        const pxRes1 = await app.inject({
+            method: 'POST',
+            url: '/api/proxies',
+            payload: { label: 'KeyNode-SG1', url: 'http://93.184.216.34:18080' },
+        });
+        assert.equal(pxRes1.statusCode, 200, pxRes1.body);
+        const pxId1 = pxRes1.json().proxy.id;
+
+        const pxRes2 = await app.inject({
+            method: 'POST',
+            url: '/api/proxies',
+            payload: { label: 'KeyNode-SG2', url: 'http://93.184.216.34:18081' },
+        });
+        assert.equal(pxRes2.statusCode, 200, pxRes2.body);
+        const pxId2 = pxRes2.json().proxy.id;
+
+        const rawKey1 = 'sk-key-proxy-one';
+        const rawKey2 = 'sk-key-proxy-two';
+        const fp1 = crypto.createHash('sha256').update(rawKey1).digest('hex').slice(0, 12);
+        const fp2 = crypto.createHash('sha256').update(rawKey2).digest('hex').slice(0, 12);
+        const accRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/custom-api/accounts',
+            payload: {
+                name: 'capi-key-proxy-retry',
+                enabled: true,
+                proxyMode: 'direct',
+                credentials: {
+                    apiKey: rawKey1 + '\n' + rawKey2,
+                    baseUrl: 'https://api.example.com/v1',
+                    upstreamProtocol: 'openai-chat',
+                    keyStrategy: 'priority',
+                    _keyProfiles: {
+                        [fp1]: { proxyMode: 'bound', proxyId: pxId1 },
+                        [fp2]: { proxyMode: 'bound', proxyId: pxId2 },
+                    },
+                },
+            },
+        });
+        assert.equal(accRes.statusCode, 200, accRes.body);
+        const accId = accRes.json().account.id;
+
+        // 2. Path C multi-key retry must switch from px1 -> px2 on key rotation
+        const retryRes = await app.inject({
+            method: 'POST',
+            url: '/custom-api/v1/chat/completions',
+            payload: { model: 'gpt-4o-mini', stream: false, messages: [{ role: 'user', content: 'test retry proxy' }] },
+        });
+        assert.equal(retryRes.statusCode, 200, retryRes.body);
+        assert.equal(retryRes.json().choices?.[0]?.message?.content, 'per-key-proxy-ok');
+        assert.equal(pathCCalls.length, 2);
+        assert.equal(pathCCalls[0].proxyId, pxId1);
+        assert.equal(pathCCalls[1].proxyId, pxId2);
+        assert.ok(decodeURIComponent(String(retryRes.headers['x-cph-proxy'] || '')).includes('KeyNode-SG2'));
+        assert.ok(agentFactory.accountPool.has(accId + '::key:' + fp2), 'expected per-key socket pool entry');
+
+        // 2b. Path C in-attempt content_blocked (406) on autoclaw preserves bound proxy via getEffTransportAccount
+        const acAccRes = await app.inject({
+            method: 'POST',
+            url: '/api/channels/autoclaw-cn/accounts',
+            payload: {
+                name: 'ac-406-retry',
+                enabled: true,
+                proxyMode: 'bound',
+                proxyId: pxId2,
+                credentials: { token: 'dummy-ac-tok', openid: 'oid-1' },
+            },
+        });
+        assert.equal(acAccRes.statusCode, 200, acAccRes.body);
+        const acCallsBefore = pathCCalls.length;
+        const acRes = await app.inject({
+            method: 'POST',
+            url: '/autoclaw-cn/v1/chat/completions',
+            payload: { model: 'glm-5', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        });
+        assert.equal(acRes.statusCode, 200, acRes.body);
+        const acCalls = pathCCalls.slice(acCallsBefore);
+        assert.equal(acCalls.length, 2);
+        assert.equal(acCalls[0].proxyId, pxId2);
+        assert.equal(acCalls[1].proxyId, pxId2);
+
+        // 3. Streaming SSE request must persist effective key proxyId (pxId2) into channel_request_logs (not null account.proxyId)
+        await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'claude-sonnet-4-6',
+                enabled: true,
+                targets: [{ channelId: 'custom-api', upstreamModel: 'claude-sonnet-4-6', priority: 1, enabled: true }],
+            },
+        });
+        const sseRes = await app.inject({
+            method: 'POST',
+            url: '/v1/messages',
+            payload: {
+                model: 'claude-sonnet-4-6[1m]',
+                stream: true,
+                max_tokens: 128,
+                messages: [{ role: 'user', content: 'read a.ts' }],
+            },
+        });
+        assert.equal(sseRes.statusCode, 200, sseRes.body);
+        assert.ok(sseRes.body.includes('event: message_start'));
+        assert.ok(sseRes.body.includes('thinking_delta'));
+        assert.ok(sseRes.body.includes('input_json_delta'));
+        assert.ok(sseRes.body.includes('a.ts') && sseRes.body.includes('read_file'));
+        assert.ok(sseRes.body.includes('event: message_stop'));
+
+        const logsRes = await app.inject({ method: 'GET', url: '/api/logs?limit=5' });
+        assert.equal(logsRes.statusCode, 200);
+        const sseLog = logsRes.json().items.find((r) => r.model === 'claude-sonnet-4-6[1m]');
+        assert.ok(sseLog, 'expected SSE log row');
+        assert.equal(sseLog.proxy_id, pxId2);
+        assert.ok(String(sseLog.proxy_label || '').includes('KeyNode-SG2'));
+
+        // 4. GET /v1/models/:id & /:channelId/v1/models/:id support [1m] & [1m]:high & API key allowedModels fallback
+        const keyRes = await app.inject({
+            method: 'POST',
+            url: '/api/keys',
+            payload: { name: 'ctx-key', allowedModels: ['claude-sonnet-4-6'] },
+        });
+        assert.equal(keyRes.statusCode, 200, keyRes.body);
+        const keySecret = keyRes.json().key.keyValue;
+
+        const m1 = await app.inject({
+            method: 'GET',
+            url: '/v1/models/' + encodeURIComponent('claude-sonnet-4-6[1m]'),
+            headers: { Authorization: 'Bearer ' + keySecret },
+        });
+        assert.equal(m1.statusCode, 200, m1.body);
+        assert.equal(m1.json().id, 'claude-sonnet-4-6');
+
+        const m2 = await app.inject({
+            method: 'GET',
+            url: '/v1/models/' + encodeURIComponent('claude-sonnet-4-6[1m]:high'),
+            headers: { Authorization: 'Bearer ' + keySecret },
+        });
+        assert.equal(m2.statusCode, 200, m2.body);
+
+        const m3 = await app.inject({
+            method: 'GET',
+            url: '/custom-api/v1/models/' + encodeURIComponent('gpt-4o-mini[1m]'),
+        });
+        assert.equal(m3.statusCode, 200, m3.body);
+
+        // 5. Count tokens endpoint
+        const ctRes = await app.inject({
+            method: 'POST',
+            url: '/v1/messages/count_tokens',
+            headers: { Authorization: 'Bearer ' + keySecret },
+            payload: { model: 'claude-sonnet-4-6[1m]', messages: [{ role: 'user', content: 'hello world' }] },
+        });
+        assert.equal(ctRes.statusCode, 200, ctRes.body);
+        assert.ok(ctRes.json().input_tokens > 0);
+
+        // 6. Deleting key-bound proxy px1 evicts agentFactory key socket pool without disabling multi-key custom-api account
+        const delPx1 = await app.inject({ method: 'DELETE', url: '/api/proxies/' + pxId1 });
+        assert.equal(delPx1.statusCode, 200, delPx1.body);
+        assert.equal(delPx1.json().deleted, true);
+        assert.equal(delPx1.json().disabledAccountCount, 0);
+        assert.ok(evictedIds.includes(accId), 'expected evictAccount called for key-bound custom-api account');
+        assert.equal(agentFactory.accountPool.has(accId + '::key:' + fp1), false, 'expected key1 proxy agent evicted');
+        assert.equal(agentFactory.accountPool.has(accId + '::key:' + fp2), false, 'expected key2 proxy agent evicted');
+        const accAfter = await app.inject({ method: 'GET', url: '/api/channels/custom-api/accounts' });
+        const accObj = accAfter.json().accounts.find((a) => a.id === accId);
+        assert.equal(accObj.enabled, true);
+
+        // 7. Runtime snapshot leaves 0 leaked inFlight entries after completed / streamed requests
+        const snapRes = await app.inject({ method: 'GET', url: '/api/global-router/routes' });
+        assert.equal(snapRes.statusCode, 200, snapRes.body);
+        assert.deepEqual(snapRes.json().runtime.inFlightByAccount, {});
+        assert.equal(snapRes.json().runtime.queuedRequests, 0);
+    } finally {
+        await app.close();
+    }
+});
