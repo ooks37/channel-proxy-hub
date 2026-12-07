@@ -863,6 +863,8 @@ export function parseCodeArtsBuiltinModels(rawData) {
         const desc = firstStr(item.model_desc, item.model_category, fallback?.desc);
         const isVision = Boolean(item.supports_images) || /-vl\b/i.test(id) || Boolean(fallback?.supportsImages);
         const supportsReasoning = fallback ? fallback.supportsReasoning : !/qwen3-vl/i.test(id);
+        const liveCtx = Number(item.context_window ?? item.contextWindow ?? item.max_input_tokens ?? 0);
+        const liveOut = Number(item.max_tokens ?? item.maxOutputTokens ?? item.max_output_tokens ?? 0);
         out.push({
             id,
             name,
@@ -870,8 +872,8 @@ export function parseCodeArtsBuiltinModels(rawData) {
             desc,
             supportsReasoning,
             supportsImages: isVision,
-            maxInputTokens: fallback?.maxInputTokens,
-            maxOutputTokens: fallback?.maxOutputTokens,
+            maxInputTokens: Number.isFinite(liveCtx) && liveCtx > 0 ? Math.floor(liveCtx) : fallback?.maxInputTokens,
+            maxOutputTokens: Number.isFinite(liveOut) && liveOut > 0 ? Math.floor(liveOut) : fallback?.maxOutputTokens,
         });
     }
     if (out.length > 0) {

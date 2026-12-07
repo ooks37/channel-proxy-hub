@@ -899,10 +899,12 @@ export function createAutoClawChannel(transport, region) {
                 return { success: false, message: '账号缺少 AutoClaw Access Token (JWT)' };
             const deviceId = getAccountDeviceId(account);
             if (activityId === 'checkin') {
+                // Upstream autoclaw-task-complete indexes daily_signin under zh-CN even on intl (en-US returns 404 任务不存在)
+                const taskHeaders = { ...buildAutoClawSignedHeaders(token, region), 'X-Lang': 'zh-CN' };
                 const res = await transport.requestJson(account, {
                     method: 'POST',
                     url: `${cfg.userapiBaseUrl}/autoclaw-proxy/proxy/autoclaw-task-complete`,
-                    headers: buildAutoClawSignedHeaders(token, region),
+                    headers: taskHeaders,
                     body: { task_id: 'daily_signin' },
                     timeoutMs: 20_000,
                 });
@@ -933,11 +935,29 @@ export function createAutoClawChannel(transport, region) {
                         });
                         const list = Array.isArray(tl.data?.data) ? tl.data.data : [];
                         const item = list.find((x) => x?.task_id === 'daily_signin');
-                        taskListCompleted = Boolean(item?.completed);
+                        taskListCompleted = Boolean(item?.completed || String(item?.status || '').toLowerCase() === 'completed');
                     }
                     catch {
                         // best effort
                     }
+                }
+                // Best-effort claim bonus daily_inspiration_center task (+200 pts/day when available)
+                let bonusPoints = 0;
+                try {
+                    const bonusRes = await transport.requestJson(account, {
+                        method: 'POST',
+                        url: `${cfg.userapiBaseUrl}/autoclaw-proxy/proxy/autoclaw-task-complete`,
+                        headers: taskHeaders,
+                        body: { task_id: 'daily_inspiration_center' },
+                        timeoutMs: 12_000,
+                    });
+                    const bd = bonusRes.data?.data ?? {};
+                    if (bonusRes.status >= 200 && bonusRes.status < 300 && Number(bd.reward_points) > 0) {
+                        bonusPoints = Number(bd.reward_points) || 0;
+                    }
+                }
+                catch {
+                    // best effort
                 }
                 // Check / trigger daily login-active promotion perks (best-effort)
                 let promo = await queryTodayPromotions(transport, account, cfg, token);
@@ -967,7 +987,8 @@ export function createAutoClawChannel(transport, region) {
                     : alreadyCompleted || taskListCompleted
                         ? '今日已签到'
                         : '签到未返回积分（可能暂未开放或需客户端活跃）';
-                const promoSuffix = promo.granted && promo.points > 0 ? `（活动福利 +${promo.points} 已到账）` : '';
+                const bonusSuffix = bonusPoints > 0 ? `（灵感中心 +${bonusPoints} 积分）` : '';
+                const promoSuffix = (promo.granted && promo.points > 0 ? `（活动福利 +${promo.points} 已到账）` : '') + bonusSuffix;
                 const items = [
                     {
                         name: '每日签到',

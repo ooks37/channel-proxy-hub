@@ -1,7 +1,7 @@
 import { buildWorkBuddyBillingHeaders, buildWorkBuddyChatHeaders, classifyWorkBuddyError, getWorkBuddyCooldownMs, getWorkBuddyEndpoint, getWorkBuddyToken, getWorkBuddyUid, WB_INTL_ORIGIN, WB_WEB_UA, } from '../workbuddy-shared/disguise.js';
 import { buildWorkBuddyChatReportEvent, fetchWorkBuddyQuota, refreshWorkBuddyCredentials, syncWorkBuddyModels, } from '../workbuddy-shared/billing.js';
 import { normalizeWorkBuddyOutbound } from '../workbuddy-shared/normalize.js';
-const DEFAULT_INTL_KEEPALIVE_MODELS = ['deepseek-v4.1-flash', 'hy3', 'hy4-preview', 'hy4-preview-f'];
+const DEFAULT_INTL_KEEPALIVE_MODELS = ['deepseek-v4.1-flash', 'hy4flash-free', 'hy3', 'hy4-preview', 'hy4-preview-f'];
 export function createWorkBuddyIntlChannel(transport) {
     return {
         meta: {
@@ -10,7 +10,7 @@ export function createWorkBuddyIntlChannel(transport) {
             shortName: 'WB 国际',
             region: 'intl',
             badge: 'workbuddy.ai',
-            description: 'WorkBuddy 国际版 (workbuddy.ai) 独立专区：5.9.4 原生客户端伪装、/v2 每日打卡、桌面流式 + Web 会话双保活与真实周期配额读数',
+            description: 'WorkBuddy 国际版 (workbuddy.ai) 独立专区：5.11.4 原生客户端伪装、/v2 每日打卡、桌面流式 + Web 会话双保活与真实周期配额读数',
             defaultEndpoint: WB_INTL_ORIGIN,
             defaultMaxConcurrency: 2,
             defaultCheckinCron: '10 9 * * *',
@@ -48,7 +48,7 @@ export function createWorkBuddyIntlChannel(transport) {
                 method: 'POST',
                 headers,
                 body,
-                disguiseReport: report || 'workbuddy-ai/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0 国际版伪装',
+                disguiseReport: report || 'workbuddy-ai/5.11.4 workbuddy-ai/5.11.4 CLI/2.189.0 国际版伪装',
                 upstreamProtocol: 'openai-chat',
                 forceUpstreamStream: true,
             };

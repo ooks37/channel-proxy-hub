@@ -1535,7 +1535,7 @@ export function create_OpenCodePodView() {
                                     onClick: async () => { const ok = await copyText(m.modelId); emit('notify', ok ? `已复制 ${m.modelId}` : '复制失败'); },
                                   }, m.modelId),
                                   h('div', { class: 'row', style: { gap: '4px', 'margin-top': '5px', 'flex-wrap': 'wrap' } }, [
-                                    c.free ? h('span', { class: 'pill green', style: { 'font-size': '10px' } }, 'FREE 免费') : h('span', { class: 'pill', style: { 'font-size': '10px' } }, 'Zen 计费'),
+                                    c.free ? h('span', { class: 'pill green', style: { 'font-size': '10px' } }, 'FREE 免费') : h('span', { class: 'pill', style: { 'font-size': '10px' } }, c.credits ? `Zen ${c.credits}` : 'Zen 计费'),
                                     h('span', { class: wt(['pill', proto.cls]), style: { 'font-size': '10px' } }, proto.short),
                                     c.vision ? h('span', { class: 'pill purple', style: { 'font-size': '10px' } }, 'Vision') : null,
                                     c.reasoning ? h('span', { class: 'pill blue', style: { 'font-size': '10px' } }, 'Reasoning') : null,
@@ -2338,7 +2338,7 @@ export function create_ModelScopePodView() {
                             ]),
                           ]),
                           h('div', { class: 'cph-st-model-foot' }, [
-                            h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, m.capabilities?.credits || '每日免费额度'),
+                            h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, (m.capabilities?.credits || '每日免费额度') + (Number(m.capabilities?.maxInputTokens) > 0 ? ` · ${Math.round(Number(m.capabilities.maxInputTokens) / 1000)}K` : '')),
                             h('div', { class: 'row', style: { gap: '4px', 'margin-left': 'auto' } }, [
                               h('button', { type: 'button', class: 'btn sm', onClick: () => { playgroundModelId.value = m.modelId; playgroundOpen.value = true; } }, [h(Icon, { name: 'play', size: 11 }), cat === 'image' ? ' 生图测' : ' 对话测']),
                               h('button', { type: 'button', class: 'btn ghost sm', onClick: () => openPublish(m.modelId) }, [h(Icon, { name: 'route', size: 11 }), ' /v1']),

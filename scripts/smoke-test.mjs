@@ -4834,7 +4834,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261207e') && webJs.includes('?v=20261207e'));
+    assert.ok(webHtml.includes('?v=20261207f') && webJs.includes('?v=20261207f'));
 });
 
 
@@ -5276,7 +5276,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261207e") && mainJs.includes("?v=20261207e") && proJs.includes("?v=20261207e"));
+    assert.ok(html.includes("?v=20261207f") && mainJs.includes("?v=20261207f") && proJs.includes("?v=20261207f"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -6142,4 +6142,63 @@ test('Disguise Refresh & Universal Model Multiplier Parity (2026-12-07e): zero Z
     assert.equal(parseCreditMultiplier('0x'), 0);
     assert.equal(parseCreditMultiplier('0.7x'), 0.7);
     assert.equal(parseCreditMultiplier('x2'), 2);
+});
+
+test('Bug Hunt 2026-12-07f: AutoClaw Intl zh-CN task-complete & status=completed, CodeArts live 1M context_window, third-party cache_control.ttl strip', async () => {
+    const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
+    const { createCodeArtsChannel } = await import('../dist/channels/codearts/index.js');
+    const { sanitizeThirdPartyAnthropicBody } = await import('../dist/core/protocol/canonical.js');
+
+    // 1. AutoClaw Intl checkin sends X-Lang: zh-CN on autoclaw-task-complete (avoids 404 任务不存在),
+    //    recognizes status==="completed" in task-list, and claims bonus daily_inspiration_center!
+    const seenCalls = [];
+    const acIntl = createAutoClawChannel({
+        async requestJson(_acc, opts) {
+            seenCalls.push({ url: opts.url, lang: opts.headers?.['X-Lang'], body: opts.body });
+            if (opts.url.includes('autoclaw-task-complete') && opts.body?.task_id === 'daily_signin') {
+                assert.equal(opts.headers['X-Lang'], 'zh-CN', 'autoclaw-task-complete MUST send X-Lang: zh-CN even on intl');
+                return { status: 200, data: { code: 0, data: { already_completed: false, success: false, reward_points: 0 } } };
+            }
+            if (opts.url.includes('autoclaw-task-list')) {
+                return { status: 200, data: { data: [{ task_id: 'daily_signin', status: 'completed' }] } };
+            }
+            if (opts.url.includes('autoclaw-task-complete') && opts.body?.task_id === 'daily_inspiration_center') {
+                return { status: 200, data: { code: 0, data: { already_completed: false, success: true, reward_points: 200 } } };
+            }
+            return { status: 200, data: { code: 0, data: [] } };
+        },
+    }, 'intl');
+    const acRes = await acIntl.executeActivity('checkin', { id: 'ac-i1', credentials: { accessToken: 'tok-ac' } });
+    assert.equal(acRes.success, true, acRes.message);
+    assert.ok(acRes.message.includes('今日已签到'), `status==="completed" must be recognized as already signed in, got: ${acRes.message}`);
+    assert.ok(acRes.message.includes('灵感中心 +200'), `bonus daily_inspiration_center should be reported, got: ${acRes.message}`);
+
+    // 2. CodeArts syncModels reads live item.context_window (1M) & item.max_tokens (65536) instead of falling back to 202K
+    const caPod = createCodeArtsChannel({
+        async requestJson() {
+            return {
+                status: 200,
+                data: {
+                    builtinModels: [
+                        { model_id: 'glm-5.3-flash', model_name: 'GLM-5.3-Flash', enable: true, supports_images: true, context_window: 1048576, max_tokens: 65536, credit: [{ ratio_display: '0.08x' }] },
+                        { model_id: 'openpangu-2.1-pro', model_name: 'OpenPangu-2.1-Pro', enable: true, supports_images: false, context_window: 524288, max_tokens: 65535, credit: [{ ratio_display: '0.07x' }] },
+                    ],
+                },
+            };
+        },
+    });
+    const caMods = await caPod.syncModels({ id: 'ca-1', credentials: { accessKey: 'AKTEST', secretKey: 'SKTEST' } });
+    const g53f = caMods.find((m) => m.modelId === 'glm-5.3-flash');
+    assert.equal(g53f?.capabilities?.maxInputTokens, 1048576, 'CodeArts glm-5.3-flash must preserve live 1M context_window');
+    assert.equal(g53f?.capabilities?.maxOutputTokens, 65536);
+    assert.equal(g53f?.capabilities?.credits, '0.08x');
+
+    // 3. sanitizeThirdPartyAnthropicBody strips BOTH scope AND ttl from cache_control
+    const cleaned = sanitizeThirdPartyAnthropicBody({
+        model: 'deepseek-flash',
+        system: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hello', cache_control: { type: 'ephemeral', ttl: '5m' } }] }],
+    });
+    assert.deepEqual(cleaned.system[0].cache_control, { type: 'ephemeral' });
+    assert.deepEqual(cleaned.messages[0].content[0].cache_control, { type: 'ephemeral' });
 });
