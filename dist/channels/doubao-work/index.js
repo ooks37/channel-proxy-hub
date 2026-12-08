@@ -93,7 +93,7 @@ export function createDoubaoWorkChannel(transport) {
             const hasFullCtx = Boolean(isValidDoubaoDeviceId(parsed.deviceId) && parsed.assistantBotId && parsed.modelCatalog && Object.keys(parsed.modelCatalog).length > 0);
             if (hasFullCtx && Date.now() - cachedAt < BOOTSTRAP_TTL_MS) return null;
             try {
-                const { credentials: next } = await bootstrapDoubaoSession((opts) => transport.request(account, opts), parsed, { isWork: true });
+                const { credentials: next } = await bootstrapDoubaoSession((opts) => transport.requestJson(account, opts), parsed, { isWork: true });
                 bootstrapCache.set(account.id, Date.now());
                 return { ...account.credentials, ...next };
             } catch {
@@ -123,6 +123,7 @@ export function createDoubaoWorkChannel(transport) {
                 upstreamProtocol: 'doubao-native',
                 forceUpstreamStream: true,
                 streamOptions: toolTurn ? { toolTurn } : undefined,
+                disguiseReport: `Doubao Work (${creds.clientProfile === 'web' ? 'WebFallback' : 'Desktop pc_client'}, aid=${creds.appId}, model_item_key=${modelInfo.modelItemKey || '9'})`,
             };
         },
 
@@ -137,7 +138,7 @@ export function createDoubaoWorkChannel(transport) {
         async syncModels(account) {
             const parsed = parseDoubaoSessionInput(account.credentials || {}, { defaultProfile: 'desktop' }).credentials;
             if (!parsed.cookieHeader) throw new Error('豆包工作账号缺少 Cookie，无法同步模型目录');
-            const { credentials: next } = await bootstrapDoubaoSession((opts) => transport.request(account, opts), parsed, { isWork: true });
+            const { credentials: next } = await bootstrapDoubaoSession((opts) => transport.requestJson(account, opts), parsed, { isWork: true });
             const catalog = next.modelCatalog || {};
             const out = [];
             const seen = new Set();
@@ -155,12 +156,12 @@ export function createDoubaoWorkChannel(transport) {
             return out.length > 0 ? out : DOUBAO_WORK_DEFAULT_MODELS;
         },
 
-        async executeActivity(account, activityId) {
+        async executeActivity(activityId, account) {
             const parsed = parseDoubaoSessionInput(account.credentials || {}, { defaultProfile: 'desktop' });
             if (!parsed.credentials.cookieHeader) {
                 return { success: false, message: '豆包工作账号缺少 Cookie，请先扫码登录或导入 Cookie' };
             }
-            const doReq = (opts) => transport.request(account, opts);
+            const doReq = (opts) => transport.requestJson(account, opts);
 
             if (activityId === 'daily_checkin') {
                 return runDoubaoWorkCheckin(doReq, parsed.credentials);

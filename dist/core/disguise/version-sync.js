@@ -2,7 +2,7 @@ import { setResolvedZCodeAppVersion } from '../../channels/zcode-shared/disguise
 
 const SAFE_VERSION_RE = /^[0-9]+(?:\.[0-9]+){1,3}(?:[-_][0-9A-Za-z.]{1,16})?$/;
 const DEFAULT_REFRESH_TTL_MS = 12 * 3600_000;
-const PROBE_TIMEOUT_MS = 8_000;
+const PROBE_TIMEOUT_MS = 12_000;
 
 export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     workbuddyCn: { version: '5.12.3', label: 'WorkBuddy 国内版', source: 'https://www.workbuddy.cn/v2/update' },
@@ -12,7 +12,7 @@ export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     raccoon: { version: '1.2.9', label: 'Raccoon 小浣熊', source: 'https://www.xiaohuanxiong.com/download/catalog' },
     codearts: { version: '26.11.400', label: 'CodeArts 插件', source: 'VS Code Marketplace (HuaweiCloud.vscode-codebot)' },
     modelscopeSdk: { version: '1.40.3', label: 'ModelScope SDK', source: 'https://pypi.org/pypi/modelscope/json' },
-    qoder: { version: '1.1.106', label: 'Qoder CLI', source: 'https://registry.npmjs.org/@qoder-ai/qodercli/latest' },
+    qoder: { version: '1.1.107', label: 'Qoder CLI', source: 'https://registry.npmmirror.com/@qoder-ai/qodercli/latest' },
     opencode: { version: '2.4.5', label: 'OpenCode CLI', source: 'https://github.com/anomalyco/opencode/releases/latest' },
     zcode: { version: '4.1.2', label: 'ZCode Desktop', source: 'https://zcode.z.ai/api/v1/releases/electron/manifest' },
     doubao: { version: '3.48.6', label: '豆包 / 豆包工作 PC', source: 'https://www.doubao.com/chat/ (_ROUTER_DATA pc_version)' },
@@ -196,10 +196,20 @@ async function probeVersion(key, fetcher) {
         throw new Error('mirror_parse_failed');
     }
     if (key === 'qoder') {
-        const res = await f('https://registry.npmjs.org/@qoder-ai/qodercli/latest', { headers: { Accept: 'application/json', 'User-Agent': ua } });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        return sanitizeVersion(data?.version);
+        for (const qUrl of [
+            'https://registry.npmmirror.com/@qoder-ai/qodercli/latest',
+            'https://registry.npmjs.org/@qoder-ai/qodercli/latest',
+        ]) {
+            try {
+                const res = await f(qUrl, { headers: { Accept: 'application/json', 'User-Agent': ua } });
+                if (res.ok) {
+                    const data = await res.json();
+                    const v = sanitizeVersion(data?.version);
+                    if (v) return v;
+                }
+            } catch {}
+        }
+        throw new Error('qoder_registry_unreachable');
     }
     if (key === 'opencode') {
         // Use HTML redirect Location header instead of api.github.com to avoid 60 req/hr unauthenticated rate limits

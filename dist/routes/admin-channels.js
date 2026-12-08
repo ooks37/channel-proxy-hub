@@ -115,6 +115,9 @@ export function registerAdminChannelRoutes(app, deps) {
                         }
                     }
                     const res = await pod.executeActivity(quotaAct.id, account, {});
+                    if (res.updatedCredentials && typeof res.updatedCredentials === 'object') {
+                        deps.accountRepo.update(channelId, account.id, { credentials: res.updatedCredentials });
+                    }
                     if (res.quotaUpdate) {
                         const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : account.remainCredits;
                         const nextDetail = mergeQuotaDetail(account.quotaDetail, res.quotaUpdate);
@@ -2592,6 +2595,42 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || '华为码道 Session JSON 解析失败' });
             }
         }
+        if (channelId === 'officeace' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const parsed = parseOfficeAceSessionInput(nextCreds);
+                delete nextCreds.sessionJson;
+                Object.assign(nextCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || '果办凭据解析失败' });
+            }
+        }
+        if ((channelId === 'doubao' || channelId === 'doubao-work') && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const parsed = parseDoubaoSessionInput(nextCreds, { defaultProfile: channelId === 'doubao-work' ? 'desktop' : 'web' });
+                delete nextCreds.sessionJson;
+                Object.assign(nextCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || '豆包凭据解析失败' });
+            }
+        }
+        if (channelId === 'stepcode' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const parsed = parseStepCodeSessionInput(nextCreds);
+                delete nextCreds.sessionJson;
+                Object.assign(nextCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || 'StepCode 凭据解析失败' });
+            }
+        }
+        if (channelId === 'kimi-work' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const parsed = parseKimiWorkSessionInput(nextCreds);
+                delete nextCreds.sessionJson;
+                Object.assign(nextCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || 'Kimi Work 凭据解析失败' });
+            }
+        }
         if (channelId === 'loomy' && nextCreds && body.credentials && typeof body.credentials === 'object') {
             try {
                 const hasJsonInput = ['sessionJson', 'session_json', 'accessToken', 'access_token', 'session', 'token'].some((k) => typeof body.credentials[k] === 'string' && body.credentials[k].trim().startsWith('{'));
@@ -3636,6 +3675,9 @@ export function registerAdminChannelRoutes(app, deps) {
             else if (!res.success && canImmediateRetryAct && isTransientCheckin(res.message)) {
                 await new Promise((r) => setTimeout(r, process.env.VITEST || process.env.NODE_ENV === 'test' ? 30 : 1500));
                 res = await pod.executeActivity(activityId, account, params);
+            }
+            if (res.updatedCredentials && typeof res.updatedCredentials === 'object') {
+                deps.accountRepo.update(channelId, account.id, { credentials: res.updatedCredentials });
             }
             if (res.quotaUpdate) {
                 const nowQuo = Date.now();

@@ -327,7 +327,7 @@ export function createStepCodeChannel(transport) {
             ],
             authFields: [
                 { key: 'apiKey', label: 'StepFun API Key（或粘贴 ~/.stepcode/auth.json）', type: 'password', required: true },
-                { key: 'profile', label: '档案（step_plan / platform_cn / step_plan_oversea / platform_oversea）', type: 'text', required: false },
+                { key: 'profile', label: '站点与计费档案', type: 'select', default: 'step_plan', required: false, options: [{ value: 'step_plan', label: 'Step Plan（国内站）' }, { value: 'platform_cn', label: '按量付费（国内站）' }, { value: 'step_plan_oversea', label: 'Step Plan（国际站）' }, { value: 'platform_oversea', label: '按量付费（国际站）' }] },
             ],
             activities: [
                 { id: 'get_balance', name: 'Step Plan 窗口与活动额度查询', description: '查询 /step_plan/v1/usage（5h/7d/积分桶）或按量余额，并合并 Oasis 活动赠送积分批次', category: 'quota', supportsBatch: true },
@@ -354,6 +354,7 @@ export function createStepCodeChannel(transport) {
                 },
                 body: { ...(req.body || {}), model: targetModel },
                 upstreamProtocol: 'openai-chat',
+                disguiseReport: `StepCode/${getStepCodeClientVersion()} (x-step-client=stepcode-desktop, profile=${resolveStepCodeProfile(creds)}, model=${targetModel})`,
             };
         },
 
@@ -369,7 +370,7 @@ export function createStepCodeChannel(transport) {
             const { credentials: creds } = parseStepCodeSessionInput(account.credentials || {});
             if (!creds.apiKey) throw new Error('StepCode 账号缺少 API Key');
             const base = resolveStepCodeBaseUrl(creds);
-            const res = await transport.request(account, {
+            const res = await transport.requestJson(account, {
                 method: 'GET',
                 url: `${base}/models`,
                 headers: {
@@ -402,7 +403,7 @@ export function createStepCodeChannel(transport) {
             return out;
         },
 
-        async executeActivity(account, activityId) {
+        async executeActivity(activityId, account) {
             if (activityId !== 'get_balance') {
                 return { success: false, message: `StepCode 不支持动作: ${activityId}` };
             }
@@ -414,7 +415,7 @@ export function createStepCodeChannel(transport) {
             const base = resolveStepCodeBaseUrl(creds);
 
             const url = profile.plan ? `${base}/usage` : `${base}/accounts`;
-            const res = await transport.request(account, {
+            const res = await transport.requestJson(account, {
                 method: 'GET',
                 url,
                 headers: {
@@ -460,7 +461,7 @@ export function createStepCodeChannel(transport) {
             let campaign = null;
             if (creds.login?.accessToken && creds.login?.refreshToken) {
                 const oasisToken = `${creds.login.accessToken}...${creds.login.refreshToken}`;
-                const cRes = await transport.request(account, {
+                const cRes = await transport.requestJson(account, {
                     method: 'POST',
                     url: `${site.authBase}${STEPCODE_CAMPAIGN_PATH}`,
                     headers: {

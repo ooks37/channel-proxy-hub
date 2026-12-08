@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 import {
     signHuaweiRequest,
+    toOutboundHuaweiHeaders,
     generateCodeArtsPkcePair,
     generateCodeArtsDpopKeyPair,
     parseJwkObject,
@@ -169,8 +170,10 @@ export function signOfficeAceV11Headers({ method = 'GET', url, accessKey, secret
         .update(stringToSign)
         .digest('hex');
 
+    const outbound = { ...original };
+    delete outbound.Host;
     return {
-        ...original,
+        ...outbound,
         'User-Agent': getOfficeAceUserAgent(),
         Authorization: `V11-HMAC-SHA256 Credential=${accessKey}/${scope}, SignedHeaders=${signedHeaders.join(';')}, Signature=${signature}`,
     };
@@ -355,7 +358,7 @@ export async function exchangeOfficeAceAuthCode(doRequest, { code, codeVerifier,
             DPoP: dpopJwt,
             'User-Agent': getOfficeAceUserAgent(),
         },
-        rawBody: form.toString(),
+        body: form.toString(),
         timeoutMs: 25_000,
     });
     if (res.status < 200 || res.status >= 300) {
@@ -398,7 +401,7 @@ export async function fetchOfficeAceModelInfo(doRequest, creds, { autoSubscribe 
     const res = await doRequest({
         method: 'GET',
         url,
-        headers: { ...signed.headers, 'User-Agent': getOfficeAceUserAgent() },
+        headers: { ...toOutboundHuaweiHeaders(signed.headers), 'User-Agent': getOfficeAceUserAgent() },
         timeoutMs: 25_000,
     });
     if (res.status < 200 || res.status >= 300) {
@@ -431,8 +434,8 @@ export async function fetchOfficeAceModelInfo(doRequest, creds, { autoSubscribe 
         const subRes = await doRequest({
             method: 'POST',
             url: subUrl,
-            headers: { ...subSigned.headers, 'User-Agent': getOfficeAceUserAgent() },
-            rawBody: subBody,
+            headers: { ...toOutboundHuaweiHeaders(subSigned.headers), 'User-Agent': getOfficeAceUserAgent() },
+            body: subBody,
             timeoutMs: 25_000,
         }).catch(() => null);
         if (subRes && subRes.status >= 200 && subRes.status < 300 && subRes.data) {
@@ -479,7 +482,7 @@ export async function refreshOfficeAceToken(doRequest, creds, { tokenUrl = OFFIC
             DPoP: dpopJwt,
             'User-Agent': getOfficeAceUserAgent(),
         },
-        rawBody: new URLSearchParams(params).toString(),
+        body: new URLSearchParams(params).toString(),
         timeoutMs: 25_000,
     });
     if (res.status < 200 || res.status >= 300) {
@@ -639,7 +642,7 @@ export function createOfficeAceChannel(transport) {
             securityToken: creds.securityToken,
             projectId: creds.projectId,
         });
-        const res = await transport.request(account, { method: 'GET', url, headers, timeoutMs: 15_000 }).catch(() => null);
+        const res = await transport.requestJson(account, { method: 'GET', url, headers, timeoutMs: 15_000 }).catch(() => null);
         if (res && res.status >= 200 && res.status < 300) {
             const parsed = parseOfficeAceTokenRates(res.data);
             if (parsed.size > 0) {
@@ -701,6 +704,7 @@ export function createOfficeAceChannel(transport) {
                 },
                 body,
                 upstreamProtocol: 'openai-chat',
+                disguiseReport: `OfficeAce MaaS Basic (${new URL(base).host}, model=${targetModel})`,
             };
         },
 
@@ -716,43 +720,38 @@ export function createOfficeAceChannel(transport) {
             const creds = extractOfficeAceCredentials(account);
             if (!isOfficeAceRefreshable(creds)) {
                 if (creds.accessKey && creds.secretKey && creds.securityToken) {
-                    const info = await fetchOfficeAceModelInfo((opts) => transport.request(account, opts), creds, { autoSubscribe: true });
+                    const info = await fetchOfficeAceModelInfo((opts) => transport.requestJson(account, opts), creds, { autoSubscribe: true });
                     if (info.ok && info.granted) {
                         return {
-                            ok: true,
-                            message: '果办 MaaS 模型密钥校验刷新成功',
-                            updatedCredentials: {
+                            credentials: {
                                 ...account.credentials,
                                 modelAppKey: info.modelAppKey,
                                 modelAppSecret: info.modelAppSecret,
                                 ...(info.maasBaseUrl ? { maasBaseUrl: info.maasBaseUrl } : {}),
                                 ...(info.accountId ? { accountId: info.accountId } : {}),
+                                refreshedAt: Date.now(),
                             },
+                            expiresAt: creds.expiresAt || null,
                         };
                     }
                 }
-                return { ok: false, message: '当前果办账号缺少 RefreshToken / DPoP 私钥，无法自动续期，请重新 OAuth 登录' };
+                return null;
             }
 
             const dedupKey = `${account.id}:${creds.refreshToken}`;
             let task = refreshInFlight.get(dedupKey);
             if (!task) {
-                task = refreshOfficeAceToken((opts) => transport.request(account, opts), creds)
+                task = refreshOfficeAceToken((opts) => transport.requestJson(account, opts), creds)
                     .finally(() => {
                         if (refreshInFlight.get(dedupKey) === task) refreshInFlight.delete(dedupKey);
                     });
                 refreshInFlight.set(dedupKey, task);
             }
-            try {
-                const next = await task;
-                return {
-                    ok: true,
-                    message: `果办 STS + MaaS 凭证续期成功（新到期 ${new Date(next.expiresAt).toLocaleString('zh-CN', { hour12: false })}）`,
-                    updatedCredentials: { ...account.credentials, ...next },
-                };
-            } catch (err) {
-                return { ok: false, message: err?.message || '果办 STS 续期失败，请重新登录' };
-            }
+            const next = await task;
+            return {
+                credentials: { ...account.credentials, ...next, refreshedAt: Date.now() },
+                expiresAt: next.expiresAt,
+            };
         },
 
         async syncModels(account) {
@@ -761,7 +760,7 @@ export function createOfficeAceChannel(transport) {
             if (!auth) throw new Error('果办账号缺少 MaaS 密钥，无法拉取模型目录');
             const base = resolveOfficeAceMaasBase(creds);
             const [modelsRes, rates] = await Promise.all([
-                transport.request(account, {
+                transport.requestJson(account, {
                     method: 'GET',
                     url: `${base}${OFFICEACE_MODELS_PATH}`,
                     headers: { Accept: 'application/json', Authorization: auth, 'User-Agent': getOfficeAceUserAgent() },
@@ -792,7 +791,7 @@ export function createOfficeAceChannel(transport) {
             return out.length > 0 ? out : OFFICEACE_DEFAULT_MODELS;
         },
 
-        async executeActivity(account, activityId) {
+        async executeActivity(activityId, account) {
             const creds = extractOfficeAceCredentials(account);
 
             if (activityId === 'daily_checkin') {
@@ -809,11 +808,11 @@ export function createOfficeAceChannel(transport) {
                     projectId: creds.projectId,
                     body: '',
                 });
-                const res = await transport.request(account, {
+                const res = await transport.requestJson(account, {
                     method: 'POST',
                     url,
                     headers,
-                    rawBody: '',
+                    body: '',
                     timeoutMs: 20_000,
                 });
                 if (res.status < 200 || res.status >= 300) {
@@ -845,7 +844,7 @@ export function createOfficeAceChannel(transport) {
                     return { success: false, message: '果办免费开通体验版需要 STS 临时凭据，请先 OAuth 登录' };
                 }
                 const subUrl = `${OFFICEACE_SUBSCRIPTION_BASE}${OFFICEACE_SUBSCRIPTION_PATH}`;
-                const subRes = await transport.request(account, {
+                const subRes = await transport.requestJson(account, {
                     method: 'GET',
                     url: subUrl,
                     headers: signOfficeAceV11Headers({
@@ -874,10 +873,10 @@ export function createOfficeAceChannel(transport) {
                         url: OFFICEACE_IAM_PROJECTS_URL,
                         headers: { 'content-type': 'application/json', 'x-security-token': creds.securityToken },
                     });
-                    const pRes = await transport.request(account, {
+                    const pRes = await transport.requestJson(account, {
                         method: 'GET',
                         url: OFFICEACE_IAM_PROJECTS_URL,
-                        headers: { ...pSigned.headers, 'User-Agent': getOfficeAceUserAgent() },
+                        headers: { ...toOutboundHuaweiHeaders(pSigned.headers), 'User-Agent': getOfficeAceUserAgent() },
                         timeoutMs: 15_000,
                     });
                     const hit = (Array.isArray(pRes.data?.projects) ? pRes.data.projects : []).find((p) => p?.name === OFFICEACE_REGION && p?.id);
@@ -895,10 +894,10 @@ export function createOfficeAceChannel(transport) {
                     url: skuUrl,
                     headers: { 'content-type': 'application/json', 'x-security-token': creds.securityToken },
                 });
-                const skuRes = await transport.request(account, {
+                const skuRes = await transport.requestJson(account, {
                     method: 'GET',
                     url: skuUrl,
-                    headers: { ...skuSigned.headers, 'User-Agent': getOfficeAceUserAgent() },
+                    headers: { ...toOutboundHuaweiHeaders(skuSigned.headers), 'User-Agent': getOfficeAceUserAgent() },
                     timeoutMs: 15_000,
                 });
                 const atomicProductId = String(skuRes.data?.product_sales_cycles?.[0]?.id || '').trim();
@@ -932,11 +931,11 @@ export function createOfficeAceChannel(transport) {
                         'x-project-id': projectId,
                     },
                 });
-                const orderRes = await transport.request(account, {
+                const orderRes = await transport.requestJson(account, {
                     method: 'POST',
                     url: orderUrl,
-                    headers: { ...orderSigned.headers, 'User-Agent': getOfficeAceUserAgent() },
-                    rawBody: orderPayload,
+                    headers: { ...toOutboundHuaweiHeaders(orderSigned.headers), 'User-Agent': getOfficeAceUserAgent() },
+                    body: orderPayload,
                     timeoutMs: 25_000,
                 });
                 if (orderRes.status < 200 || orderRes.status >= 300) {
@@ -957,7 +956,7 @@ export function createOfficeAceChannel(transport) {
                 if (creds.accessKey && creds.secretKey && creds.securityToken) {
                     const subUrl = `${OFFICEACE_SUBSCRIPTION_BASE}${OFFICEACE_SUBSCRIPTION_PATH}`;
                     tasks.push(
-                        transport.request(account, {
+                        transport.requestJson(account, {
                             method: 'GET',
                             url: subUrl,
                             headers: signOfficeAceV11Headers({
@@ -976,7 +975,7 @@ export function createOfficeAceChannel(transport) {
                 }
                 if (auth) {
                     tasks.push(
-                        transport.request(account, {
+                        transport.requestJson(account, {
                             method: 'GET',
                             url: `${base}${OFFICEACE_MODELS_PATH}`,
                             headers: { Accept: 'application/json', Authorization: auth, 'User-Agent': getOfficeAceUserAgent() },

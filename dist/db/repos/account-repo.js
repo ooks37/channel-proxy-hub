@@ -572,6 +572,14 @@ export class AccountRepo {
                 summary._discoveredModels = v.map(String).filter(Boolean).slice(0, 500);
                 continue;
             }
+            if (k === 'login' && v && typeof v === 'object') {
+                summary[k] = '[已保存会话]';
+                continue;
+            }
+            if (k === 'modelCatalog' && v && typeof v === 'object' && !Array.isArray(v)) {
+                summary[k] = `${Object.keys(v).length} 个目录模型`;
+                continue;
+            }
             if (k === '_keyProfiles' && v && typeof v === 'object' && !Array.isArray(v)) {
                 summary._keyProfiles = v;
                 continue;

@@ -709,6 +709,9 @@ export class ChannelScheduler {
                     await sleep(1500);
                 qRes = await pod.executeActivity(quotaAct.id, fresh, {});
             }
+            if (qRes?.updatedCredentials && typeof qRes.updatedCredentials === 'object') {
+                this.accountRepo.update(channelId, fresh.id, { credentials: qRes.updatedCredentials });
+            }
             if (qRes?.quotaUpdate) {
                 const nextRemain = qRes.quotaUpdate.remainCredits !== undefined ? qRes.quotaUpdate.remainCredits : fresh.remainCredits;
                 const nextDetail = mergeQuotaDetail(fresh.quotaDetail, qRes.quotaUpdate);
@@ -849,6 +852,9 @@ export class ChannelScheduler {
                     else if (!res.success && canImmediateRetry && isTransientCheckinFailure(res.message)) {
                         await sleep(isTestEnv() ? 30 : 1500 + crypto.randomInt(0, 1000));
                         res = await pod.executeActivity(activityId, acc, params);
+                    }
+                    if (res.updatedCredentials && typeof res.updatedCredentials === 'object') {
+                        this.accountRepo.update(channelId, acc.id, { credentials: res.updatedCredentials });
                     }
                     if (res.quotaUpdate) {
                         const nowQuo = Date.now();

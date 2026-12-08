@@ -84,7 +84,7 @@ export function createDoubaoChannel(transport) {
             const hasFullCtx = Boolean(isValidDoubaoDeviceId(parsed.deviceId) && parsed.assistantBotId && parsed.clientVersion);
             if (hasFullCtx && Date.now() - cachedAt < BOOTSTRAP_TTL_MS) return null;
             try {
-                const { credentials: next } = await bootstrapDoubaoSession((opts) => transport.request(account, opts), parsed, { isWork: false });
+                const { credentials: next } = await bootstrapDoubaoSession((opts) => transport.requestJson(account, opts), parsed, { isWork: false });
                 bootstrapCache.set(account.id, Date.now());
                 return { ...account.credentials, ...next, clientProfile: 'web', appId: next.appId || DOUBAO_WEB_AID };
             } catch {
@@ -113,6 +113,7 @@ export function createDoubaoChannel(transport) {
                 upstreamProtocol: 'doubao-native',
                 forceUpstreamStream: true,
                 streamOptions: toolTurn ? { toolTurn } : undefined,
+                disguiseReport: `Doubao Web (aid=${creds.appId}, pc_version=${creds.clientVersion || 'auto'}, deepThink=${modelInfo.deepThink})`,
             };
         },
 
@@ -127,7 +128,7 @@ export function createDoubaoChannel(transport) {
         async syncModels(account) {
             const parsed = parseDoubaoSessionInput(account.credentials || {}, { defaultProfile: 'web' }).credentials;
             if (!parsed.cookieHeader) throw new Error('豆包账号缺少 Cookie，无法同步模型目录');
-            const { credentials: next } = await bootstrapDoubaoSession((opts) => transport.request(account, opts), parsed, { isWork: false });
+            const { credentials: next } = await bootstrapDoubaoSession((opts) => transport.requestJson(account, opts), parsed, { isWork: false });
             const catalog = next.modelCatalog || {};
             const out = [...DOUBAO_DEFAULT_MODELS];
             const seen = new Set(out.map((m) => m.modelId));
@@ -145,13 +146,13 @@ export function createDoubaoChannel(transport) {
             return out;
         },
 
-        async executeActivity(account, activityId) {
+        async executeActivity(activityId, account) {
             const parsed = parseDoubaoSessionInput(account.credentials || {}, { defaultProfile: 'web' });
             if (!parsed.credentials.cookieHeader) {
                 return { success: false, message: '豆包账号缺少 Cookie，请先扫码登录或导入 Cookie' };
             }
             if (activityId === 'get_balance') {
-                const doReq = (opts) => transport.request(account, opts);
+                const doReq = (opts) => transport.requestJson(account, opts);
                 let identity;
                 try {
                     identity = await fetchDoubaoIdentity(doReq, parsed.credentials);
