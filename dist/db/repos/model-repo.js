@@ -25,7 +25,7 @@ export function normalizeModelKey(raw) {
     let s = String(raw || '').trim().toLowerCase();
     if (!s)
         return '';
-    s = s.replace(/^(pro\/|sn-|trae-|zaicoding_|zai_|anthropic\/|openai\/|google\/|deepseek-ai\/|qwen\/|meta-llama\/|z-ai\/|raccoon\/|workbuddy-cn\/|workbuddy-intl\/|zcode-cn\/|zcode-intl\/|autoclaw-cn\/|autoclaw-intl\/|modelscope-cn\/|modelscope-intl\/|qoder-cn\/|qoder-intl\/|codearts\/|huawei\/|loomy\/|imodel\/|imodel-anthropic\/|opencode\/)/, '');
+    s = s.replace(/^(pro\/|sn-|trae-|zaicoding_|zai_|anthropic\/|openai\/|google\/|deepseek-ai\/|qwen\/|meta-llama\/|z-ai\/|raccoon\/|workbuddy-cn\/|workbuddy-intl\/|zcode-cn\/|zcode-intl\/|autoclaw-cn\/|autoclaw-intl\/|modelscope-cn\/|modelscope-intl\/|qoder-cn\/|qoder-intl\/|codearts\/|huawei\/|loomy\/|imodel\/|imodel-anthropic\/|opencode\/|officeace\/|doubao\/|doubao-work\/|stepcode\/|kimi-work\/)/, '');
     for (let prev = ''; prev !== s;) {
         prev = s;
         s = s.replace(/-(p|sg|1017|solo|free)$/, '');

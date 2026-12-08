@@ -7916,3 +7916,140 @@ test("54. Check-in failure hygiene: non-fatal UMID/Loomy filter, ZCode marketing
     assert.equal(isNonFatalActivityMessage(loomyRes.message), true);
     assert.equal(loomyRes.data?.code, "FREE_REWARD_REJECTED");
 });
+
+test("55. Deep data audit of 5 new channels: model capabilities, normalizeModelKey, billing profiles, Kimi hostname fix, OfficeAce trial expiry & Doubao SSE resilience", async () => {
+    const os = await import("node:os");
+    const { normalizeModelKey } = await import("../dist/db/repos/model-repo.js");
+    const { CHANNEL_BILLING_PROFILES } = await import("../dist/db/repos/credit-token-ratios.js");
+    const { OFFICEACE_DEFAULT_MODELS, parseOfficeAceSubscription, createOfficeAceChannel } = await import("../dist/channels/officeace/index.js");
+    const { DOUBAO_DEFAULT_MODELS } = await import("../dist/channels/doubao/index.js");
+    const { DOUBAO_WORK_DEFAULT_MODELS } = await import("../dist/channels/doubao-work/index.js");
+    const { STEPCODE_DEFAULT_MODELS, initStepCodeCliLogin, createStepCodeChannel } = await import("../dist/channels/stepcode/index.js");
+    const { KIMI_WORK_DEFAULT_MODELS, buildKimiWorkGatewayHeaders, parseKimiWorkConfigModels, createKimiWorkChannel } = await import("../dist/channels/kimi-work/index.js");
+    const { parseUpstreamStreamToCanonical } = await import("../dist/core/protocol/stream-translator.js");
+
+    // 1. normalizeModelKey strips all 5 new channel prefixes
+    assert.equal(normalizeModelKey("officeace/deepseek-v4.1"), "deepseek-v4.1");
+    assert.equal(normalizeModelKey("doubao/doubao-think"), "doubao-think");
+    assert.equal(normalizeModelKey("doubao-work/doubao-work-pro"), "doubao-work-pro");
+    assert.equal(normalizeModelKey("stepcode/step-5"), "step-5");
+    assert.equal(normalizeModelKey("kimi-work/k3d1-agent"), "k3d1-agent");
+
+    // 2. All 27 default models have non-trivial capabilities & 1M models declare maxInputTokens: 1000000
+    for (const list of [OFFICEACE_DEFAULT_MODELS, DOUBAO_DEFAULT_MODELS, DOUBAO_WORK_DEFAULT_MODELS, STEPCODE_DEFAULT_MODELS, KIMI_WORK_DEFAULT_MODELS]) {
+        for (const m of list) {
+            assert.ok(m.capabilities && m.capabilities.chat === true, `${m.modelId} missing chat capability`);
+            assert.ok(Number(m.capabilities.maxInputTokens) >= 128000, `${m.modelId} missing maxInputTokens`);
+            assert.ok(Number(m.capabilities.maxOutputTokens) >= 16384, `${m.modelId} missing maxOutputTokens`);
+            assert.equal(typeof m.capabilities.tools, "boolean", `${m.modelId} missing tools flag`);
+        }
+    }
+    assert.equal(STEPCODE_DEFAULT_MODELS.find((m) => m.modelId === "step-5").capabilities.maxInputTokens, 1000000);
+    assert.equal(KIMI_WORK_DEFAULT_MODELS.find((m) => m.modelId === "k3d1-agent").capabilities.maxInputTokens, 1000000);
+    assert.equal(OFFICEACE_DEFAULT_MODELS.find((m) => m.modelId === "deepseek-v4.1").capabilities.maxInputTokens, 1000000);
+
+    // 3. Billing profiles exist for all 5 new channels
+    for (const id of ["officeace", "doubao", "doubao-work", "stepcode", "kimi-work"]) {
+        assert.ok(CHANNEL_BILLING_PROFILES[id], `CHANNEL_BILLING_PROFILES missing ${id}`);
+    }
+    assert.equal(CHANNEL_BILLING_PROFILES.doubao.billingKind, "free_quota");
+    assert.equal(CHANNEL_BILLING_PROFILES.doubao.isFree, true);
+
+    // 4. Kimi Work never leaks server os.hostname(), extracts rich DescribeKimiWorkConfig metadata, normalizes developer/max_completion_tokens
+    const kimiHdrs = buildKimiWorkGatewayHeaders("dev123", "");
+    assert.equal(kimiHdrs["X-Msh-Device-Name"], "DESKTOP-KIMI");
+    if (os.hostname() !== "DESKTOP-KIMI") {
+        assert.notEqual(kimiHdrs["X-Msh-Device-Name"], os.hostname());
+    }
+    assert.equal(buildKimiWorkGatewayHeaders("dev123", "DESKTOP-WIN11")["X-Msh-Device-Name"], "DESKTOP-WIN11");
+    const parsedKimi = parseKimiWorkConfigModels({
+        models: [{
+            requestParams: { modelId: "k3d1-agent", contextLength: 1000000, maxTokens: 32768 },
+            display: { displayName: "K3.1 Pro", description: "Flagship" },
+            daimonModelConfig: { maxContextSize: 1000000, capabilities: ["thinking", "image_in"], supportEfforts: ["low", "high", "max"], defaultEffort: "max" },
+            legacyIds: ["k3-agent"],
+            speedOptions: [{ speedValue: "fast", minMembershipLevel: "LEVEL_INTERMEDIATE" }],
+        }],
+    });
+    assert.equal(parsedKimi.length, 2);
+    assert.equal(parsedKimi[0].capabilities.maxInputTokens, 1000000);
+    assert.equal(parsedKimi[0].capabilities.vision, true);
+    assert.deepEqual(parsedKimi[0].capabilities.reasoningEfforts, ["low", "high", "max"]);
+    assert.ok(parsedKimi[0].aliases.includes("k3-agent"));
+    assert.equal(parsedKimi[1].modelId, "k3d1-agent-fast");
+    assert.equal(parsedKimi[1].capabilities.credits, "x2");
+
+    const kimiCh = createKimiWorkChannel({});
+    const kimiReq = kimiCh.prepareChatRequest(
+        { id: "km-1", credentials: { workToken: "sk-kimi-test" }, fingerprint: { deviceName: "WORKSTATION-9" } },
+        { upstreamModel: "k3d1-agent", stream: true, body: { max_completion_tokens: 4096, messages: [{ role: "developer", content: "sys" }, { role: "user", content: "hi" }] } },
+    );
+    assert.equal(kimiReq.headers["X-Msh-Device-Name"], "WORKSTATION-9");
+    assert.equal(kimiReq.body.max_tokens, 4096);
+    assert.equal(kimiReq.body.max_completion_tokens, undefined);
+    assert.equal(kimiReq.body.messages[0].role, "system");
+
+    // 5. OfficeAce expired trial is NOT counted as active remain, same-expiry buckets sum expiringRemain, and syncModels populates credits
+    const nowMs = Date.now();
+    const pastIso = new Date(nowMs - 86400_000).toISOString();
+    const futureIso = new Date(nowMs + 5 * 86400_000).toISOString();
+    const sub = parseOfficeAceSubscription({
+        skus: [
+            { sku_code: "hws.sku.agentarts.personal.trial", sku_name: "体验版", expired_time: pastIso, quotas: [{ sku_attr_code: "officeace_points", sku_value: 500, current_value: 0, expired_time: pastIso }] },
+            { sku_code: "pkg1", sku_name: "月包A", expired_time: futureIso, quotas: [{ sku_attr_code: "officeace_points", sku_value: 100, current_value: 20, expired_time: futureIso }] },
+            { sku_code: "pkg2", sku_name: "月包B", expired_time: futureIso, quotas: [{ sku_attr_code: "officeace_points", sku_value: 50, current_value: 10, expired_time: futureIso }] },
+        ],
+    }, nowMs);
+    assert.equal(sub.trialActive, false);
+    assert.equal(sub.remain, 120);
+    assert.equal(sub.expiringRemain, 120);
+
+    const oaCh = createOfficeAceChannel({
+        async requestJson(_acc, opts) {
+            if (opts.url.includes("/models")) return { status: 200, data: { data: [{ id: "deepseek-v4.1", name: "DeepSeek-V4.1" }] }, rawText: "" };
+            return { status: 200, data: { models: [{ model_name: "deepseek-v4.1", cost_coefficient: 0.5 }] }, rawText: "" };
+        },
+    });
+    const oaModels = await oaCh.syncModels({ id: "oa-1", credentials: { modelAppKey: "k", modelAppSecret: "s", accessKey: "ak", secretKey: "sk", securityToken: "st" } });
+    assert.equal(oaModels[0].capabilities.credits, "x0.5");
+    assert.equal(oaModels[0].capabilities.maxInputTokens, 1000000);
+    const oaReq = oaCh.prepareChatRequest(
+        { id: "oa-1", credentials: { modelAppKey: "k", modelAppSecret: "s" } },
+        { upstreamModel: "glm-5.3", stream: false, body: { max_completion_tokens: 2048, messages: [{ role: "developer", content: "rules" }] } },
+    );
+    assert.equal(oaReq.body.max_tokens, 2048);
+    assert.equal(oaReq.body.max_completion_tokens, undefined);
+    assert.equal(oaReq.body.messages[0].role, "system");
+
+    // 6. StepCode CLI login disguises as win32-x64 desktop (not VPS linux-x64) and normalizes request body
+    let capturedStepPlatform = "";
+    await initStepCodeCliLogin(async (opts) => {
+        capturedStepPlatform = opts.body?.client?.platform || "";
+        return { status: 200, data: { flow_id: "flow-abc-123", poll_interval_sec: 2 }, rawText: "" };
+    }, "step_plan");
+    assert.equal(capturedStepPlatform, "win32-x64");
+    const scCh = createStepCodeChannel({});
+    const scReq = scCh.prepareChatRequest(
+        { id: "sc-1", credentials: { apiKey: "sk-step-test" } },
+        { upstreamModel: "step-5", stream: false, body: { max_completion_tokens: 1024, messages: [{ role: "developer", content: "hi" }] } },
+    );
+    assert.equal(scReq.body.max_tokens, 1024);
+    assert.equal(scReq.body.messages[0].role, "system");
+
+    // 7. Doubao SSE ignores status_code:200 on valid frames & tolerates markdown-fenced tool calls
+    const marker = "cph_tool_calls_deadbeef";
+    async function* fakeDoubaoChunks() {
+        const fenced = "```json\n" + JSON.stringify({ [marker]: [{ name: "get_weather", arguments: { city: "Ningbo" } }] }) + "\n```";
+        yield "event: CHUNK_DELTA\ndata: " + JSON.stringify({ status_code: 200, text: fenced }) + "\n\n";
+        yield 'event: SSE_REPLY_END\ndata: {"status_code":200,"end_type":3}\n\n';
+    }
+    const events = [];
+    for await (const ev of parseUpstreamStreamToCanonical("doubao-native", fakeDoubaoChunks(), { toolTurn: { active: true, marker, names: ["get_weather"] } })) {
+        events.push(ev);
+    }
+    assert.ok(!events.some((e) => e.type === "error"), "status_code:200 must never trigger error event");
+    const tc = events.find((e) => e.type === "tool_call");
+    assert.ok(tc, "must parse markdown-fenced Doubao tool call JSON");
+    assert.equal(tc.name, "get_weather");
+    assert.equal(JSON.parse(tc.argumentsDelta).city, "Ningbo");
+});
