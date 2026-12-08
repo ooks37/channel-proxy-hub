@@ -44,17 +44,18 @@ export const OFFICEACE_UNAVAILABLE_MODEL_IDS = new Set([
 ]);
 
 export const OFFICEACE_DEFAULT_MODELS = [
-    { modelId: 'glm-5.3', upstreamId: 'glm-5.3', displayName: '果办 GLM-5.3', aliases: ['officeace/glm-5.3'] },
-    { modelId: 'glm-5.2', upstreamId: 'glm-5.2', displayName: '果办 GLM-5.2', aliases: ['officeace/glm-5.2'] },
-    { modelId: 'glm-5.1', upstreamId: 'glm-5.1', displayName: '果办 GLM-5.1', aliases: ['officeace/glm-5.1'] },
-    { modelId: 'deepseek-v4.1', upstreamId: 'deepseek-v4.1', displayName: '果办 DeepSeek-V4.1', aliases: ['officeace/deepseek-v4.1'] },
-    { modelId: 'deepseek-v4', upstreamId: 'deepseek-v4', displayName: '果办 DeepSeek-V4', aliases: ['officeace/deepseek-v4'] },
-    { modelId: 'kimi-k2.6', upstreamId: 'kimi-k2.6', displayName: '果办 Kimi-K2.6', aliases: ['officeace/kimi-k2.6'] },
-    { modelId: 'qwen3-32b', upstreamId: 'qwen3-32b', displayName: '果办 Qwen3-32B', aliases: ['officeace/qwen3-32b'] },
-    { modelId: 'qwen3-30b', upstreamId: 'qwen3-30b', displayName: '果办 Qwen3-30B', aliases: ['officeace/qwen3-30b'] },
-    { modelId: 'pangu-2.0-pro', upstreamId: 'pangu-2.0-pro', displayName: '果办 盘古 2.0 Pro', aliases: ['officeace/pangu-2.0-pro'] },
-    { modelId: 'pangu-2.0-flash', upstreamId: 'pangu-2.0-flash', displayName: '果办 盘古 2.0 Flash', aliases: ['officeace/pangu-2.0-flash'] },
+    { modelId: 'glm-5.3', upstreamId: 'glm-5.3', displayName: '果办 GLM-5.3', aliases: ['officeace/glm-5.3'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 200000, maxOutputTokens: 65536 } },
+    { modelId: 'glm-5.2', upstreamId: 'glm-5.2', displayName: '果办 GLM-5.2', aliases: ['officeace/glm-5.2'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 200000, maxOutputTokens: 65536 } },
+    { modelId: 'glm-5.1', upstreamId: 'glm-5.1', displayName: '果办 GLM-5.1', aliases: ['officeace/glm-5.1'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 200000, maxOutputTokens: 65536 } },
+    { modelId: 'deepseek-v4.1', upstreamId: 'deepseek-v4.1', displayName: '果办 DeepSeek-V4.1', aliases: ['officeace/deepseek-v4.1'], capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: 1000000, maxOutputTokens: 65536 } },
+    { modelId: 'deepseek-v4', upstreamId: 'deepseek-v4', displayName: '果办 DeepSeek-V4', aliases: ['officeace/deepseek-v4'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 1000000, maxOutputTokens: 65536 } },
+    { modelId: 'kimi-k2.6', upstreamId: 'kimi-k2.6', displayName: '果办 Kimi-K2.6', aliases: ['officeace/kimi-k2.6'], capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768 } },
+    { modelId: 'qwen3-32b', upstreamId: 'qwen3-32b', displayName: '果办 Qwen3-32B', aliases: ['officeace/qwen3-32b'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 131072, maxOutputTokens: 32768 } },
+    { modelId: 'qwen3-30b', upstreamId: 'qwen3-30b', displayName: '果办 Qwen3-30B', aliases: ['officeace/qwen3-30b'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 131072, maxOutputTokens: 32768 } },
+    { modelId: 'pangu-2.0-pro', upstreamId: 'pangu-2.0-pro', displayName: '果办 盘古 2.0 Pro', aliases: ['officeace/pangu-2.0-pro'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 131072, maxOutputTokens: 32768 } },
+    { modelId: 'pangu-2.0-flash', upstreamId: 'pangu-2.0-flash', displayName: '果办 盘古 2.0 Flash', aliases: ['officeace/pangu-2.0-flash'], capabilities: { chat: true, vision: false, reasoning: false, tools: true, maxInputTokens: 131072, maxOutputTokens: 32768 } },
 ];
+const OFFICEACE_MODEL_CAPS_MAP = new Map(OFFICEACE_DEFAULT_MODELS.map((m) => [m.modelId.toLowerCase(), m.capabilities]));
 
 const refreshInFlight = new Map();
 const tokenRatesCache = { at: 0, map: new Map() };
@@ -544,7 +545,7 @@ export function parseOfficeAceSubscription(raw, nowMs = Date.now()) {
             const qUsed = Number(q.current_value) || 0;
             if (!Number.isFinite(qTotal) || qTotal <= 0) continue;
             const expMs = parseOfficeAceTimestampMs(q.expired_time ?? sku.expired_time);
-            const expired = Boolean(expMs && !isTrial && expMs <= nowMs);
+            const expired = Boolean(expMs && expMs <= nowMs);
             const qRemain = expired ? 0 : Math.max(0, qTotal - qUsed);
             if (!planName && sku?.sku_name) planName = String(sku.sku_name).trim();
             packages.push({
@@ -560,9 +561,13 @@ export function parseOfficeAceSubscription(raw, nowMs = Date.now()) {
                 total += qTotal;
                 used += Math.min(qTotal, Math.max(0, qUsed));
                 remain += qRemain;
-                if (expMs && qRemain > 0 && (!nearestExpiryAt || expMs < nearestExpiryAt)) {
-                    nearestExpiryAt = expMs;
-                    expiringRemain = qRemain;
+                if (expMs && qRemain > 0) {
+                    if (!nearestExpiryAt || expMs < nearestExpiryAt) {
+                        nearestExpiryAt = expMs;
+                        expiringRemain = qRemain;
+                    } else if (expMs === nearestExpiryAt) {
+                        expiringRemain += qRemain;
+                    }
                 }
             }
         }
@@ -693,6 +698,13 @@ export function createOfficeAceChannel(transport) {
             const base = resolveOfficeAceMaasBase(creds);
             const targetModel = resolveOfficeAceModel(req.upstreamModel || req.model);
             const body = { ...(req.body || {}), model: targetModel };
+            if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
+                body.max_tokens = body.max_completion_tokens;
+            }
+            delete body.max_completion_tokens;
+            if (Array.isArray(body.messages)) {
+                body.messages = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+            }
             return {
                 url: `${base}${OFFICEACE_CHAT_PATH}`,
                 method: 'POST',
@@ -781,11 +793,24 @@ export function createOfficeAceChannel(transport) {
                 seen.add(id);
                 const rate = rates.get(id);
                 const rawName = typeof row?.name === 'string' && row.name.trim() ? row.name.trim() : id;
+                const baseCaps = OFFICEACE_MODEL_CAPS_MAP.get(id.toLowerCase()) || {
+                    chat: true,
+                    vision: /vl|vision|omni|kimi-k2\.6|deepseek-v4\.1/i.test(id),
+                    reasoning: !/flash|lite|mini/i.test(id) || /r1|think|reason|v4|glm-5|qwen3/i.test(id),
+                    tools: true,
+                    maxInputTokens: /deepseek-v4/i.test(id) ? 1000000 : (/glm-5|kimi/i.test(id) ? 200000 : 131072),
+                    maxOutputTokens: /glm-5|deepseek-v4/i.test(id) ? 65536 : 32768,
+                };
                 out.push({
                     modelId: id,
                     upstreamId: id,
                     displayName: rate !== undefined && rate !== 1 ? `果办 ${rawName} · x${rate}` : `果办 ${rawName}`,
                     aliases: [`officeace/${id}`],
+                    capabilities: {
+                        ...baseCaps,
+                        ...(rate !== undefined ? { credits: rate === 0 ? 'Free' : `x${rate}` } : {}),
+                        syncedAt: Date.now(),
+                    },
                 });
             }
             return out.length > 0 ? out : OFFICEACE_DEFAULT_MODELS;

@@ -1050,7 +1050,10 @@ async function* parseDoubaoSseStream(chunks, options = {}) {
             if (String(c) === "710022004") return 710022004;
         }
         for (const c of list) {
-            if (/^\d{1,12}$/.test(String(c ?? "")) && Number(c) !== 0) return Number(c);
+            if (/^\d{1,12}$/.test(String(c ?? ""))) {
+                const n = Number(c);
+                if (n !== 0 && n !== 200) return n;
+            }
         }
         return 0;
     };
@@ -1257,7 +1260,16 @@ async function* parseDoubaoSseStream(chunks, options = {}) {
     let sawToolCall = false;
     if (toolTurn) {
         let parsed = null;
-        try { parsed = JSON.parse(bufferedToolText.trim()); } catch {}
+        const rawToolStr = bufferedToolText.trim();
+        const unfenced = rawToolStr.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+        try { parsed = JSON.parse(unfenced); } catch {}
+        if (!parsed && unfenced.includes(toolTurn.marker)) {
+            const sIdx = unfenced.indexOf("{");
+            const eIdx = unfenced.lastIndexOf("}");
+            if (sIdx >= 0 && eIdx > sIdx) {
+                try { parsed = JSON.parse(unfenced.slice(sIdx, eIdx + 1)); } catch {}
+            }
+        }
         const calls = parsed?.[toolTurn.marker];
         if (Array.isArray(calls) && calls.length > 0) {
             const allowed = new Set(toolTurn.names || []);

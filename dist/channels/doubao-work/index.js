@@ -17,8 +17,8 @@ import {
 } from '../doubao-shared/index.js';
 
 export const DOUBAO_WORK_DEFAULT_MODELS = [
-    { modelId: 'doubao-work-pro', upstreamId: '5', displayName: '豆包工作 · 豆包 2.1 Pro', aliases: ['doubao-work/5', 'doubao-2.1-pro', '5'] },
-    { modelId: 'doubao-work-auto', upstreamId: '9', displayName: '豆包工作 · 自动模型', aliases: ['doubao-work/9', '9'] },
+    { modelId: 'doubao-work-pro', upstreamId: '5', displayName: '豆包工作 · 豆包 2.1 Pro', aliases: ['doubao-work/5', 'doubao-2.1-pro', '5'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, description: '豆包工作桌面模式旗舰 2.1 Pro（含深度思考与工具调用）' } },
+    { modelId: 'doubao-work-auto', upstreamId: '9', displayName: '豆包工作 · 自动模型', aliases: ['doubao-work/9', '9'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, description: '豆包工作桌面模式智能自动路由模型' } },
 ];
 
 const WORK_PRESETS = {
@@ -151,6 +151,7 @@ export function createDoubaoWorkChannel(transport) {
                     upstreamId: key,
                     displayName: `豆包工作 · ${item.name || key}`,
                     aliases: [`doubao-work/${key}`, key],
+                    capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, syncedAt: Date.now() },
                 });
             }
             return out.length > 0 ? out : DOUBAO_WORK_DEFAULT_MODELS;

@@ -16,10 +16,10 @@ import {
 } from '../doubao-shared/index.js';
 
 export const DOUBAO_DEFAULT_MODELS = [
-    { modelId: 'doubao-auto', upstreamId: 'doubao-auto', displayName: '豆包 · 自动模式', aliases: ['doubao/auto', 'doubao'] },
-    { modelId: 'doubao-fast', upstreamId: 'doubao-fast', displayName: '豆包 · 极速回复', aliases: ['doubao/fast'] },
-    { modelId: 'doubao-think', upstreamId: 'doubao-think', displayName: '豆包 · 深度思考', aliases: ['doubao/think', 'doubao-thinking'] },
-    { modelId: 'doubao-expert', upstreamId: 'doubao-expert', displayName: '豆包 · 专家推理', aliases: ['doubao/expert'] },
+    { modelId: 'doubao-auto', upstreamId: 'doubao-auto', displayName: '豆包 · 自动模式', aliases: ['doubao/auto', 'doubao'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 16384, credits: 'Free', description: '按问题复杂度自动切换快速/深度思考模式' } },
+    { modelId: 'doubao-fast', upstreamId: 'doubao-fast', displayName: '豆包 · 极速回复', aliases: ['doubao/fast'], capabilities: { chat: true, vision: false, reasoning: false, tools: true, maxInputTokens: 256000, maxOutputTokens: 16384, credits: 'Free', description: '关闭深度思考，低延迟极速输出' } },
+    { modelId: 'doubao-think', upstreamId: 'doubao-think', displayName: '豆包 · 深度思考', aliases: ['doubao/think', 'doubao-thinking'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, credits: 'Free', description: '开启豆包深度思考链式推理' } },
+    { modelId: 'doubao-expert', upstreamId: 'doubao-expert', displayName: '豆包 · 专家推理', aliases: ['doubao/expert'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, credits: 'Free', description: '豆包高阶专家推理模式' } },
 ];
 
 const MODE_PRESETS = {
@@ -141,6 +141,7 @@ export function createDoubaoChannel(transport) {
                     upstreamId: key,
                     displayName: `豆包 · ${item.name || key}`,
                     aliases: [`doubao/${key}`],
+                    capabilities: { chat: true, vision: false, reasoning: (item.deepThink ?? 2) > 0, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, credits: 'Free', syncedAt: Date.now() },
                 });
             }
             return out;

@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import os from 'node:os';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 
 export const KIMI_WORK_BASE = (process.env.KIMI_WORK_BASE || 'https://agent-gw.kimi.com/coding/v1').replace(/\/+$/, '');
@@ -14,10 +13,10 @@ export const KIMI_AUTH_VERSION = '3.2.17';
 export const KIMI_SPEED_HEADER = 'X-Kimi-Model-Speed';
 
 export const KIMI_WORK_DEFAULT_MODELS = [
-    { modelId: 'k3d1-agent', upstreamId: 'k3d1-agent', displayName: 'Kimi Work · K3.1 Pro', aliases: ['kimi-work/k3d1-agent', 'kimi-k3.1-pro'] },
-    { modelId: 'k3d1-agent-fast', upstreamId: 'k3d1-agent-fast', displayName: 'Kimi Work · K3.1 Pro Fast', aliases: ['kimi-work/k3d1-agent-fast'] },
-    { modelId: 'k3-agent', upstreamId: 'k3-agent', displayName: 'Kimi Work · K3 Agent', aliases: ['kimi-work/k3-agent'] },
-    { modelId: 'k2d8-preview', upstreamId: 'k2d8-preview', displayName: 'Kimi Work · K2.8 Preview', aliases: ['kimi-work/k2d8-preview'] },
+    { modelId: 'k3d1-agent', upstreamId: 'k3d1-agent', displayName: 'Kimi Work · K3.1 Pro', aliases: ['kimi-work/k3d1-agent', 'kimi-k3.1-pro'], capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: 1000000, maxOutputTokens: 32768, reasoningEfforts: ['low', 'high', 'max'], defaultEffort: 'max', description: 'Complex tasks and professional work, all-around flagship (1M)' } },
+    { modelId: 'k3d1-agent-fast', upstreamId: 'k3d1-agent-fast', displayName: 'Kimi Work · K3.1 Pro Fast', aliases: ['kimi-work/k3d1-agent-fast'], capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: 1000000, maxOutputTokens: 32768, reasoningEfforts: ['low', 'high', 'max'], defaultEffort: 'max', credits: 'x2', description: 'K3.1 Pro Fast 极速路由（消耗 2x+ 额度）' } },
+    { modelId: 'k3-agent', upstreamId: 'k3-agent', displayName: 'Kimi Work · K3 Agent', aliases: ['kimi-work/k3-agent', 'k3', 'k3-agent-ultra', 'k3-agent-swarm'], capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: 1000000, maxOutputTokens: 32768, reasoningEfforts: ['low', 'high', 'max'], defaultEffort: 'max', description: 'Chat & Agent, flagship all-rounder (1M)' } },
+    { modelId: 'k2d8-preview', upstreamId: 'k2d8-preview', displayName: 'Kimi Work · K2.8 Preview', aliases: ['kimi-work/k2d8-preview', 'k2d6-agent'], capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: 1000000, maxOutputTokens: 32768, reasoningEfforts: ['low', 'high', 'max'], defaultEffort: 'max', description: 'Well-rounded and efficient for everyday tasks (1M)' } },
 ];
 
 export function getKimiDesktopVersion() {
@@ -28,14 +27,20 @@ export function getKimiCodeCliVersion() {
     return getDynamicClientVersion('kimiCodeCli', KIMI_CODE_CLI_VERSION);
 }
 
-export function buildKimiWorkGatewayHeaders(deviceId = '') {
+export function resolveKimiWorkDeviceId(account, creds = {}) {
+    const explicit = String(creds.deviceId || account?.fingerprint?.deviceId || '').trim();
+    if (explicit) return explicit;
+    return crypto.createHash('sha256').update(`kimi-dev:${account?.id || creds.workToken || 'default'}`).digest('hex').slice(0, 32);
+}
+
+export function buildKimiWorkGatewayHeaders(deviceId = '', deviceName = '') {
     const cliVer = getKimiCodeCliVersion();
-    const cleanAscii = (v, fb = 'unknown') => String(v ?? '').replace(/[^\x20-\x7e]/g, '').trim() || fb;
+    const cleanAscii = (v, fb = 'DESKTOP-KIMI') => String(v ?? '').replace(/[^\x20-\x7e]/g, '').trim() || fb;
     return {
         'User-Agent': `kimi-code-cli/${cliVer}`,
         ...(deviceId ? { 'X-Msh-Device-Id': deviceId } : {}),
         'X-Msh-Device-Model': 'Windows 10.0.26100 x64',
-        'X-Msh-Device-Name': cleanAscii(os.hostname(), 'DESKTOP-KIMI'),
+        'X-Msh-Device-Name': cleanAscii(deviceName, 'DESKTOP-KIMI'),
         'X-Msh-Os-Version': '10.0.26100',
         'X-Msh-Platform': 'kimi-code-cli',
         'X-Msh-Version': cliVer,
@@ -237,18 +242,45 @@ export function parseKimiWorkConfigModels(payload = {}) {
     for (const m of list) {
         const rp = pick(m, 'requestParams', 'request_params');
         const display = pick(m, 'display', 'display');
+        const daimon = pick(m, 'daimonModelConfig', 'daimon_model_config');
         const id = String(pick(rp, 'modelId', 'model_id') || '').trim();
         if (!id || seen.has(id)) continue;
         seen.add(id);
         const displayName = String(pick(display, 'displayName', 'display_name') || id).trim();
+        const desc = String(pick(display, 'description', 'description') || '').trim();
+        const capList = Array.isArray(daimon?.capabilities) ? daimon.capabilities.map((x) => String(x).toLowerCase()) : [];
+        const maxIn = Number(daimon?.maxContextSize ?? rp?.contextLength ?? 1000000);
+        const maxOut = Number(rp?.maxTokens ?? 32768);
+        const efforts = Array.isArray(daimon?.supportEfforts) && daimon.supportEfforts.length > 0
+            ? daimon.supportEfforts.map((x) => String(x).toLowerCase())
+            : undefined;
+        const defaultEffort = typeof daimon?.defaultEffort === 'string' && daimon.defaultEffort.trim()
+            ? daimon.defaultEffort.trim().toLowerCase()
+            : undefined;
+        const legacyIds = Array.isArray(pick(m, 'legacyIds', 'legacy_ids'))
+            ? pick(m, 'legacyIds', 'legacy_ids').map((x) => String(x || '').trim()).filter((x) => x && x !== id)
+            : [];
+        const baseCaps = {
+            chat: true,
+            vision: capList.length ? capList.some((c) => c.includes('image') || c.includes('vision')) : true,
+            reasoning: capList.length ? capList.some((c) => c.includes('think') || c.includes('reason')) : true,
+            tools: true,
+            ...(Number.isFinite(maxIn) && maxIn > 0 ? { maxInputTokens: maxIn } : {}),
+            ...(Number.isFinite(maxOut) && maxOut > 0 ? { maxOutputTokens: maxOut } : {}),
+            ...(efforts ? { reasoningEfforts: efforts } : {}),
+            ...(defaultEffort ? { defaultEffort } : {}),
+            ...(desc ? { description: desc } : {}),
+            syncedAt: Date.now(),
+        };
         out.push({
             modelId: id,
             upstreamId: id,
             displayName: `Kimi Work · ${displayName}`,
-            aliases: [`kimi-work/${id}`],
+            aliases: Array.from(new Set([`kimi-work/${id}`, ...legacyIds])),
+            capabilities: baseCaps,
         });
         const speeds = pick(m, 'speedOptions', 'speed_options');
-        if (Array.isArray(speeds) && speeds.some((x) => pick(x, 'speedValue', 'speed_value') === 'fast' && x.available === true)) {
+        if (Array.isArray(speeds) && speeds.some((x) => pick(x, 'speedValue', 'speed_value') === 'fast' && x.available !== false)) {
             const fastId = `${id}-fast`;
             if (!seen.has(fastId)) {
                 seen.add(fastId);
@@ -257,6 +289,7 @@ export function parseKimiWorkConfigModels(payload = {}) {
                     upstreamId: fastId,
                     displayName: `Kimi Work · ${displayName} Fast`,
                     aliases: [`kimi-work/${fastId}`],
+                    capabilities: { ...baseCaps, credits: 'x2', description: `${displayName} Fast 极速路由（消耗 2x+ 额度）` },
                 });
             }
         }
@@ -309,13 +342,21 @@ export function createKimiWorkChannel(transport) {
                 useFast = true;
             }
             rawBody.model = targetModel;
+            if (rawBody.max_tokens === undefined && rawBody.max_completion_tokens !== undefined) {
+                rawBody.max_tokens = rawBody.max_completion_tokens;
+            }
+            delete rawBody.max_completion_tokens;
+            if (Array.isArray(rawBody.messages)) {
+                rawBody.messages = rawBody.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+            }
             const cleanBody = sanitizeMoonshotToolsBody(rawBody);
-            const deviceId = creds.deviceId || crypto.createHash('sha256').update(`kimi-dev:${account.id || creds.workToken}`).digest('hex').slice(0, 32);
+            const deviceId = resolveKimiWorkDeviceId(account, creds);
+            const deviceName = String(account?.fingerprint?.deviceName || '').trim();
             const headers = {
                 'Content-Type': 'application/json',
                 Accept: req.stream ? 'text/event-stream' : 'application/json',
                 Authorization: `Bearer ${creds.workToken}`,
-                ...buildKimiWorkGatewayHeaders(deviceId),
+                ...buildKimiWorkGatewayHeaders(deviceId, deviceName),
                 ...(useFast ? { [KIMI_SPEED_HEADER]: 'fast' } : {}),
             };
             return {
@@ -395,7 +436,7 @@ export function createKimiWorkChannel(transport) {
                         headers: {
                             Accept: 'application/json',
                             Authorization: `Bearer ${creds.workToken}`,
-                            ...buildKimiWorkGatewayHeaders(creds.deviceId || ''),
+                            ...buildKimiWorkGatewayHeaders(resolveKimiWorkDeviceId(account, creds), account?.fingerprint?.deviceName || ''),
                         },
                         timeoutMs: 15_000,
                     }).catch(() => null),
@@ -414,7 +455,13 @@ export function createKimiWorkChannel(transport) {
                     const id = String(m?.id || '').trim();
                     if (!id || seen.has(id)) continue;
                     seen.add(id);
-                    out.push({ modelId: id, upstreamId: id, displayName: `Kimi Work · ${m.display_name || id}`, aliases: [`kimi-work/${id}`] });
+                    out.push({
+                        modelId: id,
+                        upstreamId: id,
+                        displayName: `Kimi Work · ${m.display_name || id}`,
+                        aliases: [`kimi-work/${id}`],
+                        capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: Number(m?.context_length) || 1000000, maxOutputTokens: 32768, syncedAt: Date.now() },
+                    });
                 }
             }
             return out.length > 0 ? out : KIMI_WORK_DEFAULT_MODELS;
@@ -433,7 +480,7 @@ export function createKimiWorkChannel(transport) {
                         headers: {
                             Accept: 'application/json',
                             Authorization: `Bearer ${creds.workToken}`,
-                            ...buildKimiWorkGatewayHeaders(creds.deviceId || ''),
+                            ...buildKimiWorkGatewayHeaders(resolveKimiWorkDeviceId(account, creds), account?.fingerprint?.deviceName || ''),
                         },
                         timeoutMs: 15_000,
                     }).catch((err) => ({ status: 0, error: err?.message }))

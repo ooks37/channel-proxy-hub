@@ -32,14 +32,15 @@ export const STEPCODE_PROFILES = Object.freeze({
 const USABLE_MODEL_TYPES = new Set(['大语言模型', '路由模型']);
 
 export const STEPCODE_DEFAULT_MODELS = [
-    { modelId: 'step-5', upstreamId: 'step-5', displayName: 'StepCode Step-5 (1M)', aliases: ['stepcode/step-5'] },
-    { modelId: 'step-5-preview', upstreamId: 'step-5-preview', displayName: 'StepCode Step-5 Preview', aliases: ['stepcode/step-5-preview'] },
-    { modelId: 'step-3.7-flash', upstreamId: 'step-3.7-flash', displayName: 'StepCode Step-3.7 Flash', aliases: ['stepcode/step-3.7-flash'] },
-    { modelId: 'step-router-v1', upstreamId: 'step-router-v1', displayName: 'StepCode Step-Router v1', aliases: ['stepcode/step-router-v1'] },
-    { modelId: 'step-gui', upstreamId: 'step-gui', displayName: 'StepCode Step-GUI', aliases: ['stepcode/step-gui'] },
-    { modelId: 'step-3.5-flash-2603', upstreamId: 'step-3.5-flash-2603', displayName: 'StepCode Step-3.5 Flash 2603', aliases: ['stepcode/step-3.5-flash-2603'] },
-    { modelId: 'step-3.5-flash', upstreamId: 'step-3.5-flash', displayName: 'StepCode Step-3.5 Flash', aliases: ['stepcode/step-3.5-flash'] },
+    { modelId: 'step-5', upstreamId: 'step-5', displayName: 'StepCode Step-5 (1M)', aliases: ['stepcode/step-5'], capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: 1000000, maxOutputTokens: 65536, description: '阶跃星辰 Step-5 旗舰模型（支持 1M 超长上下文）' } },
+    { modelId: 'step-5-preview', upstreamId: 'step-5-preview', displayName: 'StepCode Step-5 Preview', aliases: ['stepcode/step-5-preview'], capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: 1000000, maxOutputTokens: 65536, description: 'Step-5 预览版（支持 1M 上下文）' } },
+    { modelId: 'step-3.7-flash', upstreamId: 'step-3.7-flash', displayName: 'StepCode Step-3.7 Flash', aliases: ['stepcode/step-3.7-flash'], capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, description: '高性价比快速推理模型' } },
+    { modelId: 'step-router-v1', upstreamId: 'step-router-v1', displayName: 'StepCode Step-Router v1', aliases: ['stepcode/step-router-v1'], capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, description: '智能多模型自动路由' } },
+    { modelId: 'step-gui', upstreamId: 'step-gui', displayName: 'StepCode Step-GUI', aliases: ['stepcode/step-gui'], capabilities: { chat: true, vision: true, reasoning: true, tools: true, maxInputTokens: 128000, maxOutputTokens: 16384, description: 'GUI 视觉操作专用模型' } },
+    { modelId: 'step-3.5-flash-2603', upstreamId: 'step-3.5-flash-2603', displayName: 'StepCode Step-3.5 Flash 2603', aliases: ['stepcode/step-3.5-flash-2603'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768 } },
+    { modelId: 'step-3.5-flash', upstreamId: 'step-3.5-flash', displayName: 'StepCode Step-3.5 Flash', aliases: ['stepcode/step-3.5-flash'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768 } },
 ];
+const STEPCODE_MODEL_CAPS_MAP = new Map(STEPCODE_DEFAULT_MODELS.map((m) => [m.modelId.toLowerCase(), m.capabilities]));
 
 export function getStepCodeClientVersion() {
     return getDynamicClientVersion('stepcode', STEPCODE_DEFAULT_VERSION);
@@ -221,7 +222,7 @@ export async function initStepCodeCliLogin(doRequest, profileId = 'step_plan') {
         body: {
             profile: profileKey,
             origin: site.authBase,
-            client: { name: 'stepcode', version: ver, platform: `${process.platform}-${process.arch}` },
+            client: { name: 'stepcode', version: ver, platform: 'win32-x64' },
         },
         timeoutMs: 20_000,
     });
@@ -343,6 +344,14 @@ export function createStepCodeChannel(transport) {
             const base = resolveStepCodeBaseUrl(creds);
             let targetModel = String(req.upstreamModel || req.model || 'step-5').trim();
             if (targetModel.toLowerCase().startsWith('stepcode/')) targetModel = targetModel.slice('stepcode/'.length);
+            const body = { ...(req.body || {}), model: targetModel };
+            if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
+                body.max_tokens = body.max_completion_tokens;
+            }
+            delete body.max_completion_tokens;
+            if (Array.isArray(body.messages)) {
+                body.messages = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+            }
             return {
                 url: `${base}/chat/completions`,
                 method: 'POST',
@@ -352,7 +361,7 @@ export function createStepCodeChannel(transport) {
                     Authorization: `Bearer ${creds.apiKey}`,
                     ...buildStepCodeClientHeaders(),
                 },
-                body: { ...(req.body || {}), model: targetModel },
+                body,
                 upstreamProtocol: 'openai-chat',
                 disguiseReport: `StepCode/${getStepCodeClientVersion()} (x-step-client=stepcode-desktop, profile=${resolveStepCodeProfile(creds)}, model=${targetModel})`,
             };
@@ -392,7 +401,23 @@ export function createStepCodeChannel(transport) {
                 const id = String(entry?.id || '').trim();
                 if (!id || seen.has(id)) continue;
                 seen.add(id);
-                out.push({ modelId: id, upstreamId: id, displayName: `StepCode ${id}`, aliases: [`stepcode/${id}`] });
+                const knownCaps = STEPCODE_MODEL_CAPS_MAP.get(id.toLowerCase());
+                const maxIn = Number(entry?.context_length ?? entry?.max_context_length ?? knownCaps?.maxInputTokens ?? (/^step-5/i.test(id) ? 1000000 : 256000));
+                out.push({
+                    modelId: id,
+                    upstreamId: id,
+                    displayName: `StepCode ${id}`,
+                    aliases: [`stepcode/${id}`],
+                    capabilities: {
+                        chat: true,
+                        vision: knownCaps?.vision ?? /gui|vision|vl|step-5|3\.7/i.test(id),
+                        reasoning: knownCaps?.reasoning ?? true,
+                        tools: knownCaps?.tools ?? true,
+                        maxInputTokens: Number.isFinite(maxIn) && maxIn > 0 ? maxIn : 256000,
+                        maxOutputTokens: knownCaps?.maxOutputTokens ?? (/^step-5/i.test(id) ? 65536 : 32768),
+                        syncedAt: Date.now(),
+                    },
+                });
             }
             for (const known of STEPCODE_DEFAULT_MODELS) {
                 if (!seen.has(known.modelId)) {
