@@ -263,9 +263,18 @@ export function buildZCodeCodingHeaders(account) {
     return headers;
 }
 /** Billing/claim/preview/balance headers on https://zcode.z.ai (requires X-Device-Mid UUID v4) */
+export function resolveZCodeJwtToken(account) {
+    const direct = String(account?.credentials?.jwt || '').trim();
+    if (direct)
+        return direct;
+    const rawAccess = String(account?.credentials?.accessToken || '').trim();
+    if (/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(rawAccess))
+        return rawAccess;
+    return '';
+}
 export function buildZCodeBillingHeaders(account, extra, appVersionOverride) {
     const fp = ensureAccountFingerprint(account);
-    const jwt = String(account.credentials.jwt || '').trim();
+    const jwt = resolveZCodeJwtToken(account);
     const isIntl = account.channelId === 'zcode-intl';
     const ver = getEffectiveZCodeAppVersion(appVersionOverride);
     const headers = {

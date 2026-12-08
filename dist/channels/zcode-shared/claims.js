@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { ensureAccountFingerprint } from '../../core/disguise/fingerprint-store.js';
-import { buildZCodeBillingHeaders, buildZCodeIdentityHeaders, decodeJwtUserId, getEffectiveZCodeAppVersion, setResolvedZCodeAppVersion, updateZCodeEndpointMapping, ZCODE_CLIENT_PLATFORM, ZCODE_LANGUAGE, ZCODE_OS_CATEGORY, ZCODE_OS_VERSION, ZCODE_REGIONS, ZCODE_TIMEZONE, } from './disguise.js';
+import { buildZCodeBillingHeaders, buildZCodeIdentityHeaders, decodeJwtUserId, getEffectiveZCodeAppVersion, resolveZCodeJwtToken, setResolvedZCodeAppVersion, updateZCodeEndpointMapping, ZCODE_CLIENT_PLATFORM, ZCODE_LANGUAGE, ZCODE_OS_CATEGORY, ZCODE_OS_VERSION, ZCODE_REGIONS, ZCODE_TIMEZONE, } from './disguise.js';
 import { zcodeCaptchaPool } from './captcha-pool.js';
 const PLAN_FAIL_LABEL = {
     1001: '套餐不存在',
@@ -123,8 +123,9 @@ function extractMarketingClaimPlans(root) {
             return;
         }
         const obj = node;
-        const nextTitle = String(obj.title || obj.headline || obj.name || titleHint || '').trim();
-        const desc = String(obj.subtitle || obj.description || obj.desc || '').trim();
+        const zcodePlanObj = obj.zcode_plan && typeof obj.zcode_plan === 'object' ? obj.zcode_plan : null;
+        const nextTitle = String(obj.title || obj.headline || obj.name || zcodePlanObj?.name || titleHint || '').trim();
+        const desc = String(obj.subtitle || obj.description || obj.desc || zcodePlanObj?.description || '').trim();
         const actionType = String(obj.type || obj.action_type || obj.actionType || obj.action || '').trim().toLowerCase();
         const isClaimAction = actionType === 'claim_plan' ||
             actionType === 'claim_zcode_plan' ||
@@ -135,6 +136,8 @@ function extractMarketingClaimPlans(root) {
                 obj.plan_id ??
                 obj.args?.plan_id ??
                 obj.args?.planId ??
+                zcodePlanObj?.plan_id ??
+                zcodePlanObj?.planId ??
                 obj.params?.plan_id ??
                 obj.params?.planId ??
                 obj.payload?.plan_id ??
@@ -142,8 +145,10 @@ function extractMarketingClaimPlans(root) {
                 obj.data?.plan_id ??
                 obj.data?.planId ??
                 '').trim();
-            if (pid)
-                addFound(pid, nextTitle, desc, obj);
+            if (pid) {
+                const planMeta = zcodePlanObj || obj;
+                addFound(pid, String(zcodePlanObj?.name || nextTitle || '').trim(), String(zcodePlanObj?.description || desc || '').trim(), planMeta);
+            }
         }
         for (const linkField of ['url', 'link', 'deep_link', 'deepLink', 'href']) {
             const linkPid = extractPlanIdFromDeepLink(obj[linkField]);
@@ -244,7 +249,7 @@ export class ZCodeActivityRunner {
      * NO auth headers, NO X-Device-Mid header; fires app_launch then app_daily_active.
      */
     async reportActivation(account, appVersionOverride) {
-        const jwt = String(account.credentials.jwt || '').trim();
+        const jwt = resolveZCodeJwtToken(account);
         const userId = String(account.credentials.userId || decodeJwtUserId(jwt) || '').trim();
         if (!userId)
             return { ok: false, error: '账号缺少 userId（无法从 JWT 解出），无法上报设备日活' };
@@ -413,12 +418,12 @@ export class ZCodeActivityRunner {
             data: d,
         };
     }
-    /** Best-effort probe of GET https://zcode.z.ai/api/v1/marketing/touch for active campaign plan claims */
-    async fetchMarketingClaimPlans(account, appVersionOverride) {
+    /** Detailed probe of GET https://zcode.z.ai/api/v1/marketing/touch?seq=1 (official ZCode v4.1.2 format with 429 retry) */
+    async fetchMarketingClaimPlansDetailed(account, appVersionOverride) {
         try {
             const appVer = await this.resolveAppVersion(account, appVersionOverride);
-            const url = `${this.bases.oauthBase}/marketing/touch?seq=1&app_version=${encodeURIComponent(appVer)}&platform=${encodeURIComponent(ZCODE_CLIENT_PLATFORM)}`;
-            const res = await this.transport.requestJson(account, {
+            const url = `${this.bases.oauthBase}/marketing/touch?seq=1`;
+            const res = await this.requestJsonWith429Retry(account, {
                 method: 'GET',
                 url,
                 headers: buildZCodeBillingHeaders(account, undefined, appVer),
@@ -428,17 +433,26 @@ export class ZCodeActivityRunner {
                 const root = res.data?.data;
                 if (root && typeof root === 'object') {
                     const roots = [root.deliveries, root.campaigns, root.items, root.popups, root.cards].filter((x) => Array.isArray(x) && x.length > 0);
-                    return extractMarketingClaimPlans(roots.length > 0 ? roots : root);
+                    return { ok: true, status: res.status, rateLimited: false, error: null, plans: extractMarketingClaimPlans(roots.length > 0 ? roots : root) };
                 }
+                return { ok: true, status: res.status, rateLimited: false, error: null, plans: [] };
             }
+            const errMsg = res.status === 429
+                ? 'HTTP 429 (限流)'
+                : `HTTP ${res.status}${res.data?.code !== undefined ? ` code=${res.data.code}` : ''}${res.data?.msg ? ` ${res.data.msg}` : ''}`;
+            return { ok: false, status: res.status, rateLimited: res.status === 429, error: errMsg, plans: [] };
         }
-        catch {
-            // Best-effort only
+        catch (err) {
+            return { ok: false, status: 0, rateLimited: false, error: err?.message || String(err), plans: [] };
         }
-        return [];
+    }
+    /** Best-effort probe of GET https://zcode.z.ai/api/v1/marketing/touch for active campaign plan claims */
+    async fetchMarketingClaimPlans(account, appVersionOverride) {
+        const res = await this.fetchMarketingClaimPlansDetailed(account, appVersionOverride);
+        return res.plans;
     }
     async previewPlans(account, opts) {
-        const jwt = String(account.credentials.jwt || '').trim();
+        const jwt = resolveZCodeJwtToken(account);
         if (!jwt)
             return { plans: [], ownedPlans: [], error: '缺少 JWT 凭证，无法探测套餐' };
         const appVer = await this.resolveAppVersion(account, opts?.appVersion);
@@ -511,7 +525,8 @@ export class ZCodeActivityRunner {
         // 2. Also inspect ZCode 3.18+/4.0+ marketing/touch deliveries for real claim_plan campaigns
         // NOTE: Do NOT inject client/configs.startPlanPreview ("zcode-v3-start-plan") as a claimable plan:
         // upstream /billing/claim returns code=1001 ("套餐不存在或已下架") for zcode-v3-start-plan.
-        const marketingPlans = await this.fetchMarketingClaimPlans(account, appVer);
+        const marketingRes = await this.fetchMarketingClaimPlansDetailed(account, appVer);
+        const marketingPlans = marketingRes.plans;
         const activeOwnedIds = new Set(ownedPlans
             .filter((p) => isOwnedPlanActiveOrPending(p, nowMs))
             .map((p) => String(p.plan_id ?? p.planId ?? '').trim())
@@ -547,12 +562,17 @@ export class ZCodeActivityRunner {
             }
         }
         if (previewNotDeployed && merged.length === 0) {
-            return { plans: [], ownedPlans, appVersion: appVer, notDeployed: true };
+            return { plans: [], ownedPlans, appVersion: appVer, notDeployed: true, ...(marketingRes.ok ? {} : { marketingError: marketingRes.error }) };
         }
-        return { plans: merged, ownedPlans, appVersion: appVer };
+        return {
+            plans: merged,
+            ownedPlans,
+            appVersion: appVer,
+            ...(marketingRes.ok ? {} : { marketingError: marketingRes.error, marketingRateLimited: marketingRes.rateLimited }),
+        };
     }
     async claimPlan(account, params) {
-        const jwt = String(account.credentials.jwt || '').trim();
+        const jwt = resolveZCodeJwtToken(account);
         if (!jwt)
             return { success: false, message: '领取套餐需要 JWT 凭证' };
         const appVer = await this.resolveAppVersion(account, params?.appVersion);
@@ -604,12 +624,15 @@ export class ZCodeActivityRunner {
                         message: `当前暂无新的可领活动套餐（已拥有 ${activeOwned.length} 个生效中套餐：${names}）`,
                     };
                 }
+                const touchNote = preview.marketingError
+                    ? `billing/preview 为空，marketing/touch 返回 ${preview.marketingError}`
+                    : 'billing/preview 与 marketing/touch 均为空';
                 return {
                     success: false,
                     message: params?.periodFilter === 'weekly'
-                        ? `智谱上游当前未开放新的每周活动套餐（已按 ZCode/${appVer} 实测探测无投放；如有活动 planId 可手动填写）`
-                        : `智谱上游当前未开放新的免费/活动领取套餐（已按 ZCode/${appVer} 探测 billing/preview 与 marketing/touch 均为空，账号生效套餐 0 个；待官方开启新活动后即可一键领取）`,
-                    data: { plans: preview.plans, ownedPlans: preview.ownedPlans, appVersion: appVer },
+                        ? `智谱上游当前未开放新的每周活动套餐（已按 ZCode/${appVer} 探测：${touchNote}；如有活动 planId 可手动填写）`
+                        : `智谱上游当前未开放新的免费/活动领取套餐（已按 ZCode/${appVer} 探测：${touchNote}，账号生效套餐 0 个；待官方 19:00/19:30 等活动开窗后自动探测领取）`,
+                    data: { plans: preview.plans, ownedPlans: preview.ownedPlans, appVersion: appVer, ...(preview.marketingError ? { marketingError: preview.marketingError } : {}) },
                 };
             }
         }

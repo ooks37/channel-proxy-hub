@@ -35,13 +35,13 @@ function getAccountTokenFingerprint(acc) {
 function isActivityAuthFailure(msg) {
     return /\b401\b|\b403\b|APIG\.030[13]|APIG\.0602|STS5\.180[46]|invalid_grant|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|凭据.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
 }
-const NON_FATAL_ACTIVITY_RE = /暂无可领取|未开放新的|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|\b9074\b|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|未开启签到|ineligible/i;
+const NON_FATAL_ACTIVITY_RE = /暂无可领取|未检测到可领取|暂无新的可领|未开放新的|暂未开放|无投放|UMID|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|\b9074\b|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|未开启签到|ineligible/i;
 export function isNonFatalActivityMessage(msg) {
     return NON_FATAL_ACTIVITY_RE.test(String(msg || ''));
 }
 export function isTransientCheckinFailure(msg) {
     const s = String(msg || '');
-    if (!s || /\b9074\b|\b3007\b|验证码|captcha|FREE_REWARD_REJECTED|暂无可领取|未开放新的|暂不支持|暂不满足|已达上限|未在开放期|活动已结束|Free 套餐|今日已签|已签过|已全部领取|无可领|防封/i.test(s))
+    if (!s || isNonFatalActivityMessage(s) || /\b3007\b|验证码|captcha|已达上限|未在开放期|防封/i.test(s))
         return false;
     if (isActivityAuthFailure(s))
         return false;
@@ -51,7 +51,7 @@ export function isRetryableScheduledFailure(msg) {
     const s = String(msg || '');
     if (!s)
         return false;
-    if (/\b9074\b|\b3007\b|验证码|captcha|每人限领|已领取|已达上限|未在开放期|活动已结束|企业账号不支持|缺少.*token|缺少.*jwt|缺少.*uid|不支持动作|防封|FREE_REWARD_REJECTED|暂无可领取|未开放新的|暂不支持|暂不满足|Free 套餐|今日已签|已签过|已全部领取|无可领/i.test(s)) {
+    if (isNonFatalActivityMessage(s) || /\b3007\b|验证码|captcha|每人限领|已领取|已达上限|未在开放期|企业账号不支持|缺少.*token|缺少.*jwt|缺少.*uid|不支持动作|防封/i.test(s)) {
         return false;
     }
     return /\b5\d\d\b|\b429\b|HTTP 5\d\d|请稍后重试|timeout|timed\s*out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|fetch failed|出站失败|network|aborted|繁忙|稍后/i.test(s);
@@ -866,7 +866,7 @@ export class ChannelScheduler {
                             remainCredits: nextRemain,
                             nearestExpiryAt: nextExpiry,
                             quotaDetail: nextDetail,
-                            lastError: res.success ? null : (/暂无可领取|未开放新的|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|9074|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|ineligible/i.test(String(res.message || '')) ? acc.lastError : res.message),
+                            lastError: res.success ? null : (isNonFatalActivityMessage(res.message) ? acc.lastError : res.message),
                         });
                         this.statsRepo?.recordCreditSnapshot?.({
                             channelId,
@@ -878,7 +878,7 @@ export class ChannelScheduler {
                     else if (res.success && acc.lastError) {
                         this.accountRepo.update(channelId, acc.id, { lastError: null });
                     }
-                    else if (!res.success && res.message && !/暂无可领取|未开放新的|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|9074|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|ineligible/i.test(String(res.message))) {
+                    else if (!res.success && res.message && !isNonFatalActivityMessage(res.message)) {
                         this.accountRepo.update(channelId, acc.id, { lastError: res.message });
                     }
                     const isCheckinAct = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin');

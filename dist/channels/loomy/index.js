@@ -1175,8 +1175,9 @@ export function createLoomyChannel(transport) {
                         message: '每日签到需要 Loomy 2.0 Website Cookie，请通过手机号短信验证码重新登录该账号',
                     };
                 }
+                let beforeSummary = null;
                 try {
-                    const beforeSummary = await requestWorkspaceJson(account, 'auth/points-summary', { method: 'GET' });
+                    beforeSummary = await requestWorkspaceJson(account, 'auth/points-summary', { method: 'GET' });
                     const checkInInfo = beforeSummary?.dailyCheckIn && typeof beforeSummary.dailyCheckIn === 'object' ? beforeSummary.dailyCheckIn : null;
                     const businessDate = (typeof checkInInfo?.businessDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(checkInInfo.businessDate))
                         ? checkInInfo.businessDate
@@ -1227,9 +1228,16 @@ export function createLoomyChannel(transport) {
                         };
                     }
                     if (err?.code === 'FREE_REWARD_REJECTED') {
+                        const q = beforeSummary ? buildWorkspaceQuota(beforeSummary) : null;
+                        const permHint = q?.permanent !== null && q?.permanent !== undefined ? `；当前永久积分 ${q.permanent}` : '';
+                        const proxyHint = account.proxyMode !== 'bound'
+                            ? '（当前为直连出口，建议绑定独立国内代理并在官方客户端正常对话后再观察）'
+                            : '（建议在官方客户端正常对话消耗少量积分后再观察）';
                         return {
                             success: false,
-                            message: '当前账号暂不满足每日签到领取条件 (FREE_REWARD_REJECTED)',
+                            message: `当前账号暂不满足每日签到领取条件 (FREE_REWARD_REJECTED：上游账号风控/资格拒发免费奖励，非代理或代码故障${permHint})${proxyHint}`,
+                            ...(q?.quotaUpdate ? { quotaUpdate: q.quotaUpdate } : {}),
+                            data: { code: err.code, status: err.status ?? 403, payload: err.payload ?? null, beforeSummary },
                         };
                     }
                     if (err?.status === 401 || err?.code === 'UNAUTHENTICATED') {
