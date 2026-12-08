@@ -3,6 +3,7 @@ import path from 'node:path';
 import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, isOpenCodeEngineAccount, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../channels/opencode/index.js';
 import { readOpenCodeProxyPoolState, mutateOpenCodeProxyPool, probeOpenCodeProxyExits } from '../channels/opencode/proxy-pool.js';
 import { classifyActivity, isValidWindowBoundaryInput } from '../core/scheduler/activity-catalog.js';
+import { isNonFatalActivityMessage } from '../core/scheduler/channel-scheduler.js';
 import crypto from 'node:crypto';
 import cron from 'node-cron';
 import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
@@ -3631,7 +3632,7 @@ export function registerAdminChannelRoutes(app, deps) {
         const isAuthFailure = (msg) => /\b401\b|\b403\b|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
         const isTransientCheckin = (msg) => {
             const s = String(msg || '');
-            if (!s || /\b9074\b|\b3007\b|验证码|captcha|FREE_REWARD_REJECTED|暂无可领取|未开放新的|暂不支持|暂不满足|已达上限|未在开放期|活动已结束|Free 套餐|今日已签|已签过|已全部领取|无可领|防封/i.test(s))
+            if (!s || isNonFatalActivityMessage(s) || /\b3007\b|验证码|captcha|已达上限|未在开放期|防封/i.test(s))
                 return false;
             if (isAuthFailure(s))
                 return false;
@@ -3689,7 +3690,7 @@ export function registerAdminChannelRoutes(app, deps) {
                     remainCredits: nextRemain,
                     nearestExpiryAt: nextExpiry,
                     quotaDetail: nextDetail,
-                    lastError: res.success ? null : (/暂无可领取|未开放新的|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|9074|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|ineligible/i.test(String(res.message || '')) ? account.lastError : res.message),
+                    lastError: res.success ? null : (isNonFatalActivityMessage(res.message) ? account.lastError : res.message),
                 });
                 deps.statsRepo?.recordCreditSnapshot?.({
                     channelId,
@@ -3773,7 +3774,7 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         catch (err) {
             const message = err?.message || String(err);
-            if (!/暂无可领取|未开放新的|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|9074|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|ineligible/i.test(message)) {
+            if (!isNonFatalActivityMessage(message)) {
                 deps.accountRepo.update(channelId, account.id, { lastError: message });
             }
             if (actSpec?.category === 'checkin' || activityId.includes('checkin')) {

@@ -26,8 +26,8 @@ export function createZCodeCnChannel(transport) {
             description: 'ZCode / 智谱国内版独立专区：zcode.z.ai 统一控制面、coding-plan / start-plan 双通道 1:1 伪装、阿里云滑块验证码池、动态端点映射与 Start Plan / 活动套餐领取',
             defaultEndpoint: ZCODE_REGIONS.cn.openaiBase,
             defaultMaxConcurrency: 1,
-            defaultCheckinCron: '1 19 * * *',
-            defaultClaimCron: '5 10,19 * * *',
+            defaultCheckinCron: '58 18 * * *',
+            defaultClaimCron: '1,31 10,19 * * *',
             loginModes: [
                 { id: 'poll', label: '国内版网页 CLI 轮询登录（走代理）', description: 'Linux 后端走所选代理调 zcode.z.ai/oauth/cli/init（自动补 redirect 中转页），并自动换取 bigmodel coding_key + JWT' },
                 { id: 'token', label: '手动填写 API Key / JWT', description: '同时支持 coding-plan API Key 与 start-plan/领套餐 JWT' },

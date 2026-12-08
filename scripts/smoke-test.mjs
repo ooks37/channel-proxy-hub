@@ -6909,7 +6909,8 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
                 };
             }
             if (req.url.includes('/marketing/touch')) {
-                assert.match(req.url, /app_version=/, 'marketing/touch must pass app_version query');
+                assert.match(req.url, /\/marketing\/touch\?seq=1$/, 'marketing/touch must match official ?seq=1 query');
+                assert.ok(req.headers['X-ZCode-App-Version'], 'marketing/touch must pass X-ZCode-App-Version header');
                 return {
                     status: 200,
                     data: {
@@ -7783,4 +7784,135 @@ test("2026-12-08b: Deep Audit Fixes — requestJson/body contract, executeActivi
     assert.ok(iO6 > 0 && iQr > iO6 && iQr - iO6 < 1200, "QR code card must be inside non-cloud-browser O6 branch");
     assert.ok(mainJs.includes("securityToken:\"\",cookieHeader:\"\",modelAppKey:\"\",modelAppSecret:\"\",maasBaseUrl:\"\",profile:\"step_plan\",webRefreshToken:\"\"},o.value=!0"));
     assert.ok(mainJs.includes("X.type===\"textarea\"?gt((E(),R(\"textarea\""));
+});
+
+test("54. Check-in failure hygiene: non-fatal UMID/Loomy filter, ZCode marketing/touch clean URL + 429 retry, and Loomy FREE_REWARD_REJECTED quota preservation", async () => {
+    const { isNonFatalActivityMessage, isTransientCheckinFailure, isRetryableScheduledFailure } = await import("../dist/core/scheduler/channel-scheduler.js");
+    const { ZCodeActivityRunner } = await import("../dist/channels/zcode-shared/claims.js");
+    const { resolveZCodeJwtToken } = await import("../dist/channels/zcode-shared/disguise.js");
+    const { createLoomyChannel } = await import("../dist/channels/loomy/index.js");
+
+    // 1. Non-fatal filter covers Qoder Intl UMID, Loomy FREE_REWARD_REJECTED, ZCode empty window, never hides real auth/5xx failures
+    const qoderIntlMsg = "国际版未检测到可领取的签到活动（国际版活动下发依赖 UMID 设备风控组件，网关侧未部署该组件时上游不下发可领活动）";
+    assert.equal(isNonFatalActivityMessage(qoderIntlMsg), true);
+    assert.equal(isTransientCheckinFailure(qoderIntlMsg), false);
+    assert.equal(isRetryableScheduledFailure(qoderIntlMsg), false);
+    assert.equal(isNonFatalActivityMessage("当前账号暂不满足每日签到领取条件 (FREE_REWARD_REJECTED：上游账号风控/资格拒发免费奖励，非代理或代码故障；当前永久积分 15000)"), true);
+    assert.equal(isNonFatalActivityMessage("JWT 登录态已失效 (HTTP 401)，请重新登录"), false);
+    assert.equal(isTransientCheckinFailure("绑定代理 [阿里云] 出站失败: read ECONNRESET"), true);
+    assert.equal(isRetryableScheduledFailure("绑定代理 [阿里云] 出站失败: read ECONNRESET"), true);
+
+    // 2. ZCode safe JWT fallback (accepts 3-segment JWT, never treats coding-plan apiKey as JWT)
+    const fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoiMTIzNDUifQ.sig123";
+    assert.equal(resolveZCodeJwtToken({ credentials: { jwt: fakeJwt } }), fakeJwt);
+    assert.equal(resolveZCodeJwtToken({ credentials: { accessToken: fakeJwt } }), fakeJwt);
+    assert.equal(resolveZCodeJwtToken({ credentials: { accessToken: "plainKey.secret" } }), "");
+
+    // 3. ZCode marketing/touch uses clean ?seq=1 URL, retries once on HTTP 429, and extracts zcode_plan metadata
+    const seenTouchCalls = [];
+    let touchAttempt = 0;
+    const mockZCodeTransport = {
+        async requestJson(_account, opts) {
+            if (opts.url.includes("/marketing/touch")) {
+                seenTouchCalls.push({ url: opts.url, headers: opts.headers });
+                touchAttempt++;
+                if (touchAttempt === 1) {
+                    return { status: 429, headers: {}, data: null, rawText: "" };
+                }
+                return {
+                    status: 200,
+                    headers: {},
+                    rawText: "",
+                    data: {
+                        code: 0,
+                        data: {
+                            deliveries: [
+                                {
+                                    type: "claim_zcode_plan",
+                                    args: { plan_id: "zcode-weekend-drop-1208" },
+                                    zcode_plan: { name: "周末构建体验包", description: "限时免费 1 亿 tokens", priority: 200 },
+                                },
+                            ],
+                        },
+                    },
+                };
+            }
+            return { status: 200, headers: {}, data: { code: 0, data: {} }, rawText: "" };
+        },
+    };
+    const runner = new ZCodeActivityRunner(mockZCodeTransport, "cn");
+    const fakeAcc = { id: "zc-test-1", channelId: "zcode-cn", credentials: { jwt: fakeJwt }, fingerprint: { deviceMid: "11111111-2222-4333-8444-555555555555" } };
+    const detailed = await runner.fetchMarketingClaimPlansDetailed(fakeAcc, "4.1.2");
+    assert.equal(detailed.ok, true);
+    assert.equal(seenTouchCalls.length, 2, "must retry once on HTTP 429");
+    assert.equal(seenTouchCalls[0].url, "https://zcode.z.ai/api/v1/marketing/touch?seq=1");
+    assert.equal(seenTouchCalls[0].headers["X-ZCode-App-Version"], "4.1.2");
+    assert.equal(seenTouchCalls[0].headers["X-Platform"], "win32-x64");
+    assert.equal(detailed.plans.length, 1);
+    assert.equal(detailed.plans[0].planId, "zcode-weekend-drop-1208");
+    assert.equal(detailed.plans[0].name, "周末构建体验包");
+
+    // 4. ZCode claimPlan truthfully surfaces marketing/touch errors instead of falsely claiming empty
+    const errZCodeTransport = {
+        async requestJson(_account, opts) {
+            if (opts.url.includes("/marketing/touch")) {
+                return { status: 429, headers: {}, data: null, rawText: "" };
+            }
+            if (opts.url.includes("/billing/balance")) {
+                return { status: 200, headers: {}, data: { code: 0, data: { plans: [], balances: [] } }, rawText: "" };
+            }
+            return { status: 200, headers: {}, data: { code: 0, data: {} }, rawText: "" };
+        },
+    };
+    const errRunner = new ZCodeActivityRunner(errZCodeTransport, "cn");
+    const errClaim = await errRunner.claimPlan(fakeAcc, { periodFilter: "daily", appVersion: "4.1.2" });
+    assert.equal(errClaim.success, false);
+    assert.ok(errClaim.message.includes("HTTP 429"), "must surface marketing/touch 429 instead of falsely saying empty");
+    assert.equal(isNonFatalActivityMessage(errClaim.message), true);
+
+    // 5. Loomy daily_checkin on FREE_REWARD_REJECTED preserves beforeSummary quotaUpdate and actionable non-fatal message
+    const mockLoomyTransport = {
+        async requestJson(_account, opts) {
+            if (opts.url.includes("auth/points-summary")) {
+                return {
+                    status: 200,
+                    headers: {},
+                    rawText: "",
+                    data: {
+                        success: true,
+                        data: {
+                            permanent: 15000,
+                            daily: 0,
+                            dailyCheckIn: { status: "available", amount: 5000, businessDate: "2026-12-08" },
+                        },
+                    },
+                };
+            }
+            if (opts.url.includes("points/daily-check-in")) {
+                return {
+                    status: 403,
+                    headers: {},
+                    rawText: "",
+                    data: { success: false, code: "FREE_REWARD_REJECTED", error: "当前账号暂不满足领取条件" },
+                };
+            }
+            return { status: 200, headers: {}, data: { success: true, data: {} }, rawText: "" };
+        },
+    };
+    const loomyChannel = createLoomyChannel(mockLoomyTransport);
+    const loomyAcc = {
+        id: "loomy-test-b7",
+        channelId: "loomy",
+        proxyMode: "direct",
+        credentials: { webSessionCookie: "loomy_web_session=test_cookie_val", appVersion: "2.0.0" },
+        fingerprint: { deviceId: "dev-1" },
+    };
+    const loomyRes = await loomyChannel.executeActivity("daily_checkin", loomyAcc, {});
+    assert.equal(loomyRes.success, false);
+    assert.equal(loomyRes.quotaUpdate?.remainCredits, 15000);
+    assert.ok(loomyRes.message.includes("FREE_REWARD_REJECTED"));
+    assert.ok(loomyRes.message.includes("15000"));
+    assert.ok(loomyRes.message.includes("独立国内代理"));
+    assert.equal(isNonFatalActivityMessage(loomyRes.message), true);
+    assert.equal(loomyRes.data?.code, "FREE_REWARD_REJECTED");
 });
