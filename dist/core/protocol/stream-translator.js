@@ -1028,6 +1028,260 @@ export async function* parseGeminiSseStream(chunks) {
         yield { type: 'finish', reason: sawToolCall ? 'tool_calls' : 'stop' };
     }
 }
+
+async function* parseDoubaoSseStream(chunks, options = {}) {
+    let buf = "";
+    let currentEvent = "";
+    let dataLines = [];
+    let sawAnyEvent = false;
+    let nonSseAccum = "";
+    const history = new Map();
+    let messageId = "default";
+    let activeBlockKey = "";
+    let inThinkingBlock = false;
+    let finished = false;
+    const toolTurn = options?.toolTurn && options.toolTurn.active ? options.toolTurn : null;
+    let bufferedToolText = "";
+
+    const extractCode = (obj) => {
+        if (!obj || typeof obj !== "object") return 0;
+        const list = [obj.upstream_code, obj.error_code, obj.error?.upstream_code, obj.error?.code, obj.data?.error_code, obj.code, obj.status_code];
+        for (const c of list) {
+            if (String(c) === "710022004") return 710022004;
+        }
+        for (const c of list) {
+            if (/^\d{1,12}$/.test(String(c ?? "")) && Number(c) !== 0) return Number(c);
+        }
+        return 0;
+    };
+
+    const isVerify = (obj) => {
+        if (extractCode(obj) === 710022004) return true;
+        let dec = obj?.extra?.decision ?? obj?.decision;
+        if (typeof dec === "string" && dec.length <= 65536) {
+            try { dec = JSON.parse(dec); } catch { dec = null; }
+        }
+        return dec?.type === "verify";
+    };
+
+    const selectMsg = (id) => {
+        if (id == null || String(id) === messageId) return;
+        messageId = String(id);
+        activeBlockKey = "";
+    };
+
+    const emitContent = function* (text, isThinking) {
+        if (!text) return;
+        if (isThinking) {
+            yield { type: "reasoning", text };
+        } else if (toolTurn) {
+            bufferedToolText += text;
+        } else {
+            yield { type: "text", text };
+        }
+    };
+
+    const processBlocks = function* (list, append) {
+        if (!Array.isArray(list)) return;
+        for (const item of list) {
+            const bType = Number(item?.block_type);
+            if (bType === 10040) {
+                // Doubao thinking boundary marker (1st enters thinking, 2nd exits thinking)
+                inThinkingBlock = !inThinkingBlock;
+                activeBlockKey = "";
+                history.delete(messageId + "\0default");
+                const tb = item?.content?.thinking_block;
+                if (typeof tb?.text === "string" && tb.text) {
+                    yield { type: "reasoning", text: tb.text };
+                }
+                continue;
+            }
+            if (bType !== 10000) continue;
+            const info = item?.content?.text_block;
+            if (!info || typeof info !== "object") continue;
+            const key = messageId + "\0" + String(item.block_id || "default");
+            const prior = history.get(key);
+            activeBlockKey = key;
+            const flags = [info.icon_url, info.icon_url_dark];
+            const hasThinkTag = flags.some((x) => typeof x === "string" && x.toLowerCase().includes("deep_think"));
+            const thinking = hasThinkTag || inThinkingBlock || (flags.every((x) => x === undefined) && prior?.thinking === true);
+            const before = prior?.thinking === thinking ? prior.text : "";
+            if (typeof info.text !== "string") {
+                history.set(key, { thinking, text: before });
+                continue;
+            }
+            const nextText = info.text;
+            history.set(key, { thinking, text: append ? before + nextText : nextText });
+            const delta = append ? nextText : (nextText.startsWith(before) ? nextText.slice(before.length) : nextText);
+            if (delta) yield* emitContent(delta, thinking);
+        }
+    };
+
+    const handleFrame = function* (evName, rawData) {
+        if (!rawData || rawData === "[DONE]") return;
+        sawAnyEvent = true;
+        let v;
+        try {
+            v = JSON.parse(rawData);
+        } catch {
+            return;
+        }
+        const code = extractCode(v);
+        if (/ERR|^(?:error|gateway-error)$/i.test(evName) || v?.error || code !== 0 || isVerify(v)) {
+            const verify = isVerify(v);
+            const statusCode = code === 710012001 ? 401 : (verify || code === 710022002 ? 429 : 502);
+            const msg = verify
+                ? "豆包上游触发人工验证风控（710022004），请在豆包官网/客户端使用该账号完成验证后重试"
+                : code === 710012001
+                    ? "豆包登录会话已失效（710012001），请重新扫码或更新 Cookie"
+                    : String(v?.error?.message || v?.message || v?.msg || ("豆包上游返回错误 code=" + code));
+            yield { type: "error", message: msg, statusCode, rawPayload: v };
+            finished = true;
+            return;
+        }
+        const usage = v?.usage ?? v?.msg_finish_attr?.usage ?? v?.answer_finish_attr?.usage;
+        if (usage && Number.isFinite(Number(usage.prompt_tokens)) && Number.isFinite(Number(usage.completion_tokens))) {
+            yield {
+                type: "usage",
+                input: Number(usage.prompt_tokens) || 0,
+                output: Number(usage.completion_tokens) || 0,
+                cached: 0,
+                cacheCreation: 0,
+            };
+        }
+        const ev = String(evName || "").trim();
+        if (ev === "SSE_REPLY_END") {
+            if (v?.end_type == null || Number(v.end_type) === 3 || Number(v.end_type) === 1) {
+                finished = true;
+            }
+            return;
+        }
+        if (ev === "CHUNK_DELTA") {
+            if (typeof v?.text === "string" && v.text) {
+                const key = activeBlockKey || (messageId + "\0default");
+                const prior = history.get(key) || { thinking: inThinkingBlock, text: "" };
+                history.set(key, { ...prior, text: prior.text + v.text });
+                yield* emitContent(v.text, prior.thinking || inThinkingBlock);
+            }
+            return;
+        }
+        if (ev === "STREAM_MSG_NOTIFY") {
+            selectMsg(v?.meta?.message_id);
+            yield* processBlocks(v?.content?.content_block, true);
+            return;
+        }
+        if (ev === "FULL_MSG_NOTIFY") {
+            if (Number(v?.message?.user_type) === 2) {
+                selectMsg(v.message.message_id);
+                let list = Array.isArray(v.message.content_block) ? v.message.content_block : null;
+                if (!list && typeof v.message.content === "string") {
+                    try { const parsed = JSON.parse(v.message.content); if (Array.isArray(parsed)) list = parsed; } catch {}
+                }
+                if (list) yield* processBlocks(list, false);
+            }
+            return;
+        }
+        if (ev === "STREAM_CHUNK") {
+            selectMsg(v?.message_id);
+            for (const op of Array.isArray(v?.patch_op) ? v.patch_op : []) {
+                if (Number(op?.patch_object) === 1) {
+                    yield* processBlocks(op?.patch_value?.content_block, Number(op?.patch_type) === 1);
+                }
+            }
+        }
+    };
+
+    const processLine = function* (rawLine) {
+        const line = rawLine.replace(/\r$/, "");
+        if (line === "") {
+            if (dataLines.length > 0) {
+                const ev = currentEvent;
+                const dataStr = dataLines.join("\n");
+                currentEvent = "";
+                dataLines = [];
+                yield* handleFrame(ev, dataStr);
+            } else {
+                currentEvent = "";
+            }
+            return;
+        }
+        if (line.startsWith(":") || line.startsWith("id:")) return;
+        if (line.startsWith("event:")) {
+            currentEvent = line.slice(6).trim();
+            return;
+        }
+        if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).replace(/^ /, ""));
+            return;
+        }
+        if (!sawAnyEvent && nonSseAccum.length < MAX_NON_SSE_BYTES) {
+            nonSseAccum += line;
+        }
+    };
+
+    for await (const chunk of chunks) {
+        buf += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        let idx;
+        while ((idx = buf.indexOf("\n")) !== -1) {
+            const line = buf.slice(0, idx);
+            buf = buf.slice(idx + 1);
+            for (const ev of processLine(line)) {
+                yield ev;
+                if (ev.type === "error") return;
+            }
+        }
+    }
+    if (buf) {
+        for (const ev of processLine(buf)) {
+            yield ev;
+            if (ev.type === "error") return;
+        }
+    }
+    if (dataLines.length > 0) {
+        for (const ev of handleFrame(currentEvent, dataLines.join("\n"))) {
+            yield ev;
+            if (ev.type === "error") return;
+        }
+    }
+    if (!sawAnyEvent && nonSseAccum.trim()) {
+        let obj = null;
+        try { obj = JSON.parse(nonSseAccum.trim()); } catch {}
+        if (obj) {
+            const code = extractCode(obj);
+            const verify = isVerify(obj);
+            const statusCode = code === 710012001 ? 401 : (verify || code === 710022002 ? 429 : 502);
+            yield { type: "error", message: verify ? "豆包上游触发人工验证风控（710022004）" : String(obj.message || obj.msg || nonSseAccum.slice(0, 200)), statusCode, rawPayload: obj };
+            return;
+        }
+    }
+    let sawToolCall = false;
+    if (toolTurn) {
+        let parsed = null;
+        try { parsed = JSON.parse(bufferedToolText.trim()); } catch {}
+        const calls = parsed?.[toolTurn.marker];
+        if (Array.isArray(calls) && calls.length > 0) {
+            const allowed = new Set(toolTurn.names || []);
+            let idx = 0;
+            for (const c of calls) {
+                if (c && typeof c.name === "string" && (!allowed.size || allowed.has(c.name))) {
+                    sawToolCall = true;
+                    yield {
+                        type: "tool_call",
+                        index: idx++,
+                        id: "call_" + Math.random().toString(36).slice(2, 12),
+                        name: c.name,
+                        argumentsDelta: typeof c.arguments === "string" ? c.arguments : JSON.stringify(c.arguments ?? {}),
+                    };
+                }
+            }
+        }
+        if (!sawToolCall && bufferedToolText) {
+            yield { type: "text", text: bufferedToolText };
+        }
+    }
+    yield { type: "finish", reason: sawToolCall ? "tool_calls" : "stop" };
+}
+
 export function parseUpstreamStreamToCanonical(upstreamProtocol, chunks, options = {}) {
     if (upstreamProtocol === 'openai-responses')
         return parseOpenAiResponsesSseStream(chunks);
@@ -1037,6 +1291,8 @@ export function parseUpstreamStreamToCanonical(upstreamProtocol, chunks, options
         return parseGeminiSseStream(chunks);
     if (upstreamProtocol === 'trae-native')
         return parseTraeSseStream(chunks);
+    if (upstreamProtocol === 'doubao-native')
+        return parseDoubaoSseStream(chunks, options);
     return parseOpenAiSseStream(chunks, options);
 }
 /**

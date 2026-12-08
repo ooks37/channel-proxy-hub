@@ -301,6 +301,44 @@ const ACTIVITY_CLASSIFICATION = {
     opencode: {
         probe_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '连通性校验', windowHint: '校验官方 OpenCode Zen API Key 与可用模型目录', recommendedCron: '' },
     },
+    officeace: {
+        daily_checkin: {
+            scheduleKind: 'daily_checkin',
+            frequency: 'daily',
+            frequencyLabel: '每日签到',
+            windowHint: '果办每日签到领活动积分（V11-HMAC-SHA256 幂等领取），建议 09:18 自动执行',
+            recommendedCron: '18 9 * * *',
+            isPrimaryCheckin: true,
+        },
+        claim_trial: {
+            scheduleKind: 'one_time',
+            frequency: 'once',
+            frequencyLabel: '一次性活动',
+            windowHint: '免费开通 30 天个人体验版（500 积分 + 200 次搜索），已开通自动跳过',
+            recommendedCron: '',
+        },
+        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '积分查询', windowHint: '查询套餐桶+活动桶积分与到期时间，同步 FEFO 路由', recommendedCron: '' },
+    },
+    doubao: {
+        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '会话与额度', windowHint: '校验豆包 Cookie 活性并查询订阅额度', recommendedCron: '' },
+    },
+    'doubao-work': {
+        daily_checkin: {
+            scheduleKind: 'daily_checkin',
+            frequency: 'daily',
+            frequencyLabel: '每日签到',
+            windowHint: '豆包工作桌面模式每日签到领积分，建议 09:12 自动执行',
+            recommendedCron: '12 9 * * *',
+            isPrimaryCheckin: true,
+        },
+        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度监控', windowHint: '查询 5h/7d/月度/奖励窗口与实时工作模式模型目录', recommendedCron: '' },
+    },
+    stepcode: {
+        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Step Plan 5h/7d 窗口、按量余额及活动赠送积分', recommendedCron: '' },
+    },
+    'kimi-work': {
+        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Kimi 月度共享额度使用率并探活 agent-gw 通道', recommendedCron: '' },
+    },
 };
 
 export function classifyActivity(channelId, act) {

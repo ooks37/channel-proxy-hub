@@ -1,0 +1,207 @@
+import {
+    DOUBAO_ORIGIN,
+    DOUBAO_DEFAULT_BOT_ID,
+    DOUBAO_WEB_AID,
+    parseDoubaoSessionInput,
+    buildDoubaoEndpointUrl,
+    buildDoubaoHeaders,
+    buildDoubaoChatPayload,
+    bootstrapDoubaoSession,
+    fetchDoubaoIdentity,
+    parseDoubaoQuota,
+    classifyDoubaoUpstreamError,
+    getDoubaoCooldownMs,
+    deterministicDoubaoDeviceId,
+    isValidDoubaoDeviceId,
+} from '../doubao-shared/index.js';
+
+export const DOUBAO_DEFAULT_MODELS = [
+    { modelId: 'doubao-auto', upstreamId: 'doubao-auto', displayName: '豆包 · 自动模式', aliases: ['doubao/auto', 'doubao'] },
+    { modelId: 'doubao-fast', upstreamId: 'doubao-fast', displayName: '豆包 · 极速回复', aliases: ['doubao/fast'] },
+    { modelId: 'doubao-think', upstreamId: 'doubao-think', displayName: '豆包 · 深度思考', aliases: ['doubao/think', 'doubao-thinking'] },
+    { modelId: 'doubao-expert', upstreamId: 'doubao-expert', displayName: '豆包 · 专家推理', aliases: ['doubao/expert'] },
+];
+
+const MODE_PRESETS = {
+    'doubao-fast': { deepThink: 0, modeId: '', agentMode: 0, modelItemKey: '' },
+    'doubao-think': { deepThink: 1, modeId: '', agentMode: 0, modelItemKey: '' },
+    'doubao-auto': { deepThink: 2, modeId: '', agentMode: 0, modelItemKey: '' },
+    'doubao-expert': { deepThink: 3, modeId: '', agentMode: 0, modelItemKey: '' },
+};
+
+const bootstrapCache = new Map();
+const BOOTSTRAP_TTL_MS = 5 * 60_000;
+
+export function resolveDoubaoModelInfo(rawModel, catalog = {}) {
+    let m = String(rawModel || '').trim();
+    if (m.toLowerCase().startsWith('doubao/')) m = m.slice('doubao/'.length);
+    const low = m.toLowerCase();
+    if (MODE_PRESETS[low]) return MODE_PRESETS[low];
+    if (catalog && typeof catalog === 'object') {
+        if (catalog[m]) {
+            const c = catalog[m];
+            return { deepThink: c.deepThink ?? 2, modeId: c.modeId || '', agentMode: c.agentMode || 0, modelItemKey: c.id || m, extra: c.extra || {} };
+        }
+        const byName = Object.values(catalog).find((c) => String(c?.id || '').toLowerCase() === low || String(c?.name || '').toLowerCase() === low);
+        if (byName) {
+            return { deepThink: byName.deepThink ?? 2, modeId: byName.modeId || '', agentMode: byName.agentMode || 0, modelItemKey: byName.id, extra: byName.extra || {} };
+        }
+    }
+    return MODE_PRESETS['doubao-auto'];
+}
+
+export function createDoubaoChannel(transport) {
+    return {
+        meta: {
+            id: 'doubao',
+            name: '豆包 Doubao',
+            shortName: '豆包',
+            region: 'cn',
+            badge: 'doubao.com',
+            description: '字节跳动豆包网页/对话独立专区：官方原生扫码登录、实时同步 _ROUTER_DATA 设备上下文与最新 pc_version、doubao-native SSE 深度思考流式解析与风控识别',
+            defaultEndpoint: DOUBAO_ORIGIN,
+            defaultMaxConcurrency: 2,
+            defaultCheckinCron: '15 9 * * *',
+            defaultClaimCron: '20 9 * * *',
+            loginModes: [
+                { id: 'qr', label: '豆包 App 官方扫码登录（推荐）', description: '直连 /passport/web/get_qrcode 拉取官方二维码，手机豆包扫码后自动采集完整 Cookie 与真实设备上下文' },
+                { id: 'token', label: '手动粘贴 Cookie / Session 快照', description: '粘贴包含 sessionid 的豆包网页 Cookie 字符串、Cookie JSON 数组或会话快照' },
+            ],
+            authFields: [
+                { key: 'cookieHeader', label: '豆包 Cookie（需含 sessionid=...）', type: 'textarea', required: true },
+                { key: 'deviceId', label: 'Device ID（可选，留空自动从官网上下文获取）', type: 'text', required: false },
+            ],
+            activities: [
+                { id: 'get_balance', name: '会话身份校验与订阅额度探测', description: '调用 /passport/account/info/v2/ 校验 Cookie 活性并查询 /alice/commerce/sale/subscription/overview/ 订阅额度', category: 'quota', supportsBatch: true },
+            ],
+            defaultModels: DOUBAO_DEFAULT_MODELS,
+        },
+
+        async ensureReadyForChat(account) {
+            const parsed = parseDoubaoSessionInput(account.credentials || {}, { defaultProfile: 'web' }).credentials;
+            if (!parsed.cookieHeader) return null;
+            const cachedAt = bootstrapCache.get(account.id) || 0;
+            const hasFullCtx = Boolean(isValidDoubaoDeviceId(parsed.deviceId) && parsed.assistantBotId && parsed.clientVersion);
+            if (hasFullCtx && Date.now() - cachedAt < BOOTSTRAP_TTL_MS) return null;
+            try {
+                const { credentials: next } = await bootstrapDoubaoSession((opts) => transport.request(account, opts), parsed, { isWork: false });
+                bootstrapCache.set(account.id, Date.now());
+                return { ...account.credentials, ...next, clientProfile: 'web', appId: next.appId || DOUBAO_WEB_AID };
+            } catch {
+                return null;
+            }
+        },
+
+        prepareChatRequest(account, req) {
+            const parsed = parseDoubaoSessionInput(account.credentials || {}, { defaultProfile: 'web' });
+            const creds = {
+                ...parsed.credentials,
+                clientProfile: 'web',
+                appId: parsed.credentials.appId || DOUBAO_WEB_AID,
+                deviceId: parsed.credentials.deviceId || deterministicDoubaoDeviceId(account.id || parsed.credentials.cookieHeader),
+            };
+            if (!creds.cookieHeader) {
+                throw new Error('豆包账号缺少有效 Cookie（需包含 sessionid），请扫码登录或重新导入 Cookie');
+            }
+            const modelInfo = resolveDoubaoModelInfo(req.upstreamModel || req.model, creds.modelCatalog);
+            const { payload, toolTurn } = buildDoubaoChatPayload({ account, creds, req, isWork: false, resolvedModelInfo: modelInfo });
+            return {
+                url: buildDoubaoEndpointUrl('chat', creds, { isWork: false }),
+                method: 'POST',
+                headers: buildDoubaoHeaders(creds, { isWork: false, isStream: true }),
+                body: payload,
+                upstreamProtocol: 'doubao-native',
+                forceUpstreamStream: true,
+                streamOptions: toolTurn ? { toolTurn } : undefined,
+            };
+        },
+
+        classifyUpstreamError(status, body) {
+            return classifyDoubaoUpstreamError(status, body);
+        },
+
+        getUpstreamCooldownMs(status, body, headers) {
+            return getDoubaoCooldownMs(status, body, headers);
+        },
+
+        async syncModels(account) {
+            const parsed = parseDoubaoSessionInput(account.credentials || {}, { defaultProfile: 'web' }).credentials;
+            if (!parsed.cookieHeader) throw new Error('豆包账号缺少 Cookie，无法同步模型目录');
+            const { credentials: next } = await bootstrapDoubaoSession((opts) => transport.request(account, opts), parsed, { isWork: false });
+            const catalog = next.modelCatalog || {};
+            const out = [...DOUBAO_DEFAULT_MODELS];
+            const seen = new Set(out.map((m) => m.modelId));
+            for (const [key, item] of Object.entries(catalog)) {
+                const mid = `doubao-${key}`;
+                if (seen.has(mid) || seen.has(key)) continue;
+                seen.add(mid);
+                out.push({
+                    modelId: mid,
+                    upstreamId: key,
+                    displayName: `豆包 · ${item.name || key}`,
+                    aliases: [`doubao/${key}`],
+                });
+            }
+            return out;
+        },
+
+        async executeActivity(account, activityId) {
+            const parsed = parseDoubaoSessionInput(account.credentials || {}, { defaultProfile: 'web' });
+            if (!parsed.credentials.cookieHeader) {
+                return { success: false, message: '豆包账号缺少 Cookie，请先扫码登录或导入 Cookie' };
+            }
+            if (activityId === 'get_balance') {
+                const doReq = (opts) => transport.request(account, opts);
+                let identity;
+                try {
+                    identity = await fetchDoubaoIdentity(doReq, parsed.credentials);
+                } catch (err) {
+                    return { success: false, message: err?.message || '豆包 Cookie 已失效，请重新扫码登录' };
+                }
+                const { credentials: synced } = await bootstrapDoubaoSession(doReq, { ...parsed.credentials, userId: identity.userId }, { isWork: false });
+                let quotaInfo = null;
+                try {
+                    const [ovRes, enRes] = await Promise.all([
+                        doReq({
+                            method: 'POST',
+                            url: buildDoubaoEndpointUrl('quota', synced, { isWork: false }),
+                            headers: buildDoubaoHeaders(synced, { isWork: false }),
+                            body: { product_line: 'membership' },
+                            timeoutMs: 15_000,
+                        }),
+                        doReq({
+                            method: 'POST',
+                            url: buildDoubaoEndpointUrl('quotaName', synced, { isWork: false }),
+                            headers: buildDoubaoHeaders(synced, { isWork: false }),
+                            body: {},
+                            timeoutMs: 15_000,
+                        }).catch(() => ({ data: {} })),
+                    ]);
+                    if (ovRes.status >= 200 && ovRes.status < 300) {
+                        quotaInfo = parseDoubaoQuota(ovRes.data, enRes.data);
+                    }
+                } catch {
+                    // Best effort quota read
+                }
+                const modelsCount = Object.keys(synced.modelCatalog || {}).length;
+                const quotaUpdate = quotaInfo
+                    ? {
+                        remainKnown: quotaInfo.remainKnown,
+                        ...(quotaInfo.remainKnown ? { remain: quotaInfo.remain, remainCredits: quotaInfo.remain, total: quotaInfo.total, used: quotaInfo.used } : {}),
+                        planName: quotaInfo.planName,
+                        updatedAt: Date.now(),
+                    }
+                    : { remainKnown: false, updatedAt: Date.now() };
+                return {
+                    success: true,
+                    message: `豆包会话正常 · ${identity.name}${quotaInfo ? ` · ${quotaInfo.planName}${quotaInfo.remainKnown ? `（剩 ${quotaInfo.remain}/${quotaInfo.total}）` : ''}` : ''}${modelsCount ? ` · 发现 ${modelsCount} 个目录项` : ''}`,
+                    rewardSummary: quotaInfo?.remainKnown ? `${quotaInfo.remain} 额度` : `${identity.name} 在线`,
+                    quotaUpdate,
+                    updatedCredentials: { ...account.credentials, ...synced },
+                    data: { identity, quota: quotaInfo, modelsCount, botId: synced.assistantBotId || DOUBAO_DEFAULT_BOT_ID },
+                };
+            }
+            return { success: false, message: `豆包不支持动作: ${activityId}` };
+        },
+    };
+}

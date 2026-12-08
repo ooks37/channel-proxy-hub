@@ -102,6 +102,21 @@ export function classifyLegacyAccountChannel(raw) {
     if (provider === 'opencode' || provider === 'opencode-zen' || endpoint.includes('opencode.ai')) {
         return 'opencode';
     }
+    if (provider === 'officeace' || provider === 'officeclaw' || endpoint.includes('officeace.') || endpoint.includes('agentarts.') || Boolean(raw.modelAppKey || nested.modelAppKey)) {
+        return 'officeace';
+    }
+    if (provider === 'doubao-work' || provider === 'doubaowork') {
+        return 'doubao-work';
+    }
+    if (provider === 'doubao' || endpoint.includes('doubao.com')) {
+        return 'doubao';
+    }
+    if (provider === 'stepcode' || provider === 'stepfun' || endpoint.includes('stepfun.com') || endpoint.includes('stepfun.ai')) {
+        return 'stepcode';
+    }
+    if (provider === 'kimi-work' || endpoint.includes('agent-gw.kimi.com')) {
+        return 'kimi-work';
+    }
     if (provider === 'codearts' ||
         provider === 'codearts-agent' ||
         provider === 'codearts-cn' ||

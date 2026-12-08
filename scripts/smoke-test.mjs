@@ -39,7 +39,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 16);
+        assert.equal(hJson.channels, 21);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -57,7 +57,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 16);
+        assert.equal(ovJson.channels.length, 21);
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
@@ -4834,7 +4834,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261207m') && webJs.includes('?v=20261207m'));
+    assert.ok(webHtml.includes('?v=20261208a') && webJs.includes('?v=20261208a'));
 });
 
 
@@ -5276,7 +5276,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261207m") && mainJs.includes("?v=20261207m") && proJs.includes("?v=20261207m"));
+    assert.ok(html.includes("?v=20261208a") && mainJs.includes("?v=20261208a") && proJs.includes("?v=20261208a"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7242,7 +7242,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
     const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
-    assert.ok(html.includes('20261207m') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(html.includes('20261208a') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
     assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
 
@@ -7250,4 +7250,374 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     assert.equal(fs.existsSync(ciPath), true, '.github/workflows/ci.yml must exist');
     const ciYml = fs.readFileSync(ciPath, 'utf8');
     assert.ok(ciYml.includes('node --test scripts/smoke-test.mjs'));
+});
+
+
+test("2026-12-08a: OfficeAce, StepCode & Kimi Work pods — disguise, signing, schema sanitize, quota, checkin & version-sync", async () => {
+    const {
+        createOfficeAceChannel,
+        signOfficeAceV11Headers,
+        buildOfficeAceAuthorizeUrl,
+        parseOfficeAceSubscription,
+        classifyOfficeAceUpstreamError,
+        resolveOfficeAceMaasBase,
+        OFFICEACE_UNAVAILABLE_MODEL_IDS,
+    } = await import("../dist/channels/officeace/index.js");
+    const {
+        createStepCodeChannel,
+        buildStepCodeClientHeaders,
+        parseStepCodePlanUsage,
+        parseStepCodeCampaignGrants,
+        classifyStepCodeUpstreamError,
+    } = await import("../dist/channels/stepcode/index.js");
+    const {
+        createKimiWorkChannel,
+        parseKimiWorkSessionInput,
+        sanitizeMoonshotToolsBody,
+        classifyKimiWorkUpstreamError,
+        parseKimiWorkConfigModels,
+        KIMI_SPEED_HEADER,
+    } = await import("../dist/channels/kimi-work/index.js");
+    const { evaluateAccountRenewal } = await import("../dist/db/repos/account-repo.js");
+    const { refreshAllClientVersions, resetDynamicClientVersions, getDynamicClientVersion } = await import("../dist/core/disguise/version-sync.js");
+
+    // 1. OfficeAce signing, authorize URL, Basic auth disguise & subscription parsing
+    const v11 = signOfficeAceV11Headers({
+        method: "POST",
+        url: "https://officeace.cn-southwest-2.huaweicloud-agentarts.com/v1/subscription/bonus/claim",
+        accessKey: "AKTEST123",
+        secretKey: "SKTEST456",
+        securityToken: "STSTOKEN789",
+        projectId: "proj-sw2",
+        body: "",
+        dateStamp: "20261208T020000Z",
+    });
+    assert.ok(v11.Authorization.startsWith("V11-HMAC-SHA256 Credential=AKTEST123/20261208/cn-southwest-2/apic, SignedHeaders="));
+    assert.equal(v11["x-subscription-type"], "v2");
+    assert.equal(v11["X-Security-Token"], "STSTOKEN789");
+    assert.equal(v11["X-Project-ID"], "proj-sw2");
+    assert.match(v11["User-Agent"], /Chrome\/\d+\.0\.0\.0 Safari\/537\.36$/);
+    assert.ok(!/node|undici|zyapi|magpie/i.test(v11["User-Agent"]));
+
+    const authUrl = buildOfficeAceAuthorizeUrl({ state: "a".repeat(32), codeChallenge: "chal123" });
+    assert.ok(authUrl.startsWith("https://auth.huaweicloud.com/authui/login.html?service="));
+    assert.ok(decodeURIComponent(authUrl).includes("client_id=pdp5_for_agentarts"));
+    assert.ok(decodeURIComponent(authUrl).includes("code_challenge_method=SHA-256"));
+
+    assert.equal(resolveOfficeAceMaasBase({ maasBaseUrl: "officeace.cn-southwest-2.huaweicloud-agentarts.com/" }), "https://officeace.cn-southwest-2.huaweicloud-agentarts.com");
+    assert.equal(resolveOfficeAceMaasBase({}), "https://api.modelarts-maas.com");
+
+    const mockOaTransport = {
+        async request(_acc, opts) {
+            if (opts.url.endsWith("/v2/models")) {
+                return {
+                    status: 200,
+                    data: { data: [{ id: "deepseek-v4.1" }, { id: "glm-5.3" }, { id: "deepseek-v4.1-flash-1017" }, { id: "unlisted-draft" }] },
+                    rawText: "",
+                };
+            }
+            if (opts.url.endsWith("/v1/model-token-rates")) {
+                return { status: 200, data: { models: [{ model_name: "deepseek-v4.1\n", cost_coefficient: 0.5 }, { model_name: "glm-5.3", cost_coefficient: 1 }] }, rawText: "" };
+            }
+            if (opts.url.endsWith("/v1/subscription/bonus/claim")) {
+                return { status: 200, data: { bonus_skus: [{ activity_name: "每日签到", points: 50 }] }, rawText: "" };
+            }
+            return { status: 200, data: {}, rawText: "" };
+        },
+    };
+    const oaPod = createOfficeAceChannel(mockOaTransport);
+    const oaAcc = {
+        id: "oa-1",
+        channelId: "officeace",
+        credentials: {
+            accessKey: "AK1",
+            secretKey: "SK1",
+            securityToken: "STS1",
+            refreshToken: "RT1",
+            dpopPrivateKeyJwk: { kty: "EC", crv: "P-256", x: "x", y: "y", d: "d" },
+            modelAppKey: "appK",
+            modelAppSecret: "appS",
+            maasBaseUrl: "modelgw-1.officeace.cn-southwest-2.huaweicloud-agentarts.com",
+        },
+    };
+    const oaPrep = oaPod.prepareChatRequest(oaAcc, { model: "officeace/deepseek-v4.1", stream: true, body: { messages: [{ role: "user", content: "hi" }] } });
+    assert.equal(oaPrep.url, "https://modelgw-1.officeace.cn-southwest-2.huaweicloud-agentarts.com/v2/chat/completions");
+    assert.equal(oaPrep.headers.Authorization, "Basic " + Buffer.from("appK:appS").toString("base64"));
+    assert.equal(oaPrep.body.model, "deepseek-v4.1");
+    assert.equal(oaPrep.upstreamProtocol, "openai-chat");
+
+    const oaModels = await oaPod.syncModels(oaAcc);
+    assert.deepEqual(oaModels.map((m) => m.modelId), ["deepseek-v4.1", "glm-5.3"]);
+    assert.ok(oaModels[0].displayName.includes("x0.5"));
+    assert.ok(!oaModels.some((m) => OFFICEACE_UNAVAILABLE_MODEL_IDS.has(m.modelId)));
+
+    const oaCheckin = await oaPod.executeActivity(oaAcc, "daily_checkin");
+    assert.equal(oaCheckin.success, true);
+    assert.equal(oaCheckin.rewardSummary, "+50 积分");
+
+    const nowMs = Date.parse("2026-12-08T04:00:00Z");
+    const subParsed = parseOfficeAceSubscription({
+        skus: [
+            { sku_code: "officeace.personal.package.trial", sku_name: "个人体验版", quotas: [{ sku_attr_code: "officeace_points", sku_value: 500, current_value: 100, expired_time: "2027-01-01T00:00:00Z" }] },
+            { sku_code: "old.pkg", sku_name: "已过期包", quotas: [{ sku_attr_code: "officeace_points", sku_value: 200, current_value: 0, expired_time: "2026-12-01T00:00:00Z" }] },
+        ],
+        bonus_skus: [
+            { activity_name: "每日签到", points: 50, current_value: 10, expired_time: "2026-12-09T00:00:00Z" },
+        ],
+    }, nowMs);
+    assert.equal(subParsed.remain, 440);
+    assert.equal(subParsed.expiringRemain, 40);
+    assert.equal(subParsed.nearestExpiryAt, Date.parse("2026-12-09T00:00:00Z"));
+    assert.equal(subParsed.trialActive, true);
+    assert.equal(classifyOfficeAceUpstreamError(400, "{\"error_code\":\"APIG.1009\"}"), "token_expired");
+    assert.equal(classifyOfficeAceUpstreamError(404, "{\"code\":\"ModelArts.81009\"}"), "model_not_found");
+    assert.equal(evaluateAccountRenewal(oaAcc).badge, "可续期·DPoP");
+
+    // 2. StepCode disguise, usage & campaign grants
+    const scHeaders = buildStepCodeClientHeaders();
+    assert.equal(scHeaders["x-step-client"], "stepcode-desktop");
+    assert.match(scHeaders["User-Agent"], /^StepCode\/\d+\.\d+\.\d+/);
+    const scPod = createStepCodeChannel({
+        async request(_acc, opts) {
+            if (opts.url.endsWith("/models")) {
+                return { status: 200, data: { data: [{ id: "step-3.5-flash", model_type: "大语言模型" }, { id: "step-tts-mini", model_type: "语音模型" }] }, rawText: "" };
+            }
+            return { status: 200, data: {}, rawText: "" };
+        },
+    });
+    const scAcc = { id: "sc-1", channelId: "stepcode", credentials: { apiKey: "sk-step-demo", profile: "step_plan_oversea" } };
+    const scPrep = scPod.prepareChatRequest(scAcc, { model: "stepcode/step-5", stream: true, body: { messages: [{ role: "user", content: "hi" }] } });
+    assert.equal(scPrep.url, "https://api.stepfun.ai/step_plan/v1/chat/completions");
+    assert.equal(scPrep.headers["x-step-client"], "stepcode-desktop");
+    assert.equal(scPrep.body.model, "step-5");
+    const scModels = await scPod.syncModels(scAcc);
+    assert.ok(scModels.some((m) => m.modelId === "step-5") && !scModels.some((m) => m.modelId === "step-tts-mini"));
+    const scUsage = parseStepCodePlanUsage({
+        plan: { name: "Step Plan Pro" },
+        quota: {
+            allowed: true,
+            windows: [{ name: "five_hour", used_percent: 25, resets_at_ms: 1796800000000 }],
+            credit_buckets: [{ total: 1000, remaining: 650, expires_at_ms: 1797000000000 }],
+        },
+    });
+    assert.equal(scUsage.remain, 650);
+    assert.equal(scUsage.windows[0].usedPercent, 25);
+    const scCamp = parseStepCodeCampaignGrants({ total: { credit_total: 300, credit_residual: 120 }, grants: [{ usable_now: true, credit_residual: 120, expire_at: 1797000000 }] });
+    assert.equal(scCamp.remain, 120);
+    assert.equal(classifyStepCodeUpstreamError(403, "{\"error\":{\"message\":\"no_active_subscription\"}}"), "quota_exhausted");
+
+    // 3. Kimi Work disguise, config.json parser, Moonshot schema sanitizer, fast header & 403 quota remap
+    const parsedKw = parseKimiWorkSessionInput(JSON.stringify({
+        credentials: {
+            kimiCode: { apiKey: "sk-kimi-work-123" },
+            kimiWeb: { accessToken: "web-jwt", refreshToken: "web-rt", userId: "u-9988" },
+        },
+    }));
+    assert.equal(parsedKw.credentials.workToken, "sk-kimi-work-123");
+    assert.equal(parsedKw.credentials.webRefreshToken, "web-rt");
+    assert.equal(parsedKw.userId, "u-9988");
+
+    const sanitizedBody = sanitizeMoonshotToolsBody({
+        model: "k3d1-agent",
+        tools: [{
+            type: "function",
+            function: {
+                name: "run_cmd",
+                parameters: {
+                    type: "object",
+                    $defs: { s0: { type: "number" } },
+                    properties: {
+                        count: { type: "integer", $ref: "#/$defs/s0", minimum: 1 },
+                        mode: { enum: ["fast", "safe", null] },
+                        unionVal: { type: "string", anyOf: [{ type: "string" }, { type: "null" }] },
+                    },
+                },
+            },
+        }],
+    });
+    const props = sanitizedBody.tools[0].function.parameters.properties;
+    assert.ok(!("$ref" in props.count) && props.count.type === "integer" && props.count.minimum === 1);
+    assert.deepEqual(props.mode.type, ["string", "null"]);
+    assert.ok(!("type" in props.unionVal));
+
+    const kwPod = createKimiWorkChannel({ async request() { return { status: 200, data: {}, rawText: "" }; } });
+    const kwPrep = kwPod.prepareChatRequest({ id: "kw-1", channelId: "kimi-work", credentials: parsedKw.credentials }, {
+        model: "kimi-work/k3d1-agent-fast",
+        stream: true,
+        body: { messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(kwPrep.url, "https://agent-gw.kimi.com/coding/v1/chat/completions");
+    assert.equal(kwPrep.body.model, "k3d1-agent");
+    assert.equal(kwPrep.headers[KIMI_SPEED_HEADER], "fast");
+    assert.match(kwPrep.headers["User-Agent"], /^kimi-code-cli\//);
+    assert.equal(kwPrep.headers["X-Msh-Platform"], "kimi-code-cli");
+    assert.equal(classifyKimiWorkUpstreamError(403, "You have reached your usage limit for this billing cycle"), "quota_exhausted");
+    const kwMenu = parseKimiWorkConfigModels({
+        models: [{ requestParams: { modelId: "k3d1-agent" }, display: { displayName: "K3.1 Pro" }, speedOptions: [{ speedValue: "fast", available: true }] }],
+    });
+    assert.deepEqual(kwMenu.map((m) => m.modelId), ["k3d1-agent", "k3d1-agent-fast"]);
+
+    // 4. version-sync Doubao live _ROUTER_DATA probe
+    resetDynamicClientVersions();
+    const syncRes = await refreshAllClientVersions({
+        force: true,
+        keys: ["doubao"],
+        fetcher: async () => ({
+            ok: true,
+            status: 200,
+            async text() { return "<html><script>window._ROUTER_DATA = {\"loaderData\":{\"chat_layout\":{\"chat_layout\":{\"aid\":497858,\"pc_version\":\"3.49.1\"}}}};</script></html>"; },
+        }),
+    });
+    assert.equal(syncRes.okCount, 1);
+    assert.equal(getDynamicClientVersion("doubao"), "3.49.1");
+    resetDynamicClientVersions();
+});
+
+test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (thinking/tool_calls/710022004), checkin, API CRUD & UI parity", async () => {
+    const { createDoubaoChannel } = await import("../dist/channels/doubao/index.js");
+    const { createDoubaoWorkChannel } = await import("../dist/channels/doubao-work/index.js");
+    const {
+        parseDoubaoCatalog,
+        parseDoubaoQuota,
+        runDoubaoWorkCheckin,
+    } = await import("../dist/channels/doubao-shared/index.js");
+    const {
+        parseUpstreamStreamToCanonical,
+        aggregateCanonicalStreamToJson,
+        formatCanonicalStreamForClient,
+    } = await import("../dist/core/protocol/stream-translator.js");
+
+    // 1. Disguise & payload checks for Doubao Web vs Doubao Work Desktop
+    const dbPod = createDoubaoChannel({ async request() { return { status: 200, data: {}, rawText: "" }; } });
+    const dbwPod = createDoubaoWorkChannel({ async request() { return { status: 200, data: {}, rawText: "" }; } });
+    const dbAcc = {
+        id: "db-1",
+        channelId: "doubao",
+        credentials: { cookieHeader: "sessionid=abc123; ttwid=tt1; passport_csrf_token=csrf1", deviceId: "7604137868021548590", clientVersion: "3.48.6" },
+    };
+    const dbPrep = dbPod.prepareChatRequest(dbAcc, { model: "doubao-think", stream: true, body: { messages: [{ role: "user", content: "1+1=?" }] } });
+    assert.ok(dbPrep.url.includes("aid=497858") && dbPrep.url.includes("pc_version=3.48.6") && dbPrep.url.includes("web_platform=browser"));
+    assert.equal(dbPrep.headers["Agw-Js-Conv"], "str");
+    assert.equal(dbPrep.headers["X-Tt-Passport-Csrf-Token"], "csrf1");
+    assert.equal(dbPrep.upstreamProtocol, "doubao-native");
+    assert.equal(dbPrep.forceUpstreamStream, true);
+    assert.equal(dbPrep.body.option.need_deep_think, 1);
+
+    const dbwAcc = {
+        id: "dbw-1",
+        channelId: "doubao-work",
+        credentials: {
+            cookieHeader: "sessionid=work999; ttwid=tt2; passport_csrf_token=csrf2",
+            deviceId: "7612345678901234",
+            clientProfile: "desktop",
+            clientVersion: "3.48.6",
+            modelCatalog: parseDoubaoCatalog({
+                data: {
+                    entry_list: [{
+                        active_switch_conf: {
+                            use_menu_conf_v2: true,
+                            menu_conf_v2: {
+                                mode_list: { item_list: [{ mode_id: "3", agent_mode: 1, name: "工作任务", model_list: { item_list: [{ model_item_key: "5", name: "豆包 2.1 Pro" }, { model_item_key: "9", name: "自动" }] } }] },
+                            },
+                        },
+                    }],
+                },
+            }),
+        },
+    };
+    assert.equal(dbwAcc.credentials.modelCatalog["5"].name, "豆包 2.1 Pro");
+    const dbwPrep = dbwPod.prepareChatRequest(dbwAcc, { model: "doubao-work-pro", stream: false, body: { messages: [{ role: "user", content: "写个排序" }] } });
+    assert.ok(dbwPrep.url.includes("aid=1044603") && dbwPrep.url.includes("client_platform=pc_client") && dbwPrep.url.includes("runtime_version=3.42.2"));
+    assert.equal(dbwPrep.body.option.model_config.model_item_key, "5");
+    assert.ok(dbwPrep.body.messages[0].content_block[0].content.text_block.text.includes("严禁调用豆包内置"));
+
+    // 2. doubao-native SSE stream translator: thinking (10040 + CHUNK_DELTA) + answer + usage + OpenAI JSON
+    async function* fakeDoubaoSse() {
+        yield "event: STREAM_CHUNK\ndata: " + JSON.stringify({ message_id: "m1", patch_op: [{ patch_object: 1, patch_type: 1, patch_value: { content_block: [{ block_type: 10040, content: { thinking_block: { text: "先推理一下。" } } }] } }] }) + "\n\n";
+        yield "event: CHUNK_DELTA\ndata: " + JSON.stringify({ text: "1+1等于2。" }) + "\n\n";
+        yield "event: STREAM_CHUNK\ndata: " + JSON.stringify({ message_id: "m1", patch_op: [{ patch_object: 1, patch_type: 1, patch_value: { content_block: [{ block_type: 10040, content: {} }] } }] }) + "\n\n";
+        yield "event: CHUNK_DELTA\ndata: " + JSON.stringify({ text: "答案是 2" }) + "\n\n";
+        yield "event: SSE_REPLY_END\ndata: " + JSON.stringify({ end_type: 3, msg_finish_attr: { usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 } } }) + "\n\n";
+    }
+    const jsonOut = await aggregateCanonicalStreamToJson("openai", parseUpstreamStreamToCanonical("doubao-native", fakeDoubaoSse()), "doubao-think");
+    assert.equal(jsonOut.payload.choices[0].message.content, "答案是 2");
+    assert.equal(jsonOut.payload.choices[0].message.reasoning_content, "先推理一下。1+1等于2。");
+    assert.equal(jsonOut.payload.usage.total_tokens, 20);
+
+    // 3. doubao-native tool-calling roundtrip
+    const toolPrep = dbwPod.prepareChatRequest(dbwAcc, {
+        model: "doubao-work-pro",
+        stream: true,
+        body: {
+            messages: [{ role: "user", content: "查天气" }],
+            tools: [{ type: "function", function: { name: "get_weather", parameters: { type: "object", properties: { city: { type: "string" } } } } }],
+        },
+    });
+    assert.ok(toolPrep.streamOptions?.toolTurn?.active);
+    const marker = toolPrep.streamOptions.toolTurn.marker;
+    async function* fakeToolSse() {
+        yield "event: CHUNK_DELTA\ndata: " + JSON.stringify({ text: JSON.stringify({ [marker]: [{ name: "get_weather", arguments: { city: "宁波" } }] }) }) + "\n\n";
+        yield "event: SSE_REPLY_END\ndata: {\"end_type\":3}\n\n";
+    }
+    const toolChunks = [];
+    for await (const s of formatCanonicalStreamForClient("openai", parseUpstreamStreamToCanonical("doubao-native", fakeToolSse(), toolPrep.streamOptions), "doubao-work-pro")) {
+        toolChunks.push(s);
+    }
+    assert.ok(toolChunks.join("").includes("\"get_weather\"") && toolChunks.join("").includes("\"tool_calls\""));
+
+    // 4. doubao-native 710022004 verify challenge -> statusCode 429 (failover without bypassing CAPTCHA)
+    async function* fakeVerifySse() {
+        yield "event: STREAM_ERROR\ndata: " + JSON.stringify({ error_code: 710022004, extra: { decision: JSON.stringify({ type: "verify" }) } }) + "\n\n";
+    }
+    const verifyEvents = [];
+    for await (const ev of parseUpstreamStreamToCanonical("doubao-native", fakeVerifySse())) verifyEvents.push(ev);
+    assert.equal(verifyEvents[0].type, "error");
+    assert.equal(verifyEvents[0].statusCode, 429);
+
+    // 5. Quota & check-in safety guard
+    const qView = parseDoubaoQuota({
+        data: {
+            member_info: { hasActiveSubscription: true },
+            window_limit_groups: [],
+            window_limit_section: { window_limit_groups: [{ feature_group_name: "工作模式", window_limits: [{ window_type: 1, total_amount: 100, used_amount: 20 }] }] },
+            incentive_quota_section: { window_limit_groups: [{ window_limits: [{ window_type: 3, total_amount: 50, used_amount: 10 }] }] },
+        },
+    }, { data: { membership_display_name: "豆包 Pro" } });
+    assert.equal(qView.planName, "豆包 Pro");
+    assert.equal(qView.remain, 120);
+
+    const webGuardCheckin = await runDoubaoWorkCheckin(async () => { throw new Error("should not call upstream"); }, { cookieHeader: "sessionid=w1", clientProfile: "web", appId: "497858" });
+    assert.equal(webGuardCheckin.success, true);
+    assert.equal(webGuardCheckin.alreadyCompleted, true);
+
+    // 6. Full app API integration & UI brand/QR/cache-buster verification
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const listRes = await app.inject({ method: "GET", url: "/api/channels" });
+        assert.equal(listRes.statusCode, 200);
+        const chIds = listRes.json().channels.map((c) => c.meta.id);
+        for (const cid of ["officeace", "doubao", "doubao-work", "stepcode", "kimi-work"]) {
+            assert.ok(chIds.includes(cid), "missing channel " + cid);
+        }
+        const createdOa = await app.inject({ method: "POST", url: "/api/channels/officeace/accounts", payload: { name: "oa-test", proxyMode: "direct", credentials: { modelAppKey: "k1", modelAppSecret: "s1" } } });
+        assert.equal(createdOa.statusCode, 200);
+        const createdDb = await app.inject({ method: "POST", url: "/api/channels/doubao/accounts", payload: { name: "db-test", proxyMode: "direct", credentials: { cookieHeader: "sessionid=test_sid_123" } } });
+        assert.equal(createdDb.statusCode, 200);
+        const createdDbw = await app.inject({ method: "POST", url: "/api/channels/doubao-work/accounts", payload: { name: "dbw-test", proxyMode: "direct", credentials: { cookieHeader: "sessionid=test_work_sid", deviceId: "7612345678901234" } } });
+        assert.equal(createdDbw.statusCode, 200);
+        const createdSc = await app.inject({ method: "POST", url: "/api/channels/stepcode/accounts", payload: { name: "sc-test", proxyMode: "direct", credentials: { apiKey: "sk-step-unit-1", profile: "step_plan" } } });
+        assert.equal(createdSc.statusCode, 200);
+        const createdKw = await app.inject({ method: "POST", url: "/api/channels/kimi-work/accounts", payload: { name: "kw-test", proxyMode: "direct", credentials: { workToken: "sk-kimi-unit-1" } } });
+        assert.equal(createdKw.statusCode, 200);
+    } finally {
+        await app.close();
+    }
+
+    // Frontend parity check
+    const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
+    const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    assert.ok(html.includes("?v=20261208a") && mainJs.includes("20261208a"));
+    for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
+        assert.ok(mainJs.includes(marker), "UI missing " + marker);
+    }
 });

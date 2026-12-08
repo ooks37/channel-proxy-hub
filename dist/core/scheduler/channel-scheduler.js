@@ -122,6 +122,29 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
         }
         return !expMsCa || expMsCa - now <= STANDARD_EXPIRY_LEAD_MS;
     }
+    if (channelId === 'officeace') {
+        const dpopPriv = account.credentials?.dpopPrivateKeyJwk || account.credentials?.dpop_private_key_jwk || account.credentials?.dpopPrivateJwk || account.credentials?.dpop_private_jwk;
+        if (!refreshToken || !dpopPriv)
+            return false;
+        const rawExpOa = account.credentials?.expiresAt ?? account.credentials?.expires_at;
+        let expMsOa;
+        if (typeof rawExpOa === 'number' && Number.isFinite(rawExpOa) && rawExpOa > 0) {
+            expMsOa = rawExpOa < 1e11 ? rawExpOa * 1000 : rawExpOa;
+        }
+        else if (typeof rawExpOa === 'string' && rawExpOa.trim()) {
+            const parsed = /^\d+$/.test(rawExpOa.trim()) ? Number(rawExpOa.trim()) : Date.parse(rawExpOa.trim());
+            if (Number.isFinite(parsed) && parsed > 0)
+                expMsOa = parsed < 1e11 ? parsed * 1000 : parsed;
+        }
+        return !expMsOa || expMsOa - now <= STANDARD_EXPIRY_LEAD_MS;
+    }
+    if (channelId === 'kimi-work') {
+        const webRt = String(account.credentials?.webRefreshToken || account.credentials?.web_refresh_token || '').trim();
+        if (!webRt)
+            return false;
+        const webExp = Number(account.credentials?.webExpiresAt || 0);
+        return !webExp || webExp - now <= STANDARD_EXPIRY_LEAD_MS;
+    }
     if (channelId === 'loomy') {
         const webCookie = String(account.credentials?.webSessionCookie || account.credentials?.web_session_cookie || account.credentials?.cookie || '').trim();
         if (!webCookie)
