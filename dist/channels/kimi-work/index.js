@@ -324,6 +324,7 @@ export function createKimiWorkChannel(transport) {
                 headers,
                 body: cleanBody,
                 upstreamProtocol: 'openai-chat',
+                disguiseReport: `KimiWork kimi-code-cli/${getKimiCodeCliVersion()} (daimon=${KIMI_DAIMON_VERSION}${useFast ? ', speed=fast' : ''}, model=${targetModel})`,
             };
         },
 
@@ -338,9 +339,9 @@ export function createKimiWorkChannel(transport) {
         async refreshCredentials(account) {
             const { credentials: creds } = parseKimiWorkSessionInput(account.credentials || {});
             if (!creds.webRefreshToken) {
-                return { ok: false, message: '当前 Kimi Work 账号未保存 webRefreshToken（Work Key 本身仍可正常对话）' };
+                return null;
             }
-            const res = await transport.request(account, {
+            const res = await transport.requestJson(account, {
                 method: 'POST',
                 url: KIMI_WORK_REFRESH_URL,
                 headers: {
@@ -352,28 +353,28 @@ export function createKimiWorkChannel(transport) {
                 timeoutMs: 15_000,
             });
             if (res.status < 200 || res.status >= 300) {
-                return { ok: false, message: `Kimi 会员票据续期失败 (HTTP ${res.status}): ${String(res.rawText || '').slice(0, 160)}` };
+                throw new Error(`Kimi 会员票据续期失败 (HTTP ${res.status}): ${String(res.rawText || '').slice(0, 160)}`);
             }
             const access = String(res.data?.access_token ?? res.data?.accessToken ?? '').trim();
             const refresh = String(res.data?.refresh_token ?? res.data?.refreshToken ?? creds.webRefreshToken).trim();
-            if (!access) return { ok: false, message: 'Kimi 续期响应缺少 access_token' };
+            if (!access) throw new Error('Kimi 续期响应缺少 access_token');
             const webExpiresAt = decodeJwtExpiryMs(access) || (Date.now() + 30 * 60_000);
             return {
-                ok: true,
-                message: 'Kimi 会员 Web 票据续期成功',
-                updatedCredentials: {
+                credentials: {
                     ...account.credentials,
                     webAccessToken: access,
                     webRefreshToken: refresh,
                     webExpiresAt,
+                    refreshedAt: Date.now(),
                 },
+                expiresAt: webExpiresAt,
             };
         },
 
         async syncModels(account) {
             const { credentials: creds } = parseKimiWorkSessionInput(account.credentials || {});
             const tasks = [
-                transport.request(account, {
+                transport.requestJson(account, {
                     method: 'POST',
                     url: KIMI_WORK_CONFIG_URL,
                     headers: {
@@ -388,7 +389,7 @@ export function createKimiWorkChannel(transport) {
             ];
             if (creds.workToken) {
                 tasks.push(
-                    transport.request(account, {
+                    transport.requestJson(account, {
                         method: 'GET',
                         url: `${KIMI_WORK_BASE}/models`,
                         headers: {
@@ -419,14 +420,14 @@ export function createKimiWorkChannel(transport) {
             return out.length > 0 ? out : KIMI_WORK_DEFAULT_MODELS;
         },
 
-        async executeActivity(account, activityId) {
+        async executeActivity(activityId, account) {
             if (activityId !== 'get_balance') {
                 return { success: false, message: `Kimi Work 不支持动作: ${activityId}` };
             }
             const { credentials: creds } = parseKimiWorkSessionInput(account.credentials || {});
             const [gwRes, subRes] = await Promise.all([
                 creds.workToken
-                    ? transport.request(account, {
+                    ? transport.requestJson(account, {
                         method: 'GET',
                         url: `${KIMI_WORK_BASE}/models`,
                         headers: {
@@ -438,7 +439,7 @@ export function createKimiWorkChannel(transport) {
                     }).catch((err) => ({ status: 0, error: err?.message }))
                     : Promise.resolve(null),
                 creds.webAccessToken
-                    ? transport.request(account, {
+                    ? transport.requestJson(account, {
                         method: 'POST',
                         url: KIMI_WORK_MEMBER_URL,
                         headers: {

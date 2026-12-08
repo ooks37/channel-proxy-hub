@@ -4834,7 +4834,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261208a') && webJs.includes('?v=20261208a'));
+    assert.ok(webHtml.includes('?v=20261208b') && webJs.includes('?v=20261208b'));
 });
 
 
@@ -5276,7 +5276,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261208a") && mainJs.includes("?v=20261208a") && proJs.includes("?v=20261208a"));
+    assert.ok(html.includes("?v=20261208b") && mainJs.includes("?v=20261208b") && proJs.includes("?v=20261208b"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7242,7 +7242,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
     const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
-    assert.ok(html.includes('20261208a') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(html.includes('20261208b') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
     assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
 
@@ -7308,7 +7308,7 @@ test("2026-12-08a: OfficeAce, StepCode & Kimi Work pods — disguise, signing, s
     assert.equal(resolveOfficeAceMaasBase({}), "https://api.modelarts-maas.com");
 
     const mockOaTransport = {
-        async request(_acc, opts) {
+        async requestJson(_acc, opts) {
             if (opts.url.endsWith("/v2/models")) {
                 return {
                     status: 200,
@@ -7351,7 +7351,7 @@ test("2026-12-08a: OfficeAce, StepCode & Kimi Work pods — disguise, signing, s
     assert.ok(oaModels[0].displayName.includes("x0.5"));
     assert.ok(!oaModels.some((m) => OFFICEACE_UNAVAILABLE_MODEL_IDS.has(m.modelId)));
 
-    const oaCheckin = await oaPod.executeActivity(oaAcc, "daily_checkin");
+    const oaCheckin = await oaPod.executeActivity("daily_checkin", oaAcc);
     assert.equal(oaCheckin.success, true);
     assert.equal(oaCheckin.rewardSummary, "+50 积分");
 
@@ -7378,7 +7378,7 @@ test("2026-12-08a: OfficeAce, StepCode & Kimi Work pods — disguise, signing, s
     assert.equal(scHeaders["x-step-client"], "stepcode-desktop");
     assert.match(scHeaders["User-Agent"], /^StepCode\/\d+\.\d+\.\d+/);
     const scPod = createStepCodeChannel({
-        async request(_acc, opts) {
+        async requestJson(_acc, opts) {
             if (opts.url.endsWith("/models")) {
                 return { status: 200, data: { data: [{ id: "step-3.5-flash", model_type: "大语言模型" }, { id: "step-tts-mini", model_type: "语音模型" }] }, rawText: "" };
             }
@@ -7440,7 +7440,7 @@ test("2026-12-08a: OfficeAce, StepCode & Kimi Work pods — disguise, signing, s
     assert.deepEqual(props.mode.type, ["string", "null"]);
     assert.ok(!("type" in props.unionVal));
 
-    const kwPod = createKimiWorkChannel({ async request() { return { status: 200, data: {}, rawText: "" }; } });
+    const kwPod = createKimiWorkChannel({ async requestJson() { return { status: 200, data: {}, rawText: "" }; } });
     const kwPrep = kwPod.prepareChatRequest({ id: "kw-1", channelId: "kimi-work", credentials: parsedKw.credentials }, {
         model: "kimi-work/k3d1-agent-fast",
         stream: true,
@@ -7488,8 +7488,8 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     } = await import("../dist/core/protocol/stream-translator.js");
 
     // 1. Disguise & payload checks for Doubao Web vs Doubao Work Desktop
-    const dbPod = createDoubaoChannel({ async request() { return { status: 200, data: {}, rawText: "" }; } });
-    const dbwPod = createDoubaoWorkChannel({ async request() { return { status: 200, data: {}, rawText: "" }; } });
+    const dbPod = createDoubaoChannel({ async requestJson() { return { status: 200, data: {}, rawText: "" }; } });
+    const dbwPod = createDoubaoWorkChannel({ async requestJson() { return { status: 200, data: {}, rawText: "" }; } });
     const dbAcc = {
         id: "db-1",
         channelId: "doubao",
@@ -7616,8 +7616,171 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     // Frontend parity check
     const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(html.includes("?v=20261208a") && mainJs.includes("20261208a"));
+    assert.ok(html.includes("?v=20261208b") && mainJs.includes("20261208b"));
     for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
         assert.ok(mainJs.includes(marker), "UI missing " + marker);
     }
+});
+
+
+test("2026-12-08b: Deep Audit Fixes — requestJson/body contract, executeActivity(activityId, account), refreshCredentials, Host strip, PATCH norm, secret redaction & O6 QR UI", async () => {
+    const { createOfficeAceChannel, signOfficeAceV11Headers, exchangeOfficeAceAuthCode } = await import("../dist/channels/officeace/index.js");
+    const { createDoubaoChannel } = await import("../dist/channels/doubao/index.js");
+    const { createDoubaoWorkChannel } = await import("../dist/channels/doubao-work/index.js");
+    const { createStepCodeChannel } = await import("../dist/channels/stepcode/index.js");
+    const { createKimiWorkChannel } = await import("../dist/channels/kimi-work/index.js");
+    const { generateCodeArtsDpopKeyPair } = await import("../dist/channels/codearts/signer.js");
+    const { AccountTransport } = await import("../dist/core/egress/account-transport.js");
+
+    // 1. AccountTransport real API contract check (no pod may call nonexistent transport.request())
+    const realTransport = new AccountTransport({ resolveProxy: () => null });
+    assert.equal(typeof realTransport.requestJson, "function");
+    assert.equal(typeof realTransport.requestStream, "function");
+    assert.equal(typeof realTransport.request, "undefined");
+
+    for (const rel of [
+        "../dist/channels/officeace/index.js",
+        "../dist/channels/doubao-shared/index.js",
+        "../dist/channels/doubao/index.js",
+        "../dist/channels/doubao-work/index.js",
+        "../dist/channels/stepcode/index.js",
+        "../dist/channels/kimi-work/index.js",
+    ]) {
+        const src = fs.readFileSync(new URL(rel, import.meta.url), "utf8");
+        assert.ok(!src.includes("transport.request("), rel + " must use transport.requestJson(");
+        assert.ok(!src.includes("rawBody:"), rel + " must use body: instead of rawBody:");
+        assert.ok(!src.includes("executeActivity(account"), rel + " must use executeActivity(activityId, account)");
+    }
+
+    // 2. OfficeAce V11 outbound headers strip Host while keeping Host in SignedHeaders
+    const v11 = signOfficeAceV11Headers({
+        method: "GET",
+        url: "https://officeace.cn-southwest-2.huaweicloud-agentarts.com/v1/subscription",
+        accessKey: "AK",
+        secretKey: "SK",
+        securityToken: "STS",
+        dateStamp: "20261208T030000Z",
+    });
+    assert.equal(v11.Host, undefined);
+    assert.ok(v11.Authorization.includes("host;"));
+
+    // 3. OfficeAce exchangeOfficeAceAuthCode sends body (not rawBody!) & refreshCredentials returns { credentials, expiresAt }
+    const dpop = generateCodeArtsDpopKeyPair();
+    let capturedExchangeBody = "";
+    const exchanged = await exchangeOfficeAceAuthCode(async (opts) => {
+        capturedExchangeBody = String(opts.body || "");
+        return {
+            status: 200,
+            data: {
+                credentials: { access_key_id: "AK2", secret_access_key: "SK2", security_token: "STS2", project_id: "p2", expiration: "2026-12-08T06:00:00Z" },
+                refresh_token: "RT2",
+            },
+            rawText: "",
+        };
+    }, { code: "code1", codeVerifier: "ver1", dpopPrivateKeyJwk: dpop.privateKeyJwk, dpopPublicKeyJwk: dpop.publicKeyJwk });
+    assert.ok(capturedExchangeBody.includes("grant_type=authorization_code") && capturedExchangeBody.includes("code=code1"));
+    assert.equal(exchanged.accessKey, "AK2");
+
+    const oaPod = createOfficeAceChannel({
+        async requestJson(_acc, opts) {
+            if (opts.url.includes("/v1/oauth2/tokens")) {
+                assert.ok(String(opts.body || "").includes("grant_type=refresh_token"));
+                return {
+                    status: 200,
+                    data: {
+                        credentials: { access_key_id: "AK_NEW", secret_access_key: "SK_NEW", security_token: "STS_NEW", expiration: "2026-12-08T08:00:00Z" },
+                        refresh_token: "RT_NEW",
+                    },
+                    rawText: "",
+                };
+            }
+            if (opts.url.includes("/v1/claw/client-permission-validate")) {
+                assert.equal(opts.headers.host, undefined);
+                assert.equal(opts.headers.Host, undefined);
+                return {
+                    status: 200,
+                    data: { account_id: "acc99", subscription: { model_info: { model_auth_info: { model_app_key: "mk2", model_app_secret: "ms2" }, model_api_url_base: "modelgw.officeace.test" } } },
+                    rawText: "",
+                };
+            }
+            return { status: 200, data: {}, rawText: "" };
+        },
+    });
+    const oaRefreshed = await oaPod.refreshCredentials({ id: "oa-r", channelId: "officeace", credentials: exchanged });
+    assert.ok(oaRefreshed && oaRefreshed.credentials);
+    assert.equal(oaRefreshed.credentials.accessKey, "AK_NEW");
+    assert.equal(oaRefreshed.credentials.modelAppKey, "mk2");
+    assert.ok(oaRefreshed.expiresAt > 0);
+    // Non-refreshable account returns null (not { ok: false })
+    assert.equal(await oaPod.refreshCredentials({ id: "oa-b", channelId: "officeace", credentials: { modelAppKey: "k", modelAppSecret: "s" } }), null);
+
+    // 4. Kimi Work refreshCredentials returns { credentials, expiresAt } or null
+    const kwPod = createKimiWorkChannel({
+        async requestJson() {
+            return { status: 200, data: { access_token: "new_web_jwt", refresh_token: "new_web_rt" }, rawText: "" };
+        },
+    });
+    const kwRef = await kwPod.refreshCredentials({ id: "kw-r", channelId: "kimi-work", credentials: { workToken: "wk1", webRefreshToken: "old_rt" } });
+    assert.equal(kwRef.credentials.webAccessToken, "new_web_jwt");
+    assert.equal(kwRef.credentials.webRefreshToken, "new_web_rt");
+    assert.equal(await kwPod.refreshCredentials({ id: "kw-n", channelId: "kimi-work", credentials: { workToken: "wk1" } }), null);
+
+    // 5. All 5 pods include non-empty disguiseReport
+    const dbPod = createDoubaoChannel(realTransport);
+    const dbwPod = createDoubaoWorkChannel(realTransport);
+    const scPod = createStepCodeChannel(realTransport);
+    assert.ok(oaPod.prepareChatRequest({ id: "a", credentials: { modelAppKey: "k", modelAppSecret: "s" } }, { model: "glm-5.3", body: {} }).disguiseReport.includes("OfficeAce"));
+    assert.ok(dbPod.prepareChatRequest({ id: "a", credentials: { cookieHeader: "sessionid=s1" } }, { model: "doubao-auto", body: { messages: [{ role: "user", content: "hi" }] } }).disguiseReport.includes("Doubao Web"));
+    assert.ok(dbwPod.prepareChatRequest({ id: "a", credentials: { cookieHeader: "sessionid=s1", deviceId: "7612345678901234" } }, { model: "doubao-work-pro", body: { messages: [{ role: "user", content: "hi" }] } }).disguiseReport.includes("Doubao Work"));
+    assert.ok(scPod.prepareChatRequest({ id: "a", credentials: { apiKey: "sk-1" } }, { model: "step-5", body: {} }).disguiseReport.includes("StepCode"));
+    assert.ok(kwPod.prepareChatRequest({ id: "a", credentials: { workToken: "wk-1" } }, { model: "k3d1-agent", body: {} }).disguiseReport.includes("KimiWork"));
+
+    // 6. Real Fastify PATCH credential normalization & toPublicAccount secret redaction (StepCode login + Doubao modelCatalog)
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const scCreate = await app.inject({
+            method: "POST",
+            url: "/api/channels/stepcode/accounts",
+            payload: {
+                name: "sc-redact",
+                proxyMode: "direct",
+                credentials: { apiKey: "sk-step-secret-9999", profile: "step_plan", login: { accessToken: "OASIS_SECRET_AT", refreshToken: "OASIS_SECRET_RT", deviceId: "d1", appId: "a1" } },
+            },
+        });
+        assert.equal(scCreate.statusCode, 200);
+        const scPub = scCreate.json().account;
+        assert.equal(scPub.credentialsSummary.login, "[已保存会话]");
+        assert.ok(!JSON.stringify(scPub).includes("OASIS_SECRET_AT"));
+        assert.ok(!JSON.stringify(scPub).includes("sk-step-secret-9999"));
+
+        const dbCreate = await app.inject({
+            method: "POST",
+            url: "/api/channels/doubao-work/accounts",
+            payload: { name: "dbw-patch", proxyMode: "direct", credentials: { cookieHeader: "sessionid=init_secret_cookie_1234", modelCatalog: { "5": { id: "5", name: "豆包 2.1 Pro" } } } },
+        });
+        assert.equal(dbCreate.statusCode, 200);
+        const dbPub = dbCreate.json().account;
+        assert.equal(dbPub.credentialsSummary.modelCatalog, "1 个目录模型");
+        assert.ok(!JSON.stringify(dbPub).includes("init_secret_cookie_1234"));
+
+        // PATCH with raw sessionJson normalizes properly
+        const patchRes = await app.inject({
+            method: "PATCH",
+            url: `/api/channels/doubao-work/accounts/${dbPub.id}`,
+            payload: { credentials: { sessionJson: JSON.stringify({ cookieHeader: "sessionid=patched_cookie_8888; ttwid=t2", deviceId: "7699887766554433" }) } },
+        });
+        assert.equal(patchRes.statusCode, 200);
+        assert.equal(patchRes.json().account.credentialsSummary.deviceId, "7699887766554433");
+        assert.ok(!JSON.stringify(patchRes.json()).includes("patched_cookie_8888"));
+    } finally {
+        await app.close();
+    }
+
+    // 7. Frontend O6 non-cloud-browser QR display & openLogin field reset & textarea authFields support
+    const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    const iO6 = mainJs.indexOf("R(\"div\",O6,");
+    const iQr = mainJs.indexOf("key:\"cph-qr\"");
+    assert.ok(iO6 > 0 && iQr > iO6 && iQr - iO6 < 1200, "QR code card must be inside non-cloud-browser O6 branch");
+    assert.ok(mainJs.includes("securityToken:\"\",cookieHeader:\"\",modelAppKey:\"\",modelAppSecret:\"\",maasBaseUrl:\"\",profile:\"step_plan\",webRefreshToken:\"\"},o.value=!0"));
+    assert.ok(mainJs.includes("X.type===\"textarea\"?gt((E(),R(\"textarea\""));
 });
