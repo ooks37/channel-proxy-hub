@@ -1359,7 +1359,18 @@ export function registerProxyGatewayRoutes(app, deps) {
             let currentPrepared = null;
             let degradedAttempted = false;
             try {
-                let prepared = buildPrepared(false);
+                if (typeof pod.ensureReadyForChat === 'function') {
+                try {
+                    const updatedCreds = await pod.ensureReadyForChat(lease.account, { signal: abortController.signal });
+                    if (updatedCreds && typeof updatedCreds === 'object') {
+                        lease.account.credentials = updatedCreds;
+                        deps.accountRepo.update(lease.channelId, lease.account.id, { credentials: updatedCreds });
+                    }
+                } catch {
+                    // Best effort pre-chat bootstrap
+                }
+            }
+            let prepared = buildPrepared(false);
                 currentPrepared = prepared;
                 const getEffTransportAccount = (p) => (p && p.transportAccount) || lease.account;
                 const syncEffectiveProxyInfo = (p) => {
@@ -1477,7 +1488,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     const streamPrepared = (p) => {
                         const proto = p.upstreamProtocol ?? 'openai-chat';
                         const isGemini = proto === 'google-gemini';
-                        const nextBody = isGemini ? { ...p.body } : { ...p.body, stream: true };
+                        const isDoubao = proto === 'doubao-native';
+                        const nextBody = (isGemini || isDoubao) ? { ...p.body } : { ...p.body, stream: true };
                         if (proto === 'openai-chat' && !nextBody.stream_options) {
                             nextBody.stream_options = { include_usage: true };
                         }
@@ -1487,7 +1499,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         const next = {
                             ...p,
                             url: nextUrl,
-                            headers: { ...p.headers, Accept: 'text/event-stream' },
+                            headers: { ...p.headers, Accept: isDoubao ? 'text/event-stream, application/json' : 'text/event-stream' },
                             body: nextBody,
                         };
                         return typeof pod.signPreparedRequest === 'function'
@@ -1663,6 +1675,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             lease.channelId === 'autoclaw-intl';
                         const canonicalEvents = parseUpstreamStreamToCanonical(upstreamProto, guardedChunks, {
                             filterLeadingNewlineHeartbeats: stripNewlineHeartbeats,
+                            ...(prepared.streamOptions || {}),
                         });
                         try {
                             gated = await openGatedCanonicalStream(canonicalEvents);

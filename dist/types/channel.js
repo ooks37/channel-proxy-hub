@@ -14,6 +14,11 @@ export const CHANNEL_IDS = [
     'codearts',
     'loomy',
     'opencode',
+    'officeace',
+    'doubao',
+    'doubao-work',
+    'stepcode',
+    'kimi-work',
     'custom-api',
 ];
 export function isChannelId(value) {

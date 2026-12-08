@@ -14,6 +14,10 @@ import { normalizeFlexibleProxyLine } from '../db/repos/proxy-repo.js';
 import { tcpPingHost } from '../core/egress/account-transport.js';
 import { parseCodeArtsSessionInput } from '../channels/codearts/index.js';
 import { parseLoomySessionInput } from '../channels/loomy/index.js';
+import { parseOfficeAceSessionInput } from '../channels/officeace/index.js';
+import { parseDoubaoSessionInput } from '../channels/doubao-shared/index.js';
+import { parseStepCodeSessionInput } from '../channels/stepcode/index.js';
+import { parseKimiWorkSessionInput } from '../channels/kimi-work/index.js';
 import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 import {
     parseCustomApiKeys,
@@ -2363,6 +2367,54 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || '华为码道凭据解析失败' });
             }
         }
+        if (channelId === 'officeace') {
+            try {
+                const parsed = parseOfficeAceSessionInput(rawCreds);
+                if (!(parsed.credentials.modelAppKey && parsed.credentials.modelAppSecret) && !(parsed.credentials.accessKey && parsed.credentials.secretKey && parsed.credentials.securityToken)) {
+                    return reply.code(400).send({ error: '果办 OfficeAce 账号必须提供完整凭据 JSON 或 MaaS modelAppKey + modelAppSecret' });
+                }
+                for (const k of Object.keys(rawCreds)) delete rawCreds[k];
+                Object.assign(rawCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || '果办凭据解析失败' });
+            }
+        }
+        if (channelId === 'doubao' || channelId === 'doubao-work') {
+            try {
+                const parsed = parseDoubaoSessionInput(rawCreds, { defaultProfile: channelId === 'doubao-work' ? 'desktop' : 'web' });
+                if (!parsed.hasSession) {
+                    return reply.code(400).send({ error: '豆包账号必须提供包含 sessionid 的有效 Cookie' });
+                }
+                for (const k of Object.keys(rawCreds)) delete rawCreds[k];
+                Object.assign(rawCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || '豆包凭据解析失败' });
+            }
+        }
+        if (channelId === 'stepcode') {
+            try {
+                const parsed = parseStepCodeSessionInput(rawCreds);
+                if (!parsed.credentials.apiKey) {
+                    return reply.code(400).send({ error: 'StepCode 账号必须提供有效的 StepFun API Key 或 auth.json' });
+                }
+                for (const k of Object.keys(rawCreds)) delete rawCreds[k];
+                Object.assign(rawCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || 'StepCode 凭据解析失败' });
+            }
+        }
+        if (channelId === 'kimi-work') {
+            try {
+                const parsed = parseKimiWorkSessionInput(rawCreds);
+                if (!parsed.credentials.workToken) {
+                    return reply.code(400).send({ error: 'Kimi Work 账号必须提供 Work Token 或 Kimi 桌面 config.json' });
+                }
+                for (const k of Object.keys(rawCreds)) delete rawCreds[k];
+                Object.assign(rawCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || 'Kimi Work 凭据解析失败' });
+            }
+        }
         if (channelId === 'loomy') {
             try {
                 const parsedLoomy = parseLoomySessionInput(rawCreds);
@@ -2430,7 +2482,7 @@ export function registerAdminChannelRoutes(app, deps) {
             materializeCustomApiSeedModels(updated);
             triggerBestEffortCustomApiModelSync(updated.id);
         }
-        else if (channelId === 'opencode' || channelId === 'loomy') {
+        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work'].includes(channelId)) {
             triggerBestEffortChannelModelSync(channelId, updated.id);
         }
         triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -2583,7 +2635,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 clearCustomApiKeyCooldowns(accountId);
                 materializeCustomApiSeedModels(updated);
             }
-            else if (channelId === 'opencode' || channelId === 'loomy') {
+            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work'].includes(channelId)) {
                 triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -2744,9 +2796,16 @@ export function registerAdminChannelRoutes(app, deps) {
                 secretKey: body.secretKey ? String(body.secretKey) : undefined,
                 securityToken: body.securityToken ? String(body.securityToken) : undefined,
                 orgId: body.orgId ? String(body.orgId) : undefined,
+                cookieHeader: body.cookieHeader ? String(body.cookieHeader) : undefined,
+                modelAppKey: body.modelAppKey ? String(body.modelAppKey) : undefined,
+                modelAppSecret: body.modelAppSecret ? String(body.modelAppSecret) : undefined,
+                maasBaseUrl: body.maasBaseUrl ? String(body.maasBaseUrl) : undefined,
+                profile: body.profile ? String(body.profile) : undefined,
+                workToken: body.workToken ? String(body.workToken) : undefined,
+                webRefreshToken: body.webRefreshToken ? String(body.webRefreshToken) : undefined,
             });
             if (result.account) {
-                if (channelId === 'opencode' || channelId === 'loomy') {
+                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work'].includes(channelId)) {
                     triggerBestEffortChannelModelSync(channelId, result.account.id);
                 }
                 triggerBestEffortQuotaProbe(channelId, result.account.id);
@@ -3773,7 +3832,7 @@ export function registerAdminChannelRoutes(app, deps) {
     const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
         deps.scheduler.triggerOneTimeActivitiesForAccount?.(cid, aid);
-        if (cid === 'opencode' || cid === 'loomy') {
+        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work'].includes(cid)) {
             triggerBestEffortChannelModelSync(cid, aid);
         }
         triggerBestEffortQuotaProbe(cid, aid);

@@ -14,6 +14,11 @@ import { createQoderIntlChannel } from './qoder-intl/index.js';
 import { createCodeArtsChannel } from './codearts/index.js';
 import { createLoomyChannel } from './loomy/index.js';
 import { createOpenCodeChannel } from './opencode/index.js';
+import { createOfficeAceChannel } from './officeace/index.js';
+import { createDoubaoChannel } from './doubao/index.js';
+import { createDoubaoWorkChannel } from './doubao-work/index.js';
+import { createStepCodeChannel } from './stepcode/index.js';
+import { createKimiWorkChannel } from './kimi-work/index.js';
 import { createCustomApiChannel } from './custom-api/index.js';
 export function createChannelRegistry(transport) {
     const raw = {
@@ -32,6 +37,11 @@ export function createChannelRegistry(transport) {
         codearts: createCodeArtsChannel(transport),
         loomy: createLoomyChannel(transport),
         opencode: createOpenCodeChannel(transport),
+        officeace: createOfficeAceChannel(transport),
+        doubao: createDoubaoChannel(transport),
+        'doubao-work': createDoubaoWorkChannel(transport),
+        stepcode: createStepCodeChannel(transport),
+        'kimi-work': createKimiWorkChannel(transport),
         'custom-api': createCustomApiChannel(transport),
     };
     for (const pod of Object.values(raw)) {

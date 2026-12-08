@@ -15,6 +15,10 @@ import { AUTOCLAW_CALLBACK_PORTS, buildAutoClawSignedHeaders, decodeAutoClawJwt,
 import { buildQoderAuthUrl, buildQoderIdentityHeaders, createQoderPkcePair, decodeQoderJwt, exchangeQoderPat, fetchQoderUserInfo, getQoderRegionConfig, isQoderPatToken, parseQoderTimestampMs, QODER_DEFAULT_TOKEN_TTL_MS, stripQoderBearer, } from '../../channels/qoder-shared/core.js';
 import { buildCodeArtsAuthorizeUrl, buildCodeArtsLoginResultUrl, CODEARTS_LOGIN_PLUGIN_NAME, CODEARTS_LOGIN_TICKET_PATH, CODEARTS_MIN_CALLBACK_PORT, CODEARTS_PLUGIN_VERSION, CODEARTS_PORTAL_HOST, CODEARTS_REDIRECT_PATH, CODEARTS_SNAP_HOST, exchangeCodeArtsAuthCode, fetchCodeArtsCallerIdentity, isAllowedCodeArtsChaseUrl, isLoopbackHostname, parseCodeArtsSessionInput, } from '../../channels/codearts/index.js';
 import { generateCodeArtsDpopKeyPair, generateCodeArtsPkcePair } from '../../channels/codearts/signer.js';
+import { buildOfficeAceAuthorizeUrl, exchangeOfficeAceAuthCode, fetchOfficeAceModelInfo, generateOfficeAceDpopKeyPair, generateOfficeAcePkcePair, parseOfficeAceSessionInput, pollOfficeAceAuthCode, registerOfficeAceAuthState } from '../../channels/officeace/index.js';
+import { bootstrapDoubaoSession, fetchDoubaoIdentity, initDoubaoQrLogin, parseDoubaoSessionInput, pollDoubaoQrLogin } from '../../channels/doubao-shared/index.js';
+import { initStepCodeCliLogin, parseStepCodeSessionInput, pollStepCodeCliLogin } from '../../channels/stepcode/index.js';
+import { parseKimiWorkSessionInput } from '../../channels/kimi-work/index.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 function buildWorkBuddyLoginHeaders(channelId, domain, accessToken) {
     const base = {
@@ -307,13 +311,21 @@ export class RemoteLoginManager {
             const incomingPhone = String(creds.phone || '').trim();
             const incomingAk = channelId === 'codearts' ? String(creds.accessKey || '').trim() : '';
             const incomingOcKey = channelId === 'opencode' ? String(creds.apiKey || '').trim() : '';
-            if (incomingUid || incomingPhone || incomingAk || incomingOcKey) {
+            const incomingExtraKey = channelId === 'officeace' ? String(creds.accountId || creds.modelAppKey || '').trim()
+                : (channelId === 'doubao' || channelId === 'doubao-work') ? String(creds.sessionid || '').trim()
+                    : channelId === 'stepcode' ? String(creds.apiKey || '').trim()
+                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : '';
+            if (incomingUid || incomingPhone || incomingAk || incomingOcKey || incomingExtraKey) {
                 const existing = this.accountRepo.listByChannel(channelId).find((acc) => {
                     const c = acc.credentials || {};
                     const accUid = String(c.uid || c.userId || '').trim();
                     const accPhone = String(c.phone || '').trim();
                     const accAk = channelId === 'codearts' ? String(c.accessKey || '').trim() : '';
                     const accOcKey = channelId === 'opencode' ? String(c.apiKey || '').trim() : '';
+                    const accExtraKey = channelId === 'officeace' ? String(c.accountId || c.modelAppKey || '').trim()
+                        : (channelId === 'doubao' || channelId === 'doubao-work') ? String(c.sessionid || '').trim()
+                            : channelId === 'stepcode' ? String(c.apiKey || '').trim()
+                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : '';
                     if (incomingUid && accUid)
                         return incomingUid === accUid;
                     if (!incomingUid && incomingPhone && accPhone)
@@ -323,6 +335,8 @@ export class RemoteLoginManager {
                     if (incomingAk && accAk && incomingAk === accAk)
                         return true;
                     if (incomingOcKey && accOcKey && incomingOcKey === accOcKey)
+                        return true;
+                    if (incomingExtraKey && accExtraKey && incomingExtraKey === accExtraKey)
                         return true;
                     return false;
                 });
@@ -669,7 +683,7 @@ export class RemoteLoginManager {
         }
     }
     async handleDirectTokenMode(input, loginId, defaultName, now, expiresAt, proxy = null) {
-        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.sessionJson || '').trim();
+        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || '').trim();
         if (!rawToken) {
             throw new Error('请输入有效的访问令牌 / API Key / JWT');
         }
@@ -845,6 +859,66 @@ export class RemoteLoginManager {
                 };
                 maxConcurrency = 5;
             }
+        }
+        else if (input.channelId === 'officeace') {
+            const parsed = parseOfficeAceSessionInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                modelAppKey: input.modelAppKey || (!rawToken.startsWith('{') ? rawToken : ''),
+                modelAppSecret: input.modelAppSecret || input.secretKey || '',
+                maasBaseUrl: input.maasBaseUrl || input.baseUrl || input.endpoint || '',
+            });
+            if (!(parsed.credentials.modelAppKey && parsed.credentials.modelAppSecret) && !(parsed.credentials.accessKey && parsed.credentials.secretKey && parsed.credentials.securityToken)) {
+                throw new Error('果办 OfficeAce 必须提供完整凭据 JSON，或同时填写 modelAppKey 与 modelAppSecret');
+            }
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim() && parsed.accountId) {
+                derivedName = `果办-${parsed.accountId.slice(-6)}`;
+            }
+            maxConcurrency = 3;
+        }
+        else if (input.channelId === 'doubao' || input.channelId === 'doubao-work') {
+            const isWork = input.channelId === 'doubao-work';
+            const parsed = parseDoubaoSessionInput({
+                sessionJson: input.sessionJson || '',
+                cookieHeader: input.cookieHeader || (!input.sessionJson ? rawToken : ''),
+                deviceId: input.deviceId || '',
+            }, { defaultProfile: isWork ? 'desktop' : 'web' });
+            if (!parsed.hasSession) {
+                throw new Error('豆包凭据缺少有效的 sessionid Cookie，请完整复制包含 sessionid=... 的 Cookie 或使用官方扫码登录');
+            }
+            credentials = parsed.credentials;
+            maxConcurrency = isWork ? 1 : 2;
+        }
+        else if (input.channelId === 'stepcode') {
+            const parsed = parseStepCodeSessionInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                apiKey: input.apiKey || (!rawToken.startsWith('{') ? rawToken : ''),
+                profile: input.profile || 'step_plan',
+            });
+            if (!parsed.credentials.apiKey) {
+                throw new Error('StepCode 必须提供有效的 StepFun API Key 或 ~/.stepcode/auth.json 内容');
+            }
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim() && parsed.uid) {
+                derivedName = `StepCode-${parsed.uid.slice(-6)}`;
+            }
+            maxConcurrency = 4;
+        }
+        else if (input.channelId === 'kimi-work') {
+            const parsed = parseKimiWorkSessionInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                workToken: input.workToken || (!rawToken.startsWith('{') ? rawToken : ''),
+                webRefreshToken: input.webRefreshToken || input.refreshToken || '',
+                deviceId: input.deviceId || '',
+            });
+            if (!parsed.credentials.workToken) {
+                throw new Error('Kimi Work 必须提供 Kimi 桌面 config.json 内容或有效的 Work Token');
+            }
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim() && parsed.userId) {
+                derivedName = `KimiWork-${parsed.userId.slice(-6)}`;
+            }
+            maxConcurrency = 1;
         }
                 else if (input.channelId === 'custom-api') {
             const baseUrl = String(input.baseUrl || input.endpoint || '').trim();
@@ -1555,6 +1629,15 @@ export class RemoteLoginManager {
                 throw new Error('讯飞 Loomy 短信登录请使用本机滑块发码 (/login/sms/send + /login/sms/verify)');
             }
             return this.startLoomyDesktopOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'officeace') {
+            return this.startOfficeAceOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'doubao' || input.channelId === 'doubao-work') {
+            return this.startDoubaoQrLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'stepcode') {
+            return this.startStepCodeCliLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
         if (input.channelId === 'autoclaw-cn') {
             throw new Error('AutoClaw 国内版请使用短信验证码登录 (/login/sms/send + /login/sms/verify) 或切换为手动粘贴 JWT');
@@ -3892,6 +3975,266 @@ export class RemoteLoginManager {
                     session._internal.polling = false;
             }
         }, 2000);
+        session._internal.timer = timer;
+    }
+    async startOfficeAceOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        const doReq = (opts) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, opts);
+        const state = await registerOfficeAceAuthState(doReq);
+        const pkce = generateOfficeAcePkcePair();
+        const dpop = generateOfficeAceDpopKeyPair();
+        const authUrl = buildOfficeAceAuthorizeUrl({ state, codeChallenge: pkce.codeChallenge });
+        const session = {
+            loginId,
+            channelId: 'officeace',
+            mode: 'poll',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl,
+            state,
+            exitLabel,
+            hint: '请在下方云端隔离浏览器（或外部链接）完成华为云果办登录授权，后端正通过所选代理轮询换取 STS 三元组与 MaaS 推理密钥…',
+            createdAt: now,
+            expiresAt,
+            _internal: { state, pkce, dpop },
+        };
+        this.sessions.set(loginId, session);
+        this.startOfficeAcePolling(session, proxy);
+        await this.maybeLaunchCloudBrowser(input, session);
+        return this.publicSession(session);
+    }
+    startOfficeAcePolling(session, proxy) {
+        const timer = setInterval(async () => {
+            if (session.status !== 'pending') { this.stopTimer(session); return; }
+            if (Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                session.status = 'failed';
+                session.error = '果办 OAuth 登录已超时，请重新发起';
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '登录超时');
+                return;
+            }
+            if (!session._internal || session._internal.polling) return;
+            session._internal.polling = true;
+            try {
+                const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
+                const code = await pollOfficeAceAuthCode(doReq, session._internal.state);
+                if (!code) return;
+                this.stopTimer(session);
+                const exchanged = await exchangeOfficeAceAuthCode(doReq, {
+                    code,
+                    codeVerifier: session._internal.pkce.codeVerifier,
+                    dpopPrivateKeyJwk: session._internal.dpop.privateKeyJwk,
+                    dpopPublicKeyJwk: session._internal.dpop.publicKeyJwk,
+                });
+                let info = {};
+                try {
+                    const resInfo = await fetchOfficeAceModelInfo(doReq, exchanged, { autoSubscribe: true });
+                    if (resInfo.ok) {
+                        info = {
+                            ...(resInfo.accountId ? { accountId: resInfo.accountId } : {}),
+                            ...(resInfo.granted ? { modelAppKey: resInfo.modelAppKey, modelAppSecret: resInfo.modelAppSecret, maasBaseUrl: resInfo.maasBaseUrl } : {}),
+                        };
+                    }
+                } catch {}
+                const creds = { ...exchanged, ...info };
+                const derived = info.accountId ? `果办-${String(info.accountId).slice(-6)}` : session.accountName;
+                const account = this.upsertAccountByIdentity('officeace', {
+                    name: session.accountName.startsWith('officeace-') ? derived : session.accountName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency: 3,
+                    credentials: creds,
+                });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '果办登录成功');
+                this.onAccountCreated?.('officeace', account.id);
+            } catch (err) {
+                if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = err?.message || String(err);
+                    session._internal = undefined;
+                }
+            } finally {
+                if (session._internal) session._internal.polling = false;
+            }
+        }, 3000);
+        session._internal.timer = timer;
+    }
+    async startDoubaoQrLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        const doReq = (opts) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, opts);
+        const qrState = await initDoubaoQrLogin(doReq);
+        const isWork = input.channelId === 'doubao-work';
+        const session = {
+            loginId,
+            channelId: input.channelId,
+            mode: 'qr',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: qrState.authUrl,
+            qrDataUrl: qrState.qrDataUrl,
+            exitLabel,
+            hint: isWork
+                ? '请使用手机「豆包」App 扫描下方二维码登录；确认后将自动入库并补齐设备上下文与工作模式目录…'
+                : '请使用手机「豆包」App 扫描下方二维码登录；确认后将自动采集完整 Cookie 与官网真实设备上下文…',
+            createdAt: now,
+            expiresAt: Math.min(expiresAt, now + 180_000),
+            _internal: { qrState, deviceId: String(input.deviceId || '').trim() },
+        };
+        this.sessions.set(loginId, session);
+        this.startDoubaoQrPolling(session, proxy);
+        return this.publicSession(session);
+    }
+    startDoubaoQrPolling(session, proxy) {
+        const timer = setInterval(async () => {
+            if (session.status !== 'pending') { this.stopTimer(session); return; }
+            if (Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                session.status = 'failed';
+                session.error = '豆包登录二维码已超时过期，请重新发起';
+                session._internal = undefined;
+                return;
+            }
+            if (!session._internal || session._internal.polling) return;
+            session._internal.polling = true;
+            try {
+                const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
+                const r = await pollDoubaoQrLogin(doReq, session._internal.qrState);
+                if (r.state === 'scanned' && r.hint) {
+                    session.hint = r.hint;
+                    return;
+                }
+                if (r.state === 'expired') {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = r.error || '二维码已过期';
+                    session._internal = undefined;
+                    return;
+                }
+                if (r.state !== 'confirmed') return;
+                this.stopTimer(session);
+                const isWork = session.channelId === 'doubao-work';
+                const parsed = parseDoubaoSessionInput({
+                    cookieHeader: r.cookieHeader,
+                    deviceId: session._internal.deviceId || '',
+                }, { defaultProfile: isWork ? 'desktop' : 'web' });
+                let identity = null;
+                try { identity = await fetchDoubaoIdentity(doReq, parsed.credentials); } catch {}
+                const { credentials: synced } = await bootstrapDoubaoSession(doReq, {
+                    ...parsed.credentials,
+                    ...(identity?.userId ? { userId: identity.userId } : {}),
+                }, { isWork });
+                const displayName = identity?.name || session.accountName;
+                const account = this.upsertAccountByIdentity(session.channelId, {
+                    name: session.accountName.startsWith(`${session.channelId}-`) ? displayName : session.accountName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency: isWork ? 1 : 2,
+                    credentials: synced,
+                });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                this.onAccountCreated?.(session.channelId, account.id);
+            } catch (err) {
+                if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = err?.message || String(err);
+                    session._internal = undefined;
+                }
+            } finally {
+                if (session._internal) session._internal.polling = false;
+            }
+        }, 2000);
+        session._internal.timer = timer;
+    }
+    async startStepCodeCliLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        const doReq = (opts) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, opts);
+        const profile = String(input.profile || 'step_plan').trim();
+        const flow = await initStepCodeCliLogin(doReq, profile);
+        const session = {
+            loginId,
+            channelId: 'stepcode',
+            mode: 'poll',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: flow.authUrl,
+            exitLabel,
+            hint: '请在下方云端浏览器（或外部链接）登录 StepFun 并确认授权，服务器将自动轮询获取 StepCode API Key 与活动额度会话…',
+            createdAt: now,
+            expiresAt,
+            _internal: { flow },
+        };
+        this.sessions.set(loginId, session);
+        this.startStepCodePolling(session, proxy);
+        await this.maybeLaunchCloudBrowser(input, session);
+        return this.publicSession(session);
+    }
+    startStepCodePolling(session, proxy) {
+        const interval = Math.max(2000, Number(session._internal?.flow?.intervalMs) || 2500);
+        const timer = setInterval(async () => {
+            if (session.status !== 'pending') { this.stopTimer(session); return; }
+            if (Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                session.status = 'failed';
+                session.error = 'StepCode 远程授权已超时，请重新发起';
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '登录超时');
+                return;
+            }
+            if (!session._internal || session._internal.polling) return;
+            session._internal.polling = true;
+            try {
+                const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
+                const r = await pollStepCodeCliLogin(doReq, session._internal.flow);
+                if (r.state === 'failed') {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = r.error || 'StepFun 授权被拒绝';
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, '授权失败');
+                    return;
+                }
+                if (r.state !== 'ready') return;
+                this.stopTimer(session);
+                const derived = r.uid ? `StepCode-${r.uid.slice(-6)}` : session.accountName;
+                const account = this.upsertAccountByIdentity('stepcode', {
+                    name: session.accountName.startsWith('stepcode-') ? derived : session.accountName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency: 4,
+                    credentials: {
+                        apiKey: r.apiKey,
+                        profile: r.profile,
+                        ...(r.uid ? { uid: r.uid } : {}),
+                        ...(r.login ? { login: r.login } : {}),
+                    },
+                });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, 'StepCode 登录成功');
+                this.onAccountCreated?.('stepcode', account.id);
+            } catch (err) {
+                if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = err?.message || String(err);
+                    session._internal = undefined;
+                }
+            } finally {
+                if (session._internal) session._internal.polling = false;
+            }
+        }, interval);
         session._internal.timer = timer;
     }
     async shutdown() {

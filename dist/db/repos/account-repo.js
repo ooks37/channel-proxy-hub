@@ -195,6 +195,80 @@ export function evaluateAccountRenewal(acc) {
             tokenExpiresAt,
         };
     }
+    if (channelId === 'officeace') {
+        const hasDpop = Boolean(c.dpopPrivateKeyJwk || c.dpop_private_key_jwk || c.dpopPrivateJwk || c.dpop_private_jwk);
+        const hasBasic = Boolean((c.modelAppKey || c.model_app_key) && (c.modelAppSecret || c.model_app_secret));
+        if (refreshToken && hasDpop) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: true,
+                status: 'renewable',
+                badge: '可续期·DPoP',
+                method: 'OAuth DPoP+STS',
+                detail: '已含一次性 RefreshToken + DPoP 私钥，STS 与 MaaS 密钥临期单飞自动续期（每 15 分钟巡检 + 401 刷新）',
+                tokenExpiresAt,
+            };
+        }
+        if (hasBasic) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: false,
+                status: 'permanent',
+                badge: 'MaaS Basic',
+                method: 'MaaS AppKey/Secret',
+                detail: '使用 MaaS 推理密钥直连（如需每日签到与 STS 续期，建议通过华为云 OAuth 登录）',
+                tokenExpiresAt: null,
+            };
+        }
+        return {
+            channelSupportsRefresh: true,
+            renewable: false,
+            status: 'missing_material',
+            badge: '缺DPoP/RT',
+            method: 'STS 临时凭据',
+            detail: '当前凭据缺少 RefreshToken 或 DPoP 私钥，请重新通过果办 OAuth 登录',
+            tokenExpiresAt,
+        };
+    }
+    if (channelId === 'doubao' || channelId === 'doubao-work') {
+        const hasCookie = Boolean(str('cookieHeader', 'cookie', 'sessionid'));
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: hasCookie ? 'cookie_session' : 'missing_material',
+            badge: hasCookie ? 'Cookie 会话' : '缺 Cookie',
+            method: '豆包官方 Cookie',
+            detail: hasCookie
+                ? '豆包会话 Cookie（支持扫码一键更新；触发 710022004 时请在官网完成验证或重新扫码）'
+                : '缺少有效 sessionid Cookie，请使用扫码登录或粘贴 Cookie',
+            tokenExpiresAt: null,
+        };
+    }
+    if (channelId === 'stepcode') {
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: 'permanent',
+            badge: '长期 API Key',
+            method: 'StepFun CLI Key',
+            detail: 'StepCode 官方 API Key 长期有效（x-step-client: stepcode-desktop 伪装自动放行活动额度）',
+            tokenExpiresAt: null,
+        };
+    }
+    if (channelId === 'kimi-work') {
+        const hasWebRt = Boolean(str('webRefreshToken', 'web_refresh_token', 'refreshToken'));
+        return {
+            channelSupportsRefresh: true,
+            renewable: hasWebRt,
+            status: hasWebRt ? 'renewable' : 'permanent',
+            badge: hasWebRt ? '可续期·会员' : 'Work Key',
+            method: hasWebRt ? 'Work Key + Web RT' : 'Kimi Work Key',
+            detail: hasWebRt
+                ? 'Work Key 直连推理网关 + Web 会员票据自动续期以持续读取共享额度'
+                : '仅保存 Work Key（推理正常；粘贴桌面 config.json 可同步开启月度共享额度自动续期）',
+            tokenExpiresAt: Number(c.webExpiresAt) || null,
+        };
+    }
     if (channelId === 'codearts') {
         const securityToken = str('securityToken', 'security_token', 'securitytoken');
         const explicitKind = str('credentialKind', 'credential_kind').toLowerCase();

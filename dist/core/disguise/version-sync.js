@@ -15,6 +15,7 @@ export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     qoder: { version: '1.1.106', label: 'Qoder CLI', source: 'https://registry.npmjs.org/@qoder-ai/qodercli/latest' },
     opencode: { version: '2.4.5', label: 'OpenCode CLI', source: 'https://github.com/anomalyco/opencode/releases/latest' },
     zcode: { version: '4.1.2', label: 'ZCode Desktop', source: 'https://zcode.z.ai/api/v1/releases/electron/manifest' },
+    doubao: { version: '3.48.6', label: '豆包 / 豆包工作 PC', source: 'https://www.doubao.com/chat/ (_ROUTER_DATA pc_version)' },
     chrome: { version: '158.0.8127.107', label: 'Chrome Stable', source: 'chrome-for-testing last-known-good-versions' },
 });
 
@@ -220,6 +221,20 @@ async function probeVersion(key, fetcher) {
         const txt = await res.text();
         const m = /^version:\s*([^\s#]+)/m.exec(txt);
         return sanitizeVersion(m?.[1]);
+    }
+    if (key === 'doubao') {
+        const res = await f('https://www.doubao.com/chat/', {
+            method: 'GET',
+            redirect: 'manual',
+            headers: { Accept: 'text/html', 'User-Agent': ua },
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const html = await res.text();
+        const m = /window\._ROUTER_DATA\s*=\s*([\s\S]*?)<\/script>/.exec(html);
+        if (!m?.[1]) throw new Error('router_data_missing');
+        const data = JSON.parse(m[1].trim().replace(/;$/, ''));
+        const v = data?.loaderData?.chat_layout?.chat_layout?.pc_version;
+        return sanitizeVersion(v);
     }
     if (key === 'chrome') {
         const res = await f('https://registry.npmmirror.com/-/binary/chrome-for-testing/last-known-good-versions.json', {
