@@ -8590,3 +8590,89 @@ test("58. Qoder Check-in Hardening (multi-campaign claim, rotated refreshToken p
     assert.equal(promoOnlyRes.quotaUpdate.remainCredits, 900);
     assert.equal(isNonFatalActivityMessage(promoOnlyRes.message), true, "no-campaign Qoder message must stay non-fatal");
 });
+
+test("59. Regression: WorkBuddy CN & Intl remote login start (no edition ReferenceError) & direct JSON/token import", async () => {
+    const { RemoteLoginManager } = await import("../dist/core/auth/remote-login-manager.js");
+    const calls = [];
+    const created = [];
+    const mockTransport = {
+        async requestWithExplicitProxy(_proxyMode, _proxy, req) {
+            calls.push(req);
+            if (String(req.url).includes("/v2/plugin/auth/state")) {
+                const isIntl = String(req.url).includes("workbuddy.ai");
+                return {
+                    status: 200,
+                    data: {
+                        code: 0,
+                        data: {
+                            state: isIntl ? "st-intl-1" : "st-cn-1",
+                            authUrl: isIntl
+                                ? "https://www.workbuddy.ai/login?platform=workbuddy-ai&state=st-intl-1"
+                                : "https://www.workbuddy.cn/login?platform=workbuddy&state=st-cn-1",
+                        },
+                    },
+                    rawText: "{}",
+                };
+            }
+            return { status: 200, data: { code: 11217, msg: "login ing..." }, rawText: "{}" };
+        },
+    };
+    const mockProxyRepo = { getById: () => null, listByChannel: () => [] };
+    const mockAccountRepo = {
+        listByChannel: () => [],
+        create: (ch, payload) => {
+            const acc = { id: ch + "-test-1", channelId: ch, ...payload };
+            created.push(acc);
+            return acc;
+        },
+        update: (ch, id, payload) => ({ id, channelId: ch, ...payload }),
+    };
+    const mgr = new RemoteLoginManager(mockTransport, mockAccountRepo, mockProxyRepo);
+
+    // 1. Both CN & Intl start() must succeed without ReferenceError: edition is not defined
+    const cnSess = await mgr.start({ channelId: "workbuddy-cn", proxyMode: "direct", useCloudBrowser: false });
+    assert.equal(cnSess.status, "pending");
+    assert.equal(cnSess.mode, "poll");
+    assert.match(cnSess.authUrl, /^https:\/\/www\.workbuddy\.cn\/login\?platform=workbuddy/);
+    assert.doesNotMatch(cnSess.hint, /OneID/);
+    mgr.cancel(cnSess.loginId);
+
+    const intlSess = await mgr.start({ channelId: "workbuddy-intl", proxyMode: "direct", useCloudBrowser: false });
+    assert.equal(intlSess.status, "pending");
+    assert.equal(intlSess.mode, "poll");
+    assert.match(intlSess.authUrl, /^https:\/\/www\.workbuddy\.ai\/login\?platform=workbuddy-ai/);
+    assert.match(intlSess.hint, /OneID/);
+    mgr.cancel(intlSess.loginId);
+
+    const stateCalls = calls.filter((c) => String(c.url).includes("/v2/plugin/auth/state"));
+    assert.equal(stateCalls.length, 2);
+    assert.equal(stateCalls[0].headers["X-Domain"], "copilot.tencent.com");
+    assert.equal(stateCalls[1].headers["X-Domain"], "www.workbuddy.ai");
+    assert.match(stateCalls[0].headers["X-Product-Version"], /^\d+\.\d+\.\d+$/);
+    assert.match(stateCalls[1].headers["X-Product-Version"], /^\d+\.\d+\.\d+$/);
+
+    // 2. Direct token mode supports pasted JSON credentials & rejects JSON missing accessToken
+    const jsonRes = await mgr.start({
+        channelId: "workbuddy-cn",
+        mode: "token",
+        proxyMode: "direct",
+        accessToken: JSON.stringify({
+            accessToken: "Bearer wb-tok-123",
+            refreshToken: "wb-rt-456",
+            uid: "u-999",
+            enterpriseId: "ent-1",
+            nickname: "测试小熊",
+        }),
+    });
+    assert.equal(jsonRes.status, "completed");
+    assert.equal(jsonRes.account.name, "测试小熊");
+    assert.equal(jsonRes.account.credentials.accessToken, "wb-tok-123");
+    assert.equal(jsonRes.account.credentials.refreshToken, "wb-rt-456");
+    assert.equal(jsonRes.account.credentials.uid, "u-999");
+    assert.equal(jsonRes.account.credentials.enterpriseId, "ent-1");
+
+    await assert.rejects(
+        () => mgr.start({ channelId: "workbuddy-intl", mode: "token", proxyMode: "direct", accessToken: JSON.stringify({ uid: "only-uid" }) }),
+        /accessToken/,
+    );
+});

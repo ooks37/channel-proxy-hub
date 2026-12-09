@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { randomDesktopDeviceName, randomDesktopModel, randomDigits, } from '../disguise/fingerprint-store.js';
-import { decodeWorkBuddyJwtMeta, WB_CN_CHAT_ORIGIN, WB_CN_CHAT_UA, WB_CN_IDE_VERSION, WB_INTL_CONFIG_UA, WB_INTL_IDE_VERSION, WB_INTL_ORIGIN, } from '../../channels/workbuddy-shared/disguise.js';
+import { decodeWorkBuddyJwtMeta, getWorkBuddyChatUa, getWorkBuddyIdeVersion, WB_CN_CHAT_ORIGIN, WB_INTL_ORIGIN, } from '../../channels/workbuddy-shared/disguise.js';
 import { decodeJwtUserId, resolveZCodeCodingKey, ZCODE_APP_VERSION, ZCODE_REGIONS, } from '../../channels/zcode-shared/disguise.js';
 import { decodeRaccoonJwtClaims, encryptRaccoonPhone, maskRaccoonPhone, normalizeRaccoonNationCode, normalizeRaccoonPhone, RACCOON_CAPTCHA_DEFAULT, RACCOON_CLIENT_NAME, RACCOON_CLIENT_VERSION, RACCOON_DESKTOP_UA, RACCOON_ORIGIN, RACCOON_PLATFORM, stripBearerPrefix, } from '../../channels/raccoon/index.js';
 import { buildTraeDeviceProof, parseTraeExchangeResult, TRAE_CLIENT_UA, TRAE_DEVICE_BRAND, TRAE_DEVICE_NAME, TRAE_IDE_VERSION, TRAE_OS_VERSION, TRAE_PLUGIN_VERSION, TRAE_SOLO_CLIENT_ID, } from '../../channels/trae/index.js';
@@ -21,11 +21,12 @@ import { initStepCodeCliLogin, parseStepCodeSessionInput, pollStepCodeCliLogin }
 import { parseKimiWorkSessionInput } from '../../channels/kimi-work/index.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 function buildWorkBuddyLoginHeaders(channelId, domain, accessToken) {
+    const edition = channelId === 'workbuddy-intl' ? 'intl' : 'cn';
     const base = {
         Accept: 'application/json',
-        'User-Agent': channelId === 'workbuddy-intl' ? WB_INTL_CONFIG_UA : WB_CN_CHAT_UA,
+        'User-Agent': getWorkBuddyChatUa(edition),
         'X-Product': 'SaaS',
-        'X-Product-Version': channelId === 'workbuddy-intl' ? WB_INTL_IDE_VERSION : WB_CN_IDE_VERSION,
+        'X-Product-Version': getWorkBuddyIdeVersion(edition),
         'X-Domain': domain,
     };
     if (accessToken) {
@@ -691,21 +692,39 @@ export class RemoteLoginManager {
         let maxConcurrency = 2;
         let derivedName = (input.accountName || '').trim() || defaultName;
         if (input.channelId === 'workbuddy-cn' || input.channelId === 'workbuddy-intl') {
-            const cleanTok = stripBearerPrefix(rawToken);
+            let parsedJson = null;
+            if (rawToken.startsWith('{')) {
+                try {
+                    const obj = JSON.parse(rawToken);
+                    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                        parsedJson = obj;
+                    }
+                }
+                catch {
+                    // fall back to treating rawToken as an opaque access token
+                }
+            }
+            const cleanTok = stripBearerPrefix(String(parsedJson?.accessToken || parsedJson?.access_token || parsedJson?.token || (!parsedJson ? rawToken : '')));
+            if (!cleanTok) {
+                throw new Error('WorkBuddy 必须提供有效的 accessToken（或包含 accessToken 的凭证 JSON）');
+            }
             const jwtMeta = decodeWorkBuddyJwtMeta(cleanTok);
-            const defaultEndpoint = input.channelId === 'workbuddy-cn' ? WB_CN_CHAT_ORIGIN : WB_INTL_ORIGIN;
-            const defaultDomain = input.channelId === 'workbuddy-cn' ? 'copilot.tencent.com' : 'www.workbuddy.ai';
-            const customDomain = String(input.domain || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+            const edition = input.channelId === 'workbuddy-intl' ? 'intl' : 'cn';
+            const defaultEndpoint = edition === 'intl' ? WB_INTL_ORIGIN : WB_CN_CHAT_ORIGIN;
+            const defaultDomain = edition === 'intl' ? 'www.workbuddy.ai' : 'copilot.tencent.com';
+            const customDomain = String(input.domain || parsedJson?.domain || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+            const customEnterpriseId = String(input.enterpriseId || parsedJson?.enterpriseId || parsedJson?.enterprise_id || '').trim();
             credentials = {
                 accessToken: cleanTok,
-                refreshToken: (input.refreshToken || '').trim(),
-                uid: (input.uid || jwtMeta.uid || '').trim(),
-                endpoint: (input.endpoint || '').trim() || defaultEndpoint,
+                refreshToken: String(input.refreshToken || parsedJson?.refreshToken || parsedJson?.refresh_token || '').trim(),
+                uid: String(input.uid || parsedJson?.uid || parsedJson?.userId || jwtMeta.uid || '').trim(),
+                endpoint: String(input.endpoint || parsedJson?.endpoint || '').trim() || defaultEndpoint,
                 domain: customDomain || defaultDomain,
-                ...(String(input.enterpriseId || '').trim() ? { enterpriseId: String(input.enterpriseId).trim() } : {}),
+                ...(customEnterpriseId ? { enterpriseId: customEnterpriseId } : {}),
             };
-            if (!input.accountName?.trim() && jwtMeta.nickname) {
-                derivedName = jwtMeta.nickname;
+            const derivedNickname = String(parsedJson?.nickname || jwtMeta.nickname || '').trim();
+            if (!input.accountName?.trim() && derivedNickname) {
+                derivedName = derivedNickname;
             }
         }
         else if (input.channelId === 'zcode-cn' || input.channelId === 'zcode-intl') {
@@ -988,9 +1007,10 @@ export class RemoteLoginManager {
         }
         // 1. WorkBuddy CN / Intl: Cloud OAuth State Polling (CN hits copilot.tencent.com + platform=workbuddy!)
         if (input.channelId === 'workbuddy-cn' || input.channelId === 'workbuddy-intl') {
-            const endpoint = input.channelId === 'workbuddy-cn' ? WB_CN_CHAT_ORIGIN : WB_INTL_ORIGIN;
-            const domain = input.channelId === 'workbuddy-cn' ? 'copilot.tencent.com' : 'www.workbuddy.ai';
-            const platform = input.channelId === 'workbuddy-cn' ? 'workbuddy' : 'workbuddy-ai';
+            const edition = input.channelId === 'workbuddy-intl' ? 'intl' : 'cn';
+            const endpoint = edition === 'intl' ? WB_INTL_ORIGIN : WB_CN_CHAT_ORIGIN;
+            const domain = edition === 'intl' ? 'www.workbuddy.ai' : 'copilot.tencent.com';
+            const platform = edition === 'intl' ? 'workbuddy-ai' : 'workbuddy';
             const initRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
                 method: 'POST',
                 url: `${endpoint}/v2/plugin/auth/state?platform=${platform}`,
