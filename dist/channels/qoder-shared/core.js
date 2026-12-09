@@ -873,29 +873,129 @@ const QODER_SASH_CLIENT_TYPE = '10';
 const QODER_SASH_USER_AGENT = 'Qoder';
 const QODER_CAMPAIGNS_PATH = '/sash/api/v1/me/campaigns';
 const QODER_SASH_OPENAPI = { cn: 'https://openapi.qoder.com.cn', intl: 'https://openapi.qoder.sh' };
+const QODER_SENTINEL_MAX_EXPIRY_MS = 4102444800000; // 2100-01-01 (filters 9999-12-31 permanent sentinels)
 
-export function buildQoderSashHeaders(accessToken) {
+function filterQoderRealExpiryMs(ts) {
+    return typeof ts === 'number' && Number.isFinite(ts) && ts > 0 && ts < QODER_SENTINEL_MAX_EXPIRY_MS ? ts : null;
+}
+
+export function buildQoderSashHeaders(accessToken, region = 'cn') {
     const clean = stripQoderBearer(accessToken);
     return {
         authorization: `Bearer ${clean}`,
         'cosy-clienttype': QODER_SASH_CLIENT_TYPE,
         accept: 'application/json',
-        'accept-language': 'zh-CN',
+        'accept-language': region === 'intl' ? 'en-US,en;q=0.9,zh-CN;q=0.8' : 'zh-CN',
         'user-agent': QODER_SASH_USER_AGENT,
+        ...(region === 'intl' ? { 'x-qoder-region': '2' } : {}),
     };
 }
 
+export async function fetchQoderQuotaSnapshot(doReq, region, token) {
+    const cfg = getQoderRegionConfig(region);
+    let planName;
+    let total = null;
+    let used = null;
+    let remain = null;
+    let nearestExpiryAt = null;
+    const planUrl = `${cfg.openApiBaseUrl}/api/v2/user/plan`;
+    const quotaUrl = `${cfg.openApiBaseUrl}/api/v2/quota/usage`;
+    const [planRes, qRes] = await Promise.all([
+        doReq({
+            method: 'GET',
+            url: planUrl,
+            headers: buildQoderIdentityHeaders(region, planUrl, token, false),
+            timeoutMs: 12_000,
+        }).catch(() => null),
+        doReq({
+            method: 'GET',
+            url: quotaUrl,
+            headers: buildQoderIdentityHeaders(region, quotaUrl, token, false),
+            timeoutMs: 12_000,
+        }).catch(() => null),
+    ]);
+    if (planRes && planRes.status >= 200 && planRes.status < 300 && planRes.data && typeof planRes.data === 'object') {
+        planName = String(planRes.data.plan_tier_name || planRes.data.planTierName || planRes.data.plan_name || '').trim() || undefined;
+        const endDate = filterQoderRealExpiryMs(parseQoderTimestampMs(planRes.data.end_date ?? planRes.data.endDate, undefined));
+        if (endDate) nearestExpiryAt = endDate;
+    }
+    if (qRes && qRes.status >= 200 && qRes.status < 300 && qRes.data && typeof qRes.data === 'object') {
+        const qd = qRes.data;
+        const uq = qd.user_quota || qd.userQuota || {};
+        const aq = qd.add_on_quota || qd.addOnQuota || {};
+        const oq = qd.org_resource_package || qd.orgResourcePackage || qd.shared_quota || qd.sharedQuota || {};
+        const nums = [uq, aq, oq].filter((x) => x && typeof x === 'object');
+        let sumRemain = 0;
+        let sumTotal = 0;
+        let sumUsed = 0;
+        let hasAnyNum = false;
+        for (const x of nums) {
+            if (x.remaining != null && Number.isFinite(Number(x.remaining))) {
+                sumRemain += Number(x.remaining);
+                hasAnyNum = true;
+            }
+            if (x.total != null && Number.isFinite(Number(x.total))) {
+                sumTotal += Number(x.total);
+                hasAnyNum = true;
+            }
+            if (x.used != null && Number.isFinite(Number(x.used))) {
+                sumUsed += Number(x.used);
+            }
+        }
+        if (hasAnyNum) {
+            remain = Math.round(sumRemain * 100) / 100;
+            total = sumTotal > 0 ? Math.round(sumTotal * 100) / 100 : null;
+            used = sumUsed > 0 ? Math.round(sumUsed * 100) / 100 : (total != null ? Math.max(0, total - remain) : null);
+        }
+        const qExp = filterQoderRealExpiryMs(parseQoderTimestampMs(qd.expires_at ?? qd.expiresAt, undefined));
+        if (qExp && (!nearestExpiryAt || qExp < nearestExpiryAt)) {
+            nearestExpiryAt = qExp;
+        }
+    }
+    const quotaUpdate = remain !== null
+        ? {
+            remain,
+            remainKnown: true,
+            remainCredits: remain,
+            ...(total !== null ? { total } : {}),
+            ...(used !== null ? { used } : {}),
+            ...(planName ? { planName } : {}),
+            nearestExpiryAt,
+            updatedAt: Date.now(),
+        }
+        : (planName || nearestExpiryAt
+            ? {
+                remainKnown: false,
+                ...(planName ? { planName } : {}),
+                nearestExpiryAt,
+                updatedAt: Date.now(),
+            }
+            : null);
+    return { planName, total, used, remain, nearestExpiryAt, quotaUpdate };
+}
+
+function extractQoderCampaignTitle(row) {
+    const placements = Array.isArray(row?.placements) ? row.placements : [];
+    for (const p of placements) {
+        const title = String(p?.content?.zh?.title || p?.content?.en?.title || '').trim();
+        if (title) return title;
+    }
+    return String(row?.campaignKey || row?.campaignId || '').trim();
+}
+
 export async function claimQoderDailyCheckin(transport, account, region, token, refreshFn = null) {
-    const base = QODER_SASH_OPENAPI[region === 'intl' ? 'intl' : 'cn'];
+    const effRegion = region === 'intl' ? 'intl' : 'cn';
+    const base = QODER_SASH_OPENAPI[effRegion];
+    const doReq = (req) => transport.requestJson(account, req);
     let curToken = String(token || '').trim();
-    const fetchList = (tok) => transport.requestJson(account, {
-        method: 'GET',
-        url: `${base}${QODER_CAMPAIGNS_PATH}?forceRefresh=true`,
-        headers: buildQoderSashHeaders(tok),
-        timeoutMs: 15_000,
+    let refreshedCredentials = null;
+    const attachMeta = (payload, quotaSnap = null) => ({
+        ...payload,
+        ...(refreshedCredentials ? { updatedCredentials: refreshedCredentials } : {}),
+        ...(quotaSnap?.quotaUpdate ? { quotaUpdate: quotaSnap.quotaUpdate } : {}),
     });
-    let res = await fetchList(curToken);
-    if (res.status === 401 && typeof refreshFn === 'function') {
+    const tryRefresh = async () => {
+        if (typeof refreshFn !== 'function') return false;
         try {
             const fresh = await refreshFn(account);
             const nextTok = fresh?.credentials
@@ -903,73 +1003,146 @@ export async function claimQoderDailyCheckin(transport, account, region, token, 
                 : '';
             if (nextTok && !isQoderPatToken(nextTok)) {
                 curToken = nextTok;
-                res = await fetchList(curToken);
+                refreshedCredentials = fresh.credentials;
+                return true;
             }
         }
         catch {
-            // fall through with the original failure
+            // fall through with original failure
         }
+        return false;
+    };
+    const fetchList = (tok) => doReq({
+        method: 'GET',
+        url: `${base}${QODER_CAMPAIGNS_PATH}?forceRefresh=true`,
+        headers: buildQoderSashHeaders(tok, effRegion),
+        timeoutMs: 15_000,
+    });
+
+    let res = await fetchList(curToken);
+    if (res.status === 401 && (await tryRefresh())) {
+        res = await fetchList(curToken);
     }
     if (res.status === 401) {
-        return { success: false, message: '签到活动查询鉴权失败 (401)：令牌可能已过期，请刷新令牌或重新登录' };
+        return attachMeta({ success: false, message: '签到活动查询鉴权失败 (401)：令牌可能已过期，请刷新令牌或重新登录' });
     }
     if (res.status < 200 || res.status >= 300) {
-        return { success: false, message: `签到活动查询失败 (HTTP ${res.status}): ${String(res.rawText || '').slice(0, 120)}` };
+        return attachMeta({ success: false, message: `签到活动查询失败 (HTTP ${res.status}): ${String(res.rawText || '').slice(0, 120)}` });
     }
     const data = res.data && typeof res.data === 'object' ? res.data : {};
     const campaigns = Array.isArray(data.campaigns) ? data.campaigns : [];
+    const claimableRows = [];
     let claimedSeen = false;
-    let target = null;
+    const promoTitles = [];
     for (const row of campaigns) {
         if (!row || typeof row !== 'object') continue;
-        if (String(row.actionType || '') !== 'CLAIM_BENEFIT') continue;
-        const st = String(row.claimStatus || '');
-        if (st === 'CLAIMABLE' && !target) target = row;
-        else if (st === 'CLAIMED') claimedSeen = true;
-    }
-    if (!target) {
-        if (claimedSeen) {
-            return { success: true, alreadyCompleted: true, message: '今日已领取签到奖励', rewardSummary: '今日已签', data: { campaignsTotal: campaigns.length } };
+        const actionType = String(row.actionType || '').trim();
+        if (actionType === 'CLAIM_BENEFIT') {
+            const st = String(row.claimStatus || '').trim();
+            if (st === 'CLAIMABLE') claimableRows.push(row);
+            else if (st === 'CLAIMED') claimedSeen = true;
         }
-        const note = region === 'intl'
-            ? '国际版未检测到可领取的签到活动（国际版活动下发依赖 UMID 设备风控组件，网关侧未部署该组件时上游不下发可领活动）'
-            : '当前账号暂无可领取的签到活动（Free 套餐通常不下发活动，Pro/试用账号才有）';
-        return { success: false, message: note, data: { campaignsTotal: campaigns.length } };
+        else if (actionType === 'VIEW_DETAILS') {
+            const t = extractQoderCampaignTitle(row);
+            if (t && promoTitles.length < 3) promoTitles.push(t);
+        }
     }
-    const campaignId = String(target.campaignId ?? target.campaignKey ?? '').trim();
-    if (!campaignId) {
-        return { success: false, message: '签到活动缺少活动标识，无法领取' };
+
+    if (claimableRows.length === 0) {
+        const quotaSnap = await fetchQoderQuotaSnapshot(doReq, effRegion, curToken).catch(() => null);
+        if (claimedSeen) {
+            return attachMeta({
+                success: true,
+                alreadyCompleted: true,
+                message: `今日已领取签到奖励${quotaSnap?.remain !== null && quotaSnap?.remain !== undefined ? `（当前剩余额度 ${quotaSnap.remain}）` : ''}`,
+                rewardSummary: '今日已签',
+                data: { campaignsTotal: campaigns.length, promoTitles },
+            }, quotaSnap);
+        }
+        const planTag = quotaSnap?.planName ? `当前套餐 ${quotaSnap.planName}，` : '';
+        const promoTag = promoTitles.length > 0 ? `上游仅下发 ${campaigns.length} 条展示型推广（${promoTitles.join(' / ')}），` : '';
+        const balTag = quotaSnap?.remain !== null && quotaSnap?.remain !== undefined ? `；已同步实时剩余额度 ${quotaSnap.remain}` : '';
+        const note = effRegion === 'intl'
+            ? `${planTag}${promoTag}国际版未检测到可领取的签到活动（国际版 Free 套餐或缺少 UMID 设备风控组件时上游不下发 CLAIM_BENEFIT 活动${balTag}）`
+            : `${planTag}${promoTag}当前账号暂无可领取的签到活动（Free 套餐通常不下发 CLAIM_BENEFIT 活动，Pro/试用账号或新活动开放时将自动领取${balTag}）`;
+        return attachMeta({
+            success: false,
+            message: note,
+            data: { campaignsTotal: campaigns.length, promoTitles, remain: quotaSnap?.remain ?? null },
+        }, quotaSnap);
     }
-    const claimRes = await transport.requestJson(account, {
-        method: 'POST',
-        url: `${base}${QODER_CAMPAIGNS_PATH}/${encodeURIComponent(campaignId)}/claim`,
-        headers: buildQoderSashHeaders(curToken),
-        body: {},
-        timeoutMs: 15_000,
-    });
-    // 上游并发/重放时回 409 或 result: "ALREADY_CLAIMED" —— 不是失败，是今日已领
-    if (claimRes.status === 409 || (claimRes.data && claimRes.data.result === 'ALREADY_CLAIMED')) {
-        return { success: true, alreadyCompleted: true, message: '今日已领取签到奖励', rewardSummary: '今日已签' };
+
+    let totalAmount = 0;
+    let maxDays = 0;
+    let claimedCount = 0;
+    let alreadyCount = 0;
+    const claimedIds = [];
+    const claimErrors = [];
+    for (const target of claimableRows) {
+        const campaignId = String(target.campaignId ?? target.campaignKey ?? '').trim();
+        if (!campaignId) continue;
+        const doClaim = (tok) => doReq({
+            method: 'POST',
+            url: `${base}${QODER_CAMPAIGNS_PATH}/${encodeURIComponent(campaignId)}/claim`,
+            headers: buildQoderSashHeaders(tok, effRegion),
+            body: {},
+            timeoutMs: 15_000,
+        });
+        let claimRes = await doClaim(curToken);
+        if (claimRes.status === 401 && !refreshedCredentials && (await tryRefresh())) {
+            claimRes = await doClaim(curToken);
+        }
+        if (claimRes.status === 409 || (claimRes.data && claimRes.data.result === 'ALREADY_CLAIMED')) {
+            alreadyCount += 1;
+            continue;
+        }
+        if (claimRes.status < 200 || claimRes.status >= 300) {
+            claimErrors.push(`${campaignId}: HTTP ${claimRes.status} ${String(claimRes.rawText || '').slice(0, 80)}`);
+            continue;
+        }
+        const body = claimRes.data && typeof claimRes.data === 'object' ? claimRes.data : {};
+        if (String(body.status || '') !== 'CLAIMED') {
+            claimErrors.push(`${campaignId}: 状态 ${body.status || '未知'}`);
+            continue;
+        }
+        if (body.replayed === true) {
+            alreadyCount += 1;
+            continue;
+        }
+        const amount = Number(body?.benefit?.amount ?? target?.benefit?.amount ?? 100);
+        const days = Number(body?.benefit?.validity?.days ?? 0);
+        totalAmount += Number.isFinite(amount) ? amount : 100;
+        if (days > maxDays) maxDays = days;
+        claimedCount += 1;
+        claimedIds.push(campaignId);
     }
-    if (claimRes.status < 200 || claimRes.status >= 300) {
-        return { success: false, message: `签到领取失败 (HTTP ${claimRes.status}): ${String(claimRes.rawText || '').slice(0, 120)}` };
+
+    const quotaSnap = await fetchQoderQuotaSnapshot(doReq, effRegion, curToken).catch(() => null);
+    if (claimedCount > 0) {
+        const multiTag = claimedCount > 1 ? `（共领取 ${claimedCount} 个活动）` : '';
+        const daysTag = maxDays > 0 ? `，${maxDays} 天有效` : '';
+        const balTag = quotaSnap?.remain !== null && quotaSnap?.remain !== undefined ? ` · 实时剩余 ${quotaSnap.remain}` : '';
+        return attachMeta({
+            success: true,
+            message: `签到成功${multiTag}：获得 ${totalAmount} credits${daysTag}（计入 addOnQuota）${balTag}`,
+            rewardSummary: `+${totalAmount} credits`,
+            data: { amount: totalAmount, days: maxDays, addOnQuota: true, campaignId: claimedIds[0], campaignIds: claimedIds, claimedCount },
+        }, quotaSnap);
     }
-    const body = claimRes.data && typeof claimRes.data === 'object' ? claimRes.data : {};
-    if (String(body.status || '') !== 'CLAIMED') {
-        return { success: false, message: `签到未完成（上游状态 ${body.status || '未知'}）` };
+    if (alreadyCount > 0 || claimedSeen) {
+        return attachMeta({
+            success: true,
+            alreadyCompleted: true,
+            message: `今日已领取签到奖励${quotaSnap?.remain !== null && quotaSnap?.remain !== undefined ? `（当前剩余额度 ${quotaSnap.remain}）` : ''}`,
+            rewardSummary: '今日已签',
+            data: { campaignsTotal: campaigns.length },
+        }, quotaSnap);
     }
-    if (body.replayed === true) {
-        return { success: true, alreadyCompleted: true, message: '今日已领取签到奖励', rewardSummary: '今日已签' };
-    }
-    const amount = Number(body?.benefit?.amount ?? 100);
-    const days = Number(body?.benefit?.validity?.days ?? 0);
-    const message = days > 0 ? `签到成功：获得 ${amount} credits，${days} 天有效（计入 addOnQuota）` : `签到成功：获得 ${amount} credits（计入 addOnQuota）`;
-    return {
-        success: true,
-        message,
-        rewardSummary: `+${amount} credits`,
-        data: { amount, days, addOnQuota: true, campaignId },
-    };
+    return attachMeta({
+        success: false,
+        message: `签到领取失败：${claimErrors.join('；') || '上游未返回 CLAIMED 状态'}`,
+        data: { campaignsTotal: campaigns.length, claimErrors },
+    }, quotaSnap);
 }
 
 function getQoderGatewayBaseUrl(account, cfg) {
@@ -1268,79 +1441,9 @@ export function createQoderChannel(transport, region) {
                     detail: cfg.gatewayBaseUrl,
                 });
 
-                // Best-effort quota & plan probe (if server returns unencrypted JSON)
-                let planName;
-                let total = null;
-                let used = null;
-                let remain = null;
-                let nearestExpiryAt = null;
-                try {
-                    const planUrl = `${cfg.openApiBaseUrl}/api/v2/user/plan`;
-                    const planRes = await doReq({
-                        method: 'GET',
-                        url: planUrl,
-                        headers: buildQoderIdentityHeaders(region, planUrl, token, false),
-                        timeoutMs: 12_000,
-                    });
-                    if (planRes.status >= 200 && planRes.status < 300 && planRes.data && typeof planRes.data === 'object') {
-                        planName = String(planRes.data.plan_tier_name || planRes.data.planTierName || planRes.data.plan_name || '').trim() || undefined;
-                        const endDate = parseQoderTimestampMs(planRes.data.end_date ?? planRes.data.endDate, undefined);
-                        if (endDate)
-                            nearestExpiryAt = endDate;
-                    }
-                }
-                catch {
-                    // best effort
-                }
-                try {
-                    const quotaUrl = `${cfg.openApiBaseUrl}/api/v2/quota/usage`;
-                    const qRes = await doReq({
-                        method: 'GET',
-                        url: quotaUrl,
-                        headers: buildQoderIdentityHeaders(region, quotaUrl, token, false),
-                        timeoutMs: 12_000,
-                    });
-                    if (qRes.status >= 200 && qRes.status < 300 && qRes.data && typeof qRes.data === 'object') {
-                        const qd = qRes.data;
-                        const uq = qd.user_quota || qd.userQuota || {};
-                        const aq = qd.add_on_quota || qd.addOnQuota || {};
-                        const oq = qd.org_resource_package || qd.orgResourcePackage || qd.shared_quota || qd.sharedQuota || {};
-                        const nums = [uq, aq, oq].filter((x) => x && typeof x === 'object');
-                        let sumRemain = 0;
-                        let sumTotal = 0;
-                        let sumUsed = 0;
-                        let hasAnyNum = false;
-                        for (const x of nums) {
-                            if (x.remaining != null && Number.isFinite(Number(x.remaining))) {
-                                sumRemain += Number(x.remaining);
-                                hasAnyNum = true;
-                            }
-                            if (x.total != null && Number.isFinite(Number(x.total))) {
-                                sumTotal += Number(x.total);
-                                hasAnyNum = true;
-                            }
-                            if (x.used != null && Number.isFinite(Number(x.used))) {
-                                sumUsed += Number(x.used);
-                            }
-                        }
-                        if (hasAnyNum) {
-                            remain = Math.round(sumRemain * 100) / 100;
-                            total = sumTotal > 0 ? Math.round(sumTotal * 100) / 100 : null;
-                            used = sumUsed > 0 ? Math.round(sumUsed * 100) / 100 : (total != null ? Math.max(0, total - remain) : null);
-                        }
-                        const qExp = parseQoderTimestampMs(qd.expires_at ?? qd.expiresAt, undefined);
-                        if (qExp && (!nearestExpiryAt || qExp < nearestExpiryAt)) {
-                            nearestExpiryAt = qExp;
-                        }
-                    }
-                }
-                catch {
-                    // best effort
-                }
-
-                const tokenExp = parseQoderTimestampMs(account?.credentials?.expiresAt, undefined) ??
-                    decodeQoderJwt(token).expiresAt ??
-                    null;
+                // Best-effort quota & plan probe (filters 9999-12-31 sentinel & never confuses JWT expiry with credit expiry)
+                const qSnap = await fetchQoderQuotaSnapshot(doReq, region, token);
+                const { planName, total, used, remain, nearestExpiryAt } = qSnap;
                 const ok = gatewayOk || infoRes.ok;
                 const rewardSummary = remain !== null
                     ? `${remain} 额度`
@@ -1353,23 +1456,12 @@ export function createQoderChannel(transport, region) {
                         ? `${cfg.name} 通道可用${planName ? ` · 套餐: ${planName}` : ''}${remain !== null ? ` · 剩余额度: ${remain}` : ''} (${catalog.length || QODER_DEFAULT_MODELS.length} 个模型)`
                         : `${cfg.name} 探测异常: model/list HTTP ${modelRes.status}`,
                     rewardSummary,
-                    quotaUpdate: remain !== null
-                        ? {
-                            remain,
-                            remainKnown: true,
-                            remainCredits: remain,
-                            ...(total !== null ? { total } : {}),
-                            ...(used !== null ? { used } : {}),
-                            ...(planName ? { planName } : {}),
-                            nearestExpiryAt: nearestExpiryAt ?? tokenExp,
-                            updatedAt: Date.now(),
-                        }
-                        : {
-                            remainKnown: false,
-                            ...(planName ? { planName } : {}),
-                            ...(nearestExpiryAt || tokenExp ? { nearestExpiryAt: nearestExpiryAt ?? tokenExp } : {}),
-                            updatedAt: Date.now(),
-                        },
+                    quotaUpdate: qSnap.quotaUpdate ?? {
+                        remainKnown: false,
+                        ...(planName ? { planName } : {}),
+                        nearestExpiryAt,
+                        updatedAt: Date.now(),
+                    },
                     data: { profile: p, modelsCount: catalog.length, planName, remain, total, used, items },
                 };
             }
