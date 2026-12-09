@@ -16,7 +16,7 @@ import { buildQoderAuthUrl, buildQoderIdentityHeaders, createQoderPkcePair, deco
 import { buildCodeArtsAuthorizeUrl, buildCodeArtsLoginResultUrl, CODEARTS_LOGIN_PLUGIN_NAME, CODEARTS_LOGIN_TICKET_PATH, CODEARTS_MIN_CALLBACK_PORT, CODEARTS_PLUGIN_VERSION, CODEARTS_PORTAL_HOST, CODEARTS_REDIRECT_PATH, CODEARTS_SNAP_HOST, exchangeCodeArtsAuthCode, fetchCodeArtsCallerIdentity, isAllowedCodeArtsChaseUrl, isLoopbackHostname, parseCodeArtsSessionInput, } from '../../channels/codearts/index.js';
 import { generateCodeArtsDpopKeyPair, generateCodeArtsPkcePair } from '../../channels/codearts/signer.js';
 import { buildOfficeAceAuthorizeUrl, exchangeOfficeAceAuthCode, fetchOfficeAceModelInfo, generateOfficeAceDpopKeyPair, generateOfficeAcePkcePair, parseOfficeAceSessionInput, pollOfficeAceAuthCode, registerOfficeAceAuthState } from '../../channels/officeace/index.js';
-import { bootstrapDoubaoSession, fetchDoubaoIdentity, initDoubaoQrLogin, parseDoubaoSessionInput, pollDoubaoQrLogin } from '../../channels/doubao-shared/index.js';
+import { DOUBAO_ORIGIN, bootstrapDoubaoSession, fetchDoubaoIdentity, initDoubaoQrLogin, normalizeDoubaoCookieString, parseDoubaoSessionInput, pollDoubaoQrLogin } from '../../channels/doubao-shared/index.js';
 import { initStepCodeCliLogin, parseStepCodeSessionInput, pollStepCodeCliLogin } from '../../channels/stepcode/index.js';
 import { parseKimiWorkSessionInput } from '../../channels/kimi-work/index.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
@@ -1634,7 +1634,10 @@ export class RemoteLoginManager {
             return this.startOfficeAceOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
         if (input.channelId === 'doubao' || input.channelId === 'doubao-work') {
-            return this.startDoubaoQrLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+            if (input.mode === 'qr') {
+                return this.startDoubaoQrLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+            }
+            return this.startDoubaoBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
         if (input.channelId === 'stepcode') {
             return this.startStepCodeCliLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
@@ -4017,11 +4020,14 @@ export class RemoteLoginManager {
             }
             if (!session._internal || session._internal.polling) return;
             session._internal.polling = true;
+            let finalized = false;
             try {
                 const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
                 const code = await pollOfficeAceAuthCode(doReq, session._internal.state);
                 if (!code) return;
+                finalized = true;
                 this.stopTimer(session);
+                session.hint = '已收到果办授权码，正在通过同出口代理换取 Token 与模型权限…';
                 const exchanged = await exchangeOfficeAceAuthCode(doReq, {
                     code,
                     codeVerifier: session._internal.pkce.codeVerifier,
@@ -4053,16 +4059,193 @@ export class RemoteLoginManager {
                 void this.browserManager.close(session.loginId, '果办登录成功');
                 this.onAccountCreated?.('officeace', account.id);
             } catch (err) {
-                if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                if (finalized || err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
                     this.stopTimer(session);
                     session.status = 'failed';
                     session.error = err?.message || String(err);
                     session._internal = undefined;
+                    void this.browserManager.close(session.loginId, '果办登录失败');
                 }
             } finally {
                 if (session._internal) session._internal.polling = false;
             }
         }, 3000);
+        session._internal.timer = timer;
+    }
+    async startDoubaoBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        if (!this.browserManager.isAvailable()) {
+            throw new Error('当前服务器未检测到可用的 Chromium 环境，无法使用「云端官方页面登录」，请切换为「极速纯接口扫码登录」或「手动粘贴 Cookie」');
+        }
+        const isWork = input.channelId === 'doubao-work';
+        const session = {
+            loginId,
+            channelId: input.channelId,
+            mode: 'poll',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: `${DOUBAO_ORIGIN}/chat/`,
+            exitLabel,
+            hint: `正在通过 ${exitLabel} 打开豆包官方登录页并自动唤起登录弹窗…`,
+            createdAt: now,
+            expiresAt,
+            _internal: {
+                deviceId: String(input.deviceId || '').trim(),
+                modalOpened: false,
+                modalAttempts: 0,
+                verifyFailures: 0,
+                finalizing: false,
+            },
+        };
+        this.sessions.set(loginId, session);
+        try {
+            await this.openCloudBrowser(session.channelId, session.loginId);
+            session.hint = isWork
+                ? `云端隔离浏览器已通过 ${exitLabel} 打开豆包官方登录页（自带完整防风控签名）：请在下方画面中扫码（豆包/抖音/飞书）或用手机验证码登录，成功后将自动采集全量 Cookie 并同步工作模式目录…`
+                : `云端隔离浏览器已通过 ${exitLabel} 打开豆包官方登录页（自带完整防风控签名）：请在下方画面中扫码（豆包/抖音/飞书）或用手机验证码登录，成功后将自动采集全量 Cookie 与真实设备上下文入库…`;
+        } catch (err) {
+            this.sessions.delete(loginId);
+            throw err;
+        }
+        this.startDoubaoBrowserPolling(session, proxy);
+        return this.publicSession(session);
+    }
+    startDoubaoBrowserPolling(session, proxy) {
+        const timer = setInterval(async () => {
+            if (session.status !== 'pending') { this.stopTimer(session); return; }
+            if (Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                session.status = 'failed';
+                session.error = '豆包云端官方页面登录已超时，请重新发起';
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '登录超时');
+                return;
+            }
+            const internal = session._internal;
+            if (!internal || internal.polling || internal.finalizing) return;
+            internal.polling = true;
+            try {
+                const browser = this.browserManager.get(session.loginId);
+                if (!browser || browser.isClosed) {
+                    internal.modalOpened = false;
+                    internal.modalAttempts = 0;
+                    session.hint = '云端浏览器窗口已关闭，如需继续请点击上方「改用云端同代理浏览器打开」重新打开，或取消后重新发起。';
+                    return;
+                }
+                // Best-effort: click top "登录" button once to surface the official QR/SMS modal automatically
+                if (!internal.modalOpened && internal.modalAttempts < 8) {
+                    internal.modalAttempts += 1;
+                    const clickRes = await browser.evaluate(`(() => {
+                        const bodyText = document.body ? (document.body.innerText || '') : '';
+                        if (/登录以解锁更多功能|打开\s*豆包.*扫码登录|手机号登录/.test(bodyText)) {
+                            return { alreadyOpen: true };
+                        }
+                        const btns = [...document.querySelectorAll('button')].filter((el) => {
+                            const t = (el.innerText || '').trim();
+                            const r = el.getBoundingClientRect();
+                            return t === '登录' && r.width > 20 && r.height > 18 && r.width < 260;
+                        });
+                        if (btns[0]) {
+                            btns[0].click();
+                            return { clicked: true };
+                        }
+                        return { clicked: false };
+                    })()`, 2000);
+                    if (clickRes?.alreadyOpen || clickRes?.clicked) {
+                        internal.modalOpened = true;
+                        if (clickRes?.clicked) {
+                            setTimeout(() => { void browser.captureSingleFrame?.(); }, 700);
+                        }
+                    }
+                }
+                // Inspect all browser cookies on *.doubao.com (includes HttpOnly sessionid/sessionid_ss/ttwid)
+                const rawCookies = await browser.getCookies();
+                const doubaoCookies = (Array.isArray(rawCookies) ? rawCookies : []).filter((c) => {
+                    const dom = String(c?.domain || '').trim().toLowerCase();
+                    return (dom === 'doubao.com' || dom.endsWith('.doubao.com')) && String(c?.value || '').trim() !== '';
+                });
+                const hasAuthCookie = doubaoCookies.some((c) => {
+                    const n = String(c?.name || '').trim().toLowerCase();
+                    return n === 'sessionid' || n === 'sessionid_ss' || n === 'sid_tt';
+                });
+                if (!hasAuthCookie) return;
+
+                const cookieHeader = normalizeDoubaoCookieString(doubaoCookies);
+                const isWork = session.channelId === 'doubao-work';
+                const hasExplicitDesktopDevice = Boolean(isWork && internal.deviceId);
+                const parsed = parseDoubaoSessionInput({
+                    cookieHeader,
+                    deviceId: internal.deviceId || '',
+                    clientProfile: hasExplicitDesktopDevice ? 'desktop' : 'web',
+                }, { defaultProfile: hasExplicitDesktopDevice ? 'desktop' : 'web' });
+                if (!parsed.hasSession) return;
+
+                const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
+                let identity = null;
+                try {
+                    identity = await fetchDoubaoIdentity(doReq, parsed.credentials);
+                } catch (idErr) {
+                    if (idErr?.name === 'EgressProxyUnreachableError' || idErr?.name === 'EgressProxyMissingError') {
+                        throw idErr;
+                    }
+                    // Cookies may still be settling during post-login redirect; allow a few ticks before retrying cleanly
+                    internal.verifyFailures = (internal.verifyFailures || 0) + 1;
+                    if (internal.verifyFailures <= 4) {
+                        session.hint = '已检测到豆包登录 Cookie，等待页面跳转完成并校验身份…';
+                        return;
+                    }
+                }
+
+                internal.finalizing = true;
+                this.stopTimer(session);
+                session.hint = identity?.name
+                    ? `已检测到豆包登录成功（${identity.name}），正在同步设备上下文与模型目录…`
+                    : '已检测到豆包登录 Cookie，正在同步设备上下文与模型目录…';
+
+                // Extract live _ROUTER_DATA from the already-loaded official page as bonus context
+                const pageCtx = await browser.evaluate(`(() => {
+                    const layout = window._ROUTER_DATA?.loaderData?.chat_layout?.chat_layout || {};
+                    return {
+                        webId: String(layout?.launchCore?.web_id || '').trim(),
+                        pcVersion: String(layout?.pc_version || '').trim(),
+                        aid: String(layout?.aid || '').trim(),
+                    };
+                })()`, 2000);
+
+                const seedCreds = {
+                    ...parsed.credentials,
+                    ...(identity?.userId ? { userId: identity.userId } : {}),
+                    ...(pageCtx?.webId && !parsed.credentials.webId ? { webId: pageCtx.webId } : {}),
+                    ...(pageCtx?.webId && !parsed.credentials.deviceId && !hasExplicitDesktopDevice ? { deviceId: pageCtx.webId } : {}),
+                    ...(pageCtx?.pcVersion && !parsed.credentials.clientVersion ? { clientVersion: pageCtx.pcVersion } : {}),
+                };
+                const { credentials: synced } = await bootstrapDoubaoSession(doReq, seedCreds, { isWork });
+                const displayName = identity?.name || session.accountName;
+                const account = this.upsertAccountByIdentity(session.channelId, {
+                    name: session.accountName.startsWith(`${session.channelId}-`) ? displayName : session.accountName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency: isWork ? 1 : 2,
+                    credentials: synced,
+                });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '豆包登录成功');
+                this.onAccountCreated?.(session.channelId, account.id);
+            } catch (err) {
+                if (internal.finalizing || err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = err?.message || String(err);
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, '豆包登录失败');
+                }
+            } finally {
+                if (session._internal) session._internal.polling = false;
+            }
+        }, 1500);
         session._internal.timer = timer;
     }
     async startDoubaoQrLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
@@ -4081,11 +4264,11 @@ export class RemoteLoginManager {
             qrDataUrl: qrState.qrDataUrl,
             exitLabel,
             hint: isWork
-                ? '请使用手机「豆包」App 扫描下方二维码登录；确认后将自动入库并补齐设备上下文与工作模式目录…'
-                : '请使用手机「豆包」App 扫描下方二维码登录；确认后将自动采集完整 Cookie 与官网真实设备上下文…',
+                ? '请使用手机「豆包」App 扫描下方二维码（约 60 秒有效）；若触发二次验证请改用「云端官方页面登录」…'
+                : '请使用手机「豆包」App 扫描下方二维码（约 60 秒有效）；若触发二次验证请改用「云端官方页面登录」…',
             createdAt: now,
             expiresAt: Math.min(expiresAt, now + 180_000),
-            _internal: { qrState, deviceId: String(input.deviceId || '').trim() },
+            _internal: { qrState, deviceId: String(input.deviceId || '').trim(), consecutiveErrors: 0 },
         };
         this.sessions.set(loginId, session);
         this.startDoubaoQrPolling(session, proxy);
@@ -4097,33 +4280,44 @@ export class RemoteLoginManager {
             if (Date.now() > session.expiresAt) {
                 this.stopTimer(session);
                 session.status = 'failed';
-                session.error = '豆包登录二维码已超时过期，请重新发起';
+                session.error = '豆包登录二维码已超时过期，请重新发起或切换「云端官方页面登录」';
                 session._internal = undefined;
                 return;
             }
-            if (!session._internal || session._internal.polling) return;
-            session._internal.polling = true;
+            const internal = session._internal;
+            if (!internal || internal.polling) return;
+            internal.polling = true;
+            let confirmed = false;
             try {
                 const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
-                const r = await pollDoubaoQrLogin(doReq, session._internal.qrState);
+                const r = await pollDoubaoQrLogin(doReq, internal.qrState);
+                internal.consecutiveErrors = 0;
                 if (r.state === 'scanned' && r.hint) {
                     session.hint = r.hint;
                     return;
                 }
-                if (r.state === 'expired') {
+                if (r.state === 'expired' || r.state === 'failed') {
                     this.stopTimer(session);
                     session.status = 'failed';
-                    session.error = r.error || '二维码已过期';
+                    session.error = r.error || '豆包二维码登录未完成，请重试或切换「云端官方页面登录」';
                     session._internal = undefined;
                     return;
                 }
                 if (r.state !== 'confirmed') return;
+                confirmed = true;
                 this.stopTimer(session);
+                session.hint = '扫码已确认，正在校验豆包账号身份并同步设备上下文…';
                 const isWork = session.channelId === 'doubao-work';
+                const hasExplicitDesktopDevice = Boolean(isWork && internal.deviceId);
                 const parsed = parseDoubaoSessionInput({
                     cookieHeader: r.cookieHeader,
-                    deviceId: session._internal.deviceId || '',
-                }, { defaultProfile: isWork ? 'desktop' : 'web' });
+                    deviceId: internal.deviceId || '',
+                    ...(internal.qrState?.webId ? { webId: internal.qrState.webId } : {}),
+                    clientProfile: hasExplicitDesktopDevice ? 'desktop' : 'web',
+                }, { defaultProfile: hasExplicitDesktopDevice ? 'desktop' : 'web' });
+                if (!parsed.hasSession) {
+                    throw new Error('扫码已确认但未提取到有效 sessionid Cookie，请切换为「云端官方页面登录」');
+                }
                 let identity = null;
                 try { identity = await fetchDoubaoIdentity(doReq, parsed.credentials); } catch {}
                 const { credentials: synced } = await bootstrapDoubaoSession(doReq, {
@@ -4143,10 +4337,18 @@ export class RemoteLoginManager {
                 session._internal = undefined;
                 this.onAccountCreated?.(session.channelId, account.id);
             } catch (err) {
-                if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                if (confirmed || err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
                     this.stopTimer(session);
                     session.status = 'failed';
                     session.error = err?.message || String(err);
+                    session._internal = undefined;
+                    return;
+                }
+                internal.consecutiveErrors = (internal.consecutiveErrors || 0) + 1;
+                if (internal.consecutiveErrors >= 6) {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = `豆包扫码状态轮询连续失败: ${err?.message || String(err)}（建议切换为「云端官方页面登录」）`;
                     session._internal = undefined;
                 }
             } finally {
@@ -4193,6 +4395,7 @@ export class RemoteLoginManager {
             }
             if (!session._internal || session._internal.polling) return;
             session._internal.polling = true;
+            let finalized = false;
             try {
                 const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
                 const r = await pollStepCodeCliLogin(doReq, session._internal.flow);
@@ -4205,6 +4408,7 @@ export class RemoteLoginManager {
                     return;
                 }
                 if (r.state !== 'ready') return;
+                finalized = true;
                 this.stopTimer(session);
                 const derived = r.uid ? `StepCode-${r.uid.slice(-6)}` : session.accountName;
                 const account = this.upsertAccountByIdentity('stepcode', {
@@ -4225,11 +4429,12 @@ export class RemoteLoginManager {
                 void this.browserManager.close(session.loginId, 'StepCode 登录成功');
                 this.onAccountCreated?.('stepcode', account.id);
             } catch (err) {
-                if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                if (finalized || err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
                     this.stopTimer(session);
                     session.status = 'failed';
                     session.error = err?.message || String(err);
                     session._internal = undefined;
+                    void this.browserManager.close(session.loginId, 'StepCode 登录失败');
                 }
             } finally {
                 if (session._internal) session._internal.polling = false;

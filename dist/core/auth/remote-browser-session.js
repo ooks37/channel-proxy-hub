@@ -954,6 +954,38 @@ export class RemoteBrowserSession {
             this.syncingTarget = false;
         }
     }
+    async getCookies(urls = []) {
+        if (this.closed || !this.cdp || !this.cdp.isOpen)
+            return [];
+        try {
+            if (Array.isArray(urls) && urls.length > 0) {
+                const res = await this.cdp.send('Network.getCookies', { urls }, 3000);
+                if (Array.isArray(res?.cookies) && res.cookies.length > 0) {
+                    return res.cookies;
+                }
+            }
+            const all = await this.cdp.send('Network.getAllCookies', {}, 3000);
+            return Array.isArray(all?.cookies) ? all.cookies : [];
+        }
+        catch {
+            return [];
+        }
+    }
+    async evaluate(expression, timeoutMs = 2500) {
+        if (this.closed || !this.cdp || !this.cdp.isOpen)
+            return undefined;
+        try {
+            const res = await this.cdp.send('Runtime.evaluate', {
+                expression,
+                returnByValue: true,
+                awaitPromise: false,
+            }, timeoutMs);
+            return res?.result?.value;
+        }
+        catch {
+            return undefined;
+        }
+    }
     async captureSingleFrame() {
         if (this.closed || !this.cdp || !this.cdp.isOpen)
             return;
