@@ -7371,7 +7371,7 @@ test("2026-12-08a: OfficeAce, StepCode & Kimi Work pods — disguise, signing, s
     assert.equal(subParsed.nearestExpiryAt, Date.parse("2026-12-09T00:00:00Z"));
     assert.equal(subParsed.trialActive, true);
     assert.equal(classifyOfficeAceUpstreamError(400, "{\"error_code\":\"APIG.1009\"}"), "token_expired");
-    assert.equal(classifyOfficeAceUpstreamError(404, "{\"code\":\"ModelArts.81009\"}"), "model_not_found");
+    assert.equal(classifyOfficeAceUpstreamError(404, "{\"code\":\"ModelArts.81009\"}"), "fatal");
     assert.equal(evaluateAccountRenewal(oaAcc).badge, "可续期·DPoP");
 
     // 2. StepCode disguise, usage & campaign grants
@@ -7405,7 +7405,7 @@ test("2026-12-08a: OfficeAce, StepCode & Kimi Work pods — disguise, signing, s
     assert.equal(scUsage.windows[0].usedPercent, 25);
     const scCamp = parseStepCodeCampaignGrants({ total: { credit_total: 300, credit_residual: 120 }, grants: [{ usable_now: true, credit_residual: 120, expire_at: 1797000000 }] });
     assert.equal(scCamp.remain, 120);
-    assert.equal(classifyStepCodeUpstreamError(403, "{\"error\":{\"message\":\"no_active_subscription\"}}"), "quota_exhausted");
+    assert.equal(classifyStepCodeUpstreamError(403, "{\"error\":{\"message\":\"no_active_subscription\"}}"), "quota_limited");
 
     // 3. Kimi Work disguise, config.json parser, Moonshot schema sanitizer, fast header & 403 quota remap
     const parsedKw = parseKimiWorkSessionInput(JSON.stringify({
@@ -7452,7 +7452,7 @@ test("2026-12-08a: OfficeAce, StepCode & Kimi Work pods — disguise, signing, s
     assert.equal(kwPrep.headers[KIMI_SPEED_HEADER], "fast");
     assert.match(kwPrep.headers["User-Agent"], /^kimi-code-cli\//);
     assert.equal(kwPrep.headers["X-Msh-Platform"], "kimi-code-cli");
-    assert.equal(classifyKimiWorkUpstreamError(403, "You have reached your usage limit for this billing cycle"), "quota_exhausted");
+    assert.equal(classifyKimiWorkUpstreamError(403, "You have reached your usage limit for this billing cycle"), "quota_limited");
     const kwMenu = parseKimiWorkConfigModels({
         models: [{ requestParams: { modelId: "k3d1-agent" }, display: { displayName: "K3.1 Pro" }, speedOptions: [{ speedValue: "fast", available: true }] }],
     });
@@ -8675,4 +8675,74 @@ test("59. Regression: WorkBuddy CN & Intl remote login start (no edition Referen
         () => mgr.start({ channelId: "workbuddy-intl", mode: "token", proxyMode: "direct", accessToken: JSON.stringify({ uid: "only-uid" }) }),
         /accessToken/,
     );
+});
+
+test("60. Global Audit Regression: canonical errKind across all 21 pods, 5-pod cooldown tiers, Raccoon -p mapping & 200109 backoff, ModelScope limiter prefix", async () => {
+    const { createChannelRegistry } = await import("../dist/channels/registry.js");
+    const { getOfficeAceCooldownMs } = await import("../dist/channels/officeace/index.js");
+    const { getDoubaoCooldownMs } = await import("../dist/channels/doubao-shared/index.js");
+    const { getStepCodeCooldownMs } = await import("../dist/channels/stepcode/index.js");
+    const { getKimiWorkCooldownMs } = await import("../dist/channels/kimi-work/index.js");
+    const { matchesLimiterModelScope } = await import("../dist/core/router/account-limiter.js");
+
+    const reg = createChannelRegistry({});
+    const validKinds = new Set([
+        "quota_limited",
+        "concurrency_limited",
+        "token_expired",
+        "content_blocked",
+        "transient",
+        "upstream_error",
+        "fatal",
+    ]);
+    const cases = [
+        [429, { error: { message: "rate limit" } }],
+        [402, { error: { message: "quota exhausted" } }],
+        [401, { error: { message: "unauthorized" } }],
+        [403, { error: { message: "forbidden" } }],
+        [404, { error: { message: "model not found" } }],
+        [400, { error: { message: "invalid parameter" } }],
+        [500, { error: { message: "internal error" } }],
+        [503, { error: { message: "service unavailable" } }],
+    ];
+    for (const [chId, pod] of Object.entries(reg)) {
+        for (const [st, body] of cases) {
+            const k = pod.classifyUpstreamError(st, body);
+            assert.ok(validKinds.has(k), `${chId} classifyUpstreamError(${st}) returned non-canonical "${k}"`);
+        }
+        assert.ok(
+            ["quota_limited", "concurrency_limited"].includes(pod.classifyUpstreamError(429, { error: { message: "rate limit" } })),
+            `${chId} 429 must map to quota_limited/concurrency_limited`,
+        );
+        assert.equal(pod.classifyUpstreamError(401, { error: { message: "unauthorized" } }), "token_expired", `${chId} 401 must map to token_expired`);
+        assert.ok(
+            ["transient", "upstream_error"].includes(pod.classifyUpstreamError(500, { error: { message: "internal error" } })),
+            `${chId} 500 must map to transient/upstream_error`,
+        );
+    }
+
+    // Verify 5 new pods preserve quota-exhausted (30m) vs rate-limit (90s/2m) vs Doubao 710022004 (10m) cooldown tiers
+    assert.equal(getOfficeAceCooldownMs(403, "余额不足"), 30 * 60_000);
+    assert.equal(getOfficeAceCooldownMs(429, "too many requests"), 90_000);
+    assert.equal(getDoubaoCooldownMs(200, { code: 710022004, msg: "verify" }), 10 * 60_000);
+    assert.equal(getDoubaoCooldownMs(402, "quota exhausted"), 30 * 60_000);
+    assert.equal(getDoubaoCooldownMs(429, "rate limit"), 2 * 60_000);
+    assert.equal(getStepCodeCooldownMs(402, "insufficient_quota"), 30 * 60_000);
+    assert.equal(getStepCodeCooldownMs(429, "rate limit"), 90_000);
+    assert.equal(getKimiWorkCooldownMs(403, "You have reached your usage limit for this billing cycle"), 30 * 60_000);
+    assert.equal(getKimiWorkCooldownMs(429, "too many requests"), 90_000);
+
+    // Verify Raccoon -p alias mapping & respectful 3h backoff on upstream 200109 restriction
+    const racPod = reg.raccoon;
+    const racAcc = { id: "r1", channelId: "raccoon", credentials: { accessToken: "tok" }, fingerprint: { deviceId: "dev-1" } };
+    assert.equal(racPod.prepareChatRequest(racAcc, { upstreamModel: "deepseek-v4.1-flash", stream: true, body: { messages: [] } }).body.model, "sn-deepseek-v4-1-flash-1017-p");
+    assert.equal(racPod.prepareChatRequest(racAcc, { upstreamModel: "glm-5.4", stream: true, body: { messages: [] } }).body.model, "sn-glm-5-4-p");
+    assert.equal(racPod.prepareChatRequest(racAcc, { upstreamModel: "kimi-k3.1-pro", stream: true, body: { messages: [] } }).body.model, "sn-kimi-k3-1-pro-p");
+    const err200109 = { error: { code: 200109, message: "检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除，期间不支持提前恢复 [200109]", type: "rate_limit_error" } };
+    assert.equal(racPod.classifyUpstreamError(429, err200109), "quota_limited");
+    assert.equal(racPod.getUpstreamCooldownMs(429, err200109, {}), 3 * 3600_000);
+
+    // Verify account-limiter strips modelscope-cn / modelscope-intl prefixes
+    assert.equal(matchesLimiterModelScope("modelscope-cn/DeepSeek-V3.2", "DeepSeek-V3.2"), true);
+    assert.equal(matchesLimiterModelScope("modelscope-intl/Qwen3-235B", "Qwen3-235B"), true);
 });

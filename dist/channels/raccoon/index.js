@@ -162,9 +162,9 @@ export function createRaccoonChannel(transport) {
             defaultModels: [
                 {
                     modelId: 'deepseek-v4-flash-1017',
-                    upstreamId: 'sn-deepseek-v4-1-flash-1017',
+                    upstreamId: 'sn-deepseek-v4-1-flash-1017-p',
                     displayName: 'DeepSeek V4 Flash 1017 (商汤小浣熊)',
-                    aliases: ['deepseek-v4.1-flash', 'deepseek-v4-flash', 'raccoon/deepseek-v4-flash-1017', 'sn-deepseek-v4-1-flash-1017'],
+                    aliases: ['deepseek-v4.1-flash', 'deepseek-v4-flash', 'raccoon/deepseek-v4-flash-1017', 'sn-deepseek-v4-1-flash-1017', 'sn-deepseek-v4-1-flash-1017-p'],
                 },
             ],
         },
@@ -175,17 +175,26 @@ export function createRaccoonChannel(transport) {
                 canonicalModel = canonicalModel.slice('raccoon/'.length);
             }
             const lowerCanonical = canonicalModel.toLowerCase();
-            if (['deepseek-v4-flash-1017', 'deepseek-v4-flash', 'deepseek-v4.1-flash', 'deepseek v4 flash 1017'].includes(lowerCanonical)) {
-                canonicalModel = 'sn-deepseek-v4-1-flash-1017';
+            if (['deepseek-v4-flash-1017', 'deepseek-v4-flash', 'deepseek-v4.1-flash', 'deepseek v4 flash 1017', 'sn-deepseek-v4-1-flash-1017'].includes(lowerCanonical)) {
+                canonicalModel = 'sn-deepseek-v4-1-flash-1017-p';
             }
-            else if (['glm-5.3', 'zaicoding_glm-5.3', 'glm-5-3'].includes(lowerCanonical)) {
-                canonicalModel = 'sn-glm-5-3';
+            else if (['glm-5.3', 'zaicoding_glm-5.3', 'glm-5-3', 'sn-glm-5-3'].includes(lowerCanonical)) {
+                canonicalModel = 'sn-glm-5-3-p';
             }
-            else if (['glm-5.3-flash', 'zai_glm-5.3-flash', 'glm-5-3-flash'].includes(lowerCanonical)) {
-                canonicalModel = 'sn-glm-5-3-flash';
+            else if (['glm-5.3-flash', 'zai_glm-5.3-flash', 'glm-5-3-flash', 'sn-glm-5-3-flash'].includes(lowerCanonical)) {
+                canonicalModel = 'sn-glm-5-3-flash-p';
             }
-            else if (['kimi-k3.1-pro', 'kimi-k3-1-pro'].includes(lowerCanonical)) {
-                canonicalModel = 'sn-kimi-k3-1-pro';
+            else if (['glm-5.4', 'zai_glm-5.4', 'glm-5-4', 'sn-glm-5-4'].includes(lowerCanonical)) {
+                canonicalModel = 'sn-glm-5-4-p';
+            }
+            else if (['kimi-k3.1-pro', 'kimi-k3-1-pro', 'sn-kimi-k3-1-pro'].includes(lowerCanonical)) {
+                canonicalModel = 'sn-kimi-k3-1-pro-p';
+            }
+            else if (['minimax-m4', 'sn-minimax-m4'].includes(lowerCanonical)) {
+                canonicalModel = 'sn-minimax-m4-p';
+            }
+            else if (['qwen4-max', 'sn-qwen4-max'].includes(lowerCanonical)) {
+                canonicalModel = 'sn-qwen4-max-p';
             }
             const body = { ...req.body, model: canonicalModel, stream: req.stream };
             if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
@@ -229,6 +238,8 @@ export function createRaccoonChannel(transport) {
             const rawCode = Number(body?.code ?? body?.error?.code ?? 0);
             if (rawCode === 100004)
                 return 'fatal';
+            if (rawCode === 200109)
+                return 'quota_limited';
             if (status === 429 || status === 402)
                 return 'quota_limited';
             if (status === 401)
@@ -236,6 +247,9 @@ export function createRaccoonChannel(transport) {
             const msg = typeof body === 'string' ? body.toLowerCase() : JSON.stringify(body ?? '').toLowerCase();
             if (msg.includes('param model unsupport') || msg.includes('model unsupport')) {
                 return 'fatal';
+            }
+            if (msg.includes('200109') || msg.includes('临时限制使用') || msg.includes('非官方客户端')) {
+                return 'quota_limited';
             }
             if (msg.includes('quota') || msg.includes('insufficient') || msg.includes('points') || msg.includes('balance') || msg.includes('积分不足') || msg.includes('余额不足') || msg.includes('额度')) {
                 return 'quota_limited';
@@ -246,7 +260,15 @@ export function createRaccoonChannel(transport) {
                 return 'transient';
             return 'fatal';
         },
-        getUpstreamCooldownMs: parseUpstreamQuotaCooldownMs,
+        getUpstreamCooldownMs(status, body, headers) {
+            const rawCode = Number(body?.code ?? body?.error?.code ?? 0);
+            const msg = typeof body === 'string' ? body : JSON.stringify(body ?? '');
+            // Respect upstream 200109 multi-hour restriction instead of retrying every few minutes
+            if (rawCode === 200109 || /200109|临时限制使用|非官方客户端/.test(msg)) {
+                return 3 * 3600_000;
+            }
+            return parseUpstreamQuotaCooldownMs(status, body, headers);
+        },
         async executeActivity(activityId, account) {
             const token = stripBearerPrefix(String(account.credentials.accessToken || account.credentials.access_token || account.credentials.apiKey || ''));
             if (!token)
