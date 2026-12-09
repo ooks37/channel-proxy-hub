@@ -878,21 +878,25 @@ export class RemoteLoginManager {
         }
         else if (input.channelId === 'doubao' || input.channelId === 'doubao-work') {
             const isWork = input.channelId === 'doubao-work';
+            const rawCookieInput = String(input.cookieHeader || '').trim();
+            const isJsonCookie = rawCookieInput.startsWith('{') || rawCookieInput.startsWith('[');
             const parsed = parseDoubaoSessionInput({
-                sessionJson: input.sessionJson || '',
-                cookieHeader: input.cookieHeader || (!input.sessionJson ? rawToken : ''),
+                sessionJson: input.sessionJson || (isJsonCookie ? rawCookieInput : (rawToken.startsWith('{') || rawToken.startsWith('[') ? rawToken : '')),
+                cookieHeader: !isJsonCookie ? (rawCookieInput || (!input.sessionJson && !rawToken.startsWith('{') && !rawToken.startsWith('[') ? rawToken : '')) : '',
                 deviceId: input.deviceId || '',
             }, { defaultProfile: isWork ? 'desktop' : 'web' });
             if (!parsed.hasSession) {
-                throw new Error('豆包凭据缺少有效的 sessionid Cookie，请完整复制包含 sessionid=... 的 Cookie 或使用官方扫码登录');
+                throw new Error('豆包凭据缺少有效的 sessionid Cookie，请完整复制包含 sessionid=... 的 Cookie 或使用云端官方页面登录');
             }
             credentials = parsed.credentials;
             maxConcurrency = isWork ? 1 : 2;
         }
         else if (input.channelId === 'stepcode') {
+            const rawApiKeyInput = String(input.apiKey || '').trim();
+            const isJsonKey = rawApiKeyInput.startsWith('{');
             const parsed = parseStepCodeSessionInput({
-                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
-                apiKey: input.apiKey || (!rawToken.startsWith('{') ? rawToken : ''),
+                sessionJson: input.sessionJson || (isJsonKey ? rawApiKeyInput : (rawToken.startsWith('{') ? rawToken : '')),
+                apiKey: !isJsonKey ? (rawApiKeyInput || (!rawToken.startsWith('{') ? rawToken : '')) : '',
                 profile: input.profile || 'step_plan',
             });
             if (!parsed.credentials.apiKey) {
@@ -4024,6 +4028,7 @@ export class RemoteLoginManager {
             try {
                 const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
                 const code = await pollOfficeAceAuthCode(doReq, session._internal.state);
+                session._internal.consecutiveErrors = 0;
                 if (!code) return;
                 finalized = true;
                 this.stopTimer(session);
@@ -4035,9 +4040,11 @@ export class RemoteLoginManager {
                     dpopPublicKeyJwk: session._internal.dpop.publicKeyJwk,
                 });
                 let info = {};
+                let granted = false;
                 try {
                     const resInfo = await fetchOfficeAceModelInfo(doReq, exchanged, { autoSubscribe: true });
                     if (resInfo.ok) {
+                        granted = Boolean(resInfo.granted);
                         info = {
                             ...(resInfo.accountId ? { accountId: resInfo.accountId } : {}),
                             ...(resInfo.granted ? { modelAppKey: resInfo.modelAppKey, modelAppSecret: resInfo.modelAppSecret, maasBaseUrl: resInfo.maasBaseUrl } : {}),
@@ -4055,21 +4062,35 @@ export class RemoteLoginManager {
                 });
                 session.status = 'completed';
                 session.accountId = account.id;
+                if (!granted) {
+                    session.hint = '果办 OAuth 登录成功，STS 凭据已入库；暂未自动获取到 MaaS 推理密钥，请点击账号操作「免费开通个人体验版」或「刷新凭证」补齐。';
+                }
                 session._internal = undefined;
                 void this.browserManager.close(session.loginId, '果办登录成功');
                 this.onAccountCreated?.('officeace', account.id);
             } catch (err) {
-                if (finalized || err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                if (finalized || err?.code === 'OFFICEACE_STATE_EXPIRED' || err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
                     this.stopTimer(session);
                     session.status = 'failed';
                     session.error = err?.message || String(err);
                     session._internal = undefined;
                     void this.browserManager.close(session.loginId, '果办登录失败');
+                    return;
+                }
+                if (session._internal) {
+                    session._internal.consecutiveErrors = (session._internal.consecutiveErrors || 0) + 1;
+                    if (session._internal.consecutiveErrors >= 8) {
+                        this.stopTimer(session);
+                        session.status = 'failed';
+                        session.error = `果办 OAuth 状态轮询连续失败: ${err?.message || String(err)}`;
+                        session._internal = undefined;
+                        void this.browserManager.close(session.loginId, '果办轮询异常');
+                    }
                 }
             } finally {
                 if (session._internal) session._internal.polling = false;
             }
-        }, 3000);
+        }, 3500);
         session._internal.timer = timer;
     }
     async startDoubaoBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
@@ -4399,6 +4420,7 @@ export class RemoteLoginManager {
             try {
                 const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
                 const r = await pollStepCodeCliLogin(doReq, session._internal.flow);
+                session._internal.consecutiveErrors = 0;
                 if (r.state === 'failed') {
                     this.stopTimer(session);
                     session.status = 'failed';
@@ -4435,6 +4457,17 @@ export class RemoteLoginManager {
                     session.error = err?.message || String(err);
                     session._internal = undefined;
                     void this.browserManager.close(session.loginId, 'StepCode 登录失败');
+                    return;
+                }
+                if (session._internal) {
+                    session._internal.consecutiveErrors = (session._internal.consecutiveErrors || 0) + 1;
+                    if (session._internal.consecutiveErrors >= 8) {
+                        this.stopTimer(session);
+                        session.status = 'failed';
+                        session.error = `StepCode 授权状态轮询连续失败: ${err?.message || String(err)}`;
+                        session._internal = undefined;
+                        void this.browserManager.close(session.loginId, 'StepCode 轮询异常');
+                    }
                 }
             } finally {
                 if (session._internal) session._internal.polling = false;

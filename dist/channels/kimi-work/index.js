@@ -92,9 +92,19 @@ export function parseKimiWorkSessionInput(input = {}) {
             rawObj = { workToken: trimmed };
         }
     } else if (input && typeof input === 'object') {
-        if (typeof input.sessionJson === 'string' && input.sessionJson.trim()) {
-            const inner = parseKimiWorkSessionInput(input.sessionJson);
-            rawObj = { ...inner.credentials, ...input };
+        const jsonSrc = (typeof input.sessionJson === 'string' && input.sessionJson.trim())
+            ? input.sessionJson.trim()
+            : (typeof input.workToken === 'string' && input.workToken.trim().startsWith('{') ? input.workToken.trim() : '');
+        if (jsonSrc) {
+            const inner = parseKimiWorkSessionInput(jsonSrc);
+            rawObj = { ...inner.credentials };
+            for (const [k, v] of Object.entries(input)) {
+                if (k === 'sessionJson') continue;
+                if (k === 'workToken' && typeof v === 'string' && v.trim().startsWith('{')) continue;
+                if (v !== undefined && v !== null && (typeof v !== 'string' || v.trim() !== '')) {
+                    rawObj[k] = v;
+                }
+            }
         } else {
             rawObj = { ...input };
         }
@@ -472,7 +482,49 @@ export function createKimiWorkChannel(transport) {
                 return { success: false, message: `Kimi Work 不支持动作: ${activityId}` };
             }
             const { credentials: creds } = parseKimiWorkSessionInput(account.credentials || {});
-            const [gwRes, subRes] = await Promise.all([
+            let webAccessToken = creds.webAccessToken || '';
+            const needsRefresh = Boolean(
+                creds.webRefreshToken && (!webAccessToken || (creds.webExpiresAt && creds.webExpiresAt - Date.now() < 60_000)),
+            );
+            const tryRefreshWebToken = async () => {
+                if (!creds.webRefreshToken) return '';
+                try {
+                    const r = await transport.requestJson(account, {
+                        method: 'POST',
+                        url: KIMI_WORK_REFRESH_URL,
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Accept: 'application/json',
+                            ...buildKimiRefreshHeaders(),
+                        },
+                        body: { refresh_token: creds.webRefreshToken },
+                        timeoutMs: 15_000,
+                    });
+                    if (r.status >= 200 && r.status < 300) {
+                        const tok = String(r.data?.access_token ?? r.data?.accessToken ?? '').trim();
+                        if (tok) return tok;
+                    }
+                } catch {}
+                return '';
+            };
+            if (needsRefresh) {
+                const fresh = await tryRefreshWebToken();
+                if (fresh) webAccessToken = fresh;
+            }
+            const fetchMember = (tok) => transport.requestJson(account, {
+                method: 'POST',
+                url: KIMI_WORK_MEMBER_URL,
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    Authorization: `Bearer ${tok}`,
+                    ...buildKimiWebApiHeaders(),
+                },
+                body: {},
+                timeoutMs: 15_000,
+            }).catch((err) => ({ status: 0, error: err?.message }));
+
+            let [gwRes, subRes] = await Promise.all([
                 creds.workToken
                     ? transport.requestJson(account, {
                         method: 'GET',
@@ -485,21 +537,15 @@ export function createKimiWorkChannel(transport) {
                         timeoutMs: 15_000,
                     }).catch((err) => ({ status: 0, error: err?.message }))
                     : Promise.resolve(null),
-                creds.webAccessToken
-                    ? transport.requestJson(account, {
-                        method: 'POST',
-                        url: KIMI_WORK_MEMBER_URL,
-                        headers: {
-                            'Content-Type': 'application/json',
-                            Accept: 'application/json',
-                            Authorization: `Bearer ${creds.webAccessToken}`,
-                            ...buildKimiWebApiHeaders(),
-                        },
-                        body: {},
-                        timeoutMs: 15_000,
-                    }).catch((err) => ({ status: 0, error: err?.message }))
-                    : Promise.resolve(null),
+                webAccessToken ? fetchMember(webAccessToken) : Promise.resolve(null),
             ]);
+            if (subRes && subRes.status === 401 && creds.webRefreshToken && !needsRefresh) {
+                const fresh = await tryRefreshWebToken();
+                if (fresh) {
+                    webAccessToken = fresh;
+                    subRes = await fetchMember(fresh);
+                }
+            }
 
             const gwOk = Boolean(gwRes && gwRes.status >= 200 && gwRes.status < 300);
             const subOk = Boolean(subRes && subRes.status >= 200 && subRes.status < 300);

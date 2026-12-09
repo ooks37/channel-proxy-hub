@@ -83,9 +83,23 @@ export function parseStepCodeSessionInput(input = {}) {
             rawObj = { apiKey: trimmed };
         }
     } else if (input && typeof input === 'object') {
-        if (typeof input.sessionJson === 'string' && input.sessionJson.trim()) {
-            const inner = parseStepCodeSessionInput(input.sessionJson);
-            rawObj = { ...inner.credentials, ...input };
+        const jsonSrc = (typeof input.sessionJson === 'string' && input.sessionJson.trim())
+            ? input.sessionJson.trim()
+            : (typeof input.apiKey === 'string' && input.apiKey.trim().startsWith('{') ? input.apiKey.trim() : '');
+        if (jsonSrc) {
+            let parsedRaw = null;
+            try { parsedRaw = JSON.parse(jsonSrc); } catch {}
+            const hasExplicitInnerProfile = Boolean(parsedRaw && (parsedRaw.profile || parsedRaw.step?.profile));
+            const inner = parseStepCodeSessionInput(jsonSrc);
+            rawObj = { ...inner.credentials };
+            for (const [k, v] of Object.entries(input)) {
+                if (k === 'sessionJson') continue;
+                if (k === 'apiKey' && typeof v === 'string' && v.trim().startsWith('{')) continue;
+                if (k === 'profile' && hasExplicitInnerProfile && v === 'step_plan' && inner.credentials.profile !== 'step_plan') continue;
+                if (v !== undefined && v !== null && (typeof v !== 'string' || v.trim() !== '')) {
+                    rawObj[k] = v;
+                }
+            }
         } else {
             rawObj = input.step && typeof input.step === 'object' ? { ...input.step, ...input } : { ...input };
         }
@@ -254,11 +268,20 @@ export async function pollStepCodeCliLogin(doRequest, flow) {
         },
         timeoutMs: 15_000,
     });
+    if (res.status === 404 || res.status === 410 || Number(res.data?.status) === 404) {
+        return { state: 'failed', error: String(res.data?.desc || '').trim() || 'StepFun 远程授权会话不存在或已过期，请重新发起' };
+    }
+    if (res.status === 401 || res.status === 403) {
+        return { state: 'failed', error: `StepFun 远程授权轮询被拒绝 (HTTP ${res.status})，请重新发起` };
+    }
     if (res.status < 200 || res.status >= 300) return { state: 'pending' };
-    const st = String(res.data?.state || '').trim();
+    const st = String(res.data?.state || '').trim().toLowerCase();
     if (st === 'pending') return { state: 'pending' };
-    if (st === 'failed') {
-        return { state: 'failed', error: res.data?.reason === 'denied' ? 'StepFun 登录在浏览器中被拒绝' : 'StepFun 登录未完成' };
+    if (st === 'expired' || st === 'timeout') {
+        return { state: 'failed', error: String(res.data?.desc || '').trim() || 'StepFun 远程授权会话已过期，请重新发起' };
+    }
+    if (st === 'failed' || st === 'denied' || st === 'canceled' || st === 'cancelled') {
+        return { state: 'failed', error: res.data?.reason === 'denied' || st === 'denied' ? 'StepFun 登录在浏览器中被拒绝' : (String(res.data?.desc || '').trim() || 'StepFun 登录未完成') };
     }
     if (st === 'ready') {
         const cred = res.data?.credential || {};

@@ -209,9 +209,19 @@ export function parseOfficeAceSessionInput(input = {}) {
             rawObj = { modelAppKey: trimmed.slice(0, idx).trim(), modelAppSecret: trimmed.slice(idx + 1).trim() };
         }
     } else if (input && typeof input === 'object') {
-        if (typeof input.sessionJson === 'string' && input.sessionJson.trim()) {
-            const inner = parseOfficeAceSessionInput(input.sessionJson);
-            rawObj = { ...inner.credentials, ...input };
+        const jsonSrc = (typeof input.sessionJson === 'string' && input.sessionJson.trim())
+            ? input.sessionJson.trim()
+            : (typeof input.modelAppKey === 'string' && input.modelAppKey.trim().startsWith('{') ? input.modelAppKey.trim() : '');
+        if (jsonSrc) {
+            const inner = parseOfficeAceSessionInput(jsonSrc);
+            rawObj = { ...inner.credentials };
+            for (const [k, v] of Object.entries(input)) {
+                if (k === 'sessionJson') continue;
+                if (k === 'modelAppKey' && typeof v === 'string' && v.trim().startsWith('{')) continue;
+                if (v !== undefined && v !== null && (typeof v !== 'string' || v.trim() !== '')) {
+                    rawObj[k] = v;
+                }
+            }
         } else {
             rawObj = { ...input };
         }
@@ -337,6 +347,14 @@ export async function pollOfficeAceAuthCode(doRequest, state) {
         headers: { Accept: 'application/json', 'User-Agent': getOfficeAceUserAgent() },
         timeoutMs: 15_000,
     });
+    // Live Huawei AgentArts returns 202 (not ready) while waiting, 429 if polled too quickly, and 400/404/410 when state is invalid/expired
+    if (res.status === 202 || res.status === 429) return '';
+    if (res.status === 400 || res.status === 404 || res.status === 410) {
+        const msg = String(res.data?.error_msg || res.data?.message || res.rawText || '').trim();
+        const err = new Error(`果办 OAuth 登录状态已过期或无效 (HTTP ${res.status}${msg ? `: ${msg.slice(0, 120)}` : ''})，请重新发起登录`);
+        err.code = 'OFFICEACE_STATE_EXPIRED';
+        throw err;
+    }
     if (res.status < 200 || res.status >= 300) return '';
     return String(res.data?.code || res.data?.data?.code || '').trim();
 }
@@ -760,8 +778,21 @@ export function createOfficeAceChannel(transport) {
                 refreshInFlight.set(dedupKey, task);
             }
             const next = await task;
+            let merged = { ...account.credentials, ...next, refreshedAt: Date.now() };
+            if (!merged.modelAppKey || !merged.modelAppSecret) {
+                try {
+                    const info = await fetchOfficeAceModelInfo((opts) => transport.requestJson(account, opts), merged, { autoSubscribe: true });
+                    if (info.ok) {
+                        merged = {
+                            ...merged,
+                            ...(info.accountId ? { accountId: info.accountId } : {}),
+                            ...(info.granted ? { modelAppKey: info.modelAppKey, modelAppSecret: info.modelAppSecret, ...(info.maasBaseUrl ? { maasBaseUrl: info.maasBaseUrl } : {}) } : {}),
+                        };
+                    }
+                } catch {}
+            }
             return {
-                credentials: { ...account.credentials, ...next, refreshedAt: Date.now() },
+                credentials: merged,
                 expiresAt: next.expiresAt,
             };
         },
