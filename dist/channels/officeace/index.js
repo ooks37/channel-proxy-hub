@@ -296,32 +296,39 @@ export function resolveOfficeAceModel(rawModel) {
     return m || OFFICEACE_DEFAULT_MODEL;
 }
 
+function isOfficeAceQuotaExhausted(status, low) {
+    return status === 402 || /quota|balance|insufficient|credit|积分不足|余额不足|额度不足|no active subscription/i.test(low);
+}
+
 export function classifyOfficeAceUpstreamError(status, body) {
     const text = typeof body === 'string' ? body : JSON.stringify(body || '');
     const low = text.toLowerCase();
     if (/apig\.1009/i.test(text)) return 'token_expired';
     if (/sts5\.1806|invalid.*token|expired.*token|unauthorized|apig\.0301/i.test(text) || status === 401) return 'token_expired';
     if (/tm\.00000001/i.test(text) || status === 403) {
-        if (/quota|balance|insufficient|credit|积分|余额不足/i.test(low)) return 'quota_exhausted';
+        if (isOfficeAceQuotaExhausted(status, low)) return 'quota_limited';
         return 'token_expired';
     }
-    if (/modelarts\.81009|invalid model/i.test(low) || status === 404) return 'model_not_found';
-    if (status === 429 || /rate.?limit|too many|限流|throttl/i.test(low)) return 'rate_limit';
-    if (/quota|insufficient|credit|积分不足|额度不足|no active subscription/i.test(low)) return 'quota_exhausted';
-    if (status >= 500 || status === 0) return 'server_error';
-    return 'unknown';
+    if (/modelarts\.81009|invalid model/i.test(low) || status === 404) return 'fatal';
+    if (status === 429 || /rate.?limit|too many|限流|throttl/i.test(low)) return 'quota_limited';
+    if (isOfficeAceQuotaExhausted(status, low)) return 'quota_limited';
+    if (status >= 500 || status === 408 || status === 0) return 'transient';
+    return 'fatal';
 }
 
 export function getOfficeAceCooldownMs(status, body, headers = {}) {
+    const text = typeof body === 'string' ? body : JSON.stringify(body || '');
+    const low = text.toLowerCase();
     const cls = classifyOfficeAceUpstreamError(status, body);
     const retryAfter = Number(headers?.['retry-after'] || headers?.['Retry-After'] || 0);
     if (Number.isFinite(retryAfter) && retryAfter > 0) {
         return Math.min(30 * 60_000, Math.max(5_000, Math.round(retryAfter * 1000)));
     }
-    if (cls === 'quota_exhausted') return 30 * 60_000;
-    if (cls === 'rate_limit') return 90_000;
+    if (cls === 'quota_limited') {
+        return isOfficeAceQuotaExhausted(status, low) ? 30 * 60_000 : 90_000;
+    }
     if (cls === 'token_expired') return 5 * 60_000;
-    if (cls === 'server_error') return 20_000;
+    if (cls === 'transient') return 20_000;
     return 15_000;
 }
 

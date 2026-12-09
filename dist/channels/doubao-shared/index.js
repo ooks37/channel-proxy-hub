@@ -308,6 +308,10 @@ export function isDoubaoVerifyDecision(payload) {
     return dec?.type === 'verify';
 }
 
+function isDoubaoQuotaExhausted(status, low) {
+    return status === 402 || /quota|usage.?exhausted|额度不足|次数已用完/i.test(low);
+}
+
 export function classifyDoubaoUpstreamError(status, body) {
     const obj = typeof body === 'object' && body !== null ? body : (() => {
         try { return JSON.parse(String(body || '')); } catch { return {}; }
@@ -319,26 +323,32 @@ export function classifyDoubaoUpstreamError(status, body) {
         return 'token_expired';
     }
     if (code === 710022004 || isDoubaoVerifyDecision(obj)) {
-        return 'rate_limit';
+        return 'quota_limited';
     }
     if (status === 429 || code === 710022002 || /rate.?limit|too many|频率|限流/i.test(low)) {
-        return 'rate_limit';
+        return 'quota_limited';
     }
-    if (/quota|usage.?exhausted|额度不足|次数已用完/i.test(low)) {
-        return 'quota_exhausted';
+    if (isDoubaoQuotaExhausted(status, low)) {
+        return 'quota_limited';
+    }
+    if (status === 403) {
+        return 'token_expired';
     }
     if (status === 404 || /model.?not.?found/i.test(low)) {
-        return 'model_not_found';
+        return 'fatal';
     }
-    if (status >= 500 || status === 0) return 'server_error';
-    return 'unknown';
+    if (status >= 500 || status === 408 || status === 0) return 'transient';
+    return 'fatal';
 }
 
 export function getDoubaoCooldownMs(status, body, headers = {}) {
     const obj = typeof body === 'object' && body !== null ? body : (() => {
         try { return JSON.parse(String(body || '')); } catch { return {}; }
     })();
-    if (isDoubaoVerifyDecision(obj)) {
+    const code = extractDoubaoUpstreamCode(obj);
+    const text = typeof body === 'string' ? body : JSON.stringify(obj || '');
+    const low = text.toLowerCase();
+    if (code === 710022004 || isDoubaoVerifyDecision(obj)) {
         return 10 * 60_000;
     }
     const retryAfter = Number(headers?.['retry-after'] || headers?.['Retry-After'] || 0);
@@ -346,10 +356,11 @@ export function getDoubaoCooldownMs(status, body, headers = {}) {
         return Math.min(30 * 60_000, Math.max(5_000, Math.round(retryAfter * 1000)));
     }
     const cls = classifyDoubaoUpstreamError(status, obj);
-    if (cls === 'quota_exhausted') return 30 * 60_000;
-    if (cls === 'rate_limit') return 2 * 60_000;
+    if (cls === 'quota_limited') {
+        return isDoubaoQuotaExhausted(status, low) ? 30 * 60_000 : 2 * 60_000;
+    }
     if (cls === 'token_expired') return 10 * 60_000;
-    if (cls === 'server_error') return 25_000;
+    if (cls === 'transient') return 25_000;
     return 20_000;
 }
 

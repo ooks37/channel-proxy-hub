@@ -307,28 +307,35 @@ export async function pollStepCodeCliLogin(doRequest, flow) {
     return { state: 'pending' };
 }
 
+function isStepCodeQuotaExhausted(status, low) {
+    return status === 402 || /no_active_subscription|no active subscription|insufficient_quota|insufficient balance|余额不足|额度不足/i.test(low);
+}
+
 export function classifyStepCodeUpstreamError(status, body) {
     const text = typeof body === 'string' ? body : JSON.stringify(body || '');
     const low = text.toLowerCase();
     if (status === 401 || /invalid_api_key|incorrect api key|unauthorized/i.test(low)) return 'token_expired';
-    if (/no_active_subscription|no active subscription|insufficient_quota|insufficient balance|余额不足|额度不足/i.test(low)) return 'quota_exhausted';
+    if (isStepCodeQuotaExhausted(status, low)) return 'quota_limited';
     if (status === 403) return 'token_expired';
-    if (status === 429 || /rate.?limit|too many/i.test(low)) return 'rate_limit';
-    if (status === 404 || /model.?not.?found/i.test(low)) return 'model_not_found';
-    if (status >= 500 || status === 0) return 'server_error';
-    return 'unknown';
+    if (status === 429 || /rate.?limit|too many/i.test(low)) return 'quota_limited';
+    if (status === 404 || /model.?not.?found/i.test(low)) return 'fatal';
+    if (status >= 500 || status === 408 || status === 0) return 'transient';
+    return 'fatal';
 }
 
 export function getStepCodeCooldownMs(status, body, headers = {}) {
+    const text = typeof body === 'string' ? body : JSON.stringify(body || '');
+    const low = text.toLowerCase();
     const retryAfter = Number(headers?.['retry-after'] || headers?.['Retry-After'] || 0);
     if (Number.isFinite(retryAfter) && retryAfter > 0) {
         return Math.min(30 * 60_000, Math.max(5_000, Math.round(retryAfter * 1000)));
     }
     const cls = classifyStepCodeUpstreamError(status, body);
-    if (cls === 'quota_exhausted') return 30 * 60_000;
-    if (cls === 'rate_limit') return 90_000;
+    if (cls === 'quota_limited') {
+        return isStepCodeQuotaExhausted(status, low) ? 30 * 60_000 : 90_000;
+    }
     if (cls === 'token_expired') return 5 * 60_000;
-    if (cls === 'server_error') return 20_000;
+    if (cls === 'transient') return 20_000;
     return 15_000;
 }
 

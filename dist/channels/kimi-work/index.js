@@ -219,25 +219,27 @@ export function classifyKimiWorkUpstreamError(status, body) {
     const text = typeof body === 'string' ? body : JSON.stringify(body || '');
     const low = text.toLowerCase();
     if (status === 401 || /invalid_authentication|unauthorized|token.*expired/i.test(low)) return 'token_expired';
-    if (status === 403 && isKimiSpentQuotaBody(text)) return 'quota_exhausted';
+    if (status === 402 || (status === 403 && isKimiSpentQuotaBody(text))) return 'quota_limited';
     if (status === 403) return 'token_expired';
-    if (status === 429 || /rate.?limit|too many/i.test(low)) return 'rate_limit';
-    if (isKimiSpentQuotaBody(text)) return 'quota_exhausted';
-    if (status === 404 || /model.?not.?found/i.test(low)) return 'model_not_found';
-    if (status >= 500 || status === 0) return 'server_error';
-    return 'unknown';
+    if (status === 429 || /rate.?limit|too many/i.test(low)) return 'quota_limited';
+    if (isKimiSpentQuotaBody(text)) return 'quota_limited';
+    if (status === 404 || /model.?not.?found/i.test(low)) return 'fatal';
+    if (status >= 500 || status === 408 || status === 0) return 'transient';
+    return 'fatal';
 }
 
 export function getKimiWorkCooldownMs(status, body, headers = {}) {
+    const text = typeof body === 'string' ? body : JSON.stringify(body || '');
     const retryAfter = Number(headers?.['retry-after'] || headers?.['Retry-After'] || 0);
     if (Number.isFinite(retryAfter) && retryAfter > 0) {
         return Math.min(30 * 60_000, Math.max(5_000, Math.round(retryAfter * 1000)));
     }
     const cls = classifyKimiWorkUpstreamError(status, body);
-    if (cls === 'quota_exhausted') return 30 * 60_000;
-    if (cls === 'rate_limit') return 90_000;
+    if (cls === 'quota_limited') {
+        return (status === 402 || isKimiSpentQuotaBody(text)) ? 30 * 60_000 : 90_000;
+    }
     if (cls === 'token_expired') return 5 * 60_000;
-    if (cls === 'server_error') return 20_000;
+    if (cls === 'transient') return 20_000;
     return 15_000;
 }
 
