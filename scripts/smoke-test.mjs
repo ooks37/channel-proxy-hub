@@ -8478,3 +8478,115 @@ test("57. All 5 New Pods Login & Token Import Audit (kimi-work/officeace/stepcod
     // Silence unused parser check
     assert.ok(parseKimiWorkSessionInput && parseOfficeAceSessionInput && parseStepCodeSessionInput);
 });
+
+test("58. Qoder Check-in Hardening (multi-campaign claim, rotated refreshToken persistence, real quota sync, 9999 sentinel filter & promo transparency)", async () => {
+    const {
+        claimQoderDailyCheckin,
+        fetchQoderQuotaSnapshot,
+        buildQoderSashHeaders,
+    } = await import("../dist/channels/qoder-shared/core.js");
+    const { isNonFatalActivityMessage } = await import("../dist/core/scheduler/channel-scheduler.js");
+
+    // 1. Intl Sash headers include x-qoder-region: 2
+    assert.equal(buildQoderSashHeaders("tok-1", "intl")["x-qoder-region"], "2");
+    assert.equal(buildQoderSashHeaders("tok-1", "cn")["x-qoder-region"], undefined);
+
+    // 2. fetchQoderQuotaSnapshot filters 9999-12-31 sentinel (253402214400000) and never falls back to JWT expiry
+    const qSnap = await fetchQoderQuotaSnapshot(async (opts) => {
+        if (opts.url.includes("/api/v2/user/plan")) {
+            return { status: 200, data: { plan_tier_name: "Free", end_date: 253402214400000 }, rawText: "" };
+        }
+        return {
+            status: 200,
+            data: {
+                expiresAt: 253402214400000,
+                userQuota: { total: 0, used: 0, remaining: 0 },
+                addOnQuota: { total: 900, used: 0, remaining: 900 },
+            },
+            rawText: "",
+        };
+    }, "cn", "tok-1");
+    assert.equal(qSnap.remain, 900);
+    assert.equal(qSnap.planName, "Free");
+    assert.equal(qSnap.nearestExpiryAt, null, "9999-12-31 sentinel must be filtered to null");
+    assert.equal(qSnap.quotaUpdate.remainCredits, 900);
+    assert.equal(qSnap.quotaUpdate.nearestExpiryAt, null);
+
+    // 3. Multi-campaign CLAIM_BENEFIT claiming + 401 refresh rotation returns updatedCredentials & sums all rewards
+    const claimedCalls = [];
+    let listAttempt = 0;
+    const multiRes = await claimQoderDailyCheckin(
+        {
+            async requestJson(_acc, opts) {
+                if (opts.url.includes("/me/campaigns?forceRefresh=true")) {
+                    listAttempt += 1;
+                    if (listAttempt === 1) return { status: 401, data: {}, rawText: "unauthorized" };
+                    assert.equal(opts.headers.authorization, "Bearer fresh-access-tok");
+                    return {
+                        status: 200,
+                        data: {
+                            campaigns: [
+                                { campaignId: "cmp-daily", actionType: "CLAIM_BENEFIT", claimStatus: "CLAIMABLE", benefit: { amount: 100 } },
+                                { campaignId: "cmp-qwen", actionType: "CLAIM_BENEFIT", claimStatus: "CLAIMABLE", benefit: { amount: 500 } },
+                                { campaignId: "cmp-promo", actionType: "VIEW_DETAILS", claimStatus: "CLAIMABLE" },
+                            ],
+                        },
+                        rawText: "",
+                    };
+                }
+                if (opts.url.includes("/cmp-daily/claim")) {
+                    claimedCalls.push("cmp-daily");
+                    return { status: 200, data: { status: "CLAIMED", benefit: { amount: 100, validity: { days: 7 } } }, rawText: "" };
+                }
+                if (opts.url.includes("/cmp-qwen/claim")) {
+                    claimedCalls.push("cmp-qwen");
+                    return { status: 200, data: { status: "CLAIMED", benefit: { amount: 500, validity: { days: 30 } } }, rawText: "" };
+                }
+                if (opts.url.includes("/api/v2/quota/usage")) {
+                    return { status: 200, data: { addOnQuota: { total: 1500, used: 0, remaining: 1500 } }, rawText: "" };
+                }
+                return { status: 200, data: { plan_tier_name: "Pro" }, rawText: "" };
+            },
+        },
+        { id: "q-1", credentials: { accessToken: "stale-tok", refreshToken: "old-rt" } },
+        "cn",
+        "stale-tok",
+        async () => ({ credentials: { accessToken: "fresh-access-tok", refreshToken: "rotated-rt-2" } }),
+    );
+    assert.equal(multiRes.success, true);
+    assert.deepEqual(claimedCalls, ["cmp-daily", "cmp-qwen"], "must claim ALL CLAIMABLE CLAIM_BENEFIT campaigns");
+    assert.equal(multiRes.rewardSummary, "+600 credits");
+    assert.equal(multiRes.updatedCredentials.refreshToken, "rotated-rt-2", "must return rotated credentials to persist");
+    assert.equal(multiRes.quotaUpdate.remainCredits, 1500, "must attach fresh quotaUpdate after claim");
+
+    // 4. VIEW_DETAILS-only response surfaces actual promo titles, attaches live quotaUpdate, and remains non-fatal
+    const promoOnlyRes = await claimQoderDailyCheckin(
+        {
+            async requestJson(_acc, opts) {
+                if (opts.url.includes("/me/campaigns?forceRefresh=true")) {
+                    return {
+                        status: 200,
+                        data: {
+                            campaigns: [
+                                { campaignId: "p1", actionType: "VIEW_DETAILS", claimStatus: "CLAIMABLE", placements: [{ type: "POPUP", content: { zh: { title: "领200 Flova创作积分" } } }] },
+                                { campaignId: "p2", actionType: "VIEW_DETAILS", claimStatus: "CLAIMABLE", placements: [{ type: "POPUP", content: { zh: { title: "首次订阅福利" } } }] },
+                            ],
+                        },
+                        rawText: "",
+                    };
+                }
+                if (opts.url.includes("/api/v2/user/plan")) return { status: 200, data: { plan_tier_name: "Free" }, rawText: "" };
+                if (opts.url.includes("/api/v2/quota/usage")) return { status: 200, data: { addOnQuota: { total: 900, used: 0, remaining: 900 } }, rawText: "" };
+                return { status: 200, data: {}, rawText: "" };
+            },
+        },
+        { id: "q-2", credentials: { accessToken: "ok-tok" } },
+        "cn",
+        "ok-tok",
+    );
+    assert.equal(promoOnlyRes.success, false);
+    assert.match(promoOnlyRes.message, /领200 Flova创作积分/);
+    assert.match(promoOnlyRes.message, /首次订阅福利/);
+    assert.equal(promoOnlyRes.quotaUpdate.remainCredits, 900);
+    assert.equal(isNonFatalActivityMessage(promoOnlyRes.message), true, "no-campaign Qoder message must stay non-fatal");
+});
