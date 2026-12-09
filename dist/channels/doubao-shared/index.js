@@ -210,9 +210,20 @@ export function parseDoubaoSessionInput(input = {}, { defaultProfile = 'web' } =
             rawObj = { cookieHeader: trimmed };
         }
     } else if (input && typeof input === 'object') {
-        if (typeof input.sessionJson === 'string' && input.sessionJson.trim()) {
-            const inner = parseDoubaoSessionInput(input.sessionJson, { defaultProfile });
-            rawObj = { ...inner.credentials, ...input };
+        const cookieTrim = typeof input.cookieHeader === 'string' ? input.cookieHeader.trim() : '';
+        const jsonSrc = (typeof input.sessionJson === 'string' && input.sessionJson.trim())
+            ? input.sessionJson.trim()
+            : ((cookieTrim.startsWith('{') || cookieTrim.startsWith('[')) ? cookieTrim : '');
+        if (jsonSrc) {
+            const inner = parseDoubaoSessionInput(jsonSrc, { defaultProfile });
+            rawObj = { ...inner.credentials };
+            for (const [k, v] of Object.entries(input)) {
+                if (k === 'sessionJson') continue;
+                if (k === 'cookieHeader' && typeof v === 'string' && (v.trim().startsWith('{') || v.trim().startsWith('['))) continue;
+                if (v !== undefined && v !== null && (typeof v !== 'string' || v.trim() !== '')) {
+                    rawObj[k] = v;
+                }
+            }
         } else {
             rawObj = { ...input };
         }
@@ -239,7 +250,9 @@ export function parseDoubaoSessionInput(input = {}, { defaultProfile = 'web' } =
     ).trim();
     const clientProfile = ['web', 'desktop'].includes(rawObj.clientProfile)
         ? rawObj.clientProfile
-        : (defaultProfile === 'desktop' && (deviceId || rawObj.appId === DOUBAO_WORK_AID) ? 'desktop' : defaultProfile);
+        : (defaultProfile === 'desktop'
+            ? ((deviceId || String(rawObj.appId || '') === DOUBAO_WORK_AID) ? 'desktop' : 'web')
+            : 'web');
     const appId = String(rawObj.appId || (clientProfile === 'desktop' ? DOUBAO_WORK_AID : DOUBAO_WEB_AID)).trim();
     const clientVersion = String(rawObj.clientVersion || rawObj.pcVersion || '').trim();
     const assistantBotId = String(rawObj.assistantBotId || rawObj.botId || '').trim();

@@ -8288,3 +8288,193 @@ test("56. Doubao & Doubao-Work Login Hardening (accounts.doubao.com QR, cookie p
     assert.equal(createdPayload.credentials.userId, "123456789");
     assert.equal(createdPayload.credentials.clientProfile, "web", "web-logged doubao-work without desktop deviceId must stay safe web profile to avoid 710010702");
 });
+
+test("57. All 5 New Pods Login & Token Import Audit (kimi-work/officeace/stepcode/doubao UI form parity, empty-string guard, expired-state fail-fast & quota refresh)", async () => {
+    const { createKimiWorkChannel, parseKimiWorkSessionInput } = await import("../dist/channels/kimi-work/index.js");
+    const {
+        createOfficeAceChannel,
+        generateOfficeAceDpopKeyPair,
+        pollOfficeAceAuthCode,
+        parseOfficeAceSessionInput,
+    } = await import("../dist/channels/officeace/index.js");
+    const { pollStepCodeCliLogin, parseStepCodeSessionInput } = await import("../dist/channels/stepcode/index.js");
+    const { parseDoubaoSessionInput, DOUBAO_WEB_AID, DOUBAO_WORK_AID } = await import("../dist/channels/doubao-shared/index.js");
+    const { RemoteLoginManager } = await import("../dist/core/auth/remote-login-manager.js");
+
+    const created = [];
+    const mgr = new RemoteLoginManager(
+        { requestWithExplicitProxy: async () => ({ status: 200, headers: {}, data: {}, rawText: "" }) },
+        {
+            listByChannel: () => [],
+            create: (ch, payload) => { const rec = { id: `acc-${ch}-${created.length + 1}`, ...payload }; created.push({ ch, payload }); return rec; },
+            update: (ch, id, payload) => ({ id, ...payload }),
+        },
+        { getById: () => null, list: () => [] },
+    );
+
+    // 1. Kimi Work: exact Vue UI payload (sessionJson filled with daimon/config.json, workToken/webRefreshToken/deviceId are "")
+    const kimiCfgJson = JSON.stringify({
+        credentials: {
+            kimiCode: { apiKey: "sk-kimi-real-123" },
+            kimiWeb: { accessToken: "eyJ.web.tok", refreshToken: "rt-kimi-999", userId: "usr-kimi-777" },
+        },
+    });
+    const kw1 = await mgr.start({
+        channelId: "kimi-work",
+        mode: "token",
+        proxyMode: "direct",
+        proxyId: null,
+        sessionJson: kimiCfgJson,
+        workToken: "",
+        webRefreshToken: "",
+        deviceId: "",
+    });
+    assert.equal(kw1.status, "completed");
+    assert.equal(kw1.account.credentials.workToken, "sk-kimi-real-123");
+    assert.equal(kw1.account.credentials.webAccessToken, "eyJ.web.tok");
+    assert.equal(kw1.account.credentials.webRefreshToken, "rt-kimi-999");
+    assert.equal(kw1.account.credentials.userId, "usr-kimi-777");
+
+    // Plain Work Token pasted in Vue sessionJson box + manual webRefreshToken
+    const kw2 = await mgr.start({
+        channelId: "kimi-work",
+        mode: "token",
+        proxyMode: "direct",
+        proxyId: null,
+        sessionJson: "sk-kimi-plain-456",
+        workToken: "",
+        webRefreshToken: "rt-only-1",
+        deviceId: "dev-kimi-1",
+    });
+    assert.equal(kw2.account.credentials.workToken, "sk-kimi-plain-456");
+    assert.equal(kw2.account.credentials.webRefreshToken, "rt-only-1");
+    assert.equal(kw2.account.credentials.deviceId, "dev-kimi-1");
+
+    // Kimi Work executeActivity('get_balance') auto-refreshes webAccessToken when only webRefreshToken is stored
+    const kwChannel = createKimiWorkChannel({
+        async requestJson(_acc, opts) {
+            if (opts.url.includes("RefreshToken")) {
+                return { status: 200, data: { access_token: "fresh-web-jwt", refresh_token: "rt-only-1" }, rawText: "" };
+            }
+            if (opts.url.includes("GetSubscriptionStats")) {
+                assert.equal(opts.headers.Authorization, "Bearer fresh-web-jwt");
+                return { status: 200, data: { subscriptionBalance: { amountUsedRatio: 0.28, kimiCodeUsedRatio: 0.1 } }, rawText: "" };
+            }
+            return { status: 200, data: { data: [{ id: "k3d1-agent" }] }, rawText: "" };
+        },
+    });
+    const kwBal = await kwChannel.executeActivity("get_balance", { id: "kw-1", credentials: kw2.account.credentials });
+    assert.equal(kwBal.success, true);
+    assert.equal(kwBal.quotaUpdate.remainKnown, true);
+    assert.equal(kwBal.quotaUpdate.remain, 72);
+
+    // 2. OfficeAce: exact Vue UI JSON paste (sessionJson filled, modelAppKey/modelAppSecret/maasBaseUrl are "")
+    const oa1 = await mgr.start({
+        channelId: "officeace",
+        mode: "token",
+        proxyMode: "direct",
+        proxyId: null,
+        sessionJson: JSON.stringify({ modelAppKey: "ak-maas-1", modelAppSecret: "sk-maas-1", maasBaseUrl: "https://api.modelarts-maas.com" }),
+        modelAppKey: "",
+        modelAppSecret: "",
+        maasBaseUrl: "",
+    });
+    assert.equal(oa1.status, "completed");
+    assert.equal(oa1.account.credentials.modelAppKey, "ak-maas-1");
+    assert.equal(oa1.account.credentials.modelAppSecret, "sk-maas-1");
+
+    // OfficeAce pollOfficeAceAuthCode: 202/429 -> '', 404 -> throws OFFICEACE_STATE_EXPIRED, 200 -> code
+    assert.equal(await pollOfficeAceAuthCode(async () => ({ status: 202, data: { error_code: "AgentArts.11000009" }, rawText: "" }), "st1"), "");
+    assert.equal(await pollOfficeAceAuthCode(async () => ({ status: 429, data: { error_code: "AgentArts.11000011" }, rawText: "" }), "st1"), "");
+    await assert.rejects(
+        () => pollOfficeAceAuthCode(async () => ({ status: 404, data: { error_code: "AgentArts.11000009", error_msg: "Code not found or expired" }, rawText: "" }), "st1"),
+        (err) => err?.code === "OFFICEACE_STATE_EXPIRED",
+    );
+    assert.equal(await pollOfficeAceAuthCode(async () => ({ status: 200, data: { code: "oa-code-99" }, rawText: "" }), "st1"), "oa-code-99");
+
+    // OfficeAce refreshCredentials backfills missing modelAppKey/modelAppSecret after STS refresh
+    const dpop = generateOfficeAceDpopKeyPair();
+    const oaChannel = createOfficeAceChannel({
+        async requestJson(_acc, opts) {
+            if (opts.url.includes("/v1/oauth2/tokens")) {
+                return {
+                    status: 200,
+                    data: {
+                        refresh_token: "rt-new",
+                        credentials: { access_key_id: "ak-new", secret_access_key: "sk-new", security_token: "st-new", project_id: "proj-1" },
+                    },
+                    rawText: "",
+                };
+            }
+            if (opts.url.includes("/client-permission-validate")) {
+                return {
+                    status: 200,
+                    data: {
+                        account_id: "oa-acc-88",
+                        subscription: { model_info: { model_api_url_base: "https://api.modelarts-maas.com", model_auth_info: { model_app_key: "maas-k-new", model_app_secret: "maas-s-new" } } },
+                    },
+                    rawText: "",
+                };
+            }
+            return { status: 200, data: {}, rawText: "" };
+        },
+    });
+    const oaRefreshed = await oaChannel.refreshCredentials({
+        id: "oa-ref-1",
+        credentials: { refreshToken: "rt-old", dpopPrivateKeyJwk: dpop.privateKeyJwk, dpopPublicKeyJwk: dpop.publicKeyJwk },
+    });
+    assert.equal(oaRefreshed.credentials.modelAppKey, "maas-k-new");
+    assert.equal(oaRefreshed.credentials.modelAppSecret, "maas-s-new");
+    assert.equal(oaRefreshed.credentials.accountId, "oa-acc-88");
+
+    // 3. StepCode: exact Vue UI paste of ~/.stepcode/auth.json into b.value.apiKey (with default profile='step_plan')
+    const scAuthJson = JSON.stringify({
+        step: {
+            access: "sk-step-real-999",
+            profile: "step_plan_oversea",
+            uid: "uid-sc-42",
+            login: { accessToken: "oas-a", refreshToken: "oas-r", deviceId: "d1", appId: "a1" },
+        },
+    });
+    const sc1 = await mgr.start({
+        channelId: "stepcode",
+        mode: "token",
+        proxyMode: "direct",
+        proxyId: null,
+        apiKey: scAuthJson,
+        profile: "step_plan",
+    });
+    assert.equal(sc1.status, "completed");
+    assert.equal(sc1.account.credentials.apiKey, "sk-step-real-999");
+    assert.equal(sc1.account.credentials.profile, "step_plan_oversea");
+    assert.equal(sc1.account.credentials.uid, "uid-sc-42");
+    assert.equal(sc1.account.credentials.login.refreshToken, "oas-r");
+
+    // StepCode pollStepCodeCliLogin fails fast on HTTP 404 or state='expired'
+    const sc404 = await pollStepCodeCliLogin(async () => ({ status: 404, data: { status: 404, desc: "登录请求不存在或已失效" }, rawText: "" }), { authBase: "https://platform.stepfun.com", flowId: "f1", pollToken: "t1", profileId: "step_plan" });
+    assert.equal(sc404.state, "failed");
+    assert.match(sc404.error, /不存在或已失效/);
+    const scExp = await pollStepCodeCliLogin(async () => ({ status: 200, data: { state: "expired" }, rawText: "" }), { authBase: "https://platform.stepfun.com", flowId: "f1", pollToken: "t1", profileId: "step_plan" });
+    assert.equal(scExp.state, "failed");
+
+    // 4. Doubao & Doubao-Work: exact Vue UI paste of Cookie JSON array & backup JSON inside cookieHeader + safe web profile when no desktop deviceId
+    const dbArr = await mgr.start({
+        channelId: "doubao-work",
+        mode: "token",
+        proxyMode: "direct",
+        proxyId: null,
+        cookieHeader: JSON.stringify([{ name: "sessionid", value: "sid_arr_888", domain: ".doubao.com" }]),
+        deviceId: "",
+    });
+    assert.equal(dbArr.status, "completed");
+    assert.equal(dbArr.account.credentials.sessionid, "sid_arr_888");
+    assert.equal(dbArr.account.credentials.clientProfile, "web", "doubao-work web cookie without desktop deviceId must stay safe web profile");
+    assert.equal(dbArr.account.credentials.appId, DOUBAO_WEB_AID);
+
+    const dbDesk = parseDoubaoSessionInput({ cookieHeader: "sessionid=sid_desk_1", deviceId: "7456123456789012345" }, { defaultProfile: "desktop" });
+    assert.equal(dbDesk.credentials.clientProfile, "desktop");
+    assert.equal(dbDesk.credentials.appId, DOUBAO_WORK_AID);
+
+    // Silence unused parser check
+    assert.ok(parseKimiWorkSessionInput && parseOfficeAceSessionInput && parseStepCodeSessionInput);
+});
