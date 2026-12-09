@@ -2,13 +2,14 @@ import crypto from 'node:crypto';
 import { getDynamicClientVersion, setDynamicClientVersion } from '../../core/disguise/version-sync.js';
 
 export const DOUBAO_ORIGIN = 'https://www.doubao.com';
+export const DOUBAO_PASSPORT_ORIGIN = 'https://accounts.doubao.com';
 export const DOUBAO_DEFAULT_BOT_ID = '7234781073513644036';
 export const DOUBAO_WEB_AID = '497858';
 export const DOUBAO_WORK_AID = '1044603';
 export const DOUBAO_IDENTITY_AID = '582478';
 export const DOUBAO_VERSION_CODE = '20800';
 export const DOUBAO_RUNTIME_VERSION = '3.42.2';
-export const DOUBAO_DEFAULT_PC_VERSION = '3.48.6';
+export const DOUBAO_DEFAULT_PC_VERSION = '3.49.0';
 export const DOUBAO_DEFAULT_MAX_HISTORY_CHARS = 24_000;
 
 export const DOUBAO_ROUTES = Object.freeze({
@@ -59,6 +60,33 @@ export function extractCookieValue(cookieHeader, name) {
     return '';
 }
 
+const PROTECTED_DOUBAO_COOKIES = new Set([
+    'sessionid',
+    'sessionid_ss',
+    'sid_tt',
+    'sid_guard',
+    'uid_tt',
+    'uid_tt_ss',
+    'passport_auth_status',
+    'passport_auth_status_ss',
+    'ttwid',
+    'passport_csrf_token',
+    'passport_csrf_token_default',
+    's_v_web_id',
+]);
+
+export function generateDoubaoVerifyFp() {
+    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+    const rand = (n) => {
+        const bytes = crypto.randomBytes(n);
+        let out = '';
+        for (let i = 0; i < n; i++) out += chars[bytes[i] % chars.length];
+        return out;
+    };
+    const ts = Date.now().toString(36);
+    return `verify_${ts}_${rand(8)}_${rand(4)}_4${rand(3)}_${rand(4)}_${rand(12)}`;
+}
+
 export function mergeCookieHeaders(existingHeader, setCookieHeaders = []) {
     const pairs = new Map();
     for (const part of String(existingHeader || '').split(';')) {
@@ -66,27 +94,74 @@ export function mergeCookieHeaders(existingHeader, setCookieHeaders = []) {
         if (idx <= 0) continue;
         const k = part.slice(0, idx).trim();
         const v = part.slice(idx + 1).trim();
-        if (k) pairs.set(k, v);
+        if (k && v !== '') pairs.set(k, v);
     }
+    const nowMs = Date.now();
     const list = Array.isArray(setCookieHeaders) ? setCookieHeaders : (setCookieHeaders ? [setCookieHeaders] : []);
     for (const raw of list) {
-        const first = String(raw || '').split(';')[0].trim();
+        const segments = String(raw || '').split(';');
+        const first = (segments[0] || '').trim();
         const idx = first.indexOf('=');
         if (idx <= 0) continue;
         const k = first.slice(0, idx).trim();
         const v = first.slice(idx + 1).trim();
-        if (k) pairs.set(k, v);
+        if (!k) continue;
+        let isExpired = false;
+        for (let i = 1; i < segments.length; i++) {
+            const attr = segments[i].trim();
+            const ma = /^max-ages*=s*(-?d+)/i.exec(attr);
+            if (ma && Number(ma[1]) <= 0) {
+                isExpired = true;
+                break;
+            }
+            const ex = /^expiress*=s*(.+)$/i.exec(attr);
+            if (ex) {
+                const ts = Date.parse(ex[1].trim());
+                if (Number.isFinite(ts) && ts <= nowMs) {
+                    isExpired = true;
+                    break;
+                }
+            }
+        }
+        if (isExpired || v === '') {
+            // Never let a subdomain cleanup Set-Cookie (e.g. Max-Age=0) wipe an already-valid auth cookie
+            if (PROTECTED_DOUBAO_COOKIES.has(k.toLowerCase()) && pairs.get(k)) {
+                continue;
+            }
+            pairs.delete(k);
+            continue;
+        }
+        pairs.set(k, v);
     }
     return [...pairs.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+function doubaoCookieDomainRank(domain) {
+    const d = String(domain || '').trim().toLowerCase();
+    if (d === 'www.doubao.com') return 4;
+    if (d === '.doubao.com' || d === 'doubao.com') return 3;
+    if (d.endsWith('.doubao.com') && d !== 'accounts.doubao.com') return 2;
+    if (d === 'accounts.doubao.com') return 1;
+    return 0;
 }
 
 export function normalizeDoubaoCookieString(raw) {
     if (Array.isArray(raw)) {
         const nowSec = Date.now() / 1000;
-        return raw
-            .filter((c) => c && typeof c.name === 'string' && typeof c.value === 'string' && (!c.expires || c.expires < 0 || c.expires > nowSec))
-            .map((c) => `${c.name.trim()}=${c.value.trim()}`)
-            .join('; ');
+        const valid = raw
+            .filter((c) => c && typeof c.name === 'string' && typeof c.value === 'string'
+                && c.name.trim() !== '' && c.value.trim() !== ''
+                && (!c.expires || c.expires < 0 || c.expires > nowSec))
+            .sort((a, b) => doubaoCookieDomainRank(a.domain) - doubaoCookieDomainRank(b.domain));
+        const pairs = new Map();
+        for (const c of valid) {
+            const k = c.name.trim();
+            const v = c.value.trim();
+            if (/^[!#$%&'*+.^_`|~A-Za-z0-9-]+$/.test(k)) {
+                pairs.set(k, v);
+            }
+        }
+        return [...pairs.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
     }
     let s = String(raw || '').trim();
     if (!s) return '';
@@ -152,7 +227,7 @@ export function parseDoubaoSessionInput(input = {}, { defaultProfile = 'web' } =
         ?? rawObj.sessionId
         ?? '';
     const cookieHeader = normalizeDoubaoCookieString(cookieSource);
-    const sessionid = extractCookieValue(cookieHeader, 'sessionid') || extractCookieValue(cookieHeader, 'sessionid_ss');
+    const sessionid = extractCookieValue(cookieHeader, 'sessionid') || extractCookieValue(cookieHeader, 'sessionid_ss') || extractCookieValue(cookieHeader, 'sid_tt');
     const deviceId = isValidDoubaoDeviceId(rawObj.deviceId || rawObj.device_id || extractCookieValue(cookieHeader, 'device_id'));
     const webId = isValidDoubaoDeviceId(rawObj.webId || rawObj.web_id || extractCookieValue(cookieHeader, 'web_id') || deviceId);
     const fingerprint = String(
@@ -907,97 +982,187 @@ export async function initDoubaoQrLogin(doRequest) {
     const baseHeaders = {
         'User-Agent': ua,
         Accept: 'application/json, text/plain, */*',
-        Referer: `${DOUBAO_ORIGIN}/chat/login`,
+        Referer: `${DOUBAO_ORIGIN}/`,
         Origin: DOUBAO_ORIGIN,
     };
     let cookieJar = '';
+    let webId = '';
 
-    // 1. Collect base ttwid / passport_csrf_token
-    const csrfRes = await doRequest({
-        method: 'GET',
-        url: `${DOUBAO_ORIGIN}${DOUBAO_ROUTES.csrf}?aid=${DOUBAO_WEB_AID}`,
-        headers: baseHeaders,
-        timeoutMs: 15_000,
-    });
-    cookieJar = mergeCookieHeaders(cookieJar, csrfRes.headers?.['set-cookie']);
-    const csrfToken = String(
-        csrfRes.data?.data?.passport_csrf_token
-        || extractCookieValue(cookieJar, 'passport_csrf_token')
-        || extractCookieValue(cookieJar, 'passport_csrf_token_default')
-        || '',
-    ).trim();
-
-    // 2. Request QR code PNG (base64) + polling token
-    const nextUrl = encodeURIComponent(DOUBAO_ORIGIN);
-    const qrRes = await doRequest({
-        method: 'GET',
-        url: `${DOUBAO_ORIGIN}${DOUBAO_ROUTES.qrcode}?next=${nextUrl}&aid=${DOUBAO_WEB_AID}`,
-        headers: {
-            ...baseHeaders,
-            ...(csrfToken ? { 'x-tt-passport-csrf-token': csrfToken } : {}),
-            ...(cookieJar ? { Cookie: cookieJar } : {}),
-        },
-        timeoutMs: 15_000,
-    });
-    cookieJar = mergeCookieHeaders(cookieJar, qrRes.headers?.['set-cookie']);
-    const qrData = qrRes.data?.data || {};
-    const errCode = Number(qrData.error_code ?? qrRes.data?.error_code ?? -1);
-    const token = String(qrData.token || '').trim();
-    if (errCode !== 0 || !token) {
-        throw new Error(`获取豆包登录二维码失败 (error_code=${errCode}): ${String(qrData.description || qrRes.data?.message || '').slice(0, 120)}`);
+    // 1. Visit /chat/ first to collect real ttwid / hook_slardar_session_id & live pc_version
+    try {
+        const chatRes = await doRequest({
+            method: 'GET',
+            url: `${DOUBAO_ORIGIN}/chat/`,
+            headers: {
+                'User-Agent': ua,
+                Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'zh-CN,zh;q=0.9',
+            },
+            timeoutMs: 15_000,
+        });
+        cookieJar = mergeCookieHeaders(cookieJar, chatRes.headers?.['set-cookie']);
+        const html = String(chatRes.rawText || '');
+        const m = /window\._ROUTER_DATA\s*=\s*([\s\S]*?)<\/script>/.exec(html);
+        if (m) {
+            try {
+                const parsed = JSON.parse(m[1].trim().replace(/;$/, ''));
+                const layout = parsed?.loaderData?.chat_layout?.chat_layout || {};
+                webId = isValidDoubaoDeviceId(layout?.launchCore?.web_id);
+                if (typeof layout?.pc_version === 'string' && layout.pc_version.trim()) {
+                    setDynamicClientVersion('doubao', layout.pc_version.trim());
+                }
+            } catch {}
+        }
+    } catch {
+        // Best effort: proceed even if /chat/ warm-up failed
     }
-    const rawQr = String(qrData.qrcode || '').trim();
-    const qrDataUrl = rawQr
-        ? (rawQr.startsWith('data:') ? rawQr : `data:image/png;base64,${rawQr}`)
-        : String(qrData.qrcode_url || '').trim();
-    return {
-        token,
-        csrfToken,
-        cookieJar,
-        qrDataUrl,
-        authUrl: `${DOUBAO_ORIGIN}/chat/login`,
-    };
+
+    const fp = extractCookieValue(cookieJar, 's_v_web_id') || generateDoubaoVerifyFp();
+    const commonQs = `aid=${DOUBAO_WEB_AID}&device_platform=web&account_sdk_source=web&language=zh&multi_login=1&fp=${encodeURIComponent(fp)}&verifyFp=${encodeURIComponent(fp)}`;
+    const nextUrl = encodeURIComponent(DOUBAO_ORIGIN);
+
+    // 2. Try accounts.doubao.com (2026 official passport host) first, falling back to www.doubao.com
+    let lastError = '';
+    for (const passportOrigin of [DOUBAO_PASSPORT_ORIGIN, DOUBAO_ORIGIN]) {
+        let localJar = cookieJar;
+        try {
+            const csrfRes = await doRequest({
+                method: 'GET',
+                url: `${passportOrigin}${DOUBAO_ROUTES.csrf}?${commonQs}`,
+                headers: {
+                    ...baseHeaders,
+                    ...(localJar ? { Cookie: localJar } : {}),
+                },
+                timeoutMs: 15_000,
+            });
+            localJar = mergeCookieHeaders(localJar, csrfRes.headers?.['set-cookie']);
+            const csrfToken = String(
+                csrfRes.data?.data?.passport_csrf_token
+                || extractCookieValue(localJar, 'passport_csrf_token')
+                || extractCookieValue(localJar, 'passport_csrf_token_default')
+                || '',
+            ).trim();
+
+            const qrRes = await doRequest({
+                method: 'GET',
+                url: `${passportOrigin}${DOUBAO_ROUTES.qrcode}?next=${nextUrl}&${commonQs}`,
+                headers: {
+                    ...baseHeaders,
+                    ...(csrfToken ? { 'x-tt-passport-csrf-token': csrfToken } : {}),
+                    ...(localJar ? { Cookie: localJar } : {}),
+                },
+                timeoutMs: 15_000,
+            });
+            localJar = mergeCookieHeaders(localJar, qrRes.headers?.['set-cookie']);
+            const qrData = qrRes.data?.data || {};
+            const errCode = Number(qrData.error_code ?? qrRes.data?.error_code ?? -1);
+            const token = String(qrData.token || '').trim();
+            if (errCode !== 0 || !token) {
+                lastError = `error_code=${errCode}: ${String(qrData.description || qrRes.data?.message || '').slice(0, 120)}`;
+                continue;
+            }
+            const rawQr = String(qrData.qrcode || '').trim();
+            const qrDataUrl = rawQr
+                ? (rawQr.startsWith('data:') ? rawQr : `data:image/png;base64,${rawQr}`)
+                : String(qrData.qrcode_url || '').trim();
+            const expireSec = Number(qrData.expire_time || 0);
+            const nowMs = Date.now();
+            const expireAtMs = expireSec > 0
+                ? Math.min(nowMs + 180_000, Math.max(nowMs + 45_000, expireSec * 1000))
+                : nowMs + 90_000;
+            return {
+                token,
+                csrfToken,
+                cookieJar: localJar,
+                qrDataUrl,
+                passportOrigin,
+                fp,
+                ...(webId ? { webId } : {}),
+                expireAtMs,
+                authUrl: `${DOUBAO_ORIGIN}/chat/`,
+            };
+        } catch (err) {
+            lastError = err?.message || String(err);
+        }
+    }
+    throw new Error(`获取豆包登录二维码失败 (${lastError || '未知错误'})`);
 }
 
 export async function pollDoubaoQrLogin(doRequest, state) {
     const ua = getDoubaoUserAgent(false);
+    const passportOrigin = state.passportOrigin || DOUBAO_PASSPORT_ORIGIN;
     const nextUrl = encodeURIComponent(DOUBAO_ORIGIN);
+    const fpQs = state.fp ? `&fp=${encodeURIComponent(state.fp)}&verifyFp=${encodeURIComponent(state.fp)}` : '';
     const headers = {
         'User-Agent': ua,
         Accept: 'application/json, text/plain, */*',
-        Referer: `${DOUBAO_ORIGIN}/chat/login`,
+        Referer: `${DOUBAO_ORIGIN}/`,
         Origin: DOUBAO_ORIGIN,
         ...(state.csrfToken ? { 'x-tt-passport-csrf-token': state.csrfToken } : {}),
         ...(state.cookieJar ? { Cookie: state.cookieJar } : {}),
     };
     const res = await doRequest({
         method: 'GET',
-        url: `${DOUBAO_ORIGIN}${DOUBAO_ROUTES.qrcheck}?next=${nextUrl}&token=${encodeURIComponent(state.token)}&aid=${DOUBAO_WEB_AID}`,
+        url: `${passportOrigin}${DOUBAO_ROUTES.qrcheck}?next=${nextUrl}&token=${encodeURIComponent(state.token)}&aid=${DOUBAO_WEB_AID}&device_platform=web&account_sdk_source=web&language=zh&multi_login=1${fpQs}`,
         headers,
         timeoutMs: 15_000,
     });
     state.cookieJar = mergeCookieHeaders(state.cookieJar, res.headers?.['set-cookie']);
+    const latestCsrf = extractCookieValue(state.cookieJar, 'passport_csrf_token') || extractCookieValue(state.cookieJar, 'passport_csrf_token_default');
+    if (latestCsrf) state.csrfToken = latestCsrf;
+
+    if (res.status >= 400) {
+        return { state: 'failed', error: `豆包扫码状态检查异常 (HTTP ${res.status})，建议改用「云端官方页面登录」` };
+    }
+
     const qrData = res.data?.data || {};
-    const status = String(qrData.status || '').trim();
-    if (status === 'expired') {
-        return { state: 'expired', error: '豆包登录二维码已过期，请重新发起' };
+    const msg = String(res.data?.message || '').trim().toLowerCase();
+    const errCode = Number(qrData.error_code ?? res.data?.error_code ?? 0);
+    const desc = String(qrData.description || res.data?.description || '').trim();
+    const status = String(qrData.status ?? '').trim().toLowerCase();
+
+    if (errCode !== 0 || msg === 'error' || Boolean(qrData.captcha) || Boolean(qrData.verify_decision) || Boolean(qrData.decision_conf)) {
+        if (errCode === 1009 || errCode === 1057 || /过期|expire/i.test(desc)) {
+            return { state: 'expired', error: desc || '豆包登录二维码已过期，请重新发起或切换「云端官方页面登录」' };
+        }
+        return {
+            state: 'failed',
+            error: `豆包纯接口扫码触发安全校验/风控 (code=${errCode}${desc ? `: ${desc}` : ''})，请切换为「云端官方页面登录」完成登录`,
+        };
     }
-    if (status === 'scanned') {
-        return { state: 'scanned', hint: '已扫码，请在手机豆包 App 上确认登录…' };
+
+    if (status === 'expired' || status === '5' || status === 'timeout') {
+        return { state: 'expired', error: '豆包登录二维码已过期（有效期约 60 秒），请重新发起或切换「云端官方页面登录」' };
     }
-    if (status !== 'confirmed') {
+    if (status === 'refused' || status === 'cancel' || status === 'canceled' || status === 'cancelled' || status === '4') {
+        return { state: 'failed', error: '手机端已取消或拒绝本次豆包登录' };
+    }
+    if (status === 'scanned' || status === '2') {
+        return { state: 'scanned', hint: '已扫码，请在手机「豆包」App 上点击确认登录…' };
+    }
+    if (status !== 'confirmed' && status !== '3' && status !== 'success') {
         return { state: 'pending' };
     }
-    const redirectUrl = String(qrData.redirect_url || '').trim();
-    if (redirectUrl && /^https?:\/\//i.test(redirectUrl)) {
-        // Follow redirect chain (up to 6 hops) collecting all Set-Cookie headers
-        let current = redirectUrl;
-        for (let hop = 0; hop < 6; hop++) {
+
+    const rawRedirect = String(qrData.redirect_url || res.data?.redirect_url || '').trim();
+    let landedVerifyChallenge = false;
+    if (rawRedirect) {
+        let current = '';
+        try {
+            current = new URL(rawRedirect, passportOrigin).href;
+        } catch {
+            current = '';
+        }
+        for (let hop = 0; hop < 10 && current; hop++) {
+            if (/\/(verify|captcha|security|risk|two_step|2fa)\b/i.test(current)) {
+                landedVerifyChallenge = true;
+            }
             const hopRes = await doRequest({
                 method: 'GET',
                 url: current,
                 headers: {
                     'User-Agent': ua,
+                    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                     Referer: `${DOUBAO_ORIGIN}/`,
                     ...(state.cookieJar ? { Cookie: state.cookieJar } : {}),
                 },
@@ -1008,15 +1173,53 @@ export async function pollDoubaoQrLogin(doRequest, state) {
             state.cookieJar = mergeCookieHeaders(state.cookieJar, hopRes.headers?.['set-cookie']);
             const loc = hopRes.headers?.location || hopRes.headers?.Location;
             if (hopRes.status >= 300 && hopRes.status < 400 && loc) {
-                current = new URL(loc, current).href;
-                continue;
+                try {
+                    current = new URL(loc, current).href;
+                    continue;
+                } catch {
+                    break;
+                }
             }
             break;
         }
     }
+
+    let sessionid = extractCookieValue(state.cookieJar, 'sessionid')
+        || extractCookieValue(state.cookieJar, 'sessionid_ss')
+        || extractCookieValue(state.cookieJar, 'sid_tt');
+
+    // Final best-effort settle on www.doubao.com/chat/ if redirect did not land on www.doubao.com
+    if (!sessionid) {
+        const settleRes = await doRequest({
+            method: 'GET',
+            url: `${DOUBAO_ORIGIN}/chat/`,
+            headers: {
+                'User-Agent': ua,
+                Accept: 'text/html',
+                ...(state.cookieJar ? { Cookie: state.cookieJar } : {}),
+            },
+            timeoutMs: 12_000,
+        }).catch(() => null);
+        if (settleRes) {
+            state.cookieJar = mergeCookieHeaders(state.cookieJar, settleRes.headers?.['set-cookie']);
+            sessionid = extractCookieValue(state.cookieJar, 'sessionid')
+                || extractCookieValue(state.cookieJar, 'sessionid_ss')
+                || extractCookieValue(state.cookieJar, 'sid_tt');
+        }
+    }
+
+    if (!sessionid) {
+        return {
+            state: 'failed',
+            error: landedVerifyChallenge
+                ? '扫码已确认，但豆包要求完成二次安全验证（纯接口模式无法弹窗验证），请切换为「云端官方页面登录」'
+                : '扫码已确认，但未采集到有效 sessionid Cookie（可能被官网风控拦截），请切换为「云端官方页面登录」或手动粘贴 Cookie',
+        };
+    }
+
     return {
         state: 'confirmed',
         cookieHeader: state.cookieJar,
-        sessionid: extractCookieValue(state.cookieJar, 'sessionid') || extractCookieValue(state.cookieJar, 'sessionid_ss'),
+        sessionid,
     };
 }

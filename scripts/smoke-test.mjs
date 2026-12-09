@@ -8053,3 +8053,238 @@ test("55. Deep data audit of 5 new channels: model capabilities, normalizeModelK
     assert.equal(tc.name, "get_weather");
     assert.equal(JSON.parse(tc.argumentsDelta).city, "Ningbo");
 });
+
+test("56. Doubao & Doubao-Work Login Hardening (accounts.doubao.com QR, cookie protection, anti-freeze polling & cloud browser auto-capture)", async () => {
+    const {
+        DOUBAO_PASSPORT_ORIGIN,
+        mergeCookieHeaders,
+        normalizeDoubaoCookieString,
+        initDoubaoQrLogin,
+        pollDoubaoQrLogin,
+    } = await import("../dist/channels/doubao-shared/index.js");
+    const { createDoubaoChannel } = await import("../dist/channels/doubao/index.js");
+    const { createDoubaoWorkChannel } = await import("../dist/channels/doubao-work/index.js");
+    const { RemoteLoginManager } = await import("../dist/core/auth/remote-login-manager.js");
+
+    // 1. Default loginModes put Cloud Official Page ('poll') first, Pure-HTTP QR ('qr') second, manual ('token') third
+    const dbMeta = createDoubaoChannel({}).meta;
+    const dbwMeta = createDoubaoWorkChannel({}).meta;
+    assert.deepEqual(dbMeta.loginModes.map((m) => m.id), ["poll", "qr", "token"]);
+    assert.deepEqual(dbwMeta.loginModes.map((m) => m.id), ["poll", "qr", "token"]);
+
+    // 2. mergeCookieHeaders never wipes protected auth cookies on Max-Age=0 / Expires in past / empty Set-Cookie, and strips stale empty non-auth cookies
+    const merged = mergeCookieHeaders("sessionid=real_sid_123; ttwid=real_ttwid_456; old_flag=1", [
+        "sessionid=; Path=/; Domain=accounts.doubao.com; Max-Age=0",
+        "ttwid=bad; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        "reg-store-region=; Path=/; Domain=doubao.com; Max-Age=0",
+        "old_flag=; Max-Age=0",
+        "sessionid_ss=real_sid_ss_789; Path=/; Domain=.doubao.com; Max-Age=86400",
+    ]);
+    assert.ok(merged.includes("sessionid=real_sid_123"), "existing sessionid must be preserved against Max-Age=0");
+    assert.ok(merged.includes("ttwid=real_ttwid_456"), "existing ttwid must be preserved against expired Set-Cookie");
+    assert.ok(merged.includes("sessionid_ss=real_sid_ss_789"), "valid new auth cookie must be merged");
+    assert.ok(!merged.includes("reg-store-region="), "empty Max-Age=0 non-auth cookie must not pollute cookie jar");
+    assert.ok(!merged.includes("old_flag="), "expired non-auth cookie must be deleted");
+
+    // 3. normalizeDoubaoCookieString deduplicates CDP cookie array preferring www.doubao.com / .doubao.com over accounts.doubao.com
+    const cdpHeader = normalizeDoubaoCookieString([
+        { name: "sessionid", value: "www_sid_winner", domain: "www.doubao.com", expires: -1 },
+        { name: "sessionid", value: "accounts_sid_loser", domain: "accounts.doubao.com", expires: -1 },
+        { name: "ttwid", value: "dot_ttwid", domain: ".doubao.com", expires: Date.now() / 1000 + 3600 },
+        { name: "expired_cookie", value: "nope", domain: ".doubao.com", expires: 1000 },
+        { name: "empty_cookie", value: "", domain: ".doubao.com", expires: -1 },
+    ]);
+    assert.ok(cdpHeader.includes("sessionid=www_sid_winner"), "www.doubao.com cookie must win over accounts.doubao.com");
+    assert.ok(!cdpHeader.includes("accounts_sid_loser"), "duplicate cookie must be deduplicated");
+    assert.ok(cdpHeader.includes("ttwid=dot_ttwid"));
+    assert.ok(!cdpHeader.includes("expired_cookie") && !cdpHeader.includes("empty_cookie"));
+
+    // 4. initDoubaoQrLogin warms up /chat/ for ttwid & web_id and calls accounts.doubao.com with device_platform=web + fp
+    const initUrls = [];
+    const qrState = await initDoubaoQrLogin(async (opts) => {
+        initUrls.push(opts.url);
+        if (opts.url.endsWith("/chat/")) {
+            return {
+                status: 200,
+                headers: { "set-cookie": ["ttwid=ttwid_live_1; Path=/; Domain=.doubao.com"] },
+                rawText: '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"launchCore":{"web_id":"7717164372829341210"},"pc_version":"3.49.0"}}}};</script>',
+                data: null,
+            };
+        }
+        if (opts.url.includes("/passport/safe/csrf_token/")) {
+            return {
+                status: 200,
+                headers: { "set-cookie": ["passport_csrf_token=csrf_live_2; Path=/; Domain=.doubao.com", "reg-store-region=; Max-Age=0"] },
+                data: { data: { passport_csrf_token: "csrf_live_2" }, message: "success" },
+                rawText: "",
+            };
+        }
+        if (opts.url.includes("/passport/web/get_qrcode/")) {
+            return {
+                status: 200,
+                headers: {},
+                data: { data: { error_code: 0, token: "qr_tok_abc", qrcode: "iVBORw0KGgo=", expire_time: Math.floor(Date.now() / 1000) + 60 }, message: "success" },
+                rawText: "",
+            };
+        }
+        throw new Error("unexpected url " + opts.url);
+    });
+    assert.equal(qrState.passportOrigin, DOUBAO_PASSPORT_ORIGIN);
+    assert.equal(qrState.webId, "7717164372829341210");
+    assert.ok(qrState.cookieJar.includes("ttwid=ttwid_live_1"));
+    assert.ok(initUrls.some((u) => u.startsWith(DOUBAO_PASSPORT_ORIGIN) && u.includes("device_platform=web") && u.includes("fp=verify_")));
+
+    // 5. pollDoubaoQrLogin handles error_code/captcha, refused, expired, relative redirect_url hops, and missing-sessionid failure cleanly
+    const rRisk = await pollDoubaoQrLogin(async () => ({
+        status: 200,
+        headers: {},
+        data: { data: { error_code: 2046, description: "需要二次安全验证", captcha: "1" }, message: "error" },
+    }), { ...qrState });
+    assert.equal(rRisk.state, "failed");
+    assert.match(rRisk.error, /2046|云端官方页面登录/);
+
+    const rRefused = await pollDoubaoQrLogin(async () => ({
+        status: 200,
+        headers: {},
+        data: { data: { error_code: 0, status: "refused" }, message: "success" },
+    }), { ...qrState });
+    assert.equal(rRefused.state, "failed");
+
+    const rNoSid = await pollDoubaoQrLogin(async (opts) => {
+        if (opts.url.includes("check_qrconnect")) {
+            return { status: 200, headers: {}, data: { data: { error_code: 0, status: "confirmed", redirect_url: "/verify/step2?ticket=x" }, message: "success" } };
+        }
+        return { status: 200, headers: {}, data: {}, rawText: "verify required" };
+    }, { ...qrState });
+    assert.equal(rNoSid.state, "failed");
+    assert.match(rNoSid.error, /二次安全验证|云端官方页面登录/);
+
+    const hopUrls = [];
+    const rConfirmed = await pollDoubaoQrLogin(async (opts) => {
+        hopUrls.push(opts.url);
+        if (opts.url.includes("check_qrconnect")) {
+            return {
+                status: 200,
+                headers: {},
+                data: { data: { error_code: 0, status: "confirmed", redirect_url: "/passport/web/sso/callback?ticket=ok1" }, message: "success" },
+            };
+        }
+        if (opts.url.includes("/passport/web/sso/callback")) {
+            return {
+                status: 302,
+                headers: {
+                    location: "https://www.doubao.com/chat/",
+                    "set-cookie": ["sessionid=sid_from_rel_redirect; Path=/; Domain=.doubao.com; Max-Age=86400"],
+                },
+                data: null,
+                rawText: "",
+            };
+        }
+        return {
+            status: 200,
+            headers: { "set-cookie": ["sessionid=; Path=/; Domain=accounts.doubao.com; Max-Age=0"] },
+            data: null,
+            rawText: "",
+        };
+    }, { ...qrState });
+    assert.equal(rConfirmed.state, "confirmed");
+    assert.equal(rConfirmed.sessionid, "sid_from_rel_redirect");
+    assert.ok(hopUrls.some((u) => u === "https://accounts.doubao.com/passport/web/sso/callback?ticket=ok1"), "relative redirect_url must resolve against passportOrigin");
+
+    // 6. startDoubaoQrPolling NEVER freezes in 'pending' if post-confirm upsert throws
+    const throwingMgr = new RemoteLoginManager(
+        {
+            async requestWithExplicitProxy(_mode, _proxy, opts) {
+                if (opts.url.endsWith("/chat/")) return { status: 200, headers: {}, data: null, rawText: "" };
+                if (opts.url.includes("csrf_token")) return { status: 200, headers: {}, data: { data: { passport_csrf_token: "c1" } }, rawText: "" };
+                if (opts.url.includes("get_qrcode")) return { status: 200, headers: {}, data: { data: { error_code: 0, token: "t1", qrcode: "AA==" } }, rawText: "" };
+                if (opts.url.includes("check_qrconnect")) {
+                    return {
+                        status: 200,
+                        headers: { "set-cookie": ["sessionid=sid_throw_test; Path=/; Domain=.doubao.com"] },
+                        data: { data: { error_code: 0, status: "confirmed" }, message: "success" },
+                        rawText: "",
+                    };
+                }
+                if (opts.url.includes("/passport/account/info/v2/")) {
+                    return { status: 200, headers: {}, data: { data: { user_id_str: "998877", name: "测试豆包" }, message: "success" }, rawText: "" };
+                }
+                return { status: 200, headers: {}, data: {}, rawText: "" };
+            },
+        },
+        {
+            listByChannel: () => [],
+            create: () => { throw new Error("simulated db write error"); },
+            update: () => { throw new Error("simulated db write error"); },
+        },
+        { getById: () => null, list: () => [] },
+    );
+    const qrSess = await throwingMgr.start({ channelId: "doubao", mode: "qr", proxyMode: "direct", proxyId: null });
+    await new Promise((r) => setTimeout(r, 2600));
+    const qrAfter = throwingMgr.getStatus(qrSess.loginId);
+    assert.equal(qrAfter.status, "failed", "post-confirm error must mark session failed instead of freezing in pending");
+    assert.match(qrAfter.error, /simulated db write error/);
+    throwingMgr.cancel(qrSess.loginId);
+
+    // 7. startDoubaoBrowserLogin (mode: 'poll') for doubao-work captures cookies from Cloud Browser, verifies identity, keeps safe web profile when no desktop deviceId, upserts account & closes browser
+    let createdPayload = null;
+    let browserClosed = false;
+    const fakeBrowser = {
+        isClosed: false,
+        getSnapshot: () => ({ allowGoogleOAuth: false, googleDiagnostic: null }),
+        onClose: () => {},
+        captureSingleFrame: async () => {},
+        evaluate: async (expr) => {
+            if (expr.includes("_ROUTER_DATA")) return { webId: "7717164372829349999", pcVersion: "3.49.0", aid: "497858" };
+            return { alreadyOpen: true };
+        },
+        getCookies: async () => [
+            { name: "ttwid", value: "ttwid_cb_1", domain: ".doubao.com", expires: -1 },
+            { name: "sessionid", value: "sid_cb_live_999", domain: ".doubao.com", expires: -1 },
+            { name: "s_v_web_id", value: "verify_cb_fp_1", domain: "www.doubao.com", expires: -1 },
+        ],
+    };
+    const cbMgr = new RemoteLoginManager(
+        {
+            async requestWithExplicitProxy(_mode, _proxy, opts) {
+                if (opts.url.includes("/passport/account/info/v2/")) {
+                    return { status: 200, headers: {}, data: { data: { user_id_str: "123456789", name: "云端豆包号" }, message: "success" }, rawText: "" };
+                }
+                if (opts.url.includes("/alice/user/launch")) {
+                    return { status: 200, headers: {}, data: { data: { assistant_bot_id: "7234781073513644036" } }, rawText: "" };
+                }
+                if (opts.url.includes("/brief_list")) {
+                    return { status: 200, headers: {}, data: { data: { items: [] } }, rawText: "" };
+                }
+                return { status: 200, headers: {}, data: {}, rawText: "" };
+            },
+        },
+        {
+            listByChannel: () => [],
+            create: (_ch, payload) => { createdPayload = payload; return { id: "acc-cb-1", ...payload }; },
+            update: (_ch, _id, payload) => ({ id: "acc-cb-1", ...payload }),
+        },
+        { getById: () => null, list: () => [] },
+    );
+    // Stub browserManager cleanly for unit test (no real Chromium needed in smoke test)
+    let activeBrowser = null;
+    cbMgr.browserManager = {
+        isAvailable: () => true,
+        get: (id) => (activeBrowser && activeBrowser.id === id ? fakeBrowser : null),
+        launch: async (opts) => { activeBrowser = { id: opts.loginId }; return fakeBrowser; },
+        close: async () => { browserClosed = true; activeBrowser = null; fakeBrowser.isClosed = true; },
+    };
+    const cbSess = await cbMgr.start({ channelId: "doubao-work", mode: "poll", proxyMode: "direct", proxyId: null, useCloudBrowser: true });
+    assert.equal(cbSess.mode, "poll");
+    assert.equal(cbSess.cloudBrowserActive, true);
+    await new Promise((r) => setTimeout(r, 2100));
+    const cbAfter = cbMgr.getStatus(cbSess.loginId);
+    assert.equal(cbAfter.status, "completed");
+    assert.equal(cbAfter.accountId, "acc-cb-1");
+    assert.equal(browserClosed, true, "cloud browser must close after successful Doubao login");
+    assert.ok(createdPayload, "account must be created in repository");
+    assert.equal(createdPayload.name, "云端豆包号");
+    assert.equal(createdPayload.credentials.sessionid, "sid_cb_live_999");
+    assert.equal(createdPayload.credentials.userId, "123456789");
+    assert.equal(createdPayload.credentials.clientProfile, "web", "web-logged doubao-work without desktop deviceId must stay safe web profile to avoid 710010702");
+});

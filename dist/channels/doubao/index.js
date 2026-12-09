@@ -64,7 +64,8 @@ export function createDoubaoChannel(transport) {
             defaultCheckinCron: '15 9 * * *',
             defaultClaimCron: '20 9 * * *',
             loginModes: [
-                { id: 'qr', label: '豆包 App 官方扫码登录（推荐）', description: '直连 /passport/web/get_qrcode 拉取官方二维码，手机豆包扫码后自动采集完整 Cookie 与真实设备上下文' },
+                { id: 'poll', label: '云端官方页面登录（扫码 / 短信，防风控最稳 · 推荐）', description: '通过同代理云端隔离浏览器打开 doubao.com 官方登录弹窗（自带完整官网风控签名），支持豆包/抖音/飞书扫码或手机验证码登录，成功后自动采集全量 Cookie 与真实设备上下文入库' },
+                { id: 'qr', label: '极速纯接口扫码登录（免浏览器）', description: '直连 accounts.doubao.com 拉取官方二维码（60 秒有效）；若触发账号二次验证将明确提示，可改用云端官方页面登录' },
                 { id: 'token', label: '手动粘贴 Cookie / Session 快照', description: '粘贴包含 sessionid 的豆包网页 Cookie 字符串、Cookie JSON 数组或会话快照' },
             ],
             authFields: [
