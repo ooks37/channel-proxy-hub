@@ -397,7 +397,7 @@ function extractWorkBuddyPickerOrder(dataRoot) {
 }
 /**
  * Exact 1:1 /v3/config (+ enterprise fallback /console/enterprises/{id}/config/models)
- * CRITICAL: UA must contain CLI/2.165.0 or upstream returns incomplete list.
+ * CRITICAL: UA must start with WorkBuddy/<version> (format: WorkBuddy/<app> <appName>/<app> CLI/<cli>) or upstream answers 10085 / incomplete list.
  */
 export async function syncWorkBuddyModels(transport, account, edition) {
     const endpoint = getWorkBuddyEndpoint(account, edition);

@@ -6,15 +6,15 @@ const PROBE_TIMEOUT_MS = 12_000;
 
 export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     workbuddyCn: { version: '5.12.3', label: 'WorkBuddy 国内版', source: 'https://www.workbuddy.cn/v2/update' },
-    workbuddyIntl: { version: '5.12.3', label: 'WorkBuddy 国际版', source: 'https://www.workbuddy.ai/v2/update' },
+    workbuddyIntl: { version: '5.12.4', label: 'WorkBuddy 国际版', source: 'https://www.workbuddy.ai/v2/update' },
     autoclawCn: { version: '2.7.0', label: 'AutoClaw 国内版', source: 'https://autoglm.aminer.cn/.../latest.yml' },
     autoclawIntl: { version: '2.7.1', label: 'AutoClaw 国际版', source: 'https://autoglm-public-oss.z.ai/.../latest.yml' },
-    raccoon: { version: '1.2.9', label: 'Raccoon 小浣熊', source: 'https://www.xiaohuanxiong.com/download/catalog' },
+    raccoon: { version: '1.3.0', label: 'Raccoon 小浣熊', source: 'https://www.xiaohuanxiong.com/download/catalog' },
     codearts: { version: '26.11.400', label: 'CodeArts 插件', source: 'VS Code Marketplace (HuaweiCloud.vscode-codebot)' },
     modelscopeSdk: { version: '1.40.3', label: 'ModelScope SDK', source: 'https://pypi.org/pypi/modelscope/json' },
-    qoder: { version: '1.1.107', label: 'Qoder CLI', source: 'https://registry.npmmirror.com/@qoder-ai/qodercli/latest' },
+    qoder: { version: '1.1.109', label: 'Qoder CLI', source: 'https://registry.npmmirror.com/@qoder-ai/qodercli/latest' },
     opencode: { version: '2.4.5', label: 'OpenCode CLI', source: 'https://github.com/anomalyco/opencode/releases/latest' },
-    zcode: { version: '4.1.2', label: 'ZCode Desktop', source: 'https://zcode.z.ai/api/v1/releases/electron/manifest' },
+    zcode: { version: '4.2.0', label: 'ZCode Desktop', source: 'https://zcode.z.ai/api/v1/releases/electron/manifest' },
     doubao: { version: '3.48.6', label: '豆包 / 豆包工作 PC', source: 'https://www.doubao.com/chat/ (_ROUTER_DATA pc_version)' },
     chrome: { version: '158.0.8127.107', label: 'Chrome Stable', source: 'chrome-for-testing last-known-good-versions' },
 });

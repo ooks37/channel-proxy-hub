@@ -94,7 +94,7 @@ export function createWorkBuddyCnChannel(transport) {
                 method: 'POST',
                 headers,
                 body,
-                disguiseReport: report || 'WorkBuddy/5.11.4 CN 原生伪装',
+                disguiseReport: report || 'WorkBuddy/5.12.3 CN 原生伪装 (CLI/2.181.0)',
                 upstreamProtocol: 'openai-chat',
                 forceUpstreamStream: true,
             };

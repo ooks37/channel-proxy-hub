@@ -55,7 +55,7 @@ export function createZCodeIntlChannel(transport) {
                     supportsBatch: true,
                     parameters: [
                         { key: 'planId', label: '指定套餐 ID（可选，活动开窗时自动探测）', type: 'text' },
-                        { key: 'appVersion', label: '客户端版本号（可选，留空自动拉取最新官方版如 4.1.2）', type: 'text' },
+                        { key: 'appVersion', label: '客户端版本号（可选，留空自动拉取最新官方版如 4.2.0）', type: 'text' },
                         { key: 'captchaVerifyParam', label: '验证码参数（可选，遇 3007 弹窗自动填充）', type: 'text' },
                         { key: 'captchaRegion', label: '验证码区域（可选，留空自动按上游配置）', type: 'text' },
                     ],
@@ -68,7 +68,7 @@ export function createZCodeIntlChannel(transport) {
                     supportsBatch: true,
                     parameters: [
                         { key: 'planId', label: '指定套餐 ID（可选）', type: 'text' },
-                        { key: 'appVersion', label: '客户端版本号（可选，留空自动拉取最新官方版如 4.1.2）', type: 'text' },
+                        { key: 'appVersion', label: '客户端版本号（可选，留空自动拉取最新官方版如 4.2.0）', type: 'text' },
                         { key: 'captchaVerifyParam', label: '验证码参数（可选，遇 3007 弹窗自动填充）', type: 'text' },
                         { key: 'captchaRegion', label: '验证码区域（可选，留空自动按上游配置）', type: 'text' },
                     ],
@@ -99,7 +99,7 @@ export function createZCodeIntlChannel(transport) {
         prepareChatRequest(account, req) {
             const plan = String(account.credentials.zcodePlan || account.credentials.zcode_plan || 'coding-plan');
             if (plan === 'start-plan') {
-                const { headers, payload } = buildZCodeStartPlanRequest({ ...req.body, model: req.upstreamModel, stream: true }, account, 'intl', req.clientHeaders?.['anthropic-beta']);
+                const { headers, payload } = buildZCodeStartPlanRequest({ ...req.body, model: req.upstreamModel, stream: true }, account, 'intl', req.clientHeaders?.['anthropic-beta'], req.clientHeaders?.['x-session-id']);
                 return {
                     url: applyZCodeEndpointMapping('intl', ZCODE_REGIONS.intl.messagesUrl),
                     method: 'POST',
@@ -159,6 +159,9 @@ export function createZCodeIntlChannel(transport) {
                     ...(typeof body.stream_options === 'object' && body.stream_options ? body.stream_options : {}),
                     include_usage: true,
                 };
+            }
+            else {
+                delete body.stream_options;
             }
             return {
                 url: applyZCodeEndpointMapping('intl', `${ZCODE_REGIONS.intl.openaiBase}/chat/completions`),

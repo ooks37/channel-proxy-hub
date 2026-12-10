@@ -4,9 +4,9 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 
 export const QODER_CLIENT_ID = 'ecaf4a7a-5e5b-4659-9a95-7a1570012a41';
 export const QODER_OAUTH_SOURCE_TYPE = 'QwenCode';
-export const QODER_COSY_CLIENT_TYPE = '5';
-export const QODER_COSY_VERSION_CN = '1.1.106';
-export const QODER_COSY_VERSION_INTL = '1.1.106';
+export const QODER_COSY_CLIENT_TYPE = '13';
+export const QODER_COSY_VERSION_CN = '1.1.109';
+export const QODER_COSY_VERSION_INTL = '1.1.109';
 export const QODER_COSY_VERSION = QODER_COSY_VERSION_INTL;
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export function getQoderCosyVersion(region) {
@@ -187,6 +187,7 @@ export function buildQoderGatewayHeaders(region, targetUrl, accessToken, options
         'User-Agent': buildQoderUserAgent(region),
         'Cosy-ClientType': QODER_COSY_CLIENT_TYPE,
         'Cosy-Version': getQoderCosyVersion(region),
+        'Cosy-MachineOS': process.platform === 'win32' ? 'x64_win32' : process.platform === 'darwin' ? 'aarch64_darwin' : 'x64_linux',
         'X-Request-Id': options.requestId || crypto.randomUUID(),
         ...buildQoderRegionHeaders(region, targetUrl),
     };
