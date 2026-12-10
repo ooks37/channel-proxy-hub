@@ -21,14 +21,15 @@ export const CODEARTS_REDIRECT_PATH = '/oauth/callback';
 export const CODEARTS_LOGIN_PLUGIN_NAME = 'snap_AIIDE';
 export const CODEARTS_MIN_CALLBACK_PORT = 10_000;
 
-export const CODEARTS_PLUGIN_NAME = 'codemate_vscode';
+export const CODEARTS_PLUGIN_NAME = 'snap_vscode';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export const CODEARTS_PLUGIN_VERSION = '26.11.400';
 export function getCodeArtsVersion() {
     return getDynamicClientVersion('codearts', CODEARTS_PLUGIN_VERSION);
 }
-export const CODEARTS_IDE_NAME = 'VSCode';
-export const CODEARTS_IDE_VERSION = '26.11.400';
+export const CODEARTS_IDE_NAME = 'codearts-agent';
+// vscode.version of the CodeArts Agent IDE host (product.json vscodeVersion).
+export const CODEARTS_VSCODE_VERSION = '1.109.5';
 export const CODEARTS_APP_ID = 'CodeAgent3.0';
 export const CODEARTS_DEFAULT_MODEL = 'glm-5.3';
 export const CODEARTS_DEFAULT_CREDENTIAL_TTL_MS = 110 * 60_000; // 1h50m conservative STS TTL
@@ -418,7 +419,7 @@ export function buildCodeArtsBaseHeaders(account, creds, model = '') {
     const sid = deriveCodeArtsSessionId(creds, account?.id || '');
     const headers = {
         'content-type': 'application/json',
-        'user-agent': `CodeArtsAgent/${getCodeArtsVersion()} (VSCode/${getCodeArtsVersion()})`,
+        'user-agent': `CodeArtsAgent/${getCodeArtsVersion()} (VSCode/${CODEARTS_VSCODE_VERSION})`,
         'app-id': CODEARTS_APP_ID,
         'x-ot-function': 'agent-general',
         'x-ot-trace-id': traceId,
@@ -429,7 +430,10 @@ export function buildCodeArtsBaseHeaders(account, creds, model = '') {
         'plugin-name': CODEARTS_PLUGIN_NAME,
         'plugin-version': getCodeArtsVersion(),
         'ide-name': CODEARTS_IDE_NAME,
-        'ide-version': getCodeArtsVersion(),
+        'ide-version': CODEARTS_VSCODE_VERSION,
+        'Agent-Type': 'ChatAgent',
+        'client_version': `Vscode_${getCodeArtsVersion()}`,
+        'heartbeat-enable': 'true',
         'created-time': new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
         'user-msg-id': `msg_${crypto.randomBytes(12).toString('hex')}`,
         'x-ot-session-id': sid,

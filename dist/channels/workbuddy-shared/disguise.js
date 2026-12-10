@@ -1,24 +1,24 @@
 import crypto from 'node:crypto';
 import { generateTraceIds } from '../../core/disguise/fingerprint-store.js';
 import { extractErrorTextAndCode, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
-export const WB_CN_CHAT_UA = 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.189.0';
-export const WB_INTL_CHAT_UA = 'workbuddy-ai/5.12.3 workbuddy-ai/5.12.3 CLI/2.189.0';
-export const WB_INTL_CONFIG_UA = 'workbuddy-ai/5.12.3 workbuddy-ai/5.12.3 CLI/2.189.0';
+export const WB_CN_CHAT_UA = 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0';
+export const WB_INTL_CHAT_UA = 'WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0';
+export const WB_INTL_CONFIG_UA = 'WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0';
 export const WB_CHAT_UA = WB_CN_CHAT_UA;
-export const WB_DESKTOP_EVENT_UA = 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.189.0';
-export const WB_GROWTH_CLI_UA = 'CLI/2.189.0 CodeBuddy/2.189.0';
+export const WB_DESKTOP_EVENT_UA = 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0';
+export const WB_GROWTH_CLI_UA = 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0';
 export const WB_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.8127.107 Safari/537.36';
 export const WB_MP_UA = 'Mozilla/5.0 (Linux; Android 14; MicroMessenger/8.0.49 WeChat/0.8.0 MiniProgramEnv/android; wkbrowser xweb)';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export const WB_CN_IDE_VERSION = '5.12.3';
-export const WB_INTL_IDE_VERSION = '5.12.3';
+export const WB_INTL_IDE_VERSION = '5.12.4';
 export const WB_IDE_VERSION = WB_CN_IDE_VERSION;
 export function getWorkBuddyIdeVersion(edition = 'cn') {
     return getDynamicClientVersion(edition === 'intl' ? 'workbuddyIntl' : 'workbuddyCn', edition === 'intl' ? WB_INTL_IDE_VERSION : WB_CN_IDE_VERSION);
 }
 export function getWorkBuddyChatUa(edition = 'cn') {
     const v = getWorkBuddyIdeVersion(edition);
-    return edition === 'intl' ? `workbuddy-ai/${v} workbuddy-ai/${v} CLI/2.189.0` : `WorkBuddy/${v} WorkBuddy/${v} CLI/2.189.0`;
+    return edition === 'intl' ? `WorkBuddy/${v} workbuddy-ai/${v} CLI/2.181.0` : `WorkBuddy/${v} WorkBuddy/${v} CLI/2.181.0`;
 }
 export const WB_CN_CHAT_ORIGIN = 'https://copilot.tencent.com';
 export const WB_CN_BILLING_ORIGIN = 'https://www.codebuddy.cn';
@@ -103,7 +103,8 @@ export function buildWorkBuddyChatHeaders(account, edition, opts = {}) {
     const domain = getWorkBuddyDomain(account, edition);
     const headers = {
         'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
+        // The CLI asks for SSE through the SDK stream flag; its own Accept is JSON.
+        Accept: 'application/json',
         'User-Agent': getWorkBuddyChatUa(edition),
         Authorization: `Bearer ${token}`,
         'X-IDE-Type': 'WorkBuddy',
@@ -113,24 +114,32 @@ export function buildWorkBuddyChatHeaders(account, edition, opts = {}) {
         'X-Agent-Intent': 'craft',
         'X-Agent-Purpose': 'conversation',
         'X-Agent-Type': 'main',
+        'X-Agent-Runtime': 'local-agent',
+        'X-Agent-Core': 'agent-cli',
         'X-Private-Data': 'true',
         'X-Conversation-ID': trace.conversationId,
         'X-Conversation-Request-ID': trace.requestId,
-        'X-Root-Request-ID': trace.requestId,
         'X-Conversation-Message-ID': trace.messageId,
         'X-Request-ID': trace.messageId,
-        'X-Trace-ID': trace.traceId,
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-Domain': domain,
+        'x-codebuddy-request': '1',
         traceparent: trace.traceparent,
-        b3: trace.b3,
+        b3: `${trace.traceId}-${trace.spanId}-1-${crypto.randomBytes(8).toString('hex')}`,
         'X-B3-TraceId': trace.traceId,
+        'X-B3-ParentSpanId': crypto.randomBytes(8).toString('hex'),
         'X-B3-SpanId': trace.spanId,
         'X-B3-Sampled': '1',
-        'Accept-Language': edition === 'cn' ? 'zh-CN' : 'en-US',
-        'X-Requested-With': 'XMLHttpRequest',
-        'X-CodeBuddy-Request': '1',
-        'X-Domain': domain,
-        Origin: origin,
-        Referer: `${origin}/`,
+        'X-Trace-ID': trace.traceId,
+        // openai 6.25.0 on Electron 37's Node, 1200 s timeout, no retries.
+        'X-Stainless-Retry-Count': '0',
+        'X-Stainless-Timeout': '1200',
+        'X-Stainless-Lang': 'js',
+        'X-Stainless-Package-Version': '6.25.0',
+        'X-Stainless-OS': 'Windows',
+        'X-Stainless-Arch': 'x64',
+        'X-Stainless-Runtime': 'node',
+        'X-Stainless-Runtime-Version': 'v22.21.1',
     };
     if (uid)
         headers['X-User-Id'] = uid;

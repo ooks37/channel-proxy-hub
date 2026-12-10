@@ -770,19 +770,19 @@ export function parseCustomHeaders(raw) {
     return out;
 }
 
-export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, keyOverride) {
+export function buildCustomApiHeaders(account, upstreamProto, clientHeaders, keyOverride, stream = false) {
     const apiKey = keyOverride !== undefined
         ? String(keyOverride || '').trim()
         : pickCustomApiKey(account).key;
     const authStyle = String(account?.credentials?.authStyle || 'auto').trim().toLowerCase();
     const defaultUa = upstreamProto === 'anthropic-messages'
-        ? 'anthropic-sdk-typescript/1.17.0'
+        ? 'Anthropic/JS 1.19.0'
         : upstreamProto === 'google-gemini'
             ? 'google-genai-sdk/3.7.0 gl-node/24.22.1'
-            : 'OpenAI/JS 7.71.0';
+            : 'OpenAI/JS 7.72.0';
     const headers = {
         'Content-Type': 'application/json',
-        Accept: 'application/json',
+        Accept: stream ? 'text/event-stream' : 'application/json',
         'User-Agent': defaultUa,
     };
     if (apiKey) {
@@ -1167,7 +1167,7 @@ export function createCustomApiChannel(transport) {
                 }
                 return targetObj;
             };
-            const headers = buildCustomApiHeaders(account, upstreamProto, req.clientHeaders, pickedKey.key);
+            const headers = buildCustomApiHeaders(account, upstreamProto, req.clientHeaders, pickedKey.key, !isImg && Boolean(req.stream));
             const lblPart = pickedKey.label ? `(${pickedKey.label})` : '';
             const keyTag = pickedKey.total > 1 ? ` · Key #${pickedKey.index + 1}/${pickedKey.total}${lblPart}` : (lblPart ? ` · ${pickedKey.label}` : '');
             const keyMeta = {
@@ -1306,6 +1306,9 @@ export function createCustomApiChannel(transport) {
             }
             if (req.stream && !body.stream_options) {
                 body.stream_options = { include_usage: true };
+            }
+            else if (!req.stream) {
+                delete body.stream_options;
             }
             applyExtraBody(body);
             return {

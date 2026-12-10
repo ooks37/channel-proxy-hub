@@ -97,7 +97,7 @@ export function buildLoomyDesktopUserAgent(appVer = LOOMY_APP_VERSION, platform 
     const osToken = String(platform || '').toLowerCase() === 'windows'
         ? 'Windows NT 10.0; Win64; x64'
         : 'Macintosh; Intel Mac OS X 10_15_7';
-    return `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Loomy/${v} Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36`;
+    return `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Loomy/${v} Chrome/144.0.7559.236 Electron/40.8.2 Safari/537.36`;
 }
 
 export function buildLoomyWorkspaceHeaders(opts = {}) {
@@ -549,7 +549,6 @@ export function buildLoomyHeaders(account, opts = {}) {
         'User-Agent': buildLoomyDesktopUserAgent(appVer, uaPlatform),
         'X-Loomy-Client': buildLoomyClientHeader(appVer),
         traceparent: generateLoomyTraceparent(opts.traceparent),
-        'loomy-version': appVer,
     };
     if (deviceId) {
         const officialDevId = normalizeLoomyDeviceId(deviceId);

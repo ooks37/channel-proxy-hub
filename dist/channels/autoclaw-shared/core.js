@@ -264,7 +264,8 @@ export function buildAutoClawChatHeaders(accessToken, routeModelId, clientHeader
     return headers;
 }
 /**
- * Header Set B: Userapi / Catalog / Auth signed headers (MD5 timestamp sign, X-Version 1.18.5, X-Harness-Type: zcode).
+ * Header Set B: Userapi / Catalog / Auth signed headers (MD5 timestamp sign, X-Version 2.x).
+ * AutoClaw 2.x dropped X-Harness-Type entirely.
  */
 export function buildAutoClawSignedHeaders(accessToken, region = 'cn') {
     const ts = String(Math.max(0, Math.floor(Date.now() / 1000)));
@@ -279,7 +280,6 @@ export function buildAutoClawSignedHeaders(accessToken, region = 'cn') {
         'X-Version': getAutoClawVersion(region),
         'X-Product': 'autoclaw',
         'X-Client-Type': 'pc',
-        'X-Harness-Type': 'zcode',
         'X-Tm': 'win',
         'X-Lang': region === 'intl' ? 'en-US' : 'zh-CN',
         'X-Channel': 'official',
@@ -783,6 +783,7 @@ export function createAutoClawChannel(transport, region) {
             }
             else {
                 delete body.tool_stream;
+                delete body.stream_options;
             }
             const base = String(account.credentials.endpoint || cfg.upstreamBaseUrl).replace(/\/+$/, '');
             return {

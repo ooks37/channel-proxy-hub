@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { randomDesktopDeviceName, randomDesktopModel, randomDigits, } from '../disguise/fingerprint-store.js';
 import { decodeWorkBuddyJwtMeta, getWorkBuddyChatUa, getWorkBuddyIdeVersion, WB_CN_CHAT_ORIGIN, WB_INTL_ORIGIN, } from '../../channels/workbuddy-shared/disguise.js';
 import { decodeJwtUserId, resolveZCodeCodingKey, ZCODE_APP_VERSION, ZCODE_REGIONS, } from '../../channels/zcode-shared/disguise.js';
-import { decodeRaccoonJwtClaims, encryptRaccoonPhone, maskRaccoonPhone, normalizeRaccoonNationCode, normalizeRaccoonPhone, RACCOON_CAPTCHA_DEFAULT, RACCOON_CLIENT_NAME, RACCOON_CLIENT_VERSION, RACCOON_DESKTOP_UA, RACCOON_ORIGIN, RACCOON_PLATFORM, stripBearerPrefix, } from '../../channels/raccoon/index.js';
+import { buildRaccoonAuthHeaders, buildRaccoonNodeFetchHeaders, decodeRaccoonJwtClaims, encryptRaccoonPhone, maskRaccoonPhone, normalizeRaccoonNationCode, normalizeRaccoonPhone, RACCOON_CAPTCHA_DEFAULT, RACCOON_ORIGIN, stripBearerPrefix, } from '../../channels/raccoon/index.js';
 import { buildTraeDeviceProof, parseTraeExchangeResult, TRAE_CLIENT_UA, TRAE_DEVICE_BRAND, TRAE_DEVICE_NAME, TRAE_IDE_VERSION, TRAE_OS_VERSION, TRAE_PLUGIN_VERSION, TRAE_SOLO_CLIENT_ID, } from '../../channels/trae/index.js';
 import { extractModelScopeIdentity, isModelScopeEnvelopeFailed, MODELSCOPE_SITES, MODELSCOPE_WEB_UA, probeModelScopeSdkToken, } from '../../channels/modelscope-shared/core.js';
 import { AUTOCLAW_CALLBACK_PORTS, buildAutoClawSignedHeaders, decodeAutoClawJwt, describeAutoClawUpstreamCode, fetchAutoClawUserProfile, generateAutoClawDeviceId, getAutoClawRegionConfig, maskPhoneShort, normalizeAutoClawPhone, stripAutoClawBearer, } from '../../channels/autoclaw-shared/core.js';
@@ -1249,16 +1249,7 @@ export class RemoteLoginManager {
                 const loginRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
                     method: 'POST',
                     url: `${RACCOON_ORIGIN}/api/web/auth/v1/login_with_password`,
-                    headers: {
-                        'Content-Type': 'application/json',
-                        Accept: 'application/json',
-                        'User-Agent': RACCOON_DESKTOP_UA,
-                        'X-Client-Name': RACCOON_CLIENT_NAME,
-                        'X-Client-Platform': RACCOON_PLATFORM,
-                        'X-Client-Version': RACCOON_CLIENT_VERSION,
-                        'X-Client-Page': 'login',
-                        'X-Raccoon-Language': 'zh',
-                    },
+                    headers: buildRaccoonAuthHeaders(),
                     body: { nation_code: nationCode, phone: encryptedPhone, password: encryptedPassword },
                     timeoutMs: 20_000,
                 });
@@ -1305,10 +1296,10 @@ export class RemoteLoginManager {
                 return { ...this.publicSession(session), account };
             }
             const state = crypto.randomUUID();
-            const u = new URL('/code/authorize', RACCOON_ORIGIN);
+            // Official desktop login URL: https://xiaohuanxiong.com/authorize?login_source=desktop&appname=办公小浣熊客户端
+            const u = new URL('/authorize', RACCOON_ORIGIN);
             u.searchParams.set('login_source', 'desktop');
             u.searchParams.set('appname', '办公小浣熊客户端');
-            u.searchParams.set('state', state);
             const session = {
                 loginId,
                 channelId: 'raccoon',
@@ -1872,16 +1863,7 @@ export class RemoteLoginManager {
         const res = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
             method: 'POST',
             url: `${RACCOON_ORIGIN}/api/web/auth/v1/send_sms`,
-            headers: {
-                'Content-Type': 'application/json',
-                Accept: 'application/json',
-                'User-Agent': RACCOON_DESKTOP_UA,
-                'X-Client-Name': RACCOON_CLIENT_NAME,
-                'X-Client-Platform': RACCOON_PLATFORM,
-                'X-Client-Version': RACCOON_CLIENT_VERSION,
-                'X-Client-Page': 'login',
-                'X-Raccoon-Language': 'zh',
-            },
+            headers: buildRaccoonAuthHeaders(),
             body: {
                 nation_code: nationCode,
                 phone: encryptRaccoonPhone(phone),
@@ -1955,16 +1937,7 @@ export class RemoteLoginManager {
             const res = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
                 method: 'POST',
                 url: `${RACCOON_ORIGIN}/api/web/auth/v1/login_with_sms`,
-                headers: {
-                    'Content-Type': 'application/json',
-                    Accept: 'application/json',
-                    'User-Agent': RACCOON_DESKTOP_UA,
-                    'X-Client-Name': RACCOON_CLIENT_NAME,
-                    'X-Client-Platform': RACCOON_PLATFORM,
-                    'X-Client-Version': RACCOON_CLIENT_VERSION,
-                    'X-Client-Page': 'login',
-                    'X-Raccoon-Language': 'zh',
-                },
+                headers: buildRaccoonAuthHeaders(),
                 body: {
                     nation_code: nationCode,
                     phone: encryptRaccoonPhone(phone),
@@ -2373,23 +2346,14 @@ export class RemoteLoginManager {
             const state = (parsed.searchParams.get('state') || '').trim();
             if (!code)
                 throw new Error('回调地址缺少授权码 code');
-            if (state !== session.state) {
+            if (state && session.state && state !== session.state) {
                 throw new Error('回调 state 校验不匹配，拒绝写入凭证（防止跨会话注入）');
             }
             const deviceId = crypto.randomUUID();
             const exRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
                 method: 'POST',
                 url: `${RACCOON_ORIGIN}/api/web/auth/v1/login_with_authorization_code`,
-                headers: {
-                    'Content-Type': 'application/json',
-                    Accept: 'application/json',
-                    'User-Agent': RACCOON_DESKTOP_UA,
-                    'X-Client-Name': RACCOON_CLIENT_NAME,
-                    'X-Client-Platform': RACCOON_PLATFORM,
-                    'X-Client-Version': RACCOON_CLIENT_VERSION,
-                    'X-Client-Page': 'login',
-                    'X-Raccoon-Language': 'zh',
-                },
+                headers: buildRaccoonNodeFetchHeaders({ 'Content-Type': 'application/json' }),
                 body: { authorization_code: code },
                 timeoutMs: 20_000,
             });

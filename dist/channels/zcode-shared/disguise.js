@@ -4,7 +4,7 @@ import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
 import { zcodeCaptchaPool } from './captcha-pool.js';
 import { extractErrorTextAndCode, parseQuotaHeaderCooldownMs, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 const ENV_ZCODE_APP_VERSION = (process.env.ZCODE_APP_VERSION || '').trim();
-export const ZCODE_APP_VERSION = ENV_ZCODE_APP_VERSION || '4.1.2';
+export const ZCODE_APP_VERSION = ENV_ZCODE_APP_VERSION || '4.2.0';
 let dynamicZCodeAppVersion = null;
 export function getEffectiveZCodeAppVersion(override) {
     const o = (override || '').trim();
@@ -28,7 +28,8 @@ export const ZCODE_TIMEZONE = 'Asia/Shanghai';
 export const ZCODE_OS_CATEGORY = 'windows';
 export const ZCODE_OS_VERSION = '10.0.26100';
 export const ZCODE_REFERER = 'https://zcode.z.ai';
-export const ZCODE_AI_SDK_UA_SUFFIX = 'ai-sdk/anthropic/4.0.115';
+export const ZCODE_AI_SDK_UA_SUFFIX = 'ai-sdk/anthropic/3.0.81';
+export const ZCODE_OPENAI_COMPAT_UA_SUFFIX = 'ai-sdk/openai-compatible/2.0.60';
 // Control plane (OAuth CLI, event/report, billing preview/claim/balance, client/configs, agent/configs)
 // is unified on https://zcode.z.ai for BOTH CN and Intl; only coding-plan inference & bizHost differ.
 export const ZCODE_REGIONS = {
@@ -255,7 +256,7 @@ export function buildZCodeCodingHeaders(account) {
     const headers = {
         'Content-Type': 'application/json',
         Accept: '*/*',
-        ...buildZCodeIdentityHeaders(),
+        ...buildZCodeIdentityHeaders(ZCODE_OPENAI_COMPAT_UA_SUFFIX),
     };
     if (apiKey) {
         headers.Authorization = `Bearer ${apiKey}`;
@@ -334,7 +335,7 @@ const ZCODE_AFTER_ENV = '# Context management\nWhen the conversation grows long,
  * - Serializes metadata.user_id as JSON string {"account_uuid":"","device_id":...,"session_id":""}
  * - Uses User-Agent: ZCode/{ver} ai-sdk/anthropic/3.0.81 and omits X-Device-Mid header
  */
-export function buildZCodeStartPlanRequest(rawBody, account, region, clientAnthropicBeta) {
+export function buildZCodeStartPlanRequest(rawBody, account, region, clientAnthropicBeta, clientSessionId) {
     const fp = ensureAccountFingerprint(account);
     const rawMsgs = Array.isArray(rawBody.messages) ? rawBody.messages : [];
     const rawTools = Array.isArray(rawBody.tools) ? rawBody.tools : [];
@@ -482,7 +483,7 @@ export function buildZCodeStartPlanRequest(rawBody, account, region, clientAnthr
         'x-request-id': crypto.randomUUID(),
         'x-zcode-session-type': 'main',
         'x-zcode-trace-id': crypto.randomUUID(),
-        'x-session-id': crypto.randomUUID(),
+        'x-session-id': (typeof clientSessionId === 'string' && clientSessionId.trim()) ? clientSessionId.trim() : crypto.randomUUID(),
         'x-query-id': crypto.randomUUID(),
     };
     if (jwt) {
