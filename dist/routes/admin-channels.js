@@ -19,6 +19,8 @@ import { parseOfficeAceSessionInput } from '../channels/officeace/index.js';
 import { parseDoubaoSessionInput } from '../channels/doubao-shared/index.js';
 import { parseStepCodeSessionInput } from '../channels/stepcode/index.js';
 import { parseKimiWorkSessionInput } from '../channels/kimi-work/index.js';
+import { parseKiroCredentialsInput } from '../channels/kiro/index.js';
+import { parseAwsQuickCredentialsInput } from '../channels/aws-quick/index.js';
 import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 import {
     parseCustomApiKeys,
@@ -2323,6 +2325,28 @@ export function registerAdminChannelRoutes(app, deps) {
                 }
             }
         }
+        if (channelId === 'kiro') {
+            try {
+                const parsedKiro = parseKiroCredentialsInput(rawCreds);
+                for (const k of Object.keys(rawCreds))
+                    delete rawCreds[k];
+                Object.assign(rawCreds, parsedKiro.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'Kiro 凭据解析失败' });
+            }
+        }
+        if (channelId === 'aws-quick') {
+            try {
+                const parsedQuick = parseAwsQuickCredentialsInput(rawCreds);
+                for (const k of Object.keys(rawCreds))
+                    delete rawCreds[k];
+                Object.assign(rawCreds, parsedQuick.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'AWS Quick 凭据解析失败' });
+            }
+        }
         if (typeof rawCreds.refreshToken === 'string' && rawCreds.refreshToken.trim()) {
             rawCreds.refreshToken = rawCreds.refreshToken.trim().replace(/^Bearer\s+/i, '').trim();
         }
@@ -2486,7 +2510,7 @@ export function registerAdminChannelRoutes(app, deps) {
             materializeCustomApiSeedModels(updated);
             triggerBestEffortCustomApiModelSync(updated.id);
         }
-        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work'].includes(channelId)) {
+        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick'].includes(channelId)) {
             triggerBestEffortChannelModelSync(channelId, updated.id);
         }
         triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -2534,6 +2558,28 @@ export function registerAdminChannelRoutes(app, deps) {
                 else if (v !== undefined) {
                     nextCreds[k] = v;
                 }
+            }
+        }
+        if (channelId === 'kiro' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const parsedKiro = parseKiroCredentialsInput(nextCreds);
+                for (const k of ['credentialsJson', 'credentials_json', 'sessionJson', 'session_json', 'access_token', 'refresh_token'])
+                    delete nextCreds[k];
+                Object.assign(nextCreds, parsedKiro.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'Kiro 凭据解析失败' });
+            }
+        }
+        if (channelId === 'aws-quick' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const parsedQuick = parseAwsQuickCredentialsInput(nextCreds);
+                for (const k of ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json'])
+                    delete nextCreds[k];
+                Object.assign(nextCreds, parsedQuick.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'AWS Quick 凭据解析失败' });
             }
         }
         if (channelId === 'custom-api' && nextCreds && (nextCreds.baseUrl !== existing.credentials?.baseUrl || nextCreds.apiKey !== existing.credentials?.apiKey)) {
@@ -2675,7 +2721,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 clearCustomApiKeyCooldowns(accountId);
                 materializeCustomApiSeedModels(updated);
             }
-            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work'].includes(channelId)) {
+            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick'].includes(channelId)) {
                 triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -2843,9 +2889,15 @@ export function registerAdminChannelRoutes(app, deps) {
                 profile: body.profile ? String(body.profile) : undefined,
                 workToken: body.workToken ? String(body.workToken) : undefined,
                 webRefreshToken: body.webRefreshToken ? String(body.webRefreshToken) : undefined,
+                quickProvider: body.quickProvider ? String(body.quickProvider) : undefined,
+                region: body.region ? String(body.region) : undefined,
+                tenantUrl: body.tenantUrl ? String(body.tenantUrl) : undefined,
+                idToken: body.idToken ? String(body.idToken) : undefined,
+                clientId: body.clientId ? String(body.clientId) : undefined,
+                clientSecret: body.clientSecret ? String(body.clientSecret) : undefined,
             });
             if (result.account) {
-                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work'].includes(channelId)) {
+                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick'].includes(channelId)) {
                     triggerBestEffortChannelModelSync(channelId, result.account.id);
                 }
                 triggerBestEffortQuotaProbe(channelId, result.account.id);
@@ -3271,10 +3323,12 @@ export function registerAdminChannelRoutes(app, deps) {
         const body = req.body || {};
         try {
             const res = await deps.loginManager.submitCallback(channelId, String(body.loginId || ''), String(body.callbackUrl || ''));
-            triggerBestEffortQuotaProbe(channelId, res.account.id);
+            if (res.account?.id) {
+                triggerBestEffortQuotaProbe(channelId, res.account.id);
+            }
             return {
                 session: res.session,
-                account: deps.accountRepo.toPublicAccount(res.account),
+                account: res.account ? deps.accountRepo.toPublicAccount(res.account) : null,
             };
         }
         catch (err) {
@@ -3875,7 +3929,7 @@ export function registerAdminChannelRoutes(app, deps) {
     const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
         deps.scheduler.triggerOneTimeActivitiesForAccount?.(cid, aid);
-        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work'].includes(cid)) {
+        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick'].includes(cid)) {
             triggerBestEffortChannelModelSync(cid, aid);
         }
         triggerBestEffortQuotaProbe(cid, aid);

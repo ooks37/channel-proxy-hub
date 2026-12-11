@@ -255,6 +255,57 @@ export function evaluateAccountRenewal(acc) {
             tokenExpiresAt: null,
         };
     }
+    if (channelId === 'kiro') {
+        const hasOidc = Boolean(str('clientId', 'client_id') && str('clientSecret', 'client_secret'));
+        if (refreshToken) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: true,
+                status: 'renewable',
+                badge: hasOidc ? '可续期·SSO' : '可续期·Kiro',
+                method: hasOidc ? 'AWS SSO OIDC RefreshToken' : 'Kiro Desktop RefreshToken',
+                detail: hasOidc
+                    ? '已含 AWS SSO clientId/clientSecret + RefreshToken，临期单飞自动续期（每 15 分钟巡检 + 401 无感刷新）'
+                    : '已含 Kiro Desktop RefreshToken，临期单飞自动续期（每 15 分钟巡检 + 401 无感刷新）',
+                tokenExpiresAt,
+            };
+        }
+        return {
+            channelSupportsRefresh: true,
+            renewable: false,
+            status: 'missing_material',
+            badge: '缺RefreshToken',
+            method: '仅 AccessToken',
+            detail: '当前 Kiro 账号只保存了 AccessToken（约 1 小时过期）；请补充 RefreshToken 以启用自动续期',
+            tokenExpiresAt,
+        };
+    }
+    if (channelId === 'aws-quick') {
+        const prov = str('quickProvider', 'provider').toLowerCase();
+        const isEnt = prov === 'enterprise' || prov === 'gateway';
+        if (refreshToken) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: true,
+                status: 'renewable',
+                badge: isEnt ? '可续期·SSO' : '可续期·AWS',
+                method: isEnt ? 'Amazon Quick Enterprise OAuth' : 'Amazon Quick OIDC PKCE',
+                detail: isEnt
+                    ? '已保存企业 SSO RefreshToken，临期单飞自动续期（每 15 分钟巡检 + 401 自动刷新）'
+                    : '已保存个人账号 OIDC RefreshToken，临期单飞自动续期（每 15 分钟巡检 + 401 自动刷新）',
+                tokenExpiresAt,
+            };
+        }
+        return {
+            channelSupportsRefresh: true,
+            renewable: false,
+            status: 'missing_material',
+            badge: '缺RefreshToken',
+            method: '仅短期 Token',
+            detail: '当前仅保存了短期 idToken/accessToken，缺少 refreshToken；建议重新通过 OAuth 登录以启用自动续期',
+            tokenExpiresAt,
+        };
+    }
     if (channelId === 'kimi-work') {
         const hasWebRt = Boolean(str('webRefreshToken', 'web_refresh_token', 'refreshToken'));
         return {

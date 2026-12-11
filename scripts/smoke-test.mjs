@@ -39,7 +39,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 21);
+        assert.equal(hJson.channels, 23);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -57,8 +57,10 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 21);
+        assert.equal(ovJson.channels.length, 23);
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'kiro'));
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'aws-quick'));
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
 
@@ -4834,7 +4836,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261208b') && webJs.includes('?v=20261208b'));
+    assert.ok(webHtml.includes('?v=20261211c') && webJs.includes('?v=20261211c'));
 });
 
 
@@ -5276,7 +5278,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261208b") && mainJs.includes("?v=20261208b") && proJs.includes("?v=20261208b"));
+    assert.ok(html.includes("?v=20261211c") && mainJs.includes("?v=20261211c") && proJs.includes("?v=20261211c"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7244,7 +7246,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
     const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
-    assert.ok(html.includes('20261208b') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(html.includes('20261211c') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
     assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
 
@@ -7618,7 +7620,7 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     // Frontend parity check
     const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(html.includes("?v=20261208b") && mainJs.includes("20261208b"));
+    assert.ok(html.includes("?v=20261211c") && mainJs.includes("20261211c"));
     for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
         assert.ok(mainJs.includes(marker), "UI missing " + marker);
     }
@@ -8857,4 +8859,94 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     const capiNonStream = capiPod.prepareChatRequest({ id: 'c1', credentials: { apiKey: 'sk-1', baseUrl: 'https://api.openai.com/v1', upstreamProtocol: 'openai-chat' } }, { upstreamModel: 'gpt-5', stream: false, body: { messages: [{ role: 'user', content: 'hi' }], stream_options: { include_usage: true } } });
     assert.equal(capiNonStream.body.stream_options, undefined);
     assert.equal(capiNonStream.headers.Accept, 'application/json');
+});
+
+test('Kiro (AWS Q Developer) channel: payload conversion + native AWS event-stream parser', async () => {
+    const { buildKiroPayload, normalizeKiroModel, createKiroChannel } = await import('../dist/channels/kiro/index.js');
+    const { parseUpstreamStreamToCanonical } = await import('../dist/core/protocol/stream-translator.js');
+
+    assert.equal(normalizeKiroModel('claude-sonnet-4-5-20250929'), 'claude-sonnet-4.5');
+    assert.equal(normalizeKiroModel('claude-opus-4-6'), 'claude-opus-4.6');
+    assert.equal(normalizeKiroModel('claude-3-7-sonnet'), 'claude-3.7-sonnet');
+
+    const payload = buildKiroPayload({
+        model: 'claude-sonnet-4-5',
+        messages: [
+            { role: 'system', content: 'You are terse.' },
+            { role: 'user', content: 'hi' },
+            { role: 'assistant', content: null, tool_calls: [{ id: 't1', type: 'function', function: { name: 'lookup', arguments: '{"q":"x"}' } }] },
+            { role: 'tool', tool_call_id: 't1', content: 'result' },
+            { role: 'user', content: 'continue' },
+        ],
+        tools: [{ type: 'function', function: { name: 'lookup', description: 'Lookup', parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'], additionalProperties: false } } }],
+    }, { modelId: 'claude-sonnet-4.5', profileArn: 'arn:aws:codewhisperer:us-east-1:1:profile/x' });
+    assert.equal(payload.conversationState.currentMessage.userInputMessage.modelId, 'claude-sonnet-4.5');
+    assert.equal(payload.conversationState.currentMessage.userInputMessage.content, 'continue');
+    assert.equal(payload.profileArn, 'arn:aws:codewhisperer:us-east-1:1:profile/x');
+    assert.equal(payload.conversationState.history[0].userInputMessage.content, 'You are terse.\n\nhi');
+    assert.equal(payload.conversationState.history[1].assistantResponseMessage.toolUses[0].name, 'lookup');
+    const toolSpec = payload.conversationState.currentMessage.userInputMessage.userInputMessageContext.tools[0].toolSpecification;
+    assert.equal(toolSpec.inputSchema.json.required[0], 'q');
+    assert.ok(!('additionalProperties' in toolSpec.inputSchema.json));
+    assert.equal(payload.conversationState.currentMessage.userInputMessage.userInputMessageContext.toolResults[0].toolUseId, 't1');
+
+    async function* chunks() {
+        yield Buffer.from('\u0000\u0001{"content":"Hel"}', 'utf8');
+        yield Buffer.from('{"content":"lo"}{"name":"lookup","toolUseId":"t2","input":"{\\"q\\":\\"Par"}', 'utf8');
+        yield Buffer.from('{"input":"is\\"}"}{"stop":true}{"usage":3}', 'utf8');
+    }
+    const events = [];
+    for await (const ev of parseUpstreamStreamToCanonical('kiro-native', chunks()))
+        events.push(ev);
+    assert.equal(events.filter((e) => e.type === 'text').map((e) => e.text).join(''), 'Hello');
+    const toolCall = events.find((e) => e.type === 'tool_call');
+    assert.equal(toolCall.name, 'lookup');
+    assert.equal(toolCall.id, 't2');
+    assert.equal(JSON.parse(toolCall.argumentsDelta).q, 'Paris');
+    assert.equal(events[events.length - 1].reason, 'tool_calls');
+
+    const pod = createKiroChannel({ requestJson: async () => ({ status: 200, headers: {}, data: { accessToken: 'new-token', expiresIn: 3600 }, rawText: '{}' }) });
+    const refreshed = await pod.refreshCredentials({ id: 'kiro-1', credentials: { refreshToken: 'rt', region: 'us-east-1' } });
+    assert.equal(refreshed.credentials.accessToken, 'new-token');
+    assert.equal(refreshed.credentials.refreshToken, 'rt');
+    assert.ok(refreshed.credentials.expiresAt > Date.now());
+
+    const models = await pod.syncModels({});
+    assert.ok(models.length >= 10 && models.some((m) => m.modelId === 'claude-sonnet-4.5'));
+});
+
+test('Regression: every channel pod exposes array meta.activities/defaultModels (反代专区 grid must never crash on a malformed pod)', async () => {
+    const { createChannelRegistry } = await import('../dist/channels/registry.js');
+    const reg = createChannelRegistry({});
+    for (const [id, pod] of Object.entries(reg)) {
+        assert.ok(pod.meta, `${id} missing meta`);
+        assert.ok(Array.isArray(pod.meta.activities), `${id}.meta.activities must be an array`);
+        assert.ok(Array.isArray(pod.meta.defaultModels), `${id}.meta.defaultModels must be an array`);
+    }
+});
+
+test('Kiro usage camelCase + new-pod cooldown never NaN (deep-test regressions)', async () => {
+    const { parseUpstreamStreamToCanonical } = await import('../dist/core/protocol/stream-translator.js');
+    const { createKiroChannel } = await import('../dist/channels/kiro/index.js');
+    const { createAwsQuickChannel } = await import('../dist/channels/aws-quick/index.js');
+
+    // 1. Kiro reports camelCase usage; it must not be dropped (billing would be 0).
+    async function* kiroChunks() {
+        yield Buffer.from('{"usage":{"inputTokens":12,"outputTokens":3,"cacheReadInputTokens":5}}{"stop":true}');
+    }
+    const evs = [];
+    for await (const e of parseUpstreamStreamToCanonical('kiro-native', kiroChunks())) evs.push(e);
+    const usage = evs.find((e) => e.type === 'usage');
+    assert.ok(usage, 'kiro camelCase usage must yield a usage event');
+    // input folds cache_read into input (Anthropic semantics): 12 fresh + 5 cached = 17
+    assert.equal(usage.input, 17);
+    assert.equal(usage.output, 3);
+    assert.equal(usage.cached, 5);
+
+    // 2. Cooldowns must be finite even when parseUpstreamQuotaCooldownMs returns undefined.
+    const kiroPod = createKiroChannel({});
+    const quickPod = createAwsQuickChannel({});
+    for (const v of [kiroPod.getUpstreamCooldownMs(418, 'teapot'), quickPod.getUpstreamCooldownMs(418, 'teapot')]) {
+        assert.ok(Number.isFinite(v) && v > 0, `cooldown must be finite positive, got ${v}`);
+    }
 });

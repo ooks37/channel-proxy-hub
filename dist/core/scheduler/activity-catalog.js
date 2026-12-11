@@ -336,6 +336,12 @@ const ACTIVITY_CLASSIFICATION = {
     stepcode: {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Step Plan 5h/7d 窗口、按量余额及活动赠送积分', recommendedCron: '' },
     },
+    kiro: {
+        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Kiro / Amazon Q Developer 账户额度与可用模型', recommendedCron: '' },
+    },
+    'aws-quick': {
+        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Amazon Quick 月度/会话额度与账户可用模型档位', recommendedCron: '' },
+    },
     'kimi-work': {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Kimi 月度共享额度使用率并探活 agent-gw 通道', recommendedCron: '' },
     },

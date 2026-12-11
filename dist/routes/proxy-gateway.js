@@ -1509,14 +1509,21 @@ export function registerProxyGatewayRoutes(app, deps) {
                     prepared = streamPrepared(prepared);
                     currentPrepared = prepared;
                     syncEffectiveProxyInfo(prepared);
-                    let upstreamRes = await deps.transport.requestStream(getEffTransportAccount(prepared), {
-                        method: prepared.method,
-                        url: prepared.url,
-                        headers: prepared.headers,
-                        body: prepared.body,
-                        headerTimeoutMs: streamHeaderTimeoutMs,
-                        signal: abortController.signal,
-                    });
+                    const execStream = (p) => typeof pod.executeStream === 'function'
+                        ? pod.executeStream(getEffTransportAccount(p), p, {
+                            transport: deps.transport,
+                            headerTimeoutMs: streamHeaderTimeoutMs,
+                            signal: abortController.signal,
+                        })
+                        : deps.transport.requestStream(getEffTransportAccount(p), {
+                            method: p.method,
+                            url: p.url,
+                            headers: p.headers,
+                            body: p.body,
+                            headerTimeoutMs: streamHeaderTimeoutMs,
+                            signal: abortController.signal,
+                        });
+                    let upstreamRes = await execStream(prepared);
                     if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
                         const parseStreamErr = (raw) => {
                             try {
@@ -1533,27 +1540,13 @@ export function registerProxyGatewayRoutes(app, deps) {
                             prepared = streamPrepared(buildPrepared(true));
                             currentPrepared = prepared;
                             syncEffectiveProxyInfo(prepared);
-                            upstreamRes = await deps.transport.requestStream(getEffTransportAccount(prepared), {
-                                method: prepared.method,
-                                url: prepared.url,
-                                headers: prepared.headers,
-                                body: prepared.body,
-                                headerTimeoutMs: streamHeaderTimeoutMs,
-                                signal: abortController.signal,
-                            });
+                            upstreamRes = await execStream(prepared);
                         }
                         else if (errKind === 'token_expired' && (await tryRefreshToken())) {
                             prepared = streamPrepared(buildPrepared(false));
                             currentPrepared = prepared;
                             syncEffectiveProxyInfo(prepared);
-                            upstreamRes = await deps.transport.requestStream(getEffTransportAccount(prepared), {
-                                method: prepared.method,
-                                url: prepared.url,
-                                headers: prepared.headers,
-                                body: prepared.body,
-                                headerTimeoutMs: streamHeaderTimeoutMs,
-                                signal: abortController.signal,
-                            });
+                            upstreamRes = await execStream(prepared);
                         }
                         if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
                             parsedErr = parseStreamErr(upstreamRes.rawErrorText);

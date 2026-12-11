@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261208b';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261211c';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261208b'&&!sessionStorage.getItem('cph_bver_20261208b')){sessionStorage.setItem('cph_bver_20261208b','1');window.location.replace(window.location.pathname+'?_v=20261208b'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261211c'&&!sessionStorage.getItem('cph_bver_20261211c')){sessionStorage.setItem('cph_bver_20261211c','1');window.location.replace(window.location.pathname+'?_v=20261211c'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -3038,8 +3038,8 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
           class: "modal-mask",
           onClick: _withModifiers(() => { $setup.detailRow = null; }, ["self"])
         }, [
-          _createElementVNode("div", { class: "modal-card cph-detail-modal" }, [
-            _createElementVNode("div", { class: "modal-head" }, [
+          _createElementVNode("div", { class: "modal-box cph-detail-modal" }, [
+            _createElementVNode("div", { class: "modal-header" }, [
               _createElementVNode("div", { class: "row", style: { gap: "8px" } }, [
                 _createElementVNode("span", {
                   class: _normalizeClass(["pill mono", $setup.detailRow.status_code >= 200 && $setup.detailRow.status_code < 300 ? "green" : $setup.detailRow.status_code === 429 ? "amber" : "red"])

@@ -1294,6 +1294,208 @@ async function* parseDoubaoSseStream(chunks, options = {}) {
     yield { type: "finish", reason: sawToolCall ? "tool_calls" : "stop" };
 }
 
+function findKiroJsonEnd(text, startPos) {
+    if (startPos < 0 || text[startPos] !== '{')
+        return -1;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = startPos; i < text.length; i++) {
+        const ch = text[i];
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (ch === '\\' && inString) {
+            escaped = true;
+            continue;
+        }
+        if (ch === '"') {
+            inString = !inString;
+            continue;
+        }
+        if (inString)
+            continue;
+        if (ch === '{')
+            depth++;
+        else if (ch === '}') {
+            depth--;
+            if (depth === 0)
+                return i;
+        }
+    }
+    return -1;
+}
+
+export async function* parseKiroNativeStream(chunks) {
+    const patterns = [
+        ['{"content":', 'content'],
+        ['{"name":', 'tool_start'],
+        ['{"input":', 'tool_input'],
+        ['{"stop":', 'tool_stop'],
+        ['{"followupPrompt":', 'followup'],
+        ['{"usage":', 'usage'],
+        ['{"tokenUsage":', 'usage'],
+        ['{"contextUsagePercentage":', 'context_usage'],
+    ];
+    let buf = '';
+    let lastContent = null;
+    let currentTool = null;
+    let nextToolIdx = 0;
+    let sawAny = false;
+    const finalizeTool = () => {
+        if (!currentTool)
+            return null;
+        let args = currentTool.function.arguments;
+        if (typeof args === 'string') {
+            const trimmed = args.trim();
+            if (!trimmed)
+                args = '{}';
+            else {
+                try {
+                    args = JSON.stringify(JSON.parse(trimmed));
+                }
+                catch {
+                    args = '{}';
+                }
+            }
+        }
+        else if (args && typeof args === 'object') {
+            args = JSON.stringify(args);
+        }
+        else {
+            args = '{}';
+        }
+        const ev = {
+            type: 'tool_call',
+            index: nextToolIdx++,
+            id: currentTool.id,
+            name: currentTool.function.name,
+            argumentsDelta: args,
+        };
+        currentTool = null;
+        return ev;
+    };
+    const processBuffer = function* () {
+        while (true) {
+            let pos = -1;
+            let kind = null;
+            for (const [needle, type] of patterns) {
+                const at = buf.indexOf(needle);
+                if (at !== -1 && (pos === -1 || at < pos)) {
+                    pos = at;
+                    kind = type;
+                }
+            }
+            if (pos === -1)
+                break;
+            const end = findKiroJsonEnd(buf, pos);
+            if (end === -1)
+                break;
+            const jsonStr = buf.slice(pos, end + 1);
+            buf = buf.slice(end + 1);
+            let data;
+            try {
+                data = JSON.parse(jsonStr);
+            }
+            catch {
+                continue;
+            }
+            if (kind === 'content') {
+                if (data.followupPrompt)
+                    continue;
+                const content = data.content;
+                if (content === lastContent)
+                    continue;
+                lastContent = content;
+                if (typeof content === 'string' && content.length > 0) {
+                    sawAny = true;
+                    yield { type: 'text', text: content };
+                }
+            }
+            else if (kind === 'tool_start') {
+                if (currentTool) {
+                    const ev = finalizeTool();
+                    if (ev) {
+                        sawAny = true;
+                        yield ev;
+                    }
+                }
+                const rawInput = data.input;
+                let args = '';
+                if (rawInput && typeof rawInput === 'object')
+                    args = Object.keys(rawInput).length > 0 ? JSON.stringify(rawInput) : '';
+                else if (rawInput != null)
+                    args = String(rawInput);
+                currentTool = {
+                    id: String(data.toolUseId || data.tool_use_id || `call_${crypto.randomBytes(6).toString('hex')}`),
+                    function: { name: String(data.name || ''), arguments: args },
+                };
+                if (data.stop) {
+                    const ev = finalizeTool();
+                    if (ev) {
+                        sawAny = true;
+                        yield ev;
+                    }
+                }
+            }
+            else if (kind === 'tool_input') {
+                if (currentTool) {
+                    const rawInput = data.input;
+                    if (rawInput && typeof rawInput === 'object')
+                        currentTool.function.arguments += Object.keys(rawInput).length > 0 ? JSON.stringify(rawInput) : '';
+                    else if (rawInput != null)
+                        currentTool.function.arguments += String(rawInput);
+                }
+            }
+            else if (kind === 'tool_stop') {
+                if (currentTool && data.stop) {
+                    const ev = finalizeTool();
+                    if (ev) {
+                        sawAny = true;
+                        yield ev;
+                    }
+                }
+            }
+            else if (kind === 'usage') {
+                // Kiro/CodeWhisperer reports camelCase (inputTokens/outputTokens/
+                // cacheReadInputTokens/cacheWriteInputTokens); the shared
+                // extractUsage only understands snake_case, so normalize first —
+                // otherwise token usage is silently dropped and billing is zero.
+                const raw = (data.usage && typeof data.usage === 'object' ? data.usage : null)
+                    || (data.tokenUsage && typeof data.tokenUsage === 'object' ? data.tokenUsage : null)
+                    || data;
+                const norm = {
+                    input_tokens: raw.inputTokens ?? raw.input_tokens ?? raw.prompt_tokens,
+                    output_tokens: raw.outputTokens ?? raw.output_tokens ?? raw.completion_tokens,
+                    cache_read_input_tokens: raw.cacheReadInputTokens ?? raw.cache_read_input_tokens,
+                    cache_creation_input_tokens: raw.cacheWriteInputTokens ?? raw.cache_creation_input_tokens,
+                };
+                const u = extractUsage(norm);
+                if (u)
+                    yield { type: 'usage', ...u };
+            }
+            else if (kind === 'context_usage') {
+                // Context percentage is not a token count; usage is left to the gateway estimator.
+            }
+        }
+    };
+    for await (const chunk of chunks) {
+        buf += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+        for (const ev of processBuffer())
+            yield ev;
+    }
+    for (const ev of processBuffer())
+        yield ev;
+    const tail = finalizeTool();
+    if (tail) {
+        sawAny = true;
+        yield tail;
+    }
+    if (!sawAny)
+        return;
+    yield { type: 'finish', reason: nextToolIdx > 0 ? 'tool_calls' : 'stop' };
+}
 export function parseUpstreamStreamToCanonical(upstreamProtocol, chunks, options = {}) {
     if (upstreamProtocol === 'openai-responses')
         return parseOpenAiResponsesSseStream(chunks);
@@ -1305,6 +1507,8 @@ export function parseUpstreamStreamToCanonical(upstreamProtocol, chunks, options
         return parseTraeSseStream(chunks);
     if (upstreamProtocol === 'doubao-native')
         return parseDoubaoSseStream(chunks, options);
+    if (upstreamProtocol === 'kiro-native')
+        return parseKiroNativeStream(chunks);
     return parseOpenAiSseStream(chunks, options);
 }
 /**

@@ -19,6 +19,8 @@ export const CHANNEL_IDS = [
     'doubao-work',
     'stepcode',
     'kimi-work',
+    'kiro',
+    'aws-quick',
     'custom-api',
 ];
 export function isChannelId(value) {

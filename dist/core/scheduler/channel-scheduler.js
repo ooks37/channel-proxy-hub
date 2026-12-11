@@ -138,6 +138,21 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
         }
         return !expMsOa || expMsOa - now <= STANDARD_EXPIRY_LEAD_MS;
     }
+    if (channelId === 'kiro') {
+        if (!refreshToken) return false;
+        const rawExpKi = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
+        const expMsKi = rawExpKi > 0 ? (rawExpKi < 1e11 ? rawExpKi * 1000 : rawExpKi) : decodeJwtIatAndExp(accessToken).expMs;
+        if (!accessToken) return true;
+        return Boolean(expMsKi && expMsKi - now <= STANDARD_EXPIRY_LEAD_MS);
+    }
+    if (channelId === 'aws-quick') {
+        if (!refreshToken) return false;
+        const idTok = String(account.credentials?.idToken || account.credentials?.id_token || '').trim();
+        const rawExpAq = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
+        const expMsAq = rawExpAq > 0 ? (rawExpAq < 1e11 ? rawExpAq * 1000 : rawExpAq) : decodeJwtIatAndExp(idTok || accessToken).expMs;
+        if (!accessToken && !idTok) return true;
+        return Boolean(expMsAq && expMsAq - now <= STANDARD_EXPIRY_LEAD_MS);
+    }
     if (channelId === 'kimi-work') {
         const webRt = String(account.credentials?.webRefreshToken || account.credentials?.web_refresh_token || '').trim();
         if (!webRt)

@@ -19,6 +19,8 @@ import { createDoubaoChannel } from './doubao/index.js';
 import { createDoubaoWorkChannel } from './doubao-work/index.js';
 import { createStepCodeChannel } from './stepcode/index.js';
 import { createKimiWorkChannel } from './kimi-work/index.js';
+import { createKiroChannel } from './kiro/index.js';
+import { createAwsQuickChannel } from './aws-quick/index.js';
 import { createCustomApiChannel } from './custom-api/index.js';
 export function createChannelRegistry(transport) {
     const raw = {
@@ -42,10 +44,23 @@ export function createChannelRegistry(transport) {
         'doubao-work': createDoubaoWorkChannel(transport),
         stepcode: createStepCodeChannel(transport),
         'kimi-work': createKimiWorkChannel(transport),
+        kiro: createKiroChannel(transport),
+        'aws-quick': createAwsQuickChannel(transport),
         'custom-api': createCustomApiChannel(transport),
     };
     for (const pod of Object.values(raw)) {
         enrichChannelActivities(pod);
+    }
+    // Defensive: the SPA 反代专区 card renders meta.activities.length /
+    // meta.defaultModels.length; normalize so a pod omitting them cannot crash
+    // the whole channel grid.
+    for (const pod of Object.values(raw)) {
+        if (!pod || !pod.meta)
+            continue;
+        if (!Array.isArray(pod.meta.activities))
+            pod.meta.activities = [];
+        if (!Array.isArray(pod.meta.defaultModels))
+            pod.meta.defaultModels = [];
     }
     return raw;
 }

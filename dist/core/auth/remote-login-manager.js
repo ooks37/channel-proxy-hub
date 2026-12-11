@@ -19,6 +19,8 @@ import { buildOfficeAceAuthorizeUrl, exchangeOfficeAceAuthCode, fetchOfficeAceMo
 import { DOUBAO_ORIGIN, bootstrapDoubaoSession, fetchDoubaoIdentity, initDoubaoQrLogin, normalizeDoubaoCookieString, parseDoubaoSessionInput, pollDoubaoQrLogin } from '../../channels/doubao-shared/index.js';
 import { initStepCodeCliLogin, parseStepCodeSessionInput, pollStepCodeCliLogin } from '../../channels/stepcode/index.js';
 import { parseKimiWorkSessionInput } from '../../channels/kimi-work/index.js';
+import { buildKiroTokenCredentials } from '../../channels/kiro/index.js';
+import { QuickLoginFlow, buildAwsQuickTokenCredentials } from '../../channels/aws-quick/index.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 function buildWorkBuddyLoginHeaders(channelId, domain, accessToken) {
     const edition = channelId === 'workbuddy-intl' ? 'intl' : 'cn';
@@ -315,7 +317,7 @@ export class RemoteLoginManager {
             const incomingExtraKey = channelId === 'officeace' ? String(creds.accountId || creds.modelAppKey || '').trim()
                 : (channelId === 'doubao' || channelId === 'doubao-work') ? String(creds.sessionid || '').trim()
                     : channelId === 'stepcode' ? String(creds.apiKey || '').trim()
-                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : '';
+                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : '';
             if (incomingUid || incomingPhone || incomingAk || incomingOcKey || incomingExtraKey) {
                 const existing = this.accountRepo.listByChannel(channelId).find((acc) => {
                     const c = acc.credentials || {};
@@ -326,7 +328,7 @@ export class RemoteLoginManager {
                     const accExtraKey = channelId === 'officeace' ? String(c.accountId || c.modelAppKey || '').trim()
                         : (channelId === 'doubao' || channelId === 'doubao-work') ? String(c.sessionid || '').trim()
                             : channelId === 'stepcode' ? String(c.apiKey || '').trim()
-                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : '';
+                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : '';
                     if (incomingUid && accUid)
                         return incomingUid === accUid;
                     if (!incomingUid && incomingPhone && accPhone)
@@ -571,6 +573,24 @@ export class RemoteLoginManager {
                 });
             };
         }
+        else if (channelId === 'aws-quick') {
+            callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?(?:\?|$)/i.test(u) && /[?&](?:code|error)=/i.test(u) && /[?&]state=/i.test(u);
+            onCallbackUrl = (caughtUrl) => {
+                if (session.status !== 'pending' || session._internal?.submitting)
+                    return;
+                session.hint = '已自动拦截 Amazon Quick OAuth 授权码，正在通过同出口代理完成换证…';
+                void this.submitCallback('aws-quick', loginId, caughtUrl).catch((err) => {
+                    const msg = String(err?.message || '');
+                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理|已结束|无法重复提交/.test(msg))
+                        return;
+                    session.status = 'failed';
+                    session.error = msg || '自动拦截 Amazon Quick 回调换证失败';
+                    this.stopTimer(session);
+                    session._internal = undefined;
+                    void this.browserManager.close(loginId, '回调换证失败');
+                });
+            };
+        }
         else if (channelId === 'codearts') {
             // Only trigger on the final ?code= hop so the first ?secret=&redirect= hop flows naturally through our loopback server
             callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/oauth\/callback\b/i.test(u) && /[?&]code=/i.test(u);
@@ -684,7 +704,7 @@ export class RemoteLoginManager {
         }
     }
     async handleDirectTokenMode(input, loginId, defaultName, now, expiresAt, proxy = null) {
-        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || '').trim();
+        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || (input.channelId === 'aws-quick' ? (input.idToken || input.refreshToken) : '') || (input.channelId === 'kiro' ? input.refreshToken : '') || '').trim();
         if (!rawToken) {
             throw new Error('请输入有效的访问令牌 / API Key / JWT');
         }
@@ -926,6 +946,43 @@ export class RemoteLoginManager {
                 derivedName = `StepCode-${parsed.uid.slice(-6)}`;
             }
             maxConcurrency = 4;
+        }
+        else if (input.channelId === 'kiro') {
+            const parsed = buildKiroTokenCredentials({
+                credentialsJson: input.sessionJson || input.credentialsJson || (rawToken.startsWith('{') ? rawToken : ''),
+                refreshToken: input.refreshToken || (rawToken.startsWith('{') ? '' : rawToken),
+                profileArn: input.profileArn,
+                region: input.region,
+                clientId: input.clientId,
+                clientSecret: input.clientSecret,
+                endpoint: input.endpoint || input.baseUrl,
+                email: input.email,
+            });
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim()) {
+                const tail = String(credentials.profileArn || credentials.refreshToken || '').slice(-6);
+                derivedName = 'Kiro-' + (tail || Date.now().toString().slice(-4));
+            }
+            maxConcurrency = 3;
+        }
+        else if (input.channelId === 'aws-quick') {
+            const parsed = buildAwsQuickTokenCredentials({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                refreshToken: input.refreshToken,
+                accessToken: input.accessToken,
+                idToken: input.idToken || input.jwt,
+                quickProvider: input.quickProvider,
+                region: input.region,
+                tenantUrl: input.tenantUrl || input.endpoint || input.baseUrl,
+                clientId: input.clientId,
+                clientSecret: input.clientSecret,
+                email: input.email,
+            });
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim() && parsed.email) {
+                derivedName = parsed.email;
+            }
+            maxConcurrency = 2;
         }
         else if (input.channelId === 'kimi-work') {
             const parsed = parseKimiWorkSessionInput({
@@ -1656,6 +1713,9 @@ export class RemoteLoginManager {
         }
         if (input.channelId === 'stepcode') {
             return this.startStepCodeCliLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'aws-quick') {
+            return this.startAwsQuickOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
         if (input.channelId === 'autoclaw-cn') {
             throw new Error('AutoClaw 国内版请使用短信验证码登录 (/login/sms/send + /login/sms/verify) 或切换为手动粘贴 JWT');
@@ -2483,6 +2543,9 @@ export class RemoteLoginManager {
         if (channelId === 'loomy') {
             return this.completeLoomyCallback(loginId, session, proxy, trimmed);
         }
+        if (channelId === 'aws-quick') {
+            return this.completeAwsQuickCallback(loginId, session, proxy, trimmed);
+        }
         throw new Error(`专区 ${channelId} 不需要回调 URL 粘贴`);
     }
     async getLoomyCaptchaConfig(proxyMode = 'direct', proxyId = null) {
@@ -3208,6 +3271,139 @@ export class RemoteLoginManager {
             };
             tryListen(0, 0);
         });
+    }
+    async startAwsQuickOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        const quickProvider = String(input.quickProvider || 'social').trim().toLowerCase() === 'enterprise' ? 'enterprise' : 'social';
+        const region = String(input.region || 'us-east-1').trim() || 'us-east-1';
+        let callbackServer = null;
+        let port = CODEARTS_MIN_CALLBACK_PORT + crypto.randomInt(0, 50_000);
+        let flow = null;
+        const reqFn = (req) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, req);
+
+        try {
+            const bound = await this.listenCodeArtsLoopback(async (req, res) => {
+                const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+                const cors = {
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+                    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+                };
+                if (req.method === 'OPTIONS') {
+                    res.writeHead(204, cors).end();
+                    return;
+                }
+                const q = reqUrl.searchParams;
+                if (reqUrl.pathname === '/callback' && (q.get('nonce') || q.get('error'))) {
+                    try {
+                        const authorizeUrl = await flow.processDiscovery(q, reqFn);
+                        res.writeHead(302, { ...cors, Location: authorizeUrl, 'Cache-Control': 'no-store' }).end();
+                    }
+                    catch (err) {
+                        res.writeHead(400, { ...cors, 'Content-Type': 'text/html; charset=utf-8' })
+                            .end(`<h3>Amazon Quick 发现回调失败</h3><p>${String(err?.message || err)}</p>`);
+                    }
+                    return;
+                }
+                if ((reqUrl.pathname === '/' || reqUrl.pathname === '/index.html') && (q.get('code') || q.get('error')) && q.get('state')) {
+                    res.writeHead(200, { ...cors, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+                        .end('<!doctype html><html><body style="font-family:system-ui;max-width:460px;margin:60px auto;text-align:center"><h2>Amazon Quick 登录已授权</h2><p>正在完成换证并入库，您可关闭此标签页。</p></body></html>');
+                    const curPre = this.sessions.get(loginId);
+                    if (!curPre || curPre.status !== 'pending' || curPre._internal?.submitting)
+                        return;
+                    void this.submitCallback('aws-quick', loginId, reqUrl.toString()).catch((err) => {
+                        const cur = this.sessions.get(loginId);
+                        const msg = String(err?.message || '');
+                        if (!cur || cur.status !== 'pending' || cur._internal?.submitting || /正在处理|已结束|无法重复提交/.test(msg))
+                            return;
+                        cur.status = 'failed';
+                        cur.error = msg || 'AWS Quick 回调换证失败';
+                        this.stopTimer(cur);
+                        cur._internal = undefined;
+                        void this.browserManager.close(loginId, '回调换证失败');
+                    });
+                    return;
+                }
+                res.writeHead(404).end('Not found');
+            });
+            callbackServer = bound.server;
+            port = bound.port;
+        }
+        catch {
+            callbackServer = null;
+        }
+
+        flow = new QuickLoginFlow({ provider: quickProvider, stage: 'prod', region, port });
+        const session = {
+            loginId,
+            channelId: 'aws-quick',
+            mode: 'paste_callback',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: flow.loginUrl,
+            state: flow.state,
+            exitLabel,
+            hint: `推荐点击「云端同代理浏览器」完成 Amazon Quick 登录（将自动处理两跳回调并入库）；若使用本地无痕浏览器，跳转到 http://127.0.0.1:${port}... 失败页后复制地址栏完整 URL 粘贴到下方即可。`,
+            createdAt: now,
+            expiresAt,
+            _internal: {
+                quickFlow: flow,
+                port,
+                callbackServer,
+            },
+        };
+        this.sessions.set(loginId, session);
+        await this.maybeLaunchCloudBrowser(input, session);
+        return this.publicSession(session);
+    }
+    async completeAwsQuickCallback(loginId, session, proxy, rawCallbackUrl) {
+        const flow = session._internal?.quickFlow;
+        const port = Number(session._internal?.port || 0);
+        if (!flow || !port) {
+            throw new Error('AWS Quick 登录会话上下文已丢失，请重新发起登录');
+        }
+        let raw = String(rawCallbackUrl || '').trim();
+        if (!raw) throw new Error('回调 URL 不能为空');
+        if (!raw.includes('://') && (raw.includes('nonce=') || raw.includes('code='))) {
+            const pathHint = raw.includes('nonce=') ? '/callback' : '/';
+            raw = `http://127.0.0.1:${port}${pathHint}?${raw.replace(/^\?/, '')}`;
+        }
+        let parsed;
+        try {
+            parsed = new URL(raw);
+        }
+        catch {
+            throw new Error('回调 URL 格式无效，请粘贴浏览器跳转的完整地址');
+        }
+        const q = parsed.searchParams;
+        const reqFn = (req) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, req);
+        if (q.get('nonce') && !q.get('code')) {
+            const authorizeUrl = await flow.processDiscovery(q, reqFn);
+            session.authUrl = authorizeUrl;
+            session.hint = '已完成第 1 步发现回调！请继续打开上方更新后的授权链接完成登录，再把包含 code= 的最终回调网址粘贴提交。';
+            return { session: this.publicSession(session), account: null };
+        }
+        const creds = await flow.complete(q, reqFn);
+        const label = creds.email || creds.userName || creds.displayName || '';
+        const accountName = (!session.accountName || session.accountName.startsWith('aws-quick-')) && label
+            ? label
+            : session.accountName;
+        const account = this.upsertAccountByIdentity('aws-quick', {
+            name: accountName,
+            proxyMode: session.proxyMode,
+            proxyId: session.proxyId,
+            maxConcurrency: 2,
+            credentials: creds,
+            fingerprint: { deviceId: creds.deviceId },
+        });
+        this.stopTimer(session);
+        session.status = 'completed';
+        session.accountId = account.id;
+        session._internal = undefined;
+        void this.browserManager.close(loginId, 'AWS Quick 登录成功');
+        this.onAccountCreated?.('aws-quick', account.id);
+        return { session: this.publicSession(session), account };
     }
     async startCodeArtsOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel) {
         const pkce = generateCodeArtsPkcePair();
