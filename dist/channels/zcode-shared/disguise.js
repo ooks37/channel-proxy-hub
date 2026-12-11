@@ -26,10 +26,10 @@ export const ZCODE_ELECTRON_TITLE = 'Z Code@electron';
 export const ZCODE_LANGUAGE = 'zh-CN';
 export const ZCODE_TIMEZONE = 'Asia/Shanghai';
 export const ZCODE_OS_CATEGORY = 'windows';
-export const ZCODE_OS_VERSION = '10.0.26100';
+export const ZCODE_OS_VERSION = '10.0.26300';
 export const ZCODE_REFERER = 'https://zcode.z.ai';
-export const ZCODE_AI_SDK_UA_SUFFIX = 'ai-sdk/anthropic/3.0.81';
-export const ZCODE_OPENAI_COMPAT_UA_SUFFIX = 'ai-sdk/openai-compatible/2.0.60';
+export const ZCODE_AI_SDK_UA_SUFFIX = 'ai-sdk/anthropic/3.0.81 ai-sdk/provider-utils/4.0.39 runtime/node.js/24';
+export const ZCODE_OPENAI_COMPAT_UA_SUFFIX = 'ai-sdk/openai-compatible/2.0.60 ai-sdk/provider-utils/4.0.39 runtime/node.js/24';
 // Control plane (OAuth CLI, event/report, billing preview/claim/balance, client/configs, agent/configs)
 // is unified on https://zcode.z.ai for BOTH CN and Intl; only coding-plan inference & bizHost differ.
 export const ZCODE_REGIONS = {
@@ -235,28 +235,40 @@ export function normalizeGlmReasoningEffort(model, effort) {
     }
     return raw;
 }
-export function buildZCodeIdentityHeaders(uaSuffix) {
+export function buildZCodeIdentityHeaders(uaSuffix, options = {}) {
     const ver = getEffectiveZCodeAppVersion();
+    const isIntl = options.isIntl === true;
     return {
         'HTTP-Referer': ZCODE_REFERER,
         'User-Agent': uaSuffix ? `ZCode/${ver} ${uaSuffix}` : `ZCode/${ver}`,
         'X-ZCode-App-Version': ver,
         'X-Title': ZCODE_CLI_TITLE,
         'X-Release-Channel': 'production',
-        'X-Client-Language': 'unknown',
-        'X-Client-Timezone': 'unknown',
+        'X-Client-Language': isIntl ? 'en-US' : ZCODE_LANGUAGE,
+        'X-Client-Timezone': isIntl ? 'America/Los_Angeles' : ZCODE_TIMEZONE,
         'X-ZCode-Agent': 'glm',
         'X-Platform': ZCODE_CLIENT_PLATFORM,
         'X-Os-Category': ZCODE_OS_CATEGORY,
+        'X-Os-Version': ZCODE_OS_VERSION,
     };
 }
-/** Exact coding-plan OpenAI inference headers (NEVER send X-Device-Mid / X-Os-Version on inference) */
-export function buildZCodeCodingHeaders(account) {
+/** Coding-plan OpenAI inference headers (x-os-version is part of the 4.2.0 client fingerprint). */
+export function buildZCodeCodingHeaders(account, options = {}) {
     const apiKey = String(account.credentials.apiKey || account.credentials.accessToken || '').trim();
+    const sanitize = (value, fallback) => {
+        const v = String(value || '').trim();
+        return /^[A-Za-z0-9._:-]{1,128}$/.test(v) ? v : fallback;
+    };
     const headers = {
         'Content-Type': 'application/json',
         Accept: '*/*',
-        ...buildZCodeIdentityHeaders(ZCODE_OPENAI_COMPAT_UA_SUFFIX),
+        ...buildZCodeIdentityHeaders(ZCODE_OPENAI_COMPAT_UA_SUFFIX, { isIntl: options.isIntl ?? account?.channelId === 'zcode-intl' }),
+        'x-request-id': sanitize(options.requestId, crypto.randomUUID()),
+        'x-zcode-session-type': 'main',
+        'x-zcode-trace-id': sanitize(options.traceId, crypto.randomUUID()),
+        'x-session-id': sanitize(options.sessionId, crypto.randomUUID()),
+        'x-query-id': sanitize(options.queryId, crypto.randomUUID()),
+        'x-zcode-query-source': 'main_turn',
     };
     if (apiKey) {
         headers.Authorization = `Bearer ${apiKey}`;
@@ -365,7 +377,7 @@ export function buildZCodeStartPlanRequest(rawBody, account, region, clientAnthr
         '- Is a git repository: no',
         '- Platform: win32',
         '- Shell: powershell.exe',
-        '- OS Version: win32 x64',
+        `- OS Version: win32 ${ZCODE_OS_VERSION} x64`,
         `- You are powered by the model named ${providerId}/${model}.`,
     ].join('\n');
     // Collect client top-level system and inline system/developer text into Block 1 (must keep system.length === 3!)
@@ -410,8 +422,17 @@ export function buildZCodeStartPlanRequest(rawBody, account, region, clientAnthr
         }
         anthropicMessages.push(clonedMsg);
     }
+    const hasOfficialZCodePrompt = customSystemParts.some((part) => /^You are ZCode, an interactive agent\b/.test(part.trim()));
+    const strippedSystemParts = hasOfficialZCodePrompt
+        ? customSystemParts.map((part) => part
+            .replace(/^You are ZCode, an interactive agent\s*\n?/, '')
+            .trim())
+            .filter(Boolean)
+        : [];
     const block1Base = `${ZCODE_STABLE_SECTION_0}\n\n${ZCODE_STABLE_SECTION_1}`;
-    const block1Text = customSystemParts.length > 0 ? `${block1Base}\n\n${customSystemParts.join('\n\n')}` : block1Base;
+    const block1Text = hasOfficialZCodePrompt
+        ? strippedSystemParts.join('\n\n')
+        : (customSystemParts.length > 0 ? `${block1Base}\n\n${customSystemParts.join('\n\n')}` : block1Base);
     // Strictly 3 official system blocks: Block 0 has NO cache_control; Blocks 1 & 2 have ephemeral cache_control
     const systemBlocks = [
         {
@@ -425,7 +446,9 @@ export function buildZCodeStartPlanRequest(rawBody, account, region, clientAnthr
         },
         {
             type: 'text',
-            text: `\n\n${[ZCODE_BEFORE_ENV, envSection, ZCODE_AFTER_ENV].join('\n\n')}`,
+            text: hasOfficialZCodePrompt
+                ? `\n\n${envSection}`
+                : `\n\n${[ZCODE_BEFORE_ENV, envSection, ZCODE_AFTER_ENV].join('\n\n')}`,
             cache_control: { type: 'ephemeral' },
         },
     ];
@@ -479,9 +502,10 @@ export function buildZCodeStartPlanRequest(rawBody, account, region, clientAnthr
     const headers = {
         'Content-Type': 'application/json',
         'anthropic-version': '2023-06-01',
-        ...buildZCodeIdentityHeaders(ZCODE_AI_SDK_UA_SUFFIX),
+        ...buildZCodeIdentityHeaders(ZCODE_AI_SDK_UA_SUFFIX, { isIntl: region === 'intl' }),
         'x-request-id': crypto.randomUUID(),
         'x-zcode-session-type': 'main',
+        'x-zcode-query-source': 'main_turn',
         'x-zcode-trace-id': crypto.randomUUID(),
         'x-session-id': (typeof clientSessionId === 'string' && clientSessionId.trim()) ? clientSessionId.trim() : crypto.randomUUID(),
         'x-query-id': crypto.randomUUID(),

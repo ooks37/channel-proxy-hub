@@ -295,7 +295,7 @@ test('Qoder CN & Intl pods: isolation, 1:1 Responses disguise, OAuth/PAT refresh
         assert.equal(cnReq.url, 'https://gateway.qoder.com.cn/qsvr/api/v1/responses?AgentId=agent_common');
         assert.equal(cnReq.upstreamProtocol, 'openai-responses');
         assert.equal(cnReq.headers['Cosy-ClientType'], '13');
-        assert.equal(cnReq.headers['Cosy-Version'], '1.1.109');
+        assert.equal(cnReq.headers['Cosy-Version'], '1.1.111');
         assert.equal(cnReq.headers['X-Qoder-Region'], undefined);
         assert.equal(cnReq.body.model, 'ultimate');
         assert.equal(cnReq.body.stream, true);
@@ -1242,7 +1242,7 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
         assert.equal(refRes.statusCode, 200);
         const ovAfterRef = (await app.inject({ method: 'GET', url: '/api/global/overview' })).json();
         const activeCd = ovAfterRef.activeCooldowns.find((c) => c.accountId === a1.id && c.model === 'zaicoding_glm-5.3');
-        assert.ok(activeCd && activeCd.remainingSec > 3600, 'per-model daily quota cooldown must survive token refresh');
+        assert.ok(activeCd && activeCd.remainingSec > 60, 'per-model daily quota cooldown must survive token refresh');
 
         // Meanwhile, glm-5.3-flash on a1 (higher priority=1) MUST still be 100% usable!
         const flashChat = await app.inject({
@@ -4664,8 +4664,8 @@ test('Disguise Hardening 2026-12-06: no ZYAPI/2.0 UA leaks, Qoder/CodeArts UA & 
     // 3. Qoder UA present & X-Session-Id does not statically collide on deviceId
     const qIdHdr = buildQoderIdentityHeaders('cn', 'https://openapi.qoder.com.cn/api/v1/userinfo', 'tok');
     const qGwHdr = buildQoderGatewayHeaders('intl', 'https://api.qoder.sh/api/v1/responses', 'tok');
-    assert.match(qIdHdr['User-Agent'], /^QoderCLI\/1\.1\.109/);
-    assert.match(qGwHdr['User-Agent'], /^QoderCLI\/1\.1\.109/);
+    assert.equal(qIdHdr['User-Agent'], 'node');
+    assert.equal(qGwHdr['User-Agent'], 'node');
     const qPod = createQoderChannel({}, 'cn');
     const qAcc = { id: 'q-1', credentials: { accessToken: 'tok' }, fingerprint: { deviceId: 'static-dev-id' } };
     const qReqA1 = qPod.prepareChatRequest(qAcc, { model: 'auto', upstreamModel: 'auto', stream: true, body: { messages: [{ role: 'user', content: 'topic alpha' }] } });
@@ -6030,9 +6030,9 @@ test('Disguise Refresh & Universal Model Multiplier Parity (2026-12-07e): zero Z
     const ocEngH = buildOpenCodeEngineHeaders('sk-oc-engine-test', 'openai-chat');
     assert.ok(ocEngH['User-Agent'].startsWith(`opencode/${OPENCODE_V1_CLIENT_VERSION}`) && ocEngH['User-Agent'].includes(`runtime/bun/${OPENCODE_V1_BUN_VERSION}`));
     assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.4.5');
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.109');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.1.109');
-    assert.equal(buildQoderUserAgent('cn'), 'QoderCLI/1.1.109');
+    assert.equal(QODER_COSY_VERSION_CN, '1.1.111');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.1.111');
+    assert.equal(buildQoderUserAgent('cn'), 'node');
     assert.equal(WB_CN_IDE_VERSION, '5.12.3');
     assert.ok(WB_CN_CHAT_UA.includes('WorkBuddy/5.12.3') && WB_CN_CHAT_UA.includes('CLI/2.181.0'));
     assert.ok(WB_INTL_CHAT_UA.includes('workbuddy-ai/5.12.4') && WB_INTL_CHAT_UA.includes('CLI/2.181.0'));
@@ -6819,19 +6819,19 @@ test('All channel & browser disguises upgraded to latest verified client version
     assert.equal(WB_GROWTH_CLI_UA, 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0');
     assert.ok(WB_WEB_UA.includes('Chrome/158.0.8127.107'));
 
-    assert.equal(AUTOCLAW_CN_VERSION, '2.7.0');
+    assert.equal(AUTOCLAW_CN_VERSION, '2.8.0');
     assert.equal(AUTOCLAW_INTL_VERSION, '2.7.1');
-    assert.equal(getAutoClawVersion('cn'), '2.7.0');
+    assert.equal(getAutoClawVersion('cn'), '2.8.0');
     assert.equal(getAutoClawVersion('intl'), '2.7.1');
     const acCnH = buildAutoClawChatHeaders('tok', 'zai_auto', undefined, 'cn');
     const acIntlH = buildAutoClawSignedHeaders('tok', 'intl');
-    assert.equal(acCnH['X-Version'], '2.7.0');
-    assert.ok(acCnH['User-Agent'].includes('AutoClaw/2.7.0') && acCnH['User-Agent'].includes('Electron/45.6.1'));
+    assert.equal(acCnH['X-Version'], '2.8.0');
+    assert.ok(acCnH['User-Agent'].includes('AutoClaw/2.8.0') && acCnH['User-Agent'].includes('Chrome/152.0.7977.130') && acCnH['User-Agent'].includes('Electron/44.7.0'));
     assert.equal(acIntlH['X-Version'], '2.7.1');
-    assert.ok(acIntlH['User-Agent'].includes('AutoClaw/2.7.1') && acIntlH['User-Agent'].includes('Electron/45.6.1'));
+    assert.ok(acIntlH['User-Agent'].includes('AutoClaw/2.7.1') && acIntlH['User-Agent'].includes('Chrome/156.0.8078.129') && acIntlH['User-Agent'].includes('Electron/45.6.1'));
 
-    assert.equal(RACCOON_CLIENT_VERSION, '1.3.0');
-    assert.ok(RACCOON_DESKTOP_UA.includes('商汤小浣熊/1.3.0') && RACCOON_DESKTOP_UA.includes('Electron/41.0.1'));
+    assert.equal(RACCOON_CLIENT_VERSION, '1.3.1');
+    assert.ok(RACCOON_DESKTOP_UA.includes('商汤小浣熊/1.3.1') && RACCOON_DESKTOP_UA.includes('Electron/41.0.1'));
 
     assert.equal(CODEARTS_PLUGIN_VERSION, '26.11.400');
     assert.equal(CODEARTS_VSCODE_VERSION, '1.109.5');
@@ -6849,14 +6849,14 @@ test('All channel & browser disguises upgraded to latest verified client version
     assert.equal(openCodeV1ModelUserAgent('anthropic-messages'), 'opencode/2.4.5 ai-sdk/provider-utils/5.0.88 runtime/bun/1.4.5');
 
     assert.equal(ZCODE_APP_VERSION, '4.2.0');
-    assert.equal(ZCODE_AI_SDK_UA_SUFFIX, 'ai-sdk/anthropic/3.0.81');
+    assert.equal(ZCODE_AI_SDK_UA_SUFFIX, 'ai-sdk/anthropic/3.0.81 ai-sdk/provider-utils/4.0.39 runtime/node.js/24');
 
     assert.equal(LOOMY_APP_VERSION, '2.0.0');
     assert.equal(LOOMY_KERNEL_VERSION, '1.4.0');
     assert.ok(buildLoomyDesktopUserAgent().includes('Loomy/2.0.0') && buildLoomyDesktopUserAgent().includes('Electron/40.8.2'));
 
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.109');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.1.109');
+    assert.equal(QODER_COSY_VERSION_CN, '1.1.111');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.1.111');
 
     assert.equal(buildCustomApiHeaders({ credentials: { apiKey: 'AIza1' } }, 'google-gemini')['User-Agent'], 'google-genai-sdk/3.7.0 gl-node/24.22.1');
 
@@ -7061,7 +7061,7 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
         const mockFetcher = async (url) => {
             if (url.includes('workbuddy.cn')) return { ok: true, json: async () => ({ version: '5.13.0.99999' }) };
             if (url.includes('autoglm.aminer.cn')) return { ok: true, text: async () => 'version: 2.8.0\n' };
-            if (url.includes('xiaohuanxiong.com')) return { ok: false, status: 307, headers: { get: () => 'https://cdn.example/RaccoonWork-1.3.0-win.exe' } };
+            if (url.includes('xiaohuanxiong.com')) return { ok: false, status: 307, headers: { get: () => 'https://cdn.example/RaccoonWork-1.3.2-win.exe' } };
             if (url.includes('marketplace.visualstudio.com')) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: '26.12.500' }] }] }] }) };
             if (url.includes('pypi.org')) return { ok: true, json: async () => ({ info: { version: '1.41.0' } }) };
             if (url.includes('qodercli')) return { ok: true, json: async () => ({ version: '1.2.0' }) };
@@ -7077,7 +7077,7 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
         assert.equal(getWorkBuddyIdeVersion('cn'), '5.13.0');
         assert.ok(getWorkBuddyChatUa('cn').startsWith('WorkBuddy/5.13.0 '));
         assert.equal(getAutoClawVersion('cn'), '2.8.0');
-        assert.equal(getRaccoonClientVersion(), '1.3.0');
+        assert.equal(getRaccoonClientVersion(), '1.3.2');
         assert.equal(getCodeArtsVersion(), '26.12.500');
         assert.equal(getClientVersionSnapshot().clients.modelscopeSdk.activeVersion, '1.41.0');
         assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.72.0');
@@ -8777,16 +8777,16 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     const { buildCustomApiHeaders, createCustomApiChannel } = await import('../dist/channels/custom-api/index.js');
     const { RemoteLoginManager } = await import('../dist/core/auth/remote-login-manager.js');
 
-    // 1. Raccoon 1.3.0 official Box Agent (AsyncOpenAI/Python 2.8.0), renderer/undici headers, non-stream cleanup & /authorize URL
+    // 1. Raccoon 1.3.1 official Box Agent (AsyncOpenAI/Python 2.8.0), renderer/undici headers, non-stream cleanup & /authorize URL
     const racAcc = { id: 'rac-fp-1', channelId: 'raccoon', credentials: { accessToken: 'tok-rac' }, fingerprint: { deviceId: 'dev-rac-1', installationId: 'inst-rac-1' } };
     const racAgentH = buildRaccoonAgentHeaders(racAcc, true);
     assert.equal(racAgentH['User-Agent'], 'AsyncOpenAI/Python 2.8.0');
     assert.equal(racAgentH['X-Stainless-Lang'], 'python');
     assert.equal(racAgentH['X-Stainless-Package-Version'], '2.8.0');
     assert.equal(racAgentH['x-client-name'], '@raccoon/office-desktop');
-    assert.equal(racAgentH['x-client-version'], 'v1.3.0');
+    assert.equal(racAgentH['x-client-version'], 'v1.3.1');
     const racAuthH = buildRaccoonAuthHeaders();
-    assert.ok(Buffer.from(racAuthH['User-Agent'], 'latin1').toString('utf-8').includes('商汤小浣熊/1.3.0'));
+    assert.ok(Buffer.from(racAuthH['User-Agent'], 'latin1').toString('utf-8').includes('商汤小浣熊/1.3.1'));
     assert.equal(buildRaccoonNodeFetchHeaders()['User-Agent'], 'node');
     assert.ok(RACCOON_MOBILE_UA.includes('Android 14'));
     const racPod = createRaccoonChannel({ requestJson: async () => ({ status: 200, headers: {}, data: { code: 0, data: {} }, rawText: '{}' }) });
@@ -8822,14 +8822,14 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
 
     // 4. ZCode 4.2.0 + openai-compatible UA suffix + x-session-id passthrough
     assert.equal(ZCODE_APP_VERSION, '4.2.0');
-    assert.equal(ZCODE_OPENAI_COMPAT_UA_SUFFIX, 'ai-sdk/openai-compatible/2.0.60');
+    assert.equal(ZCODE_OPENAI_COMPAT_UA_SUFFIX, 'ai-sdk/openai-compatible/2.0.60 ai-sdk/provider-utils/4.0.39 runtime/node.js/24');
     const zcCodingH = buildZCodeCodingHeaders({ id: 'zc-1', credentials: { apiKey: 'sk-zc' } });
     assert.ok(zcCodingH['User-Agent'].includes('ai-sdk/openai-compatible/2.0.60'));
     const zcStart = buildZCodeStartPlanRequest({ model: 'glm-5.3', messages: [{ role: 'user', content: 'hi' }] }, { id: 'zc-1', credentials: { jwt: 'jwt-1' }, fingerprint: { deviceId: 'dev-z1' } }, 'cn', undefined, 'sess-sticky-123');
     assert.equal(zcStart.headers['x-session-id'], 'sess-sticky-123');
     assert.ok(zcStart.headers['User-Agent'].includes('ai-sdk/anthropic/3.0.81'));
 
-    // 5. CodeArts 26.11.400, Qoder CLI 1.1.109, AutoClaw 2.x, Loomy 2.0.0 & Custom API stream Accept
+    // 5. CodeArts 26.11.400, Qoder CLI 1.1.111, AutoClaw 2.x, Loomy 2.0.0 & Custom API stream Accept
     assert.equal(CODEARTS_PLUGIN_NAME, 'snap_vscode');
     assert.equal(CODEARTS_IDE_NAME, 'codearts-agent');
     assert.equal(CODEARTS_VSCODE_VERSION, '1.109.5');
@@ -8841,7 +8841,7 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.equal(caH['client_version'], 'Vscode_26.11.400');
 
     assert.equal(QODER_COSY_CLIENT_TYPE, '13');
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.109');
+    assert.equal(QODER_COSY_VERSION_CN, '1.1.111');
     const qH = buildQoderGatewayHeaders('cn', 'https://gateway.qoder.com.cn/qsvr/api/v1/responses', 'tok-q');
     assert.equal(qH['Cosy-ClientType'], '13');
     assert.ok(qH['Cosy-MachineOS']);

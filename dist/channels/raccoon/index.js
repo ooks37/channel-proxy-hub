@@ -6,7 +6,8 @@ export const RACCOON_ORIGIN = (process.env.RACCOON_MAIN_SITE_URL || 'https://xia
 export const RACCOON_AUTH_BASE = (process.env.RACCOON_AUTH_API_BASE || `${RACCOON_ORIGIN}/api/web/auth/v1`).replace(/\/+$/, '');
 export const RACCOON_CHAT_ENDPOINT = (process.env.RACCOON_LLM_BASE_URL || `${RACCOON_ORIGIN}/api/web/llm/v2`).replace(/\/+$/, '');
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
-export const RACCOON_CLIENT_VERSION = '1.3.0';
+export const RACCOON_CLIENT_VERSION = '1.3.1';
+export const RACCOON_CLIENT_OS_VERSION = (process.env.RACCOON_CLIENT_OS_VERSION || '10.0.26300').trim();
 export function getRaccoonClientVersion() {
     return getDynamicClientVersion('raccoon', RACCOON_CLIENT_VERSION);
 }
@@ -37,7 +38,7 @@ export function getRaccoonWebHeaders(account, page = 'background') {
 export const RACCOON_CLIENT_NAME = 'raccoon-work';
 // Official 商汤小浣熊 1.3.0 desktop: Electron 41.0.1 / Chrome 146.0.7680.72, app name
 // rendered as 商汤小浣熊/<ver>. The old RaccoonWork/... UA was never sent by the client.
-export const RACCOON_RENDERER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 商汤小浣熊/1.3.0 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36';
+export const RACCOON_RENDERER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 商汤小浣熊/1.3.1 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36';
 export const RACCOON_MOBILE_UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/146.0.7680.72 Mobile Safari/537.36';
 export const RACCOON_DESKTOP_UA = RACCOON_RENDERER_UA;
 export const RACCOON_PLATFORM = 'desktop-windows';
@@ -155,7 +156,7 @@ export function buildRaccoonAgentHeaders(account, stream) {
         'x-client-name': '@raccoon/office-desktop',
         'x-client-platform': 'desktop-windows-x64',
         'x-client-version': `v${getRaccoonClientVersion()}`,
-        'x-client-os-version': '10.0.22631',
+        'x-client-os-version': RACCOON_CLIENT_OS_VERSION,
         'x-client-channel': 'official',
         'X-RACCOON-Session-ID': String(fp.installationId || fp.deviceId),
         'X-RACCOON-Turn-ID': crypto.randomUUID(),

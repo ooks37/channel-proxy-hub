@@ -110,7 +110,13 @@ export function createZCodeIntlChannel(transport) {
                     forceUpstreamStream: true,
                 };
             }
-            const headers = buildZCodeCodingHeaders(account);
+            const headers = buildZCodeCodingHeaders(account, {
+                isIntl: true,
+                requestId: req.clientHeaders?.['x-request-id'],
+                sessionId: req.clientHeaders?.['x-session-id'],
+                traceId: req.clientHeaders?.['x-zcode-trace-id'],
+                queryId: req.clientHeaders?.['x-query-id'],
+            });
             const body = { ...req.body, model: req.upstreamModel, stream: req.stream };
             if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
                 body.max_tokens = body.max_completion_tokens;

@@ -3,7 +3,7 @@ import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 export const AUTOCLAW_AUTH_APP_ID = '100003';
 export const AUTOCLAW_AUTH_APP_KEY = '38d2391985e2369a5fb8227d8e6cd5e5';
-export const AUTOCLAW_CN_VERSION = '2.7.0';
+export const AUTOCLAW_CN_VERSION = '2.8.0';
 export const AUTOCLAW_INTL_VERSION = '2.7.1';
 export const AUTOCLAW_CHAT_VERSION = AUTOCLAW_CN_VERSION;
 export const AUTOCLAW_USERAPI_VERSION = AUTOCLAW_CN_VERSION;
@@ -12,7 +12,10 @@ export function getAutoClawVersion(region = 'cn') {
     return getDynamicClientVersion(region === 'intl' ? 'autoclawIntl' : 'autoclawCn', region === 'intl' ? AUTOCLAW_INTL_VERSION : AUTOCLAW_CN_VERSION);
 }
 export function buildAutoClawDesktopUa(region = 'cn') {
-    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AutoClaw/${getAutoClawVersion(region)} Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36`;
+    const runtime = region === 'intl'
+        ? { chrome: '156.0.8078.129', electron: '45.6.1' }
+        : { chrome: '152.0.7977.130', electron: '44.7.0' };
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AutoClaw/${getAutoClawVersion(region)} Chrome/${runtime.chrome} Electron/${runtime.electron} Safari/537.36`;
 }
 export const AUTOCLAW_DESKTOP_UA = buildAutoClawDesktopUa('cn');
 export const AUTOCLAW_MAX_TOKENS_FLOOR = 10_000;
@@ -228,6 +231,12 @@ export function resolveAutoClawRoute(region, rawModel) {
  */
 export function buildAutoClawChatHeaders(accessToken, routeModelId, clientHeaders, region = 'cn') {
     const clean = stripAutoClawBearer(accessToken);
+    const requestId = crypto.randomUUID();
+    const ts = String(Math.max(0, Math.floor(Date.now() / 1000)));
+    const sign = crypto
+        .createHash('md5')
+        .update(`${AUTOCLAW_AUTH_APP_ID}&${ts}&${AUTOCLAW_AUTH_APP_KEY}`)
+        .digest('hex');
     const headers = {
         'Content-Type': 'application/json',
         Accept: '*/*',
@@ -239,8 +248,13 @@ export function buildAutoClawChatHeaders(accessToken, routeModelId, clientHeader
         'X-Lang': region === 'intl' ? 'en-US' : 'zh-CN',
         'X-Channel': 'official',
         x_trace_id: 'autoclaw-desktop',
+        'X-Trace-Id': requestId,
+        'X-Query-Id': crypto.randomUUID(),
+        'X-Auth-Appid': AUTOCLAW_AUTH_APP_ID,
+        'X-Auth-TimeStamp': ts,
+        'X-Auth-Sign': sign,
         'X-Authorization': `Bearer ${clean}`,
-        'X-Request-Id': crypto.randomUUID(),
+        'X-Request-Id': requestId,
         'X-Request-Model': routeModelId,
     };
     if (clientHeaders) {

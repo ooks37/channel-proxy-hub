@@ -5,15 +5,19 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 export const QODER_CLIENT_ID = 'ecaf4a7a-5e5b-4659-9a95-7a1570012a41';
 export const QODER_OAUTH_SOURCE_TYPE = 'QwenCode';
 export const QODER_COSY_CLIENT_TYPE = '13';
-export const QODER_COSY_VERSION_CN = '1.1.109';
-export const QODER_COSY_VERSION_INTL = '1.1.109';
+export const QODER_COSY_VERSION_CN = '1.1.111';
+export const QODER_COSY_VERSION_INTL = '1.1.111';
 export const QODER_COSY_VERSION = QODER_COSY_VERSION_INTL;
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export function getQoderCosyVersion(region) {
     return getDynamicClientVersion('qoder', region === 'cn' ? QODER_COSY_VERSION_CN : QODER_COSY_VERSION_INTL);
 }
 export function buildQoderUserAgent(region) {
-    return `QoderCLI/${getQoderCosyVersion(region)}`;
+    // The official Qoder CLI is a Node.js program: its HTTP stack (undici fetch)
+    // emits the default `node` User-Agent. There is no `QoderCLI/x.y.z` UA in
+    // 1.1.109/1.1.111 bundles (only an error-message brand string).
+    void region;
+    return 'node';
 }
 function deriveQoderConversationSessionId(req) {
     const explicit = String(req?.clientHeaders?.['x-session-id'] || req?.clientHeaders?.['x-session-affinity'] || '').trim();
@@ -187,7 +191,8 @@ export function buildQoderGatewayHeaders(region, targetUrl, accessToken, options
         'User-Agent': buildQoderUserAgent(region),
         'Cosy-ClientType': QODER_COSY_CLIENT_TYPE,
         'Cosy-Version': getQoderCosyVersion(region),
-        'Cosy-MachineOS': process.platform === 'win32' ? 'x64_win32' : process.platform === 'darwin' ? 'aarch64_darwin' : 'x64_linux',
+        // Official Windows CLI sends the arch token x86_64 (not x64) and reports win32.
+        'Cosy-MachineOS': 'x86_64_win32',
         'X-Request-Id': options.requestId || crypto.randomUUID(),
         ...buildQoderRegionHeaders(region, targetUrl),
     };
