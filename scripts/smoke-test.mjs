@@ -4836,7 +4836,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261211c') && webJs.includes('?v=20261211c'));
+    assert.ok(webHtml.includes('?v=20261211g') && webJs.includes('?v=20261211g'));
 });
 
 
@@ -5278,7 +5278,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261211c") && mainJs.includes("?v=20261211c") && proJs.includes("?v=20261211c"));
+    assert.ok(html.includes("?v=20261211g") && mainJs.includes("?v=20261211g") && proJs.includes("?v=20261211g"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7246,7 +7246,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
     const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
-    assert.ok(html.includes('20261211c') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(html.includes('20261211g') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
     assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
 
@@ -7620,7 +7620,7 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     // Frontend parity check
     const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(html.includes("?v=20261211c") && mainJs.includes("20261211c"));
+    assert.ok(html.includes("?v=20261211g") && mainJs.includes("20261211g"));
     for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
         assert.ok(mainJs.includes(marker), "UI missing " + marker);
     }

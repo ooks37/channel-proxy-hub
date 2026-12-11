@@ -3378,7 +3378,30 @@ export class RemoteLoginManager {
         }
         const q = parsed.searchParams;
         const reqFn = (req) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, req);
-        if (q.get('nonce') && !q.get('code')) {
+        /* zyapi:quick-callback-diag */
+        // Precise diagnostics: the most common failure is pasting the bare
+        // http://127.0.0.1:port/ error page (query string dropped) or an AWS SPA
+        // URL, which carries neither nonce nor code.
+        const hasNonce = Boolean(q.get('nonce'));
+        const hasCode = Boolean(q.get('code'));
+        if (!hasNonce && !hasCode) {
+            const looksLocal = /^(localhost|127\.0\.0\.1)$/i.test(parsed.hostname);
+            const looksAws = /(^|\.)aws\.amazon\.com$|(^|\.)aws\.dev$/i.test(parsed.hostname);
+            throw new Error(
+                (looksAws
+                    ? '你粘贴的是 AWS 登录页地址，不是回调地址。请在本机浏览器完成 AWS 登录、页面自动跳到 127.0.0.1 后，复制【地址栏里带 ?code=...&state=... 或 ?nonce=...&issuerUrl=... 的完整 URL】。'
+                    : looksLocal
+                        ? '回调 URL 缺少 nonce/code 参数——很可能只复制了 http://127.0.0.1:端口/ 这个失败页地址。请完整复制地址栏（必须包含 ?nonce=...&issuerUrl=...&tenantUrl=... 或 ?code=...&state=...）。'
+                        : '回调 URL 缺少 nonce/code 参数。请粘贴浏览器地址栏里带 ?nonce=...&issuerUrl=...（第 1 步）或 ?code=...&state=...（第 2 步）的完整地址。')
+            );
+        }
+        if (hasNonce && !hasCode) {
+            const miss = [];
+            if (!q.get('issuerUrl') && !q.get('issuer_url') && !q.get('issuer')) miss.push('issuerUrl');
+            if (!q.get('tenantUrl') && !q.get('tenant_url')) miss.push('tenantUrl');
+            if (miss.length > 0) {
+                throw new Error(`discovery 回调缺少 ${miss.join(' / ')} 参数——只复制了部分地址。请在浏览器完成登录后，复制【地址栏完整的】127.0.0.1 回调 URL（应包含 nonce、issuerUrl、tenantUrl、state 等全部参数）。`);
+            }
             const authorizeUrl = await flow.processDiscovery(q, reqFn);
             session.authUrl = authorizeUrl;
             session.hint = '已完成第 1 步发现回调！请继续打开上方更新后的授权链接完成登录，再把包含 code= 的最终回调网址粘贴提交。';

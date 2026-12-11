@@ -120,10 +120,16 @@ function classifyAwsQuickUpstreamError(status, body) {
     if (status === 401 || /refused the sign-in|invalid.?token|expired|unauthorized/i.test(lower)) {
         return 'token_expired';
     }
+    if (/ended the turn without a reply|closed \(1000\)|streaming completed successfully/i.test(lower)) { /* aws-quick-empty-close-fix */
+        return 'concurrency_limited';
+    }
     if (status === 429 || status === 402 || /usage limit|allowance|quota|throttl|rate.?limit|too many requests|capacity/i.test(lower)) {
         return 'quota_limited';
     }
-    if (/guardrail|content_filter|blocked|exceeds.*64\s*kb|context_length/i.test(lower)) {
+    if (/limitexceededexception|throttlingexception|toomanyrequestsexception|too many concurrent|concurrent request|concurrency limit/i.test(lower)) {
+        return 'concurrency_limited';
+    }
+    if (/guardrail|content[ _-]?filter|content[ _-]?polic|stopped this reply|blocked|exceeds.*64\s*kb|context[ _-]?length|input is too long|too many tokens|improperly formed/i.test(lower)) {
         return 'content_blocked';
     }
     if (status === 403) return 'fatal';
@@ -142,7 +148,7 @@ export function createAwsQuickChannel(transport) {
             badge: 'quick.aws.com',
             description: 'Amazon Quick / QuickWork 独立反代：支持个人与企业 SSO OAuth PKCE 远程登录、Token 自动续期、AIDP/Gateway 双协议 WebSocket 通信、客户端工具调用桥接与实时额度监控',
             defaultEndpoint: SOCIAL_DATA_PLANE.prod,
-            defaultMaxConcurrency: 2,
+            defaultMaxConcurrency: 4,
             supportsRemoteLogin: true,
             loginModes: [
                 {

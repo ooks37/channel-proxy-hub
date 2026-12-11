@@ -1053,7 +1053,17 @@ function runWsTurn({ transport, account, session, input, signal, onEvent }) {
         ws.onclose = (event) => {
             live = false;
             if (!opened) return fail(new QuickUpstreamError('handshake', `upstream WebSocket dial failed: closed (${event?.code ?? 0})`));
-            dropped(new QuickUpstreamError('transport', `upstream WebSocket read: closed (${event?.code ?? 0}) ${event?.reason ?? ''}`.trim()));
+            const code = Number(event?.code ?? 0);
+            const reason = String(event?.reason ?? '');
+            // A 1000 "normal closure" (often with reason "Streaming completed
+            // successfully") means the upstream finished the turn cleanly — do NOT
+            // treat it as a transport error, which would cool the model down.
+            if (code === 1000 || /streaming completed successfully/i.test(reason)) { /* aws-quick-empty-close-fix */
+                // Output already streamed -> dropped() resolves as success. Otherwise the
+                // upstream ended the turn cleanly with nothing: transient, not a hard error.
+                return dropped(new QuickUpstreamError('empty', `Amazon Quick ended the turn without a reply (closed ${code}${reason ? `: ${reason}` : ''})`));
+            }
+            dropped(new QuickUpstreamError('transport', `upstream WebSocket read: closed (${code}) ${reason}`.trim()));
         };
 
         handshakeTimer = setTimeout(() => fail(new QuickUpstreamError('timeout', 'upstream WebSocket handshake timed out')), HANDSHAKE_MS);

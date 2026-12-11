@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261211c';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261211g';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261211c'&&!sessionStorage.getItem('cph_bver_20261211c')){sessionStorage.setItem('cph_bver_20261211c','1');window.location.replace(window.location.pathname+'?_v=20261211c'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261211g'&&!sessionStorage.getItem('cph_bver_20261211g')){sessionStorage.setItem('cph_bver_20261211g','1');window.location.replace(window.location.pathname+'?_v=20261211g'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,

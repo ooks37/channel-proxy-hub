@@ -563,7 +563,11 @@ function classifyKiroUpstreamError(status, body) {
         return 'token_expired';
     if (status === 429 || status === 402 || lower.includes('quota') || lower.includes('throttl'))
         return 'quota_limited';
-    if (lower.includes('improperly formed') || lower.includes('input is too long') || lower.includes('too many tokens') || lower.includes('context length'))
+    if (lower.includes('limitexceededexception') || lower.includes('throttlingexception') || lower.includes('toomanyrequestsexception') || lower.includes('too many concurrent') || lower.includes('concurrent request'))
+        return 'concurrency_limited';
+    if (lower.includes('improperly formed') || lower.includes('input is too long') || lower.includes('too many tokens') || lower.includes('context length')
+        || lower.includes('content filter') || lower.includes('content_filter') || lower.includes('content policy')
+        || lower.includes('stopped this reply') || lower.includes('guardrail') || lower.includes('blocked'))
         return 'content_blocked';
     if (status === 400 || status === 404 || status === 413 || status === 422)
         return 'fatal';

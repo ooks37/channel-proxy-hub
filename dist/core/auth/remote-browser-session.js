@@ -826,6 +826,18 @@ export class RemoteBrowserSession {
             const u = String(p?.frame?.url || '');
             if (u && !p?.frame?.parentId) {
                 this.currentUrl = u;
+                // AWS Quick redirects quick.aws.com -> profile.aws.amazon.com, a heavy
+                // SPA that renders blank in headless Chromium. Warn once so the UI can
+                // steer the user to manual entry / callback paste.
+                if (this.channelId === 'aws-quick' && /^https:\/\/profile\.aws\.amazon\.com\//i.test(u) && !this._awsBlankNotified) {
+                    this._awsBlankNotified = true;
+                    this.emitDiagnostic({
+                        type: 'aws_blank_page',
+                        host: 'profile.aws.amazon.com',
+                        message: 'AWS Quick 登录页已跳转到 profile.aws.amazon.com —— 该 AWS 页面是重型单页应用，在云端无头浏览器中通常渲染为空白。建议改用更稳妥的方式：① 点「改用手动录入」直接粘贴 magpie / aws-quickwork-2api / quick2api 账号 JSON 或 Refresh Token；② 取消勾选云端浏览器，用本地无痕浏览器（挂相同代理）打开授权链接后回传回调 URL。',
+                        ts: Date.now(),
+                    });
+                }
                 if (/accounts\.google\.com\/.*(rejected|denied|signin\/v2\/deniedsigninrejected)/i.test(u)) {
                     this.emitDiagnostic({
                         type: 'google_rejected',
