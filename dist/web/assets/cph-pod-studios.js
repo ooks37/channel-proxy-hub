@@ -374,7 +374,7 @@ export function create_OpenCodePodView() {
       const snipTab = ref('opencode-cli');
       const snipScope = ref('pod');
 
-      const origin = typeof window !== 'undefined' ? window.location.origin : 'https://zy.alove.top';
+      const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3065';
       const setBusy = (k, v) => { busyMap.value = { ...busyMap.value, [k]: v }; };
       const isBusy = (k) => Boolean(busyMap.value[k]);
 
@@ -1876,7 +1876,7 @@ export function create_ModelScopePodView() {
       const snipTab = ref('openai');
       const snipScope = ref('pod');
 
-      const origin = typeof window !== 'undefined' ? window.location.origin : 'https://zy.alove.top';
+      const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3065';
       const routedSet = computed(() => buildRoutedModelSet(rtSummary.value.linkedGlobalRoutes));
       const totalQuota = computed(() => {
         const vals = accounts.value.filter((a) => typeof a.remainCredits === 'number' && Number.isFinite(a.remainCredits));
@@ -2523,7 +2523,7 @@ export function create_CodeArtsPodView() {
       const snipTab = ref('openai');
       const snipScope = ref('pod');
 
-      const origin = typeof window !== 'undefined' ? window.location.origin : 'https://zy.alove.top';
+      const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3065';
       const routedSet = computed(() => buildRoutedModelSet(rtSummary.value.linkedGlobalRoutes));
       const sessionPreview = computed(() => previewSessionJson(wizForm.value.sessionJson));
 

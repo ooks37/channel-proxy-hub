@@ -977,7 +977,7 @@ print(resp.choices[0].message.content)`;
     const batchForm=lt({prefix:"DeepSeek",baseUrl:"https://api.deepseek.com",upstreamProtocol:"openai-chat",authStyle:"bearer",supportedModels:"deepseek-*",modelMapping:"",weight:10,maxConcurrency:10,proxyMode:"direct",proxyId:"",apiKeysText:"",fleetText:"",autoPublish:!0});
     const showSnippets=lt(!1),snipTab=lt("openai"),snipScope=lt("global");
     const showPublish=lt(!1),pubBusy=lt(!1),pubSyncing=lt(!1),pubAccountId=lt(""),pubSearch=lt(""),pubMode=lt("create-or-append"),pubPinAccount=lt(!1),pubSelected=lt(new Set);
-    const origin=typeof window<"u"?window.location.origin:"https://zy.alove.top";
+    const origin=typeof window<"u"?window.location.origin:"http://localhost:3065";
     const meta=Kt(()=>props.channel?.meta||{id:"custom-api",name:"自定义 API 直连",shortName:"自定义 API",badge:"Custom Upstream",description:"独立多 API 池：统一走 /v1 全局智能路由，支持多 Key 轮询与故障转移。",defaultMaxConcurrency:10,authFields:[],activities:[]});
     const enabledCount=Kt(()=>accounts.value.filter(a=>a.enabled).length);
     const linkedRoutes=Kt(()=>Array.isArray(runtime.value.linkedGlobalRoutes)?runtime.value.linkedGlobalRoutes:[]);
