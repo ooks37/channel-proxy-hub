@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { AccountRecord } from '../../types/channel.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { getWorkBuddyUid } from './disguise.js';
 
 export const DEFAULT_SYSTEM_PROMPT = '你是一个得力助手';
 export const NEUTRAL_SYSTEM_PROMPT = 'You are a helpful assistant.';
@@ -43,18 +44,26 @@ export function normalizeWorkBuddyOutbound(
     notes.push(`developer→system ${rolesNormalized} 条`);
   }
 
-  // 3. Ensure leading system message (and apply neutral system prompt on WAF degraded retry)
+  // 3. Hoist & merge system/developer messages to index 0, and apply neutral system prompt on WAF degraded retry
   if (Array.isArray(next.messages)) {
     const msgs = next.messages as Record<string, unknown>[];
-    if (msgs.length === 0 || msgs[0].role !== 'system') {
-      msgs.unshift({ role: 'system', content: DEFAULT_SYSTEM_PROMPT });
-    }
-    if (degraded) {
-      for (const m of msgs) {
-        if (m.role === 'system') {
-          m.content = NEUTRAL_SYSTEM_PROMPT;
-        }
+    const sysParts: string[] = [];
+    const nonSys: Record<string, unknown>[] = [];
+    for (const m of msgs) {
+      if (m.role === 'system') {
+        const txt = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+        if (txt.trim()) sysParts.push(txt);
+      } else {
+        nonSys.push(m);
       }
+    }
+    const leadingContent = degraded
+      ? NEUTRAL_SYSTEM_PROMPT
+      : sysParts.length > 0
+      ? sysParts.join('\n\n')
+      : DEFAULT_SYSTEM_PROMPT;
+    next.messages = [{ role: 'system', content: leadingContent }, ...nonSys];
+    if (degraded) {
       notes.push('WAF 降级：system 已换中性副本');
     }
   }
@@ -117,6 +126,24 @@ export function normalizeWorkBuddyOutbound(
     notes.push('max_completion_tokens→max_tokens');
   }
 
+  // 6b. Normalize reasoning_effort (supports off/disabled -> none to cleanly turn off thinking)
+  if (next.reasoning && typeof next.reasoning === 'object' && next.reasoning_effort === undefined) {
+    const eff = String((next.reasoning as Record<string, unknown>).effort || '').trim();
+    if (eff) next.reasoning_effort = eff;
+  }
+  if (typeof next.reasoning_effort === 'string') {
+    const rawEff = next.reasoning_effort.trim().toLowerCase();
+    if (!rawEff || rawEff === 'auto' || rawEff === 'default') {
+      delete next.reasoning_effort;
+    } else if (rawEff === 'off' || rawEff === 'disabled' || rawEff === 'none') {
+      next.reasoning_effort = 'none';
+      notes.push('深度思考=关闭(none)');
+    } else {
+      next.reasoning_effort = rawEff;
+      notes.push(`深度思考=${rawEff}`);
+    }
+  }
+
   // 7. Ensure stream_options.include_usage when streaming
   if (next.stream === true) {
     const existingOpt =
@@ -127,23 +154,18 @@ export function normalizeWorkBuddyOutbound(
   }
 
   // 8. Inject account-UID isolated prompt_cache_key based on original conversation prefix (system + first user msg)
-  const uid = String(account.credentials?.uid || account.credentials?.userId || '').trim();
+  const uid = getWorkBuddyUid(account) || account.id.slice(-8);
   const rawMsgs = Array.isArray(rawBody.messages) ? (rawBody.messages as Record<string, unknown>[]) : [];
   const prefixSeed = rawMsgs.slice(0, 2);
   const baseKey =
     typeof next.prompt_cache_key === 'string' && next.prompt_cache_key.trim()
-      ? next.prompt_cache_key.trim()
+      ? crypto.createHash('sha256').update(next.prompt_cache_key.trim()).digest('hex').slice(0, 16)
       : crypto
           .createHash('sha256')
           .update(String(next.model || 'wb') + '|' + JSON.stringify(prefixSeed))
           .digest('hex')
           .slice(0, 16);
-  if (uid) {
-    next.prompt_cache_key = `${uid}:${baseKey}`;
-  } else {
-    next.prompt_cache_key = baseKey;
-    notes.push('警告：缓存键缺少账号 UID 隔离段');
-  }
+  next.prompt_cache_key = `${uid}:${baseKey}${degraded ? ':deg' : ''}`;
 
   return { body: next, report: notes.join('；') };
 }

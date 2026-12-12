@@ -8,6 +8,12 @@ import type {
   CreateAccountInput,
   ProxyMode,
 } from '../../types/channel.js';
+import {
+  randomDesktopDeviceName,
+  randomDesktopModel,
+  randomDigits,
+  randomScreenResolution,
+} from '../../core/disguise/fingerprint-store.js';
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== 'string' || !raw.trim()) return fallback;
@@ -79,7 +85,7 @@ export class AccountRepo {
         (typeof input.fingerprint?.deviceId === 'string' && input.fingerprint.deviceId.trim()) ||
         (typeof creds.deviceId === 'string' && creds.deviceId.trim()) ||
         (typeof creds.device_id === 'string' && creds.device_id.trim()) ||
-        crypto.randomUUID(),
+        (channelId === 'trae' ? randomDigits(16) : crypto.randomUUID()),
       machineId:
         (typeof input.fingerprint?.machineId === 'string' && input.fingerprint.machineId.trim()) ||
         (typeof creds.machineId === 'string' && creds.machineId.trim()) ||
@@ -92,6 +98,15 @@ export class AccountRepo {
       installationId:
         (typeof input.fingerprint?.installationId === 'string' && input.fingerprint.installationId.trim()) ||
         crypto.randomUUID(),
+      deviceName:
+        (typeof input.fingerprint?.deviceName === 'string' && input.fingerprint.deviceName.trim()) ||
+        randomDesktopDeviceName(),
+      deviceModel:
+        (typeof input.fingerprint?.deviceModel === 'string' && input.fingerprint.deviceModel.trim()) ||
+        randomDesktopModel(),
+      screenResolution:
+        (typeof input.fingerprint?.screenResolution === 'string' && input.fingerprint.screenResolution.trim()) ||
+        randomScreenResolution(),
     };
 
     this.db
@@ -214,6 +229,58 @@ export class AccountRepo {
     return Number(res.changes) > 0;
   }
 
+  /** Startup one-time backfill so existing accounts never rotate random device IDs per request */
+  backfillMissingFingerprints(): number {
+    const rows = this.db.prepare('SELECT * FROM channel_accounts').all();
+    let updated = 0;
+    for (const row of rows) {
+      const acc = mapRow(row);
+      const fp: AccountFingerprint = { ...(acc.fingerprint ?? {}) };
+      let changed = false;
+      if (!fp.deviceId) {
+        fp.deviceId =
+          (typeof acc.credentials?.deviceId === 'string' && acc.credentials.deviceId.trim()) ||
+          (acc.channelId === 'trae' ? randomDigits(16) : crypto.randomUUID());
+        changed = true;
+      }
+      if (!fp.machineId) {
+        fp.machineId =
+          (typeof acc.credentials?.machineId === 'string' && acc.credentials.machineId.trim()) ||
+          crypto.randomUUID();
+        changed = true;
+      }
+      if (!fp.deviceMid) {
+        fp.deviceMid =
+          (typeof acc.credentials?.deviceMid === 'string' && acc.credentials.deviceMid.trim()) ||
+          crypto.randomUUID();
+        changed = true;
+      }
+      if (!fp.installationId) {
+        fp.installationId = crypto.randomUUID();
+        changed = true;
+      }
+      if (!fp.deviceName) {
+        fp.deviceName = randomDesktopDeviceName();
+        changed = true;
+      }
+      if (!fp.deviceModel) {
+        fp.deviceModel = randomDesktopModel();
+        changed = true;
+      }
+      if (!fp.screenResolution) {
+        fp.screenResolution = randomScreenResolution();
+        changed = true;
+      }
+      if (changed) {
+        this.db
+          .prepare('UPDATE channel_accounts SET fingerprint_json = ? WHERE channel_id = ? AND id = ?')
+          .run(JSON.stringify(fp), acc.channelId, acc.id);
+        updated++;
+      }
+    }
+    return updated;
+  }
+
   toPublicAccount(acc: AccountRecord): Omit<AccountRecord, 'credentials'> & {
     credentialsSummary: Record<string, string>;
   } {
@@ -222,13 +289,24 @@ export class AccountRepo {
       if (v == null || v === '') continue;
       const lower = k.toLowerCase();
       const str = String(v);
-      if (lower.includes('token') || lower.includes('key') || lower.includes('jwt') || lower.includes('secret') || lower.includes('password')) {
+      if (
+        lower.includes('token') ||
+        lower.includes('key') ||
+        lower.includes('jwt') ||
+        lower.includes('secret') ||
+        lower.includes('password') ||
+        lower.includes('cookie') ||
+        lower.includes('session')
+      ) {
         summary[k] = str.length <= 8 ? '****' : `${str.slice(0, 4)}****${str.slice(-4)}`;
+      } else if (lower.includes('phone') && str.length >= 7) {
+        summary[k] = `${str.slice(0, 3)}****${str.slice(-4)}`;
       } else {
         summary[k] = str;
       }
     }
-    const { credentials: _ignored, ...rest } = acc;
-    return { ...rest, credentialsSummary: summary };
+    const { credentials: _ignored, fingerprint, ...rest } = acc;
+    const { devicePrivateKey: _privKey, ...safeFingerprint } = fingerprint || {};
+    return { ...rest, fingerprint: safeFingerprint, credentialsSummary: summary };
   }
 }

@@ -108,6 +108,10 @@ function sendRawHttp(
     });
 
     req.on('error', (err) => {
+      if (err.name === 'AbortError' || options.signal?.aborted) {
+        reject(err);
+        return;
+      }
       if (isBoundProxy) {
         reject(
           new EgressProxyUnreachableError(

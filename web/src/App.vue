@@ -261,7 +261,7 @@ onUnmounted(() => {
             </div>
             <div class="nav-meta">
               <div class="nav-name">反代专区</div>
-              <span class="nav-sub">8 大独立客户端分舱</span>
+              <span class="nav-sub">{{ channels.length }} 大独立客户端分舱</span>
             </div>
           </div>
           <span class="nav-count">{{ channels.length }}</span>

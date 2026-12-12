@@ -17,9 +17,24 @@ export interface PromptSanitizerRule {
 }
 
 const META_KEY = 'prompt_sanitizer_rules';
+const MAX_PATTERN_LEN = 512;
+
+interface CompiledRule extends PromptSanitizerRule {
+  compiledRegex?: RegExp;
+}
+
+function compileRule(rule: PromptSanitizerRule): CompiledRule {
+  if (!rule.isRegex || !rule.pattern) return { ...rule };
+  try {
+    const flags = rule.flags?.includes('g') ? rule.flags : `${rule.flags || ''}g`;
+    return { ...rule, compiledRegex: new RegExp(rule.pattern, flags) };
+  } catch {
+    return { ...rule };
+  }
+}
 
 export class PromptSanitizer {
-  private rules: PromptSanitizerRule[] = [];
+  private rules: CompiledRule[] = [];
 
   constructor(private readonly db: SqliteDatabase) {
     this.reload();
@@ -31,19 +46,23 @@ export class PromptSanitizer {
       .get<{ value: string }>(META_KEY);
     if (!row?.value) {
       this.rules = [];
-      return this.rules;
+      return [];
     }
     try {
       const parsed = JSON.parse(row.value);
-      this.rules = Array.isArray(parsed) ? parsed : [];
+      this.rules = Array.isArray(parsed) ? parsed.map(compileRule) : [];
     } catch {
       this.rules = [];
     }
-    return this.rules;
+    return this.listRules();
   }
 
   listRules(): PromptSanitizerRule[] {
-    return this.rules.map((r) => ({ ...r, roles: [...r.roles], channels: [...r.channels] }));
+    return this.rules.map(({ compiledRegex: _re, ...r }) => ({
+      ...r,
+      roles: [...r.roles],
+      channels: [...r.channels],
+    }));
   }
 
   saveRules(input: Array<Partial<PromptSanitizerRule>>): PromptSanitizerRule[] {
@@ -51,6 +70,9 @@ export class PromptSanitizer {
     for (const r of input) {
       const pattern = String(r.pattern ?? '');
       if (!pattern) continue;
+      if (pattern.length > MAX_PATTERN_LEN) {
+        throw new Error(`脱敏规则模式长度不能超过 ${MAX_PATTERN_LEN} 字符`);
+      }
       const isRegex = Boolean(r.isRegex);
       const flags = typeof r.flags === 'string' ? r.flags.replace(/[^gimsu]/g, '') || 'gi' : 'gi';
       if (isRegex) {
@@ -76,7 +98,7 @@ export class PromptSanitizer {
     this.db
       .prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')
       .run(META_KEY, JSON.stringify(normalized));
-    this.rules = normalized;
+    this.rules = normalized.map(compileRule);
     return this.listRules();
   }
 
@@ -88,16 +110,17 @@ export class PromptSanitizer {
       if (rule.channels.length > 0 && !rule.channels.includes(channelId)) continue;
       if (rule.roles.length > 0 && !rule.roles.includes(role)) continue;
       if (rule.isRegex) {
+        const re = rule.compiledRegex;
+        if (!re) continue;
         try {
-          const flags = rule.flags?.includes('g') ? rule.flags : `${rule.flags || ''}g`;
-          const re = new RegExp(rule.pattern, flags);
+          re.lastIndex = 0;
           const next = out.replace(re, rule.replacement);
           if (next !== out) {
             hits++;
             out = next;
           }
         } catch {
-          // ignore malformed regex at runtime
+          // ignore runtime error
         }
       } else if (out.includes(rule.pattern)) {
         out = out.split(rule.pattern).join(rule.replacement);
@@ -159,6 +182,25 @@ export class PromptSanitizer {
               return { ...(part as Record<string, unknown>), text: r.text };
             }
             return part;
+          });
+        }
+        if (typeof msg.reasoning_content === 'string') {
+          const r = this.applyToText(msg.reasoning_content, role, channelId);
+          msg.reasoning_content = r.text;
+          totalHits += r.hits;
+        }
+        if (role === 'assistant' && Array.isArray(msg.tool_calls)) {
+          msg.tool_calls = (msg.tool_calls as unknown[]).map((tc) => {
+            if (!tc || typeof tc !== 'object') return tc;
+            const copy = { ...(tc as Record<string, unknown>) };
+            if (copy.function && typeof copy.function === 'object' && typeof (copy.function as any).arguments === 'string') {
+              const fn = { ...(copy.function as Record<string, unknown>) };
+              const r = this.applyToText(String(fn.arguments), role, channelId);
+              fn.arguments = r.text;
+              totalHits += r.hits;
+              copy.function = fn;
+            }
+            return copy;
           });
         }
         return msg;

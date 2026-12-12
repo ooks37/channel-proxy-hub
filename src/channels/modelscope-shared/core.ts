@@ -5,6 +5,10 @@ import type {
 } from '../../types/channel.js';
 import type { AccountTransport } from '../../core/egress/account-transport.js';
 
+export const MODELSCOPE_WEB_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+export const MODELSCOPE_SDK_UA = 'OpenAI/JS 4.77.0 ModelScope-SDK/1.23.0';
+
 const MODELSCOPE_IMAGE_GEN_IDS = new Set([
   'qwen/qwen-image',
   'qwen/qwen-image-2512',
@@ -140,9 +144,7 @@ export function createModelScopeChannel(
           'Content-Type': 'application/json',
           Accept: !isImg && req.stream ? 'text/event-stream' : 'application/json',
           Authorization: `Bearer ${token}`,
-          'User-Agent': 'OpenAI/JS 4.77.0 ModelScope-SDK/1.23.0',
-          Origin: site.webOrigin,
-          Referer: `${site.webOrigin}/`,
+          'User-Agent': MODELSCOPE_SDK_UA,
         },
         body,
         disguiseReport: `${site.name} SDK 原生伪装 (${site.badge})`,
@@ -160,9 +162,11 @@ export function createModelScopeChannel(
       const token = String(account.credentials.accessToken || account.credentials.apiKey || '').trim();
       if (!token) return { success: false, message: '账号缺少 ms- 令牌' };
 
-      // Exact 1:1 site auth uses Cookie: m_session_id=<ms-token>
+      // Exact 1:1 site auth uses Cookie: m_session_id=<ms-token> with real browser headers
       const cookieHeaders = {
-        Accept: 'application/json',
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': region === 'intl' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9,en;q=0.8',
+        'User-Agent': MODELSCOPE_WEB_UA,
         Cookie: `m_session_id=${token}`,
         Origin: site.webOrigin,
         Referer: `${site.webOrigin}/`,
@@ -264,6 +268,7 @@ export function createModelScopeChannel(
         url: `${base}/models`,
         headers: {
           Accept: 'application/json',
+          'User-Agent': MODELSCOPE_SDK_UA,
           Authorization: `Bearer ${token}`,
         },
         timeoutMs: 20_000,
@@ -285,6 +290,14 @@ export function createModelScopeChannel(
         const lower = id.toLowerCase();
         const isImgGen = MODELSCOPE_IMAGE_GEN_IDS.has(lower);
         const isImgEdit = MODELSCOPE_IMAGE_EDIT_IDS.has(lower);
+        const maxInputTokens = Number(row?.context_length ?? row?.max_context_length ?? 0) || undefined;
+        const rawCredits = row?.credits ?? row?.multiplier;
+        const credits =
+          typeof rawCredits === 'string' && rawCredits.trim()
+            ? rawCredits.trim()
+            : typeof rawCredits === 'number' && Number.isFinite(rawCredits)
+            ? `x${rawCredits}`
+            : '每日免费额度';
         out.push({
           modelId: id,
           upstreamId: id,
@@ -299,10 +312,15 @@ export function createModelScopeChannel(
                   vision: isImgEdit,
                   tools: false,
                   reasoning: false,
+                  credits,
+                  syncedAt: Date.now(),
                 }
               : {
                   chat: true,
                   tools: true,
+                  ...(maxInputTokens ? { maxInputTokens } : {}),
+                  credits,
+                  syncedAt: Date.now(),
                 },
         });
       }

@@ -55,11 +55,62 @@ export function buildProxyUrlFromParts(parts: {
   username?: string | null;
   password?: string | null;
 }): string {
+  const rawHost = parts.host.trim();
+  const formattedHost =
+    rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
   const auth =
     parts.username && parts.username.trim()
       ? `${encodeURIComponent(parts.username.trim())}${parts.password ? ':' + encodeURIComponent(parts.password) : ''}@`
       : '';
-  return `${parts.protocol}://${auth}${parts.host.trim()}:${parts.port}`;
+  return `${parts.protocol}://${auth}${formattedHost}:${parts.port}`;
+}
+
+/**
+ * Parses flexible shorthand proxy strings:
+ * - proto://[user:pass@]host:port
+ * - user:pass@host:port
+ * - host:port:user:pass
+ * - host:port
+ */
+export function normalizeFlexibleProxyLine(
+  rawInput: string,
+  defaultProtocol: ProxyProtocol = 'socks5h'
+): string {
+  const s = rawInput.trim();
+  if (!s) throw new Error('代理地址不能为空');
+  if (s.includes('://')) return s;
+
+  // user:pass@host:port
+  if (s.includes('@')) {
+    return `${defaultProtocol}://${s}`;
+  }
+
+  // host:port:user:pass (4+ colon-separated parts, where part[1] is a valid port number)
+  const colonParts = s.split(':');
+  if (colonParts.length >= 4 && /^\d{1,5}$/.test(colonParts[1])) {
+    const host = colonParts[0].trim();
+    const port = Number(colonParts[1]);
+    const username = colonParts[2].trim();
+    const password = colonParts.slice(3).join(':');
+    return buildProxyUrlFromParts({
+      protocol: defaultProtocol,
+      host,
+      port,
+      username: username || null,
+      password: password || null,
+    });
+  }
+
+  // host:port
+  if (colonParts.length === 2 && /^\d{1,5}$/.test(colonParts[1])) {
+    return buildProxyUrlFromParts({
+      protocol: defaultProtocol,
+      host: colonParts[0].trim(),
+      port: Number(colonParts[1]),
+    });
+  }
+
+  return `${defaultProtocol}://${s}`;
 }
 
 function mapRow(row: Record<string, unknown>): ProxyRecord {

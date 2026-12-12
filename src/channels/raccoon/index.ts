@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type {
   AccountRecord,
+  ChannelActivityPreview,
   ChannelActivityResult,
   ChannelPod,
   QuotaPackageItem,
@@ -12,10 +13,55 @@ import { ensureAccountFingerprint } from '../../core/disguise/fingerprint-store.
 export const RACCOON_ORIGIN = (process.env.RACCOON_MAIN_SITE_URL || 'https://xiaohuanxiong.com').replace(/\/+$/, '');
 export const RACCOON_AUTH_BASE = (process.env.RACCOON_AUTH_API_BASE || `${RACCOON_ORIGIN}/api/web/auth/v1`).replace(/\/+$/, '');
 export const RACCOON_CHAT_ENDPOINT = (process.env.RACCOON_LLM_BASE_URL || `${RACCOON_ORIGIN}/api/web/llm/v2`).replace(/\/+$/, '');
-export const RACCOON_DESKTOP_UA = '@raccoon/office-desktop/1.1.3';
-export const RACCOON_CLIENT_VERSION = '1.1.3';
+// 官方 1.2.6（Electron 41.0.1 / Chrome 146.0.7680.72）真实 UA：
+// 从本机安装包的启动日志与 exe 内嵌版本串核对，不是臆造格式。
+export const RACCOON_CLIENT_VERSION = '1.2.6';
+export const RACCOON_CLIENT_NAME = 'raccoon-work';
+export const RACCOON_DESKTOP_UA =
+  `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ` +
+  `RaccoonWork/${RACCOON_CLIENT_VERSION} Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36`;
 export const RACCOON_PLATFORM = 'desktop-windows';
 export const RACCOON_PHONE_AES_KEY = 'senseraccoon2023';
+export const RACCOON_CAPTCHA_DEFAULT = {
+  enabled: true,
+  region: 'cn',
+  prefix: 'hk1r5l',
+  sceneId: '1pkmy0x3',
+  supplier: 'aliyun',
+} as const;
+
+export function normalizeRaccoonNationCode(raw?: string): string {
+  const digits = String(raw ?? '86').trim().replace(/^\+/, '').replace(/\D+/g, '');
+  if (!digits) return '86';
+  if (digits.length > 4) {
+    throw new Error(`国际区号格式无效: ${raw}`);
+  }
+  return digits;
+}
+
+export function normalizeRaccoonPhone(raw: string, nationCode = '86'): string {
+  let digits = String(raw || '').trim().replace(/[\s\-()]+/g, '');
+  if (digits.startsWith(`+${nationCode}`)) {
+    digits = digits.slice(nationCode.length + 1);
+  } else if (nationCode === '86' && digits.startsWith('86') && digits.length === 13 && digits[2] === '1') {
+    digits = digits.slice(2);
+  }
+  if (!/^\d{6,15}$/.test(digits)) {
+    throw new Error('请输入有效的手机号（中国大陆为 11 位数字）');
+  }
+  if (nationCode === '86' && !/^1\d{10}$/.test(digits)) {
+    throw new Error('请输入 11 位中国大陆手机号');
+  }
+  return digits;
+}
+
+export function maskRaccoonPhone(phone: string): string {
+  const clean = phone.trim();
+  if (clean.length >= 7) {
+    return `${clean.slice(0, 3)}****${clean.slice(-4)}`;
+  }
+  return clean ? `****${clean.slice(-2)}` : '****';
+}
 
 export function stripBearerPrefix(token: string): string {
   return token.trim().replace(/^bearer\s+/i, '').trim();
@@ -55,7 +101,7 @@ export function encryptRaccoonPhone(phone: string, key = RACCOON_PHONE_AES_KEY):
   const iv = crypto.randomBytes(16);
   const cipher = crypto.createCipheriv('aes-128-cfb', Buffer.from(key, 'utf-8'), iv);
   const encrypted = Buffer.concat([cipher.update(phone.trim(), 'utf-8'), cipher.final()]);
-  return Buffer.concat([iv, encrypted]).toString('hex');
+  return Buffer.concat([iv, encrypted]).toString('base64');
 }
 
 export function buildRaccoonHeaders(
@@ -65,15 +111,18 @@ export function buildRaccoonHeaders(
   const token = stripBearerPrefix(
     String(account.credentials.accessToken || account.credentials.access_token || account.credentials.apiKey || '')
   );
+  // 官方渲染层/主进程请求头：X-Client-* 驼峰 + Electron UA。
+  // 旧版伪造的 x-device-id/x-client-version/x-platform/x-channel 小写头在 1.2.6 里不存在，已删除。
   return {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
     Authorization: `Bearer ${token}`,
     'User-Agent': RACCOON_DESKTOP_UA,
-    'x-device-id': fp.deviceId!,
-    'x-client-version': RACCOON_CLIENT_VERSION,
-    'x-platform': RACCOON_PLATFORM,
-    'x-channel': 'official',
+    'X-Client-Name': RACCOON_CLIENT_NAME,
+    'X-Client-Platform': RACCOON_PLATFORM,
+    'X-Client-Version': RACCOON_CLIENT_VERSION,
+    'X-Client-Page': 'background',
+    'X-Raccoon-Language': 'zh',
   };
 }
 
@@ -94,14 +143,15 @@ export function createRaccoonChannel(transport: AccountTransport): ChannelPod {
       shortName: '小浣熊',
       region: 'cn',
       badge: 'xiaohuanxiong.com',
-      description: '商汤小浣熊桌面端 1.1.3 防封独立专区：独立 UUID 设备指纹、/points/v1/balance 四钱包读数、双端首登 3000+3000 积分礼包、自动续期与 setting_info 隐形日活签到',
+      description: '商汤小浣熊桌面端 1.2.6 防封独立专区：独立 UUID 设备指纹、/points/v1/balance 四钱包读数、双端首登 3000+3000 积分礼包、自动续期与 setting_info 隐形日活签到',
       defaultEndpoint: RACCOON_CHAT_ENDPOINT,
       defaultMaxConcurrency: 2,
       defaultCheckinCron: '15 9 * * *',
       defaultClaimCron: '20 9 * * *',
       loginModes: [
-        { id: 'phone', label: '手机号 + 密码面板直登（推荐）', description: 'Linux 后端使用 AES-128-CFB 官方密钥加密并通过所选代理直登' },
-        { id: 'paste_callback', label: '网页授权链接粘贴换证', description: '本地浏览器登录后将 office-raccoon://auth/callback?... 粘回面板由后端走代理换证' },
+        { id: 'sms', label: '手机号 + 短信验证码直登（推荐，本机原生滑块）', description: '在您本机浏览器完成官方阿里云滑块后，由后端通过所选代理发码并同设备指纹换证入库' },
+        { id: 'phone', label: '手机号 + 密码面板直登', description: 'Linux 后端使用 AES-128-CFB 官方密钥加密手机号与密码并通过所选代理直登' },
+        { id: 'paste_callback', label: '网页授权链接粘贴换证 / 云端浏览器', description: '云端隔离浏览器或本地浏览器登录后将 office-raccoon://auth/callback?... 粘回面板由后端走代理换证' },
         { id: 'token', label: '手动粘贴 Access Token', description: '录入小浣熊 Bearer Token 与 refreshToken' },
       ],
       authFields: [
@@ -159,7 +209,7 @@ export function createRaccoonChannel(transport: AccountTransport): ChannelPod {
         method: 'POST',
         headers,
         body,
-        disguiseReport: `@raccoon/office-desktop/1.1.3 (deviceId=${headers['x-device-id'].slice(0, 8)}...)`,
+        disguiseReport: `RaccoonWork/1.2.6 Electron/41.0.1`,
       };
     },
 
@@ -179,14 +229,17 @@ export function createRaccoonChannel(transport: AccountTransport): ChannelPod {
       const bearerHeaders = {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
+        'User-Agent': RACCOON_DESKTOP_UA,
+        'X-Client-Name': RACCOON_CLIENT_NAME,
+        'X-Client-Platform': RACCOON_PLATFORM,
+        'X-Client-Version': RACCOON_CLIENT_VERSION,
+        'X-Client-Page': 'background',
+        'X-Raccoon-Language': 'zh',
       };
       const officeHeaders = {
         ...bearerHeaders,
-        'User-Agent': RACCOON_DESKTOP_UA,
         'X-Client-Platform': RACCOON_PLATFORM,
         'X-Client-Version': RACCOON_CLIENT_VERSION,
-        'X-Device-Id': fp.deviceId!,
-        'X-Raccoon-Language': 'zh',
       };
 
       const fetchBalance = async () => {
@@ -389,14 +442,88 @@ export function createRaccoonChannel(transport: AccountTransport): ChannelPod {
       return { success: false, message: `小浣熊不支持动作: ${activityId}` };
     },
 
+    async previewActivities(account): Promise<Record<string, ChannelActivityPreview>> {
+      const token = stripBearerPrefix(
+        String(account.credentials.accessToken || account.credentials.apiKey || '')
+      );
+      if (!token) return {};
+      const fp = ensureAccountFingerprint(account);
+      const officeHeaders = {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+        'User-Agent': RACCOON_DESKTOP_UA,
+        'X-Client-Name': RACCOON_CLIENT_NAME,
+        'X-Client-Platform': RACCOON_PLATFORM,
+        'X-Client-Version': RACCOON_CLIENT_VERSION,
+        'X-Client-Page': 'background',
+        'X-Raccoon-Language': 'zh',
+      };
+      try {
+        const res = await transport.requestJson<Record<string, any>>(account, {
+          method: 'GET',
+          url: `${RACCOON_ORIGIN}/api/web/points/v1/bills?paging.limit=20&paging.offset=0`,
+          headers: officeHeaders,
+          timeoutMs: 15_000,
+        });
+        const items: Record<string, any>[] =
+          res.data?.data?.items ?? res.data?.data?.list ?? (Array.isArray(res.data?.data) ? res.data.data : []);
+        const today = beijingTodayStr();
+        let grantedToday = 0;
+        for (const it of items) {
+          const pts = Number(it.points ?? 0);
+          if (pts > 0 && String(it.created_at ?? '').startsWith(today)) {
+            grantedToday += pts;
+          }
+        }
+        return {
+          checkin:
+            grantedToday > 0
+              ? {
+                  activityId: 'checkin',
+                  status: 'completed',
+                  label: `今日已到账 +${grantedToday}`,
+                  detail: `账单中已查到今日入账 +${grantedToday} 积分`,
+                  checkedAt: Date.now(),
+                }
+              : {
+                  activityId: 'checkin',
+                  status: 'claimable',
+                  label: '今日未到账 · 可签到',
+                  detail: '账单中暂未见今日日活入账，可点击执行隐形日活签到',
+                  checkedAt: Date.now(),
+                },
+        };
+      } catch (err: any) {
+        return {
+          checkin: {
+            activityId: 'checkin',
+            status: 'error',
+            label: '探测异常',
+            detail: err?.message || String(err),
+            checkedAt: Date.now(),
+          },
+        };
+      }
+    },
+
     /** Exact 1:1 POST https://xiaohuanxiong.com/api/web/auth/v1/refresh */
     async refreshCredentials(account) {
       const refreshToken = stripBearerPrefix(String(account.credentials.refreshToken || ''));
       if (!refreshToken) return null;
+      const fp = ensureAccountFingerprint(account);
       const res = await transport.requestJson<Record<string, any>>(account, {
         method: 'POST',
         url: `${RACCOON_AUTH_BASE}/refresh`,
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': RACCOON_DESKTOP_UA,
+          'X-Client-Name': RACCOON_CLIENT_NAME,
+          'X-Client-Platform': RACCOON_PLATFORM,
+          'X-Client-Version': RACCOON_CLIENT_VERSION,
+          'X-Client-Page': 'background',
+          'X-Raccoon-Language': 'zh',
+        },
         body: { refresh_token: refreshToken },
         timeoutMs: 30_000,
       });
@@ -423,7 +550,16 @@ export function createRaccoonChannel(transport: AccountTransport): ChannelPod {
     /** Exact 1:1 GET https://xiaohuanxiong.com/api/web/llm/v2/model_catalog */
     async syncModels(account): Promise<RemoteModelCatalogItem[]> {
       const token = stripBearerPrefix(String(account.credentials.accessToken || account.credentials.apiKey || ''));
-      const headers: Record<string, string> = { Accept: 'application/json' };
+      const fp = ensureAccountFingerprint(account);
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        'User-Agent': RACCOON_DESKTOP_UA,
+        'X-Client-Name': RACCOON_CLIENT_NAME,
+        'X-Client-Platform': RACCOON_PLATFORM,
+        'X-Client-Version': RACCOON_CLIENT_VERSION,
+        'X-Client-Page': 'background',
+        'X-Raccoon-Language': 'zh',
+      };
       if (token) headers.Authorization = `Bearer ${token}`;
       const res = await transport.requestJson<Record<string, any>>(account, {
         method: 'GET',
@@ -461,6 +597,18 @@ export function createRaccoonChannel(transport: AccountTransport): ChannelPod {
           const maxOutput = Number(
             entry.max_tokens ?? entry.params?.max_tokens ?? entry.maxTokens ?? entry.params?.maxTokens ?? 0
           );
+          const rawCredits =
+            entry.credits ??
+            entry.credit_cost ??
+            entry.points_per_call ??
+            entry.multiplier ??
+            entry.cost_ratio;
+          const credits =
+            typeof rawCredits === 'string' && rawCredits.trim()
+              ? rawCredits.trim()
+              : typeof rawCredits === 'number' && Number.isFinite(rawCredits)
+              ? `${rawCredits} 积分`
+              : undefined;
           out.push({
             modelId: id,
             upstreamId: id,
@@ -472,6 +620,10 @@ export function createRaccoonChannel(transport: AccountTransport): ChannelPod {
               reasoning: true,
               maxInputTokens: Number.isFinite(maxInput) && maxInput > 0 ? Math.floor(maxInput) : undefined,
               maxOutputTokens: Number.isFinite(maxOutput) && maxOutput > 0 ? Math.floor(maxOutput) : undefined,
+              ...(credits ? { credits } : {}),
+              ...(descCandidate ? { description: descCandidate } : {}),
+              ...(tags.length ? { tags } : {}),
+              syncedAt: Date.now(),
             },
           });
         }

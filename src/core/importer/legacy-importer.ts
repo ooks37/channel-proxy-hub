@@ -24,6 +24,24 @@ export function classifyLegacyAccountChannel(raw: Record<string, any>): ChannelI
     return 'zcode-intl';
   }
 
+  if (
+    provider === 'autoclaw-intl' ||
+    provider === 'autoclaw_intl' ||
+    provider === 'openclaw-intl' ||
+    endpoint.includes('autoglm-api.autoglm.ai')
+  ) {
+    return 'autoclaw-intl';
+  }
+  if (
+    provider === 'autoclaw' ||
+    provider === 'autoclaw-cn' ||
+    provider === 'openclaw' ||
+    endpoint.includes('autoglm-acceleration-api.zhipuai.cn')
+  ) {
+    if (region === 'intl' || region === 'global') return 'autoclaw-intl';
+    return 'autoclaw-cn';
+  }
+
   if (provider === 'raccoon' || provider === 'sensetime' || provider === 'xiaohuanxiong' || endpoint.includes('xiaohuanxiong.com')) {
     return 'raccoon';
   }
@@ -69,12 +87,14 @@ function importSingleRecord(
   for (const k of [
     'accessToken',
     'access_token',
+    'token',
     'refreshToken',
     'refresh_token',
     'apiKey',
     'jwt',
     'uid',
     'userId',
+    'email',
     'domain',
     'enterpriseId',
     'endpoint',
@@ -90,6 +110,9 @@ function importSingleRecord(
   }
   if (credentials.access_token && !credentials.accessToken) {
     credentials.accessToken = credentials.access_token;
+  }
+  if (credentials.token && !credentials.accessToken) {
+    credentials.accessToken = credentials.token;
   }
   if (credentials.refresh_token && !credentials.refreshToken) {
     credentials.refreshToken = credentials.refresh_token;

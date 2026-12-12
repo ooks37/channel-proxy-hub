@@ -84,8 +84,9 @@ describe('Task 2: AccountTransport & ProxyAgentFactory (socks5h + Fail-Closed + 
       protocol: 'socks5',
       url: 'socks5://127.0.0.1:10808',
     };
+    // Plain socks5:// is automatically upgraded to socks5h:// (remote DNS) to eliminate local DNS leaks
     const agentLocal = factory.getAgentForAccount({ id: 'acc-3', proxyMode: 'bound', proxyId: 'p2' }, socks5LocalProxy);
-    expect((agentLocal as any).shouldLookup).toBe(true);
+    expect((agentLocal as any).shouldLookup).toBe(false);
 
     // Eviction on proxy rebind creates a fresh Agent
     factory.evictAccount('acc-1');

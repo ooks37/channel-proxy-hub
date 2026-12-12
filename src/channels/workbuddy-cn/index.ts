@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
-import type { AccountRecord, ChannelActivityResult, ChannelPod } from '../../types/channel.js';
+import type {
+  AccountRecord,
+  ChannelActivityPreview,
+  ChannelActivityResult,
+  ChannelPod,
+} from '../../types/channel.js';
 import type { AccountTransport } from '../../core/egress/account-transport.js';
 import {
   buildWorkBuddyBillingHeaders,
@@ -28,6 +33,11 @@ export const GROWTH_WRITE_GAP_MS = 1200;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function growthGapMs(): number {
+  if (process.env.VITEST || process.env.NODE_ENV === 'test') return 0;
+  return GROWTH_WRITE_GAP_MS + crypto.randomInt(250, 1400);
 }
 
 function beijingYesterdayStr(): string {
@@ -97,11 +107,12 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
       defaultModels: [
         { modelId: 'deepseek-v4.1-flash', upstreamId: 'deepseek-v4.1-flash', displayName: 'DeepSeek V4.1 Flash', aliases: ['deepseek-v4.1-flash-1m', 'deepseek-v4-flash', 'deepseek-flash'] },
         { modelId: 'deepseek-v4-pro', upstreamId: 'deepseek-v4-pro', displayName: 'DeepSeek V4 Pro', aliases: ['deepseek-v4'] },
+        { modelId: 'glm-5.3', upstreamId: 'glm-5.3', displayName: 'GLM-5.3', aliases: [] },
+        { modelId: 'glm-5.3-flash', upstreamId: 'glm-5.3-flash', displayName: 'GLM-5.3 Flash', aliases: [] },
         { modelId: 'glm-5.2', upstreamId: 'glm-5.2', displayName: 'GLM-5.2', aliases: ['glm5.2'] },
-        { modelId: 'glm-5.1', upstreamId: 'glm-5.1', displayName: 'GLM-5.1', aliases: [] },
-        { modelId: 'kimi-k2.6', upstreamId: 'kimi-k2.6', displayName: 'Kimi K2.6', aliases: ['kimi'] },
-        { modelId: 'minimax-m3.1-flash', upstreamId: 'minimax-m3.1-flash', displayName: 'MiniMax M3.1 Flash', aliases: ['minimax-3.1-flash', 'minimax-m2.7'] },
-        { modelId: 'hy3', upstreamId: 'hy3', displayName: 'HY3 (混元 3.0)', aliases: ['hunyuan-3'] },
+        { modelId: 'minimax-m3.1-flash', upstreamId: 'minimax-m3.1-flash', displayName: 'MiniMax M3.1 Flash', aliases: ['minimax-3.1-flash'] },
+        { modelId: 'kimi-k3.1-pro', upstreamId: 'kimi-k3.1-pro', displayName: 'Kimi K3.1 Pro', aliases: [] },
+        { modelId: 'hy4flash-free', upstreamId: 'hy4flash-free', displayName: 'Hy4 Flash (Free)', aliases: [] },
       ],
     },
 
@@ -118,7 +129,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
         method: 'POST',
         headers,
         body,
-        disguiseReport: report || 'WorkBuddy/5.5.4 CN 原生伪装',
+        disguiseReport: report || 'WorkBuddy/5.9.4 CN 原生伪装',
         upstreamProtocol: 'openai-chat',
         forceUpstreamStream: true,
       };
@@ -184,6 +195,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
           return { success: true, alreadyCompleted: true, message: '企业账号跳过个人新手礼包与补偿领取' };
         }
         const results: Record<string, any> = {};
+        const items: Array<{ name: string; passed: boolean; status: string; detail: string }> = [];
         let totalCredit = 0;
         let claimedAny = false;
         let alreadyAll = true;
@@ -209,11 +221,14 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
             const c = Number(res.data?.data?.credit ?? 0);
             if (c > 0) totalCredit += c;
             notes.push(`${label}成功${c > 0 ? `(+${c})` : ''}`);
+            items.push({ name: label, passed: true, status: '已领取', detail: c > 0 ? `+${c} 积分` : '领取成功' });
           } else if (res.status === 409 || res.status === 400 || msg.includes('已领取') || msg.includes('不可领取')) {
             notes.push(`${label}: ${msg || '已领取/暂不可领'}`);
+            items.push({ name: label, passed: true, status: '已领/无待领', detail: msg || '已领取或暂不可领' });
           } else {
             alreadyAll = false;
             notes.push(`${label}异常(HTTP ${res.status})`);
+            items.push({ name: label, passed: false, status: `HTTP ${res.status}`, detail: msg || '接口返回异常' });
           }
         }
 
@@ -222,7 +237,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
           alreadyCompleted: !claimedAny && alreadyAll,
           message: notes.join('；'),
           rewardSummary: totalCredit > 0 ? `+${totalCredit} 积分` : claimedAny ? '礼包已入账' : undefined,
-          data: results,
+          data: { ...results, items },
         };
       }
 
@@ -291,15 +306,30 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
         let claimed = 0;
         let totalCredit = 0;
         let totalEnergy = 0;
+        const items: Array<{ name: string; code: string; passed: boolean; status: string; detail: string }> = [];
 
         for (const t of rawMain) {
           const code = String(t.task_code || t.code || '').trim();
-          if (!code || code === 'Expert_Philanthropy' || t.locked) continue;
+          const title = String(t.title || t.task_name || t.name || code || '未知任务').trim();
+          if (!code) continue;
+          if (code === 'Expert_Philanthropy' || t.locked) {
+            items.push({
+              name: title,
+              code,
+              passed: false,
+              status: t.locked ? '未解锁' : '已跳过',
+              detail: t.locked ? '前置条件未解锁' : '策略跳过',
+            });
+            continue;
+          }
           const reqHeaders = t._mp ? mpHeaders : cliHeaders;
           let status = String(t.accept_status || t.status || '');
+          let claimedNow = false;
+          let claimErr = '';
+          let itemCredit = 0;
 
           if (status === 'not_accepted') {
-            await sleep(GROWTH_WRITE_GAP_MS);
+            await sleep(growthGapMs());
             const accRes = await transport.requestJson<Record<string, any>>(account, {
               method: 'POST',
               url: `${WB_CN_CHAT_ORIGIN}/v2/activity/growth/tasks/accept`,
@@ -314,7 +344,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
           }
 
           if (status === 'accepted' && uid) {
-            await sleep(GROWTH_WRITE_GAP_MS);
+            await sleep(growthGapMs());
             if (code === 'Library_read') {
               await transport.requestJson(account, {
                 method: 'POST',
@@ -387,7 +417,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
               reported++;
             } else if (code === 'create_canvas') {
               const now = Date.now();
-              const convId = `cph-${crypto.randomUUID()}`;
+              const convId = crypto.randomUUID();
               await transport.requestJson(account, {
                 method: 'POST',
                 url: `${WB_CN_BILLING_ORIGIN}/v2/report`,
@@ -433,7 +463,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
           }
 
           if (status === 'completed' || status === 'claimable' || t.claimable === true) {
-            await sleep(GROWTH_WRITE_GAP_MS);
+            await sleep(growthGapMs());
             let claimRes = await transport.requestJson<Record<string, any>>(account, {
               method: 'POST',
               url: `${WB_CN_CHAT_ORIGIN}/activity/growth/tasks/${encodeURIComponent(code)}/claim`,
@@ -450,17 +480,38 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
             }
             if (claimRes.status >= 200 && claimRes.status < 300 && (claimRes.data?.code === 0 || claimRes.data?.code === undefined)) {
               claimed++;
-              totalCredit += Number(claimRes.data?.data?.credit ?? 0);
+              claimedNow = true;
+              itemCredit = Number(claimRes.data?.data?.credit ?? 0);
+              totalCredit += itemCredit;
               totalEnergy += Number(claimRes.data?.data?.energy ?? 0);
+            } else {
+              claimErr = `HTTP ${claimRes.status}`;
             }
           }
+
+          const alreadyClaimed = status === 'claimed' || status === 'rewarded' || status === 'finished';
+          const passed = claimedNow || alreadyClaimed;
+          items.push({
+            name: title,
+            code,
+            passed,
+            status: claimedNow ? '本次领奖' : alreadyClaimed ? '已过/已领' : claimErr ? '领奖失败' : status || '进行中',
+            detail: claimedNow
+              ? itemCredit > 0
+                ? `+${itemCredit} 积分`
+                : '领奖成功'
+              : alreadyClaimed
+              ? '已完成'
+              : claimErr || (t._mp ? '小程序任务进行中' : '尚未达标/待二次巡检'),
+          });
         }
 
+        const passedTasks = items.filter((i) => i.passed).length;
         return {
           success: mainList.status >= 200 && mainList.status < 300,
-          message: `成长任务巡检完成：共 ${rawMain.length} 项，接单 ${accepted}、上报 ${reported}、领奖 ${claimed}${totalCredit > 0 ? ` (+${totalCredit} 积分)` : ''}`,
+          message: `成长任务巡检完成：共 ${rawMain.length} 项（已过 ${passedTasks} / 未过 ${items.length - passedTasks}），接单 ${accepted}、上报 ${reported}、领奖 ${claimed}${totalCredit > 0 ? ` (+${totalCredit} 积分)` : ''}`,
           rewardSummary: totalCredit > 0 ? `+${totalCredit} 积分${totalEnergy > 0 ? ` / +${totalEnergy} 能量` : ''}` : claimed > 0 ? `领奖 ${claimed} 项` : undefined,
-          data: { taskCount: rawMain.length, accepted, reported, claimed, totalCredit, totalEnergy },
+          data: { taskCount: rawMain.length, accepted, reported, claimed, totalCredit, totalEnergy, items },
         };
       }
 
@@ -476,7 +527,8 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
           timeoutMs: 20_000,
         });
         const buddy = infoRes.data?.data?.buddy;
-        if (infoRes.status >= 200 && infoRes.status < 300 && (!buddy || !buddy.id)) {
+        const buddyId = buddy?.id ?? buddy?.instance_id;
+        if (infoRes.status >= 200 && infoRes.status < 300 && !buddyId) {
           if (uid) {
             await transport.requestJson(account, {
               method: 'POST',
@@ -485,7 +537,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
               body: [buildWorkBuddyChatReportEvent(uid, 'deepseek-v4-flash', 'DeepSeek V4 Flash', 'craft')],
               timeoutMs: 20_000,
             });
-            await sleep(GROWTH_WRITE_GAP_MS);
+            await sleep(growthGapMs());
           }
           await transport.requestJson(account, {
             method: 'POST',
@@ -553,6 +605,33 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
           }
         }
 
+        const travelItems = [
+          {
+            name: '猫猫领养',
+            passed: Boolean(buddyId) || actions.some((a) => a.includes('已领养')),
+            status: buddyId ? '已领养' : actions.some((a) => a.includes('已领养')) ? '本次领养' : '未领养',
+            detail: buddyId ? `${buddy?.name || 'Buddy'} #${buddyId}` : '首次领养检测',
+          },
+          {
+            name: '旅行领奖',
+            passed: rewardCredit > 0 || !(st.state === 'arrived' || st.status === 'arrived' || st.canClaim),
+            status: rewardCredit > 0 ? `+${rewardCredit} 积分` : st.canClaim ? '领奖失败' : '无待领',
+            detail: String(st.state || st.status || '正常'),
+          },
+          {
+            name: '派遣出发',
+            passed: actions.some((a) => a.includes('已派往')) || Boolean(st.daily_limit_reached) || st.state === 'traveling' || st.status === 'traveling',
+            status: actions.some((a) => a.includes('已派往'))
+              ? '已出发'
+              : st.daily_limit_reached
+              ? '今日上限'
+              : st.state === 'traveling' || st.status === 'traveling'
+              ? '旅行中'
+              : '未触发',
+            detail: '目标：古镇客栈',
+          },
+        ];
+
         return {
           success: ok,
           message:
@@ -564,7 +643,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
                 : '猫猫正在旅行途中'
               : `猫猫旅行查询失败 (HTTP ${statusRes.status})`,
           rewardSummary: rewardCredit > 0 ? `+${rewardCredit} 积分` : undefined,
-          data: { buddy, travel: st, actions },
+          data: { buddy, travel: st, actions, items: travelItems },
         };
       }
 
@@ -581,16 +660,27 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
         }
         const d = tasksRes.data?.data ?? {};
         if (d.in_period === false) {
-          return { success: true, alreadyCompleted: true, message: '开学季活动当前未在开放期内', data: d };
+          return { success: true, alreadyCompleted: true, message: '开学季活动当前未在开放期内', data: { ...d, items: [] } };
         }
         const tasks: Record<string, any>[] = Array.isArray(d.tasks) ? d.tasks : [];
         let tasksClaimed = 0;
+        const schoolItems: Array<{ name: string; passed: boolean; status: string; detail: string }> = [];
 
         for (const t of tasks) {
           const code = String(t.task_code || '').trim();
-          if (!code || code === 'task_student_verify' || t.status === 'claimed') continue;
+          const label = String(t.title || t.name || code || '开学季任务');
+          if (!code) continue;
+          if (code === 'task_student_verify') {
+            schoolItems.push({ name: label, passed: false, status: '跳过认证', detail: '需学生认证，策略跳过' });
+            continue;
+          }
+          if (t.status === 'claimed') {
+            schoolItems.push({ name: label, passed: true, status: '已领取', detail: '此前已完成' });
+            continue;
+          }
+          let claimedThis = false;
           if (t.status === 'pending') {
-            await sleep(GROWTH_WRITE_GAP_MS);
+            await sleep(growthGapMs());
             await transport.requestJson(account, {
               method: 'POST',
               url: `${WB_CN_BILLING_ORIGIN}/portal/activity/school/tasks/${encodeURIComponent(code)}/viewed`,
@@ -599,7 +689,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
             });
           }
           if (code === 'share_invite' && t.status !== 'completed') {
-            await sleep(GROWTH_WRITE_GAP_MS);
+            await sleep(growthGapMs());
             await transport.requestJson(account, {
               method: 'POST',
               url: `${WB_CN_BILLING_ORIGIN}/portal/activity/school/tasks/share-complete`,
@@ -608,7 +698,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
               timeoutMs: 20_000,
             });
           } else if (code === 'chat_3_times' && uid && t.status !== 'completed') {
-            await sleep(GROWTH_WRITE_GAP_MS);
+            await sleep(growthGapMs());
             await transport.requestJson(account, {
               method: 'POST',
               url: `${WB_CN_BILLING_ORIGIN}/v2/report`,
@@ -627,7 +717,7 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
             });
           }
           if (t.status === 'completed' || code === 'share_invite') {
-            await sleep(GROWTH_WRITE_GAP_MS);
+            await sleep(growthGapMs());
             const cRes = await transport.requestJson<Record<string, any>>(account, {
               method: 'POST',
               url: `${WB_CN_BILLING_ORIGIN}/portal/activity/school/tasks/${encodeURIComponent(code)}/claim`,
@@ -636,8 +726,15 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
             });
             if (cRes.status >= 200 && cRes.status < 300 && (cRes.data?.code === 0 || cRes.data?.code === undefined)) {
               tasksClaimed++;
+              claimedThis = true;
             }
           }
+          schoolItems.push({
+            name: label,
+            passed: claimedThis,
+            status: claimedThis ? '本次领奖' : String(t.status || '待完成'),
+            detail: claimedThis ? '领奖成功' : '已触发上报/尚未达标',
+          });
         }
 
         // Check wheel chances & draw
@@ -664,18 +761,25 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
           wheelCredit += Number(drawRes.data?.data?.credit_amount ?? 0);
           chances = Number(drawRes.data?.data?.chance_balance ?? chances - 1);
         }
+        schoolItems.push({
+          name: '幸运转盘',
+          passed: draws > 0 || Number(cfgRes.data?.data?.chance?.balance ?? 0) === 0,
+          status: draws > 0 ? `抽 ${draws} 次` : '无剩余次数',
+          detail: wheelCredit > 0 ? `+${wheelCredit} 积分` : '已检测',
+        });
 
         return {
           success: true,
           message: `开学季巡检完成：共 ${tasks.length} 项任务，领奖 ${tasksClaimed} 项，转盘抽奖 ${draws} 次${wheelCredit > 0 ? ` (+${wheelCredit} 积分)` : ''}`,
           rewardSummary: wheelCredit > 0 ? `+${wheelCredit} 积分` : draws > 0 ? `转盘 ${draws} 次` : undefined,
-          data: { tasksCount: tasks.length, tasksClaimed, draws, wheelCredit },
+          data: { tasksCount: tasks.length, tasksClaimed, draws, wheelCredit, items: schoolItems },
         };
       }
 
       if (activityId === 'streak_manager') {
         const cliHeaders = buildGrowthHeaders(account);
         const notes: string[] = [];
+        const streakItems: Array<{ name: string; passed: boolean; status: string; detail: string }> = [];
         let totalCredit = 0;
 
         // 1. Check heatmap & streak status
@@ -702,8 +806,10 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
         const yesterday = beijingYesterdayStr();
         const cells: Record<string, any>[] = Array.isArray(hmRes.data?.data?.cells) ? hmRes.data.data.cells : [];
         const yCell = cells.find((c) => String(c.date || '').startsWith(yesterday));
+        const yesterdayMissed = Boolean(yCell && Number(yCell.score ?? 0) === 0);
+        let usedMakeup = false;
 
-        if (makeupBalance > 0 && yCell && Number(yCell.score ?? 0) === 0) {
+        if (makeupBalance > 0 && yesterdayMissed) {
           await sleep(GROWTH_WRITE_GAP_MS);
           const muRes = await transport.requestJson<Record<string, any>>(account, {
             method: 'POST',
@@ -713,9 +819,16 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
             timeoutMs: 20_000,
           });
           if (muRes.status >= 200 && muRes.status < 300 && (muRes.data?.code === 0 || muRes.data?.code === undefined)) {
+            usedMakeup = true;
             notes.push(`已使用补签卡补签 ${yesterday}`);
           }
         }
+        streakItems.push({
+          name: `连登 ${streakDays} 天`,
+          passed: !yesterdayMissed || usedMakeup,
+          status: usedMakeup ? '已补签' : yesterdayMissed ? '昨日漏签' : '正常',
+          detail: `剩余补签卡 ${makeupBalance} 张`,
+        });
 
         // 2. Redeem unlocked tiers (7d, 14d, 28d)
         const rs = st.redemption_status ?? {};
@@ -724,9 +837,10 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
           : [{ tier: '7d' }, { tier: '14d' }, { tier: '28d' }];
         let redeemed = 0;
         for (const t of tiers) {
-          const tierStatus = rs[`tier_${t.tier}_status`];
+          const tierStatus = String(rs[`tier_${t.tier}_status`] || 'locked');
+          let tierRedeemedNow = false;
           if (tierStatus === 'unlocked') {
-            await sleep(GROWTH_WRITE_GAP_MS);
+            await sleep(growthGapMs());
             const rRes = await transport.requestJson<Record<string, any>>(account, {
               method: 'POST',
               url: `${WB_CN_CHAT_ORIGIN}/activity/growth/redeem`,
@@ -736,10 +850,17 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
             });
             if (rRes.status >= 200 && rRes.status < 300 && (rRes.data?.code === 0 || rRes.data?.code === undefined)) {
               redeemed++;
+              tierRedeemedNow = true;
               totalCredit += Number(t.credit ?? rRes.data?.data?.credit ?? 0);
               notes.push(`已兑换 ${t.tier} 档位`);
             }
           }
+          streakItems.push({
+            name: `${t.tier} 连登档位`,
+            passed: tierRedeemedNow || tierStatus === 'redeemed' || tierStatus === 'claimed',
+            status: tierRedeemedNow ? '本次兑换' : tierStatus === 'redeemed' || tierStatus === 'claimed' ? '已兑换' : tierStatus === 'unlocked' ? '兑换失败' : '未达标',
+            detail: `状态: ${tierStatus}`,
+          });
         }
 
         // 3. Exhaust lottery draws (cap 20)
@@ -767,12 +888,18 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
           totalCredit += Number(dRes.data?.data?.credit ?? 0);
         }
         if (drawn > 0) notes.push(`完成抽奖 ${drawn} 次`);
+        streakItems.push({
+          name: '连登抽奖',
+          passed: drawn > 0 || chances === 0,
+          status: drawn > 0 ? `已抽 ${drawn} 次` : '无次数',
+          detail: `可用次数 ${chances}`,
+        });
 
         return {
           success: true,
           message: `连登 ${streakDays} 天（补签卡 ${makeupBalance}）${notes.length ? `：${notes.join('，')}` : '，当前无待领奖励'}`,
           rewardSummary: totalCredit > 0 ? `+${totalCredit} 积分` : redeemed + drawn > 0 ? `领奖 ${redeemed + drawn} 次` : undefined,
-          data: { streakDays, makeupBalance, redeemed, drawn, totalCredit },
+          data: { streakDays, makeupBalance, redeemed, drawn, totalCredit, items: streakItems },
         };
       }
 
@@ -781,6 +908,474 @@ export function createWorkBuddyCnChannel(transport: AccountTransport): ChannelPo
       }
 
       return { success: false, message: `WorkBuddy 国内版不支持动作: ${activityId}` };
+    },
+
+    async previewActivities(account): Promise<Record<string, ChannelActivityPreview>> {
+      const now = Date.now();
+      const out: Record<string, ChannelActivityPreview> = {};
+      const token = getWorkBuddyToken(account);
+      if (!token) {
+        return out;
+      }
+      const endpoint = getWorkBuddyEndpoint(account, 'cn');
+      const billingHeaders = buildWorkBuddyBillingHeaders(account, 'cn');
+      const cliHeaders = buildGrowthHeaders(account);
+      const mpHeaders = buildGrowthHeaders(account, { 'X-Client-Platform': 'miniprogram' });
+      const schoolMpHeaders = buildGrowthHeaders(account, { 'User-Agent': WB_MP_UA });
+      const isEnterprise = Boolean(String(account.credentials.enterpriseId || '').trim());
+      const bjToday = new Date(now + 8 * 3600_000).toISOString().slice(0, 10);
+      const yesterday = beijingYesterdayStr();
+
+      // 1. Checkin eligibility
+      const pCheckin = transport
+        .requestJson<Record<string, any>>(account, {
+          method: 'POST',
+          url: `${endpoint}/billing/meter/checkin-activity-status`,
+          headers: billingHeaders,
+          body: {},
+          timeoutMs: 15_000,
+        })
+        .then((res) => {
+          const d = res.data?.data ?? {};
+          if (res.status < 200 || res.status >= 300 || (res.data?.code !== undefined && Number(res.data.code) !== 0)) {
+            out.checkin = {
+              activityId: 'checkin',
+              status: 'error',
+              label: `探测失败(${res.status})`,
+              detail: String(res.data?.msg || `HTTP ${res.status}`),
+              checkedAt: Date.now(),
+            };
+            return;
+          }
+          const todayDone = Boolean(d.today_checked_in ?? d.todayCheckedIn);
+          const active = d.active !== false;
+          const streak = Number(d.streak_days ?? d.streakDays ?? 0);
+          const dailyCredit = Number(d.daily_credit ?? d.today_credit ?? 0);
+          out.checkin = todayDone
+            ? {
+                activityId: 'checkin',
+                status: 'completed',
+                label: `今日已签${streak > 0 ? ` · 连签${streak}天` : ''}`,
+                detail: `今日签到已完成${dailyCredit > 0 ? `（每日 +${dailyCredit} 点）` : ''}`,
+                checkedAt: Date.now(),
+              }
+            : active
+            ? {
+                activityId: 'checkin',
+                status: 'claimable',
+                label: `可签到${dailyCredit > 0 ? ` (+${dailyCredit}点)` : ''}`,
+                detail: `活动开放中，今日尚未签到${streak > 0 ? `（当前已连签 ${streak} 天）` : ''}`,
+                rewardHint: dailyCredit > 0 ? `+${dailyCredit} 点` : undefined,
+                checkedAt: Date.now(),
+              }
+            : {
+                activityId: 'checkin',
+                status: 'ineligible',
+                label: '签到未开放',
+                detail: '上游返回 active=false，当前未开放每日签到',
+                checkedAt: Date.now(),
+              };
+        })
+        .catch((err: any) => {
+          out.checkin = {
+            activityId: 'checkin',
+            status: 'error',
+            label: '探测异常',
+            detail: err?.message || String(err),
+            checkedAt: Date.now(),
+          };
+        });
+
+      // 2. Newbie gift & compensation hint (upstream has no read-only GET gift-status endpoint)
+      if (isEnterprise) {
+        out.claim_rewards = {
+          activityId: 'claim_rewards',
+          status: 'ineligible',
+          label: '企业号不适用',
+          detail: '企业账号不参与个人新手礼包与补偿活动',
+          checkedAt: now,
+        };
+      } else {
+        const pkgs = account.quotaDetail?.packages || [];
+        const hasGiftPkg = pkgs.some(
+          (p) =>
+            String(p.name || '').includes('新手') ||
+            String(p.name || '').includes('赠送') ||
+            String(p.id || '').includes('006_')
+        );
+        out.claim_rewards = {
+          activityId: 'claim_rewards',
+          status: 'unknown',
+          label: hasGiftPkg ? '大概率已领 · 点验证' : '可检测/幂等领取',
+          detail: hasGiftPkg
+            ? '积分包中已检测到赠送包；上游未提供独立只读查礼包接口，可点执行幂等校验活动补偿'
+            : '上游未提供独立只读查询接口，点击执行将安全幂等尝试领取新手礼包与活动补偿',
+          checkedAt: now,
+        };
+      }
+
+      // 3. Growth tasks
+      const pTasks = isEnterprise
+        ? Promise.resolve().then(() => {
+            out.growth_tasks = {
+              activityId: 'growth_tasks',
+              status: 'ineligible',
+              label: '企业号不支持',
+              detail: '企业账号不开放成长任务中心',
+              checkedAt: Date.now(),
+            };
+          })
+        : Promise.all([
+            transport.requestJson<Record<string, any>>(account, {
+              method: 'GET',
+              url: `${WB_CN_CHAT_ORIGIN}/v2/activity/growth/tasks`,
+              headers: cliHeaders,
+              timeoutMs: 15_000,
+            }),
+            transport
+              .requestJson<Record<string, any>>(account, {
+                method: 'GET',
+                url: `${WB_CN_CHAT_ORIGIN}/v2/activity/growth/tasks`,
+                headers: mpHeaders,
+                timeoutMs: 15_000,
+              })
+              .catch(() => null),
+          ])
+            .then(([mainRes, mpRes]) => {
+              if (mainRes.status < 200 || mainRes.status >= 300) {
+                out.growth_tasks = {
+                  activityId: 'growth_tasks',
+                  status: 'error',
+                  label: `探测失败(${mainRes.status})`,
+                  detail: `HTTP ${mainRes.status}`,
+                  checkedAt: Date.now(),
+                };
+                return;
+              }
+              const list: Record<string, any>[] = Array.isArray(mainRes.data?.data?.tasks)
+                ? [...mainRes.data.data.tasks]
+                : [];
+              const seen = new Set(list.map((t) => String(t.task_code || t.code || '')));
+              if (mpRes && Array.isArray(mpRes.data?.data?.tasks)) {
+                for (const t of mpRes.data.data.tasks) {
+                  const c = String(t.task_code || t.code || '');
+                  if (c && !seen.has(c)) {
+                    seen.add(c);
+                    list.push(t);
+                  }
+                }
+              }
+              let claimableCnt = 0;
+              let actionableCnt = 0;
+              let doneCnt = 0;
+              let potentialCredit = 0;
+              const items: Array<{ name: string; passed: boolean; status: string; detail: string }> = [];
+              for (const t of list) {
+                const code = String(t.task_code || t.code || '').trim();
+                const title = String(t.title || t.task_name || t.name || code || '任务').trim();
+                const st = String(t.accept_status || t.status || '');
+                const rc = Number(t.reward_credit ?? 0);
+                if (code === 'Expert_Philanthropy' || t.locked) {
+                  items.push({ name: title, passed: false, status: t.locked ? '未解锁' : '跳过', detail: '' });
+                  continue;
+                }
+                if (st === 'claimed' || st === 'rewarded' || st === 'finished') {
+                  doneCnt++;
+                  items.push({ name: title, passed: true, status: '已领取', detail: rc > 0 ? `+${rc}点` : '已完成' });
+                } else if (st === 'completed' || st === 'claimable' || t.claimable === true) {
+                  claimableCnt++;
+                  potentialCredit += rc;
+                  items.push({ name: title, passed: false, status: '可直接领奖', detail: rc > 0 ? `+${rc}点` : '待领取' });
+                } else {
+                  actionableCnt++;
+                  potentialCredit += rc;
+                  items.push({
+                    name: title,
+                    passed: false,
+                    status: st === 'not_accepted' ? '未接单' : '进行中',
+                    detail: rc > 0 ? `完成后 +${rc}点` : st,
+                  });
+                }
+              }
+              out.growth_tasks =
+                claimableCnt > 0
+                  ? {
+                      activityId: 'growth_tasks',
+                      status: 'claimable',
+                      label: `可领 ${claimableCnt} 项${potentialCredit > 0 ? ` (+${potentialCredit}点)` : ''}`,
+                      detail: `共 ${list.length} 项：直接可领 ${claimableCnt}、可做 ${actionableCnt}、已领 ${doneCnt}`,
+                      rewardHint: potentialCredit > 0 ? `+${potentialCredit} 点` : undefined,
+                      items,
+                      checkedAt: Date.now(),
+                    }
+                  : actionableCnt > 0
+                  ? {
+                      activityId: 'growth_tasks',
+                      status: 'claimable',
+                      label: `待做 ${actionableCnt} 项`,
+                      detail: `共 ${list.length} 项：未完成 ${actionableCnt}、已领 ${doneCnt}`,
+                      items,
+                      checkedAt: Date.now(),
+                    }
+                  : {
+                      activityId: 'growth_tasks',
+                      status: 'completed',
+                      label: `已全领 (${doneCnt}/${list.length})`,
+                      detail: '当前全部可参与成长任务均已完成并领奖',
+                      items,
+                      checkedAt: Date.now(),
+                    };
+            })
+            .catch((err: any) => {
+              out.growth_tasks = {
+                activityId: 'growth_tasks',
+                status: 'error',
+                label: '探测异常',
+                detail: err?.message || String(err),
+                checkedAt: Date.now(),
+              };
+            });
+
+      // 4. Cat travel
+      const pCat = Promise.all([
+        transport.requestJson<Record<string, any>>(account, {
+          method: 'GET',
+          url: `${WB_CN_CHAT_ORIGIN}/activity/growth/buddy/info`,
+          headers: cliHeaders,
+          timeoutMs: 15_000,
+        }),
+        transport.requestJson<Record<string, any>>(account, {
+          method: 'GET',
+          url: `${WB_CN_CHAT_ORIGIN}/activity/growth/buddy/travel/status`,
+          headers: cliHeaders,
+          timeoutMs: 15_000,
+        }),
+      ])
+        .then(([infoRes, stRes]) => {
+          const buddy = infoRes.data?.data?.buddy;
+          const buddyId = buddy?.id ?? buddy?.instance_id;
+          const st = stRes.data?.data ?? {};
+          const state = String(st.state || st.status || '');
+          if (!buddyId && infoRes.status >= 200 && infoRes.status < 300) {
+            out.cat_travel = {
+              activityId: 'cat_travel',
+              status: 'claimable',
+              label: '未领养 · 可领+300',
+              detail: '尚未领养猫猫，执行可领养(+300 积分)并首次派遣出发',
+              rewardHint: '+300 点',
+              checkedAt: Date.now(),
+            };
+            return;
+          }
+          if (state === 'arrived' || st.canClaim) {
+            out.cat_travel = {
+              activityId: 'cat_travel',
+              status: 'claimable',
+              label: '已到站 · 可领奖',
+              detail: `${buddy?.name || '猫猫'}已从${st.location?.name || '旅行地'}归来，可立即领奖并再次出发`,
+              checkedAt: Date.now(),
+            };
+          } else if (st.daily_limit_reached) {
+            out.cat_travel = {
+              activityId: 'cat_travel',
+              status: 'completed',
+              label: '今日次数已满',
+              detail: `${buddy?.name || '猫猫'}今日旅行次数已达上限`,
+              checkedAt: Date.now(),
+            };
+          } else if (state === 'traveling') {
+            const arriveSec = Number(st.arrive_at ?? 0);
+            const nowSec = Number(st.server_now ?? Math.floor(Date.now() / 1000));
+            const remMin = arriveSec > nowSec ? Math.ceil((arriveSec - nowSec) / 60) : 0;
+            const remTxt = remMin >= 60 ? `${Math.floor(remMin / 60)}h${remMin % 60}m` : `${remMin}m`;
+            out.cat_travel = {
+              activityId: 'cat_travel',
+              status: 'ineligible',
+              label: `旅行中${remMin > 0 ? ` · 剩${remTxt}` : ''}`,
+              detail: `${buddy?.name || '猫猫'}正在前往「${st.location?.name || '古镇客栈'}」途中${remMin > 0 ? `，预计 ${remTxt} 后到站可领奖` : ''}`,
+              checkedAt: Date.now(),
+            };
+          } else if (state === 'idle' || st.canDepart) {
+            out.cat_travel = {
+              activityId: 'cat_travel',
+              status: 'claimable',
+              label: '空闲 · 可派遣出发',
+              detail: `${buddy?.name || '猫猫'}当前空闲，点击可立即派往古镇客栈`,
+              checkedAt: Date.now(),
+            };
+          } else {
+            out.cat_travel = {
+              activityId: 'cat_travel',
+              status: 'unknown',
+              label: state || '状态未知',
+              detail: `travel/status HTTP ${stRes.status}`,
+              checkedAt: Date.now(),
+            };
+          }
+        })
+        .catch((err: any) => {
+          out.cat_travel = {
+            activityId: 'cat_travel',
+            status: 'error',
+            label: '探测异常',
+            detail: err?.message || String(err),
+            checkedAt: Date.now(),
+          };
+        });
+
+      // 5. School activity
+      const pSchool = Promise.all([
+        transport.requestJson<Record<string, any>>(account, {
+          method: 'GET',
+          url: `${WB_CN_BILLING_ORIGIN}/portal/activity/school/config`,
+          headers: schoolMpHeaders,
+          timeoutMs: 15_000,
+        }),
+        transport
+          .requestJson<Record<string, any>>(account, {
+            method: 'GET',
+            url: `${WB_CN_BILLING_ORIGIN}/portal/activity/school/tasks`,
+            headers: schoolMpHeaders,
+            timeoutMs: 15_000,
+          })
+          .catch(() => null),
+      ])
+        .then(([cfgRes, tasksRes]) => {
+          const cfg = cfgRes.data?.data ?? {};
+          const tData = tasksRes?.data?.data ?? {};
+          const inPeriod = cfg.in_period !== false && tData.in_period !== false;
+          if (!inPeriod) {
+            out.school_activity = {
+              activityId: 'school_activity',
+              status: 'ineligible',
+              label: '活动已结束',
+              detail: `开学季非开放期${cfg.end_at ? `（已于 ${String(cfg.end_at).slice(0, 10)} 结束）` : ''}`,
+              checkedAt: Date.now(),
+            };
+            return;
+          }
+          const chances = Number(cfg.chance?.balance ?? 0);
+          const tasks: Record<string, any>[] = Array.isArray(tData.tasks) ? tData.tasks : [];
+          const pendingTasks = tasks.filter(
+            (t) => t.task_code !== 'task_student_verify' && t.status !== 'claimed'
+          );
+          if (chances > 0 || pendingTasks.length > 0) {
+            out.school_activity = {
+              activityId: 'school_activity',
+              status: 'claimable',
+              label: `可领 ${pendingTasks.length} 任务 · ${chances} 转盘`,
+              detail: `开放期内，剩余 ${chances} 次转盘机会，待完成/领奖任务 ${pendingTasks.length} 项`,
+              checkedAt: Date.now(),
+            };
+          } else {
+            out.school_activity = {
+              activityId: 'school_activity',
+              status: 'completed',
+              label: '已全领 · 0 转盘',
+              detail: '开学季任务已全部领取，转盘次数为 0',
+              checkedAt: Date.now(),
+            };
+          }
+        })
+        .catch((err: any) => {
+          out.school_activity = {
+            activityId: 'school_activity',
+            status: 'error',
+            label: '探测异常',
+            detail: err?.message || String(err),
+            checkedAt: Date.now(),
+          };
+        });
+
+      // 6. Streak + Heatmap (covers both streak_manager & growth_daily!)
+      const pStreak = Promise.all([
+        transport.requestJson<Record<string, any>>(account, {
+          method: 'GET',
+          url: `${WB_CN_CHAT_ORIGIN}/activity/growth/streak`,
+          headers: cliHeaders,
+          timeoutMs: 15_000,
+        }),
+        transport.requestJson<Record<string, any>>(account, {
+          method: 'GET',
+          url: `${WB_CN_CHAT_ORIGIN}/activity/growth/heatmap`,
+          headers: cliHeaders,
+          timeoutMs: 15_000,
+        }),
+        transport
+          .requestJson<Record<string, any>>(account, {
+            method: 'GET',
+            url: `${WB_CN_CHAT_ORIGIN}/activity/growth/lottery/summary`,
+            headers: cliHeaders,
+            timeoutMs: 15_000,
+          })
+          .catch(() => null),
+      ])
+        .then(([stRes, hmRes, lotRes]) => {
+          const st = stRes.data?.data ?? {};
+          const streakDays = Number(st.streak?.days ?? 0);
+          const nextTier = String(st.streak?.next_tier || '');
+          const nextRem = Number(st.streak?.next_tier_remaining ?? 0);
+          const makeupBal = Number(st.makeup_cards?.balance ?? 0);
+          const cells: Record<string, any>[] = Array.isArray(hmRes.data?.data?.cells) ? hmRes.data.data.cells : [];
+          const todayCell = cells.find((c) => String(c.date || '').startsWith(bjToday));
+          const yCell = cells.find((c) => String(c.date || '').startsWith(yesterday));
+          const todayLit = Boolean(todayCell && Number(todayCell.score ?? 0) > 0);
+          const yesterdayMissed = Boolean(yCell && Number(yCell.score ?? 0) === 0);
+
+          out.growth_daily = todayLit
+            ? {
+                activityId: 'growth_daily',
+                status: 'completed',
+                label: '今日已点亮',
+                detail: `成长热力图今日 (${bjToday}) 已活跃 (score=${todayCell?.score})`,
+                checkedAt: Date.now(),
+              }
+            : {
+                activityId: 'growth_daily',
+                status: 'claimable',
+                label: '今日未点亮 · 可上报',
+                detail: `成长热力图今日 (${bjToday}) 尚未点亮，点击即可上报日活`,
+                checkedAt: Date.now(),
+              };
+
+          const rs = st.redemption_status ?? {};
+          const unlockedTiers = ['7d', '14d', '28d'].filter((k) => String(rs[`tier_${k}_status`] || '') === 'unlocked');
+          const chances = Number(lotRes?.data?.data?.chances ?? 0);
+          const canMakeup = yesterdayMissed && makeupBal > 0;
+          const parts: string[] = [];
+          if (unlockedTiers.length > 0) parts.push(`可兑 ${unlockedTiers.join('/')} 档位`);
+          if (chances > 0) parts.push(`可抽奖 ${chances} 次`);
+          if (canMakeup) parts.push(`可补签昨日`);
+
+          out.streak_manager =
+            parts.length > 0
+              ? {
+                  activityId: 'streak_manager',
+                  status: 'claimable',
+                  label: parts.join(' · '),
+                  detail: `当前连登 ${streakDays} 天，补签卡 ${makeupBal} 张，${parts.join('，')}`,
+                  checkedAt: Date.now(),
+                }
+              : {
+                  activityId: 'streak_manager',
+                  status: 'ineligible',
+                  label: `连登${streakDays}天 · 暂无可领`,
+                  detail: `当前连登 ${streakDays} 天${nextTier ? `（距 ${nextTier} 档位还差 ${nextRem} 天）` : ''}，补签卡 ${makeupBal} 张，抽奖 0 次`,
+                  checkedAt: Date.now(),
+                };
+        })
+        .catch((err: any) => {
+          out.streak_manager = {
+            activityId: 'streak_manager',
+            status: 'error',
+            label: '探测异常',
+            detail: err?.message || String(err),
+            checkedAt: Date.now(),
+          };
+        });
+
+      await Promise.allSettled([pCheckin, pTasks, pCat, pSchool, pStreak]);
+      return out;
     },
 
     async refreshCredentials(account) {

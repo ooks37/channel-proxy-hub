@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue';
 import { apiFetch } from '../api/client';
-import { getChannelBrand, copyToClipboard, formatExpiryCountdown } from '../utils/clipboard';
+import { getChannelBrand, copyToClipboard, formatExpiryCountdown, formatNumber } from '../utils/clipboard';
 import Icon from '../components/Icon.vue';
 import ModelPlayground from '../components/ModelPlayground.vue';
 
@@ -22,6 +22,7 @@ const showModal = ref(false);
 const showSnippet = ref(false);
 const showStickyModal = ref(false);
 const copiedGateway = ref(false);
+const syncingAllModels = ref(false);
 
 const form = ref({
   id: '' as string | undefined,
@@ -38,8 +39,138 @@ const form = ref({
     priority: number;
     weight: number;
     enabled: boolean;
+    customMode?: boolean;
   }>,
 });
+const quickPickKey = ref('');
+
+function normalizeCanonicalModelKey(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(
+      /^(sn-|trae-|zaicoding_|zai_|raccoon\/|workbuddy-cn\/|workbuddy-intl\/|zcode-cn\/|zcode-intl\/|autoclaw-cn\/|autoclaw-intl\/)/,
+      ''
+    )
+    .replace(/-(sg|1017)$/, '')
+    .replace(/(\d)-(\d)/g, '$1.$2')
+    .replace(/_/g, '-');
+}
+
+const sortedChannels = computed(() =>
+  [...(props.channels || [])].sort((a, b) => {
+    const ea = enabledAccountsForChannel(a.meta.id);
+    const eb = enabledAccountsForChannel(b.meta.id);
+    if (ea > 0 && eb === 0) return -1;
+    if (eb > 0 && ea === 0) return 1;
+    if (eb !== ea) return eb - ea;
+    return String(a.meta.name || '').localeCompare(String(b.meta.name || ''));
+  })
+);
+
+function enabledModelsForChannel(cid: string): any[] {
+  const all = modelsForChannel(cid);
+  const active = all.filter((m) => m.enabled !== false);
+  return active.length > 0 ? active : all;
+}
+
+function findMatchingModelInChannel(cid: string, hintModel: string): any | null {
+  const list = enabledModelsForChannel(cid);
+  if (!list.length || !hintModel.trim()) return null;
+  const raw = hintModel.trim().toLowerCase();
+  const canon = normalizeCanonicalModelKey(hintModel);
+  return (
+    list.find(
+      (m) =>
+        String(m.upstreamId || '').toLowerCase() === raw ||
+        String(m.modelId || '').toLowerCase() === raw
+    ) ||
+    list.find(
+      (m) =>
+        normalizeCanonicalModelKey(m.modelId) === canon ||
+        normalizeCanonicalModelKey(m.upstreamId) === canon ||
+        (Array.isArray(m.aliases) &&
+          m.aliases.some((al: string) => normalizeCanonicalModelKey(al) === canon))
+    ) ||
+    null
+  );
+}
+
+function isModelInChannelCatalog(cid: string, upstreamModel: string): boolean {
+  const list = enabledModelsForChannel(cid);
+  if (!list.length) return false;
+  return list.some((m) => (m.upstreamId || m.modelId) === upstreamModel);
+}
+
+const discoveredModelGroups = computed(() => {
+  const map = new Map<
+    string,
+    {
+      key: string;
+      unifiedModel: string;
+      displayName: string;
+      entries: Array<{ channelId: string; upstreamModel: string; enabledAccounts: number; credits: string }>;
+      enabledChannelCount: number;
+      routed: boolean;
+    }
+  >();
+
+  const routedKeys = new Set<string>();
+  for (const r of routes.value) {
+    routedKeys.add(normalizeCanonicalModelKey(r.unifiedModel));
+    for (const al of r.aliases || []) routedKeys.add(normalizeCanonicalModelKey(al));
+  }
+
+  for (const ch of sortedChannels.value) {
+    const cid = ch.meta?.id;
+    if (!cid) continue;
+    const accCnt = enabledAccountsForChannel(cid);
+    for (const m of enabledModelsForChannel(cid)) {
+      const uid = String(m.upstreamId || m.modelId || '').trim();
+      const mid = String(m.modelId || uid).trim();
+      if (!uid || mid.toLowerCase() === 'auto') continue;
+      const key = normalizeCanonicalModelKey(mid) || normalizeCanonicalModelKey(uid);
+      if (!key) continue;
+      let grp = map.get(key);
+      if (!grp) {
+        grp = {
+          key,
+          unifiedModel: key,
+          displayName: String(m.displayName || key).replace(/\s*\([^)]*\)\s*$/, '').trim() || key,
+          entries: [],
+          enabledChannelCount: 0,
+          routed: routedKeys.has(key),
+        };
+        map.set(key, grp);
+      }
+      if (!grp.entries.some((e) => e.channelId === cid)) {
+        grp.entries.push({
+          channelId: cid,
+          upstreamModel: uid,
+          enabledAccounts: accCnt,
+          credits: String(m.capabilities?.credits || '').trim(),
+        });
+        if (accCnt > 0) grp.enabledChannelCount++;
+      }
+    }
+  }
+
+  return Array.from(map.values())
+    .map((g) => {
+      g.entries.sort((a, b) => b.enabledAccounts - a.enabledAccounts);
+      return g;
+    })
+    .sort((a, b) => {
+      if (a.routed !== b.routed) return a.routed ? 1 : -1;
+      if (b.enabledChannelCount !== a.enabledChannelCount) return b.enabledChannelCount - a.enabledChannelCount;
+      if (b.entries.length !== a.entries.length) return b.entries.length - a.entries.length;
+      return a.unifiedModel.localeCompare(b.unifiedModel);
+    });
+});
+
+const suggestedCrossChannelGroups = computed(() =>
+  discoveredModelGroups.value.filter((g) => !g.routed && g.enabledChannelCount >= 2).slice(0, 8)
+);
 
 const origin = typeof window !== 'undefined' ? window.location.origin : '';
 const gatewayBaseUrl = `${origin}/v1`;
@@ -54,6 +185,38 @@ function enabledAccountsForChannel(cid: string): number {
 
 function modelsForChannel(cid: string): any[] {
   return channelModels.value[cid] || props.channels.find((c) => c.meta.id === cid)?.meta?.defaultModels || [];
+}
+
+function findModelCredits(cid: string, upstreamModel: string): string {
+  const list = modelsForChannel(cid);
+  const target = String(upstreamModel || '').toLowerCase();
+  const found = list.find(
+    (m) =>
+      String(m.upstreamId || '').toLowerCase() === target ||
+      String(m.modelId || '').toLowerCase() === target
+  );
+  const c = found?.capabilities?.credits;
+  return c != null && String(c).trim() ? String(c).trim() : '';
+}
+
+async function syncAllChannelModels() {
+  syncingAllModels.value = true;
+  try {
+    const res = await apiFetch('/api/models/sync-all', { method: 'POST', body: '{}' });
+    const okChannels = (res.results || []).filter((r: any) => r.ok && !r.skipped).length;
+    const errChannels = (res.results || []).filter((r: any) => !r.ok);
+    emit(
+      'notify',
+      `全站模型拉取完成：成功同步 ${okChannels} 个专区，共获取 ${res.totalFetched} 个模型（新增 ${res.totalAdded}，更新 ${res.totalUpdated}）${
+        errChannels.length ? `；失败 ${errChannels.length} 个` : ''
+      }`
+    );
+    await loadData();
+  } catch (err: any) {
+    emit('notify', `批量获取模型失败：${err.message}`);
+  } finally {
+    syncingAllModels.value = false;
+  }
 }
 
 const playgroundModelOptions = computed(() => {
@@ -109,7 +272,65 @@ async function clearStickySessions() {
   }
 }
 
-function openCreate() {
+function applyModelGroupToForm(groupKey: string) {
+  const grp = discoveredModelGroups.value.find((g) => g.key === groupKey);
+  if (!grp) return;
+  form.value.unifiedModel = grp.unifiedModel;
+  if (!form.value.displayName || !form.value.id) {
+    form.value.displayName = grp.displayName || grp.unifiedModel;
+  }
+  const preferred = grp.entries.filter((e) => e.enabledAccounts > 0);
+  const chosen = preferred.length > 0 ? preferred : grp.entries;
+  form.value.targets = chosen.map((e, idx) => ({
+    channelId: e.channelId,
+    upstreamModel: e.upstreamModel,
+    priority: idx + 1,
+    weight: 1,
+    enabled: true,
+    customMode: !isModelInChannelCatalog(e.channelId, e.upstreamModel),
+  }));
+}
+
+function autoMatchTargetsByUnifiedModel() {
+  const raw = form.value.unifiedModel.trim();
+  if (!raw) {
+    emit('notify', '请先输入对外统一模型名，或从上方下拉快捷选择');
+    return;
+  }
+  const existingCh = new Set(form.value.targets.map((t) => t.channelId));
+  let added = 0;
+  for (const ch of sortedChannels.value) {
+    const cid = ch.meta?.id;
+    if (!cid || existingCh.has(cid)) continue;
+    const hit = findMatchingModelInChannel(cid, raw);
+    if (!hit) continue;
+    const accCnt = enabledAccountsForChannel(cid);
+    if (accCnt === 0 && form.value.targets.some((t) => enabledAccountsForChannel(t.channelId) > 0)) continue;
+    form.value.targets.push({
+      channelId: cid,
+      upstreamModel: hit.upstreamId || hit.modelId,
+      priority: form.value.targets.length + 1,
+      weight: 1,
+      enabled: true,
+      customMode: false,
+    });
+    existingCh.add(cid);
+    added++;
+  }
+  if (added === 0) {
+    emit('notify', `未找到更多包含「${raw}」的新专区，您可点击「添加目标渠道」手动选择`);
+  } else {
+    emit('notify', `已自动追加 ${added} 个匹配「${raw}」的目标专区`);
+  }
+}
+
+function openCreate(presetGroupKey?: unknown) {
+  const key = typeof presetGroupKey === 'string' ? presetGroupKey : '';
+  quickPickKey.value = key;
+  const topChannel = sortedChannels.value[0]?.meta?.id || 'workbuddy-cn';
+  const topModels = enabledModelsForChannel(topChannel);
+  const firstMod =
+    topModels.find((m) => String(m.modelId || '').toLowerCase() !== 'auto') || topModels[0];
   form.value = {
     id: undefined,
     unifiedModel: '',
@@ -120,14 +341,24 @@ function openCreate() {
     queueTimeoutMs: 3000,
     enabled: true,
     targets: [
-      { channelId: 'raccoon', upstreamModel: 'sn-deepseek-v4-1-flash-1017', priority: 1, weight: 1, enabled: true },
-      { channelId: 'workbuddy-cn', upstreamModel: 'deepseek-v4.1-flash', priority: 2, weight: 1, enabled: true },
+      {
+        channelId: topChannel,
+        upstreamModel: firstMod ? firstMod.upstreamId || firstMod.modelId : '',
+        priority: 1,
+        weight: 1,
+        enabled: true,
+        customMode: !firstMod,
+      },
     ],
   };
+  if (key) {
+    applyModelGroupToForm(key);
+  }
   showModal.value = true;
 }
 
 function openEdit(r: any) {
+  quickPickKey.value = '';
   form.value = {
     id: r.id,
     unifiedModel: r.unifiedModel,
@@ -143,6 +374,7 @@ function openEdit(r: any) {
       priority: t.priority ?? i + 1,
       weight: t.weight != null ? Number(t.weight) : 1,
       enabled: t.enabled !== false,
+      customMode: !isModelInChannelCatalog(t.channelId, t.upstreamModel),
     })),
   };
   showModal.value = true;
@@ -169,20 +401,69 @@ function testRouteInPlayground(modelId: string) {
 }
 
 function addTarget() {
-  const defaultMod = modelsForChannel('workbuddy-cn')[0]?.upstreamId || form.value.unifiedModel || '';
+  const used = new Set(form.value.targets.map((t) => t.channelId));
+  const hint = form.value.unifiedModel.trim();
+  const candidates = sortedChannels.value.map((c) => c.meta.id);
+  const nextCid =
+    (hint && candidates.find((cid) => !used.has(cid) && findMatchingModelInChannel(cid, hint))) ||
+    candidates.find((cid) => !used.has(cid)) ||
+    candidates[0] ||
+    'workbuddy-cn';
+  const matched = hint ? findMatchingModelInChannel(nextCid, hint) : null;
+  const list = enabledModelsForChannel(nextCid);
+  const fallback =
+    list.find((m) => String(m.modelId || '').toLowerCase() !== 'auto') || list[0];
+  const chosenModel = matched
+    ? matched.upstreamId || matched.modelId
+    : fallback
+    ? fallback.upstreamId || fallback.modelId
+    : hint;
   form.value.targets.push({
-    channelId: 'workbuddy-cn',
-    upstreamModel: defaultMod,
+    channelId: nextCid,
+    upstreamModel: chosenModel,
     priority: form.value.targets.length + 1,
     weight: 1,
     enabled: true,
+    customMode: !isModelInChannelCatalog(nextCid, chosenModel),
   });
 }
 
 function onTargetChannelChange(t: any) {
-  const list = modelsForChannel(t.channelId);
-  if (list.length > 0 && !list.some((m) => m.upstreamId === t.upstreamModel || m.modelId === t.upstreamModel)) {
-    t.upstreamModel = list[0].upstreamId || list[0].modelId;
+  const list = enabledModelsForChannel(t.channelId);
+  if (!list.length) {
+    t.customMode = true;
+    return;
+  }
+  const matched =
+    findMatchingModelInChannel(t.channelId, form.value.unifiedModel) ||
+    findMatchingModelInChannel(t.channelId, t.upstreamModel);
+  if (matched) {
+    t.upstreamModel = matched.upstreamId || matched.modelId;
+    t.customMode = false;
+  } else if (!isModelInChannelCatalog(t.channelId, t.upstreamModel)) {
+    const first = list.find((m) => String(m.modelId || '').toLowerCase() !== 'auto') || list[0];
+    t.upstreamModel = first.upstreamId || first.modelId;
+    t.customMode = false;
+  }
+}
+
+function switchTargetToModelList(t: any) {
+  t.customMode = false;
+  if (!isModelInChannelCatalog(t.channelId, t.upstreamModel)) {
+    onTargetChannelChange(t);
+  }
+}
+
+function onTargetModelSelectChange(t: any, val: string) {
+  if (val === '__custom__') {
+    t.customMode = true;
+    return;
+  }
+  t.customMode = false;
+  t.upstreamModel = val;
+  if (!form.value.unifiedModel.trim() && val) {
+    const key = normalizeCanonicalModelKey(val);
+    if (key && key !== 'auto') form.value.unifiedModel = key;
   }
 }
 
@@ -202,22 +483,37 @@ function removeTarget(idx: number) {
 }
 
 async function saveRoute() {
+  const unified = form.value.unifiedModel.trim();
+  if (!unified) {
+    emit('notify', '请填写对外统一模型名（或直接从上方「快捷选择模型」下拉框点选）');
+    return;
+  }
+  if (!form.value.targets.length) {
+    emit('notify', '请至少添加一个目标渠道顺位');
+    return;
+  }
+  if (form.value.enabled && !form.value.targets.some((t) => t.enabled)) {
+    emit('notify', '启用的全局路由至少需要勾选 1 个启用状态的目标渠道');
+    return;
+  }
   try {
     await apiFetch('/api/global-router/routes', {
       method: 'POST',
       body: JSON.stringify({
         id: form.value.id,
-        unifiedModel: form.value.unifiedModel.trim(),
-        displayName: form.value.displayName.trim() || form.value.unifiedModel.trim(),
+        unifiedModel: unified,
+        displayName: form.value.displayName.trim() || unified,
         aliases: form.value.aliasesText.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
         strategy: form.value.strategy,
         stickyTtlSec: Number(form.value.stickyTtlSec),
         queueTimeoutMs: Number(form.value.queueTimeoutMs),
         enabled: form.value.enabled,
         targets: form.value.targets.map((t, idx) => ({
-          ...t,
+          channelId: t.channelId,
+          upstreamModel: String(t.upstreamModel || unified).trim() || unified,
           priority: idx + 1,
           weight: Math.max(1, Number(t.weight || 1)),
+          enabled: t.enabled !== false,
         })),
       }),
     });
@@ -313,6 +609,10 @@ onMounted(loadData);
               <span class="ep-val">/v1</span>
               <Icon :name="copiedGateway ? 'check' : 'copy'" :size="13" />
             </button>
+            <button type="button" class="btn sm" style="height: 32px" :disabled="syncingAllModels" @click="syncAllChannelModels">
+              <Icon name="refresh" :size="14" />
+              {{ syncingAllModels ? '获取模型中...' : '获取全部专区模型' }}
+            </button>
             <button type="button" class="btn sm" style="height: 32px" @click="showStickyModal = true">
               粘性会话 ({{ runtime.activeStickySessions }})
             </button>
@@ -320,7 +620,7 @@ onMounted(loadData);
               <Icon name="code" :size="14" />
               调用示例
             </button>
-            <button type="button" class="btn primary sm" style="height: 32px" @click="openCreate">
+            <button type="button" class="btn primary sm" style="height: 32px" @click="openCreate()">
               <Icon name="plus" :size="14" />
               新增路由规则
             </button>
@@ -387,6 +687,35 @@ onMounted(loadData);
             </button>
           </div>
 
+          <div
+            v-if="suggestedCrossChannelGroups.length"
+            style="
+              padding: 10px 16px;
+              background: var(--surface-subtle);
+              border-bottom: 1px solid var(--border);
+              display: flex;
+              align-items: center;
+              gap: 8px;
+              flex-wrap: wrap;
+            "
+          >
+            <span style="font-size: 12px; font-weight: 600; color: var(--ink-secondary)">
+              发现可合并的跨渠道模型（点击一键编排）：
+            </span>
+            <button
+              v-for="g in suggestedCrossChannelGroups"
+              :key="g.key"
+              type="button"
+              class="btn sm"
+              style="gap: 5px"
+              @click="openCreate(g.key)"
+            >
+              <Icon name="plus" :size="12" />
+              <span class="mono">{{ g.unifiedModel }}</span>
+              <span class="pill green" style="font-size: 10px">{{ g.enabledChannelCount }}专区</span>
+            </button>
+          </div>
+
           <div class="table-wrap">
             <table>
               <thead>
@@ -404,7 +733,7 @@ onMounted(loadData);
                       <div class="empty-icon"><Icon name="route" :size="20" /></div>
                       <div class="empty-title">暂无自定义全局路由规则</div>
                       <div class="empty-desc">可直接调用任意专区已启用模型，或在此创建跨渠道异名优先消耗规则。</div>
-                      <button class="btn primary sm" style="margin-top: 6px" @click="openCreate">
+                      <button class="btn primary sm" style="margin-top: 6px" @click="openCreate()">
                         <Icon name="plus" :size="14" />
                         新增模型路由
                       </button>
@@ -454,6 +783,14 @@ onMounted(loadData);
                             {{ channelName(t.channelId) }}
                           </span>
                           <span class="mono" style="color: var(--muted)">{{ t.upstreamModel }}</span>
+                          <span
+                            v-if="findModelCredits(t.channelId, t.upstreamModel)"
+                            class="pill green mono"
+                            style="font-size: 10px"
+                            title="该渠道模型积分倍率"
+                          >
+                            {{ findModelCredits(t.channelId, t.upstreamModel) }}
+                          </span>
                           <span v-if="(t.weight || 1) > 1" class="pill blue" style="font-size: 10px">×{{ t.weight }}</span>
                           <span
                             v-if="t.enabled !== false && enabledAccountsForChannel(t.channelId) === 0"
@@ -492,8 +829,8 @@ onMounted(loadData);
         <section class="panel">
           <div class="panel-header">
             <div>
-              <div class="panel-title">8 大反代专区实时并发水位与过期预警（点击卡片直达对应专区）</div>
-              <div class="panel-subtitle">各专区账号与专属活动保持独立，此处实时汇聚容量与过期倒计时</div>
+              <div class="panel-title">{{ channelPools.length }} 大反代专区实时并发水位、积分与过期预警（点击卡片直达对应专区）</div>
+              <div class="panel-subtitle">各专区账号与专属活动保持独立，此处实时汇聚容量、总剩余积分与过期倒计时</div>
             </div>
           </div>
           <div class="panel-body">
@@ -543,11 +880,19 @@ onMounted(loadData);
                     ></div>
                   </div>
                 </div>
-                <div
-                  style="font-size: 11px"
-                  :class="formatExpiryCountdown(p.soonestExpiry).urgent ? 'text-amber' : 'text-muted'"
-                >
-                  最近到期：{{ formatExpiryCountdown(p.soonestExpiry).text }}
+                <div class="row tabular" style="justify-content: space-between; font-size: 11px; gap: 6px">
+                  <span
+                    :class="formatExpiryCountdown(p.soonestExpiry).urgent ? 'text-amber' : 'text-muted'"
+                  >
+                    到期：{{ formatExpiryCountdown(p.soonestExpiry).text }}
+                  </span>
+                  <span
+                    v-if="p.totalRemainCredits != null"
+                    class="text-emerald mono"
+                    style="font-weight: 700"
+                  >
+                    余 {{ formatNumber(p.totalRemainCredits) }}
+                  </span>
                 </div>
               </div>
             </div>
@@ -567,26 +912,57 @@ onMounted(loadData);
     <div v-if="showModal" class="modal-mask" @click.self="showModal = false">
       <div class="modal-box" style="max-width: 760px">
         <div class="modal-header">
-          <div class="modal-title">编排全局统一模型路由</div>
+          <div class="modal-title">{{ form.id ? '编排全局统一模型路由' : '新增全局统一模型路由' }}</div>
           <button class="btn ghost icon-only" aria-label="关闭" @click="showModal = false">
             <Icon name="close" :size="16" />
           </button>
         </div>
+
+        <div
+          v-if="discoveredModelGroups.length"
+          class="field"
+          style="
+            padding: 10px 12px;
+            border-radius: 10px;
+            background: var(--surface-subtle);
+            border: 1px solid var(--border);
+            margin-bottom: 12px;
+          "
+        >
+          <label style="margin-bottom: 6px">快捷从全站模型选择（选中后自动填充统一名 + 匹配全部有号专区）</label>
+          <div class="row" style="gap: 8px">
+            <select
+              v-model="quickPickKey"
+              class="select mono"
+              style="flex: 1"
+              @change="quickPickKey && applyModelGroupToForm(quickPickKey)"
+            >
+              <option value="">-- 点此下拉选择已有模型（支持自动合并异名跨渠道）--</option>
+              <option v-for="g in discoveredModelGroups" :key="g.key" :value="g.key">
+                {{ g.unifiedModel }} · {{ g.enabledChannelCount }}个有号专区 / 共{{ g.entries.length }}专区{{ g.routed ? ' [已有规则]' : '' }}
+              </option>
+            </select>
+            <button type="button" class="btn sm" @click="autoMatchTargetsByUnifiedModel">
+              自动匹配专区
+            </button>
+          </div>
+        </div>
+
         <div class="grid-2">
           <div class="field">
             <label>对外统一模型名 (客户端调用的 model)</label>
-            <input v-model="form.unifiedModel" class="input mono" placeholder="如 deepseek-v4.1-flash" />
+            <input v-model="form.unifiedModel" class="input mono" placeholder="如 glm-5.3 / kimi-k3.1-pro" />
           </div>
           <div class="field">
             <label>展示名称 (displayName)</label>
-            <input v-model="form.displayName" class="input" placeholder="如 DeepSeek V4.1 Flash 跨区路由" />
+            <input v-model="form.displayName" class="input" placeholder="留空自动同统一模型名" />
           </div>
         </div>
 
         <div class="grid-2">
           <div class="field">
             <label>兼容别名 (逗号分隔)</label>
-            <input v-model="form.aliasesText" class="input mono" placeholder="deepseek-flash, deepseek-v4-flash" />
+            <input v-model="form.aliasesText" class="input mono" placeholder="可选，如 glm5.3, zhipu-glm-5.3" />
           </div>
           <div class="field">
             <label>选号与耗号策略</label>
@@ -620,8 +996,8 @@ onMounted(loadData);
 
         <div class="field">
           <div class="row" style="justify-content: space-between; margin-bottom: 8px">
-            <label style="margin: 0">目标客户端消耗顺位（支持勾选启停、下拉选择真实模型与设置权重）</label>
-            <button class="btn sm" @click="addTarget">
+            <label style="margin: 0">目标客户端消耗顺位（有号专区置顶，直接下拉选择模型或手动输入）</label>
+            <button type="button" class="btn sm" @click="addTarget">
               <Icon name="plus" :size="13" />
               添加目标渠道
             </button>
@@ -629,46 +1005,68 @@ onMounted(loadData);
           <div
             v-for="(t, idx) in form.targets"
             :key="idx"
-            class="row"
-            style="margin-bottom: 8px; background: var(--surface-subtle); padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); gap: 6px; flex-wrap: nowrap"
+            class="row cph-router-target-row"
+            style="margin-bottom: 8px; background: var(--surface-subtle); padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); gap: 6px; flex-wrap: wrap"
           >
             <input v-model="t.enabled" type="checkbox" title="启用/停用该顺位目标" />
             <span class="pill blue tabular">#{{ idx + 1 }}</span>
-            <select v-model="t.channelId" class="select" style="width: 155px" @change="onTargetChannelChange(t)">
-              <option v-for="ch in channels" :key="ch.meta.id" :value="ch.meta.id">
+            <select v-model="t.channelId" class="select" style="width: 175px" @change="onTargetChannelChange(t)">
+              <option v-for="ch in sortedChannels" :key="ch.meta.id" :value="ch.meta.id">
                 {{ ch.meta.name }} ({{ enabledAccountsForChannel(ch.meta.id) }}号)
               </option>
             </select>
-            <input
-              v-model="t.upstreamModel"
-              :list="`models-list-${idx}`"
-              class="input mono"
-              style="flex: 1"
-              placeholder="选择或输入上游模型 ID"
-            />
-            <datalist :id="`models-list-${idx}`">
-              <option v-for="m in modelsForChannel(t.channelId)" :key="m.modelId" :value="m.upstreamId">
-                {{ m.displayName || m.modelId }}
-              </option>
-            </datalist>
+            <template v-if="!t.customMode && enabledModelsForChannel(t.channelId).length > 0">
+              <select
+                :value="isModelInChannelCatalog(t.channelId, t.upstreamModel) ? t.upstreamModel : '__custom__'"
+                class="select mono"
+                style="flex: 1; min-width: 210px"
+                @change="onTargetModelSelectChange(t, ($event.target as HTMLSelectElement).value)"
+              >
+                <option
+                  v-for="m in enabledModelsForChannel(t.channelId)"
+                  :key="m.modelId"
+                  :value="m.upstreamId || m.modelId"
+                >
+                  {{ m.upstreamId || m.modelId }}{{ m.displayName && m.displayName !== (m.upstreamId || m.modelId) ? ` · ${m.displayName}` : '' }}{{ m.capabilities?.credits ? ` [${m.capabilities.credits}]` : '' }}
+                </option>
+                <option value="__custom__">✎ 手动输入自定义模型 ID...</option>
+              </select>
+            </template>
+            <template v-else>
+              <input
+                v-model="t.upstreamModel"
+                class="input mono"
+                style="flex: 1; min-width: 170px"
+                placeholder="输入上游真实模型 ID"
+              />
+              <button
+                v-if="enabledModelsForChannel(t.channelId).length > 0"
+                type="button"
+                class="btn sm"
+                title="切回该专区模型下拉列表"
+                @click="switchTargetToModelList(t)"
+              >
+                选列表
+              </button>
+            </template>
             <input
               v-model.number="t.weight"
               type="number"
               min="1"
               max="20"
               class="input tabular"
-              style="width: 60px"
+              style="width: 58px"
               title="加权轮询权重 (1-20)"
             />
-            <button class="btn sm" title="上移" @click="moveTarget(idx, -1)">↑</button>
-            <button class="btn sm" title="下移" @click="moveTarget(idx, 1)">↓</button>
-            <button class="btn sm danger" @click="removeTarget(idx)">删</button>
+            <button type="button" class="btn sm" title="上移" @click="moveTarget(idx, -1)">↑</button>
+            <button type="button" class="btn sm" title="下移" @click="moveTarget(idx, 1)">↓</button>
+            <button type="button" class="btn sm danger" @click="removeTarget(idx)">删</button>
           </div>
         </div>
 
         <div class="row" style="justify-content: flex-end; margin-top: 16px">
-          <button class="btn" @click="showModal = false">取消</button>
-          <button class="btn primary" @click="saveRoute">保存路由规则</button>
+          <button type="button" class="btn" @click="showModal = false">取消</button>
+          <button type="button" class="btn primary" @click="saveRoute">保存路由规则</button>
         </div>
       </div>
     </div>

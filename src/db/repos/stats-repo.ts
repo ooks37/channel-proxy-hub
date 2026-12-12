@@ -358,6 +358,76 @@ export class StatsRepo {
     return this.queryActivityLogs({ channelId, limit }).items;
   }
 
+  getLatestActivitiesByChannel(channelId: ChannelId): Record<
+    string,
+    Record<
+      string,
+      {
+        id: number;
+        accountId: string;
+        accountName: string;
+        activityId: string;
+        activityName: string;
+        success: boolean;
+        alreadyCompleted: boolean;
+        rewardSummary: string | null;
+        message: string;
+        rawDetail: Record<string, unknown> | null;
+        createdAt: number;
+        isToday: boolean;
+      }
+    >
+  > {
+    const rows = this.db
+      .prepare(
+        `SELECT l.id, l.account_id, l.account_name, l.activity_id, l.activity_name,
+                l.success, l.already_completed, l.reward_summary, l.message,
+                l.raw_detail_json, l.created_at
+         FROM channel_activity_logs l
+         INNER JOIN (
+           SELECT account_id, activity_id, MAX(id) AS max_id
+           FROM channel_activity_logs
+           WHERE channel_id = ?
+           GROUP BY account_id, activity_id
+         ) latest ON latest.max_id = l.id
+         ORDER BY l.created_at DESC`
+      )
+      .all(channelId) as Array<Record<string, any>>;
+
+    const { dayKey: todayKey } = beijingDateParts(Date.now());
+    const result: Record<string, Record<string, any>> = {};
+    for (const r of rows) {
+      const aid = String(r.account_id || '');
+      const actId = String(r.activity_id || '');
+      if (!aid || !actId) continue;
+      let rawDetail: Record<string, unknown> | null = null;
+      if (typeof r.raw_detail_json === 'string' && r.raw_detail_json) {
+        try {
+          rawDetail = JSON.parse(r.raw_detail_json);
+        } catch {
+          rawDetail = null;
+        }
+      }
+      const createdAt = Number(r.created_at || 0);
+      if (!result[aid]) result[aid] = {};
+      result[aid][actId] = {
+        id: Number(r.id),
+        accountId: aid,
+        accountName: String(r.account_name || aid),
+        activityId: actId,
+        activityName: String(r.activity_name || actId),
+        success: Number(r.success) === 1,
+        alreadyCompleted: Number(r.already_completed) === 1,
+        rewardSummary: r.reward_summary ? String(r.reward_summary) : null,
+        message: String(r.message || ''),
+        rawDetail,
+        createdAt,
+        isToday: createdAt > 0 && beijingDateParts(createdAt).dayKey === todayKey,
+      };
+    }
+    return result;
+  }
+
   listGlobalRequestLogs(limit = 60, channelId?: ChannelId): Array<Record<string, unknown>> {
     return this.queryRequestLogs({ channelId, limit }).items;
   }

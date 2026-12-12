@@ -4,6 +4,7 @@ import Icon from './Icon.vue';
 
 const props = defineProps<{
   modelId: string;
+  selectedModel?: any;
   channelId?: string;
   accounts?: any[];
   modelOptions?: Array<{ id: string; label?: string }>;
@@ -52,7 +53,47 @@ watch(
 const protocol = ref<'openai' | 'anthropic' | 'responses' | 'images'>('openai');
 const useStream = ref(true);
 const pinnedAccountId = ref('');
+const reasoningEffort = ref('');
 const showSystemPrompt = ref(false);
+
+const playgroundReasoningOptions = computed(() => {
+  const caps = props.selectedModel?.capabilities || {};
+  const modelDefault = caps.reasoningEffort || caps.defaultEffort || '';
+  const opts: Array<{ value: string; label: string }> = [
+    { value: '', label: modelDefault ? `思考: 默认(${modelDefault})` : '思考: 跟随模型' },
+  ];
+  const seen = new Set<string>(['']);
+  const canDisable = caps.canDisableThinking !== false;
+  if (canDisable) {
+    opts.push({ value: 'none', label: '关闭思考 (off)' });
+    seen.add('none');
+  }
+  const efforts: string[] =
+    Array.isArray(caps.reasoningEfforts) && caps.reasoningEfforts.length > 0
+      ? caps.reasoningEfforts.map(String)
+      : ['low', 'medium', 'high', 'xhigh', 'max'];
+  const labelMap: Record<string, string> = {
+    low: '思考: 低 (low)',
+    medium: '思考: 中 (medium)',
+    high: '思考: 高 (high)',
+    xhigh: '思考: 极高 (xhigh)',
+    max: '思考: 最高 (max)',
+  };
+  for (const e of efforts) {
+    const k = e.trim().toLowerCase();
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    opts.push({ value: k, label: labelMap[k] || `思考: ${k}` });
+  }
+  return opts;
+});
+
+watch(
+  () => props.modelId,
+  () => {
+    reasoningEffort.value = '';
+  }
+);
 const systemPrompt = ref('');
 const inputText = ref('');
 const messages = ref<ChatItem[]>([]);
@@ -180,11 +221,20 @@ async function sendMessage(presetText?: string) {
       payload.prompt = prompt;
       payload.stream = false;
       delete payload.messages;
-    } else if (protocol.value === 'anthropic' && systemPrompt.value.trim()) {
-      payload.system = systemPrompt.value.trim();
-      payload.messages = historyMsgs.filter((m) => m.role !== 'system');
+    } else if (protocol.value === 'anthropic') {
+      if (systemPrompt.value.trim()) {
+        payload.system = systemPrompt.value.trim();
+        payload.messages = historyMsgs.filter((m) => m.role !== 'system');
+      }
+      if (reasoningEffort.value === 'none') {
+        payload.thinking = { type: 'disabled' };
+      } else if (reasoningEffort.value) {
+        const budgetMap: Record<string, number> = { low: 2048, medium: 8192, high: 16384, xhigh: 24576, max: 32768 };
+        payload.thinking = { type: 'enabled', budget_tokens: budgetMap[reasoningEffort.value] ?? 8192 };
+      }
     } else if (protocol.value === 'responses') {
       if (systemPrompt.value.trim()) payload.instructions = systemPrompt.value.trim();
+      if (reasoningEffort.value) payload.reasoning = { effort: reasoningEffort.value };
       payload.input = historyMsgs
         .filter((m) => m.role !== 'system')
         .map((m) => ({
@@ -193,6 +243,8 @@ async function sendMessage(presetText?: string) {
           content: [{ type: m.role === 'assistant' ? 'output_text' : 'input_text', text: m.content }],
         }));
       delete payload.messages;
+    } else if (reasoningEffort.value) {
+      payload.reasoning_effort = reasoningEffort.value;
     }
 
     const res = await fetch('/api/test-model', {
@@ -446,6 +498,18 @@ function onKeydown(e: KeyboardEvent) {
             生图
           </button>
         </div>
+
+        <select
+          v-if="protocol !== 'images'"
+          v-model="reasoningEffort"
+          class="select"
+          style="width: auto; max-width: 145px; padding: 4px 8px; font-size: 11px"
+          title="临时调整本次实测的深度思考档位"
+        >
+          <option v-for="opt in playgroundReasoningOptions" :key="opt.value" :value="opt.value">
+            {{ opt.label }}
+          </option>
+        </select>
 
         <label class="row" style="font-size: 12px; color: var(--muted); cursor: pointer; gap: 4px">
           <input v-model="useStream" type="checkbox" />

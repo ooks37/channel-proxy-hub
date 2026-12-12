@@ -2,10 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import { CHANNEL_IDS, isChannelId, type ChannelId, type ChannelPod } from '../types/channel.js';
+import { CHANNEL_IDS, isChannelId, type ChannelId, type ChannelPod, type ProxyProtocol } from '../types/channel.js';
 import type { SqliteDatabase } from '../db/index.js';
 import type { AccountRepo } from '../db/repos/account-repo.js';
-import type { ProxyRepo } from '../db/repos/proxy-repo.js';
+import {
+  buildProxyUrlFromParts,
+  normalizeFlexibleProxyLine,
+  type ProxyRepo,
+} from '../db/repos/proxy-repo.js';
 import type { ModelRepo } from '../db/repos/model-repo.js';
 import type { ConfigRepo } from '../db/repos/config-repo.js';
 import type { RouterRepo } from '../db/repos/router-repo.js';
@@ -138,31 +142,68 @@ export function registerAdminGlobalResourceRoutes(
     };
   });
 
+  const VALID_PROXY_PROTOCOLS = new Set<ProxyProtocol>(['http', 'https', 'socks4', 'socks5', 'socks5h']);
+
   app.post('/api/proxies', async (req, reply) => {
     const body = (req.body as Record<string, any>) || {};
     try {
       if (typeof body.batchText === 'string') {
+        const rawDefaultProto = String(body.defaultProtocol || 'socks5h').trim().toLowerCase() as ProxyProtocol;
+        const defaultProtocol: ProxyProtocol = VALID_PROXY_PROTOCOLS.has(rawDefaultProto)
+          ? rawDefaultProto
+          : 'socks5h';
         const lines = body.batchText
           .split(/\r?\n/)
           .map((l: string) => l.trim())
           .filter((l: string) => l && !l.startsWith('#'));
         let createdCount = 0;
         let reusedCount = 0;
-        const proxies = lines.map((line: string, idx: number) => {
+        const proxies: ReturnType<ProxyRepo['createOrReuse']>['proxy'][] = [];
+        const errors: Array<{ line: string; error: string }> = [];
+        lines.forEach((line: string, idx: number) => {
           const [urlPart, ...rest] = line.split(/\s+/);
           const labelPart = rest.join(' ').trim();
-          const res = deps.proxyRepo.createOrReuse(
-            { url: urlPart, label: labelPart || `节点-${idx + 1}`, groupTag: body.groupTag },
-            'global'
-          );
-          if (res.reused) reusedCount++;
-          else createdCount++;
-          return res.proxy;
+          try {
+            const normalizedUrl = normalizeFlexibleProxyLine(urlPart, defaultProtocol);
+            const res = deps.proxyRepo.createOrReuse(
+              { url: normalizedUrl, label: labelPart || `节点-${idx + 1}`, groupTag: body.groupTag },
+              'global'
+            );
+            if (res.reused) reusedCount++;
+            else createdCount++;
+            proxies.push(res.proxy);
+          } catch (lineErr: any) {
+            errors.push({ line, error: lineErr?.message || '格式无效' });
+          }
         });
-        return { count: proxies.length, createdCount, reusedCount, proxies };
+        if (proxies.length === 0 && errors.length > 0) {
+          return reply.code(400).send({ error: `批量导入代理全部失败: ${errors[0].error}`, errors });
+        }
+        return { count: proxies.length, createdCount, reusedCount, proxies, errors };
       }
+
+      let rawUrl = String(body.url || '').trim();
+      if (!rawUrl && body.host != null && String(body.host).trim()) {
+        const proto = String(body.protocol || 'socks5h').trim().toLowerCase() as ProxyProtocol;
+        if (!VALID_PROXY_PROTOCOLS.has(proto)) {
+          return reply.code(400).send({ error: `不支持的代理协议 "${proto}"，仅支持 http/https/socks4/socks5/socks5h` });
+        }
+        const host = String(body.host).trim();
+        const port = Number(body.port);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+          return reply.code(400).send({ error: '代理端口不合法，请填写 1~65535 之间的整数' });
+        }
+        rawUrl = buildProxyUrlFromParts({
+          protocol: proto,
+          host,
+          port,
+          username: body.username != null && String(body.username).trim() ? String(body.username).trim() : null,
+          password: body.password != null && String(body.password) !== '' ? String(body.password) : null,
+        });
+      }
+
       const res = deps.proxyRepo.createOrReuse(
-        { label: body.label, groupTag: body.groupTag, url: String(body.url || '') },
+        { label: body.label, groupTag: body.groupTag, url: rawUrl },
         'global'
       );
       return { proxy: res.proxy, reused: res.reused };
@@ -634,11 +675,13 @@ export function registerAdminGlobalResourceRoutes(
                 : a.proxyId && deps.proxyRepo.getById(String(a.proxyId))
                 ? String(a.proxyId)
                 : null;
+            const wasBound = a.proxyMode === 'bound';
+            const missingBoundProxy = wasBound && !mappedProxyId;
             const createdAcc = deps.accountRepo.create(cid, {
               name: a.name || `${cid}-imported`,
-              enabled: a.enabled !== false,
-              proxyMode: a.proxyMode === 'bound' && mappedProxyId ? 'bound' : 'direct',
-              proxyId: mappedProxyId,
+              enabled: missingBoundProxy ? false : a.enabled !== false,
+              proxyMode: wasBound ? 'bound' : 'direct',
+              proxyId: mappedProxyId ?? (wasBound && a.proxyId ? String(a.proxyId) : null),
               maxConcurrency: a.maxConcurrency,
               priority: a.priority,
               remainCredits: a.remainCredits,
@@ -647,9 +690,15 @@ export function registerAdminGlobalResourceRoutes(
               fingerprint: a.fingerprint,
               quotaDetail: a.quotaDetail,
             });
-            if (a.checkinState) {
+            if (missingBoundProxy || a.checkinState) {
               deps.accountRepo.update(cid, createdAcc.id, {
-                checkinState: a.checkinState,
+                ...(a.checkinState ? { checkinState: a.checkinState } : {}),
+                ...(missingBoundProxy
+                  ? {
+                      lastError:
+                        '导入备份时原绑定代理未找到，已自动停用并保持 Fail-Closed 防止直连泄漏',
+                    }
+                  : {}),
               });
             }
             existingNames.add(sig);
@@ -676,21 +725,27 @@ export function registerAdminGlobalResourceRoutes(
       os.tmpdir(),
       `cph-backup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.db`
     );
-    try {
-      const escaped = tmpFile.replace(/'/g, "''");
-      deps.db.exec(`VACUUM INTO '${escaped}'`);
-      const buf = fs.readFileSync(tmpFile);
-      const dateStr = new Date().toISOString().slice(0, 10);
-      return reply
-        .header('Content-Type', 'application/x-sqlite3')
-        .header('Content-Disposition', `attachment; filename="channel-proxy-hub-${dateStr}.db"`)
-        .send(buf);
-    } finally {
+    const cleanupTmp = () => {
       try {
         if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
       } catch {
         // ignore cleanup error
       }
+    };
+    try {
+      const escaped = tmpFile.replace(/'/g, "''");
+      deps.db.exec(`VACUUM INTO '${escaped}'`);
+      const stream = fs.createReadStream(tmpFile);
+      stream.once('close', cleanupTmp);
+      stream.once('error', cleanupTmp);
+      const dateStr = new Date().toISOString().slice(0, 10);
+      return reply
+        .header('Content-Type', 'application/x-sqlite3')
+        .header('Content-Disposition', `attachment; filename="channel-proxy-hub-${dateStr}.db"`)
+        .send(stream);
+    } catch (err) {
+      cleanupTmp();
+      throw err;
     }
   });
 }

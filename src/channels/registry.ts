@@ -4,6 +4,8 @@ import { createWorkBuddyCnChannel } from './workbuddy-cn/index.js';
 import { createWorkBuddyIntlChannel } from './workbuddy-intl/index.js';
 import { createZCodeCnChannel } from './zcode-cn/index.js';
 import { createZCodeIntlChannel } from './zcode-intl/index.js';
+import { createAutoClawCnChannel } from './autoclaw-cn/index.js';
+import { createAutoClawIntlChannel } from './autoclaw-intl/index.js';
 import { createRaccoonChannel } from './raccoon/index.js';
 import { createTraeChannel } from './trae/index.js';
 import { createModelScopeCnChannel } from './modelscope-cn/index.js';
@@ -15,6 +17,8 @@ export function createChannelRegistry(transport: AccountTransport): Record<Chann
     'workbuddy-intl': createWorkBuddyIntlChannel(transport),
     'zcode-cn': createZCodeCnChannel(transport),
     'zcode-intl': createZCodeIntlChannel(transport),
+    'autoclaw-cn': createAutoClawCnChannel(transport),
+    'autoclaw-intl': createAutoClawIntlChannel(transport),
     raccoon: createRaccoonChannel(transport),
     trae: createTraeChannel(transport),
     'modelscope-cn': createModelScopeCnChannel(transport),

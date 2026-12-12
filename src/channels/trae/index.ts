@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import type {
   AccountRecord,
+  ChannelActivityPreview,
   ChannelActivityResult,
   ChannelPod,
   QuotaPackageItem,
@@ -33,6 +35,7 @@ export interface TraeHeaderIdentity {
   uid?: string;
   machineId?: string;
   deviceId?: string;
+  deviceBrand?: string;
 }
 
 /**
@@ -59,7 +62,7 @@ export function buildTraeSoloHeaders(
     'X-Ide-Version-Type': 'stable',
     'X-Device-Type': 'windows',
     'X-OS-Version': TRAE_OS_VERSION,
-    'X-Device-Brand': TRAE_DEVICE_BRAND,
+    'X-Device-Brand': identity.deviceBrand?.trim() || TRAE_DEVICE_BRAND,
     'Request-Traffic-Type': 'prod',
   };
   if (identity.uid && identity.uid.trim()) {
@@ -283,6 +286,36 @@ export function buildTraeUgHeaders(
   return headers;
 }
 
+export function buildTraeDeviceProof(
+  privateKeyPem: string,
+  exchangePath: string,
+  clientId: string,
+  refreshToken: string
+): { Signature: string; Timestamp: number; Nonce: string } {
+  const timestamp = Math.floor(Date.now() / 1000);
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const payload = `POST\n${exchangePath}\n${clientId}\n${refreshToken}\n${timestamp}\n${nonce}`;
+  const sig = crypto
+    .sign('sha256', Buffer.from(payload, 'utf-8'), { key: privateKeyPem, dsaEncoding: 'der' })
+    .toString('base64');
+  return { Signature: sig, Timestamp: timestamp, Nonce: nonce };
+}
+
+function normalizeTraeApiOrigin(rawHost: string): string {
+  const trimmed = rawHost.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const u = new URL(withProto);
+    if (u.hostname.toLowerCase().startsWith('www.')) {
+      return `${u.protocol}//api.${u.hostname.slice(4)}`.replace(/\/+$/, '');
+    }
+    return `${u.protocol}//${u.host}`.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
 export function parseTraeExchangeResult(raw: any): {
   accessToken: string;
   refreshToken: string;
@@ -345,10 +378,9 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
         { id: 'usage', name: '双接口额度与积分包到期查询', description: '合并读取 ide_user_ent_usage (含 expire_time) 与 ide_user_pay_status 并同步至全局 FEFO 路由', category: 'quota', supportsBatch: true },
       ],
       defaultModels: [
-        { modelId: 'glm-5.2-solo', upstreamId: 'glm-5.2', displayName: 'Trae GLM-5.2 SOLO', aliases: ['trae-glm-5.2', 'glm-5.2'] },
         { modelId: 'glm-5.3-solo', upstreamId: 'glm-5.3', displayName: 'Trae GLM-5.3 SOLO', aliases: ['trae-glm-5.3', 'glm-5.3'] },
+        { modelId: 'glm-5.2-solo', upstreamId: 'glm-5.2', displayName: 'Trae GLM-5.2 SOLO', aliases: ['trae-glm-5.2', 'glm-5.2'] },
         { modelId: 'deepseek-v4.1-flash-solo', upstreamId: 'deepseek-v4.1-flash', displayName: 'Trae DeepSeek V4.1 Flash', aliases: ['trae-deepseek-v4.1-flash', 'deepseek-v4.1-flash'] },
-        { modelId: 'claude-3-7-sonnet-solo', upstreamId: 'claude-3-7-sonnet', displayName: 'Trae Claude 3.7 Sonnet', aliases: ['trae-claude-3-7-sonnet', 'claude-3-7-sonnet'] },
       ],
     },
 
@@ -360,6 +392,7 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
           uid: String(account.credentials.uid || ''),
           machineId: String(account.credentials.machineId || ''),
           deviceId: String(account.credentials.deviceId || ''),
+          deviceBrand: typeof account.fingerprint?.deviceModel === 'string' ? account.fingerprint.deviceModel : undefined,
         },
         true
       );
@@ -555,19 +588,85 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
       return { success: false, message: `Trae 不支持动作: ${activityId}` };
     },
 
+    async previewActivities(account): Promise<Record<string, ChannelActivityPreview>> {
+      const token = String(account.credentials.accessToken || account.credentials.apiKey || '').trim();
+      if (!token) return {};
+      const roundDeviceId = generateTraeCheckinDeviceId();
+      const ugHeaders = buildTraeUgHeaders(token, 'jwt', roundDeviceId);
+      try {
+        const st = await transport.requestJson<Record<string, any>>(account, {
+          method: 'POST',
+          url: `${TRAE_UG_HOST}/trae/api/v2/ug/checkin_credits/status`,
+          headers: ugHeaders,
+          body: {},
+          timeoutMs: 15_000,
+        });
+        const code = Number(st.data?.code ?? -1);
+        if (code === 9074) {
+          return {
+            checkin: {
+              activityId: 'checkin',
+              status: 'ineligible',
+              label: '9074 限流暂停',
+              detail: '上游返回 9074 限流，按防封策略暂不可签',
+              checkedAt: Date.now(),
+            },
+          };
+        }
+        if (code === 1001 || st.status === 401) {
+          return {
+            checkin: {
+              activityId: 'checkin',
+              status: 'error',
+              label: 'JWT 已失效',
+              detail: '服务端拒绝当前 JWT，请刷新令牌或重新登录',
+              checkedAt: Date.now(),
+            },
+          };
+        }
+        const already = Boolean(st.data?.data?.checked_in || st.data?.data?.did_checked_in);
+        return {
+          checkin: already
+            ? {
+                activityId: 'checkin',
+                status: 'completed',
+                label: '今日已签',
+                detail: 'Trae SOLO 今日签到已完成',
+                checkedAt: Date.now(),
+              }
+            : {
+                activityId: 'checkin',
+                status: 'claimable',
+                label: '今日可签',
+                detail: '今日尚未签到，可点击执行 SOLO 每日签到',
+                checkedAt: Date.now(),
+              },
+        };
+      } catch (err: any) {
+        return {
+          checkin: {
+            activityId: 'checkin',
+            status: 'error',
+            label: '探测异常',
+            detail: err?.message || String(err),
+            checkedAt: Date.now(),
+          },
+        };
+      }
+    },
+
     /**
-     * Exact 1:1 /cloudide/api/v3/trae/oauth/ExchangeToken refresh flow:
-     * - Single-use rotating RefreshToken + ClientSecret: "-"
+     * Trae token refresh flow:
+     * 1. When devicePrivateKey exists, tries modern /trae/api/v3/oauth/ExchangeToken + ECDSA-P256 DeviceProof first.
+     * 2. Falls back to /cloudide/api/v3/trae/oauth/ExchangeToken with ClientSecret: "-".
+     * - Normalizes any legacy www.trae.* apiHost -> api.trae.*
      * - Retries alternate ClientID ONLY on HTTP 400 containing "10101" / "not matched to the client"
      */
     async refreshCredentials(account) {
       const refreshToken = String(account.credentials.refreshToken || '').trim();
       if (!refreshToken) return null;
 
-      const rawHost = String(account.credentials.apiHost || '').trim();
-      const normalizedHost = rawHost
-        ? (rawHost.startsWith('http://') || rawHost.startsWith('https://') ? rawHost : `https://${rawHost}`).replace(/\/+$/, '')
-        : '';
+      const normalizedHost = normalizeTraeApiOrigin(String(account.credentials.apiHost || ''));
       const candidateHosts = Array.from(
         new Set([normalizedHost, 'https://api.trae.cn', 'https://api.trae.com.cn'].filter(Boolean))
       );
@@ -576,52 +675,111 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
       const clientIds = Array.from(
         new Set([storedClientId, TRAE_SOLO_CLIENT_ID, TRAE_IDE_CLIENT_ID].filter(Boolean))
       );
+      const devicePrivateKey = typeof account.fingerprint?.devicePrivateKey === 'string'
+        ? account.fingerprint.devicePrivateKey.trim()
+        : '';
+      const devicePublicKey = typeof account.fingerprint?.devicePublicKey === 'string'
+        ? account.fingerprint.devicePublicKey.trim()
+        : '';
 
-      for (const clientId of clientIds) {
-        let clientMismatch = false;
-        for (const host of candidateHosts) {
-          const res = await transport.requestJson<Record<string, any>>(account, {
-            method: 'POST',
-            url: `${host}/cloudide/api/v3/trae/oauth/ExchangeToken`,
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-              'User-Agent': TRAE_CLIENT_UA,
-            },
-            body: {
+      const tryExchange = async (
+        host: string,
+        clientId: string,
+        useDeviceProof: boolean
+      ) => {
+        const path = useDeviceProof
+          ? '/trae/api/v3/oauth/ExchangeToken'
+          : '/cloudide/api/v3/trae/oauth/ExchangeToken';
+        const body: Record<string, unknown> = useDeviceProof
+          ? {
+              ClientID: clientId,
+              ClientSecret: '',
+              RefreshToken: refreshToken,
+              IDEVersion: TRAE_IDE_VERSION,
+              DeviceInfo: {
+                DeviceID: String(account.credentials.deviceId || account.fingerprint?.deviceId || ''),
+                MachineID: String(account.credentials.machineId || account.fingerprint?.machineId || ''),
+                PlatformCode: clientId === TRAE_SOLO_CLIENT_ID ? 'SOLO_PC' : 'IDE_PC',
+                DeviceType: 'PC',
+                DeviceName: String(account.fingerprint?.deviceName || TRAE_DEVICE_NAME),
+                DeviceModel: String(account.fingerprint?.deviceModel || TRAE_DEVICE_BRAND),
+                ClientVersion: TRAE_IDE_VERSION,
+                DevicePublicKey: devicePublicKey,
+                DeviceBrand: 'Microsoft',
+                DeviceCPU: '',
+                OSInfo: 'windows',
+                OSVersion: TRAE_OS_VERSION,
+              },
+              DeviceProof: buildTraeDeviceProof(devicePrivateKey, path, clientId, refreshToken),
+            }
+          : {
               ClientID: clientId,
               ClientSecret: '-',
               RefreshToken: refreshToken,
               UserID: '',
-            },
-            timeoutMs: 20_000,
-          });
-          if (res.status >= 200 && res.status < 300) {
-            const parsed = parseTraeExchangeResult(res.data);
-            if (parsed.accessToken) {
-              return {
-                credentials: {
-                  ...account.credentials,
-                  accessToken: parsed.accessToken,
-                  refreshToken: parsed.refreshToken || refreshToken,
-                  authClientId: parsed.authClientId || clientId,
-                  ...(parsed.expiresAt ? { expiresAt: parsed.expiresAt } : {}),
-                  refreshedAt: Date.now(),
-                },
-                expiresAt: parsed.expiresAt,
-              };
+            };
+        return transport.requestJson<Record<string, any>>(account, {
+          method: 'POST',
+          url: `${host}${path}`,
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            ...(useDeviceProof ? { 'x-cloudide-token': '' } : {}),
+            'User-Agent': TRAE_CLIENT_UA,
+          },
+          body,
+          timeoutMs: 20_000,
+        });
+      };
+
+      const modes = devicePrivateKey ? [true, false] : [false];
+
+      for (const clientId of clientIds) {
+        let clientMismatch = false;
+        for (const host of candidateHosts) {
+          for (const useDeviceProof of modes) {
+            let res;
+            try {
+              res = await tryExchange(host, clientId, useDeviceProof);
+            } catch (err: any) {
+              if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                throw err;
+              }
+              continue;
+            }
+            if (res.status >= 200 && res.status < 300) {
+              const parsed = parseTraeExchangeResult(res.data);
+              if (parsed.accessToken) {
+                return {
+                  credentials: {
+                    ...account.credentials,
+                    accessToken: parsed.accessToken,
+                    refreshToken: parsed.refreshToken || refreshToken,
+                    authClientId: parsed.authClientId || clientId,
+                    apiHost: host,
+                    ...(parsed.expiresAt ? { expiresAt: parsed.expiresAt } : {}),
+                    refreshedAt: Date.now(),
+                  },
+                  expiresAt: parsed.expiresAt,
+                };
+              }
+            }
+            const rawText = String(res.rawText || '');
+            if (
+              res.status === 400 &&
+              (rawText.includes('10101') || rawText.toLowerCase().includes('not matched to the client'))
+            ) {
+              if (!useDeviceProof) {
+                clientMismatch = true;
+                break;
+              }
+              continue;
+            }
+            if (res.status === 401 || rawText.includes('20101')) {
+              return null; // Hard unauthorized — do NOT retry alternate clientId
             }
           }
-          if (
-            res.status === 400 &&
-            (res.rawText.includes('10101') || res.rawText.toLowerCase().includes('not matched to the client'))
-          ) {
-            clientMismatch = true;
-            break;
-          }
-          if (res.status === 401 || res.rawText.includes('20101')) {
-            return null; // Hard unauthorized — do NOT retry alternate clientId
-          }
+          if (clientMismatch) break;
         }
         if (!clientMismatch) break;
       }
@@ -638,6 +796,7 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
           uid: String(account.credentials.uid || ''),
           machineId: String(account.credentials.machineId || ''),
           deviceId: String(account.credentials.deviceId || ''),
+          deviceBrand: typeof account.fingerprint?.deviceModel === 'string' ? account.fingerprint.deviceModel : undefined,
         },
         false
       );
@@ -696,6 +855,20 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
             // default true
           }
         }
+        const rawCredits =
+          item?.display_config?.credits ??
+          item?.display_config?.credit_cost ??
+          item?.display_config?.multiplier ??
+          item?.display_config?.billing_tag ??
+          item?.credits ??
+          item?.credit_cost;
+        const credits =
+          typeof rawCredits === 'string' && rawCredits.trim()
+            ? rawCredits.trim()
+            : typeof rawCredits === 'number' && Number.isFinite(rawCredits)
+            ? `x${rawCredits}`
+            : undefined;
+        const description = String(item?.display_config?.description || item?.display_config?.desc || '').trim() || undefined;
         out.push({
           modelId: `${cfgName}-solo`,
           upstreamId: cfgName,
@@ -708,6 +881,9 @@ export function createTraeChannel(transport: AccountTransport): ChannelPod {
             tools: supportsToolCall,
             maxInputTokens,
             maxOutputTokens: maxOutVals.length ? Math.min(...maxOutVals) : undefined,
+            ...(credits ? { credits } : {}),
+            ...(description ? { description } : {}),
+            syncedAt: Date.now(),
           },
         });
       }

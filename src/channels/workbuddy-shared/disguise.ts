@@ -1,19 +1,19 @@
 import type { AccountRecord } from '../../types/channel.js';
 import { generateTraceIds } from '../../core/disguise/fingerprint-store.js';
 
-export const WB_CN_CHAT_UA = 'WorkBuddy/5.5.4 WorkBuddy/5.5.4 CLI/2.137.1';
-export const WB_INTL_CHAT_UA = 'WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0';
-export const WB_INTL_CONFIG_UA = 'WorkBuddy/5.5.2 WorkBuddy AI/5.5.2 CLI/2.137.1';
+export const WB_CN_CHAT_UA = 'WorkBuddy/5.9.4 WorkBuddy/5.9.4 CLI/2.165.0';
+export const WB_INTL_CHAT_UA = 'workbuddy-ai/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0';
+export const WB_INTL_CONFIG_UA = 'workbuddy-ai/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0';
 export const WB_CHAT_UA = WB_CN_CHAT_UA;
-export const WB_DESKTOP_EVENT_UA = 'WorkBuddy/5.5.6 WorkBuddy/5.5.6 CLI/2.137.1';
+export const WB_DESKTOP_EVENT_UA = 'WorkBuddy/5.9.4 WorkBuddy/5.9.4 CLI/2.165.0';
 export const WB_GROWTH_CLI_UA = 'CLI/2.63.2 CodeBuddy/2.63.2';
 export const WB_WEB_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.7204.251 Safari/537.36';
 export const WB_MP_UA =
   'Mozilla/5.0 (Linux; Android 14; MicroMessenger/8.0.49 WeChat/0.8.0 MiniProgramEnv/android; wkbrowser xweb)';
 
-export const WB_CN_IDE_VERSION = '5.5.4';
-export const WB_INTL_IDE_VERSION = '5.8.4';
+export const WB_CN_IDE_VERSION = '5.9.4';
+export const WB_INTL_IDE_VERSION = '5.9.4';
 export const WB_IDE_VERSION = WB_CN_IDE_VERSION;
 export const WB_CN_CHAT_ORIGIN = 'https://copilot.tencent.com';
 export const WB_CN_BILLING_ORIGIN = 'https://www.codebuddy.cn';
@@ -140,9 +140,12 @@ export function buildWorkBuddyBillingHeaders(
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
+    'User-Agent': edition === 'intl' ? WB_INTL_CONFIG_UA : WB_CN_CHAT_UA,
     Authorization: `Bearer ${token}`,
-    'X-User-Id': uid,
   };
+  if (uid) {
+    headers['X-User-Id'] = uid;
+  }
   if (domain) {
     headers['X-Domain'] = domain;
   }
@@ -154,7 +157,7 @@ export function buildWorkBuddyBillingHeaders(
     headers['User-Agent'] = edition === 'intl' ? WB_INTL_CONFIG_UA : WB_CN_CHAT_UA;
     headers['X-IDE-Type'] = 'WorkBuddy';
     headers['X-IDE-Name'] = 'WorkBuddy';
-    headers['X-IDE-Version'] = edition === 'intl' ? '5.5.2' : WB_CN_IDE_VERSION;
+    headers['X-IDE-Version'] = edition === 'intl' ? WB_INTL_IDE_VERSION : WB_CN_IDE_VERSION;
     headers['X-Product'] = edition === 'intl' ? 'WorkBuddy AI' : 'WorkBuddy';
   }
   return headers;

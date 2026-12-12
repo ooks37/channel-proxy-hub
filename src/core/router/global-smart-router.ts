@@ -38,6 +38,7 @@ export interface RouteLease {
 
 export interface RouteOutcome {
   success?: boolean;
+  cancelled?: boolean;
   rateLimited?: boolean;
   is429?: boolean;
   failed?: boolean;
@@ -456,7 +457,9 @@ export class GlobalSmartRouter {
       const stickyKey = `${stickyScope}::${sessionKey}`;
       const sticky = this.stickyMap.get(stickyKey);
       if (sticky && sticky.expiresAt > now) {
-        const target = enabledTargets.find((t) => t.channelId === sticky.channelId);
+        const target = enabledTargets.find(
+          (t) => t.channelId === sticky.channelId && t.upstreamModel === sticky.upstreamModel
+        );
         if (target) {
           const accounts = this.deps.listChannelAccounts(sticky.channelId);
           const acc = accounts.find((a) => a.id === sticky.accountId);
@@ -611,7 +614,9 @@ export class GlobalSmartRouter {
       this.inFlight.set(lease.account.id, cur - 1);
     }
 
-    if (outcome?.rateLimited || outcome?.failed) {
+    if (outcome?.cancelled) {
+      this.deps.cooldownRepo?.cancelAttempt(lease.account.id, lease.upstreamModel);
+    } else if (outcome?.rateLimited || outcome?.failed) {
       if (this.deps.cooldownRepo) {
         this.deps.cooldownRepo.recordFailure(lease.account.id, lease.upstreamModel, {
           is429: outcome.is429 ?? outcome.rateLimited,
@@ -635,7 +640,8 @@ export class GlobalSmartRouter {
       }
     }
 
-    while (this.waiters.length > 0) {
+    // Wake 1 waiter per released slot to avoid thundering-herd SQLite scans
+    if (this.waiters.length > 0) {
       const w = this.waiters.shift()!;
       clearTimeout(w.timer);
       w.resolve();

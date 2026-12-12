@@ -1,6 +1,44 @@
 import crypto from 'node:crypto';
 import type { AccountFingerprint, AccountRecord } from '../../types/channel.js';
 
+const DESKTOP_MODELS = [
+  '83DG',
+  'Latitude 5440',
+  'ThinkPad X1 Carbon Gen 11',
+  'ROG Strix G16',
+  'Surface Laptop 5',
+  'MateBook 14',
+  'Inspiron 15 3530',
+  'ProBook 450 G10',
+] as const;
+
+const SCREEN_RESOLUTIONS = [
+  '1920x1080',
+  '2560x1440',
+  '1920x1200',
+  '2560x1600',
+  '1680x1050',
+] as const;
+
+const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+
+export function randomDesktopDeviceName(): string {
+  let suffix = '';
+  const bytes = crypto.randomBytes(7);
+  for (let i = 0; i < 7; i++) {
+    suffix += ALNUM[bytes[i] % ALNUM.length];
+  }
+  return `DESKTOP-${suffix}`;
+}
+
+export function randomDesktopModel(): string {
+  return DESKTOP_MODELS[crypto.randomInt(0, DESKTOP_MODELS.length)];
+}
+
+export function randomScreenResolution(): string {
+  return SCREEN_RESOLUTIONS[crypto.randomInt(0, SCREEN_RESOLUTIONS.length)];
+}
+
 export function randomDigits(length: number): string {
   let out = '';
   while (out.length < length) {
@@ -65,7 +103,7 @@ export function ensureAccountFingerprint(
         : typeof account.credentials?.device_id === 'string' && account.credentials.device_id.trim()
         ? account.credentials.device_id.trim()
         : '';
-    fp.deviceId = credDeviceId || crypto.randomUUID();
+    fp.deviceId = credDeviceId || (account.channelId === 'trae' ? randomDigits(16) : crypto.randomUUID());
     mutated = true;
   }
 
@@ -91,6 +129,21 @@ export function ensureAccountFingerprint(
 
   if (!fp.installationId) {
     fp.installationId = crypto.randomUUID();
+    mutated = true;
+  }
+
+  if (!fp.deviceName) {
+    fp.deviceName = randomDesktopDeviceName();
+    mutated = true;
+  }
+
+  if (!fp.deviceModel) {
+    fp.deviceModel = randomDesktopModel();
+    mutated = true;
+  }
+
+  if (!fp.screenResolution) {
+    fp.screenResolution = randomScreenResolution();
     mutated = true;
   }
 

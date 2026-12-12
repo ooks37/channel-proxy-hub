@@ -1,4 +1,4 @@
-import type { ChannelActivityResult, ChannelPod } from '../../types/channel.js';
+import type { ChannelActivityPreview, ChannelActivityResult, ChannelPod } from '../../types/channel.js';
 import type { AccountTransport } from '../../core/egress/account-transport.js';
 import {
   buildWorkBuddyBillingHeaders,
@@ -28,7 +28,7 @@ export function createWorkBuddyIntlChannel(transport: AccountTransport): Channel
       shortName: 'WB 国际',
       region: 'intl',
       badge: 'workbuddy.ai',
-      description: 'WorkBuddy 国际版 (workbuddy.ai) 独立专区：5.8.4 原生客户端伪装、/v2 每日打卡、桌面流式 + Web 会话双保活与真实周期配额读数',
+      description: 'WorkBuddy 国际版 (workbuddy.ai) 独立专区：5.9.4 原生客户端伪装、/v2 每日打卡、桌面流式 + Web 会话双保活与真实周期配额读数',
       defaultEndpoint: WB_INTL_ORIGIN,
       defaultMaxConcurrency: 2,
       defaultCheckinCron: '10 9 * * *',
@@ -51,9 +51,9 @@ export function createWorkBuddyIntlChannel(transport: AccountTransport): Channel
       ],
       defaultModels: [
         { modelId: 'deepseek-v4.1-flash', upstreamId: 'deepseek-v4.1-flash', displayName: 'DeepSeek V4.1 Flash (Intl)', aliases: ['deepseek-flash'] },
-        { modelId: 'claude-3-7-sonnet', upstreamId: 'claude-3-7-sonnet', displayName: 'Claude 3.7 Sonnet (Intl)', aliases: [] },
-        { modelId: 'claude-3-5-sonnet-20241022', upstreamId: 'claude-3-5-sonnet-20241022', displayName: 'Claude 3.5 Sonnet (Intl)', aliases: [] },
-        { modelId: 'gpt-4o', upstreamId: 'gpt-4o', displayName: 'GPT-4o (Intl)', aliases: [] },
+        { modelId: 'deepseek-v4-pro', upstreamId: 'deepseek-v4-pro', displayName: 'DeepSeek V4 Pro (Intl)', aliases: [] },
+        { modelId: 'glm-5.3', upstreamId: 'glm-5.3', displayName: 'GLM-5.3 (Intl)', aliases: [] },
+        { modelId: 'glm-5.3-flash', upstreamId: 'glm-5.3-flash', displayName: 'GLM-5.3 Flash (Intl)', aliases: [] },
         { modelId: 'minimax-m3.1-flash', upstreamId: 'minimax-m3.1-flash', displayName: 'MiniMax M3.1 Flash (Intl)', aliases: [] },
       ],
     },
@@ -71,7 +71,7 @@ export function createWorkBuddyIntlChannel(transport: AccountTransport): Channel
         method: 'POST',
         headers,
         body,
-        disguiseReport: report || 'WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0 国际版伪装',
+        disguiseReport: report || 'workbuddy-ai/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0 国际版伪装',
         upstreamProtocol: 'openai-chat',
         forceUpstreamStream: true,
       };
@@ -90,7 +90,7 @@ export function createWorkBuddyIntlChannel(transport: AccountTransport): Channel
         let desktopModel: string | null = null;
         let webConvId: string | null = null;
 
-        // 1. Minimal desktop stream chat (with full 5.8.4 disguise)
+        // 1. Minimal desktop stream chat (with full 5.9.4 disguise)
         for (const model of DEFAULT_INTL_KEEPALIVE_MODELS) {
           try {
             const chatHeaders = buildWorkBuddyChatHeaders(account, 'intl');
@@ -234,12 +234,17 @@ export function createWorkBuddyIntlChannel(transport: AccountTransport): Channel
         if (ka.webConvId) notes.push(`Web会话保活(${ka.webConvId.slice(0, 8)})`);
 
         const ok = checkinOk || Boolean(ka.desktopModel || ka.webConvId);
+        const items = [
+          { name: '每日打卡', passed: checkinOk, status: alreadyCompleted ? '今日已签' : checkinOk ? '已通过' : '未通过', detail: active ? (checkinOk ? '打卡正常' : '未成功') : '活动未开启' },
+          { name: '桌面流保活', passed: Boolean(ka.desktopModel), status: ka.desktopModel ? '已通过' : '未命中', detail: ka.desktopModel || '免费模型均未响应' },
+          { name: 'Web会话保活', passed: Boolean(ka.webConvId), status: ka.webConvId ? '已通过' : '未命中', detail: ka.webConvId ? `会话 ${ka.webConvId.slice(0, 8)}` : '会话创建未命中' },
+        ];
         return {
           success: ok,
           alreadyCompleted: alreadyCompleted && !ka.webConvId,
           message: notes.join('；') || '国际版打卡完成',
           rewardSummary: ka.webConvId ? '打卡 + Web保活完成' : checkinOk ? '打卡成功' : undefined,
-          data: { checkin: checkinData, keepalive: ka },
+          data: { checkin: checkinData, keepalive: ka, items },
         };
       }
 
@@ -259,13 +264,17 @@ export function createWorkBuddyIntlChannel(transport: AccountTransport): Channel
         }
         const ka = await runKeepaliveProbes();
         const ok = Boolean(ka.desktopModel || ka.webConvId);
+        const items = [
+          { name: '桌面流保活', passed: Boolean(ka.desktopModel), status: ka.desktopModel ? '已通过' : '未命中', detail: ka.desktopModel || '免费模型均未响应' },
+          { name: 'Web会话保活', passed: Boolean(ka.webConvId), status: ka.webConvId ? '已通过' : '未命中', detail: ka.webConvId ? `会话 ${ka.webConvId.slice(0, 8)}` : '会话创建未命中' },
+        ];
         return {
           success: ok,
           message: ok
             ? `国际版保活完成：桌面流=${ka.desktopModel || '未命中'}，Web会话=${ka.webConvId || '未命中'}`
             : '国际版保活失败：所有免费模型流式与 Web 会话探测均未成功',
           rewardSummary: ka.webConvId ? 'Web 日活已触发' : ka.desktopModel ? '流式保活通过' : undefined,
-          data: ka,
+          data: { ...ka, items },
         };
       }
 
@@ -289,6 +298,61 @@ export function createWorkBuddyIntlChannel(transport: AccountTransport): Channel
       }
 
       return { success: false, message: `WorkBuddy 国际版不支持动作: ${activityId}` };
+    },
+
+    async previewActivities(account): Promise<Record<string, ChannelActivityPreview>> {
+      const token = getWorkBuddyToken(account);
+      if (!token) return {};
+      const base = getWorkBuddyEndpoint(account, 'intl');
+      const headers = buildWorkBuddyBillingHeaders(account, 'intl');
+      try {
+        const res = await transport.requestJson<Record<string, any>>(account, {
+          method: 'POST',
+          url: `${base}/billing/meter/checkin-activity-status`,
+          headers,
+          body: {},
+          timeoutMs: 15_000,
+        });
+        const d = res.data?.data ?? {};
+        const todayDone = Boolean(d.today_checked_in ?? d.todayCheckedIn);
+        const active = d.active !== false;
+        const streak = Number(d.streak_days ?? d.streakDays ?? 0);
+        return {
+          checkin: todayDone
+            ? {
+                activityId: 'checkin',
+                status: 'completed',
+                label: `今日已签${streak > 0 ? ` · 连签${streak}天` : ''}`,
+                detail: '国际版今日打卡已完成',
+                checkedAt: Date.now(),
+              }
+            : active
+            ? {
+                activityId: 'checkin',
+                status: 'claimable',
+                label: '今日可打卡',
+                detail: '国际版每日打卡开放中，今日尚未打卡',
+                checkedAt: Date.now(),
+              }
+            : {
+                activityId: 'checkin',
+                status: 'ineligible',
+                label: '打卡未开放',
+                detail: '上游返回 active=false',
+                checkedAt: Date.now(),
+              },
+        };
+      } catch (err: any) {
+        return {
+          checkin: {
+            activityId: 'checkin',
+            status: 'error',
+            label: '探测异常',
+            detail: err?.message || String(err),
+            checkedAt: Date.now(),
+          },
+        };
+      }
     },
 
     async refreshCredentials(account) {

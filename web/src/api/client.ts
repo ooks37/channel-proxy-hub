@@ -24,7 +24,9 @@ export async function apiFetch<T = any>(url: string, init?: RequestInit): Promis
     window.dispatchEvent(new CustomEvent('cph:unauthorized'));
   }
   if (!res.ok) {
-    throw new Error(data?.error?.message || data?.error || `HTTP ${res.status}`);
+    const err: any = new Error(data?.error?.message || data?.error || `HTTP ${res.status}`);
+    if (data?.captchaFailed) err.captchaFailed = true;
+    throw err;
   }
   return data as T;
 }

@@ -59,6 +59,14 @@ export async function executeModelScopeAsyncImage(params: {
     };
   }
 
+  // Strip Content-Type for GET polling requests
+  const pollHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'content-type') continue;
+    pollHeaders[k] = v;
+  }
+  pollHeaders['X-ModelScope-Task-Type'] = 'image_generation';
+
   // Task has been accepted & potentially billed — poll up to 120s, NEVER re-submit on poll error!
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
@@ -69,13 +77,16 @@ export async function executeModelScopeAsyncImage(params: {
     const pollRes = await transport.requestJson<Record<string, any>>(account, {
       method: 'GET',
       url: `${baseUrl}/tasks/${encodeURIComponent(taskId)}`,
-      headers: {
-        ...headers,
-        'X-ModelScope-Task-Type': 'image_generation',
-      },
+      headers: pollHeaders,
       timeoutMs: 20_000,
       signal,
     });
+
+    if (pollRes.status === 401 || pollRes.status === 403 || pollRes.status === 404) {
+      throw new UncertainImageChargeError(
+        `魔搭生图任务 ${taskId} 查询失败 (HTTP ${pollRes.status}，已提前终止轮询并防止重复扣费)`
+      );
+    }
 
     const taskStatus = String(
       pollRes.data?.task_status || pollRes.data?.data?.task_status || ''

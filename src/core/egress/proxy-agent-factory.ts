@@ -27,6 +27,20 @@ interface CachedEntry {
   httpAgent: http.Agent;
 }
 
+export function redactProxyUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl || !rawUrl.trim()) return null;
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.username || u.password) {
+      u.username = '***';
+      u.password = '';
+    }
+    return u.toString().replace(/\/$/, '');
+  } catch {
+    return rawUrl.replace(/\/\/[^/@]+@/, '//***@');
+  }
+}
+
 export function buildAgentForProxyUrl(
   proxyUrl: string,
   targetProtocol: 'http:' | 'https:' = 'https:'
@@ -36,11 +50,14 @@ export function buildAgentForProxyUrl(
   const proto = parsed.protocol.toLowerCase();
 
   if (proto === 'socks5h:' || proto === 'socks5:' || proto === 'socks4:' || proto === 'socks4a:' || proto === 'socks:') {
-    // socks-proxy-agent v8 natively respects socks5h: (remote DNS via SOCKS5 server, zero local DNS).
+    // Auto-upgrade socks5:// -> socks5h:// so remote DNS is ALWAYS performed on the SOCKS5 server (zero local DNS leaks).
     // IMPORTANT: Do NOT set `timeout` on SocksProxyAgent because socks-proxy-agent leaves socket.setTimeout
     // armed permanently after handshake, which silently destroys long LLM streams (>30s) and pooled sockets.
-    // Per-request timeouts are enforced cleanly by AccountTransport via req.setTimeout(options.timeoutMs).
-    return new SocksProxyAgent(trimmed, {
+    const effectiveUrl =
+      proto === 'socks5:' || proto === 'socks:'
+        ? trimmed.replace(/^socks5?:/i, 'socks5h:')
+        : trimmed;
+    return new SocksProxyAgent(effectiveUrl, {
       keepAlive: true,
     });
   }

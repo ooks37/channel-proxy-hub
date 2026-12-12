@@ -10,11 +10,35 @@ const emit = defineEmits<{
   (e: 'open-channel', channelId: string): void;
 }>();
 
+type ProxyProtocol = 'socks5h' | 'socks5' | 'http' | 'https' | 'socks4';
+
+const PROTOCOLS: Array<{ id: ProxyProtocol; label: string; hint: string }> = [
+  { id: 'socks5h', label: 'SOCKS5H', hint: '推荐 · 远端DNS' },
+  { id: 'socks5', label: 'SOCKS5', hint: '自动升级远端DNS' },
+  { id: 'http', label: 'HTTP', hint: '常见代理' },
+  { id: 'https', label: 'HTTPS', hint: 'TLS 代理' },
+  { id: 'socks4', label: 'SOCKS4', hint: '旧版协议' },
+];
+
 const proxies = ref<any[]>([]);
-const singleUrl = ref('');
-const singleLabel = ref('');
-const singleGroup = ref('');
+const addMode = ref<'single' | 'batch'>('single');
+const addBusy = ref(false);
+const showPassword = ref(false);
+
+const addForm = ref({
+  protocol: 'socks5h' as ProxyProtocol,
+  host: '',
+  port: '' as string | number,
+  username: '',
+  password: '',
+  label: '',
+  groupTag: '',
+});
+
+const batchProtocol = ref<ProxyProtocol>('socks5h');
+const batchGroup = ref('');
 const batchText = ref('');
+
 const testingId = ref('');
 const testingAll = ref(false);
 const searchQuery = ref('');
@@ -29,12 +53,86 @@ const editForm = ref({
   id: '',
   label: '',
   groupTag: '',
-  protocol: 'socks5h',
+  protocol: 'socks5h' as ProxyProtocol,
   host: '',
   port: 1080,
   username: '',
   password: '',
 });
+
+const previewUrl = computed(() => {
+  const host = addForm.value.host.trim();
+  const port = String(addForm.value.port ?? '').trim();
+  if (!host) return '';
+  const auth = addForm.value.username.trim()
+    ? `${addForm.value.username.trim()}${addForm.value.password ? ':***' : ''}@`
+    : '';
+  return `${addForm.value.protocol}://${auth}${host}${port ? ':' + port : ''}`;
+});
+
+const canAddSingle = computed(() => {
+  const host = addForm.value.host.trim();
+  const port = Number(addForm.value.port);
+  return Boolean(host) && Number.isInteger(port) && port >= 1 && port <= 65535 && !addBusy.value;
+});
+
+/** Smart paste: if user pastes full URL or ip:port:user:pass into IP box, auto-fill all 5 fields! */
+function onSmartPasteHost(e: ClipboardEvent) {
+  const text = e.clipboardData?.getData('text')?.trim() || '';
+  if (!text || (!text.includes(':') && !text.includes('@'))) return;
+
+  // Case 1: full URL proto://user:pass@host:port
+  if (text.includes('://')) {
+    try {
+      const u = new URL(text);
+      const p = u.protocol.replace(/:$/, '').toLowerCase() as ProxyProtocol;
+      if (['socks5h', 'socks5', 'socks4', 'http', 'https'].includes(p)) {
+        e.preventDefault();
+        addForm.value.protocol = p;
+        addForm.value.host = u.hostname;
+        addForm.value.port = u.port || (p === 'https' ? '443' : p.startsWith('socks') ? '1080' : '80');
+        addForm.value.username = u.username ? decodeURIComponent(u.username) : '';
+        addForm.value.password = u.password ? decodeURIComponent(u.password) : '';
+        emit('notify', '已自动识别并拆分协议、IP、端口与账密');
+        return;
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // Case 2: user:pass@host:port
+  if (text.includes('@')) {
+    const [authPart, addrPart] = text.split('@');
+    const addrParts = (addrPart || '').split(':');
+    if (addrParts.length === 2 && /^\d{1,5}$/.test(addrParts[1])) {
+      e.preventDefault();
+      const [u, ...pRest] = authPart.split(':');
+      addForm.value.host = addrParts[0].trim();
+      addForm.value.port = addrParts[1].trim();
+      addForm.value.username = u.trim();
+      addForm.value.password = pRest.join(':');
+      emit('notify', '已自动识别并拆分 IP、端口与账密');
+      return;
+    }
+  }
+
+  // Case 3: ip:port:user:pass or ip:port
+  const parts = text.split(':');
+  if (parts.length >= 4 && /^\d{1,5}$/.test(parts[1])) {
+    e.preventDefault();
+    addForm.value.host = parts[0].trim();
+    addForm.value.port = parts[1].trim();
+    addForm.value.username = parts[2].trim();
+    addForm.value.password = parts.slice(3).join(':');
+    emit('notify', '已自动识别 ip:port:user:pass 并填入各输入框');
+  } else if (parts.length === 2 && /^\d{1,5}$/.test(parts[1])) {
+    e.preventDefault();
+    addForm.value.host = parts[0].trim();
+    addForm.value.port = parts[1].trim();
+    emit('notify', '已自动拆分 IP 与端口');
+  }
+}
 
 const filteredProxies = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
@@ -112,38 +210,63 @@ async function loadProxies() {
   }
 }
 
-async function addSingle() {
-  if (!singleUrl.value.trim()) return;
+async function addSingle(probeAfter = false) {
+  if (!canAddSingle.value) {
+    emit('notify', '请填写有效的 IP/主机 与 端口 (1~65535)');
+    return;
+  }
+  addBusy.value = true;
   try {
     const res = await apiFetch('/api/proxies', {
       method: 'POST',
       body: JSON.stringify({
-        url: singleUrl.value.trim(),
-        label: singleLabel.value.trim(),
-        groupTag: singleGroup.value.trim(),
+        protocol: addForm.value.protocol,
+        host: addForm.value.host.trim(),
+        port: Number(addForm.value.port),
+        username: addForm.value.username.trim() || undefined,
+        password: addForm.value.password || undefined,
+        label: addForm.value.label.trim() || undefined,
+        groupTag: addForm.value.groupTag.trim() || undefined,
       }),
     });
-    singleUrl.value = '';
-    singleLabel.value = '';
-    emit('notify', res.reused ? '该代理地址已存在于全局池，已自动去重复用' : '代理节点已加入全局代理池，8 个专区均可直接绑定');
+    const createdProxy = res.proxy;
+    addForm.value.host = '';
+    addForm.value.port = '';
+    addForm.value.username = '';
+    addForm.value.password = '';
+    addForm.value.label = '';
+    emit('notify', res.reused ? '该代理节点已存在，已自动复用' : '代理节点已加入全局代理池，所有专区均可直接绑定');
     await loadProxies();
+    if (probeAfter && createdProxy?.id) {
+      await testProxy(createdProxy);
+    }
   } catch (err: any) {
     emit('notify', err.message);
+  } finally {
+    addBusy.value = false;
   }
 }
 
 async function addBatch() {
   if (!batchText.value.trim()) return;
+  addBusy.value = true;
   try {
     const res = await apiFetch('/api/proxies', {
       method: 'POST',
-      body: JSON.stringify({ batchText: batchText.value, groupTag: singleGroup.value.trim() }),
+      body: JSON.stringify({
+        batchText: batchText.value,
+        defaultProtocol: batchProtocol.value,
+        groupTag: batchGroup.value.trim(),
+      }),
     });
     batchText.value = '';
-    emit('notify', `导入完成：新增 ${res.createdCount} 条，自动去重复用 ${res.reusedCount} 条`);
+    const errNote = res.errors?.length ? `，忽略 ${res.errors.length} 条格式无效` : '';
+    emit('notify', `导入完成：新增 ${res.createdCount} 条，自动复用 ${res.reusedCount} 条${errNote}`);
     await loadProxies();
   } catch (err: any) {
     emit('notify', err.message);
+  } finally {
+    addBusy.value = false;
   }
 }
 
@@ -285,11 +408,11 @@ onMounted(loadProxies);
             <div style="min-width: 0; flex: 1">
               <div class="page-title-row">
                 <h1 class="page-title">全局代理池</h1>
-                <span class="pill green">一次添加 · 8 舱共享调用</span>
+                <span class="pill green">一次添加 · 全站共享</span>
                 <span class="pill blue">真实 GeoIP 归属地</span>
               </div>
               <p class="page-desc">
-                统一维护所有代理节点并自动去重；支持在线改节点参数而不解绑账号、GeoIP 出口地区识别及测速失败落库告警。
+                选择协议并填写 IP / 端口 / 账密即可入库（也支持直接粘贴整串自动拆分），所有反代专区统一调用且严格 Fail-Closed。
               </p>
             </div>
           </div>
@@ -297,14 +420,14 @@ onMounted(loadProxies);
           <div class="header-actions">
             <label class="row" style="font-size: 12px; color: var(--muted); cursor: pointer">
               <input v-model="autoProbeEnabled" type="checkbox" @change="toggleAutoProbe" />
-              <span>后台定时巡检(10m)</span>
+              <span>定时巡检(10m)</span>
             </label>
             <button v-if="failedCount > 0" class="btn danger sm" style="height: 32px" @click="batchDeleteSelected(true)">
-              清理失效节点 ({{ failedCount }})
+              清理失效 ({{ failedCount }})
             </button>
             <button class="btn sm" style="height: 32px" @click="loadProxies">
               <Icon name="refresh" :size="14" />
-              刷新列表
+              刷新
             </button>
             <button
               class="btn primary sm"
@@ -313,7 +436,7 @@ onMounted(loadProxies);
               @click="testAllProxies"
             >
               <Icon name="zap" :size="14" />
-              {{ testingAll ? '全池并发测速中...' : '一键全池测速' }}
+              {{ testingAll ? '测速中...' : '一键全池测速' }}
             </button>
           </div>
         </div>
@@ -355,59 +478,198 @@ onMounted(loadProxies);
         </div>
       </div>
 
-      <div class="grid-2" style="margin-bottom: 16px">
-        <section class="panel" style="margin-bottom: 0">
-          <div class="panel-header">
-            <div>
-              <div class="panel-title">添加单个代理节点</div>
-              <div class="panel-subtitle">相同地址会自动去重复用，8 个反代专区立即可选</div>
-            </div>
-          </div>
-          <div class="panel-body">
-            <div class="grid-2">
-              <div class="field">
-                <label>节点备注名</label>
-                <input v-model="singleLabel" class="input" placeholder="如 HK-住宅ISP-01" />
-              </div>
-              <div class="field">
-                <label>分组标签 (可选)</label>
-                <input v-model="singleGroup" class="input" placeholder="如 香港住宅 / 国内静态" />
-              </div>
-            </div>
-            <div class="field">
-              <label>代理地址（强烈推荐 socks5h://user:pass@host:port）</label>
-              <input v-model="singleUrl" class="input mono" placeholder="socks5h://user:pass@1.2.3.4:1080" />
-            </div>
-            <button class="btn primary sm" @click="addSingle">
-              <Icon name="plus" :size="13" />
-              加入全局代理池
-            </button>
-          </div>
-        </section>
-
-        <section class="panel" style="margin-bottom: 0">
-          <div class="panel-header">
-            <div>
-              <div class="panel-title">批量导入代理节点</div>
-              <div class="panel-subtitle">每行一条：代理地址 [可选备注]，重复地址自动去重</div>
-            </div>
-          </div>
-          <div class="panel-body">
-            <textarea
-              v-model="batchText"
-              rows="4"
-              class="textarea mono"
-              placeholder="socks5h://u1:p1@1.1.1.1:1080 HK-ISP-1&#10;http://u2:p2@2.2.2.2:8080 US-ISP-2"
-            ></textarea>
-            <div style="margin-top: 12px">
-              <button class="btn success sm" @click="addBatch">
-                <Icon name="upload" :size="13" />
-                批量入库（自动去重）
+      <!-- Redesigned Clean Structured Proxy Add Panel -->
+      <section class="panel" style="margin-bottom: 16px">
+        <div class="panel-header" style="flex-wrap: wrap; gap: 10px">
+          <div class="row" style="gap: 10px; flex-wrap: wrap">
+            <div class="panel-title">添加代理节点</div>
+            <div class="segmented" role="tablist">
+              <button
+                type="button"
+                class="seg-btn"
+                :class="{ active: addMode === 'single' }"
+                @click="addMode = 'single'"
+              >
+                <span>快捷单条添加</span>
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                :class="{ active: addMode === 'batch' }"
+                @click="addMode = 'batch'"
+              >
+                <span>批量导入 (支持 ip:port:user:pass)</span>
               </button>
             </div>
           </div>
-        </section>
-      </div>
+          <span v-if="addMode === 'single' && previewUrl" class="pill mono" style="font-size: 11px">
+            预览：{{ previewUrl }}
+          </span>
+        </div>
+
+        <!-- Mode 1: Clean Structured Form (Protocol + IP + Port + Username + Password) -->
+        <div v-if="addMode === 'single'" class="panel-body">
+          <!-- Step 1: Visual Protocol Picker -->
+          <div style="margin-bottom: 14px">
+            <label style="display: block; font-size: 12px; font-weight: 600; color: var(--ink-secondary); margin-bottom: 6px">
+              1. 选择代理协议
+            </label>
+            <div class="proto-picker">
+              <button
+                v-for="p in PROTOCOLS"
+                :key="p.id"
+                type="button"
+                class="proto-chip"
+                :class="{ active: addForm.protocol === p.id }"
+                @click="addForm.protocol = p.id"
+              >
+                <strong class="mono">{{ p.label }}</strong>
+                <span>{{ p.hint }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Step 2: IP + Port + Username + Password in one crisp row -->
+          <div class="proxy-form-grid">
+            <div class="field" style="margin-bottom: 0">
+              <label>IP / 域名 <span class="text-rose">*</span></label>
+              <input
+                v-model="addForm.host"
+                class="input mono"
+                placeholder="如 1.2.3.4（可直接粘贴整串自动拆分）"
+                @paste="onSmartPasteHost"
+                @keydown.enter.prevent="addSingle(false)"
+              />
+            </div>
+
+            <div class="field" style="margin-bottom: 0">
+              <label>端口 <span class="text-rose">*</span></label>
+              <input
+                v-model="addForm.port"
+                type="number"
+                min="1"
+                max="65535"
+                class="input mono tabular"
+                placeholder="如 1080"
+                @keydown.enter.prevent="addSingle(false)"
+              />
+            </div>
+
+            <div class="field" style="margin-bottom: 0">
+              <label>代理账号（无密码可留空）</label>
+              <input
+                v-model="addForm.username"
+                class="input mono"
+                autocomplete="off"
+                placeholder="可选 username"
+                @keydown.enter.prevent="addSingle(false)"
+              />
+            </div>
+
+            <div class="field" style="margin-bottom: 0">
+              <label>代理密码（无密码可留空）</label>
+              <div class="row" style="gap: 4px">
+                <input
+                  v-model="addForm.password"
+                  :type="showPassword ? 'text' : 'password'"
+                  class="input mono"
+                  style="flex: 1"
+                  autocomplete="new-password"
+                  placeholder="可选 password"
+                  @keydown.enter.prevent="addSingle(false)"
+                />
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  style="padding: 0 8px; height: 34px"
+                  @click="showPassword = !showPassword"
+                >
+                  {{ showPassword ? '隐藏' : '显示' }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Step 3: Optional Note / Group + Submit Actions -->
+          <div
+            class="row"
+            style="
+              justify-content: space-between;
+              align-items: flex-end;
+              gap: 10px;
+              flex-wrap: wrap;
+              margin-top: 12px;
+              padding-top: 12px;
+              border-top: 1px dashed var(--border);
+            "
+          >
+            <div class="row" style="gap: 8px; flex: 1; min-width: 260px; flex-wrap: wrap">
+              <input
+                v-model="addForm.label"
+                class="input"
+                style="width: 190px; font-size: 12px; padding: 6px 10px"
+                placeholder="备注名（可选，如 香港住宅-1）"
+              />
+              <input
+                v-model="addForm.groupTag"
+                class="input"
+                style="width: 150px; font-size: 12px; padding: 6px 10px"
+                placeholder="分组（可选，如 香港）"
+              />
+            </div>
+            <div class="row" style="gap: 8px">
+              <button
+                type="button"
+                class="btn sm"
+                :disabled="!canAddSingle"
+                @click="addSingle(false)"
+              >
+                <Icon name="plus" :size="13" />
+                仅加入代理池
+              </button>
+              <button
+                type="button"
+                class="btn primary sm"
+                :disabled="!canAddSingle"
+                @click="addSingle(true)"
+              >
+                <Icon name="zap" :size="13" />
+                {{ addBusy ? '添加中...' : '加入并立即测速' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mode 2: Smart Batch Import -->
+        <div v-else class="panel-body">
+          <div class="row" style="gap: 10px; margin-bottom: 10px; flex-wrap: wrap">
+            <div class="row" style="gap: 6px">
+              <span style="font-size: 12px; color: var(--muted)">默认协议（省略协议头时自动补全）：</span>
+              <select v-model="batchProtocol" class="select" style="width: 145px; padding: 5px 8px; font-size: 12px">
+                <option v-for="p in PROTOCOLS" :key="p.id" :value="p.id">{{ p.label }} ({{ p.hint }})</option>
+              </select>
+            </div>
+            <input
+              v-model="batchGroup"
+              class="input"
+              style="width: 170px; font-size: 12px; padding: 5px 10px"
+              placeholder="统一分组标签（可选）"
+            />
+          </div>
+          <textarea
+            v-model="batchText"
+            rows="4"
+            class="textarea mono"
+            placeholder="每行一条，支持以下任意格式（自动识别并去重）：&#10;1.2.3.4:1080:user1:pass1 HK-住宅1&#10;user2:pass2@5.6.7.8:8080 US-独享&#10;11.22.33.44:1080&#10;socks5h://u:p@9.9.9.9:1080 节点备注"
+          ></textarea>
+          <div class="row" style="justify-content: flex-end; margin-top: 10px">
+            <button class="btn primary sm" :disabled="addBusy || !batchText.trim()" @click="addBatch">
+              <Icon name="upload" :size="13" />
+              {{ addBusy ? '导入中...' : '批量入库（自动去重）' }}
+            </button>
+          </div>
+        </div>
+      </section>
 
       <section class="panel">
         <div class="toolbar" style="flex-wrap: wrap; gap: 8px">
@@ -472,7 +734,7 @@ onMounted(loadProxies);
                       {{ proxies.length === 0 ? '全局代理池为空' : '当前筛选无匹配节点' }}
                     </div>
                     <div class="empty-desc">
-                      在上方一次性添加 socks5h / http 代理节点后，左侧 8 个独立反代专区均可直接下拉绑定，无需重复录入。
+                      在上方选择代理协议并填写 IP、端口、账密后，所有独立反代专区均可直接绑定使用。
                     </div>
                   </div>
                 </td>
@@ -609,3 +871,64 @@ onMounted(loadProxies);
     </div>
   </div>
 </template>
+
+<style scoped>
+.proto-picker {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+.proto-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  transition: all 0.15s ease;
+  text-align: left;
+}
+.proto-chip:hover {
+  border-color: var(--accent);
+  background: var(--surface-subtle);
+}
+.proto-chip.active {
+  border-color: #047857;
+  background: #ecfdf5;
+  box-shadow: 0 0 0 2px rgba(4, 120, 87, 0.12);
+}
+.proto-chip strong {
+  font-size: 13px;
+  color: var(--ink);
+}
+.proto-chip.active strong {
+  color: #047857;
+}
+.proto-chip span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.proxy-form-grid {
+  display: grid;
+  grid-template-columns: minmax(190px, 1.4fr) minmax(100px, 0.65fr) minmax(140px, 1fr) minmax(170px, 1.2fr);
+  gap: 10px;
+  align-items: end;
+}
+@media (max-width: 900px) {
+  .proto-picker {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .proxy-form-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 560px) {
+  .proto-picker,
+  .proxy-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

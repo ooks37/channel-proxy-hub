@@ -60,11 +60,21 @@ const EXCLUDED_MODEL_PREFIXES = [
   'hunyuan-image',
   'hunyuan-3b',
   'hunyuan-7b',
+  'hunyuan-2.0',
+  'hunyuan-chat',
   'deepseek-r1-0528',
   'deepseek-v3-0324',
   'kimi-k2-instruct',
   'default-1.',
+  'wb-lite',
 ];
+
+const NON_CHAT_MEDIA_TAGS = new Set([
+  'text-to-video',
+  'image-to-video',
+  'text-to-image',
+  'image-to-image',
+]);
 
 export function parseWorkBuddyTime(raw: unknown): number | null {
   if (raw == null || raw === '') return null;
@@ -171,34 +181,99 @@ export async function fetchWorkBuddyQuota(
     };
   }
 
-  const rawAccounts: Record<string, any>[] = Array.isArray(res.data?.data?.Response?.Data?.Accounts)
-    ? res.data.data.Response.Data.Accounts
-    : Array.isArray(res.data?.Response?.Data?.Accounts)
-    ? res.data.Response.Data.Accounts
-    : Array.isArray(res.data?.data?.Packages)
-    ? res.data.data.Packages
-    : [];
+  const rawAccounts: Record<string, any>[] = [];
+  const extractAccounts = (data: any): Record<string, any>[] => {
+    if (Array.isArray(data?.data?.Response?.Data?.Accounts)) return data.data.Response.Data.Accounts;
+    if (Array.isArray(data?.Response?.Data?.Accounts)) return data.Response.Data.Accounts;
+    if (Array.isArray(data?.data?.Packages)) return data.data.Packages;
+    return [];
+  };
+  rawAccounts.push(...extractAccounts(res.data));
+  const totalCount = Number(
+    res.data?.data?.Response?.Data?.TotalCount ?? res.data?.Response?.Data?.TotalCount ?? rawAccounts.length
+  );
+  if (Number.isFinite(totalCount) && totalCount > rawAccounts.length && rawAccounts.length >= 100) {
+    const maxPages = Math.min(5, Math.ceil(totalCount / 100));
+    for (let page = 2; page <= maxPages; page++) {
+      try {
+        const nextRes = await transport.requestJson<Record<string, any>>(account, {
+          method: 'POST',
+          url: `${endpoint}/v2/billing/meter/get-user-resource`,
+          headers,
+          body: {
+            PageNumber: page,
+            PageSize: 100,
+            ProductCode: 'p_tcaca',
+            Status: [0, 3],
+            OnlyValidPeriod: true,
+          },
+          timeoutMs: 20_000,
+        });
+        const nextList = extractAccounts(nextRes.data);
+        if (nextList.length === 0) break;
+        rawAccounts.push(...nextList);
+        if (nextList.length < 100) break;
+      } catch {
+        break;
+      }
+    }
+  }
+
+  const pickNum = (...vals: unknown[]): number => {
+    for (const v of vals) {
+      if (v === undefined || v === null || v === '') continue;
+      const n = Number(v);
+      if (Number.isFinite(n)) return n;
+    }
+    return 0;
+  };
 
   const packages: QuotaPackageItem[] = rawAccounts.map((item) => {
     const pkgCode = String(item.PackageCode ?? item.packageCode ?? '').trim();
-    const isDaily = pkgCode === DAILY_PACKAGE_CODE;
-    const total = Number(
-      item.CycleCapacitySizePrecise ?? item.TotalQuantity ?? item.totalCredit ?? 0
+    const shortCode = pkgCode.replace(/^TCACA_code_/i, '');
+    const isDaily = pkgCode === DAILY_PACKAGE_CODE || shortCode === '001_PqouKr6QWV';
+    const total = pickNum(
+      item.CycleCapacitySizePrecise,
+      item.CapacitySizePrecise,
+      item.CycleCapacitySize,
+      item.CapacitySize,
+      item.TotalQuantity,
+      item.totalCredit
     );
-    const remain = Number(
-      item.CycleCapacityRemainPrecise ?? item.RemainingQuantity ?? item.remainCredit ?? 0
+    const remain = pickNum(
+      item.CycleCapacityRemainPrecise,
+      item.CapacityRemainPrecise,
+      item.CycleCapacityRemain,
+      item.CapacityRemain,
+      item.RemainingQuantity,
+      item.remainCredit
     );
-    const used = Math.max(0, Number(item.UsedQuantity ?? Math.round((total - remain) * 100) / 100));
+    const usedRaw = pickNum(
+      item.CycleCapacityUsedPrecise,
+      item.CapacityUsedPrecise,
+      item.CycleCapacityUsed,
+      item.CapacityUsed,
+      item.UsedQuantity
+    );
+    const used = Math.max(0, usedRaw || Math.round((total - remain) * 100) / 100);
     const expiresAt = parseWorkBuddyTime(
       isDaily
         ? item.CycleEndTime ?? item.DeductionEndTime ?? item.ExpiresAt
         : item.DeductionEndTime ?? item.CycleEndTime ?? item.ExpiresAt
     );
-    const name =
+    const grantAttr = Array.isArray(item.AccountAttributes)
+      ? item.AccountAttributes.find((a: any) => a?.Key === 'grantSource')?.Value
+      : '';
+    const baseName =
       String(item.PackageName ?? item.packageName ?? '').trim() ||
       PACKAGE_CODE_LABELS[pkgCode] ||
+      PACKAGE_CODE_LABELS[shortCode] ||
       pkgCode ||
       'WorkBuddy 积分包';
+    const name =
+      grantAttr && !baseName.includes(String(grantAttr))
+        ? `${baseName} (${String(grantAttr)})`
+        : baseName;
     return {
       id: String(item.ResourceId ?? item.PackageId ?? pkgCode),
       name,
@@ -207,7 +282,7 @@ export async function fetchWorkBuddyQuota(
       used: Math.round(used * 100) / 100,
       unit: '点',
       expiresAt,
-      isPaid: Boolean(item.IsPaid ?? PAID_PACKAGE_CODES.has(pkgCode)),
+      isPaid: Boolean(item.IsPaid ?? (PAID_PACKAGE_CODES.has(pkgCode) || PAID_PACKAGE_CODES.has(shortCode))),
     };
   });
 
@@ -257,6 +332,8 @@ export async function refreshWorkBuddyCredentials(
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
+    'User-Agent': edition === 'intl' ? WB_INTL_CONFIG_UA : WB_CN_CHAT_UA,
+    'X-Product': 'SaaS',
     'X-Refresh-Token': refreshToken,
     'X-Auth-Refresh-Source': 'plugin',
     'X-Domain': domain,
@@ -303,17 +380,50 @@ export async function refreshWorkBuddyCredentials(
 function isWorkBuddyChatModel(m: Record<string, any>): boolean {
   const id = String(m.id || '').trim();
   if (!id) return false;
+  if (m.disabled === true || m.deprecated === true || m.hidden === true || m.visible === false) return false;
   const lower = id.toLowerCase();
   if (EXCLUDED_MODEL_PREFIXES.some((p) => lower.startsWith(p))) return false;
   if (m.supportsExtra) return false;
+  if (Array.isArray(m.tags) && m.tags.some((t: unknown) => NON_CHAT_MEDIA_TAGS.has(String(t || '').toLowerCase()))) {
+    return false;
+  }
   const maxOut = Number(m.maxOutputTokens ?? m.max_output_tokens ?? 0);
   if (maxOut > 0 && maxOut < 16000) return false;
   return true;
 }
 
+function extractWorkBuddyPickerOrder(dataRoot: any): string[] {
+  const agents = dataRoot?.agents;
+  const list: Record<string, any>[] = Array.isArray(agents)
+    ? agents
+    : agents && typeof agents === 'object'
+    ? Object.values(agents)
+    : [];
+  if (list.length === 0) return [];
+  const preferred = list.find((a) => {
+    const k = String(a?.id ?? a?.name ?? a?.type ?? '').toLowerCase();
+    return k === 'cli' || k === 'craft' || k === 'workbuddy';
+  });
+  const sources = preferred && Array.isArray(preferred.models) && preferred.models.length > 0 ? [preferred] : list;
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  for (const agent of sources) {
+    const models = Array.isArray(agent?.models) ? agent.models : [];
+    for (const item of models) {
+      const id = typeof item === 'string' ? item.trim() : String(item?.id || '').trim();
+      const lower = id.toLowerCase();
+      if (id && !seen.has(lower)) {
+        seen.add(lower);
+        ordered.push(lower);
+      }
+    }
+  }
+  return ordered;
+}
+
 /**
  * Exact 1:1 /v3/config (+ enterprise fallback /console/enterprises/{id}/config/models)
- * CRITICAL: UA must contain CLI/2.137.1 or upstream returns incomplete list.
+ * CRITICAL: UA must contain CLI/2.165.0 or upstream returns incomplete list.
  */
 export async function syncWorkBuddyModels(
   transport: AccountTransport,
@@ -345,13 +455,27 @@ export async function syncWorkBuddyModels(
     headers,
     timeoutMs: 20_000,
   });
-  if (Array.isArray(res.data?.data?.models)) {
-    rawModels = res.data.data.models;
+  const dataRoot = res.data?.data ?? res.data ?? {};
+  if (Array.isArray(dataRoot?.models)) {
+    rawModels = dataRoot.models;
   } else if (Array.isArray(res.data?.models)) {
     rawModels = res.data.models;
   }
 
   let filtered = rawModels.filter(isWorkBuddyChatModel);
+  const pickerOrder = extractWorkBuddyPickerOrder(dataRoot);
+  if (pickerOrder.length > 0) {
+    const pickerRank = new Map(pickerOrder.map((id, idx) => [id, idx]));
+    const visibleOnly = filtered.filter((m) => pickerRank.has(String(m.id || '').trim().toLowerCase()));
+    if (visibleOnly.length > 0) {
+      visibleOnly.sort(
+        (a, b) =>
+          (pickerRank.get(String(a.id || '').trim().toLowerCase()) ?? 9999) -
+          (pickerRank.get(String(b.id || '').trim().toLowerCase()) ?? 9999)
+      );
+      filtered = visibleOnly;
+    }
+  }
   if (filtered.length === 0 && enterpriseId) {
     const entRes = await transport.requestJson<Record<string, any>>(account, {
       method: 'GET',
@@ -363,8 +487,28 @@ export async function syncWorkBuddyModels(
     filtered = arr.filter(isWorkBuddyChatModel);
   }
 
+  const syncedAt = Date.now();
   return filtered.map((m) => {
     const id = String(m.id).trim();
+    const credits =
+      typeof m.credits === 'string'
+        ? m.credits.trim()
+        : typeof m.credits === 'number' && Number.isFinite(m.credits)
+        ? `x${m.credits}`
+        : undefined;
+    const description = String(m.descriptionZh || m.descriptionEn || m.description || '').trim() || undefined;
+    const reasoningEfforts = Array.isArray(m.reasoning?.supportedEfforts)
+      ? m.reasoning.supportedEfforts.map(String).filter(Boolean)
+      : undefined;
+    const defaultEffort =
+      typeof m.reasoning?.defaultEffort === 'string'
+        ? m.reasoning.defaultEffort
+        : typeof m.reasoning?.effort === 'string'
+        ? m.reasoning.effort
+        : undefined;
+    const canDisableThinking =
+      typeof m.reasoning?.canDisableThinking === 'boolean' ? m.reasoning.canDisableThinking : undefined;
+    const tags = Array.isArray(m.tags) ? m.tags.map(String).filter(Boolean) : undefined;
     return {
       modelId: id,
       upstreamId: id,
@@ -376,7 +520,16 @@ export async function syncWorkBuddyModels(
         reasoning: Boolean(m.supportsReasoning),
         tools: Boolean(m.supportsToolCall),
         maxOutputTokens: Number(m.maxOutputTokens ?? 0) || undefined,
-        maxInputTokens: Number(m.maxInputTokens ?? 0) || undefined,
+        maxInputTokens: Number(m.maxInputTokens ?? m.contextWindow?.defaultLength ?? 0) || undefined,
+        ...(credits ? { credits } : {}),
+        ...(description ? { description } : {}),
+        ...(reasoningEfforts?.length ? { reasoningEfforts } : {}),
+        ...(defaultEffort ? { defaultEffort } : {}),
+        ...(canDisableThinking !== undefined ? { canDisableThinking } : {}),
+        ...(tags?.length ? { tags } : {}),
+        ...(typeof m.vendor === 'string' && m.vendor ? { vendor: m.vendor } : {}),
+        ...(m.isDefault ? { isDefault: true } : {}),
+        syncedAt,
       },
     };
   });
@@ -391,7 +544,7 @@ export function buildWorkBuddyChatReportEvent(
   extra?: Record<string, unknown>
 ): Record<string, unknown> {
   const now = Date.now();
-  const convId = `cph-${crypto.randomUUID()}`;
+  const convId = crypto.randomUUID();
   return {
     eventCode: 'chat_request_send',
     timestamp: now,

@@ -289,10 +289,10 @@ describe('Audit Regression Suite (Critical & Important Findings)', () => {
     expect(imp.proxiesCreated).toBe(1); // 1.2.3.4 reused, 5.6.7.8 newly added!
     expect(imp.byChannel).toEqual({ 'workbuddy-cn': 1, raccoon: 1 });
 
-    // Global overview reports across all 8 pods
+    // Global overview reports across all isolated pods
     const ov = (await app.inject({ method: 'GET', url: '/api/global/overview' })).json();
     expect(ov.totalProxies).toBe(2);
-    expect(ov.channels).toHaveLength(8);
+    expect(ov.channels).toHaveLength(10);
 
     await app.close();
   });

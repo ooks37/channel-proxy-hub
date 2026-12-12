@@ -5,7 +5,23 @@ import { ensureAccountFingerprint } from '../../core/disguise/fingerprint-store.
 import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
 import { zcodeCaptchaPool } from './captcha-pool.js';
 
-export const ZCODE_APP_VERSION = (process.env.ZCODE_APP_VERSION || '3.16.2').trim() || '3.16.2';
+const ENV_ZCODE_APP_VERSION = (process.env.ZCODE_APP_VERSION || '').trim();
+export const ZCODE_APP_VERSION = ENV_ZCODE_APP_VERSION || '4.0.0';
+let dynamicZCodeAppVersion: string | null = null;
+
+export function getEffectiveZCodeAppVersion(override?: string): string {
+  const o = (override || '').trim();
+  if (o && /^[0-9][0-9A-Za-z._-]{0,31}$/.test(o)) return o;
+  if (ENV_ZCODE_APP_VERSION) return ENV_ZCODE_APP_VERSION;
+  return dynamicZCodeAppVersion || ZCODE_APP_VERSION;
+}
+
+export function setResolvedZCodeAppVersion(version: string): void {
+  const v = version.trim();
+  if (v && /^[0-9][0-9A-Za-z._-]{0,31}$/.test(v)) {
+    dynamicZCodeAppVersion = v;
+  }
+}
 export const ZCODE_CLIENT_PLATFORM = 'win32-x64';
 export const ZCODE_CLI_TITLE = 'Z Code@cli';
 export const ZCODE_ELECTRON_TITLE = 'Z Code@electron';
@@ -139,12 +155,12 @@ export function normalizeGlmReasoningEffort(model: string, effort?: string | nul
   const m = model.trim().toLowerCase();
   const raw = String(effort).trim().toLowerCase();
   if (isGlm53Model(m)) {
-    if (['none', 'minimal', 'light', 'low', 'off'].includes(raw)) return 'low';
+    if (['none', 'minimal', 'light', 'low', 'off', 'disabled'].includes(raw)) return 'low';
     if (['medium', 'high'].includes(raw)) return 'high';
     return 'max';
   }
   if (m.includes('glm-5.2') && !m.includes('glm-5.20') && !m.includes('glm-5.25')) {
-    if (['off', 'none', 'minimal'].includes(raw)) return 'minimal';
+    if (['off', 'none', 'minimal', 'disabled'].includes(raw)) return 'minimal';
     if (['light', 'low', 'medium', 'high'].includes(raw)) return 'high';
     return 'max';
   }
@@ -152,10 +168,11 @@ export function normalizeGlmReasoningEffort(model: string, effort?: string | nul
 }
 
 export function buildZCodeIdentityHeaders(uaSuffix?: string): Record<string, string> {
+  const ver = getEffectiveZCodeAppVersion();
   return {
     'HTTP-Referer': ZCODE_REFERER,
-    'User-Agent': uaSuffix ? `ZCode/${ZCODE_APP_VERSION} ${uaSuffix}` : `ZCode/${ZCODE_APP_VERSION}`,
-    'X-ZCode-App-Version': ZCODE_APP_VERSION,
+    'User-Agent': uaSuffix ? `ZCode/${ver} ${uaSuffix}` : `ZCode/${ver}`,
+    'X-ZCode-App-Version': ver,
     'X-Title': ZCODE_CLI_TITLE,
     'X-Release-Channel': 'production',
     'X-Client-Language': 'unknown',
@@ -185,19 +202,26 @@ export function buildZCodeCodingHeaders(
 /** Billing/claim/preview/balance headers on https://zcode.z.ai (requires X-Device-Mid UUID v4) */
 export function buildZCodeBillingHeaders(
   account: Pick<AccountRecord, 'id' | 'channelId' | 'credentials' | 'fingerprint'>,
-  extra?: Record<string, string>
+  extra?: Record<string, string>,
+  appVersionOverride?: string
 ): Record<string, string> {
   const fp = ensureAccountFingerprint(account);
   const jwt = String(account.credentials.jwt || '').trim();
+  const isIntl = account.channelId === 'zcode-intl';
+  const ver = getEffectiveZCodeAppVersion(appVersionOverride);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
-    'User-Agent': `ZCode/${ZCODE_APP_VERSION}`,
+    'User-Agent': `ZCode/${ver}`,
     'HTTP-Referer': ZCODE_REFERER,
     'X-Title': ZCODE_ELECTRON_TITLE,
-    'X-ZCode-App-Version': ZCODE_APP_VERSION,
+    'X-ZCode-App-Version': ver,
     'X-Platform': ZCODE_CLIENT_PLATFORM,
+    'X-Release-Channel': 'stable',
+    'X-Client-Language': isIntl ? 'en-US' : ZCODE_LANGUAGE,
+    'X-Client-Timezone': isIntl ? 'America/Los_Angeles' : ZCODE_TIMEZONE,
     'X-Os-Category': ZCODE_OS_CATEGORY,
+    'X-Os-Version': ZCODE_OS_VERSION,
     'X-Device-Mid': fp.deviceMid!,
     ...(extra ?? {}),
   };
@@ -236,10 +260,12 @@ const ZCODE_AFTER_ENV =
 
 /**
  * Exact 1:1 start-plan Anthropic Messages request builder (prevents 405 code=3012):
- * - 3 separate official system blocks with ephemeral cache_control (breakpoints 1-3)
- * - Client system blocks appended after block 2 with cache_control stripped
+ * - Strictly 3 official system blocks:
+ *   - Block 0: identity prefix (NO cache_control)
+ *   - Block 1: stable prompt + merged custom client system instructions (cache_control breakpoint 1)
+ *   - Block 2: "\n\n" + dynamic environment section (cache_control breakpoint 2)
  * - Prepends <system-reminder> currentDate user message at messages[0]
- * - Strips all cache_control from tools[] and messages[], places breakpoint 4 on last non-system message
+ * - Strips all cache_control from tools[] and messages[], places breakpoint 3 on last non-system message
  * - Serializes metadata.user_id as JSON string {"account_uuid":"","device_id":...,"session_id":""}
  * - Uses User-Agent: ZCode/{ver} ai-sdk/anthropic/3.0.81 and omits X-Device-Mid header
  */
@@ -257,14 +283,19 @@ export function buildZCodeStartPlanRequest(
       (m) =>
         m.role === 'tool' ||
         m.role === 'developer' ||
+        m.role === 'system' ||
         Array.isArray(m.tool_calls) ||
         (Array.isArray(m.content) && m.content.some((p: any) => p?.type === 'image_url'))
     ) ||
     rawTools.some((t) => t.type === 'function' && t.function && typeof t.function === 'object') ||
-    rawBody.reasoning_effort !== undefined;
+    rawBody.reasoning_effort !== undefined ||
+    rawBody.stop !== undefined ||
+    rawBody.max_completion_tokens !== undefined ||
+    typeof rawBody.tool_choice === 'string' ||
+    (typeof rawBody.tool_choice === 'object' && (rawBody.tool_choice as any)?.type === 'function');
   const normalizedBody = looksOpenAi ? openAiChatToAnthropicBody(rawBody) : { ...rawBody };
 
-  const model = String(normalizedBody.model || 'glm-5.1');
+  const model = String(normalizedBody.model || 'glm-5.3');
   const providerId = ZCODE_REGIONS[region].providerModelId;
   const todayStr = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
 
@@ -279,36 +310,17 @@ export function buildZCodeStartPlanRequest(
     `- You are powered by the model named ${providerId}/${model}.`,
   ].join('\n');
 
-  // Official 3 system blocks (breakpoints 1-3)
-  const systemBlocks: Array<Record<string, unknown>> = [
-    {
-      type: 'text',
-      text: 'You are ZCode, an interactive coding agent',
-      cache_control: { type: 'ephemeral' },
-    },
-    {
-      type: 'text',
-      text: `${ZCODE_STABLE_SECTION_0}\n\n${ZCODE_STABLE_SECTION_1}`,
-      cache_control: { type: 'ephemeral' },
-    },
-    {
-      type: 'text',
-      text: `\n\n${[ZCODE_BEFORE_ENV, envSection, ZCODE_AFTER_ENV].join('\n\n')}`,
-      cache_control: { type: 'ephemeral' },
-    },
-  ];
-
-  // Append client top-level system blocks (with cache_control stripped!)
+  // Collect client top-level system and inline system/developer text into Block 1 (must keep system.length === 3!)
+  const customSystemParts: string[] = [];
   if (typeof normalizedBody.system === 'string' && normalizedBody.system.trim()) {
-    systemBlocks.push({ type: 'text', text: normalizedBody.system });
+    customSystemParts.push(normalizedBody.system.trim());
   } else if (Array.isArray(normalizedBody.system)) {
     for (const blk of normalizedBody.system) {
-      if (blk && typeof blk === 'object') {
-        const cloned = { ...(blk as Record<string, unknown>) };
-        delete cloned.cache_control;
-        systemBlocks.push(cloned);
-      } else if (typeof blk === 'string' && blk) {
-        systemBlocks.push({ type: 'text', text: blk });
+      if (blk && typeof blk === 'object' && typeof (blk as Record<string, unknown>).text === 'string') {
+        const t = String((blk as Record<string, unknown>).text).trim();
+        if (t) customSystemParts.push(t);
+      } else if (typeof blk === 'string' && blk.trim()) {
+        customSystemParts.push(blk.trim());
       }
     }
   }
@@ -321,8 +333,8 @@ export function buildZCodeStartPlanRequest(
 
   for (const m of inputMessages) {
     if (m.role === 'system' || m.role === 'developer') {
-      const txt = typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
-      if (txt) systemBlocks.push({ type: 'text', text: txt });
+      const txt = typeof m.content === 'string' ? m.content.trim() : JSON.stringify(m.content);
+      if (txt) customSystemParts.push(txt);
       continue;
     }
     const clonedMsg: Record<string, unknown> = { ...m };
@@ -338,6 +350,28 @@ export function buildZCodeStartPlanRequest(
     }
     anthropicMessages.push(clonedMsg);
   }
+
+  const block1Base = `${ZCODE_STABLE_SECTION_0}\n\n${ZCODE_STABLE_SECTION_1}`;
+  const block1Text =
+    customSystemParts.length > 0 ? `${block1Base}\n\n${customSystemParts.join('\n\n')}` : block1Base;
+
+  // Strictly 3 official system blocks: Block 0 has NO cache_control; Blocks 1 & 2 have ephemeral cache_control
+  const systemBlocks: Array<Record<string, unknown>> = [
+    {
+      type: 'text',
+      text: 'You are ZCode, an interactive coding agent',
+    },
+    {
+      type: 'text',
+      text: block1Text,
+      cache_control: { type: 'ephemeral' },
+    },
+    {
+      type: 'text',
+      text: `\n\n${[ZCODE_BEFORE_ENV, envSection, ZCODE_AFTER_ENV].join('\n\n')}`,
+      cache_control: { type: 'ephemeral' },
+    },
+  ];
 
   // Prepend exact contextPrefix user message at messages[0] when messages is non-empty
   if (anthropicMessages.length > 0) {
@@ -403,9 +437,9 @@ export function buildZCodeStartPlanRequest(
   if (clientAnthropicBeta && clientAnthropicBeta.trim()) {
     headers['anthropic-beta'] = clientAnthropicBeta.trim();
   }
-  // Attach Aliyun captcha proof ONLY when required (empty string triggers 3007!)
-  if (zcodeCaptchaPool.isRequired()) {
-    const tok = zcodeCaptchaPool.take();
+  // Attach Aliyun captcha proof ONLY when required for this region (empty string triggers 3007!)
+  if (zcodeCaptchaPool.isRequired(region)) {
+    const tok = zcodeCaptchaPool.take(region);
     if (tok) {
       headers['x-aliyun-captcha-verify-param'] = tok.param;
       if (tok.region) {
@@ -447,13 +481,27 @@ export function buildZCodeStartPlanRequest(
     }
   }
 
+  // Handle explicit reasoning_effort disable for non-GLM-5.2/5.3 models on start-plan Anthropic endpoint
+  const lowerModel = model.trim().toLowerCase();
+  const isGlm52Or53 =
+    isGlm53Model(lowerModel) ||
+    (lowerModel.includes('glm-5.2') && !lowerModel.includes('glm-5.20') && !lowerModel.includes('glm-5.25'));
+  if (!isGlm52Or53 && typeof rawBody.reasoning_effort === 'string') {
+    const rawEff = rawBody.reasoning_effort.trim().toLowerCase();
+    if (['none', 'off', 'disabled'].includes(rawEff)) {
+      payload.thinking = { type: 'disabled' };
+    }
+  }
+
   // GLM-5.3 always-on thinking compatibility on start-plan Anthropic endpoint
   if (isGlm53Model(model)) {
     const rawEff =
       typeof rawBody.reasoning_effort === 'string'
         ? rawBody.reasoning_effort
         : (normalizedBody.output_config as any)?.effort;
-    const eff = normalizeGlmReasoningEffort(model, rawEff) || (maxTokens < 1024 ? 'low' : undefined);
+    const rawOrigMax = Number(rawBody.max_tokens ?? rawBody.max_completion_tokens ?? 8192);
+    const origMax = Number.isFinite(rawOrigMax) && rawOrigMax > 0 ? rawOrigMax : 8192;
+    const eff = normalizeGlmReasoningEffort(model, rawEff) || (origMax < 1024 ? 'low' : undefined);
     if (eff) {
       const budget = eff === 'low' ? 8000 : eff === 'high' ? 16000 : 32000;
       payload.thinking = { type: 'enabled', budget_tokens: budget };
@@ -461,7 +509,7 @@ export function buildZCodeStartPlanRequest(
       delete payload.temperature;
       delete payload.top_p;
       delete payload.top_k;
-      const baseMax = maxTokens < 1024 ? 1024 : maxTokens;
+      const baseMax = origMax < 1024 ? 1024 : origMax;
       payload.max_tokens = Math.min(baseMax + budget, 65536);
     }
   }
@@ -502,7 +550,12 @@ export async function resolveZCodeCodingKey(
     const loginRes = await transport.requestWithExplicitProxy<Record<string, any>>(proxyMode, proxy, {
       method: 'POST',
       url: `${bizHost}/api/auth/z/login`,
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': `ZCode/${ZCODE_APP_VERSION}`,
+        'HTTP-Referer': ZCODE_REFERER,
+      },
       body: { token },
       timeoutMs: 30_000,
     });
@@ -521,6 +574,8 @@ export async function resolveZCodeCodingKey(
     Authorization: authHeader,
     Accept: 'application/json',
     'Content-Type': 'application/json',
+    'User-Agent': `ZCode/${ZCODE_APP_VERSION}`,
+    'HTTP-Referer': ZCODE_REFERER,
   };
 
   // Step 2: Default org & project
@@ -612,8 +667,8 @@ export async function resolveZCodeCodingKey(
     // ignore for CN fallback
   }
 
-  if (region === 'intl' && !secret) {
-    throw new Error('Z.AI 国际版未能复制 secretKey，无法拼接 coding API Key');
+  if (!secret && !apiKey.includes('.')) {
+    throw new Error(`${region === 'intl' ? 'Z.AI 国际版' : '智谱国内版'}未能复制 secretKey，无法拼接 coding API Key`);
   }
-  return secret ? `${apiKey}.${secret}` : apiKey;
+  return secret && !apiKey.includes('.') ? `${apiKey}.${secret}` : apiKey;
 }

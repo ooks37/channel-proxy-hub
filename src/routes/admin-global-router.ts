@@ -31,6 +31,11 @@ export function registerAdminGlobalRouterRoutes(
           .map((a) => a.nearestExpiryAt)
           .filter((v): v is number => typeof v === 'number' && v > Date.now())
           .sort((a, b) => a - b)[0] ?? null;
+      const probed = accounts.filter((a) => typeof a.remainCredits === 'number' && Number.isFinite(a.remainCredits));
+      const totalRemainCredits =
+        probed.length > 0
+          ? Math.round(probed.reduce((s, a) => s + Number(a.remainCredits || 0), 0) * 100) / 100
+          : null;
       channelModels[cid] = deps.modelRepo
         ? deps.modelRepo.listByChannel(cid)
         : deps.registry[cid].meta.defaultModels;
@@ -39,6 +44,8 @@ export function registerAdminGlobalRouterRoutes(
         channelName: deps.registry[cid].meta.name,
         enabledAccounts: enabled.length,
         totalAccounts: accounts.length,
+        probedAccounts: probed.length,
+        totalRemainCredits,
         inFlightTotal,
         maxCapTotal,
         soonestExpiry,

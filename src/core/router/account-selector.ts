@@ -36,6 +36,14 @@ export function sortEligibleAccounts(
     return [...list.slice(offset), ...list.slice(0, offset)];
   }
 
+  // Build rotated index map so equal-rank accounts distribute evenly instead of hammering account #0
+  const rrOrder = new Map<string, number>();
+  const len = Math.max(1, list.length);
+  const offset = rrCursor % len;
+  for (let i = 0; i < list.length; i++) {
+    rrOrder.set(list[i].id, (i - offset + len) % len);
+  }
+
   list.sort((a, b) => {
     if (strategy === 'expiry-first') {
       const aExp = a.nearestExpiryAt && a.nearestExpiryAt > now ? a.nearestExpiryAt : Number.MAX_SAFE_INTEGER;
@@ -54,7 +62,8 @@ export function sortEligibleAccounts(
     if (a.priority !== b.priority) return a.priority - b.priority;
     const aLoad = (inFlightMap.get(a.id) ?? 0) / Math.max(1, a.maxConcurrency || 2);
     const bLoad = (inFlightMap.get(b.id) ?? 0) / Math.max(1, b.maxConcurrency || 2);
-    return aLoad - bLoad;
+    if (aLoad !== bLoad) return aLoad - bLoad;
+    return (rrOrder.get(a.id) ?? 0) - (rrOrder.get(b.id) ?? 0);
   });
 
   return list;

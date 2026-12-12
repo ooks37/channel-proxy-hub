@@ -1,4 +1,5 @@
 import { buildApp } from './app.js';
+import { CHANNEL_IDS } from './types/channel.js';
 
 const HOST = process.env.HOST || '0.0.0.0';
 const PORT = Number(process.env.PORT || 3070);
@@ -23,7 +24,7 @@ async function main() {
 
   await app.listen({ host: HOST, port: PORT });
   console.log(`[channel-proxy-hub] listening on http://${HOST}:${PORT}`);
-  console.log(`[channel-proxy-hub] 8 isolated channel pods + global smart router ready.`);
+  console.log(`[channel-proxy-hub] ${CHANNEL_IDS.length} isolated channel pods + global smart router ready.`);
 }
 
 main().catch((err) => {

@@ -41,6 +41,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const db = createDatabase(dbPath);
   initAdminAuthSalt(db);
   const accountRepo = new AccountRepo(db);
+  accountRepo.backfillMissingFingerprints();
   const proxyRepo = new ProxyRepo(db);
   const modelRepo = new ModelRepo(db);
   const configRepo = new ConfigRepo(db);
@@ -121,11 +122,55 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   });
 
   const refreshMutex = new SingleFlightRefreshMutex();
-  const scheduler = new ChannelScheduler(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex);
+  const scheduler = new ChannelScheduler(
+    registry,
+    accountRepo,
+    configRepo,
+    proxyRepo,
+    statsRepo,
+    refreshMutex,
+    globalSettingsRepo
+  );
   const loginManager = new RemoteLoginManager(transport, accountRepo, proxyRepo);
 
   const app = Fastify({ logger: false, bodyLimit: 20 * 1024 * 1024 });
-  await app.register(cors, { origin: true, credentials: true });
+  const explicitCorsOrigins = new Set(
+    String(process.env.ADMIN_CORS_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  await app.register(cors, {
+    delegator: (req, callback) => {
+      const urlPath = (req.url || '').split('?')[0];
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+      if (!urlPath.startsWith('/api/')) {
+        callback(null, { origin: true, credentials: false });
+        return;
+      }
+      if (!origin) {
+        callback(null, { origin: false, credentials: true });
+        return;
+      }
+      let allowed = explicitCorsOrigins.has(origin);
+      if (!allowed) {
+        try {
+          const parsed = new URL(origin);
+          const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+          if (
+            (reqHost && parsed.host.toLowerCase() === reqHost) ||
+            parsed.hostname === 'localhost' ||
+            parsed.hostname === '127.0.0.1'
+          ) {
+            allowed = true;
+          }
+        } catch {
+          allowed = false;
+        }
+      }
+      callback(null, { origin: allowed, credentials: allowed });
+    },
+  });
 
   app.get('/health', async () => ({
     ok: true,
@@ -136,21 +181,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   registerAdminAuthRoutes(app);
 
-  // Protect all admin APIs when ADMIN_PASSWORD is set
+  // Protect ALL /api/* admin endpoints via strict allowlist when admin password is enabled
+  const PUBLIC_ADMIN_PATHS = new Set(['/api/auth/status', '/api/auth/login', '/api/auth/logout']);
   app.addHook('onRequest', async (req, reply) => {
-    const url = req.url || '';
-    if (
-      url.startsWith('/api/channels') ||
-      url.startsWith('/api/global-router') ||
-      url.startsWith('/api/proxies') ||
-      url.startsWith('/api/global') ||
-      url.startsWith('/api/keys') ||
-      url.startsWith('/api/settings') ||
-      url.startsWith('/api/test-model') ||
-      url.startsWith('/api/zcode') ||
-      url.startsWith('/api/backup') ||
-      url.startsWith('/api/logs')
-    ) {
+    const pathname = (req.url || '').split('?')[0];
+    if (pathname.startsWith('/api/') && !PUBLIC_ADMIN_PATHS.has(pathname)) {
       if (!verifyAdminRequest(req)) {
         return reply.code(401).send({ error: '请先登录管理后台' });
       }

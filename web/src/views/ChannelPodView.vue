@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue';
 import { apiFetch } from '../api/client';
-import { getChannelBrand, copyToClipboard } from '../utils/clipboard';
+import { getChannelBrand, copyToClipboard, formatNumber } from '../utils/clipboard';
 import Icon from '../components/Icon.vue';
 import AccountsTab from '../components/AccountsTab.vue';
 import ActivitiesTab from '../components/ActivitiesTab.vue';
@@ -42,6 +42,14 @@ const brand = computed(() => getChannelBrand(props.channelMeta.id));
 const enabledAccountCount = computed(() => accounts.value.filter((a) => a.enabled).length);
 const boundProxyCount = computed(() => accounts.value.filter((a) => a.proxyMode === 'bound').length);
 const enabledModelCount = computed(() => models.value.filter((m) => m.enabled).length);
+const probedAccounts = computed(() =>
+  accounts.value.filter((a) => typeof a.remainCredits === 'number' && Number.isFinite(a.remainCredits))
+);
+const totalRemainCredits = computed(() =>
+  probedAccounts.value.length > 0
+    ? Math.round(probedAccounts.value.reduce((s, a) => s + Number(a.remainCredits || 0), 0) * 100) / 100
+    : null
+);
 
 async function refreshPodData() {
   try {
@@ -185,7 +193,7 @@ onMounted(refreshPodData);
     </header>
 
     <div class="workspace-body">
-      <div v-if="activeTab !== 'reports' && activeTab !== 'models'" class="kpi-grid">
+      <div v-if="activeTab !== 'reports' && activeTab !== 'models' && activeTab !== 'activities'" class="kpi-grid">
         <div class="kpi-card">
           <div class="kpi-label">
             <span>活跃账号</span>
@@ -229,12 +237,13 @@ onMounted(refreshPodData);
 
         <div class="kpi-card">
           <div class="kpi-label">
-            <span>签到排程</span>
-            <span class="pill amber">北京时间</span>
+            <span>本舱总剩余积分</span>
+            <span class="pill green tabular">已查 {{ probedAccounts.length }}/{{ accounts.length }} 号</span>
           </div>
-          <div class="kpi-value" style="font-size: 18px">
-            <span>{{ config.autoCheckinEnabled ? '自动开启' : '手动触发' }}</span>
-            <span class="kpi-sub mono">{{ config.checkinCron }}</span>
+          <div class="kpi-value tabular">
+            <span v-if="totalRemainCredits != null" class="text-emerald">{{ formatNumber(totalRemainCredits) }}</span>
+            <span v-else class="text-muted" style="font-size: 16px">待刷新额度</span>
+            <span v-if="totalRemainCredits != null" class="kpi-sub">积分 / 点数</span>
           </div>
         </div>
       </div>

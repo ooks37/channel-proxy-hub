@@ -3,6 +3,8 @@ export const CHANNEL_IDS = [
   'workbuddy-intl',
   'zcode-cn',
   'zcode-intl',
+  'autoclaw-cn',
+  'autoclaw-intl',
   'raccoon',
   'trae',
   'modelscope-cn',
@@ -50,6 +52,9 @@ export interface AccountFingerprint {
   machineId?: string;
   deviceMid?: string;
   installationId?: string;
+  deviceName?: string;
+  deviceModel?: string;
+  screenResolution?: string;
   devicePublicKey?: string;
   devicePrivateKey?: string;
   [key: string]: unknown;
@@ -331,7 +336,7 @@ export interface ChannelAuthFieldSpec {
 }
 
 export interface ChannelLoginModeSpec {
-  id: 'poll' | 'paste_callback' | 'phone' | 'token';
+  id: 'poll' | 'paste_callback' | 'phone' | 'sms' | 'token';
   label: string;
   description: string;
 }
@@ -397,6 +402,16 @@ export interface ChannelActivityResult {
   data?: Record<string, unknown>;
 }
 
+export interface ChannelActivityPreview {
+  activityId: string;
+  status: 'claimable' | 'completed' | 'ineligible' | 'unknown' | 'error';
+  label: string;
+  detail: string;
+  rewardHint?: string;
+  items?: Array<{ name: string; passed: boolean; status: string; detail: string }>;
+  checkedAt: number;
+}
+
 export interface RemoteModelCatalogItem {
   modelId: string;
   upstreamId: string;
@@ -420,6 +435,9 @@ export interface ChannelPod {
     account: AccountRecord,
     params?: Record<string, unknown>
   ): Promise<ChannelActivityResult>;
+  previewActivities?(
+    account: AccountRecord
+  ): Promise<Record<string, ChannelActivityPreview>>;
   refreshCredentials?(
     account: AccountRecord
   ): Promise<{ credentials: Record<string, unknown>; expiresAt?: number } | null>;

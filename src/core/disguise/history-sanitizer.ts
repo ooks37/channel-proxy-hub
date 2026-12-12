@@ -22,11 +22,13 @@ export function sanitizeToolHistory(rawMessages: unknown[]): SanitizeHistoryResu
   const toolResponsesById = new Map<string, Record<string, unknown>>();
   const nonToolMessages: Record<string, unknown>[] = [];
 
+  let msgIdx = 0;
   for (const msg of messages) {
+    msgIdx++;
     if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
       const cleanedCalls = (msg.tool_calls as Record<string, unknown>[]).map((tc, idx) => {
         const copy = { ...tc };
-        const id = typeof copy.id === 'string' && copy.id.trim() ? copy.id.trim() : `call_auto_${idx}`;
+        const id = typeof copy.id === 'string' && copy.id.trim() ? copy.id.trim() : `call_auto_${msgIdx}_${idx}`;
         if (id !== copy.id) {
           copy.id = id;
           repairedCount++;
@@ -61,18 +63,35 @@ export function sanitizeToolHistory(rawMessages: unknown[]): SanitizeHistoryResu
   }
 
   const ordered: Record<string, unknown>[] = [];
-  for (const msg of nonToolMessages) {
-    ordered.push(msg);
+  for (let i = 0; i < nonToolMessages.length; i++) {
+    const msg = nonToolMessages[i];
     if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+      const answeredCalls: Record<string, unknown>[] = [];
+      const matchedResponses: Record<string, unknown>[] = [];
       for (const tc of msg.tool_calls as Record<string, unknown>[]) {
         const id = String(tc.id || '');
         const resp = toolResponsesById.get(id);
         if (resp) {
-          ordered.push(resp);
+          answeredCalls.push(tc);
+          matchedResponses.push(resp);
           toolResponsesById.delete(id);
+        } else {
+          // Drop dangling unanswered tool_call to prevent upstream HTTP 400
+          repairedCount++;
         }
       }
+      if (answeredCalls.length > 0) {
+        msg.tool_calls = answeredCalls;
+        ordered.push(msg, ...matchedResponses);
+      } else {
+        delete msg.tool_calls;
+        if (msg.content !== undefined && msg.content !== null && String(msg.content).trim() !== '') {
+          ordered.push(msg);
+        }
+      }
+      continue;
     }
+    ordered.push(msg);
   }
 
   return { messages: ordered, repairedCount };

@@ -69,7 +69,7 @@ interface AuthContext {
 }
 
 const STREAM_IDLE_STALL_MS = 60_000;
-const SENSITIVE_HEADER_RE = /^(authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|proxy-authorization)$/i;
+const SENSITIVE_HEADER_RE = /^(authorization|x-authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|proxy-authorization|x-aliyun-captcha-verify-param)$/i;
 const JWT_TOKEN_RE = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
 
 function redactSecretsInText(raw: string, maxLen = 16384): string {
@@ -89,7 +89,12 @@ function buildRedactedDebugReq(prepared: {
   const safeHeaders: Record<string, string> = {};
   for (const [k, v] of Object.entries(prepared.headers || {})) {
     if (SENSITIVE_HEADER_RE.test(k)) {
-      safeHeaders[k] = v ? `${String(v).slice(0, 10)}***REDACTED***` : '';
+      const strVal = String(v || '');
+      safeHeaders[k] = strVal
+        ? /^bearer\s+/i.test(strVal)
+          ? 'Bearer ***REDACTED***'
+          : '***REDACTED***'
+        : '';
     } else {
       safeHeaders[k] = redactSecretsInText(String(v), 512);
     }
@@ -369,6 +374,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     let lastErrorBody: unknown = formatProtocolError(protocol, '无可用上游账号');
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (req.raw.destroyed || req.raw.aborted) return;
       let lease: RouteLease;
       try {
         if (forcedChannelId && pinnedAccountId) {
@@ -452,17 +458,39 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           : { body: canonicalBody, hitCount: 0 };
 
       const buildPrepared = (degradedMode: boolean) => {
+        const passthroughHeaders: Record<string, string> = {};
+        for (const hk of [
+          'anthropic-beta',
+          'x-autoclaw-session-id',
+          'x-autoclaw-agent-id',
+          'x-autoclaw-zcode-invocation-id',
+        ]) {
+          const val = req.headers[hk];
+          if (typeof val === 'string' && val.trim()) passthroughHeaders[hk] = val.trim();
+        }
+        const modelRec =
+          deps.modelRepo.findAnyByModelOrAlias(lease.channelId, lease.upstreamModel) ||
+          deps.modelRepo.findAnyByModelOrAlias(lease.channelId, requestedModel);
+        let outboundBody = sanitized.body;
+        const configuredEffort =
+          typeof modelRec?.capabilities?.reasoningEffort === 'string'
+            ? modelRec.capabilities.reasoningEffort.trim()
+            : '';
+        const clientSpecifiedReasoning =
+          outboundBody.reasoning_effort !== undefined ||
+          outboundBody.reasoning !== undefined ||
+          outboundBody.thinking !== undefined;
+        if (!isImageReq && configuredEffort && !clientSpecifiedReasoning) {
+          outboundBody = { ...outboundBody, reasoning_effort: configuredEffort };
+        }
         const p = pod.prepareChatRequest(lease.account, {
           model: requestedModel,
           upstreamModel: lease.upstreamModel,
-          body: sanitized.body,
+          body: outboundBody,
           stream: clientWantsStream,
           protocol,
           degraded: degradedMode,
-          clientHeaders:
-            typeof req.headers['anthropic-beta'] === 'string'
-              ? { 'anthropic-beta': req.headers['anthropic-beta'] }
-              : undefined,
+          clientHeaders: Object.keys(passthroughHeaders).length > 0 ? passthroughHeaders : undefined,
         });
         if (sanitized.hitCount > 0) {
           p.disguiseReport = `${p.disguiseReport} [脱敏命中 ${sanitized.hitCount} 处]`;
@@ -473,15 +501,38 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       const tryRefreshToken = async (): Promise<boolean> => {
         if (!pod.refreshCredentials || refreshedAccountIds.has(lease.account.id)) return false;
         refreshedAccountIds.add(lease.account.id);
-        const refreshed = await deps.refreshMutex.runExclusive(lease.account.id, () =>
-          pod.refreshCredentials!(lease.account)
+        const failedToken = String(
+          lease.account.credentials.accessToken ||
+            lease.account.credentials.access_token ||
+            lease.account.credentials.jwt ||
+            ''
         );
-        if (refreshed) {
-          deps.accountRepo.update(lease.channelId, lease.account.id, { credentials: refreshed.credentials });
-          lease.account.credentials = refreshed.credentials;
-          return true;
+        try {
+          return await deps.refreshMutex.runExclusive(lease.account.id, async () => {
+            const latest = deps.accountRepo.getById(lease.channelId, lease.account.id);
+            const latestToken = latest
+              ? String(
+                  latest.credentials.accessToken ||
+                    latest.credentials.access_token ||
+                    latest.credentials.jwt ||
+                    ''
+                )
+              : '';
+            if (latest && latestToken && latestToken !== failedToken) {
+              lease.account.credentials = latest.credentials;
+              return true;
+            }
+            const refreshed = await pod.refreshCredentials!(latest ?? lease.account);
+            if (refreshed) {
+              deps.accountRepo.update(lease.channelId, lease.account.id, { credentials: refreshed.credentials });
+              lease.account.credentials = refreshed.credentials;
+              return true;
+            }
+            return false;
+          });
+        } catch {
+          return false;
         }
-        return false;
       };
 
       const exposeHeaders = (r: FastifyReply, attemptsCount: number) =>
@@ -557,13 +608,16 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           }
           // Non-uncertain submit error (e.g. 429/401) can rotate; 400 returns immediately
           if (imgRes.status >= 400 && imgRes.status < 500 && imgRes.status !== 401 && imgRes.status !== 403 && imgRes.status !== 429) {
+            releaseOutcome = { cancelled: true };
             reply.code(imgRes.status).send(imgRes.data);
             return;
           }
           excludedAccountIds.add(lease.account.id);
           lastErrorStatus = imgRes.status;
           lastErrorBody = imgRes.data;
-          releaseOutcome = { rateLimited: imgRes.status === 429, cooldownMs: 60_000, breakSticky: true };
+          releaseOutcome = isTest
+            ? { cancelled: true }
+            : { failed: true, is429: imgRes.status === 429, rateLimited: imgRes.status === 429, cooldownMs: 60_000, breakSticky: true };
           continue;
         }
 
@@ -578,9 +632,10 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           (clientWantsStream || Boolean(prepared.forceUpstreamStream) || needsCrossProtocolTranslation);
 
         if (useStreamPipeline) {
-          // Ensure upstream body requests stream:true when streaming pipeline is active
+          // Ensure upstream body requests stream:true and accepts SSE when streaming pipeline is active
           const streamPrepared = (p: ReturnType<typeof buildPrepared>) => ({
             ...p,
+            headers: { ...p.headers, Accept: 'text/event-stream' },
             body: { ...p.body, stream: true },
           });
           prepared = streamPrepared(prepared);
@@ -594,13 +649,15 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           });
 
           if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
-            let parsedErr: unknown = upstreamRes.rawErrorText || '';
-            try {
-              parsedErr = JSON.parse(upstreamRes.rawErrorText || '{}');
-            } catch {
-              // keep raw text
-            }
-            const errKind = pod.classifyUpstreamError(upstreamRes.status, parsedErr);
+            const parseStreamErr = (raw?: string): unknown => {
+              try {
+                return JSON.parse(raw || '{}');
+              } catch {
+                return raw || '';
+              }
+            };
+            let parsedErr: unknown = parseStreamErr(upstreamRes.rawErrorText);
+            let errKind = pod.classifyUpstreamError(upstreamRes.status, parsedErr);
 
             if (errKind === 'content_blocked') {
               prepared = streamPrepared(buildPrepared(true));
@@ -623,6 +680,8 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             }
 
             if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
+              parsedErr = parseStreamErr(upstreamRes.rawErrorText);
+              errKind = pod.classifyUpstreamError(upstreamRes.status, parsedErr);
               const errSnippet = String(upstreamRes.rawErrorText || '').slice(0, 300);
               attemptsTrace.push({
                 attempt: attempt + 1,
@@ -670,6 +729,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
                 upstreamRes.status !== 408 &&
                 upstreamRes.status !== 429
               ) {
+                releaseOutcome = { cancelled: true };
                 reply
                   .code(upstreamRes.status)
                   .send(typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet));
@@ -678,14 +738,16 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
               excludedAccountIds.add(lease.account.id);
               lastErrorStatus = upstreamRes.status || 502;
               lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
-              releaseOutcome = {
-                rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
-                is429: upstreamRes.status === 429 || errKind === 'quota_limited',
-                failed: true,
-                cooldownMs: errKind === 'quota_limited' ? 60_000 : 30_000,
-                reason: errSnippet.slice(0, 120),
-                breakSticky: true,
-              };
+              releaseOutcome = isTest
+                ? { cancelled: true }
+                : {
+                    rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
+                    is429: upstreamRes.status === 429 || errKind === 'quota_limited',
+                    failed: true,
+                    cooldownMs: errKind === 'quota_limited' ? 60_000 : 30_000,
+                    reason: errSnippet.slice(0, 120),
+                    breakSticky: true,
+                  };
               continue;
             }
           }
@@ -694,10 +756,13 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           const guardedChunks = withIdleStallGuard(upstreamRes.stream, STREAM_IDLE_STALL_MS, () =>
             abortController.abort()
           );
-          const isWorkBuddy =
-            lease.channelId === 'workbuddy-cn' || lease.channelId === 'workbuddy-intl';
+          const stripNewlineHeartbeats =
+            lease.channelId === 'workbuddy-cn' ||
+            lease.channelId === 'workbuddy-intl' ||
+            lease.channelId === 'autoclaw-cn' ||
+            lease.channelId === 'autoclaw-intl';
           const canonicalEvents = parseUpstreamStreamToCanonical(upstreamProto, guardedChunks, {
-            filterLeadingNewlineHeartbeats: isWorkBuddy,
+            filterLeadingNewlineHeartbeats: stripNewlineHeartbeats,
           });
           const gated = await openGatedCanonicalStream(canonicalEvents);
           const ttftMs = Date.now() - startMs;
@@ -769,6 +834,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
             reply,
             abortController,
             onClientClose,
+            inFlightId,
             lease,
             proxyLabel,
             requestedModel,
@@ -795,7 +861,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
         });
 
         if (res.status < 200 || res.status >= 300) {
-          const errKind = pod.classifyUpstreamError(res.status, res.data ?? res.rawText);
+          let errKind = pod.classifyUpstreamError(res.status, res.data ?? res.rawText);
           if (errKind === 'content_blocked') {
             prepared = buildPrepared(true);
             res = await deps.transport.requestJson<any>(lease.account, {
@@ -817,6 +883,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           }
 
           if (res.status < 200 || res.status >= 300) {
+            errKind = pod.classifyUpstreamError(res.status, res.data ?? res.rawText);
             const errSnippet = res.rawText.slice(0, 300);
             attemptsTrace.push({
               attempt: attempt + 1,
@@ -863,20 +930,23 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
               res.status !== 408 &&
               res.status !== 429
             ) {
+              releaseOutcome = { cancelled: true };
               reply.code(res.status).send(res.data ?? formatProtocolError(protocol, errSnippet));
               return;
             }
             excludedAccountIds.add(lease.account.id);
             lastErrorStatus = res.status || 502;
             lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
-            releaseOutcome = {
-              rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
-              is429: res.status === 429 || errKind === 'quota_limited',
-              failed: true,
-              cooldownMs: errKind === 'quota_limited' ? 60_000 : 30_000,
-              reason: errSnippet.slice(0, 120),
-              breakSticky: true,
-            };
+            releaseOutcome = isTest
+              ? { cancelled: true }
+              : {
+                  rateLimited: errKind === 'quota_limited' || errKind === 'token_expired',
+                  is429: res.status === 429 || errKind === 'quota_limited',
+                  failed: true,
+                  cooldownMs: errKind === 'quota_limited' ? 60_000 : 30_000,
+                  reason: errSnippet.slice(0, 120),
+                  breakSticky: true,
+                };
             continue;
           }
         }
@@ -927,6 +997,10 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
         exposeHeaders(reply.code(res.status), attemptsTrace.length).send(outPayload);
         return;
       } catch (err: any) {
+        if (err?.name === 'AbortError' || abortController.signal.aborted || req.raw.destroyed || req.raw.aborted) {
+          releaseOutcome = { cancelled: true };
+          return;
+        }
         const msg = err?.message || String(err);
         const statusCode =
           err instanceof UpstreamStreamError || err instanceof UncertainImageChargeError
@@ -968,17 +1042,26 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
         );
         // Anti-double-charge guard: NEVER retry an uncertain image generation/edit task!
         if (err instanceof UncertainImageChargeError) {
+          releaseOutcome = { cancelled: true };
           reply.code(502).send(formatProtocolError(protocol, msg));
           return;
         }
         excludedAccountIds.add(lease.account.id);
         lastErrorStatus = statusCode;
         lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
-        releaseOutcome = {
-          rateLimited: err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError',
-          cooldownMs: 30_000,
-          breakSticky: true,
-        };
+        releaseOutcome = isTest
+          ? { cancelled: true }
+          : {
+              failed: true,
+              is429: statusCode === 429,
+              rateLimited:
+                statusCode === 429 ||
+                err?.name === 'EgressProxyUnreachableError' ||
+                err?.name === 'EgressProxyMissingError',
+              cooldownMs: 30_000,
+              reason: msg.slice(0, 120),
+              breakSticky: true,
+            };
       } finally {
         if (!leaseTransferredToStream) {
           deps.router.unregisterInFlightRequest(inFlightId);
@@ -997,6 +1080,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     reply: FastifyReply;
     abortController: AbortController;
     onClientClose: () => void;
+    inFlightId: string;
     lease: RouteLease;
     proxyLabel: string;
     requestedModel: string;
@@ -1016,6 +1100,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       reply,
       abortController,
       onClientClose,
+      inFlightId,
       lease,
       proxyLabel,
       requestedModel,
@@ -1030,31 +1115,33 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
       priorAttempts,
     } = ctx;
 
-    const origin = String(req.headers.origin || '*');
-    reply.hijack();
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-      'Access-Control-Allow-Origin': origin,
-      'Access-Control-Allow-Credentials': 'true',
-      'Access-Control-Expose-Headers':
-        'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts',
-      'X-CPH-Channel': lease.channelId,
-      'X-CPH-Account': encodeURIComponent(lease.account.name),
-      'X-CPH-Proxy': encodeURIComponent(proxyLabel),
-      'X-CPH-Upstream-Model': lease.upstreamModel,
-      'X-CPH-Sticky': lease.stickyHit ? 'hit' : 'miss',
-      'X-CPH-Attempts': String(priorAttempts.length + 1),
-    });
-
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
     const onReplyClose = () => abortController.abort();
-    reply.raw.once('close', onReplyClose);
-
     let streamErr: string | null = null;
 
     try {
+      const sseHeaders: Record<string, string> = {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        'Access-Control-Allow-Origin': reqOrigin || '*',
+        'Access-Control-Expose-Headers':
+          'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts',
+        'X-CPH-Channel': lease.channelId,
+        'X-CPH-Account': encodeURIComponent(lease.account.name),
+        'X-CPH-Proxy': encodeURIComponent(proxyLabel),
+        'X-CPH-Upstream-Model': lease.upstreamModel,
+        'X-CPH-Sticky': lease.stickyHit ? 'hit' : 'miss',
+        'X-CPH-Attempts': String(priorAttempts.length + 1),
+      };
+      if (reqOrigin && reqOrigin !== '*') {
+        sseHeaders['Access-Control-Allow-Credentials'] = 'true';
+      }
+      reply.hijack();
+      reply.raw.writeHead(200, sseHeaders);
+      reply.raw.once('close', onReplyClose);
+
       for await (const chunk of stream) {
         if (reply.raw.destroyed || abortController.signal.aborted) break;
         reply.raw.write(chunk);
@@ -1064,6 +1151,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
         streamErr = err?.message || String(err);
       }
     } finally {
+      deps.router.unregisterInFlightRequest(inFlightId);
       req.raw.off('close', onClientClose);
       reply.raw.off('close', onReplyClose);
       try {
@@ -1088,7 +1176,14 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
           stickyHit: lease.stickyHit,
         },
       ];
-      deps.router.releaseLease(lease);
+      deps.router.releaseLease(
+        lease,
+        streamErr
+          ? isTest
+            ? { cancelled: true }
+            : { failed: true, breakSticky: true, reason: streamErr.slice(0, 120) }
+          : undefined
+      );
       safeRecordRequest(
         {
           channelId: lease.channelId,
@@ -1122,7 +1217,7 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     if (!auth.ok) return;
 
     const seen = new Set<string>();
-    const list: Array<{ id: string; object: 'model'; created: number; owned_by: string }> = [];
+    const list: Array<Record<string, unknown>> = [];
     const allowedCh =
       auth.apiKey && auth.apiKey.allowedChannels.length > 0 ? new Set(auth.apiKey.allowedChannels) : null;
     const allowedMod =
@@ -1152,11 +1247,19 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
         if (allowedMod && !allowedMod.has(m.modelId.toLowerCase())) continue;
         if (!seen.has(m.modelId)) {
           seen.add(m.modelId);
+          const caps = m.capabilities || {};
           list.push({
             id: m.modelId,
             object: 'model',
             created: Math.floor(Date.now() / 1000),
             owned_by: cid,
+            ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName } : {}),
+            ...(caps.credits ? { credits: caps.credits } : {}),
+            ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens } : {}),
+            ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
+            ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
+            ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
+            ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
           });
         }
       }
@@ -1208,6 +1311,9 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     const rawChannel = body.channelId ? String(body.channelId).trim() : '';
     const forcedChannelId = rawChannel && isChannelId(rawChannel) ? rawChannel : undefined;
     const pinnedAccountId = body.accountId ? String(body.accountId).trim() : undefined;
+    if (pinnedAccountId && !forcedChannelId) {
+      return reply.code(400).send({ error: '指定测试账号 accountId 时必须同时提供有效的 channelId' });
+    }
     const protocol: ClientProtocol =
       body.protocol === 'anthropic'
         ? 'anthropic'
@@ -1236,14 +1342,39 @@ export function registerProxyGatewayRoutes(app: FastifyInstance, deps: ProxyGate
     if (!isChannelId(cid)) return reply.code(404).send({ error: `未知专区: ${cid}` });
     const auth = enforceChannelKey(cid, req, reply);
     if (!auth.ok) return;
-    const models = deps.modelRepo.listByChannel(cid).filter((m) => m.enabled);
+    if (
+      auth.apiKey &&
+      auth.apiKey.allowedChannels.length > 0 &&
+      !auth.apiKey.allowedChannels.includes(cid)
+    ) {
+      return reply
+        .code(403)
+        .send(formatProtocolError('openai', `当前 API Key (${auth.apiKey.name}) 未授权访问专区 "${cid}"`, 'permission_error'));
+    }
+    const allowedMod =
+      auth.apiKey && auth.apiKey.allowedModels.length > 0
+        ? new Set(auth.apiKey.allowedModels.map((m) => m.toLowerCase()))
+        : null;
+    const models = deps.modelRepo
+      .listByChannel(cid)
+      .filter((m) => m.enabled && (!allowedMod || allowedMod.has(m.modelId.toLowerCase())));
     return {
       object: 'list',
-      data: models.map((m) => ({
-        id: m.modelId,
-        object: 'model',
-        owned_by: cid,
-      })),
+      data: models.map((m) => {
+        const caps = m.capabilities || {};
+        return {
+          id: m.modelId,
+          object: 'model',
+          owned_by: cid,
+          ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName } : {}),
+          ...(caps.credits ? { credits: caps.credits } : {}),
+          ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens } : {}),
+          ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
+          ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
+          ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
+          ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
+        };
+      }),
     };
   });
 

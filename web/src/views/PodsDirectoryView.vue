@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
-import { getChannelBrand } from '../utils/clipboard';
+import { getChannelBrand, formatNumber } from '../utils/clipboard';
 import Icon from '../components/Icon.vue';
 
 const props = defineProps<{
@@ -129,7 +129,7 @@ const intlCount = computed(() => props.channels.filter((c) => c.meta.region === 
         <div class="kpi-card">
           <div class="kpi-label">
             <span>独立反代模型总量</span>
-            <span class="pill blue">8 舱合计</span>
+            <span class="pill blue">{{ channels.length }} 舱合计</span>
           </div>
           <div class="kpi-value">
             <span class="text-accent">{{ totalModels }}</span>
@@ -253,7 +253,15 @@ const intlCount = computed(() => props.channels.filter((c) => c.meta.region === 
           </div>
 
           <div class="pod-tile-foot">
-            <span v-if="ch.config?.autoCheckinEnabled" class="text-emerald" style="font-weight: 600">
+            <span
+              v-if="ch.stats.totalRemainCredits != null"
+              class="text-emerald mono tabular"
+              style="font-weight: 700"
+              :title="`已探测 ${ch.stats.probedAccountCount}/${ch.stats.accountCount} 个账号剩余积分`"
+            >
+              余 {{ formatNumber(ch.stats.totalRemainCredits) }} 积分
+            </span>
+            <span v-else-if="ch.config?.autoCheckinEnabled" class="text-emerald" style="font-weight: 600">
               <Icon name="clock" :size="11" /> 自动签到 {{ ch.config.checkinCron }}
             </span>
             <span v-else class="text-muted">

@@ -86,6 +86,20 @@ export const CHANNEL_BRAND: Record<string, ChannelBrandStyle> = {
     border: '#99F6E4',
     regionTag: '国际',
   },
+  'autoclaw-cn': {
+    icon: 'AC',
+    color: '#0891B2',
+    bg: '#CFFAFE',
+    border: '#A5F3FC',
+    regionTag: '国内',
+  },
+  'autoclaw-intl': {
+    icon: 'AC',
+    color: '#0284C7',
+    bg: '#E0F2FE',
+    border: '#7DD3FC',
+    regionTag: '国际',
+  },
   raccoon: {
     icon: 'RC',
     color: '#C2410C',

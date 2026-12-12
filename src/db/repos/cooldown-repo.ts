@@ -96,6 +96,11 @@ export class CooldownRepo {
     return false;
   }
 
+  /** Releases a half-open probe lock without recording either success or failure (e.g. client abort / 4xx / test) */
+  cancelAttempt(accountId: string, model: string): void {
+    this.halfOpenInFlight.delete(this.key(accountId, model));
+  }
+
   /** Returns true if (accountId, model) suffered a 429 within the last 30 minutes (429-Sink deprioritization) */
   isIn429Sink(accountId: string, model: string, now = Date.now()): boolean {
     const rec = this.cache.get(this.key(accountId, model)) ?? this.cache.get(this.key(accountId, '*'));

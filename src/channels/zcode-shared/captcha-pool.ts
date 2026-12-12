@@ -12,100 +12,167 @@ export interface ZCodeCaptchaConfig {
   skipModelRequest: boolean;
 }
 
+export type ZCodeRegionBucket = 'cn' | 'intl';
+
 const TOKEN_TTL_MS = 120_000;
 const POOL_MAX = 500;
 
-class ZCodeCaptchaPool {
-  private readonly queue: ZCodeCaptchaToken[] = [];
-  private requiredFlag = false;
-  private lastSyncAt: number | null = null;
-  private lastChallengeAt: number | null = null;
-  private lastMintAt: number | null = null;
-  private minted = 0;
-  private consumed = 0;
-  private rejected = 0;
-  private stale = 0;
-  private cachedConfig: ZCodeCaptchaConfig | null = null;
+function normalizeBucket(region?: string): ZCodeRegionBucket {
+  const r = String(region || '').trim().toLowerCase();
+  if (r === 'intl' || r === 'ga' || r === 'sgp' || r === 'global') return 'intl';
+  return 'cn';
+}
 
-  private pruneExpired(now = Date.now()): void {
-    while (this.queue.length > 0 && now - this.queue[0].mintedAt > TOKEN_TTL_MS) {
-      this.queue.shift();
-      this.stale++;
+interface BucketState {
+  queue: ZCodeCaptchaToken[];
+  requiredFlag: boolean;
+  lastSyncAt: number | null;
+  lastChallengeAt: number | null;
+  lastMintAt: number | null;
+  minted: number;
+  consumed: number;
+  rejected: number;
+  stale: number;
+  cachedConfig: ZCodeCaptchaConfig | null;
+}
+
+function createBucket(): BucketState {
+  return {
+    queue: [],
+    requiredFlag: false,
+    lastSyncAt: null,
+    lastChallengeAt: null,
+    lastMintAt: null,
+    minted: 0,
+    consumed: 0,
+    rejected: 0,
+    stale: 0,
+    cachedConfig: null,
+  };
+}
+
+class ZCodeCaptchaPool {
+  private readonly buckets: Record<ZCodeRegionBucket, BucketState> = {
+    cn: createBucket(),
+    intl: createBucket(),
+  };
+
+  private pruneExpired(b: BucketState, now = Date.now()): void {
+    while (b.queue.length > 0 && now - b.queue[0].mintedAt > TOKEN_TTL_MS) {
+      b.queue.shift();
+      b.stale++;
     }
   }
 
-  isRequired(): boolean {
+  isRequired(region: ZCodeRegionBucket = 'cn'): boolean {
     if (['1', 'true', 'yes', 'on'].includes(String(process.env.ZCODE_REQUIRE_CAPTCHA || '').toLowerCase())) {
       return true;
     }
-    return this.requiredFlag;
+    return this.buckets[region].requiredFlag;
   }
 
-  setRequired(required: boolean): void {
-    this.requiredFlag = required;
-    this.lastSyncAt = Date.now();
+  setRequired(required: boolean, region: ZCodeRegionBucket = 'cn'): void {
+    const b = this.buckets[region];
+    b.requiredFlag = required;
+    b.lastSyncAt = Date.now();
   }
 
-  setConfig(cfg: ZCodeCaptchaConfig): void {
-    this.cachedConfig = cfg;
-    this.requiredFlag = cfg.enabled && !cfg.skipModelRequest;
-    this.lastSyncAt = Date.now();
+  setConfig(cfg: ZCodeCaptchaConfig, region?: ZCodeRegionBucket): void {
+    const bucket = region ?? normalizeBucket(cfg.region);
+    const b = this.buckets[bucket];
+    b.cachedConfig = cfg;
+    b.requiredFlag = cfg.enabled && !cfg.skipModelRequest;
+    b.lastSyncAt = Date.now();
   }
 
-  getConfig(): ZCodeCaptchaConfig | null {
-    return this.cachedConfig;
+  getConfig(region: ZCodeRegionBucket = 'cn'): ZCodeCaptchaConfig | null {
+    return this.buckets[region].cachedConfig;
   }
 
-  noteChallenge(): void {
-    this.rejected++;
-    this.lastChallengeAt = Date.now();
-    this.requiredFlag = true;
+  noteChallenge(region: ZCodeRegionBucket = 'cn'): void {
+    const b = this.buckets[region];
+    b.rejected++;
+    b.lastChallengeAt = Date.now();
+    b.requiredFlag = true;
   }
 
-  push(tokens: Array<{ param: string; region?: string }>): number {
+  push(tokens: Array<{ param: string; region?: string; bucket?: ZCodeRegionBucket }>): number {
     const now = Date.now();
-    this.pruneExpired(now);
     let accepted = 0;
     for (const item of tokens) {
       const param = String(item.param || '').trim();
       if (!param) continue;
-      const region = String(item.region || this.cachedConfig?.region || 'cn').trim() || 'cn';
-      if (this.queue.length >= POOL_MAX) {
-        this.queue.shift();
+      const bucket: ZCodeRegionBucket =
+        item.bucket === 'cn' || item.bucket === 'intl' ? item.bucket : normalizeBucket(item.region);
+      const b = this.buckets[bucket];
+      this.pruneExpired(b, now);
+      const defaultRegionCode = bucket === 'intl' ? 'ga' : 'cn';
+      const region = String(item.region || b.cachedConfig?.region || defaultRegionCode).trim() || defaultRegionCode;
+      if (b.queue.length >= POOL_MAX) {
+        b.queue.shift();
       }
-      this.queue.push({ param, region, mintedAt: now });
-      this.minted++;
-      this.lastMintAt = now;
+      b.queue.push({ param, region, mintedAt: now });
+      b.minted++;
+      b.lastMintAt = now;
       accepted++;
     }
     return accepted;
   }
 
-  take(): ZCodeCaptchaToken | null {
+  take(region: ZCodeRegionBucket = 'cn'): ZCodeCaptchaToken | null {
     const now = Date.now();
-    this.pruneExpired(now);
-    const token = this.queue.shift() ?? null;
-    if (token) this.consumed++;
+    const b = this.buckets[region];
+    this.pruneExpired(b, now);
+    const token = b.queue.shift() ?? null;
+    if (token) b.consumed++;
     return token;
   }
 
-  getStats() {
+  getStats(region?: ZCodeRegionBucket): Record<string, any> {
     const now = Date.now();
-    this.pruneExpired(now);
-    const oldestAgeMs = this.queue.length > 0 ? Math.max(0, now - this.queue[0].mintedAt) : null;
+    this.pruneExpired(this.buckets.cn, now);
+    this.pruneExpired(this.buckets.intl, now);
+    if (region) {
+      const b = this.buckets[region];
+      const oldestAgeMs = b.queue.length > 0 ? Math.max(0, now - b.queue[0].mintedAt) : null;
+      return {
+        region,
+        ready: b.queue.length,
+        required: this.isRequired(region),
+        ttlMs: TOKEN_TTL_MS,
+        oldestAgeMs,
+        minted: b.minted,
+        consumed: b.consumed,
+        rejected: b.rejected,
+        stale: b.stale,
+        lastSyncAt: b.lastSyncAt,
+        lastChallengeAt: b.lastChallengeAt,
+        lastMintAt: b.lastMintAt,
+        config: b.cachedConfig,
+      };
+    }
+    const cn = this.buckets.cn;
+    const intl = this.buckets.intl;
+    const oldestList = [cn.queue[0]?.mintedAt, intl.queue[0]?.mintedAt].filter(
+      (x): x is number => typeof x === 'number'
+    );
     return {
-      ready: this.queue.length,
-      required: this.isRequired(),
+      ready: cn.queue.length + intl.queue.length,
+      required: this.isRequired('cn') || this.isRequired('intl'),
       ttlMs: TOKEN_TTL_MS,
-      oldestAgeMs,
-      minted: this.minted,
-      consumed: this.consumed,
-      rejected: this.rejected,
-      stale: this.stale,
-      lastSyncAt: this.lastSyncAt,
-      lastChallengeAt: this.lastChallengeAt,
-      lastMintAt: this.lastMintAt,
-      config: this.cachedConfig,
+      oldestAgeMs: oldestList.length ? Math.max(0, now - Math.min(...oldestList)) : null,
+      minted: cn.minted + intl.minted,
+      consumed: cn.consumed + intl.consumed,
+      rejected: cn.rejected + intl.rejected,
+      stale: cn.stale + intl.stale,
+      lastSyncAt: Math.max(cn.lastSyncAt ?? 0, intl.lastSyncAt ?? 0) || null,
+      lastChallengeAt: Math.max(cn.lastChallengeAt ?? 0, intl.lastChallengeAt ?? 0) || null,
+      lastMintAt: Math.max(cn.lastMintAt ?? 0, intl.lastMintAt ?? 0) || null,
+      config: cn.cachedConfig ?? intl.cachedConfig,
+      byRegion: {
+        cn: this.getStats('cn'),
+        intl: this.getStats('intl'),
+      },
     };
   }
 }

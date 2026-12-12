@@ -36,7 +36,7 @@ function beijingTodayStartMs(now = Date.now()): number {
 
 export class AccountLimiter {
   private rules: AccountLimiterRule[] = [];
-  private usageCache = new Map<string, { tokens: number; requests: number; ts: number }>();
+  private usageCache = new Map<string, { tokens: number; requests: number; ts: number; dayStartMs: number }>();
 
   constructor(
     private readonly db: SqliteDatabase,
@@ -101,11 +101,11 @@ export class AccountLimiter {
   }
 
   getTodayUsage(accountId: string, now = Date.now()): { tokens: number; requests: number } {
+    const startMs = beijingTodayStartMs(now);
     const cached = this.usageCache.get(accountId);
-    if (cached && now - cached.ts < 5_000) {
+    if (cached && cached.dayStartMs === startMs && now - cached.ts < 5_000) {
       return { tokens: cached.tokens, requests: cached.requests };
     }
-    const startMs = beijingTodayStartMs(now);
     const row = this.db
       .prepare(
         `SELECT COUNT(*) as reqs, COALESCE(SUM(input_tokens + output_tokens), 0) as toks
@@ -117,7 +117,10 @@ export class AccountLimiter {
       tokens: Number(row?.toks ?? 0),
       requests: Number(row?.reqs ?? 0),
     };
-    this.usageCache.set(accountId, { ...res, ts: now });
+    if (this.usageCache.size > 2048) {
+      this.usageCache.clear();
+    }
+    this.usageCache.set(accountId, { ...res, ts: now, dayStartMs: startMs });
     return res;
   }
 

@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { SqliteDatabase } from '../../db/index.js';
 
 let persistedSalt = crypto.randomBytes(24).toString('hex');
+let persistedEpoch = '1';
 let persistedDb: SqliteDatabase | null = null;
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
@@ -13,13 +14,60 @@ export function initAdminAuthSalt(db: SqliteDatabase): void {
     .get<{ value: string }>();
   if (existing?.value) {
     persistedSalt = existing.value;
-    return;
+  } else {
+    const fresh = crypto.randomBytes(24).toString('hex');
+    db.prepare(
+      "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('admin_session_salt', ?)"
+    ).run(fresh);
+    persistedSalt = fresh;
   }
-  const fresh = crypto.randomBytes(24).toString('hex');
-  db.prepare(
-    "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('admin_session_salt', ?)"
-  ).run(fresh);
-  persistedSalt = fresh;
+
+  const existingEpoch = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'admin_session_epoch'")
+    .get<{ value: string }>();
+  if (existingEpoch?.value) {
+    persistedEpoch = existingEpoch.value;
+  } else {
+    persistedEpoch = '1';
+    db.prepare(
+      "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('admin_session_epoch', ?)"
+    ).run(persistedEpoch);
+  }
+}
+
+export function rotateAdminSessionEpoch(): string {
+  persistedEpoch = crypto.randomBytes(8).toString('hex');
+  if (persistedDb) {
+    try {
+      persistedDb
+        .prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('admin_session_epoch', ?)")
+        .run(persistedEpoch);
+    } catch {
+      // ignore if db is already closed
+    }
+  }
+  return persistedEpoch;
+}
+
+function extractClientIp(req: FastifyRequest): string {
+  const rawIp = req.ip || 'unknown';
+  if (rawIp === '127.0.0.1' || rawIp === '::1' || rawIp === '::ffff:127.0.0.1') {
+    const xRealIp = String(req.headers['x-real-ip'] || '').trim();
+    if (xRealIp) return xRealIp;
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
+    if (xff) return xff;
+  }
+  return rawIp;
+}
+
+function isHttpsRequest(req: FastifyRequest): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0]?.trim().toLowerCase();
+  return req.protocol === 'https' || proto === 'https';
+}
+
+function buildAdminCookieHeader(req: FastifyRequest, value: string, maxAgeSec: number): string {
+  const securePart = isHttpsRequest(req) ? '; Secure' : '';
+  return `cph_admin_token=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}${securePart}`;
 }
 
 export function timingSafeEqualStr(a: string, b: string): boolean {
@@ -87,7 +135,7 @@ export function verifyAdminPassword(supplied: string): boolean {
 export function createAdminSessionToken(secretOrPassword?: string): string {
   const secret = secretOrPassword ?? getAdminPasswordConfig().secretForToken;
   return crypto
-    .createHmac('sha256', `${persistedSalt}:${secret}`)
+    .createHmac('sha256', `${persistedSalt}:${persistedEpoch}:${secret}`)
     .update('channel-proxy-hub-admin-v1')
     .digest('hex');
 }
@@ -98,8 +146,9 @@ export function verifyAdminRequest(req: FastifyRequest): boolean {
 
   const expectedToken = createAdminSessionToken(cfg.secretForToken);
   const authHeader = String(req.headers.authorization || '').trim();
-  if (authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
+  const bearerMatch = authHeader.match(/^bearer\s+(.+)$/i);
+  if (bearerMatch) {
+    const token = bearerMatch[1].trim();
     if (timingSafeEqualStr(token, expectedToken)) return true;
   }
   const cookieHeader = String(req.headers.cookie || '');
@@ -109,6 +158,13 @@ export function verifyAdminRequest(req: FastifyRequest): boolean {
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
     if (k === 'cph_admin_token' && timingSafeEqualStr(v, expectedToken)) return true;
+  }
+  // Allow query-string token strictly on SSE browser stream endpoints (EventSource cannot set Authorization header)
+  const rawUrl = req.url || '';
+  if (rawUrl.includes('/browser/stream')) {
+    const q = (req.query as Record<string, string> | undefined) || {};
+    const qToken = String(q.token || '').trim();
+    if (qToken && timingSafeEqualStr(qToken, expectedToken)) return true;
   }
   return false;
 }
@@ -128,8 +184,13 @@ export function registerAdminAuthRoutes(app: FastifyInstance): void {
     if (!cfg.enabled) {
       return { ok: true, token: 'open-mode' };
     }
-    const ip = req.ip || 'unknown';
+    const ip = extractClientIp(req);
     const now = Date.now();
+    if (loginAttempts.size > 512) {
+      for (const [k, v] of loginAttempts.entries()) {
+        if (v.resetAt <= now) loginAttempts.delete(k);
+      }
+    }
     const rec = loginAttempts.get(ip);
     if (rec && rec.resetAt > now && rec.count >= 10) {
       return reply.code(429).send({ error: '密码尝试次数过多，请 5 分钟后再试' });
@@ -144,7 +205,7 @@ export function registerAdminAuthRoutes(app: FastifyInstance): void {
     }
     loginAttempts.delete(ip);
     const token = createAdminSessionToken(cfg.secretForToken);
-    reply.header('Set-Cookie', `cph_admin_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`);
+    reply.header('Set-Cookie', buildAdminCookieHeader(req, token, 604800));
     return { ok: true, token };
   });
 
@@ -165,7 +226,8 @@ export function registerAdminAuthRoutes(app: FastifyInstance): void {
     const newPassword = String(body.newPassword ?? body.password ?? '').trim();
     if (!newPassword) {
       persistedDb.prepare("DELETE FROM app_meta WHERE key = 'admin_password_hash'").run();
-      reply.header('Set-Cookie', 'cph_admin_token=; Path=/; HttpOnly; Max-Age=0');
+      rotateAdminSessionEpoch();
+      reply.header('Set-Cookie', buildAdminCookieHeader(req, '', 0));
       return { ok: true, passwordEnabled: false, passwordSource: 'none' };
     }
     if (newPassword.length < 4) {
@@ -175,8 +237,9 @@ export function registerAdminAuthRoutes(app: FastifyInstance): void {
     persistedDb
       .prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('admin_password_hash', ?)")
       .run(hashed);
+    rotateAdminSessionEpoch();
     const token = createAdminSessionToken(hashed);
-    reply.header('Set-Cookie', `cph_admin_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`);
+    reply.header('Set-Cookie', buildAdminCookieHeader(req, token, 604800));
     return {
       ok: true,
       passwordEnabled: true,
@@ -185,8 +248,11 @@ export function registerAdminAuthRoutes(app: FastifyInstance): void {
     };
   });
 
-  app.post('/api/auth/logout', async (_req, reply) => {
-    reply.header('Set-Cookie', 'cph_admin_token=; Path=/; HttpOnly; Max-Age=0');
+  app.post('/api/auth/logout', async (req, reply) => {
+    if (verifyAdminRequest(req)) {
+      rotateAdminSessionEpoch();
+    }
+    reply.header('Set-Cookie', buildAdminCookieHeader(req, '', 0));
     return { ok: true };
   });
 }
