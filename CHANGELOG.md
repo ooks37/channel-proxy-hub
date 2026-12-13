@@ -7,6 +7,22 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.5.0] — 2026-12-13
+
+### PhanthyWork 手机号 + 短信验证码纯 HTTP 直登（对标小浣熊体验，免云端浏览器）
+- **新增默认登录方式「手机号 + 短信验证码直登」**：
+  - 打开 PhanthyWork「Linux 远程登录」默认直接进入手机号 + 短信验证码模式（体验与商汤小浣熊 / 讯飞 Loomy 一致，无需启动云端浏览器、无需复制回调 URL）。
+  - 支持**本机官方腾讯防水墙滑块 (`TJCaptcha.js`)**，由用户在自己浏览器完成安全滑块后，后端全程走所选代理节点发送短信并核验登录。
+  - **动态自愈 Next.js Server Action 发现**：自动从 `code.phanthy.com/login` 及其登录 Chunk 解析实时 `captchaAppId`、`sendPhoneLoginCodeAction` 与 `phoneLoginAction` 哈希，并支持 `x-nextjs-action-not-found` 自动刷新重试，无惧上游发版变更。
+  - **全自动 OAuth PKCE + Ed25519 桌面核验闭环**：短信核验通过后自动携带会话 Cookie 完成 `/oauth/authorize` → `/oauth/token` PKCE 换证、Ed25519 桌面安装注册（自动激活免费月度 3,000 积分）并签发 `desktop-inference-v2` 推理证明。
+  - **新号注册支持选填邀请码**：短信登录表单内置「邀请码（选填）」输入框，可直接粘贴老账号的邀请码，双方各得 3,000 积分。
+- **新增管理接口**：
+  - `GET / POST /api/channels/phanthy-work/login/captcha-config`
+  - `POST /api/channels/phanthy-work/login/sms/send`
+  - `POST /api/channels/phanthy-work/login/sms/verify`
+
+---
+
 ## [v1.4.2] — 2026-12-13
 
 ### 紧急修复：PhanthyWork 远程登录错误跳转至 `opencode.ai` 及 OAuth 回调稳定性加固

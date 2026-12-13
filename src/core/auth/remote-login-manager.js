@@ -21,7 +21,7 @@ import { initStepCodeCliLogin, parseStepCodeSessionInput, pollStepCodeCliLogin }
 import { parseKimiWorkSessionInput } from '../../channels/kimi-work/index.js';
 import { buildKiroTokenCredentials } from '../../channels/kiro/index.js';
 import { QuickLoginFlow, buildAwsQuickTokenCredentials } from '../../channels/aws-quick/index.js';
-import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, buildPhanthyAuthorizeUrl, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, generatePhanthyPkcePair, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation, resolvePhanthyBaseUrl } from '../../channels/phanthy-work/index.js';
+import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, PHANTHY_WEB_LOGIN_UA, buildNextActionMultipartBody, buildPhanthyAuthorizeUrl, discoverPhanthyLoginConfig, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, formatCookieHeader, generatePhanthyPkcePair, maskPhanthyPhone, mergeSetCookieHeader, normalizePhanthyPhone, parseNextActionFlightPayload, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation, resolvePhanthyBaseUrl } from '../../channels/phanthy-work/index.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 /**
  * Guard against legacy/shared UI state leaking OpenCode Zen's default baseUrl
@@ -320,6 +320,7 @@ export class RemoteLoginManager {
     onAccountCreated;
     onAccountRefreshed;
     raccoonCaptchaCache = null;
+    phanthyLoginConfigCache = new Map();
     upsertAccountByIdentity(channelId, createPayload) {
         if (channelId !== 'custom-api') {
             const creds = createPayload.credentials || {};
@@ -1766,6 +1767,9 @@ export class RemoteLoginManager {
             return this.startAwsQuickOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
         if (input.channelId === 'phanthy-work') {
+            if (input.mode === 'sms') {
+                throw new Error('PhanthyWork 短信验证码登录请使用 /api/channels/phanthy-work/login/sms/send 与 /verify 流程');
+            }
             return this.startPhanthyWorkOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
         if (input.channelId === 'autoclaw-cn') {
@@ -3524,26 +3528,310 @@ export class RemoteLoginManager {
         await this.maybeLaunchCloudBrowser(input, session);
         return this.publicSession(session);
     }
-    async completePhanthyWorkCallback(loginId, session, proxy, rawCallbackInput) {
-        const pkce = session._internal?.pkce;
-        const redirectUri = session._internal?.redirectUri || PHANTHY_HEADLESS_REDIRECT_URI;
-        const baseUrl = session._internal?.baseUrl || PHANTHY_BASE_URL;
-        if (!pkce) {
-            throw new Error('PhanthyWork 登录会话上下文已丢失，请重新发起登录');
+    async resolvePhanthyWorkLoginConfig(proxyMode, proxy, baseUrlOverride = '', forceRefresh = false) {
+        const baseUrl = resolvePhanthyBaseUrl({
+            baseUrl: sanitizeForeignBaseUrl(baseUrlOverride || '', 'phanthy-work'),
+        });
+        const cached = this.phanthyLoginConfigCache.get(baseUrl);
+        if (!forceRefresh && cached && Date.now() < cached.expiresAt) {
+            return { ...cached.cfg, cookies: new Map(cached.cfg.cookies || []) };
         }
-        const parsed = parsePhanthyCallbackInput(rawCallbackInput);
-        if (parsed.error) {
-            throw new Error(`PhanthyWork 授权被拒绝: ${parsed.error}`);
+        const doReq = (req) => this.transport.requestWithExplicitProxy(proxyMode, proxy, req);
+        const cfg = await discoverPhanthyLoginConfig(doReq, { baseUrl });
+        this.phanthyLoginConfigCache.set(baseUrl, {
+            cfg: { ...cfg, cookies: new Map(cfg.cookies || []) },
+            expiresAt: Date.now() + 10 * 60_000,
+        });
+        return cfg;
+    }
+    async getPhanthyWorkCaptchaConfig(proxyMode, proxyId, baseUrlOverride = '') {
+        const proxy = this.resolveProxyStrict('phanthy-work', proxyMode, proxyId);
+        const cfg = await this.resolvePhanthyWorkLoginConfig(proxyMode, proxy, baseUrlOverride, false);
+        return {
+            enabled: Boolean(cfg.captchaAppId),
+            captchaAppId: cfg.captchaAppId || '',
+            baseUrl: cfg.baseUrl,
+            discovered: Boolean(cfg.discovered),
+        };
+    }
+    async sendPhanthyWorkSms(input) {
+        this.pruneOldSessions();
+        const proxy = this.resolveProxyStrict('phanthy-work', input.proxyMode, input.proxyId);
+        const phone = normalizePhanthyPhone(input.phone || '');
+        const baseUrl = resolvePhanthyBaseUrl({
+            baseUrl: sanitizeForeignBaseUrl(input.baseUrl || input.endpoint || '', 'phanthy-work'),
+        });
+        const captchaTicket = String(input.captchaTicket || '').trim();
+        const captchaRandstr = String(input.captchaRandstr || '').trim();
+        const inviteCode = String(input.inviteCode || '').trim().toUpperCase().slice(0, 32);
+
+        let cfg = await this.resolvePhanthyWorkLoginConfig(input.proxyMode, proxy, baseUrl, false);
+        if (cfg.captchaAppId && (!captchaTicket || !captchaRandstr)) {
+            const err = new Error('请先在弹出的腾讯安全滑块中完成人机验证');
+            err.captchaFailed = true;
+            throw err;
         }
-        if (!parsed.code) {
-            throw new Error('未识别到有效的授权码 code，请粘贴完整回调 URL 或页面提供的 code#state');
+
+        const cookies = new Map(cfg.cookies || []);
+        const postSend = async (actionId) => {
+            const mp = buildNextActionMultipartBody({
+                phone,
+                ...(captchaTicket ? { captchaTicket } : {}),
+                ...(captchaRandstr ? { captchaRandstr } : {}),
+            });
+            const cookieStr = formatCookieHeader(cookies);
+            const res = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                method: 'POST',
+                url: `${baseUrl}/login`,
+                headers: {
+                    Accept: 'text/x-component',
+                    'Content-Type': mp.contentType,
+                    'Next-Action': actionId,
+                    Origin: baseUrl,
+                    Referer: `${baseUrl}/login`,
+                    'User-Agent': PHANTHY_WEB_LOGIN_UA,
+                    ...(cookieStr ? { Cookie: cookieStr } : {}),
+                },
+                body: mp.body,
+                timeoutMs: 20_000,
+            });
+            mergeSetCookieHeader(cookies, res.headers?.['set-cookie']);
+            return res;
+        };
+
+        let res = await postSend(cfg.sendSmsAction);
+        if (String(res.headers?.['x-nextjs-action-not-found'] || '') === '1' || res.status === 404) {
+            cfg = await this.resolvePhanthyWorkLoginConfig(input.proxyMode, proxy, baseUrl, true);
+            res = await postSend(cfg.sendSmsAction);
         }
-        if (parsed.state && parsed.state !== pkce.state) {
-            throw new Error('PhanthyWork OAuth state 校验不匹配，请使用本次会话生成的授权链接');
+
+        const flight = parseNextActionFlightPayload(res.rawText, res.headers);
+        const errMsg = flight.error || '';
+        if (res.status < 200 || res.status >= 300 || errMsg || !flight.ok) {
+            if (/安全验证|captcha|滑块|ticket|人机/i.test(errMsg)) {
+                const err = new Error(errMsg || '人机安全验证未通过，请重新滑动验证');
+                err.captchaFailed = true;
+                throw err;
+            }
+            if (res.status === 429 || /频繁|稍后|limit|too many/i.test(errMsg)) {
+                throw new Error(errMsg || '短信发送过于频繁，请稍后再试');
+            }
+            throw new Error(errMsg || `发送 PhanthyWork 短信验证码失败 (HTTP ${res.status})`);
         }
+
+        const loginId = `login-phanthy-work-${crypto.randomBytes(6).toString('hex')}`;
+        const now = Date.now();
+        const exitLabel = formatExitLabel(input.proxyMode, proxy);
+        const phoneMasked = maskPhanthyPhone(phone);
+        const session = {
+            loginId,
+            channelId: 'phanthy-work',
+            mode: 'sms',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: (input.accountName || '').trim() || `PhanthyWork-${phone.slice(-4)}`,
+            status: 'pending',
+            state: loginId,
+            exitLabel,
+            hint: `验证码已通过 ${exitLabel} 发送至 ${phoneMasked}，请输入 6 位短信验证码完成登录`,
+            createdAt: now,
+            expiresAt: now + 10 * 60_000,
+            _internal: {
+                phone,
+                inviteCode,
+                baseUrl,
+                phoneLoginAction: cfg.phoneLoginAction,
+                cookies,
+                submitting: false,
+            },
+        };
+        this.sessions.set(loginId, session);
+        return { loginId, phoneMasked, exitLabel };
+    }
+    async verifyPhanthyWorkSms(input) {
+        const session = this.sessions.get(input.loginId);
+        if (!session || session.channelId !== 'phanthy-work' || session.mode !== 'sms') {
+            throw new Error('PhanthyWork 短信登录会话不存在或已失效，请重新获取验证码');
+        }
+        if (session.status !== 'pending' || Date.now() > session.expiresAt) {
+            session.status = 'failed';
+            session._internal = undefined;
+            throw new Error('PhanthyWork 短信登录会话已过期，请重新获取验证码');
+        }
+        if (session._internal?.submitting) {
+            throw new Error('验证码正在核验中，请勿重复提交');
+        }
+        const cleanCode = String(input.code || '').trim();
+        if (!/^\d{4,8}$/.test(cleanCode)) {
+            throw new Error('请输入有效的 6 位数字短信验证码');
+        }
+        session._internal.submitting = true;
+        try {
+            const proxy = this.resolveProxyStrict('phanthy-work', session.proxyMode, session.proxyId);
+            const baseUrl = session._internal?.baseUrl || PHANTHY_BASE_URL;
+            const phone = session._internal?.phone || '';
+            const inviteCode = String(input.inviteCode ?? session._internal?.inviteCode ?? '').trim().toUpperCase().slice(0, 32);
+            const cookies = session._internal?.cookies instanceof Map ? session._internal.cookies : new Map();
+            let phoneLoginAction = session._internal?.phoneLoginAction || '';
+
+            const pkce = generatePhanthyPkcePair();
+            const redirectUri = `${baseUrl}/oauth/code/success`;
+            const authUrlFull = buildPhanthyAuthorizeUrl({
+                baseUrl,
+                redirectUri,
+                state: pkce.state,
+                codeChallenge: pkce.codeChallenge,
+            });
+            const authUrlObj = new URL(authUrlFull);
+            const nextPath = `${authUrlObj.pathname}${authUrlObj.search}`;
+
+            if (!phoneLoginAction) {
+                const cfg = await this.resolvePhanthyWorkLoginConfig(session.proxyMode, proxy, baseUrl, false);
+                phoneLoginAction = cfg.phoneLoginAction;
+            }
+
+            const postVerify = async (actionId) => {
+                const mp = buildNextActionMultipartBody({
+                    next: nextPath,
+                    phone,
+                    code: cleanCode,
+                    ...(inviteCode ? { inviteCode } : {}),
+                });
+                const cookieStr = formatCookieHeader(cookies);
+                const res = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                    method: 'POST',
+                    url: `${baseUrl}/login`,
+                    headers: {
+                        Accept: 'text/x-component',
+                        'Content-Type': mp.contentType,
+                        'Next-Action': actionId,
+                        Origin: baseUrl,
+                        Referer: `${baseUrl}/login?next=${encodeURIComponent(nextPath)}`,
+                        'User-Agent': PHANTHY_WEB_LOGIN_UA,
+                        ...(cookieStr ? { Cookie: cookieStr } : {}),
+                    },
+                    body: mp.body,
+                    timeoutMs: 20_000,
+                });
+                mergeSetCookieHeader(cookies, res.headers?.['set-cookie']);
+                return res;
+            };
+
+            let loginRes = await postVerify(phoneLoginAction);
+            if (String(loginRes.headers?.['x-nextjs-action-not-found'] || '') === '1' || loginRes.status === 404) {
+                const cfg = await this.resolvePhanthyWorkLoginConfig(session.proxyMode, proxy, baseUrl, true);
+                phoneLoginAction = cfg.phoneLoginAction;
+                loginRes = await postVerify(phoneLoginAction);
+            }
+
+            const flight = parseNextActionFlightPayload(loginRes.rawText, loginRes.headers);
+            if (flight.error) {
+                throw new Error(flight.error);
+            }
+            if (loginRes.status >= 400) {
+                throw new Error(`PhanthyWork 短信验证登录失败 (HTTP ${loginRes.status})`);
+            }
+
+            // Follow authenticated OAuth authorize redirect chain to obtain PKCE authorization code
+            let caughtCode = '';
+            let caughtState = '';
+            let nextHop = flight.redirect || nextPath;
+
+            const tryExtractCodeFromUrl = (rawUrl) => {
+                if (!rawUrl) return false;
+                try {
+                    const parsedCb = parsePhanthyCallbackInput(rawUrl);
+                    if (parsedCb.error) {
+                        throw new Error(`PhanthyWork OAuth 授权失败: ${parsedCb.error}`);
+                    }
+                    if (parsedCb.code) {
+                        caughtCode = parsedCb.code;
+                        caughtState = parsedCb.state || '';
+                        return true;
+                    }
+                } catch (e) {
+                    if (/授权失败/.test(String(e?.message || ''))) throw e;
+                }
+                return false;
+            };
+
+            if (!tryExtractCodeFromUrl(nextHop)) {
+                // Ensure we hit the exact PKCE /oauth/authorize URL if login redirected to /account
+                let curUrl = nextHop.startsWith('http://') || nextHop.startsWith('https://')
+                    ? nextHop
+                    : `${baseUrl}${nextHop.startsWith('/') ? '' : '/'}${nextHop}`;
+                if (!curUrl.includes('/oauth/authorize')) {
+                    curUrl = authUrlFull;
+                }
+                for (let hop = 0; hop < 6; hop++) {
+                    const cookieStr = formatCookieHeader(cookies);
+                    const authRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                        method: 'GET',
+                        url: curUrl,
+                        headers: {
+                            Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+                            Referer: `${baseUrl}/login`,
+                            'User-Agent': PHANTHY_WEB_LOGIN_UA,
+                            ...(cookieStr ? { Cookie: cookieStr } : {}),
+                        },
+                        timeoutMs: 15_000,
+                    });
+                    mergeSetCookieHeader(cookies, authRes.headers?.['set-cookie']);
+                    const loc = String(authRes.headers?.location || '').trim();
+                    if (loc) {
+                        const resolvedLoc = loc.startsWith('http://') || loc.startsWith('https://')
+                            ? loc
+                            : new URL(loc, curUrl).toString();
+                        if (tryExtractCodeFromUrl(resolvedLoc)) break;
+                        if (/\/login(?:\?|$)/i.test(resolvedLoc)) {
+                            throw new Error('短信登录未获得有效会话 Cookie，请重新获取验证码后重试');
+                        }
+                        curUrl = resolvedLoc;
+                        continue;
+                    }
+                    // Fallback: check if 200 HTML page embeds code#state (e.g. direct /oauth/code/success body)
+                    if (authRes.status >= 200 && authRes.status < 300 && authRes.rawText) {
+                        const csMatch = authRes.rawText.match(new RegExp(`([A-Za-z0-9._-]{10,256})#${pkce.state}`));
+                        if (csMatch?.[1]) {
+                            caughtCode = csMatch[1];
+                            caughtState = pkce.state;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if (!caughtCode) {
+                throw new Error('短信验证已通过但未能换取 OAuth 授权码，请重试或改用 OAuth 浏览器登录');
+            }
+            if (caughtState && caughtState !== pkce.state) {
+                throw new Error('PhanthyWork OAuth state 校验不匹配，请重新获取验证码登录');
+            }
+
+            return await this.finalizePhanthyWorkLogin({
+                loginId: input.loginId,
+                session,
+                proxy,
+                code: caughtCode,
+                redirectUri,
+                pkce,
+                baseUrl,
+                phone,
+                accountNameOverride: input.accountName,
+                loginMethodLabel: '短信验证码直登',
+            });
+        }
+        finally {
+            if (session._internal) {
+                session._internal.submitting = false;
+            }
+        }
+    }
+    async finalizePhanthyWorkLogin({ loginId, session, proxy, code, redirectUri, pkce, baseUrl, phone = '', accountNameOverride = '', loginMethodLabel = 'OAuth 登录' }) {
         const doReq = (req) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, req);
         const tokenRes = await exchangePhanthyAuthCode(doReq, {
-            code: parsed.code,
+            code,
             redirectUri,
             codeVerifier: pkce.codeVerifier,
             state: pkce.state,
@@ -3554,6 +3842,7 @@ export class RemoteLoginManager {
             baseUrl,
             upstreamProtocol: 'auto',
             platform: 'windows',
+            ...(phone ? { phone } : {}),
         };
         const ensured = ensurePhanthyDesktopIdentity(creds);
         creds = ensured.credentials;
@@ -3593,10 +3882,12 @@ export class RemoteLoginManager {
         } catch {
             // Can also be triggered later via desktop_register / daily_checkin
         }
-        const label = creds.displayName || creds.email || (creds.accountUuid ? `Phanthy-${creds.accountUuid.slice(0, 6)}` : '');
-        const accountName = (!session.accountName || session.accountName.startsWith('phanthy-work-')) && label
-            ? label
-            : session.accountName;
+        const label = creds.displayName || creds.email || (phone ? `PhanthyWork-${phone.slice(-4)}` : (creds.accountUuid ? `Phanthy-${creds.accountUuid.slice(0, 6)}` : ''));
+        const explicitName = String(accountNameOverride || '').trim();
+        const accountName = explicitName
+            || ((!session.accountName || session.accountName.startsWith('phanthy-work-') || session.accountName.startsWith('PhanthyWork-')) && label
+                ? label
+                : session.accountName);
         const account = this.upsertAccountByIdentity('phanthy-work', {
             name: accountName,
             proxyMode: session.proxyMode,
@@ -3609,12 +3900,40 @@ export class RemoteLoginManager {
         session.status = 'completed';
         session.accountId = account.id;
         session.hint = desktopAtst
-            ? 'PhanthyWork OAuth 登录成功，已完成 Ed25519 桌面核验与 desktop-v2 推理证明签发！'
-            : 'PhanthyWork OAuth 登录成功并已入库（可在「签到与活动」点击每日开工签到或桌面核验激活礼包）。';
+            ? `PhanthyWork ${loginMethodLabel}成功，已完成 Ed25519 桌面核验与 desktop-v2 推理证明签发！`
+            : `PhanthyWork ${loginMethodLabel}成功并已入库（可在「签到与活动」点击每日开工签到或桌面核验激活礼包）。`;
         session._internal = undefined;
         void this.browserManager.close(loginId, 'PhanthyWork 登录成功');
         this.onAccountCreated?.('phanthy-work', account.id);
         return { session: this.publicSession(session), account };
+    }
+    async completePhanthyWorkCallback(loginId, session, proxy, rawCallbackInput) {
+        const pkce = session._internal?.pkce;
+        const redirectUri = session._internal?.redirectUri || PHANTHY_HEADLESS_REDIRECT_URI;
+        const baseUrl = session._internal?.baseUrl || PHANTHY_BASE_URL;
+        if (!pkce) {
+            throw new Error('PhanthyWork 登录会话上下文已丢失，请重新发起登录');
+        }
+        const parsed = parsePhanthyCallbackInput(rawCallbackInput);
+        if (parsed.error) {
+            throw new Error(`PhanthyWork 授权被拒绝: ${parsed.error}`);
+        }
+        if (!parsed.code) {
+            throw new Error('未识别到有效的授权码 code，请粘贴完整回调 URL 或页面提供的 code#state');
+        }
+        if (parsed.state && parsed.state !== pkce.state) {
+            throw new Error('PhanthyWork OAuth state 校验不匹配，请使用本次会话生成的授权链接');
+        }
+        return this.finalizePhanthyWorkLogin({
+            loginId,
+            session,
+            proxy,
+            code: parsed.code,
+            redirectUri,
+            pkce,
+            baseUrl,
+            loginMethodLabel: 'OAuth 登录',
+        });
     }
     async startCodeArtsOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel) {
         const pkce = generateCodeArtsPkcePair();

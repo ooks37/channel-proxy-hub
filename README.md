@@ -1,8 +1,8 @@
-# Channel Proxy Hub (`v1.4.2`)
+# Channel Proxy Hub (`v1.5.0`)
 
 24-Channel Physically Isolated Node.js Reverse Proxy Hub with `socks5h` per-account egress binding, 1:1 native client disguise, remote browser/OAuth login, global smart routing (FEFO credit priority, universal per-account SWRR weights, live EWMA health/latency `smart-health` & `cost-first` scheduling, dry-run route simulator, sticky sessions, AIMD adaptive concurrency, per-model quota bucket awareness, multi-channel fast-cascade failover), Credits & Cost-Effectiveness Center v2, GitHub Online Hot-Update Center, bespoke per-channel Pod Studios, 4-track activity & check-in scheduler, bidirectional OpenAI / Anthropic / Responses protocol translation (including **Codex Remote Compaction v2**), Prometheus metrics, and Webhook alerts.
 
-> **Versioning**: Follows Semantic Versioning (`v1.0.0` → `v1.1.0` → `v1.2.0` → `v1.3.0` → `v1.4.0`). See [CHANGELOG.md](./CHANGELOG.md) and [GitHub Releases](https://github.com/ooks37/channel-proxy-hub/releases).
+> **Versioning**: Follows Semantic Versioning (`v1.0.0` → `v1.1.0` → `v1.2.0` → `v1.3.0` → `v1.4.0` → `v1.5.0`). See [CHANGELOG.md](./CHANGELOG.md) and [GitHub Releases](https://github.com/ooks37/channel-proxy-hub/releases).
 
 ## Repository Structure (Complete Source)
 

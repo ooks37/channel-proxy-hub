@@ -3179,6 +3179,73 @@ export function registerAdminChannelRoutes(app, deps) {
             return reply.code(400).send({ error: err?.message || '小浣熊短信验证码登录失败' });
         }
     });
+    app.get('/api/channels/phanthy-work/login/captcha-config', async (req, reply) => {
+        const q = req.query || {};
+        const proxyMode = q.proxyMode === 'bound' || q.proxyId ? 'bound' : 'direct';
+        const proxyId = proxyMode === 'bound' && q.proxyId ? String(q.proxyId) : null;
+        try {
+            return await deps.loginManager.getPhanthyWorkCaptchaConfig(proxyMode, proxyId, q.baseUrl ? String(q.baseUrl) : '');
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '拉取 PhanthyWork 腾讯安全滑块配置失败' });
+        }
+    });
+    app.post('/api/channels/phanthy-work/login/captcha-config', async (req, reply) => {
+        const body = req.body || {};
+        const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
+        const proxyId = proxyMode === 'bound' && body.proxyId ? String(body.proxyId) : null;
+        try {
+            return await deps.loginManager.getPhanthyWorkCaptchaConfig(proxyMode, proxyId, body.baseUrl ? String(body.baseUrl) : '');
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '拉取 PhanthyWork 腾讯安全滑块配置失败' });
+        }
+    });
+    app.post('/api/channels/phanthy-work/login/sms/send', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            const res = await deps.loginManager.sendPhanthyWorkSms({
+                proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
+                proxyId: body.proxyId ? String(body.proxyId) : null,
+                phone: String(body.phone || ''),
+                captchaTicket: String(body.captchaTicket || body.ticket || ''),
+                captchaRandstr: String(body.captchaRandstr || body.randstr || ''),
+                inviteCode: body.inviteCode ? String(body.inviteCode) : undefined,
+                accountName: body.accountName ? String(body.accountName) : undefined,
+                baseUrl: body.baseUrl ? String(body.baseUrl) : undefined,
+            });
+            return res;
+        }
+        catch (err) {
+            const safeMsg = String(err?.message || '发送 PhanthyWork 短信验证码失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
+            console.warn(`[PhanthyWorkLogin] sms/send failed: ${safeMsg}`);
+            return reply.code(400).send({
+                error: err?.message || '发送 PhanthyWork 短信验证码失败',
+                captchaFailed: Boolean(err?.captchaFailed),
+            });
+        }
+    });
+    app.post('/api/channels/phanthy-work/login/sms/verify', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            const res = await deps.loginManager.verifyPhanthyWorkSms({
+                loginId: String(body.loginId || ''),
+                code: String(body.code || ''),
+                inviteCode: body.inviteCode !== undefined ? String(body.inviteCode) : undefined,
+                accountName: body.accountName ? String(body.accountName) : undefined,
+            });
+            triggerBestEffortQuotaProbe('phanthy-work', res.account.id);
+            return {
+                session: res.session,
+                account: deps.accountRepo.toPublicAccount(res.account),
+            };
+        }
+        catch (err) {
+            const safeMsg = String(err?.message || 'PhanthyWork 短信验证码登录失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
+            console.warn(`[PhanthyWorkLogin] sms/verify failed: ${safeMsg}`);
+            return reply.code(400).send({ error: err?.message || 'PhanthyWork 短信验证码登录失败' });
+        }
+    });
     app.post('/api/channels/autoclaw-intl/login/oauth-captcha-config', async (req, reply) => {
         const body = req.body || {};
         try {

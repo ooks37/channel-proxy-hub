@@ -37,6 +37,227 @@ export {
     parsePhanthyCallbackInput,
 };
 
+export const PHANTHY_DEFAULT_CAPTCHA_APP_ID = '199564173';
+export const PHANTHY_DEFAULT_SEND_SMS_ACTION = '60f080150601b43eadcfd2fd3726cc6acc89f117cc';
+export const PHANTHY_DEFAULT_PHONE_LOGIN_ACTION = '70d0fe5a9f3cd286bda46dd9a3dfd8a63e202724f2';
+export const PHANTHY_WEB_LOGIN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+
+export function normalizePhanthyPhone(raw) {
+    let s = String(raw ?? '').trim().replace(/[\s\-()]/g, '');
+    if (s.startsWith('+86')) s = s.slice(3);
+    else if (s.startsWith('0086')) s = s.slice(4);
+    else if (s.startsWith('86') && s.length === 13) s = s.slice(2);
+    if (!/^1[3-9]\d{9}$/.test(s)) {
+        throw new Error('请输入有效的 11 位中国大陆手机号');
+    }
+    return s;
+}
+
+export function maskPhanthyPhone(phone) {
+    const s = String(phone || '').trim();
+    if (s.length >= 7) return `${s.slice(0, 3)}****${s.slice(-4)}`;
+    return s || '****';
+}
+
+export function mergeSetCookieHeader(cookieMap, setCookieHeader) {
+    const map = cookieMap instanceof Map ? cookieMap : new Map();
+    const list = Array.isArray(setCookieHeader)
+        ? setCookieHeader
+        : (typeof setCookieHeader === 'string' && setCookieHeader.trim() ? [setCookieHeader] : []);
+    for (const raw of list) {
+        const str = String(raw || '').trim();
+        if (!str) continue;
+        const firstSemi = str.indexOf(';');
+        const pair = (firstSemi >= 0 ? str.slice(0, firstSemi) : str).trim();
+        const eq = pair.indexOf('=');
+        if (eq <= 0) continue;
+        const name = pair.slice(0, eq).trim();
+        const val = pair.slice(eq + 1).trim();
+        const attrs = firstSemi >= 0 ? str.slice(firstSemi + 1).toLowerCase() : '';
+        if (!val || /max-age\s*=\s*0\b/.test(attrs)) {
+            map.delete(name);
+        } else {
+            map.set(name, val);
+        }
+    }
+    return map;
+}
+
+export function formatCookieHeader(cookieMap) {
+    if (!(cookieMap instanceof Map) || cookieMap.size === 0) return '';
+    return Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+/**
+ * Builds an exact Next.js 15 / React 19 `useActionState` Server Action `multipart/form-data` payload.
+ * CRITICAL: React Flight `decodeReplyFromBusboy` resolves `$K1` when it parses field `0`,
+ * so all `_1_<name>` form entries MUST appear BEFORE `0=["$undefined","$K1"]`.
+ */
+export function buildNextActionMultipartBody(fields = {}) {
+    const boundary = `----WebKitFormBoundary${crypto.randomBytes(8).toString('hex')}`;
+    const parts = [];
+    const pushPart = (name, value) => {
+        parts.push(
+            `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="${String(name).replace(/"/g, '%22')}"\r\n\r\n` +
+            `${String(value ?? '')}\r\n`,
+        );
+    };
+    for (const [k, v] of Object.entries(fields || {})) {
+        if (v === undefined || v === null) continue;
+        pushPart(`_1_${k}`, v);
+    }
+    pushPart('0', '["$undefined","$K1"]');
+    parts.push(`--${boundary}--\r\n`);
+    return {
+        contentType: `multipart/form-data; boundary=${boundary}`,
+        body: parts.join(''),
+    };
+}
+
+/**
+ * Parses Next.js RSC Flight response (`text/x-component`) from a Server Action POST.
+ */
+export function parseNextActionFlightPayload(rawText = '', headers = {}) {
+    const text = String(rawText || '');
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    let ok = false;
+    let error = '';
+    let redirect = '';
+    let parsed = null;
+
+    const actionRedirect = String(headers?.['x-action-redirect'] || headers?.location || '').trim();
+    if (actionRedirect) {
+        redirect = actionRedirect.split(';')[0].trim();
+    }
+
+    for (const line of lines) {
+        const colon = line.indexOf(':');
+        if (colon <= 0) continue;
+        const body = line.slice(colon + 1).trim();
+        if (body.startsWith('E{')) {
+            try {
+                const errObj = JSON.parse(body.slice(1));
+                const digest = String(errObj?.digest || '');
+                if (digest.startsWith('NEXT_REDIRECT;')) {
+                    const segs = digest.split(';');
+                    if (segs[2] && !redirect) redirect = segs[2].trim();
+                } else if (errObj?.message && !error) {
+                    error = String(errObj.message);
+                }
+            } catch {
+                // ignore
+            }
+            continue;
+        }
+        if (body.startsWith('{') && body.endsWith('}')) {
+            try {
+                const obj = JSON.parse(body);
+                if (obj && typeof obj === 'object') {
+                    if (typeof obj.error === 'string' && obj.error.trim()) {
+                        error = obj.error.trim();
+                        parsed = obj;
+                    } else if (obj.ok === true) {
+                        ok = true;
+                        parsed = obj;
+                    } else if (!parsed && !('a' in obj && 'b' in obj)) {
+                        parsed = obj;
+                    }
+                }
+            } catch {
+                // ignore
+            }
+        }
+    }
+    return { ok, error, redirect, parsed, rawLines: lines };
+}
+
+/**
+ * Dynamically scrapes live Tencent Captcha AppId + Next.js Server Action IDs
+ * (`sendPhoneLoginCodeAction` / `phoneLoginAction`) from `${baseUrl}/login` and its login chunk.
+ * Self-heals automatically if PhanthyWork redeploys Next.js with new action hashes.
+ */
+export async function discoverPhanthyLoginConfig(doReq, { baseUrl = PHANTHY_BASE_URL } = {}) {
+    const cleanBase = resolvePhanthyBaseUrl({ baseUrl });
+    const cookies = new Map();
+    let captchaAppId = PHANTHY_DEFAULT_CAPTCHA_APP_ID;
+    let sendSmsAction = PHANTHY_DEFAULT_SEND_SMS_ACTION;
+    let phoneLoginAction = PHANTHY_DEFAULT_PHONE_LOGIN_ACTION;
+    let discovered = false;
+
+    try {
+        const pageRes = await doReq({
+            method: 'GET',
+            url: `${cleanBase}/login`,
+            headers: {
+                Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+                'User-Agent': PHANTHY_WEB_LOGIN_UA,
+            },
+            timeoutMs: 12_000,
+        });
+        mergeSetCookieHeader(cookies, pageRes.headers?.['set-cookie']);
+        const html = String(pageRes.rawText || '');
+        if (pageRes.status >= 200 && pageRes.status < 300 && html) {
+            const capMatch = html.match(/captchaAppId\\?"\s*:\s*\\?"(\d{5,20})\\?"/) || html.match(/captchaAppId\\?"\s*:\s*(null|false)/);
+            if (capMatch) {
+                captchaAppId = (capMatch[1] === 'null' || capMatch[1] === 'false') ? '' : capMatch[1];
+                discovered = true;
+            }
+            const formLoginMatch = html.match(/\$ACTION_\d+:0"[^>]*value="[^"]*id(?:&quot;|\\?")\s*:\s*(?:&quot;|\\?")([0-9a-f]{32,64})(?:&quot;|\\?")/i);
+            if (formLoginMatch?.[1]) {
+                phoneLoginAction = formLoginMatch[1];
+                discovered = true;
+            }
+            // Locate login chunk containing UnifiedAuthPage / sendPhoneLoginCodeAction
+            const chunkCandidates = new Set();
+            const uniMatch = html.match(/\["\d+","(static\/chunks\/[^"]+\.js)"[^\]]*"UnifiedAuthPage"/);
+            if (uniMatch?.[1]) chunkCandidates.add(`/_next/${uniMatch[1]}`);
+            const allChunks = html.match(/\/_next\/static\/chunks\/[0-9a-zA-Z/_-]+\.js/g) || [];
+            for (const c of allChunks) {
+                if (/\/(app\/login\/page|\d{3,6})-[0-9a-zA-Z_-]+\.js$/.test(c)) {
+                    chunkCandidates.add(c);
+                }
+            }
+            for (const chunkPath of chunkCandidates) {
+                try {
+                    const cRes = await doReq({
+                        method: 'GET',
+                        url: `${cleanBase}${chunkPath}`,
+                        headers: {
+                            Accept: '*/*',
+                            'User-Agent': PHANTHY_WEB_LOGIN_UA,
+                            Referer: `${cleanBase}/login`,
+                        },
+                        timeoutMs: 10_000,
+                    });
+                    const js = String(cRes.rawText || '');
+                    if (!js.includes('sendPhoneLoginCodeAction') && !js.includes('phoneLoginAction')) continue;
+                    const sendM = js.match(/createServerReference\)\("([0-9a-f]{32,64})"[^)]{0,160}"sendPhoneLoginCodeAction"/);
+                    const loginM = js.match(/createServerReference\)\("([0-9a-f]{32,64})"[^)]{0,160}"phoneLoginAction"/);
+                    if (sendM?.[1]) { sendSmsAction = sendM[1]; discovered = true; }
+                    if (loginM?.[1]) { phoneLoginAction = loginM[1]; discovered = true; }
+                    if (sendM?.[1] && loginM?.[1]) break;
+                } catch {
+                    // try next chunk
+                }
+            }
+        }
+    } catch {
+        // fallback to pinned defaults
+    }
+
+    return {
+        baseUrl: cleanBase,
+        enabled: Boolean(captchaAppId),
+        captchaAppId,
+        sendSmsAction,
+        phoneLoginAction,
+        discovered,
+        cookies,
+    };
+}
+
 export const PHANTHY_WORK_SOURCE_LABELS = Object.freeze({
     subscription: '套餐积分',
     plan: '套餐积分',
@@ -986,9 +1207,14 @@ export function createPhanthyWorkChannel(transport) {
             defaultClaimCron: '12 9 * * *',
             loginModes: [
                 {
+                    id: 'sms',
+                    label: '手机号 + 短信验证码直登（推荐 · 本机腾讯滑块 · 免云端浏览器）',
+                    description: '与小浣熊相同体验：输入手机号 → 本机弹出官方腾讯安全滑块 → 走所选代理发码 → 填 6 位验证码一键完成 OAuth PKCE 换证与 Ed25519 桌面核验激活免费月度 3,000 积分（新号可选填邀请码双方各得 3,000 积分）。',
+                },
+                {
                     id: 'paste_callback',
-                    label: 'PhanthyWork OAuth PKCE 登录（云端同代理浏览器 / 回调 URL 或 code#state）',
-                    description: '打开 Phanthy 官方 OAuth 授权页（支持手机验证码/邮箱登录；云端浏览器自动拦截回调，也支持本地浏览器登录后粘贴回调 URL 或 code#state），入库时自动完成 Ed25519 桌面设备核验激活月度 3,000 体验积分。',
+                    label: 'PhanthyWork OAuth PKCE 浏览器登录（云端同代理浏览器 / 回调 URL 或 code#state）',
+                    description: '打开 Phanthy 官方 OAuth 授权页（支持手机验证码/员工 LDAP 登录；云端浏览器自动拦截回调，也支持本地浏览器登录后粘贴回调 URL 或 code#state），入库时自动完成 Ed25519 桌面设备核验激活月度 3,000 体验积分。',
                 },
                 {
                     id: 'token',

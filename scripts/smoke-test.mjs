@@ -10100,6 +10100,68 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
                     ],
                 });
             }
+            if (u.pathname === "/login" && req.method === "GET") {
+                res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Set-Cookie": "pw_csrf=csrf123; Path=/" });
+                res.end(`<html><body><script>self.__next_f.push([1,"6:[\\"\\",\\"$L1c\\",null,{\\"captchaAppId\\":\\"199564173\\"}]"]);</script><script src="/_next/static/chunks/6038-abcdef1234.js"></script></body></html>`);
+                return;
+            }
+            if (u.pathname === "/_next/static/chunks/6038-abcdef1234.js" && req.method === "GET") {
+                res.writeHead(200, { "Content-Type": "application/javascript" });
+                res.end(`let s=(0,o.createServerReference)("60aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",o.callServer,void 0,o.findSourceMapURL,"sendPhoneLoginCodeAction"),d=(0,o.createServerReference)("70bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",o.callServer,void 0,o.findSourceMapURL,"phoneLoginAction");`);
+                return;
+            }
+            if (u.pathname === "/login" && req.method === "POST") {
+                const action = String(req.headers["next-action"] || "");
+                const posField1 = rawBody.indexOf('name="_1_phone"');
+                const posField0 = rawBody.indexOf('name="0"');
+                assert.ok(posField1 >= 0 && posField0 > posField1, "React Flight multipart must place _1_* fields BEFORE field 0");
+                const extractField = (k) => {
+                    const m = rawBody.match(new RegExp(`name="${k}"\\r?\\n\\r?\\n([^\\r\\n]*)`));
+                    return m ? m[1] : "";
+                };
+                if (action === "60aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+                    const ticket = extractField("_1_captchaTicket");
+                    const phone = extractField("_1_phone");
+                    assert.equal(phone, "13912345678");
+                    res.writeHead(200, { "Content-Type": "text/x-component" });
+                    if (ticket === "bad_ticket") {
+                        res.end('0:{"a":"$@1","f":"","b":"test"}\n1:{"error":"安全验证失败，请重试。"}\n');
+                    } else {
+                        res.end('0:{"a":"$@1","f":"","b":"test"}\n1:{"ok":true}\n');
+                    }
+                    return;
+                }
+                if (action === "70bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") {
+                    const phone = extractField("_1_phone");
+                    const code = extractField("_1_code");
+                    const next = extractField("_1_next");
+                    const invite = extractField("_1_inviteCode");
+                    assert.equal(phone, "13912345678");
+                    assert.equal(invite, "PHAN-9988-XY23");
+                    if (code !== "654321") {
+                        res.writeHead(200, { "Content-Type": "text/x-component" });
+                        res.end('0:{"a":"$@1","f":"","b":"test"}\n1:{"error":"验证码无效或已过期。"}\n');
+                        return;
+                    }
+                    res.writeHead(200, {
+                        "Content-Type": "text/x-component",
+                        "Set-Cookie": ["phanthy_session=sess_ok_999; HttpOnly; Path=/"],
+                        "x-action-redirect": `${next};push`,
+                    });
+                    res.end('0:{"a":"$@1","f":"","b":"test"}\n1:E{"digest":"NEXT_REDIRECT;push;' + next + ';307;"}\n');
+                    return;
+                }
+                return json(404, { error: "unknown_action" });
+            }
+            if (u.pathname === "/oauth/authorize" && req.method === "GET") {
+                const cookie = String(req.headers.cookie || "");
+                assert.ok(cookie.includes("phanthy_session=sess_ok_999"), `Expected phanthy_session cookie on /oauth/authorize, got: ${cookie}`);
+                const redir = u.searchParams.get("redirect_uri") || `${mockBase}/oauth/code/success`;
+                const state = u.searchParams.get("state") || "";
+                res.writeHead(307, { Location: `${redir}?code=sms-oauth-code-888&state=${encodeURIComponent(state)}` });
+                res.end();
+                return;
+            }
             if (u.pathname === "/v1/chat/completions") {
                 if (firstInfer403) {
                     firstInfer403 = false;
@@ -10209,6 +10271,59 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
         assert.ok(!leakedSess.authUrl.includes("opencode.ai"), `authUrl must never contain opencode.ai: ${leakedSess.authUrl}`);
         assert.ok(leakedSess.authUrl.includes("redirect_uri=https%3A%2F%2Fcode.phanthy.com%2Foauth%2Fcode%2Fsuccess"), `redirect_uri must be official code/success page: ${leakedSess.authUrl}`);
 
+        // E2E via Fastify: Phone + SMS Direct Login (Tencent Captcha config discovery -> sms/send -> sms/verify -> /oauth/authorize -> PKCE -> desktop-v2!)
+        const capCfgRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/login/captcha-config",
+            payload: { proxyMode: "direct", baseUrl: mockBase },
+        });
+        assert.equal(capCfgRes.statusCode, 200, capCfgRes.body);
+        assert.equal(capCfgRes.json().enabled, true);
+        assert.equal(capCfgRes.json().captchaAppId, "199564173");
+
+        // Bad captcha ticket must surface captchaFailed: true so UI re-opens slider cleanly
+        const badCapRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/login/sms/send",
+            payload: { proxyMode: "direct", baseUrl: mockBase, phone: "13912345678", captchaTicket: "bad_ticket", captchaRandstr: "@bad" },
+        });
+        assert.equal(badCapRes.statusCode, 400);
+        assert.equal(badCapRes.json().captchaFailed, true);
+
+        // Valid captcha ticket sends SMS and creates pending session
+        const smsSendRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/login/sms/send",
+            payload: { proxyMode: "direct", baseUrl: mockBase, phone: "+86 139-1234-5678", captchaTicket: "good_ticket", captchaRandstr: "@ok1", inviteCode: "phan-9988-xy23" },
+        });
+        assert.equal(smsSendRes.statusCode, 200, smsSendRes.body);
+        const smsSess = smsSendRes.json();
+        assert.equal(smsSess.phoneMasked, "139****5678");
+        assert.ok(smsSess.loginId.startsWith("login-phanthy-work-"));
+
+        // Wrong SMS code returns clean Chinese error and keeps session retryable
+        const badSmsRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/login/sms/verify",
+            payload: { loginId: smsSess.loginId, code: "111111" },
+        });
+        assert.equal(badSmsRes.statusCode, 400);
+        assert.ok(badSmsRes.json().error.includes("验证码无效"));
+
+        // Valid 6-digit SMS code completes login -> /oauth/authorize 307 -> PKCE token -> Ed25519 desktop-v2!
+        const smsVerifyRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/login/sms/verify",
+            payload: { loginId: smsSess.loginId, code: "654321", accountName: "Phanthy-SMS号" },
+        });
+        assert.equal(smsVerifyRes.statusCode, 200, smsVerifyRes.body);
+        const smsVerifyData = smsVerifyRes.json();
+        assert.equal(smsVerifyData.session.status, "completed");
+        assert.equal(smsVerifyData.account.name, "Phanthy-SMS号");
+        assert.ok(smsVerifyData.session.hint.includes("短信验证码直登") && smsVerifyData.session.hint.includes("desktop-v2"));
+        // Clean up SMS test account so the subsequent OAuth PKCE test starts with a fresh accountUuid
+        await app.inject({ method: "DELETE", url: `/api/channels/phanthy-work/accounts/${smsVerifyData.account.id}` });
+
         // E2E via Fastify: OAuth PKCE remote login (start -> submitCallback with code#state)
         const startRes = await app.inject({
             method: "POST",
@@ -10277,6 +10392,7 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
     assert.ok(CLIENT_VERSION_DEFAULTS.phanthyWork && CLIENT_VERSION_DEFAULTS.phanthyLauncher);
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
     assert.ok(mainJs.includes('"phanthy-work":{icon:"PW"') && mainJs.includes('r.channelMeta.id==="phanthy-work"') && mainJs.includes("phanthy-work\\/") && mainJs.includes("_fetchPhanthyReferral") && mainJs.includes("+ 获取邀请码"));
+    assert.ok(mainJs.includes("_cphRunTencentCaptcha") && mainJs.includes("/api/channels/phanthy-work/login/captcha-config") && mainJs.includes("/api/channels/phanthy-work/login/sms/send") && mainJs.includes("pw-sms-inv"), "index bundle must wire PhanthyWork SMS login with Tencent Captcha and inviteCode input");
     assert.ok(!mainJs.includes('uid:"",baseUrl:"https://opencode.ai/zen/v1"'), "Remote login modal must NOT default baseUrl to opencode.ai/zen/v1 for non-opencode channels");
     assert.ok(mainJs.includes('baseUrl:t.channelMeta.id==="opencode"?"https://opencode.ai/zen/v1":""'), "Remote login modal must scope opencode default baseUrl exclusively to opencode channel");
 });
