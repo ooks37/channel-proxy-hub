@@ -636,7 +636,7 @@ export class StatsRepo {
         const resolvedDir = path.resolve(backupDir);
         return fs
             .readdirSync(resolvedDir)
-            .filter((f) => /^hub-\d{8}-\d{6}\.db$/.test(f))
+            .filter((f) => /^hub-(?:pre-(?:update|rollback)-)?\d{8}-\d{6}\.db$/.test(f))
             .map((f) => {
                 const full = path.join(resolvedDir, f);
                 const st = fs.statSync(full);

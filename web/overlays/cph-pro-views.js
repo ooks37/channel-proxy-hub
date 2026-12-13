@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261213a';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261213b';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213a'&&!sessionStorage.getItem('cph_bver_20261213a')){sessionStorage.setItem('cph_bver_20261213a','1');window.location.replace(window.location.pathname+'?_v=20261213a'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213b'&&!sessionStorage.getItem('cph_bver_20261213b')){sessionStorage.setItem('cph_bver_20261213b','1');window.location.replace(window.location.pathname+'?_v=20261213b'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -8201,7 +8201,7 @@ export function create_SettingsCacheStickyPanel() {
 }
 
 
-export function create_SettingsSystemOpsPanel() {
+export function create_SettingsUpdatePanel() {
   const R = globalThis.__CPH_RUNTIME__;
   const { defineComponent, ref, computed, onMounted, onUnmounted, createVNode: h, normalizeClass: wt } = R.vue;
 
@@ -8228,30 +8228,23 @@ export function create_SettingsSystemOpsPanel() {
     if (hr > 0) return `${hr}小时 ${m}分`;
     return `${m}分 ${s % 60}秒`;
   }
-  function fmtMb(bytes) {
-    const n = Number(bytes || 0);
-    if (n <= 0) return '0 KB';
-    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-  }
   function updateModeMeta(mode) {
     if (mode === 'frontend-only') {
       return { label: '真热更新 · 零重启', cls: 'green', btn: '一键免重启热更新', hint: '本次仅涉及前端页面或文档文件，直接落盘即刻生效，不中断任何在途对话流。' };
     }
     if (mode === 'full-deps') {
-      return { label: '含依赖更新 · 自动重启', cls: 'amber', btn: '安装依赖并平滑热更新', hint: '涉及 package.json 依赖变更：自动 SQLite 热备 → 拉取代码 → npm ci → 独立启动自检 → 排空在途流 → PM2 平滑重启（异常自动回滚）。' };
+      return { label: '含依赖更新 · 自动重启', cls: 'amber', btn: '安装依赖并平滑热更新', hint: '涉及 package.json 依赖变更：自动 SQLite 热备 → 拉取代码 → npm ci → 独立启动自检 → 排空在途流 → PM2 平滑重启（异常自动回滚代码与依赖）。' };
     }
     if (mode === 'backend-hot-restart') {
-      return { label: '平滑热更新 · 自动排空重启', cls: 'blue', btn: '一键平滑热更新', hint: '涉及后端逻辑：自动 SQLite 热备 → 拉取代码 → 独立内存启动自检 → 排空在途流 → 看门狗重启并 25s 探活（启动失败自动回滚）。' };
+      return { label: '平滑热更新 · 自动排空重启', cls: 'blue', btn: '一键平滑热更新', hint: '涉及后端逻辑：自动 SQLite 热备 → 拉取代码 → 独立内存启动自检 → 排空在途流 → 看门狗重启并 30s 探活（启动失败自动回滚）。' };
     }
     return { label: '已是最新版本', cls: 'green', btn: '当前已是最新', hint: '本地代码与 GitHub 目标分支一致。' };
   }
 
   return defineComponent({
-    name: 'SettingsSystemOpsPanel',
+    name: 'SettingsUpdatePanel',
     emits: ['notify'],
     setup(_props, { emit }) {
-      // ── 1. GitHub Online Hot-Update State ──
       const updStatus = ref(null);
       const updCheck = ref(null);
       const updProxies = ref([]);
@@ -8261,6 +8254,7 @@ export function create_SettingsSystemOpsPanel() {
       const savingUpdCfg = ref(false);
       const showUpdConfig = ref(false);
       const showChangedFiles = ref(false);
+      const forceResetDiverged = ref(false);
       const reconnectCount = ref(0);
       const updForm = ref({
         repo: 'ooks37/channel-proxy-hub',
@@ -8347,7 +8341,7 @@ export function create_SettingsSystemOpsPanel() {
           } catch {
             // Expected brief disconnect while PM2 restarts the backend
             reconnectCount.value += 1;
-            if (reconnectCount.value > 40) {
+            if (reconnectCount.value > 45) {
               stopPolling();
               emit('notify', '等待服务重启重连超时，请刷新页面确认服务状态', 'warn');
             }
@@ -8387,6 +8381,7 @@ export function create_SettingsSystemOpsPanel() {
       async function checkUpdatesNow() {
         if (checkingUpd.value || isJobBusy.value) return;
         checkingUpd.value = true;
+        forceResetDiverged.value = false;
         try {
           const res = await R.apiFetch('/api/system/update/check', { method: 'POST', body: '{}', timeoutMs: 35000 });
           updCheck.value = res;
@@ -8394,6 +8389,8 @@ export function create_SettingsSystemOpsPanel() {
           if (res.hasUpdate) {
             const m = updateModeMeta(res.updateMode);
             emit('notify', `发现 ${res.aheadCount} 个新提交 (${res.remoteShortSha}) · ${m.label}`);
+          } else if (res.localAheadCount > 0) {
+            emit('notify', `本地分支领先 GitHub ${res.localAheadCount} 个提交 (${res.localShortSha})`);
           } else {
             emit('notify', `当前已是最新版本 (${res.localShortSha || res.remoteShortSha})`);
           }
@@ -8438,10 +8435,14 @@ export function create_SettingsSystemOpsPanel() {
           emit('notify', '请先检测更新并确认存在新版本', 'warn');
           return;
         }
+        if (chk.diverged && !forceResetDiverged.value) {
+          emit('notify', '本地分支与远端分叉，请先勾选「强制对齐目标版本」或在服务器合并后再更新', 'warn');
+          return;
+        }
         const m = updateModeMeta(chk.updateMode);
-        if (chk.updateMode !== 'frontend-only') {
+        if (chk.updateMode !== 'frontend-only' || forceResetDiverged.value) {
           const ok = typeof window === 'undefined' || window.confirm(
-            `确认热更新至 ${chk.remoteShortSha}（共 ${chk.aheadCount} 个提交，${chk.changedFilesCount} 个文件变更）？\n\n策略：${m.label}\n• 自动生成 SQLite 热备\n• 语法与独立内存启动自检\n• 排空在途流后由看门狗平滑重启（若 25s 内启动异常将自动回滚）`
+            `确认热更新至 ${chk.remoteShortSha}（共 ${chk.aheadCount} 个提交，${chk.changedFilesCount} 个文件变更）？\n\n策略：${m.label}\n• 自动生成 SQLite 热备\n• 语法与独立内存启动自检\n• 排空在途流后由看门狗平滑重启（若 30s 内启动异常将自动回滚）${forceResetDiverged.value ? '\n• ⚠ 已勾选强制对齐（git reset --hard）' : ''}`
           );
           if (!ok) return;
         }
@@ -8449,7 +8450,7 @@ export function create_SettingsSystemOpsPanel() {
         try {
           const res = await R.apiFetch('/api/system/update/apply', {
             method: 'POST',
-            body: JSON.stringify({ targetSha: chk.remoteSha }),
+            body: JSON.stringify({ targetSha: chk.remoteSha, forceReset: Boolean(chk.diverged && forceResetDiverged.value) }),
             timeoutMs: 15000,
           });
           if (res?.job) {
@@ -8491,92 +8492,9 @@ export function create_SettingsSystemOpsPanel() {
         }
       }
 
-      // ── 2. Existing Client Version Sync & SQLite Snapshots State ──
-      const verSnap = ref({ lastFullSyncAt: null, clients: {} });
-      const loadingVer = ref(false);
-      const refreshingVer = ref(false);
-
-      const snapData = ref({ dir: null, items: [], credentialEncryption: { enabled: false, totalAccounts: 0, encryptedCount: 0, plaintextCount: 0 } });
-      const loadingSnap = ref(false);
-      const creatingSnap = ref(false);
-      const migratingEnc = ref(false);
-
-      const clientRows = computed(() => Object.entries(verSnap.value?.clients || {}).map(([key, info]) => ({ key, ...info })));
-      const encInfo = computed(() => snapData.value?.credentialEncryption || { enabled: false, totalAccounts: 0, encryptedCount: 0, plaintextCount: 0 });
-
-      async function loadVersions() {
-        loadingVer.value = true;
-        try {
-          verSnap.value = await R.apiFetch('/api/global/client-versions');
-        } catch (err) {
-          emit('notify', err?.message || '加载伪装版本信息失败', 'error');
-        } finally {
-          loadingVer.value = false;
-        }
-      }
-
-      async function refreshVersionsNow() {
-        if (refreshingVer.value) return;
-        refreshingVer.value = true;
-        try {
-          const res = await R.apiFetch('/api/global/client-versions/refresh', { method: 'POST', body: '{}', timeoutMs: 30000 });
-          verSnap.value = { lastFullSyncAt: res.lastFullSyncAt, clients: res.clients || {} };
-          emit('notify', `伪装版本检测完成：成功 ${res.okCount || 0}/${res.checkedCount || 0}，自动升级 ${res.updatedCount || 0} 项`);
-        } catch (err) {
-          emit('notify', err?.message || '刷新伪装版本失败', 'error');
-        } finally {
-          refreshingVer.value = false;
-        }
-      }
-
-      async function loadSnapshots() {
-        loadingSnap.value = true;
-        try {
-          snapData.value = await R.apiFetch('/api/backup/snapshots');
-        } catch (err) {
-          emit('notify', err?.message || '加载热备快照列表失败', 'error');
-        } finally {
-          loadingSnap.value = false;
-        }
-      }
-
-      async function createSnapshotNow() {
-        if (creatingSnap.value) return;
-        creatingSnap.value = true;
-        try {
-          const res = await R.apiFetch('/api/backup/snapshot', { method: 'POST', body: '{}', timeoutMs: 60000 });
-          if (res?.ok) {
-            emit('notify', `已生成 SQLite 一致性热备：${res.fileName}（${fmtMb(res.sizeBytes)}）`);
-            await loadSnapshots();
-          } else {
-            emit('notify', res?.skipped ? `已跳过热备 (${res.skipped})` : '热备未执行', 'warn');
-          }
-        } catch (err) {
-          emit('notify', err?.message || '热备生成失败', 'error');
-        } finally {
-          creatingSnap.value = false;
-        }
-      }
-
-      async function migrateEncryptionNow() {
-        if (migratingEnc.value) return;
-        migratingEnc.value = true;
-        try {
-          const res = await R.apiFetch('/api/backup/encrypt-credentials', { method: 'POST', body: '{}' });
-          emit('notify', `凭证加密迁移完成：新加密 ${res.migrated || 0} 个，已加密 ${res.alreadyEncrypted || 0} 个`);
-          await loadSnapshots();
-        } catch (err) {
-          emit('notify', err?.message || '凭证加密迁移失败', 'error');
-        } finally {
-          migratingEnc.value = false;
-        }
-      }
-
       onMounted(() => {
         loadUpdateStatus();
         loadUpdateProxies();
-        loadVersions();
-        loadSnapshots();
       });
       onUnmounted(() => {
         stopPolling();
@@ -8594,7 +8512,6 @@ export function create_SettingsSystemOpsPanel() {
       };
 
       return () => h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
-        // ── Card 0: GitHub Online Hot-Update ──
         h('section', { class: 'cph-cfg-card' }, [
           h('div', { class: 'cph-cfg-head' }, [
             h('div', null, [
@@ -8637,7 +8554,7 @@ export function create_SettingsSystemOpsPanel() {
                 ? h('button', {
                     type: 'button',
                     class: 'btn primary sm',
-                    disabled: applyingUpd.value || isJobBusy.value || !updCheck.value.canApplyInPlace,
+                    disabled: applyingUpd.value || isJobBusy.value || !updCheck.value.canApplyInPlace || (updCheck.value.diverged && !forceResetDiverged.value),
                     onClick: applyUpdateNow,
                   }, applyingUpd.value || isJobBusy.value ? '更新中...' : modeInfo.value.btn)
                 : null,
@@ -8670,8 +8587,12 @@ export function create_SettingsSystemOpsPanel() {
               h('div', { style: { display: 'flex', 'flex-direction': 'column', 'align-items': 'flex-end', gap: '5px' } }, [
                 h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'justify-content': 'flex-end' } }, [
                   updCheck.value
-                    ? h('span', { class: wt(['pill', updCheck.value.hasUpdate ? 'blue' : 'green']) },
-                        updCheck.value.hasUpdate ? `有可用更新 · 领先 ${updCheck.value.aheadCount} 个提交` : `已是最新 (${updCheck.value.remoteShortSha})`)
+                    ? h('span', { class: wt(['pill', updCheck.value.hasUpdate ? 'blue' : updCheck.value.localAheadCount > 0 ? 'amber' : 'green']) },
+                        updCheck.value.hasUpdate
+                          ? `有可用更新 · 领先 ${updCheck.value.aheadCount} 个提交`
+                          : updCheck.value.localAheadCount > 0
+                            ? `本地领先远端 ${updCheck.value.localAheadCount} 个提交`
+                            : `已是最新 (${updCheck.value.remoteShortSha})`)
                     : h('span', { class: 'pill' }, '点击「检查更新」拉取最新状态'),
                   updCheck.value?.hasUpdate
                     ? h('span', { class: wt(['pill', modeInfo.value.cls]) }, modeInfo.value.label)
@@ -8776,9 +8697,19 @@ export function create_SettingsSystemOpsPanel() {
                       : null,
                   ]),
                   h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, modeInfo.value.hint),
+                  updCheck.value.diverged
+                    ? h('label', { class: 'row', style: { gap: '6px', 'font-size': '12px', color: '#b45309', cursor: 'pointer', padding: '6px 8px', 'border-radius': '6px', background: '#fffbeb', border: '1px solid #fcd34d' } }, [
+                        h('input', {
+                          type: 'checkbox',
+                          checked: forceResetDiverged.value,
+                          onChange: (e) => { forceResetDiverged.value = Boolean(e.target.checked); },
+                        }),
+                        h('span', null, `⚠ 本地分支含 ${updCheck.value.localAheadCount} 个未推送提交，已与远端分叉；勾选以强制对齐 GitHub 目标版本（git reset --hard）`),
+                      ])
+                    : null,
                   (updCheck.value.commits || []).length > 0
-                    ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'max-height': '160px', 'overflow-y': 'auto' } },
-                        updCheck.value.commits.slice(0, 10).map((c) => h('div', {
+                    ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'max-height': '200px', 'overflow-y': 'auto' } },
+                        updCheck.value.commits.slice(0, 12).map((c) => h('div', {
                           key: c.sha,
                           class: 'row',
                           style: { gap: '8px', 'font-size': '12px', padding: '4px 6px', 'border-radius': '5px', background: 'var(--surface)', border: '1px solid var(--border)', 'justify-content': 'space-between' },
@@ -8794,7 +8725,7 @@ export function create_SettingsSystemOpsPanel() {
                   showChangedFiles.value && (updCheck.value.changedFiles || []).length > 0
                     ? h('div', {
                         class: 'mono',
-                        style: { 'font-size': '11px', padding: '8px', 'border-radius': '6px', background: 'var(--surface)', border: '1px solid var(--border)', 'max-height': '120px', 'overflow-y': 'auto', 'line-height': '1.6', color: 'var(--ink)' },
+                        style: { 'font-size': '11px', padding: '8px', 'border-radius': '6px', background: 'var(--surface)', border: '1px solid var(--border)', 'max-height': '140px', 'overflow-y': 'auto', 'line-height': '1.6', color: 'var(--ink)', 'white-space': 'pre-wrap' },
                       }, updCheck.value.changedFiles.join('\n'))
                     : null,
                 ])
@@ -8833,7 +8764,7 @@ export function create_SettingsSystemOpsPanel() {
                     ? h('div', { style: { 'font-size': '12px', color: '#dc2626', 'font-weight': '500' } }, updJob.value.error)
                     : null,
                   Array.isArray(updJob.value.steps) && updJob.value.steps.length > 0
-                    ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'max-height': '160px', 'overflow-y': 'auto' } },
+                    ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'max-height': '200px', 'overflow-y': 'auto' } },
                         updJob.value.steps.map((st, idx) => h('div', {
                           key: `${st.name}-${idx}`,
                           class: 'row',
@@ -8852,7 +8783,7 @@ export function create_SettingsSystemOpsPanel() {
             updHistory.value.length > 0
               ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } }, [
                   h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'font-weight': '600' } }, '最近更新 / 回滚记录'),
-                  ...updHistory.value.slice(0, 6).map((item) => {
+                  ...updHistory.value.slice(0, 8).map((item) => {
                     const targetRbSha = item.fromSha && item.fromSha !== updLocal.value.commitSha
                       ? item.fromSha
                       : (item.toSha && item.toSha !== updLocal.value.commitSha ? item.toSha : '');
@@ -8884,7 +8815,119 @@ export function create_SettingsSystemOpsPanel() {
               : null,
           ]),
         ]),
+      ]);
+    },
+  });
+}
 
+
+export function create_SettingsSystemOpsPanel() {
+  const R = globalThis.__CPH_RUNTIME__;
+  const { defineComponent, ref, computed, onMounted, createVNode: h, normalizeClass: wt } = R.vue;
+
+  function fmtTimeBj(ts) {
+    if (!ts) return '尚未检测';
+    const d = new Date(Number(ts) + 8 * 3600_000);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+  }
+  function fmtMb(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return '0 KB';
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  return defineComponent({
+    name: 'SettingsSystemOpsPanel',
+    emits: ['notify'],
+    setup(_props, { emit }) {
+      const verSnap = ref({ lastFullSyncAt: null, clients: {} });
+      const loadingVer = ref(false);
+      const refreshingVer = ref(false);
+
+      const snapData = ref({ dir: null, items: [], credentialEncryption: { enabled: false, totalAccounts: 0, encryptedCount: 0, plaintextCount: 0 } });
+      const loadingSnap = ref(false);
+      const creatingSnap = ref(false);
+      const migratingEnc = ref(false);
+
+      const clientRows = computed(() => Object.entries(verSnap.value?.clients || {}).map(([key, info]) => ({ key, ...info })));
+      const encInfo = computed(() => snapData.value?.credentialEncryption || { enabled: false, totalAccounts: 0, encryptedCount: 0, plaintextCount: 0 });
+
+      async function loadVersions() {
+        loadingVer.value = true;
+        try {
+          verSnap.value = await R.apiFetch('/api/global/client-versions');
+        } catch (err) {
+          emit('notify', err?.message || '加载伪装版本信息失败', 'error');
+        } finally {
+          loadingVer.value = false;
+        }
+      }
+
+      async function refreshVersionsNow() {
+        if (refreshingVer.value) return;
+        refreshingVer.value = true;
+        try {
+          const res = await R.apiFetch('/api/global/client-versions/refresh', { method: 'POST', body: '{}', timeoutMs: 30000 });
+          verSnap.value = { lastFullSyncAt: res.lastFullSyncAt, clients: res.clients || {} };
+          emit('notify', `伪装版本检测完成：成功 ${res.okCount || 0}/${res.checkedCount || 0}，自动升级 ${res.updatedCount || 0} 项`);
+        } catch (err) {
+          emit('notify', err?.message || '刷新伪装版本失败', 'error');
+        } finally {
+          refreshingVer.value = false;
+        }
+      }
+
+      async function loadSnapshots() {
+        loadingSnap.value = true;
+        try {
+          snapData.value = await R.apiFetch('/api/backup/snapshots');
+        } catch (err) {
+          emit('notify', err?.message || '加载热备快照列表失败', 'error');
+        } finally {
+          loadingSnap.value = false;
+        }
+      }
+
+      async function createSnapshotNow() {
+        if (creatingSnap.value) return;
+        creatingSnap.value = true;
+        try {
+          const res = await R.apiFetch('/api/backup/snapshot', { method: 'POST', body: '{}', timeoutMs: 60000 });
+          if (res?.ok) {
+            emit('notify', `已生成 SQLite 一致性热备：${res.fileName}（${fmtMb(res.sizeBytes)}）`);
+            await loadSnapshots();
+          } else {
+            emit('notify', res?.skipped ? `已跳过热备 (${res.skipped})` : '热备未执行', 'warn');
+          }
+        } catch (err) {
+          emit('notify', err?.message || '热备生成失败', 'error');
+        } finally {
+          creatingSnap.value = false;
+        }
+      }
+
+      async function migrateEncryptionNow() {
+        if (migratingEnc.value) return;
+        migratingEnc.value = true;
+        try {
+          const res = await R.apiFetch('/api/backup/encrypt-credentials', { method: 'POST', body: '{}' });
+          emit('notify', `凭证加密迁移完成：新加密 ${res.migrated || 0} 个，已加密 ${res.alreadyEncrypted || 0} 个`);
+          await loadSnapshots();
+        } catch (err) {
+          emit('notify', err?.message || '凭证加密迁移失败', 'error');
+        } finally {
+          migratingEnc.value = false;
+        }
+      }
+
+      onMounted(() => {
+        loadVersions();
+        loadSnapshots();
+      });
+
+      return () => h('div', { style: { 'grid-column': '1 / -1', display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
         h('section', { class: 'cph-cfg-card' }, [
           h('div', { class: 'cph-cfg-head' }, [
             h('div', null, [

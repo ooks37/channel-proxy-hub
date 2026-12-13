@@ -4836,7 +4836,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261213a') && webJs.includes('?v=20261213a'));
+    assert.ok(webHtml.includes('?v=20261213b') && webJs.includes('?v=20261213b'));
 });
 
 
@@ -5278,7 +5278,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261213a") && mainJs.includes("?v=20261213a") && proJs.includes("?v=20261213a"));
+    assert.ok(html.includes("?v=20261213b") && mainJs.includes("?v=20261213b") && proJs.includes("?v=20261213b"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7246,7 +7246,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
     const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
-    assert.ok(html.includes('20261213a') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(html.includes('20261213b') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
     assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
 
@@ -7620,7 +7620,7 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     // Frontend parity check
     const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(html.includes("?v=20261213a") && mainJs.includes("20261213a"));
+    assert.ok(html.includes("?v=20261213b") && mainJs.includes("20261213b"));
     for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
         assert.ok(mainJs.includes(marker), "UI missing " + marker);
     }
@@ -9258,5 +9258,214 @@ test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, R
         "刷新页面加载新界面",
     ]) {
         assert.ok(proJs.includes(marker), "SettingsSystemOpsPanel missing marker: " + marker);
+    }
+});
+
+test("68. 2026-12-13c: Deep Audit E2E — Security Validation, Proxy Redaction/Bypass, Real Git Zero-Restart & Broken-Commit/Watchdog Auto-Rollback, Dedicated Update Tab", async () => {
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { execFileSync, spawnSync } = await import("node:child_process");
+    const {
+        SystemUpdateManager,
+        isValidGitHubRepo,
+        isValidGitBranch,
+        redactSensitiveText,
+    } = await import("../dist/core/system/update-manager.js");
+    const { StatsRepo } = await import("../dist/db/repos/stats-repo.js");
+    const { createDatabase } = await import("../dist/db/index.js");
+
+    // 1. Strict repo/branch validation & proxy secret redaction
+    assert.equal(isValidGitHubRepo("ooks37/channel-proxy-hub"), true);
+    assert.equal(isValidGitHubRepo("../.."), false);
+    assert.equal(isValidGitHubRepo("foo/.."), false);
+    assert.equal(isValidGitHubRepo("-bad/repo"), false);
+    assert.equal(isValidGitHubRepo("owner/.hidden"), false);
+    assert.equal(isValidGitHubRepo("a/b/c"), false);
+    assert.equal(isValidGitBranch("main"), true);
+    assert.equal(isValidGitBranch("release/v2.0"), true);
+    assert.equal(isValidGitBranch("main..evil"), false);
+    assert.equal(isValidGitBranch("feat@{1}"), false);
+    assert.equal(isValidGitBranch("bad.lock"), false);
+    assert.equal(isValidGitBranch("/leading"), false);
+    assert.equal(isValidGitBranch("-dash"), false);
+    assert.equal(
+        redactSensitiveText("fatal: unable to access socks5h://alice:s3cr3tPass@1.2.3.4:1080/ with " + "ghp_" + "1234567890abcdef123456"),
+        "fatal: unable to access socks5h://***@1.2.3.4:1080/ with gh*_***"
+    );
+
+    // 2. Proxy env bypasses global git insteadOf & converts socks5h -> socks5 for npm
+    const mockProxyRepo = {
+        getById(id) {
+            return id === "px-1" ? { id: "px-1", url: "socks5h://u1:p1@9.8.7.6:1080" } : null;
+        },
+    };
+    const helperMgr = new SystemUpdateManager({ db: null, dbPath: ":memory:", rootDir: process.cwd(), proxyRepo: mockProxyRepo });
+    const gitPxEnv = helperMgr._buildProxyEnvForGit("px-1");
+    assert.equal(gitPxEnv.HTTPS_PROXY, "socks5h://u1:p1@9.8.7.6:1080");
+    assert.equal(gitPxEnv.GIT_CONFIG_NOSYSTEM, "1");
+    assert.equal(gitPxEnv.GIT_CONFIG_GLOBAL, "/dev/null");
+    const npmPxEnv = helperMgr._buildProxyEnvForNpm("px-1");
+    assert.equal(npmPxEnv.HTTPS_PROXY, "socks5://u1:p1@9.8.7.6:1080");
+
+    // 3. Dedicated Update tab & full-width SettingsSystemOpsPanel markers
+    const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes('"guardrails","system","update"'), "SystemSettingsView missing update tab in _SET_TABS");
+    assert.ok(mainJs.includes("SettingsUpdatePanel:_pro.create_SettingsUpdatePanel()"), "index bundle missing SettingsUpdatePanel wiring");
+    assert.ok(mainJs.includes('yt("span",null,"在线更新")'), "tabs-bar missing 在线更新 tab");
+    assert.ok(proJs.includes("export function create_SettingsUpdatePanel()"), "cph-pro-views missing create_SettingsUpdatePanel");
+    assert.ok(proJs.includes("'grid-column': '1 / -1'"), "SettingsSystemOpsPanel missing full-width grid-column");
+
+    // 4. Isolated Real-Git E2E: frontend zero-restart, broken .mjs auto-rollback, diverged guard, explicit rollback, and real watchdog rollback
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cph-upd-e2e-"));
+    const bareDir = path.join(tmpRoot, "remote.git");
+    const authorDir = path.join(tmpRoot, "author");
+    const prodDir = path.join(tmpRoot, "prod");
+    const gitExec = (cwd, args) =>
+        execFileSync("git", args, {
+            cwd,
+            env: {
+                ...process.env,
+                GIT_AUTHOR_NAME: "Audit Bot",
+                GIT_AUTHOR_EMAIL: "audit@example.com",
+                GIT_COMMITTER_NAME: "Audit Bot",
+                GIT_COMMITTER_EMAIL: "audit@example.com",
+                GIT_CONFIG_NOSYSTEM: "1",
+                GIT_CONFIG_GLOBAL: "/dev/null",
+            },
+            encoding: "utf8",
+            stdio: "pipe",
+        }).trim();
+    const waitJobDone = async (mgr, timeoutMs = 15_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+            const st = mgr.getStatus();
+            if (!st.activeJob && st.lastJob && st.lastJob.status !== "running") return st.lastJob;
+            await new Promise((r) => setTimeout(r, 80));
+        }
+        throw new Error("Timed out waiting for update job");
+    };
+
+    try {
+        fs.mkdirSync(bareDir, { recursive: true });
+        fs.mkdirSync(authorDir, { recursive: true });
+        gitExec(bareDir, ["init", "--bare", "-b", "main"]);
+        gitExec(authorDir, ["init", "-b", "main"]);
+        gitExec(authorDir, ["remote", "add", "origin", bareDir]);
+
+        // Initial commit v1
+        fs.mkdirSync(path.join(authorDir, "dist", "web"), { recursive: true });
+        fs.mkdirSync(path.join(authorDir, "scripts"), { recursive: true });
+        fs.writeFileSync(path.join(authorDir, "package.json"), JSON.stringify({ name: "e2e-app", version: "1.0.0" }));
+        fs.writeFileSync(path.join(authorDir, "dist", "web", "index.html"), "<html>v1</html>");
+        fs.writeFileSync(path.join(authorDir, "scripts", "helper.mjs"), "export const ver = 1;\n");
+        gitExec(authorDir, ["add", "."]);
+        gitExec(authorDir, ["commit", "-m", "v1 initial"]);
+        gitExec(authorDir, ["push", "-u", "origin", "main"]);
+        const v1Sha = gitExec(authorDir, ["rev-parse", "HEAD"]);
+
+        // Clone into prodDir with real file-backed SQLite db to exercise backups + update-state.json
+        gitExec(tmpRoot, ["clone", "--branch", "main", bareDir, prodDir]);
+        const prodDbPath = path.join(prodDir, "data", "hub.db");
+        fs.mkdirSync(path.dirname(prodDbPath), { recursive: true });
+        const prodDb = createDatabase(prodDbPath);
+        const prodStatsRepo = new StatsRepo(prodDb);
+        const mgr = new SystemUpdateManager({ db: prodDb, dbPath: prodDbPath, rootDir: prodDir });
+        mgr._gitEnv = { ...mgr._gitEnv, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+
+        try {
+            // Scenario A: Frontend-only commit -> TRUE zero-restart hot update
+            fs.writeFileSync(path.join(authorDir, "dist", "web", "index.html"), "<html>v2-hot</html>");
+            gitExec(authorDir, ["add", "dist/web/index.html"]);
+            gitExec(authorDir, ["commit", "-m", "v2 frontend only"]);
+            gitExec(authorDir, ["push", "origin", "main"]);
+            const v2Sha = gitExec(authorDir, ["rev-parse", "HEAD"]);
+
+            const chkA = await mgr.checkForUpdates();
+            assert.equal(chkA.source, "git");
+            assert.equal(chkA.hasUpdate, true);
+            assert.equal(chkA.aheadCount, 1);
+            assert.equal(chkA.diverged, false);
+            assert.equal(chkA.updateMode, "frontend-only");
+
+            mgr.startUpdate({ targetSha: v2Sha });
+            const jobA = await waitJobDone(mgr);
+            assert.equal(jobA.status, "succeeded", `Scenario A failed: ${jobA.error}`);
+            assert.equal(jobA.restarted, false);
+            assert.equal(jobA.reloadWebSuggested, true);
+            assert.ok(jobA.backupFile && jobA.backupFile.startsWith("hub-pre-update-"));
+            assert.equal(fs.readFileSync(path.join(prodDir, "dist", "web", "index.html"), "utf8"), "<html>v2-hot</html>");
+            assert.equal(mgr.getLocalGitInfo().commitSha, v2Sha);
+            // Verify pre-update backup shows up in StatsRepo.listHotBackups
+            const baks = prodStatsRepo.listHotBackups(path.join(prodDir, "data", "backups"));
+            assert.ok(baks.some((b) => b.fileName === jobA.backupFile), "pre-update backup must appear in listHotBackups");
+
+            // Scenario B: Broken .mjs backend commit -> pre-restart syntax check catches it and AUTO-ROLLS BACK cleanly!
+            fs.writeFileSync(path.join(authorDir, "scripts", "broken.mjs"), "export const oops = {{{;\n");
+            gitExec(authorDir, ["add", "scripts/broken.mjs"]);
+            gitExec(authorDir, ["commit", "-m", "v3 broken mjs"]);
+            gitExec(authorDir, ["push", "origin", "main"]);
+            const v3BadSha = gitExec(authorDir, ["rev-parse", "HEAD"]);
+
+            const chkB = await mgr.checkForUpdates();
+            assert.equal(chkB.hasUpdate, true);
+            assert.equal(chkB.updateMode, "backend-hot-restart");
+            mgr.startUpdate({ targetSha: v3BadSha, immediate: true });
+            const jobB = await waitJobDone(mgr);
+            assert.equal(jobB.status, "failed");
+            assert.ok(String(jobB.error || "").includes("语法校验失败"), `Expected syntax error, got: ${jobB.error}`);
+            assert.equal(mgr.getLocalGitInfo().commitSha, v2Sha, "Failed update must auto-reset worktree back to v2Sha");
+            assert.equal(fs.existsSync(path.join(prodDir, "scripts", "broken.mjs")), false, "Broken file must be cleaned up on rollback");
+
+            // Scenario C: Clean v4 backend commit + diverged check + rollback to v1Sha
+            fs.rmSync(path.join(authorDir, "scripts", "broken.mjs"), { force: true });
+            fs.writeFileSync(path.join(authorDir, "scripts", "helper.mjs"), "export const ver = 4;\n");
+            gitExec(authorDir, ["add", "-A"]);
+            gitExec(authorDir, ["commit", "-m", "v4 good backend"]);
+            gitExec(authorDir, ["push", "origin", "main"]);
+            const v4Sha = gitExec(authorDir, ["rev-parse", "HEAD"]);
+
+            mgr.startUpdate({ targetSha: v4Sha, immediate: true, _dryRunNoRestart: true });
+            const jobC = await waitJobDone(mgr);
+            assert.equal(jobC.status, "succeeded", `Scenario C update failed: ${jobC.error}`);
+            assert.equal(mgr.getLocalGitInfo().commitSha, v4Sha);
+
+            // Explicit rollback to v1Sha
+            mgr.startRollback({ targetSha: v1Sha, immediate: true, _dryRunNoRestart: true });
+            const jobRb = await waitJobDone(mgr);
+            assert.equal(jobRb.status, "succeeded", `Scenario C rollback failed: ${jobRb.error}`);
+            assert.equal(mgr.getLocalGitInfo().commitSha, v1Sha);
+
+            // Scenario D: Real detached watchdog auto-rollback when new version fails /health!
+            // Advance prodDir to v4Sha, then invoke real watchdog pointing at closed port -> must roll back to v1Sha!
+            gitExec(prodDir, ["reset", "--hard", v4Sha]);
+            assert.equal(mgr.getLocalGitInfo().commitSha, v4Sha);
+            const watchdogPath = path.resolve(new URL("../scripts/update-restart-watchdog.mjs", import.meta.url).pathname);
+            const wdStateFile = path.join(prodDir, "data", "wd-e2e-state.json");
+            fs.writeFileSync(wdStateFile, JSON.stringify({ id: "wd-test", status: "restarting", steps: [] }));
+            const wdRes = spawnSync(
+                process.execPath,
+                [
+                    watchdogPath,
+                    "--cwd", prodDir,
+                    "--prev-sha", v1Sha,
+                    "--target-sha", v4Sha,
+                    "--port", "39871",
+                    "--host", "127.0.0.1",
+                    "--parent-pid", "0",
+                    "--state-file", wdStateFile,
+                    "--rollback", "false",
+                    "--health-timeout-ms", "3000",
+                ],
+                { cwd: prodDir, encoding: "utf8", timeout: 15_000 }
+            );
+            const wdState = JSON.parse(fs.readFileSync(wdStateFile, "utf8"));
+            assert.equal(wdState.status, "rolled_back", `Watchdog should auto-rollback on failed /health, got: ${JSON.stringify(wdState)} (stderr: ${wdRes.stderr})`);
+            assert.equal(mgr.getLocalGitInfo().commitSha, v1Sha, "Watchdog must reset git HEAD back to prevSha on failed /health");
+        } finally {
+            prodDb.close();
+        }
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 });
