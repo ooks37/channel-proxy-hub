@@ -19,7 +19,7 @@ const PRE_UPDATE_BAK_RE = /^hub-pre-(?:update|rollback)-\d{8}-\d{6}\.db$/;
 const VALID_AUTO_CHECK_MINS = new Set([0, 30, 120, 360, 720, 1440]);
 
 const FRONTEND_ONLY_PREFIXES = ['dist/web/', 'web/', 'docs/', '.github/', 'tests/'];
-const FRONTEND_ONLY_EXACT = new Set(['README.md', '.gitignore', 'tsconfig.json', 'vitest.config.ts']);
+const FRONTEND_ONLY_EXACT = new Set(['README.md', 'CHANGELOG.md', '.gitignore', 'tsconfig.json', 'vitest.config.ts']);
 
 export function isValidGitHubRepo(repo) {
     const s = String(repo || '').trim();
@@ -355,6 +355,22 @@ export class SystemUpdateManager {
         }
     }
 
+    getLocalVersion() {
+        try {
+            return String(JSON.parse(fs.readFileSync(path.join(this.rootDir, 'package.json'), 'utf8')).version || '1.0.0').trim();
+        } catch {
+            return '1.0.0';
+        }
+    }
+
+    getLatestTag() {
+        try {
+            return this._execGitSync(['describe', '--tags', '--abbrev=0'], 4_000).trim();
+        } catch {
+            return '';
+        }
+    }
+
     getWebBundleVersion() {
         try {
             const htmlPath = path.join(this.rootDir, 'dist', 'web', 'index.html');
@@ -553,17 +569,14 @@ export class SystemUpdateManager {
         }
         const inFlightCount = this.router?.listInFlightRequests?.()?.length ?? 0;
         const pm2Managed = process.env.pm_id !== undefined || process.env.PM2_HOME !== undefined;
-        let pkgVersion = '1.0.0';
-        try {
-            pkgVersion = JSON.parse(fs.readFileSync(path.join(this.rootDir, 'package.json'), 'utf8')).version || '1.0.0';
-        } catch {
-            // ignore
-        }
+        const pkgVersion = this.getLocalVersion();
+        const latestTag = local.gitAvailable ? this.getLatestTag() : '';
         const { transportLabel } = this._resolveFetchTarget(config);
         const backups = this._getBackupSummary();
         return {
             ok: true,
             pkgVersion,
+            latestTag,
             webBundleVersion: this.getWebBundleVersion(),
             nodeVersion: process.version,
             uptimeSec: Math.round(process.uptime()),
@@ -650,9 +663,11 @@ export class SystemUpdateManager {
     async checkForUpdates(opts = {}) {
         const config = this.getConfig();
         const local = this.getLocalGitInfo();
+        const localVersion = this.getLocalVersion();
         const startedAt = Date.now();
         let source = 'git';
         let remoteSha = '';
+        let remoteVersion = '';
         let aheadCount = 0;
         let localAheadCount = 0;
         let commits = [];
@@ -669,6 +684,13 @@ export class SystemUpdateManager {
                 const ref = 'FETCH_HEAD';
                 const { stdout: shaOut } = await this._execGit(['rev-parse', ref]);
                 remoteSha = shaOut.trim();
+                try {
+                    const { stdout: pkgRaw } = await this._execGit(['show', `${ref}:package.json`]);
+                    const parsedPkg = JSON.parse(pkgRaw);
+                    if (parsedPkg?.version) remoteVersion = String(parsedPkg.version).trim();
+                } catch {
+                    // optional
+                }
                 if (remoteSha && local.commitSha && remoteSha !== local.commitSha) {
                     const { stdout: countOut } = await this._execGit(['rev-list', '--count', `${local.commitSha}..${ref}`]);
                     aheadCount = Math.max(0, Number(countOut.trim()) || 0);
@@ -777,6 +799,25 @@ export class SystemUpdateManager {
             }
         }
 
+        if (!remoteVersion && remoteSha) {
+            if (remoteSha === local.commitSha) {
+                remoteVersion = localVersion;
+            } else if (source === 'github-api') {
+                try {
+                    const pkgApi = await this._fetchGitHubJson(
+                        `https://api.github.com/repos/${config.repo}/contents/package.json?ref=${encodeURIComponent(remoteSha)}`,
+                        config.proxyId,
+                    );
+                    if (pkgApi?.content) {
+                        const parsedPkg = JSON.parse(Buffer.from(String(pkgApi.content), 'base64').toString('utf8'));
+                        if (parsedPkg?.version) remoteVersion = String(parsedPkg.version).trim();
+                    }
+                } catch {
+                    // optional
+                }
+            }
+        }
+
         const categoryCounts = { frontend: 0, backend: 0, channel: 0, deps: 0, docs: 0 };
         let totalAdditions = 0;
         let totalDeletions = 0;
@@ -796,6 +837,8 @@ export class SystemUpdateManager {
             source,
             repo: config.repo,
             branch: config.branch,
+            localVersion,
+            remoteVersion: remoteVersion || (remoteSha === local.commitSha ? localVersion : ''),
             localSha: local.commitSha,
             localShortSha: local.shortSha,
             remoteSha,
@@ -821,13 +864,16 @@ export class SystemUpdateManager {
         // Optional Webhook notification when background auto-check discovers a new commit (deduped per remoteSha)
         if (opts.silentAuto && hasUpdate && config.notifyWebhook && this.notifier && this._lastNotifiedSha !== remoteSha) {
             this._lastNotifiedSha = remoteSha;
+            const verPair = result.remoteVersion && result.remoteVersion !== localVersion
+                ? `v${localVersion} → v${result.remoteVersion}`
+                : `${local.shortSha} → ${remoteSha.slice(0, 7)}`;
             void this.notifier.notify({
                 event: 'system_update_available',
                 level: 'info',
                 targetId: `upd-${remoteSha.slice(0, 7)}`,
-                title: `发现 GitHub 新版本可热更新 (${local.shortSha} → ${remoteSha.slice(0, 7)})`,
+                title: `发现 GitHub 新版本可热更新 (${verPair})`,
                 message: `仓库 ${config.repo}@${config.branch} 领先 ${aheadCount} 个提交（变更 ${changedFiles.length} 个文件，模式：${updateMode}）。最新提交：${commits[0]?.message || '-'}。可前往「系统设置 → 在线更新」一键热更新。`,
-                details: { repo: config.repo, branch: config.branch, localShortSha: local.shortSha, remoteShortSha: remoteSha.slice(0, 7), aheadCount, updateMode },
+                details: { repo: config.repo, branch: config.branch, localVersion, remoteVersion: result.remoteVersion, localShortSha: local.shortSha, remoteShortSha: remoteSha.slice(0, 7), aheadCount, updateMode },
             });
         }
         return result;

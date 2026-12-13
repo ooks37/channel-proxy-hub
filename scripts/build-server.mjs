@@ -67,6 +67,37 @@ if (checkOnly) {
         console.error('Run `npm run build:server` to sync.');
         process.exit(1);
     }
+    // 2. Verify web/overlays/ <-> dist/web/assets/ parity when present
+    const overlaysDir = path.join(rootDir, 'web', 'overlays');
+    const webAssetsDir = path.join(distDir, 'web', 'assets');
+    if (fs.existsSync(overlaysDir) && fs.existsSync(webAssetsDir)) {
+        const overlayDiffs = [];
+        const overlayFiles = fs.readdirSync(overlaysDir).filter((f) => f.endsWith('.js')).sort();
+        const assetOverlayFiles = fs.readdirSync(webAssetsDir).filter((f) => /^cph-.*\.js$/.test(f)).sort();
+        const oSet = new Set(overlayFiles);
+        const aSet = new Set(assetOverlayFiles);
+        for (const f of overlayFiles) {
+            if (!aSet.has(f)) {
+                overlayDiffs.push(`missing in dist/web/assets/: ${f}`);
+                continue;
+            }
+            if (!fs.readFileSync(path.join(overlaysDir, f)).equals(fs.readFileSync(path.join(webAssetsDir, f)))) {
+                overlayDiffs.push(`overlay out of sync: ${f}`);
+            }
+        }
+        for (const f of assetOverlayFiles) {
+            if (!oSet.has(f)) overlayDiffs.push(`missing in web/overlays/: ${f}`);
+        }
+        if (overlayDiffs.length > 0) {
+            console.error('[build-server] web/overlays/ and dist/web/assets/ are out of sync:\n  ' + overlayDiffs.join('\n  '));
+            process.exit(1);
+        }
+    }
+    // 3. Verify package.json <-> web bundle SemVer parity when bump-version.mjs & dist/web/index.html exist
+    const bumpScript = path.join(__dirname, 'bump-version.mjs');
+    if (fs.existsSync(bumpScript) && fs.existsSync(path.join(distDir, 'web', 'index.html'))) {
+        execFileSync(process.execPath, [bumpScript, '--check'], { stdio: 'inherit' });
+    }
     console.log(`[build-server] OK: ${srcFiles.length} modules verified (syntax + src/dist parity).`);
     process.exit(0);
 }

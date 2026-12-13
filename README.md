@@ -1,6 +1,8 @@
-# Channel Proxy Hub
+# Channel Proxy Hub (`v1.3.0`)
 
-23-Channel Physically Isolated Node.js Reverse Proxy Hub with `socks5h` per-account egress binding, 1:1 native client disguise, remote browser/OAuth login, global smart routing (FEFO credit priority, sticky sessions, AIMD adaptive concurrency, per-model quota bucket awareness, multi-channel fast-cascade failover), bespoke per-channel Pod Studios, 4-track activity & check-in scheduler, bidirectional OpenAI / Anthropic / Responses protocol translation (including **Codex Remote Compaction v2**), Prometheus metrics, and Webhook alerts.
+23-Channel Physically Isolated Node.js Reverse Proxy Hub with `socks5h` per-account egress binding, 1:1 native client disguise, remote browser/OAuth login, global smart routing (FEFO credit priority, universal per-account SWRR weights, live EWMA health/latency `smart-health` & `cost-first` scheduling, dry-run route simulator, sticky sessions, AIMD adaptive concurrency, per-model quota bucket awareness, multi-channel fast-cascade failover), Credits & Cost-Effectiveness Center v2, GitHub Online Hot-Update Center, bespoke per-channel Pod Studios, 4-track activity & check-in scheduler, bidirectional OpenAI / Anthropic / Responses protocol translation (including **Codex Remote Compaction v2**), Prometheus metrics, and Webhook alerts.
+
+> **Versioning**: Follows Semantic Versioning (`v1.0.0` → `v1.1.0` → `v1.2.0` → `v1.3.0`). See [CHANGELOG.md](./CHANGELOG.md) and [GitHub Releases](https://github.com/ooks37/channel-proxy-hub/releases).
 
 ## Repository Structure (Complete Source)
 
@@ -15,12 +17,14 @@
 │   └── types/            # Channel registry identifiers & metadata types
 ├── web/
 │   ├── src/              # Vue 3 + Vite console base source (views, components, API client, Aliyun captcha)
-│   └── overlays/         # Unminified runtime Vue 3 overlay modules (cph-pro-views, cph-pod-studios, cph-activities-v2, cph-ratio-calc)
+│   └── overlays/         # Unminified runtime Vue 3 overlay modules (cph-pro-views, cph-router-pro, cph-pod-studios, cph-activities-v2, cph-ratio-calc)
 ├── dist/                 # Ready-to-run build output synced from src/ + compiled web console assets
 ├── tests/                # Unit & integration test suite (Vitest)
 ├── scripts/
-│   ├── build-server.mjs  # Validates syntax & syncs src/ -> dist/ (--check for CI parity gate)
-│   └── smoke-test.mjs    # Full end-to-end smoke & regression suite (66 tests)
+│   ├── build-server.mjs  # Validates syntax & syncs src/ -> dist/ (--check verifies src/dist, overlays & version parity)
+│   ├── bump-version.mjs  # Bumps & verifies unified SemVer across package.json, web/package.json & web assets
+│   └── smoke-test.mjs    # Full end-to-end smoke & regression suite (70 tests)
+├── CHANGELOG.md          # Release history (v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0)
 ├── deploy/               # PM2 ecosystem & systemd unit templates
 └── docs/                 # Client fingerprint & protocol alignment notes
 ```
@@ -69,11 +73,17 @@ Development mode (watches `src/` directly):
 ADMIN_PASSWORD="dev-password" PORT=3065 npm run dev
 ```
 
-Verify source/build parity and run the full 66-test smoke & regression suite:
+Verify source/overlay/version parity and run the full 70-test smoke & regression suite:
 
 ```bash
 npm run build:check
 npm run test:smoke
+```
+
+Bump release version cleanly (`v1.3.0` → `v1.4.0` or patch `v1.3.1`):
+
+```bash
+npm run version:bump minor   # or: patch / 1.4.0
 ```
 
 ## Production Deployment

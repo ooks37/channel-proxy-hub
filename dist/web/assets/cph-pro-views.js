@@ -1,6 +1,6 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261213f';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=20261213f';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.3.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.3.0';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -9136,12 +9136,19 @@ export function create_SettingsUpdatePanel() {
             badge: { text: '自动回滚保护', cls: 'amber' },
           };
         }
+        const curVerLabel = updStatus.value?.pkgVersion ? `v${updStatus.value.pkgVersion}` : '';
+        const remVerLabel = updCheck.value?.remoteVersion ? `v${updCheck.value.remoteVersion}` : '';
         if (updCheck.value?.hasUpdate) {
+          const verDiff = curVerLabel && remVerLabel && remVerLabel !== curVerLabel
+            ? `${curVerLabel} → ${remVerLabel} · +${updCheck.value.aheadCount} 提交`
+            : `${updCheck.value.localShortSha} → ${updCheck.value.remoteShortSha} · +${updCheck.value.aheadCount} 提交`;
           return {
             accent: 'var(--accent)',
             tint: 'var(--accent-soft)',
             iconKind: 'update',
-            title: `发现 ${updCheck.value.aheadCount} 个新提交可热更新 (${updCheck.value.localShortSha} → ${updCheck.value.remoteShortSha})`,
+            title: remVerLabel && remVerLabel !== curVerLabel
+              ? `发现新版本 ${remVerLabel} 可热更新 (${verDiff})`
+              : `发现 ${updCheck.value.aheadCount} 个新提交可热更新 (${updCheck.value.localShortSha} → ${updCheck.value.remoteShortSha})`,
             badge: { text: modeInfo.value.label, cls: modeInfo.value.cls },
           };
         }
@@ -9151,7 +9158,7 @@ export function create_SettingsUpdatePanel() {
               accent: 'var(--amber)',
               tint: 'var(--amber-bg)',
               iconKind: 'warn',
-              title: `本地分支领先远端 ${updCheck.value.localAheadCount} 个提交 (${updLocal.value.shortSha})`,
+              title: `本地分支领先远端 ${updCheck.value.localAheadCount} 个提交 (${curVerLabel || updLocal.value.shortSha})`,
               badge: { text: '本地领先', cls: 'amber' },
             };
           }
@@ -9159,7 +9166,7 @@ export function create_SettingsUpdatePanel() {
             accent: 'var(--emerald)',
             tint: 'var(--emerald-bg)',
             iconKind: 'ok',
-            title: `当前已是最新版本 (${updLocal.value.shortSha || updCheck.value.remoteShortSha})`,
+            title: `当前已是最新版本 ${curVerLabel || updLocal.value.shortSha || updCheck.value.remoteShortSha}${curVerLabel && updLocal.value.shortSha ? ` (${updLocal.value.shortSha})` : ''}`,
             badge: { text: '已同步 GitHub', cls: 'green' },
           };
         }
@@ -9167,7 +9174,7 @@ export function create_SettingsUpdatePanel() {
           accent: 'var(--emerald)',
           tint: 'var(--emerald-bg)',
           iconKind: 'ok',
-          title: `运行版本 ${updLocal.value.shortSha || (loadingUpd.value ? '读取中...' : '未关联 Git')}`,
+          title: `运行版本 ${curVerLabel || (loadingUpd.value ? '读取中...' : '未关联 Git')}${curVerLabel && updLocal.value.shortSha ? ` (${updLocal.value.shortSha})` : ''}`,
           badge: { text: '就绪', cls: 'green' },
         };
       });
@@ -9597,8 +9604,15 @@ export function create_SettingsUpdatePanel() {
                     class: 'mono',
                     style: { color: 'var(--accent)', 'text-decoration': 'none', 'font-weight': '600' },
                   }, `${updConfig.value.repo}@${updConfig.value.branch} ↗`),
+                  h('a', {
+                    href: `https://github.com/${updConfig.value.repo}/releases`,
+                    target: '_blank',
+                    rel: 'noopener noreferrer',
+                    class: 'pill blue mono',
+                    style: { 'font-size': '10.5px', 'text-decoration': 'none' },
+                  }, `v${updStatus.value?.pkgVersion || '1.0.0'} · Releases ↗`),
                   updStatus.value?.webBundleVersion
-                    ? h('span', { class: 'pill mono', style: { 'font-size': '10.5px' } }, `UI ${updStatus.value.webBundleVersion}`)
+                    ? h('span', { class: 'pill mono', style: { 'font-size': '10.5px' } }, `UI v${String(updStatus.value.webBundleVersion).replace(/^v/i, '')}`)
                     : null,
                   (updLocal.value.dirtyFiles || []).length > 0
                     ? h('span', { class: 'pill amber', style: { 'font-size': '10.5px' } }, `⚠ 工作区有 ${updLocal.value.dirtyFiles.length} 个未提交修改`)
@@ -9647,8 +9661,8 @@ export function create_SettingsUpdatePanel() {
               h('span', { class: 'pill blue mono', style: { 'font-size': '10px' } }, updLocal.value.branch || 'git'),
             ]),
             h('div', { class: 'kpi-value mono' }, [
-              h('span', null, updLocal.value.shortSha || '—'),
-              h('span', { class: 'kpi-sub' }, `v${updStatus.value?.pkgVersion || '1.0.0'}`),
+              h('span', null, `v${updStatus.value?.pkgVersion || '1.0.0'}`),
+              updLocal.value.shortSha ? h('span', { class: 'kpi-sub' }, updLocal.value.shortSha) : null,
             ]),
             h('div', { class: 'kpi-sub mono' }, updStatus.value ? `${updStatus.value.nodeVersion} · 已运行 ${fmtUptime(updStatus.value.uptimeSec)}` : '读取中...'),
           ]),
@@ -9661,9 +9675,17 @@ export function create_SettingsUpdatePanel() {
             ]),
             h('div', { class: 'kpi-value' }, [
               h('span', { style: { color: updCheck.value?.hasUpdate ? 'var(--accent)' : 'var(--ink)' } },
-                !updCheck.value ? '尚未检测' : updCheck.value.hasUpdate ? `+${updCheck.value.aheadCount} 新提交` : '已同步'),
+                !updCheck.value
+                  ? '尚未检测'
+                  : updCheck.value.hasUpdate
+                    ? (updCheck.value.remoteVersion && updCheck.value.remoteVersion !== updStatus.value?.pkgVersion
+                      ? `v${updCheck.value.remoteVersion}`
+                      : `+${updCheck.value.aheadCount} 新提交`)
+                    : '已同步'),
               updCheck.value?.remoteShortSha
-                ? h('span', { class: 'kpi-sub mono' }, updCheck.value.remoteShortSha)
+                ? h('span', { class: 'kpi-sub mono' }, updCheck.value.hasUpdate && updCheck.value.remoteVersion && updCheck.value.remoteVersion !== updStatus.value?.pkgVersion
+                  ? `+${updCheck.value.aheadCount} · ${updCheck.value.remoteShortSha}`
+                  : `${updCheck.value.remoteVersion ? `v${updCheck.value.remoteVersion} · ` : ''}${updCheck.value.remoteShortSha}`)
                 : null,
             ]),
             h('div', { class: 'kpi-sub' }, updCheck.value?.checkedAt ? `检测于 ${fmtRelTime(updCheck.value.checkedAt)} · 耗时 ${updCheck.value.latencyMs ?? 0}ms` : '点击右上角「检查更新」同步状态'),

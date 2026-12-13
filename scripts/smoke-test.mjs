@@ -7,6 +7,8 @@ import path from 'node:path';
 import { buildApp } from '../dist/app.js';
 import { isPrivateOrReservedIp, assertSafeOutboundUrl, assertSafeProxyHost } from '../dist/core/egress/ssrf-guard.js';
 
+const APP_PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
 test('SSRF guard blocks loopback, RFC1918, CGNAT, link-local, metadata, IPv6 ULA/mapped', () => {
     const prevVitest = process.env.VITEST;
     const prevNodeEnv = process.env.NODE_ENV;
@@ -4836,7 +4838,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261213f') && webJs.includes('?v=20261213f'));
+    assert.ok(webHtml.includes(`?v=${APP_PKG_VERSION}`) && webJs.includes(`?v=${APP_PKG_VERSION}`));
 });
 
 
@@ -5278,7 +5280,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261213f") && mainJs.includes("?v=20261213f") && proJs.includes("?v=20261213f"));
+    assert.ok(html.includes(`?v=${APP_PKG_VERSION}`) && mainJs.includes(`?v=${APP_PKG_VERSION}`) && proJs.includes(`?v=${APP_PKG_VERSION}`));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7246,7 +7248,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
     const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
-    assert.ok(html.includes('20261213f') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(html.includes(APP_PKG_VERSION) && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
     assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
 
@@ -7620,7 +7622,7 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     // Frontend parity check
     const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(html.includes("?v=20261213f") && mainJs.includes("20261213f"));
+    assert.ok(html.includes(`?v=${APP_PKG_VERSION}`) && mainJs.includes(APP_PKG_VERSION));
     for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
         assert.ok(mainJs.includes(marker), "UI missing " + marker);
     }
@@ -9187,7 +9189,7 @@ test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, R
 
     // 2. Smart hot-update mode classifier distinguishes zero-restart frontend/docs, backend hot-restart, and full-deps
     assert.equal(classifyUpdateMode([]), "up-to-date");
-    assert.equal(classifyUpdateMode(["dist/web/index.html", "dist/web/assets/cph-pro-views.js", "README.md"]), "frontend-only");
+    assert.equal(classifyUpdateMode(["dist/web/index.html", "dist/web/assets/cph-pro-views.js", "README.md", "CHANGELOG.md"]), "frontend-only");
     assert.equal(classifyUpdateMode(["web/overlays/cph-pro-views.js", "docs/guide.md"]), "frontend-only");
     assert.equal(classifyUpdateMode(["src/app.js", "dist/app.js", "dist/web/index.html"]), "backend-hot-restart");
     assert.equal(classifyUpdateMode(["package.json", "src/app.js"]), "full-deps");
@@ -9204,7 +9206,12 @@ test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, R
         assert.equal(typeof st.inFlightCount, "number");
         assert.ok(st.config && st.config.repo && st.config.branch);
         assert.ok(st.local && typeof st.local.gitAvailable === "boolean");
-        assert.equal(st.webBundleVersion, "20261213f");
+        const healthRes = await app.inject({ method: "GET", url: "/health" });
+        assert.equal(healthRes.statusCode, 200);
+        assert.match(APP_PKG_VERSION, /^\d+\.\d+\.\d+$/, "package.json version must be clean SemVer X.Y.Z");
+        assert.equal(healthRes.json().version, APP_PKG_VERSION, "/health must expose SemVer version");
+        assert.equal(st.pkgVersion, APP_PKG_VERSION);
+        assert.equal(st.webBundleVersion, APP_PKG_VERSION);
         assert.ok(Array.isArray(st.recentCommits));
 
         // Reject invalid repo / branch / drain seconds / unknown proxy

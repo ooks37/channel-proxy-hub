@@ -43,6 +43,15 @@ import { registerAdminAiAssistantRoutes } from './routes/admin-ai-assistant.js';
 import { registerProxyGatewayRoutes } from './routes/proxy-gateway.js';
 import { registerMetricsRoutes } from './routes/metrics.js';
 import { WebhookNotifier } from './core/alerts/webhook-notifier.js';
+
+const APP_VERSION = (() => {
+    try {
+        const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+        return JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version || '1.0.0';
+    } catch {
+        return '1.0.0';
+    }
+})();
 import { SystemUpdateManager } from './core/system/update-manager.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export async function buildApp(options = {}) {
@@ -290,6 +299,7 @@ export async function buildApp(options = {}) {
     app.get('/health', async () => ({
         ok: true,
         service: 'zyapi',
+        version: APP_VERSION,
         channels: CHANNEL_IDS.length,
         uptimeSec: Math.round(process.uptime()),
     }));
