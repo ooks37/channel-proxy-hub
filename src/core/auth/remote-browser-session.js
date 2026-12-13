@@ -212,7 +212,7 @@ export function buildStealthInitScript(channelId, lang) {
     const recordCb = (u) => {
       if (typeof u !== 'string') return;
       const s = u.trim();
-      if (/^(office-raccoon|zcode|trae|cursor|codearts-agent|loomy-desktop|loomy):\\/\\//i.test(s) || /^https?:\\/\\/(localhost|127\\.0\\.0\\.1)(:\\d+)?\\/(authorize|auth\\/callback|oauth\\/callback)/i.test(s)) {
+      if (/^(office-raccoon|zcode|trae|cursor|codearts-agent|loomy-desktop|loomy):\\/\\//i.test(s) || /^https?:\\/\\/(localhost|127\\.0\\.0\\.1)(:\\d+)?\\/(authorize|auth\\/callback|oauth\\/callback)/i.test(s) || /^https:\\/\\/(?:[a-z0-9-]+\\.)?phanthy\\.com\\/oauth\\/code\\/success\\b/i.test(s)) {
         window.__cphCaughtCallbackUrl = s;
       }
     };

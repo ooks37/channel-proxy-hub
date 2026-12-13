@@ -9873,6 +9873,7 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
     } = await import("../dist/channels/phanthy-work/crypto.js");
     const {
         createPhanthyWorkChannel,
+        resolvePhanthyBaseUrl,
         resolvePhanthyProtocol,
         parsePhanthyWorkSessionInput,
     } = await import("../dist/channels/phanthy-work/index.js");
@@ -10191,6 +10192,23 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
             assert.ok(p.headers["x-phanthy-desktop-session"] && p.headers["x-phanthy-proof-signature"]);
         }
 
+        // v1.4.2 regression: leaked OpenCode default baseUrl MUST NEVER pollute PhanthyWork OAuth authorize URL or credentials!
+        assert.equal(resolvePhanthyBaseUrl({ baseUrl: "https://opencode.ai/zen/v1" }), "https://code.phanthy.com");
+        assert.equal(resolvePhanthyBaseUrl({ baseUrl: "https://code.phanthy.com/v1/extra" }), "https://code.phanthy.com");
+        assert.equal(resolvePhanthyBaseUrl({ baseUrl: mockBase }), mockBase);
+        const pollutedParsed = parsePhanthyWorkSessionInput({ accessToken: "at-test", baseUrl: "https://opencode.ai/zen/v1" });
+        assert.equal(pollutedParsed.credentials.baseUrl, "https://code.phanthy.com");
+        const leakedStartRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/login/start",
+            payload: { mode: "paste_callback", proxyMode: "direct", useCloudBrowser: false, baseUrl: "https://opencode.ai/zen/v1" },
+        });
+        assert.equal(leakedStartRes.statusCode, 200, leakedStartRes.body);
+        const leakedSess = leakedStartRes.json();
+        assert.ok(leakedSess.authUrl.startsWith("https://code.phanthy.com/oauth/authorize?"), `authUrl leaked foreign host: ${leakedSess.authUrl}`);
+        assert.ok(!leakedSess.authUrl.includes("opencode.ai"), `authUrl must never contain opencode.ai: ${leakedSess.authUrl}`);
+        assert.ok(leakedSess.authUrl.includes("redirect_uri=https%3A%2F%2Fcode.phanthy.com%2Foauth%2Fcode%2Fsuccess"), `redirect_uri must be official code/success page: ${leakedSess.authUrl}`);
+
         // E2E via Fastify: OAuth PKCE remote login (start -> submitCallback with code#state)
         const startRes = await app.inject({
             method: "POST",
@@ -10259,4 +10277,6 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
     assert.ok(CLIENT_VERSION_DEFAULTS.phanthyWork && CLIENT_VERSION_DEFAULTS.phanthyLauncher);
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
     assert.ok(mainJs.includes('"phanthy-work":{icon:"PW"') && mainJs.includes('r.channelMeta.id==="phanthy-work"') && mainJs.includes("phanthy-work\\/") && mainJs.includes("_fetchPhanthyReferral") && mainJs.includes("+ 获取邀请码"));
+    assert.ok(!mainJs.includes('uid:"",baseUrl:"https://opencode.ai/zen/v1"'), "Remote login modal must NOT default baseUrl to opencode.ai/zen/v1 for non-opencode channels");
+    assert.ok(mainJs.includes('baseUrl:t.channelMeta.id==="opencode"?"https://opencode.ai/zen/v1":""'), "Remote login modal must scope opencode default baseUrl exclusively to opencode channel");
 });

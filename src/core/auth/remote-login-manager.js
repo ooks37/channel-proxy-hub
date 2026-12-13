@@ -21,8 +21,20 @@ import { initStepCodeCliLogin, parseStepCodeSessionInput, pollStepCodeCliLogin }
 import { parseKimiWorkSessionInput } from '../../channels/kimi-work/index.js';
 import { buildKiroTokenCredentials } from '../../channels/kiro/index.js';
 import { QuickLoginFlow, buildAwsQuickTokenCredentials } from '../../channels/aws-quick/index.js';
-import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, buildPhanthyAuthorizeUrl, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, generatePhanthyPkcePair, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation } from '../../channels/phanthy-work/index.js';
+import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, buildPhanthyAuthorizeUrl, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, generatePhanthyPkcePair, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation, resolvePhanthyBaseUrl } from '../../channels/phanthy-work/index.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
+/**
+ * Guard against legacy/shared UI state leaking OpenCode Zen's default baseUrl
+ * (https://opencode.ai/zen/v1) into non-OpenCode channel login/token payloads.
+ */
+function sanitizeForeignBaseUrl(rawUrl, channelId) {
+    const s = String(rawUrl || '').trim();
+    if (!s) return '';
+    if (channelId !== 'opencode' && channelId !== 'custom-api' && /^https?:\/\/(?:www\.)?opencode\.ai(?:\/|$)/i.test(s)) {
+        return '';
+    }
+    return s;
+}
 function buildWorkBuddyLoginHeaders(channelId, domain, accessToken) {
     const edition = channelId === 'workbuddy-intl' ? 'intl' : 'cn';
     const base = {
@@ -593,7 +605,7 @@ export class RemoteLoginManager {
             };
         }
         else if (channelId === 'phanthy-work') {
-            callbackMatcher = (u) => (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/oauth\/callback\b/i.test(u) || /^https:\/\/code\.phanthy\.com\/oauth\/code\/success\b/i.test(u)) && /[?&](?:code|error)=/i.test(u);
+            callbackMatcher = (u) => (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/oauth\/(?:callback|code\/success)\b/i.test(u) || /^https:\/\/(?:[a-z0-9-]+\.)?phanthy\.com\/oauth\/code\/success\b/i.test(u)) && /[?&](?:code|error)=/i.test(u);
             onCallbackUrl = (caughtUrl) => {
                 if (session.status !== 'pending' || session._internal?.submitting)
                     return;
@@ -923,7 +935,7 @@ export class RemoteLoginManager {
                 sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
                 modelAppKey: input.modelAppKey || (!rawToken.startsWith('{') ? rawToken : ''),
                 modelAppSecret: input.modelAppSecret || input.secretKey || '',
-                maasBaseUrl: input.maasBaseUrl || input.baseUrl || input.endpoint || '',
+                maasBaseUrl: sanitizeForeignBaseUrl(input.maasBaseUrl || input.baseUrl || input.endpoint || '', 'officeace'),
             });
             if (!(parsed.credentials.modelAppKey && parsed.credentials.modelAppSecret) && !(parsed.credentials.accessKey && parsed.credentials.secretKey && parsed.credentials.securityToken)) {
                 throw new Error('果办 OfficeAce 必须提供完整凭据 JSON，或同时填写 modelAppKey 与 modelAppSecret');
@@ -974,7 +986,7 @@ export class RemoteLoginManager {
                 region: input.region,
                 clientId: input.clientId,
                 clientSecret: input.clientSecret,
-                endpoint: input.endpoint || input.baseUrl,
+                endpoint: sanitizeForeignBaseUrl(input.endpoint || input.baseUrl, 'kiro'),
                 email: input.email,
             });
             credentials = parsed.credentials;
@@ -992,7 +1004,7 @@ export class RemoteLoginManager {
                 idToken: input.idToken || input.jwt,
                 quickProvider: input.quickProvider,
                 region: input.region,
-                tenantUrl: input.tenantUrl || input.endpoint || input.baseUrl,
+                tenantUrl: sanitizeForeignBaseUrl(input.tenantUrl || input.endpoint || input.baseUrl, 'aws-quick'),
                 clientId: input.clientId,
                 clientSecret: input.clientSecret,
                 email: input.email,
@@ -1025,7 +1037,7 @@ export class RemoteLoginManager {
                 accessToken: input.accessToken || (!rawToken.startsWith('{') && !input.refreshToken ? rawToken : ''),
                 refreshToken: input.refreshToken || '',
                 upstreamProtocol: input.upstreamProtocol || 'auto',
-                baseUrl: input.baseUrl || input.endpoint || '',
+                baseUrl: resolvePhanthyBaseUrl({ baseUrl: sanitizeForeignBaseUrl(input.baseUrl || input.endpoint || '', 'phanthy-work') }),
             });
             if (!parsed.hasToken) {
                 throw new Error('PhanthyWork 必须提供 credentials.json 内容，或有效的 accessToken / refreshToken');
@@ -3472,54 +3484,14 @@ export class RemoteLoginManager {
     }
     async startPhanthyWorkOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
         const pkce = generatePhanthyPkcePair();
-        const baseUrl = String(input.baseUrl || input.endpoint || PHANTHY_BASE_URL).trim().replace(/\/+$/, '') || PHANTHY_BASE_URL;
-        let callbackServer = null;
-        let redirectUri = PHANTHY_HEADLESS_REDIRECT_URI;
-        let port = 0;
-
-        try {
-            const bound = await this.listenCodeArtsLoopback(async (req, res) => {
-                const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
-                const cors = {
-                    'Access-Control-Allow-Origin': '*',
-                    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-                    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-                };
-                if (req.method === 'OPTIONS') {
-                    res.writeHead(204, cors).end();
-                    return;
-                }
-                if (reqUrl.pathname === '/oauth/callback' && (reqUrl.searchParams.get('code') || reqUrl.searchParams.get('error'))) {
-                    res.writeHead(200, { ...cors, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
-                        .end('<!doctype html><html><body style="font-family:system-ui;max-width:460px;margin:60px auto;text-align:center"><h2>PhanthyWork 登录已授权</h2><p>正在完成 PKCE 换证与桌面设备核验，您可关闭此标签页。</p></body></html>');
-                    const curPre = this.sessions.get(loginId);
-                    if (!curPre || curPre.status !== 'pending' || curPre._internal?.submitting)
-                        return;
-                    void this.submitCallback('phanthy-work', loginId, reqUrl.toString()).catch((err) => {
-                        const cur = this.sessions.get(loginId);
-                        const msg = String(err?.message || '');
-                        if (!cur || cur.status !== 'pending' || cur._internal?.submitting || /正在处理|已结束|无法重复提交/.test(msg))
-                            return;
-                        cur.status = 'failed';
-                        cur.error = msg || 'PhanthyWork 回调换证失败';
-                        this.stopTimer(cur);
-                        cur._internal = undefined;
-                        void this.browserManager.close(loginId, '回调换证失败');
-                    });
-                    return;
-                }
-                res.writeHead(404).end('Not found');
-            });
-            callbackServer = bound.server;
-            port = bound.port;
-            // Use headless /oauth/code/success when user explicitly chose no cloud browser, or loopback when cloud browser is active
-            if (input.useCloudBrowser !== false) {
-                redirectUri = `http://127.0.0.1:${port}/oauth/callback`;
-            }
-        } catch {
-            callbackServer = null;
-        }
-
+        const baseUrl = resolvePhanthyBaseUrl({
+            baseUrl: sanitizeForeignBaseUrl(input.baseUrl || input.endpoint || '', 'phanthy-work'),
+        });
+        // Always use official first-party `${baseUrl}/oauth/code/success` (https://code.phanthy.com/oauth/code/success):
+        //  1) Avoids code.phanthy.com normalizing 127.0.0.1 -> localhost (which breaks PKCE redirect_uri match)
+        //  2) In Cloud Browser, callbackMatcher auto-intercepts `/oauth/code/success?code=...&state=...` seamlessly
+        //  3) In Local Browser, renders the official PhanthyCode Chinese code-copy page (`code#state`) instead of a broken 127.0.0.1 error page
+        const redirectUri = `${baseUrl}/oauth/code/success`;
         const authUrl = buildPhanthyAuthorizeUrl({
             baseUrl,
             redirectUri,
@@ -3537,17 +3509,15 @@ export class RemoteLoginManager {
             authUrl,
             state: pkce.state,
             exitLabel,
-            hint: redirectUri.includes('127.0.0.1')
-                ? `推荐在下方云端同代理浏览器中完成 PhanthyWork 手机验证码/邮箱登录（将自动拦截回调、完成 PKCE 换证并自动注册桌面设备领取免费月度 3,000 积分）；若用本地浏览器打开，登录跳转后粘贴完整回调 URL 或 code#state 即可。`
-                : `请在浏览器打开授权链接完成 PhanthyWork 登录，将页面显示的授权结果（code#state 或完整回调 URL）粘贴到下方即可完成入库。`,
+            hint: input.useCloudBrowser !== false
+                ? `推荐在下方云端同代理浏览器中完成 PhanthyWork 登录（跳转到 code.phanthy.com/oauth/code/success 后将自动拦截授权码、完成 PKCE 换证并自动注册桌面设备领取免费月度 3,000 积分）；若改用本地浏览器打开，将页面显示的 code#state 或完整回调 URL 粘贴到下方即可。`
+                : `请在浏览器打开官方 PhanthyWork 授权链接（code.phanthy.com）完成登录，将页面显示的授权代码（code#state 或完整回调 URL）粘贴到下方即可完成入库。`,
             createdAt: now,
             expiresAt,
             _internal: {
                 pkce,
                 redirectUri,
                 baseUrl,
-                port,
-                callbackServer,
             },
         };
         this.sessions.set(loginId, session);

@@ -1,4 +1,4 @@
-# Channel Proxy Hub (`v1.4.1`)
+# Channel Proxy Hub (`v1.4.2`)
 
 24-Channel Physically Isolated Node.js Reverse Proxy Hub with `socks5h` per-account egress binding, 1:1 native client disguise, remote browser/OAuth login, global smart routing (FEFO credit priority, universal per-account SWRR weights, live EWMA health/latency `smart-health` & `cost-first` scheduling, dry-run route simulator, sticky sessions, AIMD adaptive concurrency, per-model quota bucket awareness, multi-channel fast-cascade failover), Credits & Cost-Effectiveness Center v2, GitHub Online Hot-Update Center, bespoke per-channel Pod Studios, 4-track activity & check-in scheduler, bidirectional OpenAI / Anthropic / Responses protocol translation (including **Codex Remote Compaction v2**), Prometheus metrics, and Webhook alerts.
 

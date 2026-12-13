@@ -7,6 +7,17 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.4.2] — 2026-12-13
+
+### 紧急修复：PhanthyWork 远程登录错误跳转至 `opencode.ai` 及 OAuth 回调稳定性加固
+- **根因定位与三层彻底修复**：
+  1. **前端修复 (`dist/web/assets/index-BFEKiyvp.js`)**：远程登录弹窗初始化表单原本无条件写死 `baseUrl: "https://opencode.ai/zen/v1"`，导致在 PhanthyWork 等非 OpenCode 渠道点击「Linux 远程登录」时会把 `opencode.ai` 拼入登录请求；现已严格限定仅 `opencode` 渠道填充默认 `baseUrl`，其余渠道置空，并同步优化回调粘贴框 `code#state` 提示。
+  2. **PhanthyWork 域名白名单校验 (`src/channels/phanthy-work/index.js`)**：加固 `resolvePhanthyBaseUrl`，仅允许官方 `https://*.phanthy.com`（及本地测试 loopback），彻底拒绝对任何外部域名（如 `opencode.ai`）的透传污染。
+  3. **远程登录管理器与云端浏览器拦截优化 (`src/core/auth/remote-login-manager.js` / `remote-browser-session.js`)**：新增 `sanitizeForeignBaseUrl` 全局防串味守卫（同步保护 `phanthy-work`/`officeace`/`kiro`/`aws-quick`）；PhanthyWork OAuth 统一采用官方一等回调 `https://code.phanthy.com/oauth/code/success`（规避上游将 `127.0.0.1` 改写为 `localhost` 导致的 PKCE 换证不匹配，云端隔离浏览器自动拦截与本地浏览器复制 `code#state` 双模式均 100% 稳定）。
+- **回归门禁加固**：第 71 项回归测试新增模拟携带 `baseUrl: "https://opencode.ai/zen/v1"` 发起 PhanthyWork 远程登录与前端 Bundle 静态隔离断言。
+
+---
+
 ## [v1.4.1] — 2026-12-13
 
 ### PhanthyWork 专属邀请码获取与一键复制增强

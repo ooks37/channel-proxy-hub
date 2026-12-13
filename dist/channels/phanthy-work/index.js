@@ -194,8 +194,23 @@ function parseTimestampMs(raw) {
 }
 
 export function resolvePhanthyBaseUrl(creds = {}) {
-    const raw = String(creds?.baseUrl || creds?.endpoint || creds?.phanthyBaseUrl || PHANTHY_BASE_URL).trim().replace(/\/+$/, '');
-    return raw || PHANTHY_BASE_URL;
+    const raw = String(creds?.baseUrl || creds?.endpoint || creds?.phanthyBaseUrl || '').trim();
+    if (!raw) return PHANTHY_BASE_URL;
+    try {
+        const u = new URL(raw);
+        const host = String(u.hostname || '').toLowerCase();
+        // Only accept official Phanthy domains (https) or loopback mock servers for local testing.
+        // Explicitly reject foreign domains (e.g. leaked https://opencode.ai/zen/v1 from shared UI state).
+        if (u.protocol === 'https:' && (host === 'phanthy.com' || host.endsWith('.phanthy.com'))) {
+            return u.origin;
+        }
+        if ((u.protocol === 'http:' || u.protocol === 'https:') && (host === '127.0.0.1' || host === 'localhost')) {
+            return u.origin;
+        }
+    } catch {
+        // invalid URL -> fall back to official Phanthy endpoint
+    }
+    return PHANTHY_BASE_URL;
 }
 
 /**
