@@ -1,7 +1,8 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261213e';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261213f';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=20261213f';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213e'&&!sessionStorage.getItem('cph_bver_20261213e')){sessionStorage.setItem('cph_bver_20261213e','1');window.location.replace(window.location.pathname+'?_v=20261213e'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -3550,12 +3551,12 @@ const _hoisted_12 = {
 }
 
 function __render__(_ctx, _cache, $props, $setup, $data, $options) {
-  const _stratLabel = { 'expiry-first': '快过期先耗', 'balance-first': '高余额优先', 'round-robin': '均衡轮询', 'weighted-rr': '加权轮询' }[$setup.form.loadBalanceStrategy] || $setup.form.loadBalanceStrategy;
+  const _stratLabel = { 'expiry-first': '快过期先耗', 'weighted-rr': '按账号权重', 'balance-first': '高余额优先', 'round-robin': '均衡轮询', 'least-load': '最低并发', 'least-latency': '最低延迟', 'priority-failover': '优先级主备', priority: '优先级主备' }[$setup.form.loadBalanceStrategy] || $setup.form.loadBalanceStrategy;
   return (_openBlock(), _createElementBlock("section", { class: "panel cph-pro-channel-policy", style: {"margin-bottom":"12px"} }, [
     _createElementVNode("div", { class: "panel-header", style: {"padding":"8px 14px","flex-wrap":"wrap",gap:"8px"} }, [
       _createElementVNode("div", { class: "row", style: {"flex-wrap":"wrap",gap:"6px 10px"} }, [
         _createElementVNode("strong", { style: {"font-size":"12.5px",color:"var(--ink)"} }, "同舱策略"),
-        _createElementVNode("span", { class: "pill blue", style: {"font-size":"11px"} }, _toDisplayString(_stratLabel), 1),
+        _createElementVNode("span", { class: $setup.form.loadBalanceStrategy === 'weighted-rr' ? "pill purple" : "pill blue", style: {"font-size":"11px"} }, _toDisplayString(_stratLabel), 1),
         _createElementVNode("span", { class: "pill tabular", style: {"font-size":"11px"} }, "并发 " + _toDisplayString($setup.form.defaultMaxConcurrency), 1),
         _createElementVNode("span", { class: "pill tabular", style: {"font-size":"11px"} }, "粘性 " + _toDisplayString(Number($setup.form.sessionAffinityTtlSec || 0) === 0 ? '关闭' : $setup.form.sessionAffinityTtlSec + 's'), 1),
         _createElementVNode("span", { class: "pill tabular", style: {"font-size":"11px"} }, "重试 " + _toDisplayString($setup.form.maxRetries === '' || $setup.form.maxRetries == null ? '全局' : $setup.form.maxRetries + '次'), 1)
@@ -3584,9 +3585,12 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
             class: "select"
           }, [...(_cache[5] || (_cache[5] = [
             _createElementVNode("option", { value: "expiry-first" }, "快过期积分优先 (FEFO)", -1 /* CACHED */),
+            _createElementVNode("option", { value: "weighted-rr" }, "按账号权重分配 (Weighted-RR)", -1 /* CACHED */),
             _createElementVNode("option", { value: "balance-first" }, "剩余积分最多优先", -1 /* CACHED */),
-            _createElementVNode("option", { value: "round-robin" }, "均衡轮询", -1 /* CACHED */),
-            _createElementVNode("option", { value: "weighted-rr" }, "加权/优先级轮询", -1 /* CACHED */)
+            _createElementVNode("option", { value: "round-robin" }, "均衡轮询 (1:1)", -1 /* CACHED */),
+            _createElementVNode("option", { value: "least-load" }, "最低实时并发优先", -1 /* CACHED */),
+            _createElementVNode("option", { value: "least-latency" }, "最低实时延迟优先 (EWMA)", -1 /* CACHED */),
+            _createElementVNode("option", { value: "priority-failover" }, "优先级主备顺位 (Priority)", -1 /* CACHED */)
           ]))], 512 /* NEED_PATCH */), [
             [_vModelSelect, $setup.form.loadBalanceStrategy]
           ])
@@ -3638,7 +3642,10 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
             [_vModelText, $setup.form.maxRetries]
           ])
         ])
-      ])
+      ]),
+      $setup.form.loadBalanceStrategy === 'weighted-rr'
+        ? _createElementVNode("div", { style: {"margin-top":"10px","padding":"7px 10px","border-radius":"8px","background":"#f5f3ff","border":"1px solid #ddd6fe","font-size":"11.5px","color":"#5b21b6"} }, "平滑加权轮询已启用：按下方每个账号的「权重 (1-100)」精确比例分发流量（点击账号行内「权 X」徽章即可一键修改，且全局路由进入本分舱时自动生效）。")
+        : _createCommentVNode("", true)
     ])) : _createCommentVNode("", true)
   ]))
 }

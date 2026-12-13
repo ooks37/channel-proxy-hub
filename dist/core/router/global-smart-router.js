@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getEffectiveNearestExpiryAt, getShortTermExpiringInfo, isAccountEligible, sortEligibleAccounts } from './account-selector.js';
+import { buildSmoothWeightedOrder, getEffectiveNearestExpiryAt, getShortTermExpiringInfo, isAccountEligible, sortEligibleAccounts } from './account-selector.js';
 import { matchCustomApiAccountModel, getCustomApiMatchTier, getCustomApiWeight, getCustomApiLatencyMs } from '../../channels/custom-api/index.js';
 import { computeSafeInputBudget, ContextLimitLearner } from './context-window.js';
 const MAX_WAITERS = 256;
@@ -8,6 +8,9 @@ const ADAPTIVE_CAP_RECOVERY_SUCCESSES = 8;
 const ZCODE_PACING_NORMAL_MS = 650;
 const ZCODE_PACING_ABORT_MS = 1500;
 const ZCODE_REAL_STREAM_MIN_MS = 500;
+const HEALTH_IDLE_DECAY_MS = 15 * 60_000;
+const HEALTH_EWMA_ALPHA = 0.25;
+const RATIO_CACHE_TTL_MS = 30_000;
 
 function normalizeBucketModelKey(raw) {
     return String(raw || '').trim().toLowerCase().replace(/\s+/g, '');
@@ -72,13 +75,197 @@ export class GlobalSmartRouter {
     stickyMap = new Map();
     waiters = [];
     activeLeases = new Set();
-    rrCounter = 0;
+    _rrCounter = 0;
+    routeCursors = new Map();
+    channelCursors = new Map();
+    accountHealth = new Map();
+    _ratioCache = null;
     contextLimits = new ContextLimitLearner();
     adaptiveCaps = new Map();
     pacingUntil = new Map();
     pacingTimers = new Map();
     constructor(deps) {
         this.deps = deps;
+    }
+    get rrCounter() {
+        return this._rrCounter;
+    }
+    set rrCounter(v) {
+        const n = Math.max(0, Math.floor(Number(v) || 0));
+        this._rrCounter = n;
+        if (n === 0) {
+            this.routeCursors.clear();
+            this.channelCursors.clear();
+        }
+    }
+    nextRouteCursor(routeId) {
+        const k = String(routeId || 'default');
+        const cur = this.routeCursors.get(k) ?? 0;
+        this.routeCursors.set(k, cur + 1);
+        this._rrCounter++;
+        return cur;
+    }
+    nextChannelCursor(channelId) {
+        const k = String(channelId || 'default');
+        const cur = this.channelCursors.get(k) ?? 0;
+        this.channelCursors.set(k, cur + 1);
+        this._rrCounter++;
+        return cur;
+    }
+    getAccountWeight(account) {
+        if (!account)
+            return 10;
+        if (account.channelId === 'custom-api')
+            return getCustomApiWeight(account);
+        const w = Number(account.weight ?? 10);
+        return Number.isFinite(w) ? Math.min(100, Math.max(1, Math.round(w))) : 10;
+    }
+    recordAccountHealth(accountId, { success, latencyMs, ttftMs, rateLimited, now = Date.now() }) {
+        if (!accountId)
+            return;
+        let st = this.accountHealth.get(accountId);
+        if (!st || now - st.updatedAt >= HEALTH_IDLE_DECAY_MS) {
+            st = {
+                ewmaLatencyMs: null,
+                ewmaTtftMs: null,
+                okCount: 0,
+                errCount: 0,
+                rateLimitCount: 0,
+                consecutiveErrors: 0,
+                lastSuccessAt: null,
+                lastErrorAt: null,
+                updatedAt: now,
+            };
+        }
+        st.updatedAt = now;
+        if (success) {
+            st.okCount++;
+            st.consecutiveErrors = 0;
+            st.lastSuccessAt = now;
+            if (Number.isFinite(latencyMs) && latencyMs > 0) {
+                st.ewmaLatencyMs = st.ewmaLatencyMs == null
+                    ? Math.round(latencyMs)
+                    : Math.round(st.ewmaLatencyMs * (1 - HEALTH_EWMA_ALPHA) + latencyMs * HEALTH_EWMA_ALPHA);
+            }
+            if (Number.isFinite(ttftMs) && ttftMs > 0) {
+                st.ewmaTtftMs = st.ewmaTtftMs == null
+                    ? Math.round(ttftMs)
+                    : Math.round(st.ewmaTtftMs * (1 - HEALTH_EWMA_ALPHA) + ttftMs * HEALTH_EWMA_ALPHA);
+            }
+        }
+        else {
+            st.errCount++;
+            st.consecutiveErrors++;
+            st.lastErrorAt = now;
+            if (rateLimited)
+                st.rateLimitCount++;
+        }
+        if (st.okCount + st.errCount > 200) {
+            st.okCount = Math.round(st.okCount * 0.5);
+            st.errCount = Math.round(st.errCount * 0.5);
+            st.rateLimitCount = Math.round(st.rateLimitCount * 0.5);
+        }
+        this.accountHealth.set(accountId, st);
+    }
+    getAccountHealth(accountId, now = Date.now()) {
+        const st = this.accountHealth.get(accountId);
+        if (!st || now - st.updatedAt >= HEALTH_IDLE_DECAY_MS) {
+            return {
+                ewmaLatencyMs: null,
+                ewmaTtftMs: null,
+                okCount: 0,
+                errCount: 0,
+                rateLimitCount: 0,
+                consecutiveErrors: 0,
+                recentSuccessRate: 1,
+                lastSuccessAt: null,
+                lastErrorAt: null,
+            };
+        }
+        // Bayesian prior (3 virtual successes) prevents a single cold failure from crashing health to 0%
+        const recentSuccessRate = (st.okCount + 3) / (st.okCount + st.errCount + 3);
+        return {
+            ewmaLatencyMs: st.ewmaLatencyMs,
+            ewmaTtftMs: st.ewmaTtftMs,
+            okCount: st.okCount,
+            errCount: st.errCount,
+            rateLimitCount: st.rateLimitCount,
+            consecutiveErrors: st.consecutiveErrors,
+            recentSuccessRate: Math.round(recentSuccessRate * 1000) / 1000,
+            lastSuccessAt: st.lastSuccessAt,
+            lastErrorAt: st.lastErrorAt,
+        };
+    }
+    getAccountLatencyMs(account, now = Date.now()) {
+        if (!account)
+            return null;
+        if (account.channelId === 'custom-api') {
+            const cLat = getCustomApiLatencyMs(account.id);
+            if (cLat != null && Number.isFinite(cLat))
+                return cLat;
+        }
+        const h = this.getAccountHealth(account.id, now);
+        return h.ewmaTtftMs ?? h.ewmaLatencyMs ?? null;
+    }
+    getCachedRatioSnapshot(now = Date.now()) {
+        if (this._ratioCache && now - this._ratioCache.ts < RATIO_CACHE_TTL_MS) {
+            return this._ratioCache.data;
+        }
+        try {
+            const data = this.deps.getCreditTokenRatios?.() ?? null;
+            this._ratioCache = { ts: now, data };
+            return data;
+        }
+        catch {
+            return null;
+        }
+    }
+    estimateTargetCost(target, now = Date.now()) {
+        const snap = this.getCachedRatioSnapshot(now);
+        const chRatio = snap?.perChannel?.[target.channelId];
+        const ov = snap?.overrides?.[target.channelId] || chRatio?.override || null;
+        const mult = this.deps.resolveModelMultiplier?.(target.channelId, target.upstreamModel) ?? null;
+        if (chRatio?.isFree || mult === 0) {
+            return { tier: 0, cost: 0, label: '免费 (0)' };
+        }
+        const baseTpc = ov?.tokensPerCredit != null && Number(ov.tokensPerCredit) > 0
+            ? Number(ov.tokensPerCredit)
+            : (chRatio?.tokensPerCredit != null && Number(chRatio.tokensPerCredit) > 0 ? Number(chRatio.tokensPerCredit) : null);
+        if (baseTpc != null) {
+            const baseMult = chRatio?.dominantModelMultiplier != null && chRatio.dominantModelMultiplier > 0 ? Number(chRatio.dominantModelMultiplier) : 1;
+            const scale = mult != null && mult > 0 ? mult / baseMult : 1;
+            const cp1m = (1_000_000 / baseTpc) * scale;
+            const price1K = ov?.pricePer1KCredits != null && Number.isFinite(Number(ov.pricePer1KCredits)) ? Number(ov.pricePer1KCredits) : null;
+            if (price1K != null) {
+                const rmb1M = (cp1m / 1000) * price1K;
+                return { tier: 1, cost: rmb1M, label: `¥${rmb1M.toFixed(3)}/1M` };
+            }
+            if (chRatio?.billingKind === 'token_1to1') {
+                return { tier: 2, cost: cp1m, label: '1:1 Token' };
+            }
+            return { tier: 2, cost: cp1m, label: `${cp1m.toFixed(1)}分/1M` };
+        }
+        return { tier: 3, cost: Number(target.priority || 100), label: '未标定' };
+    }
+    scoreSmartHealthCandidate(cand, now = Date.now()) {
+        const h = this.getAccountHealth(cand.account.id, now);
+        const effCap = this.getEffectiveMaxConcurrency(cand.account, now);
+        const inFl = this.getInFlightCount(cand.account.id);
+        const loadRatio = inFl / Math.max(1, effCap);
+        const latMs = this.getAccountLatencyMs(cand.account, now);
+        const weight = this.getAccountWeight(cand.account);
+        let score = 100;
+        score += h.recentSuccessRate * 45;
+        if (cand.sunk)
+            score -= 40;
+        score -= Math.min(30, h.consecutiveErrors * 10);
+        if (latMs != null && Number.isFinite(latMs)) {
+            score -= Math.min(25, (latMs / 1000) * 1.4);
+        }
+        score -= loadRatio * 18;
+        score -= Math.min(15, Math.max(0, (Number(cand.target.priority || 1) - 1) * 3));
+        score += Math.min(10, Math.log2(Math.max(1, weight)) * 2.2);
+        return Math.round(score * 10) / 10;
     }
     registerInFlightRequest(entry) {
         const id = entry.id || `req-${entry.leaseId}`;
@@ -413,14 +600,15 @@ export class GlobalSmartRouter {
         return clean.length > 0 && sunk.length > 0 ? [...clean, ...sunk] : accounts;
     }
     async acquireChannelLease(channelId, upstreamModel, options = {}) {
+        const directStrat = options.strategy || 'expiry-first';
         const syntheticRoute = {
             id: `direct-${channelId}`,
             unifiedModel: upstreamModel,
             displayName: upstreamModel,
             aliases: [],
-            strategy: options.strategy === 'balance-first'
+            strategy: directStrat === 'balance-first'
                 ? 'balance-first'
-                : options.strategy === 'round-robin'
+                : (directStrat === 'round-robin' || directStrat === 'weighted-rr')
                     ? 'weighted-rr'
                     : 'channel-then-expiry',
             stickyTtlSec: options.stickyTtlSec ?? 1800,
@@ -438,7 +626,7 @@ export class GlobalSmartRouter {
             excludeAccountIds: options.excludeAccountIds,
             queueTimeoutMsOverride: options.queueTimeoutMsOverride,
             signal: options.signal,
-        }, `channel:${channelId}:${upstreamModel}`, options.strategy);
+        }, `channel:${channelId}:${upstreamModel}`, directStrat);
     }
     getTargetMaxContextTokens(target) {
         if (!target) return null;
@@ -982,43 +1170,60 @@ export class GlobalSmartRouter {
             const chosen = candidates[0];
             return this.reserveSlot(route, stickyScope, chosen.target, chosen.account, false, sessionKey, preserveExistingSticky);
         }
+        // 2c. Smart Health & Latency-Aware Selection across all targets
+        if (route.strategy === 'smart-health') {
+            const cands = getCandidates();
+            if (cands.length === 0)
+                return null;
+            const rrSeed = this.nextRouteCursor(route.id);
+            const scored = cands.map((c) => ({ ...c, _score: this.scoreSmartHealthCandidate(c, now) }));
+            scored.sort((a, b) => {
+                if (b._score !== a._score)
+                    return b._score - a._score;
+                return ((a.account.id.charCodeAt(a.account.id.length - 1) + rrSeed) % 17) -
+                    ((b.account.id.charCodeAt(b.account.id.length - 1) + rrSeed) % 17);
+            });
+            const chosen = scored[0];
+            return this.reserveSlot(route, stickyScope, chosen.target, chosen.account, false, sessionKey, preserveExistingSticky);
+        }
+        // 2d. Cost-First (Free -> lowest ¥/1M -> lowest credits/1M -> priority)
+        if (route.strategy === 'cost-first') {
+            const costOrdered = [...enabledTargets]
+                .map((t) => ({ target: t, est: this.estimateTargetCost(t, now) }))
+                .sort((a, b) => {
+                    if (a.est.tier !== b.est.tier)
+                        return a.est.tier - b.est.tier;
+                    if (a.est.cost !== b.est.cost)
+                        return a.est.cost - b.est.cost;
+                    return a.target.priority - b.target.priority;
+                })
+                .map((x) => x.target);
+            for (const target of costOrdered) {
+                const pinnedAcc = target.accountId ? String(target.accountId).trim() : '';
+                const accs = this.deps
+                    .listChannelAccounts(target.channelId)
+                    .filter((a) => (!pinnedAcc || a.id === pinnedAcc) && this.isEligibleForModel(a, target.upstreamModel, now, excludeAccountIds));
+                if (accs.length === 0)
+                    continue;
+                const cCfg = this.deps.getChannelConfig?.(target.channelId);
+                const effInner = directInnerStrategy || cCfg?.loadBalanceStrategy || 'expiry-first';
+                const selectorExtra = {
+                    getWeight: (a) => this.getAccountWeight(a),
+                    getLatencyMs: (a) => this.getAccountLatencyMs(a, now),
+                };
+                const sorted = this.apply429SinkSort(sortEligibleAccounts(accs, effInner, this.inFlight, this.nextChannelCursor(target.channelId), now, selectorExtra), target.upstreamModel, now);
+                return this.reserveSlot(route, stickyScope, target, sorted[0], false, sessionKey, preserveExistingSticky);
+            }
+            return null;
+        }
         // 3. Priority-cascaded per-channel selection (or weighted round-robin across targets)
-        const innerStrategy = directInnerStrategy ??
-            (route.strategy === 'balance-first'
-                ? 'balance-first'
-                : route.strategy === 'weighted-rr'
-                    ? 'round-robin'
-                    : 'expiry-first');
         const orderedTargets = route.strategy === 'weighted-rr' && enabledTargets.length > 1
-            ? (() => {
-                const weights = enabledTargets.map((t) => Math.max(1, Math.min(20, Math.round(t.weight ?? 1))));
-                const totalWeight = weights.reduce((sum, w) => sum + w, 0);
-                const currentWeights = new Array(enabledTargets.length).fill(0);
-                const expanded = [];
-                for (let step = 0; step < totalWeight; step++) {
-                    let bestIdx = 0;
-                    for (let idx = 0; idx < enabledTargets.length; idx++) {
-                        currentWeights[idx] += weights[idx];
-                        if (currentWeights[idx] > currentWeights[bestIdx]) {
-                            bestIdx = idx;
-                        }
-                    }
-                    currentWeights[bestIdx] -= totalWeight;
-                    expanded.push(enabledTargets[bestIdx]);
-                }
-                const start = this.rrCounter % expanded.length;
-                const rotated = [...expanded.slice(start), ...expanded.slice(0, start)];
-                const dedup = [];
-                const seen = new Set();
-                for (const t of rotated) {
-                    const targetKey = `${t.channelId}::${t.accountId || '*'}::${t.upstreamModel}`;
-                    if (!seen.has(targetKey)) {
-                        seen.add(targetKey);
-                        dedup.push(t);
-                    }
-                }
-                return dedup;
-            })()
+            ? buildSmoothWeightedOrder(
+                enabledTargets,
+                (t) => Math.max(1, Math.min(20, Math.round(t.weight ?? 1))),
+                this.nextRouteCursor(route.id),
+                (t) => `${t.channelId}::${t.accountId || '*'}::${t.upstreamModel}`
+            )
             : enabledTargets;
         for (const target of orderedTargets) {
             const pinnedAcc = target.accountId ? String(target.accountId).trim() : '';
@@ -1027,33 +1232,270 @@ export class GlobalSmartRouter {
                 .filter((a) => (!pinnedAcc || a.id === pinnedAcc) && this.isEligibleForModel(a, target.upstreamModel, now, excludeAccountIds));
             if (accs.length === 0)
                 continue;
-            let effectiveInnerStrategy = innerStrategy;
-            let selectorExtra = undefined;
-            if (target.channelId === 'custom-api') {
-                const cCfg = this.deps.getChannelConfig?.('custom-api');
-                if (!directInnerStrategy && cCfg?.loadBalanceStrategy) {
-                    effectiveInnerStrategy = cCfg.loadBalanceStrategy;
+            const cCfg = this.deps.getChannelConfig?.(target.channelId);
+            let effectiveInnerStrategy = directInnerStrategy;
+            if (!effectiveInnerStrategy) {
+                if (route.strategy === 'balance-first') {
+                    effectiveInnerStrategy = 'balance-first';
                 }
-                selectorExtra = {
-                    getWeight: getCustomApiWeight,
-                    getLatencyMs: (a) => getCustomApiLatencyMs(a.id),
-                };
-                if (accs.length > 1 && !pinnedAcc) {
-                    const hasExplicitPrioDiff = accs.some((a) => a.priority !== accs[0].priority);
-                    if (!hasExplicitPrioDiff) {
-                        const bestTier = Math.min(...accs.map((a) => getCustomApiMatchTier(a, target.upstreamModel)));
-                        if (bestTier < 3) {
-                            const preferred = accs.filter((a) => getCustomApiMatchTier(a, target.upstreamModel) <= Math.min(2, bestTier + (bestTier === 0 ? 0 : 1)));
-                            if (preferred.length > 0)
-                                accs = preferred;
-                        }
+                else if (route.strategy === 'weighted-rr') {
+                    effectiveInnerStrategy = cCfg?.loadBalanceStrategy && cCfg.loadBalanceStrategy !== 'expiry-first'
+                        ? cCfg.loadBalanceStrategy
+                        : 'round-robin';
+                }
+                else {
+                    // channel-then-expiry (and fallback from expiring-then-channel when no short-term credits exist):
+                    // Honor the channel client's configured loadBalanceStrategy (defaulting to expiry-first)!
+                    effectiveInnerStrategy = cCfg?.loadBalanceStrategy || 'expiry-first';
+                }
+            }
+            const selectorExtra = {
+                getWeight: (a) => this.getAccountWeight(a),
+                getLatencyMs: (a) => this.getAccountLatencyMs(a, now),
+            };
+            if (target.channelId === 'custom-api' && accs.length > 1 && !pinnedAcc) {
+                const hasExplicitPrioDiff = accs.some((a) => a.priority !== accs[0].priority);
+                if (!hasExplicitPrioDiff) {
+                    const bestTier = Math.min(...accs.map((a) => getCustomApiMatchTier(a, target.upstreamModel)));
+                    if (bestTier < 3) {
+                        const preferred = accs.filter((a) => getCustomApiMatchTier(a, target.upstreamModel) <= Math.min(2, bestTier + (bestTier === 0 ? 0 : 1)));
+                        if (preferred.length > 0)
+                            accs = preferred;
                     }
                 }
             }
-            const sorted = this.apply429SinkSort(sortEligibleAccounts(accs, effectiveInnerStrategy, this.inFlight, this.rrCounter++, now, selectorExtra), target.upstreamModel, now);
+            const sorted = this.apply429SinkSort(sortEligibleAccounts(accs, effectiveInnerStrategy, this.inFlight, this.nextChannelCursor(target.channelId), now, selectorExtra), target.upstreamModel, now);
             return this.reserveSlot(route, stickyScope, target, sorted[0], false, sessionKey, preserveExistingSticky);
         }
         return null;
+    }
+    /** Side-effect-free dry-run route simulator for Global Router diagnostics & preview */
+    simulateRoute(route, params = {}) {
+        const now = Date.now();
+        const estTokens = Number(params.estimatedInputTokens || 0);
+        const reqMaxOut = Number(params.requestedMaxOutputTokens || 4096);
+        const sessionKey = params.sessionKey ? String(params.sessionKey).trim() : '';
+        const allowedChannels = Array.isArray(params.allowedChannels) && params.allowedChannels.length > 0
+            ? new Set(params.allowedChannels.map(String))
+            : null;
+        const allTargets = Array.isArray(route?.targets) ? [...route.targets].sort((a, b) => a.priority - b.priority) : [];
+        const skippedTargets = [];
+        let activeTargets = [];
+        for (const t of allTargets) {
+            if (!t.enabled) {
+                skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: '目标顺位已停用' });
+                continue;
+            }
+            if (allowedChannels && !allowedChannels.has(t.channelId)) {
+                skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: '不在授权渠道范围内' });
+                continue;
+            }
+            if (!this.isTargetModelEnabled(t.channelId, t.upstreamModel)) {
+                skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: '模型已在所属分舱禁用' });
+                continue;
+            }
+            activeTargets.push(t);
+        }
+        // Context-window tiering check (mirrors acquireRouteLease)
+        let stickyScope = `global:${route.unifiedModel}`;
+        let contextDecision = { mode: 'normal', estimatedInputTokens: estTokens, skippedForContext: [] };
+        if (estTokens > 0 && activeTargets.length > 1) {
+            const fitting = [];
+            const overflowed = [];
+            for (const t of activeTargets) {
+                const maxCtx = this.getTargetMaxContextTokens(t);
+                const safeCap = maxCtx ? computeSafeInputBudget(maxCtx, reqMaxOut) : null;
+                if (safeCap !== null && estTokens > safeCap) {
+                    overflowed.push({ target: t, maxContextTokens: maxCtx, safeCap });
+                }
+                else {
+                    fitting.push(t);
+                }
+            }
+            if (overflowed.length > 0 && fitting.length > 0) {
+                activeTargets = fitting;
+                stickyScope = `global:${route.unifiedModel}:ctx=long`;
+                contextDecision = {
+                    mode: 'overflow-long',
+                    estimatedInputTokens: estTokens,
+                    skippedForContext: overflowed.map((o) => ({
+                        channelId: o.target.channelId,
+                        upstreamModel: o.target.upstreamModel,
+                        maxContextTokens: o.maxContextTokens,
+                        safeCap: o.safeCap,
+                    })),
+                };
+                for (const o of overflowed) {
+                    skippedTargets.push({
+                        channelId: o.target.channelId,
+                        upstreamModel: o.target.upstreamModel,
+                        priority: o.target.priority,
+                        reason: `上下文溢出 (预估 ${Math.round(estTokens / 1000)}K > 安全阈值 ${Math.round(o.safeCap / 1000)}K / 上限 ${Math.round(o.maxContextTokens / 1000)}K)`,
+                    });
+                }
+            }
+            else if (fitting.length === 0 && overflowed.length > 0) {
+                activeTargets = [...overflowed].sort((a, b) => (b.maxContextTokens || 0) - (a.maxContextTokens || 0)).map((o) => o.target);
+                stickyScope = `global:${route.unifiedModel}:ctx=long`;
+                contextDecision = { mode: 'largest-fallback', estimatedInputTokens: estTokens, skippedForContext: [] };
+            }
+        }
+        // Check sticky hit (read-only)
+        let stickyMatch = null;
+        if (sessionKey && route.stickyTtlSec > 0) {
+            const gs = this.deps.getGlobalSettings?.() ?? {};
+            const effScope = gs.stickyScopeByApiKey !== false && params.apiKeyId ? `${stickyScope}:key=${params.apiKeyId}` : stickyScope;
+            const sticky = this.stickyMap.get(`${effScope}::${sessionKey}`) || this.stickyMap.get(`${stickyScope}::${sessionKey}`);
+            if (sticky && sticky.expiresAt > now) {
+                const target = activeTargets.find((t) => t.channelId === sticky.channelId && t.upstreamModel === sticky.upstreamModel && (!t.accountId || t.accountId === sticky.accountId));
+                const acc = target ? this.deps.listChannelAccounts(sticky.channelId).find((a) => a.id === sticky.accountId) : null;
+                const eligible = Boolean(acc && target && this.isEligibleForModel(acc, target.upstreamModel, now));
+                stickyMatch = {
+                    found: true,
+                    eligible,
+                    channelId: sticky.channelId,
+                    upstreamModel: sticky.upstreamModel,
+                    accountId: sticky.accountId,
+                    accountName: acc?.name || sticky.accountId,
+                    remainingSec: Math.max(0, Math.round((sticky.expiresAt - now) / 1000)),
+                };
+            }
+        }
+        // Gather eligible candidates & per-target diagnostics
+        const rankedCandidates = [];
+        for (const t of activeTargets) {
+            const pinnedAcc = t.accountId ? String(t.accountId).trim() : '';
+            const allAccs = this.deps.listChannelAccounts(t.channelId).filter((a) => !pinnedAcc || a.id === pinnedAcc);
+            const enabledAccs = allAccs.filter((a) => a.enabled);
+            if (enabledAccs.length === 0) {
+                skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: allAccs.length > 0 ? '该渠道账号已全部停用' : '该渠道暂无账号' });
+                continue;
+            }
+            const eligibleAccs = enabledAccs.filter((a) => this.isEligibleForModel(a, t.upstreamModel, now));
+            if (eligibleAccs.length === 0) {
+                let cdCnt = 0;
+                let zeroCnt = 0;
+                let busyCnt = 0;
+                for (const a of enabledAccs) {
+                    const canon = this.canonicalModel(t.channelId, t.upstreamModel);
+                    if ((a.cooldownUntil && a.cooldownUntil > now) || this.isModelBlockedByCooldown(a, t.upstreamModel, now))
+                        cdCnt++;
+                    else if ((a.remainCredits !== null && a.remainCredits <= 0 && !a.quotaDetail?.unlimited) || hasDepletedModelBucket(a, t.upstreamModel, canon, now))
+                        zeroCnt++;
+                    else if (this.getInFlightCount(a.id) >= this.getEffectiveMaxConcurrency(a, now) || this.getPacingUnlockAt(a.id, now) > now)
+                        busyCnt++;
+                }
+                const parts = [];
+                if (cdCnt > 0) parts.push(`${cdCnt}号冷却`);
+                if (zeroCnt > 0) parts.push(`${zeroCnt}号无余量/模型桶耗尽`);
+                if (busyCnt > 0) parts.push(`${busyCnt}号并发满载`);
+                skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: parts.join('，') || '无可用账号' });
+                continue;
+            }
+            const cCfg = this.deps.getChannelConfig?.(t.channelId);
+            const innerStrategy = route.strategy === 'balance-first'
+                ? 'balance-first'
+                : (cCfg?.loadBalanceStrategy || 'expiry-first');
+            const totalW = eligibleAccs.reduce((s, a) => s + this.getAccountWeight(a), 0) || 1;
+            const selectorExtra = {
+                getWeight: (a) => this.getAccountWeight(a),
+                getLatencyMs: (a) => this.getAccountLatencyMs(a, now),
+            };
+            const curCursor = this.channelCursors.get(t.channelId) ?? 0;
+            const sortedAccs = this.apply429SinkSort(sortEligibleAccounts(eligibleAccs, innerStrategy, this.inFlight, curCursor, now, selectorExtra), t.upstreamModel, now);
+            const costEst = this.estimateTargetCost(t, now);
+            for (const acc of sortedAccs) {
+                const canon = this.canonicalModel(t.channelId, t.upstreamModel);
+                const sunk = Boolean(this.deps.cooldownRepo?.isIn429Sink(acc.id, canon, now) || (canon !== t.upstreamModel && this.deps.cooldownRepo?.isIn429Sink(acc.id, t.upstreamModel, now)));
+                const expInfo = getShortTermExpiringInfo(acc, now, shortWindowMs(this.deps));
+                const health = this.getAccountHealth(acc.id, now);
+                const w = this.getAccountWeight(acc);
+                const cand = {
+                    target: t,
+                    account: acc,
+                    sunk,
+                    expInfo,
+                };
+                rankedCandidates.push({
+                    channelId: t.channelId,
+                    upstreamModel: t.upstreamModel,
+                    targetPriority: t.priority,
+                    targetWeight: Math.max(1, Number(t.weight ?? 1)),
+                    channelStrategy: innerStrategy,
+                    accountId: acc.id,
+                    accountName: acc.name,
+                    accountWeight: w,
+                    accountWeightSharePct: Math.round((w / totalW) * 1000) / 10,
+                    remainCredits: acc.remainCredits,
+                    nearestExpiryAt: getEffectiveNearestExpiryAt(acc, now),
+                    hasShortExpiring: expInfo.hasExpiring,
+                    shortExpiringRemain: expInfo.remain,
+                    sunk429: sunk,
+                    inFlight: this.getInFlightCount(acc.id),
+                    effectiveMaxConcurrency: this.getEffectiveMaxConcurrency(acc, now),
+                    ewmaLatencyMs: this.getAccountLatencyMs(acc, now),
+                    recentSuccessRate: health.recentSuccessRate,
+                    healthScore: this.scoreSmartHealthCandidate(cand, now),
+                    costTier: costEst.tier,
+                    costValue: costEst.cost,
+                    costLabel: costEst.label,
+                });
+            }
+        }
+        // Order rankedCandidates according to route.strategy (read-only)
+        if (route.strategy === 'smart-health') {
+            rankedCandidates.sort((a, b) => b.healthScore - a.healthScore);
+        }
+        else if (route.strategy === 'cost-first') {
+            rankedCandidates.sort((a, b) => {
+                if (a.costTier !== b.costTier) return a.costTier - b.costTier;
+                if (a.costValue !== b.costValue) return a.costValue - b.costValue;
+                if (a.sunk429 !== b.sunk429) return a.sunk429 ? 1 : -1;
+                return a.targetPriority - b.targetPriority;
+            });
+        }
+        else if (route.strategy === 'expiring-then-channel') {
+            rankedCandidates.sort((a, b) => {
+                if (a.hasShortExpiring !== b.hasShortExpiring) return a.hasShortExpiring ? -1 : 1;
+                if (a.hasShortExpiring && b.hasShortExpiring) {
+                    if (a.sunk429 !== b.sunk429) return a.sunk429 ? 1 : -1;
+                    const ae = a.nearestExpiryAt ?? Number.MAX_SAFE_INTEGER;
+                    const be = b.nearestExpiryAt ?? Number.MAX_SAFE_INTEGER;
+                    if (ae !== be) return ae - be;
+                }
+                return a.targetPriority - b.targetPriority;
+            });
+        }
+        else if (route.strategy === 'global-expiry-first') {
+            rankedCandidates.sort((a, b) => {
+                if (a.sunk429 !== b.sunk429) return a.sunk429 ? 1 : -1;
+                const ae = a.nearestExpiryAt ?? Number.MAX_SAFE_INTEGER;
+                const be = b.nearestExpiryAt ?? Number.MAX_SAFE_INTEGER;
+                if (ae !== be) return ae - be;
+                return a.targetPriority - b.targetPriority;
+            });
+        }
+        else if (route.strategy === 'weighted-rr' && activeTargets.length > 1) {
+            const curRt = this.routeCursors.get(route.id) ?? 0;
+            const order = buildSmoothWeightedOrder(activeTargets, (t) => Math.max(1, Math.min(20, Math.round(t.weight ?? 1))), curRt, (t) => `${t.channelId}::${t.accountId || '*'}::${t.upstreamModel}`);
+            const rankMap = new Map(order.map((t, idx) => [`${t.channelId}::${t.upstreamModel}`, idx]));
+            rankedCandidates.sort((a, b) => (rankMap.get(`${a.channelId}::${a.upstreamModel}`) ?? 999) - (rankMap.get(`${b.channelId}::${b.upstreamModel}`) ?? 999));
+        }
+        const selected = stickyMatch?.eligible
+            ? rankedCandidates.find((c) => c.accountId === stickyMatch.accountId && c.channelId === stickyMatch.channelId) || rankedCandidates[0] || null
+            : (rankedCandidates[0] || null);
+        return {
+            routeId: route.id,
+            unifiedModel: route.unifiedModel,
+            strategy: route.strategy,
+            stickyScope,
+            contextDecision,
+            stickyMatch,
+            selected,
+            selectedBy: stickyMatch?.eligible ? 'sticky-affinity' : (selected ? route.strategy : 'none'),
+            rankedCandidates: rankedCandidates.slice(0, 16),
+            skippedTargets,
+        };
     }
     getInFlightCountForModel(accountId, modelScope = null, channelId = null) {
         if (!modelScope || modelScope === '*') {
@@ -1146,6 +1588,11 @@ export class GlobalSmartRouter {
                 this.deps.cooldownRepo?.cancelAttempt(lease.account.id, canonModel);
             }
             else if (outcome?.rateLimited || outcome?.failed) {
+                this.recordAccountHealth(lease.account.id, {
+                    success: false,
+                    rateLimited: Boolean(outcome?.is429 ?? outcome?.rateLimited),
+                    now: nowRel,
+                });
                 if (outcome?.transientConcurrency) {
                     this.recordAdaptiveConcurrencyHit(lease.account, cur, nowRel);
                 }
@@ -1165,6 +1612,12 @@ export class GlobalSmartRouter {
                 }
             }
             else if (!outcome || outcome.success !== false) {
+                this.recordAccountHealth(lease.account.id, {
+                    success: true,
+                    latencyMs: Number.isFinite(outcome?.latencyMs) ? outcome.latencyMs : elapsedMs,
+                    ttftMs: Number.isFinite(outcome?.ttftMs) ? outcome.ttftMs : null,
+                    now: nowRel,
+                });
                 this.recordAdaptiveConcurrencySuccess(lease.account, nowRel);
                 this.deps.cooldownRepo?.recordSuccess(lease.account.id, canonModel, lease.acquiredAt);
             }

@@ -4836,7 +4836,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261213e') && webJs.includes('?v=20261213e'));
+    assert.ok(webHtml.includes('?v=20261213f') && webJs.includes('?v=20261213f'));
 });
 
 
@@ -5278,7 +5278,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261213e") && mainJs.includes("?v=20261213e") && proJs.includes("?v=20261213e"));
+    assert.ok(html.includes("?v=20261213f") && mainJs.includes("?v=20261213f") && proJs.includes("?v=20261213f"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7246,7 +7246,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
     const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
-    assert.ok(html.includes('20261213e') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(html.includes('20261213f') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
     assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
 
@@ -7620,7 +7620,7 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     // Frontend parity check
     const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(html.includes("?v=20261213e") && mainJs.includes("20261213e"));
+    assert.ok(html.includes("?v=20261213f") && mainJs.includes("20261213f"));
     for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
         assert.ok(mainJs.includes(marker), "UI missing " + marker);
     }
@@ -9204,7 +9204,7 @@ test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, R
         assert.equal(typeof st.inFlightCount, "number");
         assert.ok(st.config && st.config.repo && st.config.branch);
         assert.ok(st.local && typeof st.local.gitAvailable === "boolean");
-        assert.equal(st.webBundleVersion, "20261213e");
+        assert.equal(st.webBundleVersion, "20261213f");
         assert.ok(Array.isArray(st.recentCommits));
 
         // Reject invalid repo / branch / drain seconds / unknown proxy
@@ -9646,5 +9646,205 @@ test("69. 2026-12-13e: Credits & Cost-Effectiveness v2 — 23-Channel Profiles, 
     }
     for (const marker of ["同模型跨渠道实时比价雷达", "/api/global/credit-token-ratios/overrides/", "pricePer1KCredits", "日均签到"]) {
         assert.ok(ratioJs.includes(marker), `CreditTokenRatioTab missing marker: ${marker}`);
+    }
+});
+
+test("70. 2026-12-13f: Global Router Deep Optimization & Universal Per-Account Weights — SWRR Across Global Routes, Smart-Health/Cost-First, Dry-Run Simulator, Optimizer, Content-Blocked Non-Poisoning & UI Parity", async () => {
+    const { createDatabase } = await import("../dist/db/index.js");
+    const { AccountRepo } = await import("../dist/db/repos/account-repo.js");
+    const { ConfigRepo } = await import("../dist/db/repos/config-repo.js");
+    const { RouterRepo } = await import("../dist/db/repos/router-repo.js");
+    const { ModelRepo } = await import("../dist/db/repos/model-repo.js");
+    const { StatsRepo } = await import("../dist/db/repos/stats-repo.js");
+    const { CooldownRepo } = await import("../dist/db/repos/cooldown-repo.js");
+    const { GlobalSmartRouter } = await import("../dist/core/router/global-smart-router.js");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cph-router-v2-"));
+    const dbFile = path.join(tmpDir, "router-v2.db");
+    try {
+        const db = createDatabase(dbFile);
+        const accRepo = new AccountRepo(db);
+        const cfgRepo = new ConfigRepo(db);
+        const routerRepo = new RouterRepo(db);
+        const modelRepo = new ModelRepo(db);
+        const statsRepo = new StatsRepo(db);
+        const cooldownRepo = new CooldownRepo(db);
+
+        // 1. Per-account weight persisted & honored by BOTH direct channel & global route (channel-then-expiry honors channel loadBalanceStrategy!)
+        cfgRepo.update("workbuddy-cn", { loadBalanceStrategy: "weighted-rr", sessionAffinityTtlSec: 0 });
+        const wbHeavy = accRepo.create("workbuddy-cn", { name: "wb-heavy", credentials: { token: "a" }, weight: 30, remainCredits: 5000 });
+        const wbLight = accRepo.create("workbuddy-cn", { name: "wb-light", credentials: { token: "b" }, weight: 10, remainCredits: 5000 });
+        assert.equal(wbHeavy.weight, 30);
+        assert.equal(wbLight.weight, 10);
+
+        const caAcc = accRepo.create("codearts", { name: "ca-fast", credentials: { token: "c" }, weight: 10, remainCredits: 4000 });
+        const ocAcc = accRepo.create("opencode", { name: "oc-free", credentials: { apiKey: "k" }, weight: 10 });
+        modelRepo.upsert("workbuddy-cn", { modelId: "m-test", upstreamId: "m-test", displayName: "m-test", enabled: true, capabilities: { credits: "1.0x", maxInputTokens: 300000 } });
+        modelRepo.upsert("codearts", { modelId: "m-test", upstreamId: "m-test", displayName: "m-test", enabled: true, capabilities: { credits: "1.0x", maxInputTokens: 1000000 } });
+        modelRepo.upsert("opencode", { modelId: "m-test", upstreamId: "m-test", displayName: "m-test", enabled: true, capabilities: { credits: "0x", maxInputTokens: 300000 } });
+
+        routerRepo.upsert({
+            unifiedModel: "m-weighted",
+            displayName: "Weighted Inner Test",
+            strategy: "channel-then-expiry",
+            stickyTtlSec: 0,
+            queueTimeoutMs: 5000,
+            enabled: true,
+            targets: [{ channelId: "workbuddy-cn", upstreamModel: "m-test", priority: 1, weight: 1, enabled: true }],
+        });
+
+        const gsr = new GlobalSmartRouter({
+            getGlobalSettings: () => ({ stickyEnabled: false, shortExpiryDays: 15 }),
+            findRoute: (m) => routerRepo.findByModelOrAlias(m),
+            findAnyRoute: (m) => routerRepo.findAnyByModelOrAlias(m),
+            listChannelAccounts: (cid) => accRepo.listByChannel(cid),
+            getChannelConfig: (cid) => cfgRepo.getOrCreate(cid),
+            resolveCanonicalModel: (_cid, m) => m,
+            resolveModelContextLimit: (cid, m) => Number(modelRepo.findAnyByModelOrAlias(cid, m)?.capabilities?.maxInputTokens || 0) || null,
+            resolveModelMultiplier: (cid, m) => (cid === "opencode" ? 0 : 1),
+            getCreditTokenRatios: () => statsRepo.getCreditTokenRatios(),
+            cooldownRepo,
+        });
+
+        const picks = [];
+        for (let i = 0; i < 8; i++) {
+            const lease = await gsr.acquireRouteLease("m-weighted", {});
+            picks.push(lease.account.name);
+            gsr.releaseLease(lease, { success: true, latencyMs: 600, ttftMs: 250 });
+        }
+        assert.equal(picks.filter((n) => n === "wb-heavy").length, 6, `Expected 6/8 (75%) for weight 30 vs 10, got ${JSON.stringify(picks)}`);
+        assert.equal(picks.filter((n) => n === "wb-light").length, 2, `Expected 2/8 (25%) for weight 10 vs 30, got ${JSON.stringify(picks)}`);
+
+        // 2. smart-health: penalizes slow/failing account & picks healthy fast target
+        routerRepo.upsert({
+            unifiedModel: "m-health",
+            displayName: "Health Test",
+            strategy: "smart-health",
+            stickyTtlSec: 0,
+            queueTimeoutMs: 5000,
+            enabled: true,
+            targets: [
+                { channelId: "workbuddy-cn", upstreamModel: "m-test", priority: 1, weight: 1, enabled: true },
+                { channelId: "codearts", upstreamModel: "m-test", priority: 2, weight: 1, enabled: true },
+            ],
+        });
+        for (let i = 0; i < 4; i++) {
+            gsr.recordAccountHealth(wbHeavy.id, { success: false, rateLimited: true });
+            gsr.recordAccountHealth(wbLight.id, { success: false, rateLimited: true });
+            gsr.recordAccountHealth(caAcc.id, { success: true, latencyMs: 500, ttftMs: 200 });
+        }
+        const hLease = await gsr.acquireRouteLease("m-health", {});
+        assert.equal(hLease.channelId, "codearts", "smart-health must prefer healthy fast codearts over failing P1 workbuddy-cn");
+        gsr.releaseLease(hLease, { success: true, latencyMs: 450, ttftMs: 180 });
+
+        // 3. cost-first: picks free opencode over paid channels even at lower priority
+        routerRepo.upsert({
+            unifiedModel: "m-cost",
+            displayName: "Cost Test",
+            strategy: "cost-first",
+            stickyTtlSec: 0,
+            queueTimeoutMs: 5000,
+            enabled: true,
+            targets: [
+                { channelId: "workbuddy-cn", upstreamModel: "m-test", priority: 1, weight: 1, maxContextTokens: 300000, enabled: true },
+                { channelId: "codearts", upstreamModel: "m-test", priority: 2, weight: 1, maxContextTokens: 1000000, enabled: true },
+                { channelId: "opencode", upstreamModel: "m-test", priority: 3, weight: 1, maxContextTokens: 300000, enabled: true },
+            ],
+        });
+        const cLease = await gsr.acquireRouteLease("m-cost", {});
+        assert.equal(cLease.channelId, "opencode", "cost-first must prefer free opencode channel");
+        gsr.releaseLease(cLease, { success: true, latencyMs: 300, ttftMs: 120 });
+
+        // Seed 24h logs for telemetry + optimizer test
+        statsRepo.recordRequest({ channelId: "codearts", accountId: caAcc.id, proxyId: null, model: "m-cost", upstreamModel: "m-test", statusCode: 200, inputTokens: 1000, outputTokens: 100, cachedTokens: 0, latencyMs: 800, ttftMs: 300, outputTps: 180 });
+        statsRepo.recordRequest({ channelId: "workbuddy-cn", accountId: wbHeavy.id, proxyId: null, model: "m-cost", upstreamModel: "m-test", statusCode: 429, inputTokens: 0, outputTokens: 0, cachedTokens: 0, latencyMs: 500 });
+        db.close();
+
+        // 4. Full App HTTP APIs: account weight CRUD + batch set-weight, enriched /routes telemetry, /simulate (side-effect-free), /optimize
+        const app = await buildApp({ dbPath: dbFile, disableScheduler: true });
+        try {
+            const createAcc = await app.inject({
+                method: "POST",
+                url: "/api/channels/workbuddy-cn/accounts",
+                payload: { name: "wb-api-w", weight: 42, credentials: { accessToken: "tok" } },
+            });
+            assert.equal(createAcc.statusCode, 200);
+            assert.equal(createAcc.json().account.weight, 42);
+            const newId = createAcc.json().account.id;
+
+            const patchAcc = await app.inject({
+                method: "PATCH",
+                url: `/api/channels/workbuddy-cn/accounts/${newId}`,
+                payload: { weight: 75 },
+            });
+            assert.equal(patchAcc.statusCode, 200);
+            assert.equal(patchAcc.json().account.weight, 75);
+
+            const batchW = await app.inject({
+                method: "POST",
+                url: "/api/channels/workbuddy-cn/accounts/batch",
+                payload: { accountIds: [newId], action: "set-weight", weight: 25 },
+            });
+            assert.equal(batchW.statusCode, 200);
+            assert.equal(batchW.json().affected, 1);
+
+            const listAcc = await app.inject({ method: "GET", url: "/api/channels/workbuddy-cn/accounts" });
+            assert.equal(listAcc.statusCode, 200);
+            const foundAcc = listAcc.json().accounts.find((a) => a.id === newId);
+            assert.equal(foundAcc.weight, 25);
+            assert.ok(foundAcc.health && typeof foundAcc.health.recentSuccessRate === "number");
+
+            const routesRes = await app.inject({ method: "GET", url: "/api/global-router/routes" });
+            assert.equal(routesRes.statusCode, 200);
+            const rBody = routesRes.json();
+            assert.ok(rBody.targetTelemetry && rBody.targetTelemetry["codearts::m-test"], "GET /routes must include 24h targetTelemetry");
+            assert.ok(rBody.routeStats24h && rBody.routeStats24h["m-cost"], "GET /routes must include 24h routeStats24h");
+            const wbPool = rBody.channelPools.find((p) => p.channelId === "workbuddy-cn");
+            assert.equal(wbPool.loadBalanceStrategy, "weighted-rr");
+            assert.equal(wbPool.hasCustomWeights, true);
+            assert.ok(wbPool.totalWeight >= 65);
+
+            const costRoute = rBody.routes.find((r) => r.unifiedModel === "m-cost");
+            const simRes = await app.inject({
+                method: "POST",
+                url: `/api/global-router/routes/${costRoute.id}/simulate`,
+                payload: { estimatedInputTokens: 350_000 },
+            });
+            assert.equal(simRes.statusCode, 200);
+            const sim = simRes.json();
+            assert.equal(sim.ok, true);
+            assert.equal(sim.contextDecision.mode, "overflow-long");
+            assert.equal(sim.selected.channelId, "codearts", "350K simulation must overflow past 300K targets to 1M codearts");
+            assert.ok(sim.skippedTargets.length >= 2, "300K targets must appear in skippedTargets with context reason");
+            assert.equal(Object.keys(rBody.runtime.inFlightByAccount).length, 0, "simulate must be side-effect-free");
+
+            const optRes = await app.inject({
+                method: "POST",
+                url: `/api/global-router/routes/${costRoute.id}/optimize`,
+                payload: { apply: false },
+            });
+            assert.equal(optRes.statusCode, 200);
+            assert.equal(optRes.json().ok, true);
+            assert.ok(Array.isArray(optRes.json().plan) && optRes.json().plan.length === 3);
+        } finally {
+            await app.close();
+        }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 5. content_blocked non-poisoning guard & Frontend bundle parity
+    const gwSrc = fs.readFileSync(new URL("../src/routes/proxy-gateway.js", import.meta.url), "utf8");
+    assert.ok(gwSrc.includes("if (!isProxyErr && errKind === 'content_blocked')") && gwSrc.includes("streamErrKind === 'content_blocked'"), "proxy-gateway must never cool down accounts on content_blocked prompt refusals");
+
+    const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const rtJs = fs.readFileSync(new URL("../dist/web/assets/cph-router-pro.js", import.meta.url), "utf8");
+    const ovRtJs = fs.readFileSync(new URL("../web/overlays/cph-router-pro.js", import.meta.url), "utf8");
+    assert.equal(rtJs, ovRtJs, "dist/web/assets/cph-router-pro.js must match web/overlays/cph-router-pro.js");
+    assert.ok(mainJs.includes("GlobalRouterView:_pro.create_GlobalRouterView()") && mainJs.includes("_quickEditWeight") && mainJs.includes('ua("set-weight"'));
+    assert.ok(proJs.includes("create_GlobalRouterView") && proJs.includes("按账号权重分配 (Weighted-RR)"));
+    for (const marker of ["路由决策仿真器", "智能顺位优化建议", "smart-health", "cost-first", "/simulate", "/optimize"]) {
+        assert.ok(rtJs.includes(marker), `cph-router-pro.js missing marker: ${marker}`);
     }
 });

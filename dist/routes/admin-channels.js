@@ -510,6 +510,8 @@ export function registerAdminChannelRoutes(app, deps) {
         const accounts = deps.accountRepo.listByChannel(channelId).map((acc) => ({
             ...deps.accountRepo.toPublicAccount(acc),
             inFlight: deps.router.getInFlightCount(acc.id),
+            effectiveMaxConcurrency: deps.router.getEffectiveMaxConcurrency?.(acc, now) ?? acc.maxConcurrency,
+            health: deps.router.getAccountHealth?.(acc.id, now) ?? null,
             modelCooldowns: deps.cooldownRepo?.listActiveForAccount(acc.id, now) ?? [],
             modelLimitStatuses: deps.accountLimiter?.listModelLimits?.(acc, now) ?? [],
             limitStatus: deps.accountLimiter?.evaluate(acc, false, now) ?? {
@@ -697,7 +699,7 @@ export function registerAdminChannelRoutes(app, deps) {
         if (accountIds.length === 0) {
             return reply.code(400).send({ error: '请先勾选至少一个账号' });
         }
-        const VALID_BATCH_ACTIONS = new Set(['enable', 'disable', 'bind-proxy', 'set-concurrency', 'set-priority', 'clear-cooldown', 'delete']);
+        const VALID_BATCH_ACTIONS = new Set(['enable', 'disable', 'bind-proxy', 'set-concurrency', 'set-priority', 'set-weight', 'clear-cooldown', 'delete']);
         if (!VALID_BATCH_ACTIONS.has(action)) {
             return reply.code(400).send({ error: `不支持的批量操作: ${action || '(空)'}` });
         }
@@ -716,6 +718,9 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         if (action === 'set-priority' && (body.priority == null || String(body.priority).trim() === '' || !Number.isFinite(Number(body.priority)))) {
             return reply.code(400).send({ error: '优先级必须为有效数字' });
+        }
+        if (action === 'set-weight' && (body.weight == null || String(body.weight).trim() === '' || !Number.isFinite(Number(body.weight)))) {
+            return reply.code(400).send({ error: '权重必须为 1~100 的有效数字' });
         }
         let affected = 0;
         for (const id of accountIds) {
@@ -740,6 +745,15 @@ export function registerAdminChannelRoutes(app, deps) {
             }
             else if (action === 'set-priority') {
                 deps.accountRepo.update(channelId, id, { priority: Number(body.priority) });
+                affected++;
+            }
+            else if (action === 'set-weight') {
+                const safeW = Math.min(100, Math.max(1, Math.round(Number(body.weight))));
+                const patchObj = { weight: safeW };
+                if (channelId === 'custom-api') {
+                    patchObj.credentials = { ...(acc.credentials || {}), weight: String(safeW) };
+                }
+                deps.accountRepo.update(channelId, id, patchObj);
                 affected++;
             }
             else if (action === 'clear-cooldown') {
@@ -1833,7 +1847,7 @@ export function registerAdminChannelRoutes(app, deps) {
         if (items.length === 0) {
             return reply.code(400).send({ error: '请先选择至少一个要发布到 /v1 全局路由的模型' });
         }
-        const strategy = ['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr'].includes(body.strategy)
+        const strategy = ['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr', 'smart-health', 'cost-first'].includes(body.strategy)
             ? body.strategy
             : 'channel-then-expiry';
         const pinAccount = Boolean(body.pinAccount);
@@ -2221,7 +2235,7 @@ export function registerAdminChannelRoutes(app, deps) {
         const body = req.body || {};
         const items = Array.isArray(body.models) ? body.models : [];
         if (items.length === 0) return reply.code(400).send({ error: '请先选择至少一个要发布到 /v1 全局路由的模型' });
-        const strategy = ['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr'].includes(body.strategy)
+        const strategy = ['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr', 'smart-health', 'cost-first'].includes(body.strategy)
             ? body.strategy
             : 'channel-then-expiry';
         const pinAccount = Boolean(body.pinAccount);
@@ -2287,6 +2301,7 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         const parsedMaxConc = parseOptionalNumber(body.maxConcurrency);
         const parsedPrio = parseOptionalNumber(body.priority);
+        const parsedWeight = parseOptionalNumber(body.weight);
         const parsedRemain = parseOptionalNumber(body.remainCredits);
         const parsedExpiry = parseOptionalNumber(body.nearestExpiryAt);
         const cleanName = typeof body.name === 'string' && body.name.trim()
@@ -2498,6 +2513,7 @@ export function registerAdminChannelRoutes(app, deps) {
             proxyId,
             maxConcurrency: typeof parsedMaxConc === 'number' ? Math.max(1, Math.round(parsedMaxConc)) : pod.meta.defaultMaxConcurrency,
             priority: typeof parsedPrio === 'number' ? parsedPrio : 100,
+            weight: typeof parsedWeight === 'number' ? Math.min(100, Math.max(1, Math.round(parsedWeight))) : 10,
             remainCredits: typeof parsedRemain === 'number' ? parsedRemain : null,
             nearestExpiryAt: typeof parsedExpiry === 'number' ? parsedExpiry : null,
             credentials: rawCreds,
@@ -2699,6 +2715,7 @@ export function registerAdminChannelRoutes(app, deps) {
         const credsChanged = Boolean(nextCreds && JSON.stringify(nextCreds) !== JSON.stringify(existing.credentials));
         const parsedMaxConc = parseOptionalNumber(body.maxConcurrency);
         const parsedPrio = parseOptionalNumber(body.priority);
+        const parsedWeight = parseOptionalNumber(body.weight);
         const parsedRemain = body.remainCredits !== undefined ? parseOptionalNumber(body.remainCredits) : undefined;
         const parsedExpiry = body.nearestExpiryAt !== undefined ? parseOptionalNumber(body.nearestExpiryAt) : undefined;
         const nextName = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined;
@@ -2709,6 +2726,7 @@ export function registerAdminChannelRoutes(app, deps) {
             proxyId: body.proxyId !== undefined ? (body.proxyId || null) : undefined,
             maxConcurrency: typeof parsedMaxConc === 'number' ? Math.max(1, Math.round(parsedMaxConc)) : undefined,
             priority: typeof parsedPrio === 'number' ? parsedPrio : undefined,
+            weight: typeof parsedWeight === 'number' ? Math.min(100, Math.max(1, Math.round(parsedWeight))) : undefined,
             remainCredits: parsedRemain,
             nearestExpiryAt: parsedExpiry,
             credentials: nextCreds,

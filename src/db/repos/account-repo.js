@@ -23,6 +23,9 @@ function mapRow(row) {
     }, Date.now());
     const maxConc = Number(row.max_concurrency ?? 2);
     const prio = Number(row.priority ?? 100);
+    const credsObj = decryptCredentialsJson(row.credentials_json);
+    const rawWeight = row.weight != null ? Number(row.weight) : (row.channel_id === 'custom-api' && credsObj?.weight != null ? Number(credsObj.weight) : 10);
+    const safeWeight = Number.isFinite(rawWeight) ? Math.min(100, Math.max(1, Math.round(rawWeight))) : 10;
     return {
         id: String(row.id),
         channelId: row.channel_id,
@@ -32,9 +35,10 @@ function mapRow(row) {
         proxyId: row.proxy_id != null ? String(row.proxy_id) : null,
         maxConcurrency: Number.isFinite(maxConc) ? Math.max(1, Math.round(maxConc)) : 2,
         priority: Number.isFinite(prio) ? prio : 100,
+        weight: safeWeight,
         remainCredits: row.remain_credits != null && Number.isFinite(Number(row.remain_credits)) ? Number(row.remain_credits) : null,
         nearestExpiryAt: effectiveNearestExpiry,
-        credentials: decryptCredentialsJson(row.credentials_json),
+        credentials: credsObj,
         fingerprint: safeJsonParse(row.fingerprint_json, {}),
         quotaDetail,
         checkinState: safeJsonParse(row.checkin_state_json, {}),
@@ -475,13 +479,17 @@ export class AccountRepo {
         };
         const safeMaxConc = Number.isFinite(Number(input.maxConcurrency)) ? Math.max(1, Math.round(Number(input.maxConcurrency))) : 2;
         const safePrio = Number.isFinite(Number(input.priority)) ? Number(input.priority) : 100;
+        const rawWeightInput = input.weight ?? (channelId === 'custom-api' ? creds?.weight : undefined);
+        const safeWeight = rawWeightInput != null && Number.isFinite(Number(rawWeightInput))
+            ? Math.min(100, Math.max(1, Math.round(Number(rawWeightInput))))
+            : 10;
         this.db
             .prepare(`INSERT INTO channel_accounts
-         (id, channel_id, name, enabled, proxy_mode, proxy_id, max_concurrency, priority,
+         (id, channel_id, name, enabled, proxy_mode, proxy_id, max_concurrency, priority, weight,
           remain_credits, nearest_expiry_at, credentials_json, fingerprint_json, quota_detail_json,
           checkin_state_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-            .run(id, channelId, input.name.trim() || id, input.enabled === false ? 0 : 1, proxyMode, proxyId, safeMaxConc, safePrio, input.remainCredits ?? null, input.nearestExpiryAt ?? null, encryptCredentialsJson(creds), JSON.stringify(fp), input.quotaDetail ? JSON.stringify(input.quotaDetail) : null, '{}', now, now);
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .run(id, channelId, input.name.trim() || id, input.enabled === false ? 0 : 1, proxyMode, proxyId, safeMaxConc, safePrio, safeWeight, input.remainCredits ?? null, input.nearestExpiryAt ?? null, encryptCredentialsJson(creds), JSON.stringify(fp), input.quotaDetail ? JSON.stringify(input.quotaDetail) : null, '{}', now, now);
         return this.getById(channelId, id);
     }
     updateProxyBinding(channelId, accountId, proxyMode, proxyId) {
@@ -508,14 +516,20 @@ export class AccountRepo {
         const safePrio = patch.priority != null && Number.isFinite(Number(patch.priority))
             ? Number(patch.priority)
             : existing.priority;
+        const rawNextWeight = patch.weight !== undefined
+            ? patch.weight
+            : (channelId === 'custom-api' && patch.credentials?.weight !== undefined ? patch.credentials.weight : existing.weight);
+        const safeWeight = rawNextWeight != null && Number.isFinite(Number(rawNextWeight))
+            ? Math.min(100, Math.max(1, Math.round(Number(rawNextWeight))))
+            : (existing.weight ?? 10);
         this.db
             .prepare(`UPDATE channel_accounts SET
           name = ?, enabled = ?, proxy_mode = ?, proxy_id = ?,
-          max_concurrency = ?, priority = ?, remain_credits = ?, nearest_expiry_at = ?,
+          max_concurrency = ?, priority = ?, weight = ?, remain_credits = ?, nearest_expiry_at = ?,
           credentials_json = ?, fingerprint_json = ?, quota_detail_json = ?,
           checkin_state_json = ?, cooldown_until = ?, last_error = ?, updated_at = ?
          WHERE channel_id = ? AND id = ?`)
-            .run(patch.name ?? existing.name, (patch.enabled ?? existing.enabled) ? 1 : 0, nextProxyMode, nextProxyMode === 'bound' ? nextProxyId : null, safeMaxConc, safePrio, patch.remainCredits !== undefined ? patch.remainCredits : existing.remainCredits, patch.nearestExpiryAt !== undefined ? patch.nearestExpiryAt : existing.nearestExpiryAt, (() => {
+            .run(patch.name ?? existing.name, (patch.enabled ?? existing.enabled) ? 1 : 0, nextProxyMode, nextProxyMode === 'bound' ? nextProxyId : null, safeMaxConc, safePrio, safeWeight, patch.remainCredits !== undefined ? patch.remainCredits : existing.remainCredits, patch.nearestExpiryAt !== undefined ? patch.nearestExpiryAt : existing.nearestExpiryAt, (() => {
             if (patch.credentials === undefined && existing.credentials?.__decryptionError) {
                 const rawRow = this.db.prepare('SELECT credentials_json FROM channel_accounts WHERE channel_id = ? AND id = ?').get(channelId, accountId);
                 if (rawRow?.credentials_json) return rawRow.credentials_json;

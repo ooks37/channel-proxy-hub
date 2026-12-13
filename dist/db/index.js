@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS channel_accounts (
   proxy_id TEXT,
   max_concurrency INTEGER NOT NULL DEFAULT 2,
   priority INTEGER NOT NULL DEFAULT 100,
+  weight INTEGER NOT NULL DEFAULT 10,
   remain_credits REAL,
   nearest_expiry_at INTEGER,
   credentials_json TEXT NOT NULL,
@@ -383,6 +384,32 @@ export function createDatabase(dbPath) {
                     multiplier: mult,
                 });
                 updCred.run(mult, cost, lr.id);
+            }
+        }
+    }
+
+    const accCols = new Set(db
+        .prepare('PRAGMA table_info(channel_accounts)')
+        .all()
+        .map((c) => String(c.name)));
+    if (!accCols.has('weight')) {
+        db.exec('ALTER TABLE channel_accounts ADD COLUMN weight INTEGER NOT NULL DEFAULT 10');
+        // Backfill custom-api weights saved in credentials_json into channel_accounts.weight
+        const capiRows = db.prepare("SELECT id, credentials_json FROM channel_accounts WHERE channel_id = 'custom-api'").all();
+        const updW = db.prepare('UPDATE channel_accounts SET weight = ? WHERE id = ?');
+        for (const r of capiRows) {
+            try {
+                const raw = String(r.credentials_json || '');
+                if (raw.startsWith('{')) {
+                    const obj = JSON.parse(raw);
+                    const w = Number(obj?.weight);
+                    if (Number.isFinite(w) && w >= 1 && w <= 100) {
+                        updW.run(Math.round(w), r.id);
+                    }
+                }
+            }
+            catch {
+                // ignore encrypted/non-JSON credentials
             }
         }
     }

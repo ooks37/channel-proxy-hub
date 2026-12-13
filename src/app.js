@@ -139,6 +139,16 @@ export async function buildApp(options = {}) {
             const cap = Number(m?.capabilities?.maxInputTokens || 0);
             return Number.isFinite(cap) && cap > 0 ? cap : null;
         },
+        resolveModelMultiplier: (cid, model) => {
+            const m = modelRepo.findAnyByModelOrAlias(cid, model) || modelRepo.findNormalizedMatch?.(cid, model, { includeDisabled: true });
+            const raw = m?.capabilities?.credits ?? m?.capabilities?.creditRatio ?? null;
+            if (raw == null) return null;
+            const s = String(raw).trim().toLowerCase();
+            if (/^(free|免费|限免|0|0\.0+|x0(\.0+)?|0(\.0+)?x)$/.test(s) || s.includes('免费') || s.includes('限免')) return 0;
+            const match = s.match(/(\d+(?:\.\d+)?)/);
+            return match ? Number(match[1]) : null;
+        },
+        getCreditTokenRatios: () => statsRepo.getCreditTokenRatios(),
         onCooldownAccount: (cid, accountId, cooldownUntil) => {
             accountRepo.update(cid, accountId, { cooldownUntil });
         },
@@ -411,6 +421,7 @@ export async function buildApp(options = {}) {
         cooldownRepo,
         transport,
         configRepo,
+        statsRepo,
         responseCache,
     });
     registerAdminAiAssistantRoutes(app, {

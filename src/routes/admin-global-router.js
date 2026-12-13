@@ -54,9 +54,79 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         const channelModels = {};
         const blockedModelsByChannel = {};
         const activeModelCooldowns = deps.cooldownRepo?.listAllActive?.(now) ?? {};
+        const cutoff24h = now - 24 * 3600_000;
+        const targetTelemetry = {};
+        const routeStats24h = {};
+        try {
+            const dbRef = deps.statsRepo?.db;
+            if (dbRef) {
+                const tRows = dbRef.prepare(`
+                    SELECT channel_id, upstream_model,
+                        COUNT(*) as reqs,
+                        SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
+                        SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END) as r429,
+                        SUM(CASE WHEN status_code >= 500 THEN 1 ELSE 0 END) as r5xx,
+                        SUM(CASE WHEN attempts_count > 1 THEN 1 ELSE 0 END) as failovers,
+                        ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN latency_ms END)) as avg_ms,
+                        ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN ttft_ms END)) as avg_ttft,
+                        ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN output_tps END), 1) as avg_tps
+                    FROM channel_request_logs
+                    WHERE is_test = 0 AND created_at >= ?
+                    GROUP BY channel_id, upstream_model
+                `).all(cutoff24h);
+                for (const r of tRows) {
+                    const reqs = Number(r.reqs ?? 0);
+                    const ok = Number(r.ok_reqs ?? 0);
+                    const key = `${String(r.channel_id)}::${String(r.upstream_model || '').toLowerCase()}`;
+                    targetTelemetry[key] = {
+                        channelId: String(r.channel_id),
+                        upstreamModel: String(r.upstream_model || ''),
+                        requests24h: reqs,
+                        successRate24h: reqs > 0 ? Math.round((ok / reqs) * 1000) / 1000 : 1,
+                        r429: Number(r.r429 ?? 0),
+                        r5xx: Number(r.r5xx ?? 0),
+                        failovers24h: Number(r.failovers ?? 0),
+                        avgLatencyMs: r.avg_ms != null ? Number(r.avg_ms) : null,
+                        avgTtftMs: r.avg_ttft != null ? Number(r.avg_ttft) : null,
+                        avgOutputTps: r.avg_tps != null ? Number(r.avg_tps) : null,
+                    };
+                }
+                const rRows = dbRef.prepare(`
+                    SELECT LOWER(model) as mkey,
+                        COUNT(*) as reqs,
+                        SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
+                        SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END) as r429,
+                        SUM(CASE WHEN attempts_count > 1 THEN 1 ELSE 0 END) as failovers,
+                        ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN ttft_ms END)) as avg_ttft,
+                        ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN output_tps END), 1) as avg_tps
+                    FROM channel_request_logs
+                    WHERE is_test = 0 AND created_at >= ?
+                    GROUP BY LOWER(model)
+                `).all(cutoff24h);
+                for (const r of rRows) {
+                    const reqs = Number(r.reqs ?? 0);
+                    const ok = Number(r.ok_reqs ?? 0);
+                    routeStats24h[String(r.mkey)] = {
+                        requests24h: reqs,
+                        successRate24h: reqs > 0 ? Math.round((ok / reqs) * 1000) / 1000 : 1,
+                        r429: Number(r.r429 ?? 0),
+                        failovers24h: Number(r.failovers ?? 0),
+                        failoverRate24h: reqs > 0 ? Math.round((Number(r.failovers ?? 0) / reqs) * 1000) / 1000 : 0,
+                        avgTtftMs: r.avg_ttft != null ? Number(r.avg_ttft) : null,
+                        avgOutputTps: r.avg_tps != null ? Number(r.avg_tps) : null,
+                    };
+                }
+            }
+        }
+        catch {
+            // non-fatal telemetry fallback
+        }
         const channelPools = CHANNEL_IDS.map((cid) => {
             const accounts = deps.accountRepo.listByChannel(cid);
             const enabled = accounts.filter((a) => a.enabled);
+            const cCfg = deps.configRepo?.getOrCreate?.(cid);
+            const totalWeight = enabled.reduce((s, a) => s + (cid === 'custom-api' ? getCustomApiWeight(a) : Number(a.weight ?? 10)), 0);
+            const hasCustomWeights = enabled.some((a) => (cid === 'custom-api' ? getCustomApiWeight(a) : Number(a.weight ?? 10)) !== 10);
             const inFlightTotal = enabled.reduce((s, a) => s + (runtime.inFlightByAccount[a.id] ?? 0), 0);
             const maxCapTotal = enabled.reduce((s, a) => s + Math.max(1, a.maxConcurrency), 0);
             const soonestExpiry = enabled
@@ -109,6 +179,9 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             return {
                 channelId: cid,
                 channelName: deps.registry[cid].meta.name,
+                loadBalanceStrategy: cCfg?.loadBalanceStrategy || (cid === 'custom-api' ? 'round-robin' : 'expiry-first'),
+                totalWeight,
+                hasCustomWeights,
                 enabledAccounts: enabled.length,
                 totalAccounts: accounts.length,
                 probedAccounts: probed.length,
@@ -143,6 +216,8 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             channelModels,
             blockedModelsByChannel,
             customApiEndpoints,
+            targetTelemetry,
+            routeStats24h,
             stickySessions: enrichStickySessions(deps.router.listStickySessions()),
             learnedContextLimits: deps.router.listLearnedContextLimits?.() || [],
         };
@@ -195,14 +270,14 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         if (routeEnabled && !targets.some((t) => t.enabled)) {
             return reply.code(400).send({ error: '启用的全局路由至少需要配置一个启用状态的目标渠道' });
         }
-        const VALID_ROUTE_STRATEGIES = new Set(['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr']);
+        const VALID_ROUTE_STRATEGIES = new Set(['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr', 'smart-health', 'cost-first']);
         const strategy = typeof body.strategy === 'string' && VALID_ROUTE_STRATEGIES.has(body.strategy)
             ? body.strategy
             : 'channel-then-expiry';
         const rawTtl = body.stickyTtlSec != null ? Number(body.stickyTtlSec) : 1800;
         const stickyTtlSec = Number.isFinite(rawTtl) ? Math.min(86400, Math.max(0, Math.round(rawTtl))) : 1800;
-        const rawQueue = body.queueTimeoutMs != null ? Number(body.queueTimeoutMs) : 3000;
-        const queueTimeoutMs = Number.isFinite(rawQueue) ? Math.min(60_000, Math.max(0, Math.round(rawQueue))) : 3000;
+        const rawQueue = body.queueTimeoutMs != null ? Number(body.queueTimeoutMs) : 15000;
+        const queueTimeoutMs = Number.isFinite(rawQueue) ? Math.min(60_000, Math.max(0, Math.round(rawQueue))) : 15000;
         let maxRetries = null;
         if (body.maxRetries !== undefined && body.maxRetries !== null && String(body.maxRetries).trim() !== '') {
             const parsedRetries = Number(body.maxRetries);
@@ -368,6 +443,158 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         }));
         const okCount = results.filter((r) => r.ok).length;
         return { ok: true, routeId: id, total: results.length, okCount, results };
+    });
+    app.post('/api/global-router/routes/:id/simulate', async (req, reply) => {
+        const id = String(req.params.id);
+        const route = deps.routerRepo.getById(id);
+        if (!route)
+            return reply.code(404).send({ error: '全局路由规则不存在' });
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const result = deps.router.simulateRoute(route, {
+            estimatedInputTokens: Number(body.estimatedInputTokens || 0),
+            requestedMaxOutputTokens: Number(body.requestedMaxOutputTokens || 4096),
+            sessionKey: body.sessionKey ? String(body.sessionKey) : '',
+            apiKeyId: body.apiKeyId ? String(body.apiKeyId) : null,
+            allowedChannels: Array.isArray(body.allowedChannels) ? body.allowedChannels : null,
+        });
+        const channelNames = {};
+        for (const cid of CHANNEL_IDS) {
+            channelNames[cid] = deps.registry[cid]?.meta?.name || cid;
+        }
+        return {
+            ok: true,
+            ...result,
+            selected: result.selected ? { ...result.selected, channelName: channelNames[result.selected.channelId] || result.selected.channelId } : null,
+            rankedCandidates: result.rankedCandidates.map((c) => ({ ...c, channelName: channelNames[c.channelId] || c.channelId })),
+            skippedTargets: result.skippedTargets.map((s) => ({ ...s, channelName: channelNames[s.channelId] || s.channelId })),
+        };
+    });
+    app.post('/api/global-router/routes/:id/optimize', async (req, reply) => {
+        const id = String(req.params.id);
+        const route = deps.routerRepo.getById(id);
+        if (!route)
+            return reply.code(404).send({ error: '全局路由规则不存在' });
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const now = Date.now();
+        const cutoff24h = now - 24 * 3600_000;
+        const dbRef = deps.statsRepo?.db;
+        const telemetryMap = new Map();
+        if (dbRef) {
+            try {
+                const rows = dbRef.prepare(`
+                    SELECT channel_id, upstream_model, COUNT(*) as reqs,
+                        SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
+                        SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END) as r429,
+                        SUM(CASE WHEN attempts_count > 1 THEN 1 ELSE 0 END) as failovers,
+                        ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN ttft_ms END)) as avg_ttft
+                    FROM channel_request_logs
+                    WHERE is_test = 0 AND created_at >= ?
+                    GROUP BY channel_id, upstream_model
+                `).all(cutoff24h);
+                for (const r of rows) {
+                    const reqs = Number(r.reqs ?? 0);
+                    const ok = Number(r.ok_reqs ?? 0);
+                    telemetryMap.set(`${r.channel_id}::${String(r.upstream_model || '').toLowerCase()}`, {
+                        reqs,
+                        okRate: reqs > 0 ? ok / reqs : 1,
+                        r429: Number(r.r429 ?? 0),
+                        failoverRate: reqs > 0 ? Number(r.failovers ?? 0) / reqs : 0,
+                        avgTtftMs: r.avg_ttft != null ? Number(r.avg_ttft) : null,
+                    });
+                }
+            }
+            catch {
+                // ignore
+            }
+        }
+        const scoredTargets = (route.targets || []).map((t) => {
+            const accs = deps.accountRepo.listByChannel(t.channelId).filter((a) => a.enabled && (!t.accountId || a.id === t.accountId));
+            const eligibleCnt = accs.filter((a) => deps.router.isEligibleForModel(a, t.upstreamModel, now)).length;
+            const tele = telemetryMap.get(`${t.channelId}::${String(t.upstreamModel || '').toLowerCase()}`) || null;
+            const costEst = deps.router.estimateTargetCost(t, now);
+            let score = 0;
+            const reasons = [];
+            if (!t.enabled) {
+                score -= 1000;
+                reasons.push('已停用');
+            }
+            else {
+                if (eligibleCnt > 0) {
+                    score += 50 + Math.min(20, eligibleCnt * 4);
+                    reasons.push(`${eligibleCnt} 个即时可用号`);
+                }
+                else if (accs.length > 0) {
+                    score += 10;
+                    reasons.push('账号冷却/满载');
+                }
+                else {
+                    score -= 200;
+                    reasons.push('无启用账号');
+                }
+                if (costEst.tier === 0) {
+                    score += 18;
+                    reasons.push('免费通道');
+                }
+                if (tele && tele.reqs >= 3) {
+                    score += tele.okRate * 40;
+                    score -= tele.failoverRate * 25;
+                    if (tele.r429 > 0) score -= Math.min(20, tele.r429 * 2);
+                    if (tele.avgTtftMs != null) score -= Math.min(18, (tele.avgTtftMs / 1000) * 1.2);
+                    reasons.push(`24h 成功 ${(tele.okRate * 100).toFixed(0)}%`);
+                    if (tele.avgTtftMs != null) reasons.push(`TTFT ${(tele.avgTtftMs / 1000).toFixed(1)}s`);
+                }
+            }
+            return { target: t, score: Math.round(score * 10) / 10, reasons };
+        });
+        scoredTargets.sort((a, b) => b.score - a.score || a.target.priority - b.target.priority);
+        const recommendedTargets = scoredTargets.map((s, idx) => ({
+            ...s.target,
+            priority: idx + 1,
+        }));
+        const recommendedQueueTimeoutMs = Math.max(15000, Number(route.queueTimeoutMs || 0));
+        const changed = JSON.stringify(recommendedTargets.map((t) => `${t.channelId}:${t.upstreamModel}:${t.priority}`)) !==
+            JSON.stringify((route.targets || []).map((t) => `${t.channelId}:${t.upstreamModel}:${t.priority}`)) ||
+            recommendedQueueTimeoutMs !== Number(route.queueTimeoutMs || 0);
+        if (body.apply === true && changed) {
+            const updated = deps.routerRepo.upsert({
+                ...route,
+                queueTimeoutMs: recommendedQueueTimeoutMs,
+                targets: recommendedTargets,
+            });
+            deps.responseCache?.clear?.();
+            deps.router.clearStickyForRoute?.(updated);
+            return {
+                ok: true,
+                applied: true,
+                changed,
+                route: updated,
+                plan: scoredTargets.map((s, idx) => ({
+                    channelId: s.target.channelId,
+                    channelName: deps.registry[s.target.channelId]?.meta?.name || s.target.channelId,
+                    upstreamModel: s.target.upstreamModel,
+                    oldPriority: s.target.priority,
+                    newPriority: idx + 1,
+                    score: s.score,
+                    reasons: s.reasons,
+                })),
+                recommendedQueueTimeoutMs,
+            };
+        }
+        return {
+            ok: true,
+            applied: false,
+            changed,
+            recommendedQueueTimeoutMs,
+            plan: scoredTargets.map((s, idx) => ({
+                channelId: s.target.channelId,
+                channelName: deps.registry[s.target.channelId]?.meta?.name || s.target.channelId,
+                upstreamModel: s.target.upstreamModel,
+                oldPriority: s.target.priority,
+                newPriority: idx + 1,
+                score: s.score,
+                reasons: s.reasons,
+            })),
+        };
     });
     app.get('/api/global-router/sticky', async () => {
         return { stickySessions: enrichStickySessions(deps.router.listStickySessions()) };

@@ -988,6 +988,9 @@ export function registerProxyGatewayRoutes(app, deps) {
             if (!isProxyErr && isContextLengthError(statusCode, errSnippet)) {
                 return { cancelled: true, breakSticky: true };
             }
+            if (!isProxyErr && errKind === 'content_blocked') {
+                return { cancelled: true, breakSticky: true };
+            }
             if (!isProxyErr && isFatal4xxError(statusCode, errKind) && !isModelOrEndpointError(statusCode, errSnippet)) {
                 return { cancelled: true, breakSticky: true };
             }
@@ -2503,25 +2506,37 @@ export function registerProxyGatewayRoutes(app, deps) {
                 else {
                     const streamPod = deps.registry?.[lease.channelId];
                     const streamErrKind = streamPod?.classifyUpstreamError?.(streamStatusCode, streamErr) || '';
-                    const isConcStream = streamErrKind === 'concurrency_limited';
-                    const isQuota = !isConcStream && (streamStatusCode === 429 || streamErrKind === 'quota_limited');
-                    const isAuth = streamErrKind === 'token_expired';
-                    const effKind = streamErrKind || (isQuota ? 'quota_limited' : isAuth ? 'token_expired' : 'transient');
-                    const cooldownMs = resolveUpstreamCooldownMs(streamPod, streamStatusCode, streamErr, undefined, effKind, deps.globalSettingsRepo?.get?.());
-                    streamReleaseOutcome = {
-                        failed: true,
-                        is429: isQuota,
-                        rateLimited: isQuota || isAuth,
-                        transientConcurrency: isConcStream,
-                        accountWide: isAuth,
-                        cooldownMs,
-                        breakSticky: true,
-                        reason: streamErr.slice(0, 120),
-                    };
+                    if (streamErrKind === 'content_blocked' || isContextLengthError(streamStatusCode, streamErr)) {
+                        streamReleaseOutcome = { cancelled: true, breakSticky: true };
+                    }
+                    else {
+                        const isConcStream = streamErrKind === 'concurrency_limited';
+                        const isQuota = !isConcStream && (streamStatusCode === 429 || streamErrKind === 'quota_limited');
+                        const isAuth = streamErrKind === 'token_expired';
+                        const effKind = streamErrKind || (isQuota ? 'quota_limited' : isAuth ? 'token_expired' : 'transient');
+                        const cooldownMs = resolveUpstreamCooldownMs(streamPod, streamStatusCode, streamErr, undefined, effKind, deps.globalSettingsRepo?.get?.());
+                        streamReleaseOutcome = {
+                            failed: true,
+                            is429: isQuota,
+                            rateLimited: isQuota || isAuth,
+                            transientConcurrency: isConcStream,
+                            accountWide: isAuth,
+                            cooldownMs,
+                            breakSticky: true,
+                            reason: streamErr.slice(0, 120),
+                        };
+                    }
                 }
             }
             else if (wasClientAborted) {
                 streamReleaseOutcome = { cancelled: true, clientAborted: true };
+            }
+            else {
+                streamReleaseOutcome = {
+                    success: true,
+                    latencyMs: totalLatency,
+                    ttftMs,
+                };
             }
             if (customKeySlot) {
                 releaseCustomApiKeySlot(customKeySlot);

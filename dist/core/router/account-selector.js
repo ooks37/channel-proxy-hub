@@ -128,6 +128,46 @@ function gcd(a, b) {
     }
     return x || 1;
 }
+export function buildSmoothWeightedOrder(list, getWeightFn, cursor = 0, getKeyFn = (item) => item.id) {
+    if (list.length <= 1)
+        return [...list];
+    const rawWeights = list.map((item) => {
+        const w = Number(getWeightFn ? getWeightFn(item) : (item?.weight ?? 10));
+        return Number.isFinite(w) ? Math.min(100, Math.max(1, Math.round(w))) : 10;
+    });
+    const div = rawWeights.reduce((acc, w) => gcd(acc, w), rawWeights[0]);
+    const reduced = rawWeights.map((w) => Math.max(1, Math.round(w / div)));
+    const maxReduced = Math.max(...reduced, 1);
+    const normWeights = maxReduced > 20
+        ? reduced.map((w) => Math.max(1, Math.round((w / maxReduced) * 20)))
+        : reduced;
+    const slots = [];
+    const totalSlots = normWeights.reduce((s, w) => s + w, 0);
+    const cur = new Array(list.length).fill(0);
+    for (let step = 0; step < totalSlots; step++) {
+        let bestIdx = 0;
+        for (let i = 0; i < list.length; i++) {
+            cur[i] += normWeights[i];
+            if (cur[i] > cur[bestIdx])
+                bestIdx = i;
+        }
+        cur[bestIdx] -= totalSlots;
+        slots.push(list[bestIdx]);
+    }
+    const safeCursor = Math.max(0, Math.floor(Number(cursor) || 0));
+    const start = safeCursor % slots.length;
+    const rotated = [...slots.slice(start), ...slots.slice(0, start)];
+    const dedup = [];
+    const seen = new Set();
+    for (const item of rotated) {
+        const key = getKeyFn(item);
+        if (!seen.has(key)) {
+            seen.add(key);
+            dedup.push(item);
+        }
+    }
+    return dedup;
+}
 export function sortEligibleAccounts(accounts, strategy, inFlightMap, rrCursor, now, extra = {}) {
     const list = [...accounts];
     if (list.length <= 1)
@@ -137,42 +177,8 @@ export function sortEligibleAccounts(accounts, strategy, inFlightMap, rrCursor, 
         return [...list.slice(offset), ...list.slice(0, offset)];
     }
     if (strategy === 'weighted-rr') {
-        const rawWeights = list.map((acc) => {
-            const w = Number(extra.getWeight ? extra.getWeight(acc) : 10);
-            return Number.isFinite(w) ? Math.min(100, Math.max(1, Math.round(w))) : 10;
-        });
-        const div = rawWeights.reduce((acc, w) => gcd(acc, w), rawWeights[0]);
-        const reduced = rawWeights.map((w) => Math.max(1, Math.round(w / div)));
-        const maxReduced = Math.max(...reduced, 1);
-        const normWeights = maxReduced > 20
-            ? reduced.map((w) => Math.max(1, Math.round((w / maxReduced) * 20)))
-            : reduced;
-        // Smooth interleaved weighted schedule so e.g. 3:1 alternates cleanly instead of 3 consecutive hits
-        const slots = [];
-        const rem = [...normWeights];
-        const totalSlots = normWeights.reduce((s, w) => s + w, 0);
-        const cur = new Array(list.length).fill(0);
-        for (let step = 0; step < totalSlots; step++) {
-            let bestIdx = 0;
-            for (let i = 0; i < list.length; i++) {
-                cur[i] += normWeights[i];
-                if (cur[i] > cur[bestIdx])
-                    bestIdx = i;
-            }
-            cur[bestIdx] -= totalSlots;
-            slots.push(list[bestIdx]);
-        }
-        const start = rrCursor % slots.length;
-        const rotated = [...slots.slice(start), ...slots.slice(0, start)];
-        const dedup = [];
-        const seen = new Set();
-        for (const item of rotated) {
-            if (!seen.has(item.id)) {
-                seen.add(item.id);
-                dedup.push(item);
-            }
-        }
-        return dedup;
+        const getW = extra.getWeight || ((acc) => Number(acc?.weight ?? 10));
+        return buildSmoothWeightedOrder(list, getW, rrCursor, (acc) => acc.id);
     }
     if (strategy === 'random') {
         for (let i = list.length - 1; i > 0; i--) {
