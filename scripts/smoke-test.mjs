@@ -10393,7 +10393,7 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
     assert.ok(mainJs.includes('"phanthy-work":{icon:"PW"') && mainJs.includes('r.channelMeta.id==="phanthy-work"') && mainJs.includes("phanthy-work\\/") && mainJs.includes("_fetchPhanthyReferral") && mainJs.includes("+ 获取邀请码"));
     assert.ok(mainJs.includes("_cphRunTencentCaptcha") && mainJs.includes("/api/channels/phanthy-work/login/captcha-config") && mainJs.includes("/api/channels/phanthy-work/login/sms/send") && mainJs.includes("pw-sms-inv"), "index bundle must wire PhanthyWork SMS login with Tencent Captcha and inviteCode input");
-    assert.ok(mainJs.includes("cph-sponsor-btn") && mainJs.includes("/assets/sponsor-qr.jpg"), "index bundle must include topbar sponsor button and QR modal");
+    assert.ok(mainJs.includes("cph-sponsor-btn") && mainJs.includes("cph-sponsor-popover") && !mainJs.includes("cph-sponsor-modal") && mainJs.includes("/assets/sponsor-qr.jpg"), "index bundle must include lightweight topbar sponsor dropdown (non-blocking, no modal)");
     assert.ok(fs.existsSync(new URL("../dist/web/assets/sponsor-qr.jpg", import.meta.url)), "sponsor-qr.jpg asset must exist in dist/web/assets/");
     const appSrc = fs.readFileSync(new URL("../dist/app.js", import.meta.url), "utf8");
     assert.ok(appSrc.includes("turing.captcha.qcloud.com"), "CSP must allow official Tencent Captcha script origin for PhanthyWork SMS login");

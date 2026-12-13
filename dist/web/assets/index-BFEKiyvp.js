@@ -1470,6 +1470,22 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
   }
   ji(o,val=>{if(typeof document<"u")document.body.style.overflow=val?"hidden":""});
   function _onKey(ev){ev.key==="Escape"&&(_sponsorOpen.value?_sponsorOpen.value=!1:o.value&&(o.value=!1))}
+  function _onSponsorOutside(ev){if(_sponsorOpen.value&&ev&&ev.target&&!ev.target.closest?.(".cph-sponsor-wrap"))_sponsorOpen.value=!1}
+  function _toggleSponsor(ev){ev&&ev.stopPropagation&&ev.stopPropagation();_sponsorOpen.value=!_sponsorOpen.value}
+  function _renderSponsorPop(kId){return _sponsorOpen.value?(E(),R("div",{key:kId,class:"cph-sponsor-popover",role:"region","aria-label":"支持作者淡墨的赞赏码",onClick:ev=>ev.stopPropagation()},[
+    p("div",{class:"cph-sponsor-pop-head"},[
+      p("span",{class:"cph-sponsor-pop-title"},[p("span",{class:"cph-sponsor-heart","aria-hidden":"true"},"♥"),Et(" 支持作者 · 淡墨")]),
+      p("button",{type:"button",class:"cph-sponsor-pop-close","aria-label":"收起",onClick:()=>{_sponsorOpen.value=!1}},"×")
+    ]),
+    p("div",{class:"cph-sponsor-pop-desc"},"开源维护不易，欢迎微信扫码请喝杯咖啡 ☕"),
+    p("div",{class:"cph-sponsor-qr-frame"},[
+      p("img",{src:`/assets/sponsor-qr.jpg?v=${globalThis.__CPH_BUNDLE_VER__||"1.5.2"}`,alt:"淡墨的微信赞赏码",class:"cph-sponsor-qr-img"})
+    ]),
+    p("div",{class:"cph-sponsor-pop-foot"},[
+      p("span",{class:"cph-sponsor-pop-tip"},"微信扫一扫赞赏"),
+      p("a",{href:"https://github.com/ooks37/channel-proxy-hub",target:"_blank",rel:"noopener noreferrer",class:"cph-sponsor-pop-link"},"★ GitHub Star")
+    ])
+  ])):ot("",!0)}
   function x(N){n.value=N,N==="pods"&&(a.value=null),o.value=!1,h()}
   function w(N,P="accounts"){
     if(N==="custom-api"){
@@ -1537,6 +1553,7 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
     window.addEventListener("hashchange",g),
     window.addEventListener("popstate",g),
     window.addEventListener("keydown",_onKey),
+    document.addEventListener("click",_onSponsorOutside),
     window.addEventListener("cph:unauthorized",D),
     window.addEventListener("cph:auth-changed",_syncAuth),
     y();
@@ -1545,6 +1562,7 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
     window.removeEventListener("hashchange",g),
     window.removeEventListener("popstate",g),
     window.removeEventListener("keydown",_onKey),
+    document.removeEventListener("click",_onSponsorOutside),
     window.removeEventListener("cph:unauthorized",D),
     window.removeEventListener("cph:auth-changed",_syncAuth);
   }),(N,P)=>!_ac.value?(
@@ -1581,7 +1599,10 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
           p("strong",{class:"mobile-topbar-title"},k(M.value),1)
         ]),
         p("div",{class:"mobile-topbar-right"},[
-          p("button",{key:"mb-sponsor",type:"button",class:"cph-sponsor-btn cph-sponsor-btn-sm",title:"支持作者 · 淡墨的赞赏码",onClick:()=>{_sponsorOpen.value=!0}},[p("span",{class:"cph-sponsor-heart","aria-hidden":"true"},"♥"),Et(" 支持作者")]),
+          p("div",{key:"mb-sponsor-wrap",class:"cph-sponsor-wrap"},[
+            p("button",{key:"mb-sponsor",type:"button",class:wt(["cph-sponsor-btn cph-sponsor-btn-sm",{open:_sponsorOpen.value}]),"aria-expanded":_sponsorOpen.value,title:"支持作者 · 淡墨的赞赏码",onClick:_toggleSponsor},[p("span",{class:"cph-sponsor-heart","aria-hidden":"true"},"♥"),Et(" 支持作者"),p("span",{class:"cph-sponsor-caret","aria-hidden":"true"},"▾")],10,["aria-expanded"]),
+            _renderSponsorPop("mb-sponsor-pop")
+          ]),
           !u.value.passwordEnabled?p("button",{key:"mb-pwd",type:"button",class:"nav-badge-warn",style:{cursor:"pointer"},title:"未开启控制台登录密码，点击前往设置",onClick:_openSec},"未设密"):ot("",!0),
           p("button",{type:"button",class:wt(["pill mono",_epCopied.value?"green":"blue"]),style:{cursor:"pointer","flex-shrink":"0"},title:"点击复制全局 /v1 入口地址",onClick:async()=>{
             const _u=`${window.location.origin}/v1`,ok=await of(_u);
@@ -1714,9 +1735,13 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
           p("div",{class:"desktop-topbar-right"},[
             p("button",{type:"button",class:wt(["desktop-topbar-ep mono",{copied:_epCopied.value}]),title:"点击复制全局 /v1 入口地址",onClick:_copyGlobalV1},k(_epCopied.value?"✓ 已复制 /v1":"/v1 入口"),3),
             p("a",{href:"https://github.com/ooks37/channel-proxy-hub",target:"_blank",rel:"noopener noreferrer",class:"desktop-topbar-link",title:"访问 GitHub 开源仓库"},"GitHub"),
-            p("button",{type:"button",class:"cph-sponsor-btn",title:"支持作者 · 微信赞赏淡墨",onClick:()=>{_sponsorOpen.value=!0}},[
-              p("span",{class:"cph-sponsor-heart","aria-hidden":"true"},"♥"),
-              p("span",null,"支持作者")
+            p("div",{class:"cph-sponsor-wrap"},[
+              p("button",{type:"button",class:wt(["cph-sponsor-btn",{open:_sponsorOpen.value}]),"aria-expanded":_sponsorOpen.value,title:"支持作者 · 微信赞赏淡墨",onClick:_toggleSponsor},[
+                p("span",{class:"cph-sponsor-heart","aria-hidden":"true"},"♥"),
+                p("span",null,"支持作者"),
+                p("span",{class:"cph-sponsor-caret","aria-hidden":"true"},"▾")
+              ],10,["aria-expanded"]),
+              _renderSponsorPop("dt-sponsor-pop")
             ])
           ])
         ]),
@@ -1744,31 +1769,6 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
           E(),dn(J0t,{key:4,"initial-channels":e.value,"initial-tab":_setTab.value,"focus-import-prop":_setImportFocus.value,onNotify:v,onRefreshSidebar:b,onOpenProxies:()=>x("proxies"),onOpenPod:w,onTabChange:(tb,imp)=>{_setTab.value=tb,_setImportFocus.value=!!imp,h()}},null,8,["initial-channels","initial-tab","focus-import-prop"])
         ):ot("",!0)
       ]),
-      _sponsorOpen.value?(
-        E(),R("div",{key:"sponsor-modal",class:"modal-mask cph-sponsor-mask",onClick:He(()=>{_sponsorOpen.value=!1},["self"])},[
-          p("div",{class:"modal-box cph-sponsor-modal"},[
-            p("div",{class:"cph-sponsor-head"},[
-              p("div",{class:"cph-sponsor-title-wrap"},[
-                p("span",{class:"cph-sponsor-icon"},"♥"),
-                p("div",null,[
-                  p("div",{class:"cph-sponsor-title"},"支持作者 · 淡墨"),
-                  p("div",{class:"cph-sponsor-sub"},"Channel Proxy Hub 开源持续维护")
-                ])
-              ]),
-              p("button",{type:"button",class:"btn ghost icon-only","aria-label":"关闭",onClick:()=>{_sponsorOpen.value=!1}},[yt(St,{name:"close",size:16})])
-            ]),
-            p("p",{class:"cph-sponsor-desc"},"感谢使用 ZYAPI！如果这个项目帮您节省了时间或提升了多渠道聚合效率，欢迎微信扫码请作者喝杯咖啡 ☕"),
-            p("div",{class:"cph-sponsor-qr-frame"},[
-              p("img",{src:`/assets/sponsor-qr.jpg?v=${globalThis.__CPH_BUNDLE_VER__||"1.5.1"}`,alt:"淡墨的微信赞赏码",class:"cph-sponsor-qr-img"})
-            ]),
-            p("div",{class:"cph-sponsor-tip"},"打开微信「扫一扫」识别上方赞赏码 · 感谢每一份支持"),
-            p("div",{class:"cph-sponsor-foot"},[
-              p("a",{href:"https://github.com/ooks37/channel-proxy-hub",target:"_blank",rel:"noopener noreferrer",class:"btn sm"},"★ GitHub 点个 Star"),
-              p("button",{type:"button",class:"btn primary sm",onClick:()=>{_sponsorOpen.value=!1}},"关闭")
-            ])
-          ])
-        ])
-      ):ot("",!0),
       s.value.length?(
         E(),R("div",{key:0,class:"cph-toast-stack"},[
           (E(!0),R(Tt,null,Xt(s.value,$=>(
@@ -1782,4 +1782,4 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
       ):ot("",!0)
     ],2)
   );
-}});globalThis.__CPH_BUNDLE_VER__="1.5.1";globalThis.__CPH_RUNTIME__={openAliyunCaptcha:nm,vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct,ModelPlayground:Ik}};try{const _pro=await import("./cph-pro-views.js?v=1.5.1");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalRouterView:_pro.create_GlobalRouterView(),CreditsHubView:_pro.create_CreditsHubView(),SettingsCacheStickyPanel:_pro.create_SettingsCacheStickyPanel(),SettingsSystemOpsPanel:_pro.create_SettingsSystemOpsPanel(),SettingsUpdatePanel:_pro.create_SettingsUpdatePanel(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),SettingsRetryPanel:_pro.create_SettingsRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}try{const _st=await import("./cph-pod-studios.js?v=1.5.1");const _reg=_st.createPodStudioRegistry();globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{getPodView:_reg.getPodView,studioIds:_reg.studioIds});}catch(_se){console.error("[CPH-STUDIOS] load failed:",_se);}try{const _av2=await import("./cph-activities-v2.js?v=1.5.1");globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{ActivitiesTabPro:_av2.create_ActivitiesTabProV2()});}catch(_ae){console.error("[CPH-ACT-V2] load failed:",_ae);}F3(k1t).mount("#app");
+}});globalThis.__CPH_BUNDLE_VER__="1.5.2";globalThis.__CPH_RUNTIME__={openAliyunCaptcha:nm,vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct,ModelPlayground:Ik}};try{const _pro=await import("./cph-pro-views.js?v=1.5.2");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalRouterView:_pro.create_GlobalRouterView(),CreditsHubView:_pro.create_CreditsHubView(),SettingsCacheStickyPanel:_pro.create_SettingsCacheStickyPanel(),SettingsSystemOpsPanel:_pro.create_SettingsSystemOpsPanel(),SettingsUpdatePanel:_pro.create_SettingsUpdatePanel(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),SettingsRetryPanel:_pro.create_SettingsRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}try{const _st=await import("./cph-pod-studios.js?v=1.5.2");const _reg=_st.createPodStudioRegistry();globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{getPodView:_reg.getPodView,studioIds:_reg.studioIds});}catch(_se){console.error("[CPH-STUDIOS] load failed:",_se);}try{const _av2=await import("./cph-activities-v2.js?v=1.5.2");globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{ActivitiesTabPro:_av2.create_ActivitiesTabProV2()});}catch(_ae){console.error("[CPH-ACT-V2] load failed:",_ae);}F3(k1t).mount("#app");
