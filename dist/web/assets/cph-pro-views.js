@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261213c';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261213d';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213c'&&!sessionStorage.getItem('cph_bver_20261213c')){sessionStorage.setItem('cph_bver_20261213c','1');window.location.replace(window.location.pathname+'?_v=20261213c'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213d'&&!sessionStorage.getItem('cph_bver_20261213d')){sessionStorage.setItem('cph_bver_20261213d','1');window.location.replace(window.location.pathname+'?_v=20261213d'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -8213,6 +8213,16 @@ export function create_SettingsUpdatePanel() {
     const p = (n) => String(n).padStart(2, '0');
     return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
   }
+  function fmtRelTime(ts) {
+    if (!ts) return '';
+    const num = typeof ts === 'string' && Number.isNaN(Number(ts)) ? Date.parse(ts) : Number(ts);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    const diff = Math.max(0, Math.floor((Date.now() - num) / 1000));
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+    return `${Math.floor(diff / 86400)} 天前`;
+  }
   function fmtTimeSecBj(ts) {
     if (!ts) return '';
     const d = new Date(Number(ts) + 8 * 3600_000);
@@ -8228,6 +8238,20 @@ export function create_SettingsUpdatePanel() {
     if (hr > 0) return `${hr}小时 ${m}分`;
     return `${m}分 ${s % 60}秒`;
   }
+  function fmtBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / 1024).toFixed(1)} KB`;
+  }
+  function fmtAutoInterval(mins) {
+    const m = Number(mins || 0);
+    if (m <= 0) return '仅手动检测';
+    if (m < 60) return `每 ${m} 分钟巡检`;
+    return `每 ${Math.round(m / 60)} 小时巡检`;
+  }
+
   const STEP_LABELS = {
     backup: '热备',
     fetch: '拉取',
@@ -8243,6 +8267,14 @@ export function create_SettingsUpdatePanel() {
     rollback: '回滚',
     auto_rollback: '自动回滚',
     error: '异常',
+  };
+  const CAT_META = {
+    all: { label: '全部变更', cls: '' },
+    frontend: { label: '前端界面', cls: 'green' },
+    backend: { label: '后端核心', cls: 'blue' },
+    channel: { label: '渠道适配', cls: 'purple' },
+    deps: { label: '依赖脚本', cls: 'amber' },
+    docs: { label: '文档测试', cls: '' },
   };
   function stepLabel(name) {
     return STEP_LABELS[name] || String(name || '');
@@ -8262,12 +8294,83 @@ export function create_SettingsUpdatePanel() {
       return { label: '真热更新 · 零重启', cls: 'green', btn: '一键免重启热更新', hint: '本次仅涉及前端页面或文档文件，直接落盘即刻生效，不中断任何在途对话流。' };
     }
     if (mode === 'full-deps') {
-      return { label: '含依赖更新 · 自动重启', cls: 'amber', btn: '安装依赖并平滑热更新', hint: '涉及 package.json 依赖变更：自动 SQLite 热备 → 拉取代码 → npm ci → 独立启动自检 → 排空在途流 → PM2 平滑重启（异常自动回滚代码与依赖）。' };
+      return { label: '含依赖更新 · 自动重启', cls: 'amber', btn: '安装依赖并平滑热更新', hint: '涉及 package.json 依赖变更：SQLite 热备 → 拉取代码 → npm ci → 独立启动自检 → 排空在途流 → PM2 平滑重启（异常自动回滚代码与依赖）。' };
     }
     if (mode === 'backend-hot-restart') {
-      return { label: '平滑热更新 · 自动排空重启', cls: 'blue', btn: '一键平滑热更新', hint: '涉及后端逻辑：自动 SQLite 热备 → 拉取代码 → 独立内存启动自检 → 排空在途流 → 看门狗重启并 30s 探活（启动失败自动回滚）。' };
+      return { label: '平滑热更新 · 自动排空重启', cls: 'blue', btn: '一键平滑热更新', hint: '涉及后端逻辑：SQLite 热备 → 拉取代码 → 独立内存启动自检 → 排空在途流 → 看门狗重启并 30s 探活（启动失败自动回滚）。' };
     }
-    return { label: '已是最新版本', cls: 'green', btn: '当前已是最新', hint: '本地代码与 GitHub 目标分支一致。' };
+    return { label: '已是最新版本', cls: 'green', btn: '当前已是最新', hint: '本地代码与 GitHub 目标分支保持完全一致。' };
+  }
+
+  function computePipelineStages(job) {
+    const steps = Array.isArray(job?.steps) ? job.steps : [];
+    const byName = new Map();
+    for (const s of steps) byName.set(s.name, s.status);
+    const isFrontendOnly = job?.updateMode === 'frontend-only';
+    const isRollback = job?.action === 'rollback';
+    const isFailed = job?.status === 'failed' || job?.status === 'rolled_back';
+    const isDone = job?.status === 'succeeded';
+
+    const stageDefs = isRollback
+      ? [
+          { id: 's1', title: 'SQLite 热备', keys: ['backup'] },
+          { id: 's2', title: '回滚代码', keys: ['reset', 'deps'] },
+          { id: 's3', title: '排空在途流', keys: ['drain'] },
+          { id: 's4', title: '平滑重启', keys: ['watchdog', 'restart'] },
+          { id: 's5', title: '探活恢复', keys: ['health'] },
+        ]
+      : isFrontendOnly
+        ? [
+            { id: 's1', title: 'SQLite 热备', keys: ['backup'] },
+            { id: 's2', title: '拉取代码', keys: ['fetch'] },
+            { id: 's3', title: '切换文件', keys: ['apply'] },
+            { id: 's4', title: '语法自检', keys: ['verify'] },
+            { id: 's5', title: '零重启生效', keys: ['live'] },
+          ]
+        : [
+            { id: 's1', title: 'SQLite 热备', keys: ['backup'] },
+            { id: 's2', title: '拉取与应用', keys: ['fetch', 'apply', 'deps'] },
+            { id: 's3', title: '校验与自检', keys: ['verify'] },
+            { id: 's4', title: '排空与重启', keys: ['drain', 'watchdog', 'restart'] },
+            { id: 's5', title: '探活上线', keys: ['health', 'live'] },
+          ];
+
+    let doneCount = 0;
+    const out = stageDefs.map((def, idx) => {
+      const states = def.keys.map((k) => byName.get(k)).filter(Boolean);
+      let state = 'pending';
+      if (states.includes('error')) state = 'error';
+      else if (states.includes('running')) state = 'active';
+      else if (states.length > 0 && states.every((st) => st === 'ok')) state = 'done';
+      else if (isDone) state = 'done';
+      else if (isFailed && byName.has('error') && idx > 0 && states.length === 0) state = 'pending';
+      if (state === 'done') doneCount++;
+      return { ...def, idx: idx + 1, state };
+    });
+    const pct = isDone ? 100 : Math.min(96, Math.round(((doneCount + (out.some((s) => s.state === 'active') ? 0.5 : 0)) / out.length) * 100));
+    return { stages: out, pct };
+  }
+
+  function renderEmblemSvg(kind) {
+    if (kind === 'ok') {
+      return h('svg', { width: 22, height: 22, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, [
+        h('path', { d: 'M20 6 9 17l-5-5' }),
+      ]);
+    }
+    if (kind === 'update') {
+      return h('svg', { width: 22, height: 22, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, [
+        h('path', { d: 'M12 19V5' }),
+        h('path', { d: 'm5 12 7-7 7 7' }),
+      ]);
+    }
+    if (kind === 'warn') {
+      return h('svg', { width: 22, height: 22, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, [
+        h('path', { d: 'M12 9v4' }),
+        h('path', { d: 'M12 17h.01' }),
+        h('path', { d: 'M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z' }),
+      ]);
+    }
+    return h('span', { class: 'cph-spinner', style: { width: '20px', height: '20px', 'border-width': '2.5px' } });
   }
 
   return defineComponent({
@@ -8276,14 +8379,21 @@ export function create_SettingsUpdatePanel() {
     setup(_props, { emit }) {
       const updStatus = ref(null);
       const updCheck = ref(null);
+      const updPreflight = ref(null);
       const updProxies = ref([]);
+      const updSnapshots = ref([]);
       const loadingUpd = ref(false);
       const checkingUpd = ref(false);
+      const runningPreflight = ref(false);
       const applyingUpd = ref(false);
       const savingUpdCfg = ref(false);
-      const showUpdConfig = ref(false);
-      const showChangedFiles = ref(false);
+      const creatingSnap = ref(false);
       const forceResetDiverged = ref(false);
+      const fileCatFilter = ref('all');
+      const consoleTab = ref('steps'); // 'steps' | 'watchdog'
+      const showConsolePanel = ref(false);
+      const watchdogLog = ref({ log: '', updatedAt: null, loading: false });
+      const historyTab = ref('commits'); // 'commits' | 'history' | 'backups'
       const confirmModal = ref(null);
       const reconnectCount = ref(0);
       const updForm = ref({
@@ -8293,25 +8403,28 @@ export function create_SettingsUpdatePanel() {
         proxyId: '',
         autoDrainSec: 15,
         runSmokeTest: false,
+        autoCheckIntervalMin: 360,
+        notifyWebhook: true,
       });
       let pollTimer = null;
       let lastNotifiedJobKey = '';
+      let formDirty = false;
 
       const updLocal = computed(() => updStatus.value?.local || {});
       const updConfig = computed(() => updStatus.value?.config || updForm.value);
       const updJob = computed(() => updStatus.value?.activeJob || updStatus.value?.lastJob || null);
       const updHistory = computed(() => Array.isArray(updStatus.value?.history) ? updStatus.value.history : []);
       const recentCommits = computed(() => Array.isArray(updStatus.value?.recentCommits) ? updStatus.value.recentCommits : []);
-      const webBundleDrift = computed(() => {
-        const srv = String(updStatus.value?.webBundleVersion || '').trim();
-        const cur = typeof globalThis !== 'undefined' ? String(globalThis.__CPH_BUNDLE_VER__ || '').trim() : '';
-        return Boolean(srv && cur && srv !== cur);
-      });
       const isJobBusy = computed(() => {
         const st = updJob.value?.status;
         return st === 'running' || st === 'restarting';
       });
       const modeInfo = computed(() => updateModeMeta(updCheck.value?.updateMode || 'up-to-date'));
+      const webBundleDrift = computed(() => {
+        const srv = String(updStatus.value?.webBundleVersion || '').trim();
+        const cur = typeof globalThis !== 'undefined' ? String(globalThis.__CPH_BUNDLE_VER__ || '').trim() : '';
+        return Boolean(srv && cur && srv !== cur);
+      });
       const rollbackCandidate = computed(() => {
         const curSha = updLocal.value?.commitSha || '';
         for (const hItem of updHistory.value) {
@@ -8321,6 +8434,87 @@ export function create_SettingsUpdatePanel() {
         }
         return null;
       });
+      const activeProxyName = computed(() => {
+        const pid = updConfig.value?.proxyId;
+        if (!pid) return updStatus.value?.transportLabel || 'SSH / 直连';
+        const px = updProxies.value.find((p) => p.id === pid);
+        return px ? `代理：${px.label || px.host}` : `代理 (${pid.slice(0, 8)})`;
+      });
+      const heroState = computed(() => {
+        if (isJobBusy.value) {
+          return {
+            accent: 'var(--accent)',
+            tint: 'var(--accent-soft)',
+            iconKind: 'spin',
+            title: updJob.value?.status === 'restarting'
+              ? (reconnectCount.value > 0 ? `服务平滑重启中，正在自动重连 (${reconnectCount.value})...` : '看门狗正在执行平滑重启与健康探活...')
+              : (updJob.value?.action === 'rollback' ? `正在回滚至 ${updJob.value?.targetShortSha || '...'}...` : '正在执行 GitHub 在线热更新...'),
+            badge: { text: '执行中', cls: 'blue' },
+          };
+        }
+        if (updJob.value?.status === 'rolled_back') {
+          return {
+            accent: 'var(--amber)',
+            tint: 'var(--amber-bg)',
+            iconKind: 'warn',
+            title: `新版本启动异常，已自动回滚至 ${updJob.value.previousShortSha}`,
+            badge: { text: '自动回滚保护', cls: 'amber' },
+          };
+        }
+        if (updCheck.value?.hasUpdate) {
+          return {
+            accent: 'var(--accent)',
+            tint: 'var(--accent-soft)',
+            iconKind: 'update',
+            title: `发现 ${updCheck.value.aheadCount} 个新提交可热更新 (${updCheck.value.localShortSha} → ${updCheck.value.remoteShortSha})`,
+            badge: { text: modeInfo.value.label, cls: modeInfo.value.cls },
+          };
+        }
+        if (updCheck.value && !updCheck.value.hasUpdate) {
+          if (updCheck.value.localAheadCount > 0) {
+            return {
+              accent: 'var(--amber)',
+              tint: 'var(--amber-bg)',
+              iconKind: 'warn',
+              title: `本地分支领先远端 ${updCheck.value.localAheadCount} 个提交 (${updLocal.value.shortSha})`,
+              badge: { text: '本地领先', cls: 'amber' },
+            };
+          }
+          return {
+            accent: 'var(--emerald)',
+            tint: 'var(--emerald-bg)',
+            iconKind: 'ok',
+            title: `当前已是最新版本 (${updLocal.value.shortSha || updCheck.value.remoteShortSha})`,
+            badge: { text: '已同步 GitHub', cls: 'green' },
+          };
+        }
+        return {
+          accent: 'var(--emerald)',
+          tint: 'var(--emerald-bg)',
+          iconKind: 'ok',
+          title: `运行版本 ${updLocal.value.shortSha || (loadingUpd.value ? '读取中...' : '未关联 Git')}`,
+          badge: { text: '就绪', cls: 'green' },
+        };
+      });
+      const pipelineInfo = computed(() => computePipelineStages(updJob.value));
+      const filteredFileStats = computed(() => {
+        const list = Array.isArray(updCheck.value?.changedFileStats) && updCheck.value.changedFileStats.length > 0
+          ? updCheck.value.changedFileStats
+          : (updCheck.value?.changedFiles || []).map((f) => ({ file: f, additions: 0, deletions: 0, category: 'docs' }));
+        if (fileCatFilter.value === 'all') return list;
+        return list.filter((it) => it.category === fileCatFilter.value);
+      });
+
+      function dispatchUpdateBadge(chk) {
+        if (typeof window === 'undefined') return;
+        try {
+          window.dispatchEvent(new CustomEvent('cph:update-badge', {
+            detail: { hasUpdate: Boolean(chk?.hasUpdate), aheadCount: Number(chk?.aheadCount || 0) },
+          }));
+        } catch {
+          // ignore
+        }
+      }
 
       function stopPolling() {
         if (pollTimer) {
@@ -8339,7 +8533,10 @@ export function create_SettingsUpdatePanel() {
           proxyId: cfg.proxyId || '',
           autoDrainSec: Number.isFinite(Number(cfg.autoDrainSec)) ? Number(cfg.autoDrainSec) : 15,
           runSmokeTest: Boolean(cfg.runSmokeTest),
+          autoCheckIntervalMin: Number.isFinite(Number(cfg.autoCheckIntervalMin)) ? Number(cfg.autoCheckIntervalMin) : 360,
+          notifyWebhook: cfg.notifyWebhook !== false,
         };
+        formDirty = false;
       }
 
       function notifyIfJobFinished(job) {
@@ -8348,9 +8545,11 @@ export function create_SettingsUpdatePanel() {
         if (key === lastNotifiedJobKey) return;
         if (job.status === 'succeeded') {
           lastNotifiedJobKey = key;
+          dispatchUpdateBadge({ hasUpdate: false, aheadCount: 0 });
           emit('notify', job.action === 'rollback'
             ? `已回滚至 ${job.targetShortSha}${job.restarted ? ' 并完成平滑重启' : ''}`
             : `热更新成功：${job.previousShortSha} → ${job.targetShortSha}${job.restarted ? '（已完成重启探活）' : '（零重启热生效）'}`);
+          void loadSnapshots();
         } else if (job.status === 'rolled_back') {
           lastNotifiedJobKey = key;
           emit('notify', job.error || '新版本探活超时，已自动回滚到上一版本', 'error');
@@ -8368,14 +8567,16 @@ export function create_SettingsUpdatePanel() {
             const st = await R.apiFetch('/api/system/update/status', { timeoutMs: 4500 });
             reconnectCount.value = 0;
             updStatus.value = st;
-            if (st.lastCheck) updCheck.value = st.lastCheck;
+            if (st.lastCheck) {
+              updCheck.value = st.lastCheck;
+              dispatchUpdateBadge(st.lastCheck);
+            }
             const job = st.activeJob || st.lastJob;
             if (!job || (job.status !== 'running' && job.status !== 'restarting')) {
               stopPolling();
               notifyIfJobFinished(job);
             }
           } catch {
-            // Expected brief disconnect while PM2 restarts the backend
             reconnectCount.value += 1;
             if (reconnectCount.value > 45) {
               stopPolling();
@@ -8390,10 +8591,15 @@ export function create_SettingsUpdatePanel() {
         try {
           const st = await R.apiFetch('/api/system/update/status', { timeoutMs: 10000 });
           updStatus.value = st;
-          if (!showUpdConfig.value) syncFormFromConfig(st.config);
-          if (st.lastCheck) updCheck.value = st.lastCheck;
+          if (!formDirty) syncFormFromConfig(st.config);
+          if (st.lastCheck) {
+            updCheck.value = st.lastCheck;
+            dispatchUpdateBadge(st.lastCheck);
+          }
+          if (st.lastPreflight) updPreflight.value = st.lastPreflight;
           const job = st.activeJob || st.lastJob;
           if (job && (job.status === 'running' || job.status === 'restarting')) {
+            showConsolePanel.value = true;
             startPolling();
           } else if (job && job.id) {
             lastNotifiedJobKey = `${job.id}:${job.status}`;
@@ -8414,13 +8620,52 @@ export function create_SettingsUpdatePanel() {
         }
       }
 
+      async function loadSnapshots() {
+        try {
+          const res = await R.apiFetch('/api/backup/snapshots', { timeoutMs: 10000 });
+          updSnapshots.value = Array.isArray(res?.items) ? res.items : [];
+        } catch {
+          updSnapshots.value = [];
+        }
+      }
+
+      async function loadWatchdogLogs(openPanel = false) {
+        if (openPanel) {
+          showConsolePanel.value = true;
+          consoleTab.value = 'watchdog';
+        }
+        watchdogLog.value = { ...watchdogLog.value, loading: true };
+        try {
+          const res = await R.apiFetch('/api/system/update/logs', { timeoutMs: 8000 });
+          watchdogLog.value = { log: res?.log || '', updatedAt: res?.updatedAt || null, loading: false };
+        } catch (err) {
+          watchdogLog.value = { log: `读取失败：${err?.message || '未知错误'}`, updatedAt: null, loading: false };
+        }
+      }
+
+      async function runPreflightNow() {
+        if (runningPreflight.value) return;
+        runningPreflight.value = true;
+        try {
+          const res = await R.apiFetch('/api/system/update/preflight', { method: 'POST', body: '{}', timeoutMs: 25000 });
+          updPreflight.value = res;
+          emit('notify', res.ok ? `环境与网络体检全部通过（GitHub 延迟 ${res.latencyMs ?? '-'}ms）` : '环境体检发现需要注意项，请查看下方详情', res.ok ? 'info' : 'warn');
+        } catch (err) {
+          emit('notify', err?.message || '环境体检失败', 'error');
+        } finally {
+          runningPreflight.value = false;
+        }
+      }
+
       async function checkUpdatesNow() {
         if (checkingUpd.value || isJobBusy.value) return;
         checkingUpd.value = true;
         forceResetDiverged.value = false;
+        fileCatFilter.value = 'all';
         try {
           const res = await R.apiFetch('/api/system/update/check', { method: 'POST', body: '{}', timeoutMs: 35000 });
           updCheck.value = res;
+          dispatchUpdateBadge(res);
           await loadUpdateStatus(true);
           if (res.hasUpdate) {
             const m = updateModeMeta(res.updateMode);
@@ -8428,7 +8673,7 @@ export function create_SettingsUpdatePanel() {
           } else if (res.localAheadCount > 0) {
             emit('notify', `本地分支领先 GitHub ${res.localAheadCount} 个提交 (${res.localShortSha})`);
           } else {
-            emit('notify', `当前已是最新版本 (${res.localShortSha || res.remoteShortSha})`);
+            emit('notify', `当前已是最新版本 (${res.localShortSha || res.remoteShortSha}) · ${res.latencyMs || 0}ms`);
           }
         } catch (err) {
           emit('notify', err?.message || '检测 GitHub 更新失败', 'error');
@@ -8448,6 +8693,8 @@ export function create_SettingsUpdatePanel() {
             proxyId: updForm.value.proxyId ? String(updForm.value.proxyId).trim() : null,
             autoDrainSec: updForm.value.autoDrainSec === '' || updForm.value.autoDrainSec == null ? 15 : Number(updForm.value.autoDrainSec),
             runSmokeTest: Boolean(updForm.value.runSmokeTest),
+            autoCheckIntervalMin: Number(updForm.value.autoCheckIntervalMin ?? 360),
+            notifyWebhook: Boolean(updForm.value.notifyWebhook),
           };
           const res = await R.apiFetch('/api/system/update/config', { method: 'PATCH', body: JSON.stringify(payload), timeoutMs: 10000 });
           if (res?.config) {
@@ -8455,8 +8702,10 @@ export function create_SettingsUpdatePanel() {
             if (updStatus.value) updStatus.value = { ...updStatus.value, config: res.config };
           }
           updCheck.value = null;
-          showUpdConfig.value = false;
-          emit('notify', 'GitHub 更新配置已保存，可点击「检查更新」测试连通');
+          updPreflight.value = null;
+          dispatchUpdateBadge({ hasUpdate: false, aheadCount: 0 });
+          emit('notify', '更新策略与自动化配置已保存');
+          await loadUpdateStatus(true);
         } catch (err) {
           emit('notify', err?.message || '保存更新配置失败', 'error');
         } finally {
@@ -8464,9 +8713,29 @@ export function create_SettingsUpdatePanel() {
         }
       }
 
+      async function createSnapshotQuick() {
+        if (creatingSnap.value) return;
+        creatingSnap.value = true;
+        try {
+          const res = await R.apiFetch('/api/backup/snapshot', { method: 'POST', body: '{}', timeoutMs: 60000 });
+          if (res?.ok) {
+            emit('notify', `已生成 SQLite 热备：${res.fileName}（${fmtBytes(res.sizeBytes)}）`);
+            await Promise.all([loadSnapshots(), loadUpdateStatus(true)]);
+          } else {
+            emit('notify', res?.skipped ? `已跳过热备 (${res.skipped})` : '热备未执行', 'warn');
+          }
+        } catch (err) {
+          emit('notify', err?.message || '生成热备失败', 'error');
+        } finally {
+          creatingSnap.value = false;
+        }
+      }
+
       async function executeApplyUpdate(chk, forceResetFlag) {
         if (applyingUpd.value || isJobBusy.value) return;
         applyingUpd.value = true;
+        showConsolePanel.value = true;
+        consoleTab.value = 'steps';
         try {
           const res = await R.apiFetch('/api/system/update/apply', {
             method: 'POST',
@@ -8477,7 +8746,7 @@ export function create_SettingsUpdatePanel() {
             lastNotifiedJobKey = '';
             updStatus.value = { ...(updStatus.value || {}), activeJob: res.job, lastJob: res.job };
             startPolling();
-            emit('notify', `已启动热更新任务 (${res.job.id})，正在实时追踪进度...`);
+            emit('notify', `已启动热更新任务 (${res.job.id})，正在实时追踪 5 阶段进度...`);
           }
         } catch (err) {
           emit('notify', err?.message || '启动在线热更新失败', 'error');
@@ -8504,7 +8773,7 @@ export function create_SettingsUpdatePanel() {
         }
         confirmModal.value = {
           title: `确认热更新至 ${chk.remoteShortSha}`,
-          subtitle: `共 ${chk.aheadCount} 个新提交，变更 ${chk.changedFilesCount} 个文件 · ${m.label}`,
+          subtitle: `共 ${chk.aheadCount} 个新提交，变更 ${chk.changedFilesCount} 个文件（+${chk.totalAdditions || 0} / -${chk.totalDeletions || 0}）· ${m.label}`,
           bullets: [
             '自动生成 SQLite 更新前一致性热备（保留最新 5 份）',
             '拉取代码并执行语法校验 + 独立内存启动自检（失败立即还原，零影响）',
@@ -8523,6 +8792,8 @@ export function create_SettingsUpdatePanel() {
       async function executeRollback(targetSha) {
         if (applyingUpd.value || isJobBusy.value) return;
         applyingUpd.value = true;
+        showConsolePanel.value = true;
+        consoleTab.value = 'steps';
         try {
           const res = await R.apiFetch('/api/system/update/rollback', {
             method: 'POST',
@@ -8562,6 +8833,14 @@ export function create_SettingsUpdatePanel() {
         };
       }
 
+      async function copyConsoleLog() {
+        const text = consoleTab.value === 'watchdog'
+          ? (watchdogLog.value.log || '暂无看门狗日志')
+          : (updJob.value?.steps || []).map((s) => `[${fmtTimeSecBj(s.at)}] [${stepLabel(s.name)}] ${s.detail}`).join('\n');
+        const ok = await R.copyToClipboard(text || '');
+        emit('notify', ok ? '已复制执行日志到剪贴板' : '复制失败', ok ? 'info' : 'error');
+      }
+
       onMounted(() => {
         if (typeof window !== 'undefined' && window.location.search.includes('_upd=')) {
           try {
@@ -8574,13 +8853,14 @@ export function create_SettingsUpdatePanel() {
         }
         loadUpdateStatus();
         loadUpdateProxies();
+        loadSnapshots();
       });
       onUnmounted(() => {
         stopPolling();
       });
 
       return () => h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
-        // Frontend asset drift banner (e.g. after a zero-restart frontend hot update)
+        // 0. Frontend Hot-Update Bundle Drift Banner
         webBundleDrift.value
           ? h('div', {
               class: 'cph-compact-bar',
@@ -8588,43 +8868,83 @@ export function create_SettingsUpdatePanel() {
             }, [
               h('div', { style: { 'font-size': '12.5px' } }, [
                 h('strong', null, '检测到新版前端界面已热生效'),
-                h('span', null, `（当前浏览器 ${globalThis.__CPH_BUNDLE_VER__} → 服务端 ${updStatus.value.webBundleVersion}），刷新即可立即切换至新界面。`),
+                h('span', null, `（浏览器 ${globalThis.__CPH_BUNDLE_VER__} → 服务端 ${updStatus.value.webBundleVersion}），一键无缓存刷新即可切换。`),
               ]),
               h('button', { type: 'button', class: 'btn primary sm', onClick: reloadWithFreshAssets }, '立即刷新加载新版'),
             ])
           : null,
 
-        h('section', { class: 'cph-cfg-card' }, [
-          h('div', { class: 'cph-cfg-head' }, [
-            h('div', { style: { flex: '1', 'min-width': '240px' } }, [
-              h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
-                h('div', { class: 'cph-cfg-title' }, 'GitHub 在线热更新'),
-                updStatus.value
-                  ? h('span', { class: wt(['pill', updStatus.value.pm2Managed ? 'green' : 'amber']), style: { 'font-size': '10.5px' } },
-                      updStatus.value.pm2Managed ? 'PM2 托管 · 支持平滑重启' : '独立进程模式')
-                  : null,
-                (updStatus.value?.inFlightCount || 0) > 0
-                  ? h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, `在途流：${updStatus.value.inFlightCount}`)
-                  : null,
+        // 1. Hero Release Status Banner
+        h('section', {
+          class: 'cph-cfg-card',
+          style: { 'border-top': `3px solid ${heroState.value.accent}` },
+        }, [
+          h('div', {
+            style: {
+              padding: '18px 20px',
+              display: 'flex',
+              'align-items': 'center',
+              'justify-content': 'space-between',
+              gap: '16px',
+              'flex-wrap': 'wrap',
+              background: 'var(--surface)',
+            },
+          }, [
+            h('div', { style: { display: 'flex', 'align-items': 'flex-start', gap: '14px', flex: '1', 'min-width': '260px' } }, [
+              h('div', {
+                style: {
+                  width: '44px',
+                  height: '44px',
+                  'border-radius': '12px',
+                  background: heroState.value.tint,
+                  color: heroState.value.accent,
+                  border: `1px solid ${heroState.value.accent}33`,
+                  display: 'flex',
+                  'align-items': 'center',
+                  'justify-content': 'center',
+                  'flex-shrink': '0',
+                },
+              }, [renderEmblemSvg(heroState.value.iconKind)]),
+              h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px', flex: '1', 'min-width': '0' } }, [
+                h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                  h('h2', { style: { 'font-size': '16px', 'font-weight': '700', color: 'var(--ink)', margin: '0', 'letter-spacing': '-0.015em' } }, heroState.value.title),
+                  h('span', { class: wt(['pill', heroState.value.badge.cls]) }, heroState.value.badge.text),
+                ]),
+                h('div', { style: { 'font-size': '12.5px', color: 'var(--ink-secondary)', 'word-break': 'break-word' } },
+                  updLocal.value.commitMessage
+                    ? `当前提交：${updLocal.value.commitMessage}（${fmtTimeBj(updLocal.value.commitDate)}）`
+                    : '从 GitHub 仓库检测增量更新并按变更范围智能执行零重启或平滑重启热更新。'),
+                h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'font-size': '11.5px', 'margin-top': '2px' } }, [
+                  h('a', {
+                    href: `https://github.com/${updConfig.value.repo}/tree/${encodeURIComponent(updConfig.value.branch || 'main')}`,
+                    target: '_blank',
+                    rel: 'noopener noreferrer',
+                    class: 'mono',
+                    style: { color: 'var(--accent)', 'text-decoration': 'none', 'font-weight': '600' },
+                  }, `${updConfig.value.repo}@${updConfig.value.branch} ↗`),
+                  updStatus.value?.webBundleVersion
+                    ? h('span', { class: 'pill mono', style: { 'font-size': '10.5px' } }, `UI ${updStatus.value.webBundleVersion}`)
+                    : null,
+                  (updLocal.value.dirtyFiles || []).length > 0
+                    ? h('span', { class: 'pill amber', style: { 'font-size': '10.5px' } }, `⚠ 工作区有 ${updLocal.value.dirtyFiles.length} 个未提交修改`)
+                    : h('span', { class: 'pill green', style: { 'font-size': '10.5px' } }, '工作区干净'),
+                ]),
               ]),
-              h('div', { class: 'cph-cfg-sub' }, '前端/文档改动零重启热生效；后端改动自动热备、启动自检并由看门狗平滑重启，失败自动回滚'),
             ]),
-            h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'flex-shrink': '0' } }, [
+            h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'max-width': '100%' } }, [
               h('button', {
                 type: 'button',
                 class: 'btn sm',
-                onClick: () => {
-                  showUpdConfig.value = !showUpdConfig.value;
-                  if (showUpdConfig.value && updStatus.value?.config) syncFormFromConfig(updStatus.value.config);
-                },
-              }, showUpdConfig.value ? '收起配置' : '更新配置'),
+                disabled: runningPreflight.value || isJobBusy.value,
+                onClick: runPreflightNow,
+              }, runningPreflight.value ? '体检中...' : '环境体检'),
               rollbackCandidate.value
                 ? h('button', {
                     type: 'button',
                     class: 'btn sm',
                     disabled: isJobBusy.value || applyingUpd.value,
                     onClick: () => triggerRollback(rollbackCandidate.value.sha, rollbackCandidate.value.shortSha),
-                  }, `回滚上一版 (${rollbackCandidate.value.shortSha})`)
+                  }, `回滚 (${rollbackCandidate.value.shortSha})`)
                 : null,
               h('button', {
                 type: 'button',
@@ -8642,288 +8962,581 @@ export function create_SettingsUpdatePanel() {
                 : null,
             ]),
           ]),
-          h('div', { class: 'cph-cfg-body', style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
-            // Current local version summary bar
-            h('div', {
-              class: 'row',
-              style: { 'justify-content': 'space-between', gap: '10px', 'flex-wrap': 'wrap', padding: '12px 14px', 'border-radius': '10px', background: 'var(--surface-subtle)', border: '1px solid var(--border)' },
-            }, [
-              h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'min-width': '220px', flex: '1' } }, [
-                h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
-                  h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '当前运行版本'),
-                  h('span', { class: 'pill blue mono', style: { 'font-size': '11.5px' } }, updLocal.value.shortSha || (loadingUpd.value ? '读取中...' : '非 Git 部署')),
-                  updLocal.value.branch
-                    ? h('span', { class: 'pill mono', style: { 'font-size': '11px' } }, updLocal.value.branch)
-                    : null,
-                  updStatus.value?.webBundleVersion
-                    ? h('span', { class: 'pill mono', style: { 'font-size': '10.5px' } }, `UI ${updStatus.value.webBundleVersion}`)
-                    : null,
-                  updStatus.value
-                    ? h('span', { class: 'text-muted mono', style: { 'font-size': '11.5px' } }, `v${updStatus.value.pkgVersion} · ${updStatus.value.nodeVersion} · 已运行 ${fmtUptime(updStatus.value.uptimeSec)}`)
-                    : null,
-                ]),
-                updLocal.value.commitMessage
-                  ? h('div', { style: { 'font-size': '12.5px', color: 'var(--ink)', 'font-weight': '500', 'word-break': 'break-word' } }, `${updLocal.value.commitMessage}  (${fmtTimeBj(updLocal.value.commitDate)})`)
-                  : null,
-                (updLocal.value.dirtyFiles || []).length > 0
-                  ? h('div', { style: { 'font-size': '11.5px', color: 'var(--amber)' } }, `⚠ 工作区有 ${updLocal.value.dirtyFiles.length} 个未提交修改：${updLocal.value.dirtyFiles.slice(0, 3).join(', ')}（为避免覆盖，在线更新会拒绝覆盖脏工作区）`)
-                  : null,
-              ]),
-              h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px', 'max-width': '100%' } }, [
-                h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
-                  updCheck.value
-                    ? h('span', { class: wt(['pill', updCheck.value.hasUpdate ? 'blue' : updCheck.value.localAheadCount > 0 ? 'amber' : 'green']) },
-                        updCheck.value.hasUpdate
-                          ? `有可用更新 · 领先 ${updCheck.value.aheadCount} 个提交`
-                          : updCheck.value.localAheadCount > 0
-                            ? `本地领先远端 ${updCheck.value.localAheadCount} 个提交`
-                            : `已是最新 (${updCheck.value.remoteShortSha})`)
-                    : h('span', { class: 'pill' }, '点击「检查更新」拉取最新状态'),
-                  updCheck.value?.hasUpdate
-                    ? h('span', { class: wt(['pill', modeInfo.value.cls]) }, modeInfo.value.label)
-                    : null,
-                ]),
-                h('div', { class: 'row', style: { gap: '8px', 'font-size': '11.5px' } }, [
-                  h('a', {
-                    href: `https://github.com/${updConfig.value.repo}/tree/${encodeURIComponent(updConfig.value.branch || 'main')}`,
-                    target: '_blank',
-                    rel: 'noopener noreferrer',
-                    class: 'mono',
-                    style: { color: 'var(--accent)', 'text-decoration': 'none', 'word-break': 'break-all' },
-                  }, `${updConfig.value.repo}@${updConfig.value.branch}`),
-                  updCheck.value?.checkedAt
-                    ? h('span', { class: 'text-muted' }, `检测于 ${fmtTimeBj(updCheck.value.checkedAt)} (${updCheck.value.source === 'git' ? 'Git' : 'API'})`)
-                    : null,
-                ]),
-              ]),
+        ]),
+
+        // 2. 4-Card KPI Telemetry Strip (native .kpi-grid)
+        h('div', { class: 'kpi-grid', style: { 'margin-bottom': '0' } }, [
+          h('div', { class: 'kpi-card' }, [
+            h('div', { class: 'kpi-label' }, [
+              h('span', null, '当前运行版本'),
+              h('span', { class: 'pill blue mono', style: { 'font-size': '10px' } }, updLocal.value.branch || 'git'),
             ]),
+            h('div', { class: 'kpi-value mono' }, [
+              h('span', null, updLocal.value.shortSha || '—'),
+              h('span', { class: 'kpi-sub' }, `v${updStatus.value?.pkgVersion || '1.0.0'}`),
+            ]),
+            h('div', { class: 'kpi-sub mono' }, updStatus.value ? `${updStatus.value.nodeVersion} · 已运行 ${fmtUptime(updStatus.value.uptimeSec)}` : '读取中...'),
+          ]),
+          h('div', { class: 'kpi-card' }, [
+            h('div', { class: 'kpi-label' }, [
+              h('span', null, '远端同步状态'),
+              updCheck.value
+                ? h('span', { class: wt(['pill', updCheck.value.hasUpdate ? 'blue' : 'green']), style: { 'font-size': '10px' } }, updCheck.value.source === 'git' ? 'Git' : 'API')
+                : h('span', { class: 'pill', style: { 'font-size': '10px' } }, '待检测'),
+            ]),
+            h('div', { class: 'kpi-value' }, [
+              h('span', { style: { color: updCheck.value?.hasUpdate ? 'var(--accent)' : 'var(--ink)' } },
+                !updCheck.value ? '尚未检测' : updCheck.value.hasUpdate ? `+${updCheck.value.aheadCount} 新提交` : '已同步'),
+              updCheck.value?.remoteShortSha
+                ? h('span', { class: 'kpi-sub mono' }, updCheck.value.remoteShortSha)
+                : null,
+            ]),
+            h('div', { class: 'kpi-sub' }, updCheck.value?.checkedAt ? `检测于 ${fmtRelTime(updCheck.value.checkedAt)} · 耗时 ${updCheck.value.latencyMs ?? 0}ms` : '点击右上角「检查更新」同步状态'),
+          ]),
+          h('div', { class: 'kpi-card' }, [
+            h('div', { class: 'kpi-label' }, [
+              h('span', null, '定时巡检与通道'),
+              updConfig.value.notifyWebhook
+                ? h('span', { class: 'pill green', style: { 'font-size': '10px' } }, 'Webhook 通知')
+                : h('span', { class: 'pill', style: { 'font-size': '10px' } }, '静默'),
+            ]),
+            h('div', { class: 'kpi-value', style: { 'font-size': '17px' } }, fmtAutoInterval(updConfig.value.autoCheckIntervalMin)),
+            h('div', { class: 'kpi-sub' }, `${activeProxyName.value}${updPreflight.value?.latencyMs != null ? ` · ${updPreflight.value.latencyMs}ms` : ''}`),
+          ]),
+          h('div', { class: 'kpi-card' }, [
+            h('div', { class: 'kpi-label' }, [
+              h('span', null, '托管护栏与热备'),
+              h('span', { class: wt(['pill', updStatus.value?.pm2Managed ? 'green' : 'amber']), style: { 'font-size': '10px' } }, updStatus.value?.pm2Managed ? 'PM2 守护' : '独立进程'),
+            ]),
+            h('div', { class: 'kpi-value' }, [
+              h('span', null, `${updStatus.value?.inFlightCount ?? 0}`),
+              h('span', { class: 'kpi-sub' }, '在途活跃流'),
+            ]),
+            h('div', { class: 'kpi-sub' }, `磁盘剩余 ${fmtBytes(updStatus.value?.diskFreeBytes)} · 快照 ${updSnapshots.value.length || updStatus.value?.backupCount || 0} 份`),
+          ]),
+        ]),
 
-            // Collapsible Update Settings Drawer (native .input / .select / .field controls)
-            showUpdConfig.value
-              ? h('div', { style: { padding: '14px', 'border-radius': '10px', border: '1px solid var(--border)', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
-                  h('div', { style: { 'font-size': '13px', 'font-weight': '600', color: 'var(--ink)' } }, 'GitHub 更新源与热更新策略'),
-                  h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' } }, [
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, 'GitHub 仓库 (owner/repo)'),
-                      h('input', {
-                        type: 'text',
-                        class: 'input mono',
-                        value: updForm.value.repo,
-                        onInput: (e) => { updForm.value.repo = e.target.value; },
-                      }),
+        // 3. Preflight Diagnostic Strip (when user ran preflight)
+        updPreflight.value
+          ? h('section', { class: 'cph-cfg-card' }, [
+              h('div', { class: 'cph-cfg-head' }, [
+                h('div', { class: 'row', style: { gap: '8px', 'align-items': 'center' } }, [
+                  h('div', { class: 'cph-cfg-title' }, '更新前环境与网络体检报告'),
+                  h('span', { class: wt(['pill', updPreflight.value.ok ? 'green' : 'amber']) }, updPreflight.value.ok ? '全部就绪' : '存在预警'),
+                  h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, `${fmtTimeBj(updPreflight.value.checkedAt)} · 总耗时 ${updPreflight.value.durationMs}ms`),
+                ]),
+                h('div', { class: 'row', style: { gap: '6px' } }, [
+                  h('button', { type: 'button', class: 'btn sm', disabled: runningPreflight.value, onClick: runPreflightNow }, runningPreflight.value ? '体检中...' : '重新体检'),
+                  h('button', { type: 'button', class: 'btn ghost sm', onClick: () => { updPreflight.value = null; } }, '收起'),
+                ]),
+              ]),
+              h('div', { class: 'cph-cfg-body' }, [
+                h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px' } },
+                  (updPreflight.value.checks || []).map((ck) => h('div', {
+                    key: ck.id,
+                    style: {
+                      padding: '9px 11px',
+                      'border-radius': '8px',
+                      background: 'var(--surface-subtle)',
+                      border: `1px solid ${ck.status === 'error' ? 'var(--rose-border)' : ck.status === 'warn' ? 'var(--amber-border)' : 'var(--border)'}`,
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      gap: '4px',
+                    },
+                  }, [
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
+                      h('strong', { style: { 'font-size': '12px', color: 'var(--ink)' } }, ck.label),
+                      h('span', { class: wt(['pill', ck.status === 'ok' ? 'green' : ck.status === 'warn' ? 'amber' : 'red']), style: { 'font-size': '10px' } },
+                        ck.status === 'ok' ? '通过' : ck.status === 'warn' ? '注意' : '异常'),
                     ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '追踪分支'),
-                      h('input', {
-                        type: 'text',
-                        class: 'input mono',
-                        value: updForm.value.branch,
-                        onInput: (e) => { updForm.value.branch = e.target.value; },
-                      }),
-                    ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, 'Git Remote 名称'),
-                      h('input', {
-                        type: 'text',
-                        class: 'input mono',
-                        value: updForm.value.remote,
-                        onInput: (e) => { updForm.value.remote = e.target.value; },
-                      }),
-                    ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '拉取代理节点（可选）'),
-                      h('select', {
-                        class: 'select',
-                        value: updForm.value.proxyId,
-                        onChange: (e) => { updForm.value.proxyId = e.target.value; },
-                      }, [
-                        h('option', { value: '' }, '直连 GitHub (SSH / 直连)'),
-                        ...updProxies.value.map((px) => h('option', { key: px.id, value: px.id }, `${px.label || px.host}${px.exitRegion ? ` · ${px.exitRegion}` : ''}`)),
-                      ]),
-                    ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '重启前排空在途流上限 (0–60 秒)'),
-                      h('input', {
-                        type: 'number',
-                        min: 0,
-                        max: 60,
-                        class: 'input tabular',
-                        value: updForm.value.autoDrainSec,
-                        onInput: (e) => { updForm.value.autoDrainSec = e.target.value === '' ? '' : Number(e.target.value); },
-                      }),
-                    ]),
-                  ]),
-                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '10px', 'align-items': 'center' } }, [
-                    h('label', { class: 'row', style: { gap: '6px', 'font-size': '12.5px', cursor: 'pointer' } }, [
-                      h('input', {
-                        type: 'checkbox',
-                        checked: updForm.value.runSmokeTest,
-                        onChange: (e) => { updForm.value.runSmokeTest = Boolean(e.target.checked); },
-                      }),
-                      h('span', null, '更新重启前额外运行完整 Smoke 回归测试（更稳妥，多耗时约 25 秒）'),
-                    ]),
-                    h('div', { class: 'row', style: { gap: '6px' } }, [
-                      h('button', { type: 'button', class: 'btn sm', onClick: () => { showUpdConfig.value = false; } }, '取消'),
-                      h('button', { type: 'button', class: 'btn primary sm', disabled: savingUpdCfg.value, onClick: saveUpdateConfigNow }, savingUpdCfg.value ? '保存中...' : '保存更新配置'),
-                    ]),
-                  ]),
-                ])
-              : null,
+                    h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'word-break': 'break-word' } }, ck.detail),
+                  ]))
+                ),
+              ]),
+            ])
+          : null,
 
-            // Available update details & changelog
-            updCheck.value?.hasUpdate
-              ? h('div', { style: { padding: '12px 14px', 'border-radius': '10px', border: '1px solid var(--accent-border)', background: 'var(--accent-soft)', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
-                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
-                    h('div', { style: { 'font-size': '13px', 'font-weight': '600', color: 'var(--ink)' } },
-                      `待更新变更：${updCheck.value.localShortSha} → ${updCheck.value.remoteShortSha}（${updCheck.value.aheadCount} 个提交，${updCheck.value.changedFilesCount} 个文件）`),
-                    updCheck.value.changedFilesCount > 0
-                      ? h('button', { type: 'button', class: 'btn sm', onClick: () => { showChangedFiles.value = !showChangedFiles.value; } },
-                          showChangedFiles.value ? '隐藏变更文件' : `查看变更文件 (${updCheck.value.changedFilesCount})`)
-                      : null,
-                  ]),
-                  h('div', { class: 'text-muted', style: { 'font-size': '12px' } }, modeInfo.value.hint),
-                  updCheck.value.diverged
-                    ? h('label', { class: 'row', style: { gap: '6px', 'font-size': '12px', color: 'var(--amber)', cursor: 'pointer', padding: '7px 10px', 'border-radius': '8px', background: 'var(--amber-bg)', border: '1px solid var(--amber-border)' } }, [
-                        h('input', {
-                          type: 'checkbox',
-                          checked: forceResetDiverged.value,
-                          onChange: (e) => { forceResetDiverged.value = Boolean(e.target.checked); },
-                        }),
-                        h('span', null, `⚠ 本地分支含 ${updCheck.value.localAheadCount} 个未推送提交，已与远端分叉；勾选以强制对齐 GitHub 目标版本（git reset --hard）`),
-                      ])
-                    : null,
-                  (updCheck.value.commits || []).length > 0
-                    ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'max-height': '200px', 'overflow-y': 'auto' } },
-                        updCheck.value.commits.slice(0, 12).map((c) => h('div', {
-                          key: c.sha,
-                          class: 'row',
-                          style: { gap: '8px', 'font-size': '12px', padding: '5px 8px', 'border-radius': '6px', background: 'var(--surface)', border: '1px solid var(--border)', 'justify-content': 'space-between', 'flex-wrap': 'nowrap' },
-                        }, [
-                          h('div', { class: 'row', style: { gap: '6px', overflow: 'hidden', 'flex-wrap': 'nowrap', flex: '1', 'min-width': '0' } }, [
-                            h('span', { class: 'pill mono', style: { 'font-size': '10.5px', 'flex-shrink': '0' } }, c.shortSha),
-                            h('span', { style: { color: 'var(--ink)', 'white-space': 'nowrap', overflow: 'hidden', 'text-overflow': 'ellipsis' } }, c.message),
-                          ]),
-                          h('span', { class: 'text-muted mono', style: { 'font-size': '11px', 'flex-shrink': '0' } }, fmtTimeBj(c.date)),
-                        ]))
-                      )
-                    : null,
-                  showChangedFiles.value && (updCheck.value.changedFiles || []).length > 0
-                    ? h('div', {
-                        class: 'mono',
-                        style: { 'font-size': '11.5px', padding: '8px 10px', 'border-radius': '8px', background: 'var(--surface)', border: '1px solid var(--border)', 'max-height': '150px', 'overflow-y': 'auto', 'line-height': '1.6', color: 'var(--ink)', 'white-space': 'pre-wrap', 'word-break': 'break-all' },
-                      }, updCheck.value.changedFiles.join('\n'))
-                    : null,
-                ])
-              : null,
-
-            // Live / Last Update Job Progress Timeline (non-wrapping aligned rows, localized Chinese badges)
-            updJob.value
-              ? h('div', { style: { padding: '12px 14px', 'border-radius': '10px', border: '1px solid var(--border)', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
-                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '8px' } }, [
-                    h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
-                      isJobBusy.value ? h('span', { class: 'cph-spinner', style: { width: '14px', height: '14px' } }) : null,
-                      h('span', {
+        // 4. Live 5-Stage Pipeline Stepper + Dark Terminal Log Console (when job exists or watchdog logs opened)
+        (updJob.value || showConsolePanel.value)
+          ? h('section', { class: 'cph-cfg-card' }, [
+              h('div', { class: 'cph-cfg-head' }, [
+                h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                  isJobBusy.value ? h('span', { class: 'cph-spinner', style: { width: '15px', height: '15px' } }) : null,
+                  h('div', { class: 'cph-cfg-title' }, updJob.value ? `热更新执行流水 · ${updJob.value.action === 'rollback' ? '回滚' : '升级'} ${updJob.value.previousShortSha || '-'} → ${updJob.value.targetShortSha || '...'}` : '看门狗与更新日志控制台'),
+                  updJob.value
+                    ? h('span', {
                         class: wt(['pill',
                           updJob.value.status === 'succeeded' ? 'green'
                             : updJob.value.status === 'running' || updJob.value.status === 'restarting' ? 'blue'
                             : updJob.value.status === 'rolled_back' ? 'amber' : 'red']),
                       }, updJob.value.status === 'succeeded' ? '执行成功'
-                        : updJob.value.status === 'restarting' ? (reconnectCount.value > 0 ? `平滑重启重连中 (${reconnectCount.value})...` : '平滑重启与探活中...')
-                        : updJob.value.status === 'running' ? '正在执行热更新...'
-                        : updJob.value.status === 'rolled_back' ? '探活失败 · 已自动回滚'
-                        : '执行失败'),
-                      h('span', { class: 'mono', style: { 'font-size': '12px', color: 'var(--ink)', 'font-weight': '600' } },
-                        `${updJob.value.action === 'rollback' ? '回滚' : '更新'} ${updJob.value.previousShortSha || '-'} → ${updJob.value.targetShortSha || '...'}`),
-                      updJob.value.backupFile
-                        ? h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `热备：${updJob.value.backupFile}`)
-                        : null,
+                        : updJob.value.status === 'restarting' ? (reconnectCount.value > 0 ? `重启重连中 (${reconnectCount.value})` : '重启探活中')
+                        : updJob.value.status === 'running' ? '执行中'
+                        : updJob.value.status === 'rolled_back' ? '已自动回滚'
+                        : '执行失败')
+                    : null,
+                  updJob.value?.backupFile
+                    ? h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `热备：${updJob.value.backupFile}`)
+                    : null,
+                ]),
+                h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                  h('div', { class: 'segmented' }, [
+                    h('button', { type: 'button', class: wt(['seg-btn', { active: consoleTab.value === 'steps' }]), onClick: () => { consoleTab.value = 'steps'; } }, `执行流水 (${updJob.value?.steps?.length || 0})`),
+                    h('button', { type: 'button', class: wt(['seg-btn', { active: consoleTab.value === 'watchdog' }]), onClick: () => { consoleTab.value = 'watchdog'; void loadWatchdogLogs(false); } }, '看门狗原始日志'),
+                  ]),
+                  h('button', { type: 'button', class: 'btn sm', onClick: copyConsoleLog }, '复制日志'),
+                  updJob.value?.status === 'succeeded' && updJob.value?.reloadWebSuggested
+                    ? h('button', { type: 'button', class: 'btn primary sm', onClick: reloadWithFreshAssets }, '刷新加载新界面')
+                    : null,
+                ]),
+              ]),
+              h('div', { class: 'cph-cfg-body', style: { gap: '12px' } }, [
+                // 5-Stage Visual Stepper
+                updJob.value
+                  ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
+                      h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(120px, 1fr))', gap: '8px' } },
+                        pipelineInfo.value.stages.map((st) => h('div', {
+                          key: st.id,
+                          style: {
+                            padding: '8px 10px',
+                            'border-radius': '8px',
+                            border: `1px solid ${st.state === 'done' ? 'var(--emerald-border)' : st.state === 'active' ? 'var(--accent-border)' : st.state === 'error' ? 'var(--rose-border)' : 'var(--border)'}`,
+                            background: st.state === 'done' ? 'var(--emerald-bg)' : st.state === 'active' ? 'var(--accent-soft)' : st.state === 'error' ? 'var(--rose-bg)' : 'var(--surface-subtle)',
+                            display: 'flex',
+                            'align-items': 'center',
+                            gap: '8px',
+                          },
+                        }, [
+                          h('span', {
+                            style: {
+                              width: '20px',
+                              height: '20px',
+                              'border-radius': '50%',
+                              display: 'inline-flex',
+                              'align-items': 'center',
+                              'justify-content': 'center',
+                              'font-size': '11px',
+                              'font-weight': '700',
+                              'flex-shrink': '0',
+                              background: st.state === 'done' ? 'var(--emerald)' : st.state === 'active' ? 'var(--accent)' : st.state === 'error' ? 'var(--rose)' : 'var(--border-strong)',
+                              color: '#fff',
+                            },
+                          }, st.state === 'done' ? '✓' : st.state === 'error' ? '✕' : String(st.idx)),
+                          h('span', {
+                            style: {
+                              'font-size': '12px',
+                              'font-weight': st.state === 'pending' ? '500' : '600',
+                              color: st.state === 'done' ? 'var(--emerald)' : st.state === 'active' ? 'var(--accent)' : st.state === 'error' ? 'var(--rose)' : 'var(--muted)',
+                            },
+                          }, st.title),
+                        ]))
+                      ),
+                      h('div', { class: 'progress-track', style: { 'margin-top': '0' } }, [
+                        h('div', {
+                          class: 'progress-fill',
+                          style: {
+                            width: `${pipelineInfo.value.pct}%`,
+                            background: updJob.value.status === 'succeeded' ? 'var(--emerald)' : updJob.value.status === 'failed' || updJob.value.status === 'rolled_back' ? 'var(--rose)' : 'var(--accent)',
+                          },
+                        }),
+                      ]),
+                    ])
+                  : null,
+
+                updJob.value?.error
+                  ? h('div', { style: { padding: '8px 12px', 'border-radius': '8px', background: 'var(--rose-bg)', border: '1px solid var(--rose-border)', color: 'var(--rose)', 'font-size': '12.5px', 'font-weight': '500', 'word-break': 'break-word' } }, updJob.value.error)
+                  : null,
+
+                // Dark Terminal Output Box
+                consoleTab.value === 'steps'
+                  ? h('div', {
+                      class: 'mono',
+                      style: {
+                        background: '#0f172a',
+                        color: '#e2e8f0',
+                        'border-radius': '8px',
+                        padding: '12px 14px',
+                        'max-height': '220px',
+                        'overflow-y': 'auto',
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: '6px',
+                        'font-size': '11.5px',
+                        'line-height': '1.55',
+                      },
+                    }, (updJob.value?.steps || []).length === 0
+                      ? [h('div', { style: { color: '#94a3b8' } }, '暂无执行流水记录。')]
+                      : updJob.value.steps.map((st, idx) => h('div', {
+                          key: `${st.name}-${idx}`,
+                          style: { display: 'flex', 'align-items': 'flex-start', gap: '8px' },
+                        }, [
+                          h('span', { style: { color: '#64748b', 'flex-shrink': '0' } }, fmtTimeSecBj(st.at)),
+                          h('span', {
+                            style: {
+                              padding: '0 6px',
+                              'border-radius': '4px',
+                              'font-size': '10.5px',
+                              'font-weight': '600',
+                              'flex-shrink': '0',
+                              background: st.status === 'ok' ? '#064e3b' : st.status === 'error' ? '#881337' : '#1e3a8a',
+                              color: st.status === 'ok' ? '#6ee7b7' : st.status === 'error' ? '#fda4af' : '#93c5fd',
+                            },
+                          }, stepLabel(st.name)),
+                          h('span', { style: { color: st.status === 'error' ? '#fda4af' : '#e2e8f0', flex: '1', 'min-width': '0', 'word-break': 'break-word' } }, st.detail),
+                        ]))
+                    )
+                  : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } }, [
+                      h('div', { class: 'row', style: { 'justify-content': 'space-between', 'font-size': '11.5px' } }, [
+                        h('span', { class: 'text-muted' }, watchdogLog.value.updatedAt ? `文件：data/update-watchdog.log · 更新于 ${fmtTimeBj(watchdogLog.value.updatedAt)}` : '文件：data/update-watchdog.log'),
+                        h('button', { type: 'button', class: 'btn sm', disabled: watchdogLog.value.loading, onClick: () => loadWatchdogLogs(false) }, watchdogLog.value.loading ? '读取中...' : '刷新日志'),
+                      ]),
+                      h('pre', {
+                        class: 'mono',
+                        style: {
+                          background: '#0f172a',
+                          color: '#cbd5e1',
+                          'border-radius': '8px',
+                          padding: '12px 14px',
+                          'max-height': '220px',
+                          'overflow-y': 'auto',
+                          'white-space': 'pre-wrap',
+                          'word-break': 'break-word',
+                          margin: '0',
+                          'font-size': '11.5px',
+                          'line-height': '1.55',
+                        },
+                      }, watchdogLog.value.log || '（暂无看门狗日志，仅在触发后端平滑重启或自动回滚时生成）'),
                     ]),
-                    updJob.value.status === 'succeeded' && updJob.value.reloadWebSuggested
-                      ? h('button', {
-                          type: 'button',
-                          class: 'btn primary sm',
-                          onClick: reloadWithFreshAssets,
-                        }, '刷新页面加载新界面')
+              ]),
+            ])
+          : null,
+
+        // 5. Rich Update Preview & Categorized Diff Inspector Card (when hasUpdate is true)
+        updCheck.value?.hasUpdate
+          ? h('section', { class: 'cph-cfg-card', style: { 'border-color': 'var(--accent-border)' } }, [
+              h('div', { class: 'cph-cfg-head', style: { background: 'var(--accent-soft)' } }, [
+                h('div', null, [
+                  h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                    h('div', { class: 'cph-cfg-title' }, `待更新变更分析：${updCheck.value.localShortSha} → ${updCheck.value.remoteShortSha}`),
+                    h('span', { class: wt(['pill', modeInfo.value.cls]) }, modeInfo.value.label),
+                    h('span', { class: 'pill mono', style: { 'font-size': '11px' } }, `${updCheck.value.aheadCount} 提交 · ${updCheck.value.changedFilesCount} 文件`),
+                    (updCheck.value.totalAdditions || updCheck.value.totalDeletions)
+                      ? h('span', { class: 'mono', style: { 'font-size': '11.5px', 'font-weight': '600' } }, [
+                          h('span', { style: { color: 'var(--emerald)' } }, `+${updCheck.value.totalAdditions || 0}`),
+                          h('span', { style: { color: 'var(--muted)', margin: '0 4px' } }, '/'),
+                          h('span', { style: { color: 'var(--rose)' } }, `-${updCheck.value.totalDeletions || 0}`),
+                        ])
                       : null,
                   ]),
-                  updJob.value.error
-                    ? h('div', { style: { 'font-size': '12px', color: 'var(--rose)', 'font-weight': '500', 'word-break': 'break-word' } }, updJob.value.error)
-                    : null,
-                  Array.isArray(updJob.value.steps) && updJob.value.steps.length > 0
-                    ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px', 'max-height': '220px', 'overflow-y': 'auto' } },
-                        updJob.value.steps.map((st, idx) => h('div', {
-                          key: `${st.name}-${idx}`,
-                          style: { display: 'flex', 'align-items': 'flex-start', gap: '8px', 'font-size': '12px', 'line-height': '1.5' },
-                        }, [
-                          h('span', { class: 'text-muted mono', style: { 'font-size': '11px', 'flex-shrink': '0', 'padding-top': '2px' } }, fmtTimeSecBj(st.at)),
-                          h('span', { class: wt(['pill', st.status === 'ok' ? 'green' : st.status === 'error' ? 'red' : 'blue']), style: { 'font-size': '10.5px', 'flex-shrink': '0' } }, stepLabel(st.name)),
-                          h('span', { style: { color: st.status === 'error' ? 'var(--rose)' : 'var(--ink)', flex: '1', 'min-width': '0', 'word-break': 'break-word' } }, st.detail),
-                        ]))
-                      )
-                    : null,
-                ])
-              : null,
+                  h('div', { class: 'cph-cfg-sub' }, modeInfo.value.hint),
+                ]),
+                updCheck.value.compareUrl
+                  ? h('a', {
+                      href: updCheck.value.compareUrl,
+                      target: '_blank',
+                      rel: 'noopener noreferrer',
+                      class: 'btn sm',
+                    }, 'GitHub 对比 Diff ↗')
+                  : null,
+              ]),
+              h('div', { class: 'cph-cfg-body', style: { gap: '12px' } }, [
+                updCheck.value.diverged
+                  ? h('label', { class: 'row', style: { gap: '8px', 'font-size': '12px', color: 'var(--amber)', cursor: 'pointer', padding: '8px 12px', 'border-radius': '8px', background: 'var(--amber-bg)', border: '1px solid var(--amber-border)' } }, [
+                      h('input', {
+                        type: 'checkbox',
+                        checked: forceResetDiverged.value,
+                        onChange: (e) => { forceResetDiverged.value = Boolean(e.target.checked); },
+                      }),
+                      h('span', null, `⚠ 本地分支含 ${updCheck.value.localAheadCount} 个未推送提交，已与远端分叉；勾选以强制对齐 GitHub 目标版本（git reset --hard）`),
+                    ])
+                  : null,
 
-            // Hot-update mode architecture guide strip (3 compact cards)
-            h('div', { class: 'grid-3', style: { gap: '10px' } }, [
-              h('div', { style: { padding: '10px 12px', 'border-radius': '8px', background: 'var(--surface-subtle)', border: '1px solid var(--border)' } }, [
-                h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px' } }, [
-                  h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, '纯前端 / 文档热更新'),
-                  h('span', { class: 'pill green', style: { 'font-size': '10px' } }, '零重启'),
+                h('div', { class: 'grid-2', style: { gap: '14px', 'align-items': 'start' } }, [
+                  // Left: Commits timeline
+                  h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'min-width': '0' } }, [
+                    h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'font-weight': '600' } }, `新增提交 (${(updCheck.value.commits || []).length})`),
+                    h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'max-height': '250px', 'overflow-y': 'auto' } },
+                      (updCheck.value.commits || []).map((c) => h('div', {
+                        key: c.sha,
+                        style: { padding: '8px 10px', 'border-radius': '8px', background: 'var(--surface-subtle)', border: '1px solid var(--border)', display: 'flex', 'flex-direction': 'column', gap: '4px', 'min-width': '0' },
+                      }, [
+                        h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px', 'flex-wrap': 'wrap' } }, [
+                          h('a', {
+                            href: `https://github.com/${updConfig.value.repo}/commit/${c.sha}`,
+                            target: '_blank',
+                            rel: 'noopener noreferrer',
+                            class: 'pill blue mono',
+                            style: { 'font-size': '10.5px', 'text-decoration': 'none', 'flex-shrink': '0' },
+                          }, `${c.shortSha} ↗`),
+                          h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `${c.author ? `${c.author} · ` : ''}${fmtTimeBj(c.date)}`),
+                        ]),
+                        h('div', { style: { 'font-size': '12.5px', color: 'var(--ink)', 'font-weight': '500', 'word-break': 'break-word' } }, c.message),
+                      ]))
+                    ),
+                  ]),
+                  // Right: Categorized file diff stats
+                  h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'min-width': '0' } }, [
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px', 'flex-wrap': 'wrap' } }, [
+                      h('span', { class: 'text-muted', style: { 'font-size': '11.5px', 'font-weight': '600' } }, '变更文件范围'),
+                      h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } }, [
+                        h('button', {
+                          type: 'button',
+                          class: wt(['preset-chip', { active: fileCatFilter.value === 'all' }]),
+                          style: fileCatFilter.value === 'all' ? { background: 'var(--accent-soft)', 'border-color': 'var(--accent-border)', color: 'var(--accent)', 'font-weight': '600' } : {},
+                          onClick: () => { fileCatFilter.value = 'all'; },
+                        }, `全部 (${updCheck.value.changedFilesCount})`),
+                        ...['frontend', 'backend', 'channel', 'deps', 'docs']
+                          .filter((cat) => Number(updCheck.value.categoryCounts?.[cat] || 0) > 0)
+                          .map((cat) => h('button', {
+                            key: cat,
+                            type: 'button',
+                            class: 'preset-chip',
+                            style: fileCatFilter.value === cat ? { background: 'var(--accent-soft)', 'border-color': 'var(--accent-border)', color: 'var(--accent)', 'font-weight': '600' } : {},
+                            onClick: () => { fileCatFilter.value = cat; },
+                          }, `${CAT_META[cat].label} (${updCheck.value.categoryCounts[cat]})`)),
+                      ]),
+                    ]),
+                    h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'max-height': '250px', 'overflow-y': 'auto', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)', padding: '6px' } },
+                      filteredFileStats.value.map((f) => h('div', {
+                        key: f.file,
+                        style: { display: 'flex', 'align-items': 'center', 'justify-content': 'space-between', gap: '8px', padding: '4px 6px', 'border-radius': '6px', background: 'var(--surface)', border: '1px solid var(--border-subtle)', 'font-size': '11.5px' },
+                      }, [
+                        h('div', { style: { display: 'flex', 'align-items': 'center', gap: '6px', flex: '1', 'min-width': '0' } }, [
+                          h('span', { class: wt(['pill', CAT_META[f.category]?.cls || '']), style: { 'font-size': '9.5px', padding: '1px 6px', 'flex-shrink': '0' } }, CAT_META[f.category]?.label || '其他'),
+                          h('span', { class: 'mono', style: { color: 'var(--ink)', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: f.file }, f.file),
+                        ]),
+                        (f.additions || f.deletions)
+                          ? h('span', { class: 'mono tabular', style: { 'flex-shrink': '0', 'font-size': '11px' } }, [
+                              h('span', { style: { color: 'var(--emerald)', 'margin-right': '4px' } }, `+${f.additions}`),
+                              h('span', { style: { color: 'var(--rose)' } }, `-${f.deletions}`),
+                            ])
+                          : null,
+                      ]))
+                    ),
+                  ]),
                 ]),
-                h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'line-height': '1.5' } }, '仅变更前端资源或文档时直接落盘生效，不中断任何在途对话流，一键防缓存刷新即可切换新界面。'),
               ]),
-              h('div', { style: { padding: '10px 12px', 'border-radius': '8px', background: 'var(--surface-subtle)', border: '1px solid var(--border)' } }, [
-                h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px' } }, [
-                  h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, '后端平滑排空重启'),
-                  h('span', { class: 'pill blue', style: { 'font-size': '10px' } }, '事务保护'),
-                ]),
-                h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'line-height': '1.5' } }, '自动执行 SQLite 热备 → 语法与独立内存启动自检 → 排空活跃流 → PM2 平滑重启，预检失败零影响。'),
+            ])
+          : null,
+
+        // 6. Balanced 2-Column Lower Workspace: Strategy & Automation (Left) | Version History & Snapshots (Right)
+        h('div', { class: 'grid-2', style: { gap: '14px', 'align-items': 'start' } }, [
+          // Left Card: Update Source, Proxy & Automation Strategy
+          h('section', { class: 'cph-cfg-card' }, [
+            h('div', { class: 'cph-cfg-head' }, [
+              h('div', null, [
+                h('div', { class: 'cph-cfg-title' }, '更新策略、代理通道与自动巡检'),
+                h('div', { class: 'cph-cfg-sub' }, '配置 GitHub 仓库、拉取代理节点、定时检测周期与安全门禁'),
               ]),
-              h('div', { style: { padding: '10px 12px', 'border-radius': '8px', background: 'var(--surface-subtle)', border: '1px solid var(--border)' } }, [
-                h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px' } }, [
-                  h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, '看门狗探活与自动回滚'),
-                  h('span', { class: 'pill amber', style: { 'font-size': '10px' } }, '防宕机'),
+              h('button', {
+                type: 'button',
+                class: 'btn sm',
+                onClick: () => loadWatchdogLogs(true),
+              }, '看门狗日志'),
+            ]),
+            h('div', { class: 'cph-cfg-body', style: { gap: '12px' } }, [
+              h('div', { class: 'grid-2', style: { gap: '10px' } }, [
+                h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                  h('label', null, 'GitHub 仓库 (owner/repo)'),
+                  h('input', {
+                    type: 'text',
+                    class: 'input mono',
+                    value: updForm.value.repo,
+                    onInput: (e) => { formDirty = true; updForm.value.repo = e.target.value; },
+                  }),
                 ]),
-                h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'line-height': '1.5' } }, '独立脱离进程监控新版本 /health 30 秒，异常自动回滚代码及生产依赖并拉起旧版本。'),
+                h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                  h('label', null, '追踪分支'),
+                  h('input', {
+                    type: 'text',
+                    class: 'input mono',
+                    value: updForm.value.branch,
+                    onInput: (e) => { formDirty = true; updForm.value.branch = e.target.value; },
+                  }),
+                ]),
+              ]),
+              h('div', { class: 'grid-2', style: { gap: '10px' } }, [
+                h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                  h('label', null, 'Git Remote 名称'),
+                  h('input', {
+                    type: 'text',
+                    class: 'input mono',
+                    value: updForm.value.remote,
+                    onInput: (e) => { formDirty = true; updForm.value.remote = e.target.value; },
+                  }),
+                ]),
+                h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                  h('label', null, '拉取网络通道'),
+                  h('select', {
+                    class: 'select',
+                    value: updForm.value.proxyId,
+                    onChange: (e) => { formDirty = true; updForm.value.proxyId = e.target.value; },
+                  }, [
+                    h('option', { value: '' }, '直连 GitHub (SSH / 直连)'),
+                    ...updProxies.value.map((px) => h('option', { key: px.id, value: px.id }, `${px.label || px.host}${px.exitRegion ? ` · ${px.exitRegion}` : ''}`)),
+                  ]),
+                ]),
+              ]),
+              h('div', { class: 'grid-2', style: { gap: '10px' } }, [
+                h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                  h('label', null, '后台定时自动巡检'),
+                  h('select', {
+                    class: 'select',
+                    value: String(updForm.value.autoCheckIntervalMin),
+                    onChange: (e) => { formDirty = true; updForm.value.autoCheckIntervalMin = Number(e.target.value); },
+                  }, [
+                    h('option', { value: '0' }, '关闭自动巡检（仅手动）'),
+                    h('option', { value: '30' }, '每 30 分钟检测一次'),
+                    h('option', { value: '120' }, '每 2 小时检测一次'),
+                    h('option', { value: '360' }, '每 6 小时检测一次（推荐）'),
+                    h('option', { value: '720' }, '每 12 小时检测一次'),
+                    h('option', { value: '1440' }, '每 24 小时检测一次'),
+                  ]),
+                ]),
+                h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                  h('label', null, '重启前排空在途流上限 (0–60 秒)'),
+                  h('input', {
+                    type: 'number',
+                    min: 0,
+                    max: 60,
+                    class: 'input tabular',
+                    value: updForm.value.autoDrainSec,
+                    onInput: (e) => { formDirty = true; updForm.value.autoDrainSec = e.target.value === '' ? '' : Number(e.target.value); },
+                  }),
+                ]),
+              ]),
+              h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px', padding: '10px 12px', 'border-radius': '8px', background: 'var(--surface-subtle)', border: '1px solid var(--border)' } }, [
+                h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '10px', 'flex-wrap': 'nowrap' } }, [
+                  h('div', null, [
+                    h('div', { style: { 'font-size': '12.5px', 'font-weight': '600', color: 'var(--ink)' } }, '发现新版本自动推送 Webhook 告警'),
+                    h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '复用系统设置中的飞书 / 钉钉 / Telegram Webhook，按 Commit 去重防刷屏'),
+                  ]),
+                  h('button', {
+                    type: 'button',
+                    class: wt(['cph-switch', { on: updForm.value.notifyWebhook }]),
+                    role: 'switch',
+                    'aria-checked': updForm.value.notifyWebhook,
+                    onClick: () => { formDirty = true; updForm.value.notifyWebhook = !updForm.value.notifyWebhook; },
+                  }, [h('span', { class: 'cph-switch-dot' })]),
+                ]),
+                h('div', { style: { height: '1px', background: 'var(--border-subtle)' } }),
+                h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '10px', 'flex-wrap': 'nowrap' } }, [
+                  h('div', null, [
+                    h('div', { style: { 'font-size': '12.5px', 'font-weight': '600', color: 'var(--ink)' } }, '重启前运行完整 Smoke 回归门禁'),
+                    h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '额外运行全部回归测试（多耗时约 25s），适合对稳定性要求极高的生产场景'),
+                  ]),
+                  h('button', {
+                    type: 'button',
+                    class: wt(['cph-switch', { on: updForm.value.runSmokeTest }]),
+                    role: 'switch',
+                    'aria-checked': updForm.value.runSmokeTest,
+                    onClick: () => { formDirty = true; updForm.value.runSmokeTest = !updForm.value.runSmokeTest; },
+                  }, [h('span', { class: 'cph-switch-dot' })]),
+                ]),
+              ]),
+              h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap' } }, [
+                h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } },
+                  updStatus.value?.autoCheckNextAt ? `下次自动巡检：${fmtTimeBj(updStatus.value.autoCheckNextAt)}` : '自动巡检未开启'),
+                h('div', { class: 'row', style: { gap: '6px' } }, [
+                  h('button', { type: 'button', class: 'btn sm', onClick: () => syncFormFromConfig(updStatus.value?.config) }, '还原'),
+                  h('button', { type: 'button', class: 'btn primary sm', disabled: savingUpdCfg.value, onClick: saveUpdateConfigNow }, savingUpdCfg.value ? '保存中...' : '保存更新策略'),
+                ]),
               ]),
             ]),
           ]),
-        ]),
 
-        // Card 2: Recent Local Git Commits & Update/Rollback History
-        (recentCommits.value.length > 0 || updHistory.value.length > 0)
-          ? h('section', { class: 'cph-cfg-card' }, [
-              h('div', { class: 'cph-cfg-head' }, [
-                h('div', null, [
-                  h('div', { class: 'cph-cfg-title' }, '版本提交历史与一键回退'),
-                  h('div', { class: 'cph-cfg-sub' }, '展示本地最近提交与在线更新/回滚记录，支持一键切换任意历史版本'),
-                ]),
-                updHistory.value.length > 0
-                  ? h('span', { class: 'pill blue' }, `在线操作 ${updHistory.value.length} 次`)
-                  : null,
+          // Right Card: Version History, Audit Log & Pre-Update Snapshots (3-in-1 segmented card)
+          h('section', { class: 'cph-cfg-card' }, [
+            h('div', { class: 'cph-cfg-head' }, [
+              h('div', { class: 'cph-cfg-title' }, '版本历史与快照回退'),
+              h('div', { class: 'segmented' }, [
+                h('button', { type: 'button', class: wt(['seg-btn', { active: historyTab.value === 'commits' }]), onClick: () => { historyTab.value = 'commits'; } }, `本地提交 (${recentCommits.value.length})`),
+                h('button', { type: 'button', class: wt(['seg-btn', { active: historyTab.value === 'history' }]), onClick: () => { historyTab.value = 'history'; } }, `更新记录 (${updHistory.value.length})`),
+                h('button', { type: 'button', class: wt(['seg-btn', { active: historyTab.value === 'backups' }]), onClick: () => { historyTab.value = 'backups'; void loadSnapshots(); } }, `热备快照 (${updSnapshots.value.length})`),
               ]),
-              h('div', { class: 'cph-cfg-body', style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
-                updHistory.value.length > 0
-                  ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } }, [
-                      h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'font-weight': '600' } }, '最近在线更新 / 回滚记录'),
-                      ...updHistory.value.slice(0, 6).map((item) => {
-                        const targetRbSha = item.fromSha && item.fromSha !== updLocal.value.commitSha
-                          ? item.fromSha
-                          : (item.toSha && item.toSha !== updLocal.value.commitSha ? item.toSha : '');
-                        const targetRbShort = targetRbSha ? targetRbSha.slice(0, 7) : '';
-                        return h('div', {
-                          key: item.id,
-                          class: 'row',
-                          style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap', padding: '7px 10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)', 'font-size': '12px' },
-                        }, [
-                          h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'align-items': 'center', flex: '1', 'min-width': '200px' } }, [
-                            h('span', { class: wt(['pill', item.action === 'rollback' ? 'amber' : 'blue']), style: { 'font-size': '10.5px' } }, item.action === 'rollback' ? '回滚' : '热更新'),
-                            h('span', { class: 'mono', style: { 'font-weight': '600', color: 'var(--ink)' } }, `${item.fromShortSha} → ${item.toShortSha}`),
-                            item.commitMessage ? h('span', { class: 'text-muted', style: { 'word-break': 'break-word' } }, item.commitMessage) : null,
-                          ]),
-                          h('div', { class: 'row', style: { gap: '8px', 'align-items': 'center' } }, [
-                            h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, fmtTimeBj(item.at)),
+            ]),
+            h('div', { class: 'cph-cfg-body', style: { gap: '8px' } }, [
+              // Tab A: Local Git Commits
+              historyTab.value === 'commits'
+                ? (recentCommits.value.length === 0
+                    ? h('div', { class: 'text-muted', style: { 'font-size': '12.5px', padding: '18px 0', 'text-align': 'center' } }, '当前部署目录无本地 Git 提交历史')
+                    : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'max-height': '398px', 'overflow-y': 'auto' } },
+                        recentCommits.value.map((c) => {
+                          const isCurrent = c.sha === updLocal.value.commitSha;
+                          return h('div', {
+                            key: c.sha,
+                            style: {
+                              padding: '8px 10px',
+                              'border-radius': '8px',
+                              border: `1px solid ${isCurrent ? 'var(--accent-border)' : 'var(--border)'}`,
+                              background: isCurrent ? 'var(--accent-soft)' : 'var(--surface-subtle)',
+                              display: 'flex',
+                              'align-items': 'center',
+                              'justify-content': 'space-between',
+                              gap: '8px',
+                              'flex-wrap': 'wrap',
+                            },
+                          }, [
+                            h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '3px', flex: '1', 'min-width': '180px' } }, [
+                              h('div', { class: 'row', style: { gap: '6px', 'align-items': 'center' } }, [
+                                h('a', {
+                                  href: `https://github.com/${updConfig.value.repo}/commit/${c.sha}`,
+                                  target: '_blank',
+                                  rel: 'noopener noreferrer',
+                                  class: wt(['pill mono', isCurrent ? 'blue' : '']),
+                                  style: { 'font-size': '10.5px', 'text-decoration': 'none' },
+                                }, c.shortSha),
+                                isCurrent ? h('span', { class: 'pill green', style: { 'font-size': '10px' } }, '当前运行') : null,
+                                h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, fmtTimeBj(c.date)),
+                              ]),
+                              h('div', { style: { 'font-size': '12px', color: 'var(--ink)', 'font-weight': isCurrent ? '600' : '400', 'word-break': 'break-word' } }, c.message),
+                            ]),
+                            !isCurrent
+                              ? h('button', {
+                                  type: 'button',
+                                  class: 'btn sm',
+                                  disabled: isJobBusy.value || applyingUpd.value,
+                                  onClick: () => triggerRollback(c.sha, c.shortSha, c.message),
+                                }, '回退')
+                              : null,
+                          ]);
+                        })
+                      ))
+                : null,
+
+              // Tab B: Online Update & Rollback Audit History
+              historyTab.value === 'history'
+                ? (updHistory.value.length === 0
+                    ? h('div', { class: 'text-muted', style: { 'font-size': '12.5px', padding: '18px 0', 'text-align': 'center' } }, '尚无通过控制台触发的在线更新或回滚记录。')
+                    : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'max-height': '398px', 'overflow-y': 'auto' } },
+                        updHistory.value.slice(0, 12).map((item) => {
+                          const targetRbSha = item.fromSha && item.fromSha !== updLocal.value.commitSha
+                            ? item.fromSha
+                            : (item.toSha && item.toSha !== updLocal.value.commitSha ? item.toSha : '');
+                          const targetRbShort = targetRbSha ? targetRbSha.slice(0, 7) : '';
+                          return h('div', {
+                            key: item.id,
+                            style: {
+                              padding: '8px 10px',
+                              'border-radius': '8px',
+                              border: '1px solid var(--border)',
+                              background: 'var(--surface-subtle)',
+                              display: 'flex',
+                              'align-items': 'center',
+                              'justify-content': 'space-between',
+                              gap: '8px',
+                              'flex-wrap': 'wrap',
+                            },
+                          }, [
+                            h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '3px', flex: '1', 'min-width': '180px' } }, [
+                              h('div', { class: 'row', style: { gap: '6px', 'align-items': 'center' } }, [
+                                h('span', { class: wt(['pill', item.action === 'rollback' ? 'amber' : 'blue']), style: { 'font-size': '10px' } }, item.action === 'rollback' ? '回滚' : '热更新'),
+                                h('span', { class: 'mono', style: { 'font-size': '12px', 'font-weight': '600', color: 'var(--ink)' } }, `${item.fromShortSha} → ${item.toShortSha}`),
+                                item.durationMs ? h('span', { class: 'text-muted mono', style: { 'font-size': '10.5px' } }, `${(item.durationMs / 1000).toFixed(1)}s`) : null,
+                              ]),
+                              item.commitMessage ? h('div', { style: { 'font-size': '12px', color: 'var(--ink-secondary)', 'word-break': 'break-word' } }, item.commitMessage) : null,
+                              h('div', { class: 'text-muted mono', style: { 'font-size': '10.5px' } }, `${fmtTimeBj(item.at)}${item.backupFile ? ` · 热备 ${item.backupFile}` : ''}`),
+                            ]),
                             targetRbSha
                               ? h('button', {
                                   type: 'button',
@@ -8932,47 +9545,45 @@ export function create_SettingsUpdatePanel() {
                                   onClick: () => triggerRollback(targetRbSha, targetRbShort, item.commitMessage),
                                 }, `切回 ${targetRbShort}`)
                               : null,
-                          ]),
-                        ]);
-                      }),
-                    ])
-                  : null,
+                          ]);
+                        })
+                      ))
+                : null,
 
-                recentCommits.value.length > 0
-                  ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } }, [
-                      h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'font-weight': '600' } }, '本地 Git 最近提交'),
-                      ...recentCommits.value.map((c) => {
-                        const isCurrent = c.sha === updLocal.value.commitSha;
-                        return h('div', {
-                          key: c.sha,
-                          class: 'row',
-                          style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap', padding: '7px 10px', border: '1px solid var(--border)', 'border-radius': '8px', background: isCurrent ? 'var(--accent-soft)' : 'var(--surface)', 'border-color': isCurrent ? 'var(--accent-border)' : 'var(--border)', 'font-size': '12px' },
-                        }, [
-                          h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'align-items': 'center', flex: '1', 'min-width': '200px' } }, [
-                            h('span', { class: wt(['pill mono', isCurrent ? 'blue' : '']), style: { 'font-size': '10.5px' } }, c.shortSha),
-                            isCurrent ? h('span', { class: 'pill green', style: { 'font-size': '10px' } }, '当前运行') : null,
-                            h('span', { style: { color: 'var(--ink)', 'font-weight': isCurrent ? '600' : '400', 'word-break': 'break-word' } }, c.message),
-                          ]),
-                          h('div', { class: 'row', style: { gap: '8px', 'align-items': 'center' } }, [
-                            h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, fmtTimeBj(c.date)),
-                            !isCurrent
-                              ? h('button', {
-                                  type: 'button',
-                                  class: 'btn sm',
-                                  disabled: isJobBusy.value || applyingUpd.value,
-                                  onClick: () => triggerRollback(c.sha, c.shortSha, c.message),
-                                }, `回退至此版`)
-                              : null,
-                          ]),
-                        ]);
-                      }),
-                    ])
-                  : null,
-              ]),
-            ])
-          : null,
+              // Tab C: SQLite Hot-Backup Snapshots
+              historyTab.value === 'backups'
+                ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px' } }, [
+                      h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '每次在线更新/回滚前自动执行 VACUUM INTO 热备（保留最新 5 份）'),
+                      h('button', { type: 'button', class: 'btn primary sm', disabled: creatingSnap.value, onClick: createSnapshotQuick }, creatingSnap.value ? '热备中...' : '立即生成热备'),
+                    ]),
+                    updSnapshots.value.length === 0
+                      ? h('div', { class: 'text-muted', style: { 'font-size': '12.5px', padding: '14px 0', 'text-align': 'center' } }, '暂无本地 SQLite 热备文件')
+                      : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px', 'max-height': '310px', 'overflow-y': 'auto' } },
+                          updSnapshots.value.slice(0, 12).map((it) => h('div', {
+                            key: it.fileName,
+                            class: 'row',
+                            style: { 'justify-content': 'space-between', gap: '8px', padding: '7px 10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)', 'font-size': '12px' },
+                          }, [
+                            h('div', { class: 'row', style: { gap: '6px', 'min-width': '0' } }, [
+                              it.fileName.includes('pre-update') || it.fileName.includes('pre-rollback')
+                                ? h('span', { class: 'pill purple', style: { 'font-size': '9.5px' } }, '更新前热备')
+                                : h('span', { class: 'pill green', style: { 'font-size': '9.5px' } }, '定时快照'),
+                              h('span', { class: 'mono', style: { color: 'var(--ink)', 'font-weight': '600', 'word-break': 'break-all' } }, it.fileName),
+                            ]),
+                            h('div', { class: 'row', style: { gap: '8px', 'flex-shrink': '0' } }, [
+                              h('span', { class: 'pill blue tabular', style: { 'font-size': '10.5px' } }, fmtBytes(it.sizeBytes)),
+                              h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, fmtTimeBj(it.createdAt)),
+                            ]),
+                          ]))
+                        ),
+                  ])
+                : null,
+            ]),
+          ]),
+        ]),
 
-        // Native In-Page Confirmation Modal (.modal-mask / .modal-box)
+        // Native In-Page Confirmation Modal
         confirmModal.value
           ? h('div', {
               class: 'modal-mask',
@@ -9002,7 +9613,6 @@ export function create_SettingsUpdatePanel() {
     },
   });
 }
-
 
 export function create_SettingsSystemOpsPanel() {
   const R = globalThis.__CPH_RUNTIME__;

@@ -167,6 +167,7 @@ socks5h://u:p@9.9.9.9:1080 节点备注`},null,512),[[Ot,f.value]]),p("div",Aht,
     };
     const a=lt(_parseSetTab());
     const retryCooldownCount=lt(0);
+    const updateAheadCount=lt(0);
     const focusImport=lt(!!r.focusImportProp||(typeof window<"u"&&window.location.hash.includes("/import")));
     function _setTab(tb,imp=!1){a.value=tb;focusImport.value=!!imp;n("tab-change",tb,!!imp);}
     ji(()=>r.initialTab,tb=>{if(_SET_TABS.includes(tb)&&a.value!==tb)a.value=tb;});
@@ -179,15 +180,18 @@ socks5h://u:p@9.9.9.9:1080 节点备注`},null,512),[[Ot,f.value]]),p("div",Aht,
         focusImport.value=window.location.hash.includes("/import");
       }
     };
+    const _onUpdBadge=(ev)=>{const d=ev&&ev.detail||{};updateAheadCount.value=d.hasUpdate?Math.max(1,Number(d.aheadCount||1)):0;};
     Fa(()=>{
       window.addEventListener("cph:open-security",_onOpenSec);
       window.addEventListener("cph:open-import",_onOpenImp);
       window.addEventListener("hashchange",_onHashSet);
+      window.addEventListener("cph:update-badge",_onUpdBadge);
     });
     Ms(()=>{
       window.removeEventListener("cph:open-security",_onOpenSec);
       window.removeEventListener("cph:open-import",_onOpenImp);
       window.removeEventListener("hashchange",_onHashSet);
+      window.removeEventListener("cph:update-badge",_onUpdBadge);
     });
 
     const i=lt(t.initialChannels||[]),o=lt([]),s=lt({}),l=lt(""),u=lt([]),c=lt([]);
@@ -239,7 +243,7 @@ print(resp.choices[0].message.content)`;
 
     async function B(){
       try{
-        const[H,V,vt,Z,Lt,Yt,pe,cs]=await Promise.all([
+        const[H,V,vt,Z,Lt,Yt,pe,cs,_updSt]=await Promise.all([
           zt("/api/keys"),
           zt("/api/settings"),
           zt("/api/channels"),
@@ -247,7 +251,8 @@ print(resp.choices[0].message.content)`;
           zt("/api/auth/status").catch(()=>null),
           zt("/api/settings/prompt-sanitizer").catch(()=>({rules:[]})),
           zt("/api/settings/account-limiters").catch(()=>({rules:[]})),
-          zt("/api/global/cache").catch(()=>null)
+          zt("/api/global/cache").catch(()=>null),
+          zt("/api/system/update/status").catch(()=>null)
         ]);
         o.value=H.keys||[];
         !y.value&&o.value.length>0&&(y.value=o.value[0].id);
@@ -257,6 +262,7 @@ print(resp.choices[0].message.content)`;
         i.value=vt.channels||i.value;
         P.value=Z;$.value=Lt;
         if(cs)cacheStats.value=cs;
+        if(arguments.length>=0){const _us=_updSt;if(_us&&_us.lastCheck&&_us.lastCheck.hasUpdate)updateAheadCount.value=Math.max(1,Number(_us.lastCheck.aheadCount||1));}
         u.value=(Yt.rules||[]).map(de=>({...de,rolesText:(de.roles||[]).join(", "),channelsText:(de.channels||[]).join(", ")}));
         c.value=pe.rules||[];
       }catch(H){n("notify",H.message);}
@@ -489,7 +495,7 @@ print(resp.choices[0].message.content)`;
             yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="retry"}]),onClick:()=>_setTab("retry")},[yt(St,{name:"refresh",size:14}),yt("span",null,"重试与冷却"),retryCooldownCount.value>0?yt("span",{class:"tab-count",style:{background:"#fee2e2",color:"#b91c1c"}},String(retryCooldownCount.value)):ot("",!0)]),
             yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="guardrails"}]),onClick:()=>_setTab("guardrails")},[yt(St,{name:"shield",size:14}),yt("span",null,"安全护栏与巡检"),yt("span",{class:"tab-count"},String(u.value.length+c.value.length))]),
             yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="system"}]),onClick:()=>_setTab("system")},[yt(St,{name:"server",size:14}),yt("span",null,"备份导入与登录保护")]),
-            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="update"}]),onClick:()=>_setTab("update")},[yt(St,{name:"refresh",size:14}),yt("span",null,"在线更新")])
+            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="update"}]),onClick:()=>_setTab("update")},[yt(St,{name:"refresh",size:14}),yt("span",null,"在线更新"),updateAheadCount.value>0?yt("span",{class:"tab-count",style:{background:"var(--accent-soft)",color:"var(--accent)"}},`+${updateAheadCount.value}`):ot("",!0)])
           ])
         ])
       ]),
@@ -1734,4 +1740,4 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
       ):ot("",!0)
     ],2)
   );
-}});globalThis.__CPH_BUNDLE_VER__="20261213c";globalThis.__CPH_RUNTIME__={openAliyunCaptcha:nm,vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct,ModelPlayground:Ik}};try{const _pro=await import("./cph-pro-views.js?v=20261213c");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),CreditsHubView:_pro.create_CreditsHubView(),SettingsCacheStickyPanel:_pro.create_SettingsCacheStickyPanel(),SettingsSystemOpsPanel:_pro.create_SettingsSystemOpsPanel(),SettingsUpdatePanel:_pro.create_SettingsUpdatePanel(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),SettingsRetryPanel:_pro.create_SettingsRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}try{const _st=await import("./cph-pod-studios.js?v=20261213c");const _reg=_st.createPodStudioRegistry();globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{getPodView:_reg.getPodView,studioIds:_reg.studioIds});}catch(_se){console.error("[CPH-STUDIOS] load failed:",_se);}try{const _av2=await import("./cph-activities-v2.js?v=20261213c");globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{ActivitiesTabPro:_av2.create_ActivitiesTabProV2()});}catch(_ae){console.error("[CPH-ACT-V2] load failed:",_ae);}F3(k1t).mount("#app");
+}});globalThis.__CPH_BUNDLE_VER__="20261213d";globalThis.__CPH_RUNTIME__={openAliyunCaptcha:nm,vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct,ModelPlayground:Ik}};try{const _pro=await import("./cph-pro-views.js?v=20261213d");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),CreditsHubView:_pro.create_CreditsHubView(),SettingsCacheStickyPanel:_pro.create_SettingsCacheStickyPanel(),SettingsSystemOpsPanel:_pro.create_SettingsSystemOpsPanel(),SettingsUpdatePanel:_pro.create_SettingsUpdatePanel(),GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),SettingsRetryPanel:_pro.create_SettingsRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}try{const _st=await import("./cph-pod-studios.js?v=20261213d");const _reg=_st.createPodStudioRegistry();globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{getPodView:_reg.getPodView,studioIds:_reg.studioIds});}catch(_se){console.error("[CPH-STUDIOS] load failed:",_se);}try{const _av2=await import("./cph-activities-v2.js?v=20261213d");globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{ActivitiesTabPro:_av2.create_ActivitiesTabProV2()});}catch(_ae){console.error("[CPH-ACT-V2] load failed:",_ae);}F3(k1t).mount("#app");

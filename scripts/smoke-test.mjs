@@ -4836,7 +4836,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261213c') && webJs.includes('?v=20261213c'));
+    assert.ok(webHtml.includes('?v=20261213d') && webJs.includes('?v=20261213d'));
 });
 
 
@@ -5278,7 +5278,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261213c") && mainJs.includes("?v=20261213c") && proJs.includes("?v=20261213c"));
+    assert.ok(html.includes("?v=20261213d") && mainJs.includes("?v=20261213d") && proJs.includes("?v=20261213d"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7246,7 +7246,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
     const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
-    assert.ok(html.includes('20261213c') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(html.includes('20261213d') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
     assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
 
@@ -7620,7 +7620,7 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     // Frontend parity check
     const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(html.includes("?v=20261213c") && mainJs.includes("20261213c"));
+    assert.ok(html.includes("?v=20261213d") && mainJs.includes("20261213d"));
     for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
         assert.ok(mainJs.includes(marker), "UI missing " + marker);
     }
@@ -9204,7 +9204,7 @@ test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, R
         assert.equal(typeof st.inFlightCount, "number");
         assert.ok(st.config && st.config.repo && st.config.branch);
         assert.ok(st.local && typeof st.local.gitAvailable === "boolean");
-        assert.equal(st.webBundleVersion, "20261213c");
+        assert.equal(st.webBundleVersion, "20261213d");
         assert.ok(Array.isArray(st.recentCommits));
 
         // Reject invalid repo / branch / drain seconds / unknown proxy
@@ -9217,15 +9217,24 @@ test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, R
         const badProxy = await app.inject({ method: "PATCH", url: "/api/system/update/config", payload: { proxyId: "px-nonexistent" } });
         assert.equal(badProxy.statusCode, 400);
 
-        // Persist valid config updates
+        // Persist valid config updates (including autoCheckIntervalMin & notifyWebhook)
+        const badAutoInt = await app.inject({ method: "PATCH", url: "/api/system/update/config", payload: { autoCheckIntervalMin: 99 } });
+        assert.equal(badAutoInt.statusCode, 400);
         const goodCfg = await app.inject({
             method: "PATCH",
             url: "/api/system/update/config",
-            payload: { repo: "ooks37/channel-proxy-hub", branch: "main", autoDrainSec: 20, runSmokeTest: true, proxyId: null },
+            payload: { repo: "ooks37/channel-proxy-hub", branch: "main", autoDrainSec: 20, runSmokeTest: true, proxyId: null, autoCheckIntervalMin: 120, notifyWebhook: false },
         });
         assert.equal(goodCfg.statusCode, 200);
         assert.equal(goodCfg.json().config.autoDrainSec, 20);
         assert.equal(goodCfg.json().config.runSmokeTest, true);
+        assert.equal(goodCfg.json().config.autoCheckIntervalMin, 120);
+        assert.equal(goodCfg.json().config.notifyWebhook, false);
+
+        const logsRes = await app.inject({ method: "GET", url: "/api/system/update/logs" });
+        assert.equal(logsRes.statusCode, 200);
+        assert.equal(logsRes.json().ok, true);
+        assert.equal(typeof logsRes.json().log, "string");
 
         const stAfter = await app.inject({ method: "GET", url: "/api/system/update/status" });
         assert.equal(stAfter.json().config.autoDrainSec, 20);
@@ -9250,16 +9259,17 @@ test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, R
     const overlayJs = fs.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
     assert.equal(proJs, overlayJs, "dist/web/assets/cph-pro-views.js and web/overlays/cph-pro-views.js must stay identical");
     for (const marker of [
-        "GitHub 在线热更新",
         "/api/system/update/status",
         "/api/system/update/check",
         "/api/system/update/apply",
         "/api/system/update/rollback",
         "/api/system/update/config",
+        "/api/system/update/preflight",
+        "/api/system/update/logs",
         "一键免重启热更新",
-        "刷新页面加载新界面",
+        "刷新加载新界面",
     ]) {
-        assert.ok(proJs.includes(marker), "SettingsSystemOpsPanel missing marker: " + marker);
+        assert.ok(proJs.includes(marker), "SettingsUpdatePanel missing marker: " + marker);
     }
 });
 
@@ -9272,7 +9282,13 @@ test("68. 2026-12-13c: Deep Audit E2E — Security Validation, Proxy Redaction/B
         isValidGitHubRepo,
         isValidGitBranch,
         redactSensitiveText,
+        categorizeChangedFile,
     } = await import("../dist/core/system/update-manager.js");
+    assert.equal(categorizeChangedFile("dist/web/index.html"), "frontend");
+    assert.equal(categorizeChangedFile("src/channels/zcode/index.js"), "channel");
+    assert.equal(categorizeChangedFile("src/core/router/global-smart-router.js"), "backend");
+    assert.equal(categorizeChangedFile("package.json"), "deps");
+    assert.equal(categorizeChangedFile("README.md"), "docs");
     const { StatsRepo } = await import("../dist/db/repos/stats-repo.js");
     const { createDatabase } = await import("../dist/db/index.js");
 
@@ -9317,7 +9333,8 @@ test("68. 2026-12-13c: Deep Audit E2E — Security Validation, Proxy Redaction/B
     assert.ok(mainJs.includes('yt("span",null,"在线更新")'), "tabs-bar missing 在线更新 tab");
     assert.ok(proJs.includes("export function create_SettingsUpdatePanel()"), "cph-pro-views missing create_SettingsUpdatePanel");
     assert.ok(proJs.includes("'grid-column': '1 / -1'"), "SettingsSystemOpsPanel missing full-width grid-column");
-    assert.ok(proJs.includes("reloadWithFreshAssets") && proJs.includes("检测到新版前端界面已热生效") && proJs.includes("版本提交历史与一键回退") && proJs.includes("modal-mask"), "SettingsUpdatePanel missing UI audit upgrades");
+    assert.ok(proJs.includes("reloadWithFreshAssets") && proJs.includes("检测到新版前端界面已热生效") && proJs.includes("版本历史与快照回退") && proJs.includes("modal-mask") && proJs.includes("看门狗原始日志") && proJs.includes("kpi-grid") && proJs.includes("progress-track"), "SettingsUpdatePanel missing Update Center UI upgrades");
+    assert.ok(mainJs.includes("cph:update-badge") && mainJs.includes("updateAheadCount"), "SystemSettingsView missing live update tab badge");
     assert.ok(mainJs.indexOf("旧版 accounts.json 自动分舱导入") < mainJs.indexOf("SettingsSystemOpsPanel"), "#settings/system must place legacy import card before full-width SettingsSystemOpsPanel for 2-col symmetry");
 
     // 4. Isolated Real-Git E2E: frontend zero-restart, broken .mjs auto-rollback, diverged guard, explicit rollback, and real watchdog rollback
@@ -9363,6 +9380,7 @@ test("68. 2026-12-13c: Deep Audit E2E — Security Validation, Proxy Redaction/B
         fs.writeFileSync(path.join(authorDir, "package.json"), JSON.stringify({ name: "e2e-app", version: "1.0.0" }));
         fs.writeFileSync(path.join(authorDir, "dist", "web", "index.html"), "<html>v1</html>");
         fs.writeFileSync(path.join(authorDir, "scripts", "helper.mjs"), "export const ver = 1;\n");
+        fs.writeFileSync(path.join(authorDir, "scripts", "update-restart-watchdog.mjs"), "// watchdog stub\n");
         gitExec(authorDir, ["add", "."]);
         gitExec(authorDir, ["commit", "-m", "v1 initial"]);
         gitExec(authorDir, ["push", "-u", "origin", "main"]);
@@ -9391,6 +9409,13 @@ test("68. 2026-12-13c: Deep Audit E2E — Security Validation, Proxy Redaction/B
             assert.equal(chkA.aheadCount, 1);
             assert.equal(chkA.diverged, false);
             assert.equal(chkA.updateMode, "frontend-only");
+            assert.equal(chkA.categoryCounts.frontend, 1);
+            assert.ok(Array.isArray(chkA.changedFileStats) && chkA.changedFileStats.length === 1);
+            assert.ok(chkA.totalAdditions >= 1);
+
+            const pfRes = await mgr.runPreflight();
+            assert.equal(pfRes.ok, true, `Preflight failed: ${JSON.stringify(pfRes)}`);
+            assert.ok(pfRes.checks.some((c) => c.id === "network" && c.status === "ok"));
 
             mgr.startUpdate({ targetSha: v2Sha });
             const jobA = await waitJobDone(mgr);

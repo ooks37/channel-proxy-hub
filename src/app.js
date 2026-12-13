@@ -165,6 +165,8 @@ export async function buildApp(options = {}) {
         router,
         proxyRepo,
         transport,
+        notifier,
+        statsRepo,
     });
     const app = Fastify({
         logger: false,
@@ -505,8 +507,10 @@ export async function buildApp(options = {}) {
     }
     if (!options.disableScheduler) {
         scheduler.startAll();
+        updateManager.startAutoCheck();
     }
     app.addHook('onClose', async () => {
+        updateManager.stopAutoCheck();
         scheduler.stopAll();
         await loginManager.shutdown();
         transport.agentFactory?.evictAll?.();

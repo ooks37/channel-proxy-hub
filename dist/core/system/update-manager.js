@@ -16,6 +16,7 @@ const VALID_REMOTE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
 const VALID_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const JS_SYNTAX_FILE_RE = /\.(?:m|c)?js$/i;
 const PRE_UPDATE_BAK_RE = /^hub-pre-(?:update|rollback)-\d{8}-\d{6}\.db$/;
+const VALID_AUTO_CHECK_MINS = new Set([0, 30, 120, 360, 720, 1440]);
 
 const FRONTEND_ONLY_PREFIXES = ['dist/web/', 'web/', 'docs/', '.github/', 'tests/'];
 const FRONTEND_ONLY_EXACT = new Set(['README.md', '.gitignore', 'tsconfig.json', 'vitest.config.ts']);
@@ -49,7 +50,6 @@ export function redactSensitiveText(input) {
 export function parseGitHubRepoFromUrl(rawUrl) {
     const s = String(rawUrl || '').trim();
     if (!s) return null;
-    // Matches https://github.com/owner/repo(.git) or git@github.com:owner/repo(.git) or git@github-cph:owner/repo.git
     const m = s.match(/(?:github[^/:]*[:/])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/i);
     if (m && isValidGitHubRepo(m[1])) {
         return m[1];
@@ -69,6 +69,15 @@ export function classifyUpdateMode(changedFiles) {
     return allFrontendOrDocs ? 'frontend-only' : 'backend-hot-restart';
 }
 
+export function categorizeChangedFile(filePath) {
+    const f = String(filePath || '').trim();
+    if (f.startsWith('dist/web/') || f.startsWith('web/')) return 'frontend';
+    if (f === 'package.json' || f === 'package-lock.json' || f.startsWith('scripts/') || f === 'ecosystem.config.cjs') return 'deps';
+    if (f.startsWith('src/channels/') || f.startsWith('dist/channels/')) return 'channel';
+    if (f.startsWith('src/') || f.startsWith('dist/')) return 'backend';
+    return 'docs';
+}
+
 function formatExecError(err, fallback = '命令执行失败') {
     const stderr = String(err?.stderr || '').trim();
     const stdout = String(err?.stdout || '').trim();
@@ -84,10 +93,16 @@ export class SystemUpdateManager {
         this.router = deps.router || null;
         this.proxyRepo = deps.proxyRepo || null;
         this.transport = deps.transport || null;
+        this.notifier = deps.notifier || null;
+        this.statsRepo = deps.statsRepo || null;
         this.stateFile = path.join(this.rootDir, 'data', 'update-state.json');
         this.watchdogLogFile = path.join(this.rootDir, 'data', 'update-watchdog.log');
         this.activeJob = null;
         this.lastCheck = null;
+        this.lastPreflight = null;
+        this._autoCheckTimer = null;
+        this._autoCheckNextAt = null;
+        this._lastNotifiedSha = '';
         this._gitEnv = { ...process.env, HOME: process.env.HOME || '/root', GIT_TERMINAL_PROMPT: '0' };
     }
 
@@ -144,6 +159,8 @@ export class SystemUpdateManager {
             proxyId: null,
             autoDrainSec: 15,
             runSmokeTest: false,
+            autoCheckIntervalMin: 360,
+            notifyWebhook: true,
         };
         try {
             const row = this.db?.prepare?.('SELECT value FROM app_meta WHERE key = ?')?.get(CONFIG_META_KEY);
@@ -161,6 +178,12 @@ export class SystemUpdateManager {
                     }
                     if (parsed.runSmokeTest !== undefined) {
                         base.runSmokeTest = Boolean(parsed.runSmokeTest);
+                    }
+                    if (parsed.autoCheckIntervalMin != null && VALID_AUTO_CHECK_MINS.has(Number(parsed.autoCheckIntervalMin))) {
+                        base.autoCheckIntervalMin = Number(parsed.autoCheckIntervalMin);
+                    }
+                    if (parsed.notifyWebhook !== undefined) {
+                        base.notifyWebhook = Boolean(parsed.notifyWebhook);
                     }
                 }
             }
@@ -207,9 +230,62 @@ export class SystemUpdateManager {
         if (patch.runSmokeTest !== undefined) {
             next.runSmokeTest = Boolean(patch.runSmokeTest);
         }
+        if (patch.autoCheckIntervalMin !== undefined) {
+            const mins = Number(patch.autoCheckIntervalMin);
+            if (!VALID_AUTO_CHECK_MINS.has(mins)) {
+                throw new Error('自动检测周期仅支持 关闭(0) / 30 / 120 / 360 / 720 / 1440 分钟');
+            }
+            next.autoCheckIntervalMin = mins;
+        }
+        if (patch.notifyWebhook !== undefined) {
+            next.notifyWebhook = Boolean(patch.notifyWebhook);
+        }
         this.db?.prepare?.('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')?.run(CONFIG_META_KEY, JSON.stringify(next));
         this.lastCheck = null;
+        this.lastPreflight = null;
+        if (this._autoCheckTimer) {
+            this.startAutoCheck();
+        }
         return next;
+    }
+
+    startAutoCheck() {
+        this.stopAutoCheck();
+        const cfg = this.getConfig();
+        if (!cfg.autoCheckIntervalMin || cfg.autoCheckIntervalMin <= 0) {
+            this._autoCheckNextAt = null;
+            return;
+        }
+        const intervalMs = cfg.autoCheckIntervalMin * 60_000;
+        const scheduleNext = (delayMs) => {
+            this._autoCheckNextAt = Date.now() + delayMs;
+            this._autoCheckTimer = setTimeout(async () => {
+                try {
+                    if (!this.activeJob) {
+                        await this.checkForUpdates({ silentAuto: true });
+                    }
+                } catch {
+                    // ignore transient auto-check network failures
+                }
+                const latestCfg = this.getConfig();
+                if (latestCfg.autoCheckIntervalMin > 0 && this._autoCheckTimer) {
+                    scheduleNext(latestCfg.autoCheckIntervalMin * 60_000);
+                } else {
+                    this._autoCheckNextAt = null;
+                }
+            }, delayMs);
+            this._autoCheckTimer.unref?.();
+        };
+        // First silent check 25s after boot so admin badge populates without slowing startup
+        scheduleNext(Math.min(intervalMs, 25_000));
+    }
+
+    stopAutoCheck() {
+        if (this._autoCheckTimer) {
+            clearTimeout(this._autoCheckTimer);
+            this._autoCheckTimer = null;
+        }
+        this._autoCheckNextAt = null;
     }
 
     getHistory() {
@@ -228,7 +304,7 @@ export class SystemUpdateManager {
     _recordHistory(entry) {
         try {
             const prev = this.getHistory();
-            const next = [entry, ...prev].slice(0, 15);
+            const next = [entry, ...prev].slice(0, 20);
             this.db?.prepare?.('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')?.run(HISTORY_META_KEY, JSON.stringify(next));
         } catch {
             // ignore
@@ -262,6 +338,58 @@ export class SystemUpdateManager {
         }
     }
 
+    getRecentLocalCommits(limit = 8) {
+        try {
+            const gitDir = path.join(this.rootDir, '.git');
+            if (!fs.existsSync(gitDir)) return [];
+            const raw = this._execGitSync(['log', '-n', String(Math.max(1, Math.min(20, Number(limit) || 8))), '--format=%H\t%h\t%cI\t%an\t%s']);
+            return raw
+                .split(/\r?\n/)
+                .filter(Boolean)
+                .map((line) => {
+                    const [sha, shortSha, date, author, ...msgParts] = line.split('\t');
+                    return { sha, shortSha, date, author, message: msgParts.join('\t') };
+                });
+        } catch {
+            return [];
+        }
+    }
+
+    getWebBundleVersion() {
+        try {
+            const htmlPath = path.join(this.rootDir, 'dist', 'web', 'index.html');
+            if (!fs.existsSync(htmlPath)) return '';
+            const html = fs.readFileSync(htmlPath, 'utf8');
+            const m = html.match(/index-[A-Za-z0-9_-]+\.js\?v=([A-Za-z0-9_.-]+)/);
+            return m ? m[1] : '';
+        } catch {
+            return '';
+        }
+    }
+
+    _getDiskFreeBytes() {
+        try {
+            if (typeof fs.statfsSync === 'function') {
+                const st = fs.statfsSync(this.rootDir);
+                return Number(st.bavail ?? st.bfree ?? 0) * Number(st.bsize || 4096);
+            }
+        } catch {
+            // ignore
+        }
+        return null;
+    }
+
+    _getBackupSummary() {
+        try {
+            if (!this.dbPath || this.dbPath === ':memory:') return { count: 0, latest: null };
+            const dir = path.join(path.dirname(this.dbPath), 'backups');
+            const items = this.statsRepo?.listHotBackups?.(dir) || [];
+            return { count: items.length, latest: items[0] || null };
+        } catch {
+            return { count: 0, latest: null };
+        }
+    }
+
     _readPersistedState() {
         try {
             if (!fs.existsSync(this.stateFile)) return null;
@@ -288,51 +416,122 @@ export class SystemUpdateManager {
             const remoteUrl = this._execGitSync(['remote', 'get-url', config.remote]);
             const parsedRepo = parseGitHubRepoFromUrl(remoteUrl);
             if (parsedRepo && parsedRepo.toLowerCase() !== config.repo.toLowerCase()) {
-                return { target: httpsUrl, isDirectHttps: true };
+                return { target: httpsUrl, isDirectHttps: true, transportLabel: 'HTTPS 直连' };
             }
             if (config.proxyId && !/^https?:\/\//i.test(remoteUrl)) {
-                return { target: httpsUrl, isDirectHttps: true };
+                return { target: httpsUrl, isDirectHttps: true, transportLabel: 'HTTPS 代理' };
             }
-            return { target: config.remote, isDirectHttps: /^https?:\/\//i.test(remoteUrl) };
+            const isHttps = /^https?:\/\//i.test(remoteUrl);
+            return { target: config.remote, isDirectHttps: isHttps, transportLabel: isHttps ? 'HTTPS 远端' : 'SSH 密钥直连' };
         } catch {
-            return { target: httpsUrl, isDirectHttps: true };
+            return { target: httpsUrl, isDirectHttps: true, transportLabel: config.proxyId ? 'HTTPS 代理' : 'HTTPS 直连' };
         }
     }
 
-    getRecentLocalCommits(limit = 6) {
+    getWatchdogLogs() {
         try {
-            const gitDir = path.join(this.rootDir, '.git');
-            if (!fs.existsSync(gitDir)) return [];
-            const raw = this._execGitSync(['log', '-n', String(Math.max(1, Math.min(15, Number(limit) || 6))), '--format=%H\t%h\t%cI\t%an\t%s']);
-            return raw
-                .split(/\r?\n/)
-                .filter(Boolean)
-                .map((line) => {
-                    const [sha, shortSha, date, author, ...msgParts] = line.split('\t');
-                    return { sha, shortSha, date, author, message: msgParts.join('\t') };
-                });
-        } catch {
-            return [];
+            if (!fs.existsSync(this.watchdogLogFile)) {
+                return { ok: true, log: '', updatedAt: null };
+            }
+            const st = fs.statSync(this.watchdogLogFile);
+            const raw = fs.readFileSync(this.watchdogLogFile, 'utf8');
+            const tail = raw.length > 8192 ? raw.slice(-8192) : raw;
+            return { ok: true, log: redactSensitiveText(tail), updatedAt: Math.round(st.mtimeMs) };
+        } catch (err) {
+            return { ok: true, log: `读取日志失败: ${redactSensitiveText(err?.message || String(err))}`, updatedAt: null };
         }
     }
 
-    getWebBundleVersion() {
-        try {
-            const htmlPath = path.join(this.rootDir, 'dist', 'web', 'index.html');
-            if (!fs.existsSync(htmlPath)) return '';
-            const html = fs.readFileSync(htmlPath, 'utf8');
-            const m = html.match(/index-[A-Za-z0-9_-]+\.js\?v=([A-Za-z0-9_.-]+)/);
-            return m ? m[1] : '';
-        } catch {
-            return '';
+    async runPreflight() {
+        const config = this.getConfig();
+        const local = this.getLocalGitInfo();
+        const checks = [];
+        const startedAt = Date.now();
+
+        // 1. Git repository & worktree cleanliness
+        if (!local.gitAvailable) {
+            checks.push({ id: 'git', label: 'Git 仓库与工作区', status: 'error', detail: '当前目录非 Git 部署，无法执行原地在线更新' });
+        } else if (local.dirtyFiles.length > 0) {
+            checks.push({ id: 'git', label: 'Git 仓库与工作区', status: 'warn', detail: `存在 ${local.dirtyFiles.length} 个未提交修改（${local.dirtyFiles.slice(0, 2).join(', ')}）` });
+        } else {
+            checks.push({ id: 'git', label: 'Git 仓库与工作区', status: 'ok', detail: `工作区干净 · ${local.branch}@${local.shortSha}` });
         }
+
+        // 2. Live GitHub reachability & latency
+        let latencyMs = null;
+        if (local.gitAvailable) {
+            const t0 = Date.now();
+            try {
+                const proxyEnv = this._buildProxyEnvForGit(config.proxyId);
+                const { target, transportLabel } = this._resolveFetchTarget(config);
+                const { stdout } = await this._execGit(['ls-remote', target, `refs/heads/${config.branch}`], { env: proxyEnv, timeoutMs: 15_000 });
+                latencyMs = Date.now() - t0;
+                const sha = stdout.split(/\s+/)[0] || '';
+                if (sha) {
+                    const pxLabel = config.proxyId && this.proxyRepo ? (this.proxyRepo.getById(config.proxyId)?.label || config.proxyId) : transportLabel;
+                    checks.push({ id: 'network', label: 'GitHub 连通与延迟', status: 'ok', detail: `${pxLabel} 连通正常 · ${latencyMs}ms · 远端 ${sha.slice(0, 7)}` });
+                } else {
+                    checks.push({ id: 'network', label: 'GitHub 连通与延迟', status: 'warn', detail: `远端未找到分支 ${config.branch} (${latencyMs}ms)` });
+                }
+            } catch (err) {
+                latencyMs = Date.now() - t0;
+                checks.push({ id: 'network', label: 'GitHub 连通与延迟', status: 'error', detail: `连接失败 (${latencyMs}ms): ${redactSensitiveText(err?.message || String(err))}` });
+            }
+        } else {
+            checks.push({ id: 'network', label: 'GitHub 连通与延迟', status: 'warn', detail: '非 Git 模式将降级使用 GitHub REST API' });
+        }
+
+        // 3. Disk space check
+        const freeBytes = this._getDiskFreeBytes();
+        if (freeBytes != null) {
+            const freeGb = freeBytes / (1024 * 1024 * 1024);
+            checks.push({
+                id: 'disk',
+                label: '磁盘可用空间',
+                status: freeGb < 0.3 ? 'error' : freeGb < 1.5 ? 'warn' : 'ok',
+                detail: `剩余 ${freeGb >= 1 ? `${freeGb.toFixed(2)} GB` : `${Math.round(freeBytes / (1024 * 1024))} MB`}（热备安全冗余充足）`,
+            });
+        }
+
+        // 4. PM2 & Watchdog readiness
+        const pm2Managed = process.env.pm_id !== undefined || process.env.PM2_HOME !== undefined;
+        const watchdogExists = fs.existsSync(path.join(this.rootDir, 'scripts', 'update-restart-watchdog.mjs'));
+        checks.push({
+            id: 'runtime',
+            label: 'PM2 托管与看门狗',
+            status: pm2Managed && watchdogExists ? 'ok' : watchdogExists ? 'warn' : 'error',
+            detail: pm2Managed && watchdogExists
+                ? `PM2 进程 #${process.env.pm_id ?? '?'} 托管中 · 看门狗脚本就绪`
+                : watchdogExists
+                    ? '独立进程模式（后端重启将发送 SIGTERM 由外层守护拉起）'
+                    : '缺少 scripts/update-restart-watchdog.mjs',
+        });
+
+        // 5. In-flight requests
+        const inFlightCount = this.router?.listInFlightRequests?.()?.length ?? 0;
+        checks.push({
+            id: 'inflight',
+            label: '网关在途流状态',
+            status: inFlightCount > 0 ? 'warn' : 'ok',
+            detail: inFlightCount > 0 ? `当前有 ${inFlightCount} 个活跃流，重启前将排空最多 ${config.autoDrainSec}s` : '当前无在途请求，可立即零影响更新',
+        });
+
+        const overallOk = checks.every((c) => c.status !== 'error');
+        const result = {
+            ok: overallOk,
+            checkedAt: Date.now(),
+            durationMs: Date.now() - startedAt,
+            latencyMs,
+            checks,
+        };
+        this.lastPreflight = result;
+        return result;
     }
 
     getStatus() {
         const local = this.getLocalGitInfo();
         const config = this.getConfig();
         let persisted = this._readPersistedState();
-        // Only promote restarting -> succeeded when a NEW process (different pid) booted on targetSha
         if (!this.activeJob && persisted && persisted.status === 'restarting') {
             const isNewProcess = !persisted.pid || Number(persisted.pid) !== process.pid;
             if (isNewProcess && local.commitSha && persisted.targetSha && local.commitSha === persisted.targetSha) {
@@ -360,6 +559,8 @@ export class SystemUpdateManager {
         } catch {
             // ignore
         }
+        const { transportLabel } = this._resolveFetchTarget(config);
+        const backups = this._getBackupSummary();
         return {
             ok: true,
             pkgVersion,
@@ -368,10 +569,16 @@ export class SystemUpdateManager {
             uptimeSec: Math.round(process.uptime()),
             pm2Managed,
             inFlightCount,
+            diskFreeBytes: this._getDiskFreeBytes(),
+            transportLabel,
+            backupCount: backups.count,
+            latestBackup: backups.latest,
+            autoCheckNextAt: this._autoCheckNextAt,
             local,
-            recentCommits: this.getRecentLocalCommits(6),
+            recentCommits: this.getRecentLocalCommits(8),
             config,
             lastCheck: this.lastCheck,
+            lastPreflight: this.lastPreflight,
             activeJob: this.activeJob,
             lastJob: this.activeJob || persisted,
             history: this.getHistory(),
@@ -382,7 +589,6 @@ export class SystemUpdateManager {
         if (!proxyId || !this.proxyRepo) return {};
         const px = this.proxyRepo.getById(proxyId);
         if (!px || !px.url) return {};
-        // Bypass system/global git insteadOf mirrors (e.g. ghfast.top) when explicitly routing through an outbound proxy
         return {
             HTTPS_PROXY: px.url,
             https_proxy: px.url,
@@ -399,7 +605,6 @@ export class SystemUpdateManager {
         if (!proxyId || !this.proxyRepo) return {};
         const px = this.proxyRepo.getById(proxyId);
         if (!px || !px.url) return {};
-        // npm's fetch stack prefers socks5:// over socks5h://
         const npmUrl = px.url.replace(/^socks5h:\/\//i, 'socks5://');
         return {
             HTTPS_PROXY: npmUrl,
@@ -442,19 +647,20 @@ export class SystemUpdateManager {
         return res.json();
     }
 
-    async checkForUpdates() {
+    async checkForUpdates(opts = {}) {
         const config = this.getConfig();
         const local = this.getLocalGitInfo();
-        const now = Date.now();
+        const startedAt = Date.now();
         let source = 'git';
         let remoteSha = '';
         let aheadCount = 0;
         let localAheadCount = 0;
         let commits = [];
         let changedFiles = [];
+        let changedFileStats = [];
         let gitFetchErr = null;
 
-        // 1. Prefer native git fetch when inside a git repo (no GitHub API rate limit, exact file diff)
+        // 1. Prefer native git fetch when inside a git repo (no GitHub API rate limit, exact file diff & numstat)
         if (local.gitAvailable) {
             try {
                 const proxyEnv = this._buildProxyEnvForGit(config.proxyId);
@@ -483,6 +689,26 @@ export class SystemUpdateManager {
                             });
                         const { stdout: diffOut } = await this._execGit(['diff', '--name-only', `${local.commitSha}..${ref}`]);
                         changedFiles = diffOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+                        try {
+                            const { stdout: numstatOut } = await this._execGit(['diff', '--numstat', `${local.commitSha}..${ref}`]);
+                            changedFileStats = numstatOut
+                                .split(/\r?\n/)
+                                .filter(Boolean)
+                                .map((line) => {
+                                    const [addStr, delStr, ...fileParts] = line.split('\t');
+                                    const file = fileParts.join('\t').trim();
+                                    return {
+                                        file,
+                                        additions: addStr === '-' ? 0 : Math.max(0, Number(addStr) || 0),
+                                        deletions: delStr === '-' ? 0 : Math.max(0, Number(delStr) || 0),
+                                        binary: addStr === '-',
+                                        category: categorizeChangedFile(file),
+                                    };
+                                })
+                                .filter((it) => it.file);
+                        } catch {
+                            changedFileStats = changedFiles.map((file) => ({ file, additions: 0, deletions: 0, binary: false, category: categorizeChangedFile(file) }));
+                        }
                     }
                 }
             } catch (err) {
@@ -512,9 +738,18 @@ export class SystemUpdateManager {
                                 author: String(c.commit?.author?.name || c.author?.login || ''),
                                 message: String(c.commit?.message || '').split(/\r?\n/)[0],
                             }));
-                        changedFiles = (Array.isArray(cmp?.files) ? cmp.files : []).map((f) => String(f.filename || '')).filter(Boolean);
+                        const apiFiles = Array.isArray(cmp?.files) ? cmp.files : [];
+                        changedFiles = apiFiles.map((f) => String(f.filename || '')).filter(Boolean);
+                        changedFileStats = apiFiles
+                            .filter((f) => f?.filename)
+                            .map((f) => ({
+                                file: String(f.filename),
+                                additions: Math.max(0, Number(f.additions) || 0),
+                                deletions: Math.max(0, Number(f.deletions) || 0),
+                                binary: false,
+                                category: categorizeChangedFile(f.filename),
+                            }));
                     } catch (cmpErr) {
-                        // Local commit not yet on GitHub (HTTP 404) -> fall back to branch head commit
                         if (cmpErr?.httpStatus === 404) {
                             usedHeadFallback = true;
                         } else {
@@ -542,11 +777,22 @@ export class SystemUpdateManager {
             }
         }
 
+        const categoryCounts = { frontend: 0, backend: 0, channel: 0, deps: 0, docs: 0 };
+        let totalAdditions = 0;
+        let totalDeletions = 0;
+        for (const item of changedFileStats) {
+            if (categoryCounts[item.category] !== undefined) categoryCounts[item.category]++;
+            totalAdditions += item.additions || 0;
+            totalDeletions += item.deletions || 0;
+        }
+
         const hasUpdate = Boolean(remoteSha && local.commitSha && remoteSha !== local.commitSha && aheadCount > 0);
         const diverged = Boolean(aheadCount > 0 && localAheadCount > 0);
         const updateMode = hasUpdate ? classifyUpdateMode(changedFiles) : 'up-to-date';
+        const now = Date.now();
         const result = {
             checkedAt: now,
+            latencyMs: now - startedAt,
             source,
             repo: config.repo,
             branch: config.branch,
@@ -554,6 +800,7 @@ export class SystemUpdateManager {
             localShortSha: local.shortSha,
             remoteSha,
             remoteShortSha: remoteSha.slice(0, 7),
+            compareUrl: local.shortSha && remoteSha ? `https://github.com/${config.repo}/compare/${local.shortSha}...${remoteSha.slice(0, 7)}` : '',
             hasUpdate,
             aheadCount,
             localAheadCount,
@@ -561,11 +808,28 @@ export class SystemUpdateManager {
             updateMode,
             commits,
             changedFilesCount: changedFiles.length,
-            changedFiles: changedFiles.slice(0, 60),
+            changedFiles: changedFiles.slice(0, 80),
+            changedFileStats: changedFileStats.slice(0, 80),
+            categoryCounts,
+            totalAdditions,
+            totalDeletions,
             canApplyInPlace: local.gitAvailable,
             dirtyFiles: local.dirtyFiles,
         };
         this.lastCheck = result;
+
+        // Optional Webhook notification when background auto-check discovers a new commit (deduped per remoteSha)
+        if (opts.silentAuto && hasUpdate && config.notifyWebhook && this.notifier && this._lastNotifiedSha !== remoteSha) {
+            this._lastNotifiedSha = remoteSha;
+            void this.notifier.notify({
+                event: 'system_update_available',
+                level: 'info',
+                targetId: `upd-${remoteSha.slice(0, 7)}`,
+                title: `发现 GitHub 新版本可热更新 (${local.shortSha} → ${remoteSha.slice(0, 7)})`,
+                message: `仓库 ${config.repo}@${config.branch} 领先 ${aheadCount} 个提交（变更 ${changedFiles.length} 个文件，模式：${updateMode}）。最新提交：${commits[0]?.message || '-'}。可前往「系统设置 → 在线更新」一键热更新。`,
+                details: { repo: config.repo, branch: config.branch, localShortSha: local.shortSha, remoteShortSha: remoteSha.slice(0, 7), aheadCount, updateMode },
+            });
+        }
         return result;
     }
 
@@ -587,7 +851,6 @@ export class SystemUpdateManager {
         this.db.exec(`VACUUM INTO '${escaped}'`);
         try { fs.chmodSync(target, 0o600); } catch { /* ignore */ }
         const sizeBytes = fs.statSync(target).size;
-        // Retain at most the newest 5 pre-update / pre-rollback snapshots to prevent disk bloat
         try {
             const preFiles = fs.readdirSync(backupDir)
                 .filter((f) => PRE_UPDATE_BAK_RE.test(f))
@@ -626,7 +889,6 @@ export class SystemUpdateManager {
                 throw new Error(`构建校验失败: ${formatExecError(err)}`);
             }
         }
-        // Syntax check every changed .js / .mjs / .cjs file
         const jsFiles = changedFiles.filter((f) => JS_SYNTAX_FILE_RE.test(f) && fs.existsSync(path.join(this.rootDir, f)));
         for (const rel of jsFiles) {
             try {
@@ -635,7 +897,6 @@ export class SystemUpdateManager {
                 throw new Error(`语法校验失败 (${rel}): ${formatExecError(err)}`);
             }
         }
-        // Fast isolated boot dry-run in child process (catches broken imports / startup exceptions before restarting live process!)
         const distAppPath = path.join(this.rootDir, 'dist', 'app.js');
         if (fs.existsSync(distAppPath)) {
             try {
@@ -844,11 +1105,11 @@ export class SystemUpdateManager {
                 commitMessage: newLocal.commitMessage,
                 updateMode: job.updateMode,
                 backupFile: job.backupFile,
+                durationMs: Date.now() - job.startedAt,
                 at: Date.now(),
             });
             this.lastCheck = null;
 
-            // Frontend-only / docs-only: true ZERO-RESTART hot reload!
             if (job.updateMode === 'frontend-only') {
                 job.restarted = false;
                 job.reloadWebSuggested = changedFiles.some((f) => f.startsWith('dist/web/') || f.startsWith('web/'));
@@ -859,7 +1120,6 @@ export class SystemUpdateManager {
                 return;
             }
 
-            // Backend update: drain in-flight streams -> spawn detached restart & health-check watchdog
             const drainSec = options.immediate ? 0 : config.autoDrainSec;
             await this._drainInFlight(drainSec, pushStep);
 
@@ -1009,6 +1269,7 @@ export class SystemUpdateManager {
                 commitMessage: this.getLocalGitInfo().commitMessage,
                 updateMode: 'rollback',
                 backupFile: job.backupFile,
+                durationMs: Date.now() - job.startedAt,
                 at: Date.now(),
             });
             this.lastCheck = null;

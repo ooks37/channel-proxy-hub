@@ -1737,6 +1737,23 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(502).send({ error: err?.message || '检测 GitHub 更新失败' });
         }
     });
+    app.post('/api/system/update/preflight', async (_req, reply) => {
+        if (!deps.updateManager) {
+            return reply.code(503).send({ error: '系统更新管理器不可用' });
+        }
+        try {
+            return await deps.updateManager.runPreflight();
+        }
+        catch (err) {
+            return reply.code(500).send({ error: err?.message || '环境体检失败' });
+        }
+    });
+    app.get('/api/system/update/logs', async (_req, reply) => {
+        if (!deps.updateManager) {
+            return reply.code(503).send({ error: '系统更新管理器不可用' });
+        }
+        return deps.updateManager.getWatchdogLogs();
+    });
     app.post('/api/system/update/apply', async (req, reply) => {
         if (!deps.updateManager) {
             return reply.code(503).send({ error: '系统更新管理器不可用' });
