@@ -4836,7 +4836,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261211g') && webJs.includes('?v=20261211g'));
+    assert.ok(webHtml.includes('?v=20261213a') && webJs.includes('?v=20261213a'));
 });
 
 
@@ -5278,7 +5278,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261211g") && mainJs.includes("?v=20261211g") && proJs.includes("?v=20261211g"));
+    assert.ok(html.includes("?v=20261213a") && mainJs.includes("?v=20261213a") && proJs.includes("?v=20261213a"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7246,7 +7246,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
     const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
-    assert.ok(html.includes('20261211g') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(html.includes('20261213a') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
     assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
 
@@ -7620,7 +7620,7 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     // Frontend parity check
     const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(html.includes("?v=20261211g") && mainJs.includes("20261211g"));
+    assert.ok(html.includes("?v=20261213a") && mainJs.includes("20261213a"));
     for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
         assert.ok(mainJs.includes(marker), "UI missing " + marker);
     }
@@ -9171,5 +9171,92 @@ test('66. E2E Multi-Channel 429/402 Fast-Cascade & Custom-API Pool Saturation Fa
         assert.equal(capiTries, 1, `Pool-wide TPM saturation must cascade immediately after 1 custom-api attempt (not burn all 4 keys), got ${capiTries}`);
     } finally {
         await app.close();
+    }
+});
+
+test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, Rollback Guards & Settings UI", async () => {
+    const { parseGitHubRepoFromUrl, classifyUpdateMode } = await import("../dist/core/system/update-manager.js");
+
+    // 1. GitHub URL parser handles HTTPS, SSH, custom SSH aliases, and invalid URLs
+    assert.equal(parseGitHubRepoFromUrl("https://github.com/ooks37/channel-proxy-hub.git"), "ooks37/channel-proxy-hub");
+    assert.equal(parseGitHubRepoFromUrl("https://github.com/ooks37/channel-proxy-hub"), "ooks37/channel-proxy-hub");
+    assert.equal(parseGitHubRepoFromUrl("git@github.com:ooks37/channel-proxy-hub.git"), "ooks37/channel-proxy-hub");
+    assert.equal(parseGitHubRepoFromUrl("git@github-cph:ooks37/channel-proxy-hub.git"), "ooks37/channel-proxy-hub");
+    assert.equal(parseGitHubRepoFromUrl(""), null);
+    assert.equal(parseGitHubRepoFromUrl("https://example.com/foo/bar"), null);
+
+    // 2. Smart hot-update mode classifier distinguishes zero-restart frontend/docs, backend hot-restart, and full-deps
+    assert.equal(classifyUpdateMode([]), "up-to-date");
+    assert.equal(classifyUpdateMode(["dist/web/index.html", "dist/web/assets/cph-pro-views.js", "README.md"]), "frontend-only");
+    assert.equal(classifyUpdateMode(["web/overlays/cph-pro-views.js", "docs/guide.md"]), "frontend-only");
+    assert.equal(classifyUpdateMode(["src/app.js", "dist/app.js", "dist/web/index.html"]), "backend-hot-restart");
+    assert.equal(classifyUpdateMode(["package.json", "src/app.js"]), "full-deps");
+    assert.equal(classifyUpdateMode(["package-lock.json"]), "full-deps");
+
+    // 3. Admin API routes: status, config validation & persistence, rollback guards
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const stRes = await app.inject({ method: "GET", url: "/api/system/update/status" });
+        assert.equal(stRes.statusCode, 200);
+        const st = stRes.json();
+        assert.equal(st.ok, true);
+        assert.equal(typeof st.pm2Managed, "boolean");
+        assert.equal(typeof st.inFlightCount, "number");
+        assert.ok(st.config && st.config.repo && st.config.branch);
+        assert.ok(st.local && typeof st.local.gitAvailable === "boolean");
+
+        // Reject invalid repo / branch / drain seconds / unknown proxy
+        const badRepo = await app.inject({ method: "PATCH", url: "/api/system/update/config", payload: { repo: "not-a-repo" } });
+        assert.equal(badRepo.statusCode, 400);
+        const badBranch = await app.inject({ method: "PATCH", url: "/api/system/update/config", payload: { branch: "main..evil" } });
+        assert.equal(badBranch.statusCode, 400);
+        const badDrain = await app.inject({ method: "PATCH", url: "/api/system/update/config", payload: { autoDrainSec: 999 } });
+        assert.equal(badDrain.statusCode, 400);
+        const badProxy = await app.inject({ method: "PATCH", url: "/api/system/update/config", payload: { proxyId: "px-nonexistent" } });
+        assert.equal(badProxy.statusCode, 400);
+
+        // Persist valid config updates
+        const goodCfg = await app.inject({
+            method: "PATCH",
+            url: "/api/system/update/config",
+            payload: { repo: "ooks37/channel-proxy-hub", branch: "main", autoDrainSec: 20, runSmokeTest: true, proxyId: null },
+        });
+        assert.equal(goodCfg.statusCode, 200);
+        assert.equal(goodCfg.json().config.autoDrainSec, 20);
+        assert.equal(goodCfg.json().config.runSmokeTest, true);
+
+        const stAfter = await app.inject({ method: "GET", url: "/api/system/update/status" });
+        assert.equal(stAfter.json().config.autoDrainSec, 20);
+        assert.equal(stAfter.json().config.runSmokeTest, true);
+
+        // Rollback rejects missing / nonexistent SHA safely without touching git
+        const rbEmpty = await app.inject({ method: "POST", url: "/api/system/update/rollback", payload: {} });
+        assert.equal(rbEmpty.statusCode, 400);
+        const rbBad = await app.inject({ method: "POST", url: "/api/system/update/rollback", payload: { targetSha: "deadbeef1234567890" } });
+        assert.ok(rbBad.statusCode === 404 || rbBad.statusCode === 400);
+    } finally {
+        await app.close();
+    }
+
+    // 4. Watchdog script & System Settings UI panel markers
+    const watchdogPath = new URL("../scripts/update-restart-watchdog.mjs", import.meta.url);
+    assert.ok(fs.existsSync(watchdogPath), "missing scripts/update-restart-watchdog.mjs");
+    const watchdogSrc = fs.readFileSync(watchdogPath, "utf8");
+    assert.ok(watchdogSrc.includes("waitForHealth") && watchdogSrc.includes("auto_rollback") && watchdogSrc.includes("pm2"));
+
+    const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const overlayJs = fs.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
+    assert.equal(proJs, overlayJs, "dist/web/assets/cph-pro-views.js and web/overlays/cph-pro-views.js must stay identical");
+    for (const marker of [
+        "GitHub 在线热更新",
+        "/api/system/update/status",
+        "/api/system/update/check",
+        "/api/system/update/apply",
+        "/api/system/update/rollback",
+        "/api/system/update/config",
+        "一键免重启热更新",
+        "刷新页面加载新界面",
+    ]) {
+        assert.ok(proJs.includes(marker), "SettingsSystemOpsPanel missing marker: " + marker);
     }
 });

@@ -1706,4 +1706,61 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             throw err;
         }
     });
+    // ── GitHub Online Hot-Update & Rollback Manager ──
+    app.get('/api/system/update/status', async (_req, reply) => {
+        if (!deps.updateManager) {
+            return reply.code(503).send({ error: '系统更新管理器不可用' });
+        }
+        return deps.updateManager.getStatus();
+    });
+    app.patch('/api/system/update/config', async (req, reply) => {
+        if (!deps.updateManager) {
+            return reply.code(503).send({ error: '系统更新管理器不可用' });
+        }
+        try {
+            const config = deps.updateManager.updateConfig(req.body || {});
+            return { ok: true, config };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '更新配置校验失败' });
+        }
+    });
+    app.post('/api/system/update/check', async (_req, reply) => {
+        if (!deps.updateManager) {
+            return reply.code(503).send({ error: '系统更新管理器不可用' });
+        }
+        try {
+            const result = await deps.updateManager.checkForUpdates();
+            return { ok: true, ...result };
+        }
+        catch (err) {
+            return reply.code(502).send({ error: err?.message || '检测 GitHub 更新失败' });
+        }
+    });
+    app.post('/api/system/update/apply', async (req, reply) => {
+        if (!deps.updateManager) {
+            return reply.code(503).send({ error: '系统更新管理器不可用' });
+        }
+        try {
+            const job = deps.updateManager.startUpdate(req.body || {});
+            return { ok: true, job };
+        }
+        catch (err) {
+            const status = Number(err?.statusCode) || 400;
+            return reply.code(status).send({ error: err?.message || '启动在线热更新失败' });
+        }
+    });
+    app.post('/api/system/update/rollback', async (req, reply) => {
+        if (!deps.updateManager) {
+            return reply.code(503).send({ error: '系统更新管理器不可用' });
+        }
+        try {
+            const job = deps.updateManager.startRollback(req.body || {});
+            return { ok: true, job };
+        }
+        catch (err) {
+            const status = Number(err?.statusCode) || 400;
+            return reply.code(status).send({ error: err?.message || '启动版本回滚失败' });
+        }
+    });
 }

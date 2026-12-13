@@ -43,6 +43,7 @@ import { registerAdminAiAssistantRoutes } from './routes/admin-ai-assistant.js';
 import { registerProxyGatewayRoutes } from './routes/proxy-gateway.js';
 import { registerMetricsRoutes } from './routes/metrics.js';
 import { WebhookNotifier } from './core/alerts/webhook-notifier.js';
+import { SystemUpdateManager } from './core/system/update-manager.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export async function buildApp(options = {}) {
     const dbPath = options.dbPath ?? process.env.DB_PATH ?? path.resolve(process.cwd(), 'data', 'hub.db');
@@ -157,6 +158,14 @@ export async function buildApp(options = {}) {
     loginManager.onAccountRefreshed = (_cid, accountId) => {
         cooldownRepo.clearAuthCooldowns(accountId);
     };
+    const updateManager = new SystemUpdateManager({
+        db,
+        dbPath,
+        rootDir: path.resolve(__dirname, '..'),
+        router,
+        proxyRepo,
+        transport,
+    });
     const app = Fastify({
         logger: false,
         trustProxy: ['127.0.0.1', '::1', '::ffff:127.0.0.1'],
@@ -370,6 +379,7 @@ export async function buildApp(options = {}) {
         cooldownRepo,
         scheduler,
         responseCache,
+        updateManager,
     });
     registerAdminChannelRoutes(app, {
         registry,

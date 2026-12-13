@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261211g';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261213a';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261211g'&&!sessionStorage.getItem('cph_bver_20261211g')){sessionStorage.setItem('cph_bver_20261211g','1');window.location.replace(window.location.pathname+'?_v=20261211g'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213a'&&!sessionStorage.getItem('cph_bver_20261213a')){sessionStorage.setItem('cph_bver_20261213a','1');window.location.replace(window.location.pathname+'?_v=20261213a'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -8203,13 +8203,30 @@ export function create_SettingsCacheStickyPanel() {
 
 export function create_SettingsSystemOpsPanel() {
   const R = globalThis.__CPH_RUNTIME__;
-  const { defineComponent, ref, computed, onMounted, createVNode: h, normalizeClass: wt } = R.vue;
+  const { defineComponent, ref, computed, onMounted, onUnmounted, createVNode: h, normalizeClass: wt } = R.vue;
 
   function fmtTimeBj(ts) {
     if (!ts) return '尚未检测';
-    const d = new Date(Number(ts) + 8 * 3600_000);
+    const num = typeof ts === 'string' && Number.isNaN(Number(ts)) ? Date.parse(ts) : Number(ts);
+    if (!Number.isFinite(num) || num <= 0) return String(ts);
+    const d = new Date(num + 8 * 3600_000);
     const p = (n) => String(n).padStart(2, '0');
     return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+  }
+  function fmtTimeSecBj(ts) {
+    if (!ts) return '';
+    const d = new Date(Number(ts) + 8 * 3600_000);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+  }
+  function fmtUptime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const d = Math.floor(s / 86400);
+    const hr = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d}天 ${hr}小时`;
+    if (hr > 0) return `${hr}小时 ${m}分`;
+    return `${m}分 ${s % 60}秒`;
   }
   function fmtMb(bytes) {
     const n = Number(bytes || 0);
@@ -8217,11 +8234,264 @@ export function create_SettingsSystemOpsPanel() {
     if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
     return `${(n / (1024 * 1024)).toFixed(2)} MB`;
   }
+  function updateModeMeta(mode) {
+    if (mode === 'frontend-only') {
+      return { label: '真热更新 · 零重启', cls: 'green', btn: '一键免重启热更新', hint: '本次仅涉及前端页面或文档文件，直接落盘即刻生效，不中断任何在途对话流。' };
+    }
+    if (mode === 'full-deps') {
+      return { label: '含依赖更新 · 自动重启', cls: 'amber', btn: '安装依赖并平滑热更新', hint: '涉及 package.json 依赖变更：自动 SQLite 热备 → 拉取代码 → npm ci → 独立启动自检 → 排空在途流 → PM2 平滑重启（异常自动回滚）。' };
+    }
+    if (mode === 'backend-hot-restart') {
+      return { label: '平滑热更新 · 自动排空重启', cls: 'blue', btn: '一键平滑热更新', hint: '涉及后端逻辑：自动 SQLite 热备 → 拉取代码 → 独立内存启动自检 → 排空在途流 → 看门狗重启并 25s 探活（启动失败自动回滚）。' };
+    }
+    return { label: '已是最新版本', cls: 'green', btn: '当前已是最新', hint: '本地代码与 GitHub 目标分支一致。' };
+  }
 
   return defineComponent({
     name: 'SettingsSystemOpsPanel',
     emits: ['notify'],
     setup(_props, { emit }) {
+      // ── 1. GitHub Online Hot-Update State ──
+      const updStatus = ref(null);
+      const updCheck = ref(null);
+      const updProxies = ref([]);
+      const loadingUpd = ref(false);
+      const checkingUpd = ref(false);
+      const applyingUpd = ref(false);
+      const savingUpdCfg = ref(false);
+      const showUpdConfig = ref(false);
+      const showChangedFiles = ref(false);
+      const reconnectCount = ref(0);
+      const updForm = ref({
+        repo: 'ooks37/channel-proxy-hub',
+        branch: 'main',
+        remote: 'github',
+        proxyId: '',
+        autoDrainSec: 15,
+        runSmokeTest: false,
+      });
+      let pollTimer = null;
+      let lastNotifiedJobKey = '';
+
+      const updLocal = computed(() => updStatus.value?.local || {});
+      const updConfig = computed(() => updStatus.value?.config || updForm.value);
+      const updJob = computed(() => updStatus.value?.activeJob || updStatus.value?.lastJob || null);
+      const updHistory = computed(() => Array.isArray(updStatus.value?.history) ? updStatus.value.history : []);
+      const isJobBusy = computed(() => {
+        const st = updJob.value?.status;
+        return st === 'running' || st === 'restarting';
+      });
+      const modeInfo = computed(() => updateModeMeta(updCheck.value?.updateMode || 'up-to-date'));
+      const rollbackCandidate = computed(() => {
+        const curSha = updLocal.value?.commitSha || '';
+        for (const hItem of updHistory.value) {
+          if (hItem?.fromSha && hItem.fromSha !== curSha) {
+            return { sha: hItem.fromSha, shortSha: hItem.fromShortSha || hItem.fromSha.slice(0, 7) };
+          }
+        }
+        return null;
+      });
+
+      function stopPolling() {
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        reconnectCount.value = 0;
+      }
+
+      function syncFormFromConfig(cfg) {
+        if (!cfg) return;
+        updForm.value = {
+          repo: cfg.repo || 'ooks37/channel-proxy-hub',
+          branch: cfg.branch || 'main',
+          remote: cfg.remote || 'github',
+          proxyId: cfg.proxyId || '',
+          autoDrainSec: Number.isFinite(Number(cfg.autoDrainSec)) ? Number(cfg.autoDrainSec) : 15,
+          runSmokeTest: Boolean(cfg.runSmokeTest),
+        };
+      }
+
+      function notifyIfJobFinished(job) {
+        if (!job || !job.id) return;
+        const key = `${job.id}:${job.status}`;
+        if (key === lastNotifiedJobKey) return;
+        if (job.status === 'succeeded') {
+          lastNotifiedJobKey = key;
+          emit('notify', job.action === 'rollback'
+            ? `已回滚至 ${job.targetShortSha}${job.restarted ? ' 并完成平滑重启' : ''}`
+            : `热更新成功：${job.previousShortSha} → ${job.targetShortSha}${job.restarted ? '（已完成重启探活）' : '（零重启热生效）'}`);
+        } else if (job.status === 'rolled_back') {
+          lastNotifiedJobKey = key;
+          emit('notify', job.error || '新版本探活超时，已自动回滚到上一版本', 'error');
+        } else if (job.status === 'failed') {
+          lastNotifiedJobKey = key;
+          emit('notify', `更新失败：${job.error || '未知错误'}`, 'error');
+        }
+      }
+
+      function startPolling() {
+        if (pollTimer) return;
+        reconnectCount.value = 0;
+        pollTimer = setInterval(async () => {
+          try {
+            const st = await R.apiFetch('/api/system/update/status', { timeoutMs: 4500 });
+            reconnectCount.value = 0;
+            updStatus.value = st;
+            if (st.lastCheck) updCheck.value = st.lastCheck;
+            const job = st.activeJob || st.lastJob;
+            if (!job || (job.status !== 'running' && job.status !== 'restarting')) {
+              stopPolling();
+              notifyIfJobFinished(job);
+            }
+          } catch {
+            // Expected brief disconnect while PM2 restarts the backend
+            reconnectCount.value += 1;
+            if (reconnectCount.value > 40) {
+              stopPolling();
+              emit('notify', '等待服务重启重连超时，请刷新页面确认服务状态', 'warn');
+            }
+          }
+        }, 1200);
+      }
+
+      async function loadUpdateStatus(silent = false) {
+        if (!silent) loadingUpd.value = true;
+        try {
+          const st = await R.apiFetch('/api/system/update/status', { timeoutMs: 10000 });
+          updStatus.value = st;
+          if (!showUpdConfig.value) syncFormFromConfig(st.config);
+          if (st.lastCheck) updCheck.value = st.lastCheck;
+          const job = st.activeJob || st.lastJob;
+          if (job && (job.status === 'running' || job.status === 'restarting')) {
+            startPolling();
+          } else if (job && job.id) {
+            lastNotifiedJobKey = `${job.id}:${job.status}`;
+          }
+        } catch (err) {
+          if (!silent) emit('notify', err?.message || '加载系统更新状态失败', 'error');
+        } finally {
+          if (!silent) loadingUpd.value = false;
+        }
+      }
+
+      async function loadUpdateProxies() {
+        try {
+          const res = await R.apiFetch('/api/proxies', { timeoutMs: 8000 });
+          updProxies.value = Array.isArray(res?.proxies) ? res.proxies : [];
+        } catch {
+          updProxies.value = [];
+        }
+      }
+
+      async function checkUpdatesNow() {
+        if (checkingUpd.value || isJobBusy.value) return;
+        checkingUpd.value = true;
+        try {
+          const res = await R.apiFetch('/api/system/update/check', { method: 'POST', body: '{}', timeoutMs: 35000 });
+          updCheck.value = res;
+          await loadUpdateStatus(true);
+          if (res.hasUpdate) {
+            const m = updateModeMeta(res.updateMode);
+            emit('notify', `发现 ${res.aheadCount} 个新提交 (${res.remoteShortSha}) · ${m.label}`);
+          } else {
+            emit('notify', `当前已是最新版本 (${res.localShortSha || res.remoteShortSha})`);
+          }
+        } catch (err) {
+          emit('notify', err?.message || '检测 GitHub 更新失败', 'error');
+        } finally {
+          checkingUpd.value = false;
+        }
+      }
+
+      async function saveUpdateConfigNow() {
+        if (savingUpdCfg.value) return;
+        savingUpdCfg.value = true;
+        try {
+          const payload = {
+            repo: String(updForm.value.repo || '').trim(),
+            branch: String(updForm.value.branch || '').trim(),
+            remote: String(updForm.value.remote || '').trim(),
+            proxyId: updForm.value.proxyId ? String(updForm.value.proxyId).trim() : null,
+            autoDrainSec: Number(updForm.value.autoDrainSec ?? 15),
+            runSmokeTest: Boolean(updForm.value.runSmokeTest),
+          };
+          const res = await R.apiFetch('/api/system/update/config', { method: 'PATCH', body: JSON.stringify(payload), timeoutMs: 10000 });
+          if (res?.config) {
+            syncFormFromConfig(res.config);
+            if (updStatus.value) updStatus.value = { ...updStatus.value, config: res.config };
+          }
+          updCheck.value = null;
+          showUpdConfig.value = false;
+          emit('notify', 'GitHub 更新配置已保存，可点击「检查更新」测试连通');
+        } catch (err) {
+          emit('notify', err?.message || '保存更新配置失败', 'error');
+        } finally {
+          savingUpdCfg.value = false;
+        }
+      }
+
+      async function applyUpdateNow() {
+        if (applyingUpd.value || isJobBusy.value) return;
+        const chk = updCheck.value;
+        if (!chk?.hasUpdate) {
+          emit('notify', '请先检测更新并确认存在新版本', 'warn');
+          return;
+        }
+        const m = updateModeMeta(chk.updateMode);
+        if (chk.updateMode !== 'frontend-only') {
+          const ok = typeof window === 'undefined' || window.confirm(
+            `确认热更新至 ${chk.remoteShortSha}（共 ${chk.aheadCount} 个提交，${chk.changedFilesCount} 个文件变更）？\n\n策略：${m.label}\n• 自动生成 SQLite 热备\n• 语法与独立内存启动自检\n• 排空在途流后由看门狗平滑重启（若 25s 内启动异常将自动回滚）`
+          );
+          if (!ok) return;
+        }
+        applyingUpd.value = true;
+        try {
+          const res = await R.apiFetch('/api/system/update/apply', {
+            method: 'POST',
+            body: JSON.stringify({ targetSha: chk.remoteSha }),
+            timeoutMs: 15000,
+          });
+          if (res?.job) {
+            lastNotifiedJobKey = '';
+            updStatus.value = { ...(updStatus.value || {}), activeJob: res.job, lastJob: res.job };
+            startPolling();
+            emit('notify', `已启动热更新任务 (${res.job.id})，正在实时追踪进度...`);
+          }
+        } catch (err) {
+          emit('notify', err?.message || '启动在线热更新失败', 'error');
+        } finally {
+          applyingUpd.value = false;
+        }
+      }
+
+      async function triggerRollback(targetSha, shortLabel) {
+        if (applyingUpd.value || isJobBusy.value) return;
+        const ok = typeof window === 'undefined' || window.confirm(
+          `确认回滚代码至历史提交 ${shortLabel || targetSha.slice(0, 7)}？\n\n系统会先生成 SQLite 热备，再切换提交并由看门狗平滑重启服务。`
+        );
+        if (!ok) return;
+        applyingUpd.value = true;
+        try {
+          const res = await R.apiFetch('/api/system/update/rollback', {
+            method: 'POST',
+            body: JSON.stringify({ targetSha }),
+            timeoutMs: 15000,
+          });
+          if (res?.job) {
+            lastNotifiedJobKey = '';
+            updStatus.value = { ...(updStatus.value || {}), activeJob: res.job, lastJob: res.job };
+            startPolling();
+            emit('notify', `已启动回滚任务至 ${res.job.targetShortSha}...`);
+          }
+        } catch (err) {
+          emit('notify', err?.message || '启动版本回滚失败', 'error');
+        } finally {
+          applyingUpd.value = false;
+        }
+      }
+
+      // ── 2. Existing Client Version Sync & SQLite Snapshots State ──
       const verSnap = ref({ lastFullSyncAt: null, clients: {} });
       const loadingVer = ref(false);
       const refreshingVer = ref(false);
@@ -8303,11 +8573,318 @@ export function create_SettingsSystemOpsPanel() {
       }
 
       onMounted(() => {
+        loadUpdateStatus();
+        loadUpdateProxies();
         loadVersions();
         loadSnapshots();
       });
+      onUnmounted(() => {
+        stopPolling();
+      });
+
+      const inputStyle = {
+        width: '100%',
+        padding: '6px 9px',
+        'font-size': '12.5px',
+        border: '1px solid var(--border)',
+        'border-radius': '6px',
+        background: 'var(--surface)',
+        color: 'var(--ink)',
+        'box-sizing': 'border-box',
+      };
 
       return () => h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+        // ── Card 0: GitHub Online Hot-Update ──
+        h('section', { class: 'cph-cfg-card' }, [
+          h('div', { class: 'cph-cfg-head' }, [
+            h('div', null, [
+              h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                h('div', { class: 'cph-cfg-title' }, 'GitHub 在线热更新'),
+                updStatus.value
+                  ? h('span', { class: wt(['pill', updStatus.value.pm2Managed ? 'green' : 'amber']), style: { 'font-size': '10.5px' } },
+                      updStatus.value.pm2Managed ? 'PM2 托管 · 支持平滑重启' : '独立进程模式')
+                  : null,
+                (updStatus.value?.inFlightCount || 0) > 0
+                  ? h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, `当前在途流：${updStatus.value.inFlightCount}`)
+                  : null,
+              ]),
+              h('div', { class: 'cph-cfg-sub' }, '纯前端/文档更新零进程重启热生效；后端更新自动热备数据库 → 启动自检 → 排空在途请求 → 看门狗平滑重启（探活异常自动回滚）'),
+            ]),
+            h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+              h('button', {
+                type: 'button',
+                class: 'btn sm',
+                onClick: () => {
+                  showUpdConfig.value = !showUpdConfig.value;
+                  if (showUpdConfig.value && updStatus.value?.config) syncFormFromConfig(updStatus.value.config);
+                },
+              }, showUpdConfig.value ? '收起配置' : '更新配置'),
+              rollbackCandidate.value
+                ? h('button', {
+                    type: 'button',
+                    class: 'btn sm',
+                    disabled: isJobBusy.value || applyingUpd.value,
+                    onClick: () => triggerRollback(rollbackCandidate.value.sha, rollbackCandidate.value.shortSha),
+                  }, `回滚上一版 (${rollbackCandidate.value.shortSha})`)
+                : null,
+              h('button', {
+                type: 'button',
+                class: 'btn sm',
+                disabled: checkingUpd.value || isJobBusy.value || loadingUpd.value,
+                onClick: checkUpdatesNow,
+              }, checkingUpd.value ? '检测中...' : '检查更新'),
+              updCheck.value?.hasUpdate
+                ? h('button', {
+                    type: 'button',
+                    class: 'btn primary sm',
+                    disabled: applyingUpd.value || isJobBusy.value || !updCheck.value.canApplyInPlace,
+                    onClick: applyUpdateNow,
+                  }, applyingUpd.value || isJobBusy.value ? '更新中...' : modeInfo.value.btn)
+                : null,
+            ]),
+          ]),
+          h('div', { class: 'cph-cfg-body', style: { display: 'flex', 'flex-direction': 'column', gap: '10px' } }, [
+            // Current local version summary bar
+            h('div', {
+              class: 'row',
+              style: { 'justify-content': 'space-between', gap: '10px', 'flex-wrap': 'wrap', padding: '10px 12px', 'border-radius': '8px', background: 'var(--surface-subtle)', border: '1px solid var(--border)' },
+            }, [
+              h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'min-width': '240px', flex: '1' } }, [
+                h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                  h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '当前运行版本'),
+                  h('span', { class: 'pill blue mono', style: { 'font-size': '11.5px' } }, updLocal.value.shortSha || (loadingUpd.value ? '读取中...' : '非 Git 部署')),
+                  updLocal.value.branch
+                    ? h('span', { class: 'pill mono', style: { 'font-size': '11px' } }, updLocal.value.branch)
+                    : null,
+                  updStatus.value
+                    ? h('span', { class: 'text-muted mono', style: { 'font-size': '11.5px' } }, `v${updStatus.value.pkgVersion} · ${updStatus.value.nodeVersion} · 已运行 ${fmtUptime(updStatus.value.uptimeSec)}`)
+                    : null,
+                ]),
+                updLocal.value.commitMessage
+                  ? h('div', { style: { 'font-size': '12.5px', color: 'var(--ink)', 'font-weight': '500' } }, `${updLocal.value.commitMessage}  (${fmtTimeBj(updLocal.value.commitDate)})`)
+                  : null,
+                (updLocal.value.dirtyFiles || []).length > 0
+                  ? h('div', { style: { 'font-size': '11.5px', color: '#b45309' } }, `⚠ 工作区有 ${updLocal.value.dirtyFiles.length} 个未提交修改：${updLocal.value.dirtyFiles.slice(0, 3).join(', ')}（为避免覆盖，在线更新会拒绝覆盖脏工作区）`)
+                  : null,
+              ]),
+              h('div', { style: { display: 'flex', 'flex-direction': 'column', 'align-items': 'flex-end', gap: '5px' } }, [
+                h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'justify-content': 'flex-end' } }, [
+                  updCheck.value
+                    ? h('span', { class: wt(['pill', updCheck.value.hasUpdate ? 'blue' : 'green']) },
+                        updCheck.value.hasUpdate ? `有可用更新 · 领先 ${updCheck.value.aheadCount} 个提交` : `已是最新 (${updCheck.value.remoteShortSha})`)
+                    : h('span', { class: 'pill' }, '点击「检查更新」拉取最新状态'),
+                  updCheck.value?.hasUpdate
+                    ? h('span', { class: wt(['pill', modeInfo.value.cls]) }, modeInfo.value.label)
+                    : null,
+                ]),
+                h('div', { class: 'row', style: { gap: '8px', 'font-size': '11.5px' } }, [
+                  h('a', {
+                    href: `https://github.com/${updConfig.value.repo}/tree/${encodeURIComponent(updConfig.value.branch || 'main')}`,
+                    target: '_blank',
+                    rel: 'noopener noreferrer',
+                    class: 'mono',
+                    style: { color: 'var(--accent)', 'text-decoration': 'none' },
+                  }, `${updConfig.value.repo}@${updConfig.value.branch}`),
+                  updCheck.value?.checkedAt
+                    ? h('span', { class: 'text-muted' }, `检测于 ${fmtTimeBj(updCheck.value.checkedAt)} (${updCheck.value.source === 'git' ? 'Git' : 'API'})`)
+                    : null,
+                ]),
+              ]),
+            ]),
+
+            // Collapsible Update Settings Drawer
+            showUpdConfig.value
+              ? h('div', { style: { padding: '12px', 'border-radius': '8px', border: '1px solid var(--border)', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '10px' } }, [
+                  h('div', { style: { 'font-size': '12.5px', 'font-weight': '600', color: 'var(--ink)' } }, 'GitHub 更新源与热更新策略'),
+                  h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(190px, 1fr))', gap: '10px' } }, [
+                    h('label', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'font-size': '11.5px' } }, [
+                      h('span', { class: 'text-muted' }, 'GitHub 仓库 (owner/repo)'),
+                      h('input', {
+                        type: 'text',
+                        style: inputStyle,
+                        value: updForm.value.repo,
+                        onInput: (e) => { updForm.value.repo = e.target.value; },
+                      }),
+                    ]),
+                    h('label', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'font-size': '11.5px' } }, [
+                      h('span', { class: 'text-muted' }, '追踪分支'),
+                      h('input', {
+                        type: 'text',
+                        style: inputStyle,
+                        value: updForm.value.branch,
+                        onInput: (e) => { updForm.value.branch = e.target.value; },
+                      }),
+                    ]),
+                    h('label', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'font-size': '11.5px' } }, [
+                      h('span', { class: 'text-muted' }, 'Git Remote 名称'),
+                      h('input', {
+                        type: 'text',
+                        style: inputStyle,
+                        value: updForm.value.remote,
+                        onInput: (e) => { updForm.value.remote = e.target.value; },
+                      }),
+                    ]),
+                    h('label', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'font-size': '11.5px' } }, [
+                      h('span', { class: 'text-muted' }, '拉取代理节点（可选）'),
+                      h('select', {
+                        style: inputStyle,
+                        value: updForm.value.proxyId,
+                        onChange: (e) => { updForm.value.proxyId = e.target.value; },
+                      }, [
+                        h('option', { value: '' }, '直连 GitHub（默认走本机 SSH/直连）'),
+                        ...updProxies.value.map((px) => h('option', { key: px.id, value: px.id }, `${px.label || px.host}${px.exitRegion ? ` · ${px.exitRegion}` : ''}`)),
+                      ]),
+                    ]),
+                    h('label', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'font-size': '11.5px' } }, [
+                      h('span', { class: 'text-muted' }, '重启前排空在途流上限 (0–60 秒)'),
+                      h('input', {
+                        type: 'number',
+                        min: 0,
+                        max: 60,
+                        style: inputStyle,
+                        value: updForm.value.autoDrainSec,
+                        onInput: (e) => { updForm.value.autoDrainSec = Number(e.target.value); },
+                      }),
+                    ]),
+                  ]),
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '10px', 'align-items': 'center' } }, [
+                    h('label', { class: 'row', style: { gap: '6px', 'font-size': '12px', cursor: 'pointer' } }, [
+                      h('input', {
+                        type: 'checkbox',
+                        checked: updForm.value.runSmokeTest,
+                        onChange: (e) => { updForm.value.runSmokeTest = Boolean(e.target.checked); },
+                      }),
+                      h('span', null, '更新重启前额外运行完整 Smoke 回归测试（更稳妥，多耗时约 25 秒）'),
+                    ]),
+                    h('div', { class: 'row', style: { gap: '6px' } }, [
+                      h('button', { type: 'button', class: 'btn sm', onClick: () => { showUpdConfig.value = false; } }, '取消'),
+                      h('button', { type: 'button', class: 'btn primary sm', disabled: savingUpdCfg.value, onClick: saveUpdateConfigNow }, savingUpdCfg.value ? '保存中...' : '保存更新配置'),
+                    ]),
+                  ]),
+                ])
+              : null,
+
+            // Available update details & changelog
+            updCheck.value?.hasUpdate
+              ? h('div', { style: { padding: '10px 12px', 'border-radius': '8px', border: '1px solid var(--accent)', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
+                    h('div', { style: { 'font-size': '12.5px', 'font-weight': '600', color: 'var(--ink)' } },
+                      `待更新变更：${updCheck.value.localShortSha} → ${updCheck.value.remoteShortSha}（${updCheck.value.aheadCount} 个提交，${updCheck.value.changedFilesCount} 个文件）`),
+                    updCheck.value.changedFilesCount > 0
+                      ? h('button', { type: 'button', class: 'btn sm', onClick: () => { showChangedFiles.value = !showChangedFiles.value; } },
+                          showChangedFiles.value ? '隐藏变更文件' : `查看变更文件 (${updCheck.value.changedFilesCount})`)
+                      : null,
+                  ]),
+                  h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, modeInfo.value.hint),
+                  (updCheck.value.commits || []).length > 0
+                    ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'max-height': '160px', 'overflow-y': 'auto' } },
+                        updCheck.value.commits.slice(0, 10).map((c) => h('div', {
+                          key: c.sha,
+                          class: 'row',
+                          style: { gap: '8px', 'font-size': '12px', padding: '4px 6px', 'border-radius': '5px', background: 'var(--surface)', border: '1px solid var(--border)', 'justify-content': 'space-between' },
+                        }, [
+                          h('div', { class: 'row', style: { gap: '6px', overflow: 'hidden' } }, [
+                            h('span', { class: 'pill mono', style: { 'font-size': '10.5px', 'flex-shrink': '0' } }, c.shortSha),
+                            h('span', { style: { color: 'var(--ink)', 'white-space': 'nowrap', overflow: 'hidden', 'text-overflow': 'ellipsis' } }, c.message),
+                          ]),
+                          h('span', { class: 'text-muted mono', style: { 'font-size': '11px', 'flex-shrink': '0' } }, fmtTimeBj(c.date)),
+                        ]))
+                      )
+                    : null,
+                  showChangedFiles.value && (updCheck.value.changedFiles || []).length > 0
+                    ? h('div', {
+                        class: 'mono',
+                        style: { 'font-size': '11px', padding: '8px', 'border-radius': '6px', background: 'var(--surface)', border: '1px solid var(--border)', 'max-height': '120px', 'overflow-y': 'auto', 'line-height': '1.6', color: 'var(--ink)' },
+                      }, updCheck.value.changedFiles.join('\n'))
+                    : null,
+                ])
+              : null,
+
+            // Live / Last Update Job Progress Timeline
+            updJob.value
+              ? h('div', { style: { padding: '10px 12px', 'border-radius': '8px', border: '1px solid var(--border)', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '8px' } }, [
+                    h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                      h('span', {
+                        class: wt(['pill',
+                          updJob.value.status === 'succeeded' ? 'green'
+                            : updJob.value.status === 'running' || updJob.value.status === 'restarting' ? 'blue'
+                            : updJob.value.status === 'rolled_back' ? 'amber' : 'red']),
+                      }, updJob.value.status === 'succeeded' ? '执行成功'
+                        : updJob.value.status === 'restarting' ? (reconnectCount.value > 0 ? `平滑重启重连中 (${reconnectCount.value})...` : '平滑重启与探活中...')
+                        : updJob.value.status === 'running' ? '正在执行热更新...'
+                        : updJob.value.status === 'rolled_back' ? '探活失败 · 已自动回滚'
+                        : '执行失败'),
+                      h('span', { class: 'mono', style: { 'font-size': '12px', color: 'var(--ink)', 'font-weight': '600' } },
+                        `${updJob.value.action === 'rollback' ? '回滚' : '更新'} ${updJob.value.previousShortSha || '-'} → ${updJob.value.targetShortSha || '...'}`),
+                      updJob.value.backupFile
+                        ? h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `热备：${updJob.value.backupFile}`)
+                        : null,
+                    ]),
+                    updJob.value.status === 'succeeded' && updJob.value.reloadWebSuggested
+                      ? h('button', {
+                          type: 'button',
+                          class: 'btn primary sm',
+                          onClick: () => { if (typeof window !== 'undefined') window.location.reload(); },
+                        }, '刷新页面加载新界面')
+                      : null,
+                  ]),
+                  updJob.value.error
+                    ? h('div', { style: { 'font-size': '12px', color: '#dc2626', 'font-weight': '500' } }, updJob.value.error)
+                    : null,
+                  Array.isArray(updJob.value.steps) && updJob.value.steps.length > 0
+                    ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', 'max-height': '160px', 'overflow-y': 'auto' } },
+                        updJob.value.steps.map((st, idx) => h('div', {
+                          key: `${st.name}-${idx}`,
+                          class: 'row',
+                          style: { gap: '8px', 'font-size': '11.5px', 'align-items': 'baseline' },
+                        }, [
+                          h('span', { class: 'text-muted mono', style: { 'font-size': '10.5px', 'flex-shrink': '0' } }, fmtTimeSecBj(st.at)),
+                          h('span', { class: wt(['pill', st.status === 'ok' ? 'green' : st.status === 'error' ? 'red' : 'blue']), style: { 'font-size': '10px', 'flex-shrink': '0' } }, st.name),
+                          h('span', { style: { color: st.status === 'error' ? '#dc2626' : 'var(--ink)' } }, st.detail),
+                        ]))
+                      )
+                    : null,
+                ])
+              : null,
+
+            // Recent Update / Rollback History
+            updHistory.value.length > 0
+              ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } }, [
+                  h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'font-weight': '600' } }, '最近更新 / 回滚记录'),
+                  ...updHistory.value.slice(0, 6).map((item) => {
+                    const targetRbSha = item.fromSha && item.fromSha !== updLocal.value.commitSha
+                      ? item.fromSha
+                      : (item.toSha && item.toSha !== updLocal.value.commitSha ? item.toSha : '');
+                    const targetRbShort = targetRbSha ? targetRbSha.slice(0, 7) : '';
+                    return h('div', {
+                      key: item.id,
+                      class: 'row',
+                      style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap', padding: '6px 10px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '12px' },
+                    }, [
+                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                        h('span', { class: wt(['pill', item.action === 'rollback' ? 'amber' : 'blue']), style: { 'font-size': '10.5px' } }, item.action === 'rollback' ? '回滚' : '热更新'),
+                        h('span', { class: 'mono', style: { 'font-weight': '600', color: 'var(--ink)' } }, `${item.fromShortSha} → ${item.toShortSha}`),
+                        item.commitMessage ? h('span', { class: 'text-muted' }, item.commitMessage) : null,
+                      ]),
+                      h('div', { class: 'row', style: { gap: '8px', 'align-items': 'center' } }, [
+                        h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, fmtTimeBj(item.at)),
+                        targetRbSha
+                          ? h('button', {
+                              type: 'button',
+                              class: 'btn sm',
+                              disabled: isJobBusy.value || applyingUpd.value,
+                              onClick: () => triggerRollback(targetRbSha, targetRbShort),
+                            }, `切回 ${targetRbShort}`)
+                          : null,
+                      ]),
+                    ]);
+                  }),
+                ])
+              : null,
+          ]),
+        ]),
+
         h('section', { class: 'cph-cfg-card' }, [
           h('div', { class: 'cph-cfg-head' }, [
             h('div', null, [
