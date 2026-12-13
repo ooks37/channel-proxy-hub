@@ -1,11 +1,11 @@
-# ZYAPI · Channel Proxy Hub (`v1.5.2`)
+# ZYAPI · Channel Proxy Hub (`v1.5.3`)
 
 <p align="center">
   <strong>24 独立反代分舱 · 物理隔离 · 1:1 原生客户端伪装 · 全局智能路由 · 积分性价比中心 · GitHub 在线热更新</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.5.2-blue" alt="Version v1.5.2" />
+  <img src="https://img.shields.io/badge/version-v1.5.3-blue" alt="Version v1.5.3" />
   <img src="https://img.shields.io/badge/channels-24%20Isolated%20Pods-6366f1" alt="24 Channels" />
   <img src="https://img.shields.io/badge/node-%3E%3D22.0.0-16a34a" alt="Node 22+" />
   <img src="https://img.shields.io/badge/protocols-OpenAI%20%7C%20Anthropic%20%7C%20Responses-0ea5e9" alt="Protocols" />
@@ -13,7 +13,7 @@
 
 **Channel Proxy Hub（ZYAPI）** 是一套面向生产环境的 **Node.js（ESM）+ Vue 3 多渠道 AI 反向代理与智能路由调度中枢**。内置 **24 个物理隔离的独立反代专区**，支持单账号 `socks5h` / HTTP Fail-Closed 强绑代理出口、1:1 原生客户端签名与指纹伪装、纯 HTTP 短信直登与云端隔离浏览器远程登录、三协议双向无损互转（含 **Codex Remote Compaction v2**）、全局多通道智能路由与账号权重轮询（SWRR）、积分与性价比分析中心、4-Track 自动化签到与礼包调度，以及控制台一键 **GitHub 在线热更新**。
 
-> **版本与更新日志**：严格遵循 [Semantic Versioning](https://semver.org/)（`v1.0.0` → `v1.1.0` → `v1.2.0` → `v1.3.0` → `v1.4.0` → `v1.5.0` → `v1.5.2`）。完整演进记录见 [CHANGELOG.md](./CHANGELOG.md) 与 [GitHub Releases](https://github.com/ooks37/channel-proxy-hub/releases)。
+> **版本与更新日志**：严格遵循 [Semantic Versioning](https://semver.org/)（`v1.0.0` → `v1.1.0` → `v1.2.0` → `v1.3.0` → `v1.4.0` → `v1.5.0` → `v1.5.3`）。完整演进记录见 [CHANGELOG.md](./CHANGELOG.md) 与 [GitHub Releases](https://github.com/ooks37/channel-proxy-hub/releases)。
 
 ---
 

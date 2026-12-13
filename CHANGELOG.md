@@ -7,6 +7,17 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.5.3] — 2026-12-13
+
+### 紧急修复：PhanthyWork 短信直登换证报 `Authorization code is invalid or expired`
+- **根因定位**：`phoneLoginAction` 短信登录成功后返回的重定向地址 `/oauth/authorize?code=true&client_id=phanthy-code-cli&response_type=code&...` 中包含布尔查询参数 `code=true`，原 `parsePhanthyCallbackInput` 与 `verifyPhanthyWorkSms` 的 `tryExtractCodeFromUrl` 误把 `code=true` 当成最终 OAuth 授权码直接提交给 `POST /oauth/token`，跳过了携带会话 Cookie 请求 `GET /oauth/authorize` 换取真实授权码的步骤。
+- **彻底修复**：
+  - `src/channels/phanthy-work/crypto.js`：`parsePhanthyCallbackInput` 显式识别并拒绝 `/oauth/authorize`、`/login`、`response_type=code` 以及布尔字面量 `code=true`/`false`，防止任何授权入口链接被误判为回调授权码。
+  - `src/core/auth/remote-login-manager.js`：`verifyPhanthyWorkSms` 过滤授权入口路径后，强制持登录 Cookie 发起 `GET /oauth/authorize` 跟随 307 拿到 `/oauth/code/success?code=<真实授权码>` 再换证入库。
+  - 回归测试第 71 项加强：模拟 `/oauth/token` 严格拒绝 `code=true` 并断言真实触发 `GET /oauth/authorize` 与真实授权码换证。
+
+---
+
 ## [v1.5.2] — 2026-12-13
 
 ### 顶栏「支持作者」赞赏码改为轻量化下拉展示（无遮罩不打断操作）

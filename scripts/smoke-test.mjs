@@ -9978,6 +9978,9 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
 
     assert.deepEqual(parsePhanthyCallbackInput("abc123#st999"), { code: "abc123", state: "st999", error: "" });
     assert.deepEqual(parsePhanthyCallbackInput("http://127.0.0.1:43210/oauth/callback?code=xyz&state=st888"), { code: "xyz", state: "st888", error: "" });
+    // v1.5.3 regression: NEVER mistake /oauth/authorize?code=true&response_type=code for an OAuth callback code!
+    assert.deepEqual(parsePhanthyCallbackInput("/oauth/authorize?code=true&client_id=phanthy-code-cli&response_type=code&state=st888"), { code: "", state: "", error: "" });
+    assert.deepEqual(parsePhanthyCallbackInput("https://code.phanthy.com/oauth/authorize?code=true&client_id=phanthy-code-cli&response_type=code&state=st888"), { code: "", state: "", error: "" });
 
     const parsedJsonCreds = parsePhanthyWorkSessionInput({
         sessionJson: JSON.stringify({ accessToken: "at-json-1", refreshToken: "rt-json-1", expiresAt: Date.now() + 3600_000 }),
@@ -10003,6 +10006,13 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
                 res.end(JSON.stringify(obj));
             };
             if (u.pathname === "/oauth/token") {
+                const ct = String(req.headers["content-type"] || "");
+                const formParams = ct.includes("x-www-form-urlencoded") ? new URLSearchParams(rawBody) : null;
+                const grantType = formParams ? formParams.get("grant_type") : JSON.parse(rawBody || "{}").grant_type;
+                const codeParam = formParams ? formParams.get("code") : JSON.parse(rawBody || "{}").code;
+                if (grantType === "authorization_code" && (!codeParam || codeParam === "true" || codeParam === "false")) {
+                    return json(400, { error: "invalid_grant", error_description: "Authorization code is invalid or expired." });
+                }
                 return json(200, { access_token: "at-fresh-2", refresh_token: "rt-fresh-2", expires_in: 3600 });
             }
             if (u.pathname === "/api/oauth/profile") {
@@ -10321,6 +10331,8 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
         assert.equal(smsVerifyData.session.status, "completed");
         assert.equal(smsVerifyData.account.name, "Phanthy-SMS号");
         assert.ok(smsVerifyData.session.hint.includes("短信验证码直登") && smsVerifyData.session.hint.includes("desktop-v2"));
+        assert.ok(calls.some((c) => c.method === "GET" && c.path === "/oauth/authorize"), "SMS verify must actually call GET /oauth/authorize with session cookie instead of treating code=true as auth code");
+        assert.ok(calls.some((c) => c.method === "POST" && c.path === "/oauth/token" && c.rawBody.includes("code=sms-oauth-code-888")), "SMS verify must exchange real authorization code from /oauth/authorize 307 redirect");
         // Clean up SMS test account so the subsequent OAuth PKCE test starts with a fresh accountUuid
         await app.inject({ method: "DELETE", url: `/api/channels/phanthy-work/accounts/${smsVerifyData.account.id}` });
 

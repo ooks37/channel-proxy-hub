@@ -3740,11 +3740,18 @@ export class RemoteLoginManager {
             const tryExtractCodeFromUrl = (rawUrl) => {
                 if (!rawUrl) return false;
                 try {
-                    const parsedCb = parsePhanthyCallbackInput(rawUrl);
+                    const resolved = rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+                        ? new URL(rawUrl)
+                        : new URL(rawUrl, baseUrl);
+                    const p = String(resolved.pathname || '').toLowerCase();
+                    if (p === '/oauth/authorize' || p === '/login' || resolved.searchParams.get('response_type') === 'code') {
+                        return false;
+                    }
+                    const parsedCb = parsePhanthyCallbackInput(resolved.toString());
                     if (parsedCb.error) {
                         throw new Error(`PhanthyWork OAuth 授权失败: ${parsedCb.error}`);
                     }
-                    if (parsedCb.code) {
+                    if (parsedCb.code && parsedCb.code !== 'true' && parsedCb.code !== 'false') {
                         caughtCode = parsedCb.code;
                         caughtState = parsedCb.state || '';
                         return true;

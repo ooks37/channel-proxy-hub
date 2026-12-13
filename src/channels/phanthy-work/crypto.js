@@ -349,24 +349,39 @@ export function buildPhanthyAuthorizeUrl({
 export function parsePhanthyCallbackInput(rawInput) {
     const raw = String(rawInput || '').trim();
     if (!raw) return { code: '', state: '', error: '' };
-    if (raw.includes('://') || raw.includes('code=') || raw.includes('error=')) {
+    if (raw.includes('://') || raw.startsWith('/') || raw.includes('code=') || raw.includes('error=')) {
         try {
-            const urlObj = new URL(raw.includes('://') ? raw : `http://127.0.0.1/oauth/callback?${raw.replace(/^\?/, '')}`);
+            const urlObj = raw.includes('://')
+                ? new URL(raw)
+                : raw.startsWith('/')
+                    ? new URL(raw, PHANTHY_BASE_URL)
+                    : new URL(`http://127.0.0.1/oauth/callback?${raw.replace(/^\?/, '')}`);
+            const pathname = String(urlObj.pathname || '').toLowerCase();
+            const error = String(urlObj.searchParams.get('error_description') || urlObj.searchParams.get('error') || '').trim();
+            if (error) return { code: '', state: String(urlObj.searchParams.get('state') || '').trim(), error };
+            // CRITICAL: /oauth/authorize?code=true&response_type=code&... is the authorization REQUEST URL,
+            // NOT a callback URL — never treat the boolean flag `code=true` as an OAuth authorization code!
+            if (pathname === '/oauth/authorize' || pathname === '/login' || urlObj.searchParams.get('response_type') === 'code') {
+                return { code: '', state: '', error: '' };
+            }
             const code = String(urlObj.searchParams.get('code') || '').trim();
             const state = String(urlObj.searchParams.get('state') || '').trim();
-            const error = String(urlObj.searchParams.get('error_description') || urlObj.searchParams.get('error') || '').trim();
-            if (code || error) return { code, state, error };
+            if (code && code !== 'true' && code !== 'false') return { code, state, error: '' };
+            return { code: '', state, error: '' };
         } catch {
             // fall through to code#state format
         }
     }
     if (raw.includes('#')) {
         const idx = raw.indexOf('#');
+        const code = raw.slice(0, idx).trim();
+        if (code === 'true' || code === 'false') return { code: '', state: '', error: '' };
         return {
-            code: raw.slice(0, idx).trim(),
+            code,
             state: raw.slice(idx + 1).trim(),
             error: '',
         };
     }
+    if (raw === 'true' || raw === 'false') return { code: '', state: '', error: '' };
     return { code: raw, state: '', error: '' };
 }
