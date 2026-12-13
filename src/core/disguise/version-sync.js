@@ -16,6 +16,8 @@ export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     opencode: { version: '2.4.5', label: 'OpenCode CLI', source: 'https://github.com/anomalyco/opencode/releases/latest' },
     zcode: { version: '4.2.0', label: 'ZCode Desktop', source: 'https://zcode.z.ai/api/v1/releases/electron/manifest' },
     doubao: { version: '3.48.6', label: '豆包 / 豆包工作 PC', source: 'https://www.doubao.com/chat/ (_ROUTER_DATA pc_version)' },
+    phanthyWork: { version: '2.55.0', label: 'PhanthyWork 桌面端', source: 'https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/releases/work/updater-v3/windows-x86_64.json' },
+    phanthyLauncher: { version: '0.4.4', label: 'Phanthy Code Launcher', source: 'https://registry.npmmirror.com/phanthy-code-launcher/latest' },
     chrome: { version: '158.0.8127.107', label: 'Chrome Stable', source: 'chrome-for-testing last-known-good-versions' },
 });
 
@@ -245,6 +247,30 @@ async function probeVersion(key, fetcher) {
         const data = JSON.parse(m[1].trim().replace(/;$/, ''));
         const v = data?.loaderData?.chat_layout?.chat_layout?.pc_version;
         return sanitizeVersion(v);
+    }
+    if (key === 'phanthyWork') {
+        const res = await f('https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/releases/work/updater-v3/windows-x86_64.json', {
+            headers: { Accept: 'application/json', 'User-Agent': ua },
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        return sanitizeVersion(data?.version);
+    }
+    if (key === 'phanthyLauncher') {
+        for (const pUrl of [
+            'https://registry.npmmirror.com/phanthy-code-launcher/latest',
+            'https://registry.npmjs.org/phanthy-code-launcher/latest',
+        ]) {
+            try {
+                const res = await f(pUrl, { headers: { Accept: 'application/json', 'User-Agent': ua } });
+                if (res.ok) {
+                    const data = await res.json();
+                    const v = sanitizeVersion(data?.version);
+                    if (v) return v;
+                }
+            } catch {}
+        }
+        throw new Error('phanthy_launcher_registry_unreachable');
     }
     if (key === 'chrome') {
         const res = await f('https://registry.npmmirror.com/-/binary/chrome-for-testing/last-known-good-versions.json', {

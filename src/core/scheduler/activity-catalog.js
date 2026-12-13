@@ -345,6 +345,44 @@ const ACTIVITY_CLASSIFICATION = {
     'kimi-work': {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Kimi 月度共享额度使用率并探活 agent-gw 通道', recommendedCron: '' },
     },
+    'phanthy-work': {
+        daily_checkin: {
+            scheduleKind: 'daily_checkin',
+            frequency: 'daily',
+            frequencyLabel: '每日开工签到',
+            windowHint: '北京时间每日 00:00 重置，固定领取 300 积分（30 天有效）并顺带续签桌面推理证明，建议 09:06 执行',
+            recommendedCron: '6 9 * * *',
+            isPrimaryCheckin: true,
+        },
+        desktop_register: {
+            scheduleKind: 'one_time',
+            frequency: 'once',
+            frequencyLabel: '桌面核验礼包',
+            windowHint: 'Ed25519 桌面设备注册以激活免费体验版每月 3,000 积分资格，新号入库自动执行一次',
+            recommendedCron: '',
+        },
+        onboarding_tasks: {
+            scheduleKind: 'one_time',
+            frequency: 'once',
+            frequencyLabel: '新手成长礼包',
+            windowHint: 'Phanthy Power 新手任务启动/完成与积分结算，全部领完后自动跳过',
+            recommendedCron: '',
+        },
+        token_factory_activate: {
+            scheduleKind: 'scheduled_recurring',
+            frequency: 'weekly',
+            frequencyLabel: '挑战赛周期活动',
+            windowHint: 'Token Factory 挑战赛每期轮换活动激活，建议每周定时巡检',
+            recommendedCron: '12 9 * * 1,4',
+        },
+        query_rewards: {
+            scheduleKind: 'query',
+            frequency: 'on_demand',
+            frequencyLabel: '钱包与奖励查询',
+            windowHint: '聚合查询 PhanthyWork 各来源积分余额、签到记录、套餐重置与邀请状态',
+            recommendedCron: '',
+        },
+    },
 };
 
 export function classifyActivity(channelId, act) {

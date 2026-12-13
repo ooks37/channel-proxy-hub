@@ -117,6 +117,9 @@ export function classifyLegacyAccountChannel(raw) {
     if (provider === 'kimi-work' || endpoint.includes('agent-gw.kimi.com')) {
         return 'kimi-work';
     }
+    if (provider === 'phanthy-work' || provider === 'phanthy' || provider === 'phanthywork' || endpoint.includes('code.phanthy.com')) {
+        return 'phanthy-work';
+    }
     if (provider === 'codearts' ||
         provider === 'codearts-agent' ||
         provider === 'codearts-cn' ||

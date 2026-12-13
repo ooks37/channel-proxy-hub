@@ -21,6 +21,7 @@ import { initStepCodeCliLogin, parseStepCodeSessionInput, pollStepCodeCliLogin }
 import { parseKimiWorkSessionInput } from '../../channels/kimi-work/index.js';
 import { buildKiroTokenCredentials } from '../../channels/kiro/index.js';
 import { QuickLoginFlow, buildAwsQuickTokenCredentials } from '../../channels/aws-quick/index.js';
+import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, buildPhanthyAuthorizeUrl, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, generatePhanthyPkcePair, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation } from '../../channels/phanthy-work/index.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 function buildWorkBuddyLoginHeaders(channelId, domain, accessToken) {
     const edition = channelId === 'workbuddy-intl' ? 'intl' : 'cn';
@@ -317,7 +318,7 @@ export class RemoteLoginManager {
             const incomingExtraKey = channelId === 'officeace' ? String(creds.accountId || creds.modelAppKey || '').trim()
                 : (channelId === 'doubao' || channelId === 'doubao-work') ? String(creds.sessionid || '').trim()
                     : channelId === 'stepcode' ? String(creds.apiKey || '').trim()
-                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : '';
+                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(creds.accountUuid || creds.email || creds.refreshToken || '').trim() : '';
             if (incomingUid || incomingPhone || incomingAk || incomingOcKey || incomingExtraKey) {
                 const existing = this.accountRepo.listByChannel(channelId).find((acc) => {
                     const c = acc.credentials || {};
@@ -328,7 +329,7 @@ export class RemoteLoginManager {
                     const accExtraKey = channelId === 'officeace' ? String(c.accountId || c.modelAppKey || '').trim()
                         : (channelId === 'doubao' || channelId === 'doubao-work') ? String(c.sessionid || '').trim()
                             : channelId === 'stepcode' ? String(c.apiKey || '').trim()
-                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : '';
+                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(c.accountUuid || c.email || c.refreshToken || '').trim() : '';
                     if (incomingUid && accUid)
                         return incomingUid === accUid;
                     if (!incomingUid && incomingPhone && accPhone)
@@ -591,6 +592,24 @@ export class RemoteLoginManager {
                 });
             };
         }
+        else if (channelId === 'phanthy-work') {
+            callbackMatcher = (u) => (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/oauth\/callback\b/i.test(u) || /^https:\/\/code\.phanthy\.com\/oauth\/code\/success\b/i.test(u)) && /[?&](?:code|error)=/i.test(u);
+            onCallbackUrl = (caughtUrl) => {
+                if (session.status !== 'pending' || session._internal?.submitting)
+                    return;
+                session.hint = '已自动拦截 PhanthyWork OAuth 授权码，正在完成 PKCE 换证与 Ed25519 桌面端核验…';
+                void this.submitCallback('phanthy-work', loginId, caughtUrl).catch((err) => {
+                    const msg = String(err?.message || '');
+                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理|已结束|无法重复提交/.test(msg))
+                        return;
+                    session.status = 'failed';
+                    session.error = msg || '自动拦截 PhanthyWork 回调换证失败';
+                    this.stopTimer(session);
+                    session._internal = undefined;
+                    void this.browserManager.close(loginId, '回调换证失败');
+                });
+            };
+        }
         else if (channelId === 'codearts') {
             // Only trigger on the final ?code= hop so the first ?secret=&redirect= hop flows naturally through our loopback server
             callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/oauth\/callback\b/i.test(u) && /[?&]code=/i.test(u);
@@ -704,7 +723,7 @@ export class RemoteLoginManager {
         }
     }
     async handleDirectTokenMode(input, loginId, defaultName, now, expiresAt, proxy = null) {
-        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || (input.channelId === 'aws-quick' ? (input.idToken || input.refreshToken) : '') || (input.channelId === 'kiro' ? input.refreshToken : '') || '').trim();
+        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || (input.channelId === 'aws-quick' ? (input.idToken || input.refreshToken) : '') || (input.channelId === 'kiro' || input.channelId === 'phanthy-work' ? input.refreshToken : '') || '').trim();
         if (!rawToken) {
             throw new Error('请输入有效的访问令牌 / API Key / JWT');
         }
@@ -999,6 +1018,23 @@ export class RemoteLoginManager {
                 derivedName = `KimiWork-${parsed.userId.slice(-6)}`;
             }
             maxConcurrency = 1;
+        }
+        else if (input.channelId === 'phanthy-work') {
+            const parsed = parsePhanthyWorkSessionInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                accessToken: input.accessToken || (!rawToken.startsWith('{') && !input.refreshToken ? rawToken : ''),
+                refreshToken: input.refreshToken || '',
+                upstreamProtocol: input.upstreamProtocol || 'auto',
+                baseUrl: input.baseUrl || input.endpoint || '',
+            });
+            if (!parsed.hasToken) {
+                throw new Error('PhanthyWork 必须提供 credentials.json 内容，或有效的 accessToken / refreshToken');
+            }
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim() && (parsed.displayName || parsed.email)) {
+                derivedName = parsed.displayName || parsed.email;
+            }
+            maxConcurrency = 3;
         }
                 else if (input.channelId === 'custom-api') {
             const baseUrl = String(input.baseUrl || input.endpoint || '').trim();
@@ -1716,6 +1752,9 @@ export class RemoteLoginManager {
         }
         if (input.channelId === 'aws-quick') {
             return this.startAwsQuickOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'phanthy-work') {
+            return this.startPhanthyWorkOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
         if (input.channelId === 'autoclaw-cn') {
             throw new Error('AutoClaw 国内版请使用短信验证码登录 (/login/sms/send + /login/sms/verify) 或切换为手动粘贴 JWT');
@@ -2545,6 +2584,9 @@ export class RemoteLoginManager {
         }
         if (channelId === 'aws-quick') {
             return this.completeAwsQuickCallback(loginId, session, proxy, trimmed);
+        }
+        if (channelId === 'phanthy-work') {
+            return this.completePhanthyWorkCallback(loginId, session, proxy, trimmed);
         }
         throw new Error(`专区 ${channelId} 不需要回调 URL 粘贴`);
     }
@@ -3426,6 +3468,182 @@ export class RemoteLoginManager {
         session._internal = undefined;
         void this.browserManager.close(loginId, 'AWS Quick 登录成功');
         this.onAccountCreated?.('aws-quick', account.id);
+        return { session: this.publicSession(session), account };
+    }
+    async startPhanthyWorkOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        const pkce = generatePhanthyPkcePair();
+        const baseUrl = String(input.baseUrl || input.endpoint || PHANTHY_BASE_URL).trim().replace(/\/+$/, '') || PHANTHY_BASE_URL;
+        let callbackServer = null;
+        let redirectUri = PHANTHY_HEADLESS_REDIRECT_URI;
+        let port = 0;
+
+        try {
+            const bound = await this.listenCodeArtsLoopback(async (req, res) => {
+                const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+                const cors = {
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+                    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+                };
+                if (req.method === 'OPTIONS') {
+                    res.writeHead(204, cors).end();
+                    return;
+                }
+                if (reqUrl.pathname === '/oauth/callback' && (reqUrl.searchParams.get('code') || reqUrl.searchParams.get('error'))) {
+                    res.writeHead(200, { ...cors, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+                        .end('<!doctype html><html><body style="font-family:system-ui;max-width:460px;margin:60px auto;text-align:center"><h2>PhanthyWork 登录已授权</h2><p>正在完成 PKCE 换证与桌面设备核验，您可关闭此标签页。</p></body></html>');
+                    const curPre = this.sessions.get(loginId);
+                    if (!curPre || curPre.status !== 'pending' || curPre._internal?.submitting)
+                        return;
+                    void this.submitCallback('phanthy-work', loginId, reqUrl.toString()).catch((err) => {
+                        const cur = this.sessions.get(loginId);
+                        const msg = String(err?.message || '');
+                        if (!cur || cur.status !== 'pending' || cur._internal?.submitting || /正在处理|已结束|无法重复提交/.test(msg))
+                            return;
+                        cur.status = 'failed';
+                        cur.error = msg || 'PhanthyWork 回调换证失败';
+                        this.stopTimer(cur);
+                        cur._internal = undefined;
+                        void this.browserManager.close(loginId, '回调换证失败');
+                    });
+                    return;
+                }
+                res.writeHead(404).end('Not found');
+            });
+            callbackServer = bound.server;
+            port = bound.port;
+            // Use headless /oauth/code/success when user explicitly chose no cloud browser, or loopback when cloud browser is active
+            if (input.useCloudBrowser !== false) {
+                redirectUri = `http://127.0.0.1:${port}/oauth/callback`;
+            }
+        } catch {
+            callbackServer = null;
+        }
+
+        const authUrl = buildPhanthyAuthorizeUrl({
+            baseUrl,
+            redirectUri,
+            state: pkce.state,
+            codeChallenge: pkce.codeChallenge,
+        });
+        const session = {
+            loginId,
+            channelId: 'phanthy-work',
+            mode: 'paste_callback',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl,
+            state: pkce.state,
+            exitLabel,
+            hint: redirectUri.includes('127.0.0.1')
+                ? `推荐在下方云端同代理浏览器中完成 PhanthyWork 手机验证码/邮箱登录（将自动拦截回调、完成 PKCE 换证并自动注册桌面设备领取免费月度 3,000 积分）；若用本地浏览器打开，登录跳转后粘贴完整回调 URL 或 code#state 即可。`
+                : `请在浏览器打开授权链接完成 PhanthyWork 登录，将页面显示的授权结果（code#state 或完整回调 URL）粘贴到下方即可完成入库。`,
+            createdAt: now,
+            expiresAt,
+            _internal: {
+                pkce,
+                redirectUri,
+                baseUrl,
+                port,
+                callbackServer,
+            },
+        };
+        this.sessions.set(loginId, session);
+        await this.maybeLaunchCloudBrowser(input, session);
+        return this.publicSession(session);
+    }
+    async completePhanthyWorkCallback(loginId, session, proxy, rawCallbackInput) {
+        const pkce = session._internal?.pkce;
+        const redirectUri = session._internal?.redirectUri || PHANTHY_HEADLESS_REDIRECT_URI;
+        const baseUrl = session._internal?.baseUrl || PHANTHY_BASE_URL;
+        if (!pkce) {
+            throw new Error('PhanthyWork 登录会话上下文已丢失，请重新发起登录');
+        }
+        const parsed = parsePhanthyCallbackInput(rawCallbackInput);
+        if (parsed.error) {
+            throw new Error(`PhanthyWork 授权被拒绝: ${parsed.error}`);
+        }
+        if (!parsed.code) {
+            throw new Error('未识别到有效的授权码 code，请粘贴完整回调 URL 或页面提供的 code#state');
+        }
+        if (parsed.state && parsed.state !== pkce.state) {
+            throw new Error('PhanthyWork OAuth state 校验不匹配，请使用本次会话生成的授权链接');
+        }
+        const doReq = (req) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, req);
+        const tokenRes = await exchangePhanthyAuthCode(doReq, {
+            code: parsed.code,
+            redirectUri,
+            codeVerifier: pkce.codeVerifier,
+            state: pkce.state,
+            baseUrl,
+        });
+        let creds = {
+            ...tokenRes,
+            baseUrl,
+            upstreamProtocol: 'auto',
+            platform: 'windows',
+        };
+        const ensured = ensurePhanthyDesktopIdentity(creds);
+        creds = ensured.credentials;
+        let profile = null;
+        try {
+            profile = await fetchPhanthyProfile(doReq, { accessToken: creds.accessToken, baseUrl, accountId: ensured.identity.deviceId });
+            if (profile.accountUuid) creds.accountUuid = profile.accountUuid;
+            if (profile.email) creds.email = profile.email;
+            if (profile.displayName) creds.displayName = profile.displayName;
+            if (profile.orgUuid) creds.orgUuid = profile.orgUuid;
+            if (profile.orgName) creds.orgName = profile.orgName;
+        } catch {
+            // optional
+        }
+        // Best-effort automatic Ed25519 desktop installation registration + desktop_inference_token acquisition
+        let desktopAtst = false;
+        try {
+            const regRes = await registerPhanthyDesktopInstallation(doReq, {
+                accessToken: creds.accessToken,
+                accountUuid: creds.accountUuid || '',
+                identity: ensured.identity,
+                baseUrl,
+            });
+            creds.desktopRegisteredAt = Date.now();
+            if (regRes?.reward_status) creds.rewardStatus = String(regRes.reward_status);
+            const sumRes = await fetchPhanthyActivitySummary(doReq, {
+                accessToken: creds.accessToken,
+                identity: ensured.identity,
+                baseUrl,
+            });
+            if (sumRes.desktopInferenceToken) {
+                creds.desktopInferenceToken = sumRes.desktopInferenceToken;
+                if (sumRes.desktopInferenceExpiresAt) creds.desktopInferenceExpiresAt = sumRes.desktopInferenceExpiresAt;
+                creds.clockSkewMs = sumRes.clockSkewMs || 0;
+                desktopAtst = true;
+            }
+        } catch {
+            // Can also be triggered later via desktop_register / daily_checkin
+        }
+        const label = creds.displayName || creds.email || (creds.accountUuid ? `Phanthy-${creds.accountUuid.slice(0, 6)}` : '');
+        const accountName = (!session.accountName || session.accountName.startsWith('phanthy-work-')) && label
+            ? label
+            : session.accountName;
+        const account = this.upsertAccountByIdentity('phanthy-work', {
+            name: accountName,
+            proxyMode: session.proxyMode,
+            proxyId: session.proxyId,
+            maxConcurrency: 3,
+            credentials: creds,
+            fingerprint: { deviceId: ensured.identity.deviceId },
+        });
+        this.stopTimer(session);
+        session.status = 'completed';
+        session.accountId = account.id;
+        session.hint = desktopAtst
+            ? 'PhanthyWork OAuth 登录成功，已完成 Ed25519 桌面核验与 desktop-v2 推理证明签发！'
+            : 'PhanthyWork OAuth 登录成功并已入库（可在「签到与活动」点击每日开工签到或桌面核验激活礼包）。';
+        session._internal = undefined;
+        void this.browserManager.close(loginId, 'PhanthyWork 登录成功');
+        this.onAccountCreated?.('phanthy-work', account.id);
         return { session: this.publicSession(session), account };
     }
     async startCodeArtsOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel) {

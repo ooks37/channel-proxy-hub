@@ -21,6 +21,7 @@ export const CHANNEL_IDS = [
     'kimi-work',
     'kiro',
     'aws-quick',
+    'phanthy-work',
     'custom-api',
 ];
 export function isChannelId(value) {

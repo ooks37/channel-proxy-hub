@@ -21,6 +21,7 @@ import { parseStepCodeSessionInput } from '../channels/stepcode/index.js';
 import { parseKimiWorkSessionInput } from '../channels/kimi-work/index.js';
 import { parseKiroCredentialsInput } from '../channels/kiro/index.js';
 import { parseAwsQuickCredentialsInput } from '../channels/aws-quick/index.js';
+import { parsePhanthyWorkSessionInput } from '../channels/phanthy-work/index.js';
 import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 import {
     parseCustomApiKeys,
@@ -2458,6 +2459,18 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || 'Kimi Work 凭据解析失败' });
             }
         }
+        if (channelId === 'phanthy-work') {
+            try {
+                const parsed = parsePhanthyWorkSessionInput(rawCreds);
+                if (!parsed.hasToken) {
+                    return reply.code(400).send({ error: 'PhanthyWork 账号必须提供 accessToken / refreshToken 或粘贴 credentials.json' });
+                }
+                for (const k of Object.keys(rawCreds)) delete rawCreds[k];
+                Object.assign(rawCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || 'PhanthyWork 凭据解析失败' });
+            }
+        }
         if (channelId === 'loomy') {
             try {
                 const parsedLoomy = parseLoomySessionInput(rawCreds);
@@ -2526,7 +2539,7 @@ export function registerAdminChannelRoutes(app, deps) {
             materializeCustomApiSeedModels(updated);
             triggerBestEffortCustomApiModelSync(updated.id);
         }
-        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick'].includes(channelId)) {
+        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work'].includes(channelId)) {
             triggerBestEffortChannelModelSync(channelId, updated.id);
         }
         triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -2692,6 +2705,15 @@ export function registerAdminChannelRoutes(app, deps) {
                 Object.assign(nextCreds, parsed.credentials);
             } catch (err) {
                 return reply.code(400).send({ error: err?.message || 'Kimi Work 凭据解析失败' });
+            }
+        }
+        if (channelId === 'phanthy-work' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const parsed = parsePhanthyWorkSessionInput(nextCreds);
+                delete nextCreds.sessionJson;
+                Object.assign(nextCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || 'PhanthyWork 凭据解析失败' });
             }
         }
         if (channelId === 'loomy' && nextCreds && body.credentials && typeof body.credentials === 'object') {
@@ -2915,7 +2937,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 clientSecret: body.clientSecret ? String(body.clientSecret) : undefined,
             });
             if (result.account) {
-                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick'].includes(channelId)) {
+                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work'].includes(channelId)) {
                     triggerBestEffortChannelModelSync(channelId, result.account.id);
                 }
                 triggerBestEffortQuotaProbe(channelId, result.account.id);
@@ -3947,7 +3969,7 @@ export function registerAdminChannelRoutes(app, deps) {
     const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
         deps.scheduler.triggerOneTimeActivitiesForAccount?.(cid, aid);
-        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick'].includes(cid)) {
+        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work'].includes(cid)) {
             triggerBestEffortChannelModelSync(cid, aid);
         }
         triggerBestEffortQuotaProbe(cid, aid);

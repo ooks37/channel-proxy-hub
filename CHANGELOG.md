@@ -7,6 +7,26 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.4.0] — 2026-12-13
+
+### 新增第 24 独立反代专区：PhanthyWork (范式工作台) 及完整礼包签到体系
+- **1:1 Ed25519 桌面端加密设备证明 (`src/channels/phanthy-work/crypto.js`)**：
+  - 逐比特复刻 PhanthyWork 2.55.0 桌面端三密钥 Ed25519 体系：`installationId = "di_" + base64url(sha256(raw32PubKey))`、`desktop-device-v1` 设备绑定签名、`v1` 活动请求签名与 `desktop-inference-v2` 推理证明签名 (`x-phanthy-desktop-session` / `x-phanthy-proof-*`)。
+  - `403 request_not_authorized` 或 `desktop_inference_token` 临期时自动续签 OAuth 与桌面会话证明并无感重试。
+- **三协议智能推理网关 & 全系 15 模型 (`src/channels/phanthy-work/index.js`)**：
+  - 自动按模型分流：`Phana-*` / `claude*` → `/v1/messages`（Anthropic Messages）、`Phano-*` / `gpt*` → `/v1/responses`（OpenAI Responses）、`Phai-A1`（限免 0x）/`glm-5.4`/`deepseek-v4.1-flash-1017`/`kimi-k3.1-pro` 等 → `/v1/chat/completions`（OpenAI Chat）；支持 `/api/phanthy_code/models` 动态同步模型与实时积分倍率。
+- **全量礼包与签到活动自动化（4-Track 生命周期纳管）**：
+  - `daily_checkin`：**每日开工签到 (+300 积分，30 天有效)**，自动幂等领取并续签桌面证明。
+  - `desktop_register`：**桌面端 Ed25519 核验 / 激活免费体验版每月 3,000 积分**。
+  - `onboarding_tasks`：**Phanthy Power 新手成长任务礼包**自动启动、动作完成与 `reconcile` 结算。
+  - `token_factory_activate`：**Token Factory 挑战赛礼包**周期激活领取。
+  - `query_rewards`：**钱包各来源积分池明细**（套餐 / 每日签到 / 活动奖励 / 邀请搭子 / 赠送积分）、临期时间与邀请状态查询。
+- **OAuth PKCE 远程登录 & 全站联动**：
+  - 支持云端隔离浏览器自动拦截回调、本地浏览器回调 URL 或 `code#state` 粘贴入库（登录即自动执行桌面端核验），以及直接粘贴 `~/.phanthy-code-launcher/credentials.json` 或 `accessToken + refreshToken`。
+  - 同步接入 `version-sync`（自动追踪 PhanthyWork `updater-v3` 与 `phanthy-code-launcher` 最新版本）、`CHANNEL_BILLING_PROFILES`（全部 24 通道）、全局路由模型归一化与第 71 项专项回归测试。
+
+---
+
 ## [v1.3.0] — 2026-12-13
 
 ### 全局智能路由深度优化 & 全 23 通道账号权重体系

@@ -324,6 +324,21 @@ export function evaluateAccountRenewal(acc) {
             tokenExpiresAt: Number(c.webExpiresAt) || null,
         };
     }
+    if (channelId === 'phanthy-work') {
+        const hasRt = Boolean(refreshToken);
+        const hasDesktopProof = Boolean(str('desktopInferenceToken'));
+        return {
+            channelSupportsRefresh: true,
+            renewable: hasRt,
+            status: hasRt ? 'renewable' : 'missing_refresh',
+            badge: hasRt ? (hasDesktopProof ? '可续期·桌面v2' : '可续期·OAuth') : '仅访问Token',
+            method: hasRt ? 'OAuth2 RT + Ed25519' : '仅 AccessToken',
+            detail: hasRt
+                ? '已配置 RefreshToken + Ed25519 桌面端密钥，AccessToken 与桌面推理证明均自动续期'
+                : '仅保存了 AccessToken，过期后需重新登录或补填 RefreshToken（支持直接粘贴 credentials.json）',
+            tokenExpiresAt,
+        };
+    }
     if (channelId === 'codearts') {
         const securityToken = str('securityToken', 'security_token', 'securitytoken');
         const explicitKind = str('credentialKind', 'credential_kind').toLowerCase();

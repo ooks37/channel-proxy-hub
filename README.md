@@ -1,8 +1,8 @@
-# Channel Proxy Hub (`v1.3.0`)
+# Channel Proxy Hub (`v1.4.0`)
 
-23-Channel Physically Isolated Node.js Reverse Proxy Hub with `socks5h` per-account egress binding, 1:1 native client disguise, remote browser/OAuth login, global smart routing (FEFO credit priority, universal per-account SWRR weights, live EWMA health/latency `smart-health` & `cost-first` scheduling, dry-run route simulator, sticky sessions, AIMD adaptive concurrency, per-model quota bucket awareness, multi-channel fast-cascade failover), Credits & Cost-Effectiveness Center v2, GitHub Online Hot-Update Center, bespoke per-channel Pod Studios, 4-track activity & check-in scheduler, bidirectional OpenAI / Anthropic / Responses protocol translation (including **Codex Remote Compaction v2**), Prometheus metrics, and Webhook alerts.
+24-Channel Physically Isolated Node.js Reverse Proxy Hub with `socks5h` per-account egress binding, 1:1 native client disguise, remote browser/OAuth login, global smart routing (FEFO credit priority, universal per-account SWRR weights, live EWMA health/latency `smart-health` & `cost-first` scheduling, dry-run route simulator, sticky sessions, AIMD adaptive concurrency, per-model quota bucket awareness, multi-channel fast-cascade failover), Credits & Cost-Effectiveness Center v2, GitHub Online Hot-Update Center, bespoke per-channel Pod Studios, 4-track activity & check-in scheduler, bidirectional OpenAI / Anthropic / Responses protocol translation (including **Codex Remote Compaction v2**), Prometheus metrics, and Webhook alerts.
 
-> **Versioning**: Follows Semantic Versioning (`v1.0.0` → `v1.1.0` → `v1.2.0` → `v1.3.0`). See [CHANGELOG.md](./CHANGELOG.md) and [GitHub Releases](https://github.com/ooks37/channel-proxy-hub/releases).
+> **Versioning**: Follows Semantic Versioning (`v1.0.0` → `v1.1.0` → `v1.2.0` → `v1.3.0` → `v1.4.0`). See [CHANGELOG.md](./CHANGELOG.md) and [GitHub Releases](https://github.com/ooks37/channel-proxy-hub/releases).
 
 ## Repository Structure (Complete Source)
 
@@ -10,7 +10,7 @@
 ├── src/                  # Complete backend ESM source (all 23 channel pods, core router/egress/protocol, DB repos, routes)
 │   ├── app.js            # Fastify app wiring, security headers, compression, static console
 │   ├── index.js          # Process entrypoint & graceful shutdown
-│   ├── channels/         # 23 isolated channel pods (aws-quick, kiro, zcode, workbuddy, autoclaw, qoder, codearts, custom-api, doubao, opencode, loomy, officeace, stepcode, kimi-work, raccoon, trae, modelscope)
+│   ├── channels/         # 24 isolated channel pods (phanthy-work, aws-quick, kiro, zcode, workbuddy, autoclaw, qoder, codearts, custom-api, doubao, opencode, loomy, officeace, stepcode, kimi-work, raccoon, trae, modelscope)
 │   ├── core/             # Router (AIMD/pacing/model-bucket/context-window), Fail-Closed egress transport, protocol translators, disguise, remote login, scheduler, alerts
 │   ├── db/               # SQLite schema & repositories (accounts, cooldowns, proxies, models, routes, stats, API keys)
 │   ├── routes/           # Proxy gateway (/v1/* & /:channelId/v1/*), admin APIs, AI assistant, Prometheus metrics
@@ -23,15 +23,16 @@
 ├── scripts/
 │   ├── build-server.mjs  # Validates syntax & syncs src/ -> dist/ (--check verifies src/dist, overlays & version parity)
 │   ├── bump-version.mjs  # Bumps & verifies unified SemVer across package.json, web/package.json & web assets
-│   └── smoke-test.mjs    # Full end-to-end smoke & regression suite (70 tests)
-├── CHANGELOG.md          # Release history (v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0)
+│   └── smoke-test.mjs    # Full end-to-end smoke & regression suite (71 tests)
+├── CHANGELOG.md          # Release history (v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0 -> v1.4.0)
 ├── deploy/               # PM2 ecosystem & systemd unit templates
 └── docs/                 # Client fingerprint & protocol alignment notes
 ```
 
 ## Features
 
-- **23 Isolated Channel Pods & Bespoke Pod Studios**:
+- **24 Isolated Channel Pods & Bespoke Pod Studios**:
+  - `phanthy-work` — 4Paradigm PhanthyWork / PhanthyCode with 1:1 Ed25519 desktop attestation (`desktop-device-v1` + `desktop-inference-v2`), OpenAI/Anthropic/Responses auto-routing, OAuth PKCE login, daily check-in (+300 pts), monthly 3,000-pt free pack registration, onboarding task gifts & Token Factory activation
   - `workbuddy-cn` / `workbuddy-intl` — Tencent WorkBuddy/CodeBuddy matrix, quota sync & growth tasks
   - `zcode-cn` / `zcode-intl` — Z.AI/BigModel dual-plan (`coding-plan` / `start-plan`), 4-track claiming, Aliyun captcha pool, per-model bucket awareness, post-release pacing & `3008`/`3009`/`529` concurrency protection
   - `autoclaw-cn` / `autoclaw-intl` — AutoClaw multi-gateway cluster, signed headers, `tool_stream`, `810000`/`810001` quota classification
@@ -73,7 +74,7 @@ Development mode (watches `src/` directly):
 ADMIN_PASSWORD="dev-password" PORT=3065 npm run dev
 ```
 
-Verify source/overlay/version parity and run the full 70-test smoke & regression suite:
+Verify source/overlay/version parity and run the full 71-test smoke & regression suite:
 
 ```bash
 npm run build:check

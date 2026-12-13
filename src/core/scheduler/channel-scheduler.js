@@ -9,7 +9,7 @@ const TRAE_IAT_REFRESH_AGE_MS = 15 * 86400_000; // 15 days
 const TRAE_EXPIRY_LEAD_MS = 24 * 3600_000; // 24 hours
 const STANDARD_EXPIRY_LEAD_MS = 30 * 60_000; // 30 minutes
 const RETRY_DELAYS_MS = [10 * 60_000, 30 * 60_000, 90 * 60_000];
-const ONE_TIME_ACTIVITY_IDS = new Set(['claim_rewards', 'first_login_grant', 'onboarding_tasks', 'claim_trial']);
+const ONE_TIME_ACTIVITY_IDS = new Set(['claim_rewards', 'first_login_grant', 'onboarding_tasks', 'claim_trial', 'desktop_register']);
 const DAILY_SUITE_ORDER = [
     'growth_daily',
     'growth_tasks',
@@ -159,6 +159,18 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
             return false;
         const webExp = Number(account.credentials?.webExpiresAt || 0);
         return !webExp || webExp - now <= STANDARD_EXPIRY_LEAD_MS;
+    }
+    if (channelId === 'phanthy-work') {
+        const rawExpPw = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
+        const expMsPw = rawExpPw > 0 ? (rawExpPw < 1e11 ? rawExpPw * 1000 : rawExpPw) : decodeJwtIatAndExp(accessToken).expMs;
+        if (refreshToken && (!accessToken || (expMsPw && expMsPw - now <= STANDARD_EXPIRY_LEAD_MS))) {
+            return true;
+        }
+        const deskExp = Number(account.credentials?.desktopInferenceExpiresAt || 0);
+        if (accessToken && deskExp > 0 && deskExp - now <= STANDARD_EXPIRY_LEAD_MS) {
+            return true;
+        }
+        return false;
     }
     if (channelId === 'loomy') {
         const webCookie = String(account.credentials?.webSessionCookie || account.credentials?.web_session_cookie || account.credentials?.cookie || '').trim();

@@ -41,7 +41,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 23);
+        assert.equal(hJson.channels, 24);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -59,10 +59,11 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 23);
+        assert.equal(ovJson.channels.length, 24);
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'kiro'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'aws-quick'));
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'phanthy-work'));
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
 
@@ -9854,4 +9855,370 @@ test("70. 2026-12-13f: Global Router Deep Optimization & Universal Per-Account W
     for (const marker of ["路由决策仿真器", "智能顺位优化建议", "smart-health", "cost-first", "/simulate", "/optimize"]) {
         assert.ok(rtJs.includes(marker), `cph-router-pro.js missing marker: ${marker}`);
     }
+});
+
+test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-Protocol Gateway, OAuth PKCE Login, Gift/Check-in Activities, Billing Profile & UI Parity", async () => {
+    const cryptoMod = await import("node:crypto");
+    const {
+        ensurePhanthyDesktopIdentity,
+        derivePhanthyInstallationId,
+        buildDeviceBindingPayload,
+        signPhanthyDeviceBinding,
+        buildDesktopActivityPayload,
+        buildSignedDesktopActivityHeaders,
+        buildDesktopInferenceProofHeaders,
+        evaluateDesktopInferenceToken,
+        parsePhanthyCallbackInput,
+        sha256Base64Url,
+    } = await import("../dist/channels/phanthy-work/crypto.js");
+    const {
+        createPhanthyWorkChannel,
+        resolvePhanthyProtocol,
+        parsePhanthyWorkSessionInput,
+    } = await import("../dist/channels/phanthy-work/index.js");
+    const { CHANNEL_BILLING_PROFILES } = await import("../dist/db/repos/credit-token-ratios.js");
+    const { CLIENT_VERSION_DEFAULTS } = await import("../dist/core/disguise/version-sync.js");
+
+    // 1. Cryptographic Ed25519 golden verification (di_ derivation + desktop-device-v1 + v1 + desktop-inference-v2)
+    const { identity, credentials: idCreds, changed } = ensurePhanthyDesktopIdentity({});
+    assert.equal(changed, true);
+    assert.ok(identity.installationId.startsWith("di_"), "installationId must start with di_");
+    const spkiBuf = Buffer.from(identity.publicKey, "base64url");
+    assert.equal(spkiBuf.length, 44, "Ed25519 SPKI DER must be 44 bytes");
+    const expectedDi = `di_${cryptoMod.createHash("sha256").update(spkiBuf.subarray(12)).digest("base64url")}`;
+    assert.equal(identity.installationId, expectedDi);
+    assert.equal(derivePhanthyInstallationId(identity.publicKey), expectedDi);
+
+    // Verify desktop-device-v1 signature with devicePublicKey
+    const ts = "1797150000000";
+    const nonce = "test_nonce_123456";
+    const devSig = signPhanthyDeviceBinding({
+        accountScope: "acc-uuid-001",
+        installationId: identity.installationId,
+        publicKey: identity.publicKey,
+        inferencePublicKey: identity.inferencePublicKey,
+        timestampMs: ts,
+        nonce,
+        devicePrivateKeyPem: identity.devicePrivateKeyPem,
+    });
+    const devPayload = buildDeviceBindingPayload({
+        accountScope: "acc-uuid-001",
+        installationId: identity.installationId,
+        publicKey: identity.publicKey,
+        inferencePublicKey: identity.inferencePublicKey,
+        timestampMs: ts,
+        nonce,
+    });
+    const devPubObj = cryptoMod.createPublicKey({ key: Buffer.from(identity.devicePublicKey, "base64url"), format: "der", type: "spki" });
+    assert.equal(cryptoMod.verify(null, Buffer.from(devPayload, "utf8"), devPubObj, Buffer.from(devSig, "base64url")), true);
+
+    // Verify v1 desktop activity signature with installation publicKey
+    const actSigned = buildSignedDesktopActivityHeaders({
+        method: "POST",
+        upstreamPath: "/api/oauth/activities/daily-login/claim",
+        bodyStr: "{}",
+        idempotencyKey: `daily:${identity.installationId}:2026-12-13`,
+        accessToken: "tok-test-1",
+        identity,
+        timestampMs: ts,
+        nonce,
+    });
+    const actPayload = buildDesktopActivityPayload({
+        method: "POST",
+        upstreamPath: "/api/oauth/activities/daily-login/claim",
+        timestampMs: ts,
+        nonce,
+        bodyStr: "{}",
+        idempotencyKey: `daily:${identity.installationId}:2026-12-13`,
+    });
+    const instPubObj = cryptoMod.createPublicKey({ key: Buffer.from(identity.publicKey, "base64url"), format: "der", type: "spki" });
+    assert.equal(cryptoMod.verify(null, Buffer.from(actPayload, "utf8"), instPubObj, Buffer.from(actSigned.signature, "base64url")), true);
+
+    // Build a valid mock desktop_inference_token (proof_version: 2) & verify desktop-inference-v2 signature
+    const makeMockDesktopToken = (infPub, expSec = Math.floor(Date.now() / 1000) + 3600) => {
+        const hdr = Buffer.from(JSON.stringify({ alg: "ES256", typ: "JWT" })).toString("base64url");
+        const pay = Buffer.from(JSON.stringify({ proof_version: 2, inference_public_key: infPub, exp: expSec })).toString("base64url");
+        return `${hdr}.${pay}.sig`;
+    };
+    const mockDeskToken = makeMockDesktopToken(identity.inferencePublicKey);
+    assert.equal(evaluateDesktopInferenceToken(mockDeskToken, identity.inferencePublicKey).valid, true);
+    assert.equal(evaluateDesktopInferenceToken(mockDeskToken, "wrong-key").reason, "key_mismatch");
+    assert.equal(evaluateDesktopInferenceToken(makeMockDesktopToken(identity.inferencePublicKey, 1000), identity.inferencePublicKey).reason, "expired");
+
+    const sampleBody = Buffer.from(JSON.stringify({ model: "Phana-5.5o", stream: true }), "utf8");
+    const proofHdrs = buildDesktopInferenceProofHeaders({
+        method: "POST",
+        pathname: "/v1/messages",
+        bodyBuf: sampleBody,
+        authorization: "Bearer tok-test-1",
+        desktopSessionToken: mockDeskToken,
+        requestId: "req-1",
+        sessionId: "sess-1",
+        inferencePrivateKeyPem: identity.inferencePrivateKeyPem,
+        inferencePublicKey: identity.inferencePublicKey,
+        nonce: "inf_nonce_1",
+    });
+    assert.ok(proofHdrs && proofHdrs["x-phanthy-desktop-session"] === mockDeskToken);
+    const infPayload = [
+        "desktop-inference-v2", "POST", "/v1/messages", proofHdrs["x-phanthy-proof-timestamp"], proofHdrs["x-phanthy-proof-nonce"],
+        sha256Base64Url(sampleBody), sha256Base64Url("Bearer tok-test-1"), sha256Base64Url(mockDeskToken),
+        "req-1", "sess-1", "", "",
+    ].join("\n");
+    const infPubObj = cryptoMod.createPublicKey({ key: Buffer.from(identity.inferencePublicKey, "base64url"), format: "der", type: "spki" });
+    assert.equal(cryptoMod.verify(null, Buffer.from(infPayload, "utf8"), infPubObj, Buffer.from(proofHdrs["x-phanthy-proof-signature"], "base64url")), true);
+
+    // 2. Multi-protocol model routing & callback/session parser
+    assert.equal(resolvePhanthyProtocol("Phai-A1"), "openai-chat");
+    assert.equal(resolvePhanthyProtocol("glm-5.4"), "openai-chat");
+    assert.equal(resolvePhanthyProtocol("Phana-5.5o"), "anthropic-messages");
+    assert.equal(resolvePhanthyProtocol("claude-sonnet-4-6"), "anthropic-messages");
+    assert.equal(resolvePhanthyProtocol("Phano-6.2s"), "openai-responses");
+    assert.equal(resolvePhanthyProtocol("gpt-5.4"), "openai-responses");
+
+    assert.deepEqual(parsePhanthyCallbackInput("abc123#st999"), { code: "abc123", state: "st999", error: "" });
+    assert.deepEqual(parsePhanthyCallbackInput("http://127.0.0.1:43210/oauth/callback?code=xyz&state=st888"), { code: "xyz", state: "st888", error: "" });
+
+    const parsedJsonCreds = parsePhanthyWorkSessionInput({
+        sessionJson: JSON.stringify({ accessToken: "at-json-1", refreshToken: "rt-json-1", expiresAt: Date.now() + 3600_000 }),
+    });
+    assert.equal(parsedJsonCreds.hasToken, true);
+    assert.equal(parsedJsonCreds.credentials.accessToken, "at-json-1");
+    assert.equal(parsedJsonCreds.credentials.refreshToken, "rt-json-1");
+    assert.ok(parsedJsonCreds.credentials.installationId.startsWith("di_"));
+
+    // 3. Mock upstream HTTP server verifying ALL 5 activities + OAuth PKCE + 3-protocol inference + 403 auto-refresh
+    const calls = [];
+    let dailyClaimed = false;
+    let firstInfer403 = true;
+    const mockSrv = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            const rawBody = Buffer.concat(chunks).toString("utf8");
+            const u = new URL(req.url || "/", "http://127.0.0.1");
+            calls.push({ method: req.method, path: u.pathname, query: u.search, headers: req.headers, rawBody });
+            const json = (code, obj) => {
+                res.writeHead(code, { "Content-Type": "application/json" });
+                res.end(JSON.stringify(obj));
+            };
+            if (u.pathname === "/oauth/token") {
+                return json(200, { access_token: "at-fresh-2", refresh_token: "rt-fresh-2", expires_in: 3600 });
+            }
+            if (u.pathname === "/api/oauth/profile") {
+                return json(200, { account: { uuid: "pw-uid-999", email: "dev@example.com", display_name: "PhanthyDev" }, organization: { uuid: "org-1", name: "DemoOrg" } });
+            }
+            if (u.pathname === "/api/oauth/desktop-installations/register") {
+                const body = JSON.parse(rawBody || "{}");
+                assert.equal(body.edition, "phanthy_work");
+                assert.ok(body.device_public_key && body.device_signature && body.inference_public_key);
+                assert.ok(req.headers["x-desktop-installation-id"]?.startsWith("di_"));
+                assert.ok(req.headers["x-desktop-signature"]);
+                return json(200, { ok: true, reward_status: "eligible", installation_id: req.headers["x-desktop-installation-id"] });
+            }
+            if (u.pathname === "/api/oauth/activities/summary") {
+                const body = JSON.parse(rawBody || "{}");
+                const deskTok = makeMockDesktopToken(body.inference_public_key);
+                return json(200, {
+                    server_time: new Date().toISOString(),
+                    desktop_inference_token: deskTok,
+                    feature_flags: { daily_enabled: true },
+                    daily: {
+                        status: dailyClaimed ? "granted_today" : "eligible_today",
+                        server_date: "2026-12-13",
+                        streak_day: 3,
+                    },
+                    onboarding: {
+                        status: "active",
+                        completed_count: 1,
+                        total_count: 2,
+                        earned_points: 500,
+                        max_points: 1500,
+                        tasks: [
+                            { task_key: "recommended_model_success", status: "completed", reward_points: 500 },
+                            { task_key: "skill_success", status: "pending", reward_points: 1000 },
+                        ],
+                    },
+                });
+            }
+            if (u.pathname === "/api/oauth/activities/daily-login/claim") {
+                assert.ok(String(req.headers["idempotency-key"] || "").startsWith("daily:di_"));
+                dailyClaimed = true;
+                return json(200, { status: "granted", points: 300, streak_day: 3, reward: { id: "rw-1", reward_code: "DAILY-300" }, expires_at: new Date(Date.now() + 30 * 86400_000).toISOString() });
+            }
+            if (u.pathname === "/api/oauth/activities/onboarding/tasks/skill_success/start") {
+                return json(200, { status: "active", completed_count: 1, total_count: 2 });
+            }
+            if (u.pathname === "/api/oauth/activities/onboarding/tasks/skill_success/complete") {
+                return json(200, { status: "active", completed_count: 2, total_count: 2, earned_points: 1500, max_points: 1500 });
+            }
+            if (u.pathname === "/api/oauth/activities/onboarding/reconcile") {
+                return json(200, {
+                    billing: { scanned: 1, settled: 1 },
+                    completed_task_keys: ["skill_success"],
+                    onboarding: { status: "active", completed_count: 2, total_count: 2, earned_points: 1500, max_points: 1500, tasks: [] },
+                });
+            }
+            if (u.pathname === "/api/work/challenges/token-factory/current/activate") {
+                return json(200, { ok: true, points: 1000 });
+            }
+            if (u.pathname === "/api/work/rewards") {
+                return json(200, {
+                    wallet: {
+                        availablePoints: dailyClaimed ? 3300 : 3000,
+                        availableBySource: { subscription: 3000, ...(dailyClaimed ? { daily_login: 300 } : {}) },
+                        reservedPoints: 0,
+                    },
+                    rewards: [{ id: "rw-1", expires_at: new Date(Date.now() + 29 * 86400_000).toISOString() }],
+                });
+            }
+            if (u.pathname === "/api/oauth/usage") {
+                return json(200, { current_plan: { total_credits: 3000, used_credits: 200, remaining_credits: 2800, window_kind: "monthly", resets_at: new Date(Date.now() + 25 * 86400_000).toISOString() } });
+            }
+            if (u.pathname === "/api/oauth/rewards") {
+                return json(200, { rewards: [{ id: "rw-1", reward_type: "daily_login", status: "granted", points: 300, expires_at: new Date(Date.now() + 30 * 86400_000).toISOString() }] });
+            }
+            if (u.pathname === "/api/oauth/referrals/me") {
+                return json(200, { code: "PHAN-9988" });
+            }
+            if (u.pathname === "/api/phanthy_code/models") {
+                return json(200, {
+                    schema_version: 1,
+                    default_model: "Phai-A1",
+                    models: [
+                        { id: "Phai-A1", label: "Phai-A1", limits: { context_window: 200000, max_output_tokens: 32768 }, pricing: { input_credits_per_million_tokens: 0, output_credits_per_million_tokens: 0, promotion: { type: "free" } } },
+                        { id: "Phana-5.5o", label: "Phana-5.5o", limits: { context_window: 200000, max_output_tokens: 32768 } },
+                        { id: "Phano-6.2s", label: "Phano-6.2s", limits: { context_window: 200000, max_output_tokens: 32768 } },
+                    ],
+                });
+            }
+            if (u.pathname === "/v1/chat/completions") {
+                if (firstInfer403) {
+                    firstInfer403 = false;
+                    return json(403, { error: { code: "request_not_authorized", message: "desktop proof required" } });
+                }
+                assert.ok(req.headers["x-phanthy-desktop-session"], "retry after 403 must carry fresh desktop-inference-v2 session token");
+                assert.ok(req.headers["x-phanthy-proof-signature"], "retry after 403 must carry Ed25519 proof signature");
+                return json(200, { id: "cmpl-pw-1", object: "chat.completion", model: "Phai-A1", choices: [{ index: 0, message: { role: "assistant", content: "PW_OK" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
+            }
+            return json(404, { error: "not_found" });
+        });
+    });
+
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const port = mockSrv.address().port;
+    const mockBase = `http://127.0.0.1:${port}`;
+    const prevBase = process.env.PHANTHY_BASE_URL;
+    process.env.PHANTHY_BASE_URL = mockBase;
+
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        // Test unit pod activities against mock server
+        const pod = createPhanthyWorkChannel({
+            async requestJson(_acc, opts) {
+                const r = await fetch(opts.url, { method: opts.method || "GET", headers: opts.headers, body: typeof opts.body === "string" ? opts.body : opts.body ? JSON.stringify(opts.body) : undefined });
+                const rawText = await r.text();
+                let data = null;
+                try { data = JSON.parse(rawText); } catch {}
+                return { status: r.status, headers: Object.fromEntries(r.headers.entries()), data, rawText };
+            },
+        });
+        assert.equal(pod.classifyUpstreamError(403, { error: { code: "request_not_authorized" } }), "token_expired");
+        assert.equal(pod.classifyUpstreamError(429, { error: { message: "rate limit" } }), "quota_limited");
+
+        let mockAcc = { id: "pw-acc-1", name: "PW-1", credentials: { ...idCreds, accessToken: "at-init", refreshToken: "rt-init", baseUrl: mockBase } };
+        const regAct = await pod.executeActivity("desktop_register", mockAcc);
+        assert.equal(regAct.ok, true);
+        assert.ok(regAct.credentialsUpdate?.desktopInferenceToken);
+        mockAcc.credentials = regAct.credentialsUpdate;
+
+        const chk1 = await pod.executeActivity("daily_checkin", mockAcc);
+        assert.equal(chk1.ok, true);
+        assert.equal(chk1.claimedPoints, 300);
+        assert.equal(chk1.quotaUpdate.remain, 3300);
+        assert.equal(chk1.quotaUpdate.packages.length, 2);
+
+        const chk2 = await pod.executeActivity("daily_checkin", mockAcc);
+        assert.equal(chk2.ok, true);
+        assert.equal(chk2.alreadyClaimed, true);
+
+        const obRes = await pod.executeActivity("onboarding_tasks", mockAcc);
+        assert.equal(obRes.ok, true);
+        assert.equal(obRes.alreadyClaimed, true);
+
+        const tfRes = await pod.executeActivity("token_factory_activate", mockAcc);
+        assert.equal(tfRes.ok, true);
+
+        const qRes = await pod.executeActivity("query_rewards", mockAcc);
+        assert.equal(qRes.ok, true);
+        assert.ok(qRes.message.includes("PHAN-9988"));
+
+        const synced = await pod.syncModels(mockAcc);
+        assert.equal(synced.length, 3);
+        assert.equal(synced.find((m) => m.modelId === "Phana-5.5o").capabilities.upstreamProtocol, "anthropic-messages");
+        assert.equal(synced.find((m) => m.modelId === "Phano-6.2s").capabilities.upstreamProtocol, "openai-responses");
+
+        // Verify prepareChatRequest attaches desktop-inference-v2 proof on all 3 protocols while preserving object body
+        for (const [mId, expPath, expProto] of [
+            ["Phai-A1", "/v1/chat/completions", "openai-chat"],
+            ["Phana-5.5o", "/v1/messages", "anthropic-messages"],
+            ["Phano-6.2s", "/v1/responses", "openai-responses"],
+        ]) {
+            const p = pod.prepareChatRequest(mockAcc, { model: mId, body: { messages: [{ role: "user", content: "hi" }] }, stream: false });
+            assert.equal(new URL(p.url).pathname, expPath);
+            assert.equal(p.upstreamProtocol, expProto);
+            assert.equal(typeof p.body, "object", "body must remain object so streamPrepared can safely spread");
+            assert.ok(p.headers["x-phanthy-desktop-session"] && p.headers["x-phanthy-proof-signature"]);
+        }
+
+        // E2E via Fastify: OAuth PKCE remote login (start -> submitCallback with code#state)
+        const startRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/login/start",
+            payload: { mode: "paste_callback", proxyMode: "direct", useCloudBrowser: false, baseUrl: mockBase },
+        });
+        assert.equal(startRes.statusCode, 200, startRes.body);
+        const sess = startRes.json();
+        assert.ok(sess.authUrl.includes("/oauth/authorize") && sess.authUrl.includes("client_id=phanthy-code-cli"));
+        const cbRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/login/submit-callback",
+            payload: { loginId: sess.loginId, callbackUrl: `oauth-code-777#${sess.state}` },
+        });
+        assert.equal(cbRes.statusCode, 200, cbRes.body);
+        const cbData = cbRes.json();
+        assert.equal(cbData.session.status, "completed");
+        assert.equal(cbData.account.name, "PhanthyDev");
+        assert.ok(cbData.session.hint.includes("desktop-v2"), "OAuth callback must auto-register desktop & obtain desktop_inference_token");
+        const listRes = await app.inject({ method: "GET", url: "/api/channels/phanthy-work/accounts" });
+        const listedAcc = listRes.json().accounts.find((a) => a.id === cbData.account.id);
+        assert.equal(listedAcc.renewal.badge, "可续期·桌面v2", "account renewal badge must reflect attested desktop-v2 session");
+
+        // E2E gateway call: create account WITHOUT desktopInferenceToken -> hits 403 request_not_authorized -> auto-refreshes -> retries 200!
+        const createAccRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts",
+            payload: { name: "PW-AutoRefresh", proxyMode: "direct", credentials: { accessToken: "at-stale", refreshToken: "rt-stale", baseUrl: mockBase } },
+        });
+        assert.equal(createAccRes.statusCode, 200, createAccRes.body);
+        // Disable OAuth-created account so gateway picks PW-AutoRefresh
+        await app.inject({ method: "PATCH", url: `/api/channels/phanthy-work/accounts/${cbData.account.id}`, payload: { enabled: false } });
+        const chatRes = await app.inject({
+            method: "POST",
+            url: "/phanthy-work/v1/chat/completions",
+            payload: { model: "Phai-A1", messages: [{ role: "user", content: "hello" }], stream: false },
+        });
+        assert.equal(chatRes.statusCode, 200, `Expected 403->refresh->200 recovery, got ${chatRes.statusCode}: ${chatRes.body}`);
+        assert.equal(chatRes.json().choices[0].message.content, "PW_OK");
+    } finally {
+        await app.close();
+        await new Promise((r) => mockSrv.close(r));
+        if (prevBase === undefined) delete process.env.PHANTHY_BASE_URL;
+        else process.env.PHANTHY_BASE_URL = prevBase;
+    }
+
+    // 4. Billing profile, version-sync & Frontend bundle parity
+    assert.ok(CHANNEL_BILLING_PROFILES["phanthy-work"], "CHANNEL_BILLING_PROFILES must include phanthy-work");
+    assert.ok(CLIENT_VERSION_DEFAULTS.phanthyWork && CLIENT_VERSION_DEFAULTS.phanthyLauncher);
+    const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes('"phanthy-work":{icon:"PW"') && mainJs.includes('r.channelMeta.id==="phanthy-work"') && mainJs.includes("phanthy-work\\/"));
 });

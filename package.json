@@ -1,6 +1,6 @@
 {
   "name": "channel-proxy-hub",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "23-Channel Physically Isolated Node.js Reverse Proxy Hub with socks5h Egress, 1:1 Disguise, Remote Browser Login, Global Smart Router, Adaptive 429/Concurrency Control, Prometheus Metrics & Webhook Alerts",
   "type": "module",
   "scripts": {

@@ -161,6 +161,13 @@ export const CHANNEL_BILLING_PROFILES = {
         outputWeight: 4,
         note: 'Amazon Quick Suite：按工作区配额积分与 Claude/Amazon 模型档位扣减',
     },
+    'phanthy-work': {
+        billingKind: 'credits_tiered',
+        billingUnit: '积分',
+        cacheWeight: 0.1,
+        outputWeight: 4,
+        note: '第四范式 PhanthyWork：按模型倍率 (0x~1.67x) 扣减钱包积分；支持每日开工签到 +300 积分与体验版每月 3,000 积分',
+    },
     'custom-api': {
         billingKind: 'custom',
         billingUnit: '自定义/余额',
