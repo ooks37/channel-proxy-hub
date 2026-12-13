@@ -10078,7 +10078,15 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
                 return json(200, { rewards: [{ id: "rw-1", reward_type: "daily_login", status: "granted", points: 300, expires_at: new Date(Date.now() + 30 * 86400_000).toISOString() }] });
             }
             if (u.pathname === "/api/oauth/referrals/me") {
-                return json(200, { code: "PHAN-9988" });
+                return json(200, { referral: { program_status: "active", eligible_to_invite: true, reward_points: 3000, code_limit: 2 } });
+            }
+            if (u.pathname === "/api/oauth/referrals/code") {
+                assert.ok(String(req.headers["idempotency-key"] || "").startsWith("referral-code:di_"), "referral code POST must include referral-code:di_ idempotency-key");
+                assert.ok(req.headers["x-desktop-signature"], "referral code POST must carry Ed25519 x-desktop-signature");
+                return json(200, { invite_code: "PHAN-9988-XY23", share_url: "https://code.phanthy.com/r/PHAN-9988-XY23", code_limit: 2 });
+            }
+            if (u.pathname === "/api/oauth/referrals/relations") {
+                return json(200, { relations: [{ id: "rel-1", status: "granted", reward: { id: "rw-ref-1", status: "granted", points: 3000 } }] });
             }
             if (u.pathname === "/api/phanthy_code/models") {
                 return json(200, {
@@ -10147,10 +10155,23 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
 
         const tfRes = await pod.executeActivity("token_factory_activate", mockAcc);
         assert.equal(tfRes.ok, true);
+        assert.equal(tfRes.success, true);
+
+        const refAct = await pod.executeActivity("get_referral_code", mockAcc);
+        assert.equal(refAct.ok, true);
+        assert.equal(refAct.success, true);
+        assert.equal(refAct.referral.inviteCode, "PHAN-9988-XY23");
+        assert.equal(refAct.referral.shareUrl, "https://code.phanthy.com/r/PHAN-9988-XY23");
+        assert.equal(refAct.referral.rewardedCount, 1);
+        assert.equal(refAct.referral.earnedPoints, 3000);
+        assert.equal(refAct.updatedCredentials.inviteCode, "PHAN-9988-XY23");
+        mockAcc.credentials = refAct.updatedCredentials;
 
         const qRes = await pod.executeActivity("query_rewards", mockAcc);
         assert.equal(qRes.ok, true);
-        assert.ok(qRes.message.includes("PHAN-9988"));
+        assert.equal(qRes.success, true);
+        assert.equal(qRes.quotaUpdate.remainCredits, 3300);
+        assert.ok(qRes.quotaUpdate.nearestExpiryAt > Date.now());
 
         const synced = await pod.syncModels(mockAcc);
         assert.equal(synced.length, 3);
@@ -10193,6 +10214,23 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
         const listedAcc = listRes.json().accounts.find((a) => a.id === cbData.account.id);
         assert.equal(listedAcc.renewal.badge, "可续期·桌面v2", "account renewal badge must reflect attested desktop-v2 session");
 
+        // E2E Referral Code REST API: POST generate/fetch -> persisted on account -> GET list referrals & GET accounts
+        const refApiRes = await app.inject({
+            method: "POST",
+            url: `/api/channels/phanthy-work/accounts/${cbData.account.id}/referral`,
+            payload: {},
+        });
+        assert.equal(refApiRes.statusCode, 200, refApiRes.body);
+        assert.equal(refApiRes.json().referral.inviteCode, "PHAN-9988-XY23");
+        assert.equal(refApiRes.json().referral.shareUrl, "https://code.phanthy.com/r/PHAN-9988-XY23");
+        const refsListRes = await app.inject({ method: "GET", url: "/api/channels/phanthy-work/referrals" });
+        assert.equal(refsListRes.statusCode, 200);
+        assert.equal(refsListRes.json().totalWithCode, 1);
+        assert.equal(refsListRes.json().items[0].inviteCode, "PHAN-9988-XY23");
+        const listAfterRef = await app.inject({ method: "GET", url: "/api/channels/phanthy-work/accounts" });
+        const accAfterRef = listAfterRef.json().accounts.find((a) => a.id === cbData.account.id);
+        assert.equal(accAfterRef.referral.inviteCode, "PHAN-9988-XY23");
+
         // E2E gateway call: create account WITHOUT desktopInferenceToken -> hits 403 request_not_authorized -> auto-refreshes -> retries 200!
         const createAccRes = await app.inject({
             method: "POST",
@@ -10220,5 +10258,5 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
     assert.ok(CHANNEL_BILLING_PROFILES["phanthy-work"], "CHANNEL_BILLING_PROFILES must include phanthy-work");
     assert.ok(CLIENT_VERSION_DEFAULTS.phanthyWork && CLIENT_VERSION_DEFAULTS.phanthyLauncher);
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(mainJs.includes('"phanthy-work":{icon:"PW"') && mainJs.includes('r.channelMeta.id==="phanthy-work"') && mainJs.includes("phanthy-work\\/"));
+    assert.ok(mainJs.includes('"phanthy-work":{icon:"PW"') && mainJs.includes('r.channelMeta.id==="phanthy-work"') && mainJs.includes("phanthy-work\\/") && mainJs.includes("_fetchPhanthyReferral") && mainJs.includes("+ 获取邀请码"));
 });

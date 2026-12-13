@@ -387,6 +387,12 @@ export function parsePhanthyWorkSessionInput(input = {}) {
         ...(raw.desktopInferenceExpiresAt ? { desktopInferenceExpiresAt: raw.desktopInferenceExpiresAt } : {}),
         ...(raw.desktopRegisteredAt ? { desktopRegisteredAt: raw.desktopRegisteredAt } : {}),
         ...(raw.deviceId ? { deviceId: raw.deviceId } : {}),
+        ...(raw.inviteCode ? { inviteCode: raw.inviteCode } : {}),
+        ...(raw.referralShareUrl ? { referralShareUrl: raw.referralShareUrl } : {}),
+        ...(Array.isArray(raw.referralCodes) ? { referralCodes: raw.referralCodes } : {}),
+        ...(raw.referralRewardedCount != null ? { referralRewardedCount: raw.referralRewardedCount } : {}),
+        ...(raw.referralEarnedPoints != null ? { referralEarnedPoints: raw.referralEarnedPoints } : {}),
+        ...(raw.referralUpdatedAt ? { referralUpdatedAt: raw.referralUpdatedAt } : {}),
     };
     const ensured = ensurePhanthyDesktopIdentity(baseCreds);
     return {
@@ -615,6 +621,117 @@ export async function fetchPhanthyActivitySummary(doReq, {
     };
 }
 
+function extractPhanthyReferralInfo({ meData, codeData, relationsData, baseUrl = PHANTHY_BASE_URL }) {
+    const refObj = (meData?.referral && typeof meData.referral === 'object') ? meData.referral : (meData || {});
+    const rawCodes = Array.isArray(codeData?.codes)
+        ? codeData.codes
+        : (Array.isArray(refObj?.codes) ? refObj.codes : []);
+    const codes = [];
+    const seen = new Set();
+    const pushCode = (slot, codeVal, urlVal) => {
+        const c = String(codeVal || '').trim();
+        if (!c || seen.has(c)) return;
+        seen.add(c);
+        const rawUrl = String(urlVal || '').trim();
+        const shareUrl = rawUrl
+            ? (/^https?:\/\//i.test(rawUrl) ? rawUrl : `${String(baseUrl || PHANTHY_BASE_URL).replace(/\/+$/, '')}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`)
+            : `${String(baseUrl || PHANTHY_BASE_URL).replace(/\/+$/, '')}/r/${encodeURIComponent(c)}`;
+        codes.push({ slot: Number(slot) || (codes.length + 1), inviteCode: c, shareUrl });
+    };
+    for (let i = 0; i < rawCodes.length; i++) {
+        const it = rawCodes[i] || {};
+        pushCode(it.slot ?? (i + 1), it.invite_code ?? it.inviteCode ?? it.code, it.share_url ?? it.shareUrl);
+    }
+    pushCode(1, codeData?.invite_code ?? codeData?.inviteCode ?? codeData?.code, codeData?.share_url ?? codeData?.shareUrl);
+    pushCode(1, refObj?.invite_code ?? refObj?.inviteCode ?? refObj?.code, refObj?.share_url ?? refObj?.shareUrl);
+
+    const primary = codes[0] || { inviteCode: '', shareUrl: '' };
+    const relations = Array.isArray(relationsData?.relations) ? relationsData.relations : [];
+    let rewardedCount = 0;
+    let earnedPoints = 0;
+    for (const rel of relations) {
+        if (rel?.status === 'granted' || rel?.reward?.status === 'granted') {
+            rewardedCount++;
+            const pts = numFinite(rel?.reward?.points, rel?.points);
+            if (pts !== null && pts > 0) earnedPoints += pts;
+        }
+    }
+    return {
+        inviteCode: primary.inviteCode,
+        shareUrl: primary.shareUrl,
+        codes,
+        codeLimit: numFinite(codeData?.code_limit, refObj?.code_limit) ?? Math.max(1, codes.length),
+        programStatus: String(refObj?.program_status || (primary.inviteCode ? 'active' : 'unknown')),
+        eligibleToInvite: refObj?.eligible_to_invite !== false,
+        rewardPoints: numFinite(refObj?.next_reward_points, refObj?.reward_points) ?? 3000,
+        totalInvited: relations.length,
+        rewardedCount,
+        earnedPoints,
+        relations: relations.slice(0, 50),
+    };
+}
+
+export async function fetchOrCreatePhanthyReferral(doReq, {
+    accessToken,
+    identity,
+    baseUrl = PHANTHY_BASE_URL,
+    createIfMissing = true,
+    forceCreate = false,
+}) {
+    const cleanBase = String(baseUrl || PHANTHY_BASE_URL).replace(/\/+$/, '');
+    const mePath = '/api/oauth/referrals/me';
+    const relPath = '/api/oauth/referrals/relations';
+    const [meRes, relRes] = await Promise.allSettled([
+        doReq({
+            method: 'GET',
+            url: `${cleanBase}${mePath}`,
+            headers: buildSignedDesktopActivityHeaders({ method: 'GET', upstreamPath: mePath, bodyStr: '', accessToken, identity }).headers,
+            timeoutMs: 12_000,
+        }),
+        doReq({
+            method: 'GET',
+            url: `${cleanBase}${relPath}`,
+            headers: buildSignedDesktopActivityHeaders({ method: 'GET', upstreamPath: relPath, bodyStr: '', accessToken, identity }).headers,
+            timeoutMs: 12_000,
+        }),
+    ]);
+    const meData = meRes.status === 'fulfilled' && meRes.value.status >= 200 && meRes.value.status < 300 ? meRes.value.data : null;
+    const relData = relRes.status === 'fulfilled' && relRes.value.status >= 200 && relRes.value.status < 300 ? relRes.value.data : null;
+    let info = extractPhanthyReferralInfo({ meData, codeData: null, relationsData: relData, baseUrl: cleanBase });
+
+    let codeData = null;
+    if ((createIfMissing && !info.inviteCode) || forceCreate) {
+        const codePath = '/api/oauth/referrals/code';
+        const idempKey = forceCreate
+            ? `referral-code:${identity.installationId}:${Date.now()}`
+            : `referral-code:${identity.installationId}`;
+        const cr = await doReq({
+            method: 'POST',
+            url: `${cleanBase}${codePath}`,
+            headers: buildSignedDesktopActivityHeaders({
+                method: 'POST',
+                upstreamPath: codePath,
+                bodyStr: '{}',
+                idempotencyKey: idempKey,
+                accessToken,
+                identity,
+            }).headers,
+            body: '{}',
+            timeoutMs: 12_000,
+        });
+        if (cr.status >= 200 && cr.status < 300 && cr.data?.available !== false) {
+            codeData = cr.data || {};
+            info = extractPhanthyReferralInfo({ meData, codeData, relationsData: relData, baseUrl: cleanBase });
+        } else if (!info.inviteCode) {
+            const errMsg = cr.data?.error?.message || cr.data?.reason || cr.data?.message || cr.rawText?.slice(0, 160) || `HTTP ${cr.status}`;
+            const err = new Error(`获取/生成 PhanthyWork 邀请码失败 (${cr.status}): ${errMsg}`);
+            err.httpStatus = cr.status;
+            throw err;
+        }
+    }
+    return { info, meData, codeData, relData };
+}
+
 function buildWalletQuotaUpdate({ rewardsData, usageData, dailyRewardsList }) {
     const wallet = rewardsData?.wallet && typeof rewardsData.wallet === 'object' ? rewardsData.wallet : null;
     const bySource = wallet?.availableBySource ?? wallet?.available_by_source ?? null;
@@ -673,13 +790,17 @@ function buildWalletQuotaUpdate({ rewardsData, usageData, dailyRewardsList }) {
         : (planTotal !== null ? Math.max(planTotal, remain ?? 0) : remain);
     const used = planUsed !== null ? planUsed : (total !== null && remain !== null ? Math.max(0, total - remain) : null);
 
+    const roundedRemain = remain !== null ? Math.round(remain * 100) / 100 : null;
+    const roundedTotal = total !== null ? Math.round(total * 100) / 100 : null;
+    const roundedUsed = used !== null ? Math.round(used * 100) / 100 : null;
     return {
-        remain: remain !== null ? Math.round(remain * 100) / 100 : null,
-        remainKnown: remain !== null,
-        total: total !== null ? Math.round(total * 100) / 100 : null,
-        used: used !== null ? Math.round(used * 100) / 100 : null,
+        remain: roundedRemain,
+        remainCredits: roundedRemain,
+        remainKnown: roundedRemain !== null,
+        total: roundedTotal,
+        used: roundedUsed,
         unit: '积分',
-        ...(earliestExpiry ? { expiresAt: earliestExpiry } : {}),
+        ...(earliestExpiry ? { expiresAt: earliestExpiry, nearestExpiryAt: earliestExpiry } : {}),
         ...(packages.length > 0 ? { packages } : {}),
         ...(walletReserved > 0 ? { reservedPoints: walletReserved } : {}),
     };
@@ -903,6 +1024,13 @@ export function createPhanthyWorkChannel(transport) {
                     id: 'token_factory_activate',
                     name: 'Token Factory 挑战赛礼包激活',
                     description: '调用 /api/work/challenges/token-factory/current/activate 激活并领取当期 Token Factory 挑战赛活动奖励',
+                    category: 'claim',
+                    supportsBatch: true,
+                },
+                {
+                    id: 'get_referral_code',
+                    name: '获取/生成专属邀请码与链接 (双方各得 3,000 积分)',
+                    description: '调用 /api/oauth/referrals/code 与 /api/oauth/referrals/me 生成/读取该账号专属开工搭子邀请码、/r/ 分享链接与已邀请奖励统计并缓存在账号卡片上',
                     category: 'claim',
                     supportsBatch: true,
                 },
@@ -1243,13 +1371,17 @@ export function createPhanthyWorkChannel(transport) {
                 const rejected = rewardStatus === 'rejected';
                 const hasDesktopSession = Boolean(result.ready.desktopInferenceToken);
                 const remainTxt = result.wallet.quotaUpdate?.remainKnown ? ` · 当前钱包 ${result.wallet.quotaUpdate.remain} 积分` : '';
+                const credPatch = credentialsChanged || result.ready.changed
+                    ? { credentialsUpdate: finalCreds, updatedCredentials: finalCreds }
+                    : {};
                 return {
                     ok: !rejected,
+                    success: !rejected,
                     message: rejected
                         ? `桌面端设备注册已返回 reward_status=rejected（当前设备/账号暂不满足月度免费 3,000 积分奖励资格）${remainTxt}`
                         : `PhanthyWork 桌面端 Ed25519 设备核验成功 (${finalCreds.installationId?.slice(0, 14)}… · 资格 ${rewardStatus}${hasDesktopSession ? ' · 已签发 desktop-v2 推理证明' : ''})${remainTxt}`,
                     quotaUpdate: result.wallet.quotaUpdate,
-                    ...(credentialsChanged || result.ready.changed ? { credentialsUpdate: finalCreds } : {}),
+                    ...credPatch,
                     raw: { register: result.ready.regRes, summary: result.ready.summary },
                 };
             }
@@ -1341,12 +1473,16 @@ export function createPhanthyWorkChannel(transport) {
                     : allDone
                         ? `新手成长任务已全部领取 (${doneCnt}/${totalCnt}，共获 ${earned}/${maxPts} 积分)${remainTxt}`
                         : `新手任务巡检完成 (${doneCnt}/${totalCnt}，已获 ${earned}/${maxPts} 积分；本次启动 ${result.started.length} 项，动作完成 ${result.completed.length} 项，结算 ${settledKeys.length} 项)${remainTxt}`;
+                const credPatch = credentialsChanged || result.ready.changed
+                    ? { credentialsUpdate: result.ready.creds, updatedCredentials: result.ready.creds }
+                    : {};
                 return {
                     ok: true,
+                    success: true,
                     message: msg,
                     alreadyClaimed: allDone,
                     quotaUpdate: result.wallet.quotaUpdate,
-                    ...(credentialsChanged || result.ready.changed ? { credentialsUpdate: result.ready.creds } : {}),
+                    ...credPatch,
                     raw: { onboarding: obFinal, reconcile: result.reconcileData },
                 };
             }
@@ -1375,8 +1511,12 @@ export function createPhanthyWorkChannel(transport) {
                 const errText = String(result.data?.error?.message || result.data?.message || result.rawText?.slice(0, 140) || '');
                 const alreadyOrClosed = /already|activated|已激活|已参加|暂无|未开始|已结束|not.?found|404/i.test(`${result.status} ${errText}`);
                 const remainTxt = result.wallet.quotaUpdate?.remainKnown ? ` · 钱包余额 ${result.wallet.quotaUpdate.remain} 积分` : '';
+                const credPatch = credentialsChanged
+                    ? { credentialsUpdate: result.creds, updatedCredentials: result.creds }
+                    : {};
                 return {
                     ok: ok || alreadyOrClosed,
+                    success: ok || alreadyOrClosed,
                     alreadyClaimed: alreadyOrClosed && !ok,
                     message: ok
                         ? `Token Factory 挑战赛礼包已激活/领取${result.data?.points ? ` (+${result.data.points} 积分)` : ''}${remainTxt}`
@@ -1384,9 +1524,13 @@ export function createPhanthyWorkChannel(transport) {
                             ? `Token Factory 挑战赛暂无可领或已激活 (${errText || `HTTP ${result.status}`})${remainTxt}`
                             : `Token Factory 激活失败 (HTTP ${result.status}): ${errText}`,
                     quotaUpdate: result.wallet.quotaUpdate,
-                    ...(credentialsChanged ? { credentialsUpdate: result.creds } : {}),
+                    ...credPatch,
                     raw: result.data,
                 };
+            }
+
+            if (activityId === 'get_referral_code' || activityId === 'referral_code') {
+                return pod.fetchReferralCode(account, { forceCreate: false });
             }
 
             if (activityId === 'query_rewards' || activityId === 'get_balance' || activityId === 'probe_balance') {
@@ -1410,15 +1554,37 @@ export function createPhanthyWorkChannel(transport) {
                     : dailyStatus === 'eligible_today'
                         ? ' · 今日可领 +300 积分'
                         : '';
-                const refCode = result.wallet.referralData?.code || result.wallet.referralData?.invite_code || '';
+                const refParsed = extractPhanthyReferralInfo({
+                    meData: result.wallet.referralData,
+                    codeData: null,
+                    relationsData: null,
+                    baseUrl: resolvePhanthyBaseUrl(result.ready.creds),
+                });
+                const refCode = refParsed.inviteCode || '';
                 const refHint = refCode ? ` · 邀请码 ${refCode}` : '';
+                let nextCreds = result.ready.creds;
+                let refChanged = false;
+                if (refCode && (nextCreds.inviteCode !== refCode || nextCreds.referralShareUrl !== refParsed.shareUrl)) {
+                    nextCreds = {
+                        ...nextCreds,
+                        inviteCode: refCode,
+                        referralShareUrl: refParsed.shareUrl,
+                        ...(refParsed.codes.length > 0 ? { referralCodes: refParsed.codes } : {}),
+                        referralUpdatedAt: Date.now(),
+                    };
+                    refChanged = true;
+                }
+                const credPatch = credentialsChanged || result.ready.changed || refChanged
+                    ? { credentialsUpdate: nextCreds, updatedCredentials: nextCreds }
+                    : {};
                 return {
                     ok: true,
+                    success: true,
                     message: q.remainKnown
                         ? `PhanthyWork 可用积分 ${q.remain}${pkgSummary}${dailyHint}${refHint}`
-                        : `PhanthyWork 账号状态正常（服务端暂未返回钱包余额）${dailyHint}`,
+                        : `PhanthyWork 账号状态正常（服务端暂未返回钱包余额）${dailyHint}${refHint}`,
                     quotaUpdate: q,
-                    ...(credentialsChanged || result.ready.changed ? { credentialsUpdate: result.ready.creds } : {}),
+                    ...credPatch,
                     raw: {
                         rewards: result.wallet.rewardsData,
                         usage: result.wallet.usageData,
@@ -1428,7 +1594,51 @@ export function createPhanthyWorkChannel(transport) {
                 };
             }
 
-            return { ok: false, message: `PhanthyWork 不支持的活动动作: ${activityId}` };
+            return { ok: false, success: false, message: `PhanthyWork 不支持的活动动作: ${activityId}` };
+        },
+
+        async fetchReferralCode(account, opts = {}) {
+            const forceCreate = Boolean(opts.forceCreate);
+            const { result } = await runWithAccountRefresh(account, async ({ doReq, creds: cur, identity, accessToken, baseUrl }) => {
+                const ready = await ensureDesktopReady({
+                    doReq,
+                    creds: cur,
+                    identity,
+                    accessToken,
+                    baseUrl,
+                    forceRegister: !cur.desktopRegisteredAt,
+                });
+                const ref = await fetchOrCreatePhanthyReferral(doReq, {
+                    accessToken,
+                    identity,
+                    baseUrl,
+                    createIfMissing: true,
+                    forceCreate,
+                });
+                return { ready, ref };
+            });
+            const info = result.ref.info;
+            const nextCreds = {
+                ...result.ready.creds,
+                ...(info.inviteCode ? { inviteCode: info.inviteCode } : {}),
+                ...(info.shareUrl ? { referralShareUrl: info.shareUrl } : {}),
+                ...(info.codes.length > 0 ? { referralCodes: info.codes } : {}),
+                referralRewardedCount: info.rewardedCount,
+                referralEarnedPoints: info.earnedPoints,
+                referralUpdatedAt: Date.now(),
+            };
+            const msg = info.inviteCode
+                ? `专属邀请码：${info.inviteCode} · 邀请链接：${info.shareUrl} · 已成功邀请 ${info.rewardedCount} 人（累计 +${info.earnedPoints} 积分；双方各得 ${info.rewardPoints} 积分）`
+                : `暂未生成邀请码（活动状态：${info.programStatus}，邀请资格：${info.eligibleToInvite ? '可用' : '暂不满足'}）`;
+            return {
+                ok: Boolean(info.inviteCode),
+                success: Boolean(info.inviteCode),
+                message: msg,
+                referral: info,
+                credentialsUpdate: nextCreds,
+                updatedCredentials: nextCreds,
+                raw: { me: result.ref.meData, code: result.ref.codeData, relations: result.ref.relData },
+            };
         },
 
         async checkin(account) {
@@ -1486,11 +1696,14 @@ export function createPhanthyWorkChannel(transport) {
             const q = result.wallet.quotaUpdate;
             const remainTxt = q.remainKnown ? ` · 当前可用 ${q.remain} 积分` : '';
             const finalCreds = result.ready.creds;
-            const credPatch = credentialsChanged || result.ready.changed ? { credentialsUpdate: finalCreds } : {};
+            const credPatch = credentialsChanged || result.ready.changed
+                ? { credentialsUpdate: finalCreds, updatedCredentials: finalCreds }
+                : {};
 
             if (result.rewardRejected) {
                 return {
                     ok: true,
+                    success: true,
                     alreadyClaimed: true,
                     message: `桌面会话已刷新，但服务端返回 reward_status=rejected（暂不满足每日开工奖励资格）${remainTxt}`,
                     quotaUpdate: q,
@@ -1503,6 +1716,7 @@ export function createPhanthyWorkChannel(transport) {
                 const streak = Math.max(1, Number(result.claimRes?.streak_day ?? result.daily?.streak_day ?? 1));
                 return {
                     ok: true,
+                    success: true,
                     claimedPoints: pts,
                     message: `PhanthyWork 每日开工签到成功 +${pts} 积分（连续第 ${streak} 天，30 天有效）${remainTxt}`,
                     quotaUpdate: q,
@@ -1514,6 +1728,7 @@ export function createPhanthyWorkChannel(transport) {
                 const streak = Math.max(1, Number(result.daily?.streak_day ?? 1));
                 return {
                     ok: true,
+                    success: true,
                     alreadyClaimed: true,
                     message: `PhanthyWork 今日已签过（连续第 ${streak} 天，+300 积分已到账）${remainTxt}`,
                     quotaUpdate: q,
@@ -1523,6 +1738,7 @@ export function createPhanthyWorkChannel(transport) {
             }
             return {
                 ok: true,
+                success: true,
                 alreadyClaimed: true,
                 message: `PhanthyWork 每日签到状态: ${result.daily?.status || '暂不满足条件'}${remainTxt}`,
                 quotaUpdate: q,

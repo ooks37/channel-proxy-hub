@@ -7,6 +7,18 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.4.1] — 2026-12-13
+
+### PhanthyWork 专属邀请码获取与一键复制增强
+- **官方邀请码生成与查询接口打通**：接入 `POST /api/oauth/referrals/code`（Ed25519 `v1` 签名 + `referral-code:{installationId}` 幂等键）、`GET /api/oauth/referrals/me` 与 `GET /api/oauth/referrals/relations`，支持自动生成/获取专属邀请码、`/r/` 分享链接及已邀请奖励统计（每邀 1 位搭子双方各得 3,000 积分）。
+- **新增管理接口与活动**：
+  - `POST /api/channels/phanthy-work/accounts/:accountId/referral`（单号一键生成/刷新邀请码并持久化缓存）
+  - `GET /api/channels/phanthy-work/referrals`（汇总全部 PhanthyWork 账号邀请码与邀请统计，便于批量提取）
+  - 签到与活动新增 `get_referral_code`（支持单号及全量批量提取邀请码）。
+- **前端账号卡片一键获取与复制**：PhanthyWork 账号列表行内直接展示 `+ 获取邀请码` 或 `邀 XXXX · 链接 · ↻` 徽章，点击即刻生成/复制邀请码与邀请链接；同步完善 `updatedCredentials` 与 `remainCredits`/`nearestExpiryAt` 调度器落库契约。
+
+---
+
 ## [v1.4.0] — 2026-12-13
 
 ### 新增第 24 独立反代专区：PhanthyWork (范式工作台) 及完整礼包签到体系

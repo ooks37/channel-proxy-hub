@@ -375,6 +375,13 @@ const ACTIVITY_CLASSIFICATION = {
             windowHint: 'Token Factory 挑战赛每期轮换活动激活，建议每周定时巡检',
             recommendedCron: '12 9 * * 1,4',
         },
+        get_referral_code: {
+            scheduleKind: 'query',
+            frequency: 'on_demand',
+            frequencyLabel: '邀请码获取',
+            windowHint: '生成或获取专属开工搭子邀请码与 /r/ 链接（双方各得 3,000 积分），支持批量提取并缓存在账号卡片',
+            recommendedCron: '',
+        },
         query_rewards: {
             scheduleKind: 'query',
             frequency: 'on_demand',

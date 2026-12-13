@@ -520,6 +520,16 @@ export function registerAdminChannelRoutes(app, deps) {
                 todayTokens: 0,
                 todayRequests: 0,
             },
+            ...(channelId === 'phanthy-work' ? {
+                referral: {
+                    inviteCode: String(acc.credentials?.inviteCode || '').trim(),
+                    shareUrl: String(acc.credentials?.referralShareUrl || '').trim(),
+                    codes: Array.isArray(acc.credentials?.referralCodes) ? acc.credentials.referralCodes : [],
+                    rewardedCount: Number(acc.credentials?.referralRewardedCount || 0),
+                    earnedPoints: Number(acc.credentials?.referralEarnedPoints || 0),
+                    updatedAt: acc.credentials?.referralUpdatedAt || null,
+                },
+            } : {}),
             ...(channelId === 'custom-api' ? (() => {
                 const pxMap = new Map((deps.proxyRepo?.listAll?.() || []).map((p) => [p.id, p]));
                 const keyStatuses = getCustomApiKeyPoolStatus(acc, pxMap);
@@ -2287,6 +2297,49 @@ export function registerAdminChannelRoutes(app, deps) {
                 deps.router?.clearStickyForRoute?.(saved);
         }
         return { ok: true, createdCount, appendedCount, skippedCount, routes: deps.routerRepo.listAll(), touched };
+    });
+
+    app.get('/api/channels/phanthy-work/referrals', async () => {
+        const accounts = deps.accountRepo.listByChannel('phanthy-work');
+        const items = accounts.map((acc) => ({
+            accountId: acc.id,
+            name: acc.name,
+            enabled: acc.enabled,
+            inviteCode: String(acc.credentials?.inviteCode || '').trim(),
+            shareUrl: String(acc.credentials?.referralShareUrl || '').trim(),
+            codes: Array.isArray(acc.credentials?.referralCodes) ? acc.credentials.referralCodes : [],
+            rewardedCount: Number(acc.credentials?.referralRewardedCount || 0),
+            earnedPoints: Number(acc.credentials?.referralEarnedPoints || 0),
+            updatedAt: acc.credentials?.referralUpdatedAt || null,
+        }));
+        return { ok: true, items, totalWithCode: items.filter((it) => Boolean(it.inviteCode)).length };
+    });
+
+    app.post('/api/channels/phanthy-work/accounts/:accountId/referral', async (req, reply) => {
+        const { accountId } = req.params;
+        const acc = deps.accountRepo.getById('phanthy-work', accountId);
+        if (!acc || acc.channelId !== 'phanthy-work') {
+            return reply.code(404).send({ error: 'PhanthyWork 账号不存在' });
+        }
+        const pod = deps.registry['phanthy-work'];
+        if (typeof pod?.fetchReferralCode !== 'function') {
+            return reply.code(400).send({ error: '当前通道不支持获取邀请码' });
+        }
+        const forceCreate = Boolean(req.body?.forceCreate);
+        try {
+            const res = await pod.fetchReferralCode(acc, { forceCreate });
+            const nextCreds = res.updatedCredentials || res.credentialsUpdate;
+            if (nextCreds) {
+                deps.accountRepo.update('phanthy-work', acc.id, { credentials: nextCreds });
+            }
+            return {
+                ok: res.ok,
+                message: res.message,
+                referral: res.referral,
+            };
+        } catch (err) {
+            return reply.code(502).send({ error: err?.message || '获取 PhanthyWork 邀请码失败' });
+        }
     });
 
     app.post('/api/channels/:channelId/accounts', async (req, reply) => {
