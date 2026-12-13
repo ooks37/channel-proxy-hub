@@ -132,4 +132,3 @@ export async function executeModelScopeAsyncImage(params) {
     }
     throw new UncertainImageChargeError(`魔搭生图任务 ${taskId} 轮询超过 120s 超时（为防重复扣费不重试）`);
 }
-//# sourceMappingURL=modelscope-images.js.map

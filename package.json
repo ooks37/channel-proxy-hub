@@ -1,17 +1,19 @@
 {
   "name": "channel-proxy-hub",
   "version": "1.0.0",
-  "description": "13-Channel Physically Isolated Node.js Reverse Proxy Hub with socks5h Egress, 1:1 Disguise, Remote Browser Login, Global Smart Router, Prometheus Metrics & Webhook Alerts",
+  "description": "23-Channel Physically Isolated Node.js Reverse Proxy Hub with socks5h Egress, 1:1 Disguise, Remote Browser Login, Global Smart Router, Adaptive 429/Concurrency Control, Prometheus Metrics & Webhook Alerts",
   "type": "module",
   "scripts": {
-    "dev": "tsx watch src/index.ts",
-    "build": "tsc && npm --prefix web run build",
-    "build:server": "tsc",
+    "dev": "node --watch src/index.js",
+    "build": "node scripts/build-server.mjs",
+    "build:server": "node scripts/build-server.mjs",
+    "build:check": "node scripts/build-server.mjs --check",
     "build:web": "npm --prefix web run build",
     "start": "node dist/index.js",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "test:smoke": "node --test scripts/smoke-test.mjs"
+    "test": "node --test scripts/smoke-test.mjs",
+    "test:smoke": "node --test scripts/smoke-test.mjs",
+    "test:unit": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.1",

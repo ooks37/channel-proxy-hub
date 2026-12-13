@@ -160,7 +160,7 @@ export async function buildApp(options = {}) {
     const app = Fastify({
         logger: false,
         trustProxy: ['127.0.0.1', '::1', '::ffff:127.0.0.1'],
-        bodyLimit: 20 * 1024 * 1024,
+        bodyLimit: 100 * 1024 * 1024,
         keepAliveTimeout: 65_000,
     });
     app.addContentTypeParser('multipart/form-data', { parseAs: 'buffer' }, async (req, body) => {
@@ -504,4 +504,3 @@ export async function buildApp(options = {}) {
     });
     return app;
 }
-//# sourceMappingURL=app.js.map

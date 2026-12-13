@@ -470,4 +470,3 @@ export function createModelScopeChannel(transport, region) {
         },
     };
 }
-//# sourceMappingURL=core.js.map

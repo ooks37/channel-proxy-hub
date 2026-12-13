@@ -1393,4 +1393,3 @@ export class RemoteBrowserManager {
         await Promise.all(all.map((s) => s.close('server shutdown')));
     }
 }
-//# sourceMappingURL=remote-browser-session.js.map

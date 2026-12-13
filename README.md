@@ -1,32 +1,57 @@
 # Channel Proxy Hub
 
-16-Channel Physically Isolated Node.js Reverse Proxy Hub with `socks5h` per-account egress binding, 1:1 native client disguise, remote browser/OAuth login, global smart routing (FEFO credit priority, sticky sessions, concurrency limiter), bespoke per-channel Pod Studios (including OpenCode Proxy-Pool Rotation Studio), 4-track activity & check-in scheduler, bidirectional OpenAI / Anthropic / Responses protocol translation (including **Codex Remote Compaction v2**), Prometheus metrics, and Webhook alerts.
+23-Channel Physically Isolated Node.js Reverse Proxy Hub with `socks5h` per-account egress binding, 1:1 native client disguise, remote browser/OAuth login, global smart routing (FEFO credit priority, sticky sessions, AIMD adaptive concurrency, per-model quota bucket awareness, multi-channel fast-cascade failover), bespoke per-channel Pod Studios, 4-track activity & check-in scheduler, bidirectional OpenAI / Anthropic / Responses protocol translation (including **Codex Remote Compaction v2**), Prometheus metrics, and Webhook alerts.
+
+## Repository Structure (Complete Source)
+
+```text
+├── src/                  # Complete backend ESM source (all 23 channel pods, core router/egress/protocol, DB repos, routes)
+│   ├── app.js            # Fastify app wiring, security headers, compression, static console
+│   ├── index.js          # Process entrypoint & graceful shutdown
+│   ├── channels/         # 23 isolated channel pods (aws-quick, kiro, zcode, workbuddy, autoclaw, qoder, codearts, custom-api, doubao, opencode, loomy, officeace, stepcode, kimi-work, raccoon, trae, modelscope)
+│   ├── core/             # Router (AIMD/pacing/model-bucket/context-window), Fail-Closed egress transport, protocol translators, disguise, remote login, scheduler, alerts
+│   ├── db/               # SQLite schema & repositories (accounts, cooldowns, proxies, models, routes, stats, API keys)
+│   ├── routes/           # Proxy gateway (/v1/* & /:channelId/v1/*), admin APIs, AI assistant, Prometheus metrics
+│   └── types/            # Channel registry identifiers & metadata types
+├── web/
+│   ├── src/              # Vue 3 + Vite console base source (views, components, API client, Aliyun captcha)
+│   └── overlays/         # Unminified runtime Vue 3 overlay modules (cph-pro-views, cph-pod-studios, cph-activities-v2, cph-ratio-calc)
+├── dist/                 # Ready-to-run build output synced from src/ + compiled web console assets
+├── tests/                # Unit & integration test suite (Vitest)
+├── scripts/
+│   ├── build-server.mjs  # Validates syntax & syncs src/ -> dist/ (--check for CI parity gate)
+│   └── smoke-test.mjs    # Full end-to-end smoke & regression suite (66 tests)
+├── deploy/               # PM2 ecosystem & systemd unit templates
+└── docs/                 # Client fingerprint & protocol alignment notes
+```
 
 ## Features
 
-- **16 Isolated Channel Pods & Bespoke Pod Studios**:
-  - `workbuddy-cn` / `workbuddy-intl` (CodeArts/WorkBuddy account matrix & concurrency tuning)
-  - `zcode-cn` / `zcode-intl` (4-track daily/weekly/permanent task matrix & `3008` concurrency rate-limit protection)
-  - `autoclaw-cn` / `autoclaw-intl` (OpenClaw multi-gateway cluster & skill-check scheduler)
-  - `qoder-cn` / `qoder-intl` (PKCE OAuth + PAT auto-refresh)
-  - `codearts` (Huawei Cloud CodeArts Doer signing & quota matrix)
-  - `opencode` (OpenCode `opencode2api` proxy-pool rotation studio: global egress pool sync, live exit probing, WARP pool, SOTA failover chain, & `zen/*` / `go/*` gateway)
-  - `raccoon`
-  - `trae`
-  - `modelscope-cn` / `modelscope-intl` (including async image generation/edits)
-  - `loomy` (iFlytek Loomy desktop PKCE OAuth, auth-session import, conversation-seeded chat & balance)
-  - `custom-api` (OpenAI Chat / Anthropic Messages / OpenAI Responses multi-key pool, wildcard model mapping, balance probe)
+- **23 Isolated Channel Pods & Bespoke Pod Studios**:
+  - `workbuddy-cn` / `workbuddy-intl` — Tencent WorkBuddy/CodeBuddy matrix, quota sync & growth tasks
+  - `zcode-cn` / `zcode-intl` — Z.AI/BigModel dual-plan (`coding-plan` / `start-plan`), 4-track claiming, Aliyun captcha pool, per-model bucket awareness, post-release pacing & `3008`/`3009`/`529` concurrency protection
+  - `autoclaw-cn` / `autoclaw-intl` — AutoClaw multi-gateway cluster, signed headers, `tool_stream`, `810000`/`810001` quota classification
+  - `aws-quick` — Amazon Quick / QuickWork OAuth PKCE + AIDP/Gateway WebSocket framing, QBS usage & tool bridge
+  - `kiro` — AWS Q Developer / CodeWhisperer native event-stream parser & OIDC refresh
+  - `qoder-cn` / `qoder-intl` — PKCE OAuth + PAT auto-refresh & multi-campaign check-in
+  - `codearts` — Huawei Cloud CodeArts Doer SDK-HMAC-SHA256 signing & DPoP ES256
+  - `opencode` — OpenCode Zen / `opencode2api` proxy-pool rotation studio
+  - `doubao` / `doubao-work` — Doubao native SSE (`thinking` / `tool_calls`) & QR login
+  - `officeace` / `stepcode` / `kimi-work` / `loomy` / `raccoon` / `trae` / `modelscope-cn` / `modelscope-intl`
+  - `custom-api` — OpenAI Chat / Anthropic Messages / OpenAI Responses / Google Gemini multi-key pool with per-key isolated proxies, per-key in-flight balancing, per-model key cooldowns, pool-saturation fast failover & thinking-budget sanitization
 - **Full Protocol Compatibility (`/v1/*` & `/:channelId/v1/*`)**:
   - OpenAI Chat Completions (`/v1/chat/completions`)
   - Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`)
-  - OpenAI Responses API (`/v1/responses`) with **Codex Remote Compaction v2** (`compaction_trigger` → single `type: "compaction"` output item + cross-turn replay capsule decoding)
+  - OpenAI Responses API (`/v1/responses`) with **Codex Remote Compaction v2**
   - OpenAI Images (`/v1/images/generations`, `/v1/images/edits`)
-- **Reliability & Security**:
+- **429 Resilience, Reliability & Security**:
   - First-Chunk Gate (transparent upstream failover before HTTP 200 SSE commit)
-  - Per-chunk Idle Stall Guard & SSE keepalive heartbeat
+  - AIMD adaptive concurrency limiting, ZCode post-release lock spacing, per-model quota bucket skipping & multi-channel per-channel failure cascade caps
+  - Stale keep-alive socket detection & single-shot fresh-connection retry (Fail-Closed proxy preserved)
+  - Per-chunk Idle Stall Guard, SSE keepalive heartbeat, 100MB request body limit
   - Strict Fail-Closed `socks5h` / HTTP proxy egress pool + SSRF guard
   - Scrypt admin password auth, multi-API-key allowlists & rate limiting, automatic secret redaction in debug captures
-  - Multi-period analytics dashboard (today / yesterday / week / month / 12-month rollups), Prometheus `/metrics`, and Feishu/generic Webhook alerts
+  - Multi-period analytics dashboard, Prometheus `/metrics`, and Feishu/generic Webhook alerts
 
 ## Quick Start
 
@@ -34,12 +59,20 @@ Requires **Node.js 22+**.
 
 ```bash
 npm install
+npm run build:server
 ADMIN_PASSWORD="change-me-strong-password" PORT=3065 npm start
 ```
 
-Run the built-in smoke & regression test suite:
+Development mode (watches `src/` directly):
 
 ```bash
+ADMIN_PASSWORD="dev-password" PORT=3065 npm run dev
+```
+
+Verify source/build parity and run the full 66-test smoke & regression suite:
+
+```bash
+npm run build:check
 npm run test:smoke
 ```
 

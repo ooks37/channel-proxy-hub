@@ -8950,3 +8950,226 @@ test('Kiro usage camelCase + new-pod cooldown never NaN (deep-test regressions)'
         assert.ok(Number.isFinite(v) && v > 0, `cooldown must be finite positive, got ${v}`);
     }
 });
+
+test('65. 429 & Quota Optimization Regressions: ZCode 3009/529/model-bucket, AutoClaw 810001/402, AWS/Kiro ordering, budget clamp & AIMD', async () => {
+    const { classifyZCodeUpstreamError, getZCodeUpstreamCooldownMs } = await import('../dist/channels/zcode-shared/disguise.js');
+    const { classifyAutoClawError } = await import('../dist/channels/autoclaw-shared/core.js');
+    const { createAwsQuickChannel } = await import('../dist/channels/aws-quick/index.js');
+    const { createKiroChannel } = await import('../dist/channels/kiro/index.js');
+    const { createCustomApiChannel, pickCustomApiKey, acquireCustomApiKeySlot, releaseCustomApiKeySlot, isCustomApiPoolSaturationError } = await import('../dist/channels/custom-api/index.js');
+    const { parseUpstreamQuotaCooldownMs } = await import('../dist/core/router/quota-cooldown.js');
+    const { sanitizeThirdPartyAnthropicBody } = await import('../dist/core/protocol/canonical.js');
+    const { GlobalSmartRouter, hasDepletedModelBucket } = await import('../dist/core/router/global-smart-router.js');
+
+    // 1. ZCode 3009 / 529 -> concurrency_limited; Start Plan balance -> quota_limited (30m)
+    assert.equal(classifyZCodeUpstreamError('intl', 429, { code: 3009, msg: 'Model is busy.' }), 'concurrency_limited');
+    assert.equal(classifyZCodeUpstreamError('intl', 529, { error: { type: 'overloaded_error', code: '1305', message: 'overloaded' } }), 'concurrency_limited');
+    const startPlanMsg = 'Insufficient Start Plan balance. Switch models or subscribe to a Coding Plan.';
+    assert.equal(classifyZCodeUpstreamError('intl', 429, startPlanMsg), 'quota_limited');
+    assert.equal(getZCodeUpstreamCooldownMs(429, startPlanMsg), 30 * 60_000);
+
+    // 2. Per-model bucket depletion awareness (ZCode GLM-5.4=0, GLM-5.3-Flash=5M)
+    const futureExp = Date.now() + 86_400_000;
+    const zAcc = {
+        id: 'zc-bucket-1',
+        channelId: 'zcode-intl',
+        remainCredits: 5_000_000,
+        quotaDetail: {
+            packages: [
+                { id: 'b1', name: 'GLM-5.4', remain: 0, total: 100_000_000, expiresAt: futureExp },
+                { id: 'b2', name: 'GLM-5.3-Flash', remain: 5_000_000, total: 5_000_000, expiresAt: futureExp },
+            ],
+        },
+    };
+    assert.equal(hasDepletedModelBucket(zAcc, 'glm-5.4', 'glm-5.4'), true, 'depleted GLM-5.4 bucket must be skipped');
+    assert.equal(hasDepletedModelBucket(zAcc, 'glm-5.3-flash', 'glm-5.3-flash'), false, 'non-empty GLM-5.3-Flash bucket remains eligible');
+    const genericAcc = { id: 'ac-1', channelId: 'autoclaw-cn', remainCredits: 200, quotaDetail: { packages: [{ id: 'reward', name: '奖励积分', remain: 200 }] } };
+    assert.equal(hasDepletedModelBucket(genericAcc, 'glm-5.4', 'glm-5.4'), false, 'generic non-model bucket must never be falsely blocked');
+
+    // 3. AutoClaw 810001 pay-view & 402 Insufficient points + OpenCode Free usage limit
+    assert.equal(classifyAutoClawError(403, { code: 810001, action: { kind: 'pay-view' } }), 'quota_limited');
+    assert.equal(parseUpstreamQuotaCooldownMs(403, { code: 810001, action: { kind: 'pay-view' } }), 30 * 60_000);
+    assert.equal(parseUpstreamQuotaCooldownMs(402, { message: 'Insufficient points' }), 30 * 60_000);
+    assert.equal(parseUpstreamQuotaCooldownMs(429, { error: { message: 'Free usage limit reached.' } }), 30 * 60_000);
+
+    // 4. AWS Quick & Kiro ordering fix + automated check content_blocked
+    const quickPod = createAwsQuickChannel({});
+    const kiroPod = createKiroChannel({});
+    assert.equal(quickPod.classifyUpstreamError(429, 'LimitExceededException'), 'concurrency_limited');
+    assert.equal(quickPod.classifyUpstreamError(429, 'ThrottlingException'), 'concurrency_limited');
+    assert.equal(quickPod.classifyUpstreamError(502, 'That content did not pass our automated check. Try asking again.'), 'content_blocked');
+    assert.equal(kiroPod.classifyUpstreamError(429, 'ThrottlingException'), 'concurrency_limited');
+    assert.equal(kiroPod.classifyUpstreamError(502, 'That content did not pass our automated check.'), 'content_blocked');
+
+    // 5. Third-party Anthropic thinking.budget_tokens clamped <= 32000
+    const sanitizedAnth = sanitizeThirdPartyAnthropicBody({
+        model: 'deepseek-flash',
+        max_tokens: 32000,
+        thinking: { type: 'enabled', budget_tokens: 64000 },
+        messages: [{ role: 'user', content: 'hi' }],
+    });
+    assert.equal(sanitizedAnth.thinking.budget_tokens, 32000);
+    assert.ok(sanitizedAnth.max_tokens > 32000);
+
+    // 6. Custom-API pool saturation detection + per-key in-flight spreading
+    const capiPod = createCustomApiChannel({});
+    assert.equal(capiPod.classifyUpstreamError(429, { error: { type: 'rate_limit_error', message: 'resource pool instance tpm exhausted' } }), 'concurrency_limited');
+    assert.equal(isCustomApiPoolSaturationError(429, 'resource pool instance tpm exhausted'), true);
+    const multiAcc = {
+        id: 'capi-spread-1',
+        credentials: { baseUrl: 'https://example.com/v1', apiKey: 'sk-k1,sk-k2,sk-k3', keyStrategy: 'priority' },
+    };
+    const kA = pickCustomApiKey(multiAcc, { model: 'deepseek-flash' });
+    assert.equal(kA.key, 'sk-k1');
+    const slotA = acquireCustomApiKeySlot(multiAcc.id, kA.key);
+    try {
+        const kB = pickCustomApiKey(multiAcc, { model: 'deepseek-flash' });
+        assert.equal(kB.key, 'sk-k2', 'in-flight Key #1 must yield to idle Key #2');
+    } finally {
+        releaseCustomApiKeySlot(slotA);
+    }
+
+    // 7. AIMD adaptive concurrency cap drops on concurrency_limited and recovers on successes
+    const aimdRouter = new GlobalSmartRouter({ listChannelAccounts: () => [], findRoute: () => null });
+    const aimdAcc = { id: 'aimd-acc-1', maxConcurrency: 4 };
+    assert.equal(aimdRouter.getEffectiveMaxConcurrency(aimdAcc), 4);
+    aimdRouter.recordAdaptiveConcurrencyHit(aimdAcc, 4);
+    assert.equal(aimdRouter.getEffectiveMaxConcurrency(aimdAcc), 3);
+    for (let i = 0; i < 8; i++) aimdRouter.recordAdaptiveConcurrencySuccess(aimdAcc);
+    assert.equal(aimdRouter.getEffectiveMaxConcurrency(aimdAcc), 4);
+});
+
+test('66. E2E Multi-Channel 429/402 Fast-Cascade & Custom-API Pool Saturation Failover', async () => {
+    const calls = [];
+    const okJson = (tag) => ({
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        data: { id: 'chatcmpl-ok', object: 'chat.completion', model: 'glm-5.4', choices: [{ index: 0, message: { role: 'assistant', content: tag }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } },
+        rawText: JSON.stringify({ id: 'chatcmpl-ok', choices: [{ index: 0, message: { role: 'assistant', content: tag }, finish_reason: 'stop' }] }),
+    });
+    const okSse = (tag) => ({
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        stream: (async function* () {
+            yield `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta: { content: tag } }] })}\n\n`;
+            yield `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 } })}\n\n`;
+            yield 'data: [DONE]\n\n';
+        })(),
+    });
+    const mockTransport = {
+        agentFactory: { evictAccount() {}, evictAll() {} },
+        async requestJson(acc) {
+            calls.push({ ch: acc.channelId, acc: acc.name });
+            if (acc.channelId === 'autoclaw-cn') {
+                const body = { message: '积分不足,请充值' };
+                return { status: 402, headers: {}, data: body, rawText: JSON.stringify(body) };
+            }
+            if (acc.channelId === 'custom-api') {
+                const body = { type: 'error', error: { type: 'rate_limit_error', message: 'resource pool instance tpm exhausted' } };
+                return { status: 429, headers: {}, data: body, rawText: JSON.stringify(body) };
+            }
+            return okJson(`ok-${acc.channelId}`);
+        },
+        async requestStream(acc) {
+            calls.push({ ch: acc.channelId, acc: acc.name });
+            if (acc.channelId === 'custom-api') {
+                return {
+                    status: 429,
+                    headers: {},
+                    rawErrorText: JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'resource pool instance tpm exhausted' } }),
+                    stream: (async function* () {})(),
+                };
+            }
+            return okSse(`ok-stream-${acc.channelId}`);
+        },
+    };
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
+    try {
+        // Scenario A: 4 exhausted autoclaw-cn accounts (402) + 1 healthy autoclaw-intl account -> must cascade after 2 failures instead of burning all 4!
+        for (let i = 1; i <= 4; i++) {
+            await app.inject({
+                method: 'POST',
+                url: '/api/channels/autoclaw-cn/accounts',
+                payload: { name: `ac-cn-${i}`, enabled: true, proxyMode: 'direct', credentials: { accessToken: `tok-cn-${i}` } },
+            });
+        }
+        await app.inject({
+            method: 'POST',
+            url: '/api/channels/autoclaw-intl/accounts',
+            payload: { name: 'ac-intl-1', enabled: true, proxyMode: 'direct', credentials: { accessToken: 'tok-intl-1' } },
+        });
+        const routeARes = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'glm-5.4-cascade',
+                displayName: 'GLM-5.4 Cascade Test',
+                strategy: 'channel-then-expiry',
+                stickyTtlSec: 0,
+                queueTimeoutMs: 3000,
+                enabled: true,
+                targets: [
+                    { channelId: 'autoclaw-cn', upstreamModel: 'zaicoding_glm-5.3', priority: 1, weight: 1, enabled: true },
+                    { channelId: 'autoclaw-intl', upstreamModel: 'zaicoding_glm-5.3', priority: 2, weight: 1, enabled: true },
+                ],
+            },
+        });
+        assert.equal(routeARes.statusCode, 200, `Route A create failed: ${routeARes.body}`);
+        const resA = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            payload: { model: 'glm-5.4-cascade', messages: [{ role: 'user', content: 'hi' }], stream: false },
+        });
+        assert.equal(resA.statusCode, 200, `Expected cascade to autoclaw-intl 200, got ${resA.statusCode}: ${resA.body}`);
+        assert.equal(resA.headers['x-cph-channel'], 'autoclaw-intl');
+        const cnTries = calls.filter((c) => c.ch === 'autoclaw-cn').length;
+        assert.equal(cnTries, 2, `Expected fast cascade after 2 autoclaw-cn 402s, got ${cnTries}`);
+
+        // Scenario B: custom-api with 4 keys hits pool-wide TPM exhaustion -> must fail over to workbuddy-cn on attempt 2 (NOT burn all 4 keys!)
+        calls.length = 0;
+        const capiAdd = await app.inject({
+            method: 'POST',
+            url: '/api/channels/custom-api/accounts',
+            payload: {
+                name: 'pool-4keys',
+                enabled: true,
+                proxyMode: 'direct',
+                credentials: { baseUrl: 'https://token.example.com/v1', apiKey: 'sk-1,sk-2,sk-3,sk-4', upstreamProtocol: 'anthropic-messages' },
+            },
+        });
+        const capiId = capiAdd.json().account.id;
+        await app.inject({
+            method: 'POST',
+            url: '/api/channels/workbuddy-cn/accounts',
+            payload: { name: 'wb-fallback', enabled: true, proxyMode: 'direct', credentials: { accessToken: 'wb-tok-1' } },
+        });
+        const routeBRes = await app.inject({
+            method: 'POST',
+            url: '/api/global-router/routes',
+            payload: {
+                unifiedModel: 'ds-pool-cascade',
+                displayName: 'DeepSeek Pool Cascade Test',
+                strategy: 'channel-then-expiry',
+                stickyTtlSec: 0,
+                queueTimeoutMs: 3000,
+                enabled: true,
+                targets: [
+                    { channelId: 'custom-api', accountId: capiId, upstreamModel: 'deepseek-flash', priority: 1, weight: 1, enabled: true },
+                    { channelId: 'workbuddy-cn', upstreamModel: 'deepseek-v4.1-flash', priority: 2, weight: 1, enabled: true },
+                ],
+            },
+        });
+        assert.equal(routeBRes.statusCode, 200, `Route B create failed: ${routeBRes.body}`);
+        const resB = await app.inject({
+            method: 'POST',
+            url: '/v1/chat/completions',
+            payload: { model: 'ds-pool-cascade', messages: [{ role: 'user', content: 'hi' }], stream: false },
+        });
+        assert.equal(resB.statusCode, 200, `Expected pool-saturation failover to workbuddy-cn 200, got ${resB.statusCode}: ${resB.body}`);
+        assert.equal(resB.headers['x-cph-channel'], 'workbuddy-cn');
+        const capiTries = calls.filter((c) => c.ch === 'custom-api').length;
+        assert.equal(capiTries, 1, `Pool-wide TPM saturation must cascade immediately after 1 custom-api attempt (not burn all 4 keys), got ${capiTries}`);
+    } finally {
+        await app.close();
+    }
+});

@@ -1,0 +1,506 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import dns from 'node:dns';
+import net from 'node:net';
+try {
+    dns.setDefaultResultOrder('ipv4first');
+    if (typeof net.setDefaultAutoSelectFamily === 'function') {
+        net.setDefaultAutoSelectFamily(false);
+    }
+}
+catch {
+    // ignore
+}
+import { fileURLToPath } from 'node:url';
+import Fastify from 'fastify';
+import cors from '@fastify/cors';
+import fastifyStatic from '@fastify/static';
+import { CHANNEL_IDS } from './types/channel.js';
+import { createDatabase } from './db/index.js';
+import { AccountRepo } from './db/repos/account-repo.js';
+import { ProxyRepo } from './db/repos/proxy-repo.js';
+import { ModelRepo } from './db/repos/model-repo.js';
+import { ConfigRepo } from './db/repos/config-repo.js';
+import { RouterRepo } from './db/repos/router-repo.js';
+import { StatsRepo } from './db/repos/stats-repo.js';
+import { ApiKeyRepo, GlobalSettingsRepo } from './db/repos/api-key-repo.js';
+import { CooldownRepo } from './db/repos/cooldown-repo.js';
+import { AccountTransport } from './core/egress/account-transport.js';
+import { GlobalSmartRouter } from './core/router/global-smart-router.js';
+import { SingleFlightRefreshMutex } from './core/router/single-flight-refresh.js';
+import { AccountLimiter } from './core/router/account-limiter.js';
+import { PromptSanitizer } from './core/disguise/prompt-sanitizer.js';
+import { GatewayResponseCache } from './core/cache/response-cache.js';
+import { ChannelScheduler } from './core/scheduler/channel-scheduler.js';
+import { RemoteLoginManager } from './core/auth/remote-login-manager.js';
+import { initAdminAuthSalt, registerAdminAuthRoutes, verifyAdminRequest } from './core/auth/admin-auth.js';
+import { createChannelRegistry } from './channels/registry.js';
+import { registerAdminChannelRoutes } from './routes/admin-channels.js';
+import { registerAdminGlobalRouterRoutes } from './routes/admin-global-router.js';
+import { registerAdminGlobalResourceRoutes } from './routes/admin-global-resources.js';
+import { registerAdminAiAssistantRoutes } from './routes/admin-ai-assistant.js';
+import { registerProxyGatewayRoutes } from './routes/proxy-gateway.js';
+import { registerMetricsRoutes } from './routes/metrics.js';
+import { WebhookNotifier } from './core/alerts/webhook-notifier.js';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export async function buildApp(options = {}) {
+    const dbPath = options.dbPath ?? process.env.DB_PATH ?? path.resolve(process.cwd(), 'data', 'hub.db');
+    const db = createDatabase(dbPath);
+    initAdminAuthSalt(db);
+    const accountRepo = new AccountRepo(db);
+    accountRepo.backfillMissingFingerprints();
+    const proxyRepo = new ProxyRepo(db);
+    const modelRepo = new ModelRepo(db);
+    const configRepo = new ConfigRepo(db);
+    const routerRepo = new RouterRepo(db);
+    const statsRepo = new StatsRepo(db);
+    const apiKeyRepo = new ApiKeyRepo(db);
+    const globalSettingsRepo = new GlobalSettingsRepo(db);
+    const cooldownRepo = new CooldownRepo(db);
+    const promptSanitizer = new PromptSanitizer(db);
+    const responseCache = new GatewayResponseCache();
+    const accountLimiter = new AccountLimiter(db, (cid, accountId, reason) => {
+        accountRepo.update(cid, accountId, {
+            enabled: false,
+            lastError: `触发声明式限额自动停用: ${reason}`,
+        });
+    });
+    apiKeyRepo.ensureDefaultKey();
+    const transport = options.transportOverride ??
+        new AccountTransport({
+            resolveProxy: (acc) => acc.proxyMode === 'bound' && acc.proxyId
+                ? proxyRepo.getById(acc.proxyId)
+                : null,
+        });
+    const registry = createChannelRegistry(transport);
+    // Seed default channel models and configs once per channel (strictly isolated; never resurrect intentionally deleted models/routes)
+    const hasMetaSentinel = (key) => Boolean(db.prepare('SELECT value FROM app_meta WHERE key = ?').get(key));
+    const setMetaSentinel = (key) => db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run(key, String(Date.now()));
+    for (const cid of CHANNEL_IDS) {
+        const pod = registry[cid];
+        configRepo.getOrCreate(cid, {
+            checkinCron: pod.meta.defaultCheckinCron,
+            claimCron: pod.meta.defaultClaimCron,
+            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+        });
+        const modelSeedKey = `initial_models_seeded_${cid}`;
+        if (!hasMetaSentinel(modelSeedKey)) {
+            if (modelRepo.listByChannel(cid).length === 0) {
+                for (const m of pod.meta.defaultModels) {
+                    modelRepo.upsert(cid, {
+                        modelId: m.modelId,
+                        upstreamId: m.upstreamId,
+                        displayName: m.displayName,
+                        aliases: m.aliases,
+                        enabled: true,
+                        capabilities: m.capabilities ?? { chat: true },
+                    });
+                }
+            }
+            setMetaSentinel(modelSeedKey);
+        }
+    }
+    // Seed a starter DeepSeek V4.1 Flash cross-channel route once on initial install
+    if (!hasMetaSentinel('initial_global_route_seeded')) {
+        if (routerRepo.listAll().length === 0) {
+            routerRepo.upsert({
+                unifiedModel: 'deepseek-v4.1-flash',
+                displayName: 'DeepSeek V4.1 Flash（跨渠道优先路由示例）',
+                aliases: ['deepseek-flash', 'deepseek-v4-flash'],
+                strategy: 'channel-then-expiry',
+                stickyTtlSec: 1800,
+                queueTimeoutMs: 3000,
+                enabled: true,
+                targets: [
+                    { channelId: 'raccoon', upstreamModel: 'sn-deepseek-v4-1-flash-1017', priority: 1, enabled: true },
+                    { channelId: 'workbuddy-cn', upstreamModel: 'deepseek-v4.1-flash', priority: 2, enabled: true },
+                    { channelId: 'workbuddy-intl', upstreamModel: 'deepseek-v4.1-flash', priority: 3, enabled: true },
+                    { channelId: 'modelscope-cn', upstreamModel: 'deepseek-ai/DeepSeek-V3.2', priority: 4, enabled: true },
+                ],
+            });
+        }
+        setMetaSentinel('initial_global_route_seeded');
+    }
+    const router = new GlobalSmartRouter({
+        getGlobalSettings: () => globalSettingsRepo.get(),
+        findRoute: (model) => routerRepo.findByModelOrAlias(model),
+        findAnyRoute: (model) => routerRepo.findAnyByModelOrAlias(model),
+        listChannelAccounts: (cid) => accountRepo.listByChannel(cid),
+        getChannelConfig: (cid) => configRepo.getOrCreate(cid),
+        resolveCanonicalModel: (cid, model) => { const ex = modelRepo.findAnyByModelOrAlias(cid, model); return (ex && ex.enabled ? ex.upstreamId : null) || modelRepo.findNormalizedMatch?.(cid, model)?.upstreamId || ex?.upstreamId || model; },
+        isModelEnabled: (cid, model) => {
+            const m = modelRepo.findAnyByModelOrAlias(cid, model) || modelRepo.findNormalizedMatch?.(cid, model, { includeDisabled: true });
+            return m ? m.enabled !== false : true;
+        },
+        resolveModelContextLimit: (cid, model) => {
+            const m = modelRepo.findAnyByModelOrAlias(cid, model) || modelRepo.findNormalizedMatch?.(cid, model, { includeDisabled: true });
+            const cap = Number(m?.capabilities?.maxInputTokens || 0);
+            return Number.isFinite(cap) && cap > 0 ? cap : null;
+        },
+        onCooldownAccount: (cid, accountId, cooldownUntil) => {
+            accountRepo.update(cid, accountId, { cooldownUntil });
+        },
+        cooldownRepo,
+        accountLimiter,
+    });
+    accountLimiter.setRuntimeHooks({
+        resolveCanonicalModel: (cid, model) => { const ex = modelRepo.findAnyByModelOrAlias(cid, model); return (ex && ex.enabled ? ex.upstreamId : null) || modelRepo.findNormalizedMatch?.(cid, model)?.upstreamId || ex?.upstreamId || model; },
+        getInFlightCount: (accId, modelScope, cid) => router.getInFlightCountForModel(accId, modelScope, cid),
+    });
+    const refreshMutex = new SingleFlightRefreshMutex();
+    const notifier = new WebhookNotifier({ getSettings: () => globalSettingsRepo.get() });
+    const scheduler = new ChannelScheduler(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier);
+    scheduler.setAgentFactory?.(transport.agentFactory);
+    scheduler.setDbPath?.(dbPath);
+    const loginManager = new RemoteLoginManager(transport, accountRepo, proxyRepo);
+    loginManager.onAccountRefreshed = (_cid, accountId) => {
+        cooldownRepo.clearAuthCooldowns(accountId);
+    };
+    const app = Fastify({
+        logger: false,
+        trustProxy: ['127.0.0.1', '::1', '::ffff:127.0.0.1'],
+        bodyLimit: 100 * 1024 * 1024,
+        keepAliveTimeout: 65_000,
+    });
+    app.addContentTypeParser('multipart/form-data', { parseAs: 'buffer' }, async (req, body) => {
+        const ct = String(req.headers['content-type'] || '');
+        const form = await new Response(body, { headers: { 'content-type': ct } }).formData();
+        const out = {};
+        const images = [];
+        for (const [k, v] of form.entries()) {
+            if (typeof v === 'string') {
+                if (k === 'n') {
+                    const num = Number(v);
+                    out[k] = Number.isFinite(num) ? num : v;
+                }
+                else {
+                    out[k] = v;
+                }
+            }
+            else if (v && typeof v.arrayBuffer === 'function') {
+                const buf = Buffer.from(await v.arrayBuffer());
+                const mime = v.type || 'image/png';
+                const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+                if (k === 'image' || k === 'image[]') {
+                    images.push(dataUrl);
+                }
+                else if (k === 'mask') {
+                    out.mask = dataUrl;
+                }
+                else {
+                    out[k] = dataUrl;
+                }
+            }
+        }
+        if (images.length === 1) {
+            out.image = images[0];
+        }
+        else if (images.length > 1) {
+            out.image = images;
+        }
+        return out;
+    });
+    const explicitCorsOrigins = new Set(String(process.env.ADMIN_CORS_ORIGINS || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean));
+    const normalizeRequestPathname = (rawUrl) => {
+        const rawPath = String(rawUrl || '').split('?')[0];
+        let decoded = rawPath;
+        try {
+            decoded = decodeURIComponent(rawPath);
+        }
+        catch {
+            decoded = rawPath.replace(/%[0-9a-fA-F]{2}/g, (m) => {
+                try {
+                    return decodeURIComponent(m);
+                }
+                catch {
+                    return m;
+                }
+            });
+        }
+        return decoded.replace(/\/{2,}/g, '/');
+    };
+    const isAdminApiPath = (pathname) => pathname === '/api' || pathname.startsWith('/api/');
+    const isAllowedAdminOrigin = (req, origin) => {
+        const clean = typeof origin === 'string' ? origin.trim() : '';
+        if (!clean)
+            return false;
+        if (explicitCorsOrigins.has(clean))
+            return true;
+        try {
+            const parsed = new URL(clean);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+                return false;
+            const rawIp = String(req.socket?.remoteAddress || req.ip || '');
+            const isFromLoopbackProxy = rawIp === '127.0.0.1' || rawIp === '::1' || rawIp === '::ffff:127.0.0.1';
+            const rawHostHeader = isFromLoopbackProxy && req.headers['x-forwarded-host']
+                ? String(req.headers['x-forwarded-host']).split(',')[0].trim()
+                : String(req.headers.host || '').trim();
+            const reqHost = rawHostHeader.toLowerCase();
+            if (reqHost && parsed.host.toLowerCase() === reqHost)
+                return true;
+            const reqHostname = reqHost.replace(/:\d+$/, '');
+            const isLocalServer = reqHostname === 'localhost' || reqHostname === '127.0.0.1';
+            return Boolean(isLocalServer && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'));
+        }
+        catch {
+            return false;
+        }
+    };
+    await app.register(cors, {
+        delegator: (req, callback) => {
+            const urlPath = normalizeRequestPathname(req.url);
+            const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+            if (!isAdminApiPath(urlPath)) {
+                callback(null, { origin: true, credentials: false });
+                return;
+            }
+            if (!origin) {
+                callback(null, { origin: false, credentials: true });
+                return;
+            }
+            const allowed = isAllowedAdminOrigin(req, origin);
+            callback(null, { origin: allowed, credentials: allowed });
+        },
+    });
+    app.get('/health', async () => ({
+        ok: true,
+        service: 'zyapi',
+        channels: CHANNEL_IDS.length,
+        uptimeSec: Math.round(process.uptime()),
+    }));
+    app.addHook('onSend', async (req, reply, payload) => {
+        reply.header('X-Content-Type-Options', 'nosniff');
+        reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+        const pathname = normalizeRequestPathname(req.url);
+        if (isAdminApiPath(pathname)) {
+            reply.header('Cache-Control', 'no-store, private');
+            reply.header('Pragma', 'no-cache');
+        }
+        else if (!pathname.startsWith('/v1/') && !/^\/[^/]+\/v1(?:\/|$)/.test(pathname)) {
+            reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-eval' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.geetest.com https://*.geevisit.com; style-src 'self' 'unsafe-inline' https://*.alicdn.com https://*.geetest.com https://*.geevisit.com; img-src 'self' data: blob: https:; font-src 'self' data: https://*.alicdn.com https://*.geetest.com https://*.geevisit.com; media-src 'self' blob: https://*.geetest.com https://*.geevisit.com; connect-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.mmstat.com https://*.geetest.com https://*.geevisit.com; frame-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.geetest.com https://*.geevisit.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
+        }
+        // Safe non-SSE HTTP compression (br / gzip) for static assets & JSON responses >= 1024 bytes
+        if (req.method !== 'HEAD' &&
+            !req.headers.range &&
+            reply.statusCode >= 200 &&
+            reply.statusCode < 300 &&
+            reply.statusCode !== 204 &&
+            reply.statusCode !== 206 &&
+            !reply.getHeader('content-encoding') &&
+            payload != null) {
+            const ct = String(reply.getHeader('content-type') || '').toLowerCase();
+            const isCompressible = ct &&
+                !ct.includes('text/event-stream') &&
+                /^(?:text\/(?:html|css|plain|javascript|xml)|application\/(?:javascript|x-javascript|json|xml|rss\+xml)|image\/svg\+xml)\b/.test(ct);
+            if (isCompressible) {
+                const ae = String(req.headers['accept-encoding'] || '').toLowerCase();
+                const enc = ae.includes('br') ? 'br' : ae.includes('gzip') ? 'gzip' : '';
+                if (enc) {
+                    const markCompressedHeaders = () => {
+                        reply.header('Content-Encoding', enc);
+                        const prevVary = String(reply.getHeader('vary') || '');
+                        if (!/\baccept-encoding\b/i.test(prevVary)) {
+                            reply.header('Vary', prevVary ? `${prevVary}, Accept-Encoding` : 'Accept-Encoding');
+                        }
+                        const etag = reply.getHeader('etag');
+                        if (typeof etag === 'string' && etag.startsWith('"')) {
+                            reply.header('ETag', `W/${etag}`);
+                        }
+                    };
+                    if (typeof payload === 'string' || Buffer.isBuffer(payload)) {
+                        const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
+                        if (buf.length >= 1024) {
+                            const compressed = enc === 'br'
+                                ? zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } })
+                                : zlib.gzipSync(buf, { level: 5 });
+                            markCompressedHeaders();
+                            reply.header('Content-Length', String(compressed.length));
+                            return compressed;
+                        }
+                    }
+                    else if (typeof payload === 'object' && typeof payload.pipe === 'function') {
+                        const rawLen = Number(reply.getHeader('content-length') || 0);
+                        if (rawLen === 0 || rawLen >= 1024) {
+                            const compressor = enc === 'br'
+                                ? zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } })
+                                : zlib.createGzip({ level: 5 });
+                            reply.removeHeader('content-length');
+                            markCompressedHeaders();
+                            payload.on('error', (err) => compressor.destroy(err));
+                            return payload.pipe(compressor);
+                        }
+                    }
+                }
+            }
+        }
+        return payload;
+    });
+    registerAdminAuthRoutes(app);
+    // Protect ALL /api/* admin endpoints via strict allowlist when admin password is enabled
+    const PUBLIC_ADMIN_PATHS = new Set(['/api/auth/status', '/api/auth/login', '/api/auth/logout', '/api/metrics']);
+    app.addHook('onRequest', async (req, reply) => {
+        const pathname = normalizeRequestPathname(req.url);
+        if (isAdminApiPath(pathname) && !PUBLIC_ADMIN_PATHS.has(pathname)) {
+            if (!verifyAdminRequest(req)) {
+                return reply.code(401).send({ error: '请先登录管理后台' });
+            }
+        }
+    });
+    registerAdminGlobalResourceRoutes(app, {
+        db,
+        dbPath,
+        notifier,
+        registry,
+        accountRepo,
+        proxyRepo,
+        modelRepo,
+        configRepo,
+        routerRepo,
+        statsRepo,
+        apiKeyRepo,
+        globalSettingsRepo,
+        transport,
+        router,
+        promptSanitizer,
+        accountLimiter,
+        cooldownRepo,
+        scheduler,
+        responseCache,
+    });
+    registerAdminChannelRoutes(app, {
+        registry,
+        accountRepo,
+        routerRepo,
+        proxyRepo,
+        modelRepo,
+        configRepo,
+        statsRepo,
+        transport,
+        scheduler,
+        loginManager,
+        router,
+        cooldownRepo,
+        accountLimiter,
+        refreshMutex,
+        responseCache,
+        isAllowedAdminOrigin,
+    });
+    registerAdminGlobalRouterRoutes(app, {
+        globalSettingsRepo,
+        routerRepo,
+        accountRepo,
+        modelRepo,
+        registry,
+        router,
+        cooldownRepo,
+        transport,
+        configRepo,
+        responseCache,
+    });
+    registerAdminAiAssistantRoutes(app, {
+        registry,
+        accountRepo,
+        modelRepo,
+        routerRepo,
+        configRepo,
+        statsRepo,
+        scheduler,
+        cooldownRepo,
+        proxyRepo,
+    });
+    registerMetricsRoutes(app, {
+        dbPath,
+        router,
+        accountRepo,
+        proxyRepo,
+        statsRepo,
+        cooldownRepo,
+        responseCache,
+    });
+    registerProxyGatewayRoutes(app, {
+        notifier,
+        registry,
+        accountRepo,
+        proxyRepo,
+        modelRepo,
+        configRepo,
+        routerRepo,
+        statsRepo,
+        apiKeyRepo,
+        globalSettingsRepo,
+        transport,
+        router,
+        cooldownRepo,
+        refreshMutex,
+        promptSanitizer,
+        accountLimiter,
+        responseCache,
+        isAllowedAdminOrigin,
+    });
+    // Serve built Vue 3 console if present
+    const webDistCandidates = [
+        path.resolve(__dirname, '..', 'dist', 'web'),
+        path.resolve(process.cwd(), 'dist', 'web'),
+    ];
+    const webDistDir = webDistCandidates.find((d) => fs.existsSync(path.join(d, 'index.html')));
+    const FAVICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#1d4ed8"/><stop offset="100%" stop-color="#0284c7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#g)"/><text x="32" y="42" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="28" fill="#fff">CP</text></svg>';
+    app.get('/favicon.svg', async (_req, reply) => reply
+        .header('Content-Type', 'image/svg+xml; charset=utf-8')
+        .header('Cache-Control', 'public, max-age=604800')
+        .send(FAVICON_SVG));
+    app.get('/favicon.ico', async (_req, reply) => reply
+        .header('Content-Type', 'image/svg+xml; charset=utf-8')
+        .header('Cache-Control', 'public, max-age=604800')
+        .send(FAVICON_SVG));
+    app.get('/apple-touch-icon.png', async (_req, reply) => reply.code(204).send());
+    app.get('/apple-touch-icon-precomposed.png', async (_req, reply) => reply.code(204).send());
+    if (webDistDir) {
+        await app.register(fastifyStatic, {
+            root: webDistDir,
+            prefix: '/',
+            wildcard: false,
+            cacheControl: false,
+            setHeaders: (res, filePath) => {
+                if (filePath.includes('/assets/') || filePath.includes('\\assets\\')) {
+                    const baseName = path.basename(filePath);
+                    if (/^index-[A-Za-z0-9_-]{6,}\.(?:js|css|woff2?|svg|png|webp)$/i.test(baseName) ||
+                        /-[A-Za-z0-9_-]{8}\.(?:js|css|woff2?|svg|png|webp)$/i.test(baseName)) {
+                        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                    }
+                    else {
+                        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+                    }
+                }
+                else if (filePath.endsWith('index.html')) {
+                    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+                    res.setHeader('Pragma', 'no-cache');
+                    res.setHeader('Expires', '0');
+                }
+            },
+        });
+        app.setNotFoundHandler(async (req, reply) => {
+            const urlPath = normalizeRequestPathname(req.url);
+            if ((req.method !== 'GET' && req.method !== 'HEAD') ||
+                isAdminApiPath(urlPath) ||
+                urlPath.startsWith('/v1/') ||
+                /^\/[^/]+\/v1(?:\/|$)/.test(urlPath)) {
+                return reply.code(404).send({ error: 'Not Found' });
+            }
+            return reply.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0').header('Pragma', 'no-cache').sendFile('index.html');
+        });
+    }
+    if (!options.disableScheduler) {
+        scheduler.startAll();
+    }
+    app.addHook('onClose', async () => {
+        scheduler.stopAll();
+        await loginManager.shutdown();
+        transport.agentFactory?.evictAll?.();
+        db.close();
+    });
+    return app;
+}

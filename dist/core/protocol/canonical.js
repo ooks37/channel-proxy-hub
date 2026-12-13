@@ -997,6 +997,16 @@ export function sanitizeThirdPartyAnthropicBody(rawBody) {
             delete body.top_p;
             delete body.top_k;
         }
+        if (String(th.type || "").toLowerCase() === "enabled" && th.budget_tokens !== undefined) {
+            const rawBudget = Number(th.budget_tokens);
+            if (Number.isFinite(rawBudget) && rawBudget > 32000) {
+                th.budget_tokens = 32000;
+            }
+            const curMax = Number(body.max_tokens);
+            if (Number.isFinite(Number(th.budget_tokens)) && Number(th.budget_tokens) > 0 && (!Number.isFinite(curMax) || curMax <= Number(th.budget_tokens))) {
+                body.max_tokens = Number(th.budget_tokens) + 4096;
+            }
+        }
         body.thinking = th;
     }
     if (Array.isArray(body.system)) {
@@ -1048,4 +1058,3 @@ export function sanitizeThirdPartyAnthropicBody(rawBody) {
     return body;
 }
 
-//# sourceMappingURL=canonical.js.map

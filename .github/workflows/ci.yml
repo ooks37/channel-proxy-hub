@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, src]
   pull_request:
     branches: [main, master]
 
@@ -23,19 +23,22 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify src/ syntax and src/ <-> dist/ parity
+        run: npm run build:check
+
       - name: Syntax check all runtime JS modules
         run: |
-          find dist -type f -name "*.js" -print0 | xargs -0 -n 1 node --check
+          find src dist -type f -name "*.js" -print0 | xargs -0 -n 1 node --check
 
       - name: Run full smoke & regression test suite
         env:
           NODE_ENV: test
         run: node --test scripts/smoke-test.mjs
 
-      - name: Secret leak guard
+      - name: Secret & private host leak guard
         run: |
-          if git grep -n -E "(-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----|sk-zcode-[a-f0-9]{24,}|Bearer eyJ[A-Za-z0-9_-]{30,}\.[A-Za-z0-9_-]{30,})" -- ":!.github/workflows/ci.yml" ":!scripts/smoke-test.mjs"; then
-            echo "ERROR: Potential credential/private key detected in repository!"
+          if git grep -n -E "(-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----|sk-zcode-[a-f0-9]{24,}|Bearer eyJ[A-Za-z0-9_-]{30,}\.[A-Za-z0-9_-]{30,}|zy\.alove\.top|110\.42\.99\.210)" -- ":!.github/workflows/ci.yml" ":!scripts/smoke-test.mjs"; then
+            echo "ERROR: Potential credential/private host detected in repository!"
             exit 1
           fi
           echo "Secret leak guard passed (0 hits)."

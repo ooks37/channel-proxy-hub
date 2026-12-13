@@ -398,4 +398,3 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         return { ok: true, cleared };
     });
 }
-//# sourceMappingURL=admin-global-router.js.map

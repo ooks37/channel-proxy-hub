@@ -304,4 +304,3 @@ export function registerAdminAuthRoutes(app) {
         return { ok: true };
     });
 }
-//# sourceMappingURL=admin-auth.js.map

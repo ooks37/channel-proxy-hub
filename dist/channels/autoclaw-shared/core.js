@@ -461,11 +461,12 @@ export function normalizeAutoClawBody(rawBody, bodyModelId, degraded = false) {
     }
     return out;
 }
-const AUTOCLAW_QUOTA_EXHAUSTED_CODES = new Set([810000]);
+const AUTOCLAW_QUOTA_EXHAUSTED_CODES = new Set([810000, 810001]);
 const AUTOCLAW_QUOTA_MSG_HINTS = [
     'quota',
     'insufficient',
     'balance',
+    'pay-view',
     'rate limit',
     'too many requests',
     '免费额度',
@@ -482,7 +483,8 @@ const AUTOCLAW_QUOTA_MSG_HINTS = [
 function extractAutoClawCodeAndMsg(body) {
     const rec = body && typeof body === 'object' ? body : null;
     const code = Number(rec?.code ?? rec?.error?.code ?? 0);
-    const msg = String(rec?.message || rec?.msg || rec?.error?.message || (typeof body === 'string' ? body : '')).toLowerCase();
+    const actionKind = typeof rec?.action?.kind === 'string' ? rec.action.kind : '';
+    const msg = `${String(rec?.message || rec?.msg || rec?.error?.message || (typeof body === 'string' ? body : ''))} ${actionKind}`.toLowerCase();
     return { code, msg };
 }
 export function classifyAutoClawError(status, body) {
@@ -1440,4 +1442,3 @@ export function createAutoClawChannel(transport, region) {
         },
     };
 }
-//# sourceMappingURL=core.js.map

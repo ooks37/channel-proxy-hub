@@ -120,4 +120,3 @@ export function ensureAccountFingerprint(account) {
     }
     return fp;
 }
-//# sourceMappingURL=fingerprint-store.js.map

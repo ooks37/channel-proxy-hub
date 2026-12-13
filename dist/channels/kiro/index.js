@@ -561,13 +561,15 @@ function classifyKiroUpstreamError(status, body) {
     const lower = text.toLowerCase();
     if (status === 401 || status === 403 || lower.includes('token') && (lower.includes('expired') || lower.includes('invalid')))
         return 'token_expired';
-    if (status === 429 || status === 402 || lower.includes('quota') || lower.includes('throttl'))
+    if (status === 402 || lower.includes('quota') || lower.includes('monthly limit') || lower.includes('allowance'))
         return 'quota_limited';
     if (lower.includes('limitexceededexception') || lower.includes('throttlingexception') || lower.includes('toomanyrequestsexception') || lower.includes('too many concurrent') || lower.includes('concurrent request'))
         return 'concurrency_limited';
+    if (status === 429 || lower.includes('throttl'))
+        return 'quota_limited';
     if (lower.includes('improperly formed') || lower.includes('input is too long') || lower.includes('too many tokens') || lower.includes('context length')
         || lower.includes('content filter') || lower.includes('content_filter') || lower.includes('content policy')
-        || lower.includes('stopped this reply') || lower.includes('guardrail') || lower.includes('blocked'))
+        || lower.includes('stopped this reply') || lower.includes('automated check') || lower.includes('did not pass') || lower.includes('guardrail') || lower.includes('blocked'))
         return 'content_blocked';
     if (status === 400 || status === 404 || status === 413 || status === 422)
         return 'fatal';

@@ -172,14 +172,30 @@ const PACKAGE_OR_BALANCE_EXHAUSTED_HINTS = [
     '余额不足',
     '开通连续包月',
     '开通会员',
+    'pay-view',
     'insufficient_quota',
     'insufficient quota',
+    'insufficient points',
+    'insufficient credits',
+    'insufficient credit',
+    'start plan balance',
+    'insufficient start plan',
+    'free usage limit',
+    'usage limit reached',
     'exceeded your current quota',
     'exceed quota limit',
     'quota has been exhausted',
     'credit balance is too low',
     'insufficient balance',
 ];
+
+const INSUFFICIENT_BALANCE_RE = /insufficient\s+(?:[a-z0-9_-]+\s+){0,4}(?:balance|points?|credits?|quota)/i;
+const POOL_OR_CONCURRENCY_429_RE = /resource\s+pool(?:\s+instance)?\s+(?:tpm|rpm)\s+exhausted|overloaded_error|server\s+(?:is\s+)?(?:busy|overloaded)|model\s+is\s+busy|模型繁忙|访问量过大|too\s+many\s+requests\s+in\s+progress|进行中的请求过多/i;
+
+export function isPoolOrConcurrencyRateLimitText(rawText) {
+    const s = String(rawText || '');
+    return Boolean(s && POOL_OR_CONCURRENCY_429_RE.test(s));
+}
 
 export function isDailyOrModelQuotaExhausted(code, lowerText) {
     if (code === 810000)
@@ -234,7 +250,7 @@ export function parseUpstreamQuotaCooldownMs(_status, body, headers, now = Date.
         const floorMs = has24hRollingHint ? 4 * 3600_000 : 10 * 60_000;
         return msUntilBeijingMidnight(now, floorMs);
     }
-    if (code === 1005 || PACKAGE_OR_BALANCE_EXHAUSTED_HINTS.some((h) => lowerText.includes(h))) {
+    if (code === 1005 || code === 810001 || PACKAGE_OR_BALANCE_EXHAUSTED_HINTS.some((h) => lowerText.includes(h)) || INSUFFICIENT_BALANCE_RE.test(lowerText)) {
         return 30 * 60_000;
     }
     return undefined;

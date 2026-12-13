@@ -48,4 +48,3 @@ main().catch((err) => {
     console.error('[zyapi] fatal startup error:', err);
     process.exit(1);
 });
-//# sourceMappingURL=index.js.map

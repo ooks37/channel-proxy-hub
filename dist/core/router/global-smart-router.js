@@ -3,6 +3,49 @@ import { getEffectiveNearestExpiryAt, getShortTermExpiringInfo, isAccountEligibl
 import { matchCustomApiAccountModel, getCustomApiMatchTier, getCustomApiWeight, getCustomApiLatencyMs } from '../../channels/custom-api/index.js';
 import { computeSafeInputBudget, ContextLimitLearner } from './context-window.js';
 const MAX_WAITERS = 256;
+const ADAPTIVE_CAP_IDLE_RESET_MS = 5 * 60_000;
+const ADAPTIVE_CAP_RECOVERY_SUCCESSES = 8;
+const ZCODE_PACING_NORMAL_MS = 650;
+const ZCODE_PACING_ABORT_MS = 1500;
+const ZCODE_REAL_STREAM_MIN_MS = 500;
+
+function normalizeBucketModelKey(raw) {
+    return String(raw || '').trim().toLowerCase().replace(/\s+/g, '');
+}
+
+/**
+ * Returns true ONLY when an account exposes explicit per-model quota buckets (e.g. ZCode Start Plan
+ * separating "GLM-5.4" and "GLM-5.3-Flash"), has at least one bucket explicitly matching this model,
+ * and has NO remaining positive balance across all non-expired buckets for this model.
+ * Prevents routing GLM-5.4 to accounts that only have GLM-5.3-Flash left.
+ */
+export function hasDepletedModelBucket(account, upstreamModel, canonModel, now = Date.now()) {
+    const pkgs = Array.isArray(account?.quotaDetail?.packages) ? account.quotaDetail.packages : [];
+    if (pkgs.length === 0 || account?.quotaDetail?.unlimited)
+        return false;
+    const targets = new Set([normalizeBucketModelKey(upstreamModel), normalizeBucketModelKey(canonModel)].filter(Boolean));
+    if (targets.size === 0)
+        return false;
+    let matchedBuckets = 0;
+    let matchedPositive = false;
+    for (const p of pkgs) {
+        if (!p || typeof p !== 'object')
+            continue;
+        const nameKey = normalizeBucketModelKey(p.name);
+        if (!nameKey || !targets.has(nameKey))
+            continue;
+        matchedBuckets++;
+        const exp = typeof p.expiresAt === 'number' && Number.isFinite(p.expiresAt) ? p.expiresAt : null;
+        if (exp !== null && exp <= now)
+            continue;
+        const rem = p.remain == null ? null : Number(p.remain);
+        if (rem === null || (Number.isFinite(rem) && rem > 0)) {
+            matchedPositive = true;
+            break;
+        }
+    }
+    return matchedBuckets > 0 && !matchedPositive;
+}
 
 function shortWindowMs(deps, fallbackDays = 15) {
     const d = Number(deps?.getGlobalSettings?.()?.shortExpiryDays);
@@ -31,6 +74,9 @@ export class GlobalSmartRouter {
     activeLeases = new Set();
     rrCounter = 0;
     contextLimits = new ContextLimitLearner();
+    adaptiveCaps = new Map();
+    pacingUntil = new Map();
+    pacingTimers = new Map();
     constructor(deps) {
         this.deps = deps;
     }
@@ -124,6 +170,88 @@ export class GlobalSmartRouter {
     }
     getInFlightCount(accountId) {
         return this.inFlight.get(accountId) ?? 0;
+    }
+    getEffectiveMaxConcurrency(account, now = Date.now()) {
+        const configured = Math.max(1, account?.maxConcurrency || 2);
+        if (configured <= 1)
+            return 1;
+        const entry = this.adaptiveCaps.get(account.id);
+        if (!entry)
+            return configured;
+        if (now - entry.updatedAt >= ADAPTIVE_CAP_IDLE_RESET_MS) {
+            this.adaptiveCaps.delete(account.id);
+            return configured;
+        }
+        return Math.max(1, Math.min(configured, entry.cap));
+    }
+    recordAdaptiveConcurrencyHit(account, prevInFlight, now = Date.now()) {
+        const configured = Math.max(1, account?.maxConcurrency || 2);
+        if (configured <= 1)
+            return;
+        const curCap = this.getEffectiveMaxConcurrency(account, now);
+        const nextCap = Math.max(1, Math.min(curCap - 1, Math.max(1, prevInFlight - 1)));
+        if (nextCap < configured) {
+            this.adaptiveCaps.set(account.id, { cap: nextCap, successes: 0, updatedAt: now });
+        }
+    }
+    recordAdaptiveConcurrencySuccess(account, now = Date.now()) {
+        const entry = this.adaptiveCaps.get(account.id);
+        if (!entry)
+            return;
+        const configured = Math.max(1, account?.maxConcurrency || 2);
+        entry.successes = (entry.successes || 0) + 1;
+        entry.updatedAt = now;
+        if (entry.successes >= ADAPTIVE_CAP_RECOVERY_SUCCESSES) {
+            entry.cap += 1;
+            entry.successes = 0;
+            if (entry.cap >= configured) {
+                this.adaptiveCaps.delete(account.id);
+            }
+        }
+    }
+    getPacingUnlockAt(accountId, now = Date.now()) {
+        const until = this.pacingUntil.get(accountId) ?? 0;
+        if (until <= now) {
+            if (until > 0)
+                this.pacingUntil.delete(accountId);
+            return 0;
+        }
+        return until;
+    }
+    schedulePostReleasePacing(accountId, channelId, delayMs) {
+        const ms = Math.max(0, Math.round(delayMs));
+        if (ms <= 0)
+            return;
+        const until = Date.now() + ms;
+        const prevUntil = this.pacingUntil.get(accountId) ?? 0;
+        if (until <= prevUntil)
+            return;
+        this.pacingUntil.set(accountId, until);
+        const prevTimer = this.pacingTimers.get(accountId);
+        if (prevTimer)
+            clearTimeout(prevTimer);
+        const t = setTimeout(() => {
+            this.pacingTimers.delete(accountId);
+            if ((this.pacingUntil.get(accountId) ?? 0) <= Date.now()) {
+                this.pacingUntil.delete(accountId);
+            }
+            this.wakeOneWaiter(channelId);
+        }, ms + 15);
+        t.unref?.();
+        this.pacingTimers.set(accountId, t);
+    }
+    wakeOneWaiter(channelId) {
+        if (this.waiters.length === 0)
+            return;
+        const matchIdx = this.waiters.findIndex((w) => !w.channelIds || w.channelIds.size === 0 || w.channelIds.has(channelId));
+        if (matchIdx >= 0) {
+            const [w] = this.waiters.splice(matchIdx, 1);
+            if (w) {
+                clearTimeout(w.timer);
+                w.cleanup?.();
+                w.resolve();
+            }
+        }
     }
     listStickySessions() {
         const now = Date.now();
@@ -220,14 +348,23 @@ export class GlobalSmartRouter {
         if (!isAccountEligible(acc, this.getInFlightCount(acc.id), now, excludeAccountIds)) {
             return false;
         }
+        if (this.getInFlightCount(acc.id) >= this.getEffectiveMaxConcurrency(acc, now)) {
+            return false;
+        }
+        if (this.getPacingUnlockAt(acc.id, now) > now) {
+            return false;
+        }
         if (acc.channelId === 'custom-api' && !matchCustomApiAccountModel(acc, upstreamModel)) {
+            return false;
+        }
+        const canon = this.canonicalModel(acc.channelId, upstreamModel);
+        if (hasDepletedModelBucket(acc, upstreamModel, canon, now)) {
             return false;
         }
         if (this.isModelBlockedByCooldown(acc, upstreamModel, now)) {
             return false;
         }
         if (this.deps.accountLimiter) {
-            const canon = this.canonicalModel(acc.channelId, upstreamModel);
             const lim = this.deps.accountLimiter.evaluate(acc, true, now, canon);
             if (lim.limited)
                 return false;
@@ -251,9 +388,11 @@ export class GlobalSmartRouter {
         if (acc.remainCredits !== null && acc.remainCredits <= 0 && !acc.quotaDetail?.unlimited)
             return false;
         const canon = this.canonicalModel(acc.channelId, upstreamModel);
+        if (hasDepletedModelBucket(acc, upstreamModel, canon, now))
+            return false;
         if (this.deps.accountLimiter?.evaluate(acc, false, now, canon)?.limited)
             return false;
-        return this.getInFlightCount(acc.id) >= Math.max(1, acc.maxConcurrency || 2);
+        return this.getInFlightCount(acc.id) >= this.getEffectiveMaxConcurrency(acc, now) || this.getPacingUnlockAt(acc.id, now) > now;
     }
     /** Deprioritizes accounts that hit 429 within the past 30 minutes (30m 429-Sink) below clean accounts */
     apply429SinkSort(accounts, upstreamModel, now) {
@@ -438,6 +577,8 @@ export class GlobalSmartRouter {
                 if (acc.remainCredits !== null && acc.remainCredits <= 0 && !acc.quotaDetail?.unlimited)
                     continue;
                 const canon = this.canonicalModel(t.channelId, t.upstreamModel);
+                if (hasDepletedModelBucket(acc, t.upstreamModel, canon, now))
+                    continue;
                 if (this.deps.accountLimiter?.evaluate(acc, false, now, canon)?.limited)
                     continue;
                 const activeList = this.deps.cooldownRepo?.listActiveForAccount?.(acc.id, now) ?? [];
@@ -445,14 +586,15 @@ export class GlobalSmartRouter {
                     const cm = String(c.model || '').toLowerCase();
                     return cm === '*' || cm === String(t.upstreamModel || '').toLowerCase() || cm === canon.toLowerCase();
                 });
-                const blockUntil = Math.max(acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0, matchedCooldown?.cooldownUntil || 0);
+                const pacingUnlock = this.getPacingUnlockAt(acc.id, now);
+                const blockUntil = Math.max(acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0, matchedCooldown?.cooldownUntil || 0, pacingUnlock);
                 if (blockUntil > now) {
                     if (blockUntil <= deadline)
                         return true;
                     continue;
                 }
                 // Account is currently busy (in-flight saturated) or sticky-waiting -> can become free!
-                if (this.getInFlightCount(acc.id) >= Math.max(1, acc.maxConcurrency || 2)) {
+                if (this.getInFlightCount(acc.id) >= this.getEffectiveMaxConcurrency(acc, now)) {
                     return true;
                 }
                 // Or half-open probe is currently in flight and may complete before deadline
@@ -480,6 +622,8 @@ export class GlobalSmartRouter {
                 if (acc.remainCredits !== null && acc.remainCredits <= 0 && !acc.quotaDetail?.unlimited)
                     continue;
                 const canon = this.canonicalModel(t.channelId, t.upstreamModel);
+                if (hasDepletedModelBucket(acc, t.upstreamModel, canon, now))
+                    continue;
                 if (this.deps.accountLimiter?.evaluate(acc, false, now, canon)?.limited)
                     continue;
                 const activeList = this.deps.cooldownRepo?.listActiveForAccount?.(acc.id, now) ?? [];
@@ -487,7 +631,8 @@ export class GlobalSmartRouter {
                     const cm = String(c.model || '').toLowerCase();
                     return cm === '*' || cm === String(t.upstreamModel || '').toLowerCase() || cm === canon.toLowerCase();
                 });
-                const blockUntil = Math.max(acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0, matchedCooldown?.cooldownUntil || 0);
+                const pacingUnlock = this.getPacingUnlockAt(acc.id, now);
+                const blockUntil = Math.max(acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0, matchedCooldown?.cooldownUntil || 0, pacingUnlock);
                 if (blockUntil > now && blockUntil - now <= maxCooldownWindowMs) {
                     if (earliest === null || blockUntil < earliest) {
                         earliest = blockUntil;
@@ -516,7 +661,7 @@ export class GlobalSmartRouter {
             : effectiveRoute.queueTimeoutMs;
         const startedAt = Date.now();
         let deadline = startedAt + Math.max(0, waitMs);
-        const shortCooldownCapMs = waitMs > 0 ? Math.max(waitMs, 11_000) : 0;
+        const shortCooldownCapMs = waitMs > 0 ? Math.max(waitMs, 15_000) : 0;
         const stickyWaitMs = context.queueTimeoutMsOverride === 0
             ? 0
             : Math.min(Math.max(0, waitMs), Math.max(0, Math.min(10_000, Number(gs.stickyBusyWaitMs ?? 1500))));
@@ -626,11 +771,15 @@ export class GlobalSmartRouter {
                     zeroCredits++;
                     continue;
                 }
+                if (hasDepletedModelBucket(acc, t.upstreamModel, canon, now)) {
+                    zeroCredits++;
+                    continue;
+                }
                 if (this.deps.accountLimiter?.evaluate(acc, false, now, canon)?.limited) {
                     limiterBlocked++;
                     continue;
                 }
-                if (this.getInFlightCount(acc.id) >= Math.max(1, acc.maxConcurrency || 2)) {
+                if (this.getInFlightCount(acc.id) >= this.getEffectiveMaxConcurrency(acc, now) || this.getPacingUnlockAt(acc.id, now) > now) {
                     busyCount++;
                 }
             }
@@ -989,12 +1138,17 @@ export class GlobalSmartRouter {
         else {
             this.inFlight.set(lease.account.id, cur - 1);
         }
+        const nowRel = Date.now();
+        const elapsedMs = Math.max(0, nowRel - (lease.acquiredAt || nowRel));
         const canonModel = this.canonicalModel(lease.channelId, lease.upstreamModel);
         if (!lease.skipCooldownTracking) {
             if (outcome?.cancelled) {
                 this.deps.cooldownRepo?.cancelAttempt(lease.account.id, canonModel);
             }
             else if (outcome?.rateLimited || outcome?.failed) {
+                if (outcome?.transientConcurrency) {
+                    this.recordAdaptiveConcurrencyHit(lease.account, cur, nowRel);
+                }
                 const targetModelKey = outcome.accountWide ? '*' : canonModel;
                 if (this.deps.cooldownRepo) {
                     this.deps.cooldownRepo.recordFailure(lease.account.id, targetModelKey, {
@@ -1005,14 +1159,24 @@ export class GlobalSmartRouter {
                     });
                 }
                 else {
-                    const cooldownUntil = Date.now() + (outcome.cooldownMs ?? 60_000);
+                    const cooldownUntil = nowRel + (outcome.cooldownMs ?? 60_000);
                     lease.account.cooldownUntil = cooldownUntil;
                     this.deps.onCooldownAccount?.(lease.channelId, lease.account.id, cooldownUntil);
                 }
             }
             else if (!outcome || outcome.success !== false) {
+                this.recordAdaptiveConcurrencySuccess(lease.account, nowRel);
                 this.deps.cooldownRepo?.recordSuccess(lease.account.id, canonModel, lease.acquiredAt);
             }
+        }
+        // Post-release server-side lock spacing for strict single-flight channels (ZCode 3008 guard):
+        // Only activates on real multi-hundred-ms requests (>=500ms) so fast unit tests incur 0ms overhead.
+        if (!lease.skipCooldownTracking &&
+            (lease.channelId === 'zcode-cn' || lease.channelId === 'zcode-intl') &&
+            elapsedMs >= ZCODE_REAL_STREAM_MIN_MS &&
+            !(outcome?.rateLimited || outcome?.failed)) {
+            const paceMs = outcome?.clientAborted || outcome?.cancelled ? ZCODE_PACING_ABORT_MS : ZCODE_PACING_NORMAL_MS;
+            this.schedulePostReleasePacing(lease.account.id, lease.channelId, paceMs);
         }
         if ((outcome?.breakSticky || outcome?.rateLimited || outcome?.failed) && lease.sessionKey) {
             const stickyKey = `${lease.stickyScope}::${lease.sessionKey}`;
@@ -1022,17 +1186,7 @@ export class GlobalSmartRouter {
             }
         }
         // Wake 1 waiter targeting this freed channel only (never spurious-wake unrelated channel waiters)
-        if (this.waiters.length > 0) {
-            const matchIdx = this.waiters.findIndex((w) => !w.channelIds || w.channelIds.size === 0 || w.channelIds.has(lease.channelId));
-            if (matchIdx >= 0) {
-                const [w] = this.waiters.splice(matchIdx, 1);
-                if (w) {
-                    clearTimeout(w.timer);
-                    w.cleanup?.();
-                    w.resolve();
-                }
-            }
-        }
+        this.wakeOneWaiter(lease.channelId);
     }
     waitForSlot(ms, channelIds, signal) {
         if (signal?.aborted)
@@ -1068,4 +1222,3 @@ export class GlobalSmartRouter {
         });
     }
 }
-//# sourceMappingURL=global-smart-router.js.map

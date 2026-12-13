@@ -26,4 +26,3 @@ export const CHANNEL_IDS = [
 export function isChannelId(value) {
     return CHANNEL_IDS.includes(value);
 }
-//# sourceMappingURL=channel.js.map

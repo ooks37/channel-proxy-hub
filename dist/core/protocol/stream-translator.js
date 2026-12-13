@@ -2606,4 +2606,3 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
         },
     };
 }
-//# sourceMappingURL=stream-translator.js.map

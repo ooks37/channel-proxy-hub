@@ -375,4 +375,3 @@ export function createWorkBuddyIntlChannel(transport) {
         },
     };
 }
-//# sourceMappingURL=index.js.map

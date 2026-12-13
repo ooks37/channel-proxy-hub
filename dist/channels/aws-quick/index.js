@@ -123,13 +123,16 @@ function classifyAwsQuickUpstreamError(status, body) {
     if (/ended the turn without a reply|closed \(1000\)|streaming completed successfully/i.test(lower)) { /* aws-quick-empty-close-fix */
         return 'concurrency_limited';
     }
-    if (status === 429 || status === 402 || /usage limit|allowance|quota|throttl|rate.?limit|too many requests|capacity/i.test(lower)) {
+    if (/usage limit|monthly limit|allowance|quota|exhausted|billing/i.test(lower) || status === 402) {
         return 'quota_limited';
     }
     if (/limitexceededexception|throttlingexception|toomanyrequestsexception|too many concurrent|concurrent request|concurrency limit/i.test(lower)) {
         return 'concurrency_limited';
     }
-    if (/guardrail|content[ _-]?filter|content[ _-]?polic|stopped this reply|blocked|exceeds.*64\s*kb|context[ _-]?length|input is too long|too many tokens|improperly formed/i.test(lower)) {
+    if (status === 429 || /throttl|rate.?limit|too many requests|capacity/i.test(lower)) {
+        return 'quota_limited';
+    }
+    if (/guardrail|content[ _-]?filter|content[ _-]?polic|stopped this reply|automated check|did not pass|blocked|exceeds.*64\s*kb|context[ _-]?length|input is too long|too many tokens|improperly formed/i.test(lower)) {
         return 'content_blocked';
     }
     if (status === 403) return 'fatal';

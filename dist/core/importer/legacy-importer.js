@@ -362,4 +362,3 @@ export function importLegacyAccountsAutoDispatch(rawAccounts, accountRepo, proxy
         accounts: imported,
     };
 }
-//# sourceMappingURL=legacy-importer.js.map

@@ -2,13 +2,56 @@ import crypto from 'node:crypto';
 import { isOfficialAnthropicEndpoint, openAiChatToAnthropicBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
 import { openAiChatToGeminiBody } from '../opencode/index.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
-import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isPoolOrConcurrencyRateLimitText, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 
 const multiKeyCursors = new Map();
 const multiKeyCooldowns = new Map();
+const multiKeyInFlight = new Map();
 const multiKeyMetrics = new Map();
 const endpointLatencyMap = new Map();
 const LATENCY_PRUNE_TTL_MS = 120 * 60_000;
+const CUSTOM_API_POOL_SATURATION_RE = /resource\s+pool(?:\s+instance)?\s+(?:tpm|rpm)\s+exhausted|overloaded_error|server\s+(?:is\s+)?(?:busy|overloaded)|service\s+(?:temporarily\s+)?overloaded|capacity\s+exceeded/i;
+
+export function isCustomApiPoolSaturationError(status, errText) {
+    if (Number(status) === 529)
+        return true;
+    return CUSTOM_API_POOL_SATURATION_RE.test(String(errText || ''));
+}
+
+function normCustomKeyModel(model) {
+    return String(model || '').trim().toLowerCase();
+}
+
+export function acquireCustomApiKeySlot(accountId, rawKey) {
+    const accId = String(accountId || '').trim();
+    const k = String(rawKey || '').trim();
+    if (!accId || !k)
+        return null;
+    const mapKey = `${accId}::${hashApiKey(k)}`;
+    multiKeyInFlight.set(mapKey, (multiKeyInFlight.get(mapKey) ?? 0) + 1);
+    return mapKey;
+}
+
+export function releaseCustomApiKeySlot(slotKey) {
+    if (!slotKey)
+        return;
+    const cur = multiKeyInFlight.get(slotKey) ?? 0;
+    if (cur <= 1) {
+        multiKeyInFlight.delete(slotKey);
+    }
+    else {
+        multiKeyInFlight.set(slotKey, cur - 1);
+    }
+}
+
+function getKeyCooldownUntil(accId, fp, model = '') {
+    const globalUntil = Number(multiKeyCooldowns.get(`${accId}::${fp}`) ?? 0);
+    const m = normCustomKeyModel(model);
+    if (!m)
+        return globalUntil;
+    const modelUntil = Number(multiKeyCooldowns.get(`${accId}::${fp}::${m}`) ?? 0);
+    return Math.max(globalUntil, modelUntil);
+}
 function pruneCustomApiRuntimeMaps(now = Date.now()) {
     if (multiKeyCooldowns.size > 256) {
         for (const [k, until] of multiKeyCooldowns.entries()) {
@@ -196,7 +239,7 @@ function isKeyDailyLimited(accId, fp, profile, today) {
     if (!m || m.todayDay !== today) return false;
     return Number(m.todayRequests || 0) >= profile.dailyReqLimit;
 }
-export function pickCustomApiKey(account) {
+export function pickCustomApiKey(account, opts = {}) {
     const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
     if (keys.length === 0) {
         return { key: '', index: 0, fingerprint: '', label: '', total: 0, enabledCount: 0, healthyRemaining: 0, profile: normalizeKeyProfile(null) };
@@ -204,15 +247,17 @@ export function pickCustomApiKey(account) {
     const now = Date.now();
     const today = bjDayKey(now);
     const accId = String(account?.id || 'default');
+    const modelHint = normCustomKeyModel(opts?.model);
     const items = keys.map((key, index) => {
         const fp = hashApiKey(key);
         const profile = getCustomApiKeyProfile(account, fp);
         const mapKey = `${accId}::${fp}`;
-        const until = Number(multiKeyCooldowns.get(mapKey) ?? 0);
+        const until = getKeyCooldownUntil(accId, fp, modelHint);
         const inCooldown = until > now;
         const dailyLimited = isKeyDailyLimited(accId, fp, profile, today);
+        const inFlight = multiKeyInFlight.get(mapKey) ?? 0;
         const m = multiKeyMetrics.get(mapKey);
-        return { key, index, fp, profile, mapKey, until, inCooldown, dailyLimited, lastLatencyMs: m?.lastLatencyMs ?? null };
+        return { key, index, fp, profile, mapKey, until, inCooldown, dailyLimited, inFlight, lastLatencyMs: m?.lastLatencyMs ?? null };
     });
     const enabledItems = items.filter((it) => it.profile.enabled);
     const pool = enabledItems.length > 0 ? enabledItems : items;
@@ -227,24 +272,26 @@ export function pickCustomApiKey(account) {
     const strategy = String(account?.credentials?.keyStrategy || 'round-robin').trim().toLowerCase();
     let chosen = pool[0];
     if (healthyItems.length > 0) {
+        const minInFlight = Math.min(...healthyItems.map((it) => it.inFlight));
+        const candidateItems = healthyItems.filter((it) => it.inFlight === minInFlight);
         if (strategy === 'priority') {
-            chosen = healthyItems[0];
+            chosen = candidateItems[0];
         } else if (strategy === 'random') {
-            chosen = healthyItems[Math.floor(Math.random() * healthyItems.length)];
+            chosen = candidateItems[Math.floor(Math.random() * candidateItems.length)];
         } else if (strategy === 'least-latency') {
-            const unprobed = healthyItems.find((it) => it.lastLatencyMs == null);
+            const unprobed = candidateItems.find((it) => it.lastLatencyMs == null);
             if (unprobed) {
                 chosen = unprobed;
             } else {
-                chosen = healthyItems.reduce((best, cur) => (cur.lastLatencyMs < best.lastLatencyMs ? cur : best), healthyItems[0]);
+                chosen = candidateItems.reduce((best, cur) => (cur.lastLatencyMs < best.lastLatencyMs ? cur : best), candidateItems[0]);
             }
         } else if (strategy === 'weighted-rr') {
             let state = multiKeySwrr.get(accId);
             if (!state) { state = new Map(); multiKeySwrr.set(accId, state); }
             let totalW = 0;
-            let best = healthyItems[0];
+            let best = candidateItems[0];
             let bestScore = -Infinity;
-            for (const it of healthyItems) {
+            for (const it of candidateItems) {
                 const w = Math.max(1, it.profile.weight || 10);
                 totalW += w;
                 const next = (state.get(it.fp) || 0) + w;
@@ -256,7 +303,7 @@ export function pickCustomApiKey(account) {
         } else {
             const cursor = multiKeyCursors.get(accId) ?? 0;
             const start = cursor % keys.length;
-            chosen = healthyItems.find((it) => it.index >= start) ?? healthyItems[0];
+            chosen = candidateItems.find((it) => it.index >= start) ?? candidateItems[0];
             multiKeyCursors.set(accId, (chosen.index + 1) % keys.length);
         }
         return {
@@ -276,7 +323,7 @@ export function pickCustomApiKey(account) {
     };
 }
 
-export function countHealthyCustomApiKeys(account) {
+export function countHealthyCustomApiKeys(account, model = '') {
     const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
     if (keys.length <= 1)
         return 0;
@@ -289,7 +336,7 @@ export function countHealthyCustomApiKeys(account) {
         const profile = getCustomApiKeyProfile(account, fp);
         if (!profile.enabled) continue;
         if (isKeyDailyLimited(accId, fp, profile, today)) continue;
-        const until = multiKeyCooldowns.get(`${accId}::${fp}`) ?? 0;
+        const until = getKeyCooldownUntil(accId, fp, model);
         if (until <= now)
             count++;
     }
@@ -376,6 +423,10 @@ export function recordCustomApiKeyResult(accountOrId, keyOrIndex, info = {}) {
         prev.lastStatus = Number(info.statusCode || 200);
         prev.lastError = null;
         multiKeyCooldowns.delete(mapKey);
+        const mNorm = normCustomKeyModel(info.model);
+        if (mNorm) {
+            multiKeyCooldowns.delete(`${mapKey}::${mNorm}`);
+        }
     } else {
         prev.failCount += 1;
         if (info.statusCode != null) prev.lastStatus = Number(info.statusCode);
@@ -386,7 +437,7 @@ export function recordCustomApiKeyResult(accountOrId, keyOrIndex, info = {}) {
     multiKeyMetrics.set(mapKey, prev);
 }
 
-export function markCustomApiKeyFailed(accountOrId, keyOrIndex, cooldownMs = 60_000, reason = '', statusCode = null) {
+export function markCustomApiKeyFailed(accountOrId, keyOrIndex, cooldownMs = 60_000, reason = '', statusCode = null, model = '') {
     const accId = typeof accountOrId === 'string' ? accountOrId.trim() : String(accountOrId?.id || '').trim();
     if (!accId)
         return;
@@ -394,8 +445,11 @@ export function markCustomApiKeyFailed(accountOrId, keyOrIndex, cooldownMs = 60_
     if (!rawKey)
         return;
     pruneCustomApiRuntimeMaps();
-    const mapKey = `${accId}::${hashApiKey(rawKey)}`;
-    multiKeyCooldowns.set(mapKey, Date.now() + Math.max(5_000, cooldownMs));
+    const fp = hashApiKey(rawKey);
+    const mNorm = normCustomKeyModel(model);
+    const isModelScopedRateLimit = Boolean(mNorm && (Number(statusCode) === 429 || Number(statusCode) === 529));
+    const mapKey = isModelScopedRateLimit ? `${accId}::${fp}::${mNorm}` : `${accId}::${fp}`;
+    multiKeyCooldowns.set(mapKey, Date.now() + Math.max(3_000, cooldownMs));
     recordCustomApiKeyResult(accId, rawKey, { ok: false, statusCode, errorMsg: reason });
 }
 
@@ -408,6 +462,10 @@ export function clearCustomApiKeyCooldowns(accountId, removeAccount = false) {
     if (removeAccount) {
         multiKeyCursors.delete(accountId);
         endpointLatencyMap.delete(accountId);
+        for (const k of multiKeyInFlight.keys()) {
+            if (k.startsWith(prefix))
+                multiKeyInFlight.delete(k);
+        }
         for (const k of multiKeyMetrics.keys()) {
             if (k.startsWith(prefix))
                 multiKeyMetrics.delete(k);
@@ -427,7 +485,14 @@ export function clearSingleCustomApiKeyCooldown(accountOrId, fpOrKeyOrIndex) {
     }
     if (!fp) return false;
     const mapKey = `${accId}::${fp}`;
-    const existed = multiKeyCooldowns.delete(mapKey);
+    let existed = multiKeyCooldowns.delete(mapKey);
+    const modelPrefix = `${mapKey}::`;
+    for (const k of Array.from(multiKeyCooldowns.keys())) {
+        if (k.startsWith(modelPrefix)) {
+            multiKeyCooldowns.delete(k);
+            existed = true;
+        }
+    }
     const m = multiKeyMetrics.get(mapKey);
     if (m) {
         m.lastError = null;
@@ -1131,7 +1196,7 @@ export function createCustomApiChannel(transport) {
             const url = buildCustomApiUrl(account.credentials?.baseUrl || account.credentials?.endpoint, kind, mappedModel, Boolean(req.stream));
             const pickedKey = req?.keyIndex != null && Number.isInteger(Number(req.keyIndex))
                 ? pickSpecificCustomApiKey(account, Number(req.keyIndex))
-                : pickCustomApiKey(account);
+                : pickCustomApiKey(account, { model: mappedModel });
             const transportAccount = resolveCustomApiTransportAccount(account, pickedKey.key);
             const rawExtraBody = String(account.credentials?.extraBodyJson || '').trim();
             const extraBodyMode = String(account.credentials?.extraBodyMode || 'default').trim().toLowerCase();
@@ -1220,7 +1285,10 @@ export function createCustomApiChannel(transport) {
                         anthBody.thinking = { type: 'disabled' };
                     }
                     else if (sEff) {
-                        const budgetMap = { minimal: 1024, low: 4096, medium: 10240, high: 20480, xhigh: 32768, max: 32768 };
+                        const officialAnth = isOfficialAnthropicEndpoint(url);
+                        const budgetMap = officialAnth
+                            ? { minimal: 1024, low: 4096, medium: 10240, high: 20480, xhigh: 32768, max: 32768 }
+                            : { minimal: 1024, low: 4096, medium: 10240, high: 20480, xhigh: 32000, max: 32000 };
                         const budget = budgetMap[sEff] ?? 10240;
                         anthBody.thinking = { type: 'enabled', budget_tokens: budget };
                         // Anthropic rejects temperature/top_p/top_k when extended thinking is enabled, and requires max_tokens > budget_tokens
@@ -1231,6 +1299,12 @@ export function createCustomApiChannel(transport) {
                         if (!Number.isFinite(curMax) || curMax <= budget) {
                             anthBody.max_tokens = budget + 4096;
                         }
+                    }
+                }
+                if (!isOfficialAnthropicEndpoint(url) && anthBody.thinking && typeof anthBody.thinking === 'object' && anthBody.thinking.type === 'enabled') {
+                    const b = Number(anthBody.thinking.budget_tokens);
+                    if (Number.isFinite(b) && b > 32000) {
+                        anthBody.thinking = { ...anthBody.thinking, budget_tokens: 32000 };
                     }
                 }
                 return {
@@ -1325,9 +1399,18 @@ export function createCustomApiChannel(transport) {
         classifyUpstreamError(status, body) {
             if (status === 401)
                 return 'token_expired';
-            if (status === 429 || status === 402)
-                return 'quota_limited';
             const txt = JSON.stringify(body || '').toLowerCase();
+            if (status === 402)
+                return 'quota_limited';
+            if (status === 529)
+                return 'concurrency_limited';
+            if (status === 429) {
+                const isHardQuota = /insufficient|exceeded your current quota|credit balance|billing|余额不足|积分不足|额度已用完|额度不足|quota.*exhaust/i.test(txt);
+                if (!isHardQuota && (isCustomApiPoolSaturationError(status, txt) || isPoolOrConcurrencyRateLimitText(txt) || /\b(?:tpm|rpm|rate_limit_error|toomanyrequests|too many requests|concurrency)\b/i.test(txt))) {
+                    return 'concurrency_limited';
+                }
+                return 'quota_limited';
+            }
             if (status === 403) {
                 if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('额度') || txt.includes('credit')) {
                     return 'quota_limited';
@@ -1347,7 +1430,19 @@ export function createCustomApiChannel(transport) {
                 return 'transient';
             return 'fatal';
         },
-        getUpstreamCooldownMs: parseUpstreamQuotaCooldownMs,
+        getUpstreamCooldownMs(status, body, headers) {
+            const parsed = parseUpstreamQuotaCooldownMs(status, body, headers);
+            if (parsed != null)
+                return parsed;
+            const txt = JSON.stringify(body || '').toLowerCase();
+            if (status === 529 || isCustomApiPoolSaturationError(status, txt)) {
+                return 12_000;
+            }
+            if (status === 429 && /\b(?:tpm|rpm|rate_limit_error|toomanyrequests|too many requests)\b/i.test(txt)) {
+                return 8_000;
+            }
+            return undefined;
+        },
         async executeActivity(activityId, account) {
             if (activityId !== 'probe_balance') {
                 return { success: false, message: `自定义 API 专区不支持动作: ${activityId}` };

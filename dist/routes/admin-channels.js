@@ -4173,4 +4173,3 @@ export function registerAdminChannelRoutes(app, deps) {
         return { ok: true, channelId, ...res };
     });
 }
-//# sourceMappingURL=admin-channels.js.map

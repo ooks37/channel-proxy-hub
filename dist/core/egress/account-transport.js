@@ -139,10 +139,14 @@ function sendRawHttp(urlStr, options, agent, isBoundProxy, proxyLabel) {
                 reject(err);
                 return;
             }
+            const reusedSocket = Boolean(req.reusedSocket);
             if (isBoundProxy) {
-                reject(new EgressProxyUnreachableError(`绑定代理 [${proxyLabel}] 出站失败（Fail-Closed 已阻断，严禁回退直连）: ${err.message}`, err));
+                const wrapped = new EgressProxyUnreachableError(`绑定代理 [${proxyLabel}] 出站失败（Fail-Closed 已阻断，严禁回退直连）: ${err.message}`, err);
+                wrapped._reusedSocket = reusedSocket;
+                reject(wrapped);
             }
             else {
+                err._reusedSocket = reusedSocket;
                 reject(err);
             }
         });
@@ -205,6 +209,15 @@ async function readAllUtf8(res, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) {
     }
     return Buffer.concat(chunks).toString('utf-8');
 }
+const STALE_SOCKET_ERR_RE = /socket hang up|econnreset|epipe|econnaborted|unexpected eof|ssl routines/i;
+function isRetryableStaleKeepAliveError(err, signal) {
+    if (!err || signal?.aborted || err.name === 'AbortError')
+        return false;
+    if (!err._reusedSocket)
+        return false;
+    const rawMsg = `${String(err.message || '')} ${String(err.causeError?.message || '')} ${String(err.code || '')} ${String(err.causeError?.code || '')}`;
+    return STALE_SOCKET_ERR_RE.test(rawMsg);
+}
 export class AccountTransport {
     agentFactory;
     resolveProxy;
@@ -223,9 +236,31 @@ export class AccountTransport {
             proxyLabel: proxy ? `${proxy.label} (${proxy.protocol}://${proxy.host}:${proxy.port})` : 'direct',
         };
     }
-    async requestJson(account, options) {
+    async sendWithStaleSocketRetry(account, options) {
         const { agent, isBound, proxyLabel } = this.resolveAgentForAccount(account, options.url);
-        const res = await sendRawHttp(options.url, options, agent, isBound, proxyLabel);
+        try {
+            return await sendRawHttp(options.url, options, agent, isBound, proxyLabel);
+        }
+        catch (err) {
+            if (!isRetryableStaleKeepAliveError(err, options.signal)) {
+                throw err;
+            }
+            // Flush only idle freeSockets on this account's agent (never touches active streams)
+            // so the retry opens a fresh TCP+TLS connection through the exact same Fail-Closed egress.
+            if (agent && agent.freeSockets && typeof agent.freeSockets === 'object') {
+                for (const sockList of Object.values(agent.freeSockets)) {
+                    if (Array.isArray(sockList)) {
+                        for (const s of [...sockList]) {
+                            try { s.destroy(); } catch {}
+                        }
+                    }
+                }
+            }
+            return await sendRawHttp(options.url, options, agent, isBound, proxyLabel);
+        }
+    }
+    async requestJson(account, options) {
+        const res = await this.sendWithStaleSocketRetry(account, options);
         const rawText = await readAllUtf8(res);
         let data = null;
         if (rawText.trim()) {
@@ -244,8 +279,7 @@ export class AccountTransport {
         };
     }
     async requestStream(account, options) {
-        const { agent, isBound, proxyLabel } = this.resolveAgentForAccount(account, options.url);
-        const res = await sendRawHttp(options.url, { ...options, isStream: true, headerTimeoutMs: options.headerTimeoutMs ?? 60_000, timeoutMs: options.timeoutMs ?? 300_000 }, agent, isBound, proxyLabel);
+        const res = await this.sendWithStaleSocketRetry(account, { ...options, isStream: true, headerTimeoutMs: options.headerTimeoutMs ?? 60_000, timeoutMs: options.timeoutMs ?? 300_000 });
         const status = res.statusCode ?? 0;
         if (status < 200 || status >= 300) {
             const rawErrorText = await readAllUtf8(res);
@@ -298,4 +332,3 @@ export class AccountTransport {
         }
     }
 }
-//# sourceMappingURL=account-transport.js.map

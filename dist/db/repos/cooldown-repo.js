@@ -315,4 +315,3 @@ export class CooldownRepo {
         return map;
     }
 }
-//# sourceMappingURL=cooldown-repo.js.map

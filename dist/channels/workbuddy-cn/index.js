@@ -1478,4 +1478,3 @@ export function createWorkBuddyCnChannel(transport) {
         },
     };
 }
-//# sourceMappingURL=index.js.map

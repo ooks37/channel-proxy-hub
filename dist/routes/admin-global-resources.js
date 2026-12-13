@@ -1707,4 +1707,3 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         }
     });
 }
-//# sourceMappingURL=admin-global-resources.js.map

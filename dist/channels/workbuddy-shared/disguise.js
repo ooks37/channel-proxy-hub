@@ -205,4 +205,3 @@ export function classifyWorkBuddyError(status, body) {
 export function getWorkBuddyCooldownMs(status, body, headers) {
     return parseUpstreamQuotaCooldownMs(status, body, headers);
 }
-//# sourceMappingURL=disguise.js.map

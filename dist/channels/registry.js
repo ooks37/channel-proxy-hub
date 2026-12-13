@@ -64,4 +64,3 @@ export function createChannelRegistry(transport) {
     }
     return raw;
 }
-//# sourceMappingURL=registry.js.map

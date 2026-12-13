@@ -107,18 +107,22 @@ export function updateZCodeEndpointMapping(region, entries) {
     endpointMappings[region] = next;
     return next.size;
 }
+const ZCODE_INSUFFICIENT_BALANCE_RE = /exceed quota|quota.*exhaust|insufficient\s+(?:[a-z0-9_-]+\s+){0,4}(?:quota|balance|points?|credits?)|start plan balance|额度已用完|额度不足|余额不足|套餐.*用完/i;
+
 export function isZCodeConcurrencyError(status, body) {
     const { code, lowerText } = extractErrorTextAndCode(body);
     if (code === 1005 || code === 1308 || code === 1310 || code === 1113 || status === 402) {
         return false;
     }
-    if (/exceed quota|quota.*exhaust|insufficient.?(quota|balance)|额度已用完|额度不足|余额不足|套餐.*用完/.test(lowerText)) {
+    if (ZCODE_INSUFFICIENT_BALANCE_RE.test(lowerText)) {
         return false;
     }
     return code === 3008 ||
+        code === 3009 ||
         code === 1302 ||
         code === 1305 ||
-        /user concurrency|concurrency limit|too many concurrent|并发上限|并发数过高|高并发/.test(lowerText);
+        status === 529 ||
+        /user concurrency|concurrency limit|too many concurrent|too many requests in progress|model is busy|overloaded_error|模型繁忙|进行中的请求过多|并发上限|并发数过高|高并发|访问量过大/.test(lowerText);
 }
 export function classifyZCodeUpstreamError(region, status, body) {
     const { code, lowerText } = extractErrorTextAndCode(body);
@@ -129,7 +133,7 @@ export function classifyZCodeUpstreamError(region, status, body) {
     if (code === 1005 || code === 1308 || code === 1310 || code === 1113 || status === 402) {
         return 'quota_limited';
     }
-    if (/exceed quota|quota.*exhaust|insufficient.?(quota|balance)|额度已用完|额度不足|余额不足|套餐.*用完/.test(lowerText)) {
+    if (ZCODE_INSUFFICIENT_BALANCE_RE.test(lowerText)) {
         return 'quota_limited';
     }
     if (isZCodeConcurrencyError(status, body)) {
@@ -733,4 +737,3 @@ export async function resolveZCodeCodingKey(transport, region, proxyMode, proxy,
     }
     return secret && !apiKey.includes('.') ? `${apiKey}.${secret}` : apiKey;
 }
-//# sourceMappingURL=disguise.js.map

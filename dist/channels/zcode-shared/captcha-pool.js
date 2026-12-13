@@ -232,4 +232,3 @@ class ZCodeCaptchaPool {
     }
 }
 export const zcodeCaptchaPool = new ZCodeCaptchaPool();
-//# sourceMappingURL=captcha-pool.js.map

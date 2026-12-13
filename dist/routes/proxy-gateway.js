@@ -1,5 +1,5 @@
 import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
-import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, getCustomApiKeyCount, countHealthyCustomApiKeys } from '../channels/custom-api/index.js';
+import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, getCustomApiKeyCount, countHealthyCustomApiKeys, acquireCustomApiKeySlot, releaseCustomApiKeySlot, isCustomApiPoolSaturationError } from '../channels/custom-api/index.js';
 import { matchesAllowedModelList } from '../db/repos/api-key-repo.js';
 import { NoAvailableAccountError, } from '../core/router/global-smart-router.js';
 import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js';
@@ -452,6 +452,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         latencyMs: sample,
                         statusCode: entry.statusCode,
                         errorMsg: entry.errorMsg,
+                        model: entry.upstreamModel,
                         tokens: Number(entry.inputTokens || 0) + Number(entry.outputTokens || 0),
                     });
                 }
@@ -793,6 +794,8 @@ export function registerProxyGatewayRoutes(app, deps) {
         const sessionKey = extractSessionKey(req, rawBody);
         const excludedAccountIds = new Set();
         const concurrencyExcludedIds = new Set();
+        const channelFailureCounts = new Map();
+        const customKeyRetryCounts = new Map();
         let concurrencyBackoffRounds = 0;
         const refreshedAccountIds = new Set();
         const attemptsTrace = [];
@@ -811,7 +814,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             ? routeTargets.filter((t) => t.enabled && (!allowedChannels || allowedChannels.has(t.channelId)))
             : [];
         const minRouteFloor = !forcedChannelId && !explicitRetryOverride && configuredRetries >= 3 && enabledRouteTargets.length > 1
-            ? Math.min(12, enabledRouteTargets.length + 2)
+            ? Math.min(16, enabledRouteTargets.length * 2 + 2)
             : 0;
         const maxAttempts = pinnedAccountId ? 1 : (configuredRetries === 0 ? 1 : Math.min(20, Math.max(1 + configuredRetries, minCustomPool, minRouteFloor)));
         const isModelOrEndpointError = (statusCode, errSnippet = '') => !isContextLengthError(statusCode, errSnippet) && (statusCode === 404 ||
@@ -878,6 +881,67 @@ export function registerProxyGatewayRoutes(app, deps) {
             for (const chAcc of deps.accountRepo.listByChannel(failedLease.channelId)) {
                 excludedAccountIds.add(chAcc.id);
             }
+        };
+        const hasUntriedFallbackChannel = (currentChannelId) => {
+            if (forcedChannelId || enabledRouteTargets.length <= 1)
+                return false;
+            const now = Date.now();
+            return enabledRouteTargets.some((t) => {
+                if (t.channelId === currentChannelId)
+                    return false;
+                if (deps.router?.isTargetModelEnabled && !deps.router.isTargetModelEnabled(t.channelId, t.upstreamModel))
+                    return false;
+                return deps.accountRepo
+                    .listByChannel(t.channelId)
+                    .some((a) => (!t.accountId || a.id === t.accountId) &&
+                    isAccountSelectableForFailover(t.channelId, t.upstreamModel, a, now));
+            });
+        };
+        const maybeCascadeFailingChannel = (failedLease, statusCode, errKind) => {
+            if (!failedLease || forcedChannelId || enabledRouteTargets.length <= 1)
+                return;
+            const cid = failedLease.channelId;
+            const count = (channelFailureCounts.get(cid) ?? 0) + 1;
+            channelFailureCounts.set(cid, count);
+            const threshold = (statusCode === 402 || errKind === 'quota_limited' || statusCode === 403) ? 2 : 3;
+            if (count >= threshold && hasUntriedFallbackChannel(cid)) {
+                for (const chAcc of deps.accountRepo.listByChannel(cid)) {
+                    excludedAccountIds.add(chAcc.id);
+                    if (errKind === 'concurrency_limited') {
+                        concurrencyExcludedIds.add(chAcc.id);
+                    }
+                }
+            }
+        };
+        const shouldRotateCustomKeyInPlace = (failedLease, prepObj, statusCode, errKind, errSnippet, isProxyErr = false, errPayload = undefined, errHeaders = undefined) => {
+            if (!failedLease || failedLease.channelId !== 'custom-api' || !prepObj || Number(prepObj.totalKeys || 1) <= 1)
+                return false;
+            const eligibleErr = isProxyErr ||
+                errKind === 'quota_limited' ||
+                errKind === 'concurrency_limited' ||
+                errKind === 'token_expired' ||
+                errKind === 'transient';
+            if (!eligibleErr)
+                return false;
+            const keyCoolMs = isProxyErr
+                ? 90_000
+                : resolveUpstreamCooldownMs(deps.registry?.['custom-api'], statusCode, errPayload ?? errSnippet, errHeaders, errKind, globalSettings);
+            markCustomApiKeyFailed(failedLease.account, prepObj.selectedKey ?? prepObj.selectedKeyIndex, keyCoolMs, errSnippet, statusCode, failedLease.upstreamModel);
+            if (countHealthyCustomApiKeys(failedLease.account, failedLease.upstreamModel) <= 0)
+                return false;
+            if (!isProxyErr && hasUntriedFallbackChannel('custom-api')) {
+                if (isCustomApiPoolSaturationError(statusCode, errSnippet)) {
+                    return false;
+                }
+                if (statusCode === 429 || statusCode === 529) {
+                    const prevRetries = customKeyRetryCounts.get(failedLease.account.id) ?? 0;
+                    if (prevRetries >= 1) {
+                        return false;
+                    }
+                    customKeyRetryCounts.set(failedLease.account.id, prevRetries + 1);
+                }
+            }
+            return true;
         };
         const hasRouteFailoverCandidate = (failedLease, statusCode, errKind) => {
             if (!failedLease || !isFatal4xxError(statusCode, errKind))
@@ -1114,6 +1178,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                         if (err.retryAfterSec && replyStatus === 429) {
                             reply.header('Retry-After', String(err.retryAfterSec));
                         }
+                    }
+                    if (replyStatus === 429 && !reply.getHeader('Retry-After')) {
+                        reply.header('Retry-After', String(err.retryAfterSec || 5));
                     }
                     reply.code(replyStatus).send(replyBody);
                     return;
@@ -1357,7 +1424,17 @@ export function registerProxyGatewayRoutes(app, deps) {
                 return effectiveReasoning ? base.header('X-CPH-Reasoning', encodeURIComponent(effectiveReasoning)) : base;
             };
             let currentPrepared = null;
+            let activeCustomKeySlot = null;
             let degradedAttempted = false;
+            const syncCustomKeySlot = (p) => {
+                if (activeCustomKeySlot) {
+                    releaseCustomApiKeySlot(activeCustomKeySlot);
+                    activeCustomKeySlot = null;
+                }
+                if (lease.channelId === 'custom-api' && p?.selectedKey) {
+                    activeCustomKeySlot = acquireCustomApiKeySlot(lease.account.id, p.selectedKey);
+                }
+            };
             try {
                 if (typeof pod.ensureReadyForChat === 'function') {
                 try {
@@ -1386,6 +1463,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                 };
                 syncEffectiveProxyInfo(prepared);
+                syncCustomKeySlot(prepared);
                 const effReqTimeoutMs = prepared.timeoutMsOverride || requestTimeoutMs;
                 const upstreamProto = prepared.upstreamProtocol ?? 'openai-chat';
                 // ── Path A: ModelScope Official Async Image Generation / Edit ──────────
@@ -1509,6 +1587,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     prepared = streamPrepared(prepared);
                     currentPrepared = prepared;
                     syncEffectiveProxyInfo(prepared);
+                syncCustomKeySlot(prepared);
                     const execStream = (p) => typeof pod.executeStream === 'function'
                         ? pod.executeStream(getEffTransportAccount(p), p, {
                             transport: deps.transport,
@@ -1540,12 +1619,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                             prepared = streamPrepared(buildPrepared(true));
                             currentPrepared = prepared;
                             syncEffectiveProxyInfo(prepared);
+                syncCustomKeySlot(prepared);
                             upstreamRes = await execStream(prepared);
                         }
                         else if (errKind === 'token_expired' && (await tryRefreshToken())) {
                             prepared = streamPrepared(buildPrepared(false));
                             currentPrepared = prepared;
                             syncEffectiveProxyInfo(prepared);
+                syncCustomKeySlot(prepared);
                             upstreamRes = await execStream(prepared);
                         }
                         if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
@@ -1566,13 +1647,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                             const attemptLatencyMs = Date.now() - startMs;
                             const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
                                 Number(prepared.totalKeys || 1) > 1 &&
-                                (errKind === 'quota_limited' || errKind === 'token_expired' || errKind === 'transient');
+                                (errKind === 'quota_limited' || errKind === 'concurrency_limited' || errKind === 'token_expired' || errKind === 'transient');
                             if (lease.channelId === 'custom-api' && prepared?.selectedKey && !willMarkCustomKeyPool) {
                                 recordCustomApiKeyResult(lease.account.id, prepared.selectedKey, {
                                     ok: false,
                                     latencyMs: attemptLatencyMs,
                                     statusCode: upstreamRes.status,
                                     errorMsg: errSnippet,
+                                    model: lease.upstreamModel,
                                 });
                             }
                             pendingFailureRecord = {
@@ -1618,23 +1700,19 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 return;
                             }
                             excludeChannelIfScopedFatal(lease, upstreamRes.status, errKind, errSnippet);
-                            if (lease.channelId === 'custom-api' &&
-                                Number(prepared.totalKeys || 1) > 1 &&
-                                (errKind === 'quota_limited' || errKind === 'token_expired' || errKind === 'transient')) {
-                                markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, upstreamRes.status, parsedErr, upstreamRes.headers, errKind, globalSettings), errSnippet, upstreamRes.status);
-                                if (countHealthyCustomApiKeys(lease.account) > 0) {
-                                    lastErrorStatus = upstreamRes.status || 502;
-                                    lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
-                                    releaseOutcome = { cancelled: true, breakSticky: true };
-                                    if (!shouldRetryError(upstreamRes.status, errKind, attempt, lease, errSnippet, true))
-                                        break;
-                                    await waitBeforeRetry();
-                                    continue;
-                                }
+                            if (shouldRotateCustomKeyInPlace(lease, prepared, upstreamRes.status, errKind, errSnippet, false, parsedErr, upstreamRes.headers)) {
+                                lastErrorStatus = upstreamRes.status || 502;
+                                lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
+                                releaseOutcome = { cancelled: true, breakSticky: true };
+                                if (!shouldRetryError(upstreamRes.status, errKind, attempt, lease, errSnippet, true))
+                                    break;
+                                await waitBeforeRetry(errKind);
+                                continue;
                             }
                             excludedAccountIds.add(lease.account.id);
                             if (errKind === 'concurrency_limited')
                                 concurrencyExcludedIds.add(lease.account.id);
+                            maybeCascadeFailingChannel(lease, upstreamRes.status, errKind);
                             lastErrorStatus = upstreamRes.status || 502;
                             lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
                             if (!isTest && errKind === 'token_expired') {
@@ -1828,6 +1906,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         idleStallMs,
                         keepaliveSec: streamKeepaliveSec,
                         creditMultiplier: resolveCreditMultiplier(lease),
+                        customKeySlot: activeCustomKeySlot,
                     });
                     return;
                 }
@@ -1865,6 +1944,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     currentPrepared = prepared;
                 }
                 syncEffectiveProxyInfo(prepared);
+                syncCustomKeySlot(prepared);
                 let res = await deps.transport.requestJson(getEffTransportAccount(prepared), {
                     method: prepared.method,
                     url: prepared.url,
@@ -1884,6 +1964,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         }
                         currentPrepared = prepared;
                         syncEffectiveProxyInfo(prepared);
+                syncCustomKeySlot(prepared);
                         res = await deps.transport.requestJson(getEffTransportAccount(prepared), {
                             method: prepared.method,
                             url: prepared.url,
@@ -1900,6 +1981,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         }
                         currentPrepared = prepared;
                         syncEffectiveProxyInfo(prepared);
+                syncCustomKeySlot(prepared);
                         res = await deps.transport.requestJson(getEffTransportAccount(prepared), {
                             method: prepared.method,
                             url: prepared.url,
@@ -1927,13 +2009,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                         const attemptLatencyMs = Date.now() - startMs;
                         const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
                             Number(prepared.totalKeys || 1) > 1 &&
-                            (errKind === 'quota_limited' || errKind === 'token_expired' || errKind === 'transient');
+                            (errKind === 'quota_limited' || errKind === 'concurrency_limited' || errKind === 'token_expired' || errKind === 'transient');
                         if (lease.channelId === 'custom-api' && prepared?.selectedKey && !willMarkCustomKeyPool) {
                             recordCustomApiKeyResult(lease.account.id, prepared.selectedKey, {
                                 ok: false,
                                 latencyMs: attemptLatencyMs,
                                 statusCode: finalErrStatus,
                                 errorMsg: errSnippet,
+                                model: lease.upstreamModel,
                             });
                         }
                         pendingFailureRecord = {
@@ -1976,23 +2059,19 @@ export function registerProxyGatewayRoutes(app, deps) {
                             return;
                         }
                         excludeChannelIfScopedFatal(lease, finalErrStatus, errKind, errSnippet);
-                        if (lease.channelId === 'custom-api' &&
-                            Number(prepared.totalKeys || 1) > 1 &&
-                            (errKind === 'quota_limited' || errKind === 'token_expired' || errKind === 'transient')) {
-                            markCustomApiKeyFailed(lease.account, prepared.selectedKey ?? prepared.selectedKeyIndex, resolveUpstreamCooldownMs(pod, finalErrStatus, res.data ?? res.rawText, res.headers, errKind, globalSettings), errSnippet, finalErrStatus);
-                            if (countHealthyCustomApiKeys(lease.account) > 0) {
-                                lastErrorStatus = finalErrStatus;
-                                lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
-                                releaseOutcome = { cancelled: true, breakSticky: true };
-                                if (!shouldRetryError(finalErrStatus, errKind, attempt, lease, errSnippet, true))
-                                    break;
-                                await waitBeforeRetry();
-                                continue;
-                            }
+                        if (shouldRotateCustomKeyInPlace(lease, prepared, finalErrStatus, errKind, errSnippet, false, res.data ?? res.rawText, res.headers)) {
+                            lastErrorStatus = finalErrStatus;
+                            lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
+                            releaseOutcome = { cancelled: true, breakSticky: true };
+                            if (!shouldRetryError(finalErrStatus, errKind, attempt, lease, errSnippet, true))
+                                break;
+                            await waitBeforeRetry(errKind);
+                            continue;
                         }
                         excludedAccountIds.add(lease.account.id);
                         if (errKind === 'concurrency_limited')
                             concurrencyExcludedIds.add(lease.account.id);
+                        maybeCascadeFailingChannel(lease, finalErrStatus, errKind);
                         lastErrorStatus = finalErrStatus;
                         lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
                         if (!isTest && errKind === 'token_expired') {
@@ -2123,13 +2202,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
                     currentPrepared &&
                     Number(currentPrepared.totalKeys || 1) > 1 &&
-                    (catchKeyProxyFailed || statusCode === 401 || statusCode === 402 || statusCode === 403 || statusCode === 429 || catchErrKind === 'quota_limited' || catchErrKind === 'token_expired' || catchErrKind === 'transient');
+                    (catchKeyProxyFailed || statusCode === 401 || statusCode === 402 || statusCode === 403 || statusCode === 429 || statusCode === 529 || catchErrKind === 'quota_limited' || catchErrKind === 'concurrency_limited' || catchErrKind === 'token_expired' || catchErrKind === 'transient');
                 if (lease.channelId === 'custom-api' && currentPrepared?.selectedKey && !willMarkCustomKeyPool) {
                     recordCustomApiKeyResult(lease.account.id, currentPrepared.selectedKey, {
                         ok: false,
                         latencyMs: attemptLatencyMs,
                         statusCode,
                         errorMsg: msg,
+                        model: lease.upstreamModel,
                     });
                 }
                 attemptsTrace.push({
@@ -2193,22 +2273,19 @@ export function registerProxyGatewayRoutes(app, deps) {
                     return;
                 }
                 excludeChannelIfScopedFatal(lease, statusCode, catchErrKind, msg);
-                if (willMarkCustomKeyPool) {
-                    const keyCoolMs = catchKeyProxyFailed ? 90_000 : resolveUpstreamCooldownMs(pod, statusCode, err?.rawPayload ?? msg, undefined, catchErrKind, globalSettings);
-                    markCustomApiKeyFailed(lease.account, currentPrepared.selectedKey ?? currentPrepared.selectedKeyIndex, keyCoolMs, msg, statusCode);
-                    if (countHealthyCustomApiKeys(lease.account) > 0) {
-                        lastErrorStatus = statusCode;
-                        lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
-                        releaseOutcome = { cancelled: true, breakSticky: true };
-                        if (!shouldRetryError(statusCode, catchErrKind, attempt, lease, msg, true))
-                            break;
-                        await waitBeforeRetry();
-                        continue;
-                    }
+                if (willMarkCustomKeyPool && shouldRotateCustomKeyInPlace(lease, currentPrepared, statusCode, catchErrKind, msg, catchKeyProxyFailed, err?.rawPayload ?? msg, undefined)) {
+                    lastErrorStatus = statusCode;
+                    lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
+                    releaseOutcome = { cancelled: true, breakSticky: true };
+                    if (!shouldRetryError(statusCode, catchErrKind, attempt, lease, msg, true))
+                        break;
+                    await waitBeforeRetry(catchErrKind);
+                    continue;
                 }
                 excludedAccountIds.add(lease.account.id);
                 if (catchErrKind === 'concurrency_limited')
                     concurrencyExcludedIds.add(lease.account.id);
+                maybeCascadeFailingChannel(lease, statusCode, catchErrKind);
                 lastErrorStatus = statusCode;
                 lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
                 if (!isTest && catchErrKind === 'token_expired') {
@@ -2229,6 +2306,10 @@ export function registerProxyGatewayRoutes(app, deps) {
             }
             finally {
                 if (!leaseTransferredToStream) {
+                    if (activeCustomKeySlot) {
+                        releaseCustomApiKeySlot(activeCustomKeySlot);
+                        activeCustomKeySlot = null;
+                    }
                     deps.router.unregisterInFlightRequest(inFlightId);
                     detachPreStreamListeners();
                     deps.router.releaseLease(lease, releaseOutcome);
@@ -2239,6 +2320,9 @@ export function registerProxyGatewayRoutes(app, deps) {
             safeRecordRequest(pendingFailureRecord, apiKey);
             pendingFailureRecord = null;
         }
+        if (lastErrorStatus === 429 && !reply.getHeader('Retry-After')) {
+            reply.header('Retry-After', '5');
+        }
         reply
             .code(lastErrorStatus)
             .header('X-CPH-Attempts', String(Math.max(1, attemptsTrace.length)))
@@ -2246,7 +2330,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             .send(lastErrorBody);
     }
     async function pipeFormattedStreamToReply(ctx) {
-        const { stream, req, reply, abortController, detachPreStreamListeners, getAbortState, inFlightId, lease, effectiveProxyId, proxyLabel, requestedModel, protocol, routeSource, disguiseReport, effectiveReasoning, preparedForDebug, inboundForDebug, streamCapture, shouldCaptureDebug, startMs, ttftMs, usageState, apiKey, keyLabel, isTest, priorAttempts, idleStallMs = STREAM_IDLE_STALL_MS, keepaliveSec = 15, creditMultiplier = null, } = ctx;
+        const { stream, req, reply, abortController, detachPreStreamListeners, getAbortState, inFlightId, lease, effectiveProxyId, proxyLabel, requestedModel, protocol, routeSource, disguiseReport, effectiveReasoning, preparedForDebug, inboundForDebug, streamCapture, shouldCaptureDebug, startMs, ttftMs, usageState, apiKey, keyLabel, isTest, priorAttempts, idleStallMs = STREAM_IDLE_STALL_MS, keepaliveSec = 15, creditMultiplier = null, customKeySlot = null, } = ctx;
         const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
         const rawReqPath = String(req.url || '').split('?')[0];
         let normReqPath = rawReqPath;
@@ -2437,7 +2521,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
             }
             else if (wasClientAborted) {
-                streamReleaseOutcome = { cancelled: true };
+                streamReleaseOutcome = { cancelled: true, clientAborted: true };
+            }
+            if (customKeySlot) {
+                releaseCustomApiKeySlot(customKeySlot);
             }
             deps.router.releaseLease(lease, streamReleaseOutcome);
             safeRecordRequest({
@@ -2962,4 +3049,3 @@ export function registerProxyGatewayRoutes(app, deps) {
         await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'images-edits', auth });
     });
 }
-//# sourceMappingURL=proxy-gateway.js.map
