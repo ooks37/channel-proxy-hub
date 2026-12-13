@@ -4836,7 +4836,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261213d') && webJs.includes('?v=20261213d'));
+    assert.ok(webHtml.includes('?v=20261213e') && webJs.includes('?v=20261213e'));
 });
 
 
@@ -5278,7 +5278,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261213d") && mainJs.includes("?v=20261213d") && proJs.includes("?v=20261213d"));
+    assert.ok(html.includes("?v=20261213e") && mainJs.includes("?v=20261213e") && proJs.includes("?v=20261213e"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7246,7 +7246,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
     const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
-    assert.ok(html.includes('20261213d') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(html.includes('20261213e') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
     assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
 
@@ -7620,7 +7620,7 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     // Frontend parity check
     const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(html.includes("?v=20261213d") && mainJs.includes("20261213d"));
+    assert.ok(html.includes("?v=20261213e") && mainJs.includes("20261213e"));
     for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
         assert.ok(mainJs.includes(marker), "UI missing " + marker);
     }
@@ -9204,7 +9204,7 @@ test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, R
         assert.equal(typeof st.inFlightCount, "number");
         assert.ok(st.config && st.config.repo && st.config.branch);
         assert.ok(st.local && typeof st.local.gitAvailable === "boolean");
-        assert.equal(st.webBundleVersion, "20261213d");
+        assert.equal(st.webBundleVersion, "20261213e");
         assert.ok(Array.isArray(st.recentCommits));
 
         // Reject invalid repo / branch / drain seconds / unknown proxy
@@ -9496,5 +9496,155 @@ test("68. 2026-12-13c: Deep Audit E2E — Security Validation, Proxy Redaction/B
         }
     } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test("69. 2026-12-13e: Credits & Cost-Effectiveness v2 — 23-Channel Profiles, ZCode 1:1 Rule Immunity, Unit-Separated Pools, Packages, Daily Reward Yield, Server-Side SQLite Overrides & UI Parity", async () => {
+    const { CHANNEL_IDS } = await import("../dist/types/channel.js");
+    const { CHANNEL_BILLING_PROFILES, computeCreditTokenRatios } = await import("../dist/db/repos/credit-token-ratios.js");
+    const { createDatabase } = await import("../dist/db/index.js");
+    const { AccountRepo } = await import("../dist/db/repos/account-repo.js");
+    const { StatsRepo } = await import("../dist/db/repos/stats-repo.js");
+
+    // 1. Every single channel in CHANNEL_IDS has an explicit billing profile (including kiro & aws-quick)
+    for (const cid of CHANNEL_IDS) {
+        assert.ok(CHANNEL_BILLING_PROFILES[cid], `Missing CHANNEL_BILLING_PROFILES entry for ${cid}`);
+    }
+    assert.equal(CHANNEL_BILLING_PROFILES["kiro"].billingUnit, "Credits");
+    assert.equal(CHANNEL_BILLING_PROFILES["aws-quick"].billingUnit, "Credits");
+
+    // 2. Database E2E: ZCode 1:1 rule immunity against overnight expired package drop, unit-separated pools, packages, check-in yield, server overrides API
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cph-credits-v2-"));
+    const dbFile = path.join(tmpDir, "credits-v2.db");
+    try {
+        const db = createDatabase(dbFile);
+        const accRepo = new AccountRepo(db);
+        const statsRepo = new StatsRepo(db);
+        const now = Date.now();
+        const t0 = now - 7200_000;
+        const t1 = now - 3600_000;
+
+        const wbAcc = accRepo.create("workbuddy-cn", {
+            name: "wb-v2",
+            credentials: { token: "t" },
+            remainCredits: 5000,
+            nearestExpiryAt: now + 12 * 3600_000,
+            quotaDetail: {
+                remain: 5000,
+                used: 1000,
+                total: 6000,
+                planName: "Pro",
+                expiringRemain: 1200,
+                nearestExpiryAt: now + 12 * 3600_000,
+                packages: [
+                    { name: "临期签到包", remain: 1200, total: 1500, expiresAt: now + 12 * 3600_000 },
+                    { name: "月度主力包", remain: 3800, total: 4500, expiresAt: now + 20 * 86400_000 },
+                ],
+            },
+        });
+        const zcAcc = accRepo.create("zcode-cn", {
+            name: "zc-v2",
+            credentials: { token: "t" },
+            remainCredits: 150_000_000,
+            nearestExpiryAt: now + 10 * 3600_000,
+            quotaDetail: {
+                remain: 150_000_000,
+                used: 50_000_000,
+                total: 200_000_000,
+                expiringRemain: 150_000_000,
+                nearestExpiryAt: now + 10 * 3600_000,
+                packages: [{ name: "Token 1:1 月包", remain: 150_000_000, total: 200_000_000, expiresAt: now + 10 * 3600_000 }],
+            },
+        });
+        const msAcc = accRepo.create("modelscope-cn", {
+            name: "ms-v2",
+            credentials: { token: "t" },
+            remainCredits: 900,
+            quotaDetail: { remain: 900, total: 1000 },
+        });
+
+        // Simulate ZCode massive overnight expired package drop (50M credits drop with only 500K tokens logged) -> MUST still enforce exact 1:1 rule!
+        db.prepare("INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)").run("zcode-cn", zcAcc.id, 200_000_000, null, t0);
+        db.prepare("INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)").run("zcode-cn", zcAcc.id, 150_000_000, null, t1);
+        db.prepare("INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)").run("workbuddy-cn", wbAcc.id, 5200, 800, t0);
+        db.prepare("INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)").run("workbuddy-cn", wbAcc.id, 5000, 1000, t1);
+        statsRepo.recordRequest({ channelId: "zcode-cn", accountId: zcAcc.id, proxyId: null, model: "glm-5", statusCode: 200, inputTokens: 480_000, outputTokens: 20_000, cachedTokens: 0, latencyMs: 400, createdAt: t0 + 600_000 });
+        statsRepo.recordRequest({ channelId: "workbuddy-cn", accountId: wbAcc.id, proxyId: null, model: "deepseek-v4.1-flash", statusCode: 200, inputTokens: 80_000_000, outputTokens: 400_000, cachedTokens: 76_000_000, latencyMs: 400, createdAt: t0 + 600_000 });
+        db.prepare("INSERT INTO channel_activity_logs (channel_id, account_id, account_name, activity_id, activity_name, success, reward_summary, message, created_at) VALUES (?, ?, ?, 'checkin', '每日签到', 1, '+90 积分', 'ok', ?)").run("workbuddy-cn", wbAcc.id, "wb-v2", now - 3600_000);
+
+        const ratios = computeCreditTokenRatios(db);
+        assert.equal(ratios.perChannel["zcode-cn"].tokensPerCredit, 1, "zcode-cn must enforce exact 1:1 rule despite expired-package snapshot drop");
+        assert.equal(ratios.perChannel["zcode-cn"].ratioStatus, "rule_exact");
+        assert.equal(ratios.perChannel["zcode-cn"].confidence, "exact");
+        assert.equal(ratios.perChannel["workbuddy-cn"].rewardStats.credits14d, 90);
+        assert.equal(ratios.perChannel["workbuddy-cn"].rewardStats.dailyAvgActive, 90);
+        db.close();
+
+        const app = await buildApp({ dbPath: dbFile, disableScheduler: true });
+        try {
+            const ovRes = await app.inject({ method: "GET", url: "/api/global/overview?limit=1" });
+            assert.equal(ovRes.statusCode, 200);
+            const ovBody = ovRes.json();
+            assert.equal(ovBody.overview.creditPoolRemain, 5000, "creditPoolRemain must exclude ZCode 1:1 tokens and free quotas");
+            assert.equal(ovBody.overview.tokenPoolRemain, 150_000_000, "tokenPoolRemain must isolate ZCode 1:1 tokens");
+            assert.equal(ovBody.overview.freeQuotaRemain, 900, "freeQuotaRemain must isolate ModelScope free calls");
+            assert.equal(ovBody.overview.expiringCreditPool24h, 1200, "expiringCreditPool24h must exclude ZCode 1:1 expiring tokens");
+            assert.equal(ovBody.overview.expiringTokenPool24h, 150_000_000);
+            assert.equal(ovBody.overview.expiringAccountCount24h, 2);
+            assert.ok(ovBody.overview.dailyAvgTokens7d > 0);
+            const wbRow = ovBody.byAccount.find((a) => a.accountId === wbAcc.id);
+            assert.ok(wbRow && Array.isArray(wbRow.packages) && wbRow.packages.length === 2, "byAccount must include sanitized packages[]");
+            assert.equal(wbRow.packages[0].name, "临期签到包");
+            assert.equal(wbRow.expiring24h, 1200);
+            const snapDaily = ovBody.creditHistory.dailySeries;
+            assert.ok(snapDaily.length >= 1 && snapDaily[snapDaily.length - 1].creditPoolRemain === 5000 && snapDaily[snapDaily.length - 1].tokenPoolRemain === 150_000_000);
+
+            // Server-side SQLite ratio override & ¥ unit price CRUD
+            const badPut = await app.inject({ method: "PUT", url: "/api/global/credit-token-ratios/overrides/workbuddy-cn", payload: { pricePer1KCredits: -5 } });
+            assert.equal(badPut.statusCode, 400);
+
+            const putPrice = await app.inject({
+                method: "PUT",
+                url: "/api/global/credit-token-ratios/overrides/workbuddy-cn",
+                payload: { pricePer1KCredits: 1.5, note: "Pro月卡实付" },
+            });
+            assert.equal(putPrice.statusCode, 200);
+            assert.equal(putPrice.json().entry.pricePer1KCredits, 1.5);
+
+            const getRatios = await app.inject({ method: "GET", url: "/api/global/credit-token-ratios" });
+            assert.equal(getRatios.statusCode, 200);
+            assert.equal(getRatios.json().overrides["workbuddy-cn"].pricePer1KCredits, 1.5);
+
+            const delRes = await app.inject({ method: "DELETE", url: "/api/global/credit-token-ratios/overrides/workbuddy-cn" });
+            assert.equal(delRes.statusCode, 200);
+            assert.equal(delRes.json().overrides["workbuddy-cn"], undefined);
+
+            // Single-account refresh-quotas filter accepts accountIds cleanly
+            const refRes = await app.inject({
+                method: "POST",
+                url: "/api/global/refresh-quotas",
+                payload: { channelIds: ["modelscope-cn"], accountIds: [msAcc.id] },
+            });
+            assert.equal(refRes.statusCode, 200);
+            assert.equal(refRes.json().ok, true);
+        } finally {
+            await app.close();
+        }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 3. Frontend UI parity & bug-fix markers
+    const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const ratioJs = fs.readFileSync(new URL("../dist/web/assets/cph-ratio-calc.js", import.meta.url), "utf8");
+    const ovProJs = fs.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
+    const ovRatioJs = fs.readFileSync(new URL("../web/overlays/cph-ratio-calc.js", import.meta.url), "utf8");
+    assert.equal(proJs, ovProJs, "cph-pro-views.js must stay identical to web/overlays/");
+    assert.equal(ratioJs, ovRatioJs, "cph-ratio-calc.js must stay identical to web/overlays/");
+    for (const marker of ["data.value?.byAccount", "data.value?.byModel", "data.value?.byApiKey", "page-header-top", "workspace-body", "分专区资产健康矩阵", "纯积分渠道", "Token 1:1 池"]) {
+        assert.ok(proJs.includes(marker), `CreditsHubView missing marker: ${marker}`);
+    }
+    for (const marker of ["同模型跨渠道实时比价雷达", "/api/global/credit-token-ratios/overrides/", "pricePer1KCredits", "日均签到"]) {
+        assert.ok(ratioJs.includes(marker), `CreditTokenRatioTab missing marker: ${marker}`);
     }
 });

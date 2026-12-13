@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { computeCreditTokenRatios } from './credit-token-ratios.js';
+import { computeCreditTokenRatios, deleteRatioOverride, getBillingProfile, saveRatioOverride } from './credit-token-ratios.js';
 export function computeOutputTps(outputTokens, latencyMs, ttftMs) {
     const out = Number(outputTokens || 0);
     const lat = Number(latencyMs || 0);
@@ -1505,6 +1505,17 @@ export class StatsRepo {
         let totalUsedCredits = 0;
         let expiringCredits24h = 0;
         let expiringCredits7d = 0;
+        let creditPoolRemain = 0;
+        let creditPoolUsed = 0;
+        let tokenPoolRemain = 0;
+        let tokenPoolUsed = 0;
+        let freeQuotaRemain = 0;
+        let expiringCreditPool24h = 0;
+        let expiringCreditPool7d = 0;
+        let expiringTokenPool24h = 0;
+        let expiringTokenPool7d = 0;
+        let expiringAccountCount24h = 0;
+        let expiringAccountCount7d = 0;
         let probedAccountCount = 0;
         let enabledAccountCount = 0;
         const win24h = now + 24 * 3600_000;
@@ -1512,6 +1523,10 @@ export class StatsRepo {
 
         const byAccount = allAccounts.map((a) => {
             const aid = String(a.id);
+            const cid = String(a.channel_id);
+            const profile = getBillingProfile(cid);
+            const isToken1to1 = profile.billingKind === 'token_1to1';
+            const isFreeQuota = profile.billingKind === 'free_quota' || Boolean(profile.isFree);
             const qd = safeJsonParse(a.quota_detail_json, null);
             const enabled = Number(a.enabled) === 1;
             if (enabled)
@@ -1527,26 +1542,71 @@ export class StatsRepo {
             if (remain !== null) {
                 probedAccountCount++;
                 totalRemainCredits += remain;
+                if (isToken1to1) {
+                    tokenPoolRemain += remain;
+                }
+                else if (isFreeQuota) {
+                    freeQuotaRemain += remain;
+                }
+                else {
+                    creditPoolRemain += remain;
+                }
             }
-            if (used !== null)
+            if (used !== null) {
                 totalUsedCredits += used;
+                if (isToken1to1)
+                    tokenPoolUsed += used;
+                else if (!isFreeQuota)
+                    creditPoolUsed += used;
+            }
+            let accExp24h = 0;
+            let accExp7d = 0;
+            const packages = [];
             if (Array.isArray(qd?.packages) && qd.packages.length > 0) {
                 for (const pkg of qd.packages) {
                     const exp = Number(pkg?.expiresAt || 0);
-                    const rem = Number(pkg?.remain || 0);
+                    const rem = Number(pkg?.remain ?? 0);
+                    const tot = pkg?.total != null && Number.isFinite(Number(pkg.total)) ? Number(pkg.total) : null;
+                    const usd = pkg?.used != null && Number.isFinite(Number(pkg.used)) ? Number(pkg.used) : null;
+                    if (packages.length < 16) {
+                        packages.push({
+                            name: String(pkg?.name || pkg?.packageName || pkg?.type || pkg?.code || '积分包'),
+                            remain: Number.isFinite(rem) ? Math.round(rem * 100) / 100 : 0,
+                            total: tot != null ? Math.round(tot * 100) / 100 : null,
+                            used: usd != null ? Math.round(usd * 100) / 100 : null,
+                            expiresAt: exp > 0 ? exp : null,
+                        });
+                    }
                     if (exp > now && rem > 0) {
                         if (exp <= win24h)
-                            expiringCredits24h += rem;
+                            accExp24h += rem;
                         if (exp <= win7d)
-                            expiringCredits7d += rem;
+                            accExp7d += rem;
                     }
                 }
+                packages.sort((p1, p2) => (p1.expiresAt || 9e15) - (p2.expiresAt || 9e15));
             }
             else if (nearestExp && nearestExp > now && expiringRemain > 0) {
                 if (nearestExp <= win24h)
-                    expiringCredits24h += expiringRemain;
+                    accExp24h += expiringRemain;
                 if (nearestExp <= win7d)
-                    expiringCredits7d += expiringRemain;
+                    accExp7d += expiringRemain;
+            }
+            if (accExp24h > 0) {
+                expiringCredits24h += accExp24h;
+                expiringAccountCount24h++;
+                if (isToken1to1)
+                    expiringTokenPool24h += accExp24h;
+                else if (!isFreeQuota)
+                    expiringCreditPool24h += accExp24h;
+            }
+            if (accExp7d > 0) {
+                expiringCredits7d += accExp7d;
+                expiringAccountCount7d++;
+                if (isToken1to1)
+                    expiringTokenPool7d += accExp7d;
+                else if (!isFreeQuota)
+                    expiringCreditPool7d += accExp7d;
             }
             const st = accStatsMap.get(aid);
             const reqs = Number(st?.requests ?? 0);
@@ -1555,8 +1615,11 @@ export class StatsRepo {
             const cacheTok = Number(st?.cached_tokens ?? 0);
             return {
                 accountId: aid,
-                channelId: String(a.channel_id),
+                channelId: cid,
                 accountName: String(a.name),
+                billingKind: profile.billingKind,
+                billingUnit: profile.billingUnit,
+                isFree: isFreeQuota,
                 enabled,
                 remainCredits: remain,
                 usedCredits: used,
@@ -1564,7 +1627,11 @@ export class StatsRepo {
                 unlimited,
                 planName: qd?.planName ? String(qd.planName) : null,
                 expiringRemain,
+                expiring24h: Math.round(accExp24h * 100) / 100,
+                expiring7d: Math.round(accExp7d * 100) / 100,
                 nearestExpiryAt: nearestExp,
+                packages,
+                packageCount: packages.length,
                 quotaUpdatedAt: qd?.updatedAt ? Number(qd.updatedAt) : null,
                 lastError: a.last_error ? String(a.last_error) : null,
                 requests: reqs,
@@ -1581,6 +1648,9 @@ export class StatsRepo {
                 lastUsedAt: st?.last_used_at != null ? Number(st.last_used_at) : null,
             };
         });
+
+        const dailyAvgTokens7d = Math.round(Number(last7dSummary?.totalTokens ?? 0) / 7);
+        const dailyAvgCredits7d = Math.round((Number(last7dSummary?.creditsCost ?? 0) / 7) * 100) / 100;
 
         return {
             period,
@@ -1607,6 +1677,19 @@ export class StatsRepo {
                 totalUsedCredits: Math.round(totalUsedCredits * 100) / 100,
                 expiringCredits24h: Math.round(expiringCredits24h * 100) / 100,
                 expiringCredits7d: Math.round(expiringCredits7d * 100) / 100,
+                creditPoolRemain: Math.round(creditPoolRemain * 100) / 100,
+                creditPoolUsed: Math.round(creditPoolUsed * 100) / 100,
+                tokenPoolRemain: Math.round(tokenPoolRemain * 100) / 100,
+                tokenPoolUsed: Math.round(tokenPoolUsed * 100) / 100,
+                freeQuotaRemain: Math.round(freeQuotaRemain * 100) / 100,
+                expiringCreditPool24h: Math.round(expiringCreditPool24h * 100) / 100,
+                expiringCreditPool7d: Math.round(expiringCreditPool7d * 100) / 100,
+                expiringTokenPool24h: Math.round(expiringTokenPool24h * 100) / 100,
+                expiringTokenPool7d: Math.round(expiringTokenPool7d * 100) / 100,
+                expiringAccountCount24h,
+                expiringAccountCount7d,
+                dailyAvgTokens7d,
+                dailyAvgCredits7d,
                 probedAccountCount,
                 totalAccountCount: allAccounts.length,
                 enabledAccountCount,
@@ -1749,6 +1832,8 @@ export class StatsRepo {
             const byChannel = {};
             let totalRemainCredits = 0;
             let totalUsedCredits = 0;
+            let creditPoolRemain = 0;
+            let tokenPoolRemain = 0;
             for (const [aid, info] of perAccountDay.entries()) {
                 const snap = info.days.get(dayKey);
                 if (snap) {
@@ -1761,6 +1846,11 @@ export class StatsRepo {
                     const rem = Number(carryRemain.get(aid) || 0);
                     totalRemainCredits += rem;
                     byChannel[info.channelId] = (byChannel[info.channelId] || 0) + rem;
+                    const prof = getBillingProfile(info.channelId);
+                    if (prof.billingKind === 'token_1to1')
+                        tokenPoolRemain += rem;
+                    else if (!prof.isFree && prof.billingKind !== 'free_quota')
+                        creditPoolRemain += rem;
                 }
                 if (carryUsed.has(aid)) {
                     totalUsedCredits += Number(carryUsed.get(aid) || 0);
@@ -1772,6 +1862,8 @@ export class StatsRepo {
             return {
                 dayKey,
                 totalRemainCredits: Math.round(totalRemainCredits * 100) / 100,
+                creditPoolRemain: Math.round(creditPoolRemain * 100) / 100,
+                tokenPoolRemain: Math.round(tokenPoolRemain * 100) / 100,
                 totalUsedCredits: Math.round(totalUsedCredits * 100) / 100,
                 byChannel,
             };
@@ -1794,10 +1886,17 @@ export class StatsRepo {
             if (nextTs - ts > 120_000) {
                 const byChannel = {};
                 let totalRemainCredits = 0;
+                let creditPoolRemain = 0;
+                let tokenPoolRemain = 0;
                 for (const [idKey, rem] of latestAcc.entries()) {
                     const cid = accChannel.get(idKey) || 'unknown';
                     totalRemainCredits += rem;
                     byChannel[cid] = (byChannel[cid] || 0) + rem;
+                    const prof = getBillingProfile(cid);
+                    if (prof.billingKind === 'token_1to1')
+                        tokenPoolRemain += rem;
+                    else if (!prof.isFree && prof.billingKind !== 'free_quota')
+                        creditPoolRemain += rem;
                 }
                 for (const cid of Object.keys(byChannel)) {
                     byChannel[cid] = Math.round(byChannel[cid] * 100) / 100;
@@ -1808,6 +1907,8 @@ export class StatsRepo {
                     ts,
                     label,
                     totalRemainCredits: Math.round(totalRemainCredits * 100) / 100,
+                    creditPoolRemain: Math.round(creditPoolRemain * 100) / 100,
+                    tokenPoolRemain: Math.round(tokenPoolRemain * 100) / 100,
                     byChannel,
                 });
             }
@@ -1986,6 +2087,16 @@ export class StatsRepo {
     /** Compute per-channel credit-to-token conversion ratios */
     getCreditTokenRatios() {
         return computeCreditTokenRatios(this.db);
+    }
+    /** Persist server-side manual ratio calibration / unit price override in app_meta */
+    saveCreditRatioOverride(channelId, patch) {
+        this.reportCache?.clear?.();
+        return saveRatioOverride(this.db, channelId, patch);
+    }
+    /** Delete server-side manual ratio calibration / unit price override */
+    deleteCreditRatioOverride(channelId) {
+        this.reportCache?.clear?.();
+        return deleteRatioOverride(this.db, channelId);
     }
     /** Fast per-channel rollup totals for Prometheus /metrics without full report scans */
     getChannelTotalsForMetrics() {

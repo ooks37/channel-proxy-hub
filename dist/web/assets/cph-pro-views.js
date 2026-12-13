@@ -1,7 +1,7 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261213d';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=20261213e';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
-try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213d'&&!sessionStorage.getItem('cph_bver_20261213d')){sessionStorage.setItem('cph_bver_20261213d','1');window.location.replace(window.location.pathname+'?_v=20261213d'+window.location.hash);}}catch{}
+try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213e'&&!sessionStorage.getItem('cph_bver_20261213e')){sessionStorage.setItem('cph_bver_20261213e','1');window.location.replace(window.location.pathname+'?_v=20261213e'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
 const {
   ref,
@@ -7397,10 +7397,26 @@ export function create_CreditsHubView() {
       const loading = ref(false);
       const errorMsg = ref('');
       const syncingQuotas = ref(false);
+      const syncingChannelId = ref('');
+      const syncingAccountId = ref('');
       const runningCheckins = ref(false);
-      const creditChartMode = ref('auto');
+
+      // Chart controls
+      const creditChartScale = ref('credits'); // 'credits' | 'tokens' | 'single'
+      const creditChartMode = ref('auto'); // 'auto' | 'timeline' | 'daily'
+      const showAllChannels = ref(false);
+
+      // Account table controls
       const creditChannelFilter = ref('');
-      const creditSort = ref('remain-desc');
+      const accountStatusFilter = ref('all'); // 'all' | 'expiring' | 'low' | 'unsynced' | 'disabled'
+      const accountSearch = ref('');
+      const creditSort = ref('remain-desc'); // 'remain-desc' | 'runnable-desc' | 'expiry-asc' | 'cost24h-desc' | 'req-desc'
+      const expandedAccounts = ref({});
+
+      // Model attribution controls
+      const modelSearch = ref('');
+      const modelSort = ref('credits'); // 'credits' | 'tokens' | 'requests'
+
       const creditChartEl = ref(null);
       let creditChart = null;
 
@@ -7410,7 +7426,21 @@ export function create_CreditsHubView() {
       const fmtCredits = (v) => {
         const n = Number(v || 0);
         if (!Number.isFinite(n) || n === 0) return '0';
+        if (Math.abs(n) >= 10000) return fmtNum(Math.round(n));
         return n >= 100 ? n.toFixed(1) : n >= 1 ? n.toFixed(2) : n.toFixed(3);
+      };
+      const fmtAxisVal = (val) => {
+        const n = Number(val || 0);
+        if (!Number.isFinite(n)) return '0';
+        if (Math.abs(n) >= 1e8) return `${(n / 1e8).toFixed(2)}亿`;
+        if (Math.abs(n) >= 1e4) return `${(n / 1e4).toFixed(1)}万`;
+        return String(Math.round(n));
+      };
+      const fmtCompactBalance = (val, billingKind) => {
+        if (val == null || !Number.isFinite(Number(val))) return '—';
+        const n = Number(val);
+        if (billingKind === 'token_1to1') return `${fmtTok(n)} Tok`;
+        return fmtNum(Math.round(n * 10) / 10);
       };
       const fmtTime = (ms) => {
         if (!ms) return '—';
@@ -7425,15 +7455,192 @@ export function create_CreditsHubView() {
 
       const ov = computed(() => data.value?.overview || {});
       const channels = computed(() => Array.isArray(data.value?.channels) ? data.value.channels : []);
-      const modelList = computed(() => Array.isArray(data.value?.modelBreakdown) ? data.value.modelBreakdown : []);
-      const apiKeyList = computed(() => Array.isArray(data.value?.apiKeyBreakdown) ? data.value.apiKeyBreakdown : []);
+      const ratioPerChannel = computed(() => data.value?.creditTokenRatios?.perChannel || {});
+      const ratioOverrides = computed(() => data.value?.creditTokenRatios?.overrides || {});
+
+      // Effective tokens-per-credit lookup (merges server override + verified ratio + 1:1 rule)
+      function getEffectiveTpc(channelId) {
+        const entry = ratioPerChannel.value[channelId];
+        const override = ratioOverrides.value[channelId] || entry?.override;
+        if (entry?.isFree) return Infinity;
+        if (override && Number(override.tokensPerCredit) > 0) return Number(override.tokensPerCredit);
+        if (entry?.tokensPerCredit != null && Number(entry.tokensPerCredit) > 0) return Number(entry.tokensPerCredit);
+        return null;
+      }
+
+      // Fix BUG #1: read byAccount / byModel / byApiKey (with legacy fallback)
+      const rawAccountList = computed(() => {
+        const src = Array.isArray(data.value?.byAccount)
+          ? data.value.byAccount
+          : (Array.isArray(data.value?.accountQuotas) ? data.value.accountQuotas : []);
+        return src.map((a) => {
+          const entry = ratioPerChannel.value[a.channelId] || {};
+          const tpc = getEffectiveTpc(a.channelId);
+          const isFree = Boolean(a.isFree || entry.isFree);
+          const billingKind = a.billingKind || entry.billingKind || 'credits_tiered';
+          const billingUnit = a.billingUnit || entry.billingUnit || '积分';
+          const estRunnableTokens = isFree
+            ? Infinity
+            : (a.remainCredits != null && tpc != null && Number.isFinite(tpc) ? Number(a.remainCredits) * tpc : null);
+          const isExpiring = Number(a.expiring24h || 0) > 0 || Number(a.expiring7d || 0) > 0 || (a.nearestExpiryAt && Number(a.nearestExpiryAt) > Date.now() && Number(a.nearestExpiryAt) <= Date.now() + 7 * 86400_000 && Number(a.expiringRemain || 0) > 0);
+          const isLow = !a.unlimited && !isFree && a.remainCredits != null && (
+            (a.totalCredits != null && a.totalCredits > 0 && (a.remainCredits / a.totalCredits) <= 0.2) ||
+            (billingKind === 'token_1to1' && a.remainCredits <= 1_000_000) ||
+            (billingKind !== 'token_1to1' && a.remainCredits <= 100)
+          );
+          return {
+            ...a,
+            billingKind,
+            billingUnit,
+            isFree,
+            estRunnableTokens,
+            isExpiring,
+            isLow,
+            packages: Array.isArray(a.packages) ? a.packages : [],
+          };
+        });
+      });
+
+      const rawModelList = computed(() => {
+        const src = Array.isArray(data.value?.byModel)
+          ? data.value.byModel
+          : (Array.isArray(data.value?.modelBreakdown) ? data.value.modelBreakdown : []);
+        return src;
+      });
+
+      const rawApiKeyList = computed(() => {
+        const src = Array.isArray(data.value?.byApiKey)
+          ? data.value.byApiKey
+          : (Array.isArray(data.value?.apiKeyBreakdown) ? data.value.apiKeyBreakdown : []);
+        return src;
+      });
+
+      // Unified KPI metrics (unit-separated + runnable Token pool + 7d runway)
+      const kpiMetrics = computed(() => {
+        const o = ov.value;
+        let totalRunnableTokens = 0;
+        let runnableChannelCount = 0;
+        let measuredRatioCount = 0;
+        for (const ch of channels.value) {
+          const entry = ratioPerChannel.value[ch.channelId] || {};
+          const tpc = getEffectiveTpc(ch.channelId);
+          if (entry.ratioStatus === 'verified' || entry.ratioStatus === 'rule_exact' || Boolean(ratioOverrides.value[ch.channelId]?.tokensPerCredit)) {
+            measuredRatioCount++;
+          }
+          if (tpc != null && Number.isFinite(tpc) && ch.remainCredits != null && Number(ch.remainCredits) > 0) {
+            totalRunnableTokens += Number(ch.remainCredits) * tpc;
+            runnableChannelCount++;
+          }
+        }
+        const dailyAvgTok = Number(o.dailyAvgTokens7d || 0);
+        const runwayDays = dailyAvgTok > 0 && totalRunnableTokens > 0
+          ? Math.min(999, Math.round((totalRunnableTokens / dailyAvgTok) * 10) / 10)
+          : null;
+        const creditPoolRemain = o.creditPoolRemain != null ? Number(o.creditPoolRemain) : Number(o.totalRemainCredits || 0);
+        const tokenPoolRemain = Number(o.tokenPoolRemain || 0);
+        const freeQuotaRemain = Number(o.freeQuotaRemain || 0);
+        const expCr24h = o.expiringCreditPool24h != null ? Number(o.expiringCreditPool24h) : Number(o.expiringCredits24h || 0);
+        const expCr7d = o.expiringCreditPool7d != null ? Number(o.expiringCreditPool7d) : Number(o.expiringCredits7d || 0);
+        const expTok24h = Number(o.expiringTokenPool24h || 0);
+        const expTok7d = Number(o.expiringTokenPool7d || 0);
+        return {
+          creditPoolRemain,
+          creditPoolUsed: Number(o.creditPoolUsed || 0),
+          tokenPoolRemain,
+          freeQuotaRemain,
+          totalRunnableTokens,
+          runnableChannelCount,
+          measuredRatioCount,
+          dailyAvgTok,
+          runwayDays,
+          expCr24h,
+          expCr7d,
+          expTok24h,
+          expTok7d,
+          expAcc24h: Number(o.expiringAccountCount24h || 0),
+          expAcc7d: Number(o.expiringAccountCount7d || 0),
+        };
+      });
+
+      // Channel Asset Matrix cards
+      const channelAssetCards = computed(() => {
+        const list = channels.value.map((ch) => {
+          const entry = ratioPerChannel.value[ch.channelId] || {};
+          const billingKind = ch.billingKind || entry.billingKind || 'credits_tiered';
+          const billingUnit = ch.billingUnit || entry.billingUnit || '积分';
+          const isFree = Boolean(ch.isFree || entry.isFree);
+          const tpc = getEffectiveTpc(ch.channelId);
+          const runnableTokens = (!isFree && tpc != null && Number.isFinite(tpc) && ch.remainCredits != null && Number(ch.remainCredits) > 0)
+            ? Number(ch.remainCredits) * tpc
+            : null;
+          const dailyReward = Number(entry.rewardStats?.dailyAvgActive || 0);
+          const todayReqs = Number(ch.periodStats?.today?.requests ?? ch.requests24h ?? 0);
+          const exp = expiryInfo(ch.nearestExpiryAt);
+          const hasActivity = ch.accountCount > 0 || (ch.remainCredits != null && ch.remainCredits > 0) || todayReqs > 0;
+          return {
+            ...ch,
+            billingKind,
+            billingUnit,
+            isFree,
+            runnableTokens,
+            dailyReward,
+            todayReqs,
+            exp,
+            hasActivity,
+          };
+        });
+        const filtered = showAllChannels.value ? list : list.filter((c) => c.hasActivity);
+        return filtered.sort((a, b) => {
+          const scoreA = (a.enabledAccountCount > 0 ? 1e15 : 0) + (a.runnableTokens || 0) + (a.remainCredits || 0);
+          const scoreB = (b.enabledAccountCount > 0 ? 1e15 : 0) + (b.runnableTokens || 0) + (b.remainCredits || 0);
+          return scoreB - scoreA;
+        });
+      });
+
+      // Account status filter counts
+      const accountFilterCounts = computed(() => {
+        const all = rawAccountList.value;
+        return {
+          all: all.length,
+          expiring: all.filter((a) => a.isExpiring).length,
+          low: all.filter((a) => a.isLow).length,
+          unsynced: all.filter((a) => !a.unlimited && a.remainCredits == null).length,
+          disabled: all.filter((a) => !a.enabled).length,
+        };
+      });
+
       const filteredAccountList = computed(() => {
-        let rows = Array.isArray(data.value?.accountQuotas) ? data.value.accountQuotas.slice() : [];
+        let rows = rawAccountList.value.slice();
         if (creditChannelFilter.value) {
           rows = rows.filter((a) => a.channelId === creditChannelFilter.value);
         }
-        if (creditSort.value === 'cost-desc') {
-          rows.sort((a, b) => Number(b.creditsCost || 0) - Number(a.creditsCost || 0));
+        if (accountStatusFilter.value === 'expiring') {
+          rows = rows.filter((a) => a.isExpiring);
+        } else if (accountStatusFilter.value === 'low') {
+          rows = rows.filter((a) => a.isLow);
+        } else if (accountStatusFilter.value === 'unsynced') {
+          rows = rows.filter((a) => !a.unlimited && a.remainCredits == null);
+        } else if (accountStatusFilter.value === 'disabled') {
+          rows = rows.filter((a) => !a.enabled);
+        }
+        const q = accountSearch.value.trim().toLowerCase();
+        if (q) {
+          rows = rows.filter((a) =>
+            String(a.accountName || '').toLowerCase().includes(q) ||
+            String(a.channelId || '').toLowerCase().includes(q) ||
+            String(a.planName || '').toLowerCase().includes(q)
+          );
+        }
+        if (creditSort.value === 'runnable-desc') {
+          rows.sort((a, b) => {
+            const va = a.estRunnableTokens === Infinity ? 1e18 : Number(a.estRunnableTokens ?? -1);
+            const vb = b.estRunnableTokens === Infinity ? 1e18 : Number(b.estRunnableTokens ?? -1);
+            return vb - va;
+          });
+        } else if (creditSort.value === 'cost24h-desc') {
+          rows.sort((a, b) => (Number(b.creditsCost24h || 0) - Number(a.creditsCost24h || 0)) || (Number(b.creditsCost || 0) - Number(a.creditsCost || 0)));
+        } else if (creditSort.value === 'req-desc') {
+          rows.sort((a, b) => (Number(b.requests || 0) - Number(a.requests || 0)));
         } else if (creditSort.value === 'expiry-asc') {
           rows.sort((a, b) => (Number(a.nearestExpiryAt) || 9e15) - (Number(b.nearestExpiryAt) || 9e15));
         } else {
@@ -7444,6 +7651,55 @@ export function create_CreditsHubView() {
         }
         return rows;
       });
+
+      const filteredModelList = computed(() => {
+        let rows = rawModelList.value.slice();
+        if (creditChannelFilter.value) {
+          rows = rows.filter((m) => m.channelId === creditChannelFilter.value);
+        }
+        const q = modelSearch.value.trim().toLowerCase();
+        if (q) {
+          rows = rows.filter((m) => String(m.model || '').toLowerCase().includes(q) || String(m.channelId || '').toLowerCase().includes(q));
+        }
+        if (modelSort.value === 'tokens') {
+          rows.sort((a, b) => Number(b.totalTokens || 0) - Number(a.totalTokens || 0));
+        } else if (modelSort.value === 'requests') {
+          rows.sort((a, b) => Number(b.requests || 0) - Number(a.requests || 0));
+        } else {
+          rows.sort((a, b) => Number(b.creditsCost || 0) - Number(a.creditsCost || 0) || Number(b.totalTokens || 0) - Number(a.totalTokens || 0));
+        }
+        return rows;
+      });
+
+      const modelMaxMetric = computed(() => {
+        const list = filteredModelList.value;
+        if (!list.length) return 1;
+        if (modelSort.value === 'tokens') return Math.max(1, ...list.map((m) => Number(m.totalTokens || 0)));
+        if (modelSort.value === 'requests') return Math.max(1, ...list.map((m) => Number(m.requests || 0)));
+        return Math.max(0.01, ...list.map((m) => Number(m.creditsCost || 0)));
+      });
+
+      const apiKeyMaxTokens = computed(() => {
+        const list = rawApiKeyList.value;
+        return list.length ? Math.max(1, ...list.map((k) => Number(k.totalTokens || 0))) : 1;
+      });
+
+      function togglePackages(accountId) {
+        expandedAccounts.value = {
+          ...expandedAccounts.value,
+          [accountId]: !expandedAccounts.value[accountId],
+        };
+      }
+
+      function selectChannelCard(cid) {
+        if (creditChannelFilter.value === cid) {
+          creditChannelFilter.value = '';
+          if (creditChartScale.value === 'single') creditChartScale.value = 'credits';
+        } else {
+          creditChannelFilter.value = cid;
+          creditChartScale.value = 'single';
+        }
+      }
 
       function disposeChart() {
         if (creditChart) {
@@ -7464,40 +7720,105 @@ export function create_CreditsHubView() {
         const useDaily = creditChartMode.value === 'daily' || (creditChartMode.value === 'auto' && daily.length >= 2);
         const pts = useDaily ? daily : (timeline.length ? timeline : daily);
         if (!pts.length) return;
+
         creditChart = R.echartsInit(creditChartEl.value);
-        const chTotals = {};
-        for (const p of pts) {
-          for (const [cid, val] of Object.entries(p.byChannel || {})) {
-            chTotals[cid] = Math.max(chTotals[cid] || 0, Number(val || 0));
-          }
-        }
-        const topCids = Object.entries(chTotals).sort((a, b) => b[1] - a[1]).slice(0, 4).map((x) => x[0]);
-        const series = [
-          {
-            name: '全站总剩余积分',
+        const isToken1to1Cid = (cid) => (ratioPerChannel.value[cid]?.billingKind === 'token_1to1') || cid === 'zcode-cn' || cid === 'zcode-intl';
+        const isFreeCid = (cid) => Boolean(ratioPerChannel.value[cid]?.isFree) || ratioPerChannel.value[cid]?.billingKind === 'free_quota';
+        const chName = (cid) => (channels.value.find((c) => c.channelId === cid)?.name) || cid;
+
+        let series = [];
+        let yAxisName = '积分';
+
+        if (creditChartScale.value === 'single') {
+          const focusCid = creditChannelFilter.value || channelAssetCards.value[0]?.channelId || Object.keys(pts[pts.length - 1]?.byChannel || {})[0];
+          const br = brand(focusCid);
+          const isTok = isToken1to1Cid(focusCid);
+          yAxisName = isTok ? 'Tokens' : '积分';
+          series = focusCid ? [{
+            name: `${chName(focusCid)} 余额`,
             type: 'line',
             smooth: true,
             symbolSize: 6,
             areaStyle: {
               color: new R.LinearGradient(0, 0, 0, 1, [
-                { offset: 0, color: 'rgba(5, 150, 105, 0.18)' },
-                { offset: 1, color: 'rgba(5, 150, 105, 0.01)' },
+                { offset: 0, color: 'rgba(79, 70, 229, 0.22)' },
+                { offset: 1, color: 'rgba(79, 70, 229, 0.01)' },
               ]),
             },
-            itemStyle: { color: '#059669' },
+            itemStyle: { color: br.color || '#4F46E5' },
             lineStyle: { width: 2.5 },
-            data: pts.map((p) => p.totalRemainCredits),
-          },
-          ...topCids.map((cid) => ({
-            name: (channels.value.find((c) => c.channelId === cid)?.name) || cid,
-            type: 'line',
-            smooth: true,
-            symbolSize: 4,
-            lineStyle: { width: 1.6, type: 'dashed' },
-            itemStyle: { color: brand(cid).color || '#64748B' },
-            data: pts.map((p) => p.byChannel?.[cid] ?? 0),
-          })),
-        ];
+            data: pts.map((p) => Number(p.byChannel?.[focusCid] ?? 0)),
+          }] : [];
+        } else if (creditChartScale.value === 'tokens') {
+          yAxisName = 'Tokens';
+          const tokCids = Array.from(new Set(pts.flatMap((p) => Object.keys(p.byChannel || {})))).filter(isToken1to1Cid);
+          series = [
+            {
+              name: 'Token 1:1 池合计',
+              type: 'line',
+              smooth: true,
+              symbolSize: 6,
+              areaStyle: {
+                color: new R.LinearGradient(0, 0, 0, 1, [
+                  { offset: 0, color: 'rgba(79, 70, 229, 0.18)' },
+                  { offset: 1, color: 'rgba(79, 70, 229, 0.01)' },
+                ]),
+              },
+              itemStyle: { color: '#4F46E5' },
+              lineStyle: { width: 2.5 },
+              data: pts.map((p) => p.tokenPoolRemain != null ? Number(p.tokenPoolRemain) : tokCids.reduce((s, c) => s + Number(p.byChannel?.[c] || 0), 0)),
+            },
+            ...tokCids.map((cid) => ({
+              name: chName(cid),
+              type: 'line',
+              smooth: true,
+              symbolSize: 4,
+              lineStyle: { width: 1.7, type: 'dashed' },
+              itemStyle: { color: brand(cid).color || '#6366F1' },
+              data: pts.map((p) => Number(p.byChannel?.[cid] ?? 0)),
+            })),
+          ];
+        } else {
+          // Default: Pure Credit Channels (unpolluted by ZCode 1:1 Tokens!)
+          yAxisName = '积分';
+          const chMax = {};
+          for (const p of pts) {
+            for (const [cid, val] of Object.entries(p.byChannel || {})) {
+              if (isToken1to1Cid(cid) || isFreeCid(cid)) continue;
+              chMax[cid] = Math.max(chMax[cid] || 0, Number(val || 0));
+            }
+          }
+          const topCreditCids = Object.entries(chMax).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).slice(0, 5).map((x) => x[0]);
+          series = [
+            {
+              name: '纯积分池合计',
+              type: 'line',
+              smooth: true,
+              symbolSize: 6,
+              areaStyle: {
+                color: new R.LinearGradient(0, 0, 0, 1, [
+                  { offset: 0, color: 'rgba(5, 150, 105, 0.18)' },
+                  { offset: 1, color: 'rgba(5, 150, 105, 0.01)' },
+                ]),
+              },
+              itemStyle: { color: '#059669' },
+              lineStyle: { width: 2.5 },
+              data: pts.map((p) => p.creditPoolRemain != null
+                ? Number(p.creditPoolRemain)
+                : Object.entries(p.byChannel || {}).reduce((s, [c, v]) => (!isToken1to1Cid(c) && !isFreeCid(c) ? s + Number(v || 0) : s), 0)),
+            },
+            ...topCreditCids.map((cid) => ({
+              name: chName(cid),
+              type: 'line',
+              smooth: true,
+              symbolSize: 4,
+              lineStyle: { width: 1.6, type: 'dashed' },
+              itemStyle: { color: brand(cid).color || '#64748B' },
+              data: pts.map((p) => Number(p.byChannel?.[cid] ?? 0)),
+            })),
+          ];
+        }
+
         creditChart.setOption({
           backgroundColor: 'transparent',
           tooltip: {
@@ -7506,9 +7827,10 @@ export function create_CreditsHubView() {
             borderColor: '#E2E8F0',
             borderWidth: 1,
             textStyle: { color: '#0F172A', fontSize: 12 },
+            valueFormatter: (v) => (yAxisName === 'Tokens' ? fmtTok(v) : fmtNum(Math.round(Number(v || 0) * 10) / 10)),
           },
-          legend: { textStyle: { color: '#475569', fontSize: 12 }, top: 2, left: 'center', itemGap: 14 },
-          grid: { left: 56, right: 20, top: 54, bottom: 26 },
+          legend: { type: 'scroll', textStyle: { color: '#475569', fontSize: 12 }, top: 2, left: 'center', itemGap: 14 },
+          grid: { left: 62, right: 20, top: 50, bottom: 26 },
           xAxis: {
             type: 'category',
             data: pts.map((p) => (useDaily ? String(p.dayKey || '').slice(5) : String(p.label || ''))),
@@ -7517,8 +7839,9 @@ export function create_CreditsHubView() {
           },
           yAxis: {
             type: 'value',
-            name: '积分',
-            axisLabel: { color: '#64748B', fontSize: 11 },
+            name: yAxisName,
+            nameTextStyle: { color: '#64748B', fontSize: 11 },
+            axisLabel: { color: '#64748B', fontSize: 11, formatter: fmtAxisVal },
             splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } },
           },
           series,
@@ -7559,6 +7882,48 @@ export function create_CreditsHubView() {
         }
       }
 
+      async function syncSingleChannel(cid, chLabel) {
+        if (syncingChannelId.value) return;
+        syncingChannelId.value = cid;
+        try {
+          const res = await R.apiFetch('/api/global/refresh-quotas', {
+            method: 'POST',
+            body: JSON.stringify({ channelIds: [cid] }),
+            timeoutMs: 45000,
+          });
+          emit('notify', `${chLabel || cid} 积分同步完成：成功 ${res.refreshed ?? 0} / ${res.totalTargets ?? 0}`);
+          await loadData(true);
+          emit('refresh-sidebar');
+        } catch (err) {
+          emit('notify', `${chLabel || cid} 同步失败：${err?.message || '网络异常'}`, 'error');
+        } finally {
+          syncingChannelId.value = '';
+        }
+      }
+
+      async function syncSingleAccount(acc) {
+        if (syncingAccountId.value) return;
+        syncingAccountId.value = acc.accountId;
+        try {
+          const res = await R.apiFetch('/api/global/refresh-quotas', {
+            method: 'POST',
+            body: JSON.stringify({ channelIds: [acc.channelId], accountIds: [acc.accountId] }),
+            timeoutMs: 30000,
+          });
+          const item = res?.results?.[0];
+          if (item?.success) {
+            emit('notify', `账号 ${acc.accountName} 余额已同步${item.remainCredits != null ? `：剩余 ${fmtNum(item.remainCredits)}` : ''}`);
+          } else {
+            emit('notify', `账号 ${acc.accountName} 同步提示：${item?.message || '未返回新余额'}`, 'warn');
+          }
+          await loadData(true);
+        } catch (err) {
+          emit('notify', `账号 ${acc.accountName} 同步失败：${err?.message || '异常'}`, 'error');
+        } finally {
+          syncingAccountId.value = '';
+        }
+      }
+
       async function runAllCheckins() {
         if (runningCheckins.value) return;
         runningCheckins.value = true;
@@ -7588,7 +7953,7 @@ export function create_CreditsHubView() {
         emit('tab-change', id);
       }
 
-      watch([activeTab, creditChartMode], async () => {
+      watch([activeTab, creditChartMode, creditChartScale, creditChannelFilter], async () => {
         await nextTick();
         renderCreditChart();
       });
@@ -7602,274 +7967,577 @@ export function create_CreditsHubView() {
         disposeChart();
       });
 
-      return () => h('div', { class: 'page' }, [
-        h('header', { class: 'page-header' }, [
-          h('div', { class: 'page-header-inner' }, [
-            h('div', { class: 'page-head-top' }, [
-              h('div', { class: 'page-title-block' }, [
-                h('div', { class: 'page-title-icon', style: { background: '#FEF3C7', color: '#D97706', borderColor: '#FDE68A' } }, [
-                  h(R.Icon, { name: 'gift', size: 18 }),
-                ]),
-                h('div', { style: { 'min-width': '0', flex: '1' } }, [
-                  h('div', { class: 'page-title-row' }, [
-                    h('h1', { class: 'page-title' }, '积分与性价比'),
-                    h('span', { class: 'pill amber' }, 'FEFO 临期优先'),
+      return () => {
+        const km = kpiMetrics.value;
+        const fCnt = accountFilterCounts.value;
+
+        return h('div', null, [
+          h('header', { class: 'page-header' }, [
+            h('div', { class: 'page-header-inner' }, [
+              h('div', { class: 'page-header-top' }, [
+                h('div', { class: 'page-identity' }, [
+                  h('div', { class: 'ch-badge lg', style: { background: '#FEF3C7', color: '#D97706', borderColor: '#FDE68A' } }, [
+                    h(R.Icon, { name: 'gift', size: 18 }),
                   ]),
-                  h('p', { class: 'page-desc' }, '全站官方积分余额、14 天结余趋势、账号临期配额、模型/密钥归因及积分与 Token 性价比测算。'),
+                  h('div', { style: { 'min-width': '0', flex: '1' } }, [
+                    h('div', { class: 'page-title-row' }, [
+                      h('h1', { class: 'page-title' }, '积分与性价比'),
+                      h('span', { class: 'pill amber' }, 'FEFO 临期优先'),
+                      km.expAcc24h > 0 ? h('span', { class: 'pill red' }, `24h 临期 ${km.expAcc24h} 号`) : null,
+                    ]),
+                    h('p', { class: 'page-desc' }, '分口径资产池监控、14 天多量纲结余走势、账号多包临期明细、模型/密钥归因及跨渠道同模型比价。'),
+                  ]),
+                ]),
+                h('div', { class: 'header-actions' }, [
+                  h('button', { type: 'button', class: 'btn sm', disabled: runningCheckins.value, onClick: runAllCheckins }, [
+                    h(R.Icon, { name: 'check', size: 14 }),
+                    runningCheckins.value ? ' 补签中...' : ' 一键补签',
+                  ]),
+                  h('button', { type: 'button', class: 'btn sm', disabled: syncingQuotas.value, onClick: syncAllQuotas }, [
+                    h(R.Icon, { name: 'gift', size: 14 }),
+                    syncingQuotas.value ? ' 同步中...' : ' 同步全站积分',
+                  ]),
+                  h('button', { type: 'button', class: 'btn primary sm', disabled: loading.value, onClick: () => loadData(false) }, [
+                    h(R.Icon, { name: 'refresh', size: 14 }),
+                    loading.value ? ' 刷新中...' : ' 刷新',
+                  ]),
                 ]),
               ]),
-              h('div', { class: 'page-head-actions' }, [
-                h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, disabled: runningCheckins.value, onClick: runAllCheckins }, [
-                  h(R.Icon, { name: 'check', size: 14 }),
-                  runningCheckins.value ? ' 补签中...' : ' 一键补签',
-                ]),
-                h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, disabled: syncingQuotas.value, onClick: syncAllQuotas }, [
+              h('nav', { class: 'tabs-bar' }, [
+                h('button', {
+                  type: 'button',
+                  class: wt(['tab-btn', { active: activeTab.value === 'quota' }]),
+                  onClick: () => switchTab('quota'),
+                }, [
                   h(R.Icon, { name: 'gift', size: 14 }),
-                  syncingQuotas.value ? ' 同步中...' : ' 同步全站积分',
+                  h('span', null, '积分与配额监控'),
+                  data.value ? h('span', { class: 'tab-count' }, fmtNum(Math.round(km.creditPoolRemain))) : null,
                 ]),
-                h('button', { type: 'button', class: 'btn primary sm', style: { height: '32px' }, disabled: loading.value, onClick: () => loadData(false) }, [
-                  h(R.Icon, { name: 'refresh', size: 14 }),
-                  loading.value ? ' 刷新中...' : ' 刷新',
+                h('button', {
+                  type: 'button',
+                  class: wt(['tab-btn', { active: activeTab.value === 'ratio' }]),
+                  onClick: () => switchTab('ratio'),
+                }, [
+                  h(R.Icon, { name: 'cpu', size: 14 }),
+                  h('span', null, '积分 / Token 性价比与比价'),
+                  data.value ? h('span', { class: 'tab-count' }, `${km.measuredRatioCount}/${channels.value.length || 23}`) : null,
                 ]),
-              ]),
-            ]),
-            h('nav', { class: 'tabs-bar' }, [
-              h('button', {
-                type: 'button',
-                class: wt(['tab-btn', { active: activeTab.value === 'quota' }]),
-                onClick: () => switchTab('quota'),
-              }, [
-                h(R.Icon, { name: 'gift', size: 14 }),
-                h('span', null, '积分与配额监控'),
-                ov.value.totalRemainCredits != null ? h('span', { class: 'tab-count' }, fmtNum(ov.value.totalRemainCredits)) : null,
-              ]),
-              h('button', {
-                type: 'button',
-                class: wt(['tab-btn', { active: activeTab.value === 'ratio' }]),
-                onClick: () => switchTab('ratio'),
-              }, [
-                h(R.Icon, { name: 'cpu', size: 14 }),
-                h('span', null, '积分 / Token 性价比'),
               ]),
             ]),
           ]),
-        ]),
 
-        h('div', { class: 'page-body' }, [
-          !data.value
-            ? h('section', { class: 'panel' }, [
-                h('div', { class: 'panel-body', style: { 'text-align': 'center', padding: '36px 16px' } }, [
-                  loading.value
-                    ? h('div', { class: 'row', style: { 'justify-content': 'center', gap: '10px' } }, [
-                        h('span', { class: 'cph-spinner' }),
-                        h('span', { class: 'text-muted' }, '正在加载全站积分与配额数据...'),
-                      ])
-                    : h('div', null, [
-                        h('div', { class: 'text-rose', style: { 'margin-bottom': '10px' } }, errorMsg.value || '暂无数据'),
-                        h('button', { type: 'button', class: 'btn primary sm', onClick: () => loadData(false) }, '重试加载'),
-                      ]),
-                ]),
-              ])
-            : activeTab.value === 'ratio'
-              ? h('div', { key: 'credits-ratio' }, [
-                  h(CreditTokenRatioTab, {
-                    overviewData: data.value,
-                    onNotify: (m, l) => emit('notify', m, l),
-                    onOpenChannel: (cid, tab) => emit('open-channel', cid, tab),
-                    onRefresh: () => loadData(false),
-                  }),
+          h('div', { class: 'workspace-body' }, [
+            !data.value
+              ? h('section', { class: 'panel' }, [
+                  h('div', { class: 'panel-body', style: { 'text-align': 'center', padding: '40px 16px' } }, [
+                    loading.value
+                      ? h('div', { class: 'row', style: { 'justify-content': 'center', gap: '10px' } }, [
+                          h('span', { class: 'cph-spinner' }),
+                          h('span', { class: 'text-muted' }, '正在加载全站积分、配额与性价比数据...'),
+                        ])
+                      : h('div', null, [
+                          h('div', { class: 'text-rose', style: { 'margin-bottom': '10px' } }, errorMsg.value || '暂无数据'),
+                          h('button', { type: 'button', class: 'btn primary sm', onClick: () => loadData(false) }, '重试加载'),
+                        ]),
+                  ]),
                 ])
-              : h('div', { key: 'credits-quota', style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
-                  h('div', { class: 'kpi-grid' }, [
-                    h('div', { class: 'kpi-card' }, [
-                      h('div', { class: 'kpi-label' }, '全站总剩余官方积分'),
-                      h('div', { class: 'kpi-value text-emerald tabular' }, fmtNum(ov.value.totalRemainCredits)),
-                      h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } }, `已同步 ${ov.value.probedAccountCount ?? 0}/${ov.value.totalAccountCount ?? 0} 个账号配额快照`),
-                    ]),
-                    h('div', { class: 'kpi-card' }, [
-                      h('div', { class: 'kpi-label' }, '反代加权预估总消耗'),
-                      h('div', { class: 'kpi-value tabular' }, fmtCredits(ov.value.totalCreditsCost)),
-                      h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } }, `官方接口已上报已用 ${fmtNum(ov.value.totalUsedCredits)}`),
-                    ]),
-                    h('div', { class: 'kpi-card' }, [
-                      h('div', { class: 'kpi-label' }, '24 小时内即将到期积分'),
-                      h('div', { class: 'kpi-value text-rose tabular' }, fmtNum(ov.value.expiringCredits24h)),
-                      h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '4px' } }, 'FEFO 策略自动优先消耗最临期额度'),
-                    ]),
-                    h('div', { class: 'kpi-card' }, [
-                      h('div', { class: 'kpi-label' }, '7 天内即将到期积分'),
-                      h('div', { class: 'kpi-value text-amber tabular' }, fmtNum(ov.value.expiringCredits7d)),
-                      h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '4px' } }, '建议配合每日自动签到与活动领奖续航'),
-                    ]),
-                  ]),
-
-                  h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
-                    h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
-                      h('div', null, [
-                        h('div', { class: 'panel-title' }, '全站与分舱官方积分余额变化趋势 (近 14 天快照)'),
-                        h('div', { class: 'panel-subtitle' }, `共 ${data.value.creditHistory?.totalPoints || 0} 次采样，追踪日均净消耗与签到回血走势`),
-                      ]),
-                      h('div', { class: 'segmented' }, [
-                        ['auto', '智能视图'],
-                        ['timeline', '逐次采样'],
-                        ['daily', '按日结余'],
-                      ].map(([m, label]) => h('button', {
-                        key: m,
-                        type: 'button',
-                        class: wt(['seg-btn', { active: creditChartMode.value === m }]),
-                        onClick: () => { creditChartMode.value = m; },
-                      }, label))),
-                    ]),
-                    h('div', { class: 'panel-body' }, [
-                      (data.value.creditHistory?.totalPoints || 0) > 0
-                        ? h('div', { ref: (el) => { creditChartEl.value = el; }, style: { height: '240px', width: '100%' } })
-                        : h('div', { class: 'text-muted', style: { 'text-align': 'center', padding: '28px', 'font-size': '13px' } }, '暂无积分历史快照，点击右上角「同步全站积分」立即采集首组快照'),
-                    ]),
-                  ]),
-
-                  h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
-                    h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
-                      h('div', null, [
-                        h('div', { class: 'panel-title' }, `各账号实时配额与积分消耗排行 (${filteredAccountList.value.length})`),
-                        h('div', { class: 'panel-subtitle' }, '点击账号名称直达所属分舱账号列表；临期额度会按 FEFO 自动优先耗尽'),
-                      ]),
-                      h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                        h('select', {
-                          class: 'select cph-select-inline',
-                          value: creditChannelFilter.value,
-                          onChange: (ev) => { creditChannelFilter.value = ev.target.value; },
-                        }, [
-                          h('option', { value: '' }, '全部专区'),
-                          ...channels.value.map((ch) => h('option', { key: ch.channelId, value: ch.channelId }, ch.name)),
+              : activeTab.value === 'ratio'
+                ? h('div', { key: 'credits-ratio' }, [
+                    h(CreditTokenRatioTab, {
+                      overviewData: data.value,
+                      onNotify: (m, l) => emit('notify', m, l),
+                      onOpenChannel: (cid, tab) => emit('open-channel', cid, tab),
+                      onRefresh: () => loadData(true),
+                    }),
+                  ])
+                : h('div', { key: 'credits-quota', style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+                    // ─── ZONE 1: UNIT-SEPARATED 4-KPI HERO STRIP ───
+                    h('div', { class: 'cph-cr-kpi-grid' }, [
+                      h('div', { class: 'cph-cr-kpi', style: { '--cr-accent': '#059669' } }, [
+                        h('div', { class: 'cph-cr-kpi-head' }, [
+                          h('span', null, '积分池总余量 (不含1:1直扣)'),
+                          h('span', { class: 'pill green' }, '纯积分'),
                         ]),
-                        h('select', {
-                          class: 'select cph-select-inline',
-                          value: creditSort.value,
-                          onChange: (ev) => { creditSort.value = ev.target.value; },
-                        }, [
-                          h('option', { value: 'remain-desc' }, '剩余积分从高到低'),
-                          h('option', { value: 'cost-desc' }, '预估消耗从高到低'),
-                          h('option', { value: 'expiry-asc' }, '最快到期优先'),
+                        h('div', { class: 'cph-cr-kpi-val text-emerald tabular' }, fmtNum(Math.round(km.creditPoolRemain * 10) / 10)),
+                        h('div', { class: 'cph-cr-kpi-sub tabular' }, [
+                          h('span', null, `已同步 ${ov.value.probedAccountCount ?? 0}/${ov.value.totalAccountCount ?? 0} 号`),
+                          km.creditPoolUsed > 0 ? h('span', null, `· 官方已用 ${fmtNum(Math.round(km.creditPoolUsed))}`) : null,
+                          km.freeQuotaRemain > 0 ? h('span', null, `· 免费额度 ${fmtNum(km.freeQuotaRemain)}`) : null,
+                        ]),
+                      ]),
+
+                      h('div', { class: 'cph-cr-kpi', style: { '--cr-accent': '#4F46E5' } }, [
+                        h('div', { class: 'cph-cr-kpi-head' }, [
+                          h('span', null, 'Token 1:1 直扣池'),
+                          h('span', { class: 'pill blue' }, 'ZCode 等'),
+                        ]),
+                        h('div', { class: 'cph-cr-kpi-val tabular', style: { color: '#4338CA' } }, km.tokenPoolRemain > 0 ? fmtTok(km.tokenPoolRemain) : '0'),
+                        h('div', { class: 'cph-cr-kpi-sub tabular' }, [
+                          h('span', null, km.tokenPoolRemain > 0 ? '独立按 1:1 Token 计量，不污染积分总量' : '当前暂无 1:1 Token 直扣池余额'),
+                          km.expTok7d > 0 ? h('span', { class: 'text-amber' }, `· 7d 临期 ${fmtTok(km.expTok7d)}`) : null,
+                        ]),
+                      ]),
+
+                      h('div', { class: 'cph-cr-kpi', style: { '--cr-accent': '#2563EB' } }, [
+                        h('div', { class: 'cph-cr-kpi-head' }, [
+                          h('span', null, '全站等效可跑总 Tokens'),
+                          km.runwayDays != null
+                            ? h('span', { class: wt(['pill', km.runwayDays < 7 ? 'red' : km.runwayDays < 30 ? 'amber' : 'green']) }, `续航 ~${km.runwayDays >= 999 ? '999+' : km.runwayDays}天`)
+                            : null,
+                        ]),
+                        h('div', { class: 'cph-cr-kpi-val text-accent tabular' }, km.totalRunnableTokens > 0 ? fmtTok(km.totalRunnableTokens) : '—'),
+                        h('div', { class: 'cph-cr-kpi-sub tabular' }, [
+                          h('span', null, km.dailyAvgTok > 0 ? `近 7 日均耗 ${fmtTok(km.dailyAvgTok)}/天` : `涵盖 ${km.runnableChannelCount} 个已标定渠道`),
+                          h('button', { type: 'button', class: 'cph-kpi-inline-link', onClick: () => switchTab('ratio') }, '比价/校准 →'),
+                        ]),
+                      ]),
+
+                      h('div', {
+                        class: 'cph-cr-kpi is-clickable',
+                        style: { '--cr-accent': km.expCr24h > 0 || km.expAcc24h > 0 ? '#E11D48' : '#D97706' },
+                        onClick: () => {
+                          accountStatusFilter.value = accountStatusFilter.value === 'expiring' ? 'all' : 'expiring';
+                          creditSort.value = 'expiry-asc';
+                        },
+                      }, [
+                        h('div', { class: 'cph-cr-kpi-head' }, [
+                          h('span', null, '临期积分预警 (24h / 7d)'),
+                          h('span', { class: wt(['pill', km.expAcc24h > 0 ? 'red' : 'amber']) }, `${km.expAcc7d} 号临期`),
+                        ]),
+                        h('div', { class: wt(['cph-cr-kpi-val tabular', km.expCr24h > 0 ? 'text-rose' : 'text-amber']) },
+                          `${fmtNum(Math.round(km.expCr24h))} / ${fmtNum(Math.round(km.expCr7d))}`
+                        ),
+                        h('div', { class: 'cph-cr-kpi-sub' }, [
+                          h('span', null, accountStatusFilter.value === 'expiring' ? '已筛选临期账号（再次点击取消）' : '点击立即筛选临期账号 · FEFO 优先消耗'),
                         ]),
                       ]),
                     ]),
-                    h('div', { class: 'table-wrap' }, [
-                      h('table', null, [
-                        h('thead', null, [
-                          h('tr', null, [
-                            h('th', null, '专区 / 账号'),
-                            h('th', null, '状态 / 套餐'),
-                            h('th', null, '官方剩余 / 已用 / 总额'),
-                            h('th', null, '临期额度 / 到期倒计时'),
-                            h('th', null, '反代请求 (24h / 累计)'),
-                            h('th', null, '预估消耗 (24h / 累计)'),
-                            h('th', null, '最近使用 / 同步'),
+
+                    // ─── ZONE 2: CHANNEL ASSET HEALTH MATRIX ───
+                    h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+                      h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
+                        h('div', null, [
+                          h('div', { class: 'panel-title' }, `分专区资产健康矩阵 (${channelAssetCards.value.length})`),
+                          h('div', { class: 'panel-subtitle' }, '点击卡片筛选下方趋势图与账号表；每张卡片支持一键单独同步该专区官方配额'),
+                        ]),
+                        h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                          creditChannelFilter.value
+                            ? h('button', {
+                                type: 'button',
+                                class: 'btn sm',
+                                onClick: () => { creditChannelFilter.value = ''; if (creditChartScale.value === 'single') creditChartScale.value = 'credits'; },
+                              }, `清除筛选 (${creditChannelFilter.value})`)
+                            : null,
+                          h('button', {
+                            type: 'button',
+                            class: 'btn sm',
+                            onClick: () => { showAllChannels.value = !showAllChannels.value; },
+                          }, showAllChannels.value ? '仅看活跃专区' : `展开全部 (${channels.value.length})`),
+                        ]),
+                      ]),
+                      h('div', { class: 'panel-body' }, [
+                        channelAssetCards.value.length === 0
+                          ? h('div', { class: 'text-muted', style: { 'text-align': 'center', padding: '16px', 'font-size': '13px' } }, '暂无活跃专区数据')
+                          : h('div', { class: 'cph-cr-asset-grid' },
+                              channelAssetCards.value.map((ch) => {
+                                const b = brand(ch.channelId);
+                                const isActive = creditChannelFilter.value === ch.channelId;
+                                const isSyncing = syncingChannelId.value === ch.channelId;
+                                return h('div', {
+                                  key: ch.channelId,
+                                  class: wt(['cph-cr-asset-card', { active: isActive }]),
+                                  onClick: () => selectChannelCard(ch.channelId),
+                                }, [
+                                  h('div', { class: 'cph-cr-asset-head' }, [
+                                    h('div', { class: 'cph-cr-asset-id' }, [
+                                      h('span', { class: 'ch-badge', style: { width: '24px', height: '24px', 'font-size': '9.5px', background: b.bg, color: b.color, borderColor: b.border } }, b.icon || ch.badge),
+                                      h('div', { class: 'cph-cr-asset-name', title: ch.name }, ch.name),
+                                    ]),
+                                    h('span', { class: wt(['pill', ch.isFree ? 'green' : ch.billingKind === 'token_1to1' ? 'blue' : 'slate']), style: { 'font-size': '10px', padding: '1px 6px' } },
+                                      ch.billingKind === 'token_1to1' ? '1:1 Tok' : ch.billingUnit
+                                    ),
+                                  ]),
+                                  h('div', { class: 'cph-cr-asset-bal tabular mono' }, [
+                                    h('span', { style: { color: ch.remainCredits > 0 ? 'var(--ink)' : 'var(--muted)' } },
+                                      ch.isFree && ch.remainCredits == null ? '免费额度' : fmtCompactBalance(ch.remainCredits, ch.billingKind)
+                                    ),
+                                    ch.runnableTokens != null && ch.billingKind !== 'token_1to1'
+                                      ? h('span', { class: 'text-muted', style: { 'font-size': '11px', 'font-weight': '600' } }, `≈ ${fmtTok(ch.runnableTokens)}`)
+                                      : null,
+                                  ]),
+                                  h('div', { class: 'cph-cr-asset-meta tabular' }, [
+                                    ch.dailyReward > 0
+                                      ? h('span', { class: 'cph-ratio-checkin-pill' }, `签到 +${fmtNum(Math.round(ch.dailyReward))}/天`)
+                                      : null,
+                                    ch.expiringRemain > 0 && ch.nearestExpiryAt
+                                      ? h('span', { class: wt(['pill', ch.exp.urgent ? 'red' : 'amber']), style: { 'font-size': '10px', padding: '0 6px' } }, `临期 ${ch.exp.text}`)
+                                      : null,
+                                  ]),
+                                  h('div', { class: 'cph-cr-asset-foot', onClick: (ev) => ev.stopPropagation() }, [
+                                    h('span', { class: 'tabular' }, `${ch.enabledAccountCount}/${ch.accountCount} 号 · 今日 ${ch.todayReqs} 次`),
+                                    h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'nowrap' } }, [
+                                      h('button', {
+                                        type: 'button',
+                                        class: 'cph-ratio-chip',
+                                        disabled: Boolean(syncingChannelId.value),
+                                        onClick: () => syncSingleChannel(ch.channelId, ch.name),
+                                      }, isSyncing ? '同步中' : '同步'),
+                                      h('button', {
+                                        type: 'button',
+                                        class: 'cph-ratio-chip accent',
+                                        onClick: () => emit('open-channel', ch.channelId),
+                                      }, '分舱'),
+                                    ]),
+                                  ]),
+                                ]);
+                              })
+                            ),
+                      ]),
+                    ]),
+
+                    // ─── ZONE 3: MULTI-SCALE 14-DAY TREND CHART ───
+                    h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+                      h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
+                        h('div', null, [
+                          h('div', { class: 'panel-title' }, '官方余额多量纲变化趋势 (近 14 天快照)'),
+                          h('div', { class: 'panel-subtitle' }, `共 ${data.value.creditHistory?.totalPoints || 0} 次采样 · 已按「纯积分池」与「Token 1:1 池」隔离刻度，避免大额直扣压扁折线`),
+                        ]),
+                        h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                          h('div', { class: 'segmented' }, [
+                            ['credits', '纯积分渠道'],
+                            ['tokens', 'Token 1:1 池'],
+                            ['single', creditChannelFilter.value ? `聚焦 ${creditChannelFilter.value}` : '单渠道聚焦'],
+                          ].map(([sc, label]) => h('button', {
+                            key: sc,
+                            type: 'button',
+                            class: wt(['seg-btn', { active: creditChartScale.value === sc }]),
+                            onClick: () => { creditChartScale.value = sc; },
+                          }, label))),
+                          h('div', { class: 'cph-seg-sm' }, [
+                            ['auto', '智能'],
+                            ['timeline', '逐次'],
+                            ['daily', '按日'],
+                          ].map(([m, label]) => h('button', {
+                            key: m,
+                            type: 'button',
+                            class: wt(['cph-seg-sm-btn', { active: creditChartMode.value === m }]),
+                            onClick: () => { creditChartMode.value = m; },
+                          }, label))),
+                        ]),
+                      ]),
+                      h('div', { class: 'panel-body' }, [
+                        (data.value.creditHistory?.totalPoints || 0) > 0
+                          ? h('div', { ref: (el) => { creditChartEl.value = el; }, style: { height: '250px', width: '100%' } })
+                          : h('div', { class: 'text-muted', style: { 'text-align': 'center', padding: '28px', 'font-size': '13px' } }, '暂无积分历史快照，点击右上角「同步全站积分」立即采集首组快照'),
+                      ]),
+                    ]),
+
+                    // ─── ZONE 4: SEARCHABLE ACCOUNT QUOTA & PACKAGES TABLE ───
+                    h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+                      h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
+                        h('div', null, [
+                          h('div', { class: 'panel-title' }, `各账号实时配额、积分包与消耗明细 (${filteredAccountList.value.length} / ${rawAccountList.value.length})`),
+                          h('div', { class: 'panel-subtitle' }, '点击账号直达所属分舱；支持展开多积分包到期清单与单号一键同步'),
+                        ]),
+                        h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                          h('select', {
+                            class: 'select cph-select-inline',
+                            value: creditChannelFilter.value,
+                            onChange: (ev) => { creditChannelFilter.value = ev.target.value; },
+                          }, [
+                            h('option', { value: '' }, '全部专区'),
+                            ...channels.value.map((ch) => h('option', { key: ch.channelId, value: ch.channelId }, ch.name)),
+                          ]),
+                          h('select', {
+                            class: 'select cph-select-inline',
+                            value: creditSort.value,
+                            onChange: (ev) => { creditSort.value = ev.target.value; },
+                          }, [
+                            h('option', { value: 'remain-desc' }, '剩余从高到低'),
+                            h('option', { value: 'runnable-desc' }, '等效可跑 Token 从高到低'),
+                            h('option', { value: 'expiry-asc' }, '最快到期优先'),
+                            h('option', { value: 'cost24h-desc' }, '24h 消耗从高到低'),
+                            h('option', { value: 'req-desc' }, '累计请求从高到低'),
                           ]),
                         ]),
-                        h('tbody', null, filteredAccountList.value.length === 0
-                          ? [h('tr', null, [h('td', { colspan: '7', class: 'text-muted', style: { 'text-align': 'center', padding: '22px' } }, '暂无匹配账号数据')])]
-                          : filteredAccountList.value.map((acc) => {
-                              const b = brand(acc.channelId);
-                              const exp = expiryInfo(acc.nearestExpiryAt);
-                              return h('tr', { key: acc.accountId }, [
-                                h('td', null, [
-                                  h('span', { class: 'pill', style: { background: b.bg, color: b.color, borderColor: b.border, 'font-size': '10.5px' } }, acc.channelId),
-                                  h('button', { type: 'button', class: 'cph-link-btn', style: { 'margin-left': '6px' }, onClick: () => emit('open-channel', acc.channelId) }, acc.accountName),
-                                ]),
-                                h('td', null, [
-                                  h('span', { class: wt(['pill', acc.enabled ? 'green' : 'red']) }, acc.enabled ? '启用' : '停用'),
-                                  acc.planName ? h('span', { class: 'text-muted', style: { 'margin-left': '6px', 'font-size': '11.5px' } }, acc.planName) : null,
-                                ]),
-                                h('td', { class: 'tabular mono' }, [
-                                  acc.unlimited
-                                    ? h('span', { class: 'pill green' }, '无限额')
-                                    : acc.remainCredits != null
-                                      ? h('strong', { class: 'text-emerald' }, fmtNum(acc.remainCredits))
-                                      : h('span', { class: 'text-muted' }, '待同步'),
-                                  acc.usedCredits != null ? h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, ` / 用 ${fmtNum(acc.usedCredits)}`) : null,
-                                  acc.totalCredits != null ? h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, ` / 总 ${fmtNum(acc.totalCredits)}`) : null,
-                                ]),
-                                h('td', { class: 'tabular' }, [
-                                  acc.expiringRemain > 0 ? h('span', { class: 'text-amber', style: { 'font-weight': '600' } }, `${fmtNum(acc.expiringRemain)} · `) : null,
-                                  h('span', { class: exp.urgent ? 'text-rose' : 'text-muted', style: { 'font-size': '12px' } }, exp.text),
-                                ]),
-                                h('td', { class: 'tabular' }, `${acc.requests24h ?? 0} / ${acc.requests ?? 0} (${pct(acc.successRate)})`),
-                                h('td', { class: 'tabular mono' }, `${fmtCredits(acc.creditsCost24h)} / ${fmtCredits(acc.creditsCost)}`),
-                                h('td', { class: 'text-muted', style: { 'font-size': '11px', 'line-height': '1.4' } }, [
-                                  h('div', null, `调 ${fmtTime(acc.lastUsedAt)}`),
-                                  h('div', null, `刷 ${fmtTime(acc.quotaUpdatedAt)}`),
-                                ]),
-                              ]);
-                            })),
                       ]),
-                    ]),
-                  ]),
-
-                  h('div', { class: 'cph-credits-two-col' }, [
-                    h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
-                      h('div', { class: 'panel-header' }, [
-                        h('div', null, [
-                          h('div', { class: 'panel-title' }, `按模型倍率与积分消耗排行 (${modelList.value.length})`),
-                          h('div', { class: 'panel-subtitle' }, '展示各模型计费倍率、Token 构成与累计预估积分'),
+                      h('div', { class: 'cph-cr-filter-bar' }, [
+                        h('div', { class: 'cph-cr-filter-left' }, [
+                          ...[
+                            ['all', `全部 (${fCnt.all})`],
+                            ['expiring', `临期预警 (${fCnt.expiring})`],
+                            ['low', `余额偏低 (${fCnt.low})`],
+                            ['unsynced', `待同步 (${fCnt.unsynced})`],
+                            ['disabled', `已停用 (${fCnt.disabled})`],
+                          ].map(([id, lbl]) => h('button', {
+                            key: id,
+                            type: 'button',
+                            class: wt(['cph-ratio-chip', { active: accountStatusFilter.value === id }]),
+                            onClick: () => { accountStatusFilter.value = id; },
+                          }, lbl)),
+                        ]),
+                        h('div', { class: 'cph-cr-filter-right' }, [
+                          h('input', {
+                            type: 'text',
+                            class: 'input cph-cr-search',
+                            placeholder: '搜账号名 / 渠道 / 套餐...',
+                            value: accountSearch.value,
+                            onInput: (ev) => { accountSearch.value = ev.target.value; },
+                          }),
                         ]),
                       ]),
                       h('div', { class: 'table-wrap' }, [
                         h('table', null, [
-                          h('thead', null, [h('tr', null, [
-                            h('th', null, '模型 / 渠道'),
-                            h('th', null, '倍率'),
-                            h('th', null, '请求'),
-                            h('th', null, '净入 / 缓存 / 出'),
-                            h('th', null, '预估积分'),
-                          ])]),
-                          h('tbody', null, modelList.value.length === 0
-                            ? [h('tr', null, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无模型调用记录')])]
-                            : modelList.value.slice(0, 20).map((m) => h('tr', { key: `${m.channelId}::${m.model}` }, [
-                                h('td', null, [
-                                  h('div', { class: 'mono', style: { 'font-weight': '600', 'font-size': '12px' } }, m.model),
-                                  h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, m.channelId),
-                                ]),
-                                h('td', null, m.creditsTag ? h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, m.creditsTag) : h('span', { class: 'text-muted' }, '—')),
-                                h('td', { class: 'tabular', style: { 'font-size': '12px' } }, `${m.requests} (${pct(m.successRate)})`),
-                                h('td', { class: 'tabular mono', style: { 'font-size': '11px' } }, `${fmtTok(m.uncachedInputTokens)} / ${fmtTok(m.cachedTokens)} / ${fmtTok(m.outputTokens)}`),
-                                h('td', { class: 'tabular mono' }, [h('strong', null, fmtCredits(m.creditsCost))]),
-                              ]))),
+                          h('thead', null, [
+                            h('tr', null, [
+                              h('th', null, '专区 / 账号'),
+                              h('th', null, '状态 / 套餐 / 积分包'),
+                              h('th', null, '官方剩余 / 使用进度'),
+                              h('th', null, '等效可跑 Token'),
+                              h('th', null, '临期额度 / 倒计时'),
+                              h('th', null, '请求 & 消耗 (24h / 累计)'),
+                              h('th', null, '同步 / 操作'),
+                            ]),
+                          ]),
+                          h('tbody', null, filteredAccountList.value.length === 0
+                            ? [h('tr', { key: 'acc-empty' }, [h('td', { colspan: '7', class: 'text-muted', style: { 'text-align': 'center', padding: '24px' } }, '当前筛选条件下暂无匹配账号')])]
+                            : filteredAccountList.value.flatMap((acc) => {
+                                const b = brand(acc.channelId);
+                                const exp = expiryInfo(acc.nearestExpiryAt);
+                                const hasPkgs = acc.packages.length > 0;
+                                const isOpen = Boolean(expandedAccounts.value[acc.accountId]);
+                                const progPct = (!acc.unlimited && acc.totalCredits > 0 && acc.remainCredits != null)
+                                  ? Math.max(0, Math.min(100, (acc.remainCredits / acc.totalCredits) * 100))
+                                  : null;
+                                const progColor = progPct == null ? '#10B981' : (progPct <= 15 ? '#EF4444' : progPct <= 40 ? '#F59E0B' : '#10B981');
+                                const rowList = [
+                                  h('tr', { key: acc.accountId }, [
+                                    h('td', null, [
+                                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'nowrap' } }, [
+                                        h('span', { class: 'pill', style: { background: b.bg, color: b.color, borderColor: b.border, 'font-size': '10.5px', 'flex-shrink': '0' } }, acc.channelId),
+                                        h('button', { type: 'button', class: 'cph-link-btn', onClick: () => emit('open-channel', acc.channelId) }, acc.accountName),
+                                      ]),
+                                      acc.lastError
+                                        ? h('div', { class: 'text-rose', style: { 'font-size': '10.5px', 'margin-top': '2px', 'max-width': '220px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: acc.lastError }, `⚠ ${acc.lastError}`)
+                                        : null,
+                                    ]),
+                                    h('td', null, [
+                                      h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'wrap' } }, [
+                                        h('span', { class: wt(['pill', acc.enabled ? 'green' : 'red']) }, acc.enabled ? '启用' : '停用'),
+                                        acc.planName ? h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, acc.planName) : null,
+                                        hasPkgs
+                                          ? h('button', {
+                                              type: 'button',
+                                              class: wt(['cph-cr-pkg-toggle', { open: isOpen }]),
+                                              onClick: () => togglePackages(acc.accountId),
+                                            }, `${acc.packages.length} 个包 ${isOpen ? '▴' : '▾'}`)
+                                          : null,
+                                      ]),
+                                    ]),
+                                    h('td', { class: 'tabular mono' }, [
+                                      acc.unlimited
+                                        ? h('span', { class: 'pill green' }, '无限额')
+                                        : acc.remainCredits != null
+                                          ? h('div', null, [
+                                              h('strong', { class: acc.isLow ? 'text-rose' : 'text-emerald' }, fmtCompactBalance(acc.remainCredits, acc.billingKind)),
+                                              acc.usedCredits != null || acc.totalCredits != null
+                                                ? h('div', { class: 'text-muted', style: { 'font-size': '10.5px' } },
+                                                    (acc.usedCredits != null ? `用 ${fmtCompactBalance(acc.usedCredits, acc.billingKind)}` : '') +
+                                                    (acc.usedCredits != null && acc.totalCredits != null ? ' / ' : '') +
+                                                    (acc.totalCredits != null ? `总 ${fmtCompactBalance(acc.totalCredits, acc.billingKind)}` : '')
+                                                  )
+                                                : null,
+                                              progPct != null
+                                                ? h('div', { class: 'cph-cr-prog-track', title: `剩余 ${progPct.toFixed(1)}%` }, [
+                                                    h('div', { class: 'cph-cr-prog-fill', style: { width: `${progPct}%`, background: progColor } }),
+                                                  ])
+                                                : null,
+                                            ])
+                                          : h('span', { class: 'text-muted' }, '待同步'),
+                                    ]),
+                                    h('td', { class: 'tabular mono' }, [
+                                      acc.estRunnableTokens === Infinity
+                                        ? h('span', { class: 'pill green' }, '∞ 免费')
+                                        : acc.estRunnableTokens != null
+                                          ? h('strong', { class: 'text-accent' }, `≈ ${fmtTok(acc.estRunnableTokens)}`)
+                                          : h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '待标定'),
+                                    ]),
+                                    h('td', { class: 'tabular' }, [
+                                      acc.expiring24h > 0
+                                        ? h('div', null, [h('span', { class: 'pill red', style: { 'font-size': '10.5px' } }, `24h 临期 ${fmtCompactBalance(acc.expiring24h, acc.billingKind)}`)])
+                                        : acc.expiring7d > 0
+                                          ? h('div', null, [h('span', { class: 'pill amber', style: { 'font-size': '10.5px' } }, `7d 临期 ${fmtCompactBalance(acc.expiring7d, acc.billingKind)}`)])
+                                          : null,
+                                      h('div', { class: exp.urgent ? 'text-rose' : 'text-muted', style: { 'font-size': '11.5px', 'margin-top': '2px' } }, exp.text),
+                                    ]),
+                                    h('td', { class: 'tabular' }, [
+                                      h('div', { style: { 'font-size': '12px' } }, `${acc.requests24h ?? 0} / ${acc.requests ?? 0} (${pct(acc.successRate)})`),
+                                      h('div', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `耗 ${fmtCredits(acc.creditsCost24h)} / ${fmtCredits(acc.creditsCost)}`),
+                                    ]),
+                                    h('td', null, [
+                                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'nowrap', 'justify-content': 'space-between' } }, [
+                                        h('div', { class: 'text-muted', style: { 'font-size': '10.5px', 'line-height': '1.35' } }, [
+                                          h('div', null, `调 ${fmtTime(acc.lastUsedAt)}`),
+                                          h('div', null, `刷 ${fmtTime(acc.quotaUpdatedAt)}`),
+                                        ]),
+                                        h('button', {
+                                          type: 'button',
+                                          class: 'cph-ratio-chip',
+                                          disabled: Boolean(syncingAccountId.value),
+                                          onClick: () => syncSingleAccount(acc),
+                                        }, syncingAccountId.value === acc.accountId ? '...' : '同步'),
+                                      ]),
+                                    ]),
+                                  ]),
+                                ];
+
+                                if (hasPkgs && isOpen) {
+                                  rowList.push(h('tr', { key: `${acc.accountId}-pkgs`, class: 'cph-cr-pkg-subrow' }, [
+                                    h('td', { colspan: '7' }, [
+                                      h('div', { class: 'cph-cr-pkg-grid' },
+                                        acc.packages.map((pkg, pIdx) => {
+                                          const pExp = expiryInfo(pkg.expiresAt);
+                                          const isUrgent = Boolean(pkg.expiresAt && Number(pkg.expiresAt) > Date.now() && Number(pkg.expiresAt) <= Date.now() + 7 * 86400_000);
+                                          return h('div', { key: pIdx, class: wt(['cph-cr-pkg-item', { urgent: isUrgent }]) }, [
+                                            h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
+                                              h('strong', { style: { 'font-size': '12px', color: 'var(--ink)' } }, pkg.name),
+                                              h('span', { class: wt(['pill', isUrgent ? 'red' : 'slate']), style: { 'font-size': '10px', padding: '0 6px' } }, pExp.text),
+                                            ]),
+                                            h('div', { class: 'mono tabular', style: { 'font-size': '12.5px', 'font-weight': '700', color: 'var(--emerald)' } },
+                                              fmtCompactBalance(pkg.remain, acc.billingKind) +
+                                              (pkg.total != null ? ` / 总 ${fmtCompactBalance(pkg.total, acc.billingKind)}` : '')
+                                            ),
+                                            pkg.expiresAt
+                                              ? h('div', { class: 'text-muted mono', style: { 'font-size': '10.5px' } }, `到期：${fmtTime(pkg.expiresAt)}`)
+                                              : null,
+                                          ]);
+                                        })
+                                      ),
+                                    ]),
+                                  ]));
+                                }
+                                return rowList;
+                              })),
                         ]),
                       ]),
                     ]),
 
-                    h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
-                      h('div', { class: 'panel-header' }, [
-                        h('div', null, [
-                          h('div', { class: 'panel-title' }, `按 API Key 积分与 Token 归因 (${apiKeyList.value.length})`),
-                          h('div', { class: 'panel-subtitle' }, '各分发密钥的消耗分摊与缓存效率审计'),
+                    // ─── ZONE 5: MODEL & API KEY ATTRIBUTION TABLES (FIXED DATA MAPPING!) ───
+                    h('div', { class: 'cph-credits-two-col' }, [
+                      h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+                        h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
+                          h('div', null, [
+                            h('div', { class: 'panel-title' }, `按模型倍率与消耗排行 (${filteredModelList.value.length})`),
+                            h('div', { class: 'panel-subtitle' }, '展示各模型倍率、Token 缓存构成与预估积分占比'),
+                          ]),
+                          h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                            h('input', {
+                              type: 'text',
+                              class: 'input',
+                              style: { width: '130px', height: '28px', 'font-size': '12px' },
+                              placeholder: '搜模型...',
+                              value: modelSearch.value,
+                              onInput: (ev) => { modelSearch.value = ev.target.value; },
+                            }),
+                            h('div', { class: 'cph-seg-sm' }, [
+                              ['credits', '积分'],
+                              ['tokens', 'Tokens'],
+                              ['requests', '请求'],
+                            ].map(([s, l]) => h('button', {
+                              key: s,
+                              type: 'button',
+                              class: wt(['cph-seg-sm-btn', { active: modelSort.value === s }]),
+                              onClick: () => { modelSort.value = s; },
+                            }, l))),
+                          ]),
+                        ]),
+                        h('div', { class: 'table-wrap' }, [
+                          h('table', null, [
+                            h('thead', null, [h('tr', null, [
+                              h('th', null, '模型 / 渠道'),
+                              h('th', null, '倍率'),
+                              h('th', null, '请求'),
+                              h('th', null, '净入 / 缓存 / 出'),
+                              h('th', null, '预估积分'),
+                            ])]),
+                            h('tbody', null, filteredModelList.value.length === 0
+                              ? [h('tr', { key: 'm-empty' }, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无模型调用记录')])]
+                              : filteredModelList.value.slice(0, 25).map((m) => {
+                                  const br = brand(m.channelId);
+                                  const metricVal = modelSort.value === 'tokens' ? Number(m.totalTokens || 0) : modelSort.value === 'requests' ? Number(m.requests || 0) : Number(m.creditsCost || 0);
+                                  const shareW = Math.max(4, Math.min(100, (metricVal / modelMaxMetric.value) * 100));
+                                  return h('tr', { key: `${m.channelId}::${m.model}` }, [
+                                    h('td', null, [
+                                      h('div', { class: 'mono', style: { 'font-weight': '600', 'font-size': '12px' } }, m.model),
+                                      h('span', { class: 'pill', style: { background: br.bg, color: br.color, borderColor: br.border, 'font-size': '10px', padding: '0 5px', 'margin-top': '2px' } }, m.channelId),
+                                    ]),
+                                    h('td', null, m.creditsTag ? h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, m.creditsTag) : h('span', { class: 'text-muted' }, '—')),
+                                    h('td', { class: 'tabular', style: { 'font-size': '12px' } }, `${m.requests} (${pct(m.successRate)})`),
+                                    h('td', { class: 'tabular mono', style: { 'font-size': '11px' } }, [
+                                      h('div', null, `${fmtTok(m.uncachedInputTokens)} / ${fmtTok(m.cachedTokens)} / ${fmtTok(m.outputTokens)}`),
+                                      m.cacheHitRate > 0 ? h('div', { class: 'text-emerald', style: { 'font-size': '10px' } }, `缓存 ${pct(m.cacheHitRate)}`) : null,
+                                    ]),
+                                    h('td', { class: 'tabular mono' }, [
+                                      h('strong', null, fmtCredits(m.creditsCost)),
+                                      h('div', { class: 'cph-cr-share-track' }, [
+                                        h('div', { class: 'cph-cr-share-fill', style: { width: `${shareW}%`, background: br.color || 'var(--accent)' } }),
+                                      ]),
+                                    ]),
+                                  ]);
+                                })),
+                          ]),
                         ]),
                       ]),
-                      h('div', { class: 'table-wrap' }, [
-                        h('table', null, [
-                          h('thead', null, [h('tr', null, [
-                            h('th', null, 'API Key 名称'),
-                            h('th', null, '请求 (粘性)'),
-                            h('th', null, '缓存命中'),
-                            h('th', null, '累计 Tokens'),
-                            h('th', null, '预估积分'),
-                          ])]),
-                          h('tbody', null, apiKeyList.value.length === 0
-                            ? [h('tr', null, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无 API Key 调用统计')])]
-                            : apiKeyList.value.map((ak) => h('tr', { key: ak.keyName }, [
-                                h('td', null, [h('strong', null, ak.keyName)]),
-                                h('td', { class: 'tabular' }, `${ak.requests} (粘 ${ak.stickyHits})`),
-                                h('td', { class: 'tabular text-emerald' }, pct(ak.cacheHitRate)),
-                                h('td', { class: 'tabular mono' }, fmtTok(ak.totalTokens)),
-                                h('td', { class: 'tabular mono' }, [h('strong', null, fmtCredits(ak.creditsCost))]),
-                              ]))),
+
+                      h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+                        h('div', { class: 'panel-header' }, [
+                          h('div', null, [
+                            h('div', { class: 'panel-title' }, `按 API Key 积分与 Token 归因 (${rawApiKeyList.value.length})`),
+                            h('div', { class: 'panel-subtitle' }, '各分发密钥的消耗分摊、粘性命中与缓存省流效率审计'),
+                          ]),
+                        ]),
+                        h('div', { class: 'table-wrap' }, [
+                          h('table', null, [
+                            h('thead', null, [h('tr', null, [
+                              h('th', null, 'API Key 名称'),
+                              h('th', null, '请求 (粘性)'),
+                              h('th', null, '缓存命中'),
+                              h('th', null, '累计 Tokens'),
+                              h('th', null, '预估积分'),
+                            ])]),
+                            h('tbody', null, rawApiKeyList.value.length === 0
+                              ? [h('tr', { key: 'ak-empty' }, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无 API Key 调用统计')])]
+                              : rawApiKeyList.value.map((ak) => {
+                                  const tokW = Math.max(4, Math.min(100, (Number(ak.totalTokens || 0) / apiKeyMaxTokens.value) * 100));
+                                  return h('tr', { key: ak.keyName }, [
+                                    h('td', null, [
+                                      h('strong', null, ak.keyName),
+                                      ak.lastUsedAt ? h('div', { class: 'text-muted', style: { 'font-size': '10.5px' } }, fmtTime(ak.lastUsedAt)) : null,
+                                    ]),
+                                    h('td', { class: 'tabular' }, [
+                                      h('div', null, `${ak.requests}`),
+                                      h('div', { class: 'text-muted', style: { 'font-size': '10.5px' } }, `粘 ${ak.stickyHits} (${pct(ak.stickyHitRate)})`),
+                                    ]),
+                                    h('td', { class: 'tabular' }, [
+                                      h('span', { class: wt(['pill', Number(ak.cacheHitRate || 0) >= 0.7 ? 'green' : 'blue']) }, pct(ak.cacheHitRate)),
+                                    ]),
+                                    h('td', { class: 'tabular mono' }, [
+                                      h('div', null, fmtTok(ak.totalTokens)),
+                                      h('div', { class: 'cph-cr-share-track' }, [
+                                        h('div', { class: 'cph-cr-share-fill', style: { width: `${tokW}%` } }),
+                                      ]),
+                                    ]),
+                                    h('td', { class: 'tabular mono' }, [h('strong', null, fmtCredits(ak.creditsCost))]),
+                                  ]);
+                                })),
+                          ]),
                         ]),
                       ]),
                     ]),
                   ]),
-                ]),
-        ]),
-      ]);
+          ]),
+        ]);
+      };
     },
   });
 }

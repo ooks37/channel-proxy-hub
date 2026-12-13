@@ -10,6 +10,7 @@ import { tcpPingHost } from '../core/egress/account-transport.js';
 import { importLegacyAccountsAutoDispatch } from '../core/importer/legacy-importer.js';
 import { clearCustomApiKeyCooldowns } from '../channels/custom-api/index.js';
 import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
+import { getBillingProfile } from '../db/repos/credit-token-ratios.js';
 import { getClientVersionSnapshot, refreshAllClientVersions } from '../core/disguise/version-sync.js';
 let _prevCpuSnapshot = null;
 function sampleHostCpuPercent() {
@@ -542,6 +543,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 boundProxyCount: accounts.filter((a) => a.proxyMode === 'bound').length,
                 enabledModelCount: models.filter((m) => m.enabled).length,
                 probedAccountCount: probed.length,
+                billingKind: getBillingProfile(cid).billingKind,
+                billingUnit: getBillingProfile(cid).billingUnit,
+                isFree: Boolean(getBillingProfile(cid).isFree),
                 remainCredits,
                 usedCredits,
                 expiringRemain,
@@ -721,13 +725,51 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         });
         return {
             generatedAt: raw.generatedAt,
+            overrides: raw.overrides || {},
             channels,
         };
+    });
+    app.put('/api/global/credit-token-ratios/overrides/:channelId', async (req, reply) => {
+        const channelId = String(req.params?.channelId || '').trim();
+        if (!channelId || !/^[a-z0-9_-]{1,64}$/i.test(channelId)) {
+            return reply.code(400).send({ error: '无效的渠道 ID' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        if (body.tokensPerCredit !== undefined && body.tokensPerCredit !== null && body.tokensPerCredit !== '') {
+            const v = Number(body.tokensPerCredit);
+            if (!Number.isFinite(v) || v <= 0 || v > 1e10) {
+                return reply.code(400).send({ error: 'tokensPerCredit 必须为有效正数' });
+            }
+        }
+        if (body.weightedTokensPerCredit !== undefined && body.weightedTokensPerCredit !== null && body.weightedTokensPerCredit !== '') {
+            const v = Number(body.weightedTokensPerCredit);
+            if (!Number.isFinite(v) || v <= 0 || v > 1e10) {
+                return reply.code(400).send({ error: 'weightedTokensPerCredit 必须为有效正数' });
+            }
+        }
+        if (body.pricePer1KCredits !== undefined && body.pricePer1KCredits !== null && body.pricePer1KCredits !== '') {
+            const v = Number(body.pricePer1KCredits);
+            if (!Number.isFinite(v) || v < 0 || v > 1e6) {
+                return reply.code(400).send({ error: 'pricePer1KCredits 必须为 0 ~ 1,000,000 的有效数字' });
+            }
+        }
+        const saved = deps.statsRepo.saveCreditRatioOverride(channelId, body);
+        return saved;
+    });
+    app.delete('/api/global/credit-token-ratios/overrides/:channelId', async (req, reply) => {
+        const channelId = String(req.params?.channelId || '').trim();
+        if (!channelId || !/^[a-z0-9_-]{1,64}$/i.test(channelId)) {
+            return reply.code(400).send({ error: '无效的渠道 ID' });
+        }
+        return deps.statsRepo.deleteCreditRatioOverride(channelId);
     });
     app.post('/api/global/refresh-quotas', async (req) => {
         const body = req.body || {};
         const filterCids = Array.isArray(body.channelIds) && body.channelIds.length > 0
             ? new Set(body.channelIds.map(String))
+            : null;
+        const filterAccountIds = Array.isArray(body.accountIds) && body.accountIds.length > 0
+            ? new Set(body.accountIds.map(String))
             : null;
         const mergeQuota = (prevDetail, quotaUpdate) => ({
             remain: quotaUpdate.remain !== undefined ? quotaUpdate.remain : prevDetail?.remain ?? null,
@@ -750,7 +792,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             if (!quotaAct)
                 continue;
             for (const acc of deps.accountRepo.listByChannel(cid)) {
-                if (acc.enabled) {
+                if (filterAccountIds && !filterAccountIds.has(String(acc.id)))
+                    continue;
+                if (acc.enabled || filterAccountIds) {
                     jobs.push({ cid, pod, quotaAct, acc });
                 }
             }

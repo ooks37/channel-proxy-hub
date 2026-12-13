@@ -147,6 +147,20 @@ export const CHANNEL_BILLING_PROFILES = {
         outputWeight: 3,
         note: '月之暗面 Kimi Work：按会员月度共享额度百分比（0~100%）计费，Fast 极速模式约 2x+ 消耗',
     },
+    kiro: {
+        billingKind: 'credits_tiered',
+        billingUnit: 'Credits',
+        cacheWeight: 0.1,
+        outputWeight: 4,
+        note: 'AWS Kiro IDE：按免费/订阅 Credits 额度及模型倍率扣减，支持 AWS SSO / IdC 凭证自动续期',
+    },
+    'aws-quick': {
+        billingKind: 'credits_tiered',
+        billingUnit: 'Credits',
+        cacheWeight: 0.1,
+        outputWeight: 4,
+        note: 'Amazon Quick Suite：按工作区配额积分与 Claude/Amazon 模型档位扣减',
+    },
     'custom-api': {
         billingKind: 'custom',
         billingUnit: '自定义/余额',
@@ -155,6 +169,91 @@ export const CHANNEL_BILLING_PROFILES = {
         note: '自定义 API 直连：按上游接口单价计费，可在计算器中填写本地单价/校准系数对比',
     },
 };
+
+export const RATIO_OVERRIDES_META_KEY = 'credit_ratio_overrides_v1';
+
+function normalizeOverrideEntry(raw) {
+    if (!raw || typeof raw !== 'object')
+        return null;
+    const tpcRaw = raw.tokensPerCredit;
+    const tpc = tpcRaw !== null && tpcRaw !== undefined && tpcRaw !== '' && Number.isFinite(Number(tpcRaw)) && Number(tpcRaw) > 0
+        ? roundTo(Number(tpcRaw), 2)
+        : null;
+    const wtpcRaw = raw.weightedTokensPerCredit;
+    const wtpc = wtpcRaw !== null && wtpcRaw !== undefined && wtpcRaw !== '' && Number.isFinite(Number(wtpcRaw)) && Number(wtpcRaw) > 0
+        ? roundTo(Number(wtpcRaw), 2)
+        : tpc;
+    const priceRaw = raw.pricePer1KCredits;
+    const pricePer1KCredits = priceRaw !== null && priceRaw !== undefined && priceRaw !== '' && Number.isFinite(Number(priceRaw)) && Number(priceRaw) >= 0
+        ? roundTo(Number(priceRaw), 4)
+        : null;
+    const note = typeof raw.note === 'string' ? raw.note.trim().slice(0, 240) : '';
+    if (tpc == null && pricePer1KCredits == null && !note)
+        return null;
+    return {
+        tokensPerCredit: tpc,
+        weightedTokensPerCredit: wtpc,
+        pricePer1KCredits,
+        note,
+        updatedAt: Number.isFinite(Number(raw.updatedAt)) && Number(raw.updatedAt) > 0 ? Number(raw.updatedAt) : Date.now(),
+    };
+}
+
+export function loadRatioOverrides(db) {
+    if (!db)
+        return {};
+    try {
+        const row = db.prepare('SELECT value FROM app_meta WHERE key = ?').get(RATIO_OVERRIDES_META_KEY);
+        const parsed = safeJsonParse(row?.value, {});
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+            return {};
+        const out = {};
+        for (const [cid, val] of Object.entries(parsed)) {
+            const norm = normalizeOverrideEntry(val);
+            if (norm)
+                out[String(cid)] = norm;
+        }
+        return out;
+    }
+    catch {
+        return {};
+    }
+}
+
+export function saveRatioOverride(db, channelId, patch) {
+    const cid = String(channelId || '').trim();
+    if (!cid || !/^[a-z0-9_-]{1,64}$/i.test(cid)) {
+        throw new Error('无效的渠道 ID');
+    }
+    const current = loadRatioOverrides(db);
+    const prev = current[cid] || {};
+    const merged = {
+        tokensPerCredit: patch && Object.prototype.hasOwnProperty.call(patch, 'tokensPerCredit') ? patch.tokensPerCredit : prev.tokensPerCredit ?? null,
+        weightedTokensPerCredit: patch && Object.prototype.hasOwnProperty.call(patch, 'weightedTokensPerCredit') ? patch.weightedTokensPerCredit : prev.weightedTokensPerCredit ?? null,
+        pricePer1KCredits: patch && Object.prototype.hasOwnProperty.call(patch, 'pricePer1KCredits') ? patch.pricePer1KCredits : prev.pricePer1KCredits ?? null,
+        note: patch && Object.prototype.hasOwnProperty.call(patch, 'note') ? patch.note : prev.note ?? '',
+        updatedAt: Date.now(),
+    };
+    const norm = normalizeOverrideEntry(merged);
+    if (!norm) {
+        delete current[cid];
+    }
+    else {
+        current[cid] = norm;
+    }
+    db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run(RATIO_OVERRIDES_META_KEY, JSON.stringify(current));
+    return { ok: true, channelId: cid, entry: current[cid] || null, overrides: current };
+}
+
+export function deleteRatioOverride(db, channelId) {
+    const cid = String(channelId || '').trim();
+    const current = loadRatioOverrides(db);
+    if (cid && Object.prototype.hasOwnProperty.call(current, cid)) {
+        delete current[cid];
+        db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run(RATIO_OVERRIDES_META_KEY, JSON.stringify(current));
+    }
+    return { ok: true, channelId: cid, overrides: current };
+}
 
 export function getBillingProfile(channelId) {
     return CHANNEL_BILLING_PROFILES[channelId] || {
@@ -212,8 +311,16 @@ export function computeCreditTokenRatios(db) {
         .prepare('SELECT channel_id, account_id, remain_credits, used_credits, created_at FROM account_credit_snapshots ORDER BY account_id, created_at ASC')
         .all();
     const actRows = db
-        .prepare("SELECT account_id, activity_id, reward_summary, created_at FROM channel_activity_logs WHERE success = 1 AND reward_summary IS NOT NULL AND reward_summary != '' ORDER BY account_id, created_at ASC")
+        .prepare("SELECT channel_id, account_id, activity_id, reward_summary, created_at FROM channel_activity_logs WHERE success = 1 AND reward_summary IS NOT NULL AND reward_summary != '' ORDER BY account_id, created_at ASC")
         .all();
+
+    const nowMs = Date.now();
+    const cutoff14d = nowMs - 14 * 86400_000;
+    const rewardStatsByCh = new Map();
+    const bjDayKey = (ms) => {
+        const d = new Date(Number(ms) + 8 * 3600_000);
+        return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    };
 
     const snapsByAcc = new Map();
     for (const s of snapRows) {
@@ -236,12 +343,24 @@ export function computeCreditTokenRatios(db) {
         if (pts <= 0)
             continue;
         const aid = String(a.account_id);
+        const cid = String(a.channel_id || '');
+        const createdAt = Number(a.created_at);
         let list = actsByAcc.get(aid);
         if (!list) {
             list = [];
             actsByAcc.set(aid, list);
         }
-        list.push({ createdAt: Number(a.created_at), points: pts, activityId: String(a.activity_id) });
+        list.push({ createdAt, points: pts, activityId: String(a.activity_id) });
+        if (cid && createdAt >= cutoff14d) {
+            let rs = rewardStatsByCh.get(cid);
+            if (!rs) {
+                rs = { credits14d: 0, events14d: 0, days: new Set() };
+                rewardStatsByCh.set(cid, rs);
+            }
+            rs.credits14d += pts;
+            rs.events14d += 1;
+            rs.days.add(bjDayKey(createdAt));
+        }
     }
 
     const intervalLogStmt = db.prepare(`SELECT COUNT(*) as reqs,
@@ -411,6 +530,7 @@ export function computeCreditTokenRatios(db) {
         });
     }
 
+    const overrides = loadRatioOverrides(db);
     const perChannel = {};
     const allCids = new Set([
         ...Object.keys(CHANNEL_BILLING_PROFILES),
@@ -418,6 +538,7 @@ export function computeCreditTokenRatios(db) {
         ...rawSamplesByCh.keys(),
         ...chLogMap.keys(),
         ...modelsByCh.keys(),
+        ...Object.keys(overrides),
     ]);
 
     for (const cid of allCids) {
@@ -430,8 +551,18 @@ export function computeCreditTokenRatios(db) {
         const cleanSamples = [];
         const outlierSamples = [];
         for (const s of rawList) {
-            const isOutlier = refMed > 0 && rawList.length >= 3 && s.tier === 2 &&
-                (s.tokensPerCredit > refMed * 2.2 || s.tokensPerCredit < refMed * 0.45);
+            let isOutlier = false;
+            if (refMed > 0 && rawList.length >= 3) {
+                if (s.tier === 2 && (s.tokensPerCredit > refMed * 2.2 || s.tokensPerCredit < refMed * 0.45)) {
+                    isOutlier = true;
+                }
+                else if (s.source === 'remain_delta_clean' && (s.tokensPerCredit > refMed * 4.0 || s.tokensPerCredit < refMed * 0.25)) {
+                    isOutlier = true;
+                }
+                else if (s.source === 'used_delta' && rawList.length >= 4 && (s.tokensPerCredit > refMed * 10.0 || s.tokensPerCredit < refMed * 0.1)) {
+                    isOutlier = true;
+                }
+            }
             if (isOutlier) {
                 outlierSamples.push({ ...s, outlier: true });
             }
@@ -477,7 +608,8 @@ export function computeCreditTokenRatios(db) {
             ? roundTo((matchedActualCredits / matchedTokens) * 1_000, 4)
             : null;
 
-        if (profile.fixedTokensPerCredit != null && tokensPerCredit == null) {
+        // Exact protocol rule (e.g. ZCode 1:1 Token billing) ALWAYS takes precedence over noisy package-expiry snapshots
+        if (profile.fixedTokensPerCredit != null) {
             tokensPerCredit = profile.fixedTokensPerCredit;
             weightedTokensPerCredit = profile.fixedTokensPerCredit;
             creditsPer1MTokens = roundTo(1_000_000 / profile.fixedTokensPerCredit, 2);
@@ -488,14 +620,31 @@ export function computeCreditTokenRatios(db) {
         if (profile.isFree) {
             ratioStatus = 'free';
         }
-        else if (usedSamples.length > 0 && matchedTokens >= 10_000 && tokensPerCredit != null) {
-            ratioStatus = 'verified';
-        }
         else if (profile.fixedTokensPerCredit != null) {
             ratioStatus = 'rule_exact';
         }
+        else if (usedSamples.length > 0 && matchedTokens >= 10_000 && tokensPerCredit != null) {
+            ratioStatus = 'verified';
+        }
         else if (usedSamples.length > 0 && tokensPerCredit != null) {
             ratioStatus = 'low_sample';
+        }
+
+        let confidence = 'none';
+        if (profile.isFree) {
+            confidence = 'free';
+        }
+        else if (profile.fixedTokensPerCredit != null) {
+            confidence = 'exact';
+        }
+        else if (usedSamples.length >= 3 && matchedTokens >= 1_000_000) {
+            confidence = 'high';
+        }
+        else if ((usedSamples.length >= 2 && matchedTokens >= 100_000) || (usedSamples.length >= 1 && matchedTokens >= 5_000_000)) {
+            confidence = 'medium';
+        }
+        else if (usedSamples.length >= 1 && tokensPerCredit != null) {
+            confidence = 'low';
         }
 
         const logs = chLogMap.get(cid) || {
@@ -511,6 +660,17 @@ export function computeCreditTokenRatios(db) {
         const sortedModelsByTok = [...models].filter((m) => m.totalTokens > 0).sort((a, b) => b.totalTokens - a.totalTokens);
         const dominantModel = sortedModelsByTok[0] || null;
         const dominantShare = dominantModel && logs.totalTokens > 0 ? dominantModel.totalTokens / logs.totalTokens : 0;
+        const rsRaw = rewardStatsByCh.get(cid);
+        const rewardStats = rsRaw
+            ? {
+                credits14d: roundTo(rsRaw.credits14d, 2),
+                events14d: rsRaw.events14d,
+                activeDays14d: rsRaw.days.size,
+                dailyAvgActive: roundTo(rsRaw.credits14d / Math.max(1, rsRaw.days.size), 2),
+                dailyAvg14d: roundTo(rsRaw.credits14d / 14, 2),
+            }
+            : { credits14d: 0, events14d: 0, activeDays14d: 0, dailyAvgActive: 0, dailyAvg14d: 0 };
+        const override = overrides[cid] || null;
 
         perChannel[cid] = {
             channelId: cid,
@@ -521,6 +681,9 @@ export function computeCreditTokenRatios(db) {
             outputWeight: wO,
             note: profile.note,
             ratioStatus,
+            confidence,
+            override,
+            rewardStats,
             sampleCount: usedSamples.length,
             outlierCount: outlierSamples.length,
             matchedRequests: matchedReqs,
@@ -549,6 +712,7 @@ export function computeCreditTokenRatios(db) {
 
     return {
         generatedAt: Date.now(),
+        overrides,
         perChannel,
     };
 }

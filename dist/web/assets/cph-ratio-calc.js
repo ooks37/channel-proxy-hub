@@ -1,4 +1,4 @@
-/* ZYAPI Credit-to-Token Ratio Calculator & Cross-Client Benchmark View */
+/* ZYAPI Credit-to-Token Ratio Calculator, Same-Model Cost Radar & Cross-Client Benchmark View (v2) */
 
 function getRuntime() {
   const R = globalThis.__CPH_RUNTIME__;
@@ -15,8 +15,21 @@ const SCENE_PRESETS = [
   { id: 'cold', label: '纯新输入无缓存 (0%缓存/10%输出)', cachePct: 0, outPct: 10, reqTokens: 16000 },
 ];
 
-function loadOverrides() {
+const MODEL_FAMILIES = [
+  { id: 'all', label: '全部模型', match: null },
+  { id: 'claude', label: 'Claude', match: /claude|sonnet|opus|haiku/i },
+  { id: 'glm', label: 'GLM', match: /glm[-_.\s]?\d|chatglm/i },
+  { id: 'deepseek', label: 'DeepSeek', match: /deepseek|ds[-_]?v|ds[-_]?r/i },
+  { id: 'kimi', label: 'Kimi', match: /kimi|moonshot/i },
+  { id: 'minimax', label: 'MiniMax', match: /minimax|abab/i },
+  { id: 'qwen', label: 'Qwen', match: /qwen|qwq/i },
+  { id: 'gpt', label: 'GPT / o系列', match: /gpt[-_]?|o1|o3|o4|codex/i },
+  { id: 'gemini', label: 'Gemini', match: /gemini/i },
+];
+
+function loadLocalOverrides() {
   try {
+    if (typeof localStorage === 'undefined') return {};
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return {};
     const obj = JSON.parse(raw);
@@ -26,8 +39,9 @@ function loadOverrides() {
   }
 }
 
-function saveOverrides(map) {
+function saveLocalOverrides(map) {
   try {
+    if (typeof localStorage === 'undefined') return;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
   } catch {
     // ignore quota errors
@@ -56,7 +70,18 @@ function fmtExactNum(n, maxDec = 2) {
   if (Math.abs(v) >= 0.01) {
     return v.toLocaleString('zh-CN', { maximumFractionDigits: Math.min(4, maxDec + 1) });
   }
+  if (v === 0) return '0';
   return v.toExponential(2);
+}
+
+function fmtRmb(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '—';
+  if (n === 0) return '¥0';
+  if (n >= 100) return `¥${n.toFixed(1)}`;
+  if (n >= 1) return `¥${n.toFixed(2)}`;
+  if (n >= 0.01) return `¥${n.toFixed(3)}`;
+  return `¥${n.toFixed(4)}`;
 }
 
 function fmtDateTime(ms) {
@@ -73,13 +98,18 @@ function sourceLabel(src) {
   return src || '快照区间';
 }
 
-function statusMeta(row, hasOverride) {
-  if (row.isFree) return { text: '免费额度', cls: 'green', rank: 4 };
-  if (hasOverride) return { text: '手动校准', cls: 'purple', rank: 5 };
-  if (row.ratioStatus === 'verified') return { text: `实测 (${row.sampleCount}样本)`, cls: 'green', rank: 5 };
-  if (row.ratioStatus === 'rule_exact') return { text: '1:1 规则', cls: 'blue', rank: 4 };
-  if (row.ratioStatus === 'low_sample') return { text: `微样本 (${row.sampleCount})`, cls: 'amber', rank: 3 };
-  return { text: '待校准', cls: 'slate', rank: 1 };
+function statusMeta(row, ov) {
+  if (row.isFree) return { text: '免费额度', cls: 'green', rank: 4, confText: '免费' };
+  const hasRatioOv = Boolean(ov && Number(ov.tokensPerCredit) > 0);
+  if (hasRatioOv) return { text: '手动校准', cls: 'purple', rank: 5, confText: '云端校准' };
+  if (row.ratioStatus === 'rule_exact') return { text: '1:1 规则', cls: 'blue', rank: 5, confText: '协议精确' };
+  if (row.ratioStatus === 'verified') {
+    const conf = row.confidence === 'high' ? '高置信' : row.confidence === 'medium' ? '中置信' : '单样本';
+    const cls = row.confidence === 'low' ? 'amber' : 'green';
+    return { text: `实测 (${row.sampleCount}样本)`, cls, rank: row.confidence === 'low' ? 3 : 5, confText: conf };
+  }
+  if (row.ratioStatus === 'low_sample') return { text: `微样本 (${row.sampleCount})`, cls: 'amber', rank: 3, confText: '低样本' };
+  return { text: '待校准', cls: 'slate', rank: 1, confText: '未采样' };
 }
 
 export function create_CreditTokenRatioTab() {
@@ -98,7 +128,11 @@ export function create_CreditTokenRatioTab() {
     setup(props, { emit }) {
       const standaloneData = ref(null);
       const loadingRatios = ref(false);
-      const overrides = ref(loadOverrides());
+      const savingOverride = ref(false);
+
+      // Server-backed overrides (hydrated from overviewData + localStorage fallback)
+      const initialServerOverrides = props.overviewData?.creditTokenRatios?.overrides || {};
+      const overrides = ref({ ...loadLocalOverrides(), ...initialServerOverrides });
 
       // Calculator state
       const calcMode = ref('credits-to-tokens'); // 'credits-to-tokens' | 'tokens-to-credits' | 'calibrate'
@@ -119,9 +153,9 @@ export function create_CreditTokenRatioTab() {
       const outputUnit = ref(1000);
       const mode2CachePct = ref(90);
 
-      // Mode 3: Calibrator
+      // Mode 3: Calibrator & Price Config
       const calTargetChannelId = ref('codearts');
-      const calInputMode = ref('diff'); // 'diff' | 'direct'
+      const calInputMode = ref('diff'); // 'diff' | 'direct' | 'price-only'
       const calBeforeCredits = ref(1000);
       const calAfterCredits = ref(995);
       const calRewardCredits = ref(0);
@@ -129,28 +163,87 @@ export function create_CreditTokenRatioTab() {
       const calInTokens = ref(1000000);
       const calCachePct = ref(80);
       const calOutTokens = ref(30000);
+      const calPricePer1K = ref('');
       const calNote = ref('');
 
-      // Matrix table filters
-      const matrixFilter = ref('all'); // 'all' | 'known' | 'active'
-      const matrixSort = ref('tpc-desc'); // 'tpc-desc' | 'tokens-desc' | 'remain-desc'
+      // Same-Model Cross-Channel Cost Radar state
+      const radarFamily = ref('all');
+      const radarSearch = ref('');
+      const radarOnlyEnabled = ref(true);
+      const radarSort = ref('best'); // 'best' | 'credits' | 'pool'
 
-      async function refreshRatios() {
+      // Matrix table filters
+      const matrixFilter = ref('all'); // 'all' | 'known' | 'active' | 'priced'
+      const matrixSearch = ref('');
+      const matrixSort = ref('tpc-desc'); // 'tpc-desc' | 'rmb-asc' | 'tokens-desc' | 'pool-desc' | 'remain-desc'
+
+      // Audit panel state
+      const modelSearch = ref('');
+      const sampleScope = ref('selected'); // 'selected' | 'all'
+
+      // Sync server overrides whenever overviewData or standaloneData refreshes
+      watch(
+        () => [props.overviewData?.creditTokenRatios?.overrides, standaloneData.value?.overrides],
+        ([ovServer, stServer]) => {
+          const mergedServer = { ...(ovServer || {}), ...(stServer || {}) };
+          if (Object.keys(mergedServer).length > 0) {
+            overrides.value = { ...loadLocalOverrides(), ...mergedServer };
+            saveLocalOverrides(overrides.value);
+          }
+        },
+        { immediate: true }
+      );
+
+      // Hydrate calibrator price & note when target channel changes
+      watch(calTargetChannelId, (cid) => {
+        const existing = overrides.value[cid];
+        calPricePer1K.value = existing?.pricePer1KCredits != null ? String(existing.pricePer1KCredits) : '';
+        calNote.value = existing?.note || '';
+      }, { immediate: true });
+
+      async function migrateLegacyLocalOverrides(serverMap) {
+        const localMap = loadLocalOverrides();
+        const serverKeys = new Set(Object.keys(serverMap || {}));
+        const toMigrate = Object.entries(localMap).filter(([cid, v]) => !serverKeys.has(cid) && v && (Number(v.tokensPerCredit) > 0 || v.pricePer1KCredits != null));
+        if (!toMigrate.length || typeof api !== 'function') return;
+        for (const [cid, entry] of toMigrate) {
+          try {
+            const res = await api(`/api/global/credit-token-ratios/overrides/${encodeURIComponent(cid)}`, {
+              method: 'PUT',
+              body: JSON.stringify(entry),
+            });
+            if (res?.overrides) {
+              overrides.value = { ...overrides.value, ...res.overrides };
+            }
+          } catch {
+            // ignore migration failures silently
+          }
+        }
+      }
+
+      async function refreshRatios(silent = false) {
         loadingRatios.value = true;
         try {
           const res = await api('/api/global/credit-token-ratios');
           standaloneData.value = res;
-          emit('notify', '各客户端积分/Token 实测比例已刷新');
+          if (res?.overrides) {
+            overrides.value = { ...res.overrides };
+            saveLocalOverrides(overrides.value);
+          }
+          if (!silent) emit('notify', '各客户端积分/Token 实测比例已刷新');
         } catch (err) {
-          emit('notify', err?.message || '刷新比例数据失败', 'error');
+          if (!silent) emit('notify', err?.message || '刷新比例数据失败', 'error');
         } finally {
           loadingRatios.value = false;
         }
       }
 
       onMounted(() => {
+        const srvOv = props.overviewData?.creditTokenRatios?.overrides;
         if (!props.overviewData?.creditTokenRatios) {
-          refreshRatios();
+          refreshRatios(true);
+        } else {
+          migrateLegacyLocalOverrides(srvOv || {});
         }
       });
 
@@ -198,10 +291,29 @@ export function create_CreditTokenRatioTab() {
         if (!list.length) return;
         const cur = list.find((c) => c.channelId === selectedChannelId.value);
         if (!cur) {
-          const best = list.find((c) => c.ratioStatus === 'verified') || list[0];
+          const best = list.find((c) => c.ratioStatus === 'verified' && c.confidence !== 'low')
+            || list.find((c) => c.ratioStatus === 'verified')
+            || list[0];
           if (best) selectedChannelId.value = best.channelId;
         }
       }, { immediate: true });
+
+      function getChannelOverride(channelId) {
+        return overrides.value[channelId] || null;
+      }
+
+      function getChannelPricePer1K(ch) {
+        if (!ch) return null;
+        if (ch.isFree) return 0;
+        const ov = getChannelOverride(ch.channelId);
+        if (ov && ov.pricePer1KCredits != null && Number.isFinite(Number(ov.pricePer1KCredits))) {
+          return Number(ov.pricePer1KCredits);
+        }
+        if (ch.override?.pricePer1KCredits != null && Number.isFinite(Number(ch.override.pricePer1KCredits))) {
+          return Number(ch.override.pricePer1KCredits);
+        }
+        return null;
+      }
 
       function getEffectiveBaseline(ch) {
         if (!ch) return null;
@@ -211,26 +323,37 @@ export function create_CreditTokenRatioTab() {
             tokensPerCredit: Infinity,
             weightedTokensPerCredit: Infinity,
             creditsPer1MTokens: 0,
+            pricePer1KCredits: 0,
+            rmbPer1MTokens: 0,
             sourceKind: 'free',
           };
         }
-        const ov = overrides.value[ch.channelId];
+        const ov = getChannelOverride(ch.channelId) || ch.override;
+        const price1K = getChannelPricePer1K(ch);
         if (ov && Number(ov.tokensPerCredit) > 0) {
+          const tpc = Number(ov.tokensPerCredit);
+          const cp1m = 1_000_000 / tpc;
           return {
             isFree: false,
-            tokensPerCredit: Number(ov.tokensPerCredit),
-            weightedTokensPerCredit: Number(ov.weightedTokensPerCredit || ov.tokensPerCredit),
-            creditsPer1MTokens: 1_000_000 / Number(ov.tokensPerCredit),
+            tokensPerCredit: tpc,
+            weightedTokensPerCredit: Number(ov.weightedTokensPerCredit || tpc),
+            creditsPer1MTokens: cp1m,
+            pricePer1KCredits: price1K,
+            rmbPer1MTokens: price1K != null ? (cp1m / 1000) * price1K : null,
             sourceKind: 'override',
             note: ov.note || '',
           };
         }
         if (ch.tokensPerCredit != null && Number(ch.tokensPerCredit) > 0) {
+          const tpc = Number(ch.tokensPerCredit);
+          const cp1m = Number(ch.creditsPer1MTokens || (1_000_000 / tpc));
           return {
             isFree: false,
-            tokensPerCredit: Number(ch.tokensPerCredit),
-            weightedTokensPerCredit: Number(ch.weightedTokensPerCredit || ch.tokensPerCredit),
-            creditsPer1MTokens: Number(ch.creditsPer1MTokens || (1_000_000 / Number(ch.tokensPerCredit))),
+            tokensPerCredit: tpc,
+            weightedTokensPerCredit: Number(ch.weightedTokensPerCredit || tpc),
+            creditsPer1MTokens: cp1m,
+            pricePer1KCredits: price1K,
+            rmbPer1MTokens: price1K != null ? (cp1m / 1000) * price1K : null,
             sourceKind: ch.ratioStatus || 'measured',
           };
         }
@@ -252,9 +375,18 @@ export function create_CreditTokenRatioTab() {
         });
       });
 
+      const filteredSelectedModels = computed(() => {
+        const q = modelSearch.value.trim().toLowerCase();
+        if (!q) return selectedChannelModels.value;
+        return selectedChannelModels.value.filter((m) =>
+          String(m.modelId || '').toLowerCase().includes(q) || String(m.displayName || '').toLowerCase().includes(q)
+        );
+      });
+
       watch(selectedChannelId, () => {
         const models = selectedChannelModels.value;
         const dom = selectedChannel.value?.dominantModelId;
+        if (selectedModelId.value && models.some((m) => m.modelId === selectedModelId.value)) return;
         if (dom && models.some((m) => m.modelId === dom)) {
           selectedModelId.value = dom;
         } else {
@@ -278,6 +410,7 @@ export function create_CreditTokenRatioTab() {
 
       function computeChannelMetricsForWorkload(ch, { cacheFrac, outFrac, basis, modelScale = 1, modelMult = null }) {
         const base = getEffectiveBaseline(ch);
+        const price1K = getChannelPricePer1K(ch);
         const wC = Number(ch.cacheWeight ?? 0.1);
         const wO = Number(ch.outputWeight ?? 4);
         const inFrac = Math.max(0, 1 - outFrac);
@@ -290,6 +423,8 @@ export function create_CreditTokenRatioTab() {
             tokensPerCredit: Infinity,
             creditsPer1MTokens: 0,
             creditsPer1KTokens: 0,
+            pricePer1KCredits: 0,
+            rmbPer1MTokens: 0,
             basisLabel: modelMult === 0 ? '免费模型 (0x)' : '免费通道',
           };
         }
@@ -297,18 +432,21 @@ export function create_CreditTokenRatioTab() {
         if (basis === 'gateway') {
           const mult = modelMult != null && modelMult > 0 ? modelMult : (ch.dominantModelMultiplier ?? 1);
           const gatewayTpc = 1000 / Math.max(1e-6, weightPerToken * mult);
+          const cp1m = 1_000_000 / gatewayTpc;
           return {
             available: true,
             isFree: false,
             tokensPerCredit: gatewayTpc,
-            creditsPer1MTokens: 1_000_000 / gatewayTpc,
+            creditsPer1MTokens: cp1m,
             creditsPer1KTokens: 1_000 / gatewayTpc,
-            basisLabel: '网关原始公式',
+            pricePer1KCredits: price1K,
+            rmbPer1MTokens: price1K != null ? (cp1m / 1000) * price1K : null,
+            basisLabel: '网关理论倍率',
           };
         }
 
         if (!base) {
-          return { available: false, isFree: false, tokensPerCredit: null, creditsPer1MTokens: null };
+          return { available: false, isFree: false, tokensPerCredit: null, creditsPer1MTokens: null, pricePer1KCredits: price1K, rmbPer1MTokens: null };
         }
 
         let tpc = base.tokensPerCredit;
@@ -316,19 +454,22 @@ export function create_CreditTokenRatioTab() {
           tpc = base.weightedTokensPerCredit / Math.max(1e-6, weightPerToken);
         }
         tpc = tpc / Math.max(1e-6, modelScale);
+        const cp1m = 1_000_000 / tpc;
 
         return {
           available: true,
           isFree: false,
           tokensPerCredit: tpc,
-          creditsPer1MTokens: 1_000_000 / tpc,
+          creditsPer1MTokens: cp1m,
           creditsPer1KTokens: 1_000 / tpc,
+          pricePer1KCredits: price1K,
+          rmbPer1MTokens: price1K != null ? (cp1m / 1000) * price1K : null,
           sourceKind: base.sourceKind,
-          basisLabel: basis === 'weighted' ? '实测+缓存加权' : '实测均比',
+          basisLabel: ch.billingKind === 'token_1to1' ? '1:1 协议直扣' : (basis === 'weighted' ? '实测+缓存加权' : '实测均比'),
         };
       }
 
-      // Compute primary result for Mode 1 & Mode 2
+      // Compute primary workload for Mode 1 & Mode 2
       const activeWorkload = computed(() => {
         if (calcMode.value === 'tokens-to-credits') {
           const inp = Math.max(0, Number(inputAmount.value || 0)) * Number(inputUnit.value || 1);
@@ -367,6 +508,7 @@ export function create_CreditTokenRatioTab() {
           const cachedTok = Number.isFinite(inTok) ? inTok * wk.cacheFrac : Infinity;
           const uncachedTok = Number.isFinite(inTok) ? inTok - cachedTok : Infinity;
           const estRounds = Number.isFinite(estTokens) && reqTokensSize.value > 0 ? estTokens / reqTokensSize.value : null;
+          const estRmbCost = m.isFree ? 0 : (m.pricePer1KCredits != null ? (cr / 1000) * m.pricePer1KCredits : null);
           return {
             channel: ch,
             available: true,
@@ -374,6 +516,9 @@ export function create_CreditTokenRatioTab() {
             tokensPerCredit: m.tokensPerCredit,
             creditsPer1MTokens: m.creditsPer1MTokens,
             creditsPer1KTokens: m.creditsPer1KTokens,
+            pricePer1KCredits: m.pricePer1KCredits,
+            rmbPer1MTokens: m.rmbPer1MTokens,
+            estRmbCost,
             estTokens,
             uncachedTok,
             cachedTok,
@@ -406,6 +551,7 @@ export function create_CreditTokenRatioTab() {
         const affordableCalls = (!m.isFree && neededCredits > 0 && ch.remainCredits != null)
           ? Math.floor(Number(ch.remainCredits) / neededCredits)
           : null;
+        const estRmbCost = m.isFree ? 0 : (m.pricePer1KCredits != null ? (neededCredits / 1000) * m.pricePer1KCredits : null);
         return {
           channel: ch,
           available: true,
@@ -413,6 +559,9 @@ export function create_CreditTokenRatioTab() {
           tokensPerCredit: m.tokensPerCredit,
           creditsPer1MTokens: m.creditsPer1MTokens,
           creditsPer1KTokens: m.creditsPer1KTokens,
+          pricePer1KCredits: m.pricePer1KCredits,
+          rmbPer1MTokens: m.rmbPer1MTokens,
+          estRmbCost,
           neededCredits,
           affordableCalls,
           mScale,
@@ -451,8 +600,96 @@ export function create_CreditTokenRatioTab() {
         return rows.map((r) => ({ ...r, maxFiniteTpc, maxFiniteCost }));
       });
 
+      // NEW ZONE: Same-Model Cross-Channel Cost Radar
+      const radarMatches = computed(() => {
+        const wk = activeWorkload.value;
+        const fam = MODEL_FAMILIES.find((f) => f.id === radarFamily.value);
+        const q = radarSearch.value.trim().toLowerCase();
+        const rows = [];
+
+        for (const ch of mergedChannels.value) {
+          if (radarOnlyEnabled.value && Number(ch.enabledAccountCount || 0) <= 0 && ch.channelId !== 'opencode') continue;
+          const models = Array.isArray(ch.models) ? ch.models : [];
+          for (const m of models) {
+            if (m.enabled === false) continue;
+            const hay = `${m.modelId || ''} ${m.displayName || ''} ${ch.name || ''} ${ch.channelId || ''}`;
+            if (fam?.match && !fam.match.test(hay)) continue;
+            if (q && !hay.toLowerCase().includes(q)) continue;
+            const scale = getModelScaleForChannel(ch, m);
+            const metrics = computeChannelMetricsForWorkload(ch, {
+              cacheFrac: wk.cacheFrac,
+              outFrac: wk.outFrac,
+              basis: pricingBasis.value,
+              modelScale: scale,
+              modelMult: m.creditMultiplier ?? null,
+            });
+            const estPoolTokens = metrics.isFree
+              ? Infinity
+              : (metrics.available && metrics.tokensPerCredit != null && ch.remainCredits != null && Number(ch.remainCredits) > 0)
+                ? Number(ch.remainCredits) * metrics.tokensPerCredit
+                : null;
+            rows.push({
+              key: `${ch.channelId}::${m.modelId}`,
+              channel: ch,
+              model: m,
+              ...metrics,
+              estPoolTokens,
+              enabledAccounts: Number(ch.enabledAccountCount || 0),
+            });
+          }
+        }
+
+        if (radarSort.value === 'pool') {
+          rows.sort((a, b) => {
+            if (a.isFree !== b.isFree) return a.isFree ? -1 : 1;
+            const pa = a.estPoolTokens != null && Number.isFinite(a.estPoolTokens) ? a.estPoolTokens : -1;
+            const pb = b.estPoolTokens != null && Number.isFinite(b.estPoolTokens) ? b.estPoolTokens : -1;
+            if (pb !== pa) return pb - pa;
+            return (b.enabledAccounts || 0) - (a.enabledAccounts || 0);
+          });
+        } else if (radarSort.value === 'credits') {
+          rows.sort((a, b) => {
+            if (a.isFree !== b.isFree) return a.isFree ? -1 : 1;
+            const ca = a.available && a.creditsPer1MTokens != null ? a.creditsPer1MTokens : 1e15;
+            const cb = b.available && b.creditsPer1MTokens != null ? b.creditsPer1MTokens : 1e15;
+            if (ca !== cb) return ca - cb;
+            return (b.enabledAccounts || 0) - (a.enabledAccounts || 0);
+          });
+        } else {
+          // 'best': free first, then priced ¥/1M asc, then available creditsPer1MTokens asc
+          rows.sort((a, b) => {
+            if (a.isFree !== b.isFree) return a.isFree ? -1 : 1;
+            const ra = a.rmbPer1MTokens != null ? a.rmbPer1MTokens : 1e12;
+            const rb = b.rmbPer1MTokens != null ? b.rmbPer1MTokens : 1e12;
+            if (ra !== rb) return ra - rb;
+            const ca = a.available && a.creditsPer1MTokens != null ? a.creditsPer1MTokens : 1e15;
+            const cb = b.available && b.creditsPer1MTokens != null ? b.creditsPer1MTokens : 1e15;
+            if (ca !== cb) return ca - cb;
+            return (b.enabledAccounts || 0) - (a.enabledAccounts || 0);
+          });
+        }
+
+        return rows;
+      });
+
       // Calibrator live math
       const calComputed = computed(() => {
+        const targetCh = mergedChannels.value.find((c) => c.channelId === calTargetChannelId.value);
+        const priceVal = calPricePer1K.value !== '' && Number.isFinite(Number(calPricePer1K.value)) && Number(calPricePer1K.value) >= 0
+          ? Number(calPricePer1K.value)
+          : null;
+        if (calInputMode.value === 'price-only') {
+          const existingBase = getEffectiveBaseline(targetCh);
+          const cp1m = existingBase?.creditsPer1MTokens ?? null;
+          return {
+            valid: priceVal != null,
+            priceOnly: true,
+            pricePer1KCredits: priceVal,
+            rmbPer1MTokens: priceVal != null && cp1m != null ? (cp1m / 1000) * priceVal : null,
+            tokensPerCredit: existingBase?.tokensPerCredit ?? null,
+            creditsPer1MTokens: cp1m,
+          };
+        }
         const deducted = calInputMode.value === 'diff'
           ? (Number(calBeforeCredits.value || 0) - Number(calAfterCredits.value || 0)) + Number(calRewardCredits.value || 0)
           : Number(calDirectCredits.value || 0);
@@ -462,54 +699,100 @@ export function create_CreditTokenRatioTab() {
         const uncached = inp - cached;
         const outp = Math.max(0, Number(calOutTokens.value || 0));
         const tot = inp + outp;
-        const targetCh = mergedChannels.value.find((c) => c.channelId === calTargetChannelId.value);
         const wC = Number(targetCh?.cacheWeight ?? 0.1);
         const wO = Number(targetCh?.outputWeight ?? 4);
         const weightedTok = uncached + wC * cached + wO * outp;
 
         if (!(deducted > 0) || !(tot > 0)) {
-          return { valid: false, deducted, totalTokens: tot };
+          return { valid: false, deducted, totalTokens: tot, pricePer1KCredits: priceVal };
         }
+        const cp1m = (deducted / tot) * 1_000_000;
         return {
           valid: true,
+          priceOnly: false,
           deducted,
           totalTokens: tot,
           weightedTokens: weightedTok,
           tokensPerCredit: tot / deducted,
           weightedTokensPerCredit: weightedTok / deducted,
-          creditsPer1MTokens: (deducted / tot) * 1_000_000,
+          creditsPer1MTokens: cp1m,
           creditsPer1KTokens: (deducted / tot) * 1_000,
+          pricePer1KCredits: priceVal,
+          rmbPer1MTokens: priceVal != null ? (cp1m / 1000) * priceVal : null,
         };
       });
 
-      function saveCalibration() {
+      async function saveCalibration() {
         const res = calComputed.value;
         if (!res.valid) {
-          emit('notify', '请填写有效的实扣积分与 Token 数量（需大于 0）', 'warn');
+          emit('notify', calInputMode.value === 'price-only' ? '请输入有效的单价（¥ / 1,000 积分，可为 0）' : '请填写有效的实扣积分与 Token 数量（需大于 0）', 'warn');
           return;
         }
-        const next = {
-          ...overrides.value,
-          [calTargetChannelId.value]: {
-            tokensPerCredit: Math.round(res.tokensPerCredit * 10) / 10,
-            weightedTokensPerCredit: Math.round(res.weightedTokensPerCredit * 10) / 10,
-            note: calNote.value.trim() || `手动校准 ${fmtCompactTok(res.totalTokens)} Tok / ${fmtExactNum(res.deducted)} 积分`,
-            updatedAt: Date.now(),
-          },
-        };
-        overrides.value = next;
-        saveOverrides(next);
-        selectedChannelId.value = calTargetChannelId.value;
-        emit('notify', `已保存 [${calTargetChannelId.value}] 校准比例：1 积分 ≈ ${fmtExactNum(res.tokensPerCredit, 1)} Tokens`);
+        const cid = calTargetChannelId.value;
+        const payload = res.priceOnly
+          ? {
+              pricePer1KCredits: res.pricePer1KCredits,
+              note: calNote.value.trim(),
+            }
+          : {
+              tokensPerCredit: Math.round(res.tokensPerCredit * 10) / 10,
+              weightedTokensPerCredit: Math.round(res.weightedTokensPerCredit * 10) / 10,
+              pricePer1KCredits: res.pricePer1KCredits,
+              note: calNote.value.trim() || `手动校准 ${fmtCompactTok(res.totalTokens)} Tok / ${fmtExactNum(res.deducted)} 积分`,
+            };
+        savingOverride.value = true;
+        try {
+          const resp = await api(`/api/global/credit-token-ratios/overrides/${encodeURIComponent(cid)}`, {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+          });
+          if (resp?.overrides) {
+            overrides.value = { ...resp.overrides };
+          } else {
+            overrides.value = { ...overrides.value, [cid]: { ...overrides.value[cid], ...payload, updatedAt: Date.now() } };
+          }
+          saveLocalOverrides(overrides.value);
+          selectedChannelId.value = cid;
+          emit('notify', res.priceOnly
+            ? `已保存 [${cid}] 单价：${fmtRmb(res.pricePer1KCredits)} / 千积分（云端持久化）`
+            : `已保存 [${cid}] 校准比例：1 积分 ≈ ${fmtExactNum(res.tokensPerCredit, 1)} Tokens（云端持久化）`);
+          emit('refresh');
+        } catch (err) {
+          // Graceful local fallback if server call fails
+          overrides.value = { ...overrides.value, [cid]: { ...overrides.value[cid], ...payload, updatedAt: Date.now() } };
+          saveLocalOverrides(overrides.value);
+          emit('notify', `已本地保存校准（云端同步失败：${err?.message || '网络异常'}）`, 'warn');
+        } finally {
+          savingOverride.value = false;
+        }
       }
 
-      function clearCalibration(cid) {
+      async function clearCalibration(cid) {
         if (!overrides.value[cid]) return;
-        const next = { ...overrides.value };
-        delete next[cid];
-        overrides.value = next;
-        saveOverrides(next);
-        emit('notify', `已清除 [${cid}] 的手动校准，恢复系统实测/默认规则`);
+        savingOverride.value = true;
+        try {
+          const resp = await api(`/api/global/credit-token-ratios/overrides/${encodeURIComponent(cid)}`, {
+            method: 'DELETE',
+          });
+          if (resp?.overrides) {
+            overrides.value = { ...resp.overrides };
+          } else {
+            const next = { ...overrides.value };
+            delete next[cid];
+            overrides.value = next;
+          }
+          saveLocalOverrides(overrides.value);
+          if (calTargetChannelId.value === cid) {
+            calPricePer1K.value = '';
+            calNote.value = '';
+          }
+          emit('notify', `已清除 [${cid}] 的手动校准与单价配置，恢复系统默认/实测`);
+          emit('refresh');
+        } catch (err) {
+          emit('notify', err?.message || '清除校准失败', 'error');
+        } finally {
+          savingOverride.value = false;
+        }
       }
 
       function applySampleToCalibrator(sample, cid) {
@@ -523,16 +806,30 @@ export function create_CreditTokenRatioTab() {
         calNote.value = `来自 ${sample.accountName} 区间样本`;
       }
 
+      function openPriceEditor(cid) {
+        calTargetChannelId.value = cid;
+        calInputMode.value = 'price-only';
+        calcMode.value = 'calibrate';
+      }
+
       // Matrix table rows
       const matrixRows = computed(() => {
+        const q = matrixSearch.value.trim().toLowerCase();
         let arr = mergedChannels.value.map((ch) => {
           const base = getEffectiveBaseline(ch);
-          const hasOverride = Boolean(overrides.value[ch.channelId]);
-          const st = statusMeta(ch, hasOverride);
+          const ov = getChannelOverride(ch.channelId) || ch.override;
+          const hasOverride = Boolean(ov && (Number(ov.tokensPerCredit) > 0 || ov.pricePer1KCredits != null));
+          const st = statusMeta(ch, ov);
           const tpc = base ? base.tokensPerCredit : null;
           const cp1m = base ? base.creditsPer1MTokens : null;
+          const price1K = getChannelPricePer1K(ch);
+          const rmb1M = base ? base.rmbPer1MTokens : null;
           const poolTokens = (!ch.isFree && tpc != null && Number.isFinite(tpc) && ch.remainCredits != null)
             ? Number(ch.remainCredits) * tpc
+            : null;
+          const dailyRewardCredits = Number(ch.rewardStats?.dailyAvgActive || 0);
+          const dailyRewardTokens = (!ch.isFree && tpc != null && Number.isFinite(tpc) && dailyRewardCredits > 0)
+            ? dailyRewardCredits * tpc
             : null;
           const mults = (ch.models || [])
             .map((m) => m.creditMultiplier)
@@ -542,16 +839,34 @@ export function create_CreditTokenRatioTab() {
                 ? `${Math.min(...mults)}x`
                 : `${Math.min(...mults)}x ~ ${Math.max(...mults)}x`)
             : (ch.isFree ? '免费' : ch.billingKind === 'token_1to1' ? '1:1' : '—');
-          return { ch, base, hasOverride, st, tpc, cp1m, poolTokens, multRange };
+          return { ch, base, ov, hasOverride, st, tpc, cp1m, price1K, rmb1M, poolTokens, dailyRewardCredits, dailyRewardTokens, multRange };
         });
 
+        if (q) {
+          arr = arr.filter((r) => String(r.ch.name || '').toLowerCase().includes(q) || String(r.ch.channelId || '').toLowerCase().includes(q));
+        }
         if (matrixFilter.value === 'known') {
           arr = arr.filter((r) => r.base != null);
         } else if (matrixFilter.value === 'active') {
           arr = arr.filter((r) => (r.ch.enabledAccountCount || 0) > 0 || (r.ch.logs?.requests || 0) > 0);
+        } else if (matrixFilter.value === 'priced') {
+          arr = arr.filter((r) => r.ch.isFree || r.price1K != null);
         }
 
-        if (matrixSort.value === 'tpc-desc') {
+        if (matrixSort.value === 'rmb-asc') {
+          arr.sort((a, b) => {
+            const ra = a.rmb1M != null ? a.rmb1M : 1e12;
+            const rb = b.rmb1M != null ? b.rmb1M : 1e12;
+            if (ra !== rb) return ra - rb;
+            return (b.tpc ?? -1) - (a.tpc ?? -1);
+          });
+        } else if (matrixSort.value === 'tokens-desc') {
+          arr.sort((a, b) => (b.ch.logs?.totalTokens || 0) - (a.ch.logs?.totalTokens || 0));
+        } else if (matrixSort.value === 'pool-desc') {
+          arr.sort((a, b) => Number(b.poolTokens ?? -1) - Number(a.poolTokens ?? -1));
+        } else if (matrixSort.value === 'remain-desc') {
+          arr.sort((a, b) => Number(b.ch.remainCredits ?? -1) - Number(a.ch.remainCredits ?? -1));
+        } else {
           arr.sort((a, b) => {
             if (a.ch.isFree !== b.ch.isFree) return a.ch.isFree ? 1 : -1;
             const va = a.tpc ?? -1;
@@ -559,10 +874,6 @@ export function create_CreditTokenRatioTab() {
             if (vb !== va) return vb - va;
             return (b.ch.enabledAccountCount || 0) - (a.ch.enabledAccountCount || 0);
           });
-        } else if (matrixSort.value === 'tokens-desc') {
-          arr.sort((a, b) => (b.ch.logs?.totalTokens || 0) - (a.ch.logs?.totalTokens || 0));
-        } else if (matrixSort.value === 'remain-desc') {
-          arr.sort((a, b) => Number(b.ch.remainCredits ?? -1) - Number(a.ch.remainCredits ?? -1));
         }
         return arr;
       });
@@ -570,18 +881,29 @@ export function create_CreditTokenRatioTab() {
       // Summary KPIs
       const kpiSummary = computed(() => {
         const list = mergedChannels.value;
-        const measured = list.filter((c) => c.ratioStatus === 'verified' || c.ratioStatus === 'rule_exact' || Boolean(overrides.value[c.channelId]));
+        const measured = list.filter((c) => c.ratioStatus === 'verified' || c.ratioStatus === 'rule_exact' || Boolean(overrides.value[c.channelId]?.tokensPerCredit));
+        const highConfCount = list.filter((c) => c.confidence === 'high' || c.confidence === 'medium' || c.confidence === 'exact').length;
+        const overrideCount = Object.values(overrides.value).filter((v) => v && (Number(v.tokensPerCredit) > 0 || v.pricePer1KCredits != null)).length;
         const paidWithTpc = list
           .map((c) => ({ ch: c, base: getEffectiveBaseline(c) }))
-          .filter((x) => x.base && !x.base.isFree && Number.isFinite(x.base.tokensPerCredit))
-          .sort((a, b) => b.base.tokensPerCredit - a.base.tokensPerCredit);
-        const topYield = paidWithTpc[0] || null;
+          .filter((x) => x.base && !x.base.isFree && Number.isFinite(x.base.tokensPerCredit));
+        const reliablePaid = paidWithTpc.filter((x) => x.ch.confidence !== 'low' || x.base.sourceKind === 'override');
+        const topYieldPool = (reliablePaid.length ? reliablePaid : paidWithTpc).sort((a, b) => b.base.tokensPerCredit - a.base.tokensPerCredit);
+        const topYield = topYieldPool[0] || null;
+
         let totalPoolEstTokens = 0;
         let poolCoveredCount = 0;
+        let dailyRewardTotalTokens = 0;
+        let dailyRewardTotalCredits = 0;
         for (const x of paidWithTpc) {
           if (x.ch.remainCredits != null && Number(x.ch.remainCredits) > 0) {
             totalPoolEstTokens += Number(x.ch.remainCredits) * x.base.tokensPerCredit;
             poolCoveredCount++;
+          }
+          const drc = Number(x.ch.rewardStats?.dailyAvgActive || 0);
+          if (drc > 0) {
+            dailyRewardTotalCredits += drc;
+            dailyRewardTotalTokens += drc * x.base.tokensPerCredit;
           }
         }
         const curCh = selectedChannel.value;
@@ -589,19 +911,25 @@ export function create_CreditTokenRatioTab() {
         return {
           totalCount: list.length,
           measuredCount: measured.length,
+          highConfCount,
+          overrideCount,
           topYield,
           totalPoolEstTokens,
           poolCoveredCount,
+          dailyRewardTotalTokens,
+          dailyRewardTotalCredits,
           curCh,
           curBase,
         };
       });
 
-      // All samples for selected channel (or all measured channels)
+      // Audit samples (selected channel or all channels)
       const auditSamples = computed(() => {
-        const cur = selectedChannel.value;
-        if (cur && Array.isArray(cur.samples) && cur.samples.length) {
-          return cur.samples.map((s) => ({ ...s, channelId: cur.channelId, channelName: cur.name }));
+        if (sampleScope.value === 'selected') {
+          const cur = selectedChannel.value;
+          if (cur && Array.isArray(cur.samples) && cur.samples.length) {
+            return cur.samples.map((s) => ({ ...s, channelId: cur.channelId, channelName: cur.name }));
+          }
         }
         const all = [];
         for (const ch of mergedChannels.value) {
@@ -609,7 +937,7 @@ export function create_CreditTokenRatioTab() {
             all.push({ ...s, channelId: ch.channelId, channelName: ch.name });
           }
         }
-        return all.sort((a, b) => b.endAt - a.endAt).slice(0, 24);
+        return all.sort((a, b) => b.endAt - a.endAt).slice(0, 30);
       });
 
       function fillCurrentRemain() {
@@ -628,6 +956,13 @@ export function create_CreditTokenRatioTab() {
         mode2CachePct.value = p.cachePct;
       }
 
+      function pickRadarToCalculator(row) {
+        selectedChannelId.value = row.channel.channelId;
+        selectedModelId.value = row.model.modelId;
+        if (calcMode.value === 'calibrate') calcMode.value = 'credits-to-tokens';
+        emit('notify', `已带入计算器：${row.channel.name} · ${row.model.modelId}`);
+      }
+
       return () => {
         const kpi = kpiSummary.value;
         const sel = selectedChannel.value;
@@ -637,59 +972,71 @@ export function create_CreditTokenRatioTab() {
 
         return h('div', { class: 'cph-ratio-root' }, [
           // ─── ZONE 1: KPI STRIP ───
-          h('div', { class: 'kpi-grid cph-ratio-kpis' }, [
-            h('div', { class: 'kpi-card' }, [
-              h('div', { class: 'kpi-label' }, '已标定 / 实测客户端'),
-              h('div', { class: 'kpi-value tabular' }, `${kpi.measuredCount} / ${kpi.totalCount}`),
-              h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '4px' } }, '基于账号积分快照与请求日志自动对齐，其余可随时手动校准'),
+          h('div', { class: 'cph-cr-kpi-grid cph-ratio-kpis' }, [
+            h('div', { class: 'cph-cr-kpi', style: { '--cr-accent': '#4F46E5' } }, [
+              h('div', { class: 'cph-cr-kpi-head' }, [
+                h('span', null, '已标定 / 实测客户端'),
+                kpi.overrideCount > 0 ? h('span', { class: 'pill purple' }, `${kpi.overrideCount} 项云端校准`) : null,
+              ]),
+              h('div', { class: 'cph-cr-kpi-val tabular' }, `${kpi.measuredCount} / ${kpi.totalCount}`),
+              h('div', { class: 'cph-cr-kpi-sub' }, `高/中置信及精确规则 ${kpi.highConfCount} 个 · 校准与单价云端持久化`),
             ]),
-            h('div', { class: 'kpi-card' }, [
-              h('div', { class: 'kpi-label' }, '最高 1 积分含金量 (实测)'),
-              h('div', { class: 'kpi-value tabular', style: { color: 'var(--emerald)' } },
-                kpi.topYield ? `${fmtCompactTok(kpi.topYield.base.tokensPerCredit)} Tok/积分` : '—'
+            h('div', { class: 'cph-cr-kpi', style: { '--cr-accent': '#059669' } }, [
+              h('div', { class: 'cph-cr-kpi-head' }, [
+                h('span', null, '最高 1 积分含金量'),
+                kpi.topYield?.ch?.confidence ? h('span', { class: 'pill green' }, kpi.topYield.ch.confidence === 'high' ? '高置信' : kpi.topYield.ch.confidence === 'exact' ? '精确' : '实测') : null,
+              ]),
+              h('div', { class: 'cph-cr-kpi-val tabular text-emerald' },
+                kpi.topYield ? `${fmtCompactTok(kpi.topYield.base.tokensPerCredit)} Tok/分` : '—'
               ),
-              h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '4px' } },
-                kpi.topYield ? `${kpi.topYield.ch.name} · 1M 约 ${fmtExactNum(kpi.topYield.base.creditsPer1MTokens)} 积分` : '暂无实测样本'
+              h('div', { class: 'cph-cr-kpi-sub tabular' },
+                kpi.topYield
+                  ? `${kpi.topYield.ch.name} · 1M ≈ ${fmtExactNum(kpi.topYield.base.creditsPer1MTokens)} 积分` +
+                    (kpi.topYield.base.rmbPer1MTokens != null ? ` (${fmtRmb(kpi.topYield.base.rmbPer1MTokens)}/1M)` : '')
+                  : '暂无实测样本'
               ),
             ]),
-            h('div', { class: 'kpi-card' }, [
-              h('div', { class: 'kpi-label' }, [
-                h('span', null, `当前测算：${kpi.curCh?.name || '—'}`),
+            h('div', { class: 'cph-cr-kpi', style: { '--cr-accent': '#2563EB' } }, [
+              h('div', { class: 'cph-cr-kpi-head' }, [
+                h('span', { style: { overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' } }, `测算：${kpi.curCh?.name || '—'}`),
                 selCalc?.available && selCalc.basisLabel
                   ? h('span', { class: 'pill blue', style: { 'font-size': '10px', padding: '1px 6px' } }, selCalc.basisLabel)
                   : null,
               ]),
-              h('div', { class: 'kpi-value tabular', style: { color: 'var(--accent)' } },
+              h('div', { class: 'cph-cr-kpi-val tabular text-accent' },
                 selCalc?.available
-                  ? (selCalc.isFree ? '免费通道 (0 积分)' : `1 积分 ≈ ${fmtCompactTok(selCalc.tokensPerCredit)}`)
+                  ? (selCalc.isFree ? '免费通道' : `1 分 ≈ ${fmtCompactTok(selCalc.tokensPerCredit)}`)
                   : (kpi.curBase
-                    ? (kpi.curBase.isFree ? '免费通道 (0 积分)' : `1 积分 ≈ ${fmtCompactTok(kpi.curBase.tokensPerCredit)}`)
+                    ? (kpi.curBase.isFree ? '免费通道' : `1 分 ≈ ${fmtCompactTok(kpi.curBase.tokensPerCredit)}`)
                     : '待校准')
               ),
-              h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } },
+              h('div', { class: 'cph-cr-kpi-sub tabular' },
                 selCalc?.available && !selCalc.isFree
-                  ? `1M Tokens ≈ ${fmtExactNum(selCalc.creditsPer1MTokens)} ${kpi.curCh?.billingUnit || '积分'}` +
-                    (kpi.curBase && !kpi.curBase.isFree && Math.abs(selCalc.tokensPerCredit - kpi.curBase.tokensPerCredit) / Math.max(1, kpi.curBase.tokensPerCredit) > 0.05
-                      ? ` · 原始均比 ${fmtCompactTok(kpi.curBase.tokensPerCredit)}`
-                      : '')
-                  : (kpi.curCh?.note?.slice(0, 32) || '请在下方选择或校准')
+                  ? `1M ≈ ${fmtExactNum(selCalc.creditsPer1MTokens)} ${kpi.curCh?.billingUnit || '积分'}` +
+                    (selCalc.rmbPer1MTokens != null ? ` · ${fmtRmb(selCalc.rmbPer1MTokens)}/1M` : '')
+                  : (kpi.curCh?.note?.slice(0, 34) || '请在下方选择或校准')
               ),
             ]),
-            h('div', { class: 'kpi-card' }, [
-              h('div', { class: 'kpi-label' }, '现有池总余量可跑 Token 估算'),
-              h('div', { class: 'kpi-value tabular' }, fmtCompactTok(kpi.totalPoolEstTokens)),
-              h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '4px' } },
-                `汇总 ${kpi.poolCoveredCount} 个已知比例付费客户端的当前剩余积分`
+            h('div', { class: 'cph-cr-kpi', style: { '--cr-accent': '#D97706' } }, [
+              h('div', { class: 'cph-cr-kpi-head' }, [
+                h('span', null, '全站可跑总 Token & 回血'),
+                kpi.dailyRewardTotalCredits > 0 ? h('span', { class: 'cph-ratio-checkin-pill' }, `日均签到 +${fmtExactNum(kpi.dailyRewardTotalCredits, 0)}分`) : null,
+              ]),
+              h('div', { class: 'cph-cr-kpi-val tabular' }, fmtCompactTok(kpi.totalPoolEstTokens)),
+              h('div', { class: 'cph-cr-kpi-sub tabular' },
+                kpi.dailyRewardTotalTokens > 0
+                  ? `${kpi.poolCoveredCount} 个已知端余量 · 签到日均白嫖 ≈ +${fmtCompactTok(kpi.dailyRewardTotalTokens)} Tok`
+                  : `汇总 ${kpi.poolCoveredCount} 个已知比例付费端当前余量`
               ),
             ]),
           ]),
 
           // ─── ZONE 2: INTERACTIVE CALCULATOR + LIVE MULTI-CLIENT COMPARISON ───
-          h('section', { class: 'panel cph-ratio-calc-panel' }, [
+          h('section', { class: 'panel cph-ratio-calc-panel', style: { 'margin-bottom': '0' } }, [
             h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '10px' } }, [
               h('div', null, [
-                h('div', { class: 'panel-title' }, '积分 ⇄ Token 比例换算与多客户端对比器'),
-                h('div', { class: 'panel-subtitle' }, '支持「已知积分算可跑 Token」「已知 Token 算消耗积分」「实测余额反推校准」，实时横向对比各客户端消耗差异'),
+                h('div', { class: 'panel-title' }, '积分 ⇄ Token 双向换算器、单价成本与实测校准'),
+                h('div', { class: 'panel-subtitle' }, '支持按缓存命中率/输出占比/模型倍率实时换算，并支持为渠道配置「¥ / 千积分」成本单价（云端保存）'),
               ]),
               h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
                 h('div', { class: 'segmented' }, [
@@ -707,13 +1054,13 @@ export function create_CreditTokenRatioTab() {
                     type: 'button',
                     class: wt(['seg-btn', { active: calcMode.value === 'calibrate' }]),
                     onClick: () => { calcMode.value = 'calibrate'; },
-                  }, '实测反推校准'),
+                  }, '校准 & 设单价'),
                 ]),
                 h('button', {
                   type: 'button',
                   class: 'btn sm',
                   disabled: loadingRatios.value,
-                  onClick: refreshRatios,
+                  onClick: () => refreshRatios(false),
                 }, [
                   h(Icon, { name: 'refresh', size: 13 }),
                   loadingRatios.value ? ' 刷新中...' : ' 重新采样',
@@ -764,7 +1111,7 @@ export function create_CreditTokenRatioTab() {
                         ? h('div', { class: 'cph-ratio-field' }, [
                             h('div', { class: 'cph-ratio-lbl-row' }, [
                               h('label', { class: 'cph-ratio-lbl' }, `持有积分数量 (${sel?.billingUnit || '积分'})`),
-                              h('div', { class: 'row', style: { gap: '4px' } }, [
+                              h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } }, [
                                 ...[100, 1000, 5000, 10000].map((v) =>
                                   h('button', {
                                     key: v,
@@ -859,8 +1206,8 @@ export function create_CreditTokenRatioTab() {
 
                       // Cache & Output sliders + Scene presets
                       h('div', { class: 'cph-ratio-sliders' }, [
-                        h('div', { class: 'cph-ratio-lbl-row', style: { 'margin-bottom': '6px' } }, [
-                          h('span', { class: 'cph-ratio-lbl' }, '快捷场景预设'),
+                        h('div', { class: 'cph-ratio-lbl-row', style: { 'margin-bottom': '4px' } }, [
+                          h('span', { class: 'cph-ratio-lbl' }, '快捷场景预设 (联动下方同模型比价)'),
                           h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } },
                             SCENE_PRESETS.map((p) =>
                               h('button', {
@@ -934,20 +1281,20 @@ export function create_CreditTokenRatioTab() {
                             type: 'button',
                             class: wt(['cph-seg-sm-btn', { active: pricingBasis.value === 'flat' }]),
                             onClick: () => { pricingBasis.value = 'flat'; },
-                          }, '实测纯总 Token 均比'),
+                          }, '实测纯总均比'),
                           h('button', {
                             type: 'button',
                             class: wt(['cph-seg-sm-btn', { active: pricingBasis.value === 'gateway' }]),
                             onClick: () => { pricingBasis.value = 'gateway'; },
-                          }, '网关理论倍率公式'),
+                          }, '网关理论倍率'),
                         ]),
                       ]),
                     ])
-                  // MODE 3: CALIBRATOR FORM
+                  // MODE 3: CALIBRATOR & PRICE CONFIG FORM
                   : h('div', { class: 'cph-ratio-form-stack' }, [
                       h('div', { class: 'cph-ratio-field-grid' }, [
                         h('div', { class: 'cph-ratio-field' }, [
-                          h('label', { class: 'cph-ratio-lbl' }, '要校准的客户端'),
+                          h('label', { class: 'cph-ratio-lbl' }, '目标渠道'),
                           h('select', {
                             class: 'select',
                             value: calTargetChannelId.value,
@@ -957,20 +1304,26 @@ export function create_CreditTokenRatioTab() {
                           )),
                         ]),
                         h('div', { class: 'cph-ratio-field' }, [
-                          h('label', { class: 'cph-ratio-lbl' }, '实扣积分录入方式'),
+                          h('label', { class: 'cph-ratio-lbl' }, '配置模式'),
                           h('div', { class: 'cph-seg-sm', style: { width: '100%' } }, [
                             h('button', {
                               type: 'button',
                               class: wt(['cph-seg-sm-btn', { active: calInputMode.value === 'diff' }]),
                               style: { flex: '1' },
                               onClick: () => { calInputMode.value = 'diff'; },
-                            }, '前后余额相减'),
+                            }, '余额差反推'),
                             h('button', {
                               type: 'button',
                               class: wt(['cph-seg-sm-btn', { active: calInputMode.value === 'direct' }]),
                               style: { flex: '1' },
                               onClick: () => { calInputMode.value = 'direct'; },
-                            }, '直接填实扣积分'),
+                            }, '填实扣积分'),
+                            h('button', {
+                              type: 'button',
+                              class: wt(['cph-seg-sm-btn', { active: calInputMode.value === 'price-only' }]),
+                              style: { flex: '1' },
+                              onClick: () => { calInputMode.value = 'price-only'; },
+                            }, '仅设 ¥ 单价'),
                           ]),
                         ]),
                       ]),
@@ -1001,62 +1354,93 @@ export function create_CreditTokenRatioTab() {
                               }),
                             ]),
                           ])
-                        : h('div', { class: 'cph-ratio-field' }, [
-                            h('label', { class: 'cph-ratio-lbl' }, '期间实际扣除积分'),
-                            h('input', {
-                              type: 'number', min: '0', step: 'any', class: 'input mono',
-                              value: calDirectCredits.value,
-                              onInput: (ev) => { calDirectCredits.value = Number(ev.target.value); },
-                            }),
+                        : calInputMode.value === 'direct'
+                          ? h('div', { class: 'cph-ratio-field' }, [
+                              h('label', { class: 'cph-ratio-lbl' }, '期间实际扣除积分'),
+                              h('input', {
+                                type: 'number', min: '0', step: 'any', class: 'input mono',
+                                value: calDirectCredits.value,
+                                onInput: (ev) => { calDirectCredits.value = Number(ev.target.value); },
+                              }),
+                            ])
+                          : null,
+                      calInputMode.value !== 'price-only'
+                        ? h('div', { class: 'cph-ratio-field-3' }, [
+                            h('div', { class: 'cph-ratio-field' }, [
+                              h('label', { class: 'cph-ratio-lbl' }, '输入 Input Tokens'),
+                              h('input', {
+                                type: 'number', min: '0', step: '1000', class: 'input mono',
+                                value: calInTokens.value,
+                                onInput: (ev) => { calInTokens.value = Number(ev.target.value); },
+                              }),
+                            ]),
+                            h('div', { class: 'cph-ratio-field' }, [
+                              h('label', { class: 'cph-ratio-lbl' }, '缓存命中率 (%)'),
+                              h('input', {
+                                type: 'number', min: '0', max: '99.9', step: '0.1', class: 'input mono',
+                                value: calCachePct.value,
+                                onInput: (ev) => { calCachePct.value = Number(ev.target.value); },
+                              }),
+                            ]),
+                            h('div', { class: 'cph-ratio-field' }, [
+                              h('label', { class: 'cph-ratio-lbl' }, '输出 Output Tokens'),
+                              h('input', {
+                                type: 'number', min: '0', step: '100', class: 'input mono',
+                                value: calOutTokens.value,
+                                onInput: (ev) => { calOutTokens.value = Number(ev.target.value); },
+                              }),
+                            ]),
+                          ])
+                        : null,
+                      h('div', { class: 'cph-ratio-field-grid' }, [
+                        h('div', { class: 'cph-ratio-field' }, [
+                          h('div', { class: 'cph-ratio-lbl-row' }, [
+                            h('label', { class: 'cph-ratio-lbl' }, '渠道单价 (¥ / 1,000 积分)'),
+                            h('div', { class: 'row', style: { gap: '3px' } }, [
+                              ...[0, 0.5, 1, 2, 5].map((p) =>
+                                h('button', {
+                                  key: p,
+                                  type: 'button',
+                                  class: wt(['cph-ratio-chip', { active: calPricePer1K.value === String(p) }]),
+                                  onClick: () => { calPricePer1K.value = String(p); },
+                                }, p === 0 ? '¥0白嫖' : `¥${p}`)
+                              ),
+                            ]),
                           ]),
-                      h('div', { class: 'cph-ratio-field-3' }, [
-                        h('div', { class: 'cph-ratio-field' }, [
-                          h('label', { class: 'cph-ratio-lbl' }, '输入 Input Tokens'),
                           h('input', {
-                            type: 'number', min: '0', step: '1000', class: 'input mono',
-                            value: calInTokens.value,
-                            onInput: (ev) => { calInTokens.value = Number(ev.target.value); },
+                            type: 'number',
+                            min: '0',
+                            step: '0.01',
+                            class: 'input mono',
+                            placeholder: '留空=不计算人民币成本；0=免费号白嫖',
+                            value: calPricePer1K.value,
+                            onInput: (ev) => { calPricePer1K.value = ev.target.value; },
                           }),
                         ]),
                         h('div', { class: 'cph-ratio-field' }, [
-                          h('label', { class: 'cph-ratio-lbl' }, '缓存命中率 (%)'),
+                          h('label', { class: 'cph-ratio-lbl' }, '备注说明（可选）'),
                           h('input', {
-                            type: 'number', min: '0', max: '99.9', step: '0.1', class: 'input mono',
-                            value: calCachePct.value,
-                            onInput: (ev) => { calCachePct.value = Number(ev.target.value); },
+                            type: 'text', class: 'input',
+                            placeholder: '如：月卡折算 ¥1.2/千分 · GLM-5 实测',
+                            value: calNote.value,
+                            onInput: (ev) => { calNote.value = ev.target.value; },
                           }),
                         ]),
-                        h('div', { class: 'cph-ratio-field' }, [
-                          h('label', { class: 'cph-ratio-lbl' }, '输出 Output Tokens'),
-                          h('input', {
-                            type: 'number', min: '0', step: '100', class: 'input mono',
-                            value: calOutTokens.value,
-                            onInput: (ev) => { calOutTokens.value = Number(ev.target.value); },
-                          }),
-                        ]),
-                      ]),
-                      h('div', { class: 'cph-ratio-field' }, [
-                        h('label', { class: 'cph-ratio-lbl' }, '备注说明（可选）'),
-                        h('input', {
-                          type: 'text', class: 'input',
-                          placeholder: '如：CodeArts 实测 GLM-5.3 0.79x 10轮对话样本',
-                          value: calNote.value,
-                          onInput: (ev) => { calNote.value = ev.target.value; },
-                        }),
                       ]),
                       h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
                         h('button', {
                           type: 'button',
                           class: 'btn primary sm',
-                          disabled: !cal.valid,
+                          disabled: !cal.valid || savingOverride.value,
                           onClick: saveCalibration,
-                        }, [h(Icon, { name: 'check', size: 13 }), ' 保存为该客户端参考比例']),
+                        }, [h(Icon, { name: 'check', size: 13 }), savingOverride.value ? ' 保存中...' : (calInputMode.value === 'price-only' ? ' 保存单价到服务器' : ' 保存校准到服务器')]),
                         overrides.value[calTargetChannelId.value]
                           ? h('button', {
                               type: 'button',
                               class: 'btn sm',
+                              disabled: savingOverride.value,
                               onClick: () => clearCalibration(calTargetChannelId.value),
-                            }, '恢复系统默认/实测')
+                            }, '清除校准 / 恢复系统默认')
                           : null,
                       ]),
                     ]),
@@ -1067,22 +1451,37 @@ export function create_CreditTokenRatioTab() {
                 calcMode.value === 'calibrate'
                   ? h('div', { class: 'cph-ratio-hero-box' }, [
                       h('div', { class: 'cph-ratio-hero-head' }, [
-                        h('span', { class: 'pill purple' }, '反推校准预览'),
+                        h('span', { class: 'pill purple' }, calInputMode.value === 'price-only' ? '¥ 成本单价预览' : '反推校准预览'),
                         h('span', { class: 'text-muted', style: { 'font-size': '12px' } },
                           `目标：${mergedChannels.value.find((c) => c.channelId === calTargetChannelId.value)?.name || calTargetChannelId.value}`
                         ),
+                        h('span', { class: 'pill green' }, 'SQLite 云端持久化'),
                       ]),
                       cal.valid
-                        ? h('div', null, [
-                            h('div', { class: 'cph-ratio-hero-num tabular' }, `1 积分 ≈ ${fmtExactNum(cal.tokensPerCredit, 1)} Tokens`),
-                            h('div', { class: 'cph-ratio-hero-sub tabular' },
-                              `每 1M Tokens ≈ ${fmtExactNum(cal.creditsPer1MTokens, 2)} 积分 · 每 1K Tokens ≈ ${fmtExactNum(cal.creditsPer1KTokens, 4)} 积分`
-                            ),
-                            h('div', { class: 'cph-ratio-hero-meta tabular' },
-                              `实扣 ${fmtExactNum(cal.deducted, 2)} 积分 / 总计 ${fmtCompactTok(cal.totalTokens)} Tokens（加权等效 ${fmtCompactTok(cal.weightedTokens)}，加权比 ${fmtExactNum(cal.weightedTokensPerCredit, 1)}）`
-                            ),
-                          ])
-                        : h('div', { class: 'text-muted', style: { padding: '14px 0', 'font-size': '13px' } }, '请输入有效的余额差值或实扣积分与 Token 数'),
+                        ? cal.priceOnly
+                          ? h('div', null, [
+                              h('div', { class: 'cph-ratio-hero-num tabular' }, `${fmtRmb(cal.pricePer1KCredits)} / 1,000 积分`),
+                              h('div', { class: 'cph-ratio-hero-sub tabular' },
+                                cal.rmbPer1MTokens != null
+                                  ? `按该端当前比例折合：${fmtRmb(cal.rmbPer1MTokens)} / 1M Tokens`
+                                  : '保存后，结合实测或手动比例即可自动算出 ¥ / 1M Tokens 真实单价'
+                              ),
+                            ])
+                          : h('div', null, [
+                              h('div', { class: 'cph-ratio-hero-num tabular' }, `1 积分 ≈ ${fmtExactNum(cal.tokensPerCredit, 1)} Tokens`),
+                              h('div', { class: 'cph-ratio-hero-sub tabular' },
+                                `每 1M Tokens ≈ ${fmtExactNum(cal.creditsPer1MTokens, 2)} 积分` +
+                                (cal.rmbPer1MTokens != null ? ` · 真实成本 ${fmtRmb(cal.rmbPer1MTokens)} / 1M` : '')
+                              ),
+                              h('div', { class: 'cph-ratio-hero-meta tabular' },
+                                `实扣 ${fmtExactNum(cal.deducted, 2)} 积分 / 总计 ${fmtCompactTok(cal.totalTokens)} Tokens（加权比 ${fmtExactNum(cal.weightedTokensPerCredit, 1)}）`
+                              ),
+                            ])
+                        : h('div', { class: 'text-muted', style: { padding: '14px 0', 'font-size': '13px' } },
+                            calInputMode.value === 'price-only'
+                              ? '请输入渠道采购单价（¥ / 1,000 积分，输入 0 代表免费/白嫖）'
+                              : '请输入有效的余额差值或实扣积分与 Token 数'
+                          ),
                     ])
                   : h('div', { class: 'cph-ratio-hero-box' }, [
                       h('div', { class: 'cph-ratio-hero-head' }, [
@@ -1091,18 +1490,21 @@ export function create_CreditTokenRatioTab() {
                           ? h('span', { class: 'pill purple mono' }, `${selectedModelObj.value.displayName || selectedModelObj.value.modelId} (${selectedModelObj.value.creditsTag || '1x'})`)
                           : null,
                         selCalc?.basisLabel ? h('span', { class: 'pill slate' }, selCalc.basisLabel) : null,
+                        selCalc?.rmbPer1MTokens != null
+                          ? h('span', { class: 'cph-ratio-price-tag mono' }, `${fmtRmb(selCalc.rmbPer1MTokens)} / 1M`)
+                          : null,
                       ]),
                       !selCalc?.available
                         ? h('div', { style: { padding: '12px 0' } }, [
                             h('div', { class: 'cph-ratio-hero-num', style: { 'font-size': '18px', color: 'var(--muted)' } }, '该客户端暂无实测比例数据'),
                             h('div', { class: 'text-muted', style: { 'font-size': '12px', 'margin-top': '6px' } },
-                              '可切换至「网关理论倍率公式」查看估算，或点击「实测反推校准」录入一次实际消耗样本。'
+                              '可切换至「网关理论倍率」估算，或点击「校准 & 设单价」录入一次实测样本。'
                             ),
                             h('button', {
                               type: 'button',
                               class: 'btn sm primary',
                               style: { 'margin-top': '10px' },
-                              onClick: () => { calTargetChannelId.value = sel?.channelId || 'codearts'; calcMode.value = 'calibrate'; },
+                              onClick: () => { calTargetChannelId.value = sel?.channelId || 'codearts'; calInputMode.value = 'diff'; calcMode.value = 'calibrate'; },
                             }, '立即去校准该端 →'),
                           ])
                         : calcMode.value === 'credits-to-tokens'
@@ -1112,12 +1514,13 @@ export function create_CreditTokenRatioTab() {
                               ),
                               h('div', { class: 'cph-ratio-hero-sub tabular' },
                                 selCalc.isFree
-                                  ? '当前通道属于每日免费/匿名免费模型，不消耗积分比例'
-                                  : `${fmtExactNum(creditsInput.value)} ${sel?.billingUnit || '积分'} 可跑约 ${Math.round(selCalc.estTokens).toLocaleString('zh-CN')} Tokens`
+                                  ? '当前通道属于每日免费/匿名免费模型，不消耗积分'
+                                  : `${fmtExactNum(creditsInput.value)} ${sel?.billingUnit || '积分'} 可跑约 ${Math.round(selCalc.estTokens).toLocaleString('zh-CN')} Tokens` +
+                                    (selCalc.estRmbCost != null ? ` · 折合 ${fmtRmb(selCalc.estRmbCost)}` : '')
                               ),
                               !selCalc.isFree
                                 ? h('div', { class: 'cph-ratio-hero-meta tabular' },
-                                    `1 积分 ≈ ${fmtExactNum(selCalc.tokensPerCredit, 1)} Tokens · 1M Tokens ≈ ${fmtExactNum(selCalc.creditsPer1MTokens, 2)} 积分` +
+                                    `1 积分 ≈ ${fmtExactNum(selCalc.tokensPerCredit, 1)} Tokens · 1M ≈ ${fmtExactNum(selCalc.creditsPer1MTokens, 2)} 积分` +
                                     (selCalc.estRounds != null ? ` · 约 ${fmtExactNum(selCalc.estRounds, 1)} 轮 (${fmtCompactTok(reqTokensSize.value)}/轮)` : '')
                                   )
                                 : null,
@@ -1131,16 +1534,19 @@ export function create_CreditTokenRatioTab() {
                             ])
                           : h('div', null, [
                               h('div', { class: 'cph-ratio-hero-num tabular' },
-                                selCalc.isFree ? '0 积分 (免费)' : `≈ ${fmtExactNum(selCalc.neededCredits, 2)} ${sel?.billingUnit || '积分'}`
+                                selCalc.isFree
+                                  ? '0 积分 (免费)'
+                                  : `≈ ${fmtExactNum(selCalc.neededCredits, 2)} ${sel?.billingUnit || '积分'}` +
+                                    (selCalc.estRmbCost != null ? ` (${fmtRmb(selCalc.estRmbCost)})` : '')
                               ),
                               h('div', { class: 'cph-ratio-hero-sub tabular' },
                                 selCalc.isFree
                                   ? '该通道为免费通道，本次 Token 消耗 0 积分'
-                                  : `共 ${fmtCompactTok(wk.totalTokens)} Tokens · 1 积分 ≈ ${fmtExactNum(selCalc.tokensPerCredit, 1)} Tokens · 1M ≈ ${fmtExactNum(selCalc.creditsPer1MTokens, 2)} 积分`
+                                  : `共 ${fmtCompactTok(wk.totalTokens)} Tokens · 1 积分 ≈ ${fmtExactNum(selCalc.tokensPerCredit, 1)} Tok · 1M ≈ ${fmtExactNum(selCalc.creditsPer1MTokens, 2)} 分`
                               ),
                               selCalc.affordableCalls != null
                                 ? h('div', { class: 'cph-ratio-hero-meta tabular' },
-                                    `按该端当前池剩余 ${fmtExactNum(sel?.remainCredits, 1)} ${sel?.billingUnit || '积分'} 计，可跑约 ${selCalc.affordableCalls.toLocaleString('zh-CN')} 次同等规模请求`
+                                    `按该端当前剩余 ${fmtExactNum(sel?.remainCredits, 1)} ${sel?.billingUnit || '积分'} 计，可跑约 ${selCalc.affordableCalls.toLocaleString('zh-CN')} 次同等请求`
                                   )
                                 : null,
                             ]),
@@ -1151,8 +1557,8 @@ export function create_CreditTokenRatioTab() {
                   h('div', { class: 'cph-ratio-bars-head' }, [
                     h('strong', { style: { 'font-size': '12.5px' } },
                       calcMode.value === 'tokens-to-credits'
-                        ? `同批 Token (${fmtCompactTok(wk.totalTokens)}) 各客户端耗积分对比`
-                        : `同等 ${fmtExactNum(calcMode.value === 'calibrate' ? 1000 : creditsInput.value)} 积分各客户端可跑 Token 对比`
+                        ? `同批 Token (${fmtCompactTok(wk.totalTokens)}) 各渠道耗积分对比`
+                        : `同等 ${fmtExactNum(calcMode.value === 'calibrate' ? 1000 : creditsInput.value)} 积分各渠道可跑 Token`
                     ),
                     h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, `缓存 ${wk.cacheFrac ? Math.round(wk.cacheFrac * 100) : 0}%`),
                   ]),
@@ -1167,12 +1573,12 @@ export function create_CreditTokenRatioTab() {
                         valText = calcMode.value === 'tokens-to-credits' ? '0 积分 (免费)' : '免费不扣积分';
                       } else if (calcMode.value === 'tokens-to-credits') {
                         pctWidth = Math.max(4, Math.min(100, (row.neededCredits / row.maxFiniteCost) * 100));
-                        valText = `${fmtExactNum(row.neededCredits, 2)} ${row.channel.billingUnit || '积分'}`;
+                        valText = `${fmtExactNum(row.neededCredits, 2)} 分` + (row.rmbPer1MTokens != null ? ` · ${fmtRmb(row.rmbPer1MTokens)}/M` : '');
                       } else {
                         const crVal = calcMode.value === 'calibrate' ? 1000 : Math.max(0, Number(creditsInput.value || 0));
                         const tokOut = crVal * row.tokensPerCredit;
                         pctWidth = Math.max(3, Math.min(100, (row.tokensPerCredit / row.maxFiniteTpc) * 100));
-                        valText = `${fmtCompactTok(tokOut)} Tok (${fmtExactNum(row.tokensPerCredit, 1)}/积分)`;
+                        valText = `${fmtCompactTok(tokOut)} Tok` + (row.rmbPer1MTokens != null ? ` · ${fmtRmb(row.rmbPer1MTokens)}/M` : '');
                       }
                       return h('div', {
                         key: row.channel.channelId,
@@ -1201,18 +1607,165 @@ export function create_CreditTokenRatioTab() {
             ]),
           ]),
 
-          // ─── ZONE 3: ALL-CLIENTS MATRIX TABLE ───
-          h('section', { class: 'panel' }, [
+          // ─── ZONE 2.5: SAME-MODEL CROSS-CHANNEL COST COMPARISON RADAR ───
+          h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
             h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
               h('div', null, [
-                h('div', { class: 'panel-title' }, `全部客户端「积分 vs Token」实测与规则全景表 (${matrixRows.value.length})`),
-                h('div', { class: 'panel-subtitle' }, '自动比对后台积分快照与请求日志 Token（自动剔除签到/猫猫旅行入账及异常波动区间）；点击任意行即可带入上方计算器'),
+                h('div', { class: 'panel-title' }, `同模型跨渠道实时比价雷达 (${radarMatches.value.length})`),
+                h('div', { class: 'panel-subtitle' }, `按当前场景（缓存 ${Math.round((wk.cacheFrac || 0) * 100)}% / 输出 ${Math.round((wk.outFrac || 0) * 100)}%）横向比对全站各渠道同一模型家族的 1M Tokens 实耗与 ¥ 单价，一眼选出最省路由`),
               ]),
               h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                h('label', { class: 'row', style: { gap: '5px', 'font-size': '12px', color: 'var(--ink-secondary)', cursor: 'pointer' } }, [
+                  h('input', {
+                    type: 'checkbox',
+                    checked: radarOnlyEnabled.value,
+                    onChange: (ev) => { radarOnlyEnabled.value = Boolean(ev.target.checked); },
+                  }),
+                  '仅看有启用号渠道',
+                ]),
+                h('select', {
+                  class: 'select',
+                  style: { width: '165px', height: '30px', 'font-size': '12px' },
+                  value: radarSort.value,
+                  onChange: (ev) => { radarSort.value = ev.target.value; },
+                }, [
+                  h('option', { value: 'best' }, '综合最省 (免费/¥优先)'),
+                  h('option', { value: 'credits' }, '1M 耗积分从低到高'),
+                  h('option', { value: 'pool' }, '当前池可跑量从高到低'),
+                ]),
+              ]),
+            ]),
+            h('div', { class: 'cph-ratio-radar-bar' }, [
+              h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'wrap' } },
+                MODEL_FAMILIES.map((f) =>
+                  h('button', {
+                    key: f.id,
+                    type: 'button',
+                    class: wt(['cph-ratio-chip', { active: radarFamily.value === f.id }]),
+                    onClick: () => { radarFamily.value = f.id; },
+                  }, f.label)
+                )
+              ),
+              h('input', {
+                type: 'text',
+                class: 'input cph-cr-search',
+                placeholder: '搜具体模型 ID，如 claude / glm-5 / deepseek...',
+                value: radarSearch.value,
+                onInput: (ev) => { radarSearch.value = ev.target.value; },
+              }),
+            ]),
+            h('div', { class: 'table-wrap' }, [
+              h('table', null, [
+                h('thead', null, [
+                  h('tr', null, [
+                    h('th', { style: { width: '76px' } }, '排名'),
+                    h('th', null, '模型 ID / 渠道'),
+                    h('th', null, '官方倍率'),
+                    h('th', null, '1M Tokens 实耗'),
+                    h('th', null, '折合 ¥ / 1M'),
+                    h('th', null, '当前池可跑 / 活跃号'),
+                    h('th', null, '操作'),
+                  ]),
+                ]),
+                h('tbody', null,
+                  radarMatches.value.length === 0
+                    ? [h('tr', { key: 'radar-empty' }, [h('td', { colspan: '7', class: 'text-muted', style: { 'text-align': 'center', padding: '20px' } }, '暂无匹配的跨渠道模型，可取消勾选「仅看有启用号渠道」或切换模型家族')])]
+                    : (() => {
+                        let paidRank = 0;
+                        return radarMatches.value.slice(0, 24).map((row) => {
+                          const br = brand(row.channel.channelId);
+                          if (!row.isFree) paidRank += 1;
+                          const isTopPaid = !row.isFree && paidRank === 1 && row.available;
+                          return h('tr', { key: row.key }, [
+                            h('td', null, [
+                              row.isFree
+                                ? h('span', { class: 'cph-ratio-rank-badge free' }, '免费')
+                                : h('span', { class: wt(['cph-ratio-rank-badge', { top1: isTopPaid }]) }, isTopPaid ? '付费 #1' : `#${paidRank}`),
+                            ]),
+                          h('td', null, [
+                            h('div', { class: 'row', style: { gap: '7px', 'flex-wrap': 'nowrap' } }, [
+                              h('span', { class: 'ch-badge', style: { width: '22px', height: '22px', 'font-size': '9px', background: br.bg, color: br.color, borderColor: br.border } }, br.icon || row.channel.badge),
+                              h('div', { style: { 'min-width': '0' } }, [
+                                h('div', { class: 'mono', style: { 'font-weight': '600', 'font-size': '12px', color: 'var(--ink)' } }, row.model.modelId),
+                                h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, row.channel.name),
+                              ]),
+                            ]),
+                          ]),
+                          h('td', { class: 'mono' }, [
+                            row.model.creditsTag
+                              ? h('span', { class: wt(['pill', row.isFree ? 'green' : 'blue']) }, row.model.creditsTag)
+                              : h('span', { class: 'text-muted' }, row.channel.billingKind === 'token_1to1' ? '1:1' : '—'),
+                          ]),
+                          h('td', { class: 'tabular mono' }, [
+                            row.isFree
+                              ? h('span', { class: 'text-emerald', style: { 'font-weight': '700' } }, '0 积分')
+                              : row.available && row.creditsPer1MTokens != null
+                                ? h('div', null, [
+                                    h('strong', { style: { color: 'var(--accent)' } }, `${fmtExactNum(row.creditsPer1MTokens, 2)}`),
+                                    h('span', { class: 'text-muted', style: { 'font-size': '10.5px', 'margin-left': '3px' } }, row.channel.billingUnit || '积分'),
+                                  ])
+                                : h('span', { class: 'text-muted' }, '待校准'),
+                          ]),
+                          h('td', { class: 'tabular mono' }, [
+                            row.isFree
+                              ? h('span', { class: 'pill green' }, '¥0')
+                              : row.rmbPer1MTokens != null
+                                ? h('span', { class: 'cph-ratio-price-tag' }, fmtRmb(row.rmbPer1MTokens))
+                                : h('button', {
+                                    type: 'button',
+                                    class: 'cph-kpi-inline-link',
+                                    onClick: () => openPriceEditor(row.channel.channelId),
+                                  }, '设单价'),
+                          ]),
+                          h('td', { class: 'tabular' }, [
+                            h('div', { class: 'mono', style: { 'font-size': '12px', 'font-weight': '600' } },
+                              row.isFree ? '∞ 免费' : (row.estPoolTokens != null ? `≈ ${fmtCompactTok(row.estPoolTokens)}` : '—')
+                            ),
+                            h('div', { class: 'text-muted', style: { 'font-size': '10.5px' } }, `${row.enabledAccounts} 个启用号`),
+                          ]),
+                          h('td', null, [
+                            h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'nowrap' } }, [
+                              h('button', {
+                                type: 'button',
+                                class: 'cph-ratio-chip accent',
+                                onClick: () => pickRadarToCalculator(row),
+                              }, '带入计算'),
+                              h('button', {
+                                type: 'button',
+                                class: 'cph-ratio-chip',
+                                onClick: () => emit('open-channel', row.channel.channelId, 'models'),
+                              }, '分舱'),
+                            ]),
+                          ]),
+                        ]);
+                      });
+                    })()
+                ),
+              ]),
+            ]),
+          ]),
+
+          // ─── ZONE 3: ALL-CLIENTS MATRIX TABLE ───
+          h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+            h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
+              h('div', null, [
+                h('div', { class: 'panel-title' }, `全部客户端「积分 vs Token & 真实单价」全景表 (${matrixRows.value.length})`),
+                h('div', { class: 'panel-subtitle' }, '自动对齐后台积分快照与请求日志（剔除过期/回血波动）；点击行带入上方计算器，支持随时配置单价或云端校准'),
+              ]),
+              h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                h('input', {
+                  type: 'text',
+                  class: 'input cph-cr-search',
+                  style: { width: '165px' },
+                  placeholder: '搜渠道名 / ID...',
+                  value: matrixSearch.value,
+                  onInput: (ev) => { matrixSearch.value = ev.target.value; },
+                }),
                 h('div', { class: 'cph-seg-sm' }, [
                   h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: matrixFilter.value === 'all' }]), onClick: () => { matrixFilter.value = 'all'; } }, `全部 (${mergedChannels.value.length})`),
-                  h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: matrixFilter.value === 'known' }]), onClick: () => { matrixFilter.value = 'known'; } }, '已测/已知规则'),
+                  h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: matrixFilter.value === 'known' }]), onClick: () => { matrixFilter.value = 'known'; } }, '已测/已知'),
                   h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: matrixFilter.value === 'active' }]), onClick: () => { matrixFilter.value = 'active'; } }, '有号/有调用'),
+                  h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: matrixFilter.value === 'priced' }]), onClick: () => { matrixFilter.value = 'priced'; } }, '已设单价'),
                 ]),
                 h('select', {
                   class: 'select',
@@ -1221,6 +1774,8 @@ export function create_CreditTokenRatioTab() {
                   onChange: (ev) => { matrixSort.value = ev.target.value; },
                 }, [
                   h('option', { value: 'tpc-desc' }, '按 1 积分可跑 Token 排序'),
+                  h('option', { value: 'rmb-asc' }, '按 ¥ / 1M 成本从低到高'),
+                  h('option', { value: 'pool-desc' }, '按当前池可跑 Token 排序'),
                   h('option', { value: 'tokens-desc' }, '按累计调用 Tokens 排序'),
                   h('option', { value: 'remain-desc' }, '按当前剩余积分排序'),
                 ]),
@@ -1231,12 +1786,12 @@ export function create_CreditTokenRatioTab() {
                 h('thead', null, [
                   h('tr', null, [
                     h('th', null, '客户端 (账号)'),
-                    h('th', null, '比例来源'),
+                    h('th', null, '来源 / 置信度'),
                     h('th', null, '1 积分 ≈ Tokens'),
                     h('th', null, '1M Tokens ≈ 积分'),
-                    h('th', null, '实测样本 / 缓存率'),
-                    h('th', null, '当前余量 → 可跑 Token'),
-                    h('th', null, '模型倍率 / 操作'),
+                    h('th', null, '单价 & ¥ / 1M'),
+                    h('th', null, '当前余量 / 日均回血'),
+                    h('th', null, '倍率 / 操作'),
                   ]),
                 ]),
                 h('tbody', null, matrixRows.value.map((r) => {
@@ -1258,10 +1813,13 @@ export function create_CreditTokenRatioTab() {
                       ]),
                     ]),
                     h('td', null, [
-                      h('span', { class: wt(['pill', r.st.cls]) }, r.st.text),
-                      ch.gatewayScaleFactor != null
-                        ? h('div', { class: 'text-muted mono', style: { 'font-size': '10.5px', 'margin-top': '2px' } }, `实扣=${ch.gatewayScaleFactor}×公式`)
-                        : null,
+                      h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } }, [
+                        h('span', { class: wt(['pill', r.st.cls]) }, r.st.text),
+                        r.st.confText ? h('span', { class: 'text-muted', style: { 'font-size': '10.5px' } }, r.st.confText) : null,
+                      ]),
+                      ch.matchedTokens > 0
+                        ? h('div', { class: 'text-muted mono', style: { 'font-size': '10.5px', 'margin-top': '2px' } }, `采样 ${fmtCompactTok(ch.matchedTokens)} · 缓存 ${Math.round((ch.matchedCacheHitRate || 0) * 100)}%`)
+                        : (ch.logs?.requests > 0 ? h('div', { class: 'text-muted', style: { 'font-size': '10.5px', 'margin-top': '2px' } }, `累计 ${fmtCompactTok(ch.logs.totalTokens)}`) : null),
                     ]),
                     h('td', { class: 'tabular mono' }, [
                       ch.isFree
@@ -1277,34 +1835,48 @@ export function create_CreditTokenRatioTab() {
                           ? h('strong', { style: { color: 'var(--accent)' } }, `${fmtExactNum(r.cp1m, 2)}`)
                           : h('span', { class: 'text-muted' }, '—'),
                     ]),
-                    h('td', { class: 'tabular' }, [
-                      ch.matchedTokens > 0
-                        ? h('div', null, [
-                            h('div', { class: 'mono', style: { 'font-size': '12px' } }, `${fmtCompactTok(ch.matchedTokens)} / ${fmtExactNum(ch.matchedActualCredits)} 积分`),
-                            h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, `缓存 ${Math.round((ch.matchedCacheHitRate || 0) * 1000) / 10}% · ${ch.matchedRequests} 次`),
-                          ])
-                        : ch.logs?.requests > 0
-                          ? h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, `日志 ${fmtCompactTok(ch.logs.totalTokens)} (${ch.logs.requests}次)`)
-                          : h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '暂无调用样本'),
+                    h('td', { class: 'tabular mono', onClick: (ev) => ev.stopPropagation() }, [
+                      ch.isFree
+                        ? h('span', { class: 'pill green' }, '¥0 免费')
+                        : r.price1K != null
+                          ? h('div', null, [
+                              r.rmb1M != null ? h('span', { class: 'cph-ratio-price-tag' }, `${fmtRmb(r.rmb1M)}/M`) : h('span', { class: 'text-muted' }, '待测比例'),
+                              h('div', { class: 'text-muted', style: { 'font-size': '10.5px', 'margin-top': '2px', 'white-space': 'nowrap' } }, [
+                                `${fmtRmb(r.price1K)}/千分 `,
+                                h('button', { type: 'button', class: 'cph-kpi-inline-link', onClick: () => openPriceEditor(ch.channelId) }, '改'),
+                              ]),
+                            ])
+                          : h('button', {
+                              type: 'button',
+                              class: 'cph-kpi-inline-link',
+                              onClick: () => openPriceEditor(ch.channelId),
+                            }, '+ 设单价'),
                     ]),
                     h('td', { class: 'tabular mono' }, [
                       ch.remainCredits != null
                         ? h('div', null, [
-                            h('div', null, fmtExactNum(ch.remainCredits, 2)),
-                            r.poolTokens != null
-                              ? h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, `≈ ${fmtCompactTok(r.poolTokens)} Tok`)
+                            h('div', null, ch.billingKind === 'token_1to1' ? `${fmtCompactTok(ch.remainCredits)} Tok` : fmtExactNum(ch.remainCredits, 2)),
+                            r.poolTokens != null && ch.billingKind !== 'token_1to1'
+                              ? h('div', { class: 'text-muted', style: { 'font-size': '10.5px' } }, `≈ ${fmtCompactTok(r.poolTokens)} Tok`)
                               : null,
                           ])
                         : h('span', { class: 'text-muted' }, '—'),
+                      r.dailyRewardCredits > 0
+                        ? h('div', { style: { 'margin-top': '3px' } }, [
+                            h('span', { class: 'cph-ratio-checkin-pill' },
+                              `+${fmtExactNum(r.dailyRewardCredits, 0)}分/天` + (r.dailyRewardTokens ? ` ≈${fmtCompactTok(r.dailyRewardTokens)}` : '')
+                            ),
+                          ])
+                        : null,
                     ]),
                     h('td', { onClick: (ev) => ev.stopPropagation() }, [
-                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'nowrap' } }, [
+                      h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'nowrap' } }, [
                         h('span', { class: 'pill slate mono', style: { 'font-size': '11px' } }, r.multRange),
                         !ch.isFree
                           ? h('button', {
                               type: 'button',
                               class: 'btn sm',
-                              onClick: () => { calTargetChannelId.value = ch.channelId; calcMode.value = 'calibrate'; },
+                              onClick: () => { calTargetChannelId.value = ch.channelId; calInputMode.value = 'diff'; calcMode.value = 'calibrate'; },
                             }, r.hasOverride ? '重校准' : '校准')
                           : null,
                       ]),
@@ -1318,34 +1890,44 @@ export function create_CreditTokenRatioTab() {
           // ─── ZONE 4: MODEL MULTIPLIERS & SAMPLE AUDIT TRAIL ───
           h('div', { class: 'grid-2' }, [
             // Left: Selected client model multipliers & scaled per-model ratios
-            h('section', { class: 'panel' }, [
-              h('div', { class: 'panel-header' }, [
+            h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+              h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
                 h('div', null, [
-                  h('div', { class: 'panel-title' }, `${sel?.name || '当前客户端'} 模型倍率与换算明细 (${selectedChannelModels.value.length})`),
+                  h('div', { class: 'panel-title' }, `${sel?.name || '当前客户端'} 模型倍率与折算 (${filteredSelectedModels.value.length})`),
                   h('div', { class: 'panel-subtitle' }, sel?.note || '各模型计费倍率与按倍率折算后的 1 积分可跑 Token'),
                 ]),
-                sel
-                  ? h('button', {
-                      type: 'button',
-                      class: 'btn sm',
-                      onClick: () => emit('open-channel', sel.channelId, 'models'),
-                    }, '进入分舱 →')
-                  : null,
+                h('div', { class: 'row', style: { gap: '6px' } }, [
+                  h('input', {
+                    type: 'text',
+                    class: 'input',
+                    style: { width: '130px', height: '28px', 'font-size': '12px' },
+                    placeholder: '筛选模型...',
+                    value: modelSearch.value,
+                    onInput: (ev) => { modelSearch.value = ev.target.value; },
+                  }),
+                  sel
+                    ? h('button', {
+                        type: 'button',
+                        class: 'btn sm',
+                        onClick: () => emit('open-channel', sel.channelId, 'models'),
+                      }, '进分舱 →')
+                    : null,
+                ]),
               ]),
               h('div', { class: 'table-wrap' }, [
                 h('table', null, [
                   h('thead', null, [
                     h('tr', null, [
                       h('th', null, '模型 ID'),
-                      h('th', null, '官方倍率'),
-                      h('th', null, '折算 1 积分 ≈ Tok'),
+                      h('th', null, '倍率'),
+                      h('th', null, '折算 1 分 ≈ Tok'),
                       h('th', null, '累计调用'),
                     ]),
                   ]),
                   h('tbody', null,
-                    !selectedChannelModels.value.length
-                      ? [h('tr', { key: 'empty' }, [h('td', { colspan: '4', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '该通道暂未配置模型目录')])]
-                      : selectedChannelModels.value.slice(0, 30).map((m) => {
+                    !filteredSelectedModels.value.length
+                      ? [h('tr', { key: 'empty' }, [h('td', { colspan: '4', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '该通道暂未匹配到模型目录')])]
+                      : filteredSelectedModels.value.slice(0, 30).map((m) => {
                           const scale = getModelScaleForChannel(sel, m);
                           const mMetrics = sel ? computeChannelMetricsForWorkload(sel, {
                             cacheFrac: wk.cacheFrac,
@@ -1371,13 +1953,18 @@ export function create_CreditTokenRatioTab() {
                                 ? h('span', { class: wt(['pill', isFreeModel ? 'green' : 'blue']) }, m.creditsTag)
                                 : h('span', { class: 'text-muted' }, sel?.billingKind === 'token_1to1' ? '1:1' : '—'),
                             ]),
-                            h('td', { class: 'tabular mono' },
+                            h('td', { class: 'tabular mono' }, [
                               isFreeModel
-                                ? '∞ 免费'
+                                ? h('span', { class: 'text-emerald' }, '∞ 免费')
                                 : (mMetrics?.available && mMetrics.tokensPerCredit != null)
-                                  ? fmtCompactTok(mMetrics.tokensPerCredit)
-                                  : '—'
-                            ),
+                                  ? h('div', null, [
+                                      h('div', null, fmtCompactTok(mMetrics.tokensPerCredit)),
+                                      mMetrics.rmbPer1MTokens != null
+                                        ? h('div', { class: 'text-amber', style: { 'font-size': '10.5px' } }, `${fmtRmb(mMetrics.rmbPer1MTokens)}/1M`)
+                                        : null,
+                                    ])
+                                  : h('span', { class: 'text-muted' }, '—'),
+                            ]),
                             h('td', { class: 'tabular text-muted' },
                               m.requests > 0 ? `${fmtCompactTok(m.totalTokens)} (${m.requests}次)` : '—'
                             ),
@@ -1389,11 +1976,15 @@ export function create_CreditTokenRatioTab() {
             ]),
 
             // Right: Snapshot Interval Audit Trail
-            h('section', { class: 'panel' }, [
-              h('div', { class: 'panel-header' }, [
+            h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+              h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
                 h('div', null, [
                   h('div', { class: 'panel-title' }, `快照区间实测溯源 (${auditSamples.value.length})`),
-                  h('div', { class: 'panel-subtitle' }, '对齐相邻两次账号余额快照与区间请求日志，可一键带入校准器复算'),
+                  h('div', { class: 'panel-subtitle' }, '对齐相邻余额快照与请求日志，自动标记并剔除过期包异常波动'),
+                ]),
+                h('div', { class: 'cph-seg-sm' }, [
+                  h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: sampleScope.value === 'selected' }]), onClick: () => { sampleScope.value = 'selected'; } }, '当前渠道'),
+                  h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: sampleScope.value === 'all' }]), onClick: () => { sampleScope.value = 'all'; } }, '全站样本'),
                 ]),
               ]),
               h('div', { class: 'table-wrap' }, [
@@ -1401,14 +1992,14 @@ export function create_CreditTokenRatioTab() {
                   h('thead', null, [
                     h('tr', null, [
                       h('th', null, '账号 / 区间'),
-                      h('th', null, '口径与Tokens'),
+                      h('th', null, '口径与 Tokens'),
                       h('th', null, '实扣积分'),
                       h('th', null, '单样本比例'),
                     ]),
                   ]),
                   h('tbody', null,
                     !auditSamples.value.length
-                      ? [h('tr', { key: 'no-s' }, [h('td', { colspan: '4', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '该端尚无对齐的快照与调用区间，跑通请求并刷新余额后将自动采集')])]
+                      ? [h('tr', { key: 'no-s' }, [h('td', { colspan: '4', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '尚无对齐的快照与调用区间，跑通请求并刷新余额后将自动采集')])]
                       : auditSamples.value.slice(0, 20).map((s, idx) =>
                           h('tr', { key: `${s.accountId}-${s.endAt}-${idx}` }, [
                             h('td', null, [
@@ -1417,18 +2008,19 @@ export function create_CreditTokenRatioTab() {
                             ]),
                             h('td', { class: 'tabular' }, [
                               h('div', { class: 'mono', style: { 'font-size': '12px' } }, `${fmtCompactTok(s.totalTokens)} (${s.requests}次)`),
-                              h('div', { class: 'text-muted', style: { 'font-size': '10.5px' } },
-                                `${sourceLabel(s.source)} · 缓存 ${Math.round((s.cacheHitRate || 0) * 1000) / 10}%` + (s.outlier ? ' · 已排除异常' : '')
-                              ),
+                              h('div', { class: 'row', style: { gap: '4px', 'margin-top': '2px' } }, [
+                                h('span', { class: 'text-muted', style: { 'font-size': '10.5px' } }, `${sourceLabel(s.source)} · 缓存 ${Math.round((s.cacheHitRate || 0) * 100)}%`),
+                                s.outlier ? h('span', { class: 'pill amber', style: { 'font-size': '9.5px', padding: '0 5px' } }, '已排除异常') : null,
+                              ]),
                             ]),
                             h('td', { class: 'tabular mono' }, [
                               h('strong', null, fmtExactNum(s.actualCredits, 2)),
                               s.rewardOffset > 0
-                                ? h('div', { class: 'text-muted', style: { 'font-size': '10.5px' } }, `含回血+${s.rewardOffset}`)
+                                ? h('div', { class: 'text-emerald', style: { 'font-size': '10.5px' } }, `含回血+${s.rewardOffset}`)
                                 : null,
                             ]),
                             h('td', { class: 'tabular mono' }, [
-                              h('div', { style: { 'font-weight': '700', color: s.outlier ? 'var(--muted)' : 'var(--emerald)' } }, `${fmtExactNum(s.tokensPerCredit, 1)}/积分`),
+                              h('div', { style: { 'font-weight': '700', color: s.outlier ? 'var(--muted)' : 'var(--emerald)' } }, `${fmtExactNum(s.tokensPerCredit, 1)}/分`),
                               h('button', {
                                 type: 'button',
                                 class: 'cph-ratio-chip',
