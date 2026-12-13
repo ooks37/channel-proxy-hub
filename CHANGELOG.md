@@ -7,6 +7,16 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.5.1] — 2026-12-13
+
+### 控制台全局顶栏「支持作者」赞赏码入口 & 腾讯安全滑块 CSP 放行
+- **全局顶栏与赞赏弹窗**：
+  - 桌面端新增 44px 极简磨砂全局顶栏（`.desktop-topbar`），展示当前页面标识、版本号、一键复制 `/v1` 入口、GitHub 链接与金色胶囊按钮 **♥ 支持作者**；移动端顶栏同步内置紧凑版 **♥ 支持作者** 入口。
+  - 点击即可打开居中赞赏弹窗，高清展示作者 **淡墨** 的微信赞赏码（`/assets/sponsor-qr.jpg`），支持点击遮罩或 `Esc` 关闭，并附带 GitHub Star 快捷入口。
+- **安全策略修复 (`src/app.js`)**：CSP 白名单补充放行官方腾讯防水墙滑块域名（`turing.captcha.qcloud.com` / `*.captcha.qcloud.com` / `*.captcha.gtimg.com` / `*.captcha.qq.com`），确保 PhanthyWork 手机号短信直登的本机官方滑块正常加载。
+
+---
+
 ## [v1.5.0] — 2026-12-13
 
 ### PhanthyWork 手机号 + 短信验证码纯 HTTP 直登（对标小浣熊体验，免云端浏览器）
