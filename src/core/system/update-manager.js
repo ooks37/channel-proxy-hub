@@ -299,6 +299,35 @@ export class SystemUpdateManager {
         }
     }
 
+    getRecentLocalCommits(limit = 6) {
+        try {
+            const gitDir = path.join(this.rootDir, '.git');
+            if (!fs.existsSync(gitDir)) return [];
+            const raw = this._execGitSync(['log', '-n', String(Math.max(1, Math.min(15, Number(limit) || 6))), '--format=%H\t%h\t%cI\t%an\t%s']);
+            return raw
+                .split(/\r?\n/)
+                .filter(Boolean)
+                .map((line) => {
+                    const [sha, shortSha, date, author, ...msgParts] = line.split('\t');
+                    return { sha, shortSha, date, author, message: msgParts.join('\t') };
+                });
+        } catch {
+            return [];
+        }
+    }
+
+    getWebBundleVersion() {
+        try {
+            const htmlPath = path.join(this.rootDir, 'dist', 'web', 'index.html');
+            if (!fs.existsSync(htmlPath)) return '';
+            const html = fs.readFileSync(htmlPath, 'utf8');
+            const m = html.match(/index-[A-Za-z0-9_-]+\.js\?v=([A-Za-z0-9_.-]+)/);
+            return m ? m[1] : '';
+        } catch {
+            return '';
+        }
+    }
+
     getStatus() {
         const local = this.getLocalGitInfo();
         const config = this.getConfig();
@@ -334,11 +363,13 @@ export class SystemUpdateManager {
         return {
             ok: true,
             pkgVersion,
+            webBundleVersion: this.getWebBundleVersion(),
             nodeVersion: process.version,
             uptimeSec: Math.round(process.uptime()),
             pm2Managed,
             inFlightCount,
             local,
+            recentCommits: this.getRecentLocalCommits(6),
             config,
             lastCheck: this.lastCheck,
             activeJob: this.activeJob,

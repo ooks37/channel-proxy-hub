@@ -4836,7 +4836,7 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
     assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
     assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes('?v=20261213b') && webJs.includes('?v=20261213b'));
+    assert.ok(webHtml.includes('?v=20261213c') && webJs.includes('?v=20261213c'));
 });
 
 
@@ -5278,7 +5278,7 @@ test('Homepage Bento Overhaul, Live Logs API (/api/logs) & Retry Moved to Settin
     assert.ok(mainJs.includes("SettingsRetryPanel:_pro.create_SettingsRetryPanel()"), 'SettingsRetryPanel must be registered on __CPH_PRO__');
     assert.ok(mainJs.includes("#settings/retry") && mainJs.includes('"重试与冷却"'), 'Settings view must host Retry & Cooldown tab and redirect legacy #overview/reliability');
     assert.ok(css.includes(".cph-live-strip") && css.includes(".cph-unified-bar"), 'CSS must include new responsive styles');
-    assert.ok(html.includes("?v=20261213b") && mainJs.includes("?v=20261213b") && proJs.includes("?v=20261213b"));
+    assert.ok(html.includes("?v=20261213c") && mainJs.includes("?v=20261213c") && proJs.includes("?v=20261213c"));
 });
 
 test('Custom API vNext: Key:Value headers, authStyle preservation, Anthropic inline system sanitize, /keys CRUD, /clone, smart /detect & unified Workbench UI', async () => {
@@ -7246,7 +7246,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const proJs = fs.readFileSync(path.join(root, 'dist/web/assets/cph-pro-views.js'), 'utf8');
     const av2Js = fs.readFileSync(path.join(root, 'dist/web/assets/cph-activities-v2.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
-    assert.ok(html.includes('20261213b') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
+    assert.ok(html.includes('20261213c') && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
     assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
 
@@ -7620,7 +7620,7 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     // Frontend parity check
     const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(html.includes("?v=20261213b") && mainJs.includes("20261213b"));
+    assert.ok(html.includes("?v=20261213c") && mainJs.includes("20261213c"));
     for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
         assert.ok(mainJs.includes(marker), "UI missing " + marker);
     }
@@ -9204,6 +9204,8 @@ test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, R
         assert.equal(typeof st.inFlightCount, "number");
         assert.ok(st.config && st.config.repo && st.config.branch);
         assert.ok(st.local && typeof st.local.gitAvailable === "boolean");
+        assert.equal(st.webBundleVersion, "20261213c");
+        assert.ok(Array.isArray(st.recentCommits));
 
         // Reject invalid repo / branch / drain seconds / unknown proxy
         const badRepo = await app.inject({ method: "PATCH", url: "/api/system/update/config", payload: { repo: "not-a-repo" } });
@@ -9315,6 +9317,8 @@ test("68. 2026-12-13c: Deep Audit E2E — Security Validation, Proxy Redaction/B
     assert.ok(mainJs.includes('yt("span",null,"在线更新")'), "tabs-bar missing 在线更新 tab");
     assert.ok(proJs.includes("export function create_SettingsUpdatePanel()"), "cph-pro-views missing create_SettingsUpdatePanel");
     assert.ok(proJs.includes("'grid-column': '1 / -1'"), "SettingsSystemOpsPanel missing full-width grid-column");
+    assert.ok(proJs.includes("reloadWithFreshAssets") && proJs.includes("检测到新版前端界面已热生效") && proJs.includes("版本提交历史与一键回退") && proJs.includes("modal-mask"), "SettingsUpdatePanel missing UI audit upgrades");
+    assert.ok(mainJs.indexOf("旧版 accounts.json 自动分舱导入") < mainJs.indexOf("SettingsSystemOpsPanel"), "#settings/system must place legacy import card before full-width SettingsSystemOpsPanel for 2-col symmetry");
 
     // 4. Isolated Real-Git E2E: frontend zero-restart, broken .mjs auto-rollback, diverged guard, explicit rollback, and real watchdog rollback
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cph-upd-e2e-"));
