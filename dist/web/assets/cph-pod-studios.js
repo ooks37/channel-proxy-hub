@@ -376,10 +376,19 @@ export function create_OpenCodePodView() {
       const credModalMode = ref('');
       const credModalAccount = ref(null);
       const nextProxyHint = ref(null);
+      function fmtAutoProxyOpt(hint, prefix = '本次') {
+        if (globalThis.__CPH_PRO__?.formatAutoProxyLabel) return globalThis.__CPH_PRO__.formatAutoProxyLabel(hint, prefix);
+        if (!hint) return '自动轮询代理（本反代独立轮询）';
+        if (hint.capReached) return `自动轮询代理（已满 ${hint.maxAccountsPerProxy}/${hint.maxAccountsPerProxy}）`;
+        const px = hint.nextProxy || (hint.label ? hint : null);
+        if (!px) return '自动轮询代理（本反代独立轮询）';
+        const cap = hint.maxAccountsPerProxy ? ` (${hint.proxyBoundInChannel ?? 0}/${hint.maxAccountsPerProxy})` : '';
+        return `自动轮询代理 · ${px.label}${cap}`;
+      }
       async function loadNextProxyHint() {
         try {
           const res = await api('/api/proxies/next?channelId=opencode');
-          nextProxyHint.value = res?.nextProxy || null;
+          nextProxyHint.value = res || null;
         } catch {
           nextProxyHint.value = null;
         }
@@ -1688,7 +1697,7 @@ export function create_OpenCodePodView() {
                               else { accForm.value.proxyMode = 'bound'; accForm.value.proxyId = v; }
                             },
                           }, [
-                            !accModalEditingId.value && proxies.value.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（本次: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
+                            !accModalEditingId.value && proxies.value.length > 0 ? h('option', { value: '__auto__' }, fmtAutoProxyOpt(nextProxyHint.value)) : null,
                             h('option', { value: '__direct__' }, '服务端直连'),
                             ...proxies.value.map((p) => h('option', { key: p.id, value: p.id }, `${p.label || p.host} (${p.protocol})`)),
                           ]),
@@ -1906,10 +1915,19 @@ export function create_ModelScopePodView() {
       const credModalMode = ref('');
       const credModalAccount = ref(null);
       const nextProxyHint = ref(null);
+      function fmtAutoProxyOpt(hint, prefix = '首号') {
+        if (globalThis.__CPH_PRO__?.formatAutoProxyLabel) return globalThis.__CPH_PRO__.formatAutoProxyLabel(hint, prefix);
+        if (!hint) return '自动轮询代理（本反代独立轮询）';
+        if (hint.capReached) return `自动轮询代理（已满 ${hint.maxAccountsPerProxy}/${hint.maxAccountsPerProxy}）`;
+        const px = hint.nextProxy || (hint.label ? hint : null);
+        if (!px) return '自动轮询代理（本反代独立轮询）';
+        const cap = hint.maxAccountsPerProxy ? ` (${hint.proxyBoundInChannel ?? 0}/${hint.maxAccountsPerProxy})` : '';
+        return `自动轮询代理 · ${px.label}${cap}`;
+      }
       async function loadNextProxyHint() {
         try {
           const res = await api(`/api/proxies/next?channelId=${encodeURIComponent(cid.value)}`);
-          nextProxyHint.value = res?.nextProxy || null;
+          nextProxyHint.value = res || null;
         } catch {
           nextProxyHint.value = null;
         }
@@ -2456,7 +2474,7 @@ export function create_ModelScopePodView() {
                           else { importForm.value.proxyMode = 'bound'; importForm.value.proxyId = v; }
                         },
                       }, [
-                        proxies.value.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（首号: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
+                        proxies.value.length > 0 ? h('option', { value: '__auto__' }, fmtAutoProxyOpt(nextProxyHint.value, '首号')) : null,
                         h('option', { value: '__direct__' }, '服务端直连'),
                         ...proxies.value.map((p) => h('option', { key: p.id, value: p.id }, `${p.label || p.host} (${p.protocol}://${p.host}:${p.port})`)),
                       ]),
@@ -2587,10 +2605,19 @@ export function create_CodeArtsPodView() {
       const credModalMode = ref('');
       const credModalAccount = ref(null);
       const nextProxyHint = ref(null);
+      function fmtAutoProxyOpt(hint, prefix = '本次') {
+        if (globalThis.__CPH_PRO__?.formatAutoProxyLabel) return globalThis.__CPH_PRO__.formatAutoProxyLabel(hint, prefix);
+        if (!hint) return '自动轮询代理（本反代独立轮询）';
+        if (hint.capReached) return `自动轮询代理（已满 ${hint.maxAccountsPerProxy}/${hint.maxAccountsPerProxy}）`;
+        const px = hint.nextProxy || (hint.label ? hint : null);
+        if (!px) return '自动轮询代理（本反代独立轮询）';
+        const cap = hint.maxAccountsPerProxy ? ` (${hint.proxyBoundInChannel ?? 0}/${hint.maxAccountsPerProxy})` : '';
+        return `自动轮询代理 · ${px.label}${cap}`;
+      }
       async function loadNextProxyHint() {
         try {
           const res = await api('/api/proxies/next?channelId=codearts');
-          nextProxyHint.value = res?.nextProxy || null;
+          nextProxyHint.value = res || null;
         } catch {
           nextProxyHint.value = null;
         }
@@ -3191,7 +3218,7 @@ export function create_CodeArtsPodView() {
                           else { wizForm.value.proxyMode = 'bound'; wizForm.value.proxyId = v; }
                         },
                       }, [
-                        proxies.value.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（本次: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
+                        proxies.value.length > 0 ? h('option', { value: '__auto__' }, fmtAutoProxyOpt(nextProxyHint.value)) : null,
                         h('option', { value: '__direct__' }, '服务端直连'),
                         ...proxies.value.map((p) => h('option', { key: p.id, value: p.id }, `${p.label || p.host} (${p.protocol})`)),
                       ]),

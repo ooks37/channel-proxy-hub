@@ -1447,6 +1447,14 @@ export class RemoteLoginManager {
                 let tokenProxy = proxy;
                 if (input.autoProxyRotate) {
                     const rr = this.proxyRepo.pickNextRoundRobinProxy({ channelId: input.channelId, region, advance: true });
+                    if (rr?.capReached) {
+                        batchReport.push({
+                            tokenMasked: masked,
+                            ok: false,
+                            error: `当前反代所有可用代理均已达单 IP 账号上限（每 IP 最多 ${rr.maxAccountsPerProxy} 个）`,
+                        });
+                        continue;
+                    }
                     if (rr?.proxy) {
                         tokenProxyMode = 'bound';
                         tokenProxyId = rr.proxy.id;
@@ -1456,6 +1464,17 @@ export class RemoteLoginManager {
                         tokenProxyMode = 'direct';
                         tokenProxyId = null;
                         tokenProxy = null;
+                    }
+                }
+                else if (tokenProxyMode === 'bound' && tokenProxyId && idx > 0) {
+                    const cap = this.proxyRepo.checkProxyChannelCapacity(tokenProxyId, input.channelId);
+                    if (!cap.ok) {
+                        batchReport.push({
+                            tokenMasked: masked,
+                            ok: false,
+                            error: `所选代理在当前反代已达单 IP 账号上限 (${cap.currentCount}/${cap.limit})`,
+                        });
+                        continue;
                     }
                 }
                 try {

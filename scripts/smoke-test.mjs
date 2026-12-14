@@ -10960,3 +10960,208 @@ test("74. v1.6.0: Portable Per-Account Credential Export & Import — Lossless f
     assert.ok(proJs.includes("export function create_AccountCredentialModal") && proJs.includes("openCredExport") && proJs.includes("openCredImport"));
     assert.ok(stuJs.includes("AccountCredentialModal") && stuJs.includes("导入凭证"));
 });
+
+test("75. v1.6.1: Per-Channel Independent Proxy Round-Robin Cursors & Configurable Per-IP Per-Channel Account Cap (Global + Channel Override)", async () => {
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const mkPx = async (label, ip) => {
+            const r = await app.inject({
+                method: "POST",
+                url: "/api/proxies",
+                payload: { url: `socks5h://${ip}:1080`, label, groupTag: "国内" },
+            });
+            assert.equal(r.statusCode, 200, r.body);
+            return r.json().proxy;
+        };
+        const p1 = await mkPx("阿里云北京", "101.200.55.1");
+        const p2 = await mkPx("腾讯云上海", "49.232.35.2");
+
+        // 1. Per-channel independent round-robin cursors (two CN pods MUST NOT share cursor!)
+        const pw1 = (await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts",
+            payload: { name: "PW-1", proxyMode: "auto", credentials: { accessToken: "pw-1" } },
+        })).json().account;
+        assert.equal(pw1.proxyId, p1.id, "phanthy-work #1 should start at p1");
+
+        // Adding to autoclaw-cn MUST start independently at p1 (NOT p2!)
+        const acPeek = (await app.inject({ method: "GET", url: "/api/proxies/next?channelId=autoclaw-cn" })).json();
+        assert.equal(acPeek.cursorKey, "channel:autoclaw-cn");
+        assert.equal(acPeek.nextProxy.id, p1.id, "autoclaw-cn cursor must be independent of phanthy-work");
+
+        const ac1 = (await app.inject({
+            method: "POST",
+            url: "/api/channels/autoclaw-cn/accounts",
+            payload: { name: "AC-1", proxyMode: "auto", credentials: { accessToken: "ac-1" } },
+        })).json().account;
+        assert.equal(ac1.proxyId, p1.id, "autoclaw-cn #1 must independently pick p1");
+
+        // phanthy-work #2 MUST advance to p2 independently
+        const pw2 = (await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts",
+            payload: { name: "PW-2", proxyMode: "auto", credentials: { accessToken: "pw-2" } },
+        })).json().account;
+        assert.equal(pw2.proxyId, p2.id, "phanthy-work #2 must advance to p2");
+
+        // 2. Set global per-IP per-channel cap = 1 via PATCH /api/proxies/policy
+        const polRes = await app.inject({
+            method: "PATCH",
+            url: "/api/proxies/policy",
+            payload: { maxAccountsPerProxyPerChannel: 1 },
+        });
+        assert.equal(polRes.statusCode, 200, polRes.body);
+        assert.equal(polRes.json().maxAccountsPerProxyPerChannel, 1);
+
+        const listPx = (await app.inject({ method: "GET", url: "/api/proxies" })).json();
+        assert.equal(listPx.maxAccountsPerProxyPerChannel, 1);
+        assert.equal(listPx.proxies.find((p) => p.id === p1.id).channelCounts["phanthy-work"], 1);
+        assert.equal(listPx.proxies.find((p) => p.id === p1.id).channelCounts["autoclaw-cn"], 1);
+
+        // phanthy-work now has 1 on p1 and 1 on p2 -> capReached=true!
+        const pwFullPeek = (await app.inject({ method: "GET", url: "/api/proxies/next?channelId=phanthy-work" })).json();
+        assert.equal(pwFullPeek.capReached, true);
+        assert.equal(pwFullPeek.nextProxy, null);
+        assert.equal(pwFullPeek.maxAccountsPerProxy, 1);
+        assert.equal(pwFullPeek.availableCount, 0);
+
+        // Adding 3rd phanthy-work account via auto -> 409 (MUST NOT silently fall back to direct!)
+        const pw3Auto = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts",
+            payload: { name: "PW-3", proxyMode: "auto", credentials: { accessToken: "pw-3" } },
+        });
+        assert.equal(pw3Auto.statusCode, 409, pw3Auto.body);
+        assert.ok(pw3Auto.json().error.includes("上限"));
+
+        // Adding 3rd phanthy-work account manually to p1 -> 409!
+        const pw3Manual = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts",
+            payload: { name: "PW-3M", proxyMode: "bound", proxyId: p1.id, credentials: { accessToken: "pw-3m" } },
+        });
+        assert.equal(pw3Manual.statusCode, 409, pw3Manual.body);
+
+        // Editing non-proxy fields on PW-1 (already on p1) MUST STILL SUCCEED!
+        const pw1Edit = await app.inject({
+            method: "PATCH",
+            url: `/api/channels/phanthy-work/accounts/${pw1.id}`,
+            payload: { name: "PW-1-Renamed", weight: 30 },
+        });
+        assert.equal(pw1Edit.statusCode, 200, pw1Edit.body);
+        assert.equal(pw1Edit.json().account.name, "PW-1-Renamed");
+
+        // Switching PW-1 to p2 (already 1/1 in phanthy-work) -> 409!
+        const pw1Switch = await app.inject({
+            method: "PATCH",
+            url: `/api/channels/phanthy-work/accounts/${pw1.id}`,
+            payload: { proxyMode: "bound", proxyId: p2.id },
+        });
+        assert.equal(pw1Switch.statusCode, 409, pw1Switch.body);
+
+        // Meanwhile autoclaw-cn still has free slot on p2 -> MUST SUCCEED and pick p2!
+        const acPeek2 = (await app.inject({ method: "GET", url: "/api/proxies/next?channelId=autoclaw-cn" })).json();
+        assert.equal(acPeek2.capReached, false);
+        assert.equal(acPeek2.nextProxy.id, p2.id);
+        assert.equal(acPeek2.proxyBoundInChannel, 0);
+        assert.equal(acPeek2.maxAccountsPerProxy, 1);
+        const ac2 = await app.inject({
+            method: "POST",
+            url: "/api/channels/autoclaw-cn/accounts",
+            payload: { name: "AC-2", proxyMode: "auto", credentials: { accessToken: "ac-2" } },
+        });
+        assert.equal(ac2.statusCode, 200, ac2.body);
+        assert.equal(ac2.json().account.proxyId, p2.id);
+
+        // And autoclaw-cn #3 now hits global cap 1 -> 409!
+        const ac3 = await app.inject({
+            method: "POST",
+            url: "/api/channels/autoclaw-cn/accounts",
+            payload: { name: "AC-3", proxyMode: "auto", credentials: { accessToken: "ac-3" } },
+        });
+        assert.equal(ac3.statusCode, 409, ac3.body);
+
+        // Credential import on full channel -> 409 (while duplicate update still works!)
+        const impBlocked = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts/import-credential",
+            payload: { payload: { format: "cph-account-credential", version: 1, channelId: "phanthy-work", account: { name: "ImpFull", credentials: { accessToken: "pw-imp-full" } } } },
+        });
+        assert.equal(impBlocked.statusCode, 409, impBlocked.body);
+
+        // 3. Per-channel override: raise phanthy-work to 2 per IP while autoclaw-cn remains at global 1
+        const chCfgRes = await app.inject({
+            method: "PATCH",
+            url: "/api/channels/phanthy-work/config",
+            payload: { maxAccountsPerProxy: 2 },
+        });
+        assert.equal(chCfgRes.statusCode, 200, chCfgRes.body);
+        assert.equal(chCfgRes.json().config.maxAccountsPerProxy, 2);
+
+        const pw3AfterOverride = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts",
+            payload: { name: "PW-3-OK", proxyMode: "auto", credentials: { accessToken: "pw-3-ok" } },
+        });
+        assert.equal(pw3AfterOverride.statusCode, 200, pw3AfterOverride.body);
+        assert.equal(pw3AfterOverride.json().account.proxyId, p1.id, "phanthy-work #3 rotates back to p1 (now 2/2)");
+
+        // With p1 at 2/2 and p2 at 1/2, next auto MUST skip full p1 and pick p2!
+        const pw4AfterOverride = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts",
+            payload: { name: "PW-4-OK", proxyMode: "auto", credentials: { accessToken: "pw-4-ok" } },
+        });
+        assert.equal(pw4AfterOverride.statusCode, 200, pw4AfterOverride.body);
+        assert.equal(pw4AfterOverride.json().account.proxyId, p2.id, "phanthy-work #4 skips full p1 and picks p2");
+
+        // 5th phanthy-work account now hits channel cap 2 -> 409
+        const pw5Blocked = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts",
+            payload: { name: "PW-5-Block", proxyMode: "auto", credentials: { accessToken: "pw-5-block" } },
+        });
+        assert.equal(pw5Blocked.statusCode, 409);
+
+        // Channel override = 0 explicitly disables cap for phanthy-work even though global cap = 1
+        await app.inject({
+            method: "PATCH",
+            url: "/api/channels/phanthy-work/config",
+            payload: { maxAccountsPerProxy: 0 },
+        });
+        const pw5Unlimited = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts",
+            payload: { name: "PW-5-Unlim", proxyMode: "auto", credentials: { accessToken: "pw-5-unlim" } },
+        });
+        assert.equal(pw5Unlimited.statusCode, 200, pw5Unlimited.body);
+
+        // Batch bind-proxy to explicit full IP returns 409 for autoclaw-cn (global cap 1)
+        const ac2Acc = ac2.json().account;
+        const acBatchFail = await app.inject({
+            method: "POST",
+            url: "/api/channels/autoclaw-cn/accounts/batch",
+            payload: { accountIds: [ac1.id, ac2Acc.id], action: "bind-proxy", proxyMode: "bound", proxyId: p1.id },
+        });
+        assert.equal(acBatchFail.statusCode, 409, acBatchFail.body);
+
+        // Reset channel override to null -> reverts to inheriting global cap (1)
+        const revertRes = await app.inject({
+            method: "PATCH",
+            url: "/api/channels/phanthy-work/config",
+            payload: { maxAccountsPerProxy: null },
+        });
+        assert.equal(revertRes.json().config.maxAccountsPerProxy, null);
+        const pwRevertPeek = (await app.inject({ method: "GET", url: "/api/proxies/next?channelId=phanthy-work" })).json();
+        assert.equal(pwRevertPeek.capReached, true);
+        assert.equal(pwRevertPeek.limitSource, "global");
+    } finally {
+        await app.close();
+    }
+
+    // UI parity check: Global Proxies cap input + ChannelPolicyPanel override + formatAutoProxyLabel
+    const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes("/api/proxies/policy") && mainJs.includes("单IP单反代上限") && mainJs.includes("formatAutoProxyLabel"));
+    assert.ok(proJs.includes("maxAccountsPerProxy") && proJs.includes("单 IP 最多账号") && proJs.includes("export function formatAutoProxyLabel"));
+});

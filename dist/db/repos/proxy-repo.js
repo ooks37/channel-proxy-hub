@@ -346,86 +346,235 @@ export class ProxyRepo {
         return { pool: eligible, eligibleCount: eligible.length, totalCount: all.length, regionMatched: false, poolKey: 'all' };
     }
     /**
-     * Picks the next proxy in deterministic round-robin order for account onboarding.
-     * - Prefers healthy proxies (or untested when none have been probed yet).
-     * - Prefers region-matched proxies for cn/intl channels, gracefully falling back to the global pool.
-     * - Initializes on the least-bound proxy when no cursor exists yet, then advances strictly round-robin.
+     * Resolve effective per-IP per-channel account limit:
+     * 1. Explicit overrideLimit parameter (when defined)
+     * 2. Per-channel override in channel_configs.max_accounts_per_proxy (null = inherit, 0 = unlimited, >0 = limit)
+     * 3. Global default in app_meta.global_settings.maxAccountsPerProxyPerChannel (0 = unlimited, >0 = limit)
      */
-    pickNextRoundRobinProxy({ channelId = null, region = null, advance = true } = {}) {
-        const { pool, eligibleCount, totalCount, regionMatched, poolKey, allFailed } = this._getRoundRobinPool(region);
-        if (pool.length === 0) {
-            return { proxy: null, poolSize: 0, eligibleCount, totalCount, index: -1, regionMatched, poolKey, allFailed: Boolean(allFailed) };
-        }
-        const cursors = this._readRrCursors();
-        const entry = cursors[poolKey];
-        let nextIdx = -1;
-        if (entry && typeof entry.lastProxyId === 'string') {
-            const lastIdx = pool.findIndex((p) => p.id === entry.lastProxyId);
-            if (lastIdx >= 0) {
-                nextIdx = (lastIdx + 1) % pool.length;
-            }
-            else if (Number.isInteger(entry.index)) {
-                nextIdx = ((entry.index + 1) % pool.length + pool.length) % pool.length;
+    getEffectiveMaxAccountsPerProxy(channelId = null, overrideLimit = undefined) {
+        let globalLimit = 0;
+        try {
+            const gRow = this.db.prepare("SELECT value FROM app_meta WHERE key = 'global_settings'").get();
+            if (gRow?.value) {
+                const parsed = JSON.parse(String(gRow.value));
+                const gn = Number(parsed?.maxAccountsPerProxyPerChannel);
+                if (Number.isFinite(gn) && gn > 0) {
+                    globalLimit = Math.min(1000, Math.round(gn));
+                }
             }
         }
-        if (nextIdx < 0) {
-            // First allocation for this pool: start from the proxy with the fewest bound accounts
-            const chCounts = new Map();
-            const globalCounts = new Map();
+        catch {
+            globalLimit = 0;
+        }
+        let channelLimit = null;
+        if (channelId) {
             try {
-                const rows = this.db
-                    .prepare("SELECT channel_id, proxy_id, COUNT(*) as cnt FROM channel_accounts WHERE proxy_mode = 'bound' AND proxy_id IS NOT NULL GROUP BY channel_id, proxy_id")
-                    .all();
-                for (const r of rows) {
-                    const pid = String(r.proxy_id);
-                    const cnt = Number(r.cnt || 0);
-                    globalCounts.set(pid, (globalCounts.get(pid) || 0) + cnt);
-                    if (channelId && String(r.channel_id) === String(channelId)) {
-                        chCounts.set(pid, (chCounts.get(pid) || 0) + cnt);
+                const cRow = this.db
+                    .prepare('SELECT max_accounts_per_proxy FROM channel_configs WHERE channel_id = ?')
+                    .get(String(channelId));
+                if (cRow && cRow.max_accounts_per_proxy !== null && cRow.max_accounts_per_proxy !== undefined) {
+                    const cn = Number(cRow.max_accounts_per_proxy);
+                    if (Number.isFinite(cn) && cn >= 0) {
+                        channelLimit = Math.min(1000, Math.round(cn));
                     }
                 }
             }
             catch {
-                // fallback to index 0
+                channelLimit = null;
             }
-            let bestIdx = 0;
+        }
+        if (overrideLimit !== undefined) {
+            if (overrideLimit === null || Number(overrideLimit) <= 0) {
+                return { limit: null, source: 'override-unlimited', channelLimit, globalLimit };
+            }
+            if (Number.isFinite(Number(overrideLimit))) {
+                return { limit: Math.min(1000, Math.round(Number(overrideLimit))), source: 'override', channelLimit, globalLimit };
+            }
+        }
+        if (channelLimit !== null) {
+            if (channelLimit === 0) {
+                return { limit: null, source: 'channel-unlimited', channelLimit: 0, globalLimit };
+            }
+            return { limit: channelLimit, source: 'channel', channelLimit, globalLimit };
+        }
+        if (globalLimit > 0) {
+            return { limit: globalLimit, source: 'global', channelLimit: null, globalLimit };
+        }
+        return { limit: null, source: 'unlimited', channelLimit: null, globalLimit: 0 };
+    }
+    /** Returns Map<proxyId, boundCount> strictly for a single channelId (optionally excluding one accountId). */
+    getChannelProxyBindCounts(channelId, { excludeAccountId = null } = {}) {
+        const chCounts = new Map();
+        if (!channelId)
+            return chCounts;
+        try {
+            const rows = excludeAccountId
+                ? this.db
+                    .prepare("SELECT proxy_id, COUNT(*) as cnt FROM channel_accounts WHERE channel_id = ? AND proxy_mode = 'bound' AND proxy_id IS NOT NULL AND id != ? GROUP BY proxy_id")
+                    .all(String(channelId), String(excludeAccountId))
+                : this.db
+                    .prepare("SELECT proxy_id, COUNT(*) as cnt FROM channel_accounts WHERE channel_id = ? AND proxy_mode = 'bound' AND proxy_id IS NOT NULL GROUP BY proxy_id")
+                    .all(String(channelId));
+            for (const r of rows) {
+                chCounts.set(String(r.proxy_id), Number(r.cnt || 0));
+            }
+        }
+        catch {
+            // ignore query error
+        }
+        return chCounts;
+    }
+    /** Check whether a specific proxyId has remaining capacity in channelId under effective per-IP limit. */
+    checkProxyChannelCapacity(proxyId, channelId, { excludeAccountId = null, maxAccountsPerProxy = undefined } = {}) {
+        const capInfo = this.getEffectiveMaxAccountsPerProxy(channelId, maxAccountsPerProxy);
+        const chCounts = this.getChannelProxyBindCounts(channelId, { excludeAccountId });
+        const currentCount = proxyId ? (chCounts.get(String(proxyId)) || 0) : 0;
+        if (!channelId || capInfo.limit == null) {
+            return {
+                ok: true,
+                currentCount,
+                limit: null,
+                source: capInfo.source,
+                remaining: null,
+            };
+        }
+        const remaining = Math.max(0, capInfo.limit - currentCount);
+        return {
+            ok: currentCount < capInfo.limit,
+            currentCount,
+            limit: capInfo.limit,
+            source: capInfo.source,
+            remaining,
+        };
+    }
+    /**
+     * Picks the next proxy in deterministic per-channel independent round-robin order for account onboarding.
+     * - Each channelId maintains its own independent cursor (`channel:${channelId}`) so pods never interfere with one another.
+     * - Prefers healthy proxies (or untested when none have been probed yet).
+     * - Prefers region-matched proxies for cn/intl channels, gracefully falling back to the global pool.
+     * - Respects per-IP per-channel max account limit (channel override -> global setting), skipping full IPs.
+     * - Returns `{ proxy: null, capReached: true, ... }` when eligible proxies exist but every one reached the cap.
+     * - On first pick for a channel (no cursor yet), starts from the available proxy with the fewest bound accounts in that channel.
+     */
+    pickNextRoundRobinProxy({ channelId = null, region = null, advance = true, excludeAccountId = null, maxAccountsPerProxy = undefined } = {}) {
+        const { pool, eligibleCount, totalCount, regionMatched, poolKey, allFailed } = this._getRoundRobinPool(region);
+        const cursorKey = channelId ? `channel:${String(channelId)}` : `pool:${poolKey}`;
+        const capInfo = this.getEffectiveMaxAccountsPerProxy(channelId, maxAccountsPerProxy);
+        const limit = capInfo.limit;
+        if (pool.length === 0) {
+            return {
+                proxy: null,
+                poolSize: 0,
+                availableCount: 0,
+                fullCount: 0,
+                eligibleCount,
+                totalCount,
+                index: -1,
+                regionMatched,
+                poolKey,
+                cursorKey,
+                allFailed: Boolean(allFailed),
+                capReached: false,
+                maxAccountsPerProxy: limit,
+                limitSource: capInfo.source,
+                proxyBoundInChannel: 0,
+            };
+        }
+        const chCounts = this.getChannelProxyBindCounts(channelId, { excludeAccountId });
+        const availableIndices = [];
+        let fullCount = 0;
+        for (let i = 0; i < pool.length; i++) {
+            const cnt = chCounts.get(pool[i].id) || 0;
+            if (limit != null && cnt >= limit) {
+                fullCount++;
+            }
+            else {
+                availableIndices.push(i);
+            }
+        }
+        if (availableIndices.length === 0) {
+            return {
+                proxy: null,
+                poolSize: pool.length,
+                availableCount: 0,
+                fullCount,
+                eligibleCount,
+                totalCount,
+                index: -1,
+                regionMatched,
+                poolKey,
+                cursorKey,
+                allFailed: false,
+                capReached: true,
+                maxAccountsPerProxy: limit,
+                limitSource: capInfo.source,
+                proxyBoundInChannel: limit ?? 0,
+            };
+        }
+        const cursors = this._readRrCursors();
+        const entry = cursors[cursorKey];
+        let nextIdx = -1;
+        if (entry && (typeof entry.lastProxyId === 'string' || Number.isInteger(entry.index))) {
+            const lastIdx = typeof entry.lastProxyId === 'string'
+                ? pool.findIndex((p) => p.id === entry.lastProxyId)
+                : -1;
+            const baseIdx = lastIdx >= 0 ? lastIdx : (Number.isInteger(entry.index) ? entry.index : -1);
+            if (baseIdx >= 0) {
+                for (let step = 1; step <= pool.length; step++) {
+                    const candIdx = ((baseIdx + step) % pool.length + pool.length) % pool.length;
+                    const cnt = chCounts.get(pool[candIdx].id) || 0;
+                    if (limit == null || cnt < limit) {
+                        nextIdx = candIdx;
+                        break;
+                    }
+                }
+            }
+        }
+        if (nextIdx < 0) {
+            // First allocation for this channel: start from the available proxy with the fewest bound accounts in THIS channel
+            let bestIdx = availableIndices[0];
             let bestChCnt = Number.POSITIVE_INFINITY;
-            let bestGlobCnt = Number.POSITIVE_INFINITY;
-            for (let i = 0; i < pool.length; i++) {
-                const pid = pool[i].id;
-                const cc = chCounts.get(pid) || 0;
-                const gc = globalCounts.get(pid) || 0;
-                if (cc < bestChCnt || (cc === bestChCnt && gc < bestGlobCnt)) {
+            for (const i of availableIndices) {
+                const cc = chCounts.get(pool[i].id) || 0;
+                if (cc < bestChCnt) {
                     bestIdx = i;
                     bestChCnt = cc;
-                    bestGlobCnt = gc;
                 }
             }
             nextIdx = bestIdx;
         }
         const chosen = pool[nextIdx];
         if (advance && chosen) {
-            cursors[poolKey] = { lastProxyId: chosen.id, index: nextIdx, updatedAt: Date.now() };
+            cursors[cursorKey] = { lastProxyId: chosen.id, index: nextIdx, updatedAt: Date.now() };
             this._writeRrCursors(cursors);
         }
         return {
             proxy: chosen,
             poolSize: pool.length,
+            availableCount: availableIndices.length,
+            fullCount,
             eligibleCount,
             totalCount,
             index: nextIdx,
             regionMatched,
             poolKey,
+            cursorKey,
+            allFailed: false,
+            capReached: false,
+            maxAccountsPerProxy: limit,
+            limitSource: capInfo.source,
+            proxyBoundInChannel: chCounts.get(chosen.id) || 0,
         };
     }
-    /** Persist the chosen proxy as the latest round-robin cursor position after creation/login succeeds */
-    commitRoundRobinProxy(proxyId, { region = null } = {}) {
+    /** Persist the chosen proxy as the latest per-channel round-robin cursor position after creation/login succeeds */
+    commitRoundRobinProxy(proxyId, { channelId = null, region = null } = {}) {
         if (!proxyId) return false;
         const { pool, poolKey } = this._getRoundRobinPool(region);
         const idx = pool.findIndex((p) => p.id === proxyId);
         if (idx < 0) return false;
+        const cursorKey = channelId ? `channel:${String(channelId)}` : `pool:${poolKey}`;
         const cursors = this._readRrCursors();
-        cursors[poolKey] = { lastProxyId: proxyId, index: idx, updatedAt: Date.now() };
+        cursors[cursorKey] = { lastProxyId: proxyId, index: idx, updatedAt: Date.now() };
         this._writeRrCursors(cursors);
         return true;
     }

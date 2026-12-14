@@ -334,6 +334,8 @@ export const DEFAULT_GLOBAL_SETTINGS = {
     alertTelegramChatId: '',
     alertCreditThreshold: 0,
     alertFailureBurstThreshold: 5,
+    // Per-IP per-channel account limit (0 = unlimited)
+    maxAccountsPerProxyPerChannel: 0,
 };
 
 const VALID_STRATEGIES = new Set([
@@ -413,6 +415,7 @@ function normalizeSettings(parsed, base = DEFAULT_GLOBAL_SETTINGS) {
             ? Math.max(0, Math.min(1_000_000, Math.round(Number(parsed.alertCreditThreshold) * 100) / 100))
             : Number(base.alertCreditThreshold ?? 0),
         alertFailureBurstThreshold: clampInt(parsed.alertFailureBurstThreshold, 1, 100, base.alertFailureBurstThreshold ?? 5),
+        maxAccountsPerProxyPerChannel: clampInt(parsed.maxAccountsPerProxyPerChannel, 0, 1000, base.maxAccountsPerProxyPerChannel ?? 0),
     };
 }
 

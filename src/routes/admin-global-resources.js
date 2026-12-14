@@ -261,15 +261,44 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 }
             }
         }
+        const gSettings = deps.globalSettingsRepo?.get?.() || {};
+        const maxAccountsPerProxyPerChannel = Number(gSettings.maxAccountsPerProxyPerChannel ?? 0) || 0;
         return {
+            maxAccountsPerProxyPerChannel,
+            policy: { maxAccountsPerProxyPerChannel },
             proxies: proxies.map((p) => {
                 const boundAccounts = boundByProxy.get(p.id) ?? [];
+                const channelCounts = {};
+                for (const ba of boundAccounts) {
+                    channelCounts[ba.channelId] = (channelCounts[ba.channelId] || 0) + 1;
+                }
                 return {
                     ...p,
                     boundCount: boundAccounts.length,
                     boundAccounts,
+                    channelCounts,
                 };
             }),
+        };
+    });
+    app.patch('/api/proxies/policy', async (req, reply) => {
+        const body = req.body || {};
+        const raw = body.maxAccountsPerProxyPerChannel;
+        if (raw === undefined || raw === null || String(raw).trim() === '') {
+            return reply.code(400).send({ error: '请提供有效的每 IP 单反代最大账号数（0 表示不限制）' });
+        }
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 0 || n > 1000) {
+            return reply.code(400).send({ error: '每 IP 单反代最大账号数必须为 0 ~ 1000 之间的整数（0 表示不限制）' });
+        }
+        const settings = deps.globalSettingsRepo.update({
+            maxAccountsPerProxyPerChannel: Math.round(n),
+        });
+        return {
+            ok: true,
+            maxAccountsPerProxyPerChannel: settings.maxAccountsPerProxyPerChannel,
+            policy: { maxAccountsPerProxyPerChannel: settings.maxAccountsPerProxyPerChannel },
+            settings,
         };
     });
     const VALID_PROXY_PROTOCOLS = new Set(['http', 'https', 'socks4', 'socks5', 'socks5h']);
@@ -429,19 +458,27 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         const podRegion = channelId ? deps.registry[channelId]?.meta?.region || null : null;
         const rawRegion = String(q.region || podRegion || '').trim().toLowerCase();
         const region = rawRegion === 'cn' || rawRegion === 'intl' || rawRegion === 'global' ? rawRegion : null;
-        const res = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region, advance: false });
+        const excludeAccountId = q.excludeAccountId ? String(q.excludeAccountId).trim() : null;
+        const res = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region, advance: false, excludeAccountId });
         return {
             ok: true,
             channelId,
             region,
             nextProxy: res.proxy,
             poolSize: res.poolSize,
+            availableCount: res.availableCount ?? 0,
+            fullCount: res.fullCount ?? 0,
             eligibleCount: res.eligibleCount,
             totalCount: res.totalCount,
             index: res.index,
             regionMatched: res.regionMatched,
             poolKey: res.poolKey,
+            cursorKey: res.cursorKey || null,
             allFailed: Boolean(res.allFailed),
+            capReached: Boolean(res.capReached),
+            maxAccountsPerProxy: res.maxAccountsPerProxy ?? null,
+            limitSource: res.limitSource || 'unlimited',
+            proxyBoundInChannel: res.proxyBoundInChannel ?? 0,
         };
     });
     app.post('/api/proxies/next', async (req) => {
@@ -452,7 +489,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         const rawRegion = String(body.region || podRegion || '').trim().toLowerCase();
         const region = rawRegion === 'cn' || rawRegion === 'intl' || rawRegion === 'global' ? rawRegion : null;
         const advance = body.advance !== false;
-        const res = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region, advance });
+        const excludeAccountId = body.excludeAccountId ? String(body.excludeAccountId).trim() : null;
+        const res = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region, advance, excludeAccountId });
         return {
             ok: true,
             channelId,
@@ -460,12 +498,19 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             proxy: res.proxy,
             nextProxy: res.proxy,
             poolSize: res.poolSize,
+            availableCount: res.availableCount ?? 0,
+            fullCount: res.fullCount ?? 0,
             eligibleCount: res.eligibleCount,
             totalCount: res.totalCount,
             index: res.index,
             regionMatched: res.regionMatched,
             poolKey: res.poolKey,
+            cursorKey: res.cursorKey || null,
             allFailed: Boolean(res.allFailed),
+            capReached: Boolean(res.capReached),
+            maxAccountsPerProxy: res.maxAccountsPerProxy ?? null,
+            limitSource: res.limitSource || 'unlimited',
+            proxyBoundInChannel: res.proxyBoundInChannel ?? 0,
         };
     });
     // ── 2. Global Overview (Cross-Pod Analytics, Directory & Unified Legacy Import) ──
@@ -1340,6 +1385,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             alertTelegramChatId: typeof body.alertTelegramChatId === 'string' ? body.alertTelegramChatId : undefined,
             alertCreditThreshold: optNum(body.alertCreditThreshold),
             alertFailureBurstThreshold: optNum(body.alertFailureBurstThreshold),
+            maxAccountsPerProxyPerChannel: optNum(body.maxAccountsPerProxyPerChannel),
         });
         if (retentionExplicit !== undefined && settings.logRetentionDays !== prevSettings.logRetentionDays && settings.logRetentionDays > 0) {
             deps.statsRepo.clearLogs({ olderThanDays: settings.logRetentionDays });

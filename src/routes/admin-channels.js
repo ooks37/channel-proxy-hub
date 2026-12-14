@@ -95,18 +95,28 @@ export function registerAdminChannelRoutes(app, deps) {
         const rawId = input?.proxyId != null ? String(input.proxyId).trim() : '';
         const isAuto = rawMode === 'auto' || rawId === '__auto__';
         const podRegion = deps.registry[channelId]?.meta?.region || null;
+        const chName = deps.registry[channelId]?.meta?.name || channelId;
+        const excludeAccountId = opts.excludeAccountId ? String(opts.excludeAccountId) : null;
         if (isAuto) {
             const rr = deps.proxyRepo.pickNextRoundRobinProxy({
                 channelId,
                 region: podRegion,
                 advance: Boolean(opts.advance),
+                excludeAccountId,
+                ...(opts.skipCapCheck ? { maxAccountsPerProxy: 0 } : {}),
             });
+            if (rr?.capReached && !opts.skipCapCheck) {
+                const err = new Error(`当前反代「${chName}」的所有可用代理节点均已达到单 IP 账号上限（每 IP 最多 ${rr.maxAccountsPerProxy} 个，共 ${rr.poolSize} 个可用节点已满）。请新增代理节点、调高单 IP 上限或手动选择直连。`);
+                err.statusCode = 409;
+                throw err;
+            }
             if (rr?.proxy) {
                 return {
                     proxyMode: 'bound',
                     proxyId: rr.proxy.id,
                     proxy: rr.proxy,
                     autoAssigned: true,
+                    channelId,
                     region: podRegion,
                     rrMeta: rr,
                 };
@@ -116,6 +126,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 proxyId: null,
                 proxy: null,
                 autoAssigned: true,
+                channelId,
                 region: podRegion,
                 rrMeta: rr,
             };
@@ -128,11 +139,20 @@ export function registerAdminChannelRoutes(app, deps) {
                 err.statusCode = 400;
                 throw err;
             }
+            if (!opts.skipCapCheck) {
+                const cap = deps.proxyRepo.checkProxyChannelCapacity(px.id, channelId, { excludeAccountId });
+                if (!cap.ok) {
+                    const err = new Error(`代理节点「${px.label}」在反代「${chName}」已绑定 ${cap.currentCount}/${cap.limit} 个账号，已达单 IP 账号上限。请更换其他代理或调整上限。`);
+                    err.statusCode = 409;
+                    throw err;
+                }
+            }
             return {
                 proxyMode: 'bound',
                 proxyId: px.id,
                 proxy: px,
                 autoAssigned: false,
+                channelId,
                 region: podRegion,
             };
         }
@@ -141,12 +161,16 @@ export function registerAdminChannelRoutes(app, deps) {
             proxyId: null,
             proxy: null,
             autoAssigned: false,
+            channelId,
             region: podRegion,
         };
     };
     const commitAutoProxyIfNeeded = (resolved) => {
         if (resolved?.autoAssigned && resolved?.proxyId) {
-            deps.proxyRepo.commitRoundRobinProxy(resolved.proxyId, { region: resolved.region || null });
+            deps.proxyRepo.commitRoundRobinProxy(resolved.proxyId, {
+                channelId: resolved.channelId || null,
+                region: resolved.region || null,
+            });
         }
     };
     const pendingQuotaProbes = new Set();
@@ -556,6 +580,7 @@ export function registerAdminChannelRoutes(app, deps) {
             loadBalanceStrategy: body.loadBalanceStrategy !== undefined ? String(body.loadBalanceStrategy) : undefined,
             sessionAffinityTtlSec: body.sessionAffinityTtlSec != null && String(body.sessionAffinityTtlSec).trim() !== '' && Number.isFinite(Number(body.sessionAffinityTtlSec)) ? Math.min(86400, Math.max(0, Math.round(Number(body.sessionAffinityTtlSec)))) : undefined,
             maxRetries: body.maxRetries === undefined ? undefined : (body.maxRetries === null || String(body.maxRetries).trim() === '' ? null : Number.isFinite(Number(body.maxRetries)) ? Math.min(15, Math.max(0, Math.round(Number(body.maxRetries)))) : undefined),
+            maxAccountsPerProxy: body.maxAccountsPerProxy === undefined ? undefined : (body.maxAccountsPerProxy === null || String(body.maxAccountsPerProxy).trim() === '' ? null : Number.isFinite(Number(body.maxAccountsPerProxy)) ? Math.min(1000, Math.max(0, Math.round(Number(body.maxAccountsPerProxy)))) : undefined),
             extraSchedules,
         });
         deps.scheduler.reloadChannel(channelId);
@@ -784,10 +809,33 @@ export function registerAdminChannelRoutes(app, deps) {
                 if (wantBound && (!pid || !deps.proxyRepo.getById(pid))) {
                     return reply.code(400).send({ error: '已选择代理模式，但所选代理节点不存在或已被删除（拒绝静默降级为直连）' });
                 }
+                if (wantBound && pid) {
+                    const px = deps.proxyRepo.getById(pid);
+                    const cap = deps.proxyRepo.checkProxyChannelCapacity(pid, channelId);
+                    if (cap.limit != null) {
+                        let newlyAdded = 0;
+                        for (const id of accountIds) {
+                            const acc = deps.accountRepo.getById(channelId, id);
+                            if (acc && !(acc.proxyMode === 'bound' && acc.proxyId === pid)) {
+                                newlyAdded++;
+                            }
+                        }
+                        if (cap.currentCount + newlyAdded > cap.limit) {
+                            return reply.code(409).send({
+                                error: `代理节点「${px.label}」在当前反代单 IP 最多绑定 ${cap.limit} 个账号（已绑 ${cap.currentCount} 个，无法再绑入 ${newlyAdded} 个）。请调高上限或改用自动轮询分配。`,
+                            });
+                        }
+                    }
+                }
             }
             else {
                 const podRegion = deps.registry[channelId]?.meta?.region || null;
                 const peek = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region: podRegion, advance: false });
+                if (peek?.capReached) {
+                    return reply.code(409).send({
+                        error: `当前反代所有可用代理均已达到单 IP 账号上限（每 IP 最多 ${peek.maxAccountsPerProxy} 个，共 ${peek.poolSize} 个节点已满），无法自动轮询分配`,
+                    });
+                }
                 if (!peek?.proxy) {
                     return reply.code(400).send({ error: '全局代理池中暂无可用的代理节点，无法自动轮询分配' });
                 }
@@ -803,6 +851,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return reply.code(400).send({ error: '权重必须为 1~100 的有效数字' });
         }
         let affected = 0;
+        let capSkipped = 0;
         for (const id of accountIds) {
             const acc = deps.accountRepo.getById(channelId, id);
             if (!acc)
@@ -817,9 +866,13 @@ export function registerAdminChannelRoutes(app, deps) {
                 let proxyId;
                 if (isAutoBatch) {
                     const podRegion = deps.registry[channelId]?.meta?.region || null;
-                    const rr = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region: podRegion, advance: true });
-                    proxyMode = rr?.proxy ? 'bound' : 'direct';
-                    proxyId = rr?.proxy ? rr.proxy.id : null;
+                    const rr = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region: podRegion, advance: true, excludeAccountId: id });
+                    if (rr?.capReached || !rr?.proxy) {
+                        capSkipped++;
+                        continue;
+                    }
+                    proxyMode = 'bound';
+                    proxyId = rr.proxy.id;
                 }
                 else {
                     const wantBound = body.proxyMode === 'bound' || (body.proxyMode === undefined && Boolean(body.proxyId));
@@ -864,7 +917,15 @@ export function registerAdminChannelRoutes(app, deps) {
                     affected++;
             }
         }
-        return { ok: true, action, affected };
+        if (action === 'bind-proxy' && affected === 0 && capSkipped > 0) {
+            return reply.code(409).send({ error: '当前反代所有可用代理均已达单 IP 账号上限，未能完成改绑' });
+        }
+        return {
+            ok: true,
+            action,
+            affected,
+            ...(capSkipped > 0 ? { capSkipped, warning: `有 ${capSkipped} 个账号因所有代理已达单 IP 上限而跳过` } : {}),
+        };
     };
     app.post('/api/channels/custom-api/accounts/batch', async (req, reply) => {
         const body = req.body || {};
@@ -880,8 +941,20 @@ export function registerAdminChannelRoutes(app, deps) {
             return reply.code(400).send({ error: '所选代理节点不存在于全局代理池' });
         }
         const pickBatchProxy = () => {
-            if (!isAutoBatchCreate) return { proxyMode: fixedProxyMode, proxyId: fixedProxyId };
+            if (!isAutoBatchCreate) {
+                if (fixedProxyMode === 'bound' && fixedProxyId) {
+                    const cap = deps.proxyRepo.checkProxyChannelCapacity(fixedProxyId, 'custom-api');
+                    if (!cap.ok) {
+                        const px = deps.proxyRepo.getById(fixedProxyId);
+                        return { error: `代理节点「${px?.label || fixedProxyId}」在自定义 API 已达单 IP 上限 (${cap.currentCount}/${cap.limit})` };
+                    }
+                }
+                return { proxyMode: fixedProxyMode, proxyId: fixedProxyId };
+            }
             const rr = deps.proxyRepo.pickNextRoundRobinProxy({ channelId: 'custom-api', region: 'global', advance: true });
+            if (rr?.capReached) {
+                return { error: `自定义 API 所有可用代理均已达单 IP 账号上限（每 IP 最多 ${rr.maxAccountsPerProxy} 个）` };
+            }
             return rr?.proxy ? { proxyMode: 'bound', proxyId: rr.proxy.id } : { proxyMode: 'direct', proxyId: null };
         };
         const maxConcurrency = Math.max(1, Number(body.maxConcurrency ?? 10));
@@ -926,6 +999,11 @@ export function registerAdminChannelRoutes(app, deps) {
                     upstreamProtocol = /anthropic/i.test(upstreamProtocol) ? 'anthropic-messages' : /response/i.test(upstreamProtocol) ? 'openai-responses' : /gemini|google/i.test(upstreamProtocol) ? 'google-gemini' : 'openai-chat';
                 }
                 const itemPx = pickBatchProxy();
+                if (itemPx.error) {
+                    skippedCount++;
+                    errors.push(`第 ${i + 1} 行 (${name || baseUrl}): ${itemPx.error}`);
+                    continue;
+                }
                 const acc = deps.accountRepo.create('custom-api', {
                     name: name || `自定义端点-${i + 1}`,
                     enabled: true,
@@ -968,6 +1046,9 @@ export function registerAdminChannelRoutes(app, deps) {
             const prefix = String(body.namePrefix || body.name || '').trim() || '自定义API';
             if (mode === 'merge') {
                 const itemPx = pickBatchProxy();
+                if (itemPx.error) {
+                    return reply.code(409).send({ error: itemPx.error });
+                }
                 const acc = deps.accountRepo.create('custom-api', {
                     name: `${prefix} (${keys.length} Keys 轮询)`,
                     enabled: true,
@@ -992,6 +1073,11 @@ export function registerAdminChannelRoutes(app, deps) {
             else {
                 for (let i = 0; i < keys.length; i++) {
                     const itemPx = pickBatchProxy();
+                    if (itemPx.error) {
+                        skippedCount++;
+                        errors.push(`Key #${i + 1}: ${itemPx.error}`);
+                        continue;
+                    }
                     const acc = deps.accountRepo.create('custom-api', {
                         name: keys.length === 1 ? prefix : `${prefix}-#${i + 1}`,
                         enabled: true,
@@ -1021,6 +1107,10 @@ export function registerAdminChannelRoutes(app, deps) {
                 materializeCustomApiSeedModels(fullAcc);
                 triggerBestEffortCustomApiModelSync(fullAcc.id);
             }
+        }
+        if (created.length === 0 && errors.length > 0) {
+            const isCapErr = errors.some((e) => /上限/.test(String(e)));
+            return reply.code(isCapErr ? 409 : 400).send({ error: errors[0], errors });
         }
         return {
             ok: true,
@@ -1141,7 +1231,7 @@ export function registerAdminChannelRoutes(app, deps) {
         let proxyMode;
         let proxyId;
         if (body.proxyMode === 'auto' || String(body.proxyId || '') === '__auto__') {
-            const rr = deps.proxyRepo.pickNextRoundRobinProxy({ channelId: 'custom-api', region: 'global', advance: false });
+            const rr = deps.proxyRepo.pickNextRoundRobinProxy({ channelId: 'custom-api', region: 'global', advance: false, maxAccountsPerProxy: 0 });
             proxyMode = rr?.proxy ? 'bound' : 'direct';
             proxyId = rr?.proxy ? rr.proxy.id : null;
         }
@@ -2714,21 +2804,45 @@ export function registerAdminChannelRoutes(app, deps) {
             return;
         const accountId = String(req.params.accountId);
         const body = req.body || {};
-        if (body.proxyMode !== undefined && body.proxyMode !== 'bound' && body.proxyMode !== 'direct') {
+        const isAutoPatch = body.proxyMode === 'auto' || String(body.proxyId || '') === '__auto__';
+        if (!isAutoPatch && body.proxyMode !== undefined && body.proxyMode !== 'bound' && body.proxyMode !== 'direct') {
             return reply.code(400).send({ error: `无效的代理模式: ${body.proxyMode}` });
         }
         const existing = deps.accountRepo.getById(channelId, accountId);
         if (!existing)
             return reply.code(404).send({ error: '账号不存在' });
-        // Fail-Closed proxy binding validation before persisting any change
-        const nextProxyMode = body.proxyMode ?? existing.proxyMode;
-        const nextProxyId = body.proxyId !== undefined
+        // Fail-Closed proxy binding validation + per-IP cap enforcement when changing/assigning proxy
+        let nextProxyMode = body.proxyMode ?? existing.proxyMode;
+        let nextProxyId = body.proxyId !== undefined
             ? (body.proxyId ? String(body.proxyId) : null)
             : nextProxyMode === 'direct'
                 ? null
                 : existing.proxyId;
-        if (nextProxyMode === 'bound' && (!nextProxyId || !deps.proxyRepo.getById(nextProxyId))) {
-            return reply.code(400).send({ error: '代理模式下必须选择全局代理池中存在的有效代理节点' });
+        if (isAutoPatch) {
+            try {
+                const resolvedAutoPatch = resolveRequestedProxy(channelId, { proxyMode: 'auto', proxyId: '' }, { advance: true, excludeAccountId: accountId });
+                nextProxyMode = resolvedAutoPatch.proxyMode;
+                nextProxyId = resolvedAutoPatch.proxyId;
+            }
+            catch (err) {
+                return reply.code(err?.statusCode || 409).send({ error: err?.message || '自动轮询分配代理失败' });
+            }
+        }
+        else {
+            if (nextProxyMode === 'bound' && (!nextProxyId || !deps.proxyRepo.getById(nextProxyId))) {
+                return reply.code(400).send({ error: '代理模式下必须选择全局代理池中存在的有效代理节点' });
+            }
+            const proxyChanged = nextProxyMode === 'bound' && (existing.proxyMode !== 'bound' || existing.proxyId !== nextProxyId);
+            if (proxyChanged) {
+                const cap = deps.proxyRepo.checkProxyChannelCapacity(nextProxyId, channelId, { excludeAccountId: accountId });
+                if (!cap.ok) {
+                    const px = deps.proxyRepo.getById(nextProxyId);
+                    const chName = deps.registry[channelId]?.meta?.name || channelId;
+                    return reply.code(409).send({
+                        error: `代理节点「${px?.label || nextProxyId}」在反代「${chName}」已绑定 ${cap.currentCount}/${cap.limit} 个账号，已达单 IP 账号上限。请更换其他代理或调整上限。`,
+                    });
+                }
+            }
         }
         let nextCreds;
         if (body.credentials && typeof body.credentials === 'object') {
@@ -3251,11 +3365,11 @@ export function registerAdminChannelRoutes(app, deps) {
             ? { proxyMode: 'auto', proxyId: '' }
             : { proxyMode: body.proxyMode, proxyId: body.proxyId };
 
-        // Validate explicit bound proxy upfront before mutating anything
+        // Validate explicit bound proxy existence upfront before mutating anything (per-item cap checked on creation)
         const explicitNonAuto = String(proxyInput.proxyMode || '').toLowerCase() !== 'auto' && String(proxyInput.proxyId || '') !== '__auto__';
         if (explicitNonAuto) {
             try {
-                resolveRequestedProxy(channelId, proxyInput, { advance: false });
+                resolveRequestedProxy(channelId, proxyInput, { advance: false, skipCapCheck: true });
             }
             catch (err) {
                 return reply.code(err?.statusCode || 400).send({ error: err?.message || '所选代理节点不存在于全局代理池' });
@@ -3404,7 +3518,8 @@ export function registerAdminChannelRoutes(app, deps) {
         }
 
         if (importedCount === 0 && updatedCount === 0 && skippedCount === 0 && errors.length > 0) {
-            return reply.code(400).send({ error: errors[0], errors });
+            const isCapErr = errors.some((e) => /上限/.test(String(e)));
+            return reply.code(isCapErr ? 409 : 400).send({ error: errors[0], errors });
         }
         deps.responseCache?.clear?.();
         return {

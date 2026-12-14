@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS channel_configs (
   load_balance_strategy TEXT NOT NULL DEFAULT 'expiry-first',
   session_affinity_ttl_sec INTEGER NOT NULL DEFAULT 1800,
   max_retries INTEGER,
+  max_accounts_per_proxy INTEGER,
   updated_at INTEGER NOT NULL
 );
 
@@ -423,6 +424,9 @@ export function createDatabase(dbPath) {
     }
     if (!cfgCols.has('max_retries')) {
         db.exec('ALTER TABLE channel_configs ADD COLUMN max_retries INTEGER');
+    }
+    if (!cfgCols.has('max_accounts_per_proxy')) {
+        db.exec('ALTER TABLE channel_configs ADD COLUMN max_accounts_per_proxy INTEGER');
     }
 
     const routeCols = new Set(db

@@ -1,6 +1,6 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.6.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.6.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.6.1';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.6.1';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -3465,6 +3465,7 @@ const form = ref({
   defaultMaxConcurrency: Number(props.config?.defaultMaxConcurrency ?? 2),
   sessionAffinityTtlSec: Number(props.config?.sessionAffinityTtlSec ?? 1800),
   maxRetries: props.config?.maxRetries != null ? String(props.config.maxRetries) : '',
+  maxAccountsPerProxy: props.config?.maxAccountsPerProxy != null ? String(props.config.maxAccountsPerProxy) : '',
 });
 
 watch(
@@ -3476,6 +3477,7 @@ watch(
       defaultMaxConcurrency: Number(cfg.defaultMaxConcurrency ?? 2),
       sessionAffinityTtlSec: Number(cfg.sessionAffinityTtlSec ?? 1800),
       maxRetries: cfg.maxRetries != null ? String(cfg.maxRetries) : '',
+      maxAccountsPerProxy: cfg.maxAccountsPerProxy != null ? String(cfg.maxAccountsPerProxy) : '',
     };
   },
   { deep: true }
@@ -3487,6 +3489,7 @@ async function save() {
   try {
     const apiFetch = globalThis.__CPH_RUNTIME__.apiFetch;
     const rawRetry = String(form.value.maxRetries ?? '').trim();
+    const rawMaxPx = String(form.value.maxAccountsPerProxy ?? '').trim();
     const res = await apiFetch(`/api/channels/${props.channelId}/config`, {
       method: 'PATCH',
       body: JSON.stringify({
@@ -3494,12 +3497,13 @@ async function save() {
         defaultMaxConcurrency: Number(form.value.defaultMaxConcurrency || 2),
         sessionAffinityTtlSec: Number(form.value.sessionAffinityTtlSec ?? 1800),
         maxRetries: rawRetry === '' ? null : Number(rawRetry),
+        maxAccountsPerProxy: rawMaxPx === '' ? null : Number(rawMaxPx),
       }),
     });
     if (res?.config) {
       emit('updated', res.config);
     }
-    emit('notify', `分舱 [${props.channelId}] 调度与重试策略已保存`);
+    emit('notify', `分舱 [${props.channelId}] 调度与代理上限策略已保存`);
   } catch (err) {
     emit('notify', err?.message || '保存分舱策略失败', 'error');
   } finally {
@@ -3532,7 +3536,7 @@ const _hoisted_7 = {
   class: "panel-body",
   style: {"padding":"12px 16px"}
 }
-const _hoisted_8 = { class: "cph-pro-policy-grid" }
+const _hoisted_8 = { class: "cph-pro-policy-grid", style: { "grid-template-columns": "repeat(auto-fit, minmax(175px, 1fr))" } }
 const _hoisted_9 = {
   class: "field",
   style: {"margin-bottom":"0"}
@@ -3559,7 +3563,8 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
         _createElementVNode("span", { class: $setup.form.loadBalanceStrategy === 'weighted-rr' ? "pill purple" : "pill blue", style: {"font-size":"11px"} }, _toDisplayString(_stratLabel), 1),
         _createElementVNode("span", { class: "pill tabular", style: {"font-size":"11px"} }, "并发 " + _toDisplayString($setup.form.defaultMaxConcurrency), 1),
         _createElementVNode("span", { class: "pill tabular", style: {"font-size":"11px"} }, "粘性 " + _toDisplayString(Number($setup.form.sessionAffinityTtlSec || 0) === 0 ? '关闭' : $setup.form.sessionAffinityTtlSec + 's'), 1),
-        _createElementVNode("span", { class: "pill tabular", style: {"font-size":"11px"} }, "重试 " + _toDisplayString($setup.form.maxRetries === '' || $setup.form.maxRetries == null ? '全局' : $setup.form.maxRetries + '次'), 1)
+        _createElementVNode("span", { class: "pill tabular", style: {"font-size":"11px"} }, "重试 " + _toDisplayString($setup.form.maxRetries === '' || $setup.form.maxRetries == null ? '全局' : $setup.form.maxRetries + '次'), 1),
+        _createElementVNode("span", { class: "pill tabular", style: {"font-size":"11px"} }, "单IP上限 " + _toDisplayString($setup.form.maxAccountsPerProxy === '' || $setup.form.maxAccountsPerProxy == null ? '继承全局' : Number($setup.form.maxAccountsPerProxy) === 0 ? '不限' : $setup.form.maxAccountsPerProxy + '号'), 1)
       ]),
       _createElementVNode("div", _hoisted_3, [
         $setup.expanded ? _createElementVNode("button", {
@@ -3640,6 +3645,19 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
             class: "input tabular"
           }, null, 512 /* NEED_PATCH */), [
             [_vModelText, $setup.form.maxRetries]
+          ])
+        ]),
+        _createElementVNode("div", _hoisted_12, [
+          _cache[10] || (_cache[10] = _createElementVNode("label", null, "单 IP 最多账号 (留空继承, 0=不限)", -1 /* CACHED */)),
+          _withDirectives(_createElementVNode("input", {
+            "onUpdate:modelValue": _cache[4] || (_cache[4] = $event => (($setup.form.maxAccountsPerProxy) = $event)),
+            type: "number",
+            min: "0",
+            max: "1000",
+            placeholder: "继承全局",
+            class: "input tabular"
+          }, null, 512 /* NEED_PATCH */), [
+            [_vModelText, $setup.form.maxAccountsPerProxy]
           ])
         ])
       ]),
@@ -4176,7 +4194,7 @@ return defineComponent({
     async function loadNextProxyHint() {
       try {
         const res = await fetchNextProxyPreview('custom-api');
-        nextProxyHint.value = res?.nextProxy || null;
+        nextProxyHint.value = res || null;
       } catch {
         nextProxyHint.value = null;
       }
@@ -5424,7 +5442,7 @@ return defineComponent({
                         else { studioForm.value.proxyMode = 'bound'; studioForm.value.proxyId = v; }
                       },
                     }, [
-                      proxies.value.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（本次: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
+                      proxies.value.length > 0 ? h('option', { value: '__auto__' }, formatAutoProxyLabel(nextProxyHint.value)) : null,
                       h('option', { value: '__direct__' }, '服务器直连'),
                       ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}${px.latencyMs ? ` · ${px.latencyMs}ms` : ''}`)),
                     ]),
@@ -5528,7 +5546,7 @@ return defineComponent({
                         else { studioForm.value.proxyMode = 'bound'; studioForm.value.proxyId = v; }
                       },
                     }, [
-                      !studioIsEdit.value && proxies.value.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（本次: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
+                      !studioIsEdit.value && proxies.value.length > 0 ? h('option', { value: '__auto__' }, formatAutoProxyLabel(nextProxyHint.value)) : null,
                       h('option', { value: '__direct__' }, '服务器直连'),
                       ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}${px.probeOk === false ? ' [离线]' : px.latencyMs ? ` · ${px.latencyMs}ms` : ''}`)),
                     ]),
@@ -10561,6 +10579,17 @@ export async function fetchNextProxyPreview(channelId) {
   return R.apiFetch(`/api/proxies/next${qs}`);
 }
 
+export function formatAutoProxyLabel(hint, prefix = '本次') {
+  if (!hint) return '自动轮询代理（本反代独立轮询）';
+  if (hint.capReached) {
+    return `自动轮询代理（已满 ${hint.maxAccountsPerProxy}/${hint.maxAccountsPerProxy}）`;
+  }
+  const px = hint.nextProxy || (hint.label ? hint : null);
+  if (!px) return '自动轮询代理（本反代独立轮询）';
+  const capSuffix = hint.maxAccountsPerProxy ? ` (${hint.proxyBoundInChannel ?? 0}/${hint.maxAccountsPerProxy})` : '';
+  return `自动轮询代理 · ${px.label}${capSuffix}`;
+}
+
 export function create_AccountCredentialModal() {
   const R = globalThis.__CPH_RUNTIME__;
   const { defineComponent, ref, computed, watch, createVNode: h, normalizeClass: wt } = R.vue;
@@ -10595,7 +10624,7 @@ export function create_AccountCredentialModal() {
       async function loadNextProxy() {
         try {
           const res = await fetchNextProxyPreview(props.channelId);
-          nextProxyHint.value = res?.nextProxy || null;
+          nextProxyHint.value = res || null;
         } catch {
           nextProxyHint.value = null;
         }
@@ -10909,7 +10938,7 @@ export function create_AccountCredentialModal() {
                           else { proxyMode.value = 'bound'; proxyId.value = v; }
                         },
                       }, [
-                        pxList.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（本次: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
+                        pxList.length > 0 ? h('option', { value: '__auto__' }, formatAutoProxyLabel(nextProxyHint.value)) : null,
                         h('option', { value: '__direct__' }, '服务器直连 (Direct)'),
                         ...pxList.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}${px.exitIp ? ` · ${px.exitIp}` : ''}`)),
                       ]),
