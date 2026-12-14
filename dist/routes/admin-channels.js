@@ -830,15 +830,40 @@ export function registerAdminChannelRoutes(app, deps) {
             }
             else {
                 const podRegion = deps.registry[channelId]?.meta?.region || null;
-                const peek = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region: podRegion, advance: false });
-                if (peek?.capReached) {
-                    return reply.code(409).send({
-                        error: `当前反代所有可用代理均已达到单 IP 账号上限（每 IP 最多 ${peek.maxAccountsPerProxy} 个，共 ${peek.poolSize} 个节点已满），无法自动轮询分配`,
-                    });
-                }
-                if (!peek?.proxy) {
+                const existingIds = accountIds.filter((id) => Boolean(deps.accountRepo.getById(channelId, id)));
+                const plan = deps.proxyRepo.planBatchRoundRobinProxies(existingIds, { channelId, region: podRegion });
+                if (plan.poolSize === 0) {
                     return reply.code(400).send({ error: '全局代理池中暂无可用的代理节点，无法自动轮询分配' });
                 }
+                if (plan.capReached) {
+                    return reply.code(409).send({
+                        error: `当前反代所有可用代理均已达到单 IP 账号上限（每 IP 最多 ${plan.maxAccountsPerProxy} 个，共 ${plan.poolSize} 个节点已满），无法自动轮询分配`,
+                    });
+                }
+                const applyPlan = () => {
+                    for (const item of plan.assignments) {
+                        deps.accountRepo.update(channelId, item.accountId, { proxyMode: 'bound', proxyId: item.proxy.id });
+                    }
+                };
+                if (deps.db?.transaction) {
+                    deps.db.transaction(applyPlan)();
+                }
+                else {
+                    applyPlan();
+                }
+                for (const item of plan.assignments) {
+                    deps.transport.agentFactory.evictAccount(item.accountId);
+                }
+                if (plan.lastProxyId) {
+                    deps.proxyRepo.commitRoundRobinProxy(plan.lastProxyId, { channelId, region: podRegion });
+                }
+                const capSkipped = plan.capSkippedIds.length;
+                return {
+                    ok: true,
+                    action,
+                    affected: plan.assignments.length,
+                    ...(capSkipped > 0 ? { capSkipped, warning: `有 ${capSkipped} 个账号因所有代理已达单 IP 上限而跳过` } : {}),
+                };
             }
         }
         if (action === 'set-concurrency' && (body.maxConcurrency == null || String(body.maxConcurrency).trim() === '' || !Number.isFinite(Number(body.maxConcurrency)))) {
@@ -3630,7 +3655,7 @@ export function registerAdminChannelRoutes(app, deps) {
             };
         }
         catch (err) {
-            return reply.code(400).send({
+            return reply.code(err?.statusCode || 400).send({
                 error: err?.message || '发起远程登录失败',
                 ...(err?.captchaFailed ? { captchaFailed: true } : {}),
             });
@@ -3651,7 +3676,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return res;
         }
         catch (err) {
-            return reply.code(400).send({
+            return reply.code(err?.statusCode || 400).send({
                 error: err?.message || '发送短信验证码失败',
                 ...(err?.captchaFailed ? { captchaFailed: true } : {}),
             });
@@ -3682,7 +3707,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return await deps.loginManager.getRaccoonCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '拉取小浣熊滑块配置失败' });
+            return reply.code(err?.statusCode || 400).send({ error: err?.message || '拉取小浣熊滑块配置失败' });
         }
     });
     app.post('/api/channels/raccoon/login/captcha-config', async (req, reply) => {
@@ -3692,7 +3717,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return await deps.loginManager.getRaccoonCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '拉取小浣熊滑块配置失败' });
+            return reply.code(err?.statusCode || 400).send({ error: err?.message || '拉取小浣熊滑块配置失败' });
         }
     });
     app.post('/api/channels/raccoon/login/sms/send', async (req, reply) => {
@@ -3711,7 +3736,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return res;
         }
         catch (err) {
-            return reply.code(400).send({
+            return reply.code(err?.statusCode || 400).send({
                 error: err?.message || '发送小浣熊短信验证码失败',
                 captchaFailed: Boolean(err?.captchaFailed),
             });
@@ -3724,7 +3749,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return await deps.loginManager.getLoomyCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '拉取 Loomy 极验滑块配置失败' });
+            return reply.code(err?.statusCode || 400).send({ error: err?.message || '拉取 Loomy 极验滑块配置失败' });
         }
     });
     app.post('/api/channels/loomy/login/captcha-config', async (req, reply) => {
@@ -3734,7 +3759,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return await deps.loginManager.getLoomyCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '拉取 Loomy 极验滑块配置失败' });
+            return reply.code(err?.statusCode || 400).send({ error: err?.message || '拉取 Loomy 极验滑块配置失败' });
         }
     });
     app.post('/api/channels/loomy/login/sms/send', async (req, reply) => {
@@ -3760,7 +3785,7 @@ export function registerAdminChannelRoutes(app, deps) {
         catch (err) {
             const safeMsg = String(err?.message || '发送讯飞 Loomy 短信验证码失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
             console.warn(`[LoomyLogin] sms/send failed: ${safeMsg}`);
-            return reply.code(400).send({
+            return reply.code(err?.statusCode || 400).send({
                 error: err?.message || '发送讯飞 Loomy 短信验证码失败',
                 captchaFailed: Boolean(err?.captchaFailed),
             });
@@ -3811,7 +3836,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return await deps.loginManager.getPhanthyWorkCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId, q.baseUrl ? String(q.baseUrl) : '');
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '拉取 PhanthyWork 腾讯安全滑块配置失败' });
+            return reply.code(err?.statusCode || 400).send({ error: err?.message || '拉取 PhanthyWork 腾讯安全滑块配置失败' });
         }
     });
     app.post('/api/channels/phanthy-work/login/captcha-config', async (req, reply) => {
@@ -3821,7 +3846,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return await deps.loginManager.getPhanthyWorkCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId, body.baseUrl ? String(body.baseUrl) : '');
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '拉取 PhanthyWork 腾讯安全滑块配置失败' });
+            return reply.code(err?.statusCode || 400).send({ error: err?.message || '拉取 PhanthyWork 腾讯安全滑块配置失败' });
         }
     });
     app.post('/api/channels/phanthy-work/login/sms/send', async (req, reply) => {
@@ -3844,7 +3869,7 @@ export function registerAdminChannelRoutes(app, deps) {
         catch (err) {
             const safeMsg = String(err?.message || '发送 PhanthyWork 短信验证码失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
             console.warn(`[PhanthyWorkLogin] sms/send failed: ${safeMsg}`);
-            return reply.code(400).send({
+            return reply.code(err?.statusCode || 400).send({
                 error: err?.message || '发送 PhanthyWork 短信验证码失败',
                 captchaFailed: Boolean(err?.captchaFailed),
             });
@@ -3879,7 +3904,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return cfg;
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '拉取 AutoClaw 国际版滑块配置失败' });
+            return reply.code(err?.statusCode || 400).send({ error: err?.message || '拉取 AutoClaw 国际版滑块配置失败' });
         }
     });
     app.post('/api/channels/:channelId/login/:loginId/browser/open', async (req, reply) => {

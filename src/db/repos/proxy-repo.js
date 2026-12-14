@@ -402,21 +402,29 @@ export class ProxyRepo {
         }
         return { limit: null, source: 'unlimited', channelLimit: null, globalLimit: 0 };
     }
-    /** Returns Map<proxyId, boundCount> strictly for a single channelId (optionally excluding one accountId). */
-    getChannelProxyBindCounts(channelId, { excludeAccountId = null } = {}) {
+    /** Returns Map<proxyId, boundCount> strictly for a single channelId (optionally excluding one or many accountIds). */
+    getChannelProxyBindCounts(channelId, { excludeAccountId = null, excludeAccountIds = null } = {}) {
         const chCounts = new Map();
         if (!channelId)
             return chCounts;
+        const excludeSet = new Set();
+        if (excludeAccountId)
+            excludeSet.add(String(excludeAccountId));
+        if (excludeAccountIds) {
+            for (const x of excludeAccountIds) {
+                if (x)
+                    excludeSet.add(String(x));
+            }
+        }
         try {
-            const rows = excludeAccountId
-                ? this.db
-                    .prepare("SELECT proxy_id, COUNT(*) as cnt FROM channel_accounts WHERE channel_id = ? AND proxy_mode = 'bound' AND proxy_id IS NOT NULL AND id != ? GROUP BY proxy_id")
-                    .all(String(channelId), String(excludeAccountId))
-                : this.db
-                    .prepare("SELECT proxy_id, COUNT(*) as cnt FROM channel_accounts WHERE channel_id = ? AND proxy_mode = 'bound' AND proxy_id IS NOT NULL GROUP BY proxy_id")
-                    .all(String(channelId));
+            const rows = this.db
+                .prepare("SELECT id, proxy_id FROM channel_accounts WHERE channel_id = ? AND proxy_mode = 'bound' AND proxy_id IS NOT NULL")
+                .all(String(channelId));
             for (const r of rows) {
-                chCounts.set(String(r.proxy_id), Number(r.cnt || 0));
+                if (excludeSet.has(String(r.id)))
+                    continue;
+                const pid = String(r.proxy_id);
+                chCounts.set(pid, (chCounts.get(pid) || 0) + 1);
             }
         }
         catch {
@@ -577,5 +585,95 @@ export class ProxyRepo {
         cursors[cursorKey] = { lastProxyId: proxyId, index: idx, updatedAt: Date.now() };
         this._writeRrCursors(cursors);
         return true;
+    }
+    /**
+     * Plans an atomic batch round-robin reassignment for a list of accountIds in a channel.
+     * Excludes the target accountIds themselves from current proxy occupancy so rebalancing
+     * already-bound accounts across a full-capacity pool works cleanly without false 409 errors.
+     */
+    planBatchRoundRobinProxies(accountIds, { channelId = null, region = null, maxAccountsPerProxy = undefined } = {}) {
+        const ids = Array.isArray(accountIds) ? accountIds.map(String).filter(Boolean) : [];
+        const { pool, poolKey, regionMatched, allFailed } = this._getRoundRobinPool(region);
+        const cursorKey = channelId ? `channel:${String(channelId)}` : `pool:${poolKey}`;
+        const capInfo = this.getEffectiveMaxAccountsPerProxy(channelId, maxAccountsPerProxy);
+        const limit = capInfo.limit;
+        if (pool.length === 0) {
+            return {
+                assignments: [],
+                capSkippedIds: ids,
+                poolSize: 0,
+                regionMatched,
+                poolKey,
+                cursorKey,
+                allFailed: Boolean(allFailed),
+                capReached: false,
+                maxAccountsPerProxy: limit,
+                lastProxyId: null,
+                lastIndex: -1,
+            };
+        }
+        // Count occupancy strictly from accounts NOT being reassigned in this batch
+        const virtualCounts = this.getChannelProxyBindCounts(channelId, { excludeAccountIds: ids });
+        const cursors = this._readRrCursors();
+        const entry = cursors[cursorKey];
+        let baseIdx = -1;
+        if (entry && (typeof entry.lastProxyId === 'string' || Number.isInteger(entry.index))) {
+            const lastIdx = typeof entry.lastProxyId === 'string'
+                ? pool.findIndex((p) => p.id === entry.lastProxyId)
+                : -1;
+            baseIdx = lastIdx >= 0 ? lastIdx : (Number.isInteger(entry.index) ? entry.index : -1);
+        }
+        const assignments = [];
+        const capSkippedIds = [];
+        let lastProxyId = null;
+        let lastIndex = -1;
+        for (const accountId of ids) {
+            let pickedIdx = -1;
+            if (baseIdx >= 0) {
+                for (let step = 1; step <= pool.length; step++) {
+                    const candIdx = ((baseIdx + step) % pool.length + pool.length) % pool.length;
+                    const cnt = virtualCounts.get(pool[candIdx].id) || 0;
+                    if (limit == null || cnt < limit) {
+                        pickedIdx = candIdx;
+                        break;
+                    }
+                }
+            }
+            else {
+                let bestCnt = Number.POSITIVE_INFINITY;
+                for (let i = 0; i < pool.length; i++) {
+                    const cnt = virtualCounts.get(pool[i].id) || 0;
+                    if (limit != null && cnt >= limit)
+                        continue;
+                    if (cnt < bestCnt) {
+                        bestCnt = cnt;
+                        pickedIdx = i;
+                    }
+                }
+            }
+            if (pickedIdx < 0) {
+                capSkippedIds.push(accountId);
+                continue;
+            }
+            const chosen = pool[pickedIdx];
+            virtualCounts.set(chosen.id, (virtualCounts.get(chosen.id) || 0) + 1);
+            assignments.push({ accountId, proxy: chosen });
+            baseIdx = pickedIdx;
+            lastProxyId = chosen.id;
+            lastIndex = pickedIdx;
+        }
+        return {
+            assignments,
+            capSkippedIds,
+            poolSize: pool.length,
+            regionMatched,
+            poolKey,
+            cursorKey,
+            allFailed: false,
+            capReached: assignments.length === 0 && ids.length > 0 && limit != null,
+            maxAccountsPerProxy: limit,
+            lastProxyId,
+            lastIndex,
+        };
     }
 }

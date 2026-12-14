@@ -7,6 +7,17 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.6.2] — 2026-12-14
+
+### 深度巡检修复：单 IP 上限交互、批量轮询重均衡 & OSS 异步热备加固
+- **修复账号行内代理下拉框在 409 上限拦截时视图不回弹**：`AccountsTab`（全部标准反代专区）、`ModelScopePodView` 与 `CodeArtsPodView` 的行内出口代理下拉框在切换至已满上限 IP 被后端 `409` 拒绝后，自动将 `<select>` 瞬时回滚至原绑定节点并弹出明确报错。
+- **修复满容量池下「批量轮询分配代理」误报 409**：`ProxyRepo.planBatchRoundRobinProxies` 在规划批量重分配时排除本次待改绑账号自身占位，以 SQLite 事务原子完成轮询重均衡并推进对应反代游标，解决账号总数等于 `节点数 × 单 IP 上限` 时无法重新分散的边界问题。
+- **统一登录/短信接口 409 状态码**：`login/start` 与各渠道短信/滑块接口触发单 IP 账号上限时透传 `409 Conflict` 而非笼统 `400`。
+- **补齐 SQLite `.db.gz` 热恢复字段与非阻塞异步压缩**：`OssBackupManager._extractExportFromSqliteBuffer` 补齐还原 `channel_configs.max_accounts_per_proxy`；OSS 备份与恢复改用异步 `zlib.gzip` / `zlib.gunzip`，避免大库压缩期间阻塞在途 AI 流式响应。
+- **修复凭证批量导入部分失败静默吞错**：`AccountCredentialModal` 在部分成功、部分因单 IP 上限失败时明确提示失败数量与首条错误原因。
+
+---
+
 ## [v1.6.1] — 2026-12-14
 
 ### 分渠道独立代理 IP 轮询 & 单 IP 单反代最大账号数限制

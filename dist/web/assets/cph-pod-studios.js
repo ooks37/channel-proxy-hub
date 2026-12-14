@@ -2081,7 +2081,7 @@ export function create_ModelScopePodView() {
         }
       }
 
-      async function changeProxy(acc, val) {
+      async function changeProxy(acc, val, selEl = null) {
         try {
           const proxyMode = val === '__direct__' ? 'direct' : 'bound';
           await api(`/api/channels/${cid.value}/accounts/${acc.id}`, {
@@ -2090,7 +2090,10 @@ export function create_ModelScopePodView() {
           });
           emit('notify', `已更新 ${acc.name} 出口代理`);
           await loadAll(true);
-        } catch (err) { emit('notify', err.message); }
+        } catch (err) {
+          if (selEl) selEl.value = acc.proxyMode === 'bound' && acc.proxyId ? acc.proxyId : '__direct__';
+          emit('notify', err.message, 'error');
+        }
       }
 
       async function toggleAccount(acc) {
@@ -2324,7 +2327,7 @@ export function create_ModelScopePodView() {
                                 h('select', {
                                   class: 'input cph-st-inline-sel',
                                   value: acc.proxyMode === 'bound' && acc.proxyId ? acc.proxyId : '__direct__',
-                                  onChange: (e) => changeProxy(acc, e.target.value),
+                                  onChange: (e) => changeProxy(acc, e.target.value, e.target),
                                 }, [
                                   h('option', { value: '__direct__' }, '服务端直连'),
                                   ...proxies.value.map((p) => h('option', { key: p.id, value: p.id }, `${p.label || p.host} (${p.protocol})`)),
@@ -2836,13 +2839,16 @@ export function create_CodeArtsPodView() {
         finally { wizBusy.value = false; }
       }
 
-      async function changeProxy(acc, val) {
+      async function changeProxy(acc, val, selEl = null) {
         try {
           const proxyMode = val === '__direct__' ? 'direct' : 'bound';
           await api(`/api/channels/codearts/accounts/${acc.id}`, { method: 'PATCH', body: JSON.stringify({ proxyMode, proxyId: proxyMode === 'bound' ? val : null }) });
           emit('notify', `已更新 ${acc.name} 出口代理`);
           await loadAll(true);
-        } catch (err) { emit('notify', err.message); }
+        } catch (err) {
+          if (selEl) selEl.value = acc.proxyMode === 'bound' && acc.proxyId ? acc.proxyId : '__direct__';
+          emit('notify', err.message, 'error');
+        }
       }
 
       async function toggleAccount(acc) {
@@ -3064,7 +3070,7 @@ export function create_CodeArtsPodView() {
                             h('select', {
                               class: 'input cph-st-inline-sel',
                               value: acc.proxyMode === 'bound' && acc.proxyId ? acc.proxyId : '__direct__',
-                              onChange: (e) => changeProxy(acc, e.target.value),
+                              onChange: (e) => changeProxy(acc, e.target.value, e.target),
                             }, [
                               h('option', { value: '__direct__' }, '服务端直连'),
                               ...proxies.value.map((p) => h('option', { key: p.id, value: p.id }, `${p.label || p.host} (${p.protocol})`)),

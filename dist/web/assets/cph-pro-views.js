@@ -1,6 +1,6 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.6.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.6.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.6.2';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.6.2';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -10774,10 +10774,11 @@ export function create_AccountCredentialModal() {
           if (res.importedCount > 0) parts.push(`新增 ${res.importedCount} 个`);
           if (res.updatedCount > 0) parts.push(`更新 ${res.updatedCount} 个`);
           if (res.skippedCount > 0) parts.push(`跳过 ${res.skippedCount} 个`);
+          if (res.errorCount > 0) parts.push(`失败 ${res.errorCount} 个${res.errors?.[0] ? `（${res.errors[0]}）` : ''}`);
           const pxSummary = Array.isArray(res.assignedProxies) && res.assignedProxies.length > 0
             ? ` · 代理: ${res.assignedProxies.slice(0, 2).map((p) => p.proxyLabel).join(', ')}${res.assignedProxies.length > 2 ? ' 等' : ''}`
             : '';
-          emit('notify', `凭证导入完成（${parts.join(' / ') || '无变更'}）${pxSummary}`);
+          emit('notify', `凭证导入完成（${parts.join(' / ') || '无变更'}）${pxSummary}`, res.errorCount > 0 ? 'warn' : 'info');
           emit('imported', res);
           emit('close');
         } catch (err) {

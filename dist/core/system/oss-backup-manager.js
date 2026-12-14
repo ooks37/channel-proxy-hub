@@ -7,7 +7,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
+const gzipAsync = promisify(zlib.gzip);
+const gunzipAsync = promisify(zlib.gunzip);
 import { CHANNEL_IDS } from '../../types/channel.js';
 import { decryptCredentialsJson, encryptCredentialsJson } from '../security/credential-crypto.js';
 import {
@@ -396,7 +399,7 @@ export class OssBackupManager {
             if (targetFormat === 'json' || targetFormat === 'both') {
                 const exportObj = this.buildFullExportJson();
                 const jsonBuf = Buffer.from(JSON.stringify(exportObj, null, 2), 'utf8');
-                const gzBuf = zlib.gzipSync(jsonBuf, { level: 6 });
+                const gzBuf = await gzipAsync(jsonBuf, { level: 6 });
                 const key = `${norm.prefix}cph-backup-${stamp}.json.gz`;
                 const putRes = await ossPutObject(eff, key, gzBuf, 'application/gzip', 120_000);
                 uploaded.push({
@@ -418,7 +421,7 @@ export class OssBackupManager {
                     const escaped = tmpDb.replace(/'/g, "''");
                     this.db.exec(`VACUUM INTO '${escaped}'`);
                     const rawDbBuf = fs.readFileSync(tmpDb);
-                    const gzBuf = zlib.gzipSync(rawDbBuf, { level: 6 });
+                    const gzBuf = await gzipAsync(rawDbBuf, { level: 6 });
                     const key = `${norm.prefix}cph-backup-${stamp}.db.gz`;
                     const putRes = await ossPutObject(eff, key, gzBuf, 'application/gzip', 180_000);
                     uploaded.push({
@@ -643,6 +646,7 @@ export class OssBackupManager {
                     loadBalanceStrategy: cRow.load_balance_strategy,
                     sessionAffinityTtlSec: Number(cRow.session_affinity_ttl_sec ?? 1800),
                     maxRetries: cRow.max_retries != null ? Number(cRow.max_retries) : null,
+                    maxAccountsPerProxy: cRow.max_accounts_per_proxy != null ? Number(cRow.max_accounts_per_proxy) : null,
                     ...(cRow.extra_schedules_json ? { extraSchedules: safeJsonParse(cRow.extra_schedules_json, []) } : {}),
                 } : undefined;
                 const accounts = accRows.filter((a) => String(a.channel_id) === cid).map((a) => ({
@@ -719,7 +723,7 @@ export class OssBackupManager {
         }
 
         const rawBuf = isGz
-            ? zlib.gunzipSync(dl.buffer, { maxOutputLength: isSqlite ? 256 * 1024 * 1024 : 64 * 1024 * 1024 })
+            ? await gunzipAsync(dl.buffer, { maxOutputLength: isSqlite ? 256 * 1024 * 1024 : 64 * 1024 * 1024 })
             : dl.buffer;
 
         let payload;

@@ -11145,6 +11145,25 @@ test("75. v1.6.1: Per-Channel Independent Proxy Round-Robin Cursors & Configurab
         });
         assert.equal(acBatchFail.statusCode, 409, acBatchFail.body);
 
+        // Batch bind-proxy with proxyMode='auto' rebalancing ALREADY-BOUND accounts at full capacity MUST SUCCEED (no false 409!)
+        const acBatchAutoRebalance = await app.inject({
+            method: "POST",
+            url: "/api/channels/autoclaw-cn/accounts/batch",
+            payload: { accountIds: [ac1.id, ac2Acc.id], action: "bind-proxy", proxyMode: "auto" },
+        });
+        assert.equal(acBatchAutoRebalance.statusCode, 200, acBatchAutoRebalance.body);
+        assert.equal(acBatchAutoRebalance.json().affected, 2);
+        const acAfterRebal = (await app.inject({ method: "GET", url: "/api/channels/autoclaw-cn/accounts" })).json().accounts;
+        assert.equal(new Set(acAfterRebal.map((a) => a.proxyId)).size, 2, "Rebalanced accounts must span both proxies cleanly");
+
+        // login/start returns 409 (not 400) when channel proxies hit per-IP cap
+        const loginStartFull = await app.inject({
+            method: "POST",
+            url: "/api/channels/autoclaw-cn/login/start",
+            payload: { mode: "paste_callback", proxyMode: "auto" },
+        });
+        assert.equal(loginStartFull.statusCode, 409, loginStartFull.body);
+
         // Reset channel override to null -> reverts to inheriting global cap (1)
         const revertRes = await app.inject({
             method: "PATCH",
@@ -11159,9 +11178,13 @@ test("75. v1.6.1: Per-Channel Independent Proxy Round-Robin Cursors & Configurab
         await app.close();
     }
 
-    // UI parity check: Global Proxies cap input + ChannelPolicyPanel override + formatAutoProxyLabel
+    // UI parity check: Global Proxies cap input + ChannelPolicyPanel override + formatAutoProxyLabel + inline select revert + partial import error surfacing
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
     const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
-    assert.ok(mainJs.includes("/api/proxies/policy") && mainJs.includes("单IP单反代上限") && mainJs.includes("formatAutoProxyLabel"));
-    assert.ok(proJs.includes("maxAccountsPerProxy") && proJs.includes("单 IP 最多账号") && proJs.includes("export function formatAutoProxyLabel"));
+    const stuJs = fs.readFileSync(new URL("../dist/web/assets/cph-pod-studios.js", import.meta.url), "utf8");
+    const ossMgrJs = fs.readFileSync(new URL("../dist/core/system/oss-backup-manager.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes("/api/proxies/policy") && mainJs.includes("单IP单反代上限") && mainJs.includes("formatAutoProxyLabel") && mainJs.includes("if(el)el.value="));
+    assert.ok(proJs.includes("maxAccountsPerProxy") && proJs.includes("单 IP 最多账号") && proJs.includes("export function formatAutoProxyLabel") && proJs.includes("res.errorCount > 0"));
+    assert.ok(stuJs.includes("if (selEl) selEl.value ="));
+    assert.ok(ossMgrJs.includes("max_accounts_per_proxy") && ossMgrJs.includes("gzipAsync"));
 });
