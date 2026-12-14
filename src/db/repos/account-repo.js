@@ -443,19 +443,44 @@ export function evaluateAccountRenewal(acc) {
 }
 export class AccountRepo {
     db;
+    channelCache = new Map();
+    static CACHE_TTL_MS = 2_000;
     constructor(db) {
         this.db = db;
     }
+    invalidate(channelId = null) {
+        if (channelId) {
+            this.channelCache.delete(String(channelId));
+        }
+        else {
+            this.channelCache.clear();
+        }
+    }
     listByChannel(channelId) {
+        const key = String(channelId);
+        const now = Date.now();
+        const hit = this.channelCache.get(key);
+        if (hit && now - hit.ts < AccountRepo.CACHE_TTL_MS) {
+            return hit.list.map((a) => ({ ...a }));
+        }
         const rows = this.db
             .prepare('SELECT * FROM channel_accounts WHERE channel_id = ? ORDER BY priority ASC, created_at ASC')
-            .all(channelId);
-        return rows.map(mapRow);
+            .all(key);
+        const mapped = rows.map(mapRow);
+        this.channelCache.set(key, { ts: now, list: mapped });
+        return mapped.map((a) => ({ ...a }));
     }
     getById(channelId, accountId) {
+        const key = String(channelId);
+        const now = Date.now();
+        const hit = this.channelCache.get(key);
+        if (hit && now - hit.ts < AccountRepo.CACHE_TTL_MS) {
+            const found = hit.list.find((a) => a.id === String(accountId));
+            return found ? { ...found } : null;
+        }
         const row = this.db
             .prepare('SELECT * FROM channel_accounts WHERE channel_id = ? AND id = ?')
-            .get(channelId, accountId);
+            .get(key, accountId);
         return row ? mapRow(row) : null;
     }
     create(channelId, input) {
@@ -505,6 +530,7 @@ export class AccountRepo {
           checkin_state_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
             .run(id, channelId, input.name.trim() || id, input.enabled === false ? 0 : 1, proxyMode, proxyId, safeMaxConc, safePrio, safeWeight, input.remainCredits ?? null, input.nearestExpiryAt ?? null, encryptCredentialsJson(creds), JSON.stringify(fp), input.quotaDetail ? JSON.stringify(input.quotaDetail) : null, '{}', now, now);
+        this.invalidate(channelId);
         return this.getById(channelId, id);
     }
     updateProxyBinding(channelId, accountId, proxyMode, proxyId) {
@@ -513,6 +539,7 @@ export class AccountRepo {
          SET proxy_mode = ?, proxy_id = ?, updated_at = ?
          WHERE channel_id = ? AND id = ?`)
             .run(proxyMode, proxyMode === 'bound' ? proxyId : null, Date.now(), channelId, accountId);
+        this.invalidate(channelId);
         return this.getById(channelId, accountId);
     }
     update(channelId, accountId, patch) {
@@ -557,12 +584,14 @@ export class AccountRepo {
             : existing.quotaDetail
                 ? JSON.stringify(existing.quotaDetail)
                 : null, JSON.stringify(patch.checkinState ?? existing.checkinState), patch.cooldownUntil !== undefined ? patch.cooldownUntil : existing.cooldownUntil, patch.lastError !== undefined ? patch.lastError : existing.lastError, Date.now(), channelId, accountId);
+        this.invalidate(channelId);
         return this.getById(channelId, accountId);
     }
     delete(channelId, accountId) {
         const res = this.db
             .prepare('DELETE FROM channel_accounts WHERE channel_id = ? AND id = ?')
             .run(channelId, accountId);
+        this.invalidate(channelId);
         return Number(res.changes) > 0;
     }
     /** Startup one-time backfill so existing accounts never rotate random device IDs per request */
@@ -617,6 +646,8 @@ export class AccountRepo {
                 updated++;
             }
         }
+        if (updated > 0)
+            this.invalidate();
         return updated;
     }
     toPublicAccount(acc) {
@@ -784,6 +815,8 @@ export class AccountRepo {
             }
         });
         if (typeof tx === 'function') tx();
+        if (migrated > 0)
+            this.invalidate();
         return { ok: true, migrated, alreadyEncrypted, total: rows.length };
     }
 

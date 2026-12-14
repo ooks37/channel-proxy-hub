@@ -204,6 +204,7 @@ export function importFullBackupJson(deps, body) {
         }
     }
     catch (err) {
+        deps.accountRepo?.invalidate?.();
         deps.configRepo?.cache?.clear?.();
         deps.modelRepo?.invalidate?.();
         deps.routerRepo?.invalidate?.();
@@ -217,6 +218,7 @@ export function importFullBackupJson(deps, body) {
         throw err;
     }
 
+    deps.accountRepo?.invalidate?.();
     deps.responseCache?.clear?.();
     deps.router?.clearStickySessions?.();
     for (const cid of channelsToReload) {

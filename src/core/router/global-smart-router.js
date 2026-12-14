@@ -867,18 +867,23 @@ export class GlobalSmartRouter {
             });
             if (lease)
                 return lease;
-            if (shortCooldownCapMs > 0 && !this.hasPotentiallyRecoverableAccount(effectiveRoute, context.excludeAccountIds, deadline, nowLoop)) {
+            let recoverable = this.hasPotentiallyRecoverableAccount(effectiveRoute, context.excludeAccountIds, deadline, nowLoop);
+            if (shortCooldownCapMs > 0 && !recoverable) {
                 const maxShortDeadline = startedAt + shortCooldownCapMs;
                 const budgetLeft = maxShortDeadline - nowLoop;
                 if (budgetLeft > 200) {
                     const earliestShort = this.getEarliestShortCooldownUnlock(effectiveRoute, context.excludeAccountIds, Math.min(10_500, budgetLeft), nowLoop);
                     if (earliestShort !== null) {
-                        deadline = Math.max(deadline, Math.min(maxShortDeadline, earliestShort + 300));
+                        const nextDeadline = Math.max(deadline, Math.min(maxShortDeadline, earliestShort + 300));
+                        if (nextDeadline > deadline) {
+                            deadline = nextDeadline;
+                            recoverable = this.hasPotentiallyRecoverableAccount(effectiveRoute, context.excludeAccountIds, deadline, nowLoop);
+                        }
                     }
                 }
             }
             const remaining = deadline - Date.now();
-            if (remaining <= 0 || !this.hasPotentiallyRecoverableAccount(effectiveRoute, context.excludeAccountIds, deadline, nowLoop)) {
+            if (remaining <= 0 || !recoverable) {
                 const diag = this.diagnoseUnavailableRoute(effectiveRoute, context.excludeAccountIds);
                 throw new NoAvailableAccountError(diag.message, 429, {
                     retryAfterSec: diag.retryAfterSec,
@@ -887,9 +892,11 @@ export class GlobalSmartRouter {
                 });
             }
             const wantedChannels = new Set(effectiveRoute.targets.filter((t) => t.enabled).map((t) => t.channelId));
+            // releaseLease immediately wakes a waiter via wakeOneWaiter(); use jittered 600ms fallback poll to avoid lockstep thundering herd
+            const fallbackPollMs = 600 + Math.floor(Math.random() * 120);
             const waitStep = !allowStickyOverflow && stickyWaitDeadline > nowLoop
-                ? Math.min(remaining, Math.max(25, stickyWaitDeadline - nowLoop), 250)
-                : Math.min(remaining, 250);
+                ? Math.min(remaining, Math.max(50, stickyWaitDeadline - nowLoop), 350)
+                : Math.min(remaining, fallbackPollMs);
             await this.waitForSlot(waitStep, wantedChannels, context.signal);
         }
     }

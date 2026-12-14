@@ -1151,9 +1151,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     else if (attempt === 0 && (replyStatus === 429 || replyStatus === 503)) {
                         const targetChannelId = forcedChannelId || err.primaryChannelId || 'global';
                         const targetUpstream = forcedChannelId ? forcedUpstreamModel : (err.primaryUpstreamModel || lookupModel);
-                        const inboundSnapshot = buildRedactedInboundSnapshot(req, rawBody, protocol);
-                        const captureMode = globalSettings.debugCaptureMode ?? 'all';
-                        const captureErr = captureMode === 'all' || captureMode === 'errors-only';
+                        // Skip serializing full inbound prompt body (debugReqJson) on local router-blocked 429/503
+                        // so high-frequency concurrency-saturation bursts cannot bloat SQLite or stall the event loop.
                         safeRecordRequest({
                             channelId: targetChannelId,
                             accountId: 'router-blocked',
@@ -1175,8 +1174,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                             trace: null,
                             disguiseReport: `[Router Rejected HTTP ${replyStatus}]`,
                             errorMsg: err.message.slice(0, 300),
-                            debugReqJson: captureErr ? buildRedactedDebugReq(null, inboundSnapshot) : null,
-                            debugResJson: captureErr ? buildRedactedDebugRes(replyStatus, replyBody) : null,
+                            debugReqJson: null,
+                            debugResJson: null,
                         }, apiKey);
                         if (err.retryAfterSec && replyStatus === 429) {
                             reply.header('Retry-After', String(err.retryAfterSec));

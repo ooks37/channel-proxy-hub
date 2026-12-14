@@ -10973,8 +10973,9 @@ test("75. v1.6.1: Per-Channel Independent Proxy Round-Robin Cursors & Configurab
             assert.equal(r.statusCode, 200, r.body);
             return r.json().proxy;
         };
-        const p1 = await mkPx("阿里云北京", "101.200.55.1");
-        const p2 = await mkPx("腾讯云上海", "49.232.35.2");
+        const rawP1 = await mkPx("阿里云北京", "101.200.55.1");
+        const rawP2 = await mkPx("腾讯云上海", "49.232.35.2");
+        const [p1, p2] = [rawP1, rawP2].sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id));
 
         // 1. Per-channel independent round-robin cursors (two CN pods MUST NOT share cursor!)
         const pw1 = (await app.inject({
@@ -11187,4 +11188,69 @@ test("75. v1.6.1: Per-Channel Independent Proxy Round-Robin Cursors & Configurab
     assert.ok(proJs.includes("maxAccountsPerProxy") && proJs.includes("单 IP 最多账号") && proJs.includes("export function formatAutoProxyLabel") && proJs.includes("res.errorCount > 0"));
     assert.ok(stuJs.includes("if (selEl) selEl.value ="));
     assert.ok(ossMgrJs.includes("max_accounts_per_proxy") && ossMgrJs.includes("gzipAsync"));
+});
+
+test("76. v1.6.3: High-Concurrency 429 Storm Resilience — AccountRepo write-through cache, deduplicated router queue & zero debug_req_json bloat on local router-blocked 429", async () => {
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        // Ensure debugCaptureMode = 'errors-only' (prod default)
+        await app.inject({
+            method: "PATCH",
+            url: "/api/settings",
+            payload: { debugCaptureMode: "errors-only", defaultQueueTimeoutMs: 50 },
+        });
+        // Add an account with remainCredits=0 so global route rejects locally with router-blocked 429
+        const accRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/workbuddy-cn/accounts",
+            payload: { name: "ZeroCredit", proxyMode: "direct", remainCredits: 0, credentials: { accessToken: "tok-zero" } },
+        });
+        assert.equal(accRes.statusCode, 200, accRes.body);
+        const acc = accRes.json().account;
+
+        // Verify AccountRepo write-through cache invalidates immediately on update/delete
+        const updRes = await app.inject({
+            method: "PATCH",
+            url: `/api/channels/workbuddy-cn/accounts/${acc.id}`,
+            payload: { name: "ZeroCredit-Renamed", weight: 42 },
+        });
+        assert.equal(updRes.statusCode, 200, updRes.body);
+        const listAfterUpd = (await app.inject({ method: "GET", url: "/api/channels/workbuddy-cn/accounts" })).json().accounts;
+        assert.equal(listAfterUpd.find((a) => a.id === acc.id).name, "ZeroCredit-Renamed");
+        assert.equal(listAfterUpd.find((a) => a.id === acc.id).weight, 42);
+
+        // Configure global route pointing to workbuddy-cn
+        const routeRes = await app.inject({
+            method: "POST",
+            url: "/api/global-router/routes",
+            payload: {
+                unifiedModel: "storm-test-model",
+                displayName: "Storm Test",
+                queueTimeoutMs: 50,
+                targets: [{ channelId: "workbuddy-cn", upstreamModel: "deepseek-v4.1-flash", priority: 1, enabled: true }],
+            },
+        });
+        assert.equal(routeRes.statusCode, 200, routeRes.body);
+
+        // Send a large 25KB prompt that hits local router-blocked 429
+        const bigPrompt = "X".repeat(25_000);
+        const res429 = await app.inject({
+            method: "POST",
+            url: "/v1/chat/completions",
+            payload: { model: "storm-test-model", messages: [{ role: "user", content: bigPrompt }] },
+        });
+        assert.equal(res429.statusCode, 429, res429.body);
+
+        // Request log MUST still be recorded for analytics, but debug_req_json MUST be null (hasDebug=false)
+        const logsRes = await app.inject({ method: "GET", url: "/api/logs?limit=5" });
+        assert.equal(logsRes.statusCode, 200, logsRes.body);
+        const logsJson = logsRes.json();
+        const logList = logsJson.items || logsJson.logs || [];
+        const logEntry = logList.find((l) => l.model === "storm-test-model" && (l.status_code ?? l.statusCode) === 429);
+        assert.ok(logEntry, "router-blocked 429 must still be logged for analytics");
+        assert.equal(logEntry.account_id ?? logEntry.accountId, "router-blocked");
+        assert.equal(Boolean(logEntry.has_debug ?? logEntry.hasDebug), false, "local router-blocked 429 must NOT store 25KB debug_req_json bloat");
+    } finally {
+        await app.close();
+    }
 });

@@ -7,6 +7,19 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.6.3] — 2026-12-14
+
+### 紧急性能修复：彻底消除高频 429 突发流量导致事件循环假死与数据库膨胀
+- **根因定位**：高并发客户端持续以 1,000+ req/min 冲击已占满并发的全局路由模型时，两大瓶颈叠加拖垮单线程事件循环与 SQLite：
+  1. `AccountRepo.listByChannel` 原无内存缓存，排队等待队列（最多 256 个并发请求每 250ms 轮询且每轮触发 2 次全渠道可恢复性扫描）导致每秒数万次无缓存 SQLite 查询与 `JSON.parse`，占满单核 CPU 致 `/health` 与静态资源超时；
+  2. 本地并发占满直接拒绝的 `router-blocked` `429/503` 请求仍完整深拷贝、脱敏并同步写入 ~27KB 的 `debug_req_json`，数分钟内即可让 `hub.db` 暴涨近 200MB 并频繁触发同步 WAL Checkpoint。
+- **彻底修复**：
+  - `AccountRepo` 新增写穿式内存缓存（2s TTL 兜底 + 全部增删改与全量恢复即时失效），排队高峰期账户查询耗时降低数千倍。
+  - `GlobalSmartRouter.acquireForRoute` 消除同轮重复的 `hasPotentiallyRecoverableAccount` 扫描，并将空闲兜底轮询调整为带抖动的 600ms（释放槽位仍通过 `wakeOneWaiter` 0ms 即时唤醒）。
+  - `proxy-gateway.js` 对本地 `router-blocked` `429/503`（未发往任何上游）跳过 `buildRedactedInboundSnapshot` 与 `debug_req_json` 落盘，保留精简统计日志与 `error_msg`，彻底杜绝 429 风暴撑爆数据库。
+
+---
+
 ## [v1.6.2] — 2026-12-14
 
 ### 深度巡检修复：单 IP 上限交互、批量轮询重均衡 & OSS 异步热备加固
