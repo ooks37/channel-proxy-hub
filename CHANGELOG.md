@@ -7,6 +7,24 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.6.0] — 2026-12-14
+
+### OSS 对象存储云端备份、全渠道添加账号自动轮询代理 IP & 单账号凭证独立导出/导入
+- **系统设置新增「OSS 备份」中心 (`#settings/oss`)**：
+  - 零依赖通用对象存储客户端 (`src/core/system/oss-client.js`)：原生实现 **阿里云 OSS HMAC-SHA1 V1** 与 **AWS Signature V4 HMAC-SHA256**，兼容阿里云 OSS、腾讯云 COS、Cloudflare R2、MinIO / RustFS、七牛云 Kodo、AWS S3 及通用 S3；支持可选出站代理（海外 R2/S3 稳定直连），严格拦截云元数据 SSRF 地址。
+  - 云端自动/手动备份管理器 (`src/core/system/oss-backup-manager.js`)：支持同步上传 **SQLite `VACUUM INTO` 一致性热备 (`.db.gz`)** 与 **全量便携配置 JSON (`.json.gz`)**，支持每 6h / 12h / 每日 / 每周定时执行与云端滚动保留份数自动清理；Secret 支持静态 AES-256-GCM 加密与脱敏展示，修改其它参数自动保留原 Secret。
+  - 云端归档全生命周期管理：支持一键连通性自检（LIST/PUT/GET/DELETE）、云端清单拉取、文件下载（带跨站 CSRF 拦截）、删除与**安全热恢复**（JSON 与 SQLite `.db.gz` 均支持先本地热备再事务级无停机恢复）。
+- **全 24 个反代渠道添加账号自动轮询代理 IP**：
+  - 代理池持久化轮询分配器 (`ProxyRepo.pickNextRoundRobinProxy` + `GET/POST /api/proxies/next`)：按通道地域自动匹配健康代理池（国内通道优先国内代理、国际通道优先海外代理、全局通道使用全量健康池），首次分配从绑定账号最少的节点起步，之后严格顺序轮询，避免多号扎堆同一出口 IP。
+  - 全链路接入 `proxyMode: "auto"`：覆盖手动录入、远程登录（含短信验证码/滑块/OAuth/扫码）、ModelScope 多行批量令牌导入、Custom-API 批量建端点、凭证导入及账号「批量轮询分配代理」，同时保留手动指定单节点与服务器直连选项；前端所有添加/登录/导入弹窗默认选中 **自动轮询代理（实时展示本次将分配的节点）**。
+- **全 24 个反代账号支持单独导出与导入便携凭证（可安全交付他人使用）**：
+  - 新增 `GET /api/channels/:channelId/accounts/:accountId/export-credential`（支持一键复制 JSON 与下载 `.json` 文件，带跨站 CSRF 拦截）与 `POST /api/channels/:channelId/accounts/import-credential`（支持标准便携凭证包、多账号数组及各渠道原始 `credentials.json`/Session JSON）。
+  - **无损且脱敏隔离**：完整保留账号访问令牌、刷新令牌、Ed25519 / DPoP 密钥与绑定设备指纹（确保导入他人实例即可直接稳定使用与自动续期），同时彻底剥离导出方本地代理节点 ID、代理地址与密钥（含 Custom-API 单 Key 绑定的私有代理）。
+  - 导入端自动校验渠道归属防误导、支持「新建 / 覆盖更新 / 跳过」三种重复策略，并默认通过**自动轮询代理**为导入账号分配新 IP。
+- **测试覆盖**：新增第 72–74 项端到端回归测试（含密码学验签的 Aliyun V1 + AWS SigV4 本地 Mock OSS、CN/Intl/Global 轮询分配、Ed25519/指纹无损导出一键导入），全量 74/74 项通过。
+
+---
+
 ## [v1.5.3] — 2026-12-13
 
 ### 紧急修复：PhanthyWork 短信直登换证报 `Authorization code is invalid or expired`

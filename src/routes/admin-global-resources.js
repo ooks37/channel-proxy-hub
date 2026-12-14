@@ -12,6 +12,7 @@ import { clearCustomApiKeyCooldowns } from '../channels/custom-api/index.js';
 import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 import { getBillingProfile } from '../db/repos/credit-token-ratios.js';
 import { getClientVersionSnapshot, refreshAllClientVersions } from '../core/disguise/version-sync.js';
+import { buildFullBackupJson, importFullBackupJson } from '../core/system/backup-io.js';
 let _prevCpuSnapshot = null;
 function sampleHostCpuPercent() {
     const cpus = os.cpus() || [];
@@ -420,6 +421,52 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         const disabledAccountCount = disableAndEvictProxyBoundAccounts(proxyId);
         const deleted = deps.proxyRepo.delete(proxyId);
         return { deleted, disabledAccountCount };
+    });
+    app.get('/api/proxies/next', async (req) => {
+        const q = req.query || {};
+        const rawCid = String(q.channelId || '').trim();
+        const channelId = isChannelId(rawCid) ? rawCid : null;
+        const podRegion = channelId ? deps.registry[channelId]?.meta?.region || null : null;
+        const rawRegion = String(q.region || podRegion || '').trim().toLowerCase();
+        const region = rawRegion === 'cn' || rawRegion === 'intl' || rawRegion === 'global' ? rawRegion : null;
+        const res = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region, advance: false });
+        return {
+            ok: true,
+            channelId,
+            region,
+            nextProxy: res.proxy,
+            poolSize: res.poolSize,
+            eligibleCount: res.eligibleCount,
+            totalCount: res.totalCount,
+            index: res.index,
+            regionMatched: res.regionMatched,
+            poolKey: res.poolKey,
+            allFailed: Boolean(res.allFailed),
+        };
+    });
+    app.post('/api/proxies/next', async (req) => {
+        const body = req.body || {};
+        const rawCid = String(body.channelId || '').trim();
+        const channelId = isChannelId(rawCid) ? rawCid : null;
+        const podRegion = channelId ? deps.registry[channelId]?.meta?.region || null : null;
+        const rawRegion = String(body.region || podRegion || '').trim().toLowerCase();
+        const region = rawRegion === 'cn' || rawRegion === 'intl' || rawRegion === 'global' ? rawRegion : null;
+        const advance = body.advance !== false;
+        const res = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region, advance });
+        return {
+            ok: true,
+            channelId,
+            region,
+            proxy: res.proxy,
+            nextProxy: res.proxy,
+            poolSize: res.poolSize,
+            eligibleCount: res.eligibleCount,
+            totalCount: res.totalCount,
+            index: res.index,
+            regionMatched: res.regionMatched,
+            poolKey: res.poolKey,
+            allFailed: Boolean(res.allFailed),
+        };
     });
     // ── 2. Global Overview (Cross-Pod Analytics, Directory & Unified Legacy Import) ──
     app.get('/api/global/overview', async (req) => {
@@ -1474,238 +1521,17 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         return deps.scheduler.runProactiveTokenRefreshPass();
     });
     // ── 6. Full Config JSON Export/Import & Online SQLite Snapshot Backup (Milestone 5) ──
-    app.get('/api/backup/export-json', async () => {
-        const channels = {};
-        for (const cid of CHANNEL_IDS) {
-            channels[cid] = {
-                config: deps.configRepo.getOrCreate(cid),
-                accounts: deps.accountRepo.listByChannel(cid),
-                models: deps.modelRepo.listByChannel(cid),
-            };
-        }
-        return {
-            version: '1.0.0',
-            exportedAt: Date.now(),
-            globalSettings: deps.globalSettingsRepo.get(),
-            apiKeys: deps.apiKeyRepo.listAll(),
-            proxies: deps.proxyRepo.listAll(),
-            globalRoutes: deps.routerRepo?.listAll() ?? [],
-            promptSanitizerRules: deps.promptSanitizer?.listRules() ?? [],
-            accountLimiterRules: deps.accountLimiter?.listRules() ?? [],
-            channels,
-        };
-    });
+    app.get('/api/backup/export-json', async () => buildFullBackupJson(deps));
     app.post('/api/backup/import-json', async (req, reply) => {
         const body = req.body || {};
-        if (!body || typeof body !== 'object' || (!body.channels && !body.proxies && !body.globalSettings)) {
-            return reply.code(400).send({ error: '无效的全量备份 JSON 格式' });
-        }
-        let proxiesImported = 0;
-        let accountsImported = 0;
-        let routesImported = 0;
-        let keysImported = 0;
-        const proxyIdMap = new Map();
-        const accountIdMap = new Map();
-        const channelsToReload = [];
-        const runImport = () => {
-            if (body.globalSettings && typeof body.globalSettings === 'object') {
-                deps.globalSettingsRepo.update(body.globalSettings);
-            }
-            if (Array.isArray(body.proxies)) {
-                for (const p of body.proxies) {
-                    if (!p?.url)
-                        continue;
-                    try {
-                        const created = deps.proxyRepo.createOrReuse({ label: p.label, groupTag: p.groupTag, url: p.url }, 'global');
-                        if (p.id)
-                            proxyIdMap.set(String(p.id), created.proxy.id);
-                        if (!created.reused)
-                            proxiesImported++;
-                    }
-                    catch {
-                        // skip invalid proxy
-                    }
-                }
-            }
-            if (Array.isArray(body.apiKeys)) {
-                const existingKeys = new Set(deps.apiKeyRepo.listAll().map((k) => k.keyValue));
-                for (const k of body.apiKeys) {
-                    if (!k?.keyValue || existingKeys.has(String(k.keyValue)))
-                        continue;
-                    try {
-                        deps.apiKeyRepo.create({
-                            name: k.name || '导入密钥',
-                            keyValue: k.keyValue,
-                            enabled: k.enabled !== false,
-                            allowedChannels: k.allowedChannels,
-                            allowedModels: k.allowedModels,
-                            expiresAt: k.expiresAt,
-                            rpmLimit: k.rpmLimit,
-                            tpmLimit: k.tpmLimit,
-                            maxTotalTokens: k.maxTotalTokens,
-                            quotaPeriod: k.quotaPeriod,
-                        });
-                        existingKeys.add(String(k.keyValue));
-                        keysImported++;
-                    }
-                    catch {
-                        // ignore duplicate
-                    }
-                }
-            }
-            if (body.channels && typeof body.channels === 'object') {
-                for (const cid of CHANNEL_IDS) {
-                    const chData = body.channels[cid];
-                    if (!chData || typeof chData !== 'object')
-                        continue;
-                    if (chData.config && typeof chData.config === 'object') {
-                        deps.configRepo.update(cid, chData.config);
-                        channelsToReload.push(cid);
-                    }
-                    if (Array.isArray(chData.models)) {
-                        for (const m of chData.models) {
-                            if (!m?.modelId)
-                                continue;
-                            deps.modelRepo.upsert(cid, {
-                                modelId: m.modelId,
-                                upstreamId: m.upstreamId || m.modelId,
-                                displayName: m.displayName || m.modelId,
-                                aliases: Array.isArray(m.aliases) ? m.aliases : [],
-                                enabled: m.enabled !== false,
-                                capabilities: m.capabilities || {},
-                            }, undefined, { replaceCapabilities: Boolean(m.capabilities && typeof m.capabilities === 'object') });
-                        }
-                    }
-                    if (Array.isArray(chData.accounts)) {
-                        const existingList = deps.accountRepo.listByChannel(cid);
-                        const existingBySig = new Map(existingList.map((a) => [`${a.name}::${JSON.stringify(a.credentials)}`, a.id]));
-                        for (const a of chData.accounts) {
-                            if (!a?.credentials)
-                                continue;
-                            const sig = `${a.name}::${JSON.stringify(a.credentials)}`;
-                            const existingId = existingBySig.get(sig);
-                            if (existingId) {
-                                if (a.id)
-                                    accountIdMap.set(String(a.id), existingId);
-                                continue;
-                            }
-                            const mappedProxyId = a.proxyId && proxyIdMap.has(String(a.proxyId))
-                                ? proxyIdMap.get(String(a.proxyId))
-                                : a.proxyId && deps.proxyRepo.getById(String(a.proxyId))
-                                    ? String(a.proxyId)
-                                    : null;
-                            const wasBound = a.proxyMode === 'bound';
-                            const missingBoundProxy = wasBound && !mappedProxyId;
-                            const createdAcc = deps.accountRepo.create(cid, {
-                                name: a.name || `${cid}-imported`,
-                                enabled: missingBoundProxy ? false : a.enabled !== false,
-                                proxyMode: wasBound ? 'bound' : 'direct',
-                                proxyId: mappedProxyId ?? (wasBound && a.proxyId ? String(a.proxyId) : null),
-                                maxConcurrency: a.maxConcurrency,
-                                priority: a.priority,
-                                remainCredits: a.remainCredits,
-                                nearestExpiryAt: a.nearestExpiryAt,
-                                credentials: a.credentials,
-                                fingerprint: a.fingerprint,
-                                quotaDetail: a.quotaDetail,
-                            });
-                            if (a.id)
-                                accountIdMap.set(String(a.id), createdAcc.id);
-                            if (missingBoundProxy || a.checkinState) {
-                                deps.accountRepo.update(cid, createdAcc.id, {
-                                    ...(a.checkinState ? { checkinState: a.checkinState } : {}),
-                                    ...(missingBoundProxy
-                                        ? {
-                                            lastError: '导入备份时原绑定代理未找到，已自动停用并保持 Fail-Closed 防止直连泄漏',
-                                        }
-                                        : {}),
-                                });
-                            }
-                            existingBySig.set(sig, createdAcc.id);
-                            accountsImported++;
-                        }
-                    }
-                }
-            }
-            if (Array.isArray(body.globalRoutes) && deps.routerRepo) {
-                for (const r of body.globalRoutes) {
-                    if (!r?.unifiedModel)
-                        continue;
-                    const safeTargets = Array.isArray(r.targets)
-                        ? r.targets
-                            .filter((t) => t && isChannelId(String(t.channelId || '')))
-                            .map((t) => ({
-                            ...t,
-                            ...(t.accountId
-                                ? { accountId: accountIdMap.get(String(t.accountId)) ?? t.accountId }
-                                : {}),
-                        }))
-                        : [];
-                    try {
-                        deps.routerRepo.upsert({
-                            unifiedModel: String(r.unifiedModel).trim(),
-                            displayName: r.displayName || r.unifiedModel,
-                            aliases: Array.isArray(r.aliases) ? r.aliases : [],
-                            strategy: r.strategy,
-                            stickyTtlSec: r.stickyTtlSec,
-                            queueTimeoutMs: r.queueTimeoutMs,
-                            maxRetries: r.maxRetries,
-                            enabled: r.enabled !== false,
-                            targets: safeTargets,
-                        });
-                        routesImported++;
-                    }
-                    catch {
-                        // skip malformed route entry without aborting entire restore
-                    }
-                }
-            }
-            if (Array.isArray(body.promptSanitizerRules) && deps.promptSanitizer) {
-                deps.promptSanitizer.saveRules(body.promptSanitizerRules);
-            }
-            if (Array.isArray(body.accountLimiterRules) && deps.accountLimiter) {
-                const remappedRules = body.accountLimiterRules.map((rule) => {
-                    if (rule && typeof rule === 'object' && rule.accountId && accountIdMap.has(String(rule.accountId))) {
-                        return { ...rule, accountId: accountIdMap.get(String(rule.accountId)) };
-                    }
-                    return rule;
-                });
-                deps.accountLimiter.saveRules(remappedRules);
-            }
-        };
         try {
-            if (deps.db?.transaction) {
-                const txRes = deps.db.transaction(runImport);
-                if (typeof txRes === 'function') txRes();
-            }
-            else {
-                runImport();
-            }
+            return importFullBackupJson(deps, body);
         }
         catch (err) {
-            deps.configRepo?.cache?.clear?.();
-            deps.modelRepo?.invalidate?.();
-            deps.routerRepo?.invalidate?.();
-            deps.apiKeyRepo?.invalidate?.();
-            if (deps.globalSettingsRepo && 'cached' in deps.globalSettingsRepo)
-                deps.globalSettingsRepo.cached = null;
-            deps.promptSanitizer?.reload?.();
-            deps.accountLimiter?.reload?.();
-            deps.responseCache?.clear?.();
-            return reply.code(400).send({ error: `全量备份导入失败（已回滚）: ${err?.message || String(err)}` });
+            const code = Number(err?.statusCode) || 400;
+            const msg = err?.statusCode === 400 ? err.message : `全量备份导入失败（已回滚）: ${err?.message || String(err)}`;
+            return reply.code(code).send({ error: msg });
         }
-        deps.responseCache?.clear?.();
-        deps.router?.clearStickySessions?.();
-        for (const cid of channelsToReload) {
-            deps.scheduler?.reloadChannel(cid);
-        }
-        return {
-            ok: true,
-            proxiesImported,
-            accountsImported,
-            routesImported,
-            keysImported,
-        };
     });
     app.get('/api/backup/sqlite', async (_req, reply) => {
         if (!deps.db) {
@@ -1822,6 +1648,121 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         catch (err) {
             const status = Number(err?.statusCode) || 400;
             return reply.code(status).send({ error: err?.message || '启动版本回滚失败' });
+        }
+    });
+    // ── 7. Universal OSS/S3 Cloud Backup Center ─────────────────────────
+    app.get('/api/system/oss-backup/config', async (_req, reply) => {
+        if (!deps.ossBackupManager) {
+            return reply.code(503).send({ error: 'OSS 云备份管理器不可用' });
+        }
+        return deps.ossBackupManager.getStatus();
+    });
+    app.put('/api/system/oss-backup/config', async (req, reply) => {
+        if (!deps.ossBackupManager) {
+            return reply.code(503).send({ error: 'OSS 云备份管理器不可用' });
+        }
+        try {
+            const status = deps.ossBackupManager.saveConfig(req.body || {});
+            return { ok: true, ...status };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '保存 OSS 备份配置失败' });
+        }
+    });
+    app.post('/api/system/oss-backup/test', async (req, reply) => {
+        if (!deps.ossBackupManager) {
+            return reply.code(503).send({ error: 'OSS 云备份管理器不可用' });
+        }
+        try {
+            const res = await deps.ossBackupManager.testConnection(req.body && Object.keys(req.body).length > 0 ? req.body : null);
+            return res;
+        }
+        catch (err) {
+            return reply.code(400).send({ ok: false, error: err?.message || 'OSS 连通性测试失败' });
+        }
+    });
+    app.post('/api/system/oss-backup/run', async (req, reply) => {
+        if (!deps.ossBackupManager) {
+            return reply.code(503).send({ error: 'OSS 云备份管理器不可用' });
+        }
+        const body = req.body || {};
+        try {
+            const res = await deps.ossBackupManager.runBackup({
+                trigger: 'manual',
+                format: typeof body.format === 'string' && body.format.trim() ? body.format.trim() : null,
+            });
+            return res;
+        }
+        catch (err) {
+            const status = Number(err?.statusCode) || 400;
+            return reply.code(status).send({ ok: false, error: err?.message || '执行 OSS 备份失败' });
+        }
+    });
+    app.get('/api/system/oss-backup/list', async (_req, reply) => {
+        if (!deps.ossBackupManager) {
+            return reply.code(503).send({ error: 'OSS 云备份管理器不可用' });
+        }
+        try {
+            return await deps.ossBackupManager.listBackups();
+        }
+        catch (err) {
+            return reply.code(400).send({ ok: false, error: err?.message || '拉取云端备份列表失败' });
+        }
+    });
+    app.get('/api/system/oss-backup/download', async (req, reply) => {
+        if (!deps.ossBackupManager) {
+            return reply.code(503).send({ error: 'OSS 云备份管理器不可用' });
+        }
+        if (String(req.headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site') {
+            return reply.code(403).send({ error: '禁止跨站下载备份文件' });
+        }
+        const key = String(req.query?.key || '').trim();
+        if (!key) {
+            return reply.code(400).send({ error: '缺少云端备份对象 key 参数' });
+        }
+        try {
+            const dl = await deps.ossBackupManager.downloadBackup(key);
+            const safeAscii = dl.fileName.replace(/[^\w.-]/g, '_');
+            const encodedUtf8 = encodeURIComponent(dl.fileName);
+            return reply
+                .header('Content-Type', dl.contentType || 'application/octet-stream')
+                .header('Content-Disposition', `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodedUtf8}`)
+                .send(dl.buffer);
+        }
+        catch (err) {
+            const status = Number(err?.statusCode) || 400;
+            return reply.code(status).send({ error: err?.message || '下载云端备份失败' });
+        }
+    });
+    app.post('/api/system/oss-backup/restore', async (req, reply) => {
+        if (!deps.ossBackupManager) {
+            return reply.code(503).send({ error: 'OSS 云备份管理器不可用' });
+        }
+        const key = String(req.body?.key || '').trim();
+        if (!key) {
+            return reply.code(400).send({ error: '请先指定要恢复的云端备份文件 key' });
+        }
+        try {
+            return await deps.ossBackupManager.restoreBackup(key);
+        }
+        catch (err) {
+            const status = Number(err?.statusCode) || 400;
+            return reply.code(status).send({ error: err?.message || '从 OSS 云端恢复失败' });
+        }
+    });
+    app.delete('/api/system/oss-backup/object', async (req, reply) => {
+        if (!deps.ossBackupManager) {
+            return reply.code(503).send({ error: 'OSS 云备份管理器不可用' });
+        }
+        const key = String(req.body?.key || req.query?.key || '').trim();
+        if (!key) {
+            return reply.code(400).send({ error: '缺少要删除的云端备份文件 key' });
+        }
+        try {
+            return await deps.ossBackupManager.deleteBackup(key);
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '删除云端备份失败' });
         }
     });
 }

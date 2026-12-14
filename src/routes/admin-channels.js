@@ -90,6 +90,65 @@ function assertChannelId(req, reply) {
     return raw;
 }
 export function registerAdminChannelRoutes(app, deps) {
+    const resolveRequestedProxy = (channelId, input = {}, opts = {}) => {
+        const rawMode = typeof input?.proxyMode === 'string' ? input.proxyMode.trim().toLowerCase() : '';
+        const rawId = input?.proxyId != null ? String(input.proxyId).trim() : '';
+        const isAuto = rawMode === 'auto' || rawId === '__auto__';
+        const podRegion = deps.registry[channelId]?.meta?.region || null;
+        if (isAuto) {
+            const rr = deps.proxyRepo.pickNextRoundRobinProxy({
+                channelId,
+                region: podRegion,
+                advance: Boolean(opts.advance),
+            });
+            if (rr?.proxy) {
+                return {
+                    proxyMode: 'bound',
+                    proxyId: rr.proxy.id,
+                    proxy: rr.proxy,
+                    autoAssigned: true,
+                    region: podRegion,
+                    rrMeta: rr,
+                };
+            }
+            return {
+                proxyMode: 'direct',
+                proxyId: null,
+                proxy: null,
+                autoAssigned: true,
+                region: podRegion,
+                rrMeta: rr,
+            };
+        }
+        const wantBound = rawMode === 'bound' || (rawMode !== 'direct' && Boolean(rawId));
+        if (wantBound) {
+            const px = rawId ? deps.proxyRepo.getById(rawId) : null;
+            if (!px) {
+                const err = new Error('所选代理节点不存在于全局代理池');
+                err.statusCode = 400;
+                throw err;
+            }
+            return {
+                proxyMode: 'bound',
+                proxyId: px.id,
+                proxy: px,
+                autoAssigned: false,
+                region: podRegion,
+            };
+        }
+        return {
+            proxyMode: 'direct',
+            proxyId: null,
+            proxy: null,
+            autoAssigned: false,
+            region: podRegion,
+        };
+    };
+    const commitAutoProxyIfNeeded = (resolved) => {
+        if (resolved?.autoAssigned && resolved?.proxyId) {
+            deps.proxyRepo.commitRoundRobinProxy(resolved.proxyId, { region: resolved.region || null });
+        }
+    };
     const pendingQuotaProbes = new Set();
     const triggerBestEffortQuotaProbe = (channelId, accountId) => {
         if (process.env.VITEST || process.env.NODE_ENV === 'test')
@@ -715,13 +774,23 @@ export function registerAdminChannelRoutes(app, deps) {
             return reply.code(400).send({ error: `不支持的批量操作: ${action || '(空)'}` });
         }
         if (action === 'bind-proxy') {
-            if (body.proxyMode !== undefined && body.proxyMode !== 'bound' && body.proxyMode !== 'direct') {
+            const isAutoBatch = body.proxyMode === 'auto' || String(body.proxyId || '') === '__auto__';
+            if (!isAutoBatch && body.proxyMode !== undefined && body.proxyMode !== 'bound' && body.proxyMode !== 'direct') {
                 return reply.code(400).send({ error: `无效的代理模式: ${body.proxyMode}` });
             }
-            const wantBound = body.proxyMode === 'bound' || (body.proxyMode === undefined && Boolean(body.proxyId));
-            const pid = wantBound && body.proxyId ? String(body.proxyId) : null;
-            if (wantBound && (!pid || !deps.proxyRepo.getById(pid))) {
-                return reply.code(400).send({ error: '已选择代理模式，但所选代理节点不存在或已被删除（拒绝静默降级为直连）' });
+            if (!isAutoBatch) {
+                const wantBound = body.proxyMode === 'bound' || (body.proxyMode === undefined && Boolean(body.proxyId));
+                const pid = wantBound && body.proxyId ? String(body.proxyId) : null;
+                if (wantBound && (!pid || !deps.proxyRepo.getById(pid))) {
+                    return reply.code(400).send({ error: '已选择代理模式，但所选代理节点不存在或已被删除（拒绝静默降级为直连）' });
+                }
+            }
+            else {
+                const podRegion = deps.registry[channelId]?.meta?.region || null;
+                const peek = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region: podRegion, advance: false });
+                if (!peek?.proxy) {
+                    return reply.code(400).send({ error: '全局代理池中暂无可用的代理节点，无法自动轮询分配' });
+                }
             }
         }
         if (action === 'set-concurrency' && (body.maxConcurrency == null || String(body.maxConcurrency).trim() === '' || !Number.isFinite(Number(body.maxConcurrency)))) {
@@ -743,9 +812,20 @@ export function registerAdminChannelRoutes(app, deps) {
                 affected++;
             }
             else if (action === 'bind-proxy') {
-                const wantBound = body.proxyMode === 'bound' || (body.proxyMode === undefined && Boolean(body.proxyId));
-                const proxyMode = wantBound ? 'bound' : 'direct';
-                const proxyId = wantBound ? String(body.proxyId) : null;
+                const isAutoBatch = body.proxyMode === 'auto' || String(body.proxyId || '') === '__auto__';
+                let proxyMode;
+                let proxyId;
+                if (isAutoBatch) {
+                    const podRegion = deps.registry[channelId]?.meta?.region || null;
+                    const rr = deps.proxyRepo.pickNextRoundRobinProxy({ channelId, region: podRegion, advance: true });
+                    proxyMode = rr?.proxy ? 'bound' : 'direct';
+                    proxyId = rr?.proxy ? rr.proxy.id : null;
+                }
+                else {
+                    const wantBound = body.proxyMode === 'bound' || (body.proxyMode === undefined && Boolean(body.proxyId));
+                    proxyMode = wantBound ? 'bound' : 'direct';
+                    proxyId = wantBound ? String(body.proxyId) : null;
+                }
                 deps.accountRepo.update(channelId, id, { proxyMode, proxyId });
                 deps.transport.agentFactory.evictAccount(id);
                 affected++;
@@ -793,11 +873,17 @@ export function registerAdminChannelRoutes(app, deps) {
             return runAccountBatchAction('custom-api', body, reply);
         }
         const mode = body.mode === 'merge' || body.mode === 'fleet' ? body.mode : 'split';
-        const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
-        const proxyId = proxyMode === 'bound' ? String(body.proxyId || '') || null : null;
-        if (proxyMode === 'bound' && (!proxyId || !deps.proxyRepo.getById(proxyId))) {
+        const isAutoBatchCreate = String(body.proxyMode || '').trim().toLowerCase() === 'auto' || String(body.proxyId || '').trim() === '__auto__';
+        const fixedProxyMode = !isAutoBatchCreate && (body.proxyMode === 'bound' || body.proxyId) ? 'bound' : 'direct';
+        const fixedProxyId = fixedProxyMode === 'bound' ? String(body.proxyId || '') || null : null;
+        if (fixedProxyMode === 'bound' && (!fixedProxyId || !deps.proxyRepo.getById(fixedProxyId))) {
             return reply.code(400).send({ error: '所选代理节点不存在于全局代理池' });
         }
+        const pickBatchProxy = () => {
+            if (!isAutoBatchCreate) return { proxyMode: fixedProxyMode, proxyId: fixedProxyId };
+            const rr = deps.proxyRepo.pickNextRoundRobinProxy({ channelId: 'custom-api', region: 'global', advance: true });
+            return rr?.proxy ? { proxyMode: 'bound', proxyId: rr.proxy.id } : { proxyMode: 'direct', proxyId: null };
+        };
         const maxConcurrency = Math.max(1, Number(body.maxConcurrency ?? 10));
         const basePriority = Number(body.priority ?? 100);
         const defaultWeight = String(Math.min(100, Math.max(1, Math.round(Number(body.weight ?? 10) || 10))));
@@ -839,11 +925,12 @@ export function registerAdminChannelRoutes(app, deps) {
                 if (!['openai-chat', 'anthropic-messages', 'openai-responses', 'google-gemini'].includes(upstreamProtocol)) {
                     upstreamProtocol = /anthropic/i.test(upstreamProtocol) ? 'anthropic-messages' : /response/i.test(upstreamProtocol) ? 'openai-responses' : /gemini|google/i.test(upstreamProtocol) ? 'google-gemini' : 'openai-chat';
                 }
+                const itemPx = pickBatchProxy();
                 const acc = deps.accountRepo.create('custom-api', {
                     name: name || `自定义端点-${i + 1}`,
                     enabled: true,
-                    proxyMode,
-                    proxyId,
+                    proxyMode: itemPx.proxyMode,
+                    proxyId: itemPx.proxyId,
                     maxConcurrency,
                     priority: basePriority + i,
                     credentials: {
@@ -880,11 +967,12 @@ export function registerAdminChannelRoutes(app, deps) {
             const balanceEndpoint = String(body.balanceEndpoint || '').trim();
             const prefix = String(body.namePrefix || body.name || '').trim() || '自定义API';
             if (mode === 'merge') {
+                const itemPx = pickBatchProxy();
                 const acc = deps.accountRepo.create('custom-api', {
                     name: `${prefix} (${keys.length} Keys 轮询)`,
                     enabled: true,
-                    proxyMode,
-                    proxyId,
+                    proxyMode: itemPx.proxyMode,
+                    proxyId: itemPx.proxyId,
                     maxConcurrency: Math.max(maxConcurrency, keys.length * 2),
                     priority: basePriority,
                     credentials: {
@@ -903,11 +991,12 @@ export function registerAdminChannelRoutes(app, deps) {
             }
             else {
                 for (let i = 0; i < keys.length; i++) {
+                    const itemPx = pickBatchProxy();
                     const acc = deps.accountRepo.create('custom-api', {
                         name: keys.length === 1 ? prefix : `${prefix}-#${i + 1}`,
                         enabled: true,
-                        proxyMode,
-                        proxyId,
+                        proxyMode: itemPx.proxyMode,
+                        proxyId: itemPx.proxyId,
                         maxConcurrency,
                         priority: basePriority,
                         credentials: {
@@ -1049,14 +1138,23 @@ export function registerAdminChannelRoutes(app, deps) {
         if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
             return reply.code(400).send({ error: '仅支持 http:// 或 https:// 接口地址' });
         }
-        const proxyMode = body.proxyMode !== undefined
-            ? (body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct')
-            : (existingAcc?.proxyMode === 'bound' ? 'bound' : 'direct');
-        const proxyId = proxyMode === 'bound'
-            ? (String(body.proxyId || existingAcc?.proxyId || '') || null)
-            : null;
-        if (proxyMode === 'bound' && (!proxyId || !deps.proxyRepo.getById(proxyId))) {
-            return reply.code(400).send({ error: '所选代理节点不存在于全局代理池（拒绝静默回退直连）' });
+        let proxyMode;
+        let proxyId;
+        if (body.proxyMode === 'auto' || String(body.proxyId || '') === '__auto__') {
+            const rr = deps.proxyRepo.pickNextRoundRobinProxy({ channelId: 'custom-api', region: 'global', advance: false });
+            proxyMode = rr?.proxy ? 'bound' : 'direct';
+            proxyId = rr?.proxy ? rr.proxy.id : null;
+        }
+        else {
+            proxyMode = body.proxyMode !== undefined
+                ? (body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct')
+                : (existingAcc?.proxyMode === 'bound' ? 'bound' : 'direct');
+            proxyId = proxyMode === 'bound'
+                ? (String(body.proxyId || existingAcc?.proxyId || '') || null)
+                : null;
+            if (proxyMode === 'bound' && (!proxyId || !deps.proxyRepo.getById(proxyId))) {
+                return reply.code(400).send({ error: '所选代理节点不存在于全局代理池（拒绝静默回退直连）' });
+            }
         }
         const pod = deps.registry['custom-api'];
         let keys = parseCustomApiKeys(body.apiKey || body.apiKeysText || '');
@@ -2348,11 +2446,14 @@ export function registerAdminChannelRoutes(app, deps) {
             return;
         const body = req.body || {};
         const pod = deps.registry[channelId];
-        const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
-        const proxyId = proxyMode === 'bound' ? String(body.proxyId || '') || null : null;
-        if (proxyMode === 'bound' && (!proxyId || !deps.proxyRepo.getById(proxyId))) {
-            return reply.code(400).send({ error: '所选代理节点不存在于全局代理池' });
+        let resolvedPx;
+        try {
+            resolvedPx = resolveRequestedProxy(channelId, body, { advance: false });
         }
+        catch (err) {
+            return reply.code(err?.statusCode || 400).send({ error: err?.message || '所选代理节点不存在于全局代理池' });
+        }
+        const { proxyMode, proxyId } = resolvedPx;
         const parsedMaxConc = parseOptionalNumber(body.maxConcurrency);
         const parsedPrio = parseOptionalNumber(body.priority);
         const parsedWeight = parseOptionalNumber(body.weight);
@@ -2585,6 +2686,7 @@ export function registerAdminChannelRoutes(app, deps) {
             credentials: rawCreds,
             fingerprint: body.fingerprint && typeof body.fingerprint === 'object' ? body.fingerprint : {},
         });
+        commitAutoProxyIfNeeded(resolvedPx);
         // Ensure persistent hardware fingerprint right on creation
         const fp = ensureAccountFingerprint(created);
         const updated = deps.accountRepo.update(channelId, created.id, { fingerprint: fp });
@@ -2597,7 +2699,14 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         triggerBestEffortQuotaProbe(channelId, updated.id);
         deps.scheduler.triggerOneTimeActivitiesForAccount?.(channelId, updated.id);
-        return { account: deps.accountRepo.toPublicAccount(updated) };
+        return {
+            account: deps.accountRepo.toPublicAccount(updated),
+            ...(resolvedPx.autoAssigned ? {
+                assignedProxy: resolvedPx.proxy
+                    ? { id: resolvedPx.proxy.id, label: resolvedPx.proxy.label, protocol: resolvedPx.proxy.protocol, exitIp: resolvedPx.proxy.exitIp }
+                    : null,
+            } : {}),
+        };
     });
     app.patch('/api/channels/:channelId/accounts/:accountId', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
@@ -2923,6 +3032,393 @@ export function registerAdminChannelRoutes(app, deps) {
             accounts: res.accounts.map((a) => deps.accountRepo.toPublicAccount(a)),
         };
     });
+    // ── Portable Per-Account Credential Export & Import (All 24 Pods) ───
+    const sanitizePortableCredentials = (channelId, creds) => {
+        const clone = creds && typeof creds === 'object' ? JSON.parse(JSON.stringify(creds)) : {};
+        if (channelId === 'custom-api' && clone._keyProfiles && typeof clone._keyProfiles === 'object' && !Array.isArray(clone._keyProfiles)) {
+            const cleanProfiles = {};
+            for (const [fp, prof] of Object.entries(clone._keyProfiles)) {
+                if (!prof || typeof prof !== 'object') continue;
+                cleanProfiles[fp] = {
+                    ...prof,
+                    proxyMode: prof.proxyMode === 'direct' ? 'direct' : 'inherit',
+                    proxyId: null,
+                };
+            }
+            clone._keyProfiles = cleanProfiles;
+        }
+        return clone;
+    };
+    const buildCredentialDuplicateKey = (channelId, creds) => {
+        const c = creds && typeof creds === 'object' ? creds : {};
+        const pick = (...keys) => {
+            for (const k of keys) {
+                const v = c[k];
+                if (typeof v === 'string' && v.trim()) return `${k}:${v.trim()}`;
+            }
+            return '';
+        };
+        const primary = channelId === 'custom-api'
+            ? `${String(c.baseUrl || '').trim()}::${String(c.apiKey || c.accessToken || '').trim()}`
+            : pick('refreshToken', 'refresh_token', 'workToken', 'personalToken', 'apiKey', 'api_key', 'cookieHeader', 'cookie', 'accessKey', 'modelAppKey', 'accessToken', 'access_token', 'jwt', 'webSessionCookie');
+        const raw = primary || JSON.stringify(c);
+        return crypto.createHash('sha256').update(`${channelId}::${raw}`).digest('hex');
+    };
+    const normalizeRawImportedCredentials = (channelId, rawInput) => {
+        const rawCreds = rawInput && typeof rawInput === 'object' ? JSON.parse(JSON.stringify(rawInput)) : {};
+        if (typeof rawCreds.accessToken === 'string' && rawCreds.accessToken.trim()) {
+            const cleanTok = rawCreds.accessToken.trim().replace(/^Bearer\s+/i, '').replace(/^Cloud-IDE-JWT\s+/i, '').trim();
+            rawCreds.accessToken = cleanTok;
+            if ((channelId === 'qoder-cn' || channelId === 'qoder-intl') && /^pt-/i.test(cleanTok)) {
+                rawCreds.personalToken = cleanTok;
+                rawCreds.authKind = 'pat';
+            }
+        }
+        if (typeof rawCreds.refreshToken === 'string' && rawCreds.refreshToken.trim()) {
+            rawCreds.refreshToken = rawCreds.refreshToken.trim().replace(/^Bearer\s+/i, '').trim();
+        }
+        if (channelId === 'kiro') {
+            const parsed = parseKiroCredentialsInput(rawCreds);
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        if (channelId === 'aws-quick') {
+            const parsed = parseAwsQuickCredentialsInput(rawCreds);
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        if (channelId === 'opencode') {
+            const engineMode = rawCreds.engineMode === 'opencode2api' || rawCreds.transport === 'opencode2api' || rawCreds.useLocalEngine === true;
+            if (engineMode) {
+                rawCreds.apiKey = assertValidOpenCodeEngineKey(rawCreds.apiKey || rawCreds.accessToken);
+                delete rawCreds.accessToken;
+                rawCreds.engineMode = 'opencode2api';
+                rawCreds.baseUrl = normalizeOpenCodeEngineBaseUrl(rawCreds.baseUrl || rawCreds.engineBaseUrl || rawCreds.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL);
+            }
+            else {
+                rawCreds.apiKey = assertValidOpenCodeApiKey(rawCreds.apiKey || rawCreds.accessToken);
+                delete rawCreds.accessToken;
+                rawCreds.baseUrl = normalizeOpenCodeBaseUrl(rawCreds.baseUrl || rawCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
+                if (!rawCreds.upstreamProtocol) rawCreds.upstreamProtocol = 'auto';
+            }
+            return rawCreds;
+        }
+        if (channelId === 'codearts') {
+            const parsed = parseCodeArtsSessionInput(rawCreds);
+            if (!parsed.credentials.accessKey || !parsed.credentials.secretKey) {
+                throw new Error('华为码道凭证缺少 AccessKey (AK) 或 SecretKey (SK)');
+            }
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        if (channelId === 'officeace') {
+            const parsed = parseOfficeAceSessionInput(rawCreds);
+            if (!(parsed.credentials.modelAppKey && parsed.credentials.modelAppSecret) && !(parsed.credentials.accessKey && parsed.credentials.secretKey && parsed.credentials.securityToken)) {
+                throw new Error('果办 OfficeAce 凭证缺少有效 MaaS 密钥或 STS 凭据');
+            }
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        if (channelId === 'doubao' || channelId === 'doubao-work') {
+            const parsed = parseDoubaoSessionInput(rawCreds, { defaultProfile: channelId === 'doubao-work' ? 'desktop' : 'web' });
+            if (!parsed.hasSession) {
+                throw new Error('豆包凭证缺少包含 sessionid 的有效 Cookie');
+            }
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        if (channelId === 'stepcode') {
+            const parsed = parseStepCodeSessionInput(rawCreds);
+            if (!parsed.credentials.apiKey) {
+                throw new Error('StepCode 凭证缺少有效的 StepFun API Key');
+            }
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        if (channelId === 'kimi-work') {
+            const parsed = parseKimiWorkSessionInput(rawCreds);
+            if (!parsed.credentials.workToken) {
+                throw new Error('Kimi Work 凭证缺少有效的 Work Token');
+            }
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        if (channelId === 'phanthy-work') {
+            const parsed = parsePhanthyWorkSessionInput(rawCreds);
+            if (!parsed.hasToken) {
+                throw new Error('PhanthyWork 凭证缺少 accessToken 或 refreshToken');
+            }
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        if (channelId === 'loomy') {
+            const parsed = parseLoomySessionInput(rawCreds);
+            if (!parsed.credentials.accessToken && !parsed.credentials.webSessionCookie) {
+                throw new Error('Loomy 凭证缺少 Session Token 或 loomy_web_session Cookie');
+            }
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        return rawCreds;
+    };
+    app.get('/api/channels/:channelId/accounts/:accountId/export-credential', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        if (String(req.headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site') {
+            return reply.code(403).send({ error: '禁止跨站导出账号凭证' });
+        }
+        const accountId = String(req.params.accountId || '').trim();
+        const acc = deps.accountRepo.getById(channelId, accountId);
+        if (!acc) {
+            return reply.code(404).send({ error: '账号不存在' });
+        }
+        if (acc.credentials?.__decryptionError) {
+            return reply.code(500).send({ error: '当前账号凭证解密失败，请检查 CREDENTIAL_MASTER_KEY 配置' });
+        }
+        const pod = deps.registry[channelId];
+        const portableCreds = sanitizePortableCredentials(channelId, acc.credentials);
+        const portableFp = acc.fingerprint && typeof acc.fingerprint === 'object'
+            ? JSON.parse(JSON.stringify(acc.fingerprint))
+            : {};
+        const bundle = {
+            format: 'cph-account-credential',
+            version: 1,
+            exportedAt: new Date().toISOString(),
+            channelId,
+            channelName: pod.meta.name,
+            channelBadge: pod.meta.badge || pod.meta.shortName || channelId,
+            account: {
+                name: acc.name,
+                maxConcurrency: acc.maxConcurrency,
+                priority: acc.priority,
+                weight: acc.weight ?? 10,
+                credentials: portableCreds,
+                fingerprint: portableFp,
+            },
+        };
+        const safeSlug = String(acc.name || acc.id).replace(/[\\/:*?"<>|\r\n\s]+/g, '_').slice(0, 48) || acc.id;
+        const fileName = `cph-cred-${channelId}-${safeSlug}.json`;
+        const wantDownload = String(req.query?.download || '').toLowerCase();
+        if (wantDownload === '1' || wantDownload === 'true') {
+            const safeAscii = fileName.replace(/[^\w.-]/g, '_');
+            const encodedUtf8 = encodeURIComponent(fileName);
+            return reply
+                .header('Content-Type', 'application/json; charset=utf-8')
+                .header('Content-Disposition', `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodedUtf8}`)
+                .send(JSON.stringify(bundle, null, 2));
+        }
+        return {
+            ok: true,
+            fileName,
+            channelId,
+            accountId: acc.id,
+            accountName: acc.name,
+            renewal: evaluateAccountRenewal(acc),
+            credentialKeys: Object.keys(portableCreds),
+            hasFingerprint: Object.keys(portableFp).length > 0,
+            bundle,
+        };
+    });
+    app.post('/api/channels/:channelId/accounts/import-credential', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const pod = deps.registry[channelId];
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        let rawPayload = body.payload !== undefined ? body.payload : body;
+        if (typeof rawPayload === 'string') {
+            const trimmed = rawPayload.trim();
+            if (!trimmed) {
+                return reply.code(400).send({ error: '请粘贴凭证 JSON 或选择导出的 .json 凭证文件' });
+            }
+            try {
+                rawPayload = JSON.parse(trimmed);
+            }
+            catch {
+                return reply.code(400).send({ error: '凭证 JSON 格式无效，请确认粘贴了完整的 JSON 内容' });
+            }
+        }
+        if (!rawPayload || typeof rawPayload !== 'object') {
+            return reply.code(400).send({ error: '无效的凭证导入内容' });
+        }
+        const rawList = Array.isArray(rawPayload)
+            ? rawPayload
+            : Array.isArray(rawPayload.accounts) && rawPayload.format !== 'cph-account-credential'
+                ? rawPayload.accounts
+                : [rawPayload];
+        if (rawList.length === 0) {
+            return reply.code(400).send({ error: '凭证导入列表为空' });
+        }
+        const onDuplicate = ['create', 'update', 'skip'].includes(body.onDuplicate) ? body.onDuplicate : 'create';
+        const customNameOverride = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : '';
+        const overrideMaxConc = parseOptionalNumber(body.maxConcurrency);
+        const overridePrio = parseOptionalNumber(body.priority);
+        const overrideWeight = parseOptionalNumber(body.weight);
+        // Default to auto round-robin proxy when caller omits proxyMode & proxyId on credential import
+        const proxyInput = (body.proxyMode === undefined && body.proxyId === undefined)
+            ? { proxyMode: 'auto', proxyId: '' }
+            : { proxyMode: body.proxyMode, proxyId: body.proxyId };
+
+        // Validate explicit bound proxy upfront before mutating anything
+        const explicitNonAuto = String(proxyInput.proxyMode || '').toLowerCase() !== 'auto' && String(proxyInput.proxyId || '') !== '__auto__';
+        if (explicitNonAuto) {
+            try {
+                resolveRequestedProxy(channelId, proxyInput, { advance: false });
+            }
+            catch (err) {
+                return reply.code(err?.statusCode || 400).send({ error: err?.message || '所选代理节点不存在于全局代理池' });
+            }
+        }
+
+        const existingList = deps.accountRepo.listByChannel(channelId);
+        const existingBySig = new Map(existingList.map((a) => [buildCredentialDuplicateKey(channelId, a.credentials), a]));
+        const importedAccounts = [];
+        const assignedProxies = [];
+        const errors = [];
+        let importedCount = 0;
+        let updatedCount = 0;
+        let skippedCount = 0;
+
+        for (let i = 0; i < rawList.length; i++) {
+            const entry = rawList[i];
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+                errors.push(`第 ${i + 1} 项不是有效的 JSON 对象`);
+                continue;
+            }
+            const isBundle = entry.format === 'cph-account-credential' || (entry.account && typeof entry.account === 'object' && entry.account.credentials && typeof entry.account.credentials === 'object');
+            const srcChannelId = typeof entry.channelId === 'string' && entry.channelId.trim() ? entry.channelId.trim() : null;
+            if (srcChannelId && srcChannelId !== channelId) {
+                const srcName = deps.registry[srcChannelId]?.meta?.name || entry.channelName || srcChannelId;
+                errors.push(`该凭证属于渠道「${srcName} (${srcChannelId})」，请切换到对应反代专区后再导入`);
+                continue;
+            }
+            const srcAccount = isBundle ? (entry.account || {}) : entry;
+            const rawCredObj = isBundle
+                ? srcAccount.credentials
+                : (entry.credentials && typeof entry.credentials === 'object' && !Array.isArray(entry.credentials) ? entry.credentials : entry);
+            if (!rawCredObj || typeof rawCredObj !== 'object' || Array.isArray(rawCredObj) || Object.keys(rawCredObj).length === 0) {
+                errors.push(`第 ${i + 1} 项缺少有效的 credentials 凭证字段`);
+                continue;
+            }
+            let normalizedCreds;
+            try {
+                normalizedCreds = isBundle
+                    ? sanitizePortableCredentials(channelId, rawCredObj)
+                    : sanitizePortableCredentials(channelId, normalizeRawImportedCredentials(channelId, rawCredObj));
+            }
+            catch (err) {
+                errors.push(err?.message || `第 ${i + 1} 项凭证解析失败`);
+                continue;
+            }
+            if (!normalizedCreds || Object.keys(normalizedCreds).length === 0) {
+                errors.push(`第 ${i + 1} 项解析后凭证为空`);
+                continue;
+            }
+            const importedFp = srcAccount.fingerprint && typeof srcAccount.fingerprint === 'object' && !Array.isArray(srcAccount.fingerprint)
+                ? JSON.parse(JSON.stringify(srcAccount.fingerprint))
+                : {};
+            const baseName = (customNameOverride && rawList.length === 1)
+                ? customNameOverride
+                : customNameOverride
+                    ? `${customNameOverride}-${i + 1}`
+                    : (typeof srcAccount.name === 'string' && srcAccount.name.trim())
+                        ? srcAccount.name.trim()
+                        : `${pod.meta.shortName}-导入-${Date.now().toString().slice(-4)}`;
+
+            const dupSig = buildCredentialDuplicateKey(channelId, normalizedCreds);
+            const dupAcc = existingBySig.get(dupSig);
+            if (dupAcc) {
+                if (onDuplicate === 'skip') {
+                    skippedCount++;
+                    continue;
+                }
+                if (onDuplicate === 'update') {
+                    const nextFp = Object.keys(importedFp).length > 0 ? { ...(dupAcc.fingerprint || {}), ...importedFp } : dupAcc.fingerprint;
+                    const upd = deps.accountRepo.update(channelId, dupAcc.id, {
+                        name: customNameOverride ? baseName : dupAcc.name,
+                        credentials: normalizedCreds,
+                        fingerprint: nextFp,
+                        cooldownUntil: null,
+                        lastError: null,
+                    });
+                    deps.cooldownRepo?.clearAccountCooldowns?.(dupAcc.id);
+                    if (channelId === 'custom-api') {
+                        clearCustomApiKeyCooldowns(dupAcc.id);
+                        materializeCustomApiSeedModels(upd);
+                    }
+                    else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work'].includes(channelId)) {
+                        triggerBestEffortChannelModelSync(channelId, upd.id);
+                    }
+                    triggerBestEffortQuotaProbe(channelId, upd.id);
+                    importedAccounts.push(deps.accountRepo.toPublicAccount(upd));
+                    updatedCount++;
+                    continue;
+                }
+            }
+
+            let resolvedPx;
+            try {
+                resolvedPx = resolveRequestedProxy(channelId, proxyInput, { advance: true });
+            }
+            catch (err) {
+                errors.push(err?.message || '分配代理失败');
+                continue;
+            }
+
+            const finalMaxConc = typeof overrideMaxConc === 'number'
+                ? Math.max(1, Math.round(overrideMaxConc))
+                : (Number.isFinite(Number(srcAccount.maxConcurrency)) ? Math.max(1, Math.round(Number(srcAccount.maxConcurrency))) : pod.meta.defaultMaxConcurrency);
+            const finalPrio = typeof overridePrio === 'number'
+                ? overridePrio
+                : (Number.isFinite(Number(srcAccount.priority)) ? Number(srcAccount.priority) : 100);
+            const finalWeight = typeof overrideWeight === 'number'
+                ? Math.min(100, Math.max(1, Math.round(overrideWeight)))
+                : (Number.isFinite(Number(srcAccount.weight)) ? Math.min(100, Math.max(1, Math.round(Number(srcAccount.weight)))) : 10);
+
+            const created = deps.accountRepo.create(channelId, {
+                name: baseName,
+                enabled: body.enabled !== false,
+                proxyMode: resolvedPx.proxyMode,
+                proxyId: resolvedPx.proxyId,
+                maxConcurrency: finalMaxConc,
+                priority: finalPrio,
+                weight: finalWeight,
+                credentials: normalizedCreds,
+                fingerprint: importedFp,
+            });
+            const mergedFp = Object.keys(importedFp).length > 0
+                ? { ...ensureAccountFingerprint(created), ...importedFp }
+                : ensureAccountFingerprint(created);
+            const updated = deps.accountRepo.update(channelId, created.id, { fingerprint: mergedFp }) || created;
+            existingBySig.set(dupSig, updated);
+            if (channelId === 'custom-api') {
+                materializeCustomApiSeedModels(updated);
+                triggerBestEffortCustomApiModelSync(updated.id);
+            }
+            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work'].includes(channelId)) {
+                triggerBestEffortChannelModelSync(channelId, updated.id);
+            }
+            triggerBestEffortQuotaProbe(channelId, updated.id);
+            deps.scheduler.triggerOneTimeActivitiesForAccount?.(channelId, updated.id);
+            importedAccounts.push(deps.accountRepo.toPublicAccount(updated));
+            assignedProxies.push({
+                accountId: updated.id,
+                accountName: updated.name,
+                proxyMode: resolvedPx.proxyMode,
+                proxyId: resolvedPx.proxyId,
+                proxyLabel: resolvedPx.proxy?.label || (resolvedPx.proxyMode === 'bound' ? resolvedPx.proxyId : '直连'),
+            });
+            importedCount++;
+        }
+
+        if (importedCount === 0 && updatedCount === 0 && skippedCount === 0 && errors.length > 0) {
+            return reply.code(400).send({ error: errors[0], errors });
+        }
+        deps.responseCache?.clear?.();
+        return {
+            ok: true,
+            channelId,
+            importedCount,
+            updatedCount,
+            skippedCount,
+            errorCount: errors.length,
+            errors,
+            accounts: importedAccounts,
+            assignedProxies,
+        };
+    });
     // ── Remote Headless Linux Login (Pre-Login Proxy Binding & Cloud Isolated Browser) ──
     app.get('/api/channels/:channelId/login/capabilities', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
@@ -2939,11 +3435,15 @@ export function registerAdminChannelRoutes(app, deps) {
             return;
         const body = req.body || {};
         try {
+            const isModelScopeBatch = (channelId === 'modelscope-cn' || channelId === 'modelscope-intl');
+            const wantsAuto = String(body.proxyMode || '').trim().toLowerCase() === 'auto' || String(body.proxyId || '').trim() === '__auto__';
+            const resolvedPx = resolveRequestedProxy(channelId, body, { advance: false });
             const result = await deps.loginManager.start({
                 channelId,
                 mode: body.mode,
-                proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
-                proxyId: body.proxyId ? String(body.proxyId) : null,
+                proxyMode: resolvedPx.proxyMode,
+                proxyId: resolvedPx.proxyId,
+                autoProxyRotate: Boolean(isModelScopeBatch && wantsAuto),
                 accountName: body.accountName ? String(body.accountName) : undefined,
                 useCloudBrowser: Boolean(body.useCloudBrowser),
                 allowGoogleOAuth: Boolean(body.allowGoogleOAuth),
@@ -2989,6 +3489,9 @@ export function registerAdminChannelRoutes(app, deps) {
                 clientId: body.clientId ? String(body.clientId) : undefined,
                 clientSecret: body.clientSecret ? String(body.clientSecret) : undefined,
             });
+            if (!(isModelScopeBatch && wantsAuto)) {
+                commitAutoProxyIfNeeded(resolvedPx);
+            }
             if (result.account) {
                 if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work'].includes(channelId)) {
                     triggerBestEffortChannelModelSync(channelId, result.account.id);
@@ -3002,6 +3505,11 @@ export function registerAdminChannelRoutes(app, deps) {
             }
             return {
                 ...result,
+                ...(resolvedPx.autoAssigned ? {
+                    assignedProxy: resolvedPx.proxy
+                        ? { id: resolvedPx.proxy.id, label: resolvedPx.proxy.label, protocol: resolvedPx.proxy.protocol, exitIp: resolvedPx.proxy.exitIp }
+                        : null,
+                } : {}),
                 account: result.account ? deps.accountRepo.toPublicAccount(result.account) : undefined,
                 accounts: result.accounts ? result.accounts.map((a) => deps.accountRepo.toPublicAccount(a)) : undefined,
             };
@@ -3016,13 +3524,15 @@ export function registerAdminChannelRoutes(app, deps) {
     app.post('/api/channels/autoclaw-cn/login/sms/send', async (req, reply) => {
         const body = req.body || {};
         try {
+            const resolvedPx = resolveRequestedProxy('autoclaw-cn', body, { advance: false });
             const res = await deps.loginManager.sendAutoClawSms({
-                proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
-                proxyId: body.proxyId ? String(body.proxyId) : null,
+                proxyMode: resolvedPx.proxyMode,
+                proxyId: resolvedPx.proxyId,
                 phone: String(body.phone || ''),
                 captchaVerifyParam: body.captchaVerifyParam ? String(body.captchaVerifyParam) : undefined,
                 accountName: body.accountName ? String(body.accountName) : undefined,
             });
+            commitAutoProxyIfNeeded(resolvedPx);
             return res;
         }
         catch (err) {
@@ -3052,10 +3562,9 @@ export function registerAdminChannelRoutes(app, deps) {
     });
     app.get('/api/channels/raccoon/login/captcha-config', async (req, reply) => {
         const q = req.query || {};
-        const proxyMode = q.proxyMode === 'bound' || q.proxyId ? 'bound' : 'direct';
-        const proxyId = proxyMode === 'bound' && q.proxyId ? String(q.proxyId) : null;
         try {
-            return await deps.loginManager.getRaccoonCaptchaConfig(proxyMode, proxyId);
+            const resolvedPx = resolveRequestedProxy('raccoon', q, { advance: false });
+            return await deps.loginManager.getRaccoonCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
         }
         catch (err) {
             return reply.code(400).send({ error: err?.message || '拉取小浣熊滑块配置失败' });
@@ -3063,10 +3572,9 @@ export function registerAdminChannelRoutes(app, deps) {
     });
     app.post('/api/channels/raccoon/login/captcha-config', async (req, reply) => {
         const body = req.body || {};
-        const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
-        const proxyId = proxyMode === 'bound' && body.proxyId ? String(body.proxyId) : null;
         try {
-            return await deps.loginManager.getRaccoonCaptchaConfig(proxyMode, proxyId);
+            const resolvedPx = resolveRequestedProxy('raccoon', body, { advance: false });
+            return await deps.loginManager.getRaccoonCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
         }
         catch (err) {
             return reply.code(400).send({ error: err?.message || '拉取小浣熊滑块配置失败' });
@@ -3075,14 +3583,16 @@ export function registerAdminChannelRoutes(app, deps) {
     app.post('/api/channels/raccoon/login/sms/send', async (req, reply) => {
         const body = req.body || {};
         try {
+            const resolvedPx = resolveRequestedProxy('raccoon', body, { advance: false });
             const res = await deps.loginManager.sendRaccoonSms({
-                proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
-                proxyId: body.proxyId ? String(body.proxyId) : null,
+                proxyMode: resolvedPx.proxyMode,
+                proxyId: resolvedPx.proxyId,
                 phone: String(body.phone || ''),
                 nationCode: body.nationCode ? String(body.nationCode) : undefined,
                 captchaVerifyParam: String(body.captchaVerifyParam || body.captcha_param || ''),
                 accountName: body.accountName ? String(body.accountName) : undefined,
             });
+            commitAutoProxyIfNeeded(resolvedPx);
             return res;
         }
         catch (err) {
@@ -3094,10 +3604,9 @@ export function registerAdminChannelRoutes(app, deps) {
     });
     app.get('/api/channels/loomy/login/captcha-config', async (req, reply) => {
         const q = req.query || {};
-        const proxyMode = q.proxyMode === 'bound' || q.proxyId ? 'bound' : 'direct';
-        const proxyId = proxyMode === 'bound' && q.proxyId ? String(q.proxyId) : null;
         try {
-            return await deps.loginManager.getLoomyCaptchaConfig(proxyMode, proxyId);
+            const resolvedPx = resolveRequestedProxy('loomy', q, { advance: false });
+            return await deps.loginManager.getLoomyCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
         }
         catch (err) {
             return reply.code(400).send({ error: err?.message || '拉取 Loomy 极验滑块配置失败' });
@@ -3105,10 +3614,9 @@ export function registerAdminChannelRoutes(app, deps) {
     });
     app.post('/api/channels/loomy/login/captcha-config', async (req, reply) => {
         const body = req.body || {};
-        const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
-        const proxyId = proxyMode === 'bound' && body.proxyId ? String(body.proxyId) : null;
         try {
-            return await deps.loginManager.getLoomyCaptchaConfig(proxyMode, proxyId);
+            const resolvedPx = resolveRequestedProxy('loomy', body, { advance: false });
+            return await deps.loginManager.getLoomyCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
         }
         catch (err) {
             return reply.code(400).send({ error: err?.message || '拉取 Loomy 极验滑块配置失败' });
@@ -3117,9 +3625,10 @@ export function registerAdminChannelRoutes(app, deps) {
     app.post('/api/channels/loomy/login/sms/send', async (req, reply) => {
         const body = req.body || {};
         try {
+            const resolvedPx = resolveRequestedProxy('loomy', body, { advance: false });
             const res = await deps.loginManager.sendLoomySms({
-                proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
-                proxyId: body.proxyId ? String(body.proxyId) : null,
+                proxyMode: resolvedPx.proxyMode,
+                proxyId: resolvedPx.proxyId,
                 phone: String(body.phone || ''),
                 captcha: body.captcha,
                 lot_number: body.lot_number,
@@ -3130,6 +3639,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 endpoint: body.endpoint ? String(body.endpoint) : undefined,
                 upstreamProtocol: body.upstreamProtocol ? String(body.upstreamProtocol) : undefined,
             });
+            commitAutoProxyIfNeeded(resolvedPx);
             return res;
         }
         catch (err) {
@@ -3181,10 +3691,9 @@ export function registerAdminChannelRoutes(app, deps) {
     });
     app.get('/api/channels/phanthy-work/login/captcha-config', async (req, reply) => {
         const q = req.query || {};
-        const proxyMode = q.proxyMode === 'bound' || q.proxyId ? 'bound' : 'direct';
-        const proxyId = proxyMode === 'bound' && q.proxyId ? String(q.proxyId) : null;
         try {
-            return await deps.loginManager.getPhanthyWorkCaptchaConfig(proxyMode, proxyId, q.baseUrl ? String(q.baseUrl) : '');
+            const resolvedPx = resolveRequestedProxy('phanthy-work', q, { advance: false });
+            return await deps.loginManager.getPhanthyWorkCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId, q.baseUrl ? String(q.baseUrl) : '');
         }
         catch (err) {
             return reply.code(400).send({ error: err?.message || '拉取 PhanthyWork 腾讯安全滑块配置失败' });
@@ -3192,10 +3701,9 @@ export function registerAdminChannelRoutes(app, deps) {
     });
     app.post('/api/channels/phanthy-work/login/captcha-config', async (req, reply) => {
         const body = req.body || {};
-        const proxyMode = body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct';
-        const proxyId = proxyMode === 'bound' && body.proxyId ? String(body.proxyId) : null;
         try {
-            return await deps.loginManager.getPhanthyWorkCaptchaConfig(proxyMode, proxyId, body.baseUrl ? String(body.baseUrl) : '');
+            const resolvedPx = resolveRequestedProxy('phanthy-work', body, { advance: false });
+            return await deps.loginManager.getPhanthyWorkCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId, body.baseUrl ? String(body.baseUrl) : '');
         }
         catch (err) {
             return reply.code(400).send({ error: err?.message || '拉取 PhanthyWork 腾讯安全滑块配置失败' });
@@ -3204,9 +3712,10 @@ export function registerAdminChannelRoutes(app, deps) {
     app.post('/api/channels/phanthy-work/login/sms/send', async (req, reply) => {
         const body = req.body || {};
         try {
+            const resolvedPx = resolveRequestedProxy('phanthy-work', body, { advance: false });
             const res = await deps.loginManager.sendPhanthyWorkSms({
-                proxyMode: body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct',
-                proxyId: body.proxyId ? String(body.proxyId) : null,
+                proxyMode: resolvedPx.proxyMode,
+                proxyId: resolvedPx.proxyId,
                 phone: String(body.phone || ''),
                 captchaTicket: String(body.captchaTicket || body.ticket || ''),
                 captchaRandstr: String(body.captchaRandstr || body.randstr || ''),
@@ -3214,6 +3723,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 accountName: body.accountName ? String(body.accountName) : undefined,
                 baseUrl: body.baseUrl ? String(body.baseUrl) : undefined,
             });
+            commitAutoProxyIfNeeded(resolvedPx);
             return res;
         }
         catch (err) {
@@ -3249,7 +3759,8 @@ export function registerAdminChannelRoutes(app, deps) {
     app.post('/api/channels/autoclaw-intl/login/oauth-captcha-config', async (req, reply) => {
         const body = req.body || {};
         try {
-            const cfg = await deps.loginManager.getAutoClawOauthCaptchaConfig(body.proxyMode === 'bound' || body.proxyId ? 'bound' : 'direct', body.proxyId ? String(body.proxyId) : null);
+            const resolvedPx = resolveRequestedProxy('autoclaw-intl', body, { advance: false });
+            const cfg = await deps.loginManager.getAutoClawOauthCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
             return cfg;
         }
         catch (err) {

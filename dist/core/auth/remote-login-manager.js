@@ -1442,6 +1442,22 @@ export class RemoteLoginManager {
             for (let idx = 0; idx < uniqueTokens.length; idx++) {
                 const token = uniqueTokens[idx];
                 const masked = maskTokenShort(token);
+                let tokenProxyMode = input.proxyMode;
+                let tokenProxyId = input.proxyId;
+                let tokenProxy = proxy;
+                if (input.autoProxyRotate) {
+                    const rr = this.proxyRepo.pickNextRoundRobinProxy({ channelId: input.channelId, region, advance: true });
+                    if (rr?.proxy) {
+                        tokenProxyMode = 'bound';
+                        tokenProxyId = rr.proxy.id;
+                        tokenProxy = rr.proxy;
+                    }
+                    else {
+                        tokenProxyMode = 'direct';
+                        tokenProxyId = null;
+                        tokenProxy = null;
+                    }
+                }
                 try {
                     const cookieHeaders = {
                         Accept: 'application/json',
@@ -1451,7 +1467,7 @@ export class RemoteLoginManager {
                         Origin: site.webOrigin,
                         Referer: `${site.webOrigin}/`,
                     };
-                    const probeRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                    const probeRes = await this.transport.requestWithExplicitProxy(tokenProxyMode, tokenProxy, {
                         method: 'GET',
                         url: `${site.webOrigin}/api/v1/users/login/info`,
                         headers: cookieHeaders,
@@ -1470,7 +1486,7 @@ export class RemoteLoginManager {
                     if (sessionOk && havanaId) {
                         // Best-effort Magicubes balance read (only available for web m_session_id cookie)
                         try {
-                            const bRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+                            const bRes = await this.transport.requestWithExplicitProxy(tokenProxyMode, tokenProxy, {
                                 method: 'GET',
                                 url: `${site.webOrigin}/openapi/v1/magicubes/balance`,
                                 headers: cookieHeaders,
@@ -1487,7 +1503,7 @@ export class RemoteLoginManager {
                     }
                     else {
                         // Fallback: verify as ModelScope SDK API Access Token (ms-...) via /v1/chat/completions auth gate
-                        const sdkProbe = await probeModelScopeSdkToken((req) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, req), site, token);
+                        const sdkProbe = await probeModelScopeSdkToken((req) => this.transport.requestWithExplicitProxy(tokenProxyMode, tokenProxy, req), site, token);
                         if (!sdkProbe.ok) {
                             const cookieErr = `Cookie 校验 HTTP ${probeRes.status}: ${probeRes.data?.Message || probeRes.data?.message || '拒绝访问'}`;
                             const sdkErr = `SDK 令牌校验 HTTP ${sdkProbe.status}: ${sdkProbe.message}`;
@@ -1509,8 +1525,8 @@ export class RemoteLoginManager {
                     const account = existingAcc
                         ? this.accountRepo.update(input.channelId, existingAcc.id, {
                             name: baseCustomName ? finalName : displayName || existingAcc.name,
-                            proxyMode: input.proxyMode,
-                            proxyId: input.proxyId,
+                            proxyMode: tokenProxyMode,
+                            proxyId: tokenProxyId,
                             remainCredits: moli !== null ? moli : existingAcc.remainCredits,
                             cooldownUntil: null,
                             lastError: null,
@@ -1519,8 +1535,8 @@ export class RemoteLoginManager {
                         : this.accountRepo.create(input.channelId, {
                             id: targetId,
                             name: finalName,
-                            proxyMode: input.proxyMode,
-                            proxyId: input.proxyId,
+                            proxyMode: tokenProxyMode,
+                            proxyId: tokenProxyId,
                             remainCredits: moli,
                             credentials: { accessToken: token, userId: havanaId, authType },
                         });
@@ -1531,6 +1547,8 @@ export class RemoteLoginManager {
                         authType,
                         accountId: account.id,
                         accountName: account.name,
+                        proxyId: tokenProxyId,
+                        proxyLabel: tokenProxy?.label || (tokenProxyMode === 'bound' ? tokenProxyId : '直连'),
                     });
                 }
                 catch (err) {

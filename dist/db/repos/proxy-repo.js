@@ -1,6 +1,13 @@
 import { assertSafeProxyHost } from '../../core/egress/ssrf-guard.js';
 import crypto from 'node:crypto';
 const VALID_PROTOCOLS = new Set(['http', 'https', 'socks4', 'socks5', 'socks5h']);
+const PROXY_RR_META_KEY = 'proxy_rr_cursors_v1';
+
+export function isCnProxy(p) {
+    if (!p) return false;
+    const text = `${p.exitRegion || ''} ${p.label || ''} ${p.groupTag || ''}`;
+    return /(^|[\s·,;(/])(CN|中国|国内|大陆)|北京|上海|广州|深圳|杭州|宁波|十堰|成都|武汉|南京|苏州|西安|重庆|阿里云|腾讯云|华为云|玖云/i.test(text);
+}
 function safeDecodeComponent(str) {
     try {
         return decodeURIComponent(str);
@@ -286,5 +293,140 @@ export class ProxyRepo {
             .prepare('DELETE FROM channel_proxies WHERE id = ?')
             .run(proxyId);
         return Number(res.changes) > 0;
+    }
+    _readRrCursors() {
+        try {
+            const row = this.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(PROXY_RR_META_KEY);
+            if (!row?.value) return {};
+            const parsed = JSON.parse(String(row.value));
+            return parsed && typeof parsed === 'object' ? parsed : {};
+        }
+        catch {
+            return {};
+        }
+    }
+    _writeRrCursors(map) {
+        try {
+            this.db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run(
+                PROXY_RR_META_KEY,
+                JSON.stringify(map || {}),
+            );
+        }
+        catch {
+            // ignore cursor persistence failure
+        }
+    }
+    _getRoundRobinPool(region = null) {
+        const rows = this.db
+            .prepare('SELECT * FROM channel_proxies ORDER BY created_at ASC, id ASC')
+            .all();
+        const all = rows.map(mapRow);
+        if (all.length === 0) {
+            return { pool: [], eligibleCount: 0, totalCount: 0, regionMatched: false, poolKey: 'all' };
+        }
+        const healthy = all.filter((p) => p.probeOk === true);
+        const nonFailed = all.filter((p) => p.probeOk !== false);
+        const eligible = healthy.length > 0 ? healthy : nonFailed;
+        if (eligible.length === 0) {
+            return { pool: [], eligibleCount: 0, totalCount: all.length, regionMatched: false, poolKey: 'all', allFailed: true };
+        }
+        const wantRegion = region === 'cn' || region === 'intl' ? region : null;
+        if (wantRegion === 'cn') {
+            const matched = eligible.filter((p) => isCnProxy(p));
+            if (matched.length > 0) {
+                return { pool: matched, eligibleCount: eligible.length, totalCount: all.length, regionMatched: true, poolKey: 'cn' };
+            }
+        }
+        else if (wantRegion === 'intl') {
+            const matched = eligible.filter((p) => !isCnProxy(p));
+            if (matched.length > 0) {
+                return { pool: matched, eligibleCount: eligible.length, totalCount: all.length, regionMatched: true, poolKey: 'intl' };
+            }
+        }
+        return { pool: eligible, eligibleCount: eligible.length, totalCount: all.length, regionMatched: false, poolKey: 'all' };
+    }
+    /**
+     * Picks the next proxy in deterministic round-robin order for account onboarding.
+     * - Prefers healthy proxies (or untested when none have been probed yet).
+     * - Prefers region-matched proxies for cn/intl channels, gracefully falling back to the global pool.
+     * - Initializes on the least-bound proxy when no cursor exists yet, then advances strictly round-robin.
+     */
+    pickNextRoundRobinProxy({ channelId = null, region = null, advance = true } = {}) {
+        const { pool, eligibleCount, totalCount, regionMatched, poolKey, allFailed } = this._getRoundRobinPool(region);
+        if (pool.length === 0) {
+            return { proxy: null, poolSize: 0, eligibleCount, totalCount, index: -1, regionMatched, poolKey, allFailed: Boolean(allFailed) };
+        }
+        const cursors = this._readRrCursors();
+        const entry = cursors[poolKey];
+        let nextIdx = -1;
+        if (entry && typeof entry.lastProxyId === 'string') {
+            const lastIdx = pool.findIndex((p) => p.id === entry.lastProxyId);
+            if (lastIdx >= 0) {
+                nextIdx = (lastIdx + 1) % pool.length;
+            }
+            else if (Number.isInteger(entry.index)) {
+                nextIdx = ((entry.index + 1) % pool.length + pool.length) % pool.length;
+            }
+        }
+        if (nextIdx < 0) {
+            // First allocation for this pool: start from the proxy with the fewest bound accounts
+            const chCounts = new Map();
+            const globalCounts = new Map();
+            try {
+                const rows = this.db
+                    .prepare("SELECT channel_id, proxy_id, COUNT(*) as cnt FROM channel_accounts WHERE proxy_mode = 'bound' AND proxy_id IS NOT NULL GROUP BY channel_id, proxy_id")
+                    .all();
+                for (const r of rows) {
+                    const pid = String(r.proxy_id);
+                    const cnt = Number(r.cnt || 0);
+                    globalCounts.set(pid, (globalCounts.get(pid) || 0) + cnt);
+                    if (channelId && String(r.channel_id) === String(channelId)) {
+                        chCounts.set(pid, (chCounts.get(pid) || 0) + cnt);
+                    }
+                }
+            }
+            catch {
+                // fallback to index 0
+            }
+            let bestIdx = 0;
+            let bestChCnt = Number.POSITIVE_INFINITY;
+            let bestGlobCnt = Number.POSITIVE_INFINITY;
+            for (let i = 0; i < pool.length; i++) {
+                const pid = pool[i].id;
+                const cc = chCounts.get(pid) || 0;
+                const gc = globalCounts.get(pid) || 0;
+                if (cc < bestChCnt || (cc === bestChCnt && gc < bestGlobCnt)) {
+                    bestIdx = i;
+                    bestChCnt = cc;
+                    bestGlobCnt = gc;
+                }
+            }
+            nextIdx = bestIdx;
+        }
+        const chosen = pool[nextIdx];
+        if (advance && chosen) {
+            cursors[poolKey] = { lastProxyId: chosen.id, index: nextIdx, updatedAt: Date.now() };
+            this._writeRrCursors(cursors);
+        }
+        return {
+            proxy: chosen,
+            poolSize: pool.length,
+            eligibleCount,
+            totalCount,
+            index: nextIdx,
+            regionMatched,
+            poolKey,
+        };
+    }
+    /** Persist the chosen proxy as the latest round-robin cursor position after creation/login succeeds */
+    commitRoundRobinProxy(proxyId, { region = null } = {}) {
+        if (!proxyId) return false;
+        const { pool, poolKey } = this._getRoundRobinPool(region);
+        const idx = pool.findIndex((p) => p.id === proxyId);
+        if (idx < 0) return false;
+        const cursors = this._readRrCursors();
+        cursors[poolKey] = { lastProxyId: proxyId, index: idx, updatedAt: Date.now() };
+        this._writeRrCursors(cursors);
+        return true;
     }
 }

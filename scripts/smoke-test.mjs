@@ -9336,7 +9336,7 @@ test("68. 2026-12-13c: Deep Audit E2E — Security Validation, Proxy Redaction/B
     // 3. Dedicated Update tab & full-width SettingsSystemOpsPanel markers
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
     const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
-    assert.ok(mainJs.includes('"guardrails","system","update"'), "SystemSettingsView missing update tab in _SET_TABS");
+    assert.ok(mainJs.includes('"guardrails","system","oss","update"'), "SystemSettingsView missing oss/update tabs in _SET_TABS");
     assert.ok(mainJs.includes("SettingsUpdatePanel:_pro.create_SettingsUpdatePanel()"), "index bundle missing SettingsUpdatePanel wiring");
     assert.ok(mainJs.includes('yt("span",null,"在线更新")'), "tabs-bar missing 在线更新 tab");
     assert.ok(proJs.includes("export function create_SettingsUpdatePanel()"), "cph-pro-views missing create_SettingsUpdatePanel");
@@ -10411,4 +10411,552 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
     assert.ok(appSrc.includes("turing.captcha.qcloud.com"), "CSP must allow official Tencent Captcha script origin for PhanthyWork SMS login");
     assert.ok(!mainJs.includes('uid:"",baseUrl:"https://opencode.ai/zen/v1"'), "Remote login modal must NOT default baseUrl to opencode.ai/zen/v1 for non-opencode channels");
     assert.ok(mainJs.includes('baseUrl:t.channelMeta.id==="opencode"?"https://opencode.ai/zen/v1":""'), "Remote login modal must scope opencode default baseUrl exclusively to opencode channel");
+});
+
+test("72. v1.6.0: Universal OSS/S3 Cloud Backup — Aliyun V1 & AWS SigV4 signing, SSRF guard, dual-format (.db.gz + .json.gz) backup, prune, download/CSRF guard, JSON+SQLite hot-restore & UI parity", async () => {
+    const crypto = await import("node:crypto");
+    const { validateOssConfig } = await import("../dist/core/system/oss-client.js");
+
+    // 1. Cloud metadata SSRF guard
+    for (const badEp of ["http://169.254.169.254", "http://100.100.100.200", "https://metadata.google.internal"]) {
+        assert.throws(() => validateOssConfig({
+            provider: "s3", endpoint: badEp, bucket: "test-bucket", accessKeyId: "ak", accessKeySecret: "sk",
+        }), /安全拦截/);
+    }
+
+    // 2. Cryptographic-verifying mock OSS/S3 server (supports both AWS SigV4 & Aliyun OSS HMAC-SHA1 V1)
+    const AK = "AKTEST123456";
+    const SK = "SKSECRET9876543210";
+    const BUCKET = "cph-smoke-bucket";
+    const store = new Map();
+    const seenAuthSchemes = new Set();
+
+    const escapeXml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const mockOss = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            const body = Buffer.concat(chunks);
+            const auth = String(req.headers.authorization || "");
+            const u = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+            const pathParts = u.pathname.replace(/^\/+/, "").split("/");
+            const bucketFromPath = decodeURIComponent(pathParts[0] || "");
+            const key = pathParts.slice(1).map((p) => decodeURIComponent(p)).join("/");
+
+            if (auth.startsWith("OSS ")) {
+                seenAuthSchemes.add("aliyun-v1");
+                const [idPart, sigPart] = auth.slice(4).split(":");
+                if (idPart !== AK) {
+                    res.writeHead(403); res.end("<Error><Code>InvalidAccessKeyId</Code></Error>"); return;
+                }
+                const md5 = String(req.headers["content-md5"] || "");
+                const ct = String(req.headers["content-type"] || "");
+                const date = String(req.headers.date || "");
+                const resource = key ? `/${bucketFromPath}/${key}` : `/${bucketFromPath}/`;
+                const sts = `${req.method}\n${md5}\n${ct}\n${date}\n${resource}`;
+                const expected = crypto.createHmac("sha1", SK).update(sts).digest("base64");
+                if (sigPart !== expected) {
+                    res.writeHead(403); res.end("<Error><Code>SignatureDoesNotMatch</Code></Error>"); return;
+                }
+            } else if (auth.startsWith("AWS4-HMAC-SHA256 ")) {
+                seenAuthSchemes.add("aws-v4");
+                const mCred = /Credential=([^/]+)\/(\d{8})\/([^/]+)\/s3\/aws4_request/.exec(auth);
+                const mSig = /Signature=([a-f0-9]+)/.exec(auth);
+                if (!mCred || !mSig || mCred[1] !== AK) {
+                    res.writeHead(403); res.end("<Error><Code>InvalidAccessKeyId</Code></Error>"); return;
+                }
+                const [, , dateStamp, region] = mCred;
+                const amzDate = String(req.headers["x-amz-date"] || "");
+                const payloadHash = crypto.createHash("sha256").update(body).digest("hex");
+                if (payloadHash !== String(req.headers["x-amz-content-sha256"] || "")) {
+                    res.writeHead(400); res.end("<Error><Code>XAmzContentSHA256Mismatch</Code></Error>"); return;
+                }
+                const canonicalQuery = Array.from(u.searchParams.entries())
+                    .map(([k, v]) => [encodeURIComponent(k), encodeURIComponent(v)])
+                    .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])))
+                    .map(([k, v]) => `${k}=${v}`).join("&");
+                const canonicalHeaders = `host:${req.headers.host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
+                const canonicalReq = [req.method, u.pathname, canonicalQuery, canonicalHeaders, "host;x-amz-content-sha256;x-amz-date", payloadHash].join("\n");
+                const scope = `${dateStamp}/${region}/s3/aws4_request`;
+                const sts = ["AWS4-HMAC-SHA256", amzDate, scope, crypto.createHash("sha256").update(canonicalReq).digest("hex")].join("\n");
+                const hmac = (k, d) => crypto.createHmac("sha256", k).update(d).digest();
+                const kSigning = hmac(hmac(hmac(hmac("AWS4" + SK, dateStamp), region), "s3"), "aws4_request");
+                const expected = crypto.createHmac("sha256", kSigning).update(sts).digest("hex");
+                if (mSig[1] !== expected) {
+                    res.writeHead(403); res.end("<Error><Code>SignatureDoesNotMatch</Code></Error>"); return;
+                }
+            } else {
+                res.writeHead(403); res.end("<Error><Code>AccessDenied</Code></Error>"); return;
+            }
+
+            if (req.method === "GET" && !key) {
+                const pfx = u.searchParams.get("prefix") || "";
+                const contents = [];
+                for (const [k, obj] of store.entries()) {
+                    if (k.startsWith(pfx)) {
+                        contents.push(`<Contents><Key>${escapeXml(k)}</Key><LastModified>${obj.lastModified}</LastModified><ETag>"${obj.etag}"</ETag><Size>${obj.buffer.length}</Size></Contents>`);
+                    }
+                }
+                res.writeHead(200, { "Content-Type": "application/xml" });
+                res.end(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>${contents.join("")}</ListBucketResult>`);
+                return;
+            }
+            if (req.method === "PUT" && key) {
+                const etag = crypto.createHash("md5").update(body).digest("hex");
+                store.set(key, {
+                    buffer: body,
+                    contentType: String(req.headers["content-type"] || "application/octet-stream"),
+                    etag,
+                    lastModified: new Date().toISOString(),
+                });
+                res.writeHead(200, { ETag: `"${etag}"` });
+                res.end();
+                return;
+            }
+            if (req.method === "GET" && key) {
+                const obj = store.get(key);
+                if (!obj) { res.writeHead(404); res.end("<Error><Code>NoSuchKey</Code></Error>"); return; }
+                res.writeHead(200, { "Content-Type": obj.contentType, "Content-Length": String(obj.buffer.length), ETag: `"${obj.etag}"`, "Last-Modified": obj.lastModified });
+                res.end(obj.buffer);
+                return;
+            }
+            if (req.method === "DELETE" && key) {
+                store.delete(key);
+                res.writeHead(204);
+                res.end();
+                return;
+            }
+            res.writeHead(404); res.end();
+        });
+    });
+
+    await new Promise((r) => mockOss.listen(0, "127.0.0.1", r));
+    const ossPort = mockOss.address().port;
+    const ossEndpoint = `http://127.0.0.1:${ossPort}`;
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+
+    try {
+        // Save S3 (SigV4) config & verify secret masking + secret preservation
+        const saveRes = await app.inject({
+            method: "PUT",
+            url: "/api/system/oss-backup/config",
+            payload: {
+                enabled: true,
+                provider: "s3",
+                endpoint: ossEndpoint,
+                region: "us-east-1",
+                bucket: BUCKET,
+                accessKeyId: AK,
+                accessKeySecret: SK,
+                prefix: "cph-backups/",
+                forcePathStyle: true,
+                backupFormat: "both",
+                schedule: "daily",
+                scheduleHour: 3,
+                keepCount: 2,
+            },
+        });
+        assert.equal(saveRes.statusCode, 200, saveRes.body);
+        const saved = saveRes.json();
+        assert.equal(saved.configured, true);
+        assert.equal(saved.config.hasSecret, true);
+        assert.equal(saved.config.accessKeySecret, undefined, "Secret must never be returned in plaintext");
+        assert.ok(saved.config.accessKeySecretMasked.includes("****"));
+
+        // Update without secret -> must keep saved secret
+        const updRes = await app.inject({
+            method: "PUT",
+            url: "/api/system/oss-backup/config",
+            payload: { keepCount: 1 },
+        });
+        assert.equal(updRes.statusCode, 200);
+        assert.equal(updRes.json().config.hasSecret, true);
+
+        // Test SigV4 connection
+        const testV4 = await app.inject({ method: "POST", url: "/api/system/oss-backup/test", payload: {} });
+        assert.equal(testV4.statusCode, 200, testV4.body);
+        assert.equal(testV4.json().ok, true);
+        assert.ok(seenAuthSchemes.has("aws-v4"));
+
+        // Test Aliyun V1 connection (override provider without re-sending secret)
+        const testAli = await app.inject({
+            method: "POST",
+            url: "/api/system/oss-backup/test",
+            payload: { provider: "aliyun", endpoint: ossEndpoint, bucket: BUCKET, accessKeyId: AK, forcePathStyle: true },
+        });
+        assert.equal(testAli.statusCode, 200, testAli.body);
+        assert.equal(testAli.json().ok, true);
+        assert.ok(seenAuthSchemes.has("aliyun-v1"));
+
+        // Seed an account to back up
+        const accRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/workbuddy-cn/accounts",
+            payload: { name: "OSS-Backup-Test-Acc", proxyMode: "direct", credentials: { accessToken: "wb-oss-tok-1", refreshToken: "wb-oss-rt-1" } },
+        });
+        assert.equal(accRes.statusCode, 200);
+        const accId = accRes.json().account.id;
+
+        // Run manual backup (both .json.gz and .db.gz)
+        const run1 = await app.inject({ method: "POST", url: "/api/system/oss-backup/run", payload: {} });
+        assert.equal(run1.statusCode, 200, run1.body);
+        const run1Data = run1.json();
+        assert.equal(run1Data.ok, true);
+        assert.equal(run1Data.uploaded.length, 2);
+        const jsonObj = run1Data.uploaded.find((f) => f.kind === "json");
+        const sqliteObj = run1Data.uploaded.find((f) => f.kind === "sqlite");
+        assert.ok(jsonObj && sqliteObj);
+
+        // List cloud backups
+        const listRes = await app.inject({ method: "GET", url: "/api/system/oss-backup/list" });
+        assert.equal(listRes.statusCode, 200);
+        assert.equal(listRes.json().items.length, 2);
+
+        // Download cloud backup + CSRF guard + path traversal guard
+        const csrfBlock = await app.inject({
+            method: "GET",
+            url: `/api/system/oss-backup/download?key=${encodeURIComponent(jsonObj.key)}`,
+            headers: { "sec-fetch-site": "cross-site" },
+        });
+        assert.equal(csrfBlock.statusCode, 403);
+        const travBlock = await app.inject({
+            method: "GET",
+            url: `/api/system/oss-backup/download?key=${encodeURIComponent("../secret.db")}`,
+        });
+        assert.equal(travBlock.statusCode, 400);
+        const dlRes = await app.inject({
+            method: "GET",
+            url: `/api/system/oss-backup/download?key=${encodeURIComponent(jsonObj.key)}`,
+        });
+        assert.equal(dlRes.statusCode, 200);
+        assert.ok(String(dlRes.headers["content-disposition"] || "").includes("attachment;"));
+
+        // Delete account locally -> hot-restore from JSON cloud backup
+        await app.inject({ method: "DELETE", url: `/api/channels/workbuddy-cn/accounts/${accId}` });
+        assert.equal((await app.inject({ method: "GET", url: "/api/channels/workbuddy-cn/accounts" })).json().accounts.length, 0);
+        const rstJson = await app.inject({
+            method: "POST",
+            url: "/api/system/oss-backup/restore",
+            payload: { key: jsonObj.key },
+        });
+        assert.equal(rstJson.statusCode, 200, rstJson.body);
+        assert.equal(rstJson.json().accountsImported, 1);
+        const afterJsonAccs = (await app.inject({ method: "GET", url: "/api/channels/workbuddy-cn/accounts" })).json().accounts;
+        assert.equal(afterJsonAccs.length, 1);
+        assert.equal(afterJsonAccs[0].name, "OSS-Backup-Test-Acc");
+
+        // Delete account again -> hot-restore from SQLite (.db.gz) cloud backup!
+        await app.inject({ method: "DELETE", url: `/api/channels/workbuddy-cn/accounts/${afterJsonAccs[0].id}` });
+        const rstSqlite = await app.inject({
+            method: "POST",
+            url: "/api/system/oss-backup/restore",
+            payload: { key: sqliteObj.key },
+        });
+        assert.equal(rstSqlite.statusCode, 200, rstSqlite.body);
+        assert.equal(rstSqlite.json().kind, "sqlite");
+        assert.equal(rstSqlite.json().accountsImported, 1);
+        assert.equal((await app.inject({ method: "GET", url: "/api/channels/workbuddy-cn/accounts" })).json().accounts.length, 1);
+
+        // Rolling retention prune (keepCount=1 -> wait 1.1s so stamp differs -> second backup prunes first batch)
+        await new Promise((r) => setTimeout(r, 1100));
+        const run2 = await app.inject({ method: "POST", url: "/api/system/oss-backup/run", payload: {} });
+        assert.equal(run2.statusCode, 200, run2.body);
+        assert.equal(run2.json().prunedCount, 2, "keepCount=1 must prune the 2 files from batch #1");
+        assert.equal((await app.inject({ method: "GET", url: "/api/system/oss-backup/list" })).json().items.length, 2);
+
+        // Delete single cloud object
+        const delKey = run2.json().uploaded[0].key;
+        const delRes = await app.inject({ method: "DELETE", url: "/api/system/oss-backup/object", payload: { key: delKey } });
+        assert.equal(delRes.statusCode, 200);
+        assert.equal((await app.inject({ method: "GET", url: "/api/system/oss-backup/list" })).json().items.length, 1);
+    } finally {
+        await app.close();
+        await new Promise((r) => mockOss.close(r));
+    }
+
+    // Frontend OSS tab parity
+    const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes('a.value==="oss"') && mainJs.includes("SettingsOssBackupPanel") && mainJs.includes('"OSS 备份"'));
+    assert.ok(proJs.includes("export function create_SettingsOssBackupPanel") && proJs.includes("/api/system/oss-backup/run"));
+});
+
+test("73. v1.6.0: Auto Round-Robin Proxy Allocation — Region-aware CN/Intl/Global pools, cursor persistence, batch rotate, empty-pool fallback & UI parity", async () => {
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        // 1. Empty proxy pool: proxyMode='auto' gracefully falls back to direct, explicit invalid 'bound' still fails closed
+        const emptyAuto = await app.inject({
+            method: "POST",
+            url: "/api/channels/workbuddy-cn/accounts",
+            payload: { name: "EmptyPoolAuto", proxyMode: "auto", credentials: { accessToken: "t0" } },
+        });
+        assert.equal(emptyAuto.statusCode, 200, emptyAuto.body);
+        assert.equal(emptyAuto.json().account.proxyMode, "direct");
+        const badBound = await app.inject({
+            method: "POST",
+            url: "/api/channels/workbuddy-cn/accounts",
+            payload: { name: "BadBound", proxyMode: "bound", proxyId: "px-nonexistent", credentials: { accessToken: "t0b" } },
+        });
+        assert.equal(badBound.statusCode, 400);
+
+        // 2. Seed 3 CN proxies + 2 Intl proxies + 1 dead proxy
+        const mkPx = async (label, groupTag, ip, ok, region) => {
+            const r = await app.inject({
+                method: "POST",
+                url: "/api/proxies",
+                payload: { url: `socks5h://${ip}:1080`, label, groupTag },
+            });
+            assert.equal(r.statusCode, 200, r.body);
+            return r.json().proxy;
+        };
+        const pCn1 = await mkPx("阿里云北京", "国内", "101.200.54.1");
+        const pCn2 = await mkPx("腾讯云上海", "国内", "49.232.34.2");
+        const pCn3 = await mkPx("玖云十堰", "国内", "210.16.182.3");
+        const pUs1 = await mkPx("美西洛杉矶", "美国", "186.241.65.4");
+        const pHk1 = await mkPx("香港量芯云", "香港", "156.224.28.5");
+
+        // Peek /api/proxies/next twice -> MUST NOT advance cursor
+        const peek1 = (await app.inject({ method: "GET", url: "/api/proxies/next?channelId=workbuddy-cn" })).json();
+        const peek2 = (await app.inject({ method: "GET", url: "/api/proxies/next?channelId=workbuddy-cn" })).json();
+        assert.equal(peek1.nextProxy.id, peek2.nextProxy.id);
+        assert.equal(peek1.regionMatched, true);
+        assert.equal(peek1.poolSize, 3);
+
+        // 3. Create 4 consecutive CN accounts with proxyMode='auto' -> strict round-robin across 3 CN proxies
+        const cnIds = [];
+        for (let i = 1; i <= 4; i++) {
+            const r = await app.inject({
+                method: "POST",
+                url: "/api/channels/workbuddy-cn/accounts",
+                payload: { name: `CN-RR-${i}`, proxyMode: "auto", credentials: { accessToken: `tok-cn-${i}` } },
+            });
+            assert.equal(r.statusCode, 200, r.body);
+            const acc = r.json().account;
+            assert.equal(acc.proxyMode, "bound");
+            cnIds.push(acc.proxyId);
+        }
+        assert.equal(new Set(cnIds.slice(0, 3)).size, 3, "First 3 CN accounts must cover all 3 CN proxies");
+        assert.equal(cnIds[3], cnIds[0], "4th CN account must wrap cleanly back to 1st CN proxy");
+        assert.ok(cnIds.every((id) => [pCn1.id, pCn2.id, pCn3.id].includes(id)), "CN channel must use CN proxy pool");
+
+        // 4. Create 3 consecutive Intl accounts with proxyMode='auto' -> strict round-robin across 2 Intl proxies
+        const intlIds = [];
+        for (let i = 1; i <= 3; i++) {
+            const r = await app.inject({
+                method: "POST",
+                url: "/api/channels/workbuddy-intl/accounts",
+                payload: { name: `INTL-RR-${i}`, proxyMode: "auto", credentials: { accessToken: `tok-intl-${i}` } },
+            });
+            assert.equal(r.statusCode, 200, r.body);
+            intlIds.push(r.json().account.proxyId);
+        }
+        assert.equal(new Set(intlIds.slice(0, 2)).size, 2, "First 2 Intl accounts must cover both Intl proxies");
+        assert.equal(intlIds[2], intlIds[0], "3rd Intl account must wrap back to 1st Intl proxy");
+        assert.ok(intlIds.every((id) => [pUs1.id, pHk1.id].includes(id)), "Intl channel must use Intl proxy pool");
+
+        // 5. Custom-API batch split with proxyMode='auto' distributes across global pool
+        const capiBatch = await app.inject({
+            method: "POST",
+            url: "/api/channels/custom-api/accounts/batch",
+            payload: {
+                mode: "split",
+                namePrefix: "AutoSplit",
+                baseUrl: "https://api.example.com/v1",
+                apiKeysText: "sk-1\nsk-2\nsk-3",
+                proxyMode: "auto",
+            },
+        });
+        assert.equal(capiBatch.statusCode, 200, capiBatch.body);
+        const splitProxyIds = capiBatch.json().accounts.map((a) => a.proxyId);
+        assert.equal(new Set(splitProxyIds).size, 3, "Custom-API split batch with auto proxy must assign 3 distinct IPs");
+
+        // 6. Batch bind-proxy with proxyMode='auto' redistributes accounts across pool
+        const wbAccs = (await app.inject({ method: "GET", url: "/api/channels/workbuddy-cn/accounts" })).json().accounts.slice(0, 3);
+        const batchBind = await app.inject({
+            method: "POST",
+            url: "/api/channels/workbuddy-cn/accounts/batch",
+            payload: { accountIds: wbAccs.map((a) => a.id), action: "bind-proxy", proxyMode: "auto" },
+        });
+        assert.equal(batchBind.statusCode, 200, batchBind.body);
+        assert.equal(batchBind.json().affected, 3);
+    } finally {
+        await app.close();
+    }
+
+    const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const stuJs = fs.readFileSync(new URL("../dist/web/assets/cph-pod-studios.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes("/api/proxies/next") && mainJs.includes("__auto__") && mainJs.includes("自动轮询代理"));
+    assert.ok(proJs.includes("/api/proxies/next") && proJs.includes("自动轮询代理"));
+    assert.ok(stuJs.includes("/api/proxies/next") && stuJs.includes("自动轮询代理"));
+});
+
+test("74. v1.6.0: Portable Per-Account Credential Export & Import — Lossless fingerprint/Ed25519 preservation, proxy stripping, cross-channel guard, duplicate policies & 24-pod UI parity", async () => {
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const pxRes = await app.inject({
+            method: "POST",
+            url: "/api/proxies",
+            payload: { url: "socks5h://secretuser:secretpass@101.200.54.99:1080", label: "私有国内代理", groupTag: "国内" },
+        });
+        const px = pxRes.json().proxy;
+
+        // Create PhanthyWork account bound to private proxy + full credentials & fingerprint
+        const createRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts",
+            payload: {
+                name: "PW-Share-Source",
+                proxyMode: "bound",
+                proxyId: px.id,
+                maxConcurrency: 3,
+                weight: 25,
+                credentials: {
+                    accessToken: "pw-at-share-123",
+                    refreshToken: "pw-rt-share-456",
+                    desktopInferenceToken: "pw-dit-789",
+                    inviteCode: "SHARE-CODE-1",
+                },
+                fingerprint: {
+                    deviceId: "fixed-dev-id-999",
+                    machineId: "fixed-mach-id-888",
+                    devicePrivateKey: "ed25519-priv-preserved",
+                },
+            },
+        });
+        assert.equal(createRes.statusCode, 200, createRes.body);
+        const srcAcc = createRes.json().account;
+
+        // Cross-site export blocked
+        const csrfRes = await app.inject({
+            method: "GET",
+            url: `/api/channels/phanthy-work/accounts/${srcAcc.id}/export-credential`,
+            headers: { "sec-fetch-site": "cross-site" },
+        });
+        assert.equal(csrfRes.statusCode, 403);
+
+        // Export portable credential bundle
+        const expRes = await app.inject({
+            method: "GET",
+            url: `/api/channels/phanthy-work/accounts/${srcAcc.id}/export-credential`,
+        });
+        assert.equal(expRes.statusCode, 200, expRes.body);
+        const expData = expRes.json();
+        const bundle = expData.bundle;
+        assert.equal(bundle.format, "cph-account-credential");
+        assert.equal(bundle.version, 1);
+        assert.equal(bundle.channelId, "phanthy-work");
+        assert.equal(bundle.account.name, "PW-Share-Source");
+        assert.equal(bundle.account.weight, 25);
+        assert.equal(bundle.account.credentials.accessToken, "pw-at-share-123");
+        assert.equal(bundle.account.credentials.refreshToken, "pw-rt-share-456");
+        assert.equal(bundle.account.credentials.desktopInferenceToken, "pw-dit-789");
+        assert.equal(bundle.account.fingerprint.deviceId, "fixed-dev-id-999");
+        assert.equal(bundle.account.fingerprint.devicePrivateKey, "ed25519-priv-preserved");
+        const serialized = JSON.stringify(bundle);
+        assert.ok(!serialized.includes(px.id) && !serialized.includes("secretpass") && !serialized.includes("101.200.54.99"), "Exported credential must NEVER leak private proxy info");
+
+        // Download mode sets JSON attachment header
+        const dlRes = await app.inject({
+            method: "GET",
+            url: `/api/channels/phanthy-work/accounts/${srcAcc.id}/export-credential?download=1`,
+        });
+        assert.equal(dlRes.statusCode, 200);
+        assert.ok(String(dlRes.headers["content-disposition"] || "").includes("attachment;"));
+        assert.equal(JSON.parse(dlRes.body).format, "cph-account-credential");
+
+        // Cross-channel import rejected clearly
+        const wrongCh = await app.inject({
+            method: "POST",
+            url: "/api/channels/workbuddy-cn/accounts/import-credential",
+            payload: { payload: bundle },
+        });
+        assert.equal(wrongCh.statusCode, 400);
+        assert.ok(wrongCh.json().error.includes("phanthy-work"));
+
+        // Duplicate skip policy
+        const skipRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts/import-credential",
+            payload: { payload: JSON.stringify(bundle), onDuplicate: "skip" },
+        });
+        assert.equal(skipRes.statusCode, 200, skipRes.body);
+        assert.equal(skipRes.json().skippedCount, 1);
+        assert.equal(skipRes.json().importedCount, 0);
+
+        // Duplicate update policy
+        const modBundle = JSON.parse(JSON.stringify(bundle));
+        modBundle.account.credentials.accessToken = "pw-at-updated-999";
+        const updRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts/import-credential",
+            payload: { payload: modBundle, onDuplicate: "update" },
+        });
+        assert.equal(updRes.statusCode, 200, updRes.body);
+        assert.equal(updRes.json().updatedCount, 1);
+
+        // Delete original and import fresh -> auto round-robin binds proxy + preserves Ed25519 fingerprint!
+        await app.inject({ method: "DELETE", url: `/api/channels/phanthy-work/accounts/${srcAcc.id}` });
+        const impRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/phanthy-work/accounts/import-credential",
+            payload: { payload: bundle, name: "朋友导入的号" },
+        });
+        assert.equal(impRes.statusCode, 200, impRes.body);
+        const impData = impRes.json();
+        assert.equal(impData.importedCount, 1);
+        assert.equal(impData.accounts[0].name, "朋友导入的号");
+        assert.equal(impData.accounts[0].proxyMode, "bound");
+        assert.equal(impData.accounts[0].proxyId, px.id);
+        assert.equal(impData.accounts[0].fingerprint.deviceId, "fixed-dev-id-999");
+
+        // Re-export the imported account to confirm lossless preservation of private fingerprint key + desktopInferenceToken
+        const reExp = (await app.inject({
+            method: "GET",
+            url: `/api/channels/phanthy-work/accounts/${impData.accounts[0].id}/export-credential`,
+        })).json().bundle;
+        assert.equal(reExp.account.credentials.desktopInferenceToken, "pw-dit-789");
+        assert.equal(reExp.account.fingerprint.devicePrivateKey, "ed25519-priv-preserved");
+
+        // Custom-API per-key bound proxy stripped on export
+        const capiAcc = (await app.inject({
+            method: "POST",
+            url: "/api/channels/custom-api/accounts",
+            payload: {
+                name: "CAPI-Export",
+                proxyMode: "bound",
+                proxyId: px.id,
+                credentials: {
+                    baseUrl: "https://api.example.com/v1",
+                    apiKey: "sk-capi-export-1",
+                    _keyProfiles: { abcdef: { label: "k1", enabled: true, proxyMode: "bound", proxyId: px.id, weight: 10 } },
+                },
+            },
+        })).json().account;
+        const capiExp = (await app.inject({
+            method: "GET",
+            url: `/api/channels/custom-api/accounts/${capiAcc.id}/export-credential`,
+        })).json().bundle;
+        assert.equal(capiExp.account.credentials._keyProfiles.abcdef.proxyMode, "inherit");
+        assert.equal(capiExp.account.credentials._keyProfiles.abcdef.proxyId, null);
+
+        // Raw non-bundle JSON import works cleanly too
+        const rawImp = await app.inject({
+            method: "POST",
+            url: "/api/channels/workbuddy-cn/accounts/import-credential",
+            payload: { payload: JSON.stringify({ accessToken: "wb-raw-tok", refreshToken: "wb-raw-rt" }), name: "RawWB" },
+        });
+        assert.equal(rawImp.statusCode, 200, rawImp.body);
+        assert.equal(rawImp.json().importedCount, 1);
+    } finally {
+        await app.close();
+    }
+
+    // UI parity across main bundle + CustomApiHubView + Pod Studios (all 24 channels)
+    const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const stuJs = fs.readFileSync(new URL("../dist/web/assets/cph-pod-studios.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes("AccountCredentialModal") && mainJs.includes("openCredImport") && mainJs.includes("openCredExport"));
+    assert.ok(proJs.includes("export function create_AccountCredentialModal") && proJs.includes("openCredExport") && proJs.includes("openCredImport"));
+    assert.ok(stuJs.includes("AccountCredentialModal") && stuJs.includes("导入凭证"));
 });

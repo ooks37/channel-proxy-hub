@@ -53,6 +53,8 @@ const APP_VERSION = (() => {
     }
 })();
 import { SystemUpdateManager } from './core/system/update-manager.js';
+import { OssBackupManager } from './core/system/oss-backup-manager.js';
+import { buildFullBackupJson, importFullBackupJson } from './core/system/backup-io.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export async function buildApp(options = {}) {
     const dbPath = options.dbPath ?? process.env.DB_PATH ?? path.resolve(process.cwd(), 'data', 'hub.db');
@@ -186,6 +188,30 @@ export async function buildApp(options = {}) {
         transport,
         notifier,
         statsRepo,
+    });
+    const backupIoDeps = {
+        db,
+        configRepo,
+        accountRepo,
+        modelRepo,
+        globalSettingsRepo,
+        apiKeyRepo,
+        proxyRepo,
+        routerRepo,
+        promptSanitizer,
+        accountLimiter,
+        responseCache,
+        router,
+        scheduler,
+    };
+    const ossBackupManager = new OssBackupManager({
+        db,
+        dbPath,
+        proxyRepo,
+        statsRepo,
+        notifier,
+        buildFullExportJson: () => buildFullBackupJson(backupIoDeps),
+        importFullJson: (payload) => importFullBackupJson(backupIoDeps, payload),
     });
     const app = Fastify({
         logger: false,
@@ -402,6 +428,7 @@ export async function buildApp(options = {}) {
         scheduler,
         responseCache,
         updateManager,
+        ossBackupManager,
     });
     registerAdminChannelRoutes(app, {
         registry,
@@ -529,8 +556,10 @@ export async function buildApp(options = {}) {
     if (!options.disableScheduler) {
         scheduler.startAll();
         updateManager.startAutoCheck();
+        ossBackupManager.startSchedule();
     }
     app.addHook('onClose', async () => {
+        ossBackupManager.stopSchedule();
         updateManager.stopAutoCheck();
         scheduler.stopAll();
         await loginManager.shutdown();

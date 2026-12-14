@@ -373,6 +373,17 @@ export function create_OpenCodePodView() {
       const snipOpen = ref(false);
       const snipTab = ref('opencode-cli');
       const snipScope = ref('pod');
+      const credModalMode = ref('');
+      const credModalAccount = ref(null);
+      const nextProxyHint = ref(null);
+      async function loadNextProxyHint() {
+        try {
+          const res = await api('/api/proxies/next?channelId=opencode');
+          nextProxyHint.value = res?.nextProxy || null;
+        } catch {
+          nextProxyHint.value = null;
+        }
+      }
 
       const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3065';
       const setBusy = (k, v) => { busyMap.value = { ...busyMap.value, [k]: v }; };
@@ -612,12 +623,13 @@ export function create_OpenCodePodView() {
           baseUrl: 'https://opencode.ai/zen/v1',
           upstreamProtocol: 'auto',
           orgId: '',
-          proxyMode: 'direct',
+          proxyMode: mode === 'direct' && proxies.value.length > 0 ? 'auto' : 'direct',
           proxyId: '',
           maxConcurrency: 5,
           priority: 100,
           enabled: true,
         };
+        if (mode === 'direct' && proxies.value.length > 0) void loadNextProxyHint();
         accModalOpen.value = true;
       }
 
@@ -668,7 +680,7 @@ export function create_OpenCodePodView() {
           const payload = {
             name: f.name.trim(),
             enabled: Boolean(f.enabled),
-            proxyMode: f.mode === 'engine' ? 'direct' : (f.proxyMode === 'bound' && f.proxyId ? 'bound' : 'direct'),
+            proxyMode: f.mode === 'engine' ? 'direct' : (f.proxyMode === 'auto' ? 'auto' : (f.proxyMode === 'bound' && f.proxyId ? 'bound' : 'direct')),
             proxyId: f.mode === 'engine' ? null : (f.proxyMode === 'bound' && f.proxyId ? f.proxyId : null),
             maxConcurrency: Math.max(1, Number(f.maxConcurrency || 5)),
             priority: Number(f.priority || 100),
@@ -1444,6 +1456,7 @@ export function create_OpenCodePodView() {
                               h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '默认已通过本机回环桥接至 127.0.0.1:18080 代理池引擎；如需同时接入付费 OpenCode Console API Key 可在此追加。'),
                               h('div', { class: 'row', style: { gap: '6px' } }, [
                                 PolicyPanel ? h('button', { type: 'button', class: 'btn sm', onClick: () => { showPolicy.value = !showPolicy.value; } }, showPolicy.value ? '收起网关调度策略' : '网关调度策略') : null,
+                                h('button', { type: 'button', class: 'btn sm', onClick: () => { credModalAccount.value = null; credModalMode.value = 'import'; } }, [h(Icon, { name: 'upload', size: 12 }), ' 导入凭证']),
                                 h('button', { type: 'button', class: 'btn sm', onClick: () => openAddModal('direct') }, [h(Icon, { name: 'key', size: 12 }), ' + 添加官方 Console Key']),
                                 h('button', { type: 'button', class: 'btn sm', onClick: () => openAddModal('engine') }, [h(Icon, { name: 'plus', size: 12 }), ' + 引擎桥接']),
                               ]),
@@ -1463,6 +1476,7 @@ export function create_OpenCodePodView() {
                                 ]),
                                 h('div', { class: 'row', style: { gap: '5px' } }, [
                                   h('button', { type: 'button', class: 'btn ghost sm', onClick: () => openEditModal(acc) }, '编辑'),
+                                  h('button', { type: 'button', class: 'btn ghost sm', title: '单独导出该账号凭证', onClick: () => { credModalAccount.value = acc; credModalMode.value = 'export'; } }, '导出'),
                                   h('button', { type: 'button', class: 'btn ghost sm', disabled: isBusy(`tog:${acc.id}`), onClick: () => toggleAccount(acc) }, acc.enabled ? '停用' : '启用'),
                                   !isEng ? h('button', { type: 'button', class: 'btn ghost sm text-rose', disabled: isBusy(`del:${acc.id}`), onClick: () => deleteAccount(acc) }, '删除') : null,
                                 ]),
@@ -1661,6 +1675,25 @@ export function create_OpenCodePodView() {
                       h('label', null, '调度优先级'),
                       h('input', { type: 'number', class: 'input', value: accForm.value.priority, onInput: (e) => { accForm.value.priority = Number(e.target.value || 100); } }),
                     ]),
+                    accForm.value.mode === 'direct'
+                      ? h('div', { class: 'field cph-st-col-2' }, [
+                          h('label', null, '出口代理'),
+                          h('select', {
+                            class: 'input',
+                            value: accForm.value.proxyMode === 'auto' ? '__auto__' : (accForm.value.proxyMode === 'bound' ? accForm.value.proxyId : '__direct__'),
+                            onChange: (e) => {
+                              const v = e.target.value;
+                              if (v === '__auto__') { accForm.value.proxyMode = 'auto'; accForm.value.proxyId = ''; }
+                              else if (v === '__direct__') { accForm.value.proxyMode = 'direct'; accForm.value.proxyId = ''; }
+                              else { accForm.value.proxyMode = 'bound'; accForm.value.proxyId = v; }
+                            },
+                          }, [
+                            !accModalEditingId.value && proxies.value.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（本次: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
+                            h('option', { value: '__direct__' }, '服务端直连'),
+                            ...proxies.value.map((p) => h('option', { key: p.id, value: p.id }, `${p.label || p.host} (${p.protocol})`)),
+                          ]),
+                        ])
+                      : null,
                   ]),
                   h('div', { class: 'cph-st-modal-foot' }, [
                     h('span', null, ''),
@@ -1785,6 +1818,18 @@ export function create_OpenCodePodView() {
             getCode: getSnippet,
             onNotify: (m, lv) => emit('notify', m, lv),
           }),
+          credModalMode.value && globalThis.__CPH_PRO__?.AccountCredentialModal
+            ? h(globalThis.__CPH_PRO__.AccountCredentialModal, {
+                mode: credModalMode.value,
+                channelId: 'opencode',
+                channelName: props.channelMeta?.name || 'OpenCode',
+                account: credModalAccount.value,
+                proxies: proxies.value,
+                onClose: () => { credModalMode.value = ''; credModalAccount.value = null; },
+                onImported: () => { loadAll(true); emit('refresh-sidebar'); },
+                onNotify: (m, lv) => emit('notify', m, lv),
+              })
+            : null,
         ]);
       };
     },
@@ -1857,7 +1902,24 @@ export function create_ModelScopePodView() {
       // Batch import / Add modal
       const importOpen = ref(false);
       const importBusy = ref(false);
-      const importForm = ref({ accessToken: '', accountName: '', proxyMode: 'direct', proxyId: '' });
+      const importForm = ref({ accessToken: '', accountName: '', proxyMode: 'auto', proxyId: '' });
+      const credModalMode = ref('');
+      const credModalAccount = ref(null);
+      const nextProxyHint = ref(null);
+      async function loadNextProxyHint() {
+        try {
+          const res = await api(`/api/proxies/next?channelId=${encodeURIComponent(cid.value)}`);
+          nextProxyHint.value = res?.nextProxy || null;
+        } catch {
+          nextProxyHint.value = null;
+        }
+      }
+      function openImportModal() {
+        const hasPx = Array.isArray(proxies.value) && proxies.value.length > 0;
+        importForm.value = { accessToken: '', accountName: '', proxyMode: hasPx ? 'auto' : 'direct', proxyId: '' };
+        if (hasPx) void loadNextProxyHint();
+        importOpen.value = true;
+      }
 
       // Model gallery filters + inline playground
       const modCat = ref('all');
@@ -1983,7 +2045,7 @@ export function create_ModelScopePodView() {
               mode: 'token',
               accessToken: f.accessToken.trim(),
               accountName: f.accountName.trim() || undefined,
-              proxyMode: f.proxyMode === 'bound' && f.proxyId ? 'bound' : 'direct',
+              proxyMode: f.proxyMode === 'auto' ? 'auto' : (f.proxyMode === 'bound' && f.proxyId ? 'bound' : 'direct'),
               proxyId: f.proxyMode === 'bound' && f.proxyId ? f.proxyId : null,
             }),
             timeoutMs: 90000,
@@ -2132,7 +2194,7 @@ export function create_ModelScopePodView() {
                   h('button', { type: 'button', class: wt(['cph-st-ep-btn mono', { copied: copiedKey.value === 'pod' }]), onClick: () => copyEndpoint('pod') }, [
                     h('span', { class: 'k' }, '入口'), h('span', null, `/${cid.value}/v1`), h(Icon, { name: copiedKey.value === 'pod' ? 'check' : 'copy', size: 12 }),
                   ]),
-                  h('button', { type: 'button', class: 'cph-st-btn primary', onClick: () => { importOpen.value = true; } }, [h(Icon, { name: 'upload', size: 13 }), ' 批量导入令牌']),
+                  h('button', { type: 'button', class: 'cph-st-btn primary', onClick: openImportModal }, [h(Icon, { name: 'upload', size: 13 }), ' 批量导入令牌']),
                   h('button', { type: 'button', class: 'cph-st-btn', disabled: isBusy('act:checkin:all') || accounts.value.length === 0, onClick: () => runActivity('checkin') }, [h(Icon, { name: 'gift', size: 13 }), isBusy('act:checkin:all') ? ' 签到中' : ' 魔粒签到']),
                   h('button', { type: 'button', class: 'cph-st-btn', disabled: isBusy('act:probe_balance:all') || accounts.value.length === 0, onClick: () => runActivity('probe_balance') }, [h(Icon, { name: 'refresh', size: 13 }), ' 刷新余量']),
                   h('button', { type: 'button', class: 'cph-st-btn', onClick: () => openPublish('') }, [h(Icon, { name: 'route', size: 13 }), ' 发布 /v1']),
@@ -2203,7 +2265,8 @@ export function create_ModelScopePodView() {
                       h('h2', { class: 'cph-st-section-title' }, `已接入推理令牌 (${accounts.value.length})`),
                       h('div', { class: 'row', style: { gap: '6px' } }, [
                         PolicyPanel ? h('button', { type: 'button', class: 'btn sm', onClick: () => { showPolicy.value = !showPolicy.value; } }, showPolicy.value ? '收起调度策略 ▴' : '调度策略 ▾') : null,
-                        h('button', { type: 'button', class: 'btn primary sm', onClick: () => { importOpen.value = true; } }, [h(Icon, { name: 'plus', size: 12 }), ' 导入令牌 / Cookie']),
+                        h('button', { type: 'button', class: 'btn sm', onClick: () => { credModalAccount.value = null; credModalMode.value = 'import'; } }, [h(Icon, { name: 'upload', size: 12 }), ' 导入凭证']),
+                        h('button', { type: 'button', class: 'btn primary sm', onClick: openImportModal }, [h(Icon, { name: 'plus', size: 12 }), ' 导入令牌 / Cookie']),
                       ]),
                     ]),
 
@@ -2214,8 +2277,8 @@ export function create_ModelScopePodView() {
                     accounts.value.length === 0
                       ? h('div', { class: 'panel cph-st-empty-card' }, [
                           h('div', { class: 'empty-title' }, `尚未接入 ${isIntl.value ? 'modelscope.ai' : 'modelscope.cn'} 令牌`),
-                          h('div', { class: 'empty-desc' }, '支持粘贴单条或多行 ms- SDK 推理令牌 / m_session_id Cookie，自动走代理探活入库。'),
-                          h('button', { type: 'button', class: 'btn primary sm', style: { 'margin-top': '10px' }, onClick: () => { importOpen.value = true; } }, '立即导入令牌'),
+                          h('div', { class: 'empty-desc' }, '支持粘贴单条或多行 ms- SDK 推理令牌 / m_session_id Cookie，自动轮询分配代理探活入库。'),
+                          h('button', { type: 'button', class: 'btn primary sm', style: { 'margin-top': '10px' }, onClick: openImportModal }, '立即导入令牌'),
                         ])
                       : h('div', { class: 'cph-st-node-grid' }, accounts.value.map((acc) => {
                           const st = accStats[acc.id] || {};
@@ -2266,6 +2329,7 @@ export function create_ModelScopePodView() {
                                 h('button', { type: 'button', class: 'btn sm', disabled: isBusy(`act:checkin:${acc.id}`), onClick: () => runActivity('checkin', acc.id) }, [h(Icon, { name: 'gift', size: 12 }), ' 签到']),
                               ]),
                               h('div', { class: 'row', style: { gap: '4px' } }, [
+                                h('button', { type: 'button', class: 'btn ghost sm', title: '单独导出该账号凭证', onClick: () => { credModalAccount.value = acc; credModalMode.value = 'export'; } }, '导出'),
                                 h('button', { type: 'button', class: 'btn ghost sm', onClick: () => toggleAccount(acc) }, acc.enabled ? '停用' : '启用'),
                                 h('button', { type: 'button', class: 'btn sm danger', title: '删除', onClick: () => deleteAccount(acc) }, [h(Icon, { name: 'trash', size: 12 }), ' 删除']),
                               ]),
@@ -2381,16 +2445,18 @@ export function create_ModelScopePodView() {
                       h('input', { class: 'input', value: importForm.value.accountName, onInput: (e) => { importForm.value.accountName = e.target.value; }, placeholder: '例如：魔搭主力号' }),
                     ]),
                     h('div', { class: 'field' }, [
-                      h('label', null, '绑定出口代理'),
+                      h('label', null, '绑定出口代理（多行令牌选自动轮询将依次分散至不同 IP）'),
                       h('select', {
                         class: 'input',
-                        value: importForm.value.proxyMode === 'bound' ? importForm.value.proxyId : '__direct__',
+                        value: importForm.value.proxyMode === 'auto' ? '__auto__' : (importForm.value.proxyMode === 'bound' ? importForm.value.proxyId : '__direct__'),
                         onChange: (e) => {
                           const v = e.target.value;
-                          if (v === '__direct__') { importForm.value.proxyMode = 'direct'; importForm.value.proxyId = ''; }
+                          if (v === '__auto__') { importForm.value.proxyMode = 'auto'; importForm.value.proxyId = ''; }
+                          else if (v === '__direct__') { importForm.value.proxyMode = 'direct'; importForm.value.proxyId = ''; }
                           else { importForm.value.proxyMode = 'bound'; importForm.value.proxyId = v; }
                         },
                       }, [
+                        proxies.value.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（首号: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
                         h('option', { value: '__direct__' }, '服务端直连'),
                         ...proxies.value.map((p) => h('option', { key: p.id, value: p.id }, `${p.label || p.host} (${p.protocol}://${p.host}:${p.port})`)),
                       ]),
@@ -2423,6 +2489,18 @@ export function create_ModelScopePodView() {
             getCode: getSnippet,
             onNotify: (m, lv) => emit('notify', m, lv),
           }),
+          credModalMode.value && globalThis.__CPH_PRO__?.AccountCredentialModal
+            ? h(globalThis.__CPH_PRO__.AccountCredentialModal, {
+                mode: credModalMode.value,
+                channelId: cid.value,
+                channelName: props.channelMeta?.name || cid.value,
+                account: credModalAccount.value,
+                proxies: proxies.value,
+                onClose: () => { credModalMode.value = ''; credModalAccount.value = null; },
+                onImported: () => { loadAll(true); emit('refresh-sidebar'); },
+                onNotify: (m, lv) => emit('notify', m, lv),
+              })
+            : null,
         ]);
       };
     },
@@ -2504,8 +2582,25 @@ export function create_CodeArtsPodView() {
       const wizOpen = ref(false);
       const wizMode = ref('session'); // 'oauth' | 'session' | 'aksk'
       const wizBusy = ref(false);
-      const wizForm = ref({ name: '', sessionJson: '', accessKey: '', secretKey: '', securityToken: '', endpoint: '', proxyMode: 'direct', proxyId: '', maxConcurrency: 3 });
+      const wizForm = ref({ name: '', sessionJson: '', accessKey: '', secretKey: '', securityToken: '', endpoint: '', proxyMode: 'auto', proxyId: '', maxConcurrency: 3 });
       const oauthState = ref({ loginId: '', authorizeUrl: '', callbackUrl: '', hint: '' });
+      const credModalMode = ref('');
+      const credModalAccount = ref(null);
+      const nextProxyHint = ref(null);
+      async function loadNextProxyHint() {
+        try {
+          const res = await api('/api/proxies/next?channelId=codearts');
+          nextProxyHint.value = res?.nextProxy || null;
+        } catch {
+          nextProxyHint.value = null;
+        }
+      }
+      function openWizardModal() {
+        const hasPx = Array.isArray(proxies.value) && proxies.value.length > 0;
+        wizForm.value = { name: '', sessionJson: '', accessKey: '', secretKey: '', securityToken: '', endpoint: '', proxyMode: hasPx ? 'auto' : 'direct', proxyId: '', maxConcurrency: 3 };
+        if (hasPx) void loadNextProxyHint();
+        wizOpen.value = true;
+      }
 
       // Model Multiplier Matrix + Playground
       const modTier = ref('all'); // all | eco | balanced | flagship
@@ -2648,7 +2743,7 @@ export function create_CodeArtsPodView() {
             body: JSON.stringify({
               mode: 'paste_callback',
               accountName: f.name.trim() || undefined,
-              proxyMode: f.proxyMode === 'bound' && f.proxyId ? 'bound' : 'direct',
+              proxyMode: f.proxyMode === 'auto' ? 'auto' : (f.proxyMode === 'bound' && f.proxyId ? 'bound' : 'direct'),
               proxyId: f.proxyMode === 'bound' && f.proxyId ? f.proxyId : null,
             }),
           });
@@ -2697,7 +2792,7 @@ export function create_CodeArtsPodView() {
             method: 'POST',
             body: JSON.stringify({
               name: f.name.trim() || `华为码道-${Date.now().toString(36).slice(-4).toUpperCase()}`,
-              proxyMode: f.proxyMode === 'bound' && f.proxyId ? 'bound' : 'direct',
+              proxyMode: f.proxyMode === 'auto' ? 'auto' : (f.proxyMode === 'bound' && f.proxyId ? 'bound' : 'direct'),
               proxyId: f.proxyMode === 'bound' && f.proxyId ? f.proxyId : null,
               maxConcurrency: Math.max(1, Number(f.maxConcurrency || 3)),
               credentials: creds,
@@ -2827,7 +2922,7 @@ export function create_CodeArtsPodView() {
                   ]),
                   h('button', { type: 'button', class: 'cph-st-btn primary', disabled: isBusy('act:daily_checkin:all') || accounts.value.length === 0, onClick: () => runActivity('daily_checkin') }, [h(Icon, { name: 'gift', size: 13 }), isBusy('act:daily_checkin:all') ? ' 领取中' : ' 一键签到 +1000']),
                   h('button', { type: 'button', class: 'cph-st-btn', disabled: isBusy('act:get_balance:all') || accounts.value.length === 0, onClick: () => runActivity('get_balance') }, [h(Icon, { name: 'refresh', size: 13 }), ' 刷套餐积分']),
-                  h('button', { type: 'button', class: 'cph-st-btn', onClick: () => { wizOpen.value = true; } }, [h(Icon, { name: 'plus', size: 13 }), ' 接入码道']),
+                  h('button', { type: 'button', class: 'cph-st-btn', onClick: openWizardModal }, [h(Icon, { name: 'plus', size: 13 }), ' 接入码道']),
                   h('button', { type: 'button', class: 'cph-st-btn', onClick: () => openPublish('') }, [h(Icon, { name: 'route', size: 13 }), ' 发布 /v1']),
                   h('button', { type: 'button', class: 'cph-st-btn', onClick: () => { snipOpen.value = true; } }, [h(Icon, { name: 'code', size: 13 }), ' 接入代码']),
                 ]),
@@ -2882,7 +2977,8 @@ export function create_CodeArtsPodView() {
                       h('h2', { class: 'cph-st-section-title' }, `华为云凭据与套餐包明细 (${accounts.value.length})`),
                       h('div', { class: 'row', style: { gap: '6px' } }, [
                         PolicyPanel ? h('button', { type: 'button', class: 'btn sm', onClick: () => { showPolicy.value = !showPolicy.value; } }, showPolicy.value ? '收起调度策略 ▴' : '调度策略 ▾') : null,
-                        h('button', { type: 'button', class: 'btn primary sm', onClick: () => { wizOpen.value = true; } }, [h(Icon, { name: 'plus', size: 12 }), ' 三模式接入凭据']),
+                        h('button', { type: 'button', class: 'btn sm', onClick: () => { credModalAccount.value = null; credModalMode.value = 'import'; } }, [h(Icon, { name: 'upload', size: 12 }), ' 导入凭证']),
+                        h('button', { type: 'button', class: 'btn primary sm', onClick: openWizardModal }, [h(Icon, { name: 'plus', size: 12 }), ' 三模式接入凭据']),
                       ]),
                     ]),
 
@@ -2965,6 +3061,7 @@ export function create_CodeArtsPodView() {
                             hasRefresh ? h('button', { type: 'button', class: 'btn sm', disabled: isBusy(`ref:${acc.id}`), onClick: () => refreshToken(acc) }, '续期') : null,
                           ]),
                           h('div', { class: 'row', style: { gap: '4px' } }, [
+                            h('button', { type: 'button', class: 'btn ghost sm', title: '单独导出该账号凭证', onClick: () => { credModalAccount.value = acc; credModalMode.value = 'export'; } }, '导出'),
                             h('button', { type: 'button', class: 'btn ghost sm', onClick: () => toggleAccount(acc) }, acc.enabled ? '停用' : '启用'),
                             h('button', { type: 'button', class: 'btn sm danger', title: '删除', onClick: () => deleteAccount(acc) }, [h(Icon, { name: 'trash', size: 12 }), ' 删除']),
                           ]),
@@ -3086,13 +3183,15 @@ export function create_CodeArtsPodView() {
                       h('label', null, '出口代理'),
                       h('select', {
                         class: 'input',
-                        value: wizForm.value.proxyMode === 'bound' ? wizForm.value.proxyId : '__direct__',
+                        value: wizForm.value.proxyMode === 'auto' ? '__auto__' : (wizForm.value.proxyMode === 'bound' ? wizForm.value.proxyId : '__direct__'),
                         onChange: (e) => {
                           const v = e.target.value;
-                          if (v === '__direct__') { wizForm.value.proxyMode = 'direct'; wizForm.value.proxyId = ''; }
+                          if (v === '__auto__') { wizForm.value.proxyMode = 'auto'; wizForm.value.proxyId = ''; }
+                          else if (v === '__direct__') { wizForm.value.proxyMode = 'direct'; wizForm.value.proxyId = ''; }
                           else { wizForm.value.proxyMode = 'bound'; wizForm.value.proxyId = v; }
                         },
                       }, [
+                        proxies.value.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（本次: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
                         h('option', { value: '__direct__' }, '服务端直连'),
                         ...proxies.value.map((p) => h('option', { key: p.id, value: p.id }, `${p.label || p.host} (${p.protocol})`)),
                       ]),
@@ -3167,6 +3266,18 @@ export function create_CodeArtsPodView() {
             getCode: getSnippet,
             onNotify: (m, lv) => emit('notify', m, lv),
           }),
+          credModalMode.value && globalThis.__CPH_PRO__?.AccountCredentialModal
+            ? h(globalThis.__CPH_PRO__.AccountCredentialModal, {
+                mode: credModalMode.value,
+                channelId: 'codearts',
+                channelName: props.channelMeta?.name || '华为码道 CodeArts',
+                account: credModalAccount.value,
+                proxies: proxies.value,
+                onClose: () => { credModalMode.value = ''; credModalAccount.value = null; },
+                onImported: () => { loadAll(true); emit('refresh-sidebar'); },
+                onNotify: (m, lv) => emit('notify', m, lv),
+              })
+            : null,
         ]);
       };
     },

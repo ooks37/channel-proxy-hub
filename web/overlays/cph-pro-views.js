@@ -1,6 +1,6 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.5.3';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.5.3';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.6.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.6.0';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -4170,6 +4170,25 @@ return defineComponent({
       const q = pubSearch.value.trim().toLowerCase();
       return q ? pubAvailableModels.value.filter((m) => m.id.toLowerCase().includes(q)) : pubAvailableModels.value;
     });
+    const credModalMode = ref('');
+    const credModalAccount = ref(null);
+    const nextProxyHint = ref(null);
+    async function loadNextProxyHint() {
+      try {
+        const res = await fetchNextProxyPreview('custom-api');
+        nextProxyHint.value = res?.nextProxy || null;
+      } catch {
+        nextProxyHint.value = null;
+      }
+    }
+    function openCredImport() {
+      credModalAccount.value = null;
+      credModalMode.value = 'import';
+    }
+    function openCredExport(ep) {
+      credModalAccount.value = ep;
+      credModalMode.value = 'export';
+    }
 
     async function loadAll() {
       try {
@@ -4233,6 +4252,8 @@ return defineComponent({
       curlPasteText.value = '';
       preDetectResult.value = null;
       mappingSandboxInput.value = '';
+      const hasProxies = Array.isArray(proxies.value) && proxies.value.length > 0;
+      if (hasProxies) void loadNextProxyHint();
       studioForm.value = {
         id: '',
         name: preset ? preset.prefix : '',
@@ -4244,7 +4265,7 @@ return defineComponent({
         existingKeyCount: 0,
         existingMaskedKeys: [],
         existingDiscovered: [],
-        proxyMode: 'direct',
+        proxyMode: hasProxies ? 'auto' : 'direct',
         proxyId: '',
         supportedModels: preset ? preset.models : '',
         mappingRows: [],
@@ -5083,6 +5104,7 @@ return defineComponent({
           h('div', { class: 'row', style: { gap: '4px', 'flex-shrink': '0' } }, [
             h('button', { type: 'button', class: 'btn ghost sm', style: { height: '27px', 'font-size': '11.5px', padding: '0 7px' }, disabled: Boolean(busyMap.value[`${ep.id}:probe`]), title: '探测连通性、延迟与余额', onClick: () => probeSingleEndpoint(ep) }, busyMap.value[`${ep.id}:probe`] ? '测活中…' : '测活'),
             h('button', { type: 'button', class: 'btn ghost sm', style: { height: '27px', 'font-size': '11.5px', padding: '0 7px' }, title: '编辑连接、映射与请求头', onClick: () => openEditStudio(ep, 'conn') }, [h(St, { name: 'edit', size: 12 }), ' 编辑']),
+            h('button', { type: 'button', class: 'btn ghost sm', style: { height: '27px', 'font-size': '11.5px', padding: '0 7px' }, title: '单独导出该端点凭证供他人导入使用', onClick: () => openCredExport(ep) }, [h(St, { name: 'upload', size: 12 }), ' 导出']),
             h('button', { type: 'button', class: 'btn ghost sm', style: { height: '27px', 'font-size': '11.5px', padding: '0 7px' }, disabled: Boolean(busyMap.value[`${ep.id}:clone`]), title: '复制当前端点配置与密钥为新端点', onClick: () => cloneEndpoint(ep) }, [h(St, { name: 'copy', size: 12 })]),
             h('button', { type: 'button', class: 'btn ghost sm text-rose', style: { height: '27px', 'font-size': '11.5px', padding: '0 7px' }, disabled: Boolean(busyMap.value[`${ep.id}:del`]), title: '删除端点', onClick: () => deleteEndpoint(ep) }, [h(St, { name: 'trash', size: 12 })]),
           ]),
@@ -5136,6 +5158,7 @@ return defineComponent({
                 h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '4px' } }, [
                   h('button', { type: 'button', class: 'btn primary sm', style: { height: '25px', 'font-size': '11px' }, onClick: () => openTestModal(ep) }, '实测'),
                   h('button', { type: 'button', class: 'btn sm', style: { height: '25px', 'font-size': '11px' }, onClick: () => openEditStudio(ep, 'conn') }, '编辑'),
+                  h('button', { type: 'button', class: 'btn sm', style: { height: '25px', 'font-size': '11px' }, title: '单独导出该端点凭证', onClick: () => openCredExport(ep) }, '导出'),
                   h('button', { type: 'button', class: 'btn sm', style: { height: '25px', 'font-size': '11px' }, onClick: () => openPublishModal(ep.id) }, '入/v1'),
                   h('button', { type: 'button', class: 'btn ghost sm text-rose', style: { height: '25px', padding: '0 6px' }, onClick: () => deleteEndpoint(ep) }, [h(St, { name: 'trash', size: 12 })]),
                 ]),
@@ -5167,6 +5190,7 @@ return defineComponent({
               ]),
               h('button', { type: 'button', class: 'btn primary sm', style: { height: '32px' }, onClick: () => openCreateStudio('single') }, [h(St, { name: 'plus', size: 13 }), ' 添加端点']),
               h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, onClick: () => openCreateStudio('batch') }, [h(St, { name: 'upload', size: 13 }), ' 批量导入']),
+              h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, onClick: openCredImport }, [h(St, { name: 'key', size: 13 }), ' 导入凭证']),
               h('button', { type: 'button', class: 'btn sm', style: { height: '32px' }, onClick: () => openPublishModal('') }, [h(St, { name: 'route', size: 13 }), ' 发布到 /v1']),
               h('button', { type: 'button', class: 'btn success sm', style: { height: '32px' }, disabled: probingAll.value || endpoints.value.length === 0, onClick: runProbeAll }, [h(St, { name: 'refresh', size: 13 }), probingAll.value ? ' 测速中…' : ' 全池测速']),
               h('button', { type: 'button', class: 'btn ghost sm', style: { height: '32px' }, onClick: () => openBackupModal('export') }, [h(St, { name: 'external', size: 13 }), ' 备份/恢复']),
@@ -5390,7 +5414,17 @@ return defineComponent({
                   ]),
                   h('div', { class: 'field' }, [
                     h('label', null, '出口网络'),
-                    h('select', { class: 'select', value: studioForm.value.proxyMode === 'bound' ? studioForm.value.proxyId : '__direct__', onChange: (ev) => { ev.target.value === '__direct__' ? (studioForm.value.proxyMode = 'direct', studioForm.value.proxyId = '') : (studioForm.value.proxyMode = 'bound', studioForm.value.proxyId = ev.target.value); } }, [
+                    h('select', {
+                      class: 'select',
+                      value: studioForm.value.proxyMode === 'auto' ? '__auto__' : (studioForm.value.proxyMode === 'bound' ? studioForm.value.proxyId : '__direct__'),
+                      onChange: (ev) => {
+                        const v = ev.target.value;
+                        if (v === '__auto__') { studioForm.value.proxyMode = 'auto'; studioForm.value.proxyId = ''; }
+                        else if (v === '__direct__') { studioForm.value.proxyMode = 'direct'; studioForm.value.proxyId = ''; }
+                        else { studioForm.value.proxyMode = 'bound'; studioForm.value.proxyId = v; }
+                      },
+                    }, [
+                      proxies.value.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（本次: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
                       h('option', { value: '__direct__' }, '服务器直连'),
                       ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}${px.latencyMs ? ` · ${px.latencyMs}ms` : ''}`)),
                     ]),
@@ -5484,7 +5518,17 @@ return defineComponent({
                   ]),
                   h('div', { class: 'field' }, [
                     h('label', null, '端点默认出口网络（每把 Key 还可在密钥池单独派代理）'),
-                    h('select', { class: 'select', value: studioForm.value.proxyMode === 'bound' ? studioForm.value.proxyId : '__direct__', onChange: (ev) => { ev.target.value === '__direct__' ? (studioForm.value.proxyMode = 'direct', studioForm.value.proxyId = '') : (studioForm.value.proxyMode = 'bound', studioForm.value.proxyId = ev.target.value); } }, [
+                    h('select', {
+                      class: 'select',
+                      value: studioForm.value.proxyMode === 'auto' ? '__auto__' : (studioForm.value.proxyMode === 'bound' ? studioForm.value.proxyId : '__direct__'),
+                      onChange: (ev) => {
+                        const v = ev.target.value;
+                        if (v === '__auto__') { studioForm.value.proxyMode = 'auto'; studioForm.value.proxyId = ''; }
+                        else if (v === '__direct__') { studioForm.value.proxyMode = 'direct'; studioForm.value.proxyId = ''; }
+                        else { studioForm.value.proxyMode = 'bound'; studioForm.value.proxyId = v; }
+                      },
+                    }, [
+                      !studioIsEdit.value && proxies.value.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（本次: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
                       h('option', { value: '__direct__' }, '服务器直连'),
                       ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}${px.probeOk === false ? ' [离线]' : px.latencyMs ? ` · ${px.latencyMs}ms` : ''}`)),
                     ]),
@@ -6065,6 +6109,20 @@ return defineComponent({
           ]),
         ]),
       ]) : null,
+
+      /* MODAL 6: Portable Account Credential Export/Import */
+      credModalMode.value && globalThis.__CPH_PRO__?.AccountCredentialModal
+        ? h(globalThis.__CPH_PRO__.AccountCredentialModal, {
+            mode: credModalMode.value,
+            channelId: 'custom-api',
+            channelName: '自定义 API 池',
+            account: credModalAccount.value,
+            proxies: proxies.value,
+            onClose: () => { credModalMode.value = ''; credModalAccount.value = null; },
+            onImported: () => { loadAll(); emit('refresh-sidebar'); },
+            onNotify: (msg, lv) => emit('notify', msg, lv),
+          })
+        : null,
     ]);
   },
 });
@@ -10453,6 +10511,7 @@ export function create_SettingsSystemOpsPanel() {
               h('div', { class: 'cph-cfg-sub' }, '每日 03:30 自动执行 VACUUM INTO 在线热备（默认保留 7 天 / 至少 3 份）'),
             ]),
             h('div', { class: 'row', style: { gap: '6px' } }, [
+              h('button', { type: 'button', class: 'btn sm', onClick: () => { if (typeof window !== 'undefined') window.location.hash = '#settings/oss'; } }, '配置 OSS 云备份'),
               h('button', { type: 'button', class: 'btn sm', disabled: loadingSnap.value, onClick: loadSnapshots }, '刷新'),
               h('button', { type: 'button', class: 'btn primary sm', disabled: creatingSnap.value, onClick: createSnapshotNow }, creatingSnap.value ? '热备中...' : '立即生成热备'),
             ]),
@@ -10490,6 +10549,1028 @@ export function create_SettingsSystemOpsPanel() {
                 ),
           ]),
         ]),
+      ]);
+    },
+  });
+}
+
+export async function fetchNextProxyPreview(channelId) {
+  const R = globalThis.__CPH_RUNTIME__;
+  if (!R?.apiFetch) return null;
+  const qs = channelId ? `?channelId=${encodeURIComponent(String(channelId))}` : '';
+  return R.apiFetch(`/api/proxies/next${qs}`);
+}
+
+export function create_AccountCredentialModal() {
+  const R = globalThis.__CPH_RUNTIME__;
+  const { defineComponent, ref, computed, watch, createVNode: h, normalizeClass: wt } = R.vue;
+  const Icon = R.Icon;
+
+  return defineComponent({
+    name: 'AccountCredentialModal',
+    props: {
+      mode: { type: String, default: '' },
+      channelId: { type: String, required: true },
+      channelName: { type: String, default: '' },
+      account: { type: Object, default: null },
+      proxies: { type: Array, default: () => [] },
+    },
+    emits: ['close', 'imported', 'notify'],
+    setup(props, { emit }) {
+      const loadingExport = ref(false);
+      const exportError = ref('');
+      const exportData = ref(null);
+      const copied = ref(false);
+
+      const importText = ref('');
+      const customName = ref('');
+      const proxyMode = ref('auto');
+      const proxyId = ref('');
+      const onDuplicate = ref('create');
+      const importing = ref(false);
+      const dragOver = ref(false);
+      const nextProxyHint = ref(null);
+      const fileInputRef = ref(null);
+
+      async function loadNextProxy() {
+        try {
+          const res = await fetchNextProxyPreview(props.channelId);
+          nextProxyHint.value = res?.nextProxy || null;
+        } catch {
+          nextProxyHint.value = null;
+        }
+      }
+
+      async function loadExport() {
+        if (!props.account?.id) return;
+        loadingExport.value = true;
+        exportError.value = '';
+        exportData.value = null;
+        try {
+          exportData.value = await R.apiFetch(`/api/channels/${encodeURIComponent(props.channelId)}/accounts/${encodeURIComponent(props.account.id)}/export-credential`);
+        } catch (err) {
+          exportError.value = err?.message || '导出账号凭证失败';
+        } finally {
+          loadingExport.value = false;
+        }
+      }
+
+      watch(
+        () => [props.mode, props.channelId, props.account?.id],
+        ([m]) => {
+          copied.value = false;
+          if (m === 'export') {
+            void loadExport();
+          } else if (m === 'import') {
+            importText.value = '';
+            customName.value = '';
+            onDuplicate.value = 'create';
+            const hasPx = Array.isArray(props.proxies) && props.proxies.length > 0;
+            proxyMode.value = hasPx ? 'auto' : 'direct';
+            proxyId.value = '';
+            if (hasPx) void loadNextProxy();
+          }
+        },
+        { immediate: true },
+      );
+
+      const formattedExportJson = computed(() => (exportData.value?.bundle ? JSON.stringify(exportData.value.bundle, null, 2) : ''));
+
+      async function copyExportJson() {
+        if (!formattedExportJson.value) return;
+        const ok = await R.copyToClipboard(formattedExportJson.value);
+        emit('notify', ok ? '已复制完整账号凭证 JSON（不含代理信息）' : '复制失败，请手动全选复制', ok ? 'info' : 'error');
+        if (ok) {
+          copied.value = true;
+          setTimeout(() => { copied.value = false; }, 1800);
+        }
+      }
+
+      function downloadExportJson() {
+        if (!formattedExportJson.value) return;
+        const blob = new Blob([formattedExportJson.value], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = exportData.value?.fileName || `cph-cred-${props.channelId}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        emit('notify', `已下载凭证文件 ${a.download}`);
+      }
+
+      function readJsonFile(file) {
+        if (!file) return;
+        if (file.size > 5 * 1024 * 1024) {
+          emit('notify', '凭证文件过大（上限 5MB）', 'error');
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          importText.value = String(reader.result || '').trim();
+        };
+        reader.onerror = () => emit('notify', '读取凭证文件失败', 'error');
+        reader.readAsText(file, 'utf-8');
+      }
+
+      const importPreview = computed(() => {
+        const raw = importText.value.trim();
+        if (!raw) return null;
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return { valid: false, error: 'JSON 格式不完整或存在语法错误，请粘贴完整导出的凭证 JSON' };
+        }
+        if (!parsed || typeof parsed !== 'object') {
+          return { valid: false, error: '凭证内容必须是 JSON 对象或数组' };
+        }
+        const items = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed.accounts) && parsed.format !== 'cph-account-credential'
+            ? parsed.accounts
+            : [parsed];
+        if (items.length === 0) return { valid: false, error: '凭证数组为空' };
+        const first = items[0] || {};
+        const isBundle = first.format === 'cph-account-credential' || Boolean(first.account?.credentials);
+        const srcCid = typeof first.channelId === 'string' && first.channelId.trim() ? first.channelId.trim() : null;
+        const mismatch = items.find((it) => it && typeof it.channelId === 'string' && it.channelId.trim() && it.channelId.trim() !== props.channelId);
+        if (mismatch) {
+          return {
+            valid: false,
+            error: `渠道不匹配：该凭证属于「${mismatch.channelName || mismatch.channelId} (${mismatch.channelId})」，请切换到对应反代专区后导入`,
+          };
+        }
+        const credObj = isBundle ? (first.account?.credentials || {}) : (first.credentials || first);
+        const keys = credObj && typeof credObj === 'object' ? Object.keys(credObj).filter(Boolean) : [];
+        const hasFp = isBundle && first.account?.fingerprint && Object.keys(first.account.fingerprint).length > 0;
+        return {
+          valid: keys.length > 0,
+          error: keys.length > 0 ? '' : '未检测到有效凭据字段',
+          count: items.length,
+          isBundle,
+          channelId: srcCid || props.channelId,
+          accountName: isBundle ? (first.account?.name || '') : (first.name || ''),
+          keyCount: keys.length,
+          sampleKeys: keys.slice(0, 6),
+          hasFp,
+        };
+      });
+
+      async function submitImport() {
+        if (importing.value) return;
+        const raw = importText.value.trim();
+        if (!raw) {
+          emit('notify', '请先粘贴凭证 JSON 或上传 .json 文件', 'error');
+          return;
+        }
+        if (importPreview.value && !importPreview.value.valid) {
+          emit('notify', importPreview.value.error || '凭证格式无效', 'error');
+          return;
+        }
+        importing.value = true;
+        try {
+          const res = await R.apiFetch(`/api/channels/${encodeURIComponent(props.channelId)}/accounts/import-credential`, {
+            method: 'POST',
+            body: JSON.stringify({
+              payload: raw,
+              name: customName.value.trim() || undefined,
+              proxyMode: proxyMode.value,
+              proxyId: proxyMode.value === 'bound' ? proxyId.value : null,
+              onDuplicate: onDuplicate.value,
+            }),
+          });
+          const parts = [];
+          if (res.importedCount > 0) parts.push(`新增 ${res.importedCount} 个`);
+          if (res.updatedCount > 0) parts.push(`更新 ${res.updatedCount} 个`);
+          if (res.skippedCount > 0) parts.push(`跳过 ${res.skippedCount} 个`);
+          const pxSummary = Array.isArray(res.assignedProxies) && res.assignedProxies.length > 0
+            ? ` · 代理: ${res.assignedProxies.slice(0, 2).map((p) => p.proxyLabel).join(', ')}${res.assignedProxies.length > 2 ? ' 等' : ''}`
+            : '';
+          emit('notify', `凭证导入完成（${parts.join(' / ') || '无变更'}）${pxSummary}`);
+          emit('imported', res);
+          emit('close');
+        } catch (err) {
+          emit('notify', err?.message || '导入凭证失败', 'error');
+        } finally {
+          importing.value = false;
+        }
+      }
+
+      return () => {
+        if (!props.mode) return null;
+        const isExport = props.mode === 'export';
+        const pxList = Array.isArray(props.proxies) ? props.proxies : [];
+        return h('div', {
+          class: 'modal-mask',
+          onClick: (ev) => { if (ev.target === ev.currentTarget) emit('close'); },
+        }, [
+          h('div', { class: 'modal-box', style: { 'max-width': '620px', width: '94vw' } }, [
+            h('div', { class: 'modal-header' }, [
+              h('div', { class: 'modal-title' }, isExport
+                ? `导出账号凭证 — ${props.account?.name || ''}`
+                : `导入 ${props.channelName || props.channelId} 账号凭证`),
+              h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => emit('close') }, [h(Icon, { name: 'close', size: 16 })]),
+            ]),
+            isExport
+              ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
+                  h('div', {
+                    style: {
+                      padding: '10px 12px',
+                      'border-radius': '8px',
+                      background: 'var(--surface-subtle)',
+                      border: '1px solid var(--border)',
+                      'font-size': '12px',
+                      color: 'var(--ink-secondary)',
+                      'line-height': '1.55',
+                    },
+                  }, '导出的凭证包包含该账号完整访问令牌与绑定设备指纹，可直接发给他人导入任意同类反代实例。系统已自动剥离您的本地代理节点信息，不会泄露您的代理地址与密码。'),
+                  loadingExport.value
+                    ? h('div', { class: 'text-muted', style: { padding: '20px 0', 'text-align': 'center', 'font-size': '13px' } }, '正在生成便携凭证包…')
+                    : exportError.value
+                      ? h('div', { class: 'text-rose', style: { padding: '12px', border: '1px solid var(--border)', 'border-radius': '8px', 'font-size': '12.5px' } }, exportError.value)
+                      : exportData.value
+                        ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '10px' } }, [
+                            h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                              h('span', { class: 'pill blue' }, props.channelName || props.channelId),
+                              exportData.value.renewal?.badge ? h('span', { class: wt(['pill', exportData.value.renewal.renewable || exportData.value.renewal.status === 'permanent' ? 'green' : 'amber']) }, exportData.value.renewal.badge) : null,
+                              h('span', { class: 'pill' }, `${(exportData.value.credentialKeys || []).length} 项凭证字段`),
+                              exportData.value.hasFingerprint ? h('span', { class: 'pill' }, '含设备指纹') : null,
+                              h('span', { class: 'pill green' }, '已剥离本地代理'),
+                            ]),
+                            h('textarea', {
+                              class: 'textarea mono',
+                              rows: 11,
+                              readonly: true,
+                              style: { 'font-size': '11.5px', 'line-height': '1.45', background: 'var(--surface-subtle)' },
+                              value: formattedExportJson.value,
+                            }),
+                            h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap', 'margin-top': '2px' } }, [
+                              h('span', { class: 'mono text-muted', style: { 'font-size': '11.5px' } }, exportData.value.fileName),
+                              h('div', { class: 'row', style: { gap: '8px' } }, [
+                                h('button', { type: 'button', class: 'btn sm', onClick: () => emit('close') }, '关闭'),
+                                h('button', { type: 'button', class: 'btn sm', onClick: copyExportJson }, [
+                                  h(Icon, { name: copied.value ? 'check' : 'copy', size: 13 }),
+                                  copied.value ? ' 已复制' : ' 复制凭证 JSON',
+                                ]),
+                                h('button', { type: 'button', class: 'btn primary sm', onClick: downloadExportJson }, [
+                                  h(Icon, { name: 'upload', size: 13 }),
+                                  ' 下载 .json 文件',
+                                ]),
+                              ]),
+                            ]),
+                          ])
+                        : null,
+                ])
+              : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
+                  h('div', {
+                    style: {
+                      padding: '12px',
+                      'border-radius': '8px',
+                      border: dragOver.value ? '1.5px dashed var(--accent)' : '1px dashed var(--border)',
+                      background: 'var(--surface-subtle)',
+                      display: 'flex',
+                      'align-items': 'center',
+                      'justify-content': 'space-between',
+                      gap: '10px',
+                      'flex-wrap': 'wrap',
+                    },
+                    onDragover: (ev) => { ev.preventDefault(); dragOver.value = true; },
+                    onDragleave: () => { dragOver.value = false; },
+                    onDrop: (ev) => {
+                      ev.preventDefault();
+                      dragOver.value = false;
+                      const f = ev.dataTransfer?.files?.[0];
+                      if (f) readJsonFile(f);
+                    },
+                  }, [
+                    h('div', { style: { 'font-size': '12px', color: 'var(--ink-secondary)' } }, '将导出的 .json 凭证文件拖到此处，或点击右侧选择文件（也支持直接粘贴下方 JSON）'),
+                    h('input', {
+                      ref: fileInputRef,
+                      type: 'file',
+                      accept: '.json,application/json,text/plain',
+                      style: { display: 'none' },
+                      onChange: (ev) => {
+                        const f = ev.target?.files?.[0];
+                        if (f) readJsonFile(f);
+                        ev.target.value = '';
+                      },
+                    }),
+                    h('button', { type: 'button', class: 'btn sm', onClick: () => fileInputRef.value?.click?.() }, [
+                      h(Icon, { name: 'upload', size: 13 }),
+                      ' 选择 .json 文件',
+                    ]),
+                  ]),
+                  h('div', { class: 'field', style: { margin: 0 } }, [
+                    h('label', null, '凭证 JSON 内容（支持单个/多个便携凭证包或平台原始 credentials.json）'),
+                    h('textarea', {
+                      class: 'textarea mono',
+                      rows: 7,
+                      style: { 'font-size': '11.5px' },
+                      value: importText.value,
+                      onInput: (ev) => { importText.value = ev.target.value; },
+                      placeholder: '{"format":"cph-account-credential","version":1,"channelId":"' + props.channelId + '","account":{...}}',
+                    }),
+                  ]),
+                  importPreview.value
+                    ? h('div', {
+                        style: {
+                          padding: '8px 10px',
+                          'border-radius': '8px',
+                          border: '1px solid var(--border)',
+                          background: importPreview.value.valid ? 'var(--surface-subtle)' : '#fef2f2',
+                          'font-size': '12px',
+                          color: importPreview.value.valid ? 'var(--ink)' : '#b91c1c',
+                        },
+                      }, importPreview.value.valid
+                        ? `解析就绪：${importPreview.value.isBundle ? '标准凭证包' : '原始通道凭据'} · ${importPreview.value.count} 个账号${importPreview.value.accountName ? `（${importPreview.value.accountName}）` : ''} · ${importPreview.value.keyCount} 项字段${importPreview.value.hasFp ? ' · 含设备指纹' : ''}`
+                        : importPreview.value.error)
+                    : null,
+                  h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px' } }, [
+                    h('div', { class: 'field', style: { margin: 0 } }, [
+                      h('label', null, '自定义账号备注（可选）'),
+                      h('input', {
+                        class: 'input',
+                        value: customName.value,
+                        onInput: (ev) => { customName.value = ev.target.value; },
+                        placeholder: importPreview.value?.accountName ? `默认沿用：${importPreview.value.accountName}` : '留空沿用原账号名称',
+                      }),
+                    ]),
+                    h('div', { class: 'field', style: { margin: 0 } }, [
+                      h('label', null, '出口代理分配'),
+                      h('select', {
+                        class: 'select',
+                        value: proxyMode.value === 'auto' ? '__auto__' : (proxyMode.value === 'bound' ? proxyId.value : '__direct__'),
+                        onChange: (ev) => {
+                          const v = ev.target.value;
+                          if (v === '__auto__') { proxyMode.value = 'auto'; proxyId.value = ''; }
+                          else if (v === '__direct__') { proxyMode.value = 'direct'; proxyId.value = ''; }
+                          else { proxyMode.value = 'bound'; proxyId.value = v; }
+                        },
+                      }, [
+                        pxList.length > 0 ? h('option', { value: '__auto__' }, `自动轮询代理${nextProxyHint.value ? `（本次: [${nextProxyHint.value.protocol}] ${nextProxyHint.value.label}）` : '（按顺序分配）'}`) : null,
+                        h('option', { value: '__direct__' }, '服务器直连 (Direct)'),
+                        ...pxList.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}${px.exitIp ? ` · ${px.exitIp}` : ''}`)),
+                      ]),
+                    ]),
+                  ]),
+                  h('div', { class: 'field', style: { margin: 0 } }, [
+                    h('label', null, '同凭证重复处理'),
+                    h('select', {
+                      class: 'select',
+                      value: onDuplicate.value,
+                      onChange: (ev) => { onDuplicate.value = ev.target.value; },
+                    }, [
+                      h('option', { value: 'create' }, '始终作为新账号导入'),
+                      h('option', { value: 'update' }, '检测到同凭证时覆盖更新原账号'),
+                      h('option', { value: 'skip' }, '检测到同凭证时自动跳过'),
+                    ]),
+                  ]),
+                  h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px', 'margin-top': '4px' } }, [
+                    h('button', { type: 'button', class: 'btn sm', onClick: () => emit('close') }, '取消'),
+                    h('button', {
+                      type: 'button',
+                      class: 'btn primary sm',
+                      disabled: importing.value || !importText.value.trim() || Boolean(importPreview.value && !importPreview.value.valid),
+                      onClick: submitImport,
+                    }, importing.value ? '正在导入…' : '确认导入凭证'),
+                  ]),
+                ]),
+          ]),
+        ]);
+      };
+    },
+  });
+}
+
+export function create_SettingsOssBackupPanel() {
+  const R = globalThis.__CPH_RUNTIME__;
+  const { defineComponent, ref, computed, onMounted, createVNode: h, normalizeClass: wt } = R.vue;
+  const Icon = R.Icon;
+
+  const PROVIDERS = [
+    { id: 'aliyun', label: '阿里云 OSS', endpoint: 'https://oss-cn-hangzhou.aliyuncs.com', region: 'cn-hangzhou', pathStyle: false },
+    { id: 'cos', label: '腾讯云 COS', endpoint: 'https://cos.ap-guangzhou.myqcloud.com', region: 'ap-guangzhou', pathStyle: false },
+    { id: 'r2', label: 'Cloudflare R2', endpoint: 'https://<account-id>.r2.cloudflarestorage.com', region: 'auto', pathStyle: true },
+    { id: 'minio', label: 'MinIO / RustFS', endpoint: 'http://127.0.0.1:9000', region: 'us-east-1', pathStyle: true },
+    { id: 'qiniu', label: '七牛云 Kodo', endpoint: 'https://s3.cn-east-1.qiniucs.com', region: 'cn-east-1', pathStyle: false },
+    { id: 'aws', label: 'AWS S3', endpoint: 'https://s3.us-east-1.amazonaws.com', region: 'us-east-1', pathStyle: false },
+    { id: 's3', label: '通用 S3', endpoint: 'https://s3.example.com', region: 'us-east-1', pathStyle: true },
+  ];
+
+  function fmtTimeBj(ts) {
+    if (!ts) return '尚未执行';
+    const ms = typeof ts === 'number' ? ts : Date.parse(String(ts));
+    if (!Number.isFinite(ms) || ms <= 0) return '—';
+    const d = new Date(ms + 8 * 3600_000);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+  }
+
+  function fmtSize(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return '0 B';
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  return defineComponent({
+    name: 'SettingsOssBackupPanel',
+    emits: ['notify'],
+    setup(_props, { emit }) {
+      const loading = ref(false);
+      const saving = ref(false);
+      const testing = ref(false);
+      const backingUp = ref(false);
+      const loadingList = ref(false);
+      const busyKey = ref('');
+      const testResult = ref(null);
+      const confirmModal = ref(null);
+
+      const statusData = ref(null);
+      const backups = ref([]);
+      const totalCloudBytes = ref(0);
+      const proxies = ref([]);
+
+      const form = ref({
+        enabled: false,
+        provider: 'aliyun',
+        endpoint: '',
+        region: 'cn-hangzhou',
+        bucket: '',
+        accessKeyId: '',
+        accessKeySecret: '',
+        prefix: 'cph-backups/',
+        forcePathStyle: false,
+        proxyId: '',
+        backupFormat: 'both',
+        schedule: 'daily',
+        scheduleHour: 3,
+        keepCount: 14,
+        notifyWebhook: true,
+      });
+
+      const hasSavedSecret = computed(() => Boolean(statusData.value?.config?.hasSecret));
+      const maskedSecret = computed(() => statusData.value?.config?.accessKeySecretMasked || '****');
+      const isConfigured = computed(() => Boolean(statusData.value?.configured));
+      const runState = computed(() => statusData.value?.state || {});
+      const activeProviderMeta = computed(() => PROVIDERS.find((p) => p.id === form.value.provider) || PROVIDERS[0]);
+
+      function hydrateFromStatus(st) {
+        statusData.value = st;
+        const c = st?.config || {};
+        form.value = {
+          enabled: Boolean(c.enabled),
+          provider: c.provider || 'aliyun',
+          endpoint: c.endpoint || '',
+          region: c.region || 'cn-hangzhou',
+          bucket: c.bucket || '',
+          accessKeyId: c.accessKeyId || '',
+          accessKeySecret: '',
+          prefix: c.prefix !== undefined ? c.prefix : 'cph-backups/',
+          forcePathStyle: Boolean(c.forcePathStyle),
+          proxyId: c.proxyId || '',
+          backupFormat: c.backupFormat || 'both',
+          schedule: c.schedule || 'daily',
+          scheduleHour: Number.isFinite(Number(c.scheduleHour)) ? Number(c.scheduleHour) : 3,
+          keepCount: Number.isFinite(Number(c.keepCount)) ? Number(c.keepCount) : 14,
+          notifyWebhook: c.notifyWebhook !== false,
+        };
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('cph:oss-status', {
+            detail: { enabled: Boolean(c.enabled), configured: Boolean(st?.configured), lastOk: st?.state?.lastBackupOk },
+          }));
+        }
+      }
+
+      async function loadConfig(alsoList = true) {
+        loading.value = true;
+        try {
+          const [st, pxRes] = await Promise.all([
+            R.apiFetch('/api/system/oss-backup/config'),
+            R.apiFetch('/api/proxies').catch(() => ({ proxies: [] })),
+          ]);
+          proxies.value = Array.isArray(pxRes?.proxies) ? pxRes.proxies : [];
+          hydrateFromStatus(st);
+          if (alsoList && st?.configured) {
+            await loadBackups(true);
+          }
+        } catch (err) {
+          emit('notify', err?.message || '加载 OSS 备份配置失败', 'error');
+        } finally {
+          loading.value = false;
+        }
+      }
+
+      async function loadBackups(silent = false) {
+        loadingList.value = true;
+        try {
+          const res = await R.apiFetch('/api/system/oss-backup/list');
+          backups.value = Array.isArray(res?.items) ? res.items : [];
+          totalCloudBytes.value = Number(res?.totalBytes || 0);
+        } catch (err) {
+          if (!silent) emit('notify', err?.message || '拉取 OSS 云端备份清单失败', 'error');
+        } finally {
+          loadingList.value = false;
+        }
+      }
+
+      function selectProvider(p) {
+        const prevMeta = PROVIDERS.find((x) => x.id === form.value.provider);
+        form.value.provider = p.id;
+        if (!form.value.region || (prevMeta && form.value.region === prevMeta.region)) {
+          form.value.region = p.region;
+        }
+        form.value.forcePathStyle = p.pathStyle;
+      }
+
+      function buildPayload() {
+        return {
+          enabled: Boolean(form.value.enabled),
+          provider: form.value.provider,
+          endpoint: form.value.endpoint.trim(),
+          region: form.value.region.trim(),
+          bucket: form.value.bucket.trim(),
+          accessKeyId: form.value.accessKeyId.trim(),
+          ...(form.value.accessKeySecret.trim() ? { accessKeySecret: form.value.accessKeySecret.trim() } : {}),
+          prefix: form.value.prefix.trim(),
+          forcePathStyle: Boolean(form.value.forcePathStyle),
+          proxyId: form.value.proxyId ? form.value.proxyId : null,
+          backupFormat: form.value.backupFormat,
+          schedule: form.value.schedule,
+          scheduleHour: Number(form.value.scheduleHour || 0),
+          keepCount: Number(form.value.keepCount || 14),
+          notifyWebhook: Boolean(form.value.notifyWebhook),
+        };
+      }
+
+      async function saveConfigNow() {
+        if (saving.value) return;
+        saving.value = true;
+        try {
+          const res = await R.apiFetch('/api/system/oss-backup/config', {
+            method: 'PUT',
+            body: JSON.stringify(buildPayload()),
+          });
+          hydrateFromStatus(res);
+          emit('notify', 'OSS 云备份配置已保存');
+          if (res?.configured) {
+            await loadBackups(true);
+          }
+        } catch (err) {
+          emit('notify', err?.message || '保存 OSS 备份配置失败', 'error');
+        } finally {
+          saving.value = false;
+        }
+      }
+
+      async function testConnectionNow() {
+        if (testing.value) return;
+        testing.value = true;
+        testResult.value = null;
+        try {
+          const res = await R.apiFetch('/api/system/oss-backup/test', {
+            method: 'POST',
+            body: JSON.stringify(buildPayload()),
+            timeoutMs: 30000,
+          });
+          testResult.value = { ok: true, message: `连接成功（读写删自检通过，耗时 ${res.latencyMs}ms${res.usedProxy ? ' · 经代理' : ''}）` };
+          emit('notify', testResult.value.message);
+        } catch (err) {
+          testResult.value = { ok: false, message: err?.message || 'OSS 连接测试失败' };
+          emit('notify', testResult.value.message, 'error');
+        } finally {
+          testing.value = false;
+        }
+      }
+
+      async function runBackupNow() {
+        if (backingUp.value) return;
+        backingUp.value = true;
+        try {
+          const res = await R.apiFetch('/api/system/oss-backup/run', {
+            method: 'POST',
+            body: JSON.stringify({ format: form.value.backupFormat }),
+            timeoutMs: 180000,
+          });
+          const names = (res.uploaded || []).map((f) => `${f.fileName} (${fmtSize(f.size)})`).join('、');
+          const pruneTxt = res.prunedCount > 0 ? `，清理旧文件 ${res.prunedCount} 个` : '';
+          emit('notify', `OSS 备份完成（${res.durationMs}ms）：${names}${pruneTxt}`);
+          await loadConfig(true);
+        } catch (err) {
+          emit('notify', err?.message || '执行 OSS 备份失败', 'error');
+        } finally {
+          backingUp.value = false;
+        }
+      }
+
+      async function downloadBackupItem(item) {
+        if (!item?.key) return;
+        busyKey.value = `dl:${item.key}`;
+        try {
+          const headers = {};
+          const tok = typeof localStorage !== 'undefined' ? localStorage.getItem('cph_admin_token') : '';
+          if (tok) headers.Authorization = `Bearer ${tok}`;
+          const res = await fetch(`/api/system/oss-backup/download?key=${encodeURIComponent(item.key)}`, {
+            method: 'GET',
+            headers,
+            credentials: 'include',
+          });
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => null);
+            throw new Error(errJson?.error || `下载失败 (HTTP ${res.status})`);
+          }
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = item.fileName || 'cph-backup.gz';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          emit('notify', `已开始下载 ${item.fileName}`);
+        } catch (err) {
+          emit('notify', err?.message || '下载云端备份失败', 'error');
+        } finally {
+          busyKey.value = '';
+        }
+      }
+
+      function askRestore(item) {
+        confirmModal.value = {
+          title: '确认从 OSS 云端备份恢复',
+          message: `即将从「${item.fileName}」（${fmtSize(item.size)}）热恢复配置、代理、账号与路由数据。恢复前系统会自动创建一份本地 SQLite 安全快照，且不会覆盖当前的 OSS 配置。是否继续？`,
+          confirmText: '确认热恢复',
+          danger: false,
+          onConfirm: async () => {
+            confirmModal.value = null;
+            busyKey.value = `rst:${item.key}`;
+            try {
+              const res = await R.apiFetch('/api/system/oss-backup/restore', {
+                method: 'POST',
+                body: JSON.stringify({ key: item.key }),
+                timeoutMs: 120000,
+              });
+              emit('notify', `云端恢复成功：+${res.proxiesImported || 0} 代理 / +${res.accountsImported || 0} 账号 / +${res.routesImported || 0} 路由 / +${res.keysImported || 0} 密钥`);
+            } catch (err) {
+              emit('notify', err?.message || '从 OSS 云端恢复失败', 'error');
+            } finally {
+              busyKey.value = '';
+            }
+          },
+        };
+      }
+
+      function askDelete(item) {
+        confirmModal.value = {
+          title: '删除云端备份文件',
+          message: `确定永久删除 OSS 对象「${item.fileName}」？此操作不可撤销。`,
+          confirmText: '确认删除',
+          danger: true,
+          onConfirm: async () => {
+            confirmModal.value = null;
+            busyKey.value = `del:${item.key}`;
+            try {
+              await R.apiFetch('/api/system/oss-backup/object', {
+                method: 'DELETE',
+                body: JSON.stringify({ key: item.key }),
+              });
+              emit('notify', `已删除云端备份 ${item.fileName}`);
+              await loadBackups(true);
+            } catch (err) {
+              emit('notify', err?.message || '删除云端备份失败', 'error');
+            } finally {
+              busyKey.value = '';
+            }
+          },
+        };
+      }
+
+      onMounted(() => {
+        void loadConfig(true);
+      });
+
+      return () => h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+        /* 1. Status & Quick Actions Card */
+        h('section', { class: 'cph-cfg-card' }, [
+          h('div', { class: 'cph-cfg-head' }, [
+            h('div', { style: { flex: '1', 'min-width': '240px' } }, [
+              h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                h('div', { class: 'cph-cfg-title' }, 'OSS 对象存储云端备份'),
+                h('span', { class: wt(['pill', form.value.enabled && isConfigured.value ? 'green' : isConfigured.value ? 'blue' : 'amber']) },
+                  form.value.enabled && isConfigured.value ? '自动备份已启用' : isConfigured.value ? '已配置（手动）' : '尚未配置'),
+              ]),
+              h('div', { class: 'cph-cfg-sub' }, '兼容阿里云 OSS / 腾讯云 COS / Cloudflare R2 / MinIO / RustFS / 七牛 / AWS S3；支持定时上传 SQLite 热备与便携 JSON，支持下载与热恢复。'),
+            ]),
+            h('div', { class: 'row', style: { gap: '6px', 'flex-shrink': '0' } }, [
+              h('button', { type: 'button', class: 'btn sm', disabled: testing.value || loading.value, onClick: testConnectionNow }, testing.value ? '测试中…' : '测试连接'),
+              h('button', { type: 'button', class: 'btn primary sm', disabled: backingUp.value || !isConfigured.value, onClick: runBackupNow }, backingUp.value ? '备份上传中…' : '立即备份到 OSS'),
+            ]),
+          ]),
+          h('div', { class: 'cph-cfg-body' }, [
+            h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px' } }, [
+              h('div', { style: { padding: '10px 12px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
+                h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '目标存储桶'),
+                h('div', { class: 'mono', style: { 'font-size': '12.5px', 'font-weight': '600', 'margin-top': '4px', overflow: 'hidden', 'text-overflow': 'ellipsis' } },
+                  statusData.value?.config?.bucket ? `${statusData.value.config.bucket}/${statusData.value.config.prefix || ''}` : '未配置'),
+              ]),
+              h('div', { style: { padding: '10px 12px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
+                h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '最近一次备份'),
+                h('div', { class: 'row', style: { gap: '6px', 'margin-top': '4px', 'flex-wrap': 'wrap' } }, [
+                  h('span', { class: 'mono', style: { 'font-size': '12.5px', 'font-weight': '600' } }, fmtTimeBj(runState.value.lastBackupAt)),
+                  runState.value.lastBackupOk === true ? h('span', { class: 'pill green', style: { 'font-size': '10.5px' } }, '成功') : null,
+                  runState.value.lastBackupOk === false ? h('span', { class: 'pill red', style: { 'font-size': '10.5px' } }, '失败') : null,
+                ]),
+              ]),
+              h('div', { style: { padding: '10px 12px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
+                h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '下次定时执行'),
+                h('div', { class: 'mono', style: { 'font-size': '12.5px', 'font-weight': '600', 'margin-top': '4px' } },
+                  statusData.value?.nextRunAt ? fmtTimeBj(statusData.value.nextRunAt) : '未开启定时'),
+              ]),
+              h('div', { style: { padding: '10px 12px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
+                h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '云端留存备份'),
+                h('div', { class: 'mono tabular', style: { 'font-size': '12.5px', 'font-weight': '600', 'margin-top': '4px' } },
+                  `${backups.value.length} 个文件 · ${fmtSize(totalCloudBytes.value)}`),
+              ]),
+            ]),
+            runState.value.lastBackupOk === false && runState.value.lastBackupError
+              ? h('div', { style: { 'margin-top': '10px', padding: '8px 10px', 'border-radius': '8px', border: '1px solid #fecaca', background: '#fef2f2', color: '#b91c1c', 'font-size': '12px' } }, `上次备份失败：${runState.value.lastBackupError}`)
+              : null,
+          ]),
+        ]),
+
+        /* 2. OSS Configuration Form */
+        h('section', { class: 'cph-cfg-card' }, [
+          h('div', { class: 'cph-cfg-head' }, [
+            h('div', null, [
+              h('div', { class: 'cph-cfg-title' }, '存储端点与定时策略'),
+              h('div', { class: 'cph-cfg-sub' }, 'AccessKey Secret 保存后仅脱敏显示；如已配置 CREDENTIAL_MASTER_KEY 将自动使用 AES-256-GCM 静态加密存储。'),
+            ]),
+            h('label', { class: 'row', style: { gap: '8px', cursor: 'pointer', 'font-size': '12.5px', 'font-weight': '600' } }, [
+              h('button', {
+                type: 'button',
+                role: 'switch',
+                'aria-checked': String(Boolean(form.value.enabled)),
+                class: wt(['cph-switch', { on: form.value.enabled }]),
+                onClick: () => { form.value.enabled = !form.value.enabled; },
+              }, [h('span', { class: 'cph-switch-dot' })]),
+              h('span', null, form.value.enabled ? '已启用定时云备份' : '未启用定时备份'),
+            ]),
+          ]),
+          h('div', { class: 'cph-cfg-body', style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
+            h('div', { class: 'field', style: { margin: 0 } }, [
+              h('label', null, '对象存储服务商'),
+              h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, PROVIDERS.map((p) =>
+                h('button', {
+                  key: p.id,
+                  type: 'button',
+                  class: wt(['btn sm', form.value.provider === p.id ? 'primary' : '']),
+                  onClick: () => selectProvider(p),
+                }, p.label),
+              )),
+            ]),
+            h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px' } }, [
+              h('div', { class: 'field', style: { margin: 0 } }, [
+                h('label', null, 'Endpoint 接口地址'),
+                h('input', {
+                  class: 'input mono',
+                  value: form.value.endpoint,
+                  placeholder: activeProviderMeta.value.endpoint,
+                  onInput: (ev) => { form.value.endpoint = ev.target.value; },
+                }),
+              ]),
+              h('div', { class: 'field', style: { margin: 0 } }, [
+                h('label', null, 'Bucket 存储桶名称'),
+                h('input', {
+                  class: 'input mono',
+                  value: form.value.bucket,
+                  placeholder: 'my-backup-bucket',
+                  onInput: (ev) => { form.value.bucket = ev.target.value; },
+                }),
+              ]),
+              h('div', { class: 'field', style: { margin: 0 } }, [
+                h('label', null, 'Region 区域'),
+                h('input', {
+                  class: 'input mono',
+                  value: form.value.region,
+                  placeholder: activeProviderMeta.value.region,
+                  onInput: (ev) => { form.value.region = ev.target.value; },
+                }),
+              ]),
+              h('div', { class: 'field', style: { margin: 0 } }, [
+                h('label', null, '备份目录前缀'),
+                h('input', {
+                  class: 'input mono',
+                  value: form.value.prefix,
+                  placeholder: 'cph-backups/',
+                  onInput: (ev) => { form.value.prefix = ev.target.value; },
+                }),
+              ]),
+              h('div', { class: 'field', style: { margin: 0 } }, [
+                h('label', null, 'AccessKey ID'),
+                h('input', {
+                  class: 'input mono',
+                  autocomplete: 'off',
+                  value: form.value.accessKeyId,
+                  placeholder: 'LTAI... / AKID...',
+                  onInput: (ev) => { form.value.accessKeyId = ev.target.value; },
+                }),
+              ]),
+              h('div', { class: 'field', style: { margin: 0 } }, [
+                h('label', null, 'AccessKey Secret'),
+                h('input', {
+                  type: 'password',
+                  class: 'input mono',
+                  autocomplete: 'new-password',
+                  value: form.value.accessKeySecret,
+                  placeholder: hasSavedSecret.value ? `已保存（${maskedSecret.value}），留空保持不变` : '填写 AccessKey Secret',
+                  onInput: (ev) => { form.value.accessKeySecret = ev.target.value; },
+                }),
+              ]),
+              h('div', { class: 'field', style: { margin: 0 } }, [
+                h('label', null, '备份内容格式'),
+                h('select', {
+                  class: 'select',
+                  value: form.value.backupFormat,
+                  onChange: (ev) => { form.value.backupFormat = ev.target.value; },
+                }, [
+                  h('option', { value: 'both' }, '双格式：SQLite 热备 + 便携 JSON（推荐）'),
+                  h('option', { value: 'sqlite' }, '仅 SQLite 一致性热备 (.db.gz)'),
+                  h('option', { value: 'json' }, '仅全量配置便携 JSON (.json.gz)'),
+                ]),
+              ]),
+              h('div', { class: 'field', style: { margin: 0 } }, [
+                h('label', null, '出站网络（海外 R2 / S3 可选代理）'),
+                h('select', {
+                  class: 'select',
+                  value: form.value.proxyId || '',
+                  onChange: (ev) => { form.value.proxyId = ev.target.value; },
+                }, [
+                  h('option', { value: '' }, '服务器直连（默认）'),
+                  ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `[${px.protocol}] ${px.label}${px.exitIp ? ` · ${px.exitIp}` : ''}`)),
+                ]),
+              ]),
+              h('div', { class: 'field', style: { margin: 0 } }, [
+                h('label', null, '自动备份周期'),
+                h('select', {
+                  class: 'select',
+                  value: form.value.schedule,
+                  onChange: (ev) => { form.value.schedule = ev.target.value; },
+                }, [
+                  h('option', { value: 'off' }, '关闭自动备份（仅手动）'),
+                  h('option', { value: '6h' }, '每 6 小时自动备份'),
+                  h('option', { value: '12h' }, '每 12 小时自动备份'),
+                  h('option', { value: 'daily' }, '每天定时自动备份'),
+                  h('option', { value: 'weekly' }, '每周日定时自动备份'),
+                ]),
+              ]),
+              form.value.schedule === 'daily' || form.value.schedule === 'weekly'
+                ? h('div', { class: 'field', style: { margin: 0 } }, [
+                    h('label', null, '每日执行时间（北京时间）'),
+                    h('select', {
+                      class: 'select',
+                      value: String(form.value.scheduleHour),
+                      onChange: (ev) => { form.value.scheduleHour = Number(ev.target.value); },
+                    }, Array.from({ length: 24 }, (_, hr) =>
+                      h('option', { key: hr, value: String(hr) }, `${String(hr).padStart(2, '0')}:00`),
+                    )),
+                  ])
+                : null,
+              h('div', { class: 'field', style: { margin: 0 } }, [
+                h('label', null, '云端滚动保留份数（1~100）'),
+                h('input', {
+                  type: 'number',
+                  min: 1,
+                  max: 100,
+                  class: 'input',
+                  value: form.value.keepCount,
+                  onInput: (ev) => { form.value.keepCount = Math.max(1, Math.min(100, Number(ev.target.value || 14))); },
+                }),
+              ]),
+            ]),
+            h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '12px', 'flex-wrap': 'wrap', padding: '8px 10px', background: 'var(--surface-subtle)', border: '1px solid var(--border)', 'border-radius': '8px' } }, [
+              h('div', { class: 'row', style: { gap: '16px', 'flex-wrap': 'wrap' } }, [
+                h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                  h('input', { type: 'checkbox', checked: form.value.forcePathStyle, onChange: (ev) => { form.value.forcePathStyle = ev.target.checked; } }),
+                  h('span', null, '强制 Path-Style 路径风格（MinIO / R2 / 自建 S3 建议开启）'),
+                ]),
+                h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                  h('input', { type: 'checkbox', checked: form.value.notifyWebhook, onChange: (ev) => { form.value.notifyWebhook = ev.target.checked; } }),
+                  h('span', null, '备份失败时推送 Webhook 告警'),
+                ]),
+              ]),
+              h('div', { class: 'row', style: { gap: '8px' } }, [
+                h('button', { type: 'button', class: 'btn sm', disabled: testing.value, onClick: testConnectionNow }, testing.value ? '自检中…' : '测试连接'),
+                h('button', { type: 'button', class: 'btn primary sm', disabled: saving.value, onClick: saveConfigNow }, saving.value ? '保存中…' : '保存 OSS 配置'),
+              ]),
+            ]),
+            testResult.value
+              ? h('div', {
+                  style: {
+                    padding: '8px 10px',
+                    'border-radius': '8px',
+                    border: `1px solid ${testResult.value.ok ? '#bbf7d0' : '#fecaca'}`,
+                    background: testResult.value.ok ? '#f0fdf4' : '#fef2f2',
+                    color: testResult.value.ok ? '#166534' : '#b91c1c',
+                    'font-size': '12px',
+                  },
+                }, testResult.value.message)
+              : null,
+          ]),
+        ]),
+
+        /* 3. Cloud Backup Objects List */
+        h('section', { class: 'cph-cfg-card' }, [
+          h('div', { class: 'cph-cfg-head' }, [
+            h('div', null, [
+              h('div', { class: 'cph-cfg-title' }, '云端备份文件清单'),
+              h('div', { class: 'cph-cfg-sub' }, '支持直接下载归档、热恢复到当前实例（自动先做本地快照）或删除旧归档。'),
+            ]),
+            h('button', { type: 'button', class: 'btn sm', disabled: loadingList.value || !isConfigured.value, onClick: () => loadBackups(false) }, [
+              h(Icon, { name: 'refresh', size: 13 }),
+              loadingList.value ? ' 加载中…' : ' 刷新清单',
+            ]),
+          ]),
+          h('div', { class: 'cph-cfg-body' }, [
+            !isConfigured.value
+              ? h('div', { class: 'text-muted', style: { 'font-size': '12.5px' } }, '请先填写上方 OSS 参数并保存，保存后即可查看与管理云端备份文件。')
+              : backups.value.length === 0
+                ? h('div', { class: 'text-muted', style: { 'font-size': '12.5px' } }, loadingList.value ? '正在读取云端对象清单…' : '当前备份目录下暂无归档文件，点击上方「立即备份到 OSS」可立刻生成首份云端备份。')
+                : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } }, backups.value.map((item) =>
+                    h('div', {
+                      key: item.key,
+                      class: 'row',
+                      style: { 'justify-content': 'space-between', gap: '10px', 'flex-wrap': 'wrap', padding: '8px 10px', border: '1px solid var(--border)', 'border-radius': '8px', 'font-size': '12px' },
+                    }, [
+                      h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'min-width': '0' } }, [
+                        h('span', { class: wt(['pill', item.kind === 'sqlite' ? 'blue' : 'green']), style: { 'font-size': '10.5px' } }, item.kind === 'sqlite' ? 'SQLite' : 'JSON'),
+                        h('span', { class: 'mono', style: { 'font-weight': '600', color: 'var(--ink)', 'word-break': 'break-all' } }, item.fileName),
+                        h('span', { class: 'text-muted tabular' }, fmtSize(item.size)),
+                        h('span', { class: 'text-muted mono', style: { 'font-size': '11.5px' } }, fmtTimeBj(item.lastModifiedMs || item.lastModified)),
+                      ]),
+                      h('div', { class: 'row', style: { gap: '6px' } }, [
+                        h('button', { type: 'button', class: 'btn sm', disabled: Boolean(busyKey.value), onClick: () => downloadBackupItem(item) }, busyKey.value === `dl:${item.key}` ? '下载中…' : '下载'),
+                        h('button', { type: 'button', class: 'btn sm', disabled: Boolean(busyKey.value), onClick: () => askRestore(item) }, busyKey.value === `rst:${item.key}` ? '恢复中…' : '热恢复'),
+                        h('button', { type: 'button', class: 'btn sm danger', disabled: Boolean(busyKey.value), onClick: () => askDelete(item) }, '删除'),
+                      ]),
+                    ]),
+                  )),
+          ]),
+        ]),
+
+        /* 4. Recent Backup Execution History */
+        Array.isArray(runState.value.history) && runState.value.history.length > 0
+          ? h('section', { class: 'cph-cfg-card' }, [
+              h('div', { class: 'cph-cfg-head' }, [
+                h('div', null, [
+                  h('div', { class: 'cph-cfg-title' }, '最近云备份记录'),
+                  h('div', { class: 'cph-cfg-sub' }, '保留最近 20 次手动与定时备份审计日志'),
+                ]),
+              ]),
+              h('div', { class: 'cph-cfg-body', style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } },
+                runState.value.history.slice(0, 10).map((rec, idx) => h('div', {
+                  key: `${rec.at}-${idx}`,
+                  class: 'row',
+                  style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap', padding: '6px 10px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '12px' },
+                }, [
+                  h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                    h('span', { class: wt(['pill', rec.ok ? 'green' : 'red']), style: { 'font-size': '10.5px' } }, rec.ok ? '成功' : '失败'),
+                    h('span', { class: 'pill', style: { 'font-size': '10.5px' } }, rec.trigger === 'scheduled' ? '定时' : '手动'),
+                    h('span', { class: 'mono text-muted' }, fmtTimeBj(rec.at)),
+                    h('span', { style: { color: rec.ok ? 'var(--ink-secondary)' : '#b91c1c' } },
+                      rec.ok
+                        ? ((rec.files || []).map((f) => `${f.fileName} (${fmtSize(f.size)})`).join(' + ') || '已完成') + (rec.prunedCount ? ` · 清理 ${rec.prunedCount} 旧文件` : '')
+                        : (rec.error || '执行失败')),
+                  ]),
+                  h('span', { class: 'mono text-muted tabular', style: { 'font-size': '11.5px' } }, rec.durationMs ? `${rec.durationMs}ms` : '—'),
+                ])),
+              ),
+            ])
+          : null,
+
+        /* Confirmation Modal */
+        confirmModal.value
+          ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) confirmModal.value = null; } }, [
+              h('div', { class: 'modal-box', style: { 'max-width': '460px' } }, [
+                h('div', { class: 'modal-header' }, [
+                  h('div', { class: 'modal-title' }, confirmModal.value.title),
+                  h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { confirmModal.value = null; } }, [h(Icon, { name: 'close', size: 16 })]),
+                ]),
+                h('p', { style: { margin: '0 0 16px', 'font-size': '13px', 'line-height': '1.6', color: 'var(--ink-secondary)' } }, confirmModal.value.message),
+                h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px' } }, [
+                  h('button', { type: 'button', class: 'btn sm', onClick: () => { confirmModal.value = null; } }, '取消'),
+                  h('button', {
+                    type: 'button',
+                    class: wt(['btn sm', confirmModal.value.danger ? 'danger' : 'primary']),
+                    onClick: () => confirmModal.value?.onConfirm?.(),
+                  }, confirmModal.value.confirmText || '确认'),
+                ]),
+              ]),
+            ])
+          : null,
       ]);
     },
   });
