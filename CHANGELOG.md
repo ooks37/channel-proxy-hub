@@ -7,6 +7,21 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.6.4] — 2026-12-14
+
+### 控制台首屏加载提速：静态资源压缩缓存、版本化长缓存与 overlay 并行预加载
+- **根因定位**：网络带宽正常，慢在前端加载链路上，三个问题叠加：
+  1. 每次请求静态资源时，Node 都会把 1.6MB 主包和 680KB `cph-pro-views.js` 实时重新压缩一遍（br q4 / gzip 5），这样既拖高 TTFB，又抢占事件循环；
+  2. 5 个 overlay 模块由主包顶层 `await import()` 依次加载（`cph-pro-views` → 其静态依赖 `cph-ratio-calc` / `cph-router-pro` → `cph-pod-studios` → `cph-activities-v2`），形成串行瀑布，每一跳多付一个 RTT；
+  3. overlay 与 `sponsor-qr.jpg` 一律返回 `no-cache, must-revalidate`，重复访问时仍要逐个串行发 304 校验。
+- **修复**：
+  - `/assets/*` 新增内存压缩缓存：每个文件按 mtime 与 size 只压缩一次，使用最高质量的 br q11 / gzip 9，在线程池中异步执行，不阻塞事件循环；缓存上限 64MB，启动后在后台按顺序预热；缓存就绪前自动回退到原来的流式压缩。
+  - 带当前版本号 `?v=<APP_VERSION>` 的 `/assets/*` 请求统一返回 `public, max-age=31536000, immutable`；不带版本号或版本号过期的请求，仍保持 `no-cache, must-revalidate`。
+  - `index.html` 为 5 个 overlay 加入 `<link rel="modulepreload">`，HTML 解析阶段即并行下载，消除串行瀑布；版本号随 `version:bump` 自动同步。
+  - smoke 新增回归断言：版本化资源 immutable、过期版本号仍需校验、br 缓存逐字节还原且体积不大于流式压缩结果、`index.html` 中预加载全部 overlay。
+
+---
+
 ## [v1.6.3] — 2026-12-14
 
 ### 紧急性能修复：彻底消除高频 429 突发流量导致事件循环假死与数据库膨胀

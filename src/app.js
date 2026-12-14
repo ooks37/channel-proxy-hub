@@ -329,6 +329,79 @@ export async function buildApp(options = {}) {
         channels: CHANNEL_IDS.length,
         uptimeSec: Math.round(process.uptime()),
     }));
+    // Static asset compression cache: each /assets/* file is compressed ONCE per (mtime, size, encoding)
+    // at max quality (br q11 / gzip 9) off the event loop, instead of re-compressing multi-MB bundles
+    // on every request. Until an entry is ready, requests fall back to the streaming compressor below.
+    let staticAssetRoot = null;
+    const staticCompressCache = new Map();
+    const STATIC_COMPRESS_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+    let staticCompressCacheBytes = 0;
+    const compressStaticBuffer = (buf, enc) => new Promise((resolve, reject) => {
+        const done = (err, out) => (err ? reject(err) : resolve(out));
+        if (enc === 'br') {
+            zlib.brotliCompress(buf, {
+                params: {
+                    [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
+                    [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+                    [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buf.length,
+                },
+            }, done);
+        }
+        else {
+            zlib.gzip(buf, { level: 9 }, done);
+        }
+    });
+    const resolveStaticAssetFile = (pathname) => {
+        if (!staticAssetRoot || !pathname.startsWith('/assets/')) return null;
+        const filePath = path.resolve(staticAssetRoot, '.' + pathname);
+        return filePath.startsWith(path.join(staticAssetRoot, 'assets') + path.sep) ? filePath : null;
+    };
+    const ensureStaticAssetCompressed = async (pathname, enc) => {
+        const filePath = resolveStaticAssetFile(pathname);
+        if (!filePath) return null;
+        let st;
+        try {
+            st = await fs.promises.stat(filePath);
+        }
+        catch {
+            return null;
+        }
+        if (!st.isFile() || st.size < 1024 || st.size > 16 * 1024 * 1024) return null;
+        const key = `${filePath}|${enc}`;
+        const sig = `${st.mtimeMs}|${st.size}`;
+        const hit = staticCompressCache.get(key);
+        if (hit && hit.sig === sig) return hit;
+        if (hit) {
+            staticCompressCacheBytes -= hit.bytes;
+            staticCompressCache.delete(key);
+        }
+        const entry = { sig, bytes: 0, buf: null, promise: null };
+        entry.promise = fs.promises.readFile(filePath)
+            .then((raw) => compressStaticBuffer(raw, enc))
+            .then((out) => {
+            if (staticCompressCache.get(key) !== entry) return out;
+            entry.buf = out;
+            entry.bytes = out.length;
+            staticCompressCacheBytes += out.length;
+            for (const [k, v] of staticCompressCache) {
+                if (staticCompressCacheBytes <= STATIC_COMPRESS_CACHE_MAX_BYTES) break;
+                if (k === key) continue;
+                staticCompressCacheBytes -= v.bytes;
+                staticCompressCache.delete(k);
+            }
+            return out;
+        })
+            .catch(() => {
+            if (staticCompressCache.get(key) === entry) staticCompressCache.delete(key);
+            return null;
+        });
+        staticCompressCache.set(key, entry);
+        return entry;
+    };
+    const peekStaticAssetCompressed = async (pathname, enc) => {
+        const entry = await ensureStaticAssetCompressed(pathname, enc);
+        return entry && entry.buf ? entry.buf : null;
+    };
     app.addHook('onSend', async (req, reply, payload) => {
         reply.header('X-Content-Type-Options', 'nosniff');
         reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -339,6 +412,14 @@ export async function buildApp(options = {}) {
         }
         else if (!pathname.startsWith('/v1/') && !/^\/[^/]+\/v1(?:\/|$)/.test(pathname)) {
             reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-eval' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.geetest.com https://*.geevisit.com https://turing.captcha.qcloud.com https://*.captcha.qcloud.com https://*.captcha.gtimg.com https://*.captcha.qq.com https://ssl.captcha.qq.com; style-src 'self' 'unsafe-inline' https://*.alicdn.com https://*.geetest.com https://*.geevisit.com https://*.captcha.qcloud.com https://*.captcha.gtimg.com https://*.captcha.qq.com; img-src 'self' data: blob: https:; font-src 'self' data: https://*.alicdn.com https://*.geetest.com https://*.geevisit.com https://*.captcha.qcloud.com https://*.captcha.gtimg.com; media-src 'self' blob: https://*.geetest.com https://*.geevisit.com https://*.captcha.qcloud.com https://*.captcha.gtimg.com; connect-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.mmstat.com https://*.geetest.com https://*.geevisit.com https://*.captcha.qcloud.com https://*.captcha.gtimg.com https://*.captcha.qq.com https://ssl.captcha.qq.com; frame-src 'self' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com https://*.geetest.com https://*.geevisit.com https://*.captcha.qcloud.com https://*.captcha.gtimg.com https://*.captcha.qq.com https://ssl.captcha.qq.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
+        }
+        // Versioned assets (`/assets/*?v=<APP_VERSION>`) are content-addressed by the release version,
+        // so they can be cached immutably; un-versioned requests keep `no-cache, must-revalidate`.
+        if (pathname.startsWith('/assets/') && reply.statusCode >= 200 && reply.statusCode < 400) {
+            const vMatch = /[?&]v=([^&#]+)/.exec(String(req.url || ''));
+            if (vMatch && vMatch[1] === APP_VERSION) {
+                reply.header('Cache-Control', 'public, max-age=31536000, immutable');
+            }
         }
         // Safe non-SSE HTTP compression (br / gzip) for static assets & JSON responses >= 1024 bytes
         if (req.method !== 'HEAD' &&
@@ -380,6 +461,13 @@ export async function buildApp(options = {}) {
                         }
                     }
                     else if (typeof payload === 'object' && typeof payload.pipe === 'function') {
+                        const cachedBuf = await peekStaticAssetCompressed(pathname, enc);
+                        if (cachedBuf) {
+                            if (typeof payload.destroy === 'function') payload.destroy();
+                            markCompressedHeaders();
+                            reply.header('Content-Length', String(cachedBuf.length));
+                            return cachedBuf;
+                        }
                         const rawLen = Number(reply.getHeader('content-length') || 0);
                         if (rawLen === 0 || rawLen >= 1024) {
                             const compressor = enc === 'br'
@@ -507,6 +595,24 @@ export async function buildApp(options = {}) {
         path.resolve(process.cwd(), 'dist', 'web'),
     ];
     const webDistDir = webDistCandidates.find((d) => fs.existsSync(path.join(d, 'index.html')));
+    staticAssetRoot = webDistDir || null;
+    if (webDistDir && !options.disableScheduler) {
+        // Pre-warm the static compression cache sequentially in the background (1 file at a time,
+        // off the event loop) so the first visitor after a restart already gets cached br/gzip.
+        setTimeout(async () => {
+            try {
+                const files = fs.readdirSync(path.join(webDistDir, 'assets'))
+                    .filter((f) => /\.(?:js|mjs|css|svg|json)$/i.test(f));
+                for (const f of files) {
+                    for (const enc of ['br', 'gzip']) {
+                        const entry = await ensureStaticAssetCompressed(`/assets/${f}`, enc);
+                        if (entry && entry.promise) await entry.promise;
+                    }
+                }
+            }
+            catch { /* best-effort warm-up */ }
+        }, 1500).unref();
+    }
     const FAVICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#1d4ed8"/><stop offset="100%" stop-color="#0284c7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#g)"/><text x="32" y="42" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="28" fill="#fff">CP</text></svg>';
     app.get('/favicon.svg', async (_req, reply) => reply
         .header('Content-Type', 'image/svg+xml; charset=utf-8')

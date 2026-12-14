@@ -7114,6 +7114,34 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
         const unbr = zlib.brotliDecompressSync(rCustom.rawPayload);
         assert.ok(unbr.length > rCustom.rawPayload.length * 2);
 
+        // Versioned overlay (?v=<package version>) is immutable; stale ?v= stays revalidated.
+        const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
+        const rVersioned = await app.inject({ method: 'GET', url: `/assets/cph-activities-v2.js?v=${pkgVer}`, headers: { 'accept-encoding': 'gzip' } });
+        assert.equal(rVersioned.statusCode, 200);
+        assert.equal(rVersioned.headers['cache-control'], 'public, max-age=31536000, immutable');
+        const rStaleVer = await app.inject({ method: 'GET', url: '/assets/cph-activities-v2.js?v=0.0.0-stale', headers: { 'accept-encoding': 'gzip' } });
+        assert.equal(rStaleVer.headers['cache-control'], 'no-cache, must-revalidate');
+
+        // Static compression cache: once warmed, a byte-identical precompressed buffer with Content-Length is served.
+        const rawOverlay = fs.readFileSync(path.resolve('dist/web/assets/cph-activities-v2.js'));
+        let rCached = null;
+        for (let i = 0; i < 100; i++) {
+            const r = await app.inject({ method: 'GET', url: `/assets/cph-activities-v2.js?v=${pkgVer}`, headers: { 'accept-encoding': 'br' } });
+            if (r.headers['content-length']) { rCached = r; break; }
+            await new Promise((res) => setTimeout(res, 50));
+        }
+        assert.ok(rCached, 'static br compression cache should become ready');
+        assert.equal(rCached.headers['content-encoding'], 'br');
+        assert.equal(Number(rCached.headers['content-length']), rCached.rawPayload.length);
+        assert.ok(zlib.brotliDecompressSync(rCached.rawPayload).equals(rawOverlay), 'cached br payload must round-trip to the file bytes');
+        assert.ok(rCached.rawPayload.length <= rCustom.rawPayload.length, 'cached q11 br should be no larger than streaming q4 br');
+
+        // index.html preloads every overlay in parallel to avoid the serial await-import waterfall.
+        const idxHtml = fs.readFileSync(path.resolve('dist/web/index.html'), 'utf8');
+        for (const ov of ['cph-pro-views', 'cph-ratio-calc', 'cph-router-pro', 'cph-pod-studios', 'cph-activities-v2']) {
+            assert.ok(idxHtml.includes(`<link rel="modulepreload" crossorigin href="/assets/${ov}.js?v=${pkgVer}">`), `index.html must modulepreload ${ov}`);
+        }
+
         const rVers = await app.inject({ method: 'GET', url: '/api/global/client-versions' });
         assert.equal(rVers.statusCode, 200);
         assert.equal(rVers.json().clients.zcode.defaultVersion, '4.2.0');
