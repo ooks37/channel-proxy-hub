@@ -6,8 +6,8 @@ import { isContextLengthError } from '../../core/router/context-window.js';
 export const QODER_CLIENT_ID = 'ecaf4a7a-5e5b-4659-9a95-7a1570012a41';
 export const QODER_OAUTH_SOURCE_TYPE = 'QwenCode';
 export const QODER_COSY_CLIENT_TYPE = '13';
-export const QODER_COSY_VERSION_CN = '1.1.112';
-export const QODER_COSY_VERSION_INTL = '1.1.112';
+export const QODER_COSY_VERSION_CN = '1.1.113';
+export const QODER_COSY_VERSION_INTL = '1.1.113';
 export const QODER_COSY_VERSION = QODER_COSY_VERSION_INTL;
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export function getQoderCosyVersion(region) {

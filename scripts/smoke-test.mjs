@@ -298,7 +298,7 @@ test('Qoder CN & Intl pods: isolation, 1:1 Responses disguise, OAuth/PAT refresh
         assert.equal(cnReq.url, 'https://gateway.qoder.com.cn/qsvr/api/v1/responses?AgentId=agent_common');
         assert.equal(cnReq.upstreamProtocol, 'openai-responses');
         assert.equal(cnReq.headers['Cosy-ClientType'], '13');
-        assert.equal(cnReq.headers['Cosy-Version'], '1.1.112');
+        assert.equal(cnReq.headers['Cosy-Version'], '1.1.113');
         assert.equal(cnReq.headers['X-Qoder-Region'], undefined);
         assert.equal(cnReq.body.model, 'ultimate');
         assert.equal(cnReq.body.stream, true);
@@ -6033,8 +6033,8 @@ test('Disguise Refresh & Universal Model Multiplier Parity (2026-12-07e): zero Z
     const ocEngH = buildOpenCodeEngineHeaders('sk-oc-engine-test', 'openai-chat');
     assert.ok(ocEngH['User-Agent'].startsWith(`opencode/${OPENCODE_V1_CLIENT_VERSION}`) && ocEngH['User-Agent'].includes(`runtime/bun/${OPENCODE_V1_BUN_VERSION}`));
     assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.5.1');
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.112');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.1.112');
+    assert.equal(QODER_COSY_VERSION_CN, '1.1.113');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.1.113');
     assert.equal(buildQoderUserAgent('cn'), 'node');
     assert.equal(WB_CN_IDE_VERSION, '5.13.1');
     assert.ok(WB_CN_CHAT_UA.includes('WorkBuddy/5.13.1') && WB_CN_CHAT_UA.includes('CLI/2.185.0'));
@@ -6858,8 +6858,8 @@ test('All channel & browser disguises upgraded to latest verified client version
     assert.equal(LOOMY_KERNEL_VERSION, '1.4.0');
     assert.ok(buildLoomyDesktopUserAgent().includes('Loomy/2.0.0') && buildLoomyDesktopUserAgent().includes('Electron/40.8.2'));
 
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.112');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.1.112');
+    assert.equal(QODER_COSY_VERSION_CN, '1.1.113');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.1.113');
 
     assert.equal(buildCustomApiHeaders({ credentials: { apiKey: 'AIza1' } }, 'google-gemini')['User-Agent'], 'google-genai-sdk/3.7.0 gl-node/24.22.1');
 
@@ -8860,7 +8860,7 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.equal(zcStart.headers['x-session-id'], 'sess-sticky-123');
     assert.ok(zcStart.headers['User-Agent'].includes('ai-sdk/anthropic/3.0.81'));
 
-    // 5. CodeArts 26.11.400, Qoder CLI 1.1.112, AutoClaw 2.x, Loomy 2.0.0 & Custom API stream Accept
+    // 5. CodeArts 26.11.400, Qoder CLI 1.1.113, AutoClaw 2.x, Loomy 2.0.0 & Custom API stream Accept
     assert.equal(CODEARTS_PLUGIN_NAME, 'snap_vscode');
     assert.equal(CODEARTS_IDE_NAME, 'codearts-agent');
     assert.equal(CODEARTS_VSCODE_VERSION, '1.109.5');
@@ -8872,7 +8872,7 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.equal(caH['client_version'], 'Vscode_26.11.400');
 
     assert.equal(QODER_COSY_CLIENT_TYPE, '13');
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.112');
+    assert.equal(QODER_COSY_VERSION_CN, '1.1.113');
     const qH = buildQoderGatewayHeaders('cn', 'https://gateway.qoder.com.cn/qsvr/api/v1/responses', 'tok-q');
     assert.equal(qH['Cosy-ClientType'], '13');
     assert.ok(qH['Cosy-MachineOS']);

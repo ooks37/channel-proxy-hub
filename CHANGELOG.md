@@ -27,7 +27,7 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
   - 修复 PhanthyWork 冷却钩子命名错误（`parseQuotaCooldownMs` → `getUpstreamCooldownMs`）、泛化 400 错标 `upstream_error` 及 Anthropic/Responses 透传清洗；为果办/StepCode/Kimi Work 补齐 `sanitizeToolHistory` 并消除 `"too many tokens"` 误判限流；修复 Kiro 超 64 字符 MCP 工具名往返映射、历史裁剪不残留孤儿 `toolResults` 以及 Kiro/AWS Quick 上下文超限误判 `content_blocked`；修复豆包工具轮次长历史裁剪与 Cookie `Max-Age`/`Expires` 过期正则。
   - 远程登录（含 Loomy/小浣熊/PhanthyWork 等）自动轮询代理在遇到上游按 IP 429 限流或超时时自动推进通道游标，避免连续重试卡死在同一受限出口 IP。
 - **客户端伪装版本同步（11 路官方客户端基线刷新）**：
-  - 官方源全量探活 14/14 成功，刷新 11 路客户端基线：WorkBuddy 国内 `5.12.3→5.13.1`（内置 CLI `2.181.0→2.185.0`）/ 国际 `5.12.4→5.12.5`、AutoClaw `2.8.0→2.8.1` / `2.7.1→2.8.2`、小浣熊 `1.3.1→1.3.2`、Qoder `1.1.111→1.1.112`、OpenCode `2.4.5→2.5.1`、ZCode `4.2.0→4.2.1`、豆包 `3.48.6→3.50.0`、PhanthyWork `2.55.0→2.56.1`、Chrome `158.0.8127.107→159.0.8154.59`（同步 17 个模块及 `docs/client-fingerprint-audit.md`）。
+  - 官方源全量探活 14/14 成功，刷新 11 路客户端基线：WorkBuddy 国内 `5.12.3→5.13.1`（内置 CLI `2.181.0→2.185.0`）/ 国际 `5.12.4→5.12.5`、AutoClaw `2.8.0→2.8.1` / `2.7.1→2.8.2`、小浣熊 `1.3.1→1.3.2`、Qoder `1.1.111→1.1.113`、OpenCode `2.4.5→2.5.1`、ZCode `4.2.0→4.2.1`、豆包 `3.48.6→3.50.0`、PhanthyWork `2.55.0→2.56.1`、Chrome `158.0.8127.107→159.0.8154.59`（同步 17 个模块及 `docs/client-fingerprint-audit.md`）。
 - **测试覆盖**：新增第 77–79 项端到端与渠道回归测试并同步版本基线断言，全量 79/79 项 smoke 通过。
 
 ---

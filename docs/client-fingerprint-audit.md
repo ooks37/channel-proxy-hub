@@ -43,7 +43,7 @@
 | autoclaw-cn | 2.8.0 | 2.8.1 | autoglm.aminer.cn latest.yml |
 | autoclaw-intl | 2.7.1 | 2.8.2 | autoglm-public-oss.z.ai latest.yml |
 | raccoon | 1.3.1 | 1.3.2 | xiaohuanxiong.com download/catalog 302 → 商汤小浣熊-1.3.2-x64.exe |
-| qoder | 1.1.111 | 1.1.112 | npmmirror @qoder-ai/qodercli/latest |
+| qoder | 1.1.111 | 1.1.113 | npmmirror @qoder-ai/qodercli/latest（1.1.112 当日再追 1.1.113） |
 | opencode | 2.4.5 | 2.5.1 | github.com/anomalyco/opencode releases/latest redirect |
 | zcode | 4.2.0 | 4.2.1 | zcode.z.ai electron manifest |
 | doubao | 3.48.6 | 3.50.0 | www.doubao.com/chat/ _ROUTER_DATA pc_version |
@@ -57,7 +57,7 @@
 - `src/core/disguise/version-sync.js`：CLIENT_VERSION_DEFAULTS 的 11 个键基线 + probeVersion 的 Chrome UA 常量。
 - `src/channels/workbuddy-shared/disguise.js`：WB_CN_IDE_VERSION 5.13.1、WB_INTL_IDE_VERSION 5.12.5、CN CHAT UA 改为 `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`、Intl 改为 `WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0`、WB_WEB_UA Chrome 159、`getWorkBuddyChatUa` CN 分支 CLI/2.185.0；workbuddy-cn / workbuddy-intl 的说明文案同步。
 - `src/channels/autoclaw-shared/core.js`：AUTOCLAW_CN_VERSION 2.8.1、AUTOCLAW_INTL_VERSION 2.8.2（运行时 Chrome/Electron 常量不动）。
-- `src/channels/qoder-shared/core.js`：QODER_COSY_VERSION_CN/INTL 1.1.112。
+- `src/channels/qoder-shared/core.js`：QODER_COSY_VERSION_CN/INTL 1.1.113。
 - `src/channels/raccoon/index.js`：RACCOON_CLIENT_VERSION 1.3.2、渲染层 UA 商汤小浣熊/1.3.2。
 - `src/channels/opencode/index.js`：OPENCODE_V1_CLIENT_VERSION 2.5.1。
 - `src/channels/zcode-shared/disguise.js` + zcode-cn / zcode-intl：ZCODE_APP_VERSION 4.2.1。

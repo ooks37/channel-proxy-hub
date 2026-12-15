@@ -12,7 +12,7 @@ export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     raccoon: { version: '1.3.2', label: 'Raccoon 小浣熊', source: 'https://www.xiaohuanxiong.com/download/catalog' },
     codearts: { version: '26.11.400', label: 'CodeArts 插件', source: 'VS Code Marketplace (HuaweiCloud.vscode-codebot)' },
     modelscopeSdk: { version: '1.40.3', label: 'ModelScope SDK', source: 'https://pypi.org/pypi/modelscope/json' },
-    qoder: { version: '1.1.112', label: 'Qoder CLI', source: 'https://registry.npmmirror.com/@qoder-ai/qodercli/latest' },
+    qoder: { version: '1.1.113', label: 'Qoder CLI', source: 'https://registry.npmmirror.com/@qoder-ai/qodercli/latest' },
     opencode: { version: '2.5.1', label: 'OpenCode CLI', source: 'https://github.com/anomalyco/opencode/releases/latest' },
     zcode: { version: '4.2.1', label: 'ZCode Desktop', source: 'https://zcode.z.ai/api/v1/releases/electron/manifest' },
     doubao: { version: '3.50.0', label: '豆包 / 豆包工作 PC', source: 'https://www.doubao.com/chat/ (_ROUTER_DATA pc_version)' },
