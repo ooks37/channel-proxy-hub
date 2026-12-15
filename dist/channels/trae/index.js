@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { randomDigits } from '../../core/disguise/fingerprint-store.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 export const TRAE_IDE_VERSION = '3.4.21';
 export const TRAE_IDE_VERSION_CODE = '20261117';
 export const TRAE_PLUGIN_VERSION = '1.0.0';
@@ -169,7 +170,10 @@ export function buildTraeSoloBody(rawBody, upstreamModel) {
         else if (t === 'auto' || t === 'required') {
             normalizedToolChoice = t;
         }
-        else if (t === 'function') {
+        else if (t === 'any') {
+            normalizedToolChoice = 'required';
+        }
+        else if (t === 'function' || t === 'tool' || t === 'custom') {
             const fnName = String(obj.function?.name || obj.name || '').trim();
             normalizedToolChoice = fnName || 'auto';
         }
@@ -233,9 +237,13 @@ export function buildTraeSoloBody(rawBody, upstreamModel) {
             ? rawBody.reasoning.effort
             : '';
     if (rawEffort) {
-        const eff = rawEffort.trim();
-        if (eff && !['auto', 'none', 'off', 'disabled'].includes(eff.toLowerCase())) {
-            out.reasoning_effort = eff;
+        const eff = rawEffort.trim().toLowerCase();
+        if (eff && !['auto', 'none', 'off', 'disabled', 'default'].includes(eff)) {
+            out.reasoning_effort = (eff === 'xhigh' || eff === 'max')
+                ? 'high'
+                : eff === 'minimal'
+                    ? 'low'
+                    : eff;
         }
     }
     if (typeof rawBody.stop === 'string' || Array.isArray(rawBody.stop)) {
@@ -382,14 +390,16 @@ export function createTraeChannel(transport) {
         },
         classifyUpstreamError(status, body) {
             const code = Number(body?.code ?? 0);
-            if (status === 429 || status === 402 || code === 1005 || code === 4008)
+            if (status === 529)
+                return 'concurrency_limited';
+            if (status === 429 || status === 402 || code === 1005 || code === 4008 || code === 9074)
                 return 'quota_limited';
             if (status === 401 || code === 1001)
                 return 'token_expired';
             if (status === 451)
                 return 'content_blocked';
             const msg = JSON.stringify(body ?? '').toLowerCase();
-            if (msg.includes('quota') || msg.includes('额度') || msg.includes('点数不足') || msg.includes('积分不足'))
+            if (!isContextLengthError(status, msg) && (msg.includes('quota') || msg.includes('额度') || msg.includes('点数不足') || msg.includes('积分不足')))
                 return 'quota_limited';
             if (status === 403)
                 return 'token_expired';

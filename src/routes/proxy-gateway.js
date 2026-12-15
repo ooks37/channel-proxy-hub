@@ -3,12 +3,12 @@ import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyR
 import { matchesAllowedModelList } from '../db/repos/api-key-repo.js';
 import { NoAvailableAccountError, } from '../core/router/global-smart-router.js';
 import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js';
-import { estimateAnthropicInputTokens, hasResponsesCompactionTrigger, normalizeInboundToCanonicalChat, } from '../core/protocol/canonical.js';
+import { applyAnthropicContextManagementPreEdits, buildAnthropicCompactionChatBody, buildAnthropicPostCompactionBody, estimateAnthropicInputTokens, extractAnthropicCompactionConfig, extractResponsesCustomToolNames, hasResponsesCompactionTrigger, isOfficialAnthropicEndpoint, normalizeInboundToCanonicalChat, } from '../core/protocol/canonical.js';
 import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, inferJsonErrorStatus, openGatedCanonicalStream, parseUpstreamStreamToCanonical, StreamIdleTimeoutError, UpstreamStreamError, withIdleStallGuard, } from '../core/protocol/stream-translator.js';
 import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core/protocol/modelscope-images.js';
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
 import { parseUpstreamQuotaCooldownMs } from '../core/router/quota-cooldown.js';
-import { parseContextSuffix, estimateInboundInputTokens, isContextLengthError } from '../core/router/context-window.js';
+import { parseContextSuffix, estimateInboundInputTokens, isContextLengthError, parseContextLimitFromError } from '../core/router/context-window.js';
 const STREAM_IDLE_STALL_MS = 300_000;
 const SENSITIVE_HEADER_RE = /^(authorization|x-authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|x-security-token|dpop|proxy-authorization|x-aliyun-captcha-verify-param)$/i;
 const JWT_TOKEN_RE = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
@@ -140,6 +140,8 @@ function extractReconstructedFromJson(protocol, data) {
                 continue;
             if (blk.type === 'text' && typeof blk.text === 'string')
                 textParts.push(blk.text);
+            else if (blk.type === 'compaction' && typeof blk.content === 'string')
+                textParts.push(`[compaction len=${blk.content.length}]`);
             else if (blk.type === 'thinking' && typeof blk.thinking === 'string')
                 reasoningParts.push(blk.thinking);
             else if (blk.type === 'tool_use') {
@@ -181,6 +183,13 @@ function extractReconstructedFromJson(protocol, data) {
                     id: item.call_id || item.id || '',
                     name: item.name || '',
                     arguments: typeof item.arguments === 'string' ? item.arguments : safeJsonStringify(item.arguments ?? {}, 4096),
+                });
+            }
+            else if (item.type === 'custom_tool_call') {
+                toolCalls.push({
+                    id: item.call_id || item.id || '',
+                    name: item.name || '',
+                    arguments: typeof item.input === 'string' ? item.input : safeJsonStringify(item.input ?? '', 4096),
                 });
             }
             else if ((item.type === 'compaction' || item.type === 'context_compaction') && typeof item.encrypted_content === 'string') {
@@ -405,11 +414,152 @@ function parseRetryAfterMs(headers) {
     }
     return undefined;
 }
-function formatProtocolError(protocol, message, type = 'api_error') {
+function formatProtocolError(protocol, message, type = 'api_error', code = null) {
     if (protocol === 'anthropic') {
         return { type: 'error', error: { type, message } };
     }
-    return { error: { message, type } };
+    return { error: { message, type, ...(code ? { param: null, code } : {}) } };
+}
+function extractErrorMessageText(rawErr, fallback = '') {
+    if (rawErr && typeof rawErr === 'object') {
+        const candidates = [
+            rawErr.error?.message,
+            typeof rawErr.error === 'string' ? rawErr.error : '',
+            rawErr.message,
+            rawErr.msg,
+            rawErr.error_msg,
+            rawErr.detail,
+        ];
+        for (const c of candidates) {
+            if (typeof c === 'string' && c.trim())
+                return c.trim();
+        }
+        try {
+            const s = JSON.stringify(rawErr);
+            if (s && s !== '{}')
+                return s.slice(0, 400);
+        }
+        catch {
+            // ignore
+        }
+    }
+    else if (typeof rawErr === 'string' && rawErr.trim()) {
+        return rawErr.trim();
+    }
+    return String(fallback || 'Upstream request failed').trim() || 'Upstream request failed';
+}
+function mapStatusToAnthropicErrorType(statusCode) {
+    const s = Number(statusCode || 0);
+    if (s === 400 || s === 422)
+        return 'invalid_request_error';
+    if (s === 401)
+        return 'authentication_error';
+    if (s === 403)
+        return 'permission_error';
+    if (s === 404)
+        return 'not_found_error';
+    if (s === 413)
+        return 'request_too_large';
+    if (s === 429)
+        return 'rate_limit_error';
+    if (s === 529)
+        return 'overloaded_error';
+    return 'api_error';
+}
+function mapStatusToOpenAiErrorMeta(statusCode) {
+    const s = Number(statusCode || 0);
+    if (s === 400 || s === 422)
+        return { type: 'invalid_request_error', code: 'invalid_request_error' };
+    if (s === 401)
+        return { type: 'authentication_error', code: 'invalid_api_key' };
+    if (s === 403)
+        return { type: 'permission_error', code: 'insufficient_permissions' };
+    if (s === 404)
+        return { type: 'not_found_error', code: 'model_not_found' };
+    if (s === 413)
+        return { type: 'invalid_request_error', code: 'context_length_exceeded' };
+    if (s === 429)
+        return { type: 'rate_limit_error', code: 'rate_limit_exceeded' };
+    if (s === 529)
+        return { type: 'server_error', code: 'server_overloaded' };
+    return { type: 'server_error', code: 'upstream_error' };
+}
+function normalizeAnthropicContextLengthMessage(rawMsg, estInputTokens = 0) {
+    if (/prompt is too long/i.test(rawMsg))
+        return rawMsg;
+    const parsedLimit = parseContextLimitFromError(rawMsg);
+    const tail = rawMsg.slice(0, 220);
+    if (parsedLimit && estInputTokens > 0) {
+        const reportedEst = Math.max(Math.round(estInputTokens), parsedLimit + 1024);
+        return `prompt is too long: ${reportedEst} tokens > ${parsedLimit} maximum (${tail})`;
+    }
+    if (parsedLimit) {
+        return `prompt is too long: exceeds ${parsedLimit} maximum (${tail})`;
+    }
+    return `prompt is too long: ${tail}`;
+}
+function formatGatewayClientError(protocol, statusCode, rawErr, fallbackMsg = '', estInputTokens = 0) {
+    const numStatus = Number(statusCode || 0) || 502;
+    const rawMsg = extractErrorMessageText(rawErr, fallbackMsg);
+    const ctxOverflow = isContextLengthError(numStatus, rawMsg);
+    if (protocol === 'anthropic') {
+        if (ctxOverflow) {
+            const outStatus = numStatus === 413 ? 413 : 400;
+            const errType = outStatus === 413 ? 'request_too_large' : 'invalid_request_error';
+            const msg = normalizeAnthropicContextLengthMessage(rawMsg, estInputTokens);
+            return { status: outStatus, body: { type: 'error', error: { type: errType, message: msg } } };
+        }
+        if (rawErr && typeof rawErr === 'object' && rawErr.type === 'error' && rawErr.error && typeof rawErr.error.type === 'string' && typeof rawErr.error.message === 'string') {
+            return { status: numStatus, body: rawErr };
+        }
+        return {
+            status: numStatus,
+            body: { type: 'error', error: { type: mapStatusToAnthropicErrorType(numStatus), message: rawMsg } },
+        };
+    }
+    if (ctxOverflow) {
+        return {
+            status: 400,
+            body: {
+                error: {
+                    message: rawMsg,
+                    type: 'invalid_request_error',
+                    param: null,
+                    code: 'context_length_exceeded',
+                },
+            },
+        };
+    }
+    if (rawErr && typeof rawErr === 'object' && rawErr.error && typeof rawErr.error === 'object' && typeof rawErr.error.message === 'string') {
+        if (protocol === 'responses' && rawErr.error.code == null) {
+            const meta = mapStatusToOpenAiErrorMeta(numStatus);
+            return {
+                status: numStatus,
+                body: {
+                    ...rawErr,
+                    error: {
+                        ...rawErr.error,
+                        type: rawErr.error.type || meta.type,
+                        param: rawErr.error.param ?? null,
+                        code: meta.code,
+                    },
+                },
+            };
+        }
+        return { status: numStatus, body: rawErr };
+    }
+    const meta = mapStatusToOpenAiErrorMeta(numStatus);
+    return {
+        status: numStatus,
+        body: {
+            error: {
+                message: rawMsg,
+                type: meta.type,
+                param: null,
+                code: meta.code,
+            },
+        },
+    };
 }
 const gatewayAuthFailMap = new Map();
 let consecutiveGatewayFailCount = 0;
@@ -616,15 +766,33 @@ export function registerProxyGatewayRoutes(app, deps) {
         return targets;
     };
     async function dispatchRequest(params) {
-        const { req, reply, routeSource, forcedChannelId, pinnedAccountId, ignoreModelGate, isTest, protocol, auth, } = params;
-        const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
+        const { req, reply, routeSource, forcedChannelId, pinnedAccountId, ignoreModelGate, isTest, protocol, auth, compactionEndpointMode = false, } = params;
+        const incomingBody = req.body && typeof req.body === 'object' ? req.body : {};
+        let rawBody = incomingBody;
+        if (compactionEndpointMode && protocol === 'responses') {
+            if (hasResponsesCompactionTrigger(incomingBody)) {
+                rawBody = { ...incomingBody, stream: false };
+            }
+            else {
+                const baseInput = Array.isArray(incomingBody.input)
+                    ? [...incomingBody.input]
+                    : typeof incomingBody.input === 'string' && incomingBody.input.trim()
+                        ? [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: incomingBody.input }] }]
+                        : [];
+                baseInput.push({ type: 'compaction_trigger' });
+                rawBody = { ...incomingBody, input: baseInput, stream: false };
+            }
+        }
         const requestedModel = String(rawBody.model || '').trim();
         if (!requestedModel) {
             reply.code(400).send(formatProtocolError(protocol, '请求体缺少 model 字段', 'invalid_request_error'));
             return;
         }
         const isImageReq = protocol === 'images' || protocol === 'images-edits';
-        const isResponsesCompactionV2 = protocol === 'responses' && hasResponsesCompactionTrigger(rawBody);
+        const isResponsesCompactionV2 = protocol === 'responses' && (compactionEndpointMode || hasResponsesCompactionTrigger(rawBody));
+        const customToolNames = protocol === 'responses' ? extractResponsesCustomToolNames(rawBody) : null;
+        const anthropicCompactionCfg = protocol === 'anthropic' ? extractAnthropicCompactionConfig(rawBody) : null;
+        const hasAnthropicContextEdits = protocol === 'anthropic' && Array.isArray(rawBody.context_management?.edits) && rawBody.context_management.edits.length > 0;
         const canonicalBody = isImageReq
             ? rawBody
             : normalizeInboundToCanonicalChat(protocol, rawBody);
@@ -724,9 +892,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                     ? matchedRoute.maxRetries
                     : globalSettings.maxRetries);
         const configuredRetries = Math.max(0, Math.min(15, Number(rawMaxRetries ?? 3)));
-        const clientWantsStream = isImageReq ? false : Boolean(rawBody.stream);
+        const clientWantsStream = isImageReq || compactionEndpointMode ? false : Boolean(rawBody.stream);
         const streamKeepaliveSec = Math.max(0, Math.min(120, Number(globalSettings.streamKeepaliveSec ?? 15)));
-        const cacheEligible = !isResponsesCompactionV2 && Boolean(deps.responseCache?.isCacheable({
+        const cacheEligible = !isResponsesCompactionV2 && !anthropicCompactionCfg && !hasAnthropicContextEdits && Boolean(deps.responseCache?.isCacheable({
             protocol,
             isImageReq,
             isTest,
@@ -819,7 +987,7 @@ export function registerProxyGatewayRoutes(app, deps) {
         const maxAttempts = pinnedAccountId ? 1 : (configuredRetries === 0 ? 1 : Math.min(20, Math.max(1 + configuredRetries, minCustomPool, minRouteFloor)));
         const isModelOrEndpointError = (statusCode, errSnippet = '') => !isContextLengthError(statusCode, errSnippet) && (statusCode === 404 ||
             ([400, 403, 422].includes(statusCode) &&
-                /非法模型|模型不存在|不支持该?模型|无权调用|无.*模型|TM\.000010051|param model unsupport|model[^"}\n]{0,40}(not.?found|not.?exist|unsupport|invalid|unknown)|invalid.?model|unknown.?model|does not exist|100004|forbidden.*model|not.*authorized.*model/i.test(String(errSnippet))));
+                /非法模型|模型不存在|不支持该?模型|无权调用|无.*模型|param model unsupport|model[^"}\n]{0,40}(not.?found|not.?exist|unsupport|invalid|unknown)|invalid.?model|unknown.?model|does not exist|100004|forbidden.*model|not.*authorized.*model/i.test(String(errSnippet))));
         const isFatal4xxError = (statusCode, errKind) => errKind === 'fatal' &&
             statusCode >= 400 &&
             statusCode < 500 &&
@@ -1022,7 +1190,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 return retryOn5xx;
             if (statusCode === 429 || errKind === 'quota_limited' || errKind === 'concurrency_limited')
                 return retryOn429;
-            if (errKind === 'fatal' || ((statusCode === 400 || statusCode === 404 || statusCode === 413 || statusCode === 414 || statusCode === 422) && errKind !== 'quota_limited' && errKind !== 'concurrency_limited'))
+            if (errKind === 'fatal' || ((statusCode === 400 || statusCode === 404 || statusCode === 413 || statusCode === 414 || statusCode === 422) && errKind !== 'quota_limited' && errKind !== 'concurrency_limited' && errKind !== 'token_expired'))
                 return false;
             return true;
         };
@@ -1255,13 +1423,23 @@ export function registerProxyGatewayRoutes(app, deps) {
             const sanitizedRaw = !isImageReq && (protocol === 'anthropic' || protocol === 'responses') && deps.promptSanitizer?.sanitizeNativeBody
                 ? deps.promptSanitizer.sanitizeNativeBody(rawBody, lease.channelId, protocol)
                 : { body: rawBody, hitCount: 0 };
-            const buildPrepared = (degradedMode) => {
+            let activeBodyOverride = null;
+            const buildPrepared = (degradedMode, overrides = null) => {
+                const effOverrides = overrides || activeBodyOverride;
                 const passthroughHeaders = {};
                 for (const hk of [
                     'anthropic-beta',
+                    'openai-beta',
                     'x-codex-beta-features',
                     'x-session-id',
                     'x-session-affinity',
+                    'x-claude-code-session-id',
+                    'x-codex-session-id',
+                    'x-phanthy-session',
+                    'x-request-id',
+                    'x-zcode-trace-id',
+                    'x-query-id',
+                    'x-parent-session-id',
                     'x-opencode-session',
                     'x-opencode-session-id',
                     'x-opencode-project',
@@ -1276,7 +1454,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
                 const modelRec = findChannelModelRec(lease.channelId, lease.upstreamModel, true) ||
                     findChannelModelRec(lease.channelId, lookupModel, true);
-                let outboundBody = sanitized.body;
+                let outboundBody = effOverrides?.body ?? sanitized.body;
+                const outboundRawProto = effOverrides?.rawProtocol ?? protocol;
+                const outboundRawBody = effOverrides?.rawBody ?? sanitizedRaw.body;
                 const configuredEffort = typeof modelRec?.capabilities?.reasoningEffort === 'string'
                     ? modelRec.capabilities.reasoningEffort.trim().toLowerCase()
                     : '';
@@ -1288,7 +1468,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const clientSpecifiedReasoning = Boolean(clientReasoningDesc);
                 let effectiveReasoning = isImageReq ? '' : 'upstream-default';
                 let applyReasoningOverrideToRaw = false;
-                if (!isImageReq) {
+                if (!isImageReq && !effOverrides?.skipReasoningOverride) {
                     if (suffixReasoningEffort) {
                         const nextBody = { ...outboundBody, reasoning_effort: suffixReasoningEffort };
                         delete nextBody.reasoning;
@@ -1321,13 +1501,16 @@ export function registerProxyGatewayRoutes(app, deps) {
                     model: requestedModel,
                     upstreamModel: lease.upstreamModel,
                     body: outboundBody,
-                    rawProtocol: protocol,
-                    rawBody: sanitizedRaw.body,
+                    rawProtocol: outboundRawProto,
+                    rawBody: outboundRawBody,
                     applyReasoningOverrideToRaw,
                     stream: clientWantsStream,
                     protocol,
                     degraded: degradedMode,
                     modelCapabilities: modelRec?.capabilities,
+                    stickyKey: sessionKey,
+                    stickyHit: lease.stickyHit,
+                    isFailoverAttempt: attempt > 0,
                     clientHeaders: Object.keys(passthroughHeaders).length > 0 ? passthroughHeaders : undefined,
                 });
                 p.effectiveReasoning = effectiveReasoning;
@@ -1348,7 +1531,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                     p.disguiseReport = `${p.disguiseReport} [后缀 ${clientContextTag}]`;
                 }
                 if (isResponsesCompactionV2) {
-                    p.disguiseReport = `${p.disguiseReport} [Remote Compaction v2]`;
+                    p.disguiseReport = `${p.disguiseReport} [${compactionEndpointMode ? 'Responses Compact' : 'Remote Compaction v2'}]`;
+                }
+                if (effOverrides?.extraReportTag) {
+                    p.disguiseReport = `${p.disguiseReport} ${effOverrides.extraReportTag}`;
                 }
                 return p;
             };
@@ -1449,7 +1635,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     // Best effort pre-chat bootstrap
                 }
             }
-            let prepared = buildPrepared(false);
+                let prepared = buildPrepared(false);
                 currentPrepared = prepared;
                 const getEffTransportAccount = (p) => (p && p.transportAccount) || lease.account;
                 const syncEffectiveProxyInfo = (p) => {
@@ -1464,6 +1650,155 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 : 'direct';
                     }
                 };
+                const streamPrepared = (p) => {
+                    const proto = p.upstreamProtocol ?? 'openai-chat';
+                    const isGemini = proto === 'google-gemini';
+                    const isDoubao = proto === 'doubao-native';
+                    const nextBody = (isGemini || isDoubao) ? { ...p.body } : { ...p.body, stream: true };
+                    if (proto === 'openai-chat' && !nextBody.stream_options) {
+                        nextBody.stream_options = { include_usage: true };
+                    }
+                    const nextUrl = isGemini && /:generateContent(?:\?|$)/i.test(String(p.url || ''))
+                        ? String(p.url).replace(/:generateContent(\?.*)?$/i, (_, qs) => {
+                            if (!qs)
+                                return ':streamGenerateContent?alt=sse';
+                            return /[?&]alt=sse(?:&|$)/i.test(qs)
+                                ? `:streamGenerateContent${qs}`
+                                : `:streamGenerateContent${qs}&alt=sse`;
+                        })
+                        : p.url;
+                    const next = {
+                        ...p,
+                        url: nextUrl,
+                        headers: { ...p.headers, Accept: isDoubao ? 'text/event-stream, application/json' : 'text/event-stream' },
+                        body: nextBody,
+                    };
+                    return typeof pod.signPreparedRequest === 'function'
+                        ? pod.signPreparedRequest(lease.account, next)
+                        : next;
+                };
+                const execStream = (p) => typeof pod.executeStream === 'function'
+                    ? pod.executeStream(getEffTransportAccount(p), p, {
+                        transport: deps.transport,
+                        headerTimeoutMs: streamHeaderTimeoutMs,
+                        signal: abortController.signal,
+                    })
+                    : deps.transport.requestStream(getEffTransportAccount(p), {
+                        method: p.method,
+                        url: p.url,
+                        headers: p.headers,
+                        body: p.body,
+                        headerTimeoutMs: streamHeaderTimeoutMs,
+                        signal: abortController.signal,
+                    });
+                // ── Anthropic context_management & compact_20260112 gateway orchestration ──
+                let appliedAnthropicEdits = [];
+                let anthropicCompactionMode = false;
+                let prefixCompactionBlock = '';
+                let compactionIterationUsage = null;
+                const isOfficialAnthTarget = protocol === 'anthropic' &&
+                    (prepared.upstreamProtocol ?? 'openai-chat') === 'anthropic-messages' &&
+                    isOfficialAnthropicEndpoint(prepared.url);
+                if (!isImageReq && protocol === 'anthropic' && !isOfficialAnthTarget) {
+                    if (anthropicCompactionCfg && ctxEst.estInputTokens >= anthropicCompactionCfg.triggerTokens) {
+                        const rawCmpChat = buildAnthropicCompactionChatBody(rawBody, anthropicCompactionCfg.instructions);
+                        const sanitizedCmp = deps.promptSanitizer
+                            ? deps.promptSanitizer.sanitizeChatBody(rawCmpChat, lease.channelId).body
+                            : rawCmpChat;
+                        if (anthropicCompactionCfg.pauseAfterCompaction) {
+                            anthropicCompactionMode = true;
+                            activeBodyOverride = {
+                                body: sanitizedCmp,
+                                rawProtocol: 'openai',
+                                rawBody: sanitizedCmp,
+                                skipReasoningOverride: true,
+                                extraReportTag: '[Anthropic Auto-Compact · pause]',
+                            };
+                            prepared = buildPrepared(false);
+                            currentPrepared = prepared;
+                        }
+                        else {
+                            const cmpPrepared = streamPrepared(buildPrepared(false, {
+                                body: sanitizedCmp,
+                                rawProtocol: 'openai',
+                                rawBody: sanitizedCmp,
+                                skipReasoningOverride: true,
+                                extraReportTag: '[Anthropic Auto-Compact · pre-pass]',
+                            }));
+                            currentPrepared = cmpPrepared;
+                            syncEffectiveProxyInfo(cmpPrepared);
+                            syncCustomKeySlot(cmpPrepared);
+                            const cmpRes = await execStream(cmpPrepared);
+                            if (cmpRes.status < 200 || cmpRes.status >= 300) {
+                                let cmpParsedErr = null;
+                                try { cmpParsedErr = JSON.parse(cmpRes.rawErrorText || '{}'); } catch { cmpParsedErr = cmpRes.rawErrorText || null; }
+                                throw new UpstreamStreamError(String(cmpRes.rawErrorText || `HTTP ${cmpRes.status}`).slice(0, 300), cmpRes.status || 502, cmpParsedErr);
+                            }
+                            const cmpGuarded = withIdleStallGuard(cmpRes.stream, idleStallMs, () => {
+                                idleStalled = true;
+                                abortController.abort();
+                            });
+                            const cmpProto = cmpPrepared.upstreamProtocol ?? 'openai-chat';
+                            const cmpStripHb = lease.channelId === 'workbuddy-cn' ||
+                                lease.channelId === 'workbuddy-intl' ||
+                                lease.channelId === 'autoclaw-cn' ||
+                                lease.channelId === 'autoclaw-intl';
+                            const cmpCanonicalEvents = parseUpstreamStreamToCanonical(cmpProto, cmpGuarded, {
+                                filterLeadingNewlineHeartbeats: cmpStripHb,
+                                ...(cmpPrepared.streamOptions || {}),
+                            });
+                            const gatedCmp = await openGatedCanonicalStream(cmpCanonicalEvents);
+                            const cmpAgg = await aggregateCanonicalStreamToJson('openai', gatedCmp.stream, requestedModel, {
+                                fallbackInputTokens: ctxEst.estInputTokens,
+                            });
+                            const summaryText = (cmpAgg.reconstructed?.text || cmpAgg.reconstructed?.reasoning || '').trim();
+                            if (!summaryText) {
+                                throw new UpstreamStreamError('上下文压缩上游未返回有效摘要内容', 502);
+                            }
+                            prefixCompactionBlock = summaryText;
+                            compactionIterationUsage = cmpAgg.usage;
+                            const postCompactRaw = buildAnthropicPostCompactionBody(rawBody, summaryText);
+                            const postCanonicalRaw = normalizeInboundToCanonicalChat('anthropic', postCompactRaw);
+                            const postSanitized = deps.promptSanitizer
+                                ? deps.promptSanitizer.sanitizeChatBody(postCanonicalRaw, lease.channelId).body
+                                : postCanonicalRaw;
+                            const postSanitizedRaw = deps.promptSanitizer?.sanitizeNativeBody
+                                ? deps.promptSanitizer.sanitizeNativeBody(postCompactRaw, lease.channelId, 'anthropic').body
+                                : postCompactRaw;
+                            activeBodyOverride = {
+                                body: postSanitized,
+                                rawProtocol: 'anthropic',
+                                rawBody: postSanitizedRaw,
+                                extraReportTag: '[Anthropic Auto-Compact · continue]',
+                            };
+                            prepared = buildPrepared(false);
+                            currentPrepared = prepared;
+                        }
+                    }
+                    else if (hasAnthropicContextEdits) {
+                        const cmRes = applyAnthropicContextManagementPreEdits(rawBody, {
+                            estimatedInputTokens: ctxEst.estInputTokens,
+                        });
+                        if (cmRes.appliedEdits.length > 0) {
+                            appliedAnthropicEdits = cmRes.appliedEdits;
+                            const cmCanonicalRaw = normalizeInboundToCanonicalChat('anthropic', cmRes.body);
+                            const cmSanitized = deps.promptSanitizer
+                                ? deps.promptSanitizer.sanitizeChatBody(cmCanonicalRaw, lease.channelId).body
+                                : cmCanonicalRaw;
+                            const cmSanitizedRaw = deps.promptSanitizer?.sanitizeNativeBody
+                                ? deps.promptSanitizer.sanitizeNativeBody(cmRes.body, lease.channelId, 'anthropic').body
+                                : cmRes.body;
+                            activeBodyOverride = {
+                                body: cmSanitized,
+                                rawProtocol: 'anthropic',
+                                rawBody: cmSanitizedRaw,
+                                extraReportTag: `[Anthropic Context-Edit ×${appliedAnthropicEdits.length}]`,
+                            };
+                            prepared = buildPrepared(false);
+                            currentPrepared = prepared;
+                        }
+                    }
+                }
                 syncEffectiveProxyInfo(prepared);
                 syncCustomKeySlot(prepared);
                 const effReqTimeoutMs = prepared.timeoutMsOverride || requestTimeoutMs;
@@ -1561,49 +1896,16 @@ export function registerProxyGatewayRoutes(app, deps) {
                     ((protocol === 'anthropic' && upstreamProto !== 'anthropic-messages') ||
                         (protocol === 'openai' && upstreamProto !== 'openai-chat') ||
                         protocol === 'responses');
+                const needsAnthropicPostProcess = !isImageReq &&
+                    protocol === 'anthropic' &&
+                    (anthropicCompactionMode || Boolean(prefixCompactionBlock) || appliedAnthropicEdits.length > 0);
                 const useStreamPipeline = !isImageReq &&
-                    (clientWantsStream || Boolean(prepared.forceUpstreamStream) || needsCrossProtocolTranslation);
+                    (clientWantsStream || Boolean(prepared.forceUpstreamStream) || needsCrossProtocolTranslation || needsAnthropicPostProcess);
                 if (useStreamPipeline) {
-                    // Ensure upstream body requests stream:true, accepts SSE, and requests usage on OpenAI Chat streams
-                    const streamPrepared = (p) => {
-                        const proto = p.upstreamProtocol ?? 'openai-chat';
-                        const isGemini = proto === 'google-gemini';
-                        const isDoubao = proto === 'doubao-native';
-                        const nextBody = (isGemini || isDoubao) ? { ...p.body } : { ...p.body, stream: true };
-                        if (proto === 'openai-chat' && !nextBody.stream_options) {
-                            nextBody.stream_options = { include_usage: true };
-                        }
-                        const nextUrl = isGemini && /:generateContent(?:\?|$)/i.test(String(p.url || ''))
-                            ? String(p.url).replace(/:generateContent(\?.*)?$/i, ':streamGenerateContent?alt=sse')
-                            : p.url;
-                        const next = {
-                            ...p,
-                            url: nextUrl,
-                            headers: { ...p.headers, Accept: isDoubao ? 'text/event-stream, application/json' : 'text/event-stream' },
-                            body: nextBody,
-                        };
-                        return typeof pod.signPreparedRequest === 'function'
-                            ? pod.signPreparedRequest(lease.account, next)
-                            : next;
-                    };
                     prepared = streamPrepared(prepared);
                     currentPrepared = prepared;
                     syncEffectiveProxyInfo(prepared);
-                syncCustomKeySlot(prepared);
-                    const execStream = (p) => typeof pod.executeStream === 'function'
-                        ? pod.executeStream(getEffTransportAccount(p), p, {
-                            transport: deps.transport,
-                            headerTimeoutMs: streamHeaderTimeoutMs,
-                            signal: abortController.signal,
-                        })
-                        : deps.transport.requestStream(getEffTransportAccount(p), {
-                            method: p.method,
-                            url: p.url,
-                            headers: p.headers,
-                            body: p.body,
-                            headerTimeoutMs: streamHeaderTimeoutMs,
-                            signal: abortController.signal,
-                        });
+                    syncCustomKeySlot(prepared);
                     let upstreamRes = await execStream(prepared);
                     if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
                         const parseStreamErr = (raw) => {
@@ -1697,14 +1999,16 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 safeRecordRequest(pendingFailureRecord, apiKey);
                                 pendingFailureRecord = null;
                                 releaseOutcome = { cancelled: true, breakSticky: true };
-                                exposeHeaders(reply.code(upstreamRes.status), attemptsTrace.length, prepared.effectiveReasoning || '')
-                                    .send(typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet));
+                                const clientErr = formatGatewayClientError(protocol, upstreamRes.status, parsedErr, errSnippet, ctxEst.estInputTokens);
+                                exposeHeaders(reply.code(clientErr.status), attemptsTrace.length, prepared.effectiveReasoning || '')
+                                    .send(clientErr.body);
                                 return;
                             }
                             excludeChannelIfScopedFatal(lease, upstreamRes.status, errKind, errSnippet);
                             if (shouldRotateCustomKeyInPlace(lease, prepared, upstreamRes.status, errKind, errSnippet, false, parsedErr, upstreamRes.headers)) {
-                                lastErrorStatus = upstreamRes.status || 502;
-                                lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
+                                const normErr = formatGatewayClientError(protocol, upstreamRes.status || 502, parsedErr, errSnippet, ctxEst.estInputTokens);
+                                lastErrorStatus = normErr.status;
+                                lastErrorBody = normErr.body;
                                 releaseOutcome = { cancelled: true, breakSticky: true };
                                 if (!shouldRetryError(upstreamRes.status, errKind, attempt, lease, errSnippet, true))
                                     break;
@@ -1715,8 +2019,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                             if (errKind === 'concurrency_limited')
                                 concurrencyExcludedIds.add(lease.account.id);
                             maybeCascadeFailingChannel(lease, upstreamRes.status, errKind);
-                            lastErrorStatus = upstreamRes.status || 502;
-                            lastErrorBody = typeof parsedErr === 'object' && parsedErr ? parsedErr : formatProtocolError(protocol, errSnippet);
+                            const normLastErr = formatGatewayClientError(protocol, upstreamRes.status || 502, parsedErr, errSnippet, ctxEst.estInputTokens);
+                            lastErrorStatus = normLastErr.status;
+                            lastErrorBody = normLastErr.body;
                             if (!isTest && errKind === 'token_expired') {
                                 try {
                                     deps.accountRepo.update(lease.channelId, lease.account.id, {
@@ -1761,14 +2066,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     degradedAttempted = true;
                                     prepared = streamPrepared(buildPrepared(true));
                                     currentPrepared = prepared;
-                                    upstreamRes = await deps.transport.requestStream(lease.account, {
-                                        method: prepared.method,
-                                        url: prepared.url,
-                                        headers: prepared.headers,
-                                        body: prepared.body,
-                                        headerTimeoutMs: streamHeaderTimeoutMs,
-                                        signal: abortController.signal,
-                                    });
+                                    syncEffectiveProxyInfo(prepared);
+                                    syncCustomKeySlot(prepared);
+                                    upstreamRes = await execStream(prepared);
                                     if (upstreamRes.status >= 200 && upstreamRes.status < 300)
                                         continue;
                                     let retryPayload = null;
@@ -1778,14 +2078,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 if (gateKind === 'token_expired' && (await tryRefreshToken())) {
                                     prepared = streamPrepared(buildPrepared(degradedAttempted));
                                     currentPrepared = prepared;
-                                    upstreamRes = await deps.transport.requestStream(lease.account, {
-                                        method: prepared.method,
-                                        url: prepared.url,
-                                        headers: prepared.headers,
-                                        body: prepared.body,
-                                        headerTimeoutMs: streamHeaderTimeoutMs,
-                                        signal: abortController.signal,
-                                    });
+                                    syncEffectiveProxyInfo(prepared);
+                                    syncCustomKeySlot(prepared);
+                                    upstreamRes = await execStream(prepared);
                                     if (upstreamRes.status >= 200 && upstreamRes.status < 300)
                                         continue;
                                     let retryPayload = null;
@@ -1797,9 +2092,18 @@ export function registerProxyGatewayRoutes(app, deps) {
                         }
                     }
                     const ttftMs = Date.now() - startMs;
+                    const streamFormatOptions = {
+                        compactionMode: isResponsesCompactionV2,
+                        ...(compactionEndpointMode ? { compactionObjectType: 'response.compaction' } : {}),
+                        ...(customToolNames && customToolNames.size > 0 ? { customToolNames } : {}),
+                        fallbackInputTokens: ctxEst.estInputTokens,
+                        ...(appliedAnthropicEdits.length > 0 ? { appliedEdits: appliedAnthropicEdits } : {}),
+                        ...(anthropicCompactionMode ? { anthropicCompactionMode: true } : {}),
+                        ...(prefixCompactionBlock ? { prefixCompactionBlock, compactionIterationUsage } : {}),
+                    };
                     if (!clientWantsStream) {
                         // Non-streaming client: aggregate canonical stream cleanly into OpenAI / Anthropic / Responses JSON
-                        const { payload, usage, reconstructed } = await aggregateCanonicalStreamToJson(protocol, gated.stream, requestedModel, { compactionMode: isResponsesCompactionV2 });
+                        const { payload, usage, reconstructed } = await aggregateCanonicalStreamToJson(protocol, gated.stream, requestedModel, streamFormatOptions);
                         const latencyMs = Date.now() - startMs;
                         const outputTps = computeOutputTps(usage.output, latencyMs, ttftMs);
                         attemptsTrace.push({
@@ -1877,7 +2181,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         usageState.input = u.input;
                         usageState.output = u.output;
                         usageState.cached = u.cached;
-                    }, streamCapture, { compactionMode: isResponsesCompactionV2 });
+                    }, streamCapture, streamFormatOptions);
                     await pipeFormattedStreamToReply({
                         stream: formattedOut,
                         req,
@@ -2056,14 +2360,16 @@ export function registerProxyGatewayRoutes(app, deps) {
                             safeRecordRequest(pendingFailureRecord, apiKey);
                             pendingFailureRecord = null;
                             releaseOutcome = { cancelled: true, breakSticky: true };
-                            exposeHeaders(reply.code(finalErrStatus), attemptsTrace.length, prepared.effectiveReasoning || '')
-                                .send(res.data ?? formatProtocolError(protocol, errSnippet));
+                            const clientErr = formatGatewayClientError(protocol, finalErrStatus, res.data ?? res.rawText, errSnippet, ctxEst.estInputTokens);
+                            exposeHeaders(reply.code(clientErr.status), attemptsTrace.length, prepared.effectiveReasoning || '')
+                                .send(clientErr.body);
                             return;
                         }
                         excludeChannelIfScopedFatal(lease, finalErrStatus, errKind, errSnippet);
                         if (shouldRotateCustomKeyInPlace(lease, prepared, finalErrStatus, errKind, errSnippet, false, res.data ?? res.rawText, res.headers)) {
-                            lastErrorStatus = finalErrStatus;
-                            lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
+                            const normErr = formatGatewayClientError(protocol, finalErrStatus, res.data ?? res.rawText, errSnippet, ctxEst.estInputTokens);
+                            lastErrorStatus = normErr.status;
+                            lastErrorBody = normErr.body;
                             releaseOutcome = { cancelled: true, breakSticky: true };
                             if (!shouldRetryError(finalErrStatus, errKind, attempt, lease, errSnippet, true))
                                 break;
@@ -2074,8 +2380,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                         if (errKind === 'concurrency_limited')
                             concurrencyExcludedIds.add(lease.account.id);
                         maybeCascadeFailingChannel(lease, finalErrStatus, errKind);
-                        lastErrorStatus = finalErrStatus;
-                        lastErrorBody = res.data ?? formatProtocolError(protocol, errSnippet);
+                        const normLastErr = formatGatewayClientError(protocol, finalErrStatus, res.data ?? res.rawText, errSnippet, ctxEst.estInputTokens);
+                        lastErrorStatus = normLastErr.status;
+                        lastErrorBody = normLastErr.body;
                         if (!isTest && errKind === 'token_expired') {
                             try {
                                 deps.accountRepo.update(lease.channelId, lease.account.id, {
@@ -2270,14 +2577,16 @@ export function registerProxyGatewayRoutes(app, deps) {
                     safeRecordRequest(pendingFailureRecord, apiKey);
                     pendingFailureRecord = null;
                     releaseOutcome = { cancelled: true, breakSticky: true };
-                    exposeHeaders(reply.code(err.statusCode), attemptsTrace.length)
-                        .send(formatProtocolError(protocol, msg, err.statusCode === 404 ? 'not_found_error' : 'invalid_request_error'));
+                    const clientErr = formatGatewayClientError(protocol, err.statusCode, err.rawPayload ?? msg, msg, ctxEst.estInputTokens);
+                    exposeHeaders(reply.code(clientErr.status), attemptsTrace.length)
+                        .send(clientErr.body);
                     return;
                 }
                 excludeChannelIfScopedFatal(lease, statusCode, catchErrKind, msg);
                 if (willMarkCustomKeyPool && shouldRotateCustomKeyInPlace(lease, currentPrepared, statusCode, catchErrKind, msg, catchKeyProxyFailed, err?.rawPayload ?? msg, undefined)) {
-                    lastErrorStatus = statusCode;
-                    lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
+                    const normErr = formatGatewayClientError(protocol, statusCode, err?.rawPayload ?? msg, msg || '上游或代理连接失败', ctxEst.estInputTokens);
+                    lastErrorStatus = normErr.status;
+                    lastErrorBody = normErr.body;
                     releaseOutcome = { cancelled: true, breakSticky: true };
                     if (!shouldRetryError(statusCode, catchErrKind, attempt, lease, msg, true))
                         break;
@@ -2288,8 +2597,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 if (catchErrKind === 'concurrency_limited')
                     concurrencyExcludedIds.add(lease.account.id);
                 maybeCascadeFailingChannel(lease, statusCode, catchErrKind);
-                lastErrorStatus = statusCode;
-                lastErrorBody = formatProtocolError(protocol, msg || '上游或代理连接失败');
+                const normLastErr = formatGatewayClientError(protocol, statusCode, err?.rawPayload ?? msg, msg || '上游或代理连接失败', ctxEst.estInputTokens);
+                lastErrorStatus = normLastErr.status;
+                lastErrorBody = normLastErr.body;
                 if (!isTest && catchErrKind === 'token_expired') {
                     try {
                         deps.accountRepo.update(lease.channelId, lease.account.id, {
@@ -2441,14 +2751,18 @@ export function registerProxyGatewayRoutes(app, deps) {
             try {
                 const finSt = getAbortState?.() || {};
                 if (streamErr && !finSt.clientDisconnected && !reply.raw.destroyed && !reply.raw.writableEnded) {
+                    const normSseErr = formatGatewayClientError(protocol, streamStatusCode, streamErr, streamErr);
                     if (protocol === 'anthropic') {
-                        reply.raw.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: streamErr } })}\n\n`);
+                        reply.raw.write(`event: error\ndata: ${JSON.stringify(normSseErr.body)}\n\n`);
                     }
                     else if (protocol === 'responses') {
-                        reply.raw.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: streamErr } })}\n\n`);
+                        const errCode = normSseErr.body?.error?.code || 'server_error';
+                        const errMsg = normSseErr.body?.error?.message || streamErr;
+                        reply.raw.write(`event: error\ndata: ${JSON.stringify({ type: 'error', code: errCode, message: errMsg, param: null })}\n\n`);
+                        reply.raw.write(`event: response.failed\ndata: ${JSON.stringify({ type: 'response.failed', response: { status: 'failed', error: { code: errCode, message: errMsg } } })}\n\n`);
                     }
                     else {
-                        reply.raw.write(`data: ${JSON.stringify({ error: { message: streamErr, type: 'api_error' } })}\n\n`);
+                        reply.raw.write(`data: ${JSON.stringify(normSseErr.body)}\n\n`);
                     }
                 }
                 if (!reply.raw.writableEnded) {
@@ -2687,9 +3001,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                     object: 'model',
                     created: Math.floor(r.createdAt / 1000),
                     owned_by: 'zyapi',
-                    ...(r.displayName && r.displayName !== r.unifiedModel ? { name: r.displayName } : {}),
+                    ...(r.displayName && r.displayName !== r.unifiedModel ? { name: r.displayName, display_name: r.displayName } : {}),
                     ...(resolvedCredits ? { credits: resolvedCredits } : {}),
-                    ...(primaryCaps.maxInputTokens ? { max_input_tokens: primaryCaps.maxInputTokens } : {}),
+                    ...(primaryCaps.maxInputTokens ? { max_input_tokens: primaryCaps.maxInputTokens, context_window: primaryCaps.maxInputTokens } : {}),
                     ...(primaryCaps.maxOutputTokens ? { max_output_tokens: primaryCaps.maxOutputTokens } : {}),
                     ...(typeof primaryCaps.vision === 'boolean' ? { supports_images: primaryCaps.vision } : {}),
                     ...(typeof primaryCaps.reasoning === 'boolean' ? { supports_reasoning: primaryCaps.reasoning } : {}),
@@ -2734,9 +3048,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                             object: 'model',
                             created: Math.floor(Date.now() / 1000),
                             owned_by: cid,
-                            ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName } : {}),
+                            ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName, display_name: m.displayName } : {}),
                             ...(caps.credits ? { credits: caps.credits } : {}),
-                            ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens } : {}),
+                            ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens, context_window: caps.maxInputTokens } : {}),
                             ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
                             ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
                             ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
@@ -2802,9 +3116,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                     object: 'model',
                     created: Math.floor(route.createdAt / 1000),
                     owned_by: 'zyapi',
-                    ...(route.displayName && route.displayName !== route.unifiedModel ? { name: route.displayName } : {}),
+                    ...(route.displayName && route.displayName !== route.unifiedModel ? { name: route.displayName, display_name: route.displayName } : {}),
                     ...(resolvedCredits ? { credits: resolvedCredits } : {}),
-                    ...(primaryCaps.maxInputTokens ? { max_input_tokens: primaryCaps.maxInputTokens } : {}),
+                    ...(primaryCaps.maxInputTokens ? { max_input_tokens: primaryCaps.maxInputTokens, context_window: primaryCaps.maxInputTokens } : {}),
                     ...(primaryCaps.maxOutputTokens ? { max_output_tokens: primaryCaps.maxOutputTokens } : {}),
                     ...(typeof primaryCaps.vision === 'boolean' ? { supports_images: primaryCaps.vision } : {}),
                     ...(typeof primaryCaps.reasoning === 'boolean' ? { supports_reasoning: primaryCaps.reasoning } : {}),
@@ -2826,9 +3140,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                     object: 'model',
                     created: Math.floor(Date.now() / 1000),
                     owned_by: cid,
-                    ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName } : {}),
+                    ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName, display_name: m.displayName } : {}),
                     ...(caps.credits ? { credits: caps.credits } : {}),
-                    ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens } : {}),
+                    ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens, context_window: caps.maxInputTokens } : {}),
                     ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
                     ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
                     ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
@@ -2865,11 +3179,23 @@ export function registerProxyGatewayRoutes(app, deps) {
         const body = req.body && typeof req.body === 'object' ? req.body : {};
         return { input_tokens: estimateAnthropicInputTokens(body) };
     });
+    app.post('/v1/messages/cache_touch', async (req, reply) => {
+        const auth = authenticateGlobalGateway(req, reply);
+        if (!auth.ok)
+            return;
+        return { type: 'cache_touch', ok: true, touched: true };
+    });
     app.post('/v1/responses', async (req, reply) => {
         const auth = authenticateGlobalGateway(req, reply);
         if (!auth.ok)
             return;
         await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'responses', auth });
+    });
+    app.post('/v1/responses/compact', async (req, reply) => {
+        const auth = authenticateGlobalGateway(req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'responses', auth, compactionEndpointMode: true });
     });
     app.post('/v1/images/generations', async (req, reply) => {
         const auth = authenticateGlobalGateway(req, reply);
@@ -2941,9 +3267,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                     id: m.modelId,
                     object: 'model',
                     owned_by: cid,
-                    ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName } : {}),
+                    ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName, display_name: m.displayName } : {}),
                     ...(caps.credits ? { credits: caps.credits } : {}),
-                    ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens } : {}),
+                    ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens, context_window: caps.maxInputTokens } : {}),
                     ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
                     ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
                     ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
@@ -2995,9 +3321,9 @@ export function registerProxyGatewayRoutes(app, deps) {
             id: m.modelId,
             object: 'model',
             owned_by: cid,
-            ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName } : {}),
+            ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName, display_name: m.displayName } : {}),
             ...(caps.credits ? { credits: caps.credits } : {}),
-            ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens } : {}),
+            ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens, context_window: caps.maxInputTokens } : {}),
             ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
             ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
             ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
@@ -3035,6 +3361,18 @@ export function registerProxyGatewayRoutes(app, deps) {
         const body = req.body && typeof req.body === 'object' ? req.body : {};
         return { input_tokens: estimateAnthropicInputTokens(body) };
     });
+    app.post('/:channelId/v1/messages/cache_touch', async (req, reply) => {
+        const cid = String(req.params.channelId || '');
+        if (!isChannelId(cid))
+            return reply.code(404).send({ error: `未知专区: ${cid}` });
+        const auth = enforceChannelKey(cid, req, reply);
+        if (!auth.ok)
+            return;
+        if (auth.apiKey && auth.apiKey.allowedChannels.length > 0 && !auth.apiKey.allowedChannels.includes(cid)) {
+            return reply.code(403).send(formatProtocolError('anthropic', `当前 API Key (${auth.apiKey.name}) 未授权访问专区 "${cid}"`, 'permission_error'));
+        }
+        return { type: 'cache_touch', ok: true, touched: true };
+    });
     app.post('/:channelId/v1/responses', async (req, reply) => {
         const cid = String(req.params.channelId || '');
         if (!isChannelId(cid))
@@ -3043,6 +3381,15 @@ export function registerProxyGatewayRoutes(app, deps) {
         if (!auth.ok)
             return;
         await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'responses', auth });
+    });
+    app.post('/:channelId/v1/responses/compact', async (req, reply) => {
+        const cid = String(req.params.channelId || '');
+        if (!isChannelId(cid))
+            return reply.code(404).send({ error: `未知专区: ${cid}` });
+        const auth = enforceChannelKey(cid, req, reply);
+        if (!auth.ok)
+            return;
+        await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'responses', auth, compactionEndpointMode: true });
     });
     app.post('/:channelId/v1/images/generations', async (req, reply) => {
         const cid = String(req.params.channelId || '');

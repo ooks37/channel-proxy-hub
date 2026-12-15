@@ -3,6 +3,7 @@ import { ensureAccountFingerprint } from '../../core/disguise/fingerprint-store.
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { openAiChatToAnthropicBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 
 export const LOOMY_DEFAULT_BASE_URL = (process.env.LOOMY_BASE_URL || 'https://loomyad.xunfei.cn/api/v1').replace(/\/+$/, '');
 export const LOOMY_AUTH_ORIGIN = (process.env.LOOMY_AUTH_ORIGIN || 'https://loomy.xunfei.cn').replace(/\/+$/, '');
@@ -598,7 +599,13 @@ export function classifyLoomyUpstreamError(status, body) {
         /缺少\s*token|未登录|登录已?失效|登录已?过期|invalid.?token|token.?expired|unauthor/i.test(low)) {
         return 'token_expired';
     }
-    const isParamErr = status === 400 && /param|invalid.?request|context.?length|max_tokens|too.?long|model/i.test(low);
+    if (status === 529) {
+        return 'concurrency_limited';
+    }
+    if (status === 400 && /content.?filter|content.?policy|safety|guardrail|sensitive|违规|敏感|审核/i.test(low)) {
+        return 'content_blocked';
+    }
+    const isParamErr = isContextLengthError(status, low) || (status === 400 && /param|invalid.?request|context.?length|max_tokens|too.?long|model/i.test(low));
     if (status === 429 ||
         status === 402 ||
         bizCode === '100005' ||
@@ -894,6 +901,9 @@ export function createLoomyChannel(transport) {
                         delete anthBody.temperature;
                         delete anthBody.top_p;
                         delete anthBody.top_k;
+                        if (anthBody.tool_choice && typeof anthBody.tool_choice === 'object' && (anthBody.tool_choice.type === 'any' || anthBody.tool_choice.type === 'tool')) {
+                            anthBody.tool_choice = { type: 'auto' };
+                        }
                         if (Number(anthBody.max_tokens) <= budget) {
                             anthBody.max_tokens = budget + 4096;
                         }
@@ -911,13 +921,18 @@ export function createLoomyChannel(transport) {
             }
 
             const body = { ...req.body, model: cleanModel, stream: Boolean(req.stream) };
-            delete body.prompt_cache_key;
-            delete body.output_config;
+            if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
+                body.max_tokens = body.max_completion_tokens;
+            }
+            for (const drop of ['max_completion_tokens', 'text', 'prompt_cache_key', 'output_config', 'context_management', 'thinking']) {
+                delete body[drop];
+            }
             if (req.rawProtocol === 'anthropic' || req.rawProtocol === 'responses') {
                 delete body.metadata;
             }
             if (Array.isArray(body.messages)) {
-                body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
+                const roleFixed = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+                body.messages = sanitizeToolHistory(roleFixed).messages.map((m) => {
                     if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m || '_thinking_blocks' in m)) {
                         const copy = { ...m };
                         delete copy.thinking_signature;
@@ -927,6 +942,10 @@ export function createLoomyChannel(transport) {
                     }
                     return m;
                 });
+            }
+            if (/\bkimi\b/i.test(cleanModel)) {
+                body.temperature = 1;
+                delete body.top_p;
             }
             if (body.reasoning && typeof body.reasoning === 'object') {
                 const eff = body.reasoning.effort;

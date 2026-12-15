@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
+import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 
 export const STEPCODE_DEFAULT_VERSION = '1.0.1';
 export const STEPCODE_LOGIN_PATH = '/api/stdhttp/v1/cli-login';
@@ -315,9 +317,11 @@ export function classifyStepCodeUpstreamError(status, body) {
     const text = typeof body === 'string' ? body : JSON.stringify(body || '');
     const low = text.toLowerCase();
     if (status === 401 || /invalid_api_key|incorrect api key|unauthorized/i.test(low)) return 'token_expired';
-    if (isStepCodeQuotaExhausted(status, low)) return 'quota_limited';
+    if (status === 529) return 'concurrency_limited';
+    if (status === 400 && /content.?filter|content.?policy|safety|guardrail|sensitive|违规|敏感/i.test(low)) return 'content_blocked';
+    if (!isContextLengthError(status, low) && isStepCodeQuotaExhausted(status, low)) return 'quota_limited';
     if (status === 403) return 'token_expired';
-    if (status === 429 || /rate.?limit|too many/i.test(low)) return 'quota_limited';
+    if (status === 429 || (!isContextLengthError(status, low) && /rate.?limit|too many requests/i.test(low))) return 'quota_limited';
     if (status === 404 || /model.?not.?found/i.test(low)) return 'fatal';
     if (status >= 500 || status === 408 || status === 0) return 'transient';
     return 'fatal';
@@ -378,9 +382,12 @@ export function createStepCodeChannel(transport) {
             if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
                 body.max_tokens = body.max_completion_tokens;
             }
-            delete body.max_completion_tokens;
+            for (const drop of ['max_completion_tokens', 'text', 'metadata', 'prompt_cache_key', 'output_config', 'context_management', 'reasoning', 'thinking']) {
+                delete body[drop];
+            }
             if (Array.isArray(body.messages)) {
-                body.messages = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+                const roleFixed = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+                body.messages = sanitizeToolHistory(roleFixed).messages;
             }
             return {
                 url: `${base}/chat/completions`,

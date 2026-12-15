@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 import {
     generateCodeArtsDpopKeyPair,
     generateCodeArtsPkcePair,
@@ -735,7 +736,10 @@ const CODEARTS_AUTH_HINTS = [
     'expiredrefreshtoken',
     'security token',
     'incorrect iam authentication',
-    'signature',
+    'invalid signature',
+    'signature mismatch',
+    'signature does not match',
+    'missing signature',
     'unauthorized',
     '凭据失效',
     '签名校验失败',
@@ -751,7 +755,12 @@ const CODEARTS_QUOTA_HINTS = [
     'rate_limit',
     'too many requests',
     'throttl',
+    'tm.00001050',
+    'tm.000010051',
     '积分不足',
+    '积分已耗尽',
+    '权益已耗尽',
+    '已耗尽',
     '余额不足',
     '额度不足',
     '已用完',
@@ -771,7 +780,10 @@ export function classifyCodeArtsUpstreamError(status, body) {
         CODEARTS_AUTH_HINTS.some((h) => lowMsg.includes(h))) {
         return 'token_expired';
     }
-    // Concurrent session limit (max 3 per account): transient backoff, never ban account
+    if (status === 529) {
+        return 'concurrency_limited';
+    }
+    // Concurrent session limit (max 3 per account): 15s cooldown via getCodeArtsCooldownMs
     if (codeUpper === 'TM.00001041' || lowMsg.includes('tm.00001041')) {
         return 'quota_limited';
     }
@@ -782,7 +794,11 @@ export function classifyCodeArtsUpstreamError(status, body) {
         codeUpper.startsWith('INFERHUB.001001011')) {
         return 'fatal';
     }
-    const isContextOrParamErr = status === 400 && /context.?length|max_tokens|too.?long|temperature|range_validator|invalid.?param/i.test(lowMsg);
+    if (status === 400 && /content.?filter|content.?policy|safety|guardrail|sensitive|违规|敏感|审核|风控/i.test(lowMsg)) {
+        return 'content_blocked';
+    }
+    const isContextOrParamErr = isContextLengthError(status, lowMsg) ||
+        (status === 400 && /context.?length|max_tokens|too.?long|temperature|range_validator|invalid.?param/i.test(lowMsg));
     if (status === 429 ||
         status === 402 ||
         (!isContextOrParamErr && CODEARTS_QUOTA_HINTS.some((h) => lowMsg.includes(h)))) {
@@ -1138,9 +1154,10 @@ export function createCodeArtsChannel(transport) {
             const url = `${snapHost}${CODEARTS_CHAT_PATH}`;
             const rawBody = req.body && typeof req.body === 'object' ? { ...req.body } : {};
 
-            // Sanitize tool history + scrub foreign IDE system prompts
+            // Sanitize tool history + rewrite developer -> system + scrub foreign IDE system prompts
             if (Array.isArray(rawBody.messages)) {
-                const cleanedMsgs = sanitizeToolHistory(rawBody.messages).messages;
+                const roleFixed = rawBody.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+                const cleanedMsgs = sanitizeToolHistory(roleFixed).messages;
                 rawBody.messages = cleanedMsgs
                     .filter((m) => {
                         if (!req.degraded)
@@ -1155,18 +1172,38 @@ export function createCodeArtsChannel(transport) {
                         if (role !== 'system' && role !== 'developer')
                             return m;
                         if (typeof m.content === 'string') {
-                            return { ...m, content: scrubForeignCodeArtsText(m.content) };
+                            return { ...m, role: 'system', content: scrubForeignCodeArtsText(m.content) };
                         }
                         if (Array.isArray(m.content)) {
                             return {
                                 ...m,
+                                role: 'system',
                                 content: m.content.map((p) => (p && typeof p.text === 'string'
                                     ? { ...p, text: scrubForeignCodeArtsText(p.text) }
                                     : p)),
                             };
                         }
-                        return m;
+                        return { ...m, role: 'system' };
                     });
+            }
+            if (rawBody.max_tokens === undefined && rawBody.max_completion_tokens !== undefined) {
+                rawBody.max_tokens = rawBody.max_completion_tokens;
+            }
+            for (const drop of [
+                'max_completion_tokens',
+                'text',
+                'metadata',
+                'prompt_cache_key',
+                'output_config',
+                'context_management',
+                'reasoning',
+                'thinking',
+            ]) {
+                delete rawBody[drop];
+            }
+            if (/\bkimi\b/i.test(upstreamModel)) {
+                rawBody.temperature = 1;
+                delete rawBody.top_p;
             }
 
             const body = {

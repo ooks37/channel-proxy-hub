@@ -5,20 +5,20 @@ const DEFAULT_REFRESH_TTL_MS = 12 * 3600_000;
 const PROBE_TIMEOUT_MS = 12_000;
 
 export const CLIENT_VERSION_DEFAULTS = Object.freeze({
-    workbuddyCn: { version: '5.12.3', label: 'WorkBuddy 国内版', source: 'https://www.workbuddy.cn/v2/update' },
-    workbuddyIntl: { version: '5.12.4', label: 'WorkBuddy 国际版', source: 'https://www.workbuddy.ai/v2/update' },
-    autoclawCn: { version: '2.8.0', label: 'AutoClaw 国内版', source: 'https://autoglm.aminer.cn/.../latest.yml' },
-    autoclawIntl: { version: '2.7.1', label: 'AutoClaw 国际版', source: 'https://autoglm-public-oss.z.ai/.../latest.yml' },
-    raccoon: { version: '1.3.1', label: 'Raccoon 小浣熊', source: 'https://www.xiaohuanxiong.com/download/catalog' },
+    workbuddyCn: { version: '5.13.1', label: 'WorkBuddy 国内版', source: 'https://www.workbuddy.cn/v2/update' },
+    workbuddyIntl: { version: '5.12.5', label: 'WorkBuddy 国际版', source: 'https://www.workbuddy.ai/v2/update' },
+    autoclawCn: { version: '2.8.1', label: 'AutoClaw 国内版', source: 'https://autoglm.aminer.cn/.../latest.yml' },
+    autoclawIntl: { version: '2.8.2', label: 'AutoClaw 国际版', source: 'https://autoglm-public-oss.z.ai/.../latest.yml' },
+    raccoon: { version: '1.3.2', label: 'Raccoon 小浣熊', source: 'https://www.xiaohuanxiong.com/download/catalog' },
     codearts: { version: '26.11.400', label: 'CodeArts 插件', source: 'VS Code Marketplace (HuaweiCloud.vscode-codebot)' },
     modelscopeSdk: { version: '1.40.3', label: 'ModelScope SDK', source: 'https://pypi.org/pypi/modelscope/json' },
-    qoder: { version: '1.1.111', label: 'Qoder CLI', source: 'https://registry.npmmirror.com/@qoder-ai/qodercli/latest' },
-    opencode: { version: '2.4.5', label: 'OpenCode CLI', source: 'https://github.com/anomalyco/opencode/releases/latest' },
-    zcode: { version: '4.2.0', label: 'ZCode Desktop', source: 'https://zcode.z.ai/api/v1/releases/electron/manifest' },
-    doubao: { version: '3.48.6', label: '豆包 / 豆包工作 PC', source: 'https://www.doubao.com/chat/ (_ROUTER_DATA pc_version)' },
-    phanthyWork: { version: '2.55.0', label: 'PhanthyWork 桌面端', source: 'https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/releases/work/updater-v3/windows-x86_64.json' },
+    qoder: { version: '1.1.112', label: 'Qoder CLI', source: 'https://registry.npmmirror.com/@qoder-ai/qodercli/latest' },
+    opencode: { version: '2.5.1', label: 'OpenCode CLI', source: 'https://github.com/anomalyco/opencode/releases/latest' },
+    zcode: { version: '4.2.1', label: 'ZCode Desktop', source: 'https://zcode.z.ai/api/v1/releases/electron/manifest' },
+    doubao: { version: '3.50.0', label: '豆包 / 豆包工作 PC', source: 'https://www.doubao.com/chat/ (_ROUTER_DATA pc_version)' },
+    phanthyWork: { version: '2.56.1', label: 'PhanthyWork 桌面端', source: 'https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/releases/work/updater-v3/windows-x86_64.json' },
     phanthyLauncher: { version: '0.4.4', label: 'Phanthy Code Launcher', source: 'https://registry.npmmirror.com/phanthy-code-launcher/latest' },
-    chrome: { version: '158.0.8127.107', label: 'Chrome Stable', source: 'chrome-for-testing last-known-good-versions' },
+    chrome: { version: '159.0.8154.59', label: 'Chrome Stable', source: 'chrome-for-testing last-known-good-versions' },
 });
 
 const runtimeState = new Map();
@@ -119,7 +119,7 @@ async function defaultFetch(url, init = {}) {
 
 async function probeVersion(key, fetcher) {
     const f = fetcher || defaultFetch;
-    const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.8127.107 Safari/537.36';
+    const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36';
     if (key === 'workbuddyCn' || key === 'workbuddyIntl') {
         const host = key === 'workbuddyIntl' ? 'https://www.workbuddy.ai' : 'https://www.workbuddy.cn';
         const res = await f(`${host}/v2/update?platform=workbuddy-win32-x64-user`, { headers: { Accept: 'application/json', 'User-Agent': ua } });

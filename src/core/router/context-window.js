@@ -69,8 +69,14 @@ function estimateAnyValueTokens(val, depth = 0) {
         if (val.type === 'image' || val.type === 'image_url' || val.type === 'input_image') {
             return 1200;
         }
+        if (val.type === 'redacted_thinking') {
+            return 32;
+        }
         let sum = 4;
         for (const [k, v] of Object.entries(val)) {
+            if (k === 'signature' && typeof v === 'string') {
+                continue;
+            }
             if (k === 'data' && typeof v === 'string' && v.length > 512) {
                 sum += 1200;
                 continue;
@@ -88,7 +94,18 @@ export function estimateInboundInputTokens(protocol, rawBody, canonicalBody) {
     let total = 0;
     if (protocol === 'anthropic') {
         if (rb.system) total += estimateAnyValueTokens(rb.system);
-        if (Array.isArray(rb.messages)) total += estimateAnyValueTokens(rb.messages);
+        if (Array.isArray(rb.messages)) {
+            // Honor Anthropic compaction replay semantics: only messages from the last compaction block onward count toward active context
+            let startIdx = 0;
+            for (let i = rb.messages.length - 1; i >= 0; i--) {
+                const m = rb.messages[i];
+                if (m?.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b && b.type === 'compaction' && typeof b.content === 'string' && b.content.trim())) {
+                    startIdx = i;
+                    break;
+                }
+            }
+            total += estimateAnyValueTokens(startIdx > 0 ? rb.messages.slice(startIdx) : rb.messages);
+        }
         else if (Array.isArray(cb.messages)) total += estimateAnyValueTokens(cb.messages);
         if (Array.isArray(rb.tools)) total += estimateAnyValueTokens(rb.tools);
     } else if (protocol === 'responses') {
@@ -114,7 +131,7 @@ export function isContextLengthError(statusCode, errText) {
     const s = String(errText || '');
     if (statusCode === 413) return true;
     if (![400, 422, 413, 500].includes(Number(statusCode))) return false;
-    return /context_length_exceeded|context.?window|maximum context length|prompt is too long|input is too long|too many tokens|exceeds? (?:the )?(?:max(?:imum)? )?(?:context|token|input)|max_tokens_exceeded|request too large|token limit|上下文(?:长度)?超|输入(?:长度|过长|token).*超|超过最大(?:上下文|长度|token)/i.test(s);
+    return /context_length_exceeded|context_window_exceeded|prompt_too_long|context.?window|maximum context length|prompt is too long|input is too long|too many (?:input )?tokens|exceeds? (?:the )?(?:max(?:imum)? )?(?:context|token|input|64\s*kb)|max_tokens_exceeded|maximum.*tokens.*exceeded|request(?: entity)? too large|payload too large|token limit|上下文(?:长度)?超|输入(?:长度|过长|token).*超|超过最大(?:上下文|长度|token)/i.test(s);
 }
 
 export function parseContextLimitFromError(errText) {

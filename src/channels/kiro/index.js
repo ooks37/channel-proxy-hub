@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 
 // AWS Kiro (Amazon Q Developer / CodeWhisperer) channel.
 // Protocol modeled after github.com/jwadow/kiro-gateway (AGPL-3.0), reimplemented
@@ -243,10 +245,16 @@ function extractImages(content) {
     for (const item of content) {
         if (!item || typeof item !== 'object')
             continue;
-        if (item.type === 'image_url' && item.image_url?.url)
-            out.push(String(item.image_url.url));
-        else if (item.type === 'input_image' && (item.image_url || item.url))
-            out.push(String(item.image_url || item.url));
+        if (item.type === 'image_url') {
+            const u = typeof item.image_url === 'string' ? item.image_url : item.image_url?.url;
+            if (u)
+                out.push(String(u));
+        }
+        else if (item.type === 'input_image') {
+            const u = typeof item.image_url === 'string' ? item.image_url : (item.image_url?.url || item.url);
+            if (u)
+                out.push(String(u));
+        }
         else if (item.type === 'image' && item.source?.data) {
             const mt = item.source.media_type || 'image/png';
             out.push(`data:${mt};base64,${item.source.data}`);
@@ -308,18 +316,29 @@ function sanitizeJsonSchema(schema) {
     return result;
 }
 
+function shortenKiroToolName(name) {
+    const raw = String(name || '').trim();
+    if (raw.length <= 64)
+        return raw;
+    const h = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 8);
+    return `${raw.slice(0, 55)}_${h}`;
+}
+
 function convertTools(tools) {
     if (!Array.isArray(tools) || tools.length === 0)
-        return { tools: [], documentation: '' };
+        return { tools: [], documentation: '', toolNameMap: {} };
     const converted = [];
     const docs = [];
+    const toolNameMap = {};
     for (const tool of tools) {
         const fn = tool?.function && typeof tool.function === 'object' ? tool.function : tool;
-        const name = String(fn?.name || '').trim();
-        if (!name)
+        const origName = String(fn?.name || '').trim();
+        if (!origName)
             continue;
-        if (name.length > 64)
-            throw new Error(`Kiro 工具名超过 64 字符限制: ${name} (${name.length})`);
+        const name = shortenKiroToolName(origName);
+        if (name !== origName) {
+            toolNameMap[name] = origName;
+        }
         let description = String(fn?.description || '').trim() || `Tool: ${name}`;
         if (KIRO_TOOL_DESCRIPTION_MAX > 0 && description.length > KIRO_TOOL_DESCRIPTION_MAX) {
             docs.push(`## Tool: ${name}\n\n${description}`);
@@ -337,7 +356,7 @@ function convertTools(tools) {
     const documentation = docs.length > 0
         ? `\n\n---\n# Tool Documentation\nThe following tools have detailed documentation that couldn't fit in the tool definition.\n\n${docs.join('\n\n---\n\n')}`
         : '';
-    return { tools: converted, documentation };
+    return { tools: converted, documentation, toolNameMap };
 }
 
 function messageToUnified(msg) {
@@ -383,7 +402,7 @@ function messageToUnified(msg) {
                 }
             }
             toolCalls.push({
-                name: String(fn.name || ''),
+                name: shortenKiroToolName(fn.name || ''),
                 input: args && typeof args === 'object' ? args : {},
                 toolUseId: String(tc.id || ''),
             });
@@ -446,7 +465,9 @@ function stableConversationId(messages) {
 }
 
 export function buildKiroPayload(body, opts = {}) {
-    const messages = Array.isArray(body?.messages) ? body.messages : [];
+    const rawMessages = Array.isArray(body?.messages) ? body.messages : [];
+    const roleFixed = rawMessages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+    const messages = sanitizeToolHistory(roleFixed).messages;
     const modelId = normalizeKiroModel(opts.modelId || body?.model || 'auto');
     const profileArn = strVal(opts.profileArn);
     let systemPrompt = '';
@@ -454,14 +475,17 @@ export function buildKiroPayload(body, opts = {}) {
     for (const msg of messages) {
         if (!msg || typeof msg !== 'object')
             continue;
-        if (msg.role === 'system') {
+        if (msg.role === 'system' || msg.role === 'developer') {
             systemPrompt += `${extractTextContent(msg.content)}\n`;
             continue;
         }
         unified.push(messageToUnified(msg));
     }
     systemPrompt = systemPrompt.trim();
-    const { tools, documentation } = convertTools(body?.tools);
+    const { tools, documentation, toolNameMap } = convertTools(body?.tools);
+    if (opts.toolNameMapOut && typeof opts.toolNameMapOut === 'object') {
+        Object.assign(opts.toolNameMapOut, toolNameMap);
+    }
     if (documentation)
         systemPrompt = systemPrompt ? `${systemPrompt}${documentation}` : documentation.trim();
     let list = mergeAdjacent(unified);
@@ -547,10 +571,31 @@ export function buildKiroPayload(body, opts = {}) {
         payload.conversationState.history = history;
     if (profileArn)
         payload.profileArn = profileArn;
-    // Keep request below Kiro's payload ceiling by dropping oldest history first.
+    // Keep request below Kiro's payload ceiling by dropping oldest complete turns without leaving orphan assistant or toolResults entries.
     let encoded = Buffer.byteLength(JSON.stringify(payload), 'utf8');
     while (encoded > KIRO_MAX_PAYLOAD_BYTES && history.length > 0) {
         history.shift();
+        while (history.length > 0 &&
+            (history[0].assistantResponseMessage ||
+                (history[0].userInputMessage?.userInputMessageContext?.toolResults?.length ?? 0) > 0)) {
+            history.shift();
+        }
+        if (history.length === 0) {
+            delete payload.conversationState.history;
+            if (userInput.userInputMessageContext?.toolResults?.length) {
+                const fallbackText = userInput.userInputMessageContext.toolResults
+                    .map((tr) => tr.content?.map((c) => c.text).join('\n') || '')
+                    .filter(Boolean)
+                    .join('\n');
+                if (fallbackText) {
+                    userInput.content = `${userInput.content}\n\n[Previous Tool Results]\n${fallbackText}`.trim();
+                }
+                delete userInput.userInputMessageContext.toolResults;
+                if (Object.keys(userInput.userInputMessageContext).length === 0) {
+                    delete userInput.userInputMessageContext;
+                }
+            }
+        }
         encoded = Buffer.byteLength(JSON.stringify(payload), 'utf8');
     }
     return payload;
@@ -559,16 +604,19 @@ export function buildKiroPayload(body, opts = {}) {
 function classifyKiroUpstreamError(status, body) {
     const text = typeof body === 'string' ? body : JSON.stringify(body ?? {});
     const lower = text.toLowerCase();
-    if (status === 401 || status === 403 || lower.includes('token') && (lower.includes('expired') || lower.includes('invalid')))
+    if (status === 401 ||
+        status === 403 ||
+        /(?:access|refresh|id|bearer|auth|security)?[ _-]?token.{0,24}(?:expired|invalid)|(?:expired|invalid).{0,24}(?:access|refresh|id|bearer|auth|security)?[ _-]?token|unauthorized/i.test(lower))
         return 'token_expired';
+    if (isContextLengthError(status, lower))
+        return 'fatal';
     if (status === 402 || lower.includes('quota') || lower.includes('monthly limit') || lower.includes('allowance'))
         return 'quota_limited';
-    if (lower.includes('limitexceededexception') || lower.includes('throttlingexception') || lower.includes('toomanyrequestsexception') || lower.includes('too many concurrent') || lower.includes('concurrent request'))
+    if (status === 529 || lower.includes('limitexceededexception') || lower.includes('throttlingexception') || lower.includes('toomanyrequestsexception') || lower.includes('too many concurrent') || lower.includes('concurrent request'))
         return 'concurrency_limited';
     if (status === 429 || lower.includes('throttl'))
         return 'quota_limited';
-    if (lower.includes('improperly formed') || lower.includes('input is too long') || lower.includes('too many tokens') || lower.includes('context length')
-        || lower.includes('content filter') || lower.includes('content_filter') || lower.includes('content policy')
+    if (lower.includes('content filter') || lower.includes('content_filter') || lower.includes('content policy')
         || lower.includes('stopped this reply') || lower.includes('automated check') || lower.includes('did not pass') || lower.includes('guardrail') || lower.includes('blocked'))
         return 'content_blocked';
     if (status === 400 || status === 404 || status === 413 || status === 422)
@@ -658,7 +706,8 @@ export function createKiroChannel(transport) {
         prepareChatRequest(account, req) {
             const endpoints = resolveKiroEndpoints(account);
             const modelId = normalizeKiroModel(req.upstreamModel || req.model || req.body?.model || 'auto');
-            const payload = buildKiroPayload(req.body, { modelId, profileArn: endpoints.profileArn });
+            const toolNameMap = {};
+            const payload = buildKiroPayload(req.body, { modelId, profileArn: endpoints.profileArn, toolNameMapOut: toolNameMap });
             return {
                 url: `${endpoints.apiHost}/generateAssistantResponse`,
                 method: 'POST',
@@ -667,6 +716,7 @@ export function createKiroChannel(transport) {
                 disguiseReport: `Kiro IDE ${KIRO_IDE_VERSION} · AWS Q Developer / CodeWhisperer · ${endpoints.region}`,
                 upstreamProtocol: 'kiro-native',
                 forceUpstreamStream: true,
+                ...(Object.keys(toolNameMap).length > 0 ? { streamOptions: { toolNameMap } } : {}),
             };
         },
 

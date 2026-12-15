@@ -1982,7 +1982,7 @@ export class RemoteLoginManager {
                 url: `${RACCOON_ORIGIN}/login`,
                 headers: {
                     Accept: 'text/html',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.8127.107 Safari/537.36',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36',
                     'Accept-Language': 'zh-CN,zh;q=0.9',
                 },
                 timeoutMs: 6_000,
@@ -2658,7 +2658,7 @@ export class RemoteLoginManager {
                 headers: {
                     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                     'Accept-Language': 'zh-CN,zh;q=0.9',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36',
                 },
                 timeoutMs: 8_000,
             });
@@ -2700,7 +2700,7 @@ export class RemoteLoginManager {
             err.captchaFailed = true;
             throw err;
         }
-        const browserUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
+        const browserUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
         const codeVerifier = crypto.randomBytes(32).toString('base64url');
         const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
         const state = crypto.randomBytes(32).toString('base64url');
@@ -2719,7 +2719,6 @@ export class RemoteLoginManager {
                 'Accept-Language': 'zh-CN',
                 'X-Loomy-Client': buildLoomyClientHeader(LOOMY_APP_VERSION),
                 'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
-                'loomy-version': LOOMY_APP_VERSION,
                 traceparent: generateLoomyTraceparent(),
             },
             body: {
@@ -2737,7 +2736,17 @@ export class RemoteLoginManager {
             (requestId ? `${LOOMY_AUTH_ORIGIN}/auth/desktop/authorize?request_id=${encodeURIComponent(requestId)}` : '');
         if (initRes.status < 200 || initRes.status >= 300 || initRes.data?.success === false || !requestId || !authorizeUrl) {
             const errMsg = initRes.data?.error || initRes.data?.message || initRes.rawText.slice(0, 180);
-            throw new Error(`讯飞 Loomy 发起桌面端授权失败 (HTTP ${initRes.status}): ${errMsg}`);
+            const code = String(initRes.data?.code || '').trim();
+            const err = new Error(initRes.status === 429 || code === 'RATE_LIMITED' || /频繁|限流|limit/i.test(errMsg)
+                ? `Loomy 上游按出口 IP 限流（HTTP ${initRes.status}${/频繁/.test(errMsg) ? `：${errMsg}` : ''}），已自动切换下一个代理，请重试`
+                : `讯飞 Loomy 发起桌面端授权失败 (HTTP ${initRes.status}): ${errMsg}`);
+            err.statusCode = initRes.status === 429 ? 429 : 400;
+            if (initRes.status === 429 || code === 'RATE_LIMITED' || /频繁|限流|limit/i.test(errMsg)) {
+                err.rateLimited = true;
+                const ra = Number(initRes.headers?.['retry-after']);
+                if (Number.isFinite(ra) && ra > 0) err.retryAfterSec = Math.trunc(ra);
+            }
+            throw err;
         }
 
         // Step 2: Preview desktop auth request to obtain loomy_desktop_browser HttpOnly cookie
@@ -2942,7 +2951,7 @@ export class RemoteLoginManager {
                     'Accept-Language': 'zh-CN,zh;q=0.9',
                     Origin: LOOMY_AUTH_ORIGIN,
                     Referer: internal.authorizeUrl || `${LOOMY_AUTH_ORIGIN}/auth/desktop/authorize?request_id=${encodeURIComponent(internal.requestId)}`,
-                    'User-Agent': internal.browserUa || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+                    'User-Agent': internal.browserUa || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36',
                     ...(internal.cookieHeader ? { Cookie: internal.cookieHeader } : {}),
                 },
                 body: {
@@ -2987,7 +2996,6 @@ export class RemoteLoginManager {
                 'Accept-Language': 'zh-CN',
                 'X-Loomy-Client': buildLoomyClientHeader(LOOMY_APP_VERSION),
                 'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
-                'loomy-version': LOOMY_APP_VERSION,
                 traceparent: generateLoomyTraceparent(),
             },
             body: {
@@ -3074,8 +3082,7 @@ export class RemoteLoginManager {
                     'Accept-Language': 'zh-CN',
                     'X-Loomy-Client': buildLoomyClientHeader(LOOMY_APP_VERSION),
                     'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
-                    'loomy-version': LOOMY_APP_VERSION,
-                    traceparent: generateLoomyTraceparent(),
+                        traceparent: generateLoomyTraceparent(),
                 },
                 body: {
                     clientId: internal.clientId || LOOMY_DESKTOP_CLIENT_ID,

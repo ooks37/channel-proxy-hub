@@ -57,9 +57,482 @@ function mapOpenAiToolChoiceToAnthropic(choice) {
     }
     return undefined;
 }
+function isAnthropicServerOnlyTool(t) {
+    if (!t || typeof t !== 'object')
+        return false;
+    const rawType = typeof t.type === 'string' ? t.type.trim().toLowerCase() : '';
+    if (!rawType || rawType === 'custom' || rawType === 'function')
+        return false;
+    return !t.input_schema;
+}
+const RESPONSES_UNSUPPORTED_CHAT_TOOL_TYPES = new Set([
+    'web_search',
+    'web_search_preview',
+    'web_search_preview_2025_03_11',
+    'web_search_2025_08_26',
+    'file_search',
+    'code_interpreter',
+    'computer_use_preview',
+    'image_generation',
+    'tool_search',
+    'mcp',
+    'local_shell',
+    'shell',
+]);
+function buildCustomToolDescription(t) {
+    const base = typeof t?.description === 'string' ? t.description.trim() : '';
+    const fmt = t?.format && typeof t.format === 'object' ? t.format : null;
+    if (!fmt)
+        return base || undefined;
+    const syntax = typeof fmt.syntax === 'string' && fmt.syntax.trim() ? fmt.syntax.trim() : '';
+    const def = typeof fmt.definition === 'string' && fmt.definition.trim() ? fmt.definition.trim() : '';
+    const hintParts = [];
+    if (base)
+        hintParts.push(base);
+    if (fmt.type === 'grammar' && def) {
+        hintParts.push(`Pass the complete raw tool input string in the "input" field${syntax ? ` (${syntax} grammar)` : ''}:\n${def.slice(0, 2000)}`);
+    }
+    else if (fmt.type === 'text') {
+        hintParts.push('Pass the complete raw text input in the "input" field.');
+    }
+    return hintParts.join('\n\n') || undefined;
+}
+function buildCustomToolFunctionSpec(t) {
+    const name = String(t?.name || 'custom_tool').trim() || 'custom_tool';
+    return {
+        type: 'function',
+        function: {
+            name,
+            description: buildCustomToolDescription(t),
+            parameters: {
+                type: 'object',
+                properties: {
+                    input: {
+                        type: 'string',
+                        description: `Raw input string for ${name}`,
+                    },
+                },
+                required: ['input'],
+                additionalProperties: false,
+            },
+        },
+    };
+}
+function wrapCustomToolCallArgs(rawInput) {
+    if (typeof rawInput === 'string') {
+        const trimmed = rawInput.trim();
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+            try {
+                const parsed = JSON.parse(trimmed);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.input === 'string') {
+                    return trimmed;
+                }
+            }
+            catch {
+                // raw non-JSON patch/text payload — wrap below
+            }
+        }
+        return JSON.stringify({ input: rawInput });
+    }
+    if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) && typeof rawInput.input === 'string') {
+        return JSON.stringify(rawInput);
+    }
+    return JSON.stringify({ input: rawInput == null ? '' : JSON.stringify(rawInput) });
+}
+export function extractResponsesCustomToolNames(rawBody) {
+    const names = new Set();
+    if (!rawBody || typeof rawBody !== 'object' || !Array.isArray(rawBody.tools))
+        return names;
+    for (const t of rawBody.tools) {
+        if (t && typeof t === 'object' && String(t.type || '').trim().toLowerCase() === 'custom' && typeof t.name === 'string' && t.name.trim()) {
+            names.add(t.name.trim());
+        }
+    }
+    return names;
+}
+export function unwrapResponsesCustomToolInput(rawArgs) {
+    if (typeof rawArgs !== 'string') {
+        if (rawArgs && typeof rawArgs === 'object' && typeof rawArgs.input === 'string')
+            return rawArgs.input;
+        return rawArgs == null ? '' : String(rawArgs);
+    }
+    const trimmed = rawArgs.trim();
+    if (!trimmed)
+        return '';
+    if (trimmed.startsWith('{')) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                if (typeof parsed.input === 'string')
+                    return parsed.input;
+                if (typeof parsed.patch === 'string')
+                    return parsed.patch;
+                if (typeof parsed.raw === 'string')
+                    return parsed.raw;
+            }
+        }
+        catch {
+            // already raw text (e.g. from native custom_tool_call upstream)
+        }
+    }
+    return rawArgs;
+}
+export const ANTHROPIC_COMPACTION_REPLAY_PREFIX = '[Compacted Context Summary from Previous Turns]\n\n';
+export function applyAnthropicCompactionReplayToMessages(rawMessages) {
+    if (!Array.isArray(rawMessages) || rawMessages.length === 0)
+        return [];
+    let lastCompactIdx = -1;
+    for (let i = rawMessages.length - 1; i >= 0; i--) {
+        const m = rawMessages[i];
+        if (!m || typeof m !== 'object' || !Array.isArray(m.content))
+            continue;
+        if (m.content.some((b) => b && typeof b === 'object' && b.type === 'compaction' && typeof b.content === 'string' && b.content.trim())) {
+            lastCompactIdx = i;
+            break;
+        }
+    }
+    if (lastCompactIdx <= 0)
+        return rawMessages;
+    return rawMessages.slice(lastCompactIdx);
+}
+export function extractAnthropicCompactionConfig(rawBody) {
+    const edits = rawBody?.context_management?.edits;
+    if (!Array.isArray(edits) || edits.length === 0)
+        return null;
+    for (const edit of edits) {
+        if (!edit || typeof edit !== 'object')
+            continue;
+        const t = String(edit.type || '').trim().toLowerCase();
+        if (t === 'compact_20260112' || t.startsWith('compact_')) {
+            const rawVal = Number(edit.trigger?.value);
+            const triggerTokens = Number.isFinite(rawVal) && rawVal > 0 ? Math.max(1, Math.round(rawVal)) : 150_000;
+            return {
+                type: String(edit.type || 'compact_20260112'),
+                triggerTokens,
+                pauseAfterCompaction: Boolean(edit.pause_after_compaction),
+                instructions: typeof edit.instructions === 'string' && edit.instructions.trim() ? edit.instructions.trim() : '',
+            };
+        }
+    }
+    return null;
+}
+function estimateTextBlockTokensFast(val) {
+    if (typeof val === 'string') {
+        if (!val)
+            return 0;
+        if (val.length > 256 && (val.startsWith('data:image/') || val.startsWith('data:application/pdf')))
+            return 1200;
+        let cjk = 0;
+        const step = val.length > 16384 ? Math.ceil(val.length / 4096) : 1;
+        let sampled = 0;
+        for (let i = 0; i < val.length; i += step) {
+            const c = val.charCodeAt(i);
+            if ((c >= 0x2e80 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af))
+                cjk++;
+            sampled++;
+        }
+        const ratio = sampled > 0 ? cjk / sampled : 0;
+        return Math.ceil(val.length * (ratio * 0.68 + (1 - ratio) * 0.27));
+    }
+    if (Array.isArray(val)) {
+        let sum = 0;
+        for (const item of val)
+            sum += estimateTextBlockTokensFast(item);
+        return sum;
+    }
+    if (val && typeof val === 'object') {
+        if (val.type === 'image' || val.type === 'image_url')
+            return 1200;
+        if (val.type === 'document') {
+            if (typeof val.source?.data === 'string' && val.source?.type === 'text')
+                return estimateTextBlockTokensFast(val.source.data);
+            return 1600;
+        }
+        if (val.type === 'text' && typeof val.text === 'string')
+            return estimateTextBlockTokensFast(val.text);
+        if (val.type === 'thinking' && typeof val.thinking === 'string')
+            return estimateTextBlockTokensFast(val.thinking);
+        if (val.type === 'compaction' && typeof val.content === 'string')
+            return estimateTextBlockTokensFast(val.content);
+        if (val.type === 'tool_result')
+            return 8 + estimateTextBlockTokensFast(val.content);
+        if (val.type === 'tool_use') {
+            const inp = typeof val.input === 'string' ? val.input : JSON.stringify(val.input ?? {});
+            return 8 + estimateTextBlockTokensFast(String(val.name || '')) + estimateTextBlockTokensFast(inp);
+        }
+        if (typeof val.text === 'string')
+            return estimateTextBlockTokensFast(val.text);
+        if (typeof val.content === 'string' || Array.isArray(val.content))
+            return estimateTextBlockTokensFast(val.content);
+    }
+    return 0;
+}
+/**
+ * Applies non-destructive Anthropic `context_management` pre-edits (`clear_tool_uses_20250919`,
+ * `clear_thinking_20251015`) for non-official-Anthropic upstreams and computes exact `applied_edits`
+ * metadata expected by Claude Code.
+ */
+export function applyAnthropicContextManagementPreEdits(rawBody, options = {}) {
+    if (!rawBody || typeof rawBody !== 'object' || !Array.isArray(rawBody.messages)) {
+        return { body: rawBody, appliedEdits: [] };
+    }
+    const edits = rawBody.context_management?.edits;
+    if (!Array.isArray(edits) || edits.length === 0) {
+        return { body: rawBody, appliedEdits: [] };
+    }
+    let messages = rawBody.messages.map((m) => (m && typeof m === 'object'
+        ? { ...m, ...(Array.isArray(m.content) ? { content: m.content.map((b) => (b && typeof b === 'object' ? { ...b } : b)) } : {}) }
+        : m));
+    const appliedEdits = [];
+    const estTotalInput = Number(options.estimatedInputTokens || 0) || estimateAnthropicInputTokens(rawBody);
+    // 1. clear_thinking_20251015
+    const clearThinkingEdit = edits.find((e) => e && typeof e === 'object' && String(e.type || '').toLowerCase() === 'clear_thinking_20251015');
+    if (clearThinkingEdit) {
+        const keepSpec = clearThinkingEdit.keep;
+        const keepAll = keepSpec === 'all' || String(keepSpec?.type || '').toLowerCase() === 'all';
+        if (!keepAll) {
+            const keepTurnsRaw = typeof keepSpec === 'number'
+                ? keepSpec
+                : Number(keepSpec?.value ?? 1);
+            const keepTurns = Number.isFinite(keepTurnsRaw) && keepTurnsRaw >= 0 ? Math.trunc(keepTurnsRaw) : 1;
+            const assistantThinkingIdxs = [];
+            for (let i = 0; i < messages.length; i++) {
+                const m = messages[i];
+                if (m?.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b?.type === 'thinking' || b?.type === 'redacted_thinking')) {
+                    assistantThinkingIdxs.push(i);
+                }
+            }
+            const cutCount = Math.max(0, assistantThinkingIdxs.length - keepTurns);
+            if (cutCount > 0) {
+                let clearedTurns = 0;
+                let clearedTokens = 0;
+                for (let k = 0; k < cutCount; k++) {
+                    const idx = assistantThinkingIdxs[k];
+                    const m = messages[idx];
+                    const keptBlocks = [];
+                    let removedHere = false;
+                    for (const blk of m.content) {
+                        if (blk?.type === 'thinking' || blk?.type === 'redacted_thinking') {
+                            clearedTokens += blk.type === 'thinking' ? estimateTextBlockTokensFast(blk.thinking || '') : 128;
+                            removedHere = true;
+                        }
+                        else {
+                            keptBlocks.push(blk);
+                        }
+                    }
+                    if (removedHere) {
+                        clearedTurns++;
+                        m.content = keptBlocks.length > 0 ? keptBlocks : [{ type: 'text', text: ' ' }];
+                    }
+                }
+                if (clearedTurns > 0) {
+                    appliedEdits.push({
+                        type: 'clear_thinking_20251015',
+                        cleared_thinking_turns: clearedTurns,
+                        cleared_input_tokens: clearedTokens,
+                    });
+                }
+            }
+        }
+    }
+    // 2. clear_tool_uses_20250919
+    const clearToolEdit = edits.find((e) => e && typeof e === 'object' && String(e.type || '').toLowerCase() === 'clear_tool_uses_20250919');
+    if (clearToolEdit) {
+        const excludeSet = new Set(Array.isArray(clearToolEdit.exclude_tools) ? clearToolEdit.exclude_tools.map((x) => String(x || '').trim()).filter(Boolean) : []);
+        const toolNameById = new Map();
+        const toolResultRefs = [];
+        for (let mi = 0; mi < messages.length; mi++) {
+            const m = messages[mi];
+            if (!m || !Array.isArray(m.content))
+                continue;
+            for (let bi = 0; bi < m.content.length; bi++) {
+                const blk = m.content[bi];
+                if (!blk || typeof blk !== 'object')
+                    continue;
+                if (blk.type === 'tool_use' && blk.id && blk.name) {
+                    toolNameById.set(String(blk.id), String(blk.name));
+                }
+                else if (blk.type === 'tool_result') {
+                    const toolName = toolNameById.get(String(blk.tool_use_id || '')) || '';
+                    toolResultRefs.push({ mi, bi, blk, toolName, toolUseId: String(blk.tool_use_id || '') });
+                }
+            }
+        }
+        const trigType = String(clearToolEdit.trigger?.type || 'input_tokens').toLowerCase();
+        const trigVal = Number(clearToolEdit.trigger?.value ?? (trigType === 'tool_uses' ? 20 : 100_000));
+        const shouldTrigger = trigType === 'tool_uses'
+            ? toolResultRefs.length >= trigVal
+            : estTotalInput >= trigVal;
+        if (shouldTrigger && toolResultRefs.length > 0) {
+            const keepCountRaw = Number(clearToolEdit.keep?.value ?? 3);
+            const keepCount = Number.isFinite(keepCountRaw) && keepCountRaw >= 0 ? Math.trunc(keepCountRaw) : 3;
+            const clearAtLeastRaw = Number(clearToolEdit.clear_at_least?.value ?? 0);
+            const clearAtLeast = Number.isFinite(clearAtLeastRaw) && clearAtLeastRaw > 0 ? Math.trunc(clearAtLeastRaw) : 0;
+            const clearable = toolResultRefs
+                .slice(0, Math.max(0, toolResultRefs.length - keepCount))
+                .filter((ref) => !excludeSet.has(ref.toolName));
+            let estCleared = 0;
+            const clearedIds = new Set();
+            const candidates = [];
+            for (const ref of clearable) {
+                const curTok = estimateTextBlockTokensFast(ref.blk.content);
+                if (curTok <= 12)
+                    continue;
+                const saved = Math.max(0, curTok - 6);
+                estCleared += saved;
+                candidates.push({ ...ref, saved });
+                if (ref.toolUseId)
+                    clearedIds.add(ref.toolUseId);
+            }
+            if (candidates.length > 0 && estCleared >= clearAtLeast) {
+                for (const c of candidates) {
+                    c.blk.content = '[tool result cleared by context management]';
+                }
+                if (clearToolEdit.clear_tool_inputs && clearedIds.size > 0) {
+                    for (const m of messages) {
+                        if (m?.role !== 'assistant' || !Array.isArray(m.content))
+                            continue;
+                        for (const blk of m.content) {
+                            if (blk?.type === 'tool_use' && clearedIds.has(String(blk.id || ''))) {
+                                estCleared += Math.max(0, estimateTextBlockTokensFast(JSON.stringify(blk.input ?? {})) - 4);
+                                blk.input = {};
+                            }
+                        }
+                    }
+                }
+                appliedEdits.push({
+                    type: 'clear_tool_uses_20250919',
+                    cleared_tool_uses: candidates.length,
+                    cleared_input_tokens: estCleared,
+                });
+            }
+        }
+    }
+    if (appliedEdits.length === 0) {
+        return { body: rawBody, appliedEdits: [] };
+    }
+    return {
+        body: { ...rawBody, messages },
+        appliedEdits,
+    };
+}
+/**
+ * Builds a clean, tool-free, image-free canonical OpenAI Chat request to perform Anthropic
+ * `compact_20260112` server-side compaction across any upstream channel.
+ */
+export function buildAnthropicCompactionChatBody(rawBody, instructions = '') {
+    const messages = [];
+    if (typeof rawBody?.system === 'string' && rawBody.system.trim()) {
+        messages.push({ role: 'system', content: rawBody.system });
+    }
+    else if (Array.isArray(rawBody?.system)) {
+        const sysText = rawBody.system
+            .map((b) => (typeof b === 'string' ? b : typeof b?.text === 'string' ? b.text : ''))
+            .filter(Boolean)
+            .join('\n\n');
+        if (sysText)
+            messages.push({ role: 'system', content: sysText });
+    }
+    const rawMessages = applyAnthropicCompactionReplayToMessages(Array.isArray(rawBody?.messages) ? rawBody.messages : []);
+    for (const m of rawMessages) {
+        if (!m || typeof m !== 'object')
+            continue;
+        const role = String(m.role || 'user').toLowerCase() === 'assistant' ? 'assistant' : 'user';
+        if (typeof m.content === 'string') {
+            if (m.content.trim())
+                messages.push({ role, content: m.content });
+            continue;
+        }
+        if (!Array.isArray(m.content))
+            continue;
+        const parts = [];
+        for (const blk of m.content) {
+            if (!blk || typeof blk !== 'object')
+                continue;
+            if (blk.type === 'text' && typeof blk.text === 'string' && blk.text.trim()) {
+                parts.push(blk.text);
+            }
+            else if (blk.type === 'compaction' && typeof blk.content === 'string' && blk.content.trim()) {
+                parts.push(`${ANTHROPIC_COMPACTION_REPLAY_PREFIX}${blk.content.trim()}`);
+            }
+            else if (blk.type === 'tool_use') {
+                const argsStr = typeof blk.input === 'string' ? blk.input : JSON.stringify(blk.input ?? {});
+                parts.push(`[Tool call: ${String(blk.name || 'tool')}] ${argsStr.slice(0, 1500)}`);
+            }
+            else if (blk.type === 'tool_result') {
+                const rawRes = stringifyCompactionToolOutput(blk.content);
+                parts.push(`[Tool output${blk.is_error ? ' ERROR' : ''}] ${rawRes.slice(0, 3000)}`);
+            }
+            else if (blk.type === 'image') {
+                parts.push('[image omitted during compaction]');
+            }
+            else if (blk.type === 'document') {
+                const docTitle = blk.title ? ` (${blk.title})` : '';
+                parts.push(blk.source?.type === 'text' && typeof blk.source.data === 'string'
+                    ? `[Document${docTitle}] ${blk.source.data.slice(0, 2000)}`
+                    : `[document${docTitle} omitted during compaction]`);
+            }
+        }
+        if (parts.length > 0) {
+            messages.push({ role, content: parts.join('\n') });
+        }
+    }
+    const instrText = typeof instructions === 'string'
+        ? instructions.trim()
+        : (typeof instructions?.instructions === 'string' ? instructions.instructions.trim() : '');
+    const prompt = instrText
+        ? `${COMPACTION_TRIGGER_PROMPT}\n\nAdditional compaction instructions:\n${instrText}`
+        : COMPACTION_TRIGGER_PROMPT;
+    const normalized = normalizeFlattenedCompactionMessages([...messages, { role: 'user', content: prompt }]);
+    return {
+        model: rawBody?.model,
+        messages: normalized,
+        max_tokens: Math.min(8192, Math.max(2048, Number(rawBody?.max_tokens || 4096))),
+        stream: Boolean(rawBody?.stream),
+    };
+}
+/**
+ * Builds the post-compaction Anthropic request body when `pause_after_compaction` is false:
+ * replaces compacted history with the new summary while keeping the final user turn intact.
+ */
+export function buildAnthropicPostCompactionBody(rawBody, summaryText) {
+    const rawMessages = Array.isArray(rawBody?.messages) ? rawBody.messages : [];
+    const lastMsg = rawMessages[rawMessages.length - 1];
+    const nextMessages = [
+        {
+            role: 'user',
+            content: [{ type: 'text', text: `${ANTHROPIC_COMPACTION_REPLAY_PREFIX}${String(summaryText || '').trim() || 'Context compacted.'}` }],
+        },
+    ];
+    if (lastMsg && lastMsg.role === 'user') {
+        const lastBlocks = Array.isArray(lastMsg.content)
+            ? lastMsg.content
+            : typeof lastMsg.content === 'string' && lastMsg.content
+                ? [{ type: 'text', text: lastMsg.content }]
+                : [];
+        const hasToolResult = lastBlocks.some((b) => b?.type === 'tool_result');
+        if (!hasToolResult && lastBlocks.length > 0) {
+            nextMessages[0].content.push(...lastBlocks);
+        }
+        else if (hasToolResult) {
+            // Convert trailing tool_result blocks to plain text summary context so no orphan tool_use_id exists
+            const flatText = lastBlocks
+                .map((b) => (b?.type === 'tool_result'
+                ? `[Recent tool result${b.is_error ? ' ERROR' : ''}] ${textFromAnthropicContent(b.content)}`
+                : b?.type === 'text' ? String(b.text || '') : ''))
+                .filter(Boolean)
+                .join('\n\n');
+            if (flatText)
+                nextMessages[0].content.push({ type: 'text', text: flatText });
+        }
+    }
+    const copy = { ...rawBody, messages: nextMessages };
+    delete copy.context_management;
+    return copy;
+}
 /**
  * Converts Anthropic `/v1/messages` request body into canonical OpenAI Chat Completions body.
- * Supports system blocks, multimodal images, tool_use / tool_result, thinking budget, and stop_sequences.
+ * Supports system blocks, multimodal images, documents, compaction replay, tool_use / tool_result, thinking budget, and stop_sequences.
  */
 export function anthropicBodyToOpenAiChat(body) {
     const messages = [];
@@ -74,7 +547,7 @@ export function anthropicBodyToOpenAiChat(body) {
         if (sysText)
             messages.push({ role: 'system', content: sysText });
     }
-    const rawMessages = Array.isArray(body.messages) ? body.messages : [];
+    const rawMessages = applyAnthropicCompactionReplayToMessages(Array.isArray(body.messages) ? body.messages : []);
     for (const m of rawMessages) {
         if (!m || typeof m !== 'object')
             continue;
@@ -100,6 +573,9 @@ export function anthropicBodyToOpenAiChat(body) {
                 if (blk.type === 'text' && typeof blk.text === 'string') {
                     textParts.push(blk.text);
                 }
+                else if (blk.type === 'compaction' && typeof blk.content === 'string' && blk.content.trim()) {
+                    textParts.push(`${ANTHROPIC_COMPACTION_REPLAY_PREFIX}${blk.content.trim()}`);
+                }
                 else if (blk.type === 'thinking' && typeof blk.thinking === 'string') {
                     thinkingParts.push(blk.thinking);
                     const sig = typeof blk.signature === 'string' && blk.signature.trim() ? blk.signature.trim() : '';
@@ -120,6 +596,15 @@ export function anthropicBodyToOpenAiChat(body) {
                             arguments: typeof blk.input === 'string' ? blk.input : JSON.stringify(blk.input ?? {}),
                         },
                     });
+                }
+                else if (blk.type === 'server_tool_use') {
+                    const argsStr = typeof blk.input === 'string' ? blk.input : JSON.stringify(blk.input ?? {});
+                    textParts.push(`[Server tool call: ${String(blk.name || 'server_tool')}] ${argsStr}`);
+                }
+                else if (blk.type === 'web_search_tool_result') {
+                    const summary = textFromAnthropicContent(blk.content);
+                    if (summary)
+                        textParts.push(`[Web search result] ${summary}`);
                 }
             }
             const outMsg = {
@@ -192,6 +677,27 @@ export function anthropicBodyToOpenAiChat(body) {
             else if (blk.type === 'image' && blk.source) {
                 pushAnthropicImage(blk.source);
             }
+            else if (blk.type === 'document' && blk.source) {
+                const title = blk.title ? ` "${blk.title}"` : '';
+                if (blk.source.type === 'text' && typeof blk.source.data === 'string') {
+                    userParts.push({ type: 'text', text: `[Document${title}]\n${blk.source.data}` });
+                }
+                else if (blk.source.type === 'content' && Array.isArray(blk.source.content)) {
+                    const docTxt = textFromAnthropicContent(blk.source.content);
+                    if (docTxt)
+                        userParts.push({ type: 'text', text: `[Document${title}]\n${docTxt}` });
+                }
+                else if (blk.source.type === 'url' && blk.source.url) {
+                    userParts.push({ type: 'text', text: `[Document${title}: ${blk.source.url}]` });
+                }
+                else {
+                    const mt = blk.source.media_type || 'application/pdf';
+                    userParts.push({ type: 'text', text: `[Attached ${mt} document${title}]` });
+                }
+            }
+            else if (blk.type === 'compaction' && typeof blk.content === 'string' && blk.content.trim()) {
+                userParts.push({ type: 'text', text: `${ANTHROPIC_COMPACTION_REPLAY_PREFIX}${blk.content.trim()}` });
+            }
         }
         for (const tr of toolResultMsgs) {
             messages.push(tr);
@@ -222,7 +728,7 @@ export function anthropicBodyToOpenAiChat(body) {
     }
     if (Array.isArray(body.tools) && body.tools.length > 0) {
         const mappedTools = body.tools
-            .filter((t) => t && typeof t === 'object' && t.name)
+            .filter((t) => t && typeof t === 'object' && t.name && !isAnthropicServerOnlyTool(t))
             .map((t) => ({
             type: 'function',
             function: {
@@ -442,7 +948,7 @@ export function responsesBodyToOpenAiChat(body) {
                     });
                     continue;
                 }
-                if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output' || item.type === 'tool_search_output') {
+                if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output' || item.type === 'local_shell_call_output' || item.type === 'tool_search_output') {
                     const outText = stringifyCompactionToolOutput(item.output);
                     messages.push({
                         role: 'user',
@@ -453,20 +959,43 @@ export function responsesBodyToOpenAiChat(body) {
             }
             if (item.type === 'function_call' || item.type === 'custom_tool_call') {
                 flushToolImages();
-                const rawArgs = item.type === 'custom_tool_call' ? item.input : item.arguments;
+                const isCustom = item.type === 'custom_tool_call';
+                const rawArgs = isCustom ? item.input : item.arguments;
                 pendingAssistantToolCalls.push({
                     id: String(item.call_id || item.id || `call_${crypto.randomBytes(6).toString('hex')}`),
                     type: 'function',
                     function: {
-                        name: String(item.name || (item.type === 'custom_tool_call' ? 'custom_tool' : '')),
-                        arguments: typeof rawArgs === 'string'
-                            ? rawArgs
-                            : JSON.stringify(rawArgs ?? {}),
+                        name: String(item.name || (isCustom ? 'custom_tool' : '')),
+                        arguments: isCustom
+                            ? wrapCustomToolCallArgs(rawArgs)
+                            : typeof rawArgs === 'string'
+                                ? rawArgs
+                                : JSON.stringify(rawArgs ?? {}),
                     },
                 });
                 continue;
             }
             flushToolCalls();
+            if (item.type === 'local_shell_call' || item.type === 'web_search_call' || item.type === 'tool_search_call' || item.type === 'image_generation_call') {
+                flushToolImages();
+                const detail = JSON.stringify(item.action ?? item.arguments ?? item.result ?? {}).slice(0, 1500);
+                messages.push({
+                    role: 'assistant',
+                    content: `[${item.type}] ${detail}`,
+                });
+                continue;
+            }
+            if (item.type === 'local_shell_call_output' || item.type === 'tool_search_output') {
+                flushToolImages();
+                const outText = stringifyCompactionToolOutput(item.output);
+                messages.push({
+                    role: 'user',
+                    content: `[${item.type}] ${outText}`,
+                });
+                continue;
+            }
+            if (item.type === 'item_reference')
+                continue;
             if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
                 let toolContent;
                 if (typeof item.output === 'string') {
@@ -593,7 +1122,6 @@ export function responsesBodyToOpenAiChat(body) {
     if (typeof body.parallel_tool_calls === 'boolean')
         out.parallel_tool_calls = body.parallel_tool_calls;
     if (body.text && typeof body.text === 'object') {
-        out.text = body.text;
         if (body.text.format && typeof body.text.format === 'object' && !out.response_format) {
             const fmt = body.text.format;
             if (fmt.type === 'json_object') {
@@ -620,44 +1148,159 @@ export function responsesBodyToOpenAiChat(body) {
         out.reasoning_effort = body.reasoning_effort.trim();
     }
     if (!isCompactionRequest && Array.isArray(body.tools) && body.tools.length > 0) {
-        const mappedTools = body.tools
-            .filter((t) => t && typeof t === 'object')
-            .map((t) => {
-            if (t.function)
-                return t;
-            if (t.type === 'function') {
-                return {
+        const mappedTools = [];
+        for (const t of body.tools) {
+            if (!t || typeof t !== 'object')
+                continue;
+            const rawType = String(t.type || '').trim().toLowerCase();
+            if (t.function && typeof t.function === 'object') {
+                mappedTools.push(t);
+                continue;
+            }
+            if (rawType === 'function' && t.name) {
+                mappedTools.push({
                     type: 'function',
                     function: {
-                        name: String(t.name || ''),
+                        name: String(t.name),
                         description: t.description ? String(t.description) : undefined,
                         parameters: t.parameters ?? { type: 'object', properties: {} },
                         ...(t.strict !== undefined ? { strict: t.strict } : {}),
                     },
-                };
+                });
+                continue;
             }
-            // Preserve built-in non-function tools (e.g. web_search_preview, file_search)
-            return t;
-        });
+            if (rawType === 'custom' && t.name) {
+                mappedTools.push(buildCustomToolFunctionSpec(t));
+                continue;
+            }
+            if (RESPONSES_UNSUPPORTED_CHAT_TOOL_TYPES.has(rawType)) {
+                continue;
+            }
+            if (t.name && t.parameters) {
+                mappedTools.push({
+                    type: 'function',
+                    function: {
+                        name: String(t.name),
+                        description: t.description ? String(t.description) : undefined,
+                        parameters: t.parameters,
+                    },
+                });
+            }
+        }
         if (mappedTools.length > 0)
             out.tools = mappedTools;
     }
     if (!isCompactionRequest && body.tool_choice !== undefined) {
-        if (body.tool_choice &&
-            typeof body.tool_choice === 'object' &&
-            body.tool_choice.type === 'function' &&
-            typeof body.tool_choice.name === 'string' &&
-            !body.tool_choice.function) {
-            out.tool_choice = {
-                type: 'function',
-                function: { name: body.tool_choice.name },
-            };
+        if (body.tool_choice && typeof body.tool_choice === 'object') {
+            const tcType = String(body.tool_choice.type || '').trim().toLowerCase();
+            if ((tcType === 'function' || tcType === 'custom') &&
+                typeof body.tool_choice.name === 'string' &&
+                !body.tool_choice.function) {
+                out.tool_choice = {
+                    type: 'function',
+                    function: { name: body.tool_choice.name },
+                };
+            }
+            else if (tcType === 'allowed_tools') {
+                const mode = String(body.tool_choice.mode || 'auto').trim().toLowerCase();
+                out.tool_choice = ['auto', 'required', 'none'].includes(mode) ? mode : 'auto';
+            }
+            else if (tcType === 'function' && body.tool_choice.function?.name) {
+                out.tool_choice = body.tool_choice;
+            }
+            else if (['auto', 'required', 'none'].includes(tcType)) {
+                out.tool_choice = tcType;
+            }
+            else {
+                out.tool_choice = 'auto';
+            }
         }
         else {
             out.tool_choice = body.tool_choice;
         }
     }
     return out;
+}
+/**
+ * Sanitizes a native OpenAI Responses API request before forwarding to a native `/v1/responses`
+ * upstream (`custom-api`, `opencode`, `phanthy-work`).
+ * - Decodes gateway-synthesized `cph_cmp_v1:` compaction capsules into replay user messages so
+ *   upstream OpenAI/third-party Responses endpoints never 400 on our capsule format.
+ * - Flattens `compaction_trigger` / `context_compaction` turns when upstream does not support
+ *   OpenAI's private remote_compaction_v2 trigger item.
+ * - Optionally strips `previous_response_id` on cross-account / cross-channel failover.
+ */
+export function sanitizeNativeResponsesBody(rawBody, options = {}) {
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody))
+        return rawBody;
+    const allowNativeTrigger = Boolean(options?.allowNativeCompactionTrigger);
+    const stripPrevId = Boolean(options?.stripPreviousResponseId);
+    const isCompactionReq = hasResponsesCompactionTrigger(rawBody);
+    if (isCompactionReq && !allowNativeTrigger) {
+        const flatChat = responsesBodyToOpenAiChat(rawBody);
+        const sysParts = [];
+        const input = [];
+        for (const m of flatChat.messages || []) {
+            if (!m || typeof m !== 'object')
+                continue;
+            const role = String(m.role || 'user');
+            const text = typeof m.content === 'string' ? m.content : '';
+            if (!text.trim())
+                continue;
+            if (role === 'system' || role === 'developer') {
+                sysParts.push(text);
+            }
+            else if (role === 'assistant') {
+                input.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+            }
+            else {
+                input.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+            }
+        }
+        const out = {
+            model: rawBody.model,
+            input: input.length > 0 ? input : [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: COMPACTION_TRIGGER_PROMPT }] }],
+            stream: Boolean(rawBody.stream),
+        };
+        if (sysParts.length > 0)
+            out.instructions = sysParts.join('\n\n');
+        if (rawBody.max_output_tokens != null)
+            out.max_output_tokens = rawBody.max_output_tokens;
+        if (rawBody.reasoning && typeof rawBody.reasoning === 'object')
+            out.reasoning = rawBody.reasoning;
+        return out;
+    }
+    const copy = { ...rawBody };
+    if (stripPrevId || copy.store === false) {
+        delete copy.previous_response_id;
+    }
+    if (Array.isArray(copy.input)) {
+        let changed = false;
+        const nextInput = [];
+        for (const item of copy.input) {
+            if (item &&
+                typeof item === 'object' &&
+                (item.type === 'compaction' || item.type === 'compaction_summary') &&
+                typeof item.encrypted_content === 'string' &&
+                item.encrypted_content.startsWith(CPH_COMPACTION_PREFIX)) {
+                const decoded = decodeCompactionCapsule(item.encrypted_content);
+                changed = true;
+                if (decoded && decoded.trim()) {
+                    nextInput.push({
+                        type: 'message',
+                        role: 'user',
+                        content: [{ type: 'input_text', text: `${COMPACTION_REPLAY_PREFIX}${decoded.trim()}` }],
+                    });
+                }
+                continue;
+            }
+            nextInput.push(item);
+        }
+        if (changed) {
+            copy.input = nextInput;
+        }
+    }
+    return copy;
 }
 /**
  * Converts canonical OpenAI Chat body into Anthropic `/v1/messages` request body
@@ -809,8 +1452,16 @@ export function openAiChatToAnthropicBody(body) {
         out.stop_sequences = [body.stop];
     if (Array.isArray(body.tools) && body.tools.length > 0) {
         const mappedTools = body.tools
-            .filter((t) => t && typeof t === 'object')
+            .filter((t) => t && typeof t === 'object' && !RESPONSES_UNSUPPORTED_CHAT_TOOL_TYPES.has(String(t.type || '').trim().toLowerCase()))
             .map((t) => {
+            if (String(t.type || '').trim().toLowerCase() === 'custom' && t.name) {
+                const spec = buildCustomToolFunctionSpec(t);
+                return {
+                    name: spec.function.name,
+                    description: spec.function.description,
+                    input_schema: spec.function.parameters,
+                };
+            }
             const fn = t.function || t;
             return {
                 name: String(fn.name || ''),
@@ -858,44 +1509,86 @@ export function normalizeInboundToCanonicalChat(protocol, body) {
         return responsesBodyToOpenAiChat(body);
     return body;
 }
-/** Fast, zero-dependency token estimator for Claude Code `/v1/messages/count_tokens` */
+/** Fast, zero-dependency, base64-safe token estimator for Claude Code `/v1/messages/count_tokens` */
 export function estimateAnthropicInputTokens(body) {
+    if (!body || typeof body !== 'object')
+        return 1;
     let cjkChars = 0;
     let otherChars = 0;
-    let imageCount = 0;
+    let mediaTokens = 0;
+    const SKIP_KEYS = new Set(['type', 'id', 'tool_use_id', 'signature', 'cache_control', 'caller', 'media_type', 'is_error']);
     const countText = (s) => {
-        for (let i = 0; i < s.length; i++) {
+        if (!s)
+            return;
+        if (s.length > 256 && (s.startsWith('data:image/') || s.startsWith('data:audio/') || s.startsWith('data:application/pdf'))) {
+            mediaTokens += 1200;
+            return;
+        }
+        if (s.length > 2048 && !/\s/.test(s.slice(0, 256)) && /^[A-Za-z0-9+/=_-]+$/.test(s.slice(0, 128))) {
+            mediaTokens += 1200;
+            return;
+        }
+        const step = s.length > 32768 ? Math.ceil(s.length / 8192) : 1;
+        for (let i = 0; i < s.length; i += step) {
             const code = s.charCodeAt(i);
-            if (code >= 0x4e00 && code <= 0x9fff)
-                cjkChars++;
+            if ((code >= 0x2e80 && code <= 0x9fff) || (code >= 0xac00 && code <= 0xd7af))
+                cjkChars += step;
             else
-                otherChars++;
+                otherChars += step;
         }
     };
-    const walk = (node) => {
+    const walk = (node, depth = 0) => {
+        if (node == null || depth > 12)
+            return;
         if (typeof node === 'string') {
             countText(node);
+            return;
         }
-        else if (Array.isArray(node)) {
+        if (Array.isArray(node)) {
             for (const item of node)
-                walk(item);
+                walk(item, depth + 1);
+            return;
         }
-        else if (node && typeof node === 'object') {
+        if (typeof node === 'object') {
             const obj = node;
             if (obj.type === 'image' || obj.type === 'image_url') {
-                imageCount++;
+                mediaTokens += 1200;
                 return;
             }
-            for (const v of Object.values(obj))
-                walk(v);
+            if (obj.type === 'document') {
+                if (obj.source?.type === 'text' && typeof obj.source.data === 'string') {
+                    countText(obj.source.data);
+                }
+                else if (obj.source?.type === 'content' && Array.isArray(obj.source.content)) {
+                    walk(obj.source.content, depth + 1);
+                }
+                else {
+                    mediaTokens += 1600;
+                }
+                return;
+            }
+            if (obj.type === 'redacted_thinking') {
+                mediaTokens += 128;
+                return;
+            }
+            for (const [k, v] of Object.entries(obj)) {
+                if (SKIP_KEYS.has(k))
+                    continue;
+                if (k === 'data' && typeof v === 'string' && v.length > 512) {
+                    mediaTokens += 1200;
+                    continue;
+                }
+                walk(v, depth + 1);
+            }
         }
     };
+    const effectiveMsgs = applyAnthropicCompactionReplayToMessages(Array.isArray(body.messages) ? body.messages : []);
     walk(body.system);
-    walk(body.messages);
+    walk(effectiveMsgs);
     walk(body.tools);
-    const textTokens = Math.ceil(cjkChars * 0.72 + otherChars * 0.28);
-    const messageOverhead = Array.isArray(body.messages) ? body.messages.length * 4 + 8 : 8;
-    return Math.max(1, textTokens + messageOverhead + imageCount * 1600);
+    const textTokens = Math.ceil(cjkChars * 0.68 + otherChars * 0.27);
+    const messageOverhead = effectiveMsgs.length * 4 + 8;
+    return Math.max(1, textTokens + messageOverhead + mediaTokens);
 }
 
 const STANDARD_THIRD_PARTY_ANTHROPIC_BETAS = new Set([
@@ -969,10 +1662,41 @@ function cleanAnthropicBlock(blk) {
     }
     return changed ? copy : blk;
 }
+function capAnthropicCacheControlBreakpoints(body, maxBreakpoints = 4) {
+    const refs = [];
+    const scanArr = (arr) => {
+        if (!Array.isArray(arr))
+            return;
+        for (const item of arr) {
+            if (item && typeof item === 'object' && item.cache_control) {
+                refs.push(item);
+            }
+        }
+    };
+    scanArr(body.system);
+    scanArr(body.tools);
+    if (Array.isArray(body.messages)) {
+        for (const m of body.messages) {
+            if (Array.isArray(m?.content))
+                scanArr(m.content);
+        }
+    }
+    if (refs.length <= maxBreakpoints)
+        return;
+    // Keep the most important breakpoints (last system, last tool, and latest message breakpoints)
+    const excess = refs.length - maxBreakpoints;
+    let dropped = 0;
+    // Drop earliest message breakpoints first, then earliest tool/system breakpoints
+    for (let i = 0; i < refs.length && dropped < excess; i++) {
+        delete refs[i].cache_control;
+        dropped++;
+    }
+}
 export function sanitizeThirdPartyAnthropicBody(rawBody) {
     if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody))
         return rawBody;
     const body = { ...rawBody };
+    const effortHint = typeof body.output_config?.effort === "string" ? body.output_config.effort.trim().toLowerCase() : "";
     delete body.context_management;
     delete body.output_config;
     delete body.container;
@@ -982,29 +1706,34 @@ export function sanitizeThirdPartyAnthropicBody(rawBody) {
     if (body.thinking && typeof body.thinking === "object" && !Array.isArray(body.thinking)) {
         const th = { ...body.thinking };
         delete th.display;
-        if (String(th.type || "").toLowerCase() === "adaptive") {
+        const thType = String(th.type || "").toLowerCase();
+        if (thType === "adaptive") {
             const curMax = Number(body.max_tokens);
             const safeMax = Number.isFinite(curMax) && curMax > 0 ? curMax : 16384;
-            const budget = Math.min(10240, Math.max(1024, Math.floor(safeMax / 2)));
+            const effortBudgetMap = { minimal: 1024, low: 4096, medium: 10240, high: 16384, xhigh: 24576, max: 32000 };
+            const defaultBudget = effortHint && effortBudgetMap[effortHint]
+                ? effortBudgetMap[effortHint]
+                : Math.min(10240, Math.max(1024, Math.floor(safeMax / 2)));
             th.type = "enabled";
             if (!Number.isFinite(Number(th.budget_tokens)) || Number(th.budget_tokens) <= 0) {
-                th.budget_tokens = budget;
+                th.budget_tokens = defaultBudget;
             }
-            if (safeMax <= Number(th.budget_tokens)) {
-                body.max_tokens = Number(th.budget_tokens) + 4096;
-            }
-            delete body.temperature;
-            delete body.top_p;
-            delete body.top_k;
         }
-        if (String(th.type || "").toLowerCase() === "enabled" && th.budget_tokens !== undefined) {
+        if (String(th.type || "").toLowerCase() === "enabled") {
             const rawBudget = Number(th.budget_tokens);
             if (Number.isFinite(rawBudget) && rawBudget > 32000) {
                 th.budget_tokens = 32000;
             }
+            const effBudget = Number(th.budget_tokens);
             const curMax = Number(body.max_tokens);
-            if (Number.isFinite(Number(th.budget_tokens)) && Number(th.budget_tokens) > 0 && (!Number.isFinite(curMax) || curMax <= Number(th.budget_tokens))) {
-                body.max_tokens = Number(th.budget_tokens) + 4096;
+            if (Number.isFinite(effBudget) && effBudget > 0 && (!Number.isFinite(curMax) || curMax <= effBudget)) {
+                body.max_tokens = effBudget + 4096;
+            }
+            delete body.temperature;
+            delete body.top_p;
+            delete body.top_k;
+            if (body.tool_choice && typeof body.tool_choice === "object" && (body.tool_choice.type === "any" || body.tool_choice.type === "tool")) {
+                body.tool_choice = { type: "auto" };
             }
         }
         body.thinking = th;
@@ -1013,27 +1742,81 @@ export function sanitizeThirdPartyAnthropicBody(rawBody) {
         body.system = body.system.map(cleanAnthropicBlock);
     }
     if (Array.isArray(body.tools)) {
-        body.tools = body.tools.map((tool) => {
-            if (!tool || typeof tool !== "object")
-                return tool;
+        body.tools = body.tools
+            .filter((tool) => tool && typeof tool === "object" && !isAnthropicServerOnlyTool(tool))
+            .map((tool) => {
             const copy = { ...tool };
             delete copy.defer_loading;
             delete copy.input_examples;
             delete copy.allowed_callers;
+            delete copy.eager_input_streaming;
+            delete copy.strict;
+            if (copy.type === "custom" && copy.input_schema) {
+                delete copy.type;
+            }
             if (copy.cache_control && typeof copy.cache_control === "object") {
                 copy.cache_control = cleanCacheControl(copy.cache_control);
             }
             return copy;
         });
+        if (body.tools.length === 0) {
+            delete body.tools;
+            delete body.tool_choice;
+        }
     }
     if (Array.isArray(body.messages)) {
-        const toBlocks = (c) => {
-            if (Array.isArray(c)) return c.map(cleanAnthropicBlock).filter(Boolean);
-            if (typeof c === "string" && c.length > 0) return [{ type: "text", text: c }];
+        const cleanMsgBlocks = (blocks, role) => {
+            const out = [];
+            let droppedUnsignedThinking = "";
+            for (const rawBlk of blocks) {
+                if (!rawBlk || typeof rawBlk !== "object")
+                    continue;
+                const blk = cleanAnthropicBlock(rawBlk);
+                if (blk.type === "thinking") {
+                    const hasSig = typeof blk.signature === "string" && blk.signature.trim().length > 0;
+                    if (!hasSig) {
+                        if (typeof blk.thinking === "string" && blk.thinking.trim()) {
+                            droppedUnsignedThinking = blk.thinking.trim();
+                        }
+                        continue;
+                    }
+                }
+                if (blk.type === "compaction") {
+                    const txt = typeof blk.content === "string" && blk.content.trim()
+                        ? `${ANTHROPIC_COMPACTION_REPLAY_PREFIX}${blk.content.trim()}`
+                        : "";
+                    if (txt)
+                        out.push({ type: "text", text: txt });
+                    continue;
+                }
+                if (blk.type === "server_tool_use") {
+                    const argsStr = typeof blk.input === "string" ? blk.input : JSON.stringify(blk.input ?? {});
+                    out.push({ type: "text", text: `[Server tool call: ${String(blk.name || "server_tool")}] ${argsStr}` });
+                    continue;
+                }
+                if (blk.type === "web_search_tool_result") {
+                    const txt = textFromAnthropicContent(blk.content);
+                    if (txt)
+                        out.push({ type: "text", text: `[Web search result] ${txt}` });
+                    continue;
+                }
+                out.push(blk);
+            }
+            if (out.length === 0 && role === "assistant") {
+                out.push({ type: "text", text: droppedUnsignedThinking || " " });
+            }
+            return out;
+        };
+        const toBlocks = (c, role) => {
+            if (Array.isArray(c))
+                return cleanMsgBlocks(c, role);
+            if (typeof c === "string" && c.length > 0)
+                return [{ type: "text", text: c }];
             return [];
         };
+        const replayed = applyAnthropicCompactionReplayToMessages(body.messages);
         const normalized = [];
-        for (const rawMsg of body.messages) {
+        for (const rawMsg of replayed) {
             if (!rawMsg || typeof rawMsg !== "object")
                 continue;
             const rawRole = String(rawMsg.role || "").trim().toLowerCase();
@@ -1041,20 +1824,38 @@ export function sanitizeThirdPartyAnthropicBody(rawBody) {
                 continue;
             const role = (rawRole === "system" || rawRole === "developer") ? "user" : rawRole;
             const msg = Array.isArray(rawMsg.content)
-                ? { ...rawMsg, role, content: rawMsg.content.map(cleanAnthropicBlock) }
+                ? { ...rawMsg, role, content: cleanMsgBlocks(rawMsg.content, role) }
                 : { ...rawMsg, role };
+            if (Array.isArray(msg.content) && msg.content.length === 0)
+                continue;
             const prev = normalized[normalized.length - 1];
-            if (prev && prev.role === role && role === "user") {
-                const merged = [...toBlocks(prev.content), ...toBlocks(msg.content)];
+            if (prev && prev.role === role && (role === "user" || role === "assistant")) {
+                const merged = [...toBlocks(prev.content, role), ...toBlocks(msg.content, role)];
                 if (merged.length > 0) {
                     normalized[normalized.length - 1] = { ...prev, content: merged };
                 }
-            } else {
+            }
+            else {
                 normalized.push(msg);
+            }
+        }
+        // If compaction replay started with an assistant compaction summary message, convert it to a user message and merge with any adjacent user message
+        if (normalized.length > 0 && normalized[0].role === "assistant") {
+            const firstTxt = textFromAnthropicContent(normalized[0].content);
+            if (firstTxt.startsWith(ANTHROPIC_COMPACTION_REPLAY_PREFIX)) {
+                normalized[0] = { role: "user", content: [{ type: "text", text: firstTxt }] };
+                if (normalized.length > 1 && normalized[1].role === "user") {
+                    normalized[0] = {
+                        role: "user",
+                        content: [...toBlocks(normalized[0].content, "user"), ...toBlocks(normalized[1].content, "user")],
+                    };
+                    normalized.splice(1, 1);
+                }
             }
         }
         body.messages = normalized;
     }
+    capAnthropicCacheControlBreakpoints(body, 4);
     return body;
 }
 

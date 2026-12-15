@@ -1,24 +1,25 @@
 import crypto from 'node:crypto';
 import { generateTraceIds } from '../../core/disguise/fingerprint-store.js';
 import { extractErrorTextAndCode, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
-export const WB_CN_CHAT_UA = 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0';
-export const WB_INTL_CHAT_UA = 'WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0';
-export const WB_INTL_CONFIG_UA = 'WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0';
+import { isContextLengthError } from '../../core/router/context-window.js';
+export const WB_CN_CHAT_UA = 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0';
+export const WB_INTL_CHAT_UA = 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0';
+export const WB_INTL_CONFIG_UA = 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0';
 export const WB_CHAT_UA = WB_CN_CHAT_UA;
-export const WB_DESKTOP_EVENT_UA = 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0';
-export const WB_GROWTH_CLI_UA = 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0';
-export const WB_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.8127.107 Safari/537.36';
+export const WB_DESKTOP_EVENT_UA = 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0';
+export const WB_GROWTH_CLI_UA = 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0';
+export const WB_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36';
 export const WB_MP_UA = 'Mozilla/5.0 (Linux; Android 14; MicroMessenger/8.0.49 WeChat/0.8.0 MiniProgramEnv/android; wkbrowser xweb)';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
-export const WB_CN_IDE_VERSION = '5.12.3';
-export const WB_INTL_IDE_VERSION = '5.12.4';
+export const WB_CN_IDE_VERSION = '5.13.1';
+export const WB_INTL_IDE_VERSION = '5.12.5';
 export const WB_IDE_VERSION = WB_CN_IDE_VERSION;
 export function getWorkBuddyIdeVersion(edition = 'cn') {
     return getDynamicClientVersion(edition === 'intl' ? 'workbuddyIntl' : 'workbuddyCn', edition === 'intl' ? WB_INTL_IDE_VERSION : WB_CN_IDE_VERSION);
 }
 export function getWorkBuddyChatUa(edition = 'cn') {
     const v = getWorkBuddyIdeVersion(edition);
-    return edition === 'intl' ? `WorkBuddy/${v} workbuddy-ai/${v} CLI/2.181.0` : `WorkBuddy/${v} WorkBuddy/${v} CLI/2.181.0`;
+    return edition === 'intl' ? `WorkBuddy/${v} workbuddy-ai/${v} CLI/2.181.0` : `WorkBuddy/${v} WorkBuddy/${v} CLI/2.185.0`;
 }
 export const WB_CN_CHAT_ORIGIN = 'https://copilot.tencent.com';
 export const WB_CN_BILLING_ORIGIN = 'https://www.codebuddy.cn';
@@ -188,11 +189,16 @@ export function classifyWorkBuddyError(status, body) {
     const codeStr = String(code ?? '').trim();
     const codeNum = typeof code === 'number' ? code : Number(code);
     const { lowerText } = extractErrorTextAndCode(body);
+    if (codeNum === 10112 || codeStr === '10112')
+        return 'token_expired';
+    if (status === 529)
+        return 'concurrency_limited';
     const isWaf = codeNum === -117 || codeNum === 11128 || codeStr === '11-128' || codeStr === '11128';
     if (status === 429 ||
         status === 402 ||
         codeNum === 6004 ||
-        /超出频率限制|使用量已超出|额度已用完|额度不足|积分不足|余额不足|quota|rate.?limit|too many requests/i.test(lowerText))
+        (!isContextLengthError(status, lowerText) &&
+            /超出频率限制|使用量已超出|额度已用完|额度不足|积分不足|余额不足|quota|rate.?limit|too many requests/i.test(lowerText)))
         return 'quota_limited';
     if (isWaf)
         return 'content_blocked';

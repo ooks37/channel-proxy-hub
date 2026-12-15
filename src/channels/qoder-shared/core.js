@@ -1,12 +1,13 @@
 import crypto from 'node:crypto';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 
 export const QODER_CLIENT_ID = 'ecaf4a7a-5e5b-4659-9a95-7a1570012a41';
 export const QODER_OAUTH_SOURCE_TYPE = 'QwenCode';
 export const QODER_COSY_CLIENT_TYPE = '13';
-export const QODER_COSY_VERSION_CN = '1.1.111';
-export const QODER_COSY_VERSION_INTL = '1.1.111';
+export const QODER_COSY_VERSION_CN = '1.1.112';
+export const QODER_COSY_VERSION_INTL = '1.1.112';
 export const QODER_COSY_VERSION = QODER_COSY_VERSION_INTL;
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export function getQoderCosyVersion(region) {
@@ -655,6 +656,16 @@ export function openAiChatToQoderResponsesBody(chatBody, model, degraded = false
     }
 
     const rawMeta = raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata) ? raw.metadata : {};
+    const safeMeta = {};
+    let metaCount = 0;
+    for (const [mk, mv] of Object.entries(rawMeta)) {
+        if (metaCount >= 15 || !mk || mk === 'session_type')
+            continue;
+        if (typeof mv === 'string' && mv.length <= 512) {
+            safeMeta[mk] = mv;
+            metaCount++;
+        }
+    }
     const out = {
         model,
         input: sanitizeResponseContentArray(input),
@@ -662,7 +673,7 @@ export function openAiChatToQoderResponsesBody(chatBody, model, degraded = false
         store: false,
         include: ['reasoning.encrypted_content'],
         metadata: {
-            ...rawMeta,
+            ...safeMeta,
             session_type: QODER_SESSION_TYPE,
         },
     };
@@ -674,7 +685,7 @@ export function openAiChatToQoderResponsesBody(chatBody, model, degraded = false
         out.max_output_tokens = Math.trunc(maxOut);
     }
     const eff = normalizeOpenAiReasoningEffort(raw.reasoning_effort ?? raw.reasoning?.effort);
-    if (eff) {
+    if (eff && eff !== 'none') {
         out.reasoning = { effort: eff };
     }
     if (Array.isArray(raw.tools) && raw.tools.length > 0) {
@@ -755,10 +766,14 @@ export function classifyQoderUpstreamError(status, body) {
     if (status === 401 || rawCode === 'TOKEN_INVALID' || QODER_AUTH_HINTS.some((h) => msg.includes(h))) {
         return 'token_expired';
     }
-    if (status === 406) {
+    if (status === 529) {
+        return 'concurrency_limited';
+    }
+    if (status === 406 || (status === 400 && /content.?filter|content.?policy|datainspectionfailed|safety|guardrail|敏感|违规/i.test(msg))) {
         return 'content_blocked';
     }
-    const isContextOrParamErr = status === 400 && /context.?length|max_tokens|too.?long|token.?limit|input.?length|prompt.?too.?long/i.test(msg);
+    const isContextOrParamErr = isContextLengthError(status, msg) ||
+        (status === 400 && /context.?length|max_tokens|too.?long|token.?limit|input.?length|prompt.?too.?long/i.test(msg));
     if (status === 429 ||
         status === 402 ||
         (status === 403 && rawCode === '10605') ||

@@ -7,6 +7,31 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.6.5] — 2026-12-15
+
+### Claude Code `/autocompact` & `context_management`、Codex CLI `/v1/responses` 与全 24 渠道深度修复
+- **Claude Code `/autocompact` 与 `context_management` 全链路支持**：
+  - 原生支持 `compact_20260112` 服务端上下文压缩（兼容 `pause_after_compaction: true` 返回 `compaction` 块 + `stop_reason: "compaction"`，以及 `pause_after_compaction: false` 自动预压缩后无缝续答并在流式/非流式响应中前置 `compaction` 块与 `usage.iterations`）；支持后续轮次 `compaction` 块重放（仅保留最后一次压缩摘要及其后消息）。
+  - 支持 `clear_tool_uses_20250919` 与 `clear_thinking_20251015` 服务端预清理并在响应中返回 `context_management.applied_edits`。
+  - 新增 `POST /v1/messages/cache_touch` 与 `POST /:channelId/v1/messages/cache_touch`；加固 `/v1/messages/count_tokens` 估算（忽略 base64 图片/签名/`redacted_thinking` 膨胀并按 `compaction` 重放截断）。
+  - 统一网关客户端错误信封：对 Claude Code 上下文超限错误统一规范化为 Anthropic `invalid_request_error` / `request_too_large` 与 `prompt is too long: ... maximum` 文本格式，确保触发 Claude Code 反应式自动压缩；当上游遗漏 `usage` 时自动补齐输入/输出 token 回退估算，避免上下文进度条停留在 0。
+  - 加固 `sanitizeThirdPartyAnthropicBody`：支持 `thinking.type: "adaptive"` + `output_config.effort` 换算、开启思考时自动剥离 `temperature`/`top_p`/`top_k` 并降级强制 `tool_choice`、剥离无签名 `thinking` 块与服务端专用工具（如 `web_search_*`）、合并相邻同角色消息并将 `cache_control` 断点严格限制在 4 个以内。
+- **Codex CLI `/v1/responses` 与 Remote Compaction 完整兼容**：
+  - 新增 `POST /v1/responses/compact` 与 `POST /:channelId/v1/responses/compact`，返回标准 `object: "response.compaction"` 压缩胶囊。
+  - 支持 Codex `type: "custom"` 工具（如 `apply_patch` / grammar 工具）在跨协议渠道上的无损往返翻译（向 Chat/Anthropic 上游映射为 `{ input: string }` 函数工具，响应侧自动解包并输出标准 `custom_tool_call`、`response.custom_tool_call_input.delta` / `.done` 事件）。
+  - Responses SSE 全事件补充单调递增 `sequence_number` 与 `output_tokens_details.reasoning_tokens`，修复文本与工具调用交错时的 `output_item.done` 关闭顺序；流中断错误同时下发 `event: error` 与 `event: response.failed`；上下文超限统一返回 `code: "context_length_exceeded"`；`/v1/models` 补充 `display_name` 与 `context_window`。
+  - 移除 `responsesBodyToOpenAiChat` 中泄漏给 Chat 上游的 `body.text` 字段，兼容 `local_shell_call` / `web_search_call` / `tool_search_call` 等条目；原生 Responses 透传自动解包 `cph_cmp_v1:` 胶囊并在切换账号或 `store: false` 时剥离过期 `previous_response_id`。
+- **网关与全部 24 个上游渠道深度修复**：
+  - 修复 `parseGeminiSseStream` 用量字段名错位（此前恒报 0 token）及 Gemini `:generateContent` 转流式 URL 丢失 `?key=...` 查询参数问题；修复流内退避/续期重试绕过 `pod.executeStream` 与 Custom-API 单 Key 代理的问题；允许 HTTP 400 `token_expired`（如华为码道 `APIG.0602`）触发账号故障转移。
+  - 修复生产实测报错：华为码道 `TM.00001050`/`TM.000010051` 积分耗尽归类为 `quota_limited`（并移出模型错误正则）、修正裸 `signature` 误判鉴权失败；商汤小浣熊与多渠道 `kimi-*` 模型强制 `temperature=1` 并移除冲突 `top_p`，`100041` 内容风控归类为 `content_blocked`；`history-sanitizer` 同步清理 `_thinking_blocks`。
+  - 修复 PhanthyWork 冷却钩子命名错误（`parseQuotaCooldownMs` → `getUpstreamCooldownMs`）、泛化 400 错标 `upstream_error` 及 Anthropic/Responses 透传清洗；为果办/StepCode/Kimi Work 补齐 `sanitizeToolHistory` 并消除 `"too many tokens"` 误判限流；修复 Kiro 超 64 字符 MCP 工具名往返映射、历史裁剪不残留孤儿 `toolResults` 以及 Kiro/AWS Quick 上下文超限误判 `content_blocked`；修复豆包工具轮次长历史裁剪与 Cookie `Max-Age`/`Expires` 过期正则。
+  - 远程登录（含 Loomy/小浣熊/PhanthyWork 等）自动轮询代理在遇到上游按 IP 429 限流或超时时自动推进通道游标，避免连续重试卡死在同一受限出口 IP。
+- **客户端伪装版本同步（11 路官方客户端基线刷新）**：
+  - 官方源全量探活 14/14 成功，刷新 11 路客户端基线：WorkBuddy 国内 `5.12.3→5.13.1`（内置 CLI `2.181.0→2.185.0`）/ 国际 `5.12.4→5.12.5`、AutoClaw `2.8.0→2.8.1` / `2.7.1→2.8.2`、小浣熊 `1.3.1→1.3.2`、Qoder `1.1.111→1.1.112`、OpenCode `2.4.5→2.5.1`、ZCode `4.2.0→4.2.1`、豆包 `3.48.6→3.50.0`、PhanthyWork `2.55.0→2.56.1`、Chrome `158.0.8127.107→159.0.8154.59`（同步 17 个模块及 `docs/client-fingerprint-audit.md`）。
+- **测试覆盖**：新增第 77–79 项端到端与渠道回归测试并同步版本基线断言，全量 79/79 项 smoke 通过。
+
+---
+
 ## [v1.6.4] — 2026-12-14
 
 ### 控制台首屏加载提速：静态资源压缩缓存、版本化长缓存与 overlay 并行预加载

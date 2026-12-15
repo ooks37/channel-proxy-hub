@@ -15,6 +15,7 @@ export function sanitizeToolHistory(rawMessages, options = {}) {
         if (!preserveAnthropicThinkingMeta) {
             delete copy.thinking_signature;
             delete copy._redacted_thinking;
+            delete copy._thinking_blocks;
         }
         return copy;
     });

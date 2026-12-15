@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 export const AUTOCLAW_AUTH_APP_ID = '100003';
 export const AUTOCLAW_AUTH_APP_KEY = '38d2391985e2369a5fb8227d8e6cd5e5';
-export const AUTOCLAW_CN_VERSION = '2.8.0';
-export const AUTOCLAW_INTL_VERSION = '2.7.1';
+export const AUTOCLAW_CN_VERSION = '2.8.1';
+export const AUTOCLAW_INTL_VERSION = '2.8.2';
 export const AUTOCLAW_CHAT_VERSION = AUTOCLAW_CN_VERSION;
 export const AUTOCLAW_USERAPI_VERSION = AUTOCLAW_CN_VERSION;
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
@@ -349,7 +350,9 @@ export function normalizeAutoClawBody(rawBody, bodyModelId, degraded = false) {
     if (out.max_tokens === undefined && out.max_completion_tokens !== undefined) {
         out.max_tokens = out.max_completion_tokens;
     }
-    delete out.max_completion_tokens;
+    for (const drop of ['max_completion_tokens', 'text', 'metadata', 'prompt_cache_key', 'output_config', 'context_management']) {
+        delete out[drop];
+    }
     // Mutation 2: max_tokens floor (prevents empty HTTP 406)
     if (typeof out.max_tokens === 'number' &&
         Number.isInteger(out.max_tokens) &&
@@ -443,7 +446,8 @@ export function normalizeAutoClawBody(rawBody, bodyModelId, degraded = false) {
             delete out.reasoning_effort;
         }
         else if (rawEff === 'off' || rawEff === 'disabled' || rawEff === 'none') {
-            out.reasoning_effort = 'none';
+            const lowM = String(bodyModelId || '').toLowerCase();
+            out.reasoning_effort = (lowM.includes('glm-5.3') || lowM.includes('glm-5.4')) ? 'low' : 'none';
             delete out.thinking;
         }
         else if (rawEff === 'max' || rawEff === 'xhigh') {
@@ -492,13 +496,18 @@ export function classifyAutoClawError(status, body) {
     if (status === 401 || AUTH_EXPIRED_CODES.has(code)) {
         return 'token_expired';
     }
-    if (status === 406 || (status >= 400 && CONTENT_BLOCK_HINTS.some((h) => msg.includes(h)))) {
+    if (status === 529 || code === 1302 || code === 1305 || /concurrency limit|too many concurrent|model is busy|高并发|并发上限|模型繁忙/i.test(msg)) {
+        return 'concurrency_limited';
+    }
+    if (status === 406 ||
+        code === 1301 ||
+        (status >= 400 && (CONTENT_BLOCK_HINTS.some((h) => msg.includes(h)) || /content.?filter|content.?policy|safety|guardrail|敏感内容|违规|安全审核/i.test(msg)))) {
         return 'content_blocked';
     }
     if (status === 429 ||
         status === 402 ||
         AUTOCLAW_QUOTA_EXHAUSTED_CODES.has(code) ||
-        AUTOCLAW_QUOTA_MSG_HINTS.some((h) => msg.includes(h))) {
+        (!isContextLengthError(status, msg) && AUTOCLAW_QUOTA_MSG_HINTS.some((h) => msg.includes(h)))) {
         return 'quota_limited';
     }
     if (status === 403) {

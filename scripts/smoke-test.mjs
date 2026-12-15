@@ -298,7 +298,7 @@ test('Qoder CN & Intl pods: isolation, 1:1 Responses disguise, OAuth/PAT refresh
         assert.equal(cnReq.url, 'https://gateway.qoder.com.cn/qsvr/api/v1/responses?AgentId=agent_common');
         assert.equal(cnReq.upstreamProtocol, 'openai-responses');
         assert.equal(cnReq.headers['Cosy-ClientType'], '13');
-        assert.equal(cnReq.headers['Cosy-Version'], '1.1.111');
+        assert.equal(cnReq.headers['Cosy-Version'], '1.1.112');
         assert.equal(cnReq.headers['X-Qoder-Region'], undefined);
         assert.equal(cnReq.body.model, 'ultimate');
         assert.equal(cnReq.body.stream, true);
@@ -2863,7 +2863,7 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
     assert.equal(chatPrep.url, 'https://opencode.ai/zen/v1/chat/completions');
     // Direct mode disguises as the official OpenCode 1.x CLI: AI-SDK User-Agent
     // + canonical session/request/project headers (captured 1.19.3 constants).
-    assert.match(chatPrep.headers['User-Agent'], /^opencode\/2\.4\.5 ai-sdk\/provider-utils\/5\.0\.88 runtime\/bun\/1\.4\.5$/);
+    assert.match(chatPrep.headers['User-Agent'], /^opencode\/2\.5\.1 ai-sdk\/provider-utils\/5\.0\.88 runtime\/bun\/1\.4\.5$/);
     assert.equal(chatPrep.headers['x-opencode-client'], 'cli');
     assert.match(chatPrep.headers['x-opencode-session'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
     assert.match(chatPrep.headers['x-opencode-session-id'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
@@ -4776,12 +4776,12 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     // 1. Cloud browser emulation profile uses mainstream Windows Chrome 136 & clean acceptLanguage (no ;q= weights)
     const cnProf = buildBrowserEmulationProfile('zh-CN');
     const enProf = buildBrowserEmulationProfile('en-US');
-    assert.match(cnProf.userAgent, /Windows NT 10\.0; Win64; x64.*Chrome\/158\.0\.0\.0/);
+    assert.match(cnProf.userAgent, /Windows NT 10\.0; Win64; x64.*Chrome\/159\.0\.0\.0/);
     assert.equal(cnProf.acceptLanguage, 'zh-CN,zh,en-US,en');
     assert.equal(enProf.acceptLanguage, 'en-US,en');
     assert.equal(cnProf.platform, 'Win32');
     assert.equal(cnProf.userAgentMetadata.platform, 'Windows');
-    assert.ok(cnProf.userAgentMetadata.brands.some((b) => b.brand === 'Google Chrome' && b.version === '158'));
+    assert.ok(cnProf.userAgentMetadata.brands.some((b) => b.brand === 'Google Chrome' && b.version === '159'));
 
     // 2. Stealth script avoids own-property webdriver anomaly & patches WebGL SwiftShader fallback
     const stealthCn = buildStealthInitScript('loomy', 'zh-CN');
@@ -4830,8 +4830,8 @@ test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (20
     assert.ok(!prep.body.messages[0].content.includes('Claude Code'), 'foreign Claude Code identity must be stripped');
     assert.ok(!prep.body.messages[0].content.includes('ZCode'), 'foreign ZCode identity must be stripped');
 
-    // 6. ZCode default app version upgraded to 4.2.0
-    assert.equal(ZCODE_APP_VERSION, '4.2.0');
+    // 6. ZCode default app version upgraded to 4.2.1
+    assert.equal(ZCODE_APP_VERSION, '4.2.1');
 
     // 7. Frontend bundle invariants: smart proxy selector, batched drag mousemoves, zoom toggle, synced cache-buster
     const webJs = fsMod.readFileSync('dist/web/assets/index-BFEKiyvp.js', 'utf8');
@@ -6032,13 +6032,13 @@ test('Disguise Refresh & Universal Model Multiplier Parity (2026-12-07e): zero Z
     }
     const ocEngH = buildOpenCodeEngineHeaders('sk-oc-engine-test', 'openai-chat');
     assert.ok(ocEngH['User-Agent'].startsWith(`opencode/${OPENCODE_V1_CLIENT_VERSION}`) && ocEngH['User-Agent'].includes(`runtime/bun/${OPENCODE_V1_BUN_VERSION}`));
-    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.4.5');
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.111');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.1.111');
+    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.5.1');
+    assert.equal(QODER_COSY_VERSION_CN, '1.1.112');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.1.112');
     assert.equal(buildQoderUserAgent('cn'), 'node');
-    assert.equal(WB_CN_IDE_VERSION, '5.12.3');
-    assert.ok(WB_CN_CHAT_UA.includes('WorkBuddy/5.12.3') && WB_CN_CHAT_UA.includes('CLI/2.181.0'));
-    assert.ok(WB_INTL_CHAT_UA.includes('workbuddy-ai/5.12.4') && WB_INTL_CHAT_UA.includes('CLI/2.181.0'));
+    assert.equal(WB_CN_IDE_VERSION, '5.13.1');
+    assert.ok(WB_CN_CHAT_UA.includes('WorkBuddy/5.13.1') && WB_CN_CHAT_UA.includes('CLI/2.185.0'));
+    assert.ok(WB_INTL_CHAT_UA.includes('workbuddy-ai/5.12.5') && WB_INTL_CHAT_UA.includes('CLI/2.181.0'));
 
     const capiOai = buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'openai-chat');
     const capiAnt = buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'anthropic-messages');
@@ -6815,57 +6815,57 @@ test('All channel & browser disguises upgraded to latest verified client version
     const { buildCustomApiHeaders } = await import('../dist/channels/custom-api/index.js');
     const { buildBrowserEmulationProfile } = await import('../dist/core/auth/remote-browser-session.js');
 
-    assert.equal(WB_CN_IDE_VERSION, '5.12.3');
-    assert.equal(WB_INTL_IDE_VERSION, '5.12.4');
-    assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0');
-    assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0');
-    assert.equal(WB_GROWTH_CLI_UA, 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0');
-    assert.ok(WB_WEB_UA.includes('Chrome/158.0.8127.107'));
+    assert.equal(WB_CN_IDE_VERSION, '5.13.1');
+    assert.equal(WB_INTL_IDE_VERSION, '5.12.5');
+    assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0');
+    assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
+    assert.equal(WB_GROWTH_CLI_UA, 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0');
+    assert.ok(WB_WEB_UA.includes('Chrome/159.0.8154.59'));
 
-    assert.equal(AUTOCLAW_CN_VERSION, '2.8.0');
-    assert.equal(AUTOCLAW_INTL_VERSION, '2.7.1');
-    assert.equal(getAutoClawVersion('cn'), '2.8.0');
-    assert.equal(getAutoClawVersion('intl'), '2.7.1');
+    assert.equal(AUTOCLAW_CN_VERSION, '2.8.1');
+    assert.equal(AUTOCLAW_INTL_VERSION, '2.8.2');
+    assert.equal(getAutoClawVersion('cn'), '2.8.1');
+    assert.equal(getAutoClawVersion('intl'), '2.8.2');
     const acCnH = buildAutoClawChatHeaders('tok', 'zai_auto', undefined, 'cn');
     const acIntlH = buildAutoClawSignedHeaders('tok', 'intl');
-    assert.equal(acCnH['X-Version'], '2.8.0');
-    assert.ok(acCnH['User-Agent'].includes('AutoClaw/2.8.0') && acCnH['User-Agent'].includes('Chrome/152.0.7977.130') && acCnH['User-Agent'].includes('Electron/44.7.0'));
-    assert.equal(acIntlH['X-Version'], '2.7.1');
-    assert.ok(acIntlH['User-Agent'].includes('AutoClaw/2.7.1') && acIntlH['User-Agent'].includes('Chrome/156.0.8078.129') && acIntlH['User-Agent'].includes('Electron/45.6.1'));
+    assert.equal(acCnH['X-Version'], '2.8.1');
+    assert.ok(acCnH['User-Agent'].includes('AutoClaw/2.8.1') && acCnH['User-Agent'].includes('Chrome/152.0.7977.130') && acCnH['User-Agent'].includes('Electron/44.7.0'));
+    assert.equal(acIntlH['X-Version'], '2.8.2');
+    assert.ok(acIntlH['User-Agent'].includes('AutoClaw/2.8.2') && acIntlH['User-Agent'].includes('Chrome/156.0.8078.129') && acIntlH['User-Agent'].includes('Electron/45.6.1'));
 
-    assert.equal(RACCOON_CLIENT_VERSION, '1.3.1');
-    assert.ok(RACCOON_DESKTOP_UA.includes('商汤小浣熊/1.3.1') && RACCOON_DESKTOP_UA.includes('Electron/41.0.1'));
+    assert.equal(RACCOON_CLIENT_VERSION, '1.3.2');
+    assert.ok(RACCOON_DESKTOP_UA.includes('商汤小浣熊/1.3.2') && RACCOON_DESKTOP_UA.includes('Electron/41.0.1'));
 
     assert.equal(CODEARTS_PLUGIN_VERSION, '26.11.400');
     assert.equal(CODEARTS_VSCODE_VERSION, '1.109.5');
 
     assert.equal(MODELSCOPE_SDK_UA, 'OpenAI/JS 7.72.0');
-    assert.ok(MODELSCOPE_WEB_UA.includes('Chrome/158.0.8127.107'));
+    assert.ok(MODELSCOPE_WEB_UA.includes('Chrome/159.0.8154.59'));
 
     assert.equal(TRAE_IDE_VERSION, '3.4.21');
     assert.equal(TRAE_IDE_VERSION_CODE, '20261117');
     assert.equal(TRAE_CLIENT_UA, 'Trae/3.4.21');
     assert.ok(buildTraeUgHeaders('tok')['User-Agent'].includes('Trae/3.4.21') && buildTraeUgHeaders('tok')['User-Agent'].includes('Electron/45.6.1'));
 
-    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.4.5');
+    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.5.1');
     assert.equal(OPENCODE_V1_BUN_VERSION, '1.4.5');
-    assert.equal(openCodeV1ModelUserAgent('anthropic-messages'), 'opencode/2.4.5 ai-sdk/provider-utils/5.0.88 runtime/bun/1.4.5');
+    assert.equal(openCodeV1ModelUserAgent('anthropic-messages'), 'opencode/2.5.1 ai-sdk/provider-utils/5.0.88 runtime/bun/1.4.5');
 
-    assert.equal(ZCODE_APP_VERSION, '4.2.0');
+    assert.equal(ZCODE_APP_VERSION, '4.2.1');
     assert.equal(ZCODE_AI_SDK_UA_SUFFIX, 'ai-sdk/anthropic/3.0.81 ai-sdk/provider-utils/4.0.39 runtime/node.js/24');
 
     assert.equal(LOOMY_APP_VERSION, '2.0.0');
     assert.equal(LOOMY_KERNEL_VERSION, '1.4.0');
     assert.ok(buildLoomyDesktopUserAgent().includes('Loomy/2.0.0') && buildLoomyDesktopUserAgent().includes('Electron/40.8.2'));
 
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.111');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.1.111');
+    assert.equal(QODER_COSY_VERSION_CN, '1.1.112');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.1.112');
 
     assert.equal(buildCustomApiHeaders({ credentials: { apiKey: 'AIza1' } }, 'google-gemini')['User-Agent'], 'google-genai-sdk/3.7.0 gl-node/24.22.1');
 
     const bp = buildBrowserEmulationProfile('zh-CN');
-    assert.ok(bp.userAgent.includes('Chrome/158.0.0.0'));
-    assert.equal(bp.userAgentMetadata.fullVersion, '158.0.8127.107');
+    assert.ok(bp.userAgent.includes('Chrome/159.0.0.0'));
+    assert.equal(bp.userAgentMetadata.fullVersion, '159.0.8154.59');
 });
 
 test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report cache, compression, idle eviction, hot backup & version auto-sync', async () => {
@@ -7062,13 +7062,13 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
         const down = setDynamicClientVersion('workbuddyCn', '4.0.0');
         assert.equal(down.accepted, false, 'must refuse downgrading below baked-in default');
         const mockFetcher = async (url) => {
-            if (url.includes('workbuddy.cn')) return { ok: true, json: async () => ({ version: '5.13.0.99999' }) };
-            if (url.includes('autoglm.aminer.cn')) return { ok: true, text: async () => 'version: 2.8.0\n' };
+            if (url.includes('workbuddy.cn')) return { ok: true, json: async () => ({ version: '5.14.0.99999' }) };
+            if (url.includes('autoglm.aminer.cn')) return { ok: true, text: async () => 'version: 2.8.5\n' };
             if (url.includes('xiaohuanxiong.com')) return { ok: false, status: 307, headers: { get: () => 'https://cdn.example/RaccoonWork-1.3.2-win.exe' } };
             if (url.includes('marketplace.visualstudio.com')) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: '26.12.500' }] }] }] }) };
             if (url.includes('pypi.org')) return { ok: true, json: async () => ({ info: { version: '1.41.0' } }) };
             if (url.includes('qodercli')) return { ok: true, json: async () => ({ version: '1.2.0' }) };
-            if (url.includes('anomalyco/opencode')) return { ok: false, status: 302, headers: { get: () => 'https://github.com/anomalyco/opencode/releases/tag/v2.5.0' } };
+            if (url.includes('anomalyco/opencode')) return { ok: false, status: 302, headers: { get: () => 'https://github.com/anomalyco/opencode/releases/tag/v2.6.0' } };
             throw new Error('unused');
         };
         const syncRes = await refreshAllClientVersions({
@@ -7077,15 +7077,15 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
             fetcher: mockFetcher,
         });
         assert.equal(syncRes.okCount, 7);
-        assert.equal(getWorkBuddyIdeVersion('cn'), '5.13.0');
-        assert.ok(getWorkBuddyChatUa('cn').startsWith('WorkBuddy/5.13.0 '));
-        assert.equal(getAutoClawVersion('cn'), '2.8.0');
+        assert.equal(getWorkBuddyIdeVersion('cn'), '5.14.0');
+        assert.ok(getWorkBuddyChatUa('cn').startsWith('WorkBuddy/5.14.0 '));
+        assert.equal(getAutoClawVersion('cn'), '2.8.5');
         assert.equal(getRaccoonClientVersion(), '1.3.2');
         assert.equal(getCodeArtsVersion(), '26.12.500');
         assert.equal(getClientVersionSnapshot().clients.modelscopeSdk.activeVersion, '1.41.0');
         assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.72.0');
         assert.equal(getQoderCosyVersion('cn'), '1.2.0');
-        assert.ok(openCodeV1ModelUserAgent('anthropic-messages').startsWith('opencode/2.5.0 '));
+        assert.ok(openCodeV1ModelUserAgent('anthropic-messages').startsWith('opencode/2.6.0 '));
         assert.equal(getClientVersionSnapshot().clients.workbuddyCn.upgraded, true);
     }
     finally {
@@ -7144,7 +7144,7 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
 
         const rVers = await app.inject({ method: 'GET', url: '/api/global/client-versions' });
         assert.equal(rVers.statusCode, 200);
-        assert.equal(rVers.json().clients.zcode.defaultVersion, '4.2.0');
+        assert.equal(rVers.json().clients.zcode.defaultVersion, '4.2.1');
 
         const rSnaps = await app.inject({ method: 'GET', url: '/api/backup/snapshots' });
         assert.equal(rSnaps.statusCode, 200);
@@ -7500,11 +7500,11 @@ test("2026-12-08a: OfficeAce, StepCode & Kimi Work pods — disguise, signing, s
         fetcher: async () => ({
             ok: true,
             status: 200,
-            async text() { return "<html><script>window._ROUTER_DATA = {\"loaderData\":{\"chat_layout\":{\"chat_layout\":{\"aid\":497858,\"pc_version\":\"3.49.1\"}}}};</script></html>"; },
+            async text() { return "<html><script>window._ROUTER_DATA = {\"loaderData\":{\"chat_layout\":{\"chat_layout\":{\"aid\":497858,\"pc_version\":\"3.50.1\"}}}};</script></html>"; },
         }),
     });
     assert.equal(syncRes.okCount, 1);
-    assert.equal(getDynamicClientVersion("doubao"), "3.49.1");
+    assert.equal(getDynamicClientVersion("doubao"), "3.50.1");
     resetDynamicClientVersions();
 });
 
@@ -8815,9 +8815,9 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.equal(racAgentH['X-Stainless-Lang'], 'python');
     assert.equal(racAgentH['X-Stainless-Package-Version'], '2.8.0');
     assert.equal(racAgentH['x-client-name'], '@raccoon/office-desktop');
-    assert.equal(racAgentH['x-client-version'], 'v1.3.1');
+    assert.equal(racAgentH['x-client-version'], 'v1.3.2');
     const racAuthH = buildRaccoonAuthHeaders();
-    assert.ok(Buffer.from(racAuthH['User-Agent'], 'latin1').toString('utf-8').includes('商汤小浣熊/1.3.1'));
+    assert.ok(Buffer.from(racAuthH['User-Agent'], 'latin1').toString('utf-8').includes('商汤小浣熊/1.3.2'));
     assert.equal(buildRaccoonNodeFetchHeaders()['User-Agent'], 'node');
     assert.ok(RACCOON_MOBILE_UA.includes('Android 14'));
     const racPod = createRaccoonChannel({ requestJson: async () => ({ status: 200, headers: {}, data: { code: 0, data: {} }, rawText: '{}' }) });
@@ -8840,19 +8840,19 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.equal(msPrep.headers['User-Agent'], 'OpenAI/JS 7.72.0');
     assert.equal(msPrep.body.stream_options, undefined);
 
-    // 3. WorkBuddy 5.12.3/5.12.4 + CLI 2.181.0 + Stainless & B3 headers
-    assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0');
-    assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0');
+    // 3. WorkBuddy 5.13.1/5.12.5 + CLI 2.185.0/2.181.0 + Stainless & B3 headers
+    assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0');
+    assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
     const wbH = buildWorkBuddyChatHeaders({ id: 'wb-1', credentials: { accessToken: 'tok-wb' } }, 'intl');
-    assert.equal(wbH['User-Agent'], 'WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0');
+    assert.equal(wbH['User-Agent'], 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
     assert.equal(wbH['Accept'], 'application/json');
     assert.equal(wbH['X-Agent-Runtime'], 'local-agent');
     assert.equal(wbH['X-Agent-Core'], 'agent-cli');
     assert.equal(wbH['X-Stainless-Package-Version'], '6.25.0');
     assert.ok(wbH['X-B3-ParentSpanId'] && wbH.b3.split('-').length === 4);
 
-    // 4. ZCode 4.2.0 + openai-compatible UA suffix + x-session-id passthrough
-    assert.equal(ZCODE_APP_VERSION, '4.2.0');
+    // 4. ZCode 4.2.1 + openai-compatible UA suffix + x-session-id passthrough
+    assert.equal(ZCODE_APP_VERSION, '4.2.1');
     assert.equal(ZCODE_OPENAI_COMPAT_UA_SUFFIX, 'ai-sdk/openai-compatible/2.0.60 ai-sdk/provider-utils/4.0.39 runtime/node.js/24');
     const zcCodingH = buildZCodeCodingHeaders({ id: 'zc-1', credentials: { apiKey: 'sk-zc' } });
     assert.ok(zcCodingH['User-Agent'].includes('ai-sdk/openai-compatible/2.0.60'));
@@ -8860,7 +8860,7 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.equal(zcStart.headers['x-session-id'], 'sess-sticky-123');
     assert.ok(zcStart.headers['User-Agent'].includes('ai-sdk/anthropic/3.0.81'));
 
-    // 5. CodeArts 26.11.400, Qoder CLI 1.1.111, AutoClaw 2.x, Loomy 2.0.0 & Custom API stream Accept
+    // 5. CodeArts 26.11.400, Qoder CLI 1.1.112, AutoClaw 2.x, Loomy 2.0.0 & Custom API stream Accept
     assert.equal(CODEARTS_PLUGIN_NAME, 'snap_vscode');
     assert.equal(CODEARTS_IDE_NAME, 'codearts-agent');
     assert.equal(CODEARTS_VSCODE_VERSION, '1.109.5');
@@ -8872,7 +8872,7 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.equal(caH['client_version'], 'Vscode_26.11.400');
 
     assert.equal(QODER_COSY_CLIENT_TYPE, '13');
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.111');
+    assert.equal(QODER_COSY_VERSION_CN, '1.1.112');
     const qH = buildQoderGatewayHeaders('cn', 'https://gateway.qoder.com.cn/qsvr/api/v1/responses', 'tok-q');
     assert.equal(qH['Cosy-ClientType'], '13');
     assert.ok(qH['Cosy-MachineOS']);
@@ -11281,4 +11281,588 @@ test("76. v1.6.3: High-Concurrency 429 Storm Resilience — AccountRepo write-th
     } finally {
         await app.close();
     }
+});
+
+test("77. v1.6.5: Claude Code /autocompact & context_management — compact_20260112 (pause + seamless continue + replay), clear_tool_uses, clear_thinking, cache_touch, count_tokens, reactive auto-compact envelope & usage fallback", async () => {
+    const http = await import("node:http");
+    const {
+        applyAnthropicContextManagementPreEdits,
+        estimateAnthropicInputTokens,
+        sanitizeThirdPartyAnthropicBody,
+    } = await import("../dist/core/protocol/canonical.js");
+
+    // 1. count_tokens ignores base64 blobs, thinking signatures, redacted_thinking & honors compaction replay
+    const hugeBase64 = "A".repeat(40_000);
+    const hugeSig = "S".repeat(20_000);
+    const estClean = estimateAnthropicInputTokens({
+        system: "You are helpful.",
+        messages: [
+            { role: "user", content: [{ type: "text", text: "old huge history ".repeat(200) }] },
+            { role: "assistant", content: [{ type: "compaction", content: "Short summary of prior work." }] },
+            {
+                role: "user",
+                content: [
+                    { type: "text", text: "check this image" },
+                    { type: "image", source: { type: "base64", media_type: "image/png", data: hugeBase64 } },
+                ],
+            },
+            {
+                role: "assistant",
+                content: [
+                    { type: "thinking", thinking: "brief thought", signature: hugeSig },
+                    { type: "redacted_thinking", data: hugeBase64 },
+                    { type: "text", text: "done" },
+                ],
+            },
+        ],
+    });
+    assert.ok(estClean > 1000 && estClean < 3500, `count_tokens must not explode on base64/signature/pre-compaction history (got ${estClean})`);
+
+    // 2. applyAnthropicContextManagementPreEdits: clear_tool_uses_20250919 & clear_thinking_20251015
+    const preEditRes = applyAnthropicContextManagementPreEdits({
+        model: "claude-sonnet-4-6",
+        context_management: {
+            edits: [
+                { type: "clear_thinking_20251015", keep: { type: "thinking_turns", value: 1 } },
+                { type: "clear_tool_uses_20250919", trigger: { type: "input_tokens", value: 10 }, keep: { type: "tool_uses", value: 1 }, clear_at_least: { type: "input_tokens", value: 1 } },
+            ],
+        },
+        messages: [
+            { role: "user", content: "start" },
+            { role: "assistant", content: [{ type: "thinking", thinking: "old thought 1", signature: "sig1" }, { type: "tool_use", id: "tu_old", name: "read", input: { p: "a" } }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_old", content: "old huge tool output ".repeat(50) }] },
+            { role: "assistant", content: [{ type: "thinking", thinking: "recent thought 2", signature: "sig2" }, { type: "tool_use", id: "tu_new", name: "read", input: { p: "b" } }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_new", content: "latest result" }] },
+        ],
+    }, { estimatedInputTokens: 5000 });
+    assert.equal(preEditRes.appliedEdits.length, 2, "both clear_thinking and clear_tool_uses should report applied_edits");
+    assert.equal(preEditRes.appliedEdits[0].type, "clear_thinking_20251015");
+    assert.equal(preEditRes.appliedEdits[0].cleared_thinking_turns, 1);
+    assert.equal(preEditRes.appliedEdits[1].type, "clear_tool_uses_20250919");
+    assert.equal(preEditRes.appliedEdits[1].cleared_tool_uses, 1);
+    assert.equal(preEditRes.body.messages[2].content[0].content, "[tool result cleared by context management]");
+    assert.equal(preEditRes.body.messages[4].content[0].content, "latest result");
+
+    // keep:'all' for clear_thinking_20251015 is a clean no-op
+    const keepAllRes = applyAnthropicContextManagementPreEdits({
+        model: "claude-sonnet-4-6",
+        context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
+        messages: [{ role: "user", content: "hi" }],
+    }, { estimatedInputTokens: 100 });
+    assert.equal(keepAllRes.appliedEdits.length, 0);
+
+    // 3. sanitizeThirdPartyAnthropicBody: adaptive thinking + output_config.effort + forced tool_choice downgrade + unsigned thinking strip + cache_control cap + compaction replay + server tool strip
+    const cleanAnth = sanitizeThirdPartyAnthropicBody({
+        model: "claude-sonnet-4-6",
+        max_tokens: 4096,
+        temperature: 0.7,
+        top_p: 0.9,
+        output_config: { effort: "max" },
+        thinking: { type: "adaptive", display: "updates" },
+        tool_choice: { type: "any" },
+        system: [
+            { type: "text", text: "s1", cache_control: { type: "ephemeral", scope: "global" } },
+            { type: "text", text: "s2", cache_control: { type: "ephemeral" } },
+        ],
+        tools: [
+            { type: "web_search_20250305", name: "web_search" },
+            { name: "bash", description: "run", input_schema: { type: "object", properties: {} }, defer_loading: true, strict: true, cache_control: { type: "ephemeral" } },
+        ],
+        messages: [
+            { role: "user", content: "very old turn" },
+            { role: "assistant", content: [{ type: "compaction", content: "Compacted milestone A." }] },
+            { role: "user", content: [{ type: "text", text: "follow up", cache_control: { type: "ephemeral" } }] },
+            { role: "assistant", content: [{ type: "thinking", thinking: "unsigned thought" }, { type: "text", text: "ok", cache_control: { type: "ephemeral" } }] },
+            { role: "user", content: [{ type: "text", text: "next", cache_control: { type: "ephemeral" } }] },
+        ],
+    });
+    assert.equal(cleanAnth.thinking.type, "enabled");
+    assert.equal(cleanAnth.thinking.budget_tokens, 32000);
+    assert.equal(cleanAnth.thinking.display, undefined);
+    assert.equal(cleanAnth.temperature, undefined);
+    assert.equal(cleanAnth.top_p, undefined);
+    assert.deepEqual(cleanAnth.tool_choice, { type: "auto" });
+    assert.ok(cleanAnth.max_tokens > 32000);
+    assert.equal(cleanAnth.tools.length, 1, "server-only web_search tool must be stripped");
+    assert.equal(cleanAnth.tools[0].defer_loading, undefined);
+    assert.equal(cleanAnth.tools[0].strict, undefined);
+    assert.equal(cleanAnth.messages[0].role, "user", "compaction replay leading summary merged into first user turn");
+    assert.ok(cleanAnth.messages[0].content.some((b) => String(b.text || "").includes("Compacted milestone A.")));
+    assert.ok(!cleanAnth.messages.some((m) => m.role === "assistant" && Array.isArray(m.content) && m.content.some((b) => b.type === "thinking")), "unsigned thinking must be stripped");
+    let ccCount = 0;
+    for (const s of cleanAnth.system) if (s.cache_control) ccCount++;
+    for (const t of cleanAnth.tools) if (t.cache_control) ccCount++;
+    for (const m of cleanAnth.messages) if (Array.isArray(m.content)) for (const b of m.content) if (b.cache_control) ccCount++;
+    assert.ok(ccCount <= 4, `cache_control breakpoints must be capped <= 4 (got ${ccCount})`);
+
+    // 4. E2E gateway tests: compact_20260112 (pause & seamless continue), replay, clear_tool_uses, cache_touch, reactive auto-compact error envelope & usage fallback
+    const upstreamSeen = [];
+    let upstreamMode = "normal";
+    const mockSrv = http.createServer((req, res) => {
+        let raw = "";
+        req.on("data", (c) => (raw += c));
+        req.on("end", () => {
+            const body = raw ? JSON.parse(raw) : {};
+            upstreamSeen.push({ url: req.url, body });
+            if (upstreamMode === "ctx-overflow") {
+                res.writeHead(400, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ error: { message: "This model's maximum context length is 128000 tokens. However, your messages resulted in 150000 tokens.", type: "invalid_request_error" } }));
+                return;
+            }
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            const isCompactPrompt = Array.isArray(body.messages) && body.messages.some((m) => String(m.content || "").includes("CONTEXT CHECKPOINT COMPACTION"));
+            const replyText = isCompactPrompt ? "Goal: fix auth.\nFiles: src/app.js." : "Post-compaction answer ready.";
+            res.write(`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: replyText }, finish_reason: null }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+            if (upstreamMode !== "no-usage") {
+                res.write(`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [], usage: { prompt_tokens: isCompactPrompt ? 900 : 120, completion_tokens: 25 } })}\n\n`);
+            }
+            res.end("data: [DONE]\n\n");
+        });
+    });
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const port = mockSrv.address().port;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = "true";
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const accRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/custom-api/accounts",
+            payload: {
+                name: "MockOaiForClaude",
+                proxyMode: "direct",
+                credentials: { baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: "sk-test", upstreamProtocol: "openai-chat", supportedModels: "*" },
+            },
+        });
+        assert.equal(accRes.statusCode, 200, accRes.body);
+        const acc = accRes.json().account;
+        await app.inject({
+            method: "POST",
+            url: "/api/global-router/routes",
+            payload: { unifiedModel: "claude-compact-test", enabled: true, targets: [{ channelId: "custom-api", accountId: acc.id, upstreamModel: "mock-oai", priority: 1, enabled: true }] },
+        });
+
+        // 4a. /v1/messages/cache_touch & /:channelId/v1/messages/cache_touch
+        const ct1 = await app.inject({ method: "POST", url: "/v1/messages/cache_touch", payload: { model: "claude-compact-test" } });
+        assert.equal(ct1.statusCode, 200);
+        assert.equal(ct1.json().ok, true);
+        const ct2 = await app.inject({ method: "POST", url: "/custom-api/v1/messages/cache_touch", payload: { model: "claude-compact-test" } });
+        assert.equal(ct2.statusCode, 200);
+        assert.equal(ct2.json().touched, true);
+
+        const longConversation = [
+            { role: "user", content: "Analyze the entire repository auth layer. ".repeat(30) },
+            { role: "assistant", content: "Found issues in token refresh and session handling. ".repeat(30) },
+            { role: "user", content: "Now write the fix." },
+        ];
+
+        // 4b. compact_20260112 with pause_after_compaction: true (streaming)
+        const pauseStream = await app.inject({
+            method: "POST",
+            url: "/v1/messages",
+            payload: {
+                model: "claude-compact-test",
+                max_tokens: 4096,
+                stream: true,
+                context_management: { edits: [{ type: "compact_20260112", trigger: { type: "input_tokens", value: 100 }, pause_after_compaction: true }] },
+                messages: longConversation,
+            },
+        });
+        assert.equal(pauseStream.statusCode, 200, pauseStream.body);
+        assert.match(pauseStream.body, /"type":"compaction"/);
+        assert.match(pauseStream.body, /"type":"compaction_delta"/);
+        assert.match(pauseStream.body, /"stop_reason":"compaction"/);
+        assert.match(pauseStream.body, /Goal: fix auth\./);
+
+        // 4c. compact_20260112 with pause_after_compaction: false (seamless auto-compact + continue, JSON)
+        upstreamSeen.length = 0;
+        const contJson = await app.inject({
+            method: "POST",
+            url: "/v1/messages",
+            payload: {
+                model: "claude-compact-test",
+                max_tokens: 4096,
+                stream: false,
+                context_management: { edits: [{ type: "compact_20260112", trigger: { type: "input_tokens", value: 100 }, pause_after_compaction: false }] },
+                messages: longConversation,
+            },
+        });
+        assert.equal(contJson.statusCode, 200, contJson.body);
+        const cj = contJson.json();
+        assert.equal(upstreamSeen.length, 2, "seamless auto-compact runs compaction pre-pass + post-compaction reply");
+        assert.equal(cj.content[0].type, "compaction");
+        assert.match(cj.content[0].content, /Goal: fix auth\./);
+        assert.equal(cj.content[1].type, "text");
+        assert.match(cj.content[1].text, /Post-compaction answer ready\./);
+        assert.equal(cj.stop_reason, "end_turn");
+        assert.equal(cj.usage.iterations.length, 2);
+        assert.equal(cj.usage.iterations[0].type, "compaction");
+        assert.equal(cj.usage.iterations[1].type, "message");
+        assert.ok(!JSON.stringify(upstreamSeen[1].body.messages).includes("Analyze the entire repository"), "post-compaction turn must drop pre-compaction history");
+
+        // 4d. clear_tool_uses_20250919 applied_edits returned on message_delta
+        const clearRes = await app.inject({
+            method: "POST",
+            url: "/v1/messages",
+            payload: {
+                model: "claude-compact-test",
+                max_tokens: 1024,
+                stream: false,
+                context_management: { edits: [{ type: "clear_tool_uses_20250919", trigger: { type: "input_tokens", value: 10 }, keep: { type: "tool_uses", value: 1 }, clear_at_least: { type: "input_tokens", value: 1 } }] },
+                messages: [
+                    { role: "user", content: "run" },
+                    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "bash", input: {} }] },
+                    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "big output ".repeat(40) }] },
+                    { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "bash", input: {} }] },
+                    { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: "small" }] },
+                ],
+            },
+        });
+        assert.equal(clearRes.statusCode, 200, clearRes.body);
+        assert.equal(clearRes.json().context_management?.applied_edits?.[0]?.type, "clear_tool_uses_20250919");
+
+        // 4e. Reactive auto-compact error envelope normalization for Claude Code
+        upstreamMode = "ctx-overflow";
+        const ovRes = await app.inject({
+            method: "POST",
+            url: "/v1/messages",
+            payload: { model: "claude-compact-test", max_tokens: 1024, stream: true, messages: longConversation },
+        });
+        assert.equal(ovRes.statusCode, 400);
+        const ovJson = ovRes.json();
+        assert.equal(ovJson.type, "error");
+        assert.equal(ovJson.error.type, "invalid_request_error");
+        assert.match(ovJson.error.message, /prompt is too long:.*128000 maximum/i);
+
+        // 4f. Usage fallback when upstream omits usage
+        upstreamMode = "no-usage";
+        const fbRes = await app.inject({
+            method: "POST",
+            url: "/v1/messages",
+            payload: { model: "claude-compact-test", max_tokens: 512, stream: false, messages: [{ role: "user", content: "Hello world from Claude Code!" }] },
+        });
+        assert.equal(fbRes.statusCode, 200, fbRes.body);
+        assert.ok(fbRes.json().usage.input_tokens > 0, "fallback input_tokens must be populated when upstream omits usage");
+        assert.ok(fbRes.json().usage.output_tokens > 0, "fallback output_tokens must be populated when upstream omits usage");
+    } finally {
+        await app.close();
+        mockSrv.close();
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
+});
+
+test("78. v1.6.5: Codex CLI /v1/responses/compact, custom_tool_call (apply_patch) round-trip, sequence_number, output_tokens_details, native Responses capsule sanitization & context_length_exceeded envelope", async () => {
+    const http = await import("node:http");
+    const {
+        encodeCompactionCapsule,
+        responsesBodyToOpenAiChat,
+        sanitizeNativeResponsesBody,
+    } = await import("../dist/core/protocol/canonical.js");
+
+    // 1. Unit tests: no body.text leak, custom tool conversion, local_shell_call & web_search_call, native capsule sanitize
+    const chatFromResp = responsesBodyToOpenAiChat({
+        model: "gpt-5.4",
+        text: { format: { type: "text" }, verbosity: "medium" },
+        tools: [
+            { type: "custom", name: "apply_patch", description: "Apply unified diff patch", format: { type: "grammar", syntax: "lark", definition: "start: /./" } },
+            { type: "web_search" },
+            { type: "function", name: "shell", description: "Run shell", parameters: { type: "object", properties: { cmd: { type: "string" } } } },
+        ],
+        tool_choice: { type: "custom", name: "apply_patch" },
+        input: [
+            { type: "message", role: "user", content: [{ type: "input_text", text: "edit a.txt" }] },
+            { type: "local_shell_call", call_id: "sh_1", action: { type: "exec", command: ["ls", "-la"] } },
+            { type: "local_shell_call_output", call_id: "sh_1", output: "a.txt" },
+            { type: "web_search_call", action: { type: "search", query: "codex api" } },
+            { type: "custom_tool_call", call_id: "ctc_1", name: "apply_patch", input: "*** Begin Patch\n*** End Patch" },
+            { type: "custom_tool_call_output", call_id: "ctc_1", output: "Success" },
+        ],
+    });
+    assert.equal(chatFromResp.text, undefined, "Responses body.text must NEVER leak to OpenAI Chat");
+    assert.equal(chatFromResp.tools.length, 2, "unsupported web_search built-in stripped, custom + function kept");
+    assert.equal(chatFromResp.tools[0].function.name, "apply_patch");
+    assert.deepEqual(chatFromResp.tools[0].function.parameters.required, ["input"]);
+    assert.deepEqual(chatFromResp.tool_choice, { type: "function", function: { name: "apply_patch" } });
+    const ctcMsg = chatFromResp.messages.find((m) => m.role === "assistant" && m.tool_calls?.some((tc) => tc.id === "ctc_1"));
+    assert.ok(ctcMsg, "custom_tool_call converted to assistant tool_call");
+    assert.deepEqual(JSON.parse(ctcMsg.tool_calls[0].function.arguments), { input: "*** Begin Patch\n*** End Patch" });
+
+    const capsule = encodeCompactionCapsule("Codex compacted state: tests green.");
+    const sanNative = sanitizeNativeResponsesBody({
+        model: "gpt-5.4",
+        previous_response_id: "resp_stale_1",
+        store: false,
+        input: [
+            { type: "compaction", encrypted_content: capsule },
+            { type: "compaction_trigger" },
+            { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
+        ],
+    }, { allowNativeCompactionTrigger: false, stripPreviousResponseId: true });
+    assert.equal(sanNative.previous_response_id, undefined, "stale previous_response_id stripped on failover/store:false");
+    assert.ok(!sanNative.input.some((it) => it.type === "compaction_trigger"), "compaction_trigger stripped for non-official Responses upstream");
+    assert.ok(sanNative.input.some((it) => it.type === "message" && it.content?.[0]?.text?.includes("Codex compacted state: tests green.")), "cph_cmp_v1 capsule decoded cleanly on native Responses passthrough");
+
+    // 2. E2E gateway tests: /v1/responses/compact, custom_tool_call SSE & JSON unwrapping, sequence_number, output_tokens_details, context_length_exceeded, /v1/models context_window
+    let mode = "patch";
+    const mockSrv = http.createServer((req, res) => {
+        let raw = "";
+        req.on("data", (c) => (raw += c));
+        req.on("end", () => {
+            const body = raw ? JSON.parse(raw) : {};
+            if (mode === "overflow") {
+                res.writeHead(400, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ error: { message: "maximum context length exceeded (200000 tokens)" } }));
+                return;
+            }
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            if (mode === "compact") {
+                res.write(`data: ${JSON.stringify({ id: "cmp1", choices: [{ index: 0, delta: { content: "Compacted Codex thread summary." }, finish_reason: null }] })}\n\n`);
+                res.write(`data: ${JSON.stringify({ id: "cmp1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+                res.write(`data: ${JSON.stringify({ id: "cmp1", choices: [], usage: { prompt_tokens: 400, completion_tokens: 20 } })}\n\n`);
+                res.end("data: [DONE]\n\n");
+                return;
+            }
+            const patchStr = "*** Begin Patch\n*** Update File: foo.js\n@@\n-old\n+new\n*** End Patch";
+            const wrappedArgs = JSON.stringify({ input: patchStr });
+            res.write(`data: ${JSON.stringify({ id: "p1", choices: [{ index: 0, delta: { reasoning_content: "Planning patch" }, finish_reason: null }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ id: "p1", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_patch_1", type: "function", function: { name: "apply_patch", arguments: wrappedArgs.slice(0, 20) } }] }, finish_reason: null }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ id: "p1", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: wrappedArgs.slice(20) } }] }, finish_reason: null }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ id: "p1", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ id: "p1", choices: [], usage: { prompt_tokens: 300, completion_tokens: 55, completion_tokens_details: { reasoning_tokens: 12 } } })}\n\n`);
+            res.end("data: [DONE]\n\n");
+        });
+    });
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const port = mockSrv.address().port;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = "true";
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const acc = (await app.inject({
+            method: "POST",
+            url: "/api/channels/custom-api/accounts",
+            payload: { name: "MockOaiForCodex", proxyMode: "direct", credentials: { baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: "sk-codex", upstreamProtocol: "openai-chat", supportedModels: "*" } },
+        })).json().account;
+        await app.inject({
+            method: "POST",
+            url: "/api/global-router/routes",
+            payload: { unifiedModel: "codex-v165-test", displayName: "Codex Test Model", enabled: true, targets: [{ channelId: "custom-api", accountId: acc.id, upstreamModel: "mock-oai", priority: 1, enabled: true }] },
+        });
+
+        // 2a. Custom tool call (apply_patch) streaming SSE round-trip
+        const sseRes = await app.inject({
+            method: "POST",
+            url: "/v1/responses",
+            payload: {
+                model: "codex-v165-test",
+                stream: true,
+                tools: [{ type: "custom", name: "apply_patch", description: "patch" }],
+                input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "patch foo.js" }] }],
+            },
+        });
+        assert.equal(sseRes.statusCode, 200, sseRes.body);
+        const sseEvents = sseRes.body
+            .split(/\n\n+/)
+            .map((blk) => {
+                const evM = blk.match(/^event:\s*(.+)$/m);
+                const dataM = blk.match(/^data:\s*(.+)$/m);
+                return evM && dataM ? { event: evM[1].trim(), data: JSON.parse(dataM[1]) } : null;
+            })
+            .filter(Boolean);
+        assert.ok(sseEvents.length >= 6);
+        for (let i = 0; i < sseEvents.length; i++) {
+            assert.equal(sseEvents[i].data.sequence_number, i, "Responses SSE must carry monotonic sequence_number");
+        }
+        const ctcDoneEv = sseEvents.find((e) => e.event === "response.custom_tool_call_input.done");
+        assert.ok(ctcDoneEv, "must emit response.custom_tool_call_input.done for custom tools");
+        assert.match(ctcDoneEv.data.input, /^\*\*\* Begin Patch/);
+        const compEv = sseEvents.find((e) => e.event === "response.completed");
+        assert.equal(compEv.data.response.output.find((it) => it.type === "custom_tool_call")?.name, "apply_patch");
+        assert.equal(compEv.data.response.usage.output_tokens_details.reasoning_tokens, 12);
+
+        // 2b. POST /v1/responses/compact returns response.compaction object with cph_cmp_v1 capsule
+        mode = "compact";
+        const cmpRes = await app.inject({
+            method: "POST",
+            url: "/v1/responses/compact",
+            payload: {
+                model: "codex-v165-test",
+                input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "Long history here" }] }],
+            },
+        });
+        assert.equal(cmpRes.statusCode, 200, cmpRes.body);
+        const cmpJson = cmpRes.json();
+        assert.equal(cmpJson.object, "response.compaction");
+        assert.equal(cmpJson.output[0].type, "compaction");
+        assert.ok(cmpJson.output[0].encrypted_content.startsWith("cph_cmp_v1:"));
+
+        // 2c. Context length error envelope for Codex CLI
+        mode = "overflow";
+        const ovRes = await app.inject({
+            method: "POST",
+            url: "/v1/responses",
+            payload: { model: "codex-v165-test", stream: false, input: "huge" },
+        });
+        assert.equal(ovRes.statusCode, 400);
+        assert.equal(ovRes.json().error.code, "context_length_exceeded");
+
+        // 2d. /v1/models exposes display_name
+        const modelsRes = await app.inject({ method: "GET", url: "/v1/models" });
+        const mEntry = modelsRes.json().data.find((m) => m.id === "codex-v165-test");
+        assert.equal(mEntry?.display_name, "Codex Test Model");
+    } finally {
+        await app.close();
+        mockSrv.close();
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
+});
+
+test("79. v1.6.5: 24-Channel & Stream Translator Regressions — Gemini usage/query, CodeArts APIG.0602 & TM.00001050/10051, Raccoon Kimi temp=1 & 100041, history-sanitizer _thinking_blocks, PhanthyWork, Kiro/AWS-Quick & Doubao", async () => {
+    const { parseGeminiSseStream, parseKiroNativeStream } = await import("../dist/core/protocol/stream-translator.js");
+    const { sanitizeToolHistory } = await import("../dist/core/disguise/history-sanitizer.js");
+    const { classifyCodeArtsUpstreamError, createCodeArtsChannel } = await import("../dist/channels/codearts/index.js");
+    const { createRaccoonChannel } = await import("../dist/channels/raccoon/index.js");
+    const { createPhanthyWorkChannel } = await import("../dist/channels/phanthy-work/index.js");
+    const { buildKiroPayload, createKiroChannel } = await import("../dist/channels/kiro/index.js");
+    const { createAwsQuickChannel } = await import("../dist/channels/aws-quick/index.js");
+    const { classifyOfficeAceUpstreamError, createOfficeAceChannel } = await import("../dist/channels/officeace/index.js");
+    const { classifyStepCodeUpstreamError, createStepCodeChannel } = await import("../dist/channels/stepcode/index.js");
+    const { classifyKimiWorkUpstreamError, createKimiWorkChannel } = await import("../dist/channels/kimi-work/index.js");
+    const { buildDoubaoToolTurn, mergeCookieHeaders, classifyDoubaoUpstreamError } = await import("../dist/channels/doubao-shared/index.js");
+
+    // 1. Gemini SSE usage fields (input/output/cached) are now properly populated!
+    async function* geminiChunks() {
+        yield Buffer.from(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "hello" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 250, candidatesTokenCount: 40, cachedContentTokenCount: 100, thoughtsTokenCount: 15 } })}\n\n`);
+    }
+    const gemEvents = [];
+    for await (const ev of parseGeminiSseStream(geminiChunks())) gemEvents.push(ev);
+    const gemUsage = gemEvents.find((e) => e.type === "usage");
+    assert.equal(gemUsage?.input, 250);
+    assert.equal(gemUsage?.output, 55, "Gemini output includes candidatesTokenCount (40) + thoughtsTokenCount (15)");
+    assert.equal(gemUsage?.cached, 100);
+    assert.equal(gemUsage?.reasoningTokens, 15);
+
+    // 2. history-sanitizer strips _thinking_blocks when preserveAnthropicThinkingMeta is false
+    const sanHist = sanitizeToolHistory([
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "yo", thinking_signature: "s", _redacted_thinking: ["r"], _thinking_blocks: [{ type: "thinking", thinking: "t" }] },
+    ]);
+    assert.equal(sanHist.messages[1]._thinking_blocks, undefined);
+    assert.equal(sanHist.messages[1].thinking_signature, undefined);
+
+    // 3. CodeArts regressions: TM.00001050 / TM.000010051 quota, APIG.0602 auth, bare 'thinking.signature' NOT auth, kimi temp=1
+    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: "TM.00001050", error_msg: "您的积分已耗尽" }), "quota_limited");
+    assert.equal(classifyCodeArtsUpstreamError(403, { error_code: "TM.000010051", error_msg: "使用权益已耗尽" }), "quota_limited");
+    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: "APIG.0602", error_msg: "security token has expired" }), "token_expired");
+    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: "4000", error_msg: "invalid thinking signature field" }), "fatal");
+    const caPod = createCodeArtsChannel(null);
+    const caKimiReq = caPod.prepareChatRequest({ id: "ca1", credentials: { accessKey: "AK", secretKey: "SK" } }, {
+        upstreamModel: "kimi-k2.6-vl",
+        stream: true,
+        body: { temperature: 0.3, top_p: 0.9, max_completion_tokens: 2048, text: { format: { type: "text" } }, messages: [{ role: "developer", content: "rules" }, { role: "user", content: "hi" }] },
+    });
+    assert.equal(caKimiReq.body.temperature, 1);
+    assert.equal(caKimiReq.body.top_p, undefined);
+    assert.equal(caKimiReq.body.text, undefined);
+    assert.equal(caKimiReq.body.max_tokens, 2048);
+    assert.equal(caKimiReq.body.messages[0].role, "system");
+
+    // 4. Raccoon regressions: kimi-k3.1-pro temp=1, 100041 content_blocked, "endpoints" not quota_limited
+    const racPod = createRaccoonChannel(null);
+    const racKimiReq = racPod.prepareChatRequest({ id: "r1", credentials: { accessToken: "tok" } }, {
+        upstreamModel: "kimi-k3.1-pro",
+        stream: true,
+        body: { temperature: 0.5, top_p: 0.8, text: { format: { type: "text" } }, messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(racKimiReq.body.model, "sn-kimi-k3-1-pro-p");
+    assert.equal(racKimiReq.body.temperature, 1);
+    assert.equal(racKimiReq.body.top_p, undefined);
+    assert.equal(racKimiReq.body.text, undefined);
+    assert.equal(racPod.classifyUpstreamError(400, { code: 100041, msg: "Inappropriate input/output rejected for security reasons" }), "content_blocked");
+    assert.equal(racPod.classifyUpstreamError(400, { message: "invalid endpoints parameter" }), "fatal");
+
+    // 5. PhanthyWork: getUpstreamCooldownMs exists, generic 400 -> fatal, Anthropic native sanitized
+    const pwPod = createPhanthyWorkChannel(null);
+    assert.equal(typeof pwPod.getUpstreamCooldownMs, "function");
+    assert.equal(pwPod.classifyUpstreamError(400, { error: { message: "invalid tool_choice" } }), "fatal");
+    const pwAnth = pwPod.prepareChatRequest({ id: "pw1", credentials: { accessToken: "tok-pw" } }, {
+        upstreamModel: "Phana-5.5o",
+        rawProtocol: "anthropic",
+        stream: true,
+        clientHeaders: { "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14" },
+        rawBody: { model: "Phana-5.5o", max_tokens: 4096, temperature: 0.5, output_config: { effort: "high" }, thinking: { type: "adaptive", display: "updates" }, messages: [{ role: "user", content: "hi" }] },
+        body: { messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(pwAnth.headers["anthropic-beta"], "interleaved-thinking-2025-05-14");
+    assert.equal(pwAnth.body.thinking.type, "enabled");
+    assert.equal(pwAnth.body.temperature, undefined);
+
+    // 6. Kiro: >64-char tool name shortened & restored cleanly, input is too long -> fatal
+    const kiroPod = createKiroChannel(null);
+    assert.equal(kiroPod.classifyUpstreamError(400, { message: "Input is too long." }), "fatal");
+    const longToolName = "mcp__super_long_enterprise_server__execute_complex_database_migration_tool_v2";
+    assert.ok(longToolName.length > 64);
+    const kiroReq = kiroPod.prepareChatRequest({ id: "k1", credentials: { accessToken: "at", region: "us-east-1" } }, {
+        upstreamModel: "claude-sonnet-4.6",
+        stream: true,
+        body: {
+            messages: [{ role: "developer", content: "sys" }, { role: "user", content: "run tool" }],
+            tools: [{ type: "function", function: { name: longToolName, description: "desc", parameters: { type: "object", properties: {} } } }],
+        },
+    });
+    const sentShortName = kiroReq.body.conversationState.currentMessage.userInputMessage.userInputMessageContext.tools[0].toolSpecification.name;
+    assert.ok(sentShortName.length <= 64);
+    assert.equal(kiroReq.streamOptions.toolNameMap[sentShortName], longToolName);
+    async function* kiroToolChunks() {
+        yield Buffer.from(JSON.stringify({ name: sentShortName, toolUseId: "tu_k1", input: { ok: true }, stop: true }));
+    }
+    const kiroEvs = [];
+    for await (const e of parseKiroNativeStream(kiroToolChunks(), kiroReq.streamOptions)) kiroEvs.push(e);
+    assert.equal(kiroEvs.find((e) => e.type === "tool_call")?.name, longToolName, "Kiro stream parser must restore >64-char original tool name");
+
+    // 7. AWS Quick: 64KB / context-length -> fatal (not content_blocked), 403 -> token_expired
+    const aqPod = createAwsQuickChannel(null);
+    assert.equal(aqPod.classifyUpstreamError(400, "Frame exceeds 64 KB limit"), "fatal");
+    assert.equal(aqPod.classifyUpstreamError(400, "context length exceeded"), "fatal");
+    assert.equal(aqPod.classifyUpstreamError(403, "Forbidden"), "token_expired");
+
+    // 8. OfficeAce / StepCode / Kimi-Work / Doubao: "too many tokens" -> fatal, history sanitized, Doubao Max-Age=0 cookie expiry regex fixed
+    assert.equal(classifyOfficeAceUpstreamError(400, "too many tokens in prompt"), "fatal");
+    assert.equal(classifyStepCodeUpstreamError(400, "too many tokens in prompt"), "fatal");
+    assert.equal(classifyKimiWorkUpstreamError(400, "too many tokens in prompt"), "fatal");
+    assert.equal(classifyDoubaoUpstreamError(400, "too many tokens in prompt"), "fatal");
+    const oaReq = createOfficeAceChannel(null).prepareChatRequest({ id: "oa1", credentials: { modelAppKey: "k", modelAppSecret: "s" } }, {
+        upstreamModel: "kimi-k2.6",
+        stream: true,
+        body: { temperature: 0.4, messages: [{ role: "user", content: "hi" }, { role: "tool", tool_call_id: "orphan", content: "x" }] },
+    });
+    assert.equal(oaReq.body.temperature, 1);
+    assert.ok(!oaReq.body.messages.some((m) => m.role === "tool" && m.tool_call_id === "orphan"), "OfficeAce must sanitize orphan tool messages");
+    const scReq = createStepCodeChannel(null).prepareChatRequest({ id: "sc1", credentials: { apiKey: "sk-step" } }, {
+        upstreamModel: "step-5",
+        stream: true,
+        body: { messages: [{ role: "user", content: "hi" }, { role: "tool", tool_call_id: "orphan", content: "x" }] },
+    });
+    assert.ok(!scReq.body.messages.some((m) => m.role === "tool" && m.tool_call_id === "orphan"), "StepCode must sanitize orphan tool messages");
+    const kwReq = createKimiWorkChannel(null).prepareChatRequest({ id: "kw1", credentials: { workToken: "wt" } }, {
+        upstreamModel: "k3d1-agent",
+        stream: true,
+        body: { temperature: 0.2, reasoning_effort: "medium", messages: [{ role: "user", content: "hi" }, { role: "tool", tool_call_id: "orphan", content: "x" }] },
+    });
+    assert.equal(kwReq.body.temperature, 1);
+    assert.equal(kwReq.body.reasoning_effort, "high");
+    assert.ok(!kwReq.body.messages.some((m) => m.role === "tool" && m.tool_call_id === "orphan"), "Kimi-Work must sanitize orphan tool messages");
+    const mergedCookie = mergeCookieHeaders("foo=bar; keep=1", ["foo=deleted; Max-Age=0"]);
+    assert.ok(!mergedCookie.includes("foo="), "Doubao mergeCookieHeaders must honor Max-Age=0");
+    assert.ok(mergedCookie.includes("keep=1"));
+    const dbTurn = buildDoubaoToolTurn({
+        tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: {} } } }],
+        tool_choice: { type: "custom", name: "read_file" },
+        messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64," + "A".repeat(5000) } }, { type: "text", text: "hi" }] }],
+    });
+    assert.equal(dbTurn.forced, true);
+    assert.ok(!dbTurn.prompt.includes("A".repeat(200)), "Doubao tool turn must omit huge inline base64 data URIs");
 });

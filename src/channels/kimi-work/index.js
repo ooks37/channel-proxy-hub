@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
+import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 
 export const KIMI_WORK_BASE = (process.env.KIMI_WORK_BASE || 'https://agent-gw.kimi.com/coding/v1').replace(/\/+$/, '');
 export const KIMI_WORK_CONFIG_URL = 'https://www.kimi.com/apiv2/kimi.gateway.config.v1.ConfigService/DescribeKimiWorkConfig';
@@ -219,10 +221,12 @@ export function classifyKimiWorkUpstreamError(status, body) {
     const text = typeof body === 'string' ? body : JSON.stringify(body || '');
     const low = text.toLowerCase();
     if (status === 401 || /invalid_authentication|unauthorized|token.*expired/i.test(low)) return 'token_expired';
-    if (status === 402 || (status === 403 && isKimiSpentQuotaBody(text))) return 'quota_limited';
+    if (status === 529) return 'concurrency_limited';
+    if (status === 400 && /content.?filter|content.?policy|safety|guardrail|sensitive|违规|敏感/i.test(low)) return 'content_blocked';
+    if (status === 402 || (status === 403 && !isContextLengthError(status, low) && isKimiSpentQuotaBody(text))) return 'quota_limited';
     if (status === 403) return 'token_expired';
-    if (status === 429 || /rate.?limit|too many/i.test(low)) return 'quota_limited';
-    if (isKimiSpentQuotaBody(text)) return 'quota_limited';
+    if (status === 429 || (!isContextLengthError(status, low) && /rate.?limit|too many requests/i.test(low))) return 'quota_limited';
+    if (!isContextLengthError(status, low) && isKimiSpentQuotaBody(text)) return 'quota_limited';
     if (status === 404 || /model.?not.?found/i.test(low)) return 'fatal';
     if (status >= 500 || status === 408 || status === 0) return 'transient';
     return 'fatal';
@@ -357,9 +361,37 @@ export function createKimiWorkChannel(transport) {
             if (rawBody.max_tokens === undefined && rawBody.max_completion_tokens !== undefined) {
                 rawBody.max_tokens = rawBody.max_completion_tokens;
             }
-            delete rawBody.max_completion_tokens;
+            for (const drop of ['max_completion_tokens', 'text', 'metadata', 'prompt_cache_key', 'output_config', 'context_management', 'thinking']) {
+                delete rawBody[drop];
+            }
+            if (rawBody.reasoning && typeof rawBody.reasoning === 'object') {
+                if (rawBody.reasoning_effort === undefined && typeof rawBody.reasoning.effort === 'string' && rawBody.reasoning.effort.trim()) {
+                    rawBody.reasoning_effort = rawBody.reasoning.effort.trim();
+                }
+                delete rawBody.reasoning;
+            }
+            if (typeof rawBody.reasoning_effort === 'string') {
+                const eff = rawBody.reasoning_effort.trim().toLowerCase();
+                if (!eff || eff === 'auto' || eff === 'default') {
+                    delete rawBody.reasoning_effort;
+                }
+                else if (eff === 'none' || eff === 'off' || eff === 'disabled' || eff === 'minimal' || eff === 'low') {
+                    rawBody.reasoning_effort = 'low';
+                }
+                else if (eff === 'medium' || eff === 'high') {
+                    rawBody.reasoning_effort = 'high';
+                }
+                else if (eff === 'xhigh' || eff === 'max') {
+                    rawBody.reasoning_effort = 'max';
+                }
+            }
+            if (rawBody.temperature !== undefined) {
+                rawBody.temperature = 1;
+                delete rawBody.top_p;
+            }
             if (Array.isArray(rawBody.messages)) {
-                rawBody.messages = rawBody.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+                const roleFixed = rawBody.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+                rawBody.messages = sanitizeToolHistory(roleFixed).messages;
             }
             const cleanBody = sanitizeMoonshotToolsBody(rawBody);
             const deviceId = resolveKimiWorkDeviceId(account, creds);

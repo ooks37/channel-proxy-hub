@@ -173,6 +173,22 @@ export function registerAdminChannelRoutes(app, deps) {
             });
         }
     };
+    // When an auto-assigned proxy fails with upstream per-IP rate limiting (429) or timeout,
+    // advance the per-channel round-robin cursor so the user's next retry lands on a different exit IP
+    // instead of getting stuck on the same throttled proxy forever.
+    const rotateAutoProxyOnRetryableFailure = (resolved, err) => {
+        if (!resolved?.autoAssigned || !resolved?.proxyId)
+            return false;
+        const msg = String(err?.message || '');
+        const retryable = Boolean(err?.rateLimited) || err?.statusCode === 429 || /429|频繁|限流|rate.?limit|超时|timeout/i.test(msg);
+        if (!retryable)
+            return false;
+        deps.proxyRepo.commitRoundRobinProxy(resolved.proxyId, {
+            channelId: resolved.channelId || null,
+            region: resolved.region || null,
+        });
+        return true;
+    };
     const pendingQuotaProbes = new Set();
     const triggerBestEffortQuotaProbe = (channelId, accountId) => {
         if (process.env.VITEST || process.env.NODE_ENV === 'test')
@@ -3574,10 +3590,11 @@ export function registerAdminChannelRoutes(app, deps) {
         if (!channelId)
             return;
         const body = req.body || {};
+        let resolvedPx = null;
         try {
             const isModelScopeBatch = (channelId === 'modelscope-cn' || channelId === 'modelscope-intl');
             const wantsAuto = String(body.proxyMode || '').trim().toLowerCase() === 'auto' || String(body.proxyId || '').trim() === '__auto__';
-            const resolvedPx = resolveRequestedProxy(channelId, body, { advance: false });
+            resolvedPx = resolveRequestedProxy(channelId, body, { advance: false });
             const result = await deps.loginManager.start({
                 channelId,
                 mode: body.mode,
@@ -3655,16 +3672,19 @@ export function registerAdminChannelRoutes(app, deps) {
             };
         }
         catch (err) {
+            const rotated = rotateAutoProxyOnRetryableFailure(resolvedPx, err);
             return reply.code(err?.statusCode || 400).send({
                 error: err?.message || '发起远程登录失败',
                 ...(err?.captchaFailed ? { captchaFailed: true } : {}),
+                ...(rotated ? { proxyRotated: true } : {}),
             });
         }
     });
     app.post('/api/channels/autoclaw-cn/login/sms/send', async (req, reply) => {
         const body = req.body || {};
+        let resolvedPx = null;
         try {
-            const resolvedPx = resolveRequestedProxy('autoclaw-cn', body, { advance: false });
+            resolvedPx = resolveRequestedProxy('autoclaw-cn', body, { advance: false });
             const res = await deps.loginManager.sendAutoClawSms({
                 proxyMode: resolvedPx.proxyMode,
                 proxyId: resolvedPx.proxyId,
@@ -3676,9 +3696,11 @@ export function registerAdminChannelRoutes(app, deps) {
             return res;
         }
         catch (err) {
+            const rotated = rotateAutoProxyOnRetryableFailure(resolvedPx, err);
             return reply.code(err?.statusCode || 400).send({
                 error: err?.message || '发送短信验证码失败',
                 ...(err?.captchaFailed ? { captchaFailed: true } : {}),
+                ...(rotated ? { proxyRotated: true } : {}),
             });
         }
     });
@@ -3722,8 +3744,9 @@ export function registerAdminChannelRoutes(app, deps) {
     });
     app.post('/api/channels/raccoon/login/sms/send', async (req, reply) => {
         const body = req.body || {};
+        let resolvedPx = null;
         try {
-            const resolvedPx = resolveRequestedProxy('raccoon', body, { advance: false });
+            resolvedPx = resolveRequestedProxy('raccoon', body, { advance: false });
             const res = await deps.loginManager.sendRaccoonSms({
                 proxyMode: resolvedPx.proxyMode,
                 proxyId: resolvedPx.proxyId,
@@ -3736,9 +3759,11 @@ export function registerAdminChannelRoutes(app, deps) {
             return res;
         }
         catch (err) {
+            const rotated = rotateAutoProxyOnRetryableFailure(resolvedPx, err);
             return reply.code(err?.statusCode || 400).send({
                 error: err?.message || '发送小浣熊短信验证码失败',
                 captchaFailed: Boolean(err?.captchaFailed),
+                ...(rotated ? { proxyRotated: true } : {}),
             });
         }
     });
@@ -3764,8 +3789,9 @@ export function registerAdminChannelRoutes(app, deps) {
     });
     app.post('/api/channels/loomy/login/sms/send', async (req, reply) => {
         const body = req.body || {};
+        let resolvedPx = null;
         try {
-            const resolvedPx = resolveRequestedProxy('loomy', body, { advance: false });
+            resolvedPx = resolveRequestedProxy('loomy', body, { advance: false });
             const res = await deps.loginManager.sendLoomySms({
                 proxyMode: resolvedPx.proxyMode,
                 proxyId: resolvedPx.proxyId,
@@ -3783,11 +3809,13 @@ export function registerAdminChannelRoutes(app, deps) {
             return res;
         }
         catch (err) {
+            const rotated = rotateAutoProxyOnRetryableFailure(resolvedPx, err);
             const safeMsg = String(err?.message || '发送讯飞 Loomy 短信验证码失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
-            console.warn(`[LoomyLogin] sms/send failed: ${safeMsg}`);
+            console.warn(`[LoomyLogin] sms/send failed: ${safeMsg}${rotated ? ' (auto proxy rotated)' : ''}`);
             return reply.code(err?.statusCode || 400).send({
                 error: err?.message || '发送讯飞 Loomy 短信验证码失败',
                 captchaFailed: Boolean(err?.captchaFailed),
+                ...(rotated ? { proxyRotated: true } : {}),
             });
         }
     });
@@ -3851,8 +3879,9 @@ export function registerAdminChannelRoutes(app, deps) {
     });
     app.post('/api/channels/phanthy-work/login/sms/send', async (req, reply) => {
         const body = req.body || {};
+        let resolvedPx = null;
         try {
-            const resolvedPx = resolveRequestedProxy('phanthy-work', body, { advance: false });
+            resolvedPx = resolveRequestedProxy('phanthy-work', body, { advance: false });
             const res = await deps.loginManager.sendPhanthyWorkSms({
                 proxyMode: resolvedPx.proxyMode,
                 proxyId: resolvedPx.proxyId,
@@ -3867,11 +3896,13 @@ export function registerAdminChannelRoutes(app, deps) {
             return res;
         }
         catch (err) {
+            const rotated = rotateAutoProxyOnRetryableFailure(resolvedPx, err);
             const safeMsg = String(err?.message || '发送 PhanthyWork 短信验证码失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
-            console.warn(`[PhanthyWorkLogin] sms/send failed: ${safeMsg}`);
+            console.warn(`[PhanthyWorkLogin] sms/send failed: ${safeMsg}${rotated ? ' (auto proxy rotated)' : ''}`);
             return reply.code(err?.statusCode || 400).send({
                 error: err?.message || '发送 PhanthyWork 短信验证码失败',
                 captchaFailed: Boolean(err?.captchaFailed),
+                ...(rotated ? { proxyRotated: true } : {}),
             });
         }
     });

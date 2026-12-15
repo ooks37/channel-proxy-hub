@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import { ensureAccountFingerprint } from '../../core/disguise/fingerprint-store.js';
-import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
+import { openAiChatToAnthropicBody, sanitizeThirdPartyAnthropicBeta } from '../../core/protocol/canonical.js';
 import { zcodeCaptchaPool } from './captcha-pool.js';
 import { extractErrorTextAndCode, parseQuotaHeaderCooldownMs, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 const ENV_ZCODE_APP_VERSION = (process.env.ZCODE_APP_VERSION || '').trim();
-export const ZCODE_APP_VERSION = ENV_ZCODE_APP_VERSION || '4.2.0';
+export const ZCODE_APP_VERSION = ENV_ZCODE_APP_VERSION || '4.2.1';
 let dynamicZCodeAppVersion = null;
 export function getEffectiveZCodeAppVersion(override) {
     const o = (override || '').trim();
@@ -142,10 +143,14 @@ export function classifyZCodeUpstreamError(region, status, body) {
     if (status === 429) {
         return 'quota_limited';
     }
+    if (code === 1301 || (status === 400 && /content.?filter|content.?policy|safety|guardrail|sensitive|敏感内容|违规|安全审核/i.test(lowerText))) {
+        return 'content_blocked';
+    }
     if (status === 401 || code === 1006) {
         return 'token_expired';
     }
-    const isContextOrParamErr = status === 400 && /context.?length|max_tokens|too.?long|token.?limit|input.?length|invalid.?param|bad.?request/i.test(lowerText);
+    const isContextOrParamErr = isContextLengthError(status, lowerText) ||
+        (status === 400 && /context.?length|max_tokens|too.?long|token.?limit|input.?length|invalid.?param|bad.?request/i.test(lowerText));
     if (!isContextOrParamErr &&
         (lowerText.includes('quota') || lowerText.includes('rate limit') || lowerText.includes('rate_limit') || lowerText.includes('exceed') || lowerText.includes('额度') || lowerText.includes('余额') || lowerText.includes('套餐') || lowerText.includes('限流'))) {
         return 'quota_limited';
@@ -237,6 +242,12 @@ export function normalizeGlmReasoningEffort(model, effort) {
             return 'high';
         return 'max';
     }
+    if (['none', 'off', 'disabled'].includes(raw))
+        return undefined;
+    if (raw === 'xhigh' || raw === 'max')
+        return 'high';
+    if (raw === 'minimal')
+        return 'low';
     return raw;
 }
 export function buildZCodeIdentityHeaders(uaSuffix, options = {}) {
@@ -256,7 +267,7 @@ export function buildZCodeIdentityHeaders(uaSuffix, options = {}) {
         'X-Os-Version': ZCODE_OS_VERSION,
     };
 }
-/** Coding-plan OpenAI inference headers (x-os-version is part of the 4.2.0 client fingerprint). */
+/** Coding-plan OpenAI inference headers (x-os-version is part of the 4.2.1 client fingerprint). */
 export function buildZCodeCodingHeaders(account, options = {}) {
     const apiKey = String(account.credentials.apiKey || account.credentials.accessToken || '').trim();
     const sanitize = (value, fallback) => {
@@ -368,6 +379,8 @@ export function buildZCodeStartPlanRequest(rawBody, account, region, clientAnthr
         rawBody.reasoning_effort !== undefined ||
         rawBody.stop !== undefined ||
         rawBody.max_completion_tokens !== undefined ||
+        rawBody.text !== undefined ||
+        rawBody.prompt_cache_key !== undefined ||
         typeof rawBody.tool_choice === 'string' ||
         (typeof rawBody.tool_choice === 'object' && rawBody.tool_choice?.type === 'function');
     const normalizedBody = looksOpenAi ? openAiChatToAnthropicBody(rawBody) : { ...rawBody };
@@ -517,8 +530,9 @@ export function buildZCodeStartPlanRequest(rawBody, account, region, clientAnthr
     if (jwt) {
         headers.Authorization = `Bearer ${jwt}`;
     }
-    if (clientAnthropicBeta && clientAnthropicBeta.trim()) {
-        headers['anthropic-beta'] = clientAnthropicBeta.trim();
+    const safeBeta = sanitizeThirdPartyAnthropicBeta(clientAnthropicBeta);
+    if (safeBeta) {
+        headers['anthropic-beta'] = safeBeta;
     }
     // Attach Aliyun captcha proof ONLY when required for this region (empty string triggers 3007!)
     if (zcodeCaptchaPool.isRequired(region)) {

@@ -55,7 +55,7 @@ export function createZCodeCnChannel(transport) {
                     supportsBatch: true,
                     parameters: [
                         { key: 'planId', label: '指定套餐 ID（可选，活动开窗时自动探测）', type: 'text' },
-                        { key: 'appVersion', label: '客户端版本号（可选，留空自动拉取最新官方版如 4.2.0）', type: 'text' },
+                        { key: 'appVersion', label: '客户端版本号（可选，留空自动拉取最新官方版如 4.2.1）', type: 'text' },
                         { key: 'captchaVerifyParam', label: '阿里云验证码参数（可选，遇 3007 弹窗自动填充）', type: 'text' },
                         { key: 'captchaRegion', label: '验证码区域（可选，留空自动按上游配置）', type: 'text' },
                     ],
@@ -68,7 +68,7 @@ export function createZCodeCnChannel(transport) {
                     supportsBatch: true,
                     parameters: [
                         { key: 'planId', label: '指定套餐 ID（可选）', type: 'text' },
-                        { key: 'appVersion', label: '客户端版本号（可选，留空自动拉取最新官方版如 4.2.0）', type: 'text' },
+                        { key: 'appVersion', label: '客户端版本号（可选，留空自动拉取最新官方版如 4.2.1）', type: 'text' },
                         { key: 'captchaVerifyParam', label: '阿里云验证码参数（可选，遇 3007 弹窗自动填充）', type: 'text' },
                         { key: 'captchaRegion', label: '验证码区域（可选，留空自动按上游配置）', type: 'text' },
                     ],
@@ -121,7 +121,9 @@ export function createZCodeCnChannel(transport) {
             if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
                 body.max_tokens = body.max_completion_tokens;
             }
-            delete body.max_completion_tokens;
+            for (const drop of ['max_completion_tokens', 'text', 'metadata', 'prompt_cache_key', 'output_config', 'context_management']) {
+                delete body[drop];
+            }
             if (Array.isArray(body.messages)) {
                 const roleFixed = body.messages.map((m) => m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m);
                 body.messages = sanitizeToolHistory(roleFixed).messages;

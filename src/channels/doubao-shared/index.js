@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { getDynamicClientVersion, setDynamicClientVersion } from '../../core/disguise/version-sync.js';
+import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 
 export const DOUBAO_ORIGIN = 'https://www.doubao.com';
 export const DOUBAO_PASSPORT_ORIGIN = 'https://accounts.doubao.com';
@@ -9,7 +11,7 @@ export const DOUBAO_WORK_AID = '1044603';
 export const DOUBAO_IDENTITY_AID = '582478';
 export const DOUBAO_VERSION_CODE = '20800';
 export const DOUBAO_RUNTIME_VERSION = '3.42.2';
-export const DOUBAO_DEFAULT_PC_VERSION = '3.49.0';
+export const DOUBAO_DEFAULT_PC_VERSION = '3.50.0';
 export const DOUBAO_DEFAULT_MAX_HISTORY_CHARS = 24_000;
 
 export const DOUBAO_ROUTES = Object.freeze({
@@ -33,8 +35,8 @@ export function getDoubaoPcVersion() {
 }
 
 export function getDoubaoUserAgent(isDesktop = false) {
-    const chrome = getDynamicClientVersion('chrome', '158.0.8127.107');
-    const major = String(chrome || '158').split('.')[0] || '158';
+    const chrome = getDynamicClientVersion('chrome', '159.0.8154.59');
+    const major = String(chrome || '159').split('.')[0] || '159';
     const base = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
     return isDesktop ? `${base} Doubao/${getDoubaoPcVersion()}` : base;
 }
@@ -109,12 +111,12 @@ export function mergeCookieHeaders(existingHeader, setCookieHeaders = []) {
         let isExpired = false;
         for (let i = 1; i < segments.length; i++) {
             const attr = segments[i].trim();
-            const ma = /^max-ages*=s*(-?d+)/i.exec(attr);
+            const ma = /^max-age\s*=\s*(-?\d+)/i.exec(attr);
             if (ma && Number(ma[1]) <= 0) {
                 isExpired = true;
                 break;
             }
-            const ex = /^expiress*=s*(.+)$/i.exec(attr);
+            const ex = /^expires\s*=\s*(.+)$/i.exec(attr);
             if (ex) {
                 const ts = Date.parse(ex[1].trim());
                 if (Number.isFinite(ts) && ts <= nowMs) {
@@ -322,13 +324,19 @@ export function classifyDoubaoUpstreamError(status, body) {
     if (code === 710012001 || status === 401 || /login.?required|session.?expired|未登录|登录已失效/i.test(low)) {
         return 'token_expired';
     }
+    if (status === 529) {
+        return 'concurrency_limited';
+    }
     if (code === 710022004 || isDoubaoVerifyDecision(obj)) {
         return 'quota_limited';
     }
-    if (status === 429 || code === 710022002 || /rate.?limit|too many|频率|限流/i.test(low)) {
+    if (status === 400 && /content.?filter|content.?policy|safety|guardrail|sensitive|违规|敏感|审核/i.test(low)) {
+        return 'content_blocked';
+    }
+    if (status === 429 || code === 710022002 || (!isContextLengthError(status, low) && /rate.?limit|too many requests|频率|限流/i.test(low))) {
         return 'quota_limited';
     }
-    if (isDoubaoQuotaExhausted(status, low)) {
+    if (!isContextLengthError(status, low) && isDoubaoQuotaExhausted(status, low)) {
         return 'quota_limited';
     }
     if (status === 403) {
@@ -771,7 +779,9 @@ export function flattenDoubaoMessages(messages = [], maxChars = DOUBAO_DEFAULT_M
 }
 
 export function buildDoubaoToolTurn(body = {}, { isWork = false } = {}) {
-    const tools = Array.isArray(body.tools) && body.tool_choice !== 'none'
+    const rawTc = body.tool_choice;
+    const isTcNone = rawTc === 'none' || (rawTc && typeof rawTc === 'object' && rawTc.type === 'none');
+    const tools = Array.isArray(body.tools) && !isTcNone
         ? body.tools.filter((t) => t?.type === 'function' && t?.function?.name)
         : [];
     const basePrompt = flattenDoubaoMessages(body.messages || []);
@@ -780,9 +790,11 @@ export function buildDoubaoToolTurn(body = {}, { isWork = false } = {}) {
         const guard = '[API运行约束] 当前处于纯文本 API 对话环境，严禁调用豆包内置的本地/云端工具、技能文档（skill）、文件读写、终端命令或沙箱环境；请勿创建外部文件或后台等待，直接把完整回答与代码输出在当前回复正文中。\n\n';
         return { prompt: `${guard}${basePrompt}`, active: false };
     }
-    const selectedName = body.tool_choice && typeof body.tool_choice === 'object' ? body.tool_choice.function?.name : undefined;
+    const selectedName = rawTc && typeof rawTc === 'object'
+        ? (rawTc.function?.name || ((rawTc.type === 'tool' || rawTc.type === 'custom' || rawTc.type === 'function') ? rawTc.name : undefined))
+        : undefined;
     const filtered = selectedName ? tools.filter((t) => t.function.name === selectedName) : tools;
-    const forced = body.tool_choice === 'required' || Boolean(selectedName);
+    const forced = rawTc === 'required' || (rawTc && typeof rawTc === 'object' && rawTc.type === 'any') || Boolean(selectedName);
     const parallel = body.parallel_tool_calls !== false;
     const marker = `cph_tool_calls_${crypto.randomBytes(8).toString('hex')}`;
     const names = filtered.map((t) => t.function.name);
@@ -795,8 +807,43 @@ export function buildDoubaoToolTurn(body = {}, { isWork = false } = {}) {
         forced ? 'A tool call is REQUIRED in this turn.' : 'If no tool is needed, reply in plain text.',
         parallel ? 'Multiple tool calls may be placed in the array.' : 'Return at most one call in the array.',
     ].join('\n');
+    const sanitizedMsgs = sanitizeToolHistory(Array.isArray(body.messages) ? body.messages : []).messages.map((m) => {
+        if (!m || typeof m !== 'object') return m;
+        const copy = { ...m };
+        if (copy.role === 'developer') copy.role = 'system';
+        delete copy.thinking_signature;
+        delete copy._redacted_thinking;
+        delete copy._thinking_blocks;
+        delete copy.reasoning_content;
+        if (Array.isArray(copy.content)) {
+            copy.content = copy.content.map((p) => {
+                if (p && typeof p === 'object' && (p.type === 'image_url' || p.type === 'input_image')) {
+                    const u = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url;
+                    if (typeof u === 'string' && u.startsWith('data:')) {
+                        return { type: 'text', text: '[image omitted]' };
+                    }
+                }
+                return p;
+            });
+        }
+        return copy;
+    });
+    // Trim oversized conversation history to keep Doubao single-turn text block within safe bounds
+    const MAX_TOOL_TURN_CHARS = 32_000;
+    let trimmedMsgs = sanitizedMsgs;
+    let payloadJson = JSON.stringify({ tools: filtered, messages: trimmedMsgs });
+    if (payloadJson.length > MAX_TOOL_TURN_CHARS && trimmedMsgs.length > 2) {
+        const sysFirst = trimmedMsgs[0]?.role === 'system' ? [trimmedMsgs[0]] : [];
+        const rest = sysFirst.length ? trimmedMsgs.slice(1) : trimmedMsgs;
+        let kept = rest.slice(-8);
+        while (kept.length > 1 && JSON.stringify({ tools: filtered, messages: [...sysFirst, ...kept] }).length > MAX_TOOL_TURN_CHARS) {
+            kept = kept.slice(1);
+        }
+        trimmedMsgs = sanitizeToolHistory([...sysFirst, ...kept]).messages;
+        payloadJson = JSON.stringify({ tools: filtered, messages: trimmedMsgs });
+    }
     return {
-        prompt: `${instruction}\n${JSON.stringify({ tools: filtered, messages: body.messages || [] })}`,
+        prompt: `${instruction}\n${payloadJson}`,
         active: true,
         marker,
         names,

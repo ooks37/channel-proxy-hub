@@ -1,8 +1,13 @@
 import crypto from 'node:crypto';
-import { isOfficialAnthropicEndpoint, openAiChatToAnthropicBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
+import { isOfficialAnthropicEndpoint, openAiChatToAnthropicBody, sanitizeNativeResponsesBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
 import { openAiChatToGeminiBody } from '../opencode/index.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { isPoolOrConcurrencyRateLimitText, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
+
+function isOfficialOpenAiEndpoint(url) {
+    return /^https:\/\/api\.openai\.com(?:\/|$)/i.test(String(url || '').trim());
+}
 
 const multiKeyCursors = new Map();
 const multiKeyCooldowns = new Map();
@@ -984,6 +989,9 @@ function openAiChatToResponsesBody(chatBody, model, stream) {
             input.push({ type: 'message', role: 'user', content });
         }
     }
+    if (input.length === 0) {
+        input.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: ' ' }] });
+    }
     const out = {
         model,
         input,
@@ -1001,7 +1009,7 @@ function openAiChatToResponsesBody(chatBody, model, stream) {
     if (chatBody.top_p != null)
         out.top_p = chatBody.top_p;
     const eff = normalizeOpenAiReasoningEffort(chatBody.reasoning_effort ?? chatBody.reasoning?.effort);
-    if (eff) {
+    if (eff && eff !== 'none') {
         out.reasoning = { effort: eff, summary: 'auto' };
     }
     if (Array.isArray(chatBody.tools) && chatBody.tools.length > 0) {
@@ -1246,7 +1254,7 @@ export function createCustomApiChannel(transport) {
                 healthyKeysRemaining: pickedKey.healthyRemaining,
             };
             if (!isImg && upstreamProto === 'google-gemini') {
-                const gemBody = applyExtraBody(openAiChatToGeminiBody({ ...req.body, model: mappedModel }));
+                const gemBody = applyExtraBody(openAiChatToGeminiBody({ ...req.body, model: mappedModel }, mappedModel));
                 return {
                     url,
                     method: 'POST',
@@ -1254,6 +1262,7 @@ export function createCustomApiChannel(transport) {
                     body: gemBody,
                     disguiseReport: `自定义 API 直连 [Google Gemini → ${mappedModel}${keyTag}]`,
                     upstreamProtocol: 'google-gemini',
+                    forceUpstreamStream: true,
                     ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
                     ...keyMeta,
                 };
@@ -1291,10 +1300,13 @@ export function createCustomApiChannel(transport) {
                             : { minimal: 1024, low: 4096, medium: 10240, high: 20480, xhigh: 32000, max: 32000 };
                         const budget = budgetMap[sEff] ?? 10240;
                         anthBody.thinking = { type: 'enabled', budget_tokens: budget };
-                        // Anthropic rejects temperature/top_p/top_k when extended thinking is enabled, and requires max_tokens > budget_tokens
+                        // Anthropic rejects temperature/top_p/top_k and forced tool_choice when extended thinking is enabled, and requires max_tokens > budget_tokens
                         delete anthBody.temperature;
                         delete anthBody.top_p;
                         delete anthBody.top_k;
+                        if (anthBody.tool_choice && typeof anthBody.tool_choice === 'object' && (anthBody.tool_choice.type === 'any' || anthBody.tool_choice.type === 'tool')) {
+                            anthBody.tool_choice = { type: 'auto' };
+                        }
                         const curMax = Number(anthBody.max_tokens ?? 0);
                         if (!Number.isFinite(curMax) || curMax <= budget) {
                             anthBody.max_tokens = budget + 4096;
@@ -1322,11 +1334,20 @@ export function createCustomApiChannel(transport) {
                 const useNativeResp = req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
                 let respBody;
                 if (useNativeResp) {
-                    respBody = { ...req.rawBody, model: mappedModel, stream: Boolean(req.stream) };
+                    respBody = sanitizeNativeResponsesBody(req.rawBody, {
+                        allowNativeCompactionTrigger: isOfficialOpenAiEndpoint(url),
+                        stripPreviousResponseId: Boolean(req.isFailoverAttempt || !req.stickyHit),
+                    });
+                    respBody.model = mappedModel;
+                    respBody.stream = Boolean(req.stream);
                     if (req.applyReasoningOverrideToRaw) {
                         const normEff = normalizeOpenAiReasoningEffort(req.body?.reasoning_effort);
-                        if (normEff)
+                        if (normEff === 'none') {
+                            delete respBody.reasoning;
+                        }
+                        else if (normEff) {
                             respBody.reasoning = { ...(typeof respBody.reasoning === 'object' && respBody.reasoning ? respBody.reasoning : {}), effort: normEff };
+                        }
                     }
                     applyExtraBody(respBody);
                 }
@@ -1345,6 +1366,8 @@ export function createCustomApiChannel(transport) {
                 };
             }
             const body = { ...req.body, model: mappedModel, stream: Boolean(req.stream) };
+            delete body.text;
+            delete body.context_management;
             if (req.rawProtocol && req.rawProtocol !== 'openai') {
                 delete body.prompt_cache_key;
                 delete body.output_config;
@@ -1352,8 +1375,17 @@ export function createCustomApiChannel(transport) {
                     delete body.metadata;
                 }
             }
+            if (!isOfficialOpenAiEndpoint(url)) {
+                if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
+                    body.max_tokens = body.max_completion_tokens;
+                }
+                delete body.max_completion_tokens;
+            }
             if (Array.isArray(body.messages)) {
-                body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
+                const maybeRoleFixed = !isOfficialOpenAiEndpoint(url)
+                    ? body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m))
+                    : body.messages;
+                body.messages = sanitizeToolHistory(maybeRoleFixed).messages.map((m) => {
                     if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m || '_thinking_blocks' in m)) {
                         const copy = { ...m };
                         delete copy.thinking_signature;
@@ -1421,7 +1453,10 @@ export function createCustomApiChannel(transport) {
                 if (txt.includes('api_key_invalid') || txt.includes('api key not valid') || txt.includes('invalid api key') || txt.includes('invalid_api_key') || txt.includes('api key expired') || txt.includes('api_key_expired') || txt.includes('expired api key') || txt.includes('key suspended')) {
                     return 'token_expired';
                 }
-                if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('额度') || txt.includes('credit')) {
+                if (status === 400 && /content.?filter|content.?policy|safety|guardrail|moderation|datainspectionfailed|sensitive|违规|敏感/i.test(txt)) {
+                    return 'content_blocked';
+                }
+                if (!isContextLengthError(status, txt) && (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('额度') || txt.includes('credit'))) {
                     return 'quota_limited';
                 }
                 return 'fatal';

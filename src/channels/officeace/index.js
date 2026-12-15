@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
+import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 import {
     signHuaweiRequest,
     toOutboundHuaweiHeaders,
@@ -62,8 +64,8 @@ const tokenRatesCache = { at: 0, map: new Map() };
 const TOKEN_RATES_TTL_MS = 20 * 60_000;
 
 export function getOfficeAceUserAgent() {
-    const chrome = getDynamicClientVersion('chrome', '158.0.8127.107');
-    const major = String(chrome || '158').split('.')[0] || '158';
+    const chrome = getDynamicClientVersion('chrome', '159.0.8154.59');
+    const major = String(chrome || '159').split('.')[0] || '159';
     return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
@@ -297,21 +299,23 @@ export function resolveOfficeAceModel(rawModel) {
 }
 
 function isOfficeAceQuotaExhausted(status, low) {
-    return status === 402 || /quota|balance|insufficient|credit|积分不足|余额不足|额度不足|no active subscription/i.test(low);
+    return status === 402 || /quota|balance|insufficient|credit|tm\.00001050|tm\.000010051|积分不足|积分已耗尽|权益已耗尽|余额不足|额度不足|no active subscription/i.test(low);
 }
 
 export function classifyOfficeAceUpstreamError(status, body) {
     const text = typeof body === 'string' ? body : JSON.stringify(body || '');
     const low = text.toLowerCase();
-    if (/apig\.1009/i.test(text)) return 'token_expired';
-    if (/sts5\.1806|invalid.*token|expired.*token|unauthorized|apig\.0301/i.test(text) || status === 401) return 'token_expired';
+    if (/apig\.1009|apig\.0602|apig\.0303/i.test(text)) return 'token_expired';
+    if (/sts5\.1806|sts5\.1804|invalid.*token|expired.*token|security token.*expired|unauthorized|apig\.0301/i.test(text) || status === 401) return 'token_expired';
+    if (status === 529 || /tm\.00001041/i.test(text)) return 'concurrency_limited';
     if (/tm\.00000001/i.test(text) || status === 403) {
-        if (isOfficeAceQuotaExhausted(status, low)) return 'quota_limited';
+        if (!isContextLengthError(status, low) && isOfficeAceQuotaExhausted(status, low)) return 'quota_limited';
         return 'token_expired';
     }
+    if (status === 400 && /content.?filter|content.?policy|safety|guardrail|sensitive|违规|敏感|风控/i.test(low)) return 'content_blocked';
     if (/modelarts\.81009|invalid model/i.test(low) || status === 404) return 'fatal';
-    if (status === 429 || /rate.?limit|too many|限流|throttl/i.test(low)) return 'quota_limited';
-    if (isOfficeAceQuotaExhausted(status, low)) return 'quota_limited';
+    if (status === 429 || (!isContextLengthError(status, low) && /rate.?limit|too many requests|限流|throttl/i.test(low))) return 'quota_limited';
+    if (!isContextLengthError(status, low) && isOfficeAceQuotaExhausted(status, low)) return 'quota_limited';
     if (status >= 500 || status === 408 || status === 0) return 'transient';
     return 'fatal';
 }
@@ -726,9 +730,16 @@ export function createOfficeAceChannel(transport) {
             if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
                 body.max_tokens = body.max_completion_tokens;
             }
-            delete body.max_completion_tokens;
+            for (const drop of ['max_completion_tokens', 'text', 'metadata', 'prompt_cache_key', 'output_config', 'context_management', 'reasoning', 'thinking']) {
+                delete body[drop];
+            }
+            if (/\bkimi\b/i.test(targetModel)) {
+                body.temperature = 1;
+                delete body.top_p;
+            }
             if (Array.isArray(body.messages)) {
-                body.messages = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+                const roleFixed = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+                body.messages = sanitizeToolHistory(roleFixed).messages;
             }
             return {
                 url: `${base}${OFFICEACE_CHAT_PATH}`,

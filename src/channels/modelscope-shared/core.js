@@ -1,6 +1,7 @@
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
-export const MODELSCOPE_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.8127.107 Safari/537.36';
+import { isContextLengthError } from '../../core/router/context-window.js';
+export const MODELSCOPE_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 // api-inference.modelscope.cn is an OpenAI-compatible endpoint; real callers
 // reach it through the official OpenAI SDK, whose own User-Agent is OpenAI/JS <ver>.
@@ -182,7 +183,9 @@ export function createModelScopeChannel(transport, region) {
                 if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
                     body.max_tokens = body.max_completion_tokens;
                 }
-                delete body.max_completion_tokens;
+                for (const drop of ['max_completion_tokens', 'text', 'metadata', 'prompt_cache_key', 'output_config', 'context_management', 'thinking']) {
+                    delete body[drop];
+                }
                 if (body.reasoning && typeof body.reasoning === 'object') {
                     if (body.reasoning_effort === undefined && typeof body.reasoning.effort === 'string' && body.reasoning.effort.trim()) {
                         body.reasoning_effort = body.reasoning.effort.trim();
@@ -191,9 +194,19 @@ export function createModelScopeChannel(transport, region) {
                 }
                 if (typeof body.reasoning_effort === 'string') {
                     const eff = body.reasoning_effort.trim().toLowerCase();
-                    if (!eff || eff === 'auto' || eff === 'default') {
+                    if (!eff || eff === 'auto' || eff === 'default' || eff === 'none' || eff === 'off' || eff === 'disabled') {
                         delete body.reasoning_effort;
                     }
+                    else if (eff === 'xhigh' || eff === 'max') {
+                        body.reasoning_effort = 'high';
+                    }
+                    else if (eff === 'minimal') {
+                        body.reasoning_effort = 'low';
+                    }
+                }
+                if (/\bkimi\b/i.test(String(req.upstreamModel || ''))) {
+                    body.temperature = 1;
+                    delete body.top_p;
                 }
                 if (Array.isArray(body.messages)) {
                     const roleFixed = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
@@ -225,24 +238,33 @@ export function createModelScopeChannel(transport, region) {
             };
         },
         classifyUpstreamError(status, body) {
+            if (status === 529)
+                return 'concurrency_limited';
             if (status === 429 || status === 402)
                 return 'quota_limited';
             if (status === 401)
                 return 'token_expired';
             const msg = typeof body === 'string' ? body.toLowerCase() : JSON.stringify(body ?? '').toLowerCase();
-            if (msg.includes('quota') ||
-                msg.includes('magicube') ||
-                msg.includes('insufficient') ||
-                msg.includes('balance') ||
-                msg.includes('rate limit') ||
-                msg.includes('limit exceeded') ||
-                /daily\s*(limit|quota|cap|exceeded|usage)/i.test(msg) ||
-                msg.includes('今日') ||
-                msg.includes('当日') ||
-                msg.includes('每日') ||
-                msg.includes('余额不足') ||
-                msg.includes('额度') ||
-                msg.includes('魔粒不足')) {
+            if (status === 400 && /invalid.?token|token.?expired|invalid.?api.?key|unauthorized/i.test(msg)) {
+                return 'token_expired';
+            }
+            if (status === 400 && /datainspectionfailed|content.?filter|content.?policy|safety|guardrail|sensitive|违规|敏感/i.test(msg)) {
+                return 'content_blocked';
+            }
+            if (!isContextLengthError(status, msg) &&
+                (msg.includes('quota') ||
+                    msg.includes('magicube') ||
+                    msg.includes('insufficient') ||
+                    msg.includes('balance') ||
+                    msg.includes('rate limit') ||
+                    msg.includes('limit exceeded') ||
+                    /daily\s*(limit|quota|cap|exceeded|usage)/i.test(msg) ||
+                    msg.includes('今日') ||
+                    msg.includes('当日') ||
+                    msg.includes('每日') ||
+                    msg.includes('余额不足') ||
+                    msg.includes('额度') ||
+                    msg.includes('魔粒不足'))) {
                 return 'quota_limited';
             }
             if (status === 403) {

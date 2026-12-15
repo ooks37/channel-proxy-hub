@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { encodeCompactionCapsule } from './canonical.js';
+import { encodeCompactionCapsule, unwrapResponsesCustomToolInput } from './canonical.js';
 export class UpstreamStreamError extends Error {
     statusCode;
     rawPayload;
@@ -17,7 +17,7 @@ export function inferJsonErrorStatus(obj, msg) {
         const hwUpper = hwCode.toUpperCase();
         if (hwUpper.includes('APIG.0301') || hwUpper.includes('APIG.0303') || hwUpper.includes('APIG.0602') || hwUpper.includes('STS5.1804') || hwUpper.includes('STS5.1806') || hwUpper === 'INVALID_GRANT')
             return 401;
-        if (hwUpper === 'TM.00001041')
+        if (hwUpper === 'TM.00001041' || hwUpper === 'TM.00001050' || hwUpper === 'TM.000010051')
             return 429;
         if (/^\d{3}$/.test(hwCode)) {
             const n = Number(hwCode);
@@ -37,15 +37,15 @@ export function inferJsonErrorStatus(obj, msg) {
     const rawCode = Number(obj?.error?.status ?? obj?.error?.status_code ?? obj?.status ?? obj?.code ?? obj?.Code ?? obj?.errorCode ?? obj?.error?.code ?? obj?.error?.Code ?? 0);
     if (rawCode >= 400 && rawCode < 600)
         return rawCode;
-    if (rawCode === 1001 || rawCode === 410000 || rawCode === 400000 || rawCode === 1006)
+    if (rawCode === 1001 || rawCode === 410000 || rawCode === 400000 || rawCode === 1006 || rawCode === 10112)
         return 401;
-    if (rawCode === 6004 || rawCode === 1302 || rawCode === 1005 || rawCode === 4008 || rawCode === 810000)
+    if (rawCode === 6004 || rawCode === 1302 || rawCode === 1005 || rawCode === 4008 || rawCode === 810000 || rawCode === 9074)
         return 429;
-    if (rawCode === 11101 || rawCode === 100004)
+    if (rawCode === 11101 || rawCode === 100004 || rawCode === 100041)
         return 400;
     const errType = String(obj?.error?.type || obj?.error?.code || obj?.errorCode || obj?.error_code || obj?.Code || '').toLowerCase();
     const lowMsg = String(msg || '').toLowerCase();
-    if (errType.includes('rate_limit') || /rate.?limit|too many requests|quota|余额不足|积分不足|额度|超出频率|已用完/.test(lowMsg))
+    if (errType.includes('rate_limit') || /rate.?limit|too many requests|quota|余额不足|积分不足|额度|超出频率|已用完|已耗尽/.test(lowMsg))
         return 429;
     if (errType.includes('authentication') || errType.includes('invalid_api_key') || errType === 'token_invalid' || /unauthor|invalid.?token|token.?expired|jwt|登录已?过期|未登录/.test(lowMsg))
         return 401;
@@ -122,10 +122,14 @@ function mapStopReasonToCanonical(raw) {
     const s = String(raw || '').toLowerCase();
     if (s === 'tool_calls' || s === 'tool_use' || s === 'function_call')
         return 'tool_calls';
-    if (s === 'length' || s === 'max_tokens')
+    if (s === 'length' || s === 'max_tokens' || s === 'max_output_tokens')
         return 'length';
     if (s === 'content_filter' || s === 'refusal')
         return 'content_filter';
+    if (s === 'compaction')
+        return 'compaction';
+    if (s === 'pause_turn')
+        return 'pause_turn';
     return 'stop';
 }
 function extractUsage(u) {
@@ -136,6 +140,7 @@ function extractUsage(u) {
         return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
     };
     const output = safeInt(u.completion_tokens ?? u.output_tokens ?? 0);
+    const reasoningTokens = safeInt(u.output_tokens_details?.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens ?? u.output_tokens_details?.thinking_tokens ?? 0);
     let input = 0;
     let cached = 0;
     let cacheCreation = 0;
@@ -166,7 +171,7 @@ function extractUsage(u) {
     }
     if (input === 0 && output === 0 && cached === 0 && cacheCreation === 0)
         return null;
-    return { input, output, cached, cacheCreation };
+    return { input, output, cached, cacheCreation, ...(reasoningTokens > 0 ? { reasoningTokens } : {}) };
 }
 /** Parses OpenAI SSE streams into canonical events; detects HTTP 200 JSON business errors & in-stream error frames */
 export async function* parseOpenAiSseStream(chunks, options = {}) {
@@ -426,6 +431,9 @@ export async function* parseAnthropicSseStream(chunks) {
             else if (blk?.type === 'redacted_thinking' && typeof blk.data === 'string' && blk.data) {
                 yield { type: 'redacted_thinking', data: blk.data };
             }
+            else if (blk?.type === 'compaction' && typeof blk.content === 'string' && blk.content) {
+                yield { type: 'anthropic_compaction', text: blk.content };
+            }
             return;
         }
         if (evType === 'content_block_delta') {
@@ -441,6 +449,9 @@ export async function* parseAnthropicSseStream(chunks) {
             else if (d.type === 'signature_delta' && typeof d.signature === 'string' && d.signature) {
                 yield { type: 'thinking_signature', signature: d.signature };
             }
+            else if (d.type === 'compaction_delta' && typeof d.content === 'string') {
+                yield { type: 'anthropic_compaction', text: d.content };
+            }
             else if (d.type === 'input_json_delta' && typeof d.partial_json === 'string') {
                 const tIdx = blockIndexToToolIdx.get(Number(obj.index ?? 0)) ?? Math.max(0, toolIndex);
                 yield { type: 'tool_call', index: tIdx, argumentsDelta: d.partial_json };
@@ -448,6 +459,9 @@ export async function* parseAnthropicSseStream(chunks) {
             return;
         }
         if (evType === 'message_delta') {
+            if (obj?.context_management && typeof obj.context_management === 'object') {
+                yield { type: 'context_management', contextManagement: obj.context_management };
+            }
             const u = extractUsage(obj?.usage);
             if (u)
                 yield { type: 'usage', ...u };
@@ -492,6 +506,9 @@ export async function* parseAnthropicSseStream(chunks) {
                     else if (blk.type === 'redacted_thinking' && typeof blk.data === 'string' && blk.data) {
                         yield { type: 'redacted_thinking', data: blk.data };
                     }
+                    else if (blk.type === 'compaction' && typeof blk.content === 'string' && blk.content) {
+                        yield { type: 'anthropic_compaction', text: blk.content };
+                    }
                     else if (blk.type === 'text' && typeof blk.text === 'string' && blk.text) {
                         yield { type: 'text', text: blk.text };
                     }
@@ -504,6 +521,9 @@ export async function* parseAnthropicSseStream(chunks) {
                             argumentsDelta: typeof blk.input === 'string' ? blk.input : JSON.stringify(blk.input ?? {}),
                         };
                     }
+                }
+                if (obj.context_management && typeof obj.context_management === 'object') {
+                    yield { type: 'context_management', contextManagement: obj.context_management };
                 }
                 const u = extractUsage(obj.usage);
                 if (u)
@@ -727,7 +747,8 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             yield { type: 'reasoning', text: obj.delta };
             return;
         }
-        if (evType === 'response.output_item.added' && obj?.item?.type === 'function_call') {
+        if (evType === 'response.output_item.added' && (obj?.item?.type === 'function_call' || obj?.item?.type === 'custom_tool_call')) {
+            const isCustom = obj.item.type === 'custom_tool_call';
             toolIndex++;
             const itemId = String(obj.item.id || obj.item.call_id || toolIndex);
             itemIdToToolIdx.set(itemId, toolIndex);
@@ -736,15 +757,32 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                 index: toolIndex,
                 id: String(obj.item.call_id || obj.item.id || `call_${crypto.randomBytes(6).toString('hex')}`),
                 name: String(obj.item.name || ''),
+                ...(isCustom ? { isCustomTool: true } : {}),
             };
             return;
         }
-        if (evType === 'response.function_call_arguments.delta' && typeof obj?.delta === 'string') {
+        if ((evType === 'response.function_call_arguments.delta' || evType === 'response.custom_tool_call_input.delta') && typeof obj?.delta === 'string') {
+            const isCustom = evType === 'response.custom_tool_call_input.delta';
             const itemId = String(obj.item_id || '');
             if (itemId)
                 toolArgsStreamedItems.add(itemId);
             const idx = itemIdToToolIdx.get(itemId) ?? Math.max(0, toolIndex);
-            yield { type: 'tool_call', index: idx, argumentsDelta: obj.delta };
+            yield { type: 'tool_call', index: idx, argumentsDelta: obj.delta, ...(isCustom ? { isCustomTool: true } : {}) };
+            return;
+        }
+        if (evType === 'response.function_call_arguments.done' || evType === 'response.custom_tool_call_input.done') {
+            const isCustom = evType === 'response.custom_tool_call_input.done';
+            const itemId = String(obj?.item_id || '');
+            const fullRaw = isCustom ? obj?.input : obj?.arguments;
+            if ((!itemId || !toolArgsStreamedItems.has(itemId)) && fullRaw != null && fullRaw !== '') {
+                const argsStr = typeof fullRaw === 'string' ? fullRaw : JSON.stringify(fullRaw);
+                if (argsStr) {
+                    if (itemId)
+                        toolArgsStreamedItems.add(itemId);
+                    const idx = itemIdToToolIdx.get(itemId) ?? Math.max(0, toolIndex);
+                    yield { type: 'tool_call', index: idx, argumentsDelta: argsStr, ...(isCustom ? { isCustomTool: true } : {}) };
+                }
+            }
             return;
         }
         if (evType === 'response.output_item.done' && obj?.item && typeof obj.item === 'object') {
@@ -767,7 +805,8 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                     yield { type: 'reasoning', text: txt };
                 }
             }
-            else if (item.type === 'function_call') {
+            else if (item.type === 'function_call' || item.type === 'custom_tool_call') {
+                const isCustom = item.type === 'custom_tool_call';
                 const key = String(item.id || item.call_id || '');
                 let idx = key ? itemIdToToolIdx.get(key) : undefined;
                 if (idx === undefined) {
@@ -780,15 +819,17 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                         index: idx,
                         id: String(item.call_id || item.id || `call_${crypto.randomBytes(6).toString('hex')}`),
                         name: String(item.name || ''),
+                        ...(isCustom ? { isCustomTool: true } : {}),
                     };
                 }
                 const argKey = String(item.id || item.call_id || '');
-                if ((!argKey || !toolArgsStreamedItems.has(argKey)) && item.arguments) {
-                    const argsStr = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments);
+                const rawPayload = isCustom ? item.input : item.arguments;
+                if ((!argKey || !toolArgsStreamedItems.has(argKey)) && rawPayload != null && rawPayload !== '') {
+                    const argsStr = typeof rawPayload === 'string' ? rawPayload : JSON.stringify(rawPayload);
                     if (argsStr) {
                         if (argKey)
                             toolArgsStreamedItems.add(argKey);
-                        yield { type: 'tool_call', index: idx, argumentsDelta: argsStr };
+                        yield { type: 'tool_call', index: idx, argumentsDelta: argsStr, ...(isCustom ? { isCustomTool: true } : {}) };
                     }
                 }
             }
@@ -825,8 +866,11 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             const u = extractUsage(obj?.response?.usage || obj?.usage);
             if (u)
                 yield { type: 'usage', ...u };
-            const hasTools = toolIndex >= 0 || (Array.isArray(obj?.response?.output) && obj.response.output.some((o) => o?.type === 'function_call'));
-            const reason = evType === 'response.incomplete' ? 'length' : hasTools ? 'tool_calls' : 'stop';
+            const hasTools = toolIndex >= 0 || (Array.isArray(obj?.response?.output) && obj.response.output.some((o) => o?.type === 'function_call' || o?.type === 'custom_tool_call'));
+            const incReason = String(obj?.response?.incomplete_details?.reason || '').toLowerCase();
+            const reason = evType === 'response.incomplete'
+                ? (incReason === 'content_filter' ? 'content_filter' : 'length')
+                : hasTools ? 'tool_calls' : 'stop';
             yield { type: 'finish', reason };
         }
     };
@@ -864,13 +908,16 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                             if (typeof c?.text === 'string' && c.text) yield { type: 'text', text: c.text };
                         }
                     }
-                    else if (item?.type === 'function_call') {
+                    else if (item?.type === 'function_call' || item?.type === 'custom_tool_call') {
+                        const isCustom = item.type === 'custom_tool_call';
+                        const rawPayload = isCustom ? item.input : item.arguments;
                         yield {
                             type: 'tool_call',
                             index: tIdx++,
                             id: String(item.call_id || item.id || `call_${crypto.randomBytes(6).toString('hex')}`),
                             name: String(item.name || ''),
-                            argumentsDelta: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {}),
+                            argumentsDelta: typeof rawPayload === 'string' ? rawPayload : JSON.stringify(rawPayload ?? {}),
+                            ...(isCustom ? { isCustomTool: true } : {}),
                         };
                     }
                     else if ((item?.type === 'compaction' || item?.type === 'context_compaction') && typeof item.encrypted_content === 'string' && item.encrypted_content) {
@@ -940,16 +987,21 @@ export async function* parseGeminiSseStream(chunks) {
         }
         if (obj.usageMetadata && typeof obj.usageMetadata === 'object') {
             const um = obj.usageMetadata;
-            const inputTokens = Number(um.promptTokenCount ?? 0) || 0;
+            const input = Number(um.promptTokenCount ?? 0) || 0;
             const outBase = Number(um.candidatesTokenCount ?? 0) || 0;
             const outThoughts = Number(um.thoughtsTokenCount ?? 0) || 0;
-            const cachedTokens = Number(um.cachedContentTokenCount ?? 0) || 0;
-            yield {
-                type: 'usage',
-                inputTokens,
-                outputTokens: outBase + outThoughts,
-                cachedTokens,
-            };
+            const cached = Number(um.cachedContentTokenCount ?? 0) || 0;
+            const output = outBase + outThoughts;
+            if (input > 0 || output > 0 || cached > 0) {
+                yield {
+                    type: 'usage',
+                    input,
+                    output,
+                    cached,
+                    cacheCreation: 0,
+                    ...(outThoughts > 0 ? { reasoningTokens: outThoughts } : {}),
+                };
+            }
         }
         const fr = String(cand?.finishReason || '').toUpperCase();
         if (fr && fr !== 'FINISH_REASON_UNSPECIFIED') {
@@ -1327,7 +1379,8 @@ function findKiroJsonEnd(text, startPos) {
     return -1;
 }
 
-export async function* parseKiroNativeStream(chunks) {
+export async function* parseKiroNativeStream(chunks, options = {}) {
+    const toolNameMap = options?.toolNameMap && typeof options.toolNameMap === 'object' ? options.toolNameMap : null;
     const patterns = [
         ['{"content":', 'content'],
         ['{"name":', 'tool_start'],
@@ -1366,11 +1419,12 @@ export async function* parseKiroNativeStream(chunks) {
         else {
             args = '{}';
         }
+        const rawToolName = currentTool.function.name;
         const ev = {
             type: 'tool_call',
             index: nextToolIdx++,
             id: currentTool.id,
-            name: currentTool.function.name,
+            name: (toolNameMap && toolNameMap[rawToolName]) || rawToolName,
             argumentsDelta: args,
         };
         currentTool = null;
@@ -1508,7 +1562,7 @@ export function parseUpstreamStreamToCanonical(upstreamProtocol, chunks, options
     if (upstreamProtocol === 'doubao-native')
         return parseDoubaoSseStream(chunks, options);
     if (upstreamProtocol === 'kiro-native')
-        return parseKiroNativeStream(chunks);
+        return parseKiroNativeStream(chunks, options);
     return parseOpenAiSseStream(chunks, options);
 }
 /**
@@ -1522,7 +1576,7 @@ export async function openGatedCanonicalStream(source) {
     while (true) {
         const next = await iter.next();
         if (next.done) {
-            if (buffered.some((e) => e.type === 'text' || e.type === 'reasoning' || e.type === 'tool_call' || e.type === 'compaction')) {
+            if (buffered.some((e) => e.type === 'text' || e.type === 'reasoning' || e.type === 'tool_call' || e.type === 'compaction' || e.type === 'anthropic_compaction')) {
                 break;
             }
             throw new UpstreamStreamError('上游返回空流（未产生任何内容）', 502);
@@ -1540,7 +1594,7 @@ export async function openGatedCanonicalStream(source) {
             throw new UpstreamStreamError(ev.message, ev.statusCode ?? 502, ev.rawPayload ?? null);
         }
         buffered.push(ev);
-        if (ev.type === 'text' || ev.type === 'reasoning' || ev.type === 'tool_call' || ev.type === 'compaction') {
+        if (ev.type === 'text' || ev.type === 'reasoning' || ev.type === 'tool_call' || ev.type === 'compaction' || ev.type === 'anthropic_compaction') {
             break;
         }
     }
@@ -1687,9 +1741,22 @@ export async function* formatCanonicalToOpenAiSse(events, requestedModel, onUsag
     yield 'data: [DONE]\n\n';
 }
 /** Formats canonical stream events into spec-compliant Anthropic Messages SSE chunks (for Claude Code!) */
-export async function* formatCanonicalToAnthropicSse(events, requestedModel, onUsage) {
+export async function* formatCanonicalToAnthropicSse(events, requestedModel, onUsage, options = {}) {
     const msgId = `msg_${crypto.randomBytes(12).toString('hex')}`;
-    const usage = { input: 0, output: 0, cached: 0, cacheCreation: 0 };
+    const usage = { input: 0, output: 0, cached: 0, cacheCreation: 0, reasoningTokens: 0 };
+    const fallbackInputTokens = Number(options?.fallbackInputTokens) > 0 ? Math.round(Number(options.fallbackInputTokens)) : 0;
+    const preAppliedEdits = Array.isArray(options?.appliedEdits) ? options.appliedEdits : [];
+    const upstreamAppliedEdits = [];
+    const anthropicCompactionMode = Boolean(options?.anthropicCompactionMode);
+    const prefixCompactionBlock = typeof options?.prefixCompactionBlock === 'string' && options.prefixCompactionBlock.trim()
+        ? options.prefixCompactionBlock.trim()
+        : '';
+    const compactionIterationUsage = options?.compactionIterationUsage && typeof options.compactionIterationUsage === 'object'
+        ? options.compactionIterationUsage
+        : null;
+    let estimatedOutputChars = 0;
+    let compactionBufferedReasoning = '';
+    let compactionEmittedAnyText = false;
     let nextBlockIdx = 0;
     let openBlockType = null;
     let openBlockIdx = -1;
@@ -1701,23 +1768,69 @@ export async function* formatCanonicalToAnthropicSse(events, requestedModel, onU
     const indexToActiveKey = new Map();
     let nextToolSeq = 0;
     const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    const anthropicUsageObj = (includeOutput = true) => {
-        const uncachedInput = Math.max(0, usage.input - usage.cached - usage.cacheCreation);
+    const effectiveUsage = (includeOutput = true) => {
+        const hasUpstreamInput = usage.input > 0 || usage.cached > 0 || usage.cacheCreation > 0;
+        const effInput = hasUpstreamInput ? usage.input : fallbackInputTokens;
+        const effOutput = usage.output > 0
+            ? usage.output
+            : (includeOutput && fallbackInputTokens > 0 && estimatedOutputChars > 0
+                ? Math.max(1, Math.ceil(estimatedOutputChars / 3.5))
+                : 0);
+        return {
+            input: effInput,
+            output: effOutput,
+            cached: usage.cached,
+            cacheCreation: usage.cacheCreation,
+            reasoningTokens: usage.reasoningTokens,
+        };
+    };
+    const anthropicUsageObj = (includeOutput = true, includeIterations = false) => {
+        const eff = effectiveUsage(includeOutput);
+        const uncachedInput = Math.max(0, eff.input - eff.cached - eff.cacheCreation);
         const out = {
             input_tokens: uncachedInput,
-            output_tokens: includeOutput ? usage.output : 0,
+            output_tokens: includeOutput ? eff.output : 0,
         };
-        if (usage.cached > 0)
-            out.cache_read_input_tokens = usage.cached;
-        if (usage.cacheCreation > 0)
-            out.cache_creation_input_tokens = usage.cacheCreation;
+        if (eff.cached > 0)
+            out.cache_read_input_tokens = eff.cached;
+        if (eff.cacheCreation > 0)
+            out.cache_creation_input_tokens = eff.cacheCreation;
+        if (includeIterations) {
+            if (anthropicCompactionMode) {
+                out.iterations = [{
+                    type: 'compaction',
+                    input_tokens: uncachedInput,
+                    output_tokens: eff.output,
+                    ...(eff.cached > 0 ? { cache_read_input_tokens: eff.cached } : {}),
+                    ...(eff.cacheCreation > 0 ? { cache_creation_input_tokens: eff.cacheCreation } : {}),
+                }];
+            }
+            else if (compactionIterationUsage) {
+                const cmpIn = Math.max(0, Number(compactionIterationUsage.input || 0) - Number(compactionIterationUsage.cached || 0) - Number(compactionIterationUsage.cacheCreation || 0));
+                const cmpOut = Math.max(0, Number(compactionIterationUsage.output || 0));
+                out.iterations = [
+                    {
+                        type: 'compaction',
+                        input_tokens: cmpIn,
+                        output_tokens: cmpOut,
+                    },
+                    {
+                        type: 'message',
+                        input_tokens: uncachedInput,
+                        output_tokens: eff.output,
+                        ...(eff.cached > 0 ? { cache_read_input_tokens: eff.cached } : {}),
+                        ...(eff.cacheCreation > 0 ? { cache_creation_input_tokens: eff.cacheCreation } : {}),
+                    },
+                ];
+            }
+        }
         return out;
     };
     const ensureMessageStart = () => {
         if (messageStartSent)
             return [];
         messageStartSent = true;
-        return [
+        const frames = [
             sse('message_start', {
                 type: 'message_start',
                 message: {
@@ -1728,10 +1841,25 @@ export async function* formatCanonicalToAnthropicSse(events, requestedModel, onU
                     content: [],
                     stop_reason: null,
                     stop_sequence: null,
-                    usage: anthropicUsageObj(false),
+                    usage: anthropicUsageObj(false, false),
                 },
             }),
         ];
+        if (prefixCompactionBlock) {
+            const cmpIdx = nextBlockIdx++;
+            frames.push(sse('content_block_start', {
+                type: 'content_block_start',
+                index: cmpIdx,
+                content_block: { type: 'compaction', content: '' },
+            }));
+            frames.push(sse('content_block_delta', {
+                type: 'content_block_delta',
+                index: cmpIdx,
+                delta: { type: 'compaction_delta', content: prefixCompactionBlock },
+            }));
+            frames.push(sse('content_block_stop', { type: 'content_block_stop', index: cmpIdx }));
+        }
+        return frames;
     };
     const closeNonToolOrActiveBlock = () => {
         if (openBlockType === null)
@@ -1797,12 +1925,74 @@ export async function* formatCanonicalToAnthropicSse(events, requestedModel, onU
                 usage.input = Math.max(usage.input, ev.input);
             if (ev.output > 0)
                 usage.output = Math.max(usage.output, ev.output);
+            if (ev.reasoningTokens > 0)
+                usage.reasoningTokens = Math.max(usage.reasoningTokens, ev.reasoningTokens);
             onUsage?.({ ...usage });
+            continue;
+        }
+        if (ev.type === 'context_management' && Array.isArray(ev.appliedEdits)) {
+            upstreamAppliedEdits.push(...ev.appliedEdits);
+            continue;
+        }
+        if (anthropicCompactionMode) {
+            if (ev.type === 'reasoning') {
+                compactionBufferedReasoning += ev.text;
+                estimatedOutputChars += ev.text.length;
+                continue;
+            }
+            if (ev.type === 'text' || ev.type === 'anthropic_compaction') {
+                const chunk = ev.type === 'anthropic_compaction' ? ev.content : ev.text;
+                if (!chunk)
+                    continue;
+                compactionEmittedAnyText = true;
+                estimatedOutputChars += chunk.length;
+                for (const ms of ensureMessageStart())
+                    yield ms;
+                if (openBlockType !== 'compaction') {
+                    const closed = closeNonToolOrActiveBlock();
+                    if (closed)
+                        yield closed;
+                    openBlockType = 'compaction';
+                    openBlockIdx = nextBlockIdx++;
+                    yield sse('content_block_start', {
+                        type: 'content_block_start',
+                        index: openBlockIdx,
+                        content_block: { type: 'compaction', content: '' },
+                    });
+                }
+                yield sse('content_block_delta', {
+                    type: 'content_block_delta',
+                    index: openBlockIdx,
+                    delta: { type: 'compaction_delta', content: chunk },
+                });
+            }
             continue;
         }
         for (const ms of ensureMessageStart())
             yield ms;
-        if (ev.type === 'reasoning') {
+        if (ev.type === 'anthropic_compaction') {
+            estimatedOutputChars += (ev.content || '').length;
+            if (openBlockType !== 'compaction') {
+                for (const f of flushAllBufferedTools())
+                    yield f;
+                openBlockType = 'compaction';
+                openBlockIdx = nextBlockIdx++;
+                yield sse('content_block_start', {
+                    type: 'content_block_start',
+                    index: openBlockIdx,
+                    content_block: { type: 'compaction', content: '' },
+                });
+            }
+            if (ev.content) {
+                yield sse('content_block_delta', {
+                    type: 'content_block_delta',
+                    index: openBlockIdx,
+                    delta: { type: 'compaction_delta', content: ev.content },
+                });
+            }
+        }
+        else if (ev.type === 'reasoning') {
+            estimatedOutputChars += ev.text.length;
             if (openBlockType !== 'thinking') {
                 for (const f of flushAllBufferedTools())
                     yield f;
@@ -1832,6 +2022,7 @@ export async function* formatCanonicalToAnthropicSse(events, requestedModel, onU
             yield sse('content_block_stop', { type: 'content_block_stop', index: blkIdx });
         }
         else if (ev.type === 'text') {
+            estimatedOutputChars += ev.text.length;
             if (openBlockType !== 'text') {
                 for (const f of flushAllBufferedTools())
                     yield f;
@@ -1850,7 +2041,18 @@ export async function* formatCanonicalToAnthropicSse(events, requestedModel, onU
             });
         }
         else if (ev.type === 'thinking_signature') {
-            if (openBlockType === 'thinking' && ev.signature) {
+            if (ev.signature) {
+                if (openBlockType !== 'thinking') {
+                    for (const f of flushAllBufferedTools())
+                        yield f;
+                    openBlockType = 'thinking';
+                    openBlockIdx = nextBlockIdx++;
+                    yield sse('content_block_start', {
+                        type: 'content_block_start',
+                        index: openBlockIdx,
+                        content_block: { type: 'thinking', thinking: '', signature: '' },
+                    });
+                }
                 yield sse('content_block_delta', {
                     type: 'content_block_delta',
                     index: openBlockIdx,
@@ -1860,6 +2062,8 @@ export async function* formatCanonicalToAnthropicSse(events, requestedModel, onU
         }
         else if (ev.type === 'tool_call') {
             sawTool = true;
+            if (ev.argumentsDelta)
+                estimatedOutputChars += ev.argumentsDelta.length;
             let key = indexToActiveKey.get(ev.index);
             let tb = key !== undefined ? toolBuffers.get(key) : undefined;
             if (!tb || tb.closed || (ev.id && tb.id && ev.id !== tb.id)) {
@@ -1937,39 +2141,84 @@ export async function* formatCanonicalToAnthropicSse(events, requestedModel, onU
                     ? 'tool_use'
                     : ev.reason === 'length'
                         ? 'max_tokens'
-                        : 'end_turn';
+                        : ev.reason === 'compaction'
+                            ? 'compaction'
+                            : ev.reason === 'pause_turn'
+                                ? 'pause_turn'
+                                : 'end_turn';
         }
+    }
+    if (anthropicCompactionMode && !compactionEmittedAnyText) {
+        const fallbackSummary = compactionBufferedReasoning.trim();
+        if (!fallbackSummary) {
+            throw new UpstreamStreamError('上下文压缩上游未返回有效摘要内容', 502);
+        }
+        for (const ms of ensureMessageStart())
+            yield ms;
+        openBlockType = 'compaction';
+        openBlockIdx = nextBlockIdx++;
+        yield sse('content_block_start', {
+            type: 'content_block_start',
+            index: openBlockIdx,
+            content_block: { type: 'compaction', content: '' },
+        });
+        yield sse('content_block_delta', {
+            type: 'content_block_delta',
+            index: openBlockIdx,
+            delta: { type: 'compaction_delta', content: fallbackSummary },
+        });
     }
     for (const ms of ensureMessageStart())
         yield ms;
     for (const f of flushAllBufferedTools())
         yield f;
-    yield sse('message_delta', {
+    const effFinal = effectiveUsage(true);
+    if ((usage.input === 0 && effFinal.input > 0) || (usage.output === 0 && effFinal.output > 0)) {
+        onUsage?.({ ...effFinal });
+    }
+    const mergedAppliedEdits = [...preAppliedEdits, ...upstreamAppliedEdits];
+    const finalStopReason = anthropicCompactionMode
+        ? 'compaction'
+        : (sawTool && stopReason === 'end_turn' ? 'tool_use' : stopReason);
+    const messageDeltaPayload = {
         type: 'message_delta',
-        delta: { stop_reason: sawTool && stopReason === 'end_turn' ? 'tool_use' : stopReason, stop_sequence: null },
-        usage: anthropicUsageObj(true),
-    });
+        delta: { stop_reason: finalStopReason, stop_sequence: null },
+        usage: anthropicUsageObj(true, true),
+    };
+    if (mergedAppliedEdits.length > 0) {
+        messageDeltaPayload.context_management = { applied_edits: mergedAppliedEdits };
+    }
+    yield sse('message_delta', messageDeltaPayload);
     yield sse('message_stop', { type: 'message_stop' });
 }
 /** Formats canonical stream events into OpenAI Responses SSE chunks (for Codex CLI `/v1/responses`) */
-export async function* formatCanonicalToResponsesSse(events, requestedModel, onUsage) {
+export async function* formatCanonicalToResponsesSse(events, requestedModel, onUsage, options = {}) {
     const respId = `resp_${crypto.randomBytes(12).toString('hex')}`;
     let rsItemId = `rs_${crypto.randomBytes(10).toString('hex')}`;
-    const msgItemId = `msg_${crypto.randomBytes(10).toString('hex')}`;
+    let msgItemId = `msg_${crypto.randomBytes(10).toString('hex')}`;
     const createdAt = Math.floor(Date.now() / 1000);
-    const usage = { input: 0, output: 0, cached: 0, cacheCreation: 0 };
+    const usage = { input: 0, output: 0, cached: 0, cacheCreation: 0, reasoningTokens: 0 };
+    const fallbackInputTokens = Number(options?.fallbackInputTokens) > 0 ? Math.round(Number(options.fallbackInputTokens)) : 0;
+    const customToolNames = options?.customToolNames instanceof Set
+        ? options.customToolNames
+        : (Array.isArray(options?.customToolNames) ? new Set(options.customToolNames) : null);
+    let seqNum = 0;
+    let estimatedOutputChars = 0;
     let nextOutputIndex = 0;
     let reasoningIdx = -1;
     let reasoningClosed = false;
     let fullReasoning = '';
     let textIdx = -1;
-    let fullText = '';
+    let textClosed = false;
+    let currentText = '';
+    let allText = '';
     let finishReason = 'stop';
     const toolMap = new Map();
     const indexToToolKey = new Map();
     let nextToolSeq = 0;
     const finalOutputEntries = [];
-    const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`;
+    const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify({ type: event, sequence_number: seqNum++, ...data })}\n\n`;
+    const isCustomToolName = (name, isNativeCustom) => Boolean(isNativeCustom || (name && customToolNames?.has(name)));
     const closeReasoningIfOpen = () => {
         if (reasoningIdx < 0 || reasoningClosed)
             return [];
@@ -1997,22 +2246,69 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             sse('response.output_item.done', { output_index: reasoningIdx, item: rsDone }),
         ];
     };
-    const baseResp = (status, output = [], outputText, incompleteDetails) => ({
-        id: respId,
-        object: 'response',
-        created_at: createdAt,
-        status,
-        model: requestedModel,
-        ...(incompleteDetails ? { incomplete_details: incompleteDetails } : {}),
-        ...(outputText !== undefined ? { output_text: outputText } : {}),
-        output,
-        usage: {
-            input_tokens: usage.input,
-            output_tokens: usage.output,
-            total_tokens: usage.input + usage.output,
-            input_tokens_details: { cached_tokens: usage.cached },
-        },
-    });
+    const closeTextIfOpen = () => {
+        if (textIdx < 0 || textClosed)
+            return [];
+        textClosed = true;
+        const msgDone = {
+            id: msgItemId,
+            type: 'message',
+            role: 'assistant',
+            status: 'completed',
+            content: [{ type: 'output_text', text: currentText, annotations: [] }],
+        };
+        finalOutputEntries.push({ outIdx: textIdx, item: msgDone });
+        return [
+            sse('response.output_text.done', {
+                item_id: msgItemId,
+                output_index: textIdx,
+                content_index: 0,
+                text: currentText,
+            }),
+            sse('response.content_part.done', {
+                item_id: msgItemId,
+                output_index: textIdx,
+                content_index: 0,
+                part: { type: 'output_text', text: currentText, annotations: [] },
+            }),
+            sse('response.output_item.done', { output_index: textIdx, item: msgDone }),
+        ];
+    };
+    const effectiveUsage = (includeOutput = true) => {
+        const effInput = (usage.input > 0 || usage.cached > 0) ? usage.input : fallbackInputTokens;
+        const effOutput = usage.output > 0
+            ? usage.output
+            : (includeOutput && fallbackInputTokens > 0 && estimatedOutputChars > 0
+                ? Math.max(1, Math.ceil(estimatedOutputChars / 3.5))
+                : 0);
+        return {
+            input: effInput,
+            output: effOutput,
+            cached: usage.cached,
+            cacheCreation: usage.cacheCreation,
+            reasoningTokens: usage.reasoningTokens,
+        };
+    };
+    const baseResp = (status, output = [], outputText, incompleteDetails) => {
+        const eff = effectiveUsage(status !== 'in_progress');
+        return {
+            id: respId,
+            object: 'response',
+            created_at: createdAt,
+            status,
+            model: requestedModel,
+            ...(incompleteDetails ? { incomplete_details: incompleteDetails } : {}),
+            ...(outputText !== undefined ? { output_text: outputText } : {}),
+            output,
+            usage: {
+                input_tokens: eff.input,
+                output_tokens: eff.output,
+                total_tokens: eff.input + eff.output,
+                input_tokens_details: { cached_tokens: eff.cached },
+                output_tokens_details: { reasoning_tokens: eff.reasoningTokens },
+            },
+        };
+    };
     yield sse('response.created', { response: baseResp('in_progress') });
     yield sse('response.in_progress', { response: baseResp('in_progress') });
     for await (const ev of events) {
@@ -2028,6 +2324,8 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                 usage.input = Math.max(usage.input, ev.input);
             if (ev.output > 0)
                 usage.output = Math.max(usage.output, ev.output);
+            if (ev.reasoningTokens > 0)
+                usage.reasoningTokens = Math.max(usage.reasoningTokens, ev.reasoningTokens);
             onUsage?.({ ...usage });
             continue;
         }
@@ -2036,6 +2334,9 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             continue;
         }
         if (ev.type === 'reasoning') {
+            estimatedOutputChars += ev.text.length;
+            for (const frame of closeTextIfOpen())
+                yield frame;
             if (reasoningIdx < 0 || reasoningClosed) {
                 rsItemId = `rs_${crypto.randomBytes(10).toString('hex')}`;
                 reasoningIdx = nextOutputIndex++;
@@ -2061,10 +2362,14 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             });
         }
         else if (ev.type === 'text') {
+            estimatedOutputChars += ev.text.length;
             for (const frame of closeReasoningIfOpen())
                 yield frame;
-            if (textIdx < 0) {
+            if (textIdx < 0 || textClosed) {
+                msgItemId = `msg_${crypto.randomBytes(10).toString('hex')}`;
                 textIdx = nextOutputIndex++;
+                textClosed = false;
+                currentText = '';
                 yield sse('response.output_item.added', {
                     output_index: textIdx,
                     item: { id: msgItemId, type: 'message', role: 'assistant', status: 'in_progress', content: [] },
@@ -2076,7 +2381,8 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                     part: { type: 'output_text', text: '', annotations: [] },
                 });
             }
-            fullText += ev.text;
+            currentText += ev.text;
+            allText += ev.text;
             yield sse('response.output_text.delta', {
                 item_id: msgItemId,
                 output_index: textIdx,
@@ -2085,19 +2391,27 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             });
         }
         else if (ev.type === 'tool_call') {
+            if (ev.argumentsDelta)
+                estimatedOutputChars += ev.argumentsDelta.length;
             for (const frame of closeReasoningIfOpen())
+                yield frame;
+            for (const frame of closeTextIfOpen())
                 yield frame;
             let key = indexToToolKey.get(ev.index);
             let entry = key !== undefined ? toolMap.get(key) : undefined;
             if (!entry || (ev.id && entry.callId && ev.id !== entry.callId)) {
                 key = `fc_${ev.index}_${nextToolSeq++}`;
                 const outIdx = nextOutputIndex++;
+                const isNativeCustom = Boolean(ev.isCustomTool);
+                const custom = isCustomToolName(ev.name || '', isNativeCustom);
                 entry = {
                     outIdx,
-                    itemId: `fc_${crypto.randomBytes(8).toString('hex')}`,
+                    itemId: `${custom ? 'ctc' : 'fc'}_${crypto.randomBytes(8).toString('hex')}`,
                     callId: ev.id || '',
                     name: ev.name || '',
                     args: '',
+                    isNativeCustom,
+                    isCustom: custom,
                     emittedAdded: false,
                     pendingDeltas: [],
                 };
@@ -2107,6 +2421,14 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             else {
                 if (ev.name)
                     entry.name = ev.name;
+                if (ev.isCustomTool)
+                    entry.isNativeCustom = true;
+                if (isCustomToolName(entry.name, entry.isNativeCustom)) {
+                    entry.isCustom = true;
+                    if (!entry.emittedAdded && entry.itemId.startsWith('fc_')) {
+                        entry.itemId = `ctc_${entry.itemId.slice(3)}`;
+                    }
+                }
                 if (ev.id && !entry.emittedAdded)
                     entry.callId = ev.id;
             }
@@ -2116,32 +2438,58 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                     entry.pendingDeltas.push(ev.argumentsDelta);
                 }
             }
+            // Translated custom tools buffer JSON {"input":"..."} until completion so we unwrap cleanly before emitting deltas
+            if (entry.isCustom && !entry.isNativeCustom) {
+                continue;
+            }
             if (!entry.emittedAdded && entry.name && (entry.callId || entry.args.length > 0)) {
                 entry.emittedAdded = true;
                 if (!entry.callId)
                     entry.callId = `call_${crypto.randomBytes(8).toString('hex')}`;
-                yield sse('response.output_item.added', {
-                    output_index: entry.outIdx,
-                    item: {
-                        id: entry.itemId,
-                        type: 'function_call',
-                        call_id: entry.callId,
-                        name: entry.name,
-                        arguments: '',
-                        status: 'in_progress',
-                    },
-                });
-                for (const d of entry.pendingDeltas) {
-                    yield sse('response.function_call_arguments.delta', {
-                        item_id: entry.itemId,
+                if (entry.isCustom) {
+                    yield sse('response.output_item.added', {
                         output_index: entry.outIdx,
-                        delta: d,
+                        item: {
+                            id: entry.itemId,
+                            type: 'custom_tool_call',
+                            call_id: entry.callId,
+                            name: entry.name,
+                            input: '',
+                            status: 'in_progress',
+                        },
                     });
+                    for (const d of entry.pendingDeltas) {
+                        yield sse('response.custom_tool_call_input.delta', {
+                            item_id: entry.itemId,
+                            output_index: entry.outIdx,
+                            delta: d,
+                        });
+                    }
+                }
+                else {
+                    yield sse('response.output_item.added', {
+                        output_index: entry.outIdx,
+                        item: {
+                            id: entry.itemId,
+                            type: 'function_call',
+                            call_id: entry.callId,
+                            name: entry.name,
+                            arguments: '',
+                            status: 'in_progress',
+                        },
+                    });
+                    for (const d of entry.pendingDeltas) {
+                        yield sse('response.function_call_arguments.delta', {
+                            item_id: entry.itemId,
+                            output_index: entry.outIdx,
+                            delta: d,
+                        });
+                    }
                 }
                 entry.pendingDeltas = [];
             }
             else if (entry.emittedAdded && ev.argumentsDelta) {
-                yield sse('response.function_call_arguments.delta', {
+                yield sse(entry.isCustom ? 'response.custom_tool_call_input.delta' : 'response.function_call_arguments.delta', {
                     item_id: entry.itemId,
                     output_index: entry.outIdx,
                     delta: ev.argumentsDelta,
@@ -2151,35 +2499,60 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
     }
     for (const frame of closeReasoningIfOpen())
         yield frame;
-    if (textIdx >= 0) {
-        const msgDone = {
-            id: msgItemId,
-            type: 'message',
-            role: 'assistant',
-            status: 'completed',
-            content: [{ type: 'output_text', text: fullText, annotations: [] }],
-        };
-        yield sse('response.output_text.done', {
-            item_id: msgItemId,
-            output_index: textIdx,
-            content_index: 0,
-            text: fullText,
-        });
-        yield sse('response.content_part.done', {
-            item_id: msgItemId,
-            output_index: textIdx,
-            content_index: 0,
-            part: { type: 'output_text', text: fullText, annotations: [] },
-        });
-        yield sse('response.output_item.done', { output_index: textIdx, item: msgDone });
-        finalOutputEntries.push({ outIdx: textIdx, item: msgDone });
-    }
+    for (const frame of closeTextIfOpen())
+        yield frame;
     for (const [, fc] of [...toolMap.entries()].sort((a, b) => a[1].outIdx - b[1].outIdx)) {
         if (!fc.callId)
             fc.callId = `call_${crypto.randomBytes(8).toString('hex')}`;
+        fc.name = fc.name || 'tool';
+        if (isCustomToolName(fc.name, fc.isNativeCustom)) {
+            fc.isCustom = true;
+        }
+        if (fc.isCustom) {
+            const finalInput = fc.isNativeCustom ? (fc.args || '') : unwrapResponsesCustomToolInput(fc.args || '');
+            if (!fc.emittedAdded) {
+                fc.emittedAdded = true;
+                if (fc.itemId.startsWith('fc_'))
+                    fc.itemId = `ctc_${fc.itemId.slice(3)}`;
+                yield sse('response.output_item.added', {
+                    output_index: fc.outIdx,
+                    item: {
+                        id: fc.itemId,
+                        type: 'custom_tool_call',
+                        call_id: fc.callId,
+                        name: fc.name,
+                        input: '',
+                        status: 'in_progress',
+                    },
+                });
+                if (finalInput) {
+                    yield sse('response.custom_tool_call_input.delta', {
+                        item_id: fc.itemId,
+                        output_index: fc.outIdx,
+                        delta: finalInput,
+                    });
+                }
+                fc.pendingDeltas = [];
+            }
+            const ctcDone = {
+                id: fc.itemId,
+                type: 'custom_tool_call',
+                call_id: fc.callId,
+                name: fc.name,
+                input: finalInput,
+                status: 'completed',
+            };
+            yield sse('response.custom_tool_call_input.done', {
+                item_id: fc.itemId,
+                output_index: fc.outIdx,
+                input: finalInput,
+            });
+            yield sse('response.output_item.done', { output_index: fc.outIdx, item: ctcDone });
+            finalOutputEntries.push({ outIdx: fc.outIdx, item: ctcDone });
+            continue;
+        }
         if (!fc.emittedAdded) {
             fc.emittedAdded = true;
-            fc.name = fc.name || 'tool';
             yield sse('response.output_item.added', {
                 output_index: fc.outIdx,
                 item: {
@@ -2205,7 +2578,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             id: fc.itemId,
             type: 'function_call',
             call_id: fc.callId,
-            name: fc.name || 'tool',
+            name: fc.name,
             arguments: finalArgs,
             status: 'completed',
         };
@@ -2217,16 +2590,20 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
         yield sse('response.output_item.done', { output_index: fc.outIdx, item: fcDone });
         finalOutputEntries.push({ outIdx: fc.outIdx, item: fcDone });
     }
+    const effFinal = effectiveUsage(true);
+    if ((usage.input === 0 && effFinal.input > 0) || (usage.output === 0 && effFinal.output > 0)) {
+        onUsage?.({ ...effFinal });
+    }
     const finalOutput = finalOutputEntries
         .sort((a, b) => a.outIdx - b.outIdx)
         .map((e) => e.item);
     const isIncomplete = finishReason === 'length' || finishReason === 'content_filter';
     if (isIncomplete) {
         const reason = finishReason === 'content_filter' ? 'content_filter' : 'max_output_tokens';
-        yield sse('response.incomplete', { response: baseResp('incomplete', finalOutput, fullText, { reason }) });
+        yield sse('response.incomplete', { response: baseResp('incomplete', finalOutput, allText, { reason }) });
     }
     else {
-        yield sse('response.completed', { response: baseResp('completed', finalOutput, fullText) });
+        yield sse('response.completed', { response: baseResp('completed', finalOutput, allText) });
     }
 }
 async function* tapCanonicalEvents(events, capture) {
@@ -2250,6 +2627,7 @@ async function* tapCanonicalEvents(events, capture) {
                             id: ev.id || '',
                             name: ev.name || '',
                             arguments: '',
+                            isCustomTool: Boolean(ev.isCustomTool),
                         };
                         toolCallsMap.set(entry.order, entry);
                         indexToEntry.set(ev.index, entry);
@@ -2259,6 +2637,8 @@ async function* tapCanonicalEvents(events, capture) {
                             entry.id = ev.id;
                         if (ev.name)
                             entry.name = ev.name;
+                        if (ev.isCustomTool)
+                            entry.isCustomTool = true;
                     }
                     if (ev.argumentsDelta)
                         entry.arguments += ev.argumentsDelta;
@@ -2271,33 +2651,53 @@ async function* tapCanonicalEvents(events, capture) {
         if (capture) {
             capture.toolCalls = [...toolCallsMap.values()]
                 .sort((a, b) => a.index - b.index || a.order - b.order)
-                .map(({ id, name, arguments: args }) => ({ id, name, arguments: args }));
+                .map(({ id, name, arguments: args, isCustomTool }) => ({ id, name, arguments: args, ...(isCustomTool ? { isCustomTool: true } : {}) }));
         }
     }
 }
 /** Formats canonical stream events into a single OpenAI Responses v2 `compaction` output item SSE stream */
-export async function* formatCanonicalToResponsesCompactionSse(events, requestedModel, onUsage) {
+export async function* formatCanonicalToResponsesCompactionSse(events, requestedModel, onUsage, options = {}) {
     const respId = `resp_${crypto.randomBytes(12).toString('hex')}`;
     const createdAt = Math.floor(Date.now() / 1000);
-    const usage = { input: 0, output: 0, cached: 0, cacheCreation: 0 };
+    const usage = { input: 0, output: 0, cached: 0, cacheCreation: 0, reasoningTokens: 0 };
+    const fallbackInputTokens = Number(options?.fallbackInputTokens) > 0 ? Math.round(Number(options.fallbackInputTokens)) : 0;
+    let seqNum = 0;
     let fullText = '';
     let fullReasoning = '';
     let nativeCompaction = null;
-    const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`;
-    const baseResp = (status, output = []) => ({
-        id: respId,
-        object: 'response',
-        created_at: createdAt,
-        status,
-        model: requestedModel,
-        output,
-        usage: {
-            input_tokens: usage.input,
-            output_tokens: usage.output,
-            total_tokens: usage.input + usage.output,
-            input_tokens_details: { cached_tokens: usage.cached },
-        },
-    });
+    const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify({ type: event, sequence_number: seqNum++, ...data })}\n\n`;
+    const effectiveUsage = (includeOutput = true) => {
+        const effInput = (usage.input > 0 || usage.cached > 0) ? usage.input : fallbackInputTokens;
+        const outChars = fullText.length + fullReasoning.length;
+        const effOutput = usage.output > 0
+            ? usage.output
+            : (includeOutput && fallbackInputTokens > 0 && outChars > 0 ? Math.max(1, Math.ceil(outChars / 3.5)) : 0);
+        return {
+            input: effInput,
+            output: effOutput,
+            cached: usage.cached,
+            cacheCreation: usage.cacheCreation,
+            reasoningTokens: usage.reasoningTokens,
+        };
+    };
+    const baseResp = (status, output = []) => {
+        const eff = effectiveUsage(status !== 'in_progress');
+        return {
+            id: respId,
+            object: 'response',
+            created_at: createdAt,
+            status,
+            model: requestedModel,
+            output,
+            usage: {
+                input_tokens: eff.input,
+                output_tokens: eff.output,
+                total_tokens: eff.input + eff.output,
+                input_tokens_details: { cached_tokens: eff.cached },
+                output_tokens_details: { reasoning_tokens: eff.reasoningTokens },
+            },
+        };
+    };
     yield sse('response.created', { response: baseResp('in_progress') });
     yield sse('response.in_progress', { response: baseResp('in_progress') });
     for await (const ev of events) {
@@ -2313,6 +2713,8 @@ export async function* formatCanonicalToResponsesCompactionSse(events, requested
                 usage.input = Math.max(usage.input, ev.input);
             if (ev.output > 0)
                 usage.output = Math.max(usage.output, ev.output);
+            if (ev.reasoningTokens > 0)
+                usage.reasoningTokens = Math.max(usage.reasoningTokens, ev.reasoningTokens);
             onUsage?.({ ...usage });
             continue;
         }
@@ -2348,6 +2750,10 @@ export async function* formatCanonicalToResponsesCompactionSse(events, requested
             encrypted_content: encodeCompactionCapsule(summary),
         };
     }
+    const effFinal = effectiveUsage(true);
+    if ((usage.input === 0 && effFinal.input > 0) || (usage.output === 0 && effFinal.output > 0)) {
+        onUsage?.({ ...effFinal });
+    }
     yield sse('response.output_item.added', { output_index: 0, item: cmpItem });
     yield sse('response.output_item.done', { output_index: 0, item: cmpItem });
     yield sse('response.completed', { response: baseResp('completed', [cmpItem]) });
@@ -2355,13 +2761,13 @@ export async function* formatCanonicalToResponsesCompactionSse(events, requested
 export function formatCanonicalStreamForClient(clientProtocol, events, requestedModel, onUsage, capture, options = {}) {
     const tapped = capture ? tapCanonicalEvents(events, capture) : events;
     if (clientProtocol === 'anthropic') {
-        return formatCanonicalToAnthropicSse(tapped, requestedModel, onUsage);
+        return formatCanonicalToAnthropicSse(tapped, requestedModel, onUsage, options);
     }
     if (clientProtocol === 'responses') {
         if (options?.compactionMode) {
-            return formatCanonicalToResponsesCompactionSse(tapped, requestedModel, onUsage);
+            return formatCanonicalToResponsesCompactionSse(tapped, requestedModel, onUsage, options);
         }
-        return formatCanonicalToResponsesSse(tapped, requestedModel, onUsage);
+        return formatCanonicalToResponsesSse(tapped, requestedModel, onUsage, options);
     }
     return formatCanonicalToOpenAiSse(tapped, requestedModel, onUsage);
 }
@@ -2371,9 +2777,23 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
     let reasoning = '';
     let thinkingSignature = '';
     const redactedThinkingBlocks = [];
+    const anthropicCompactionParts = [];
+    const upstreamAppliedEdits = [];
     let nativeCompaction = null;
     let finishReason = 'stop';
-    const usage = { input: 0, output: 0, cached: 0, cacheCreation: 0 };
+    const usage = { input: 0, output: 0, cached: 0, cacheCreation: 0, reasoningTokens: 0 };
+    const fallbackInputTokens = Number(options?.fallbackInputTokens) > 0 ? Math.round(Number(options.fallbackInputTokens)) : 0;
+    const preAppliedEdits = Array.isArray(options?.appliedEdits) ? options.appliedEdits : [];
+    const anthropicCompactionMode = Boolean(options?.anthropicCompactionMode);
+    const prefixCompactionBlock = typeof options?.prefixCompactionBlock === 'string' && options.prefixCompactionBlock.trim()
+        ? options.prefixCompactionBlock.trim()
+        : '';
+    const compactionIterationUsage = options?.compactionIterationUsage && typeof options.compactionIterationUsage === 'object'
+        ? options.compactionIterationUsage
+        : null;
+    const customToolNames = options?.customToolNames instanceof Set
+        ? options.customToolNames
+        : (Array.isArray(options?.customToolNames) ? new Set(options.customToolNames) : null);
     const toolCallsList = [];
     const indexToEntry = new Map();
     for await (const ev of events) {
@@ -2384,6 +2804,10 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
             content += ev.text;
         else if (ev.type === 'reasoning')
             reasoning += ev.text;
+        else if (ev.type === 'anthropic_compaction' && ev.content)
+            anthropicCompactionParts.push(ev.content);
+        else if (ev.type === 'context_management' && Array.isArray(ev.appliedEdits))
+            upstreamAppliedEdits.push(...ev.appliedEdits);
         else if (ev.type === 'compaction' && ev.encryptedContent)
             nativeCompaction = {
                 id: ev.id || `cmp_${crypto.randomBytes(10).toString('hex')}`,
@@ -2402,6 +2826,8 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                 usage.input = Math.max(usage.input, ev.input);
             if (ev.output > 0)
                 usage.output = Math.max(usage.output, ev.output);
+            if (ev.reasoningTokens > 0)
+                usage.reasoningTokens = Math.max(usage.reasoningTokens, ev.reasoningTokens);
         }
         else if (ev.type === 'tool_call') {
             let existing = indexToEntry.get(ev.index);
@@ -2412,6 +2838,7 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                     id: ev.id || `call_${crypto.randomBytes(6).toString('hex')}`,
                     name: ev.name || '',
                     arguments: '',
+                    isCustomTool: Boolean(ev.isCustomTool),
                 };
                 toolCallsList.push(existing);
                 indexToEntry.set(ev.index, existing);
@@ -2421,6 +2848,8 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                     existing.id = ev.id;
                 if (ev.name)
                     existing.name = ev.name;
+                if (ev.isCustomTool)
+                    existing.isCustomTool = true;
             }
             if (ev.argumentsDelta)
                 existing.arguments += ev.argumentsDelta;
@@ -2433,20 +2862,68 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
     if (toolCalls.length > 0 && finishReason === 'stop') {
         finishReason = 'tool_calls';
     }
+    const totalOutChars = content.length + reasoning.length + anthropicCompactionParts.join('').length + toolCalls.reduce((acc, tc) => acc + (tc.arguments || '').length, 0);
+    if (usage.input === 0 && usage.cached === 0 && usage.cacheCreation === 0 && fallbackInputTokens > 0) {
+        usage.input = fallbackInputTokens;
+    }
+    if (usage.output === 0 && fallbackInputTokens > 0 && totalOutChars > 0) {
+        usage.output = Math.max(1, Math.ceil(totalOutChars / 3.5));
+    }
     const reconstructed = {
         text: content,
         reasoning,
-        toolCalls: toolCalls.map(({ id, name, arguments: args }) => ({ id, name, arguments: args })),
+        toolCalls: toolCalls.map(({ id, name, arguments: args, isCustomTool }) => ({ id, name, arguments: args, ...(isCustomTool ? { isCustomTool: true } : {}) })),
         finishReason,
     };
     if (clientProtocol === 'anthropic') {
         const blocks = [];
+        const mergedAppliedEdits = [...preAppliedEdits, ...upstreamAppliedEdits];
+        const uncachedInput = Math.max(0, usage.input - usage.cached - usage.cacheCreation);
+        if (anthropicCompactionMode) {
+            const summary = (anthropicCompactionParts.join('') || content || reasoning).trim();
+            if (!summary) {
+                throw new UpstreamStreamError('上下文压缩上游未返回有效摘要内容', 502);
+            }
+            blocks.push({ type: 'compaction', content: summary });
+            const payload = {
+                id: `msg_${crypto.randomBytes(12).toString('hex')}`,
+                type: 'message',
+                role: 'assistant',
+                model: requestedModel,
+                content: blocks,
+                stop_reason: 'compaction',
+                stop_sequence: null,
+                usage: {
+                    input_tokens: uncachedInput,
+                    output_tokens: usage.output,
+                    cache_read_input_tokens: usage.cached,
+                    ...(usage.cacheCreation > 0 ? { cache_creation_input_tokens: usage.cacheCreation } : {}),
+                    iterations: [{
+                        type: 'compaction',
+                        input_tokens: uncachedInput,
+                        output_tokens: usage.output,
+                        ...(usage.cached > 0 ? { cache_read_input_tokens: usage.cached } : {}),
+                        ...(usage.cacheCreation > 0 ? { cache_creation_input_tokens: usage.cacheCreation } : {}),
+                    }],
+                },
+            };
+            if (mergedAppliedEdits.length > 0) {
+                payload.context_management = { applied_edits: mergedAppliedEdits };
+            }
+            return { usage, reconstructed, payload };
+        }
+        if (prefixCompactionBlock) {
+            blocks.push({ type: 'compaction', content: prefixCompactionBlock });
+        }
+        if (anthropicCompactionParts.length > 0) {
+            blocks.push({ type: 'compaction', content: anthropicCompactionParts.join('') });
+        }
         if (reasoning)
             blocks.push({ type: 'thinking', thinking: reasoning, signature: thinkingSignature || '' });
         for (const rt of redactedThinkingBlocks) {
             blocks.push({ type: 'redacted_thinking', data: rt });
         }
-        if (content || toolCalls.length === 0)
+        if (content || (toolCalls.length === 0 && blocks.length === 0))
             blocks.push({ type: 'text', text: content });
         for (const tc of toolCalls) {
             let parsedInput = {};
@@ -2459,29 +2936,51 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
             }
             blocks.push({ type: 'tool_use', id: tc.id, name: tc.name || 'tool', input: parsedInput });
         }
-        const uncachedInput = Math.max(0, usage.input - usage.cached - usage.cacheCreation);
+        const usagePayload = {
+            input_tokens: uncachedInput,
+            output_tokens: usage.output,
+            cache_read_input_tokens: usage.cached,
+            ...(usage.cacheCreation > 0 ? { cache_creation_input_tokens: usage.cacheCreation } : {}),
+        };
+        if (compactionIterationUsage) {
+            const cmpIn = Math.max(0, Number(compactionIterationUsage.input || 0) - Number(compactionIterationUsage.cached || 0) - Number(compactionIterationUsage.cacheCreation || 0));
+            const cmpOut = Math.max(0, Number(compactionIterationUsage.output || 0));
+            usagePayload.iterations = [
+                { type: 'compaction', input_tokens: cmpIn, output_tokens: cmpOut },
+                {
+                    type: 'message',
+                    input_tokens: uncachedInput,
+                    output_tokens: usage.output,
+                    ...(usage.cached > 0 ? { cache_read_input_tokens: usage.cached } : {}),
+                    ...(usage.cacheCreation > 0 ? { cache_creation_input_tokens: usage.cacheCreation } : {}),
+                },
+            ];
+        }
+        const payload = {
+            id: `msg_${crypto.randomBytes(12).toString('hex')}`,
+            type: 'message',
+            role: 'assistant',
+            model: requestedModel,
+            content: blocks,
+            stop_reason: finishReason === 'tool_calls'
+                ? 'tool_use'
+                : finishReason === 'length'
+                    ? 'max_tokens'
+                    : finishReason === 'compaction'
+                        ? 'compaction'
+                        : finishReason === 'pause_turn'
+                            ? 'pause_turn'
+                            : 'end_turn',
+            stop_sequence: null,
+            usage: usagePayload,
+        };
+        if (mergedAppliedEdits.length > 0) {
+            payload.context_management = { applied_edits: mergedAppliedEdits };
+        }
         return {
             usage,
             reconstructed,
-            payload: {
-                id: `msg_${crypto.randomBytes(12).toString('hex')}`,
-                type: 'message',
-                role: 'assistant',
-                model: requestedModel,
-                content: blocks,
-                stop_reason: finishReason === 'tool_calls'
-                    ? 'tool_use'
-                    : finishReason === 'length'
-                        ? 'max_tokens'
-                        : 'end_turn',
-                stop_sequence: null,
-                usage: {
-                    input_tokens: uncachedInput,
-                    output_tokens: usage.output,
-                    cache_read_input_tokens: usage.cached,
-                    ...(usage.cacheCreation > 0 ? { cache_creation_input_tokens: usage.cacheCreation } : {}),
-                },
-            },
+            payload,
         };
     }
     if (clientProtocol === 'responses') {
@@ -2510,7 +3009,7 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                 reconstructed,
                 payload: {
                     id: `resp_${crypto.randomBytes(12).toString('hex')}`,
-                    object: 'response',
+                    object: options?.compactionObjectType || 'response',
                     created_at: Math.floor(Date.now() / 1000),
                     status: 'completed',
                     model: requestedModel,
@@ -2520,6 +3019,7 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                         output_tokens: usage.output,
                         total_tokens: usage.input + usage.output,
                         input_tokens_details: { cached_tokens: usage.cached },
+                        output_tokens_details: { reasoning_tokens: usage.reasoningTokens },
                     },
                 },
             };
@@ -2543,14 +3043,28 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
             });
         }
         for (const tc of toolCalls) {
-            output.push({
-                id: `fc_${crypto.randomBytes(8).toString('hex')}`,
-                type: 'function_call',
-                call_id: tc.id,
-                name: tc.name || 'tool',
-                arguments: tc.arguments || '{}',
-                status: 'completed',
-            });
+            const isCustom = Boolean(tc.isCustomTool || (tc.name && customToolNames?.has(tc.name)));
+            if (isCustom) {
+                const finalInput = tc.isCustomTool ? (tc.arguments || '') : unwrapResponsesCustomToolInput(tc.arguments || '');
+                output.push({
+                    id: `ctc_${crypto.randomBytes(8).toString('hex')}`,
+                    type: 'custom_tool_call',
+                    call_id: tc.id,
+                    name: tc.name || 'tool',
+                    input: finalInput,
+                    status: 'completed',
+                });
+            }
+            else {
+                output.push({
+                    id: `fc_${crypto.randomBytes(8).toString('hex')}`,
+                    type: 'function_call',
+                    call_id: tc.id,
+                    name: tc.name || 'tool',
+                    arguments: tc.arguments || '{}',
+                    status: 'completed',
+                });
+            }
         }
         const isIncomplete = finishReason === 'length' || finishReason === 'content_filter';
         return {
@@ -2570,6 +3084,7 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                     output_tokens: usage.output,
                     total_tokens: usage.input + usage.output,
                     input_tokens_details: { cached_tokens: usage.cached },
+                    output_tokens_details: { reasoning_tokens: usage.reasoningTokens },
                 },
             },
         };

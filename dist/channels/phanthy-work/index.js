@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
-import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
+import { openAiChatToAnthropicBody, sanitizeNativeResponsesBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 import {
     PHANTHY_BASE_URL,
     PHANTHY_EDITION,
@@ -539,7 +540,7 @@ function openAiChatToResponsesBody(chatBody, model, stream) {
     if (chatBody.temperature != null) out.temperature = chatBody.temperature;
     if (chatBody.top_p != null) out.top_p = chatBody.top_p;
     const eff = normalizeOpenAiReasoningEffort(chatBody.reasoning_effort ?? chatBody.reasoning?.effort);
-    if (eff) out.reasoning = { effort: eff, summary: 'auto' };
+    if (eff && eff !== 'none') out.reasoning = { effort: eff, summary: 'auto' };
     if (Array.isArray(chatBody.tools) && chatBody.tools.length > 0) {
         out.tools = chatBody.tools.map((t) => {
             if (t?.type === 'function' && t.function) {
@@ -1333,22 +1334,73 @@ export function createPhanthyWorkChannel(transport) {
             let body;
             if (upstreamProto === 'anthropic-messages') {
                 headers['anthropic-version'] = '2023-06-01';
+                const cleanBeta = sanitizeThirdPartyAnthropicBeta(req.clientHeaders?.['anthropic-beta']);
+                if (cleanBeta) {
+                    headers['anthropic-beta'] = cleanBeta;
+                }
                 const useNative = req.rawProtocol === 'anthropic' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
                 body = useNative
                     ? { ...req.rawBody, model, stream: Boolean(req.stream) }
                     : { ...openAiChatToAnthropicBody({ ...req.body, model }, model), stream: Boolean(req.stream) };
+                if (useNative && req.applyReasoningOverrideToRaw) {
+                    const effRaw = req.body?.reasoning_effort;
+                    const sEff = typeof effRaw === 'string' ? effRaw.trim().toLowerCase() : '';
+                    if (sEff === 'none' || sEff === 'off' || sEff === 'disabled') {
+                        body.thinking = { type: 'disabled' };
+                    }
+                    else if (sEff) {
+                        const budgetMap = { minimal: 1024, low: 4096, medium: 10240, high: 20480, xhigh: 32000, max: 32000 };
+                        const budget = budgetMap[sEff] ?? 10240;
+                        body.thinking = { type: 'enabled', budget_tokens: budget };
+                        delete body.temperature;
+                        delete body.top_p;
+                        delete body.top_k;
+                        if (body.tool_choice && typeof body.tool_choice === 'object' && (body.tool_choice.type === 'any' || body.tool_choice.type === 'tool')) {
+                            body.tool_choice = { type: 'auto' };
+                        }
+                        const curMax = Number(body.max_tokens ?? 0);
+                        if (!Number.isFinite(curMax) || curMax <= budget) {
+                            body.max_tokens = budget + 4096;
+                        }
+                    }
+                }
+                body = sanitizeThirdPartyAnthropicBody(body, { model, clientBeta: req.clientHeaders?.['anthropic-beta'] });
                 if (body.thinking && typeof body.thinking === 'object' && Number(body.thinking.budget_tokens) > 32000) {
                     body.thinking = { ...body.thinking, budget_tokens: 32000 };
                 }
             } else if (upstreamProto === 'openai-responses') {
                 const useNative = req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
-                body = useNative
-                    ? { ...req.rawBody, model, stream: Boolean(req.stream) }
-                    : openAiChatToResponsesBody(req.body, model, req.stream);
+                if (useNative) {
+                    body = sanitizeNativeResponsesBody(req.rawBody, {
+                        allowNativeCompactionTrigger: false,
+                        stripPreviousResponseId: Boolean(req.isFailoverAttempt || !req.stickyHit),
+                    });
+                    body.model = model;
+                    body.stream = Boolean(req.stream);
+                    if (req.applyReasoningOverrideToRaw) {
+                        const normEff = normalizeOpenAiReasoningEffort(req.body?.reasoning_effort);
+                        if (normEff === 'none') {
+                            delete body.reasoning;
+                        }
+                        else if (normEff) {
+                            body.reasoning = { ...(typeof body.reasoning === 'object' && body.reasoning ? body.reasoning : {}), effort: normEff };
+                        }
+                    }
+                }
+                else {
+                    body = openAiChatToResponsesBody(req.body, model, req.stream);
+                }
             } else {
                 body = { ...req.body, model, stream: Boolean(req.stream) };
+                if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
+                    body.max_tokens = body.max_completion_tokens;
+                }
+                for (const drop of ['max_completion_tokens', 'text', 'prompt_cache_key', 'metadata', 'output_config', 'context_management', 'thinking']) {
+                    delete body[drop];
+                }
                 if (Array.isArray(body.messages)) {
-                    body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
+                    const roleFixed = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+                    body.messages = sanitizeToolHistory(roleFixed).messages.map((m) => {
                         if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m || '_thinking_blocks' in m)) {
                             const copy = { ...m };
                             delete copy.thinking_signature;
@@ -1359,6 +1411,10 @@ export function createPhanthyWorkChannel(transport) {
                         return m;
                     });
                 }
+                if (/\bkimi\b/i.test(model)) {
+                    body.temperature = 1;
+                    delete body.top_p;
+                }
                 if (body.reasoning && typeof body.reasoning === 'object') {
                     if (body.reasoning_effort === undefined && typeof body.reasoning.effort === 'string' && body.reasoning.effort.trim()) {
                         body.reasoning_effort = body.reasoning.effort.trim();
@@ -1367,7 +1423,7 @@ export function createPhanthyWorkChannel(transport) {
                 }
                 if (body.reasoning_effort !== undefined) {
                     const normEff = normalizeOpenAiReasoningEffort(body.reasoning_effort);
-                    if (normEff) body.reasoning_effort = normEff;
+                    if (normEff && normEff !== 'none') body.reasoning_effort = normEff;
                     else delete body.reasoning_effort;
                 }
                 if (req.stream && !body.stream_options) {
@@ -1436,24 +1492,30 @@ export function createPhanthyWorkChannel(transport) {
             if (status === 401 || code === 'invalid_token' || code === 'invalid_grant' || code === 'cli_auth_required') {
                 return 'token_expired';
             }
+            if (status === 529) {
+                return 'concurrency_limited';
+            }
             // Official PhanthyWork desktop session proof expired/missing -> trigger refreshCredentials() to re-issue desktop_inference_token!
             if (status === 403 && (code === 'request_not_authorized' || txt.includes('desktop_session') || txt.includes('request_not_authorized'))) {
                 return 'token_expired';
             }
-            if (status === 429 || status === 402 || /insufficient|quota|credit|point|balance|rate.?limit|too many|频率|限流|积分不足|余额不足/.test(txt)) {
-                return 'quota_limited';
-            }
             if (status === 400 && /content.?filter|content.?policy|safety|guardrail|sensitive|违规|敏感|审核/.test(txt)) {
                 return 'content_blocked';
             }
-            if (status >= 500 || status === 408 || status === 529) {
+            if (status === 429 ||
+                status === 402 ||
+                (!isContextLengthError(status, txt) &&
+                    /insufficient|quota|credit|balance|rate.?limit|too many requests|points?\s+(?:exhausted|insufficient|not enough)|频率|限流|积分不足|余额不足/.test(txt))) {
+                return 'quota_limited';
+            }
+            if (status >= 500 || status === 408) {
                 return 'transient';
             }
             if (status === 403) return 'quota_limited';
-            return 'upstream_error';
+            return 'fatal';
         },
 
-        parseQuotaCooldownMs(status, body, headers) {
+        getUpstreamCooldownMs(status, body, headers) {
             return parseUpstreamQuotaCooldownMs(status, body, headers);
         },
 

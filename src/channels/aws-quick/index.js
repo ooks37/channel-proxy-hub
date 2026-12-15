@@ -3,6 +3,7 @@
 // AIDP & Gateway WebSocket framing, QBS usage/settings/attachments, and tool bridge.
 
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 import {
     QUICK_APP_VERSION,
     QUICK_SURFACE,
@@ -117,8 +118,11 @@ export const AWS_QUICK_DEFAULT_MODELS = [
 function classifyAwsQuickUpstreamError(status, body) {
     const text = typeof body === 'string' ? body : JSON.stringify(body ?? {});
     const lower = text.toLowerCase();
-    if (status === 401 || /refused the sign-in|invalid.?token|expired|unauthorized/i.test(lower)) {
+    if (status === 401 || /refused the sign-in|invalid.?token|(?:token|session|credential|auth|jwt|sign-in).{0,24}expired|expired.{0,24}(?:token|session|credential)|unauthorized/i.test(lower)) {
         return 'token_expired';
+    }
+    if (isContextLengthError(status, lower) || /exceeds.*64\s*kb|context[ _-]?length|input is too long|too many tokens/i.test(lower)) {
+        return 'fatal';
     }
     if (/ended the turn without a reply|closed \(1000\)|streaming completed successfully/i.test(lower)) { /* aws-quick-empty-close-fix */
         return 'concurrency_limited';
@@ -126,16 +130,16 @@ function classifyAwsQuickUpstreamError(status, body) {
     if (/usage limit|monthly limit|allowance|quota|exhausted|billing/i.test(lower) || status === 402) {
         return 'quota_limited';
     }
-    if (/limitexceededexception|throttlingexception|toomanyrequestsexception|too many concurrent|concurrent request|concurrency limit/i.test(lower)) {
+    if (status === 529 || /limitexceededexception|throttlingexception|toomanyrequestsexception|too many concurrent|concurrent request|concurrency limit/i.test(lower)) {
         return 'concurrency_limited';
     }
     if (status === 429 || /throttl|rate.?limit|too many requests|capacity/i.test(lower)) {
         return 'quota_limited';
     }
-    if (/guardrail|content[ _-]?filter|content[ _-]?polic|stopped this reply|automated check|did not pass|blocked|exceeds.*64\s*kb|context[ _-]?length|input is too long|too many tokens|improperly formed/i.test(lower)) {
+    if (/guardrail|content[ _-]?filter|content[ _-]?polic|stopped this reply|automated check|did not pass|blocked/i.test(lower)) {
         return 'content_blocked';
     }
-    if (status === 403) return 'fatal';
+    if (status === 403) return 'token_expired';
     if (status === 400 || status === 404 || status === 413 || status === 422) return 'fatal';
     if (status >= 500) return 'upstream_error';
     return 'transient';

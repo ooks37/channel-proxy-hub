@@ -13,8 +13,8 @@ const SCREENCAST_MAX_HEIGHT = 684;
 const DRAG_FRAME_INTERVAL_MS = 55;
 const ACTIVE_FRAME_INTERVAL_MS = 100;
 const IDLE_FRAME_INTERVAL_MS = 450;
-const CHROME_DISGUISE_MAJOR = '158';
-const CHROME_DISGUISE_FULL = '158.0.8127.107';
+const CHROME_DISGUISE_MAJOR = '159';
+const CHROME_DISGUISE_FULL = '159.0.8154.59';
 export function buildBrowserEmulationProfile(lang) {
     const isEn = String(lang || '').toLowerCase().startsWith('en');
     return {

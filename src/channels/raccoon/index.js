@@ -2,11 +2,12 @@ import crypto from 'node:crypto';
 import { ensureAccountFingerprint } from '../../core/disguise/fingerprint-store.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 export const RACCOON_ORIGIN = (process.env.RACCOON_MAIN_SITE_URL || 'https://xiaohuanxiong.com').replace(/\/+$/, '');
 export const RACCOON_AUTH_BASE = (process.env.RACCOON_AUTH_API_BASE || `${RACCOON_ORIGIN}/api/web/auth/v1`).replace(/\/+$/, '');
 export const RACCOON_CHAT_ENDPOINT = (process.env.RACCOON_LLM_BASE_URL || `${RACCOON_ORIGIN}/api/web/llm/v2`).replace(/\/+$/, '');
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
-export const RACCOON_CLIENT_VERSION = '1.3.1';
+export const RACCOON_CLIENT_VERSION = '1.3.2';
 export const RACCOON_CLIENT_OS_VERSION = (process.env.RACCOON_CLIENT_OS_VERSION || '10.0.26300').trim();
 export function getRaccoonClientVersion() {
     return getDynamicClientVersion('raccoon', RACCOON_CLIENT_VERSION);
@@ -38,7 +39,7 @@ export function getRaccoonWebHeaders(account, page = 'background') {
 export const RACCOON_CLIENT_NAME = 'raccoon-work';
 // Official 商汤小浣熊 1.3.0 desktop: Electron 41.0.1 / Chrome 146.0.7680.72, app name
 // rendered as 商汤小浣熊/<ver>. The old RaccoonWork/... UA was never sent by the client.
-export const RACCOON_RENDERER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 商汤小浣熊/1.3.1 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36';
+export const RACCOON_RENDERER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 商汤小浣熊/1.3.2 Chrome/146.0.7680.72 Electron/41.0.1 Safari/537.36';
 export const RACCOON_MOBILE_UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/146.0.7680.72 Mobile Safari/537.36';
 export const RACCOON_DESKTOP_UA = RACCOON_RENDERER_UA;
 export const RACCOON_PLATFORM = 'desktop-windows';
@@ -284,8 +285,15 @@ export function createRaccoonChannel(transport) {
                 'reasoning_effort',
                 'reasoning',
                 'thinking',
+                'text',
+                'output_config',
+                'context_management',
             ]) {
                 delete body[drop];
+            }
+            if (/\bkimi\b|sn-kimi/i.test(canonicalModel)) {
+                body.temperature = 1;
+                delete body.top_p;
             }
             if (req.stream) {
                 body.stream_options = {
@@ -310,8 +318,12 @@ export function createRaccoonChannel(transport) {
             const rawCode = Number(body?.code ?? body?.error?.code ?? 0);
             if (rawCode === 100004)
                 return 'fatal';
+            if (rawCode === 100041)
+                return 'content_blocked';
             if (rawCode === 200109)
                 return 'quota_limited';
+            if (status === 529)
+                return 'concurrency_limited';
             if (status === 429 || status === 402)
                 return 'quota_limited';
             if (status === 401)
@@ -320,10 +332,20 @@ export function createRaccoonChannel(transport) {
             if (msg.includes('param model unsupport') || msg.includes('model unsupport')) {
                 return 'fatal';
             }
+            if (msg.includes('100041') || /inappropriate input\/output|rejected for security reasons|content.?filter|content.?policy|safety|guardrail|违规|敏感/i.test(msg)) {
+                return 'content_blocked';
+            }
             if (msg.includes('200109') || msg.includes('临时限制使用') || msg.includes('非官方客户端')) {
                 return 'quota_limited';
             }
-            if (msg.includes('quota') || msg.includes('insufficient') || msg.includes('points') || msg.includes('balance') || msg.includes('积分不足') || msg.includes('余额不足') || msg.includes('额度')) {
+            if (!isContextLengthError(status, msg) &&
+                (msg.includes('quota') ||
+                    msg.includes('insufficient') ||
+                    msg.includes('balance') ||
+                    msg.includes('积分不足') ||
+                    msg.includes('余额不足') ||
+                    msg.includes('额度') ||
+                    /insufficient\s+points|points?\s+(?:exhausted|not\s+enough|insufficient)/i.test(msg))) {
                 return 'quota_limited';
             }
             if (status === 403)

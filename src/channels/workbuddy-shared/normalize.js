@@ -117,13 +117,21 @@ export function normalizeWorkBuddyOutbound(rawBody, account, degraded = false) {
     if (imageWrapped > 0) {
         notes.push(`image_url 补对象形态 ${imageWrapped} 处`);
     }
-    // 6. Translate max_completion_tokens -> max_tokens
+    // 6. Translate max_completion_tokens -> max_tokens & strip unsupported fields
     if (next.max_completion_tokens !== undefined) {
         if (next.max_tokens === undefined) {
             next.max_tokens = next.max_completion_tokens;
         }
         delete next.max_completion_tokens;
         notes.push('max_completion_tokens→max_tokens');
+    }
+    delete next.text;
+    delete next.metadata;
+    delete next.output_config;
+    delete next.context_management;
+    if (/\bkimi\b/i.test(String(next.model || ''))) {
+        next.temperature = 1;
+        delete next.top_p;
     }
     // 6b. Normalize reasoning_effort (supports off/disabled -> none to cleanly turn off thinking)
     if (next.reasoning && typeof next.reasoning === 'object') {
@@ -146,9 +154,10 @@ export function normalizeWorkBuddyOutbound(rawBody, account, degraded = false) {
             notes.push('深度思考=关闭(none)');
         }
         else {
-            next.reasoning_effort = rawEff;
+            const effNorm = rawEff === 'minimal' ? 'low' : rawEff;
+            next.reasoning_effort = effNorm;
             delete next.thinking;
-            notes.push(`深度思考=${rawEff}`);
+            notes.push(`深度思考=${effNorm}`);
         }
     }
     else if (next.thinking !== undefined) {

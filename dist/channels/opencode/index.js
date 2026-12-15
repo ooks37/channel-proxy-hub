@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
-import { openAiChatToAnthropicBody } from '../../core/protocol/canonical.js';
+import { isOfficialAnthropicEndpoint, openAiChatToAnthropicBody, sanitizeNativeResponsesBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
+import { isContextLengthError } from '../../core/router/context-window.js';
 
 export const OPENCODE_DEFAULT_BASE_URL = 'https://opencode.ai/zen/v1';
 
@@ -71,7 +72,7 @@ export function buildOpenCodeEngineUrl(baseUrl, protocol, model = '', stream = t
 // runtime version, and the canonical session/msg-id encodings the Zen free-tier
 // gate fingerprints (ses_ + descending timestamp + base62).
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
-export const OPENCODE_V1_CLIENT_VERSION = '2.4.5';
+export const OPENCODE_V1_CLIENT_VERSION = '2.5.1';
 export const OPENCODE_V1_BUN_VERSION = '1.4.5';
 export const OPENCODE_V1_SDK_BY_PROTOCOL = {
     'openai-chat': '5.0.88',
@@ -342,8 +343,9 @@ export function buildOpenCodeHeaders(apiKey, protocol, clientHeaders, orgId) {
     if (protocol === 'anthropic-messages') {
         headers['x-api-key'] = cleanKey;
         headers['anthropic-version'] = '2023-06-01';
-        if (clientHeaders?.['anthropic-beta']) {
-            headers['anthropic-beta'] = clientHeaders['anthropic-beta'];
+        const cleanBeta = sanitizeThirdPartyAnthropicBeta(clientHeaders?.['anthropic-beta']);
+        if (cleanBeta) {
+            headers['anthropic-beta'] = cleanBeta;
         }
     }
     else if (protocol === 'google-gemini') {
@@ -451,7 +453,7 @@ function openAiChatToResponsesBody(chatBody, model, stream) {
     if (chatBody.top_p != null)
         out.top_p = chatBody.top_p;
     const eff = normalizeOpenAiReasoningEffort(chatBody.reasoning_effort ?? chatBody.reasoning?.effort);
-    if (eff) {
+    if (eff && eff !== 'none') {
         out.reasoning = { effort: eff, summary: 'auto' };
     }
     if (Array.isArray(chatBody.tools) && chatBody.tools.length > 0) {
@@ -504,7 +506,7 @@ function sanitizeSchemaForGemini(schema) {
     return out;
 }
 
-export function openAiChatToGeminiBody(chatBody) {
+export function openAiChatToGeminiBody(chatBody, model = '') {
     const messages = Array.isArray(chatBody?.messages) ? sanitizeToolHistory(chatBody.messages).messages : [];
     const sysParts = [];
     const contents = [];
@@ -644,8 +646,12 @@ export function openAiChatToGeminiBody(chatBody) {
         genCfg.stopSequences = Array.isArray(chatBody.stop) ? chatBody.stop.map(String) : [String(chatBody.stop)];
     }
     const eff = normalizeOpenAiReasoningEffort(chatBody.reasoning_effort ?? chatBody.reasoning?.effort);
+    const modelStr = String(model || chatBody.model || '').toLowerCase();
+    const isGeminiProOr3 = /gemini-(?:2\.5-pro|3)/.test(modelStr);
     if (eff === 'none') {
-        genCfg.thinkingConfig = { thinkingBudget: 0 };
+        if (!isGeminiProOr3) {
+            genCfg.thinkingConfig = { thinkingBudget: 0 };
+        }
     }
     else if (eff) {
         const budgetMap = { minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 24576 };
@@ -667,6 +673,26 @@ export function openAiChatToGeminiBody(chatBody) {
         }
         if (decls.length > 0) {
             out.tools = [{ functionDeclarations: decls }];
+        }
+    }
+    if (chatBody.tool_choice !== undefined && out.tools) {
+        const tc = chatBody.tool_choice;
+        if (tc === 'none') {
+            out.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
+        }
+        else if (tc === 'required' || (tc && typeof tc === 'object' && tc.type === 'any')) {
+            out.toolConfig = { functionCallingConfig: { mode: 'ANY' } };
+        }
+        else if (tc === 'auto') {
+            out.toolConfig = { functionCallingConfig: { mode: 'AUTO' } };
+        }
+        else if (tc && typeof tc === 'object' && tc.type === 'function' && tc.function?.name) {
+            out.toolConfig = {
+                functionCallingConfig: {
+                    mode: 'ANY',
+                    allowedFunctionNames: [String(tc.function.name)],
+                },
+            };
         }
     }
     return out;
@@ -732,8 +758,15 @@ export function prepareOpenCodeEngineRequest(account, req) {
             headers[hk] = val.trim();
     }
     const body = { ...req.body, model, stream: Boolean(req.stream) };
+    if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
+        body.max_tokens = body.max_completion_tokens;
+    }
+    for (const drop of ['max_completion_tokens', 'text', 'prompt_cache_key', 'output_config', 'context_management', 'metadata', 'thinking']) {
+        delete body[drop];
+    }
     if (Array.isArray(body.messages)) {
-        body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
+        const roleFixed = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+        body.messages = sanitizeToolHistory(roleFixed).messages.map((m) => {
             if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m || '_thinking_blocks' in m)) {
                 const copy = { ...m };
                 delete copy.thinking_signature;
@@ -743,6 +776,10 @@ export function prepareOpenCodeEngineRequest(account, req) {
             }
             return m;
         });
+    }
+    if (/\bkimi\b/i.test(model)) {
+        body.temperature = 1;
+        delete body.top_p;
     }
     if (body.reasoning && typeof body.reasoning === 'object') {
         const eff = body.reasoning.effort;
@@ -912,7 +949,7 @@ export function createOpenCodeChannel(transport) {
 
             if (upstreamProto === 'anthropic-messages') {
                 const useNative = req.rawProtocol === 'anthropic' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
-                const anthBody = useNative
+                let anthBody = useNative
                     ? { ...req.rawBody, model, stream: Boolean(req.stream) }
                     : { ...openAiChatToAnthropicBody({ ...req.body, model }, model), stream: Boolean(req.stream) };
                 if (useNative && req.applyReasoningOverrideToRaw) {
@@ -928,11 +965,17 @@ export function createOpenCodeChannel(transport) {
                         delete anthBody.temperature;
                         delete anthBody.top_p;
                         delete anthBody.top_k;
+                        if (anthBody.tool_choice && typeof anthBody.tool_choice === 'object' && (anthBody.tool_choice.type === 'any' || anthBody.tool_choice.type === 'tool')) {
+                            anthBody.tool_choice = { type: 'auto' };
+                        }
                         const curMax = Number(anthBody.max_tokens ?? 0);
                         if (!Number.isFinite(curMax) || curMax <= budget) {
                             anthBody.max_tokens = budget + 4096;
                         }
                     }
+                }
+                if (!isOfficialAnthropicEndpoint(url)) {
+                    anthBody = sanitizeThirdPartyAnthropicBody(anthBody, { model, clientBeta: req.clientHeaders?.['anthropic-beta'] });
                 }
                 return {
                     url,
@@ -948,10 +991,18 @@ export function createOpenCodeChannel(transport) {
                 const useNative = req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object' && !Array.isArray(req.rawBody);
                 let respBody;
                 if (useNative) {
-                    respBody = { ...req.rawBody, model, stream: Boolean(req.stream) };
+                    respBody = sanitizeNativeResponsesBody(req.rawBody, {
+                        allowNativeCompactionTrigger: false,
+                        stripPreviousResponseId: Boolean(req.isFailoverAttempt || !req.stickyHit),
+                    });
+                    respBody.model = model;
+                    respBody.stream = Boolean(req.stream);
                     if (req.applyReasoningOverrideToRaw) {
                         const normEff = normalizeOpenAiReasoningEffort(req.body?.reasoning_effort);
-                        if (normEff) {
+                        if (normEff === 'none') {
+                            delete respBody.reasoning;
+                        }
+                        else if (normEff) {
                             respBody.reasoning = { ...(typeof respBody.reasoning === 'object' && respBody.reasoning ? respBody.reasoning : {}), effort: normEff };
                         }
                     }
@@ -970,7 +1021,7 @@ export function createOpenCodeChannel(transport) {
             }
 
             if (upstreamProto === 'google-gemini') {
-                const gemBody = openAiChatToGeminiBody(req.body);
+                const gemBody = openAiChatToGeminiBody(req.body, model);
                 return {
                     url,
                     method: 'POST',
@@ -983,15 +1034,20 @@ export function createOpenCodeChannel(transport) {
             }
 
             const body = { ...req.body, model, stream: Boolean(req.stream) };
+            if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
+                body.max_tokens = body.max_completion_tokens;
+            }
+            for (const drop of ['max_completion_tokens', 'text', 'prompt_cache_key', 'output_config', 'context_management', 'thinking']) {
+                delete body[drop];
+            }
             if (req.rawProtocol && req.rawProtocol !== 'openai') {
-                delete body.prompt_cache_key;
-                delete body.output_config;
                 if (req.rawProtocol === 'anthropic' || req.rawProtocol === 'responses') {
                     delete body.metadata;
                 }
             }
             if (Array.isArray(body.messages)) {
-                body.messages = sanitizeToolHistory(body.messages).messages.map((m) => {
+                const roleFixed = body.messages.map((m) => (m && typeof m === 'object' && m.role === 'developer' ? { ...m, role: 'system' } : m));
+                body.messages = sanitizeToolHistory(roleFixed).messages.map((m) => {
                     if (m && typeof m === 'object' && ('thinking_signature' in m || '_redacted_thinking' in m || '_thinking_blocks' in m)) {
                         const copy = { ...m };
                         delete copy.thinking_signature;
@@ -1001,6 +1057,10 @@ export function createOpenCodeChannel(transport) {
                     }
                     return m;
                 });
+            }
+            if (/\bkimi\b/i.test(model)) {
+                body.temperature = 1;
+                delete body.top_p;
             }
             if (body.reasoning && typeof body.reasoning === 'object') {
                 const eff = body.reasoning.effort;
@@ -1031,17 +1091,22 @@ export function createOpenCodeChannel(transport) {
         classifyUpstreamError(status, body) {
             if (status === 401)
                 return 'token_expired';
+            if (status === 529)
+                return 'concurrency_limited';
             if (status === 429 || status === 402)
                 return 'quota_limited';
             const txt = JSON.stringify(body || '').toLowerCase();
+            if (status === 400 && /content.?filter|content.?policy|safety|guardrail|sensitive|blocked/i.test(txt)) {
+                return 'content_blocked';
+            }
             if (status === 403) {
-                if (txt.includes('quota') || txt.includes('limit') || txt.includes('balance') || txt.includes('credit') || txt.includes('insufficient')) {
+                if (!isContextLengthError(status, txt) && (txt.includes('quota') || txt.includes('limit') || txt.includes('balance') || txt.includes('credit') || txt.includes('insufficient'))) {
                     return 'quota_limited';
                 }
                 return 'token_expired';
             }
             if (status === 400 || status === 404 || status === 422) {
-                if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('credit')) {
+                if (!isContextLengthError(status, txt) && (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('credit'))) {
                     return 'quota_limited';
                 }
                 return 'fatal';

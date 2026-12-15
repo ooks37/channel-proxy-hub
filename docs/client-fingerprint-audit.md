@@ -29,3 +29,40 @@
 - **zcode-cn / zcode-intl**：默认基线升级至官方 `4.2.0`，`start-plan` 使用 `ai-sdk/anthropic/3.0.81` 并透传客户端 `x-session-id`，`coding-plan` 使用 `ai-sdk/openai-compatible/2.0.60`。
 - **loomy**：对齐 Electron `40.8.2` / Chrome `144.0.7559.236`，移除已废弃的 `loomy-version` 请求头。
 - **modelscope / custom-api**：推理端统一采用真实 SDK UA（`OpenAI/JS 7.72.0` / `Anthropic/JS 1.19.0` / `google-genai-sdk/3.7.0`），非流式清理 `stream_options`。
+
+---
+
+## 2026-12-15 客户端版本同步与全面请求伪装审计
+
+`refreshAllClientVersions({ force: true })` 全量探活 14/14 成功（failCount 0），`updatedCount: 11`。逐路核对官方发布接口与安装包后，同步以下 11 路客户端基线：
+
+| 通道 | 旧基线 | 新基线 | 核对依据 |
+|---|---|---|---|
+| workbuddy-cn | 5.12.3 | 5.13.1 | workbuddy.cn /v2/update；NSIS 安装包内 @genie/agent-cli 2.185.0 |
+| workbuddy-intl | 5.12.4 | 5.12.5 | workbuddy.ai /v2/update；内置 CLI 2.181.0 未变 |
+| autoclaw-cn | 2.8.0 | 2.8.1 | autoglm.aminer.cn latest.yml |
+| autoclaw-intl | 2.7.1 | 2.8.2 | autoglm-public-oss.z.ai latest.yml |
+| raccoon | 1.3.1 | 1.3.2 | xiaohuanxiong.com download/catalog 302 → 商汤小浣熊-1.3.2-x64.exe |
+| qoder | 1.1.111 | 1.1.112 | npmmirror @qoder-ai/qodercli/latest |
+| opencode | 2.4.5 | 2.5.1 | github.com/anomalyco/opencode releases/latest redirect |
+| zcode | 4.2.0 | 4.2.1 | zcode.z.ai electron manifest |
+| doubao | 3.48.6 | 3.50.0 | www.doubao.com/chat/ _ROUTER_DATA pc_version |
+| phanthyWork | 2.55.0 | 2.56.1 | updater-v3 windows-x86_64.json |
+| chrome | 158.0.8127.107 | 159.0.8154.59 | chrome-for-testing last-known-good-versions |
+
+未变：codearts 26.11.400、modelscopeSdk 1.40.3、phanthyLauncher 0.4.4。
+
+### 同步范围（17 个 src 文件 + dist 镜像）
+
+- `src/core/disguise/version-sync.js`：CLIENT_VERSION_DEFAULTS 的 11 个键基线 + probeVersion 的 Chrome UA 常量。
+- `src/channels/workbuddy-shared/disguise.js`：WB_CN_IDE_VERSION 5.13.1、WB_INTL_IDE_VERSION 5.12.5、CN CHAT UA 改为 `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`、Intl 改为 `WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0`、WB_WEB_UA Chrome 159、`getWorkBuddyChatUa` CN 分支 CLI/2.185.0；workbuddy-cn / workbuddy-intl 的说明文案同步。
+- `src/channels/autoclaw-shared/core.js`：AUTOCLAW_CN_VERSION 2.8.1、AUTOCLAW_INTL_VERSION 2.8.2（运行时 Chrome/Electron 常量不动）。
+- `src/channels/qoder-shared/core.js`：QODER_COSY_VERSION_CN/INTL 1.1.112。
+- `src/channels/raccoon/index.js`：RACCOON_CLIENT_VERSION 1.3.2、渲染层 UA 商汤小浣熊/1.3.2。
+- `src/channels/opencode/index.js`：OPENCODE_V1_CLIENT_VERSION 2.5.1。
+- `src/channels/zcode-shared/disguise.js` + zcode-cn / zcode-intl：ZCODE_APP_VERSION 4.2.1。
+- `src/channels/doubao-shared/index.js`：DOUBAO_DEFAULT_PC_VERSION 3.50.0、Chrome fallback 159。
+- `src/channels/phanthy-work/crypto.js`：phanthyWork fallback 2.56.1。
+- `src/channels/modelscope-shared/core.js` / `src/channels/officeace/index.js`：Chrome 159 UA。
+- `src/core/auth/remote-browser-session.js` / `remote-login-manager.js`：CHROME_DISGUISE_MAJOR 158→159、Chrome/159.0.0.0 UA 全链路。
+- `scripts/smoke-test.mjs`：所有硬编码版本断言同步至新基线。
