@@ -31,6 +31,7 @@ import { GlobalSmartRouter } from './core/router/global-smart-router.js';
 import { SingleFlightRefreshMutex } from './core/router/single-flight-refresh.js';
 import { AccountLimiter } from './core/router/account-limiter.js';
 import { PromptSanitizer } from './core/disguise/prompt-sanitizer.js';
+import { DisguiseWatchManager } from './core/disguise/disguise-watch-manager.js';
 import { GatewayResponseCache } from './core/cache/response-cache.js';
 import { ChannelScheduler } from './core/scheduler/channel-scheduler.js';
 import { RemoteLoginManager } from './core/auth/remote-login-manager.js';
@@ -212,6 +213,11 @@ export async function buildApp(options = {}) {
         notifier,
         buildFullExportJson: () => buildFullBackupJson(backupIoDeps),
         importFullJson: (payload) => importFullBackupJson(backupIoDeps, payload),
+    });
+    const disguiseWatchManager = new DisguiseWatchManager({
+        db,
+        rootDir: path.resolve(__dirname, '..'),
+        notifier,
     });
     const app = Fastify({
         logger: false,
@@ -517,6 +523,7 @@ export async function buildApp(options = {}) {
         responseCache,
         updateManager,
         ossBackupManager,
+        disguiseWatchManager,
     });
     registerAdminChannelRoutes(app, {
         registry,
@@ -663,8 +670,10 @@ export async function buildApp(options = {}) {
         scheduler.startAll();
         updateManager.startAutoCheck();
         ossBackupManager.startSchedule();
+        disguiseWatchManager.startSchedule();
     }
     app.addHook('onClose', async () => {
+        disguiseWatchManager.stopSchedule();
         ossBackupManager.stopSchedule();
         updateManager.stopAutoCheck();
         scheduler.stopAll();

@@ -47,6 +47,7 @@
 
 ### 6. 高可用 429 容灾、安全护栏与 GitHub 在线热更新
 - **全链路 429 & 并发容灾**：First-Chunk Gate（首包前无感故障转移）、AIMD 自适应并发控流、ZCode 释放锁冷却间距与按模型独立额度桶（`hasDepletedModelBucket`）、多 Key 池饱和秒切备用通道、失效 Keep-Alive 连接单次无感重试、SSE 心跳保活与空闲流断连保护。
+- **内置可选客户端伪装监控（`系统设置 → 伪装监控`）**：默认关闭、按需开启；定时探测 14 路官方客户端版本源，发现新版本自动登记「待同步」、可选下载官方安装包并触发去重 Webhook 告警；一键运行全量请求伪装审计（通道常量 / UA / 旧版本残留），状态持久化于 SQLite。
 - **GitHub 在线热更新中心（`系统设置 → 在线更新`）**：支持一键检测 GitHub 新版本、5 阶段可视化升级流水线与实时终端日志；纯前端/文档变更**零重启即时生效**，后端变更自动执行 SQLite `VACUUM INTO` 热备份 → 语法与隔离干跑预检 → 流式请求优雅排空 → 独立 Watchdog 监控重启，健康检查失败自动 `git reset` 回滚。
 - **安全与观测**：Scrypt 管理员密码认证、多 API Key 模型/通道白名单与限流、可选 AES-256-GCM 凭据加密、SSRF 防护、敏感字段自动脱敏、Prometheus `/metrics` 指标与飞书/通用 Webhook 告警。
 
@@ -127,11 +128,11 @@ ADMIN_PASSWORD="change-me-strong-password" PORT=3065 npm start
 ADMIN_PASSWORD="dev-password" PORT=3065 npm run dev
 ```
 
-### 校验与 71 项回归测试
+### 校验与 80 项回归测试
 
 ```bash
 npm run build:check   # 校验 src/dist 一致性、web/overlays 一致性与版本号统一
-npm run test:smoke    # 运行 71 项端到端回归测试门禁
+npm run test:smoke    # 运行 80 项端到端回归测试门禁
 ```
 
 ---

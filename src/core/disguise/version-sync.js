@@ -117,7 +117,7 @@ async function defaultFetch(url, init = {}) {
     }
 }
 
-async function probeVersion(key, fetcher) {
+export async function probeVersion(key, fetcher) {
     const f = fetcher || defaultFetch;
     const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36';
     if (key === 'workbuddyCn' || key === 'workbuddyIntl') {

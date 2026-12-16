@@ -156,7 +156,7 @@ socks5h://u:p@9.9.9.9:1080 节点备注`},null,512),[[Ot,f.value]]),p("div",Aht,
   emits:["notify","refresh-sidebar","open-proxies","open-pod","tab-change"],
   setup(r,{emit:e}){
     const t=r,n=e;
-    const _SET_TABS=["keys","defaults","retry","guardrails","system","oss","update"];
+    const _SET_TABS=["keys","defaults","retry","guardrails","system","oss","update","disguise"];
     const _parseSetTab=()=>{
       if(_SET_TABS.includes(r.initialTab))return r.initialTab;
       if(typeof window>"u")return"keys";
@@ -498,7 +498,8 @@ print(resp.choices[0].message.content)`;
             yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="guardrails"}]),onClick:()=>_setTab("guardrails")},[yt(St,{name:"shield",size:14}),yt("span",null,"安全护栏与巡检"),yt("span",{class:"tab-count"},String(u.value.length+c.value.length))]),
             yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="system"}]),onClick:()=>_setTab("system")},[yt(St,{name:"server",size:14}),yt("span",null,"备份导入与登录保护")]),
             yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="oss"}]),onClick:()=>_setTab("oss")},[yt(St,{name:"upload",size:14}),yt("span",null,"OSS 备份")]),
-            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="update"}]),onClick:()=>_setTab("update")},[yt(St,{name:"refresh",size:14}),yt("span",null,"在线更新"),updateAheadCount.value>0?yt("span",{class:"tab-count",style:{background:"var(--accent-soft)",color:"var(--accent)"}},`+${updateAheadCount.value}`):ot("",!0)])
+            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="update"}]),onClick:()=>_setTab("update")},[yt(St,{name:"refresh",size:14}),yt("span",null,"在线更新"),updateAheadCount.value>0?yt("span",{class:"tab-count",style:{background:"var(--accent-soft)",color:"var(--accent)"}},`+${updateAheadCount.value}`):ot("",!0)]),
+            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="disguise"}]),onClick:()=>_setTab("disguise")},[yt(St,{name:"shield",size:14}),yt("span",null,"伪装监控")])
           ])
         ])
       ]),
@@ -898,6 +899,10 @@ print(resp.choices[0].message.content)`;
         }):ot("",!0),
 
         a.value==="update"&&(globalThis.__CPH_PRO__&&globalThis.__CPH_PRO__.SettingsUpdatePanel)?yt(globalThis.__CPH_PRO__.SettingsUpdatePanel,{
+          onNotify:(msg,lv)=>n("notify",msg,lv)
+        }):ot("",!0),
+
+        a.value==="disguise"&&(globalThis.__CPH_PRO__&&globalThis.__CPH_PRO__.SettingsDisguiseWatchPanel)?yt(globalThis.__CPH_PRO__.SettingsDisguiseWatchPanel,{
           onNotify:(msg,lv)=>n("notify",msg,lv)
         }):ot("",!0)
       ]),
@@ -1446,7 +1451,7 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
     $==="pods"?P[1]?(a.value=P[1],i.value=(P[1]==="opencode"&&!["accounts","models","reports","logs"].includes(P[2]))?(P[2]&&window.history.replaceState(null,"","#pods/opencode/accounts"),"accounts"):(P[2]||"accounts")):a.value=null:
     $==="custom-api"?(a.value=null,_capiTab.value=["accounts","models","reports","logs"].includes(P[1])?P[1]:"accounts"):
     $==="router"?(a.value=null,_routerTab.value=["routes","playground"].includes(P[1])?P[1]:"routes"):
-    $==="settings"?(a.value=null,_setImportFocus.value=P[1]==="import",_setTab.value=P[1]==="import"?"system":["keys","defaults","retry","guardrails","system","oss","update"].includes(P[1])?P[1]:"keys"):
+    $==="settings"?(a.value=null,_setImportFocus.value=P[1]==="import",_setTab.value=P[1]==="import"?"system":["keys","defaults","retry","guardrails","system","oss","update","disguise"].includes(P[1])?P[1]:"keys"):
     a.value=null;
   }
   async function y(){
@@ -1788,4 +1793,4 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
       ):ot("",!0)
     ],2)
   );
-}});globalThis.__CPH_BUNDLE_VER__="1.6.6";globalThis.__CPH_RUNTIME__={openAliyunCaptcha:nm,vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct,ModelPlayground:Ik}};try{const _pro=await import("./cph-pro-views.js?v=1.6.6");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalRouterView:_pro.create_GlobalRouterView(),CreditsHubView:_pro.create_CreditsHubView(),SettingsCacheStickyPanel:_pro.create_SettingsCacheStickyPanel(),SettingsSystemOpsPanel:_pro.create_SettingsSystemOpsPanel(),SettingsOssBackupPanel:_pro.create_SettingsOssBackupPanel(),SettingsUpdatePanel:_pro.create_SettingsUpdatePanel(),AccountCredentialModal:_pro.create_AccountCredentialModal(),fetchNextProxyPreview:_pro.fetchNextProxyPreview,formatAutoProxyLabel:_pro.formatAutoProxyLabel,GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),SettingsRetryPanel:_pro.create_SettingsRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}try{const _st=await import("./cph-pod-studios.js?v=1.6.6");const _reg=_st.createPodStudioRegistry();globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{getPodView:_reg.getPodView,studioIds:_reg.studioIds});}catch(_se){console.error("[CPH-STUDIOS] load failed:",_se);}try{const _av2=await import("./cph-activities-v2.js?v=1.6.6");globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{ActivitiesTabPro:_av2.create_ActivitiesTabProV2()});}catch(_ae){console.error("[CPH-ACT-V2] load failed:",_ae);}F3(k1t).mount("#app");
+}});globalThis.__CPH_BUNDLE_VER__="1.7.0";globalThis.__CPH_RUNTIME__={openAliyunCaptcha:nm,vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct,ModelPlayground:Ik}};try{const _pro=await import("./cph-pro-views.js?v=1.7.0");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalRouterView:_pro.create_GlobalRouterView(),CreditsHubView:_pro.create_CreditsHubView(),SettingsCacheStickyPanel:_pro.create_SettingsCacheStickyPanel(),SettingsSystemOpsPanel:_pro.create_SettingsSystemOpsPanel(),SettingsOssBackupPanel:_pro.create_SettingsOssBackupPanel(),SettingsUpdatePanel:_pro.create_SettingsUpdatePanel(),SettingsDisguiseWatchPanel:_pro.create_SettingsDisguiseWatchPanel(),AccountCredentialModal:_pro.create_AccountCredentialModal(),fetchNextProxyPreview:_pro.fetchNextProxyPreview,formatAutoProxyLabel:_pro.formatAutoProxyLabel,GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),SettingsRetryPanel:_pro.create_SettingsRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}try{const _st=await import("./cph-pod-studios.js?v=1.7.0");const _reg=_st.createPodStudioRegistry();globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{getPodView:_reg.getPodView,studioIds:_reg.studioIds});}catch(_se){console.error("[CPH-STUDIOS] load failed:",_se);}try{const _av2=await import("./cph-activities-v2.js?v=1.7.0");globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{ActivitiesTabPro:_av2.create_ActivitiesTabProV2()});}catch(_ae){console.error("[CPH-ACT-V2] load failed:",_ae);}F3(k1t).mount("#app");

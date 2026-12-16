@@ -1,6 +1,6 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.6.6';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.6.6';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.7.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.7.0';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -11599,6 +11599,303 @@ export function create_SettingsOssBackupPanel() {
                   }, confirmModal.value.confirmText || '确认'),
                 ]),
               ]),
+            ])
+          : null,
+      ]);
+    },
+  });
+}
+
+export function create_SettingsDisguiseWatchPanel() {
+  const R = globalThis.__CPH_RUNTIME__;
+  const { defineComponent, ref, computed, onMounted, onUnmounted, createVNode: h, normalizeClass: wt } = R.vue;
+  const Icon = R.Icon;
+
+  function fmtTimeBj(ts) {
+    if (!ts) return '尚未执行';
+    const ms = typeof ts === 'number' ? ts : Date.parse(String(ts));
+    if (!Number.isFinite(ms) || ms <= 0) return '—';
+    const d = new Date(ms + 8 * 3600_000);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+  }
+  function fmtSize(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return '0 B';
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  return defineComponent({
+    name: 'SettingsDisguiseWatchPanel',
+    emits: ['notify'],
+    setup(_props, { emit }) {
+      const status = ref(null);
+      const loading = ref(false);
+      const saving = ref(false);
+      const checking = ref(false);
+      const auditing = ref(false);
+      const form = ref({ enabled: false, intervalMin: 60, downloadEnabled: true, auditEnabled: true, notifyWebhook: true });
+
+      const clientRows = computed(() => {
+        const snap = status.value?.snapshot?.clients || {};
+        const latest = status.value?.state?.latest || {};
+        const pendingMap = new Map((status.value?.state?.pendingUpdates || []).map((p) => [`${p.key}@${p.to}`, p]));
+        return Object.entries(snap).map(([key, info]) => {
+          const live = latest[key] || null;
+          const pending = (status.value?.state?.pendingUpdates || []).find((p) => p.key === key) || null;
+          const baked = info.defaultVersion;
+          const active = info.activeVersion;
+          const upstream = live?.version || active;
+          let stateLabel = '已对齐';
+          let tone = 'green';
+          if (live && live.ok === false) { stateLabel = '探测异常'; tone = 'red'; }
+          else if (pending) { stateLabel = '待同步'; tone = 'amber'; }
+          else if (live && live.updated) { stateLabel = '有更新'; tone = 'blue'; }
+          else if (active !== baked) { stateLabel = '已热升级'; tone = 'blue'; }
+          return {
+            key,
+            label: info.label || key,
+            baked,
+            active,
+            upstream,
+            live,
+            pending,
+            stateLabel,
+            tone,
+            download: pending?.download || null,
+          };
+        });
+      });
+
+      const auditSummary = computed(() => status.value?.state?.lastAuditSummary || null);
+      const auditFindings = computed(() => status.value?.state?.latestAudit?.findings || []);
+      const historyRows = computed(() => (status.value?.state?.history || []).slice(0, 12));
+
+      function hydrate(st) {
+        status.value = st;
+        const c = st?.config || {};
+        form.value = {
+          enabled: Boolean(c.enabled),
+          intervalMin: Number.isFinite(Number(c.intervalMin)) ? Number(c.intervalMin) : 60,
+          downloadEnabled: c.downloadEnabled !== false,
+          auditEnabled: c.auditEnabled !== false,
+          notifyWebhook: c.notifyWebhook !== false,
+        };
+      }
+
+      async function loadStatus() {
+        loading.value = true;
+        try {
+          hydrate(await R.apiFetch('/api/system/disguise-watch/status'));
+        } catch (err) {
+          emit('notify', err?.message || '加载伪装监控状态失败', 'error');
+        } finally {
+          loading.value = false;
+        }
+      }
+
+      async function saveConfig() {
+        if (saving.value) return;
+        saving.value = true;
+        try {
+          const res = await R.apiFetch('/api/system/disguise-watch/config', { method: 'PATCH', body: JSON.stringify(form.value) });
+          emit('notify', res?.config?.enabled ? `伪装监控已开启（每 ${res.config.intervalMin} 分钟巡检）` : '伪装监控已保存（当前关闭）');
+          await loadStatus();
+        } catch (err) {
+          emit('notify', err?.message || '保存伪装监控配置失败', 'error');
+        } finally {
+          saving.value = false;
+        }
+      }
+
+      async function runCheckNow() {
+        if (checking.value) return;
+        checking.value = true;
+        try {
+          const res = await R.apiFetch('/api/system/disguise-watch/check', { method: 'POST', body: '{}', timeoutMs: 120000 });
+          if (res?.skipped) {
+            emit('notify', `巡检已跳过：${res.skipped}`, 'warn');
+          } else {
+            const newly = (res?.newlyDetected || []).length;
+            const pending = (res?.pendingUpdates || []).length;
+            emit('notify', `巡检完成：探测 ${res?.sync?.okCount ?? 0}/${res?.sync?.checkedCount ?? 0} 成功，新发现 ${newly} 项更新，待同步 ${pending} 项`);
+          }
+          await loadStatus();
+        } catch (err) {
+          emit('notify', err?.message || '伪装监控巡检失败', 'error');
+        } finally {
+          checking.value = false;
+        }
+      }
+
+      async function runAuditNow() {
+        if (auditing.value) return;
+        auditing.value = true;
+        try {
+          const res = await R.apiFetch('/api/system/disguise-watch/audit', { method: 'POST', body: '{}' });
+          const s = res?.audit?.summary || {};
+          emit('notify', `伪装审计完成：PASS ${s.pass ?? 0} / WARN ${s.warn ?? 0} / FAIL ${s.fail ?? 0}`);
+          await loadStatus();
+        } catch (err) {
+          emit('notify', err?.message || '伪装审计失败', 'error');
+        } finally {
+          auditing.value = false;
+        }
+      }
+
+      let timer = null;
+      onMounted(() => {
+        loadStatus();
+        timer = setInterval(() => { if (!loading.value && !checking.value) loadStatus(); }, 30000);
+      });
+      onUnmounted(() => { if (timer) clearInterval(timer); });
+
+      const INTERVALS = [
+        { v: 5, label: '5 分钟' }, { v: 15, label: '15 分钟' }, { v: 30, label: '30 分钟' },
+        { v: 60, label: '1 小时' }, { v: 120, label: '2 小时' }, { v: 360, label: '6 小时' },
+        { v: 720, label: '12 小时' }, { v: 1440, label: '24 小时' },
+      ];
+
+      return () => h('div', { style: { 'grid-column': '1 / -1', display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+        h('section', { class: 'cph-cfg-card' }, [
+          h('div', { class: 'cph-cfg-head' }, [
+            h('div', null, [
+              h('div', { class: 'cph-cfg-title' }, '客户端伪装版本监控（内置可选）'),
+              h('div', { class: 'cph-cfg-sub' }, '定时探测 14 路官方客户端版本源，发现新版自动下载安装包并做全量请求伪装审计 · 上次巡检：' + fmtTimeBj(status.value?.state?.lastCheckAt)),
+            ]),
+            h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+              h('button', { type: 'button', class: 'btn sm', disabled: loading.value, onClick: loadStatus }, loading.value ? '刷新中...' : '刷新'),
+              h('button', { type: 'button', class: 'btn sm', disabled: auditing.value, onClick: runAuditNow }, auditing.value ? '审计中...' : '立即伪装审计'),
+              h('button', { type: 'button', class: 'btn primary sm', disabled: checking.value, onClick: runCheckNow }, checking.value ? '巡检中...' : '立即巡检官方版本'),
+            ]),
+          ]),
+          h('div', { class: 'cph-cfg-body', style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
+            h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(190px, 1fr))', gap: '10px', 'align-items': 'end' } }, [
+              h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                h('label', null, '启用后台定时巡检'),
+                h('label', { class: 'row', style: { gap: '8px', cursor: 'pointer', padding: '7px 0' } }, [
+                  h('input', { type: 'checkbox', checked: !!form.value.enabled, onChange: (ev) => { form.value.enabled = ev.target.checked; } }),
+                  h('span', { style: { 'font-size': '12.5px' } }, form.value.enabled ? '已开启（后台定时探测）' : '未开启（仅手动）'),
+                ]),
+              ]),
+              h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                h('label', null, '巡检周期'),
+                h('select', { class: 'select', value: String(form.value.intervalMin), onChange: (ev) => { form.value.intervalMin = Number(ev.target.value); } },
+                  INTERVALS.map((it) => h('option', { key: it.v, value: String(it.v) }, it.label))),
+              ]),
+              h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                h('label', null, '发现新版本时'),
+                h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', padding: '4px 0' } }, [
+                  h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                    h('input', { type: 'checkbox', checked: !!form.value.downloadEnabled, onChange: (ev) => { form.value.downloadEnabled = ev.target.checked; } }),
+                    h('span', null, '自动下载官方安装包'),
+                  ]),
+                  h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                    h('input', { type: 'checkbox', checked: !!form.value.notifyWebhook, onChange: (ev) => { form.value.notifyWebhook = ev.target.checked; } }),
+                    h('span', null, '发送 Webhook 告警'),
+                  ]),
+                ]),
+              ]),
+              h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                h('label', null, '审计与状态'),
+                h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', padding: '4px 0' } }, [
+                  h('span', { class: wt(['pill', status.value?.running ? 'amber' : 'green']), style: { 'font-size': '10.5px' } }, status.value?.running ? '巡检进行中' : '空闲'),
+                  h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '下次：' + fmtTimeBj(status.value?.nextRunAt)),
+                ]),
+              ]),
+            ]),
+            h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '6px' } }, [
+              h('button', { type: 'button', class: 'btn primary sm', disabled: saving.value, onClick: saveConfig }, saving.value ? '保存中...' : '保存监控配置'),
+            ]),
+          ]),
+        ]),
+
+        h('section', { class: 'cph-cfg-card' }, [
+          h('div', { class: 'cph-cfg-head' }, [
+            h('div', null, [
+              h('div', { class: 'cph-cfg-title' }, '14 路官方客户端版本对照'),
+              h('div', { class: 'cph-cfg-sub' }, '内置基线 / 运行时生效版本 / 官方上游最新版本；「待同步」表示源码伪装常量尚未更新到新版本'),
+            ]),
+          ]),
+          h('div', { class: 'cph-cfg-body' }, [
+            clientRows.value.length === 0
+              ? h('div', { class: 'text-muted', style: { 'font-size': '12px' } }, loading.value ? '正在加载版本状态...' : '暂无版本数据')
+              : h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fill, minmax(250px, 1fr))', gap: '8px' } },
+                  clientRows.value.map((c) => h('div', {
+                    key: c.key,
+                    style: { padding: '8px 10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' },
+                  }, [
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
+                      h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, c.label),
+                      h('span', { class: wt(['pill', c.tone]), style: { 'font-size': '10.5px' } }, c.stateLabel),
+                    ]),
+                    h('div', { class: 'mono', style: { 'font-size': '12px', 'margin-top': '4px', color: 'var(--ink)' } }, `内置 v${c.baked}${c.active !== c.baked ? ` · 生效 v${c.active}` : ''}`),
+                    h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
+                      c.live
+                        ? (c.live.ok === false ? `探测失败：${c.live.error || '未知错误'}` : `官方最新 v${c.live.version} · 检测于 ${fmtTimeBj(c.live.checkedAt)}`)
+                        : '尚未探测'),
+                    c.pending && c.pending.download
+                      ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
+                          c.pending.download.status === 'downloaded' || c.pending.download.status === 'exists'
+                            ? `安装包：${c.pending.download.status === 'downloaded' ? '已下载' : '已存在'} ${fmtSize(c.pending.download.size)}`
+                            : `安装包：${c.pending.download.reason || c.pending.download.error || c.pending.download.status}`)
+                      : null,
+                  ]))
+                ),
+          ]),
+        ]),
+
+        h('section', { class: 'cph-cfg-card' }, [
+          h('div', { class: 'cph-cfg-head' }, [
+            h('div', null, [
+              h('div', { class: 'cph-cfg-title' }, '请求伪装审计结果'),
+              h('div', { class: 'cph-cfg-sub' }, '核对源码通道伪装常量 / UA 字符串是否与当前生效版本一致，并扫描旧版本残留 · 上次审计：' + fmtTimeBj(status.value?.state?.lastAuditAt)),
+            ]),
+            auditSummary.value
+              ? h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                  h('span', { class: 'pill green', style: { 'font-size': '11px' } }, `PASS ${auditSummary.value.pass ?? 0}`),
+                  h('span', { class: wt(['pill', (auditSummary.value.warn ?? 0) > 0 ? 'amber' : 'green']), style: { 'font-size': '11px' } }, `WARN ${auditSummary.value.warn ?? 0}`),
+                  h('span', { class: wt(['pill', (auditSummary.value.fail ?? 0) > 0 ? 'red' : 'green']), style: { 'font-size': '11px' } }, `FAIL ${auditSummary.value.fail ?? 0}`),
+                ])
+              : null,
+          ]),
+          h('div', { class: 'cph-cfg-body' }, [
+            auditFindings.value.length === 0
+              ? h('div', { class: 'text-muted', style: { 'font-size': '12px' } }, status.value?.state?.lastAuditAt ? '无发现（伪装常量与当前基线全部一致）' : '尚未执行审计')
+              : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px' } },
+                  auditFindings.value.slice(0, 20).map((f, i) => h('div', { key: i, class: 'row', style: { gap: '8px', 'align-items': 'flex-start', 'font-size': '12px' } }, [
+                    h('span', { class: wt(['pill', f.level === 'FAIL' ? 'red' : 'amber']), style: { 'font-size': '10.5px', 'flex-shrink': '0' } }, f.level),
+                    h('span', { class: 'text-muted', style: { 'flex-shrink': '0' } }, `[${f.area}]`),
+                    h('span', { style: { color: 'var(--ink-secondary)', 'word-break': 'break-all' } }, f.message),
+                  ]))),
+          ]),
+        ]),
+
+        historyRows.value.length > 0
+          ? h('section', { class: 'cph-cfg-card' }, [
+              h('div', { class: 'cph-cfg-head' }, [
+                h('div', null, [
+                  h('div', { class: 'cph-cfg-title' }, '巡检与更新事件历史'),
+                  h('div', { class: 'cph-cfg-sub' }, `最近 ${historyRows.value.length} 条（同一版本更新只告警一次，不重复刷屏）`),
+                ]),
+              ]),
+              h('div', { class: 'cph-cfg-body', style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } },
+                historyRows.value.map((rec, i) => h('div', {
+                  key: i,
+                  class: 'row',
+                  style: { 'justify-content': 'space-between', gap: '8px', padding: '6px 10px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '12px', 'flex-wrap': 'wrap' },
+                }, [
+                  h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                    h('span', { class: wt(['pill', rec.type === 'update-detected' ? 'amber' : rec.type === 'update-resolved' ? 'green' : 'red']), style: { 'font-size': '10.5px' } },
+                      rec.type === 'update-detected' ? '发现更新' : rec.type === 'update-resolved' ? '已同步' : '异常'),
+                    h('span', { style: { color: 'var(--ink-secondary)' } },
+                      rec.type === 'update-detected' || rec.type === 'update-resolved'
+                        ? (rec.updates ? rec.updates.map((u) => `${u.key} ${u.from} → ${u.to}`).join('，') : `${rec.key} ${rec.from} → ${rec.to}`)
+                        : (rec.error || '')),
+                  ]),
+                  h('span', { class: 'mono text-muted', style: { 'font-size': '11.5px' } }, fmtTimeBj(rec.at)),
+                ]))),
             ])
           : null,
       ]);

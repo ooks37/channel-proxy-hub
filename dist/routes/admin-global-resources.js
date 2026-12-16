@@ -1696,6 +1696,48 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(status).send({ error: err?.message || '启动版本回滚失败' });
         }
     });
+    // ── 6b. Optional Built-in Client Disguise Watch (official version tracker + audit) ──
+    app.get('/api/system/disguise-watch/status', async (_req, reply) => {
+        if (!deps.disguiseWatchManager) {
+            return reply.code(503).send({ error: '客户端伪装监控模块不可用' });
+        }
+        return deps.disguiseWatchManager.getStatus();
+    });
+    app.patch('/api/system/disguise-watch/config', async (req, reply) => {
+        if (!deps.disguiseWatchManager) {
+            return reply.code(503).send({ error: '客户端伪装监控模块不可用' });
+        }
+        try {
+            const res = deps.disguiseWatchManager.saveConfig(req.body || {});
+            return { ok: true, ...res };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '保存伪装监控配置失败' });
+        }
+    });
+    app.post('/api/system/disguise-watch/check', async (_req, reply) => {
+        if (!deps.disguiseWatchManager) {
+            return reply.code(503).send({ error: '客户端伪装监控模块不可用' });
+        }
+        try {
+            return await deps.disguiseWatchManager.runCheck({ trigger: 'manual' });
+        }
+        catch (err) {
+            return reply.code(502).send({ ok: false, error: err?.message || '伪装监控巡检失败' });
+        }
+    });
+    app.post('/api/system/disguise-watch/audit', async (_req, reply) => {
+        if (!deps.disguiseWatchManager) {
+            return reply.code(503).send({ error: '客户端伪装监控模块不可用' });
+        }
+        try {
+            const audit = deps.disguiseWatchManager.runAudit();
+            return { ok: true, audit };
+        }
+        catch (err) {
+            return reply.code(500).send({ error: err?.message || '伪装审计失败' });
+        }
+    });
     // ── 7. Universal OSS/S3 Cloud Backup Center ─────────────────────────
     app.get('/api/system/oss-backup/config', async (_req, reply) => {
         if (!deps.ossBackupManager) {

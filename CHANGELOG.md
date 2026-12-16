@@ -7,6 +7,19 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.7.0] — 2026-12-16
+
+### 内置可选「客户端伪装监控」（合并 dd-disguise-watch 能力）
+- **系统设置新增独立「伪装监控」标签页（`#settings/disguise`）**：默认关闭、按需开启，无需额外进程或目录即可在控制台内完成官方客户端版本巡检与请求伪装审计。
+- **后台定时巡检**：可选 `5 分钟 ~ 24 小时` 周期，复用主项目 `version-sync` 的 14 路官方探测源（`probeVersion` 已导出），发现高于内置基线的新版本后自动登记「待同步」、可选自动下载官方安装包到 `data/disguise-downloads/<key>/<version>/`。
+- **更新去重与 Webhook 告警**：同一 `key + 新版本号` 只记录一次、只告警一次（12 小时去重），不再像外部脚本那样每轮重复刷事件；当内置基线通过发版追平后自动标记「已同步」并移出待同步列表。
+- **请求伪装审计**：核对 14 路 `CLIENT_VERSION_DEFAULTS`、11 个通道版本常量、phanthyWork / Chrome fallback 常量、4 组 UA 字符串，并扫描旧版本残留，返回 `PASS / WARN / FAIL` 与逐条 findings。
+- **新增 API**：`GET /api/system/disguise-watch/status`、`PATCH /api/system/disguise-watch/config`、`POST /api/system/disguise-watch/check`、`POST /api/system/disguise-watch/audit`；配置与状态持久化在 SQLite `app_meta`（`disguise_watch_config_v1` / `disguise_watch_state_v1`），随全量备份/恢复迁移。
+- **新增模块**：`src/core/disguise/disguise-audit.js`（审计 + 安装包地址解析/下载）与 `src/core/disguise/disguise-watch-manager.js`（调度、去重、告警、状态管理）；`version-sync.js` 导出 `probeVersion` 供复用。
+- **测试覆盖**：新增第 80 项端到端测试，全量 80/80 smoke 通过。
+
+---
+
 ## [v1.6.6] — 2026-12-16
 
 ### 修复全局路由模型测试场传参 Bug、Loomy 滑块风控排障提示与 PM2 优雅停机超时

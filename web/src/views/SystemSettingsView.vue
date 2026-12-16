@@ -12,7 +12,7 @@ const emit = defineEmits<{
   (e: 'open-pod', channelId: string): void;
 }>();
 
-const activeTab = ref<'keys' | 'defaults' | 'guardrails' | 'import' | 'system'>('keys');
+const activeTab = ref<'keys' | 'defaults' | 'guardrails' | 'import' | 'system' | 'oss' | 'update' | 'disguise'>('keys');
 const channels = ref<any[]>(props.initialChannels || []);
 const apiKeys = ref<any[]>([]);
 const revealedKeys = ref<Record<string, boolean>>({});

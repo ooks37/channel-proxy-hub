@@ -11867,3 +11867,155 @@ test("79. v1.6.5: 24-Channel & Stream Translator Regressions — Gemini usage/qu
     assert.equal(dbTurn.forced, true);
     assert.ok(!dbTurn.prompt.includes("A".repeat(200)), "Doubao tool turn must omit huge inline base64 data URIs");
 });
+
+test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check/download dedupe, update detection, webhook alert & UI parity", async () => {
+    const fsMod = await import("node:fs");
+    const pathMod = await import("node:path");
+    const osMod = await import("node:os");
+    const { DisguiseWatchManager } = await import("../dist/core/disguise/disguise-watch-manager.js");
+    const { runDisguiseAudit, readHubDefaults, resolveArtifactUrl } = await import("../dist/core/disguise/disguise-audit.js");
+    const { CLIENT_VERSION_DEFAULTS, resetDynamicClientVersions, getClientVersionSnapshot } = await import("../dist/core/disguise/version-sync.js");
+
+    // 1. Audit against the real source tree: defaults match, constants match, no findings at baseline
+    const hubRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+    const audit = runDisguiseAudit({ hubDir: hubRoot, snapshot: getClientVersionSnapshot(), previousVersions: {} });
+    assert.equal(audit.summary.fail, 0, "baseline disguise audit must have 0 FAIL");
+    assert.equal(audit.summary.warn, 0, "baseline disguise audit must have 0 WARN");
+    assert.equal(audit.versionRows.length, 14);
+    assert.equal(readHubDefaults(hubRoot).raccoon, CLIENT_VERSION_DEFAULTS.raccoon.version);
+
+    // 2. DisguiseWatchManager unit: config validation, runCheck with mock fetcher, pending dedupe & webhook
+    const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "cph-dw-test-"));
+    const { createDatabase } = await import("../dist/db/index.js");
+    const db = createDatabase(":memory:");
+    const alerts = [];
+    const notifier = { notify: async (a, o) => { alerts.push({ a, o }); return { sent: true }; } };
+    const mgr = new DisguiseWatchManager({ db, rootDir: hubRoot, downloadsRoot: tmpDir, notifier });
+    try {
+        const defCfg = mgr.getConfig();
+        assert.equal(defCfg.enabled, false, "disguise watch must be opt-in (disabled by default)");
+        assert.equal(defCfg.intervalMin, 60);
+        assert.throws(() => mgr.saveConfig({ intervalMin: 7 }), /巡检周期仅支持/);
+        const saved = mgr.saveConfig({ enabled: true, intervalMin: 30, downloadEnabled: false, notifyWebhook: true });
+        assert.equal(saved.config.enabled, true);
+        assert.equal(saved.config.intervalMin, 30);
+
+        resetDynamicClientVersions();
+        const mockFetcher = async (url) => {
+            if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.3-win.exe" } };
+            if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.1" }) };
+            if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.12.5" }) };
+            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.8.1\n" };
+            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.8.2\n" };
+            if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
+            if (url.includes("pypi.org")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.1.113" }) };
+            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.5.1" } };
+            if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.50.0"}}}};</script>' };
+            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.1" }) };
+            if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
+            if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.59" } } }) };
+            throw new Error("unexpected url " + url);
+        };
+
+        const r1 = await mgr.runCheck({ trigger: "manual", fetcher: mockFetcher });
+        assert.equal(r1.ok, true);
+        assert.equal(r1.newlyDetected.length, 1, "only raccoon should be detected as updated");
+        assert.equal(r1.newlyDetected[0].key, "raccoon");
+        assert.equal(r1.newlyDetected[0].to, "1.3.3");
+        assert.equal(r1.pendingUpdates.length, 1);
+        assert.equal(alerts.length, 1, "fresh update must fire one webhook alert");
+        assert.equal(alerts[0].a.event, "client_version_update");
+        assert.ok(alerts[0].o.dedupeKey.includes("raccoon:1.3.3"));
+
+        // Second check with the same mock: deduped, no duplicate pending entry or alert
+        const r2 = await mgr.runCheck({ trigger: "manual", fetcher: mockFetcher });
+        assert.equal(r2.ok, true);
+        assert.equal(r2.newlyDetected.length, 0, "same version must not be reported again");
+        assert.equal(r2.pendingUpdates.length, 1, "pending update list must stay deduped");
+        assert.equal(alerts.length, 1, "webhook must not fire twice for the same version");
+
+        // Status snapshot reflects pending update + audit summary
+        const st = mgr.getStatus();
+        assert.equal(st.config.enabled, true);
+        assert.equal(st.state.pendingUpdates.length, 1);
+        assert.ok(st.state.lastAuditSummary && typeof st.state.lastAuditSummary.pass === "number");
+        assert.equal(st.state.previousVersions.raccoon, "1.3.2");
+        assert.ok(Array.isArray(st.state.history) && st.state.history.length >= 1);
+
+        // Audit with previousVersions still finds no stale residue in raccoon files at current baseline
+        const a2 = mgr.runAudit();
+        assert.equal(a2.summary.fail, 0);
+    }
+    finally {
+        resetDynamicClientVersions();
+        mgr.stopSchedule();
+        db.close();
+        fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 3. Artifact resolver returns a URL or explicit skip (no network dependency for doubao)
+    const dbRes = await resolveArtifactUrl("doubao", "3.50.0");
+    assert.ok(dbRes.skipped && dbRes.skipped.includes("no public installer URL"));
+    const unknownRes = await resolveArtifactUrl("nope", "1.0.0");
+    assert.equal(unknownRes.skipped, "unknown client key");
+
+    // 4. Admin API routes: status / config / audit / check validation
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const sRes = await app.inject({ method: "GET", url: "/api/system/disguise-watch/status" });
+        assert.equal(sRes.statusCode, 200);
+        const sJson = sRes.json();
+        assert.equal(sJson.ok, true);
+        assert.equal(sJson.config.enabled, false);
+        assert.ok(sJson.bakedDefaults && sJson.bakedDefaults.raccoon);
+        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 14);
+
+        const badCfg = await app.inject({ method: "PATCH", url: "/api/system/disguise-watch/config", payload: { intervalMin: 7 } });
+        assert.equal(badCfg.statusCode, 400);
+        const goodCfg = await app.inject({ method: "PATCH", url: "/api/system/disguise-watch/config", payload: { enabled: true, intervalMin: 120, downloadEnabled: false, notifyWebhook: false } });
+        assert.equal(goodCfg.statusCode, 200);
+        assert.equal(goodCfg.json().config.enabled, true);
+        assert.equal(goodCfg.json().config.intervalMin, 120);
+        assert.equal(goodCfg.json().config.downloadEnabled, false);
+
+        const auditRes = await app.inject({ method: "POST", url: "/api/system/disguise-watch/audit", payload: {} });
+        assert.equal(auditRes.statusCode, 200);
+        assert.equal(auditRes.json().ok, true);
+        assert.equal(auditRes.json().audit.summary.fail, 0);
+        assert.equal(auditRes.json().audit.versionRows.length, 14);
+
+        // In NODE_ENV=test without mock fetcher, refreshAllClientVersions returns skipped:test_env
+        const checkRes = await app.inject({ method: "POST", url: "/api/system/disguise-watch/check", payload: {} });
+        assert.ok(checkRes.statusCode === 200 || checkRes.statusCode === 502);
+        if (checkRes.statusCode === 200) {
+            assert.equal(checkRes.json().skipped, "test_env");
+        }
+    }
+    finally {
+        await app.close();
+    }
+
+    // 5. UI parity: tab + panel wired in index bundle & overlay
+    const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const overlayJs = fsMod.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
+    assert.equal(proJs, overlayJs, "dist/web/assets/cph-pro-views.js and web/overlays/cph-pro-views.js must stay identical");
+    assert.ok(mainJs.includes('"guardrails","system","oss","update","disguise"'), "SystemSettingsView missing disguise tab in _SET_TABS");
+    assert.ok(mainJs.includes("SettingsDisguiseWatchPanel:_pro.create_SettingsDisguiseWatchPanel()"), "index bundle missing SettingsDisguiseWatchPanel wiring");
+    assert.ok(mainJs.includes('yt("span",null,"伪装监控")'), "tabs-bar missing 伪装监控 tab");
+    assert.ok(mainJs.includes('a.value==="disguise"'), "index bundle missing disguise panel render branch");
+    assert.ok(proJs.includes("export function create_SettingsDisguiseWatchPanel()"), "cph-pro-views missing create_SettingsDisguiseWatchPanel");
+    for (const marker of [
+        "/api/system/disguise-watch/status",
+        "/api/system/disguise-watch/config",
+        "/api/system/disguise-watch/check",
+        "/api/system/disguise-watch/audit",
+        "客户端伪装版本监控（内置可选）",
+        "14 路官方客户端版本对照",
+        "请求伪装审计结果",
+    ]) {
+        assert.ok(proJs.includes(marker), "SettingsDisguiseWatchPanel missing marker: " + marker);
+    }
+});
