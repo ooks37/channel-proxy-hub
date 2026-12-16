@@ -12,6 +12,8 @@ module.exports = {
       exec_mode: 'fork',
       autorestart: true,
       max_memory_restart: '1G',
+      kill_timeout: 12000,
+      merge_logs: true,
       env: {
         NODE_ENV: 'production',
         HOST: '127.0.0.1',

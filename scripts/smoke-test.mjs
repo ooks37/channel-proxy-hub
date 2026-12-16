@@ -4939,7 +4939,7 @@ test('Loomy Native SMS + Geetest v4 PKCE E2E (2026-12-06c)', async () => {
     assert.equal(capCfg.captchaId, LOOMY_CAPTCHA_DEFAULT.captchaId);
     assert.equal(capCfg.supplier, 'geetest4');
 
-    // Negative test: rejected Geetest token marks captchaFailed=true & cancels challenge
+    // Negative test: rejected Geetest token marks captchaFailed=true, includes actionable hint & cancels challenge
     rejectCaptcha = true;
     await assert.rejects(
         () => mgr.sendLoomySms({
@@ -4948,7 +4948,7 @@ test('Loomy Native SMS + Geetest v4 PKCE E2E (2026-12-06c)', async () => {
             phone: '13800138000',
             captcha: { lot_number: 'l1', captcha_output: 'o1', pass_token: 'p1', gen_time: '1796568000' },
         }),
-        (err) => err && err.captchaFailed === true
+        (err) => err && err.captchaFailed === true && /国内代理/.test(err.message) && /HTTPS/.test(err.message)
     );
     assert.ok(seenUrls.some((u) => u.includes('/cancel')), 'rejected challenge must be cancelled cleanly');
 
@@ -9880,9 +9880,10 @@ test("70. 2026-12-13f: Global Router Deep Optimization & Universal Per-Account W
     assert.equal(rtJs, ovRtJs, "dist/web/assets/cph-router-pro.js must match web/overlays/cph-router-pro.js");
     assert.ok(mainJs.includes("GlobalRouterView:_pro.create_GlobalRouterView()") && mainJs.includes("_quickEditWeight") && mainJs.includes('ua("set-weight"'));
     assert.ok(proJs.includes("create_GlobalRouterView") && proJs.includes("按账号权重分配 (Weighted-RR)"));
-    for (const marker of ["路由决策仿真器", "智能顺位优化建议", "smart-health", "cost-first", "/simulate", "/optimize"]) {
+    for (const marker of ["路由决策仿真器", "智能顺位优化建议", "smart-health", "cost-first", "/simulate", "/optimize", "modelOptions: playgroundModelOptions.value", "modelId: playgroundModel.value", "'onUpdate:modelId'"]) {
         assert.ok(rtJs.includes(marker), `cph-router-pro.js missing marker: ${marker}`);
     }
+    assert.ok(!rtJs.includes("models: playgroundModelOptions.value") && !rtJs.includes("modelValue: playgroundModel.value"), "cph-router-pro.js must pass modelOptions/modelId props to ModelPlayground");
 });
 
 test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-Protocol Gateway, OAuth PKCE Login, Gift/Check-in Activities, Billing Profile & UI Parity", async () => {

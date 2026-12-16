@@ -7,6 +7,20 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.6.6] — 2026-12-16
+
+### 修复全局路由模型测试场传参 Bug、Loomy 滑块风控排障提示与 PM2 优雅停机超时
+- **修复「全局智能路由 → 模型测试场 (`#router/playground`)」无法选模型/发送的问题**：
+  - 修正 `web/overlays/cph-router-pro.js`（同步至 `dist/web/assets/cph-router-pro.js`）向 `ModelPlayground` 传递错误 props（`models`/`modelValue`/`onUpdate:modelValue` → `modelOptions`/`modelId`/`onUpdate:modelId` + `selectedModel`），解决从首页「前往在线实测」或全局路由进入测试场后下拉框消失、一直显示「请先在左侧选择模型」且无法选择新专区（如 PhanthyWork）模型的问题。
+  - 模型下拉列表改为按「已启用账号通道优先」排序，并在未建任何全局路由的全新部署下自动选中首个可用专区模型。
+- **增强讯飞 Loomy 极验 v4 滑块校验失败排障指引**：
+  - 当 `loomy.xunfei.cn/api/auth/desktop/sms-challenges/:id/verify` 返回 `CAPTCHA_REJECTED` 等风控拒绝时，根据当前为直连还是绑定代理模式给出针对性排障提示（提醒避免海外/机房直连 IP、绑定干净国内代理、通过 HTTPS 访问控制台并关闭浏览器代理/广告拦截插件，或改用桌面 OAuth / Cookie 导入）。
+- **部署模板加固**：
+  - 为 `deploy/ecosystem.config.cjs` 补齐 `kill_timeout: 12000` 与 `merge_logs: true`，匹配服务端 10s 优雅停机窗口，防止 PM2 默认 1.6s 提前强杀在途流式请求。
+- **Qoder CLI 1.1.113 伪装基线同步**：包含 `b2384d1` 中对 Qoder CLI `1.1.113` 的同步更新。
+
+---
+
 ## [v1.6.5] — 2026-12-15
 
 ### Claude Code `/autocompact` & `context_management`、Codex CLI `/v1/responses` 与全 24 渠道深度修复

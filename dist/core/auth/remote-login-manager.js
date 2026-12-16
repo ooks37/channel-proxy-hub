@@ -2841,7 +2841,10 @@ export class RemoteLoginManager {
             const code = String(verRes.data?.code || '').trim();
             const errMsg = verRes.data?.error || verRes.data?.message || verRes.rawText.slice(0, 180);
             const isCapErr = code === 'CAPTCHA_REJECTED' || code === 'CAPTCHA_RESTART_REQUIRED' || verRes.status === 400 || /安全验证|滑块|captcha/i.test(errMsg);
-            const err = new Error(isCapErr ? `极验滑块校验未通过，请重新滑动 (${errMsg})` : `Loomy 滑块验证提交失败 (HTTP ${verRes.status}): ${errMsg}`);
+            const capHint = input.proxyMode !== 'bound'
+                ? '；当前为服务器直连，若为海外/机房 IP 易被极验风控拒绝，建议绑定干净的国内代理出口，并使用 HTTPS 访问控制台、关闭浏览器代理/广告拦截插件后重试（或改用桌面 OAuth / Cookie 导入）'
+                : '；若反复失败请检查所选代理是否为干净国内出口（避免与本机浏览器 IP 跨区）、使用 HTTPS 访问控制台并关闭广告拦截插件，或改用桌面 OAuth / Cookie 导入';
+            const err = new Error(isCapErr ? `极验滑块校验未通过，请重新滑动 (${errMsg})${capHint}` : `Loomy 滑块验证提交失败 (HTTP ${verRes.status}): ${errMsg}`);
             if (isCapErr)
                 err.captchaFailed = true;
             throw err;

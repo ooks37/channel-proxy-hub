@@ -373,18 +373,36 @@ export function create_GlobalRouterView() {
             opts.push({ id: r.unifiedModel, label: `${r.unifiedModel}（全局路由 · ${r.displayName || ''} · ${(r.targets || []).length} 顺位）` });
           }
         }
-        for (const ch of props.channels || []) {
+        for (const ch of sortedChannels.value) {
           const cid = ch.meta?.id;
+          const accCnt = enabledAccountsForChannel(cid);
           for (const m of modelsForChannel(cid)) {
             if (m.enabled === false) continue;
             if (!seen.has(m.modelId)) {
               seen.add(m.modelId);
-              opts.push({ id: m.modelId, label: `${m.modelId}（${ch.meta.name}）` });
+              opts.push({ id: m.modelId, label: `${m.modelId}（${ch.meta.name}${accCnt > 0 ? ` · ${accCnt}号` : ''}）` });
             }
           }
         }
         return opts;
       });
+
+      const selectedPlaygroundModel = computed(() => {
+        const cur = playgroundModel.value;
+        if (!cur) return null;
+        for (const ch of sortedChannels.value) {
+          const cid = ch.meta?.id;
+          const found = modelsForChannel(cid).find((m) => m.modelId === cur);
+          if (found) return found;
+        }
+        return null;
+      });
+
+      watch(playgroundModelOptions, (opts) => {
+        if (!playgroundModel.value && opts.length > 0) {
+          playgroundModel.value = opts[0].id;
+        }
+      }, { immediate: true });
 
       async function loadData(silent = false) {
         if (!silent) loading.value = true;
@@ -400,7 +418,9 @@ export function create_GlobalRouterView() {
           routeStats24h.value = res.routeStats24h || {};
           stickySessions.value = res.stickySessions || [];
           learnedCtx.value = res.learnedContextLimits || [];
-          if (routes.value.length > 0 && !playgroundModel.value) playgroundModel.value = routes.value[0].unifiedModel;
+          if (!playgroundModel.value) {
+            playgroundModel.value = routes.value[0]?.unifiedModel || playgroundModelOptions.value[0]?.id || '';
+          }
           if (routes.value.length > 0 && (!simRouteId.value || !routes.value.some((r) => r.id === simRouteId.value))) {
             simRouteId.value = routes.value[0].id;
           }
@@ -1307,11 +1327,10 @@ export function create_GlobalRouterView() {
             : h('div', { key: 'tab-pg' }, [
                 R.components?.ModelPlayground
                   ? h(R.components.ModelPlayground, {
-                      mode: 'global',
-                      models: playgroundModelOptions.value,
-                      modelValue: playgroundModel.value,
-                      'onUpdate:modelValue': (v) => { playgroundModel.value = v; },
-                      onNotify: (m, l) => emit('notify', m, l),
+                      modelId: playgroundModel.value,
+                      selectedModel: selectedPlaygroundModel.value,
+                      modelOptions: playgroundModelOptions.value,
+                      'onUpdate:modelId': (v) => { playgroundModel.value = v; },
                     })
                   : h('div', { class: 'text-muted', style: { padding: '24px', 'text-align': 'center' } }, '测试场组件未加载'),
               ]),
