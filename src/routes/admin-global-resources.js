@@ -1738,6 +1738,258 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(500).send({ error: err?.message || '伪装审计失败' });
         }
     });
+    // ── 6c. Optional Built-in Protocol Update & External-Key Push/Sync Hub ──
+    // External key-authenticated federation endpoints (exempt from admin password; strictly key-verified)
+    app.get('/api/protocol-sync/feed', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ ok: false, error: '协议同步模块不可用' });
+        }
+        const auth = deps.protocolSyncManager.verifyPublishKey(req);
+        if (!auth.ok) {
+            return reply.code(auth.status || 401).send({ ok: false, error: auth.error });
+        }
+        return deps.protocolSyncManager.buildFeedPayload({
+            allowedClients: auth.keyRecord.allowedClients || ['*'],
+        });
+    });
+    app.post('/api/protocol-sync/subscribe', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ ok: false, error: '协议同步模块不可用' });
+        }
+        const auth = deps.protocolSyncManager.verifyPublishKey(req);
+        if (!auth.ok) {
+            return reply.code(auth.status || 401).send({ ok: false, error: auth.error });
+        }
+        const body = req.body || {};
+        try {
+            const allowed = auth.keyRecord.allowedClients || ['*'];
+            let requested = Array.isArray(body.clientKeys) && body.clientKeys.length > 0 ? body.clientKeys : allowed;
+            if (!allowed.includes('*')) {
+                requested = requested.includes('*') ? allowed : requested.filter((k) => allowed.includes(k));
+            }
+            const sub = deps.protocolSyncManager.addSubscriber({
+                name: body.subscriberName || body.name,
+                callbackUrl: body.callbackUrl,
+                callbackKey: body.callbackKey,
+                clientKeys: requested,
+                enabled: true,
+            }, { source: 'key-subscribe', keyId: auth.keyRecord.id });
+            const feed = deps.protocolSyncManager.buildFeedPayload({ allowedClients: sub.clientKeys });
+            return { ...feed, subscribed: true, subscriberId: sub.id };
+        }
+        catch (err) {
+            return reply.code(400).send({ ok: false, error: err?.message || '注册推送订阅失败' });
+        }
+    });
+    app.post('/api/protocol-sync/unsubscribe', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ ok: false, error: '协议同步模块不可用' });
+        }
+        const auth = deps.protocolSyncManager.verifyPublishKey(req);
+        if (!auth.ok) {
+            return reply.code(auth.status || 401).send({ ok: false, error: auth.error });
+        }
+        const body = req.body || {};
+        try {
+            return deps.protocolSyncManager.removeSubscriber(body.subscriberId || body.callbackUrl, { keyId: auth.keyRecord.id });
+        }
+        catch (err) {
+            return reply.code(404).send({ ok: false, error: err?.message || '取消订阅失败' });
+        }
+    });
+    app.post('/api/protocol-sync/receive', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ ok: false, error: '协议同步模块不可用' });
+        }
+        const res = deps.protocolSyncManager.receivePush(req, req.body || {});
+        return reply.code(res.status || (res.ok ? 200 : 400)).send(res);
+    });
+
+    // Admin management endpoints for Protocol Sync Hub
+    app.get('/api/system/protocol-sync/status', async (_req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        return deps.protocolSyncManager.getStatus();
+    });
+    app.patch('/api/system/protocol-sync/config', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            return deps.protocolSyncManager.saveConfig(req.body || {});
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '保存协议同步配置失败' });
+        }
+    });
+    app.post('/api/system/protocol-sync/receive-key/reveal', async (_req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        return deps.protocolSyncManager.revealReceiveKey();
+    });
+    app.put('/api/system/protocol-sync/clients/:key', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            const body = req.body || {};
+            const saved = deps.protocolSyncManager.upsertClientProtocol({ ...body, key: req.params.key }, { source: 'local' });
+            let pushResult = null;
+            if (body.pushNow) {
+                pushResult = await deps.protocolSyncManager.pushToSubscribers({ clientKeys: [saved.key], trigger: 'manual-update' });
+            }
+            return { ok: true, client: saved, pushResult };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '保存客户端协议配置失败' });
+        }
+    });
+    app.delete('/api/system/protocol-sync/clients/:key', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            return deps.protocolSyncManager.deleteClientProtocol(req.params.key);
+        }
+        catch (err) {
+            return reply.code(404).send({ error: err?.message || '删除客户端协议失败' });
+        }
+    });
+    app.post('/api/system/protocol-sync/clients/:key/probe', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            return await deps.protocolSyncManager.probeCustomClient(req.params.key);
+        }
+        catch (err) {
+            return reply.code(502).send({ ok: false, error: err?.message || '探测自定义客户端版本失败' });
+        }
+    });
+    app.post('/api/system/protocol-sync/publish-keys', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            return deps.protocolSyncManager.createPublishKey(req.body || {});
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '签发外接同步密钥失败' });
+        }
+    });
+    app.patch('/api/system/protocol-sync/publish-keys/:id', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            return deps.protocolSyncManager.updatePublishKey(req.params.id, req.body || {});
+        }
+        catch (err) {
+            return reply.code(404).send({ error: err?.message || '更新外接同步密钥失败' });
+        }
+    });
+    app.delete('/api/system/protocol-sync/publish-keys/:id', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            return deps.protocolSyncManager.deletePublishKey(req.params.id);
+        }
+        catch (err) {
+            return reply.code(404).send({ error: err?.message || '删除外接同步密钥失败' });
+        }
+    });
+    app.post('/api/system/protocol-sync/subscribers', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            const sub = deps.protocolSyncManager.addSubscriber(req.body || {}, { source: 'manual' });
+            return { ok: true, subscriber: { ...sub, callbackKey: undefined, hasCallbackKey: true } };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '添加下游推送目标失败' });
+        }
+    });
+    app.delete('/api/system/protocol-sync/subscribers/:id', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            return deps.protocolSyncManager.removeSubscriber(req.params.id);
+        }
+        catch (err) {
+            return reply.code(404).send({ error: err?.message || '删除下游推送目标失败' });
+        }
+    });
+    app.post('/api/system/protocol-sync/push', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        const body = req.body || {};
+        try {
+            return await deps.protocolSyncManager.pushToSubscribers({
+                clientKeys: Array.isArray(body.clientKeys) ? body.clientKeys : null,
+                subscriberId: body.subscriberId || null,
+                trigger: 'manual',
+            });
+        }
+        catch (err) {
+            return reply.code(502).send({ ok: false, error: err?.message || '推送协议更新失败' });
+        }
+    });
+    app.post('/api/system/protocol-sync/upstreams', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            const ups = deps.protocolSyncManager.addUpstream(req.body || {});
+            let syncResult = null;
+            if (req.body?.syncNow !== false) {
+                try {
+                    syncResult = await deps.protocolSyncManager.syncFromUpstream(ups.id);
+                } catch (syncErr) {
+                    syncResult = { ok: false, error: syncErr?.message || String(syncErr) };
+                }
+            }
+            return { ok: true, upstream: { ...ups, apiKey: undefined, hasApiKey: true }, syncResult };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '添加上游同步源失败' });
+        }
+    });
+    app.delete('/api/system/protocol-sync/upstreams/:id', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            return deps.protocolSyncManager.deleteUpstream(req.params.id);
+        }
+        catch (err) {
+            return reply.code(404).send({ error: err?.message || '删除上游同步源失败' });
+        }
+    });
+    app.post('/api/system/protocol-sync/upstreams/:id/sync', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            return await deps.protocolSyncManager.syncFromUpstream(req.params.id, {
+                registerPush: req.body?.registerPush,
+            });
+        }
+        catch (err) {
+            return reply.code(502).send({ ok: false, error: err?.message || '同步上游协议失败' });
+        }
+    });
+    app.post('/api/system/protocol-sync/sync-all', async (_req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        return deps.protocolSyncManager.syncAllUpstreams();
+    });
     // ── 7. Universal OSS/S3 Cloud Backup Center ─────────────────────────
     app.get('/api/system/oss-backup/config', async (_req, reply) => {
         if (!deps.ossBackupManager) {

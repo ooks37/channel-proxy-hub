@@ -30,6 +30,7 @@ export class DisguiseWatchManager {
         this.rootDir = path.resolve(deps.rootDir || process.cwd());
         this.downloadsRoot = deps.downloadsRoot || path.join(this.rootDir, 'data', 'disguise-downloads');
         this.notifier = deps.notifier || null;
+        this.onVersionsUpdated = typeof deps.onVersionsUpdated === 'function' ? deps.onVersionsUpdated : null;
         this._timer = null;
         this._nextRunAt = null;
         this._running = false;
@@ -312,6 +313,9 @@ export class DisguiseWatchManager {
                     trigger,
                     updates: freshlyAdded.map((e) => ({ key: e.key, from: e.from, to: e.to })),
                 });
+                if (this.onVersionsUpdated) {
+                    void Promise.resolve(this.onVersionsUpdated(freshlyAdded)).catch(() => {});
+                }
                 for (const e of freshlyAdded) {
                     const dl = pendingMap.get(`${e.key}@${e.to}`)?.download;
                     const dlNote = dl ? (dl.status === 'downloaded' ? `已下载安装包 (${dl.size} bytes)` : dl.status === 'exists' ? '安装包已存在' : `下载：${dl.reason || dl.error || dl.status}`) : '未下载';

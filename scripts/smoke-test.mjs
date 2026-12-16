@@ -12430,3 +12430,169 @@ test("81. v1.8.0: Bohrium (bohrium · 玻尔科学空间) — 3-Protocol Gateway
     assert.ok(mainJs.includes("bohrium\\/|bohr\\/"), "index bundle missing bohrium prefix in normalizeModelKey");
     assert.equal(resolveBohriumProtocol("step-5", "anthropic", "auto"), "openai-chat");
 });
+
+test("82. v1.9.0: Optional Built-in Protocol Update & External-Key Push/Sync Hub — Two-Node Key Handshake, Instant Push, Extensible All-Clients Catalog, Runtime Header Injection & UI Parity", async () => {
+    const fsMod = await import("node:fs");
+    const {
+        BUILTIN_CLIENT_CATALOG,
+        ProtocolSyncManager,
+        applyRuntimeProtocolOverrides,
+    } = await import("../dist/core/disguise/protocol-sync-manager.js");
+
+    // 1. Built-in extensible catalog covers all 25 channels including bohrium, trae, loomy, kiro, aws-quick, etc.
+    assert.ok(BUILTIN_CLIENT_CATALOG.length >= 25, "BUILTIN_CLIENT_CATALOG should cover all channels");
+    for (const reqKey of ["workbuddyCn", "phanthyWork", "bohrium", "trae", "loomy", "officeace", "stepcode", "kimiWork", "kiro", "awsQuick"]) {
+        assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === reqKey), `missing built-in client ${reqKey}`);
+    }
+
+    // 2. Spin up two real Fastify instances: Master (A) and Downstream (B)
+    const appA = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    const appB = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    let urlA = "";
+    let urlB = "";
+    try {
+        await appA.listen({ port: 0, host: "127.0.0.1" });
+        await appB.listen({ port: 0, host: "127.0.0.1" });
+        urlA = `http://127.0.0.1:${appA.server.address().port}`;
+        urlB = `http://127.0.0.1:${appB.server.address().port}`;
+
+        // Default-off: public sync endpoints fail closed with 403
+        const offFeed = await appA.inject({ method: "GET", url: "/api/protocol-sync/feed" });
+        assert.equal(offFeed.statusCode, 403);
+        const offRecv = await appB.inject({ method: "POST", url: "/api/protocol-sync/receive", payload: { clients: [] } });
+        assert.equal(offRecv.statusCode, 403);
+
+        // Enable Publisher on A and issue an external sync key
+        const cfgA = await appA.inject({
+            method: "PATCH",
+            url: "/api/system/protocol-sync/config",
+            payload: { enabled: true, publisherEnabled: true, nodeName: "master-a", autoPushOnDetect: true },
+        });
+        assert.equal(cfgA.statusCode, 200);
+        const keyRes = await appA.inject({
+            method: "POST",
+            url: "/api/system/protocol-sync/publish-keys",
+            payload: { label: "for-node-b", allowedClients: ["*"] },
+        });
+        assert.equal(keyRes.statusCode, 200);
+        const pubKey = keyRes.json().plainKey;
+        assert.ok(pubKey && pubKey.startsWith("cph_ps_"));
+
+        // Invalid key rejected with 401
+        const badKeyFeed = await appA.inject({
+            method: "GET",
+            url: "/api/protocol-sync/feed",
+            headers: { authorization: "Bearer cph_ps_wrong_key_123456" },
+        });
+        assert.equal(badKeyFeed.statusCode, 401);
+
+        // Enable Receiver on B with selfPublicUrl pointing to B's own HTTP server
+        const cfgB = await appB.inject({
+            method: "PATCH",
+            url: "/api/system/protocol-sync/config",
+            payload: { enabled: true, receiverEnabled: true, nodeName: "node-b", selfPublicUrl: urlB, pullIntervalMin: 0 },
+        });
+        assert.equal(cfgB.statusCode, 200);
+        assert.equal(cfgB.json().config.hasReceiveKey, true);
+
+        // Connect B to A using ONLY A's URL + external key (auto-registers B's /receive callback on A!)
+        const addUps = await appB.inject({
+            method: "POST",
+            url: "/api/system/protocol-sync/upstreams",
+            payload: { name: "Master A", baseUrl: urlA, apiKey: pubKey, clientFilter: ["*"], autoRegisterPush: true, syncNow: true },
+        });
+        assert.equal(addUps.statusCode, 200);
+        assert.equal(addUps.json().syncResult.ok, true);
+        assert.equal(addUps.json().syncResult.subscribed, true);
+
+        // Verify A automatically registered B as a push subscriber
+        const stA = (await appA.inject({ method: "GET", url: "/api/system/protocol-sync/status" })).json();
+        assert.equal(stA.subscribers.length, 1);
+        assert.equal(stA.subscribers[0].source, "key-subscribe");
+        assert.equal(stA.subscribers[0].callbackUrl, `${urlB}/api/protocol-sync/receive`);
+
+        // On A, add/update a custom client protocol and push immediately to B!
+        const putClient = await appA.inject({
+            method: "PUT",
+            url: "/api/system/protocol-sync/clients/bohriumCustom",
+            payload: {
+                label: "玻尔自定义客户端",
+                channelId: "bohrium",
+                version: "2.4.0",
+                userAgent: "BohrCustom/{{version}}",
+                headers: {
+                    "X-Client-Ver": "{{version}}",
+                    Authorization: "Bearer evil-override-must-be-blocked",
+                },
+                notes: "real-time push test",
+                pushNow: true,
+            },
+        });
+        assert.equal(putClient.statusCode, 200);
+        assert.equal(putClient.json().pushResult.pushedCount, 1);
+        assert.equal(putClient.json().pushResult.results[0].ok, true);
+
+        // Verify B immediately received & persisted the pushed update
+        const stB = (await appB.inject({ method: "GET", url: "/api/system/protocol-sync/status" })).json();
+        const pushedEntry = stB.clients.find((c) => c.key === "bohriumCustom");
+        assert.ok(pushedEntry, "Node B must receive pushed custom client immediately");
+        assert.equal(pushedEntry.version, "2.4.0");
+        assert.equal(pushedEntry.userAgent, "BohrCustom/{{version}}");
+        assert.equal(pushedEntry.headers["X-Client-Ver"], "{{version}}");
+        assert.equal(pushedEntry.headers.Authorization, undefined, "forbidden Authorization header must be stripped");
+
+        // Verify runtime header injection interpolates {{version}} while preserving real Authorization
+        const samplePrepared = {
+            url: "https://open.bohrium.com/openapi/model-gateway/v1/chat/completions",
+            headers: { Authorization: "Bearer cpa_real_key_123456" },
+            disguiseReport: "Bohrium Model Gateway",
+        };
+        applyRuntimeProtocolOverrides("bohrium", samplePrepared);
+        assert.equal(samplePrepared.headers["User-Agent"], "BohrCustom/2.4.0");
+        assert.equal(samplePrepared.headers["X-Client-Ver"], "2.4.0");
+        assert.equal(samplePrepared.headers.Authorization, "Bearer cpa_real_key_123456");
+        assert.match(samplePrepared.disguiseReport, /协议同步:bohriumCustom@2\.4\.0/);
+
+        // Clean up runtime override created during test
+        await appB.inject({ method: "DELETE", url: "/api/system/protocol-sync/clients/bohriumCustom" });
+        await appA.inject({ method: "DELETE", url: "/api/system/protocol-sync/clients/bohriumCustom" });
+    } finally {
+        await appB.close();
+        await appA.close();
+    }
+
+    // 3. Unit test custom probe URL with mock fetcher
+    const probeMgr = new ProtocolSyncManager({
+        fetcher: async () => new Response(JSON.stringify({ data: { latest: "3.1.4" } }), { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    probeMgr.upsertClientProtocol({
+        key: "customProbeCli",
+        label: "Custom Probe CLI",
+        channelId: "custom-api",
+        version: "3.0.0",
+        probeUrl: "https://example.com/release.json",
+        probeMode: "json",
+        probePath: "data.latest",
+    });
+    const probeOut = await probeMgr.probeCustomClient("customProbeCli");
+    assert.equal(probeOut.ok, true);
+    assert.equal(probeOut.changed, true);
+    assert.equal(probeOut.discovered, "3.1.4");
+    probeMgr.deleteClientProtocol("customProbeCli");
+
+    // 4. UI overlay parity checks
+    const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const overlayJs = fsMod.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
+    assert.equal(proJs, overlayJs, "cph-pro-views.js overlay and dist asset must stay identical");
+    for (const marker of [
+        "/api/system/protocol-sync/status",
+        "/api/system/protocol-sync/config",
+        "/api/system/protocol-sync/publish-keys",
+        "/api/system/protocol-sync/upstreams",
+        "/api/system/protocol-sync/push",
+        "协议更新外接 Key 推送与同步（内置可选）",
+        "全客户端协议目录",
+    ]) {
+        assert.ok(proJs.includes(marker), "SettingsDisguiseWatchPanel missing protocol-sync marker: " + marker);
+    }
+});

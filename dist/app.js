@@ -32,6 +32,7 @@ import { SingleFlightRefreshMutex } from './core/router/single-flight-refresh.js
 import { AccountLimiter } from './core/router/account-limiter.js';
 import { PromptSanitizer } from './core/disguise/prompt-sanitizer.js';
 import { DisguiseWatchManager } from './core/disguise/disguise-watch-manager.js';
+import { ProtocolSyncManager } from './core/disguise/protocol-sync-manager.js';
 import { GatewayResponseCache } from './core/cache/response-cache.js';
 import { ChannelScheduler } from './core/scheduler/channel-scheduler.js';
 import { RemoteLoginManager } from './core/auth/remote-login-manager.js';
@@ -214,10 +215,15 @@ export async function buildApp(options = {}) {
         buildFullExportJson: () => buildFullBackupJson(backupIoDeps),
         importFullJson: (payload) => importFullBackupJson(backupIoDeps, payload),
     });
+    const protocolSyncManager = new ProtocolSyncManager({
+        db,
+        notifier,
+    });
     const disguiseWatchManager = new DisguiseWatchManager({
         db,
         rootDir: path.resolve(__dirname, '..'),
         notifier,
+        onVersionsUpdated: (updates) => protocolSyncManager.handleLocalVersionUpdates(updates),
     });
     const app = Fastify({
         logger: false,
@@ -492,7 +498,17 @@ export async function buildApp(options = {}) {
     });
     registerAdminAuthRoutes(app);
     // Protect ALL /api/* admin endpoints via strict allowlist when admin password is enabled
-    const PUBLIC_ADMIN_PATHS = new Set(['/api/auth/status', '/api/auth/login', '/api/auth/logout', '/api/metrics']);
+    // Protocol sync federation endpoints authenticate via their own external keys (timingSafeEqual)
+    const PUBLIC_ADMIN_PATHS = new Set([
+        '/api/auth/status',
+        '/api/auth/login',
+        '/api/auth/logout',
+        '/api/metrics',
+        '/api/protocol-sync/feed',
+        '/api/protocol-sync/subscribe',
+        '/api/protocol-sync/unsubscribe',
+        '/api/protocol-sync/receive',
+    ]);
     app.addHook('onRequest', async (req, reply) => {
         const pathname = normalizeRequestPathname(req.url);
         if (isAdminApiPath(pathname) && !PUBLIC_ADMIN_PATHS.has(pathname)) {
@@ -524,6 +540,7 @@ export async function buildApp(options = {}) {
         updateManager,
         ossBackupManager,
         disguiseWatchManager,
+        protocolSyncManager,
     });
     registerAdminChannelRoutes(app, {
         registry,
@@ -671,8 +688,10 @@ export async function buildApp(options = {}) {
         updateManager.startAutoCheck();
         ossBackupManager.startSchedule();
         disguiseWatchManager.startSchedule();
+        protocolSyncManager.startSchedule();
     }
     app.addHook('onClose', async () => {
+        protocolSyncManager.stopSchedule();
         disguiseWatchManager.stopSchedule();
         ossBackupManager.stopSchedule();
         updateManager.stopAutoCheck();

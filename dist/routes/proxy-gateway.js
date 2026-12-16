@@ -9,6 +9,7 @@ import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
 import { parseUpstreamQuotaCooldownMs } from '../core/router/quota-cooldown.js';
 import { parseContextSuffix, estimateInboundInputTokens, isContextLengthError, parseContextLimitFromError } from '../core/router/context-window.js';
+import { applyRuntimeProtocolOverrides } from '../core/disguise/protocol-sync-manager.js';
 const STREAM_IDLE_STALL_MS = 300_000;
 const SENSITIVE_HEADER_RE = /^(authorization|x-authorization|x-api-key|cookie|set-cookie|x-cloudide-token|x-ide-token|x-refresh-token|x-security-token|dpop|proxy-authorization|x-aliyun-captcha-verify-param)$/i;
 const JWT_TOKEN_RE = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
@@ -25,7 +26,7 @@ function redactSecretsInText(raw, maxLen = 65536) {
     const scrubbed = String(raw || '')
         .replace(JWT_TOKEN_RE, 'eyJ***REDACTED_JWT***')
         .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***REDACTED***')
-        .replace(/(?<![A-Za-z0-9_-])(sk-cph-|sk-ant-|sk-proj-|ms-|pt-|drt-)[A-Za-z0-9_-]{6,}/g, '$1***REDACTED***')
+        .replace(/(?<![A-Za-z0-9_-])(sk-cph-|sk-ant-|sk-proj-|ms-|pt-|drt-|cpa_|cph_ps_|cph_rx_)[A-Za-z0-9_-]{6,}/g, '$1***REDACTED***')
         .replace(/(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g, 'AIza***REDACTED***')
         .replace(/([?&](?:api_?key|key|token|access_token|secret|auth|password|sig|signature)=)[^&\s"'\\]+/gi, '$1***REDACTED***');
     return maxLen > 0 && scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen)}... [truncated]` : scrubbed;
@@ -1513,6 +1514,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     isFailoverAttempt: attempt > 0,
                     clientHeaders: Object.keys(passthroughHeaders).length > 0 ? passthroughHeaders : undefined,
                 });
+                applyRuntimeProtocolOverrides(lease.channelId, p);
                 p.effectiveReasoning = effectiveReasoning;
                 if (effectiveReasoning && effectiveReasoning !== 'upstream-default') {
                     p.disguiseReport = `${p.disguiseReport} [思考:${effectiveReasoning}]`;

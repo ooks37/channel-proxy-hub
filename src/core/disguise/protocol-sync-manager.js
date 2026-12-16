@@ -1,0 +1,1045 @@
+// Built-in optional Protocol Update & External-Key Push/Sync Hub for channel-proxy-hub.
+// Supports:
+//   1. Extensible per-client protocol catalog (all 25 channels + custom clients with version/UA/headers/probe).
+//   2. Real-time hot application to runtime version-sync & outbound gateway headers (persisted in SQLite app_meta).
+//   3. External-Key Federation (opt-in, default off):
+//      - Publisher mode: issue external API keys (cph_ps_...) for downstream instances to pull (/feed) or
+//        register push webhooks (/subscribe); auto-push whenever local DisguiseWatch detects updates or admin publishes.
+//      - Subscriber / Receiver mode: connect to an upstream instance using its external key, auto-register this
+//        machine's callback (/receive) for instant push delivery, plus optional periodic pull fallback for NAT hosts.
+
+import crypto from 'node:crypto';
+import { CLIENT_VERSION_DEFAULTS, compareSemver, getDynamicClientVersion, setDynamicClientVersion } from './version-sync.js';
+import { assertSafeOutboundUrl } from '../egress/ssrf-guard.js';
+
+const META_KEY = 'protocol_sync_state_v1';
+const VALID_PULL_INTERVALS = new Set([0, 5, 15, 30, 60, 120, 360, 720, 1440]);
+const HISTORY_LIMIT = 60;
+const FORBIDDEN_OVERRIDE_HEADERS = new Set([
+    'authorization',
+    'x-api-key',
+    'cookie',
+    'host',
+    'content-length',
+    'transfer-encoding',
+    'connection',
+]);
+
+export const BUILTIN_CLIENT_CATALOG = Object.freeze([
+    { key: 'workbuddyCn', label: 'WorkBuddy 国内版', channelId: 'workbuddy-cn', version: CLIENT_VERSION_DEFAULTS.workbuddyCn.version, autoProbe: true },
+    { key: 'workbuddyIntl', label: 'WorkBuddy 国际版', channelId: 'workbuddy-intl', version: CLIENT_VERSION_DEFAULTS.workbuddyIntl.version, autoProbe: true },
+    { key: 'autoclawCn', label: 'AutoClaw 国内版', channelId: 'autoclaw-cn', version: CLIENT_VERSION_DEFAULTS.autoclawCn.version, autoProbe: true },
+    { key: 'autoclawIntl', label: 'AutoClaw 国际版', channelId: 'autoclaw-intl', version: CLIENT_VERSION_DEFAULTS.autoclawIntl.version, autoProbe: true },
+    { key: 'raccoon', label: 'Raccoon 商汤小浣熊', channelId: 'raccoon', version: CLIENT_VERSION_DEFAULTS.raccoon.version, autoProbe: true },
+    { key: 'codearts', label: 'CodeArts 华为云码道', channelId: 'codearts', version: CLIENT_VERSION_DEFAULTS.codearts.version, autoProbe: true },
+    { key: 'modelscopeSdk', label: 'ModelScope 魔搭 SDK', channelId: 'modelscope-cn', version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: true },
+    { key: 'qoder', label: 'Qoder CLI', channelId: 'qoder-cn', version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: true },
+    { key: 'opencode', label: 'OpenCode CLI', channelId: 'opencode', version: CLIENT_VERSION_DEFAULTS.opencode.version, autoProbe: true },
+    { key: 'zcode', label: 'ZCode Desktop', channelId: 'zcode-cn', version: CLIENT_VERSION_DEFAULTS.zcode.version, autoProbe: true },
+    { key: 'doubao', label: '豆包 / 豆包工作 PC', channelId: 'doubao', version: CLIENT_VERSION_DEFAULTS.doubao.version, autoProbe: true },
+    { key: 'phanthyWork', label: 'PhanthyWork 桌面端', channelId: 'phanthy-work', version: CLIENT_VERSION_DEFAULTS.phanthyWork.version, autoProbe: true },
+    { key: 'phanthyLauncher', label: 'Phanthy Code Launcher', channelId: 'phanthy-work', version: CLIENT_VERSION_DEFAULTS.phanthyLauncher.version, autoProbe: true },
+    { key: 'chrome', label: 'Chrome Stable', channelId: '*', version: CLIENT_VERSION_DEFAULTS.chrome.version, autoProbe: true },
+    // Extended built-in clients so every channel in channel-proxy-hub can be managed & synced
+    { key: 'trae', label: 'Trae 国际 IDE', channelId: 'trae', version: '1.3.0', autoProbe: false },
+    { key: 'loomy', label: '讯飞 Loomy 桌面端', channelId: 'loomy', version: '1.2.0', autoProbe: false },
+    { key: 'officeace', label: '果办 OfficeAce', channelId: 'officeace', version: '1.0.0', autoProbe: false },
+    { key: 'stepcode', label: '阶跃星辰 StepCode', channelId: 'stepcode', version: '1.0.0', autoProbe: false },
+    { key: 'kimiWork', label: 'Kimi Work 桌面端', channelId: 'kimi-work', version: '1.0.0', autoProbe: false },
+    { key: 'kiro', label: 'AWS Kiro IDE', channelId: 'kiro', version: '0.5.0', autoProbe: false },
+    { key: 'awsQuick', label: 'Amazon Quick Suite', channelId: 'aws-quick', version: '1.0.0', autoProbe: false },
+    { key: 'bohrium', label: 'Bohrium 玻尔·科学空间', channelId: 'bohrium', version: '1.0.0', autoProbe: false },
+    { key: 'doubaoWork', label: '豆包工作桌面版', channelId: 'doubao-work', version: CLIENT_VERSION_DEFAULTS.doubao.version, autoProbe: false },
+    { key: 'modelscopeIntl', label: 'ModelScope 国际版', channelId: 'modelscope-intl', version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: false },
+    { key: 'qoderIntl', label: 'Qoder 国际版', channelId: 'qoder-intl', version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: false },
+    { key: 'zcodeIntl', label: 'ZCode 国际版', channelId: 'zcode-intl', version: CLIENT_VERSION_DEFAULTS.zcode.version, autoProbe: false },
+]);
+
+const BUILTIN_BY_KEY = new Map(BUILTIN_CLIENT_CATALOG.map((c) => [c.key, c]));
+
+// Runtime in-memory channel override registry (queried on every outbound gateway request with zero DB hit)
+const runtimeChannelOverrides = new Map();
+
+export function getRuntimeProtocolOverride(channelId) {
+    if (!channelId) return null;
+    return runtimeChannelOverrides.get(channelId) || null;
+}
+
+export function applyRuntimeProtocolOverrides(channelId, prepared) {
+    if (!channelId || !prepared || typeof prepared !== 'object') return prepared;
+    const entries = runtimeChannelOverrides.get(channelId);
+    if (!Array.isArray(entries) || entries.length === 0) return prepared;
+    const headers = { ...(prepared.headers || {}) };
+    const tags = [];
+    for (const entry of entries) {
+        if (!entry || entry.enabled === false) continue;
+        const ver = String(entry.version || '').trim();
+        const interpolate = (val) => String(val ?? '').replace(/\{\{\s*version\s*\}\}/gi, ver);
+        if (entry.userAgent && String(entry.userAgent).trim()) {
+            headers['User-Agent'] = interpolate(entry.userAgent).trim();
+        }
+        if (entry.headers && typeof entry.headers === 'object') {
+            for (const [hk, hv] of Object.entries(entry.headers)) {
+                const name = String(hk || '').trim();
+                if (!name || !/^[A-Za-z0-9-]+$/.test(name)) continue;
+                if (FORBIDDEN_OVERRIDE_HEADERS.has(name.toLowerCase())) continue;
+                const val = interpolate(hv).trim();
+                if (val) headers[name] = val;
+            }
+        }
+        if (ver) tags.push(`${entry.key}@${ver}`);
+    }
+    if (tags.length === 0) return prepared;
+    prepared.headers = headers;
+    const tagStr = `[协议同步:${tags.slice(0, 2).join(',')}]`;
+    if (prepared.disguiseReport && !String(prepared.disguiseReport).includes(tagStr)) {
+        prepared.disguiseReport = `${prepared.disguiseReport} ${tagStr}`;
+    }
+    return prepared;
+}
+
+function safeJsonParse(raw, fallback) {
+    if (typeof raw !== 'string' || !raw.trim()) return fallback;
+    try {
+        return JSON.parse(raw);
+    } catch {
+        return fallback;
+    }
+}
+
+function timingSafeStrEqual(a, b) {
+    const ba = Buffer.from(String(a || ''), 'utf8');
+    const bb = Buffer.from(String(b || ''), 'utf8');
+    if (ba.length === 0 || ba.length !== bb.length) return false;
+    return crypto.timingSafeEqual(ba, bb);
+}
+
+export function generateSyncKey(prefix = 'cph_ps_') {
+    return `${prefix}${crypto.randomBytes(20).toString('hex')}`;
+}
+
+export function maskSyncKey(key) {
+    const s = String(key || '').trim();
+    if (!s) return '';
+    if (s.length <= 12) return '****';
+    return `${s.slice(0, 10)}****${s.slice(-4)}`;
+}
+
+function sanitizeClientKey(raw) {
+    const s = String(raw || '').trim();
+    if (!s || !/^[A-Za-z][A-Za-z0-9_-]{1,48}$/.test(s)) {
+        throw new Error('客户端标识 key 必须以字母开头，仅含字母/数字/下划线/连字符 (2-49位)');
+    }
+    return s;
+}
+
+function sanitizeHeadersMap(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+        const name = String(k || '').trim();
+        if (!name || !/^[A-Za-z0-9-]+$/.test(name)) continue;
+        if (FORBIDDEN_OVERRIDE_HEADERS.has(name.toLowerCase())) continue;
+        const val = String(v ?? '').trim();
+        if (val) out[name] = val.slice(0, 512);
+    }
+    return out;
+}
+
+function sanitizeClientFilter(raw) {
+    if (!Array.isArray(raw) || raw.length === 0) return ['*'];
+    const cleaned = raw.map((x) => String(x || '').trim()).filter(Boolean);
+    if (cleaned.length === 0 || cleaned.includes('*')) return ['*'];
+    return Array.from(new Set(cleaned)).slice(0, 100);
+}
+
+function matchesClientFilter(filterList, clientKey) {
+    if (!Array.isArray(filterList) || filterList.length === 0 || filterList.includes('*')) return true;
+    return filterList.includes(clientKey);
+}
+
+function normalizeUrlOrThrow(raw, label = 'URL', { allowLocalInTest = true } = {}) {
+    const s = String(raw || '').trim().replace(/\/+$/, '');
+    if (!s) throw new Error(`${label} 不能为空`);
+    let parsed;
+    try {
+        parsed = new URL(s);
+    } catch {
+        throw new Error(`${label} 格式无效`);
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error(`${label} 仅支持 http/https`);
+    }
+    const isLocalTest = allowLocalInTest && process.env.NODE_ENV === 'test' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+    if (!isLocalTest) {
+        assertSafeOutboundUrl(parsed);
+    }
+    return s;
+}
+
+function extractBearerOrHeaderKey(req) {
+    const auth = String(req?.headers?.authorization || '').trim();
+    if (/^bearer\s+/i.test(auth)) return auth.replace(/^bearer\s+/i, '').trim();
+    const xk = String(req?.headers?.['x-protocol-sync-key'] || '').trim();
+    if (xk) return xk;
+    return '';
+}
+
+function readJsonPath(obj, dotPath) {
+    const parts = String(dotPath || '').split('.').map((p) => p.trim()).filter(Boolean);
+    let cur = obj;
+    for (const p of parts) {
+        if (cur == null || typeof cur !== 'object') return undefined;
+        cur = cur[p];
+    }
+    return cur;
+}
+
+export class ProtocolSyncManager {
+    constructor(deps = {}) {
+        this.db = deps.db || null;
+        this.notifier = deps.notifier || null;
+        this.fetcher = deps.fetcher || null;
+        this._pullTimer = null;
+        this._state = this._loadState();
+        this._syncRuntimeOverrides();
+    }
+
+    _defaultState() {
+        return {
+            config: {
+                enabled: false,
+                publisherEnabled: false,
+                receiverEnabled: false,
+                autoPushOnDetect: true,
+                autoApplyIncoming: true,
+                notifyWebhook: true,
+                nodeName: 'channel-proxy-hub',
+                selfPublicUrl: '',
+                receiveKey: '',
+                receiveAllowedClients: ['*'],
+                pullIntervalMin: 30,
+            },
+            revision: 1,
+            clients: {}, // key -> { key, label, channelId, version, userAgent, headers, probeUrl, probeMode, probePath, notes, enabled, source, updatedAt, revision }
+            publishKeys: [], // { id, label, key, enabled, allowedClients, createdAt, lastUsedAt, useCount }
+            subscribers: [], // { id, name, callbackUrl, callbackKey, clientKeys, enabled, source, createdAt, lastPushAt, lastPushStatus, lastPushError, keyId }
+            upstreams: [], // { id, name, baseUrl, apiKey, clientFilter, enabled, autoRegisterPush, autoApply, createdAt, lastSyncAt, lastSyncStatus, lastSyncError, lastRevision, subscribed }
+            history: [],
+        };
+    }
+
+    _loadState() {
+        const def = this._defaultState();
+        try {
+            const row = this.db?.prepare?.('SELECT value FROM app_meta WHERE key = ?')?.get(META_KEY);
+            if (!row?.value) return def;
+            const parsed = safeJsonParse(row.value, null);
+            if (!parsed || typeof parsed !== 'object') return def;
+            return {
+                config: { ...def.config, ...(parsed.config || {}) },
+                revision: Number.isFinite(Number(parsed.revision)) ? Number(parsed.revision) : 1,
+                clients: parsed.clients && typeof parsed.clients === 'object' ? parsed.clients : {},
+                publishKeys: Array.isArray(parsed.publishKeys) ? parsed.publishKeys : [],
+                subscribers: Array.isArray(parsed.subscribers) ? parsed.subscribers : [],
+                upstreams: Array.isArray(parsed.upstreams) ? parsed.upstreams : [],
+                history: Array.isArray(parsed.history) ? parsed.history.slice(0, HISTORY_LIMIT) : [],
+            };
+        } catch {
+            return def;
+        }
+    }
+
+    _saveState() {
+        try {
+            this._state.history = (this._state.history || []).slice(0, HISTORY_LIMIT);
+            this.db?.prepare?.('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')?.run(
+                META_KEY,
+                JSON.stringify(this._state),
+            );
+        } catch {
+            // ignore
+        }
+    }
+
+    _pushHistory(entry) {
+        this._state.history.unshift({ at: new Date().toISOString(), ...entry });
+        this._state.history = this._state.history.slice(0, HISTORY_LIMIT);
+    }
+
+    _syncRuntimeOverrides() {
+        runtimeChannelOverrides.clear();
+        for (const entry of Object.values(this._state.clients || {})) {
+            if (!entry || entry.enabled === false) continue;
+            if (Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, entry.key) && entry.version) {
+                setDynamicClientVersion(entry.key, entry.version, { allowDowngrade: Boolean(entry.allowDowngrade) });
+            }
+            const cid = String(entry.channelId || '').trim();
+            if (cid && cid !== '*' && (entry.userAgent || (entry.headers && Object.keys(entry.headers).length > 0))) {
+                const list = runtimeChannelOverrides.get(cid) || [];
+                list.push({
+                    key: entry.key,
+                    version: entry.version || '',
+                    userAgent: entry.userAgent || '',
+                    headers: entry.headers || {},
+                    enabled: true,
+                });
+                runtimeChannelOverrides.set(cid, list);
+            }
+        }
+    }
+
+    _doFetch(url, init = {}) {
+        const f = this.fetcher || globalThis.fetch;
+        const ctrl = new AbortController();
+        const timeoutMs = Number(init.timeoutMs) || 15_000;
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        const { timeoutMs: _ignore, ...rest } = init;
+        return Promise.resolve()
+            .then(() => f(url, { ...rest, signal: ctrl.signal }))
+            .finally(() => clearTimeout(timer));
+    }
+
+    listEffectiveClients() {
+        const merged = new Map();
+        for (const b of BUILTIN_CLIENT_CATALOG) {
+            const activeVer = Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, b.key)
+                ? getDynamicClientVersion(b.key, b.version)
+                : b.version;
+            merged.set(b.key, {
+                key: b.key,
+                label: b.label,
+                channelId: b.channelId,
+                version: activeVer,
+                builtinVersion: b.version,
+                builtin: true,
+                autoProbe: Boolean(b.autoProbe),
+                userAgent: '',
+                headers: {},
+                probeUrl: '',
+                probeMode: 'none',
+                probePath: '',
+                notes: '',
+                enabled: true,
+                source: 'builtin',
+                updatedAt: null,
+                revision: 0,
+            });
+        }
+        for (const [key, custom] of Object.entries(this._state.clients || {})) {
+            const base = merged.get(key);
+            merged.set(key, {
+                ...(base || {
+                    key,
+                    label: key,
+                    channelId: '',
+                    builtinVersion: '',
+                    builtin: false,
+                    autoProbe: false,
+                }),
+                ...custom,
+                headers: custom.headers && typeof custom.headers === 'object' ? custom.headers : {},
+                builtin: Boolean(base),
+            });
+        }
+        return Array.from(merged.values());
+    }
+
+    getStatus() {
+        const cfg = this._state.config;
+        return {
+            ok: true,
+            config: {
+                ...cfg,
+                hasReceiveKey: Boolean(cfg.receiveKey),
+                receiveKeyMasked: maskSyncKey(cfg.receiveKey),
+                receiveKey: undefined,
+            },
+            revision: this._state.revision,
+            clients: this.listEffectiveClients(),
+            publishKeys: (this._state.publishKeys || []).map((k) => ({
+                id: k.id,
+                label: k.label,
+                keyMasked: maskSyncKey(k.key),
+                enabled: k.enabled !== false,
+                allowedClients: k.allowedClients || ['*'],
+                createdAt: k.createdAt,
+                lastUsedAt: k.lastUsedAt || null,
+                useCount: Number(k.useCount || 0),
+            })),
+            subscribers: (this._state.subscribers || []).map((s) => ({
+                id: s.id,
+                name: s.name,
+                callbackUrl: s.callbackUrl,
+                hasCallbackKey: Boolean(s.callbackKey),
+                callbackKeyMasked: maskSyncKey(s.callbackKey),
+                clientKeys: s.clientKeys || ['*'],
+                enabled: s.enabled !== false,
+                source: s.source || 'manual',
+                createdAt: s.createdAt,
+                lastPushAt: s.lastPushAt || null,
+                lastPushStatus: s.lastPushStatus || null,
+                lastPushError: s.lastPushError || null,
+            })),
+            upstreams: (this._state.upstreams || []).map((u) => ({
+                id: u.id,
+                name: u.name,
+                baseUrl: u.baseUrl,
+                hasApiKey: Boolean(u.apiKey),
+                apiKeyMasked: maskSyncKey(u.apiKey),
+                clientFilter: u.clientFilter || ['*'],
+                enabled: u.enabled !== false,
+                autoRegisterPush: u.autoRegisterPush !== false,
+                autoApply: u.autoApply !== false,
+                createdAt: u.createdAt,
+                lastSyncAt: u.lastSyncAt || null,
+                lastSyncStatus: u.lastSyncStatus || null,
+                lastSyncError: u.lastSyncError || null,
+                lastRevision: u.lastRevision || 0,
+                subscribed: Boolean(u.subscribed),
+            })),
+            history: (this._state.history || []).slice(0, 30),
+        };
+    }
+
+    saveConfig(patch = {}) {
+        const next = { ...this._state.config };
+        if (patch.enabled !== undefined) next.enabled = Boolean(patch.enabled);
+        if (patch.publisherEnabled !== undefined) next.publisherEnabled = Boolean(patch.publisherEnabled);
+        if (patch.receiverEnabled !== undefined) next.receiverEnabled = Boolean(patch.receiverEnabled);
+        if (patch.autoPushOnDetect !== undefined) next.autoPushOnDetect = Boolean(patch.autoPushOnDetect);
+        if (patch.autoApplyIncoming !== undefined) next.autoApplyIncoming = Boolean(patch.autoApplyIncoming);
+        if (patch.notifyWebhook !== undefined) next.notifyWebhook = Boolean(patch.notifyWebhook);
+        if (patch.nodeName !== undefined) next.nodeName = String(patch.nodeName || '').trim().slice(0, 64) || 'channel-proxy-hub';
+        if (patch.selfPublicUrl !== undefined) {
+            const raw = String(patch.selfPublicUrl || '').trim();
+            next.selfPublicUrl = raw ? normalizeUrlOrThrow(raw, '本机公网地址') : '';
+        }
+        if (patch.receiveAllowedClients !== undefined) {
+            next.receiveAllowedClients = sanitizeClientFilter(patch.receiveAllowedClients);
+        }
+        if (patch.pullIntervalMin !== undefined) {
+            const n = Number(patch.pullIntervalMin);
+            if (!VALID_PULL_INTERVALS.has(n)) {
+                throw new Error(`拉取周期仅支持 ${[...VALID_PULL_INTERVALS].join(' / ')} 分钟（0 表示关闭定时拉取）`);
+            }
+            next.pullIntervalMin = n;
+        }
+        let generatedReceiveKey = null;
+        if (patch.rotateReceiveKey || (next.receiverEnabled && !next.receiveKey && !patch.receiveKey)) {
+            next.receiveKey = generateSyncKey('cph_rx_');
+            generatedReceiveKey = next.receiveKey;
+        } else if (typeof patch.receiveKey === 'string' && patch.receiveKey.trim()) {
+            const rk = patch.receiveKey.trim();
+            if (rk.length < 12) throw new Error('接收密钥长度不能少于 12 位');
+            next.receiveKey = rk;
+        }
+        this._state.config = next;
+        this._saveState();
+        this.startSchedule();
+        return {
+            ...this.getStatus(),
+            ...(generatedReceiveKey ? { generatedReceiveKey } : {}),
+        };
+    }
+
+    revealReceiveKey() {
+        if (!this._state.config.receiveKey) {
+            this._state.config.receiveKey = generateSyncKey('cph_rx_');
+            this._saveState();
+        }
+        return { ok: true, receiveKey: this._state.config.receiveKey };
+    }
+
+    // ── Client Protocol CRUD (any built-in or custom client) ──────────────
+    upsertClientProtocol(input = {}, opts = {}) {
+        const key = sanitizeClientKey(input.key);
+        const builtin = BUILTIN_BY_KEY.get(key);
+        const prev = this._state.clients[key] || {};
+        const version = String(input.version ?? prev.version ?? builtin?.version ?? '').trim();
+        if (!version || !/^[0-9A-Za-z._-]{1,48}$/.test(version)) {
+            throw new Error('版本号格式无效（仅支持字母/数字/./_/-）');
+        }
+        const probeUrl = input.probeUrl !== undefined
+            ? (String(input.probeUrl || '').trim() ? normalizeUrlOrThrow(input.probeUrl, '探测源 URL') : '')
+            : (prev.probeUrl || '');
+        const probeMode = ['none', 'json', 'regex', 'yaml', 'npm', 'pypi', 'github'].includes(String(input.probeMode || prev.probeMode || 'none'))
+            ? String(input.probeMode || prev.probeMode || 'none')
+            : 'none';
+        this._state.revision += 1;
+        const entry = {
+            key,
+            label: String(input.label ?? prev.label ?? builtin?.label ?? key).trim().slice(0, 80) || key,
+            channelId: String(input.channelId ?? prev.channelId ?? builtin?.channelId ?? '').trim().slice(0, 48),
+            version,
+            userAgent: input.userAgent !== undefined ? String(input.userAgent || '').trim().slice(0, 512) : (prev.userAgent || ''),
+            headers: input.headers !== undefined ? sanitizeHeadersMap(input.headers) : (prev.headers || {}),
+            probeUrl,
+            probeMode,
+            probePath: input.probePath !== undefined ? String(input.probePath || '').trim().slice(0, 200) : (prev.probePath || ''),
+            notes: input.notes !== undefined ? String(input.notes || '').trim().slice(0, 500) : (prev.notes || ''),
+            enabled: input.enabled !== undefined ? Boolean(input.enabled) : (prev.enabled !== false),
+            allowDowngrade: Boolean(input.allowDowngrade),
+            source: opts.source || 'local',
+            updatedAt: new Date().toISOString(),
+            revision: this._state.revision,
+        };
+        this._state.clients[key] = entry;
+        this._syncRuntimeOverrides();
+        this._pushHistory({
+            type: 'client-updated',
+            source: entry.source,
+            key: entry.key,
+            version: entry.version,
+            channelId: entry.channelId,
+        });
+        this._saveState();
+        return entry;
+    }
+
+    deleteClientProtocol(key) {
+        const clean = String(key || '').trim();
+        if (!clean || !this._state.clients[clean]) {
+            throw new Error(`未找到自定义/覆写客户端记录: ${clean}`);
+        }
+        delete this._state.clients[clean];
+        this._state.revision += 1;
+        this._syncRuntimeOverrides();
+        this._pushHistory({ type: 'client-removed', key: clean });
+        this._saveState();
+        return { ok: true, key: clean };
+    }
+
+    async probeCustomClient(key) {
+        const entry = this._state.clients[key];
+        if (!entry || !entry.probeUrl || entry.probeMode === 'none') {
+            throw new Error(`客户端 ${key} 未配置自定义探测源 URL`);
+        }
+        const res = await this._doFetch(entry.probeUrl, {
+            method: 'GET',
+            headers: { Accept: 'application/json, text/plain, */*', 'User-Agent': 'ChannelProxyHub-ProtocolSync/1.0' },
+            timeoutMs: 12_000,
+        });
+        if (!res.ok) throw new Error(`探测源返回 HTTP ${res.status}`);
+        let discovered = '';
+        if (entry.probeMode === 'json' || entry.probeMode === 'npm' || entry.probeMode === 'pypi' || entry.probeMode === 'github') {
+            const data = await res.json();
+            const defaultPath = entry.probeMode === 'npm' ? 'version' : entry.probeMode === 'pypi' ? 'info.version' : entry.probeMode === 'github' ? 'tag_name' : (entry.probePath || 'version');
+            discovered = String(readJsonPath(data, entry.probePath || defaultPath) || '').trim().replace(/^v/i, '');
+        } else {
+            const text = await res.text();
+            const pattern = entry.probePath || (entry.probeMode === 'yaml' ? '^version:\\s*([^\\s]+)' : '([0-9]+\\.[0-9]+\\.[0-9]+)');
+            const m = new RegExp(pattern, 'm').exec(text);
+            discovered = String(m?.[1] || m?.[0] || '').trim().replace(/^v/i, '');
+        }
+        if (!discovered) throw new Error('未能从探测响应中解析出版本号');
+        const changed = compareSemver(discovered, entry.version) > 0;
+        if (changed) {
+            this.upsertClientProtocol({ ...entry, version: discovered }, { source: 'auto-probe' });
+            if (this._state.config.enabled && this._state.config.publisherEnabled && this._state.config.autoPushOnDetect) {
+                void this.pushToSubscribers({ clientKeys: [key], trigger: 'auto-probe' }).catch(() => {});
+            }
+        }
+        return { ok: true, key, previousVersion: entry.version, discovered, changed };
+    }
+
+    // ── Publisher External Keys ───────────────────────────────────────────
+    createPublishKey(input = {}) {
+        const label = String(input.label || '').trim().slice(0, 64) || `外部同步密钥-${this._state.publishKeys.length + 1}`;
+        const allowedClients = sanitizeClientFilter(input.allowedClients);
+        const key = generateSyncKey('cph_ps_');
+        const rec = {
+            id: `psk-${crypto.randomBytes(6).toString('hex')}`,
+            label,
+            key,
+            enabled: true,
+            allowedClients,
+            createdAt: new Date().toISOString(),
+            lastUsedAt: null,
+            useCount: 0,
+        };
+        this._state.publishKeys.unshift(rec);
+        this._saveState();
+        return { ok: true, keyRecord: { ...rec, keyMasked: maskSyncKey(key) }, plainKey: key };
+    }
+
+    updatePublishKey(id, patch = {}) {
+        const rec = this._state.publishKeys.find((k) => k.id === id);
+        if (!rec) throw new Error('外接同步密钥不存在');
+        if (patch.label !== undefined) rec.label = String(patch.label || '').trim().slice(0, 64) || rec.label;
+        if (patch.enabled !== undefined) rec.enabled = Boolean(patch.enabled);
+        if (patch.allowedClients !== undefined) rec.allowedClients = sanitizeClientFilter(patch.allowedClients);
+        this._saveState();
+        return { ok: true };
+    }
+
+    deletePublishKey(id) {
+        const idx = this._state.publishKeys.findIndex((k) => k.id === id);
+        if (idx < 0) throw new Error('外接同步密钥不存在');
+        this._state.publishKeys.splice(idx, 1);
+        this._saveState();
+        return { ok: true };
+    }
+
+    verifyPublishKey(req) {
+        if (!this._state.config.enabled || !this._state.config.publisherEnabled) {
+            return { ok: false, status: 403, error: '当前实例未开启协议更新对外同步服务' };
+        }
+        const token = extractBearerOrHeaderKey(req);
+        if (!token) return { ok: false, status: 401, error: '缺少外接协议同步 Key (Authorization: Bearer / X-Protocol-Sync-Key)' };
+        const matched = this._state.publishKeys.find((k) => k.enabled !== false && timingSafeStrEqual(k.key, token));
+        if (!matched) return { ok: false, status: 401, error: '外接协议同步 Key 无效或已停用' };
+        matched.lastUsedAt = new Date().toISOString();
+        matched.useCount = Number(matched.useCount || 0) + 1;
+        this._saveState();
+        return { ok: true, keyRecord: matched };
+    }
+
+    // ── Downstream Push Subscribers ───────────────────────────────────────
+    addSubscriber(input = {}, opts = {}) {
+        const callbackUrl = normalizeUrlOrThrow(input.callbackUrl, '下游推送地址');
+        const callbackKey = String(input.callbackKey || '').trim();
+        if (!callbackKey || callbackKey.length < 12) {
+            throw new Error('下游接收密钥长度不能少于 12 位');
+        }
+        const clientKeys = sanitizeClientFilter(input.clientKeys);
+        const name = String(input.name || input.subscriberName || '').trim().slice(0, 64) || new URL(callbackUrl).host;
+        const existing = this._state.subscribers.find((s) => s.callbackUrl === callbackUrl);
+        if (existing) {
+            existing.name = name;
+            existing.callbackKey = callbackKey;
+            existing.clientKeys = clientKeys;
+            existing.enabled = input.enabled !== undefined ? Boolean(input.enabled) : true;
+            if (opts.keyId) existing.keyId = opts.keyId;
+            this._saveState();
+            return existing;
+        }
+        const rec = {
+            id: `sub-${crypto.randomBytes(6).toString('hex')}`,
+            name,
+            callbackUrl,
+            callbackKey,
+            clientKeys,
+            enabled: input.enabled !== undefined ? Boolean(input.enabled) : true,
+            source: opts.source || 'manual',
+            keyId: opts.keyId || null,
+            createdAt: new Date().toISOString(),
+            lastPushAt: null,
+            lastPushStatus: null,
+            lastPushError: null,
+        };
+        this._state.subscribers.unshift(rec);
+        this._pushHistory({ type: 'subscriber-added', name: rec.name, callbackUrl: rec.callbackUrl, source: rec.source });
+        this._saveState();
+        return rec;
+    }
+
+    removeSubscriber(idOrUrl, { keyId = null } = {}) {
+        const idx = this._state.subscribers.findIndex((s) => {
+            if (keyId && s.keyId && s.keyId !== keyId) return false;
+            return s.id === idOrUrl || s.callbackUrl === idOrUrl;
+        });
+        if (idx < 0) throw new Error('下游推送目标不存在');
+        const [removed] = this._state.subscribers.splice(idx, 1);
+        this._pushHistory({ type: 'subscriber-removed', name: removed.name, callbackUrl: removed.callbackUrl });
+        this._saveState();
+        return { ok: true };
+    }
+
+    buildFeedPayload({ allowedClients = ['*'], onlyKeys = null } = {}) {
+        const all = this.listEffectiveClients();
+        const items = all.filter((c) => {
+            if (!matchesClientFilter(allowedClients, c.key)) return false;
+            if (Array.isArray(onlyKeys) && onlyKeys.length > 0 && !onlyKeys.includes(c.key)) return false;
+            return true;
+        }).map((c) => ({
+            key: c.key,
+            label: c.label,
+            channelId: c.channelId,
+            version: c.version,
+            userAgent: c.userAgent || '',
+            headers: c.headers || {},
+            notes: c.notes || '',
+            enabled: c.enabled !== false,
+            updatedAt: c.updatedAt,
+            revision: c.revision || this._state.revision,
+        }));
+        return {
+            ok: true,
+            protocolVersion: 1,
+            sourceNode: this._state.config.nodeName || 'channel-proxy-hub',
+            revision: this._state.revision,
+            generatedAt: new Date().toISOString(),
+            clients: items,
+        };
+    }
+
+    async pushToSubscribers({ clientKeys = null, trigger = 'manual', subscriberId = null } = {}) {
+        if (!this._state.config.enabled || !this._state.config.publisherEnabled) {
+            return { ok: false, skipped: 'publisher_disabled', results: [] };
+        }
+        const targets = (this._state.subscribers || []).filter((s) => {
+            if (s.enabled === false) return false;
+            if (subscriberId && s.id !== subscriberId) return false;
+            return true;
+        });
+        if (targets.length === 0) {
+            return { ok: true, pushedCount: 0, results: [] };
+        }
+        const results = [];
+        for (const sub of targets) {
+            const payload = this.buildFeedPayload({
+                allowedClients: sub.clientKeys || ['*'],
+                onlyKeys: Array.isArray(clientKeys) && clientKeys.length > 0 ? clientKeys : null,
+            });
+            if (payload.clients.length === 0) {
+                results.push({ id: sub.id, name: sub.name, ok: true, skipped: 'no_matching_clients' });
+                continue;
+            }
+            const t0 = Date.now();
+            try {
+                const res = await this._doFetch(sub.callbackUrl, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Accept: 'application/json',
+                        Authorization: `Bearer ${sub.callbackKey}`,
+                        'X-Protocol-Sync-Key': sub.callbackKey,
+                        'X-Protocol-Sync-Trigger': trigger,
+                    },
+                    body: JSON.stringify({ ...payload, trigger }),
+                    timeoutMs: 15_000,
+                });
+                const text = await res.text().catch(() => '');
+                const parsed = safeJsonParse(text, null);
+                sub.lastPushAt = new Date().toISOString();
+                if (!res.ok) {
+                    sub.lastPushStatus = `HTTP ${res.status}`;
+                    sub.lastPushError = parsed?.error || text.slice(0, 200) || `HTTP ${res.status}`;
+                    results.push({ id: sub.id, name: sub.name, ok: false, status: res.status, error: sub.lastPushError, latencyMs: Date.now() - t0 });
+                } else {
+                    sub.lastPushStatus = 'ok';
+                    sub.lastPushError = null;
+                    results.push({
+                        id: sub.id,
+                        name: sub.name,
+                        ok: true,
+                        status: res.status,
+                        appliedCount: Number(parsed?.appliedCount ?? payload.clients.length),
+                        latencyMs: Date.now() - t0,
+                    });
+                }
+            } catch (err) {
+                sub.lastPushAt = new Date().toISOString();
+                sub.lastPushStatus = 'error';
+                sub.lastPushError = err?.message || String(err);
+                results.push({ id: sub.id, name: sub.name, ok: false, error: sub.lastPushError, latencyMs: Date.now() - t0 });
+            }
+        }
+        const okCount = results.filter((r) => r.ok && !r.skipped).length;
+        this._pushHistory({
+            type: 'push-broadcast',
+            trigger,
+            totalTargets: targets.length,
+            okCount,
+            clientKeys: clientKeys || ['*'],
+        });
+        this._saveState();
+        return { ok: true, pushedCount: okCount, totalTargets: targets.length, results };
+    }
+
+    // Hook called by DisguiseWatchManager when official probe detects new versions
+    async handleLocalVersionUpdates(updates = []) {
+        if (!Array.isArray(updates) || updates.length === 0) return;
+        const keys = [];
+        for (const u of updates) {
+            if (!u?.key || !u?.to) continue;
+            try {
+                this.upsertClientProtocol({ key: u.key, version: u.to }, { source: 'auto-probe' });
+                keys.push(u.key);
+            } catch {
+                // ignore invalid key
+            }
+        }
+        if (keys.length > 0 && this._state.config.enabled && this._state.config.publisherEnabled && this._state.config.autoPushOnDetect) {
+            await this.pushToSubscribers({ clientKeys: keys, trigger: 'auto-probe' });
+        }
+    }
+
+    // ── Inbound Push Receiver (authenticated by this machine's receiveKey) ──
+    receivePush(req, body = {}) {
+        if (!this._state.config.enabled || !this._state.config.receiverEnabled) {
+            return { ok: false, status: 403, error: '当前实例未开启协议更新接收端' };
+        }
+        const expected = String(this._state.config.receiveKey || '').trim();
+        if (!expected) {
+            return { ok: false, status: 403, error: '当前实例尚未生成接收密钥' };
+        }
+        const token = extractBearerOrHeaderKey(req);
+        if (!token || !timingSafeStrEqual(expected, token)) {
+            return { ok: false, status: 401, error: '协议推送接收密钥校验失败' };
+        }
+        const items = Array.isArray(body?.clients) ? body.clients : [];
+        const sourceNode = String(body?.sourceNode || 'upstream').slice(0, 64);
+        const applied = this._applyIncomingClients(items, {
+            filter: this._state.config.receiveAllowedClients || ['*'],
+            source: `push:${sourceNode}`,
+            autoApply: this._state.config.autoApplyIncoming !== false,
+        });
+        this._pushHistory({
+            type: 'push-received',
+            sourceNode,
+            receivedCount: items.length,
+            appliedCount: applied.applied.length,
+            skippedCount: applied.skipped.length,
+        });
+        this._saveState();
+        if (applied.applied.length > 0 && this._state.config.notifyWebhook) {
+            const summary = applied.applied.slice(0, 5).map((a) => `${a.key}→${a.version}`).join('、');
+            void this.notifier?.notify({
+                event: 'protocol_sync_received',
+                level: 'info',
+                targetId: sourceNode,
+                title: `[协议同步] 收到来自 ${sourceNode} 的 ${applied.applied.length} 项客户端协议更新`,
+                message: `已实时热生效：${summary}${applied.applied.length > 5 ? ` 等共 ${applied.applied.length} 项` : ''}。`,
+                details: { sourceNode, applied: applied.applied },
+            });
+        }
+        return {
+            ok: true,
+            status: 200,
+            sourceNode,
+            appliedCount: applied.applied.length,
+            skippedCount: applied.skipped.length,
+            applied: applied.applied,
+            revision: this._state.revision,
+        };
+    }
+
+    _applyIncomingClients(items, { filter = ['*'], source = 'upstream-pull', autoApply = true } = {}) {
+        const applied = [];
+        const skipped = [];
+        for (const item of items) {
+            if (!item || typeof item !== 'object') continue;
+            const rawKey = String(item.key || '').trim();
+            if (!rawKey || !/^[A-Za-z][A-Za-z0-9_-]{1,48}$/.test(rawKey)) {
+                skipped.push({ key: rawKey, reason: 'invalid_key' });
+                continue;
+            }
+            if (!matchesClientFilter(filter, rawKey)) {
+                skipped.push({ key: rawKey, reason: 'filtered_out' });
+                continue;
+            }
+            const ver = String(item.version || '').trim();
+            if (!ver) {
+                skipped.push({ key: rawKey, reason: 'missing_version' });
+                continue;
+            }
+            const existing = this._state.clients[rawKey];
+            const builtin = BUILTIN_BY_KEY.get(rawKey);
+            const curVer = existing?.version || (Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, rawKey) ? getDynamicClientVersion(rawKey) : builtin?.version) || '';
+            const sameMeta = existing
+                && existing.version === ver
+                && (existing.userAgent || '') === String(item.userAgent || '')
+                && JSON.stringify(existing.headers || {}) === JSON.stringify(sanitizeHeadersMap(item.headers));
+            if (sameMeta) {
+                skipped.push({ key: rawKey, reason: 'unchanged' });
+                continue;
+            }
+            if (!autoApply) {
+                skipped.push({ key: rawKey, reason: 'auto_apply_disabled' });
+                continue;
+            }
+            // Don't downgrade standard semver unless headers/UA changed
+            if (curVer && compareSemver(ver, curVer) < 0 && !(item.userAgent || (item.headers && Object.keys(item.headers).length > 0))) {
+                skipped.push({ key: rawKey, reason: 'older_version' });
+                continue;
+            }
+            const saved = this.upsertClientProtocol({
+                key: rawKey,
+                label: item.label || existing?.label || builtin?.label || rawKey,
+                channelId: item.channelId ?? existing?.channelId ?? builtin?.channelId ?? '',
+                version: ver,
+                userAgent: item.userAgent ?? existing?.userAgent ?? '',
+                headers: item.headers ?? existing?.headers ?? {},
+                notes: item.notes ?? existing?.notes ?? '',
+                enabled: item.enabled !== undefined ? Boolean(item.enabled) : true,
+            }, { source });
+            applied.push({ key: saved.key, from: curVer || null, version: saved.version, channelId: saved.channelId });
+        }
+        return { applied, skipped };
+    }
+
+    // ── Outbound Upstream Sources (connect using someone else's external Key!) ──
+    addUpstream(input = {}) {
+        const baseUrl = normalizeUrlOrThrow(input.baseUrl, '上游同步源地址');
+        const apiKey = String(input.apiKey || '').trim();
+        if (!apiKey || apiKey.length < 8) {
+            throw new Error('请输入有效的上游外接 Key');
+        }
+        const name = String(input.name || '').trim().slice(0, 64) || new URL(baseUrl).host;
+        const clientFilter = sanitizeClientFilter(input.clientFilter);
+        const rec = {
+            id: `ups-${crypto.randomBytes(6).toString('hex')}`,
+            name,
+            baseUrl,
+            apiKey,
+            clientFilter,
+            enabled: input.enabled !== undefined ? Boolean(input.enabled) : true,
+            autoRegisterPush: input.autoRegisterPush !== false,
+            autoApply: input.autoApply !== false,
+            createdAt: new Date().toISOString(),
+            lastSyncAt: null,
+            lastSyncStatus: null,
+            lastSyncError: null,
+            lastRevision: 0,
+            subscribed: false,
+        };
+        this._state.upstreams.unshift(rec);
+        this._saveState();
+        return rec;
+    }
+
+    deleteUpstream(id) {
+        const idx = this._state.upstreams.findIndex((u) => u.id === id);
+        if (idx < 0) throw new Error('上游同步源不存在');
+        this._state.upstreams.splice(idx, 1);
+        this._saveState();
+        return { ok: true };
+    }
+
+    async syncFromUpstream(id, { registerPush = null } = {}) {
+        const ups = this._state.upstreams.find((u) => u.id === id);
+        if (!ups) throw new Error('上游同步源不存在');
+        const cfg = this._state.config;
+        const shouldRegisterPush = (registerPush ?? ups.autoRegisterPush) && Boolean(cfg.selfPublicUrl) && Boolean(cfg.receiverEnabled);
+        let res;
+        let usedMode = 'pull';
+        try {
+            if (shouldRegisterPush) {
+                if (!cfg.receiveKey) {
+                    cfg.receiveKey = generateSyncKey('cph_rx_');
+                }
+                usedMode = 'subscribe+pull';
+                const callbackUrl = `${cfg.selfPublicUrl.replace(/\/+$/, '')}/api/protocol-sync/receive`;
+                res = await this._doFetch(`${ups.baseUrl}/api/protocol-sync/subscribe`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Accept: 'application/json',
+                        Authorization: `Bearer ${ups.apiKey}`,
+                        'X-Protocol-Sync-Key': ups.apiKey,
+                    },
+                    body: JSON.stringify({
+                        subscriberName: cfg.nodeName || 'channel-proxy-hub',
+                        callbackUrl,
+                        callbackKey: cfg.receiveKey,
+                        clientKeys: ups.clientFilter || ['*'],
+                    }),
+                    timeoutMs: 15_000,
+                });
+            } else {
+                res = await this._doFetch(`${ups.baseUrl}/api/protocol-sync/feed`, {
+                    method: 'GET',
+                    headers: {
+                        Accept: 'application/json',
+                        Authorization: `Bearer ${ups.apiKey}`,
+                        'X-Protocol-Sync-Key': ups.apiKey,
+                    },
+                    timeoutMs: 15_000,
+                });
+            }
+            const text = await res.text().catch(() => '');
+            const data = safeJsonParse(text, null);
+            ups.lastSyncAt = new Date().toISOString();
+            if (!res.ok || !data?.ok) {
+                const errMsg = data?.error || text.slice(0, 200) || `HTTP ${res.status}`;
+                ups.lastSyncStatus = `HTTP ${res.status}`;
+                ups.lastSyncError = errMsg;
+                this._saveState();
+                throw new Error(`同步上游 [${ups.name}] 失败: ${errMsg}`);
+            }
+            const items = Array.isArray(data.clients) ? data.clients : [];
+            const applied = this._applyIncomingClients(items, {
+                filter: ups.clientFilter || ['*'],
+                source: `upstream:${ups.name}`,
+                autoApply: ups.autoApply !== false,
+            });
+            ups.lastSyncStatus = 'ok';
+            ups.lastSyncError = null;
+            ups.lastRevision = Number(data.revision || ups.lastRevision || 0);
+            if (shouldRegisterPush) ups.subscribed = true;
+            this._pushHistory({
+                type: 'upstream-sync',
+                mode: usedMode,
+                upstreamName: ups.name,
+                receivedCount: items.length,
+                appliedCount: applied.applied.length,
+            });
+            this._saveState();
+            return {
+                ok: true,
+                mode: usedMode,
+                subscribed: Boolean(ups.subscribed),
+                receivedCount: items.length,
+                appliedCount: applied.applied.length,
+                applied: applied.applied,
+                skippedCount: applied.skipped.length,
+                revision: ups.lastRevision,
+            };
+        } catch (err) {
+            ups.lastSyncAt = new Date().toISOString();
+            if (!ups.lastSyncStatus || ups.lastSyncStatus === 'ok') {
+                ups.lastSyncStatus = 'error';
+            }
+            ups.lastSyncError = err?.message || String(err);
+            this._saveState();
+            throw err;
+        }
+    }
+
+    async syncAllUpstreams() {
+        if (!this._state.config.enabled) return { ok: true, skipped: 'disabled', results: [] };
+        const enabled = (this._state.upstreams || []).filter((u) => u.enabled !== false);
+        const results = [];
+        for (const u of enabled) {
+            try {
+                const r = await this.syncFromUpstream(u.id);
+                results.push({ id: u.id, name: u.name, ...r });
+            } catch (err) {
+                results.push({ id: u.id, name: u.name, ok: false, error: err?.message || String(err) });
+            }
+        }
+        return { ok: true, results };
+    }
+
+    startSchedule() {
+        this.stopSchedule();
+        const cfg = this._state.config;
+        if (!cfg.enabled || !cfg.pullIntervalMin || cfg.pullIntervalMin <= 0) return;
+        const enabledUpstreams = (this._state.upstreams || []).filter((u) => u.enabled !== false);
+        if (enabledUpstreams.length === 0) return;
+        const intervalMs = cfg.pullIntervalMin * 60_000;
+        const scheduleNext = (delayMs) => {
+            this._pullTimer = setTimeout(async () => {
+                try {
+                    await this.syncAllUpstreams();
+                } catch {
+                    // ignore transient pull errors
+                }
+                if (this._state.config.enabled && this._state.config.pullIntervalMin > 0 && this._pullTimer) {
+                    scheduleNext(this._state.config.pullIntervalMin * 60_000);
+                }
+            }, delayMs);
+            this._pullTimer.unref?.();
+        };
+        scheduleNext(Math.min(intervalMs, 60_000));
+    }
+
+    stopSchedule() {
+        if (this._pullTimer) {
+            clearTimeout(this._pullTimer);
+            this._pullTimer = null;
+        }
+    }
+}

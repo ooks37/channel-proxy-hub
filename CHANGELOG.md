@@ -7,6 +7,21 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.9.0] — 2026-12-16
+
+### 内置可选「协议更新外接 Key 推送与同步中心」& 全客户端可扩展协议目录
+- **新增核心模块**：`src/core/disguise/protocol-sync-manager.js`，支持按需启用（默认关闭，不对外暴露），状态持久化于 SQLite `app_meta`（`protocol_sync_state_v1`），随全量备份/恢复迁移。
+- **外接 Key 双向推送/拉取联邦同步**：
+  - **接收端 / 订阅端（接别人的 Key → 对方更新直接推到本机）**：填写外部协议源地址与对方外接 Key（`cph_ps_...`），本机配置公网地址并开启接收端后，接入时自动调用对方 `POST /api/protocol-sync/subscribe` 注册本机 `POST /api/protocol-sync/receive` 与独立接收密钥（`cph_rx_...`）；上游一旦检测到官方新版本或手动发布协议变更，即刻实时推送到本机并**零重启热生效**；无公网地址的 NAT 机子同时支持可配置的兜底定时拉取（`GET /api/protocol-sync/feed`）。
+  - **发布端 / 主控端（对外签发 Key + 主动推送下游机子）**：支持签发多把带备注与客户端白名单的外接 Key（`timingSafeEqual` 校验，免后台密码独立鉴权），自动接收下游订阅或手动登记下游机子，支持一键全量推送与 `DisguiseWatchManager` 检测到官方新版时自动广播推送。
+- **全客户端可扩展协议目录（每个客户端均可加入）**：
+  - 内置覆盖全部 25 个通道的 26 个客户端条目，并支持在线新增/编辑/删除任意自定义客户端（`key`、`channelId`、版本号、`User-Agent` 模板、附加请求头 JSON、自定义探测源 URL 与 JSON/YAML/NPM/PyPI/GitHub 解析）。
+  - 支持 `{{version}}` 占位符实时热注入网关出站请求（严格禁止覆写 `Authorization`/`x-api-key`/`Cookie` 等鉴权头），同时同步更新 `version-sync` 运行时版本号，无需重启进程。
+- **控制台 UI（`#settings/disguise`）**：在「伪装监控」设置页新增「协议更新外接 Key 推送与同步」与「全客户端协议目录」两个原生平铺工作区卡片，支持一键签发/复制密钥、接入外部源并注册推送、管理下游目标与可视化编辑任意客户端协议。
+- **测试覆盖**：新增第 82 项双节点真机 HTTP 推送/订阅/鉴权/热注入端到端测试，全量 82/82 smoke 通过。
+
+---
+
 ## [v1.8.0] — 2026-12-16
 
 ### 新增第 25 个独立反代分舱：玻尔·科学空间（`bohrium`）与全套礼包/任务/邀请自动化
