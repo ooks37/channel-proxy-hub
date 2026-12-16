@@ -15,6 +15,11 @@ import { assertSafeOutboundUrl, assertSafeResolvedHost } from '../egress/ssrf-gu
 const META_KEY = 'protocol_sync_state_v1';
 const VALID_PULL_INTERVALS = new Set([0, 5, 15, 30, 60, 120, 360, 720, 1440]);
 const HISTORY_LIMIT = 60;
+// Push fan-out: a slow/dead subscriber must not serialize the whole broadcast.
+const PUSH_CONCURRENCY = 4;
+const PUSH_RETRY_DELAYS_MS = process.env.NODE_ENV === 'test' ? [5, 10] : [1000, 3000];
+// Not unref'd: a pending retry (<= 4s total) must keep the push promise alive.
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const FORBIDDEN_OVERRIDE_HEADERS = new Set([
     'authorization',
     'x-api-key',
@@ -207,6 +212,7 @@ export class ProtocolSyncManager {
         this.db = deps.db || null;
         this.notifier = deps.notifier || null;
         this.fetcher = deps.fetcher || null;
+        this.pushRetryDelaysMs = Array.isArray(deps.pushRetryDelaysMs) ? deps.pushRetryDelaysMs : PUSH_RETRY_DELAYS_MS;
         this._pullTimer = null;
         this._state = this._loadState();
         this._syncRuntimeOverrides();
@@ -296,6 +302,13 @@ export class ProtocolSyncManager {
                 runtimeChannelOverrides.set(cid, list);
             }
         }
+    }
+
+    /** DNS-level SSRF check (hostname resolving to loopback/private/metadata), same policy as push callbacks. */
+    async _assertResolvedSafe(rawUrl) {
+        const parsed = new URL(String(rawUrl || ''));
+        assertSafeOutboundUrl(parsed);
+        await assertSafeResolvedHost(parsed.hostname);
     }
 
     _doFetch(url, init = {}) {
@@ -543,6 +556,7 @@ export class ProtocolSyncManager {
         if (!entry || !entry.probeUrl || entry.probeMode === 'none') {
             throw new Error(`客户端 ${key} 未配置自定义探测源 URL`);
         }
+        await this._assertResolvedSafe(entry.probeUrl);
         const res = await this._doFetch(entry.probeUrl, {
             method: 'GET',
             headers: { Accept: 'application/json, text/plain, */*', 'User-Agent': 'ChannelProxyHub-ProtocolSync/1.0' },
@@ -753,58 +767,17 @@ export class ProtocolSyncManager {
         if (targets.length === 0) {
             return { ok: true, pushedCount: 0, results: [] };
         }
-        const results = [];
-        for (const sub of targets) {
-            const payload = this.buildFeedPayload({
-                allowedClients: sub.clientKeys || ['*'],
-                onlyKeys: Array.isArray(clientKeys) && clientKeys.length > 0 ? clientKeys : null,
-            });
-            if (payload.clients.length === 0) {
-                results.push({ id: sub.id, name: sub.name, ok: true, skipped: 'no_matching_clients' });
-                continue;
+        const onlyKeys = Array.isArray(clientKeys) && clientKeys.length > 0 ? clientKeys : null;
+        // Bounded-concurrency fan-out; result order follows the target order.
+        const results = new Array(targets.length);
+        let cursor = 0;
+        const worker = async () => {
+            while (cursor < targets.length) {
+                const i = cursor++;
+                results[i] = await this._pushOneSubscriber(targets[i], { onlyKeys, trigger });
             }
-            const t0 = Date.now();
-            try {
-                // Re-validate callback target at push time (defends against DNS rebinding after registration).
-                await validatePushCallbackUrl(sub.callbackUrl);
-                const res = await this._doFetch(sub.callbackUrl, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        Accept: 'application/json',
-                        Authorization: `Bearer ${sub.callbackKey}`,
-                        'X-Protocol-Sync-Key': sub.callbackKey,
-                        'X-Protocol-Sync-Trigger': trigger,
-                    },
-                    body: JSON.stringify({ ...payload, trigger }),
-                    timeoutMs: 15_000,
-                });
-                const text = await res.text().catch(() => '');
-                const parsed = safeJsonParse(text, null);
-                sub.lastPushAt = new Date().toISOString();
-                if (!res.ok) {
-                    sub.lastPushStatus = `HTTP ${res.status}`;
-                    sub.lastPushError = parsed?.error || text.slice(0, 200) || `HTTP ${res.status}`;
-                    results.push({ id: sub.id, name: sub.name, ok: false, status: res.status, error: sub.lastPushError, latencyMs: Date.now() - t0 });
-                } else {
-                    sub.lastPushStatus = 'ok';
-                    sub.lastPushError = null;
-                    results.push({
-                        id: sub.id,
-                        name: sub.name,
-                        ok: true,
-                        status: res.status,
-                        appliedCount: Number(parsed?.appliedCount ?? payload.clients.length),
-                        latencyMs: Date.now() - t0,
-                    });
-                }
-            } catch (err) {
-                sub.lastPushAt = new Date().toISOString();
-                sub.lastPushStatus = 'error';
-                sub.lastPushError = err?.message || String(err);
-                results.push({ id: sub.id, name: sub.name, ok: false, error: sub.lastPushError, latencyMs: Date.now() - t0 });
-            }
-        }
+        };
+        await Promise.all(Array.from({ length: Math.min(PUSH_CONCURRENCY, targets.length) }, worker));
         const okCount = results.filter((r) => r.ok && !r.skipped).length;
         this._pushHistory({
             type: 'push-broadcast',
@@ -815,6 +788,79 @@ export class ProtocolSyncManager {
         });
         this._saveState();
         return { ok: true, pushedCount: okCount, totalTargets: targets.length, results };
+    }
+
+    /** One HTTP attempt. `retryable` is true only for transient failures (network/timeout, 429, 5xx). */
+    async _pushAttempt(sub, body, trigger) {
+        try {
+            // Re-validate callback target at push time (defends against DNS rebinding after registration).
+            await validatePushCallbackUrl(sub.callbackUrl);
+        }
+        catch (err) {
+            return { ok: false, retryable: false, error: err?.message || String(err) };
+        }
+        try {
+            const res = await this._doFetch(sub.callbackUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    Authorization: `Bearer ${sub.callbackKey}`,
+                    'X-Protocol-Sync-Key': sub.callbackKey,
+                    'X-Protocol-Sync-Trigger': trigger,
+                },
+                body,
+                timeoutMs: 15_000,
+            });
+            const text = await res.text().catch(() => '');
+            const parsed = safeJsonParse(text, null);
+            if (res.ok) return { ok: true, status: res.status, parsed };
+            return {
+                ok: false,
+                status: res.status,
+                retryable: res.status === 429 || res.status >= 500,
+                error: parsed?.error || text.slice(0, 200) || `HTTP ${res.status}`,
+            };
+        }
+        catch (err) {
+            return { ok: false, retryable: true, error: err?.message || String(err) };
+        }
+    }
+
+    async _pushOneSubscriber(sub, { onlyKeys, trigger }) {
+        const payload = this.buildFeedPayload({ allowedClients: sub.clientKeys || ['*'], onlyKeys });
+        if (payload.clients.length === 0) {
+            return { id: sub.id, name: sub.name, ok: true, skipped: 'no_matching_clients' };
+        }
+        const body = JSON.stringify({ ...payload, trigger });
+        const delays = Array.isArray(this.pushRetryDelaysMs) ? this.pushRetryDelaysMs : [];
+        const t0 = Date.now();
+        let r = null;
+        let attempts = 0;
+        for (let i = 0; i <= delays.length; i++) {
+            if (i > 0) await sleepMs(Number(delays[i - 1]) || 0);
+            attempts++;
+            r = await this._pushAttempt(sub, body, trigger);
+            if (r.ok || !r.retryable) break;
+        }
+        sub.lastPushAt = new Date().toISOString();
+        const latencyMs = Date.now() - t0;
+        if (r.ok) {
+            sub.lastPushStatus = 'ok';
+            sub.lastPushError = null;
+            return {
+                id: sub.id,
+                name: sub.name,
+                ok: true,
+                status: r.status,
+                appliedCount: Number(r.parsed?.appliedCount ?? payload.clients.length),
+                attempts,
+                latencyMs,
+            };
+        }
+        sub.lastPushStatus = r.status ? `HTTP ${r.status}` : 'error';
+        sub.lastPushError = r.error;
+        return { id: sub.id, name: sub.name, ok: false, ...(r.status ? { status: r.status } : {}), error: r.error, attempts, latencyMs };
     }
 
     // ── Inbound Push Receiver (authenticated by this machine's receiveKey) ──
@@ -1058,6 +1104,7 @@ export class ProtocolSyncManager {
         let res;
         let usedMode = 'pull';
         try {
+            await this._assertResolvedSafe(ups.baseUrl);
             if (shouldRegisterPush) {
                 if (!cfg.receiveKey) {
                     cfg.receiveKey = generateSyncKey('cph_rx_');

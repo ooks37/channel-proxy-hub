@@ -9207,7 +9207,7 @@ test('66. E2E Multi-Channel 429/402 Fast-Cascade & Custom-API Pool Saturation Fa
 });
 
 test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, Rollback Guards & Settings UI", async () => {
-    const { parseGitHubRepoFromUrl, classifyUpdateMode } = await import("../dist/core/system/update-manager.js");
+    const { parseGitHubRepoFromUrl, classifyUpdateMode, manifestsDifferBeyondVersion, stripSensitiveEnv } = await import("../dist/core/system/update-manager.js");
 
     // 1. GitHub URL parser handles HTTPS, SSH, custom SSH aliases, and invalid URLs
     assert.equal(parseGitHubRepoFromUrl("https://github.com/ooks37/channel-proxy-hub.git"), "ooks37/channel-proxy-hub");
@@ -9224,6 +9224,18 @@ test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, R
     assert.equal(classifyUpdateMode(["src/app.js", "dist/app.js", "dist/web/index.html"]), "backend-hot-restart");
     assert.equal(classifyUpdateMode(["package.json", "src/app.js"]), "full-deps");
     assert.equal(classifyUpdateMode(["package-lock.json"]), "full-deps");
+    // Version-only manifest bump must not force npm ci; real dependency / lock changes still do
+    const pkgA = JSON.stringify({ name: "x", version: "1.0.0", dependencies: { a: "^1.0.0" } }, null, 2);
+    const pkgB = JSON.stringify({ name: "x", version: "1.0.1", dependencies: { a: "^1.0.0" } }, null, 2);
+    const pkgC = JSON.stringify({ name: "x", version: "1.0.1", dependencies: { a: "^1.1.0" } }, null, 2);
+    const lockA = JSON.stringify({ name: "x", version: "1.0.0", lockfileVersion: 3, packages: { "": { name: "x", version: "1.0.0" }, "node_modules/a": { version: "1.0.0" } } });
+    const lockB = JSON.stringify({ name: "x", version: "1.0.1", lockfileVersion: 3, packages: { "": { name: "x", version: "1.0.1" }, "node_modules/a": { version: "1.0.0" } } });
+    const lockC = JSON.stringify({ name: "x", version: "1.0.1", lockfileVersion: 3, packages: { "": { name: "x", version: "1.0.1" }, "node_modules/a": { version: "1.1.0" } } });
+    assert.equal(manifestsDifferBeyondVersion({ pkg: [pkgA, pkgB], lock: [lockA, lockB] }), false, "version-only bump must not be full-deps");
+    assert.equal(manifestsDifferBeyondVersion({ pkg: [pkgA, pkgC], lock: [lockA, lockB] }), true, "dependency range change must be full-deps");
+    assert.equal(manifestsDifferBeyondVersion({ pkg: [pkgA, pkgB], lock: [lockA, lockC] }), true, "locked version change must be full-deps");
+    const stripped = stripSensitiveEnv({ PATH: "/bin", ["ADMIN_" + "PASS" + "WORD"]: "x", GLOBAL_GATEWAY_KEY: "y", REQUIRE_CHANNEL_API_KEY: "1" });
+    assert.deepEqual(stripped, { PATH: "/bin" }, "child env must not carry hub secrets");
 
     // 3. Admin API routes: status, config validation & persistence, rollback guards
     const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
@@ -12959,6 +12971,28 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
             const p2 = await ps.probeCustomClient("probeCli", { commit: true });
             assert.equal(p2.applied, true);
             assert.equal(ps.getStatus().clients.find((c) => c.key === "probeCli").version, "1.2.0");
+
+            // 3b2. Push fan-out retries transient failures (5xx) but not auth/4xx failures
+            {
+                let calls = 0;
+                ps.fetcher = async () => {
+                    calls++;
+                    return calls === 1
+                        ? new Response("busy", { status: 503 })
+                        : new Response(JSON.stringify({ ok: true, appliedCount: 1 }), { status: 200, headers: { "content-type": "application/json" } });
+                };
+                const pr = await ps.pushToSubscribers({ subscriberId: sub1.id, trigger: "manual" });
+                assert.equal(pr.pushedCount, 1, "503 then 200 must end as a successful push");
+                assert.equal(pr.results[0].attempts, 2);
+                assert.equal(calls, 2);
+                calls = 0;
+                ps.fetcher = async () => { calls++; return new Response(JSON.stringify({ error: "bad key" }), { status: 401 }); };
+                const pr2 = await ps.pushToSubscribers({ subscriberId: sub1.id, trigger: "manual" });
+                assert.equal(pr2.pushedCount, 0);
+                assert.equal(pr2.results[0].attempts, 1, "4xx must not be retried");
+                assert.equal(calls, 1);
+                assert.equal(ps.getStatus().subscribers.find((s) => s.id === sub1.id).lastPushStatus, "HTTP 401");
+            }
 
             // 3c. Push-time callback URL SSRF re-validation helper (prod default blocks loopback/private + metadata)
             await assert.rejects(() => validatePushCallbackUrl("http://127.0.0.1:1/api/protocol-sync/receive", { allowLocal: false }), /安全拦截/);

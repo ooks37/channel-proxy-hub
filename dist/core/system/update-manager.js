@@ -57,6 +57,94 @@ export function parseGitHubRepoFromUrl(rawUrl) {
     return null;
 }
 
+// Secrets the hub reads from env that child processes (git, npm lifecycle scripts, smoke, watchdog) never need.
+const SENSITIVE_CHILD_ENV = ['ADMIN_PASSWORD', 'GLOBAL_GATEWAY_KEY', 'REQUIRE_CHANNEL_API_KEY'];
+
+export function stripSensitiveEnv(env = {}) {
+    const out = { ...env };
+    for (const k of SENSITIVE_CHILD_ENV) delete out[k];
+    return out;
+}
+
+/**
+ * True when package.json / package-lock.json differ in anything other than the release version fields.
+ * A pure version bump must not trigger a full `npm ci` (slow, needs network, risky mid-update).
+ */
+export function manifestsDifferBeyondVersion({ pkg = [], lock = [] } = {}) {
+    const norm = (text, isLock) => {
+        if (text == null) return null;
+        let j;
+        try {
+            j = JSON.parse(String(text));
+        }
+        catch {
+            return `__invalid__${String(text)}`;
+        }
+        if (j && typeof j === 'object') {
+            delete j.version;
+            if (isLock && j.packages && typeof j.packages[''] === 'object' && j.packages['']) delete j.packages[''].version;
+        }
+        return JSON.stringify(j);
+    };
+    if (norm(pkg[0], false) !== norm(pkg[1], false)) return true;
+    if (norm(lock[0], true) !== norm(lock[1], true)) return true;
+    return false;
+}
+
+/** Refuse a hot backup that would leave the volume nearly full (half-written backups + WAL growth). */
+function assertBackupHeadroom(dbPath, backupDir) {
+    if (typeof fs.statfsSync !== 'function') return;
+    let dbBytes = 0;
+    for (const f of [dbPath, `${dbPath}-wal`]) {
+        try {
+            dbBytes += fs.statSync(f).size;
+        }
+        catch {
+            // missing wal is fine
+        }
+    }
+    let st;
+    try {
+        st = fs.statfsSync(backupDir);
+    }
+    catch {
+        return;
+    }
+    const free = Number(st.bavail) * Number(st.bsize);
+    const need = Math.ceil(dbBytes * 1.2) + 64 * 1024 * 1024;
+    if (Number.isFinite(free) && free < need) {
+        throw new Error(`磁盘剩余空间不足：可用 ${(free / 1048576).toFixed(0)} MiB，热备至少需要 ${(need / 1048576).toFixed(0)} MiB，已拒绝更新`);
+    }
+}
+
+/**
+ * Consistent online backup without blocking the event loop for the whole copy:
+ * better-sqlite3 `db.backup()` / node:sqlite `backup()` copy pages incrementally across ticks.
+ * Falls back to the synchronous `VACUUM INTO` only when neither API exists.
+ */
+async function runOnlineSqliteBackup(adapter, target) {
+    const raw = adapter?.db;
+    if (raw && typeof raw.backup === 'function') {
+        await raw.backup(target);
+        return 'better-sqlite3-backup';
+    }
+    if (raw) {
+        try {
+            const sqlite = await import('node:sqlite');
+            if (typeof sqlite.backup === 'function') {
+                await sqlite.backup(raw, target);
+                return 'node-sqlite-backup';
+            }
+        }
+        catch {
+            // fall through to VACUUM INTO
+        }
+    }
+    const escaped = target.replace(/'/g, "''");
+    adapter.exec(`VACUUM INTO '${escaped}'`);
+    return 'vacuum-into';
+}
+
 export function classifyUpdateMode(changedFiles) {
     const files = Array.isArray(changedFiles) ? changedFiles.map((f) => String(f || '').trim()).filter(Boolean) : [];
     if (files.length === 0) return 'up-to-date';
@@ -103,7 +191,7 @@ export class SystemUpdateManager {
         this._autoCheckTimer = null;
         this._autoCheckNextAt = null;
         this._lastNotifiedSha = '';
-        this._gitEnv = { ...process.env, HOME: process.env.HOME || '/root', GIT_TERMINAL_PROMPT: '0' };
+        this._gitEnv = { ...stripSensitiveEnv(process.env), HOME: process.env.HOME || '/root', GIT_TERMINAL_PROMPT: '0' };
     }
 
     _execGitSync(args, timeoutMs = 8_000) {
@@ -893,7 +981,7 @@ export class SystemUpdateManager {
 
         const hasUpdate = Boolean(remoteSha && local.commitSha && remoteSha !== local.commitSha && aheadCount > 0);
         const diverged = Boolean(aheadCount > 0 && localAheadCount > 0);
-        const updateMode = hasUpdate ? classifyUpdateMode(changedFiles) : 'up-to-date';
+        const updateMode = hasUpdate ? await this._refineUpdateMode(classifyUpdateMode(changedFiles), local.commitSha, remoteSha) : 'up-to-date';
         const now = Date.now();
         const result = {
             checkedAt: now,
@@ -943,7 +1031,27 @@ export class SystemUpdateManager {
         return result;
     }
 
-    _createHotBackup(tag = 'pre-update') {
+    /** Downgrade 'full-deps' to a plain restart when the manifests only changed their version fields. */
+    async _refineUpdateMode(mode, fromSha, toSha) {
+        if (mode !== 'full-deps' || !fromSha || !toSha) return mode;
+        const show = async (sha, file) => {
+            const { stdout } = await this._execGit(['show', `${sha}:${file}`], { timeoutMs: 10_000 });
+            return stdout;
+        };
+        try {
+            const [p0, p1, l0, l1] = await Promise.all([
+                show(fromSha, 'package.json'), show(toSha, 'package.json'),
+                show(fromSha, 'package-lock.json'), show(toSha, 'package-lock.json'),
+            ]);
+            return manifestsDifferBeyondVersion({ pkg: [p0, p1], lock: [l0, l1] }) ? 'full-deps' : 'backend-hot-restart';
+        }
+        catch {
+            // Any read failure (missing file, objects not fetched): stay conservative.
+            return mode;
+        }
+    }
+
+    async _createHotBackup(tag = 'pre-update') {
         if (!this.db || !this.dbPath || this.dbPath === ':memory:') {
             return { skipped: 'in-memory-db' };
         }
@@ -957,8 +1065,14 @@ export class SystemUpdateManager {
         if (fs.existsSync(target)) {
             fs.rmSync(target, { force: true });
         }
-        const escaped = target.replace(/'/g, "''");
-        this.db.exec(`VACUUM INTO '${escaped}'`);
+        assertBackupHeadroom(this.dbPath, backupDir);
+        try {
+            await runOnlineSqliteBackup(this.db, target);
+        }
+        catch (err) {
+            try { fs.rmSync(target, { force: true }); } catch { /* ignore */ }
+            throw new Error(`SQLite 热备失败：${err?.message || err}`);
+        }
         try { fs.chmodSync(target, 0o600); } catch { /* ignore */ }
         const sizeBytes = fs.statSync(target).size;
         try {
@@ -986,6 +1100,8 @@ export class SystemUpdateManager {
             } catch (err2) {
                 throw new Error(`npm 依赖安装失败: ${formatExecError(err2)}`);
             }
+            // `npm install` may rewrite the tracked lockfile; keep it pristine so the next update is not refused as dirty.
+            try { await this._execGit(['checkout', '--', 'package-lock.json'], { timeoutMs: 10_000 }); } catch { /* ignore */ }
         }
     }
 
@@ -1056,7 +1172,7 @@ export class SystemUpdateManager {
         return rem;
     }
 
-    _spawnRestartWatchdog(job, isRollback = false, restoreDepsOnRollback = false) {
+    _spawnRestartWatchdog(job, isRollback = false, restoreDepsOnRollback = false, proxyId = null) {
         const watchdog = path.join(this.rootDir, 'scripts', 'update-restart-watchdog.mjs');
         const args = [
             watchdog,
@@ -1086,7 +1202,9 @@ export class SystemUpdateManager {
         try {
             const child = spawn(process.execPath, args, {
                 cwd: this.rootDir,
-                env: this._gitEnv,
+                // The watchdog's rollback `npm ci` must reach the registry the same way the update did.
+                // Proxy goes via env only (never argv / log), so it is not visible in `ps` output or the watchdog log.
+                env: { ...this._gitEnv, ...(restoreDepsOnRollback ? this._buildProxyEnvForNpm(proxyId) : {}) },
                 detached: true,
                 stdio: ['ignore', logFd, logFd],
             });
@@ -1154,7 +1272,7 @@ export class SystemUpdateManager {
         let depsInstalled = false;
         try {
             pushStep('backup', 'running', '正在生成 SQLite 更新前一致性热备...');
-            const bak = this._createHotBackup('pre-update');
+            const bak = await this._createHotBackup('pre-update');
             job.backupFile = bak?.fileName || null;
             pushStep('backup', 'ok', bak?.fileName ? `已备份 ${bak.fileName}` : '内存库模式跳过磁盘热备');
 
@@ -1190,7 +1308,7 @@ export class SystemUpdateManager {
             // --no-renames: a file moved out of src/ must list BOTH paths, otherwise it is misclassified as frontend-only.
             const { stdout: diffOut } = await this._execGit(['diff', '--no-renames', '--name-only', `${job.previousSha}..${job.targetSha}`]);
             const changedFiles = diffOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-            job.updateMode = classifyUpdateMode(changedFiles);
+            job.updateMode = await this._refineUpdateMode(classifyUpdateMode(changedFiles), job.previousSha, job.targetSha);
             pushStep('fetch', 'ok', `发现新版本 ${job.targetShortSha}（变更 ${changedFiles.length} 个文件，模式：${job.updateMode}）`);
 
             pushStep('apply', 'running', `正在应用提交 ${job.targetShortSha}...`);
@@ -1257,7 +1375,7 @@ export class SystemUpdateManager {
             job.reloadWebSuggested = changedFiles.some((f) => f.startsWith('dist/web/'));
             pushStep('watchdog', 'ok', '正在启动独立看门狗执行平滑重启（启动异常将自动回滚）...');
             if (!options._dryRunNoRestart) {
-                this._spawnRestartWatchdog(job, false, depsInstalled);
+                this._spawnRestartWatchdog(job, false, depsInstalled, config.proxyId);
             } else {
                 job.status = 'succeeded';
                 job.completedAt = Date.now();
@@ -1362,7 +1480,7 @@ export class SystemUpdateManager {
         };
         try {
             pushStep('backup', 'running', '正在生成回滚前 SQLite 一致性热备...');
-            const bak = this._createHotBackup('pre-rollback');
+            const bak = await this._createHotBackup('pre-rollback');
             job.backupFile = bak?.fileName || null;
             pushStep('backup', 'ok', bak?.fileName ? `已备份 ${bak.fileName}` : '内存库跳过');
 

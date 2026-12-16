@@ -197,6 +197,7 @@ if (args.daemonized !== 'true' && process.env.CPH_WATCHDOG_NO_FORK !== '1') {
                     execFileSync(npmCmd, ['ci', '--omit=dev'], { cwd, env, timeout: 180_000, stdio: 'pipe' });
                 } catch {
                     execFileSync(npmCmd, ['install', '--omit=dev'], { cwd, env, timeout: 180_000, stdio: 'pipe' });
+                    try { execFileSync('git', ['checkout', '--', 'package-lock.json'], { cwd, env, timeout: 10_000, stdio: 'pipe' }); } catch { /* ignore */ }
                 }
             }
             const rbMethod = triggerProcessRestart();
