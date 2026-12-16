@@ -36,6 +36,130 @@ function sanitizeForeignBaseUrl(rawUrl, channelId) {
     }
     return s;
 }
+export const CHANNEL_INVITE_SUPPORT = Object.freeze({
+    'phanthy-work': {
+        supported: true,
+        modes: ['sms', 'paste_callback'],
+        param: 'inviteCode',
+        label: '邀请码（选填 · 新账号注册双方各得 3,000 积分）',
+        placeholder: '留空跳过，或粘贴邀请码 / /r/ 链接',
+    },
+    bohrium: {
+        supported: true,
+        modes: ['browser', 'token'],
+        param: 'ref',
+        label: '邀请码（选填 · 新号或90天回流号绑定后活跃最高得 10,000 光子）',
+        placeholder: '留空跳过，或粘贴邀请码 / /bohrscience/invite 链接',
+    },
+    raccoon: {
+        supported: true,
+        modes: ['sms', 'paste_callback'],
+        param: 'inviter_user_id',
+        label: '邀请人 ID / 邀请码（选填 · 随登录写入 inviter_user_id）',
+        placeholder: '留空跳过，或粘贴邀请人 ID / 邀请链接',
+    },
+    'workbuddy-cn': {
+        supported: true,
+        modes: ['poll'],
+        param: 'inviteCode',
+        label: '邀请码（选填 · 附加 inviteCode 到官方授权链接）',
+        placeholder: '留空跳过，或粘贴邀请码 / 邀请链接',
+    },
+    'workbuddy-intl': {
+        supported: true,
+        modes: ['poll'],
+        param: 'inviteCode',
+        label: '邀请码（选填 · 附加 inviteCode 到官方授权链接）',
+        placeholder: '留空跳过，或粘贴邀请码 / 邀请链接',
+    },
+    'zcode-cn': {
+        supported: true,
+        modes: ['poll'],
+        param: 'invite_code',
+        label: '邀请码（选填 · 附加 invite_code 到 ZCode 授权链接）',
+        placeholder: '留空跳过，或粘贴邀请码 / zcode.z.ai/invite/... 链接',
+    },
+    'zcode-intl': {
+        supported: true,
+        modes: ['poll'],
+        param: 'invite_code',
+        label: '邀请码（选填 · 附加 invite_code 到 ZCode 授权链接）',
+        placeholder: '留空跳过，或粘贴邀请码 / zcode.z.ai/invite/... 链接',
+    },
+    'qoder-cn': {
+        supported: true,
+        modes: ['poll'],
+        param: 'referral_code',
+        label: '邀请码 / Referral Code（选填 · 附加 referral_code 到授权链接）',
+        placeholder: '留空跳过，或粘贴 referral_code / qoder.com/referral 链接',
+    },
+    'qoder-intl': {
+        supported: true,
+        modes: ['poll'],
+        param: 'referral_code',
+        label: '邀请码 / Referral Code（选填 · 附加 referral_code 到授权链接）',
+        placeholder: '留空跳过，或粘贴 referral_code / qoder.com/referral 链接',
+    },
+    'autoclaw-cn': {
+        supported: true,
+        modes: ['sms'],
+        param: 'invite_code',
+        label: '邀请码（选填 · 随短信登录提交 invite_code）',
+        placeholder: '留空跳过，或粘贴邀请码 / 邀请链接',
+    },
+    'autoclaw-intl': {
+        supported: true,
+        modes: ['paste_callback'],
+        param: 'invite_code',
+        label: '邀请码（选填 · 附加 invite_code 到官方授权链接）',
+        placeholder: '留空跳过，或粘贴邀请码 / 邀请链接',
+    },
+    trae: {
+        supported: true,
+        modes: ['paste_callback'],
+        param: 'invite_code',
+        label: '邀请码（选填 · 附加 invite_code 到 Trae 授权链接）',
+        placeholder: '留空跳过，或粘贴邀请码 / 邀请链接',
+    },
+    loomy: {
+        supported: true,
+        modes: ['sms', 'paste_callback'],
+        param: 'inviteCode',
+        label: '邀请码（选填 · 随短信/桌面 OAuth 登录提交）',
+        placeholder: '留空跳过，或粘贴邀请码 / 邀请链接',
+    },
+});
+export function extractInviteCodeInput(raw) {
+    const s = String(raw ?? '').trim();
+    if (!s) return '';
+    if (/^https?:\/\//i.test(s)) {
+        try {
+            const u = new URL(s);
+            for (const key of ['inviteCode', 'invite_code', 'referral_code', 'referralCode', 'inviter_user_id', 'ref', 'code', 'invite']) {
+                const v = String(u.searchParams.get(key) || '').trim();
+                if (v) return v.slice(0, 64);
+            }
+            const segMatch = /\/(?:r|invite|referral)\/([A-Za-z0-9_-]{3,64})/i.exec(u.pathname);
+            if (segMatch) return segMatch[1].slice(0, 64);
+        } catch {
+            // fall through
+        }
+    }
+    return s.replace(/[\r\n\t\s]+/g, '').slice(0, 64);
+}
+export function appendInviteQueryParam(rawUrl, paramName, rawInvite) {
+    const code = extractInviteCodeInput(rawInvite);
+    if (!code || !rawUrl || !paramName) return rawUrl;
+    try {
+        const u = new URL(rawUrl);
+        if (!u.searchParams.has(paramName)) {
+            u.searchParams.set(paramName, code);
+        }
+        return u.toString();
+    } catch {
+        return rawUrl;
+    }
+}
 function buildWorkBuddyLoginHeaders(channelId, domain, accessToken) {
     const edition = channelId === 'workbuddy-intl' ? 'intl' : 'cn';
     const base = {
@@ -1056,7 +1180,7 @@ export class RemoteLoginManager {
                 cookieHeader: input.cookieHeader || (!rawToken.startsWith('{') && !rawToken.startsWith('[') && !rawToken.startsWith('cpa_') ? rawToken : ''),
                 brmToken: input.brmToken || input.jwt || '',
                 apiKey: input.apiKey || (rawToken.startsWith('cpa_') ? rawToken : ''),
-                inviteRef: input.inviteRef || '',
+                inviteRef: extractInviteCodeInput(input.inviteRef || input.inviteCode || ''),
                 upstreamProtocol: input.upstreamProtocol || 'auto',
                 baseUrl: resolveBohriumBaseUrl({ baseUrl: sanitizeForeignBaseUrl(input.baseUrl || input.endpoint || '', 'bohrium') }),
             });
@@ -1158,10 +1282,11 @@ export class RemoteLoginManager {
             });
             const data = initRes.data?.data ?? initRes.data ?? {};
             const state = String(data.state || data.authState || '');
-            const authUrl = String(data.authUrl || data.auth_url || '');
-            if (!state || !authUrl) {
+            const rawWbAuthUrl = String(data.authUrl || data.auth_url || '');
+            if (!state || !rawWbAuthUrl) {
                 throw new Error(`WorkBuddy 发起远程登录失败 (HTTP ${initRes.status}): ${initRes.rawText.slice(0, 160)}`);
             }
+            const authUrl = appendInviteQueryParam(rawWbAuthUrl, 'inviteCode', input.inviteCode);
             const session = {
                 loginId,
                 channelId: input.channelId,
@@ -1206,7 +1331,7 @@ export class RemoteLoginManager {
             if (!flowId || !rawAuthUrl) {
                 throw new Error(`ZCode ${cfg.label}发起远程登录失败 (HTTP ${initRes.status}): ${initRes.rawText.slice(0, 160)}`);
             }
-            const authUrl = applyZCodeInterstitial(region, rawAuthUrl);
+            const authUrl = appendInviteQueryParam(applyZCodeInterstitial(region, rawAuthUrl), 'invite_code', input.inviteCode);
             const effectivePollToken = String(data.poll_token || pollToken).trim() || pollToken;
             const pollSec = Math.max(1, Number(data.poll_interval_sec || 3));
             const session = {
@@ -1336,6 +1461,7 @@ export class RemoteLoginManager {
                 `code_challenge=${goQueryEscape(pkce.challenge)}`,
                 'code_challenge_method=S256',
                 'hide_saas_login=true',
+                ...(extractInviteCodeInput(input.inviteCode) ? [`invite_code=${goQueryEscape(extractInviteCodeInput(input.inviteCode))}`] : []),
             ];
             const authUrl = `${loginHost}/authorization?${qsParts.join('&')}`;
             const session = {
@@ -1438,6 +1564,8 @@ export class RemoteLoginManager {
             const u = new URL('/authorize', RACCOON_ORIGIN);
             u.searchParams.set('login_source', 'desktop');
             u.searchParams.set('appname', '办公小浣熊客户端');
+            const rcInv = extractInviteCodeInput(input.inviteCode);
+            if (rcInv) u.searchParams.set('inviter_user_id', rcInv);
             const session = {
                 loginId,
                 channelId: 'raccoon',
@@ -1766,7 +1894,7 @@ export class RemoteLoginManager {
                 proxyId: input.proxyId,
                 accountName: defaultName,
                 status: 'pending',
-                authUrl: oauthUrl,
+                authUrl: appendInviteQueryParam(oauthUrl, 'invite_code', input.inviteCode),
                 state: upstreamState,
                 exitLabel,
                 hint: `在云端隔离浏览器中完成 ${vendor === 'google' ? 'Google' : 'Z.AI'} 登录并点击授权，本地回环服务会自动接管回调并换证；若使用本地浏览器，请开启无痕并挂同一代理，跳转至 localhost:${boundPort} 后复制完整地址栏 URL 粘贴到下方即可。`,
@@ -1789,7 +1917,7 @@ export class RemoteLoginManager {
             const cfg = getQoderRegionConfig(region);
             const pkce = createQoderPkcePair();
             const nonce = crypto.randomUUID();
-            const authUrl = buildQoderAuthUrl(region, pkce.challenge, nonce);
+            const authUrl = appendInviteQueryParam(buildQoderAuthUrl(region, pkce.challenge, nonce), 'referral_code', input.inviteCode);
             const session = {
                 loginId,
                 channelId: input.channelId,
@@ -1916,7 +2044,7 @@ export class RemoteLoginManager {
             hint: `验证码已通过 ${exitLabel} 发送至 ${phoneMasked}，请输入 6 位短信验证码完成登录`,
             createdAt: now,
             expiresAt: now + 10 * 60_000,
-            _internal: { deviceId, phone },
+            _internal: { deviceId, phone, inviteCode: extractInviteCodeInput(input.inviteCode) },
         };
         this.sessions.set(loginId, session);
         return { loginId, phoneMasked, deviceId, exitLabel };
@@ -1946,6 +2074,7 @@ export class RemoteLoginManager {
             const phone = session._internal?.phone || '';
             const deviceId = session._internal?.deviceId || generateAutoClawDeviceId();
             const cfg = getAutoClawRegionConfig('cn');
+            const acInviteCode = extractInviteCodeInput(input.inviteCode || session._internal?.inviteCode || '');
             const res = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
                 method: 'POST',
                 url: `${cfg.userapiBaseUrl}/userapi/v1/agent-login`,
@@ -1956,6 +2085,7 @@ export class RemoteLoginManager {
                     platform: 'web',
                     source_id: 'autoclaw',
                     device_id: deviceId,
+                    ...(acInviteCode ? { invite_code: acInviteCode } : {}),
                 },
                 timeoutMs: 20_000,
             });
@@ -2093,7 +2223,7 @@ export class RemoteLoginManager {
             hint: `验证码已通过 ${exitLabel} 发送至 ${phoneMasked}，请输入 6 位短信验证码完成登录`,
             createdAt: now,
             expiresAt: now + 10 * 60_000,
-            _internal: { deviceId, phone, nationCode, submitting: false },
+            _internal: { deviceId, phone, nationCode, inviteCode: extractInviteCodeInput(input.inviteCode), submitting: false },
         };
         this.sessions.set(loginId, session);
         return { loginId, phoneMasked, deviceId, exitLabel };
@@ -2121,6 +2251,7 @@ export class RemoteLoginManager {
             const phone = session._internal?.phone || '';
             const nationCode = session._internal?.nationCode || '86';
             const deviceId = session._internal?.deviceId || crypto.randomUUID();
+            const inviterUserId = extractInviteCodeInput(input.inviteCode || session._internal?.inviteCode || '');
             const res = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
                 method: 'POST',
                 url: `${RACCOON_ORIGIN}/api/web/auth/v1/login_with_sms`,
@@ -2130,7 +2261,7 @@ export class RemoteLoginManager {
                     phone: encryptRaccoonPhone(phone),
                     sms_code: cleanCode,
                     utm_source: '',
-                    inviter_user_id: '',
+                    inviter_user_id: inviterUserId,
                 },
                 timeoutMs: 20_000,
             });
@@ -2951,6 +3082,7 @@ export class RemoteLoginManager {
                 browserUa,
                 phone,
                 messageId,
+                inviteCode: extractInviteCodeInput(input.inviteCode),
                 endpoint: String(input.endpoint || '').trim(),
                 upstreamProtocol: String(input.upstreamProtocol || '').trim(),
                 submitting: false,
@@ -2998,6 +3130,7 @@ export class RemoteLoginManager {
                     code: cleanCode,
                     messageId: internal.messageId,
                     agreed: true,
+                    ...(extractInviteCodeInput(input.inviteCode || internal.inviteCode) ? { inviteCode: extractInviteCodeInput(input.inviteCode || internal.inviteCode) } : {}),
                 },
                 timeoutMs: 25_000,
             });
@@ -3063,7 +3196,7 @@ export class RemoteLoginManager {
             proxyId: input.proxyId,
             accountName: defaultName,
             status: 'pending',
-            authUrl: authorizeUrl,
+            authUrl: appendInviteQueryParam(authorizeUrl, 'inviteCode', input.inviteCode),
             state,
             exitLabel,
             hint: `请在下方云端隔离浏览器完成 Loomy 登录（支持手机验证码滑块或微信扫码；已绑手机微信扫码可免滑块；手机端操作滑块可点上方「放大画面」或「外部链接兜底」），完成后将自动拦截 loomy-desktop:// 回调换证入库`,
@@ -3578,12 +3711,12 @@ export class RemoteLoginManager {
         //  2) In Cloud Browser, callbackMatcher auto-intercepts `/oauth/code/success?code=...&state=...` seamlessly
         //  3) In Local Browser, renders the official PhanthyCode Chinese code-copy page (`code#state`) instead of a broken 127.0.0.1 error page
         const redirectUri = `${baseUrl}/oauth/code/success`;
-        const authUrl = buildPhanthyAuthorizeUrl({
+        const authUrl = appendInviteQueryParam(buildPhanthyAuthorizeUrl({
             baseUrl,
             redirectUri,
             state: pkce.state,
             codeChallenge: pkce.codeChallenge,
-        });
+        }), 'inviteCode', input.inviteCode);
         const session = {
             loginId,
             channelId: 'phanthy-work',
@@ -3645,7 +3778,7 @@ export class RemoteLoginManager {
         });
         const captchaTicket = String(input.captchaTicket || '').trim();
         const captchaRandstr = String(input.captchaRandstr || '').trim();
-        const inviteCode = String(input.inviteCode || '').trim().toUpperCase().slice(0, 32);
+        const inviteCode = extractInviteCodeInput(input.inviteCode || '').toUpperCase().slice(0, 32);
 
         let cfg = await this.resolvePhanthyWorkLoginConfig(input.proxyMode, proxy, baseUrl, false);
         if (cfg.captchaAppId && (!captchaTicket || !captchaRandstr)) {
@@ -3752,7 +3885,7 @@ export class RemoteLoginManager {
             const proxy = this.resolveProxyStrict('phanthy-work', session.proxyMode, session.proxyId);
             const baseUrl = session._internal?.baseUrl || PHANTHY_BASE_URL;
             const phone = session._internal?.phone || '';
-            const inviteCode = String(input.inviteCode ?? session._internal?.inviteCode ?? '').trim().toUpperCase().slice(0, 32);
+            const inviteCode = extractInviteCodeInput(input.inviteCode ?? session._internal?.inviteCode ?? '').toUpperCase().slice(0, 32);
             const cookies = session._internal?.cookies instanceof Map ? session._internal.cookies : new Map();
             let phoneLoginAction = session._internal?.phoneLoginAction || '';
 
@@ -4951,7 +5084,7 @@ export class RemoteLoginManager {
             createdAt: now,
             expiresAt,
             _internal: {
-                inviteRef: String(input.inviteRef || '').trim(),
+                inviteRef: extractInviteCodeInput(input.inviteRef || input.inviteCode || ''),
                 upstreamProtocol: String(input.upstreamProtocol || 'auto').trim() || 'auto',
                 polling: false,
                 finalizing: false,

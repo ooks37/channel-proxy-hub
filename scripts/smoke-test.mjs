@@ -12596,3 +12596,62 @@ test("82. v1.9.0: Optional Built-in Protocol Update & External-Key Push/Sync Hub
         assert.ok(proJs.includes(marker), "SettingsDisguiseWatchPanel missing protocol-sync marker: " + marker);
     }
 });
+
+test("83. v1.9.1: Optional Invite Code Input Across All 13 Invite-Capable Channels (SMS / OAuth / Browser / Poll / Token + URL Auto-Extraction)", async () => {
+    const fsMod = await import("node:fs");
+    const {
+        CHANNEL_INVITE_SUPPORT,
+        extractInviteCodeInput,
+        appendInviteQueryParam,
+    } = await import("../dist/core/auth/remote-login-manager.js");
+
+    // 1. Smart code extraction from raw code or full invite links
+    assert.equal(extractInviteCodeInput("ABCD-1234"), "ABCD-1234");
+    assert.equal(extractInviteCodeInput("https://www.bohrium.com/bohrscience/invite?activityId=2&ref=BOHR999"), "BOHR999");
+    assert.equal(extractInviteCodeInput("https://code.phanthy.com/r/PHAN-7788"), "PHAN-7788");
+    assert.equal(extractInviteCodeInput("https://qoder.com/referral?referral_code=QDR555"), "QDR555");
+    assert.equal(extractInviteCodeInput("https://zcode.z.ai/invite/ZCODE888"), "ZCODE888");
+    assert.equal(extractInviteCodeInput("https://xiaohuanxiong.com/authorize?inviter_user_id=10086"), "10086");
+    assert.equal(extractInviteCodeInput(""), "");
+
+    // 2. Safe URL query append (no-op when blank)
+    assert.equal(appendInviteQueryParam("https://example.com/auth?a=1", "inviteCode", ""), "https://example.com/auth?a=1");
+    assert.equal(
+        appendInviteQueryParam("https://example.com/auth?a=1", "referral_code", "https://qoder.com/referral?referral_code=QDR555"),
+        "https://example.com/auth?a=1&referral_code=QDR555",
+    );
+
+    // 3. Capabilities endpoint exposes inviteSupport for all 13 invite-capable channels and null for others
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const expectedChannels = [
+            "phanthy-work", "bohrium", "raccoon",
+            "workbuddy-cn", "workbuddy-intl",
+            "zcode-cn", "zcode-intl",
+            "qoder-cn", "qoder-intl",
+            "autoclaw-cn", "autoclaw-intl",
+            "trae", "loomy",
+        ];
+        assert.equal(Object.keys(CHANNEL_INVITE_SUPPORT).length, expectedChannels.length);
+        for (const cid of expectedChannels) {
+            const capRes = await app.inject({ method: "GET", url: `/api/channels/${cid}/login/capabilities` });
+            assert.equal(capRes.statusCode, 200);
+            const sup = capRes.json().inviteSupport;
+            assert.ok(sup && sup.supported === true, `${cid} must report inviteSupport.supported=true`);
+            assert.ok(Array.isArray(sup.modes) && sup.modes.length > 0, `${cid} must declare supported login modes`);
+        }
+        const customCap = await app.inject({ method: "GET", url: "/api/channels/custom-api/login/capabilities" });
+        assert.equal(customCap.statusCode, 200);
+        assert.equal(customCap.json().inviteSupport, null);
+    } finally {
+        await app.close();
+    }
+
+    // 4. Frontend bundle exposes dynamic _invSup and unified inviteCode across SMS + browser/OAuth/poll modes
+    const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes("_invSup=lt(null)"), "index bundle missing _invSup ref");
+    assert.ok(mainJs.includes("_invSup.value=(Ae!=null&&Ae.inviteSupport)||null"), "index bundle missing capabilities inviteSupport hydration");
+    assert.ok(mainJs.includes('key:"cph-login-inv"'), "index bundle missing non-SMS inviteCode input");
+    assert.ok(mainJs.includes('key:"pw-sms-inv"'), "index bundle missing SMS inviteCode input");
+    assert.ok(mainJs.includes("inviteCode:b.value.inviteCode.trim()||void 0"), "index bundle must forward inviteCode on SMS send/verify");
+});

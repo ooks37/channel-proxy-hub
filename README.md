@@ -1,11 +1,11 @@
-# ZYAPI · Channel Proxy Hub (`v1.9.0`)
+# ZYAPI · Channel Proxy Hub (`v1.9.1`)
 
 <p align="center">
   <strong>25 独立反代分舱 · 物理隔离 · 1:1 原生客户端伪装 · 全局智能路由 · 积分性价比中心 · GitHub 在线热更新</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.9.0-blue" alt="Version v1.9.0" />
+  <img src="https://img.shields.io/badge/version-v1.9.1-blue" alt="Version v1.9.1" />
   <img src="https://img.shields.io/badge/channels-25%20Isolated%20Pods-6366f1" alt="25 Channels" />
   <img src="https://img.shields.io/badge/node-%3E%3D22.0.0-16a34a" alt="Node 22+" />
   <img src="https://img.shields.io/badge/protocols-OpenAI%20%7C%20Anthropic%20%7C%20Responses-0ea5e9" alt="Protocols" />
@@ -98,7 +98,7 @@
 ├── scripts/
 │   ├── build-server.mjs  # 语法校验并同步 src/ -> dist/（--check 校验源码/产物/扩展/版本四维一致）
 │   ├── bump-version.mjs  # 统一升级并校验 package.json、web/package.json 与前端缓存版本号
-│   └── smoke-test.mjs    # 82 项全链路端到端冒烟与回归测试门禁
+│   └── smoke-test.mjs    # 83 项全链路端到端冒烟与回归测试门禁
 ├── tests/                # Vitest 单元测试与集成测试
 ├── deploy/               # PM2 与 systemd 生产部署模板
 ├── docs/                 # 客户端指纹与协议对齐技术文档

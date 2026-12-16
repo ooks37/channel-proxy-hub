@@ -23,6 +23,7 @@ import { parseKiroCredentialsInput } from '../channels/kiro/index.js';
 import { parseAwsQuickCredentialsInput } from '../channels/aws-quick/index.js';
 import { parsePhanthyWorkSessionInput } from '../channels/phanthy-work/index.js';
 import { parseBohriumSessionInput } from '../channels/bohrium/index.js';
+import { CHANNEL_INVITE_SUPPORT } from '../core/auth/remote-login-manager.js';
 import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 import {
     parseCustomApiKeys,
@@ -3654,6 +3655,7 @@ export function registerAdminChannelRoutes(app, deps) {
         return {
             channelId,
             cloudBrowserAvailable: deps.loginManager.browserManager.isAvailable(),
+            inviteSupport: CHANNEL_INVITE_SUPPORT[channelId] || null,
         };
     });
     app.post('/api/channels/:channelId/login/start', async (req, reply) => {
@@ -3717,7 +3719,8 @@ export function registerAdminChannelRoutes(app, deps) {
                 clientId: body.clientId ? String(body.clientId) : undefined,
                 clientSecret: body.clientSecret ? String(body.clientSecret) : undefined,
                 brmToken: body.brmToken ? String(body.brmToken) : undefined,
-                inviteRef: body.inviteRef ? String(body.inviteRef) : undefined,
+                inviteRef: body.inviteRef ? String(body.inviteRef) : (body.inviteCode ? String(body.inviteCode) : undefined),
+                inviteCode: body.inviteCode ? String(body.inviteCode) : (body.inviteRef ? String(body.inviteRef) : undefined),
             });
             if (!(isModelScopeBatch && wantsAuto)) {
                 commitAutoProxyIfNeeded(resolvedPx);
@@ -3763,6 +3766,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 proxyId: resolvedPx.proxyId,
                 phone: String(body.phone || ''),
                 captchaVerifyParam: body.captchaVerifyParam ? String(body.captchaVerifyParam) : undefined,
+                inviteCode: body.inviteCode ? String(body.inviteCode) : undefined,
                 accountName: body.accountName ? String(body.accountName) : undefined,
             });
             commitAutoProxyIfNeeded(resolvedPx);
@@ -3783,6 +3787,7 @@ export function registerAdminChannelRoutes(app, deps) {
             const res = await deps.loginManager.verifyAutoClawSms({
                 loginId: String(body.loginId || ''),
                 code: String(body.code || ''),
+                inviteCode: body.inviteCode ? String(body.inviteCode) : undefined,
                 accountName: body.accountName ? String(body.accountName) : undefined,
             });
             triggerBestEffortQuotaProbe('autoclaw-cn', res.account.id);
@@ -3826,6 +3831,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 phone: String(body.phone || ''),
                 nationCode: body.nationCode ? String(body.nationCode) : undefined,
                 captchaVerifyParam: String(body.captchaVerifyParam || body.captcha_param || ''),
+                inviteCode: body.inviteCode ? String(body.inviteCode) : undefined,
                 accountName: body.accountName ? String(body.accountName) : undefined,
             });
             commitAutoProxyIfNeeded(resolvedPx);
@@ -3874,6 +3880,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 captcha_output: body.captcha_output,
                 pass_token: body.pass_token,
                 gen_time: body.gen_time,
+                inviteCode: body.inviteCode ? String(body.inviteCode) : undefined,
                 accountName: body.accountName ? String(body.accountName) : undefined,
                 endpoint: body.endpoint ? String(body.endpoint) : undefined,
                 upstreamProtocol: body.upstreamProtocol ? String(body.upstreamProtocol) : undefined,
@@ -3898,6 +3905,7 @@ export function registerAdminChannelRoutes(app, deps) {
             const res = await deps.loginManager.verifyLoomySms({
                 loginId: String(body.loginId || ''),
                 code: String(body.code || ''),
+                inviteCode: body.inviteCode ? String(body.inviteCode) : undefined,
                 accountName: body.accountName ? String(body.accountName) : undefined,
             });
             triggerBestEffortQuotaProbe('loomy', res.account.id);
@@ -3918,6 +3926,7 @@ export function registerAdminChannelRoutes(app, deps) {
             const res = await deps.loginManager.verifyRaccoonSms({
                 loginId: String(body.loginId || ''),
                 code: String(body.code || ''),
+                inviteCode: body.inviteCode ? String(body.inviteCode) : undefined,
                 accountName: body.accountName ? String(body.accountName) : undefined,
             });
             triggerBestEffortQuotaProbe('raccoon', res.account.id);

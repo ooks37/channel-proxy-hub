@@ -7,6 +7,21 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.9.1] — 2026-12-16
+
+### 全 13 个支持邀请码的通道登录弹窗统一可选填写邀请码（支持直贴完整邀请链接）
+- **统一邀请码能力注册与智能提取**（`src/core/auth/remote-login-manager.js`）：
+  - 新增 `CHANNEL_INVITE_SUPPORT`、`extractInviteCodeInput` 与 `appendInviteQueryParam`：覆盖全部 13 个支持邀请/推荐码的通道（`phanthy-work`、`bohrium`、`raccoon`、`workbuddy-cn/intl`、`zcode-cn/intl`、`qoder-cn/intl`、`autoclaw-cn/intl`、`trae`、`loomy`）。
+  - 支持直接粘贴纯邀请码或完整邀请链接（自动从 `?ref=`、`?inviteCode=`、`?invite_code=`、`?referral_code=`、`?inviter_user_id=`、`/r/<code>`、`/invite/<code>` 提取纯净邀请码）；留空时对原有登录参数与 URL 零改动。
+- **全模式后端透传**：
+  - 商汤小浣熊 `raccoon` 短信登录打通 `inviter_user_id` 字段及 OAuth `/authorize` 参数；
+  - 玻尔科学空间 `bohrium` 云端浏览器模式与 Token 导入模式均支持可选绑定邀请码；
+  - PhanthyWork、AutoClaw 国内/国际、Loomy、WorkBuddy 国内/国际、ZCode 国内/国际、Qoder 国内/国际、Trae 全部在短信直登 / OAuth 浏览器登录路径透传选填邀请码。
+- **登录弹窗动态展示**：`GET /api/channels/:channelId/login/capabilities` 返回 `inviteSupport`，前端登录弹窗按当前通道与登录模式自动展示可选邀请码输入框。
+- **测试覆盖**：新增第 83 项回归测试，全量 83/83 smoke 通过。
+
+---
+
 ## [v1.9.0] — 2026-12-16
 
 ### 内置可选「协议更新外接 Key 推送与同步中心」& 全客户端可扩展协议目录
