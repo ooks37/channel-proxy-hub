@@ -8,11 +8,38 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CLIENT_VERSION_DEFAULTS, getClientVersionSnapshot, refreshAllClientVersions, compareSemver, setDynamicClientVersion } from './version-sync.js';
 import { runDisguiseAudit, downloadArtifact, resolveArtifactUrl, CONSTANT_SPECS } from './disguise-audit.js';
+import { getDynamicClientVersion } from './version-sync.js';
 
 const CONFIG_META_KEY = 'disguise_watch_config_v1';
 const STATE_META_KEY = 'disguise_watch_state_v1';
 const VALID_INTERVALS = new Set([5, 15, 30, 60, 120, 360, 720, 1440]);
 const HISTORY_LIMIT = 40;
+
+function normalizeDismissed(list) {
+    const out = {};
+    for (const item of Array.isArray(list) ? list : []) {
+        if (item && typeof item.key === 'string' && typeof item.version === 'string') {
+            (out[item.key] || (out[item.key] = [])).push(item.version);
+        }
+    }
+    return out;
+}
+
+function isDismissed(map, key, version) {
+    return Boolean(map[key]?.includes(version));
+}
+
+function mergeDismissed(list, key, version) {
+    const map = normalizeDismissed(list);
+    const versions = map[key] || [];
+    if (!versions.includes(version)) versions.push(version);
+    map[key] = versions.slice(-20);
+    return Object.entries(map).flatMap(([k, vs]) => vs.map((v) => ({ key: k, version: v }))).slice(0, 200);
+}
+
+function pruneDismissed(list, key, version) {
+    return (Array.isArray(list) ? list : []).filter((x) => !(x.key === key && x.version === version));
+}
 
 function safeJsonParse(raw, fallback) {
     if (typeof raw !== 'string' || !raw.trim()) return fallback;
@@ -30,7 +57,6 @@ export class DisguiseWatchManager {
         this.rootDir = path.resolve(deps.rootDir || process.cwd());
         this.downloadsRoot = deps.downloadsRoot || path.join(this.rootDir, 'data', 'disguise-downloads');
         this.notifier = deps.notifier || null;
-        this.onVersionsUpdated = typeof deps.onVersionsUpdated === 'function' ? deps.onVersionsUpdated : null;
         this.onDeployUpdate = typeof deps.onDeployUpdate === 'function' ? deps.onDeployUpdate : null;
         this.onPushUpdate = typeof deps.onPushUpdate === 'function' ? deps.onPushUpdate : null;
         this._timer = null;
@@ -77,6 +103,7 @@ export class DisguiseWatchManager {
             lastAuditSummary: null,
             latest: {},
             pendingUpdates: [],
+            dismissed: [],
             previousVersions: {},
             history: [],
         };
@@ -89,7 +116,8 @@ export class DisguiseWatchManager {
                 ...fallback,
                 ...parsed,
                 latest: parsed.latest && typeof parsed.latest === 'object' ? parsed.latest : {},
-                pendingUpdates: Array.isArray(parsed.pendingUpdates) ? parsed.pendingUpdates : [],
+                pendingUpdates: Array.isArray(parsed.pendingUpdates) ? parsed.pendingUpdates.slice(0, 200) : [],
+                dismissed: Array.isArray(parsed.dismissed) ? parsed.dismissed.slice(0, 200) : [],
                 previousVersions: parsed.previousVersions && typeof parsed.previousVersions === 'object' ? parsed.previousVersions : {},
                 history: Array.isArray(parsed.history) ? parsed.history.slice(0, HISTORY_LIMIT) : [],
             };
@@ -133,6 +161,7 @@ export class DisguiseWatchManager {
             bakedDefaults: Object.fromEntries(Object.entries(CLIENT_VERSION_DEFAULTS).map(([k, v]) => [k, v.version])),
             snapshot,
             state,
+            dismissedCount: Array.isArray(state.dismissed) ? state.dismissed.length : 0,
             downloadsDir: this.downloadsRoot,
         };
     }
@@ -218,12 +247,19 @@ export class DisguiseWatchManager {
         this._bgDownloads.add(id);
         void (async () => {
             try {
+                // Re-read state right before writing so a concurrent runCheck/action is never clobbered.
                 const state = this._readState();
                 const p = this._findPending(state, key, to);
                 if (!p) return;
                 if (p.download && (p.download.status === 'downloaded' || p.download.status === 'exists')) return;
-                await this._downloadOne(p);
-                this._saveState(state);
+                const dl = await this._downloadOne(p);
+                // Merge only the download field into the freshest state.
+                const fresh = this._readState();
+                const target = this._findPending(fresh, key, to);
+                if (target) {
+                    target.download = dl;
+                    this._saveState(fresh);
+                }
             }
             catch {
                 // best-effort background download; error is recorded on the pending item
@@ -239,12 +275,14 @@ export class DisguiseWatchManager {
         if (this.onDeployUpdate) {
             await this.onDeployUpdate(p.key, p.to);
         }
-        else {
-            // Fallback: apply directly to the runtime version registry.
-            const res = setDynamicClientVersion(p.key, p.to);
-            if (!res?.accepted) {
-                throw new Error(`热部署被拒绝：${res?.reason || 'unknown'}`);
-            }
+        // Always verify + apply in the runtime registry: registered keys (incl. extended catalog
+        // clients such as trae/bohrium) accept dynamic versions; others keep their own source constants.
+        const res = setDynamicClientVersion(p.key, p.to);
+        if (!res?.accepted && res?.reason !== 'older_than_current') {
+            throw new Error(`热部署被拒绝：${res?.reason || 'unknown'}`);
+        }
+        if (res?.reason === 'older_than_current') {
+            throw new Error(`热部署被拒绝：目标版本 ${p.to} 低于运行时版本 ${res.current}`);
         }
         p.deploy = { status: 'deployed', version: p.to, at: new Date().toISOString() };
         if (push) await this._pushOne(p);
@@ -332,6 +370,7 @@ export class DisguiseWatchManager {
                 }
                 else if (act === 'dismiss') {
                     state.pendingUpdates = (state.pendingUpdates || []).filter((x) => !(x.key === p.key && x.to === p.to));
+                    state.dismissed = mergeDismissed(state.dismissed, p.key, p.to);
                     this._pushHistory(state, { type: 'update-dismissed', key: p.key, from: p.from, to: p.to });
                     results.push({ key: p.key, to: p.to, action: act, ok: true });
                 }
@@ -388,7 +427,9 @@ export class DisguiseWatchManager {
 
             let syncRes;
             try {
-                syncRes = await refreshAllClientVersions({ force: true, fetcher: opts.fetcher });
+                // Detect-only: never mutate the runtime registry here. Versions become active only via
+                // an explicit per-update "deploy" action (or the separate explicit refresh API).
+                syncRes = await refreshAllClientVersions({ force: true, fetcher: opts.fetcher, apply: false });
             }
             catch (err) {
                 this._pushHistory(state, { type: 'check-error', trigger, error: err?.message || String(err) });
@@ -405,18 +446,24 @@ export class DisguiseWatchManager {
             const nowIso = new Date().toISOString();
             const latest = {};
             const newUpdates = [];
+            const dismissedMap = normalizeDismissed(state.dismissed);
             for (const [key, def] of Object.entries(CLIENT_VERSION_DEFAULTS)) {
                 const r = results[key] || {};
                 const discovered = r.discovered || null;
                 const ok = Boolean(r.ok);
+                const runtimeVer = getDynamicClientVersion(key, def.version);
+                // "Update" = newer than the baked baseline AND not already active at runtime.
+                const updated = Boolean(discovered && compareSemver(discovered, def.version) > 0 && compareSemver(discovered, runtimeVer) > 0);
                 latest[key] = {
                     version: discovered || state.latest?.[key]?.version || null,
                     ok,
                     error: ok ? null : (r.error || 'probe_failed'),
                     checkedAt: nowIso,
-                    updated: Boolean(discovered && compareSemver(discovered, def.version) > 0),
+                    updated,
+                    runtimeVersion: runtimeVer,
+                    dismissed: Boolean(discovered && isDismissed(dismissedMap, key, discovered)),
                 };
-                if (latest[key].updated) {
+                if (updated && !latest[key].dismissed) {
                     newUpdates.push({ key, from: def.version, to: discovered });
                 }
             }
@@ -441,12 +488,14 @@ export class DisguiseWatchManager {
                     state.previousVersions = { ...(state.previousVersions || {}), [u.key]: u.from };
                 }
             }
-            // Resolve pending entries when baked default has caught up or downgraded past.
+            // Resolve pending entries when the baked default OR the runtime version has caught up.
             for (const [id, p] of Array.from(pendingMap.entries())) {
                 const baked = CLIENT_VERSION_DEFAULTS[p.key]?.version || '0.0.0';
-                if (compareSemver(p.to, baked) <= 0) {
+                const runtime = getDynamicClientVersion(p.key, baked);
+                if (compareSemver(p.to, baked) <= 0 || (p.deploy?.status === 'deployed' && compareSemver(p.to, runtime) <= 0)) {
                     pendingMap.delete(id);
-                    this._pushHistory(state, { type: 'update-resolved', key: p.key, from: p.from, to: p.to, note: 'baked default synced' });
+                    state.dismissed = pruneDismissed(state.dismissed, p.key, p.to);
+                    this._pushHistory(state, { type: 'update-resolved', key: p.key, from: p.from, to: p.to, note: 'baseline or runtime synced' });
                 }
             }
 

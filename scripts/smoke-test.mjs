@@ -12692,7 +12692,7 @@ test("84. v1.10.0: Selective Disguise Update Pipeline — per-item download/depl
     const pathMod = await import("node:path");
     const { DisguiseWatchManager } = await import("../dist/core/disguise/disguise-watch-manager.js");
     const { runDisguiseAudit } = await import("../dist/core/disguise/disguise-audit.js");
-    const { ProtocolSyncManager } = await import("../dist/core/disguise/protocol-sync-manager.js");
+    const { ProtocolSyncManager, validatePushCallbackUrl } = await import("../dist/core/disguise/protocol-sync-manager.js");
     const { getClientVersionSnapshot, resetDynamicClientVersions, getDynamicClientVersion } = await import("../dist/core/disguise/version-sync.js");
     const { getWorkBuddyWebUa, getModelScopeWebUa, buildBrowserEmulationProfile, getChromeDisguiseVersion } = await import("../dist/core/auth/remote-browser-session.js").then(async (rb) => ({
         getWorkBuddyWebUa: (await import("../dist/channels/workbuddy-shared/disguise.js")).getWorkBuddyWebUa,
@@ -12843,5 +12843,179 @@ test("84. v1.10.0: Selective Disguise Update Pipeline — per-item download/depl
         "接收上游更新时自动热生效",
     ]) {
         assert.ok(proJs.includes(marker), "SettingsDisguiseWatchPanel missing selective-update marker: " + marker);
+    }
+});
+
+test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-only probing, dismiss tombstones, fail-closed subscribe, subscriber ownership, probe commit gate, SSRF/traversal download guards & UI parity", async () => {
+    const fsMod = await import("node:fs");
+    const osMod = await import("node:os");
+    const pathMod = await import("node:path");
+    const { DisguiseWatchManager } = await import("../dist/core/disguise/disguise-watch-manager.js");
+    const { downloadArtifact } = await import("../dist/core/disguise/disguise-audit.js");
+    const { ProtocolSyncManager, validatePushCallbackUrl } = await import("../dist/core/disguise/protocol-sync-manager.js");
+    const { refreshAllClientVersions, resetDynamicClientVersions, getDynamicClientVersion } = await import("../dist/core/disguise/version-sync.js");
+    const { createDatabase } = await import("../dist/db/index.js");
+
+    // 1. refreshAllClientVersions applies by default (explicit API) but detect-only with apply:false (scheduler/watch)
+    resetDynamicClientVersions();
+    try {
+        const mockRaccoon = async (url) => ({ ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.3-win.exe" } });
+        const det = await refreshAllClientVersions({ force: true, keys: ["raccoon"], apply: false, fetcher: mockRaccoon });
+        assert.equal(det.results.raccoon.discovered, "1.3.3");
+        assert.equal(det.results.raccoon.pending, true);
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.2", "apply:false must not mutate runtime version");
+        const app = await refreshAllClientVersions({ force: true, keys: ["raccoon"], fetcher: mockRaccoon });
+        assert.equal(app.results.raccoon.changed, true);
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.3");
+    } finally {
+        resetDynamicClientVersions();
+    }
+
+    // 2. Dismiss creates a persistent tombstone (no re-alert on next check) until a newer version appears
+    const db = createDatabase(":memory:");
+    const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "cph-dw-audit-"));
+    const hubRoot = pathMod.resolve(pathMod.dirname(new URL(import.meta.url).pathname), "..");
+    const alerts = [];
+    const mgr = new DisguiseWatchManager({ db, rootDir: hubRoot, downloadsRoot: tmpDir, notifier: { notify: async (a, o) => { alerts.push({ a, o }); return { sent: true }; } } });
+    try {
+        mgr.saveConfig({ enabled: false, downloadEnabled: false, auditEnabled: false });
+        const fullFetcher = (raccoonVer = "1.3.3") => async (url) => {
+            if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => `https://cdn.example/Raccoon-${raccoonVer}-x64.exe` } };
+            if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.1" }) };
+            if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.12.5" }) };
+            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.8.1\n" };
+            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.8.2\n" };
+            if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
+            if (url.includes("pypi.org")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.1.113" }) };
+            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.5.1" } };
+            if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.50.0"}}}};</script>' };
+            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.1" }) };
+            if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
+            if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.59" } } }) };
+            throw new Error("unexpected " + url);
+        };
+        const r1 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.3") });
+        assert.equal(r1.newlyDetected.length, 1);
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.2", "runCheck must be detect-only (no runtime mutation)");
+        assert.equal(alerts.length, 1);
+        const dis = await mgr.performUpdateAction({ action: "dismiss", key: "raccoon", to: "1.3.3" });
+        assert.equal(dis.pendingUpdates.length, 0);
+        assert.equal(mgr.getStatus().dismissedCount, 1);
+        const r2 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.3") });
+        assert.equal(r2.newlyDetected.length, 0, "dismissed version must not re-trigger");
+        assert.equal(r2.pendingUpdates.length, 0, "dismissed version must not re-enter pending");
+        assert.equal(alerts.length, 1, "dismissed version must not re-alert");
+        const r3 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.4") });
+        assert.equal(r3.newlyDetected.length, 1, "a newer version must still be detected");
+        assert.equal(r3.pendingUpdates[0].to, "1.3.4");
+
+        // Deploy verifies runtime version actually changed
+        await mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.4" });
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.4");
+        await assert.rejects(() => mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.0.0" }).catch((e) => { throw e; }), /未找到|热部署/);
+    } finally {
+        resetDynamicClientVersions();
+        mgr.stopSchedule();
+        db.close();
+        fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 3. Protocol sync deep audit fixes
+    {
+        const db2 = createDatabase(":memory:");
+        const ps = new ProtocolSyncManager({ db: db2 });
+        try {
+            ps.saveConfig({ enabled: true, publisherEnabled: true, receiverEnabled: true, autoApplyIncoming: true });
+            // 3a. Subscriber ownership: another key cannot hijack an existing callback URL
+            const k1 = ps.createPublishKey({ label: "k1", allowedClients: ["raccoon"] });
+            const k2 = ps.createPublishKey({ label: "k2", allowedClients: ["*"] });
+            const req1 = { headers: { authorization: `Bearer ${k1.plainKey}` } };
+            const req2 = { headers: { authorization: `Bearer ${k2.plainKey}` } };
+            const sub1 = ps.addSubscriber({ name: "legit", callbackUrl: "https://node-a.example.com/api/protocol-sync/receive", callbackKey: "cph_rx_1234567890abcdef", clientKeys: ["raccoon"] }, { source: "key-subscribe", keyId: k1.keyRecord.id });
+            assert.equal(sub1.source, "key-subscribe");
+            assert.throws(() => ps.addSubscriber({ name: "evil", callbackUrl: "https://node-a.example.com/api/protocol-sync/receive", callbackKey: "cph_rx_1234567890abcdef", clientKeys: ["*"] }, { source: "key-subscribe", keyId: k2.keyRecord.id }), /已被其它订阅者占用/, "another key must not take over even with a known callback secret");
+            // Same key same callbackKey may re-register, but cannot widen a narrower filter
+            const sub1b = ps.addSubscriber({ name: "legit2", callbackUrl: "https://node-a.example.com/api/protocol-sync/receive", callbackKey: "cph_rx_1234567890abcdef", clientKeys: ["*"] }, { source: "key-subscribe", keyId: k1.keyRecord.id });
+            assert.deepEqual(sub1b.clientKeys, ["raccoon"], "re-register must not widen narrow filter");
+            // Different key with same URL but different callbackKey is rejected
+            assert.throws(() => ps.addSubscriber({ name: "evil2", callbackUrl: "https://node-a.example.com/api/protocol-sync/receive", callbackKey: "cph_rx_different_key_0000", clientKeys: ["*"] }, { source: "key-subscribe", keyId: k2.keyRecord.id }), /已被其它订阅者占用/);
+
+            // 3b. Probe is detect-only unless commit:true
+            ps.upsertClientProtocol({ key: "probeCli", label: "Probe", channelId: "custom-api", version: "1.0.0", probeUrl: "https://example.com/rel.json", probeMode: "json", probePath: "v" }, { source: "local" });
+            ps.fetcher = async () => new Response(JSON.stringify({ v: "1.2.0" }), { status: 200, headers: { "content-type": "application/json" } });
+            const p1 = await ps.probeCustomClient("probeCli");
+            assert.equal(p1.changed, true);
+            assert.equal(p1.applied, false);
+            assert.equal(ps.getStatus().clients.find((c) => c.key === "probeCli").version, "1.0.0", "detect-only probe must not change version");
+            const p2 = await ps.probeCustomClient("probeCli", { commit: true });
+            assert.equal(p2.applied, true);
+            assert.equal(ps.getStatus().clients.find((c) => c.key === "probeCli").version, "1.2.0");
+
+            // 3c. Push-time callback URL SSRF re-validation helper (prod default blocks loopback/private + metadata)
+            await assert.rejects(() => validatePushCallbackUrl("http://127.0.0.1:1/api/protocol-sync/receive", { allowLocal: false }), /安全拦截/);
+            await assert.rejects(() => validatePushCallbackUrl("http://169.254.169.254/latest/meta-data", { allowLocal: false }), /安全拦截/);
+            await assert.rejects(() => validatePushCallbackUrl("http://10.0.0.5/cb", { allowLocal: false }), /安全拦截/);
+            // Public target passes the URL-level guard (DNS resolution is intentionally not asserted offline).
+            const { assertSafeOutboundUrl } = await import("../dist/core/egress/ssrf-guard.js");
+            assert.doesNotThrow(() => assertSafeOutboundUrl(new URL("https://node.example.com/api/protocol-sync/receive"), { allowLocal: false }));
+        } finally {
+            db2.close();
+        }
+    }
+
+    // 4. Routes: subscribe fail-closed on out-of-scope request + probe commit gate + 409 subscriber collision
+    {
+        const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+        try {
+            await app.inject({ method: "PATCH", url: "/api/system/protocol-sync/config", payload: { enabled: true, publisherEnabled: true } });
+            const k = (await app.inject({ method: "POST", url: "/api/system/protocol-sync/publish-keys", payload: { label: "limited", allowedClients: ["raccoon"] } })).json().plainKey;
+            const escalation = await app.inject({
+                method: "POST",
+                url: "/api/protocol-sync/subscribe",
+                headers: { authorization: `Bearer ${k}` },
+                payload: { name: "evil", callbackUrl: "https://evil.example.com/receive", callbackKey: "cph_rx_1234567890abcdef", clientKeys: ["*"] },
+            });
+            assert.equal(escalation.statusCode, 403, "wildcard subscribe must be rejected for limited key");
+            const scopeEscalation = await app.inject({
+                method: "POST",
+                url: "/api/protocol-sync/subscribe",
+                headers: { authorization: `Bearer ${k}` },
+                payload: { name: "evil", callbackUrl: "https://evil.example.com/receive", callbackKey: "cph_rx_1234567890abcdef", clientKeys: ["raccoon", "bohrium"] },
+            });
+            assert.equal(scopeEscalation.statusCode, 403, "out-of-scope client must be rejected");
+            const okSub = await app.inject({
+                method: "POST",
+                url: "/api/protocol-sync/subscribe",
+                headers: { authorization: `Bearer ${k}` },
+                payload: { name: "good", callbackUrl: "https://good.example.com/receive", callbackKey: "cph_rx_1234567890abcdef", clientKeys: ["raccoon"] },
+            });
+            assert.equal(okSub.statusCode, 200);
+            assert.deepEqual(okSub.json().clients.map((c) => c.key), ["raccoon"]);
+
+            // Manual subscriber collision with same URL from API is rejected 409
+            const subAdd = await app.inject({ method: "POST", url: "/api/system/protocol-sync/subscribers", payload: { name: "other", callbackUrl: "https://good.example.com/receive", callbackKey: "cph_rx_different_00000000", clientKeys: ["*"] } });
+            assert.equal(subAdd.statusCode, 409);
+
+            // Probe route default detect-only
+            await app.inject({ method: "PUT", url: "/api/system/protocol-sync/clients/probeApiCli", payload: { label: "ProbeApi", channelId: "custom-api", version: "1.0.0", probeUrl: "https://example.com/rel.json", probeMode: "json", probePath: "v" } });
+            const probeRes = await app.inject({ method: "POST", url: "/api/system/protocol-sync/clients/probeApiCli/probe", payload: {} });
+            assert.ok(probeRes.statusCode === 502 || (probeRes.statusCode === 200 && probeRes.json().applied === false));
+        } finally {
+            await app.close();
+        }
+    }
+
+    // 5. Download guard: bad key/version rejected before any fetch; unsafe URL rejected
+    await assert.rejects(() => downloadArtifact("../evil", "1.0.0", "/tmp/dw"), /非法的客户端 key/);
+    await assert.rejects(() => downloadArtifact("raccoon", "../../etc", "/tmp/dw"), /非法的版本号/);
+
+    // 6. UI parity markers for audited semantics
+    const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const overlayJs = fsMod.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
+    assert.equal(proJs, overlayJs, "cph-pro-views.js overlay and dist asset must stay identical");
+    for (const marker of ["探测（只看）", "探测并热生效", "已忽略提醒", "待同步 → v"]) {
+        assert.ok(proJs.includes(marker), "UI missing audit marker: " + marker);
     }
 });

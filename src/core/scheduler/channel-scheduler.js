@@ -394,13 +394,13 @@ export class ChannelScheduler {
         }
         this.versionSyncJob = cron.schedule('30 */12 * * *', () => {
             if (!this.stopped) {
-                void refreshAllClientVersions({ force: false }).catch(() => {});
+                void refreshAllClientVersions({ force: false, apply: false }).catch(() => {});
             }
         }, { timezone: 'Asia/Shanghai' });
         if (!isTestEnv()) {
             const bootTimer = setTimeout(() => {
                 if (!this.stopped) {
-                    void refreshAllClientVersions({ force: false }).catch(() => {});
+                    void refreshAllClientVersions({ force: false, apply: false }).catch(() => {});
                 }
             }, 25_000);
             bootTimer.unref?.();

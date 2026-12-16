@@ -21,6 +21,9 @@ export function setResolvedZCodeAppVersion(version) {
         dynamicZCodeAppVersion = v;
     }
 }
+export function resetResolvedZCodeAppVersion() {
+    dynamicZCodeAppVersion = null;
+}
 export const ZCODE_CLIENT_PLATFORM = 'win32-x64';
 export const ZCODE_CLI_TITLE = 'Z Code@cli';
 export const ZCODE_ELECTRON_TITLE = 'Z Code@electron';

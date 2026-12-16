@@ -10,7 +10,7 @@
 
 import crypto from 'node:crypto';
 import { CLIENT_VERSION_DEFAULTS, compareSemver, getDynamicClientVersion, setDynamicClientVersion } from './version-sync.js';
-import { assertSafeOutboundUrl } from '../egress/ssrf-guard.js';
+import { assertSafeOutboundUrl, assertSafeResolvedHost } from '../egress/ssrf-guard.js';
 
 const META_KEY = 'protocol_sync_state_v1';
 const VALID_PULL_INTERVALS = new Set([0, 5, 15, 30, 60, 120, 360, 720, 1440]);
@@ -112,6 +112,13 @@ function timingSafeStrEqual(a, b) {
     const bb = Buffer.from(String(b || ''), 'utf8');
     if (ba.length === 0 || ba.length !== bb.length) return false;
     return crypto.timingSafeEqual(ba, bb);
+}
+
+export async function validatePushCallbackUrl(rawUrl, opts = {}) {
+    const parsed = new URL(String(rawUrl || '').trim());
+    assertSafeOutboundUrl(parsed, opts);
+    await assertSafeResolvedHost(parsed.hostname, opts);
+    return parsed.toString();
 }
 
 export function generateSyncKey(prefix = 'cph_ps_') {
@@ -296,9 +303,10 @@ export class ProtocolSyncManager {
         const ctrl = new AbortController();
         const timeoutMs = Number(init.timeoutMs) || 15_000;
         const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-        const { timeoutMs: _ignore, ...rest } = init;
+        const { timeoutMs: _ignore, redirect: _redirect, ...rest } = init;
+        // Redirects are disallowed by default on federation calls to prevent redirect-based SSRF.
         return Promise.resolve()
-            .then(() => f(url, { ...rest, signal: ctrl.signal }))
+            .then(() => f(url, { ...rest, redirect: 'error', signal: ctrl.signal }))
             .finally(() => clearTimeout(timer));
     }
 
@@ -524,7 +532,7 @@ export class ProtocolSyncManager {
         return { ok: true, key: clean };
     }
 
-    async probeCustomClient(key) {
+    async probeCustomClient(key, opts = {}) {
         const entry = this._state.clients[key];
         if (!entry || !entry.probeUrl || entry.probeMode === 'none') {
             throw new Error(`客户端 ${key} 未配置自定义探测源 URL`);
@@ -548,13 +556,16 @@ export class ProtocolSyncManager {
         }
         if (!discovered) throw new Error('未能从探测响应中解析出版本号');
         const changed = compareSemver(discovered, entry.version) > 0;
-        if (changed) {
+        // Detect-only by default: only an explicit commit=true applies the discovered version.
+        let applied = false;
+        if (changed && opts.commit === true) {
             this.upsertClientProtocol({ ...entry, version: discovered }, { source: 'auto-probe' });
+            applied = true;
             if (this._state.config.enabled && this._state.config.publisherEnabled && this._state.config.autoPushOnDetect) {
                 void this.pushToSubscribers({ clientKeys: [key], trigger: 'auto-probe' }).catch(() => {});
             }
         }
-        return { ok: true, key, previousVersion: entry.version, discovered, changed };
+        return { ok: true, key, previousVersion: entry.version, discovered, changed, applied };
     }
 
     // ── Publisher External Keys ───────────────────────────────────────────
@@ -603,9 +614,14 @@ export class ProtocolSyncManager {
         if (!token) return { ok: false, status: 401, error: '缺少外接协议同步 Key (Authorization: Bearer / X-Protocol-Sync-Key)' };
         const matched = this._state.publishKeys.find((k) => k.enabled !== false && timingSafeStrEqual(k.key, token));
         if (!matched) return { ok: false, status: 401, error: '外接协议同步 Key 无效或已停用' };
-        matched.lastUsedAt = new Date().toISOString();
+        const now = Date.now();
+        matched.lastUsedAt = new Date(now).toISOString();
         matched.useCount = Number(matched.useCount || 0) + 1;
-        this._saveState();
+        // Throttle persistence: at most one write per 5s for high-frequency feeds.
+        if (!this._lastKeyUseSaveAt || now - this._lastKeyUseSaveAt > 5_000) {
+            this._lastKeyUseSaveAt = now;
+            this._saveState();
+        }
         return { ok: true, keyRecord: matched };
     }
 
@@ -620,11 +636,35 @@ export class ProtocolSyncManager {
         const name = String(input.name || input.subscriberName || '').trim().slice(0, 64) || new URL(callbackUrl).host;
         const existing = this._state.subscribers.find((s) => s.callbackUrl === callbackUrl);
         if (existing) {
-            existing.name = name;
+            // A different external key must NOT hijack another key's/manual subscriber; the owner
+            // may only tighten (never widen) its own registration. The stored callbackKey requires proof.
+            // Ownership proof: same registering key wins; an unclaimed/manual entry may only be
+            // adopted by proving the existing callback secret. A different key can never take over.
+            let sameOwner = false;
+            if (opts.keyId) {
+                sameOwner = existing.keyId ? existing.keyId === opts.keyId : Boolean(existing.callbackKey && timingSafeStrEqual(existing.callbackKey, callbackKey));
+            }
+            else {
+                sameOwner = Boolean(existing.callbackKey && timingSafeStrEqual(existing.callbackKey, callbackKey));
+            }
+            if (!sameOwner) {
+                const err = new Error('该推送回调地址已被其它订阅者占用');
+                err.statusCode = 409;
+                throw err;
+            }
+            if (opts.keyId && !existing.keyId) existing.keyId = opts.keyId;
+            // Intersect rather than overwrite: an existing narrower filter must stay narrow.
+            const prevKeys = Array.isArray(existing.clientKeys) && existing.clientKeys.length ? existing.clientKeys : ['*'];
+            if (!prevKeys.includes('*')) {
+                const narrowed = clientKeys.includes('*') ? prevKeys : clientKeys.filter((k) => prevKeys.includes(k));
+                existing.clientKeys = narrowed.length > 0 ? narrowed : prevKeys;
+            }
+            else if (!clientKeys.includes('*')) {
+                existing.clientKeys = clientKeys;
+            }
+            existing.name = existing.name || name;
             existing.callbackKey = callbackKey;
-            existing.clientKeys = clientKeys;
-            existing.enabled = input.enabled !== undefined ? Boolean(input.enabled) : true;
-            if (opts.keyId) existing.keyId = opts.keyId;
+            existing.enabled = input.enabled !== undefined ? Boolean(input.enabled) : existing.enabled !== false;
             this._saveState();
             return existing;
         }
@@ -712,6 +752,8 @@ export class ProtocolSyncManager {
             }
             const t0 = Date.now();
             try {
+                // Re-validate callback target at push time (defends against DNS rebinding after registration).
+                await validatePushCallbackUrl(sub.callbackUrl);
                 const res = await this._doFetch(sub.callbackUrl, {
                     method: 'POST',
                     headers: {
@@ -762,24 +804,6 @@ export class ProtocolSyncManager {
         return { ok: true, pushedCount: okCount, totalTargets: targets.length, results };
     }
 
-    // Hook called by DisguiseWatchManager when official probe detects new versions
-    async handleLocalVersionUpdates(updates = []) {
-        if (!Array.isArray(updates) || updates.length === 0) return;
-        const keys = [];
-        for (const u of updates) {
-            if (!u?.key || !u?.to) continue;
-            try {
-                this.upsertClientProtocol({ key: u.key, version: u.to }, { source: 'auto-probe' });
-                keys.push(u.key);
-            } catch {
-                // ignore invalid key
-            }
-        }
-        if (keys.length > 0 && this._state.config.enabled && this._state.config.publisherEnabled && this._state.config.autoPushOnDetect) {
-            await this.pushToSubscribers({ clientKeys: keys, trigger: 'auto-probe' });
-        }
-    }
-
     // ── Inbound Push Receiver (authenticated by this machine's receiveKey) ──
     receivePush(req, body = {}) {
         if (!this._state.config.enabled || !this._state.config.receiverEnabled) {
@@ -793,7 +817,8 @@ export class ProtocolSyncManager {
         if (!token || !timingSafeStrEqual(expected, token)) {
             return { ok: false, status: 401, error: '协议推送接收密钥校验失败' };
         }
-        const items = Array.isArray(body?.clients) ? body.clients : [];
+        const rawItems = Array.isArray(body?.clients) ? body.clients : [];
+        const items = rawItems.slice(0, 500); // hard cap per push payload
         const sourceNode = String(body?.sourceNode || 'upstream').slice(0, 64);
         const applied = this._applyIncomingClients(items, {
             filter: this._state.config.receiveAllowedClients || ['*'],

@@ -1532,7 +1532,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
     app.post('/api/global/client-versions/refresh', async (req) => {
         const body = req.body || {};
         const keys = Array.isArray(body.keys) ? body.keys.map(String) : undefined;
-        return refreshAllClientVersions({ force: true, keys });
+        // Explicit admin refresh applies discovered versions to the runtime registry (legacy behavior).
+        // Pass detectOnly=true to only observe without touching runtime state.
+        return refreshAllClientVersions({ force: true, keys, apply: body.detectOnly !== true });
     });
     app.get('/api/backup/snapshots', async () => {
         const credentialEncryption = deps.accountRepo.getCredentialEncryptionStats?.() ?? { enabled: false, totalAccounts: 0, encryptedCount: 0, plaintextCount: 0 };
@@ -1783,9 +1785,15 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         const body = req.body || {};
         try {
             const allowed = auth.keyRecord.allowedClients || ['*'];
-            let requested = Array.isArray(body.clientKeys) && body.clientKeys.length > 0 ? body.clientKeys : allowed;
+            const requestedRaw = Array.isArray(body.clientKeys) && body.clientKeys.length > 0 ? body.clientKeys.map(String) : allowed;
+            let requested = requestedRaw;
             if (!allowed.includes('*')) {
-                requested = requested.includes('*') ? allowed : requested.filter((k) => allowed.includes(k));
+                // Never silently widen: an out-of-scope or wildcard request must fail closed.
+                const outOfScope = requestedRaw.includes('*') || requestedRaw.some((k) => !allowed.includes(k));
+                if (outOfScope) {
+                    return reply.code(403).send({ ok: false, error: '订阅的客户端超出该外接 Key 的允许范围' });
+                }
+                requested = requestedRaw;
             }
             const sub = deps.protocolSyncManager.addSubscriber({
                 name: body.subscriberName || body.name,
@@ -1882,7 +1890,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(503).send({ error: '协议同步模块不可用' });
         }
         try {
-            return await deps.protocolSyncManager.probeCustomClient(req.params.key);
+            const commit = Boolean(req.body && req.body.commit === true);
+            return await deps.protocolSyncManager.probeCustomClient(req.params.key, { commit });
         }
         catch (err) {
             return reply.code(502).send({ ok: false, error: err?.message || '探测自定义客户端版本失败' });
@@ -1930,7 +1939,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return { ok: true, subscriber: { ...sub, callbackKey: undefined, hasCallbackKey: true } };
         }
         catch (err) {
-            return reply.code(400).send({ error: err?.message || '添加下游推送目标失败' });
+            return reply.code(Number(err?.statusCode) || 400).send({ error: err?.message || '添加下游推送目标失败' });
         }
     });
     app.delete('/api/system/protocol-sync/subscribers/:id', async (req, reply) => {

@@ -1,6 +1,6 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.10.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.10.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.10.1';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.10.1';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -10437,7 +10437,7 @@ export function create_SettingsSystemOpsPanel() {
         try {
           const res = await R.apiFetch('/api/global/client-versions/refresh', { method: 'POST', body: '{}', timeoutMs: 30000 });
           verSnap.value = { lastFullSyncAt: res.lastFullSyncAt, clients: res.clients || {} };
-          emit('notify', `伪装版本检测完成：成功 ${res.okCount || 0}/${res.checkedCount || 0}，自动升级 ${res.updatedCount || 0} 项`);
+          emit('notify', `伪装版本检测完成：成功 ${res.okCount || 0}/${res.checkedCount || 0}，发现 ${res.updatedCount || 0} 项更新（显式刷新会直接热应用）`);
         } catch (err) {
           emit('notify', err?.message || '刷新伪装版本失败', 'error');
         } finally {
@@ -10498,7 +10498,7 @@ export function create_SettingsSystemOpsPanel() {
           h('div', { class: 'cph-cfg-head' }, [
             h('div', null, [
               h('div', { class: 'cph-cfg-title' }, '客户端伪装版本自动同步'),
-              h('div', { class: 'cph-cfg-sub' }, `每 12 小时静默巡检 11 个官方发布源并热更新伪装头 · 上次同步：${fmtTimeBj(verSnap.value?.lastFullSyncAt)}`),
+              h('div', { class: 'cph-cfg-sub' }, `每 12 小时静默探测 11 个官方发布源并记录新版本（不自动改写运行时伪装头）· 上次同步：${fmtTimeBj(verSnap.value?.lastFullSyncAt)}`),
             ]),
             h('button', { type: 'button', class: 'btn primary sm', disabled: refreshingVer.value || loadingVer.value, onClick: refreshVersionsNow }, refreshingVer.value ? '检测中...' : '立即检测官方最新版'),
           ]),
@@ -12004,11 +12004,16 @@ export function create_SettingsDisguiseWatchPanel() {
         }
       }
 
-      async function probeCustomClientNow(c) {
+      async function probeCustomClientNow(c, commit = false) {
         psBusy.value = `probe:${c.key}`;
         try {
-          const res = await R.apiFetch(`/api/system/protocol-sync/clients/${encodeURIComponent(c.key)}/probe`, { method: 'POST', body: '{}' });
-          emit('notify', res.changed ? `[${c.label}] 发现新版 v${res.discovered} 并已热生效` : `[${c.label}] 当前已是最新 v${res.discovered}`);
+          const res = await R.apiFetch(`/api/system/protocol-sync/clients/${encodeURIComponent(c.key)}/probe`, {
+            method: 'POST',
+            body: JSON.stringify({ commit: Boolean(commit) }),
+          });
+          if (!res.changed) emit('notify', `[${c.label}] 当前已是最新 v${res.discovered}`);
+          else if (res.applied) emit('notify', `[${c.label}] 发现新版 v${res.discovered} 并已热生效`);
+          else emit('notify', `[${c.label}] 发现新版 v${res.discovered}（未应用，点「探测并热生效」或编辑保存后生效）`);
           await loadPsStatus();
         } catch (err) {
           emit('notify', err?.message || '探测失败', 'error');
@@ -12277,7 +12282,7 @@ export function create_SettingsDisguiseWatchPanel() {
                     h('div', { class: 'mono', style: { 'font-size': '12px', 'margin-top': '4px', color: 'var(--ink)' } }, `内置 v${c.baked}${c.active !== c.baked ? ` · 生效 v${c.active}` : ''}`),
                     h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
                       c.live
-                        ? (c.live.ok === false ? `探测失败：${c.live.error || '未知错误'}` : `官方最新 v${c.live.version} · 检测于 ${fmtTimeBj(c.live.checkedAt)}`)
+                        ? (c.live.ok === false ? `探测失败：${c.live.error || '未知错误'}` : `官方最新 v${c.live.version} · 检测于 ${fmtTimeBj(c.live.checkedAt)}${c.live.dismissed ? ' · 已忽略提醒' : ''}`)
                         : '尚未探测'),
                     c.pending && c.pending.download
                       ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
@@ -12296,12 +12301,17 @@ export function create_SettingsDisguiseWatchPanel() {
                       : null,
                     c.pending
                       ? h('div', { class: 'row', style: { gap: '4px', 'margin-top': '6px', 'flex-wrap': 'wrap' } }, [
+                          h('span', { class: 'pill amber', style: { 'font-size': '10px' } }, `待同步 → v${c.pending.to}`),
                           h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('download', c.key, c.pending.to) },
                             actionBusy.value === `download:${c.key}` ? '下载中...' : (c.pending.download && (c.pending.download.status === 'downloaded' || c.pending.download.status === 'exists') ? '重新检查安装包' : '下载安装包')),
-                          h('button', { type: 'button', class: 'btn sm primary', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to) },
-                            actionBusy.value === `deploy:${c.key}` ? '部署中...' : '热部署生效'),
-                          h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to, { pushAfterDeploy: true }) },
-                            actionBusy.value === `deploy:${c.key}` ? '部署中...' : '部署并推送下游'),
+                          c.pending.deploy && c.pending.deploy.status === 'deployed'
+                            ? null
+                            : h('button', { type: 'button', class: 'btn sm primary', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to) },
+                                actionBusy.value === `deploy:${c.key}` ? '部署中...' : '热部署生效'),
+                          c.pending.deploy && c.pending.deploy.status === 'deployed'
+                            ? null
+                            : h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to, { pushAfterDeploy: true }) },
+                                actionBusy.value === `deploy:${c.key}` ? '部署中...' : '部署并推送下游'),
                           h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('push', c.key, c.pending.to) },
                             actionBusy.value === `push:${c.key}` ? '推送中...' : '仅推送下游'),
                           h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('dismiss', c.key, c.pending.to) }, '忽略'),
@@ -12670,7 +12680,10 @@ export function create_SettingsDisguiseWatchPanel() {
                 h('div', { class: 'row', style: { gap: '4px', 'margin-top': '6px', 'flex-wrap': 'wrap' } }, [
                   h('button', { type: 'button', class: 'btn sm', onClick: () => openEditClient(c) }, '编辑'),
                   c.probeUrl && c.probeMode !== 'none'
-                    ? h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === `probe:${c.key}`, onClick: () => probeCustomClientNow(c) }, '探测')
+                    ? h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === `probe:${c.key}`, onClick: () => probeCustomClientNow(c, false) }, '探测（只看）')
+                    : null,
+                  c.probeUrl && c.probeMode !== 'none'
+                    ? h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === `probe:${c.key}`, onClick: () => probeCustomClientNow(c, true) }, '探测并热生效')
                     : null,
                   c.source && c.source !== 'builtin'
                     ? h('button', { type: 'button', class: 'btn sm danger', onClick: () => deleteClientOverride(c) }, c.builtin ? '还原' : '删除')

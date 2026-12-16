@@ -7,8 +7,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { CLIENT_VERSION_DEFAULTS, compareSemver } from './version-sync.js';
+import { assertSafeOutboundUrl, assertSafeResolvedHost } from '../egress/ssrf-guard.js';
 
 const PROBE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36';
+const FETCH_TIMEOUT_MS = 20_000;
+const MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024; // 1 GiB safety cap
+
+function fetchWithTimeout(url, init = {}) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Number(init.timeoutMs) || FETCH_TIMEOUT_MS);
+    const { timeoutMs: _ignore, ...rest } = init;
+    return fetch(url, { ...rest, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+
+async function assertSafeArtifactUrl(rawUrl) {
+    const parsed = new URL(String(rawUrl || '').trim());
+    assertSafeOutboundUrl(parsed);
+    await assertSafeResolvedHost(parsed.hostname);
+    return parsed.toString();
+}
 
 export const CONSTANT_SPECS = [
     { name: 'WB_CN_IDE_VERSION', file: 'src/channels/workbuddy-shared/disguise.js', key: 'workbuddyCn' },
@@ -213,13 +230,13 @@ export function runDisguiseAudit(opts = {}) {
 }
 
 async function fetchJson(url, init = {}) {
-    const res = await fetch(url, { ...init, headers: { Accept: 'application/json', 'User-Agent': PROBE_UA, ...(init.headers || {}) } });
+    const res = await fetchWithTimeout(url, { ...init, headers: { Accept: 'application/json', 'User-Agent': PROBE_UA, ...(init.headers || {}) } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
 }
 
 async function fetchText(url, init = {}) {
-    const res = await fetch(url, { ...init, headers: { 'User-Agent': PROBE_UA, ...(init.headers || {}) } });
+    const res = await fetchWithTimeout(url, { ...init, headers: { 'User-Agent': PROBE_UA, ...(init.headers || {}) } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.text();
 }
@@ -246,7 +263,7 @@ export async function resolveArtifactUrl(key, version) {
                 return { skipped: 'no url in latest.yml' };
             }
             case 'raccoon': {
-                const res = await fetch('https://www.xiaohuanxiong.com/download/catalog?platform=windows-x64', { redirect: 'manual', headers: { 'User-Agent': PROBE_UA } });
+                const res = await fetchWithTimeout('https://www.xiaohuanxiong.com/download/catalog?platform=windows-x64', { redirect: 'manual', headers: { 'User-Agent': PROBE_UA } });
                 if (res.status >= 300 && res.status < 400 && res.headers.get('location')) return { url: res.headers.get('location') };
                 return { skipped: `catalog HTTP ${res.status}` };
             }
@@ -296,35 +313,61 @@ export async function resolveArtifactUrl(key, version) {
 
 /** Download an artifact to <downloadsRoot>/<key>/<version>/<file> (skip if already present). */
 export async function downloadArtifact(key, version, downloadsRoot) {
-    const resolved = await resolveArtifactUrl(key, version);
+    const safeKey = String(key || '').trim();
+    const safeVersion = String(version || '').trim();
+    if (!/^[A-Za-z][A-Za-z0-9_-]{1,48}$/.test(safeKey)) throw new Error('非法的客户端 key');
+    if (!/^[0-9A-Za-z._-]{1,48}$/.test(safeVersion) || safeVersion.includes('..')) throw new Error('非法的版本号');
+    const rootAbs = path.resolve(downloadsRoot);
+    const resolved = await resolveArtifactUrl(safeKey, safeVersion);
     if (resolved.skipped || !resolved.url) {
         return { status: 'skipped', reason: resolved.skipped || 'no url' };
     }
-    const dir = path.join(downloadsRoot, key, version);
+    let safeUrl;
+    try {
+        safeUrl = await assertSafeArtifactUrl(resolved.url);
+    }
+    catch (err) {
+        return { status: 'skipped', reason: `unsafe_url: ${err?.message || String(err)}` };
+    }
+    const dir = path.join(rootAbs, safeKey, safeVersion);
     let fileName = 'artifact.bin';
     try {
-        fileName = decodeURIComponent(new URL(resolved.url).pathname.split('/').pop() || '') || `${key}-${version}`;
+        fileName = decodeURIComponent(new URL(safeUrl).pathname.split('/').pop() || '') || `${safeKey}-${safeVersion}`;
     }
     catch {
         // keep fallback name
     }
-    const file = path.join(dir, fileName.replace(/[\\/:*?"<>|]/g, '_'));
-    if (fs.existsSync(file)) {
-        return { status: 'exists', url: resolved.url, file, size: fs.statSync(file).size };
+    fileName = fileName.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+/, '').slice(0, 180) || 'artifact.bin';
+    const file = path.resolve(dir, fileName);
+    if (!file.startsWith(path.join(rootAbs, safeKey) + path.sep)) {
+        throw new Error('安装包路径越界');
     }
-    const res = await fetch(resolved.url, { headers: { 'User-Agent': PROBE_UA } });
+    if (fs.existsSync(file)) {
+        return { status: 'exists', url: safeUrl, file, size: fs.statSync(file).size };
+    }
+    const res = await fetchWithTimeout(safeUrl, { headers: { 'User-Agent': PROBE_UA }, timeoutMs: 120_000, redirect: 'error' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     fs.mkdirSync(dir, { recursive: true });
     const tmp = file + '.part';
     const hash = crypto.createHash('sha256');
     const out = fs.createWriteStream(tmp);
     let size = 0;
-    for await (const chunk of res.body) {
-        out.write(chunk);
-        hash.update(chunk);
-        size += chunk.length;
+    try {
+        for await (const chunk of res.body) {
+            size += chunk.length;
+            if (size > MAX_ARTIFACT_BYTES) {
+                throw new Error('安装包超过 1GiB 安全上限');
+            }
+            out.write(chunk);
+            hash.update(chunk);
+        }
+        await new Promise((resolve, reject) => out.end((e) => (e ? reject(e) : resolve())));
+        fs.renameSync(tmp, file);
     }
-    await new Promise((resolve, reject) => out.end((e) => (e ? reject(e) : resolve())));
-    fs.renameSync(tmp, file);
-    return { status: 'downloaded', url: resolved.url, file, size, sha256: hash.digest('hex') };
+    catch (err) {
+        try { out.destroy(); } catch { /* ignore */ }
+        try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+        throw err;
+    }
+    return { status: 'downloaded', url: safeUrl, file, size, sha256: hash.digest('hex') };
 }

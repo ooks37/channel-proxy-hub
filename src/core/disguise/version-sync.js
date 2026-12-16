@@ -1,4 +1,4 @@
-import { setResolvedZCodeAppVersion } from '../../channels/zcode-shared/disguise.js';
+import { setResolvedZCodeAppVersion, resetResolvedZCodeAppVersion } from '../../channels/zcode-shared/disguise.js';
 
 const SAFE_VERSION_RE = /^[0-9]+(?:\.[0-9]+){1,3}(?:[-_][0-9A-Za-z.]{1,16})?$/;
 const DEFAULT_REFRESH_TTL_MS = 12 * 3600_000;
@@ -82,6 +82,12 @@ export function setDynamicClientVersion(key, rawVersion, meta = {}) {
 export function resetDynamicClientVersions() {
     runtimeState.clear();
     lastFullSyncAt = 0;
+    try {
+        resetResolvedZCodeAppVersion();
+    }
+    catch {
+        // ignore
+    }
 }
 
 export function getClientVersionSnapshot() {
@@ -308,10 +314,20 @@ export async function refreshAllClientVersions(opts = {}) {
                 if (!ver) {
                     throw new Error('empty_or_invalid_version');
                 }
-                const applied = setDynamicClientVersion(key, ver);
-                okCount++;
-                if (applied.changed) updatedCount++;
-                results[key] = { ok: true, discovered: ver, active: getDynamicClientVersion(key), changed: Boolean(applied.changed) };
+                if (opts.apply === false) {
+                    // Detect-only mode: record the discovered version without mutating the runtime registry.
+                    const cur = getDynamicClientVersion(key);
+                    const pending = compareSemver(ver, cur) > 0;
+                    okCount++;
+                    if (pending) updatedCount++;
+                    results[key] = { ok: true, discovered: ver, active: cur, changed: false, pending };
+                }
+                else {
+                    const applied = setDynamicClientVersion(key, ver);
+                    okCount++;
+                    if (applied.changed) updatedCount++;
+                    results[key] = { ok: true, discovered: ver, active: getDynamicClientVersion(key), changed: Boolean(applied.changed) };
+                }
             }
             catch (err) {
                 failCount++;

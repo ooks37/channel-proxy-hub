@@ -32,6 +32,7 @@ import { SingleFlightRefreshMutex } from './core/router/single-flight-refresh.js
 import { AccountLimiter } from './core/router/account-limiter.js';
 import { PromptSanitizer } from './core/disguise/prompt-sanitizer.js';
 import { DisguiseWatchManager } from './core/disguise/disguise-watch-manager.js';
+import { CLIENT_VERSION_DEFAULTS } from './core/disguise/version-sync.js';
 import { ProtocolSyncManager } from './core/disguise/protocol-sync-manager.js';
 import { GatewayResponseCache } from './core/cache/response-cache.js';
 import { ChannelScheduler } from './core/scheduler/channel-scheduler.js';
@@ -226,11 +227,14 @@ export async function buildApp(options = {}) {
         // Explicit selective "deploy": hot-apply the new version to the runtime registry (zero restart)
         // and register it in the protocol override catalog. Source constants still require a release sync.
         onDeployUpdate: async (key, version) => {
-            protocolSyncManager.upsertClientProtocol({ key, version }, { source: 'disguise-deploy' });
+            // Registry keys are applied by the manager itself; only mirror top-level catalog clients here.
+            if (Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, key)) {
+                protocolSyncManager.upsertClientProtocol({ key, version }, { source: 'disguise-deploy' });
+            }
         },
-        // Explicit selective "push/对接": broadcast the deployed client version to downstream nodes.
+        // Explicit selective "push/对接": ensure the hot version is live, then broadcast to downstream nodes.
+        // Push does NOT bypass deploy: the runtime version is only applied when the admin explicitly asks.
         onPushUpdate: async (key, version) => {
-            protocolSyncManager.upsertClientProtocol({ key, version }, { source: 'disguise-deploy' });
             return protocolSyncManager.pushToSubscribers({ clientKeys: [key], trigger: 'disguise-watch' });
         },
     });

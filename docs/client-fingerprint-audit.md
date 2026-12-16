@@ -87,3 +87,15 @@
 - 审计语义改为对照内置基线，运行时热升级不再产生 WARN；`versionRows` 新增 `upgraded`。
 - 外接协议同步：`/subscribe` 失败自动回退 `/feed`（`pull-fallback`）；新增 `autoApplyIncoming` 与 `incomingPending` 待确认列表、`POST /api/system/protocol-sync/incoming/apply`；上游增删立即重启拉取调度。
 - WorkBuddy Web UA / ModelScope Web UA / 远程浏览器 Chrome Profile 改为动态读取运行时 `chrome` 版本。
+
+
+---
+
+## 2026-12-16 伪装监控与外接同步全方位审计修复（v1.10.1）
+
+- **探测与执行彻底分离**：`refreshAllClientVersions({ apply:false })` 用于后台调度与伪装监控巡检，只记录官方版本；运行时伪装版本仅通过显式「热部署」（`/api/system/disguise-watch/action` action=deploy）或管理员显式 `POST /api/global/client-versions/refresh` 修改。
+- **忽略持久化**：`dismissed` 墓碑存于 `disguise_watch_state_v1`，同版本不再重复提示/告警；新版本仍正常提示。
+- **部署校验**：deploy 写入后读取运行时版本确认生效；对降级目标报错。
+- **外接同步安全**：subscribe 越权请求 403；不同 Key 不可接管回调（409）且重复注册只收窄；probe 默认只读（commit 才写入）；push 前重校验回调 URL + `redirect:error`；单次推送 ≤500 条；Key 使用计数 5s 节流。
+- **下载加固**：key/version 白名单、路径越界检查、1GiB 上限、SSRF URL/DNS 校验、禁跟随重定向。
+- **清理**：移除未使用的 `onVersionsUpdated`/`handleLocalVersionUpdates`；`resetDynamicClientVersions()` 同步复位 ZCode 动态版本。

@@ -7,6 +7,29 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.10.1] — 2026-12-16
+
+### 伪装监控与外接协议同步「全方位审计」修复：探测改为只读、忽略可持久、对接鉴权与 SSRF 加固
+- **探测不再偷偷热应用（核心修复）**：
+  - `refreshAllClientVersions` 新增 `apply` 选项。后台调度（`channel-scheduler` 每 12 小时 + 启动探测）与伪装监控 `runCheck` 一律 `apply:false`，只记录官方最新版本，**不再自动改写运行时伪装版本**；新增版本只能通过「热部署」显式动作（或管理员显式调用 `/api/global/client-versions/refresh`）生效。
+  - 运行时判定修正：`有更新` 与 `待同步` 均以「运行时生效版本」为基准比较，避免热部署后仍反复提示；`latest[key]` 新增 `runtimeVersion` / `dismissed` 字段。
+- **忽略（dismiss）可持久**：
+  - 新增 `dismissed` 墓碑记录（`app_meta` 持久化），忽略过的版本不会在下一轮巡检重新出现或再次告警；出现更高版本时仍会正常提示。基线追平后自动清理墓碑。
+- **热部署真正落地校验**：
+  - `deploy` 现在在注册表写入后**校验运行时版本确实生效**（不再只相信回调）；对低于运行时版本的降级目标给出明确错误。
+  - `push` 不再隐式绕过部署：仅推送已生效/待生效版本给下游，部署与推送仍可组合（`pushAfterDeploy`）。
+- **外接协议同步鉴权与安全加固**：
+  - `/api/protocol-sync/subscribe`：外接 Key 允许范围外的客户端或 `*` 请求**直接 403 拒绝**（原实现会静默扩权至 `*`）。
+  - 订阅者归属校验：不同外接 Key 不能接管同一回调地址（409）；同一 Key 重复注册只会收窄、不会放宽客户端范围。
+  - 自定义探测 `probeCustomClient` 默认**只探测不写入**（`commit:true` 才热生效），控制台拆分为「探测（只看）」与「探测并热生效」。
+  - 推送/上游联邦请求默认 `redirect: 'error'`，推送前重新校验回调 URL（阻断 DNS rebinding / 内网与元数据地址）；单次推送条目上限 500。
+  - 外接 Key 使用计数持久化改为 5 秒节流，避免高频 feed 造成 SQLite 写放大。
+- **安装包下载加固**：客户端 key/版本号严格校验 + 路径越界检查、1GiB 上限与临时文件清理、下载前 SSRF URL/DNS 校验、禁止跟随重定向。
+- **清理**：移除无调用方的 `onVersionsUpdated` / `handleLocalVersionUpdates` 旧自动推送链路；`resetDynamicClientVersions()` 现在同时复位 ZCode 动态版本。
+- **测试覆盖**：新增第 85 项审计回归测试，全量 85/85 smoke 通过。
+
+---
+
 ## [v1.10.0] — 2026-12-16
 
 ### 伪装更新选择性管线：可逐项选择「下载安装包 / 热部署生效 / 推送下游 / 忽略」，并修复外接对接体验
