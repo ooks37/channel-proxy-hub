@@ -41,7 +41,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 24);
+        assert.equal(hJson.channels, 25);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -59,11 +59,12 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 24);
+        assert.equal(ovJson.channels.length, 25);
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'kiro'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'aws-quick'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'phanthy-work'));
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'bohrium'));
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
 
@@ -12018,4 +12019,414 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
     ]) {
         assert.ok(proJs.includes(marker), "SettingsDisguiseWatchPanel missing marker: " + marker);
     }
+});
+
+test("81. v1.8.0: Bohrium (bohrium · 玻尔科学空间) — 3-Protocol Gateway, Photon-Only Key Auto-Create, JWT Renewal, All 7 Gift/Task/Invite Activities, Billing Profile & UI Parity", async () => {
+    const fsMod = await import("node:fs");
+    const {
+        BOHRIUM_GATEWAY_BASE,
+        BOHRIUM_SIGMA_CHAT_URL,
+        BOHRIUM_DEFAULT_MODELS,
+        createBohriumChannel,
+        parseBohriumSessionInput,
+        ensureBohriumGatewayKey,
+        refreshBohriumToken,
+        resolveBohriumProtocol,
+        sanitizeBohriumText,
+    } = await import("../dist/channels/bohrium/index.js");
+    const { CHANNEL_BILLING_PROFILES } = await import("../dist/db/repos/credit-token-ratios.js");
+    const { evaluateAccountRenewal } = await import("../dist/db/repos/account-repo.js");
+    const { shouldProactivelyRefreshAccount } = await import("../dist/core/scheduler/channel-scheduler.js");
+    const { classifyActivity } = await import("../dist/core/scheduler/activity-catalog.js");
+    const { classifyLegacyAccountChannel } = await import("../dist/core/importer/legacy-importer.js");
+
+    // Helper: create a realistic RS256-shaped JWT containing userId/orgId/exp
+    const makeJwt = (payloadObj) => {
+        const hdr = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
+        const pay = Buffer.from(JSON.stringify(payloadObj)).toString("base64url");
+        return `${hdr}.${pay}.sig_test_bohrium_123456`;
+    };
+    const futureExpSec = Math.floor(Date.now() / 1000) + 60 * 86400;
+    const nearExpSec = Math.floor(Date.now() / 1000) + 2 * 86400;
+    const sampleJwt = makeJwt({ userId: 880123, orgId: 660456, exp: futureExpSec });
+    const renewedJwt = makeJwt({ userId: 880123, orgId: 660456, exp: futureExpSec + 90 * 86400 });
+    const nearExpJwt = makeJwt({ userId: 880123, orgId: 660456, exp: nearExpSec });
+    const sampleKey = "cpa_testkey_9876543210abcdef";
+
+    // 1. Credential parser formats: raw JWT, Cookie header, Magpie JSON, desktop .cookies array, pure cpa_ Key
+    const pJwt = parseBohriumSessionInput({ brmToken: sampleJwt });
+    assert.equal(pJwt.hasBrmToken, true);
+    assert.equal(pJwt.uid, "880123");
+    assert.equal(pJwt.orgId, "660456");
+
+    const pCookie = parseBohriumSessionInput({ cookieHeader: `Cookie: foo=1; brmToken=${sampleJwt}; bar=2` });
+    assert.equal(pCookie.credentials.brmToken, sampleJwt);
+
+    const pMagpie = parseBohriumSessionInput({ sessionJson: JSON.stringify({ access: sampleKey, refresh: sampleJwt, uid: "880123", accountId: "DrBohr" }) });
+    assert.equal(pMagpie.credentials.apiKey, sampleKey);
+    assert.equal(pMagpie.credentials.brmToken, sampleJwt);
+    assert.equal(pMagpie.nickname, "DrBohr");
+
+    const pDesktop = parseBohriumSessionInput({ sessionJson: JSON.stringify([{ raw_cookie: `brmToken=${sampleJwt}; Path=/; HttpOnly` }]) });
+    assert.equal(pDesktop.credentials.brmToken, sampleJwt);
+
+    const pKeyOnly = parseBohriumSessionInput({ apiKey: sampleKey, inviteRef: "MYREF99" });
+    assert.equal(pKeyOnly.hasApiKey, true);
+    assert.equal(pKeyOnly.hasBrmToken, false);
+    assert.equal(pKeyOnly.credentials.bindInviteRef, "MYREF99");
+
+    // Sanitizer masks both JWT and cpa_ keys
+    const masked = sanitizeBohriumText(`err token=${sampleJwt} key=${sampleKey}`);
+    assert.ok(!masked.includes(sampleJwt) && !masked.includes(sampleKey));
+    assert.ok(masked.includes("[token]") && masked.includes("[key]"));
+
+    // 2. Mock transport covering portal, gateway, club, sb-cloud, platform-gateway & website
+    let dailyDone = false;
+    let writingReceived = false;
+    let totalPhotons = 15000;
+    let inviteCompleted = 4;
+    let noviceDoneKeys = new Set();
+    let createdKeyReqBody = null;
+    let existingKeys = [];
+    const queryEventCalls = [];
+
+    const mockDoReq = async (opts) => {
+        const u = String(opts.url || "");
+        const m = String(opts.method || "GET").toUpperCase();
+
+        if (u.endsWith("/portal-api/api-keys") && m === "GET") {
+            return { status: 200, data: { code: 0, data: existingKeys } };
+        }
+        if (u.endsWith("/portal-config") && m === "GET") {
+            return { status: 200, data: { payg_agreements: [{ key: "payg_tos", version: "2026.1" }] } };
+        }
+        if (u.endsWith("/portal-api/api-keys") && m === "POST") {
+            createdKeyReqBody = opts.body;
+            const created = { id: "key-new-1", key: sampleKey, name: opts.body.name, payment_method: opts.body.payment_method };
+            existingKeys = [{ id: "key-new-1", name: opts.body.name, payment_method: opts.body.payment_method }];
+            return { status: 200, data: { code: 0, data: created } };
+        }
+        if (u.includes("/portal-api/api-keys/") && u.endsWith("/reveal") && m === "POST") {
+            return { status: 200, data: { code: 0, data: { key: sampleKey } } };
+        }
+        if (u.endsWith("/portal-api/overview")) {
+            return { status: 200, data: { code: 0, data: { user_id: 880123, org_id: 660456, nickname: "SciResearcher" } } };
+        }
+        if (u.endsWith("/platform-gateway/v1/account/refresh_token") && m === "POST") {
+            return { status: 200, data: { code: 0, data: { token: renewedJwt } } };
+        }
+        if (u.endsWith("/openapi/model-gateway/v1/models")) {
+            return {
+                status: 200,
+                data: {
+                    data: [
+                        { id: "deepseek-v4.1-flash-1214", display_name: "DeepSeek V4.1 Flash", protocols: ["chat", "responses", "messages"], context_length: 131072, max_tokens: 32768, supports_reasoning: true, gateway: { capabilities: { tool_call: true }, reasoning: { supported: true, effort: { levels: ["low", "medium", "high"] } } } },
+                        { id: "qwen4-max", display_name: "Qwen4 Max", protocols: ["chat", "responses", "messages"], context_length: 256000, max_tokens: 32768, supports_image_in: true, gateway: { capabilities: { tool_call: true }, modalities: { input: ["text", "image"] } } },
+                        { id: "text-embedding-3", display_name: "Emb", protocols: ["embeddings"] },
+                    ],
+                },
+            };
+        }
+        if (u.includes("/scix/llm/models")) {
+            return {
+                status: 200,
+                data: {
+                    data: [
+                        { id: "deepseek-v4.1-flash-1214", presentation: { name: "DeepSeek V4.1 Flash", visible: true, usageMultiplier: 0.5 } },
+                        { id: "qwen4-max", presentation: { name: "Qwen4 Max", visible: true, usageMultiplier: 2 } },
+                    ],
+                },
+            };
+        }
+        if (u.includes("club.bohrium.com/api/plaza/tasks/claim") && m === "POST") {
+            return { status: 200, data: { code: 0, data: {} } };
+        }
+        if (u.includes("club.bohrium.com/api/plaza/tasks") && m === "GET") {
+            const st = dailyDone ? 1 : -1;
+            return {
+                status: 200,
+                data: {
+                    code: 0,
+                    data: {
+                        taskDate: "2026-12-16",
+                        list: [
+                            { taskKey: "bohrium_science_space_web", titleZh: "Web 端", status: st, rewardAmount: 100 },
+                            { taskKey: "bohrium_science_space_client", titleZh: "客户端", status: st, rewardAmount: 100 },
+                            { taskKey: "bohrium_literature_reading", titleZh: "文献阅读", status: st, rewardAmount: 100 },
+                            { taskKey: "bohrium_academic_writing", titleZh: "学术写作", status: st, rewardAmount: 100 },
+                            { taskKey: "bohrium_science_space_app", titleZh: "App 端", status: st, rewardAmount: 100 },
+                        ],
+                    },
+                },
+            };
+        }
+        if (u.includes("sb-cloud.dp.tech/api/v1/query-events") && m === "POST") {
+            queryEventCalls.push(opts.body);
+            if (opts.body?.task_key === "bohrium_science_space_client") {
+                return { status: 400, data: { ok: false, error: "client_only" } };
+            }
+            if (queryEventCalls.length >= 4) dailyDone = true;
+            if (inviteCompleted < 6 && opts.body?.task_key === "bohrium_science_space_web") {
+                inviteCompleted += 1;
+            }
+            return { status: 200, data: { ok: true } };
+        }
+        if (u.includes("/scix/llm/chat/completions") && m === "POST") {
+            assert.equal(opts.headers["X-SciX-Runtime"], "client");
+            return { status: 200, data: "data: [DONE]\n\n" };
+        }
+        if (u.includes("/api/academic-writing/upgrade-reward")) {
+            if (m === "GET") return { status: 200, data: { received: writingReceived } };
+            writingReceived = true;
+            totalPhotons += 20000;
+            return { status: 200, data: { received: true, newlyGranted: true } };
+        }
+        if (u.includes("/scix/membership/client-activity")) {
+            return { status: 200, data: { code: 0, data: { newUserBenefitFirstLogin: true, hasOldActivityLogin: false } } };
+        }
+        if (u.includes("/platform-gateway/v1/membership/receive_photon") && m === "POST") {
+            assert.equal(opts.body?.eventSubject, "client_register");
+            totalPhotons += 10000;
+            return { status: 200, data: { code: 0, data: {} } };
+        }
+        if (u.includes("/platform-gateway/v1/novice_task/list")) {
+            return {
+                status: 200,
+                data: {
+                    code: 0,
+                    data: {
+                        tasks: [
+                            { taskKey: "interest_tag_selection", taskNameZh: "选择兴趣标签", taskStatus: noviceDoneKeys.has("interest_tag_selection") ? 2 : 0 },
+                            { taskKey: "open_paper_detail", taskNameZh: "查看论文详情", taskStatus: noviceDoneKeys.has("open_paper_detail") ? 2 : 0 },
+                        ],
+                        stageStatus: [{ completed: noviceDoneKeys.size >= 2, rewardDescZh: "200 光子" }],
+                    },
+                },
+            };
+        }
+        if (u.includes("/platform-gateway/v1/novice_task/done") && m === "POST") {
+            noviceDoneKeys.add(opts.body.action);
+            return {
+                status: 200,
+                data: {
+                    code: 0,
+                    data: {
+                        data: {
+                            taskCompleted: true,
+                            stageReward: noviceDoneKeys.size >= 2 ? { rewardType: "photon", rewardValue: 200, rewardDescZh: "200 光子" } : null,
+                        },
+                    },
+                },
+            };
+        }
+        if (u.includes("/platform-gateway/v1/activity/invite/ref")) {
+            return { status: 200, data: { code: 0, data: { ref: "BOHR_TEST_REF" } } };
+        }
+        if (u.includes("/platform-gateway/v1/activity/invite/detail")) {
+            return {
+                status: 200,
+                data: {
+                    code: 0,
+                    data: {
+                        invitedCount: 3,
+                        maxInvites: 200,
+                        totalInviteReward: 15000,
+                        invitee: {
+                            status: "bound",
+                            completedCount: inviteCompleted,
+                            needCount: 6,
+                            expired: false,
+                            remainingDays: 5,
+                            rewardNum: inviteCompleted >= 6 ? 10000 : 5000,
+                            milestones: [
+                                { count: 1, completed: true, rewardNum: 5000 },
+                                { count: 6, completed: inviteCompleted >= 6, rewardNum: 5000 },
+                            ],
+                        },
+                    },
+                },
+            };
+        }
+        if (u.includes("/platform-gateway/v1/benefits/quota/info")) {
+            return {
+                status: 200,
+                data: { code: 0, data: { total: totalPhotons, quotaTotal: 5000, quotaAvailable: 4200, extraTotal: totalPhotons - 4200, nextResetDate: "2027-01-01" } },
+            };
+        }
+        if (u.includes("/platform-gateway/v1/membership/info")) {
+            return { status: 200, data: { code: 0, data: { level: "Plus", expireDate: "2027-02-01" } } };
+        }
+        if (u.includes("/bohrapi/v1/account/user/integral_page")) {
+            return {
+                status: 200,
+                data: {
+                    code: 0,
+                    data: {
+                        items: [
+                            { id: "pk-1", name: "学术写作升级礼包", remaining: 20000, total: 20000, expireTime: Date.now() + 5 * 86400_000 },
+                        ],
+                    },
+                },
+            };
+        }
+        if (u.includes("/bohrapi/v1/account/user/integral")) {
+            return { status: 200, data: { code: 0, data: { balance: totalPhotons } } };
+        }
+        throw new Error(`Unexpected mock URL: ${m} ${u}`);
+    };
+
+    // 3. Auto-create photon_only API key when none exists, then reveal when it exists
+    const ensuredNew = await ensureBohriumGatewayKey(mockDoReq, sampleJwt);
+    assert.equal(ensuredNew.apiKey, sampleKey);
+    assert.equal(createdKeyReqBody.payment_method, "photon_only");
+    assert.deepEqual(createdKeyReqBody.agreements, [{ key: "payg_tos", version: "2026.1" }]);
+    const ensuredExisting = await ensureBohriumGatewayKey(mockDoReq, sampleJwt);
+    assert.equal(ensuredExisting.apiKey, sampleKey);
+
+    // 4. Token refresh
+    const renewed = await refreshBohriumToken(mockDoReq, sampleJwt);
+    assert.equal(renewed.brmToken, renewedJwt);
+
+    // 5. Channel pod: 3-protocol routing + Sigma fallback + error classification + model sync
+    const pod = createBohriumChannel({ requestJson: (_acc, opts) => mockDoReq(opts) });
+    assert.equal(pod.meta.id, "bohrium");
+    assert.equal(pod.meta.activities.length, 7);
+    assert.ok(BOHRIUM_DEFAULT_MODELS.length >= 30);
+
+    const accFull = { id: "acc-bohr-1", channelId: "bohrium", name: "bohr-test", credentials: { apiKey: sampleKey, brmToken: sampleJwt, uid: "880123", orgId: "660456", upstreamProtocol: "auto" } };
+    const accJwtOnly = { id: "acc-bohr-2", channelId: "bohrium", name: "bohr-jwt", credentials: { brmToken: sampleJwt } };
+
+    // OpenAI Chat
+    const prepChat = pod.prepareChatRequest(accFull, { upstreamModel: "deepseek-v4.1-flash-1214", stream: true, body: { messages: [{ role: "developer", content: "sys" }, { role: "user", content: "hi" }], max_completion_tokens: 512 } });
+    assert.equal(prepChat.url, `${BOHRIUM_GATEWAY_BASE}/chat/completions`);
+    assert.equal(prepChat.headers.Authorization, `Bearer ${sampleKey}`);
+    assert.equal(prepChat.body.messages[0].role, "system");
+    assert.equal(prepChat.body.max_tokens, 512);
+    assert.equal(prepChat.upstreamProtocol, "openai-chat");
+
+    // Anthropic Messages (MUST use Authorization: Bearer, NOT x-api-key)
+    const prepAnth = pod.prepareChatRequest(accFull, { upstreamModel: "qwen4-max", rawProtocol: "anthropic", rawBody: { model: "qwen4-max", max_tokens: 1024, messages: [{ role: "user", content: "hi" }] }, stream: false, body: { messages: [{ role: "user", content: "hi" }] } });
+    assert.equal(prepAnth.url, `${BOHRIUM_GATEWAY_BASE}/messages`);
+    assert.equal(prepAnth.headers.Authorization, `Bearer ${sampleKey}`);
+    assert.equal(prepAnth.headers["x-api-key"], undefined);
+    assert.equal(prepAnth.headers["anthropic-version"], "2023-06-01");
+    assert.equal(prepAnth.upstreamProtocol, "anthropic-messages");
+
+    // OpenAI Responses
+    const prepResp = pod.prepareChatRequest(accFull, { upstreamModel: "deepseek-v4.1-flash-1214", rawProtocol: "responses", stream: true, body: { messages: [{ role: "user", content: "hi" }] } });
+    assert.equal(prepResp.url, `${BOHRIUM_GATEWAY_BASE}/responses`);
+    assert.equal(prepResp.upstreamProtocol, "openai-responses");
+
+    // Sigma fallback when account has brmToken only
+    const prepSigma = pod.prepareChatRequest(accJwtOnly, { upstreamModel: "dsflash-high", stream: false, body: { messages: [{ role: "user", content: "hi" }] } });
+    assert.equal(prepSigma.url, BOHRIUM_SIGMA_CHAT_URL);
+    assert.equal(prepSigma.headers.Authorization, `Bearer ${sampleJwt}`);
+    assert.equal(prepSigma.headers["X-Bohrium-Platform"], "web");
+
+    // Error classification
+    assert.equal(pod.classifyUpstreamError(401, { error: { message: "invalid api key" } }), "token_expired");
+    assert.equal(pod.classifyUpstreamError(402, { error: { message: "光子不足" } }), "quota_limited");
+    assert.equal(pod.classifyUpstreamError(429, { error: { message: "rate limit" } }), "quota_limited");
+    assert.equal(pod.classifyUpstreamError(400, { error: { message: "content policy violation" } }), "content_blocked");
+    assert.equal(pod.classifyUpstreamError(503, "upstream down"), "transient");
+
+    // syncModels with Sigma multiplier enrichment
+    const syncedModels = await pod.syncModels(accFull);
+    assert.equal(syncedModels.length, 2);
+    assert.equal(syncedModels.find((m) => m.modelId === "deepseek-v4.1-flash-1214").capabilities.credits, "0.5x");
+    assert.equal(syncedModels.find((m) => m.modelId === "qwen4-max").capabilities.credits, "2x");
+    assert.equal(syncedModels.find((m) => m.modelId === "qwen4-max").capabilities.vision, true);
+
+    // 6. All 7 activities
+    const awRes = await pod.executeActivity("academic_writing_reward", accFull);
+    assert.equal(awRes.ok, true);
+    assert.equal(awRes.claimedPoints, 20000);
+    const awRes2 = await pod.executeActivity("academic_writing_reward", accFull);
+    assert.equal(awRes2.ok, true);
+    assert.equal(awRes2.alreadyClaimed, true);
+
+    const deskRes = await pod.executeActivity("desktop_register_gift", accFull);
+    assert.equal(deskRes.ok, true);
+    assert.equal(deskRes.claimedPoints, 10000);
+
+    const novRes = await pod.executeActivity("novice_tasks", accFull);
+    assert.equal(novRes.ok, true);
+    assert.equal(novRes.claimedPoints, 200);
+    assert.match(novRes.message, /新手任务 2\/2 已完成/);
+
+    const dailyRes = await pod.executeActivity("daily_checkin", accFull);
+    assert.equal(dailyRes.ok, true);
+    assert.match(dailyRes.message, /平台确认完成 5\/5/);
+
+    const invActRes = await pod.executeActivity("invite_activity", accFull);
+    assert.equal(invActRes.ok, true);
+    assert.equal(invActRes.claimedPoints, 5000);
+    assert.match(invActRes.message, /邀请活跃档达成/);
+
+    const refActRes = await pod.executeActivity("get_invite_info", accFull);
+    assert.equal(refActRes.ok, true);
+    assert.equal(refActRes.referral.inviteCode, "BOHR_TEST_REF");
+    assert.match(refActRes.referral.shareUrl, /bohrscience\/invite\?activityId=2&ref=BOHR_TEST_REF/);
+
+    const balRes = await pod.executeActivity("get_balance", accFull);
+    assert.equal(balRes.ok, true);
+    assert.equal(balRes.quotaUpdate.remainKnown, true);
+    assert.equal(balRes.quotaUpdate.remain, 45000);
+    assert.equal(balRes.quotaUpdate.unit, "光子");
+    assert.ok(balRes.quotaUpdate.packages.length >= 2);
+    assert.ok(balRes.quotaUpdate.nearestExpiryAt > Date.now());
+
+    // 7. Billing profile, renewal evaluation, scheduler proactive refresh, activity catalog & legacy importer
+    assert.equal(CHANNEL_BILLING_PROFILES.bohrium.billingUnit, "光子");
+    assert.equal(evaluateAccountRenewal(accFull).renewable, true);
+    assert.equal(evaluateAccountRenewal({ channelId: "bohrium", credentials: { apiKey: sampleKey } }).status, "permanent");
+    assert.equal(shouldProactivelyRefreshAccount("bohrium", { credentials: { brmToken: nearExpJwt, apiKey: sampleKey } }), true);
+    assert.equal(shouldProactivelyRefreshAccount("bohrium", { credentials: { brmToken: sampleJwt, apiKey: sampleKey } }), false);
+    assert.equal(classifyActivity("bohrium", { id: "daily_checkin" }).scheduleKind, "daily_checkin");
+    assert.equal(classifyActivity("bohrium", { id: "academic_writing_reward" }).scheduleKind, "one_time");
+    assert.equal(classifyActivity("bohrium", { id: "desktop_register_gift" }).scheduleKind, "one_time");
+    assert.equal(classifyActivity("bohrium", { id: "novice_tasks" }).scheduleKind, "one_time");
+    assert.equal(classifyActivity("bohrium", { id: "invite_activity" }).scheduleKind, "scheduled_recurring");
+    assert.equal(classifyLegacyAccountChannel({ provider: "bohr" }), "bohrium");
+    assert.equal(classifyLegacyAccountChannel({ endpoint: "https://open.bohrium.com/openapi/model-gateway/v1" }), "bohrium");
+
+    // 8. Admin API routes: account create, list (with referral field), referrals list, delete
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const createRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/bohrium/accounts",
+            payload: {
+                name: "Bohrium Test",
+                proxyMode: "direct",
+                credentials: { sessionJson: JSON.stringify({ access: sampleKey, refresh: sampleJwt }) },
+            },
+        });
+        assert.equal(createRes.statusCode, 200);
+        const createdAcc = createRes.json().account;
+        assert.equal(createdAcc.channelId, "bohrium");
+        assert.ok(String(createdAcc.credentialsSummary.brmToken || "").includes("****"));
+        assert.ok(String(createdAcc.credentialsSummary.apiKey || "").includes("****"));
+
+        const listRes = await app.inject({ method: "GET", url: "/api/channels/bohrium/accounts" });
+        assert.equal(listRes.statusCode, 200);
+        assert.ok("referral" in listRes.json().accounts[0]);
+
+        const refsRes = await app.inject({ method: "GET", url: "/api/channels/bohrium/referrals" });
+        assert.equal(refsRes.statusCode, 200);
+        assert.equal(refsRes.json().ok, true);
+
+        const delRes = await app.inject({ method: "DELETE", url: `/api/channels/bohrium/accounts/${createdAcc.id}` });
+        assert.equal(delRes.statusCode, 200);
+    } finally {
+        await app.close();
+    }
+
+    // 9. Frontend bundle UI parity
+    const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes('bohrium:{icon:"BH"'), "index bundle missing bohrium branding badge");
+    assert.ok(mainJs.includes('r.channelMeta.id==="bohrium"?(E(),R("div",{key:788}'), "index bundle missing bohrium manual token form");
+    assert.ok(mainJs.includes('r.channelMeta.id==="phanthy-work"||r.channelMeta.id==="bohrium"'), "index bundle missing bohrium referral row pill");
+    assert.ok(mainJs.includes("bohrium\\/|bohr\\/"), "index bundle missing bohrium prefix in normalizeModelKey");
+    assert.equal(resolveBohriumProtocol("step-5", "anthropic", "auto"), "openai-chat");
 });

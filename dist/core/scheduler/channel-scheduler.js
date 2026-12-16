@@ -9,7 +9,16 @@ const TRAE_IAT_REFRESH_AGE_MS = 15 * 86400_000; // 15 days
 const TRAE_EXPIRY_LEAD_MS = 24 * 3600_000; // 24 hours
 const STANDARD_EXPIRY_LEAD_MS = 30 * 60_000; // 30 minutes
 const RETRY_DELAYS_MS = [10 * 60_000, 30 * 60_000, 90 * 60_000];
-const ONE_TIME_ACTIVITY_IDS = new Set(['claim_rewards', 'first_login_grant', 'onboarding_tasks', 'claim_trial', 'desktop_register']);
+const ONE_TIME_ACTIVITY_IDS = new Set([
+    'claim_rewards',
+    'first_login_grant',
+    'onboarding_tasks',
+    'claim_trial',
+    'desktop_register',
+    'academic_writing_reward',
+    'desktop_register_gift',
+    'novice_tasks',
+]);
 const DAILY_SUITE_ORDER = [
     'growth_daily',
     'growth_tasks',
@@ -22,6 +31,7 @@ const DAILY_SUITE_ORDER = [
     'promotion_probe',
     'claim_rewards',
     'first_login_grant',
+    'invite_activity',
 ];
 function isTestEnv() {
     return Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
@@ -30,7 +40,7 @@ function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
 }
 function getAccountTokenFingerprint(acc) {
-    return String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || acc?.credentials?.securityToken || acc?.credentials?.accessKey || acc?.credentials?.workToken || acc?.credentials?.sessionid || acc?.credentials?.apiKey || '');
+    return String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || acc?.credentials?.securityToken || acc?.credentials?.accessKey || acc?.credentials?.workToken || acc?.credentials?.sessionid || acc?.credentials?.brmToken || acc?.credentials?.apiKey || '');
 }
 function isActivityAuthFailure(msg) {
     return /\b401\b|\b403\b|APIG\.030[13]|APIG\.0602|STS5\.180[46]|invalid_grant|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|凭据.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
@@ -171,6 +181,15 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
             return true;
         }
         return false;
+    }
+    if (channelId === 'bohrium') {
+        const brmToken = String(account.credentials?.brmToken || '').trim();
+        if (!brmToken) return false;
+        const apiKey = String(account.credentials?.apiKey || '').trim();
+        if (!apiKey) return true;
+        const rawExpBr = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
+        const expMsBr = rawExpBr > 0 ? (rawExpBr < 1e11 ? rawExpBr * 1000 : rawExpBr) : decodeJwtIatAndExp(brmToken).expMs;
+        return Boolean(expMsBr && expMsBr - now <= 7 * 86400_000);
     }
     if (channelId === 'loomy') {
         const webCookie = String(account.credentials?.webSessionCookie || account.credentials?.web_session_cookie || account.credentials?.cookie || '').trim();

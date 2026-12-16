@@ -22,6 +22,7 @@ import { parseKimiWorkSessionInput } from '../../channels/kimi-work/index.js';
 import { buildKiroTokenCredentials } from '../../channels/kiro/index.js';
 import { QuickLoginFlow, buildAwsQuickTokenCredentials } from '../../channels/aws-quick/index.js';
 import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, PHANTHY_WEB_LOGIN_UA, buildNextActionMultipartBody, buildPhanthyAuthorizeUrl, discoverPhanthyLoginConfig, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, formatCookieHeader, generatePhanthyPkcePair, maskPhanthyPhone, mergeSetCookieHeader, normalizePhanthyPhone, parseNextActionFlightPayload, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation, resolvePhanthyBaseUrl } from '../../channels/phanthy-work/index.js';
+import { BOHRIUM_DESKTOP_LOGIN_URL, BOHRIUM_INTL_LOGIN_URL, bootstrapBohriumAccount, parseBohriumSessionInput, resolveBohriumBaseUrl } from '../../channels/bohrium/index.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 /**
  * Guard against legacy/shared UI state leaking OpenCode Zen's default baseUrl
@@ -331,7 +332,7 @@ export class RemoteLoginManager {
             const incomingExtraKey = channelId === 'officeace' ? String(creds.accountId || creds.modelAppKey || '').trim()
                 : (channelId === 'doubao' || channelId === 'doubao-work') ? String(creds.sessionid || '').trim()
                     : channelId === 'stepcode' ? String(creds.apiKey || '').trim()
-                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(creds.accountUuid || creds.email || creds.refreshToken || '').trim() : '';
+                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(creds.accountUuid || creds.email || creds.refreshToken || '').trim() : channelId === 'bohrium' ? String(creds.uid || creds.apiKey || creds.brmToken || '').trim() : '';
             if (incomingUid || incomingPhone || incomingAk || incomingOcKey || incomingExtraKey) {
                 const existing = this.accountRepo.listByChannel(channelId).find((acc) => {
                     const c = acc.credentials || {};
@@ -342,7 +343,7 @@ export class RemoteLoginManager {
                     const accExtraKey = channelId === 'officeace' ? String(c.accountId || c.modelAppKey || '').trim()
                         : (channelId === 'doubao' || channelId === 'doubao-work') ? String(c.sessionid || '').trim()
                             : channelId === 'stepcode' ? String(c.apiKey || '').trim()
-                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(c.accountUuid || c.email || c.refreshToken || '').trim() : '';
+                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(c.accountUuid || c.email || c.refreshToken || '').trim() : channelId === 'bohrium' ? String(c.uid || c.apiKey || c.brmToken || '').trim() : '';
                     if (incomingUid && accUid)
                         return incomingUid === accUid;
                     if (!incomingUid && incomingPhone && accPhone)
@@ -736,7 +737,7 @@ export class RemoteLoginManager {
         }
     }
     async handleDirectTokenMode(input, loginId, defaultName, now, expiresAt, proxy = null) {
-        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || (input.channelId === 'aws-quick' ? (input.idToken || input.refreshToken) : '') || (input.channelId === 'kiro' || input.channelId === 'phanthy-work' ? input.refreshToken : '') || '').trim();
+        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.brmToken || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || (input.channelId === 'aws-quick' ? (input.idToken || input.refreshToken) : '') || (input.channelId === 'kiro' || input.channelId === 'phanthy-work' ? input.refreshToken : '') || '').trim();
         if (!rawToken) {
             throw new Error('请输入有效的访问令牌 / API Key / JWT');
         }
@@ -1048,6 +1049,37 @@ export class RemoteLoginManager {
                 derivedName = parsed.displayName || parsed.email;
             }
             maxConcurrency = 3;
+        }
+        else if (input.channelId === 'bohrium') {
+            const parsed = parseBohriumSessionInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') || rawToken.startsWith('[') ? rawToken : ''),
+                cookieHeader: input.cookieHeader || (!rawToken.startsWith('{') && !rawToken.startsWith('[') && !rawToken.startsWith('cpa_') ? rawToken : ''),
+                brmToken: input.brmToken || input.jwt || '',
+                apiKey: input.apiKey || (rawToken.startsWith('cpa_') ? rawToken : ''),
+                inviteRef: input.inviteRef || '',
+                upstreamProtocol: input.upstreamProtocol || 'auto',
+                baseUrl: resolveBohriumBaseUrl({ baseUrl: sanitizeForeignBaseUrl(input.baseUrl || input.endpoint || '', 'bohrium') }),
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('Bohrium 必须提供 brmToken / Cookie / Magpie JSON / 桌面 .cookies 或 cpa_ 模型网关 API Key');
+            }
+            credentials = parsed.credentials;
+            if (credentials.brmToken && !credentials.apiKey) {
+                try {
+                    const doReq = (opts) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, opts);
+                    const booted = await bootstrapBohriumAccount(doReq, credentials);
+                    credentials = booted.credentials;
+                    if (!input.accountName?.trim() && booted.displayName) {
+                        derivedName = booted.displayName;
+                    }
+                } catch (bootErr) {
+                    if (bootErr?.httpStatus === 401) throw bootErr;
+                }
+            }
+            if (!input.accountName?.trim() && derivedName === defaultName && (credentials.nickname || credentials.uid)) {
+                derivedName = credentials.nickname || `Bohrium-${credentials.uid}`;
+            }
+            maxConcurrency = 8;
         }
                 else if (input.channelId === 'custom-api') {
             const baseUrl = String(input.baseUrl || input.endpoint || '').trim();
@@ -1808,6 +1840,9 @@ export class RemoteLoginManager {
                 throw new Error('PhanthyWork 短信验证码登录请使用 /api/channels/phanthy-work/login/sms/send 与 /verify 流程');
             }
             return this.startPhanthyWorkOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'bohrium') {
+            return this.startBohriumBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
         if (input.channelId === 'autoclaw-cn') {
             throw new Error('AutoClaw 国内版请使用短信验证码登录 (/login/sms/send + /login/sms/verify) 或切换为手动粘贴 JWT');
@@ -4895,6 +4930,119 @@ export class RemoteLoginManager {
         }
         this.startDoubaoBrowserPolling(session, proxy);
         return this.publicSession(session);
+    }
+    async startBohriumBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        if (!this.browserManager.isAvailable()) {
+            throw new Error('当前服务器未检测到可用的 Chromium 环境，无法使用「云端同代理浏览器登录」，请切换为「手动导入 brmToken / Cookie / cpa_ Key」');
+        }
+        const isIntl = String(input.region || '').trim().toLowerCase() === 'intl';
+        const loginUrl = isIntl ? BOHRIUM_INTL_LOGIN_URL : BOHRIUM_DESKTOP_LOGIN_URL;
+        const session = {
+            loginId,
+            channelId: 'bohrium',
+            mode: 'poll',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: loginUrl,
+            exitLabel,
+            hint: `正在通过 ${exitLabel} 打开玻尔·科学空间官方桌面登录页（支持手机/微信/邮箱/CARSI 高校/Google）…`,
+            createdAt: now,
+            expiresAt,
+            _internal: {
+                inviteRef: String(input.inviteRef || '').trim(),
+                upstreamProtocol: String(input.upstreamProtocol || 'auto').trim() || 'auto',
+                polling: false,
+                finalizing: false,
+                verifyFailures: 0,
+            },
+        };
+        this.sessions.set(loginId, session);
+        try {
+            await this.openCloudBrowser('bohrium', loginId, { allowGoogleOAuth: isIntl });
+            session.hint = `云端隔离浏览器已通过 ${exitLabel} 打开玻尔桌面登录页：请在下方画面完成登录，成功后自动捕获 brmToken、创建仅光子 cpa_ Key 并领取学术写作/桌面/新手礼包…`;
+        } catch (err) {
+            this.sessions.delete(loginId);
+            throw err;
+        }
+        this.startBohriumBrowserPolling(session, proxy);
+        return this.publicSession(session);
+    }
+    startBohriumBrowserPolling(session, proxy) {
+        const timer = setInterval(async () => {
+            if (session.status !== 'pending') { this.stopTimer(session); return; }
+            if (Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                session.status = 'failed';
+                session.error = '玻尔科学空间云端浏览器登录已超时，请重新发起';
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '登录超时');
+                return;
+            }
+            const internal = session._internal;
+            if (!internal || internal.polling || internal.finalizing) return;
+            internal.polling = true;
+            try {
+                const browser = this.browserManager.get(session.loginId);
+                if (!browser || browser.isClosed) {
+                    session.hint = '云端浏览器窗口已关闭，如需继续请重新打开或取消后重新发起。';
+                    return;
+                }
+                const rawCookies = await browser.getCookies();
+                let brmToken = '';
+                for (const c of (Array.isArray(rawCookies) ? rawCookies : [])) {
+                    const name = String(c?.name || '').trim();
+                    const dom = String(c?.domain || '').trim().toLowerCase();
+                    if (name === 'brmToken' && (dom.includes('bohrium.com') || dom.includes('dp.tech')) && String(c?.value || '').trim()) {
+                        brmToken = String(c.value).trim();
+                        break;
+                    }
+                }
+                if (!brmToken) {
+                    const lsToken = await browser.evaluate(`(() => { try { return localStorage.getItem('brmToken') || ''; } catch { return ''; } })()`, 2000).catch(() => '');
+                    if (typeof lsToken === 'string' && lsToken.trim().startsWith('eyJ')) {
+                        brmToken = lsToken.trim();
+                    }
+                }
+                if (!brmToken) return;
+
+                internal.finalizing = true;
+                this.stopTimer(session);
+                session.hint = '已捕获 Bohrium brmToken，正在通过同出口代理自动换取/创建仅光子 API Key 并同步账号资料…';
+
+                const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
+                const booted = await bootstrapBohriumAccount(doReq, {
+                    brmToken,
+                    inviteRef: internal.inviteRef || '',
+                    upstreamProtocol: internal.upstreamProtocol || 'auto',
+                });
+                const displayName = booted.displayName || session.accountName;
+                const account = this.upsertAccountByIdentity('bohrium', {
+                    name: session.accountName.startsWith('bohrium-') ? displayName : session.accountName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency: 8,
+                    credentials: booted.credentials,
+                });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, 'Bohrium 登录成功');
+                this.onAccountCreated?.('bohrium', account.id);
+            } catch (err) {
+                if (internal.finalizing || err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = err?.message || String(err);
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, 'Bohrium 登录失败');
+                }
+            } finally {
+                if (session._internal) session._internal.polling = false;
+            }
+        }, 1500);
+        session._internal.timer = timer;
     }
     startDoubaoBrowserPolling(session, proxy) {
         const timer = setInterval(async () => {

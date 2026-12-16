@@ -168,6 +168,13 @@ export const CHANNEL_BILLING_PROFILES = {
         outputWeight: 4,
         note: '第四范式 PhanthyWork：按模型倍率 (0x~1.67x) 扣减钱包积分；支持每日开工签到 +300 积分与体验版每月 3,000 积分',
     },
+    bohrium: {
+        billingKind: 'credits_tiered',
+        billingUnit: '光子',
+        cacheWeight: 0.1,
+        outputWeight: 4,
+        note: '深势科技 玻尔·科学空间（Bohrium）：通过仅光子 cpa_ Key 调用原生 Chat/Responses/Messages 模型网关，按模型光子倍率扣减本月套餐光子与额外光子；支持每日 5 项社区任务、学术写作 +20,000 光子、桌面首登 +10,000 光子、新手 7 项礼包与邀请有礼',
+    },
     'custom-api': {
         billingKind: 'custom',
         billingUnit: '自定义/余额',

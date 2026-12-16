@@ -339,6 +339,23 @@ export function evaluateAccountRenewal(acc) {
             tokenExpiresAt,
         };
     }
+    if (channelId === 'bohrium') {
+        const brm = str('brmToken', 'brm_token', 'refresh');
+        const key = str('apiKey', 'api_key', 'access');
+        const hasBrm = Boolean(brm);
+        const hasKey = Boolean(key);
+        return {
+            channelSupportsRefresh: true,
+            renewable: hasBrm,
+            status: hasBrm ? 'renewable' : (hasKey ? 'permanent' : 'missing_refresh'),
+            badge: hasBrm ? (hasKey ? '可续期·Key+JWT' : '可续期·JWT') : (hasKey ? '纯 API Key' : '缺少凭据'),
+            method: hasBrm ? 'brmToken 自动续期 + 仅光子 Key' : '模型网关 API Key',
+            detail: hasBrm
+                ? '已配置 brmToken（到期前 7 天自动调用 refresh_token 续期），支持每日 5 项任务、学术写作/桌面/新手礼包与光子余额查询'
+                : '纯 cpa_ API Key 模式：模型调用长期有效，但无法读取光子余额或领取每日任务与礼包（补填 brmToken 即可开启）',
+            tokenExpiresAt: hasBrm ? tokenExpiresAt : null,
+        };
+    }
     if (channelId === 'codearts') {
         const securityToken = str('securityToken', 'security_token', 'securitytoken');
         const explicitKind = str('credentialKind', 'credential_kind').toLowerCase();

@@ -120,6 +120,9 @@ export function classifyLegacyAccountChannel(raw) {
     if (provider === 'phanthy-work' || provider === 'phanthy' || provider === 'phanthywork' || endpoint.includes('code.phanthy.com')) {
         return 'phanthy-work';
     }
+    if (provider === 'bohrium' || provider === 'bohr' || provider === 'bohrium-scix' || endpoint.includes('bohrium.com') || Boolean(raw.brmToken || nested.brmToken)) {
+        return 'bohrium';
+    }
     if (provider === 'codearts' ||
         provider === 'codearts-agent' ||
         provider === 'codearts-cn' ||

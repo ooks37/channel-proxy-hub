@@ -22,6 +22,7 @@ import { createKimiWorkChannel } from './kimi-work/index.js';
 import { createKiroChannel } from './kiro/index.js';
 import { createAwsQuickChannel } from './aws-quick/index.js';
 import { createPhanthyWorkChannel } from './phanthy-work/index.js';
+import { createBohriumChannel } from './bohrium/index.js';
 import { createCustomApiChannel } from './custom-api/index.js';
 export function createChannelRegistry(transport) {
     const raw = {
@@ -48,6 +49,7 @@ export function createChannelRegistry(transport) {
         kiro: createKiroChannel(transport),
         'aws-quick': createAwsQuickChannel(transport),
         'phanthy-work': createPhanthyWorkChannel(transport),
+        bohrium: createBohriumChannel(transport),
         'custom-api': createCustomApiChannel(transport),
     };
     for (const pod of Object.values(raw)) {

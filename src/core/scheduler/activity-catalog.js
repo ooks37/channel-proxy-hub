@@ -390,6 +390,58 @@ const ACTIVITY_CLASSIFICATION = {
             recommendedCron: '',
         },
     },
+    bohrium: {
+        daily_checkin: {
+            scheduleKind: 'daily_checkin',
+            frequency: 'daily',
+            frequencyLabel: '每日 5 项任务',
+            windowHint: '北京时间每日 00:00 重置，自动领取并点亮 Web/客户端/文献阅读/学术写作/App 五项社区任务，建议 09:08 执行',
+            recommendedCron: '8 9 * * *',
+            isPrimaryCheckin: true,
+        },
+        academic_writing_reward: {
+            scheduleKind: 'one_time',
+            frequency: 'once',
+            frequencyLabel: '学术写作 2万光子',
+            windowHint: '学术写作升级赠送 20,000 光子一次性礼包，新号入库自动领取，领完永久跳过',
+            recommendedCron: '',
+        },
+        desktop_register_gift: {
+            scheduleKind: 'one_time',
+            frequency: 'once',
+            frequencyLabel: '桌面首登 1万光子',
+            windowHint: 'scix-desktop 桌面端首登注册赠送 10,000 光子一次性礼包，单号领完即跳过',
+            recommendedCron: '',
+        },
+        novice_tasks: {
+            scheduleKind: 'one_time',
+            frequency: 'once',
+            frequencyLabel: '新手 7 项礼包',
+            windowHint: '会员场景 7 项新手成长任务（200 光子 + 7 天 Plus 体验会员），动作上报 + 真实业务回退，完成后跳过',
+            recommendedCron: '',
+        },
+        invite_activity: {
+            scheduleKind: 'scheduled_recurring',
+            frequency: 'daily',
+            frequencyLabel: '邀请活跃档补齐',
+            windowHint: '受邀账号（status=bound）在 7×24h 窗口内自动补齐 1 次/6 次有效对话里程碑（5,000 + 5,000 光子）',
+            recommendedCron: '14 9 * * *',
+        },
+        get_invite_info: {
+            scheduleKind: 'query',
+            frequency: 'on_demand',
+            frequencyLabel: '专属邀请码',
+            windowHint: '获取当前账号的玻尔邀请码与 /bohrscience/invite 链接（双向最高 10,000 光子），缓存至账号卡片一键复制',
+            recommendedCron: '',
+        },
+        get_balance: {
+            scheduleKind: 'query',
+            frequency: 'on_demand',
+            frequencyLabel: '光子余额明细',
+            windowHint: '查询本月套餐光子、额外光子、光子包到期日、会员等级与邀请进度',
+            recommendedCron: '',
+        },
+    },
 };
 
 export function classifyActivity(channelId, act) {

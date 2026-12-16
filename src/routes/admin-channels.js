@@ -22,6 +22,7 @@ import { parseKimiWorkSessionInput } from '../channels/kimi-work/index.js';
 import { parseKiroCredentialsInput } from '../channels/kiro/index.js';
 import { parseAwsQuickCredentialsInput } from '../channels/aws-quick/index.js';
 import { parsePhanthyWorkSessionInput } from '../channels/phanthy-work/index.js';
+import { parseBohriumSessionInput } from '../channels/bohrium/index.js';
 import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 import {
     parseCustomApiKeys,
@@ -620,11 +621,11 @@ export function registerAdminChannelRoutes(app, deps) {
                 todayTokens: 0,
                 todayRequests: 0,
             },
-            ...(channelId === 'phanthy-work' ? {
+            ...(channelId === 'phanthy-work' || channelId === 'bohrium' ? {
                 referral: {
                     inviteCode: String(acc.credentials?.inviteCode || '').trim(),
                     shareUrl: String(acc.credentials?.referralShareUrl || '').trim(),
-                    codes: Array.isArray(acc.credentials?.referralCodes) ? acc.credentials.referralCodes : [],
+                    codes: Array.isArray(acc.credentials?.referralCodes) ? acc.credentials.referralCodes : (acc.credentials?.inviteCode ? [String(acc.credentials.inviteCode).trim()] : []),
                     rewardedCount: Number(acc.credentials?.referralRewardedCount || 0),
                     earnedPoints: Number(acc.credentials?.referralEarnedPoints || 0),
                     updatedAt: acc.credentials?.referralUpdatedAt || null,
@@ -2571,6 +2572,48 @@ export function registerAdminChannelRoutes(app, deps) {
         }
     });
 
+    app.get('/api/channels/bohrium/referrals', async () => {
+        const accounts = deps.accountRepo.listByChannel('bohrium');
+        const items = accounts.map((acc) => ({
+            accountId: acc.id,
+            name: acc.name,
+            enabled: acc.enabled,
+            inviteCode: String(acc.credentials?.inviteCode || '').trim(),
+            shareUrl: String(acc.credentials?.referralShareUrl || '').trim(),
+            codes: acc.credentials?.inviteCode ? [String(acc.credentials.inviteCode).trim()] : [],
+            rewardedCount: Number(acc.credentials?.referralRewardedCount || 0),
+            earnedPoints: Number(acc.credentials?.referralEarnedPoints || 0),
+            updatedAt: acc.credentials?.referralUpdatedAt || null,
+        }));
+        return { ok: true, items, totalWithCode: items.filter((it) => Boolean(it.inviteCode)).length };
+    });
+
+    app.post('/api/channels/bohrium/accounts/:accountId/referral', async (req, reply) => {
+        const { accountId } = req.params;
+        const acc = deps.accountRepo.getById('bohrium', accountId);
+        if (!acc || acc.channelId !== 'bohrium') {
+            return reply.code(404).send({ error: 'Bohrium 账号不存在' });
+        }
+        const pod = deps.registry.bohrium;
+        if (typeof pod?.fetchReferralCode !== 'function') {
+            return reply.code(400).send({ error: '当前通道不支持获取邀请码' });
+        }
+        try {
+            const res = await pod.fetchReferralCode(acc);
+            const nextCreds = res.updatedCredentials || res.credentialsUpdate;
+            if (nextCreds) {
+                deps.accountRepo.update('bohrium', acc.id, { credentials: nextCreds });
+            }
+            return {
+                ok: res.ok,
+                message: res.message,
+                referral: res.referral,
+            };
+        } catch (err) {
+            return reply.code(502).send({ error: err?.message || '获取 Bohrium 邀请码失败' });
+        }
+    });
+
     app.post('/api/channels/:channelId/accounts', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
         if (!channelId)
@@ -2756,6 +2799,18 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || 'PhanthyWork 凭据解析失败' });
             }
         }
+        if (channelId === 'bohrium') {
+            try {
+                const parsed = parseBohriumSessionInput(rawCreds);
+                if (!parsed.hasCredential) {
+                    return reply.code(400).send({ error: 'Bohrium 账号必须提供 brmToken / Cookie / Magpie JSON / 桌面 .cookies 或 cpa_ API Key' });
+                }
+                for (const k of Object.keys(rawCreds)) delete rawCreds[k];
+                Object.assign(rawCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || 'Bohrium 凭据解析失败' });
+            }
+        }
         if (channelId === 'loomy') {
             try {
                 const parsedLoomy = parseLoomySessionInput(rawCreds);
@@ -2825,7 +2880,7 @@ export function registerAdminChannelRoutes(app, deps) {
             materializeCustomApiSeedModels(updated);
             triggerBestEffortCustomApiModelSync(updated.id);
         }
-        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work'].includes(channelId)) {
+        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(channelId)) {
             triggerBestEffortChannelModelSync(channelId, updated.id);
         }
         triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -3033,6 +3088,15 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || 'PhanthyWork 凭据解析失败' });
             }
         }
+        if (channelId === 'bohrium' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const parsed = parseBohriumSessionInput(nextCreds);
+                delete nextCreds.sessionJson;
+                Object.assign(nextCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || 'Bohrium 凭据解析失败' });
+            }
+        }
         if (channelId === 'loomy' && nextCreds && body.credentials && typeof body.credentials === 'object') {
             try {
                 const hasJsonInput = ['sessionJson', 'session_json', 'accessToken', 'access_token', 'session', 'token'].some((k) => typeof body.credentials[k] === 'string' && body.credentials[k].trim().startsWith('{'));
@@ -3078,7 +3142,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 clearCustomApiKeyCooldowns(accountId);
                 materializeCustomApiSeedModels(updated);
             }
-            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick'].includes(channelId)) {
+            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(channelId)) {
                 triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -3298,6 +3362,13 @@ export function registerAdminChannelRoutes(app, deps) {
             }
             return { ...rawCreds, ...parsed.credentials };
         }
+        if (channelId === 'bohrium') {
+            const parsed = parseBohriumSessionInput(rawCreds);
+            if (!parsed.hasCredential) {
+                throw new Error('Bohrium 凭证缺少 brmToken 或 cpa_ API Key');
+            }
+            return { ...rawCreds, ...parsed.credentials };
+        }
         if (channelId === 'loomy') {
             const parsed = parseLoomySessionInput(rawCreds);
             if (!parsed.credentials.accessToken && !parsed.credentials.webSessionCookie) {
@@ -3493,7 +3564,7 @@ export function registerAdminChannelRoutes(app, deps) {
                         clearCustomApiKeyCooldowns(dupAcc.id);
                         materializeCustomApiSeedModels(upd);
                     }
-                    else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work'].includes(channelId)) {
+                    else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(channelId)) {
                         triggerBestEffortChannelModelSync(channelId, upd.id);
                     }
                     triggerBestEffortQuotaProbe(channelId, upd.id);
@@ -3542,7 +3613,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 materializeCustomApiSeedModels(updated);
                 triggerBestEffortCustomApiModelSync(updated.id);
             }
-            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work'].includes(channelId)) {
+            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(channelId)) {
                 triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -3645,12 +3716,14 @@ export function registerAdminChannelRoutes(app, deps) {
                 idToken: body.idToken ? String(body.idToken) : undefined,
                 clientId: body.clientId ? String(body.clientId) : undefined,
                 clientSecret: body.clientSecret ? String(body.clientSecret) : undefined,
+                brmToken: body.brmToken ? String(body.brmToken) : undefined,
+                inviteRef: body.inviteRef ? String(body.inviteRef) : undefined,
             });
             if (!(isModelScopeBatch && wantsAuto)) {
                 commitAutoProxyIfNeeded(resolvedPx);
             }
             if (result.account) {
-                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work'].includes(channelId)) {
+                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(channelId)) {
                     triggerBestEffortChannelModelSync(channelId, result.account.id);
                 }
                 triggerBestEffortQuotaProbe(channelId, result.account.id);
@@ -4771,7 +4844,7 @@ export function registerAdminChannelRoutes(app, deps) {
     const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
         deps.scheduler.triggerOneTimeActivitiesForAccount?.(cid, aid);
-        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work'].includes(cid)) {
+        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(cid)) {
             triggerBestEffortChannelModelSync(cid, aid);
         }
         triggerBestEffortQuotaProbe(cid, aid);

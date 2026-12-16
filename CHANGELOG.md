@@ -7,6 +7,27 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.8.0] — 2026-12-16
+
+### 新增第 25 个独立反代分舱：玻尔·科学空间（`bohrium`）与全套礼包/任务/邀请自动化
+- **整合社区最优 Bohrium 模型网关能力（参考 `baijiu666/magpie-bohr`、`sudojia/magpie-plugin-bohrium`、`L0NE-6/Bohrium-Daily`）原生重构入仓**：
+  - **新增模块**：`src/channels/bohrium/index.js`（核心协议网关、凭证解析、仅光子 Key 自动创建与 JWT 续期、32 条内置种子目录 + 动态模型与 Sigma 光子倍率同步）与 `src/channels/bohrium/rewards.js`（全套每日任务、一次性礼包、邀请有礼与光子包明细查询）。
+  - **三协议原生模型网关 + Sigma 自动兜底**：支持 `https://open.bohrium.com/openapi/model-gateway/v1` 的 `/chat/completions`、`/responses` 与 `/messages`（严格使用 `Authorization: Bearer <cpa_key>` 鉴权、不发 `x-api-key`）；仅持 `brmToken` 无 Key 时自动创建 `payment_method=photon_only` 仅光子 Key（动态携带 `/portal-config` 协议版本），创建前自动兜底 Sigma LLM 通道。
+  - **双模式远程登录 & 灵活导入**：支持「云端同代理隔离浏览器登录」（打开玻尔官方桌面登录页，支持手机/微信/邮箱/CARSI 高校/国际 Google，自动捕获 `brmToken` 并自动创建仅光子 Key）与「多格式手动导入」（raw `brmToken` JWT、`Cookie:` 串、Magpie 导出 JSON、桌面 `.cookies` 数组或纯 `cpa_` API Key，支持选填绑定邀请码，**不内置任何第三方邀请码**）。
+  - **后台无感 JWT 续期**：到期前 7 天自动调用 `POST /platform-gateway/v1/account/refresh_token` 续期 `brmToken`。
+  - **全套 7 项礼包 / 每日任务 / 邀请活动接入 4-Track 调度中心**：
+    1. `daily_checkin`：每日 5 项社区任务（Web 端 / 客户端 / 文献阅读 / 学术写作 / App 端）自动领取 + `query-events` 自动点亮 + 客户端通道回退，并顺带检测学术写作升级礼包；
+    2. `academic_writing_reward`：学术写作升级礼包 **+20,000 光子**（一次性，新号入库自动触发，幂等跳过）；
+    3. `desktop_register_gift`：桌面客户端首登注册礼包 **+10,000 光子**（核验 `client-activity` 后调用 `receive_photon` 并比对光子余额增量）；
+    4. `novice_tasks`：新手成长任务礼包（7 项含 **200 光子 + 7 天 Plus 体验会员**，`novice_task/done` 动作上报 + 真实业务接口回退）；
+    5. `invite_activity`：受邀账号（`status=bound`）活跃档自动补齐（触发 1 次 / 6 次里程碑 **5,000 + 5,000 光子**）；
+    6. `get_invite_info` & `/api/channels/bohrium/referrals` & `/api/channels/bohrium/accounts/:id/referral`：读取并缓存账号专属邀请码与 `/bohrscience/invite` 分享链接，账号卡片支持一键复制；
+    7. `get_balance`：聚合本月套餐光子、额外光子、`integral_page` 光子包临期时间（接入 FEFO 与临期预警）、会员等级与邀请进度，补齐 `CHANNEL_BILLING_PROFILES.bohrium` 光子计费画像。
+- **控制台 UI 适配**：新增 `BH` 分舱标识、多格式导入与选填邀请码表单、账号行专属邀请码/链接一键复制胶囊与前端模型键前缀规范化。
+- **测试覆盖**：新增第 81 项全链路测试（凭证解析、仅光子 Key 自动创建/揭示、JWT 续期、三协议与 Sigma 回退、模型倍率同步、全部 7 项礼包/任务/邀请活动、路由 API 与前端 parity），全量 81/81 smoke 通过。
+
+---
+
 ## [v1.7.0] — 2026-12-16
 
 ### 内置可选「客户端伪装监控」（合并 dd-disguise-watch 能力）

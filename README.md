@@ -1,19 +1,19 @@
-# ZYAPI · Channel Proxy Hub (`v1.5.3`)
+# ZYAPI · Channel Proxy Hub (`v1.8.0`)
 
 <p align="center">
-  <strong>24 独立反代分舱 · 物理隔离 · 1:1 原生客户端伪装 · 全局智能路由 · 积分性价比中心 · GitHub 在线热更新</strong>
+  <strong>25 独立反代分舱 · 物理隔离 · 1:1 原生客户端伪装 · 全局智能路由 · 积分性价比中心 · GitHub 在线热更新</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.5.3-blue" alt="Version v1.5.3" />
-  <img src="https://img.shields.io/badge/channels-24%20Isolated%20Pods-6366f1" alt="24 Channels" />
+  <img src="https://img.shields.io/badge/version-v1.8.0-blue" alt="Version v1.8.0" />
+  <img src="https://img.shields.io/badge/channels-25%20Isolated%20Pods-6366f1" alt="25 Channels" />
   <img src="https://img.shields.io/badge/node-%3E%3D22.0.0-16a34a" alt="Node 22+" />
   <img src="https://img.shields.io/badge/protocols-OpenAI%20%7C%20Anthropic%20%7C%20Responses-0ea5e9" alt="Protocols" />
 </p>
 
-**Channel Proxy Hub（ZYAPI）** 是一套面向生产环境的 **Node.js（ESM）+ Vue 3 多渠道 AI 反向代理与智能路由调度中枢**。内置 **24 个物理隔离的独立反代专区**，支持单账号 `socks5h` / HTTP Fail-Closed 强绑代理出口、1:1 原生客户端签名与指纹伪装、纯 HTTP 短信直登与云端隔离浏览器远程登录、三协议双向无损互转（含 **Codex Remote Compaction v2**）、全局多通道智能路由与账号权重轮询（SWRR）、积分与性价比分析中心、4-Track 自动化签到与礼包调度，以及控制台一键 **GitHub 在线热更新**。
+**Channel Proxy Hub（ZYAPI）** 是一套面向生产环境的 **Node.js（ESM）+ Vue 3 多渠道 AI 反向代理与智能路由调度中枢**。内置 **25 个物理隔离的独立反代专区**，支持单账号 `socks5h` / HTTP Fail-Closed 强绑代理出口、1:1 原生客户端签名与指纹伪装、纯 HTTP 短信直登与云端隔离浏览器远程登录、三协议双向无损互转（含 **Codex Remote Compaction v2**）、全局多通道智能路由与账号权重轮询（SWRR）、积分与性价比分析中心、4-Track 自动化签到与礼包调度，以及控制台一键 **GitHub 在线热更新**。
 
-> **版本与更新日志**：严格遵循 [Semantic Versioning](https://semver.org/)（`v1.0.0` → `v1.1.0` → `v1.2.0` → `v1.3.0` → `v1.4.0` → `v1.5.0` → `v1.5.3`）。完整演进记录见 [CHANGELOG.md](./CHANGELOG.md) 与 [GitHub Releases](https://github.com/ooks37/channel-proxy-hub/releases)。
+> **版本与更新日志**：严格遵循 [Semantic Versioning](https://semver.org/)（`v1.0.0` → ... → `v1.7.0` → `v1.8.0`）。完整演进记录见 [CHANGELOG.md](./CHANGELOG.md) 与 [GitHub Releases](https://github.com/ooks37/channel-proxy-hub/releases)。
 
 ---
 
@@ -53,11 +53,12 @@
 
 ---
 
-## 24 个独立反代专区一览
+## 25 个独立反代专区一览
 
 | 分类 | 通道 ID | 平台名称 | 登录与鉴权方式 | 特色能力 |
 | :--- | :--- | :--- | :--- | :--- |
-| **国产编程 / 工作台** | `phanthy-work` | **PhanthyWork（范式工作台）** | 手机号 + 短信验证码直登（腾讯滑块 + 选填邀请码） / OAuth PKCE / JSON 导入 | 1:1 Ed25519 桌面证明、三协议自动分流、每日签到 +300、免费月度 3,000 积分核验、成长任务/Token Factory 礼包、**专属邀请码一键生成复制** |
+| **国产编程 / 工作台** | `bohrium` | **Bohrium（玻尔·科学空间）** | 云端同代理浏览器（手机/微信/邮箱/CARSI/Google） / `brmToken` / Cookie / JSON / `cpa_` Key | 原生 Chat/Responses/Messages 三协议网关（自动创建仅光子 Key + Sigma 兜底）、JWT 自动续期、**每日 5 项任务自动点亮、学术写作 +20,000 光子、桌面首登 +10,000 光子、新手 7 项礼包、邀请活跃档补齐与专属邀请码一键复制** |
+| | `phanthy-work` | **PhanthyWork（范式工作台）** | 手机号 + 短信验证码直登（腾讯滑块 + 选填邀请码） / OAuth PKCE / JSON 导入 | 1:1 Ed25519 桌面证明、三协议自动分流、每日签到 +300、免费月度 3,000 积分核验、成长任务/Token Factory 礼包、**专属邀请码一键生成复制** |
 | | `zcode-cn` / `zcode-intl` | **智谱 ZCode（国内 / 国际）** | OAuth 浏览器 / 令牌导入 | Coding-Plan / Start-Plan 双套餐、按模型额度桶避让、`3008`/`3009`/`529` 自适应并发控制、4-Track 自动领包 |
 | | `workbuddy-cn` / `workbuddy-intl` | **腾讯 WorkBuddy（国内 / 国际）** | 云端浏览器 / 凭据导入 | 腾讯系编程工作台矩阵、额度同步与成长任务自动领取 |
 | | `autoclaw-cn` / `autoclaw-intl` | **AutoClaw（国内 / 国际）** | 短信直登（国内） / 滑块 OAuth（国际） / JWT | 多网关集群、请求签名、`tool_stream` 工具流支持、自动签到 |
@@ -81,10 +82,10 @@
 ## 仓库源码结构（完整前后端源码）
 
 ```text
-├── src/                  # 完整后端 ESM 源码（90 个模块，唯一真相源）
+├── src/                  # 完整后端 ESM 源码（97 个模块，唯一真相源）
 │   ├── app.js            # Fastify 应用装配、CSP 安全头、压缩与静态控制台托管
 │   ├── index.js          # 进程入口与优雅停机
-│   ├── channels/         # 24 个物理隔离反代分舱实现（含加密签名、协议适配与活动签到）
+│   ├── channels/         # 25 个物理隔离反代分舱实现（含加密签名、协议适配与活动签到）
 │   ├── core/             # 智能路由（AIMD/SWRR/EWMA/模型桶/上下文窗口）、Fail-Closed 代理传输、协议互转、远程登录、热更新、调度器与告警
 │   ├── db/               # SQLite 架构迁移与仓储层（账号、冷却、代理、模型、路由、统计、API Keys）
 │   ├── routes/           # 代理网关（/v1/* & /:channelId/v1/*）、管理 API、AI 助手与 Prometheus 指标
@@ -97,7 +98,7 @@
 ├── scripts/
 │   ├── build-server.mjs  # 语法校验并同步 src/ -> dist/（--check 校验源码/产物/扩展/版本四维一致）
 │   ├── bump-version.mjs  # 统一升级并校验 package.json、web/package.json 与前端缓存版本号
-│   └── smoke-test.mjs    # 71 项全链路端到端冒烟与回归测试门禁
+│   └── smoke-test.mjs    # 81 项全链路端到端冒烟与回归测试门禁
 ├── tests/                # Vitest 单元测试与集成测试
 ├── deploy/               # PM2 与 systemd 生产部署模板
 ├── docs/                 # 客户端指纹与协议对齐技术文档
