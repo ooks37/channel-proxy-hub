@@ -21,6 +21,19 @@ export function getWorkBuddyChatUa(edition = 'cn') {
     const v = getWorkBuddyIdeVersion(edition);
     return edition === 'intl' ? `WorkBuddy/${v} workbuddy-ai/${v} CLI/2.181.0` : `WorkBuddy/${v} WorkBuddy/${v} CLI/2.185.0`;
 }
+export function getWorkBuddyWebUa() {
+    const chrome = getDynamicClientVersion('chrome', '159.0.8154.59');
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome} Safari/537.36`;
+}
+export function getWorkBuddyGrowthCliUa() {
+    return getWorkBuddyChatUa('cn');
+}
+export function getWorkBuddyDesktopEventUa() {
+    return getWorkBuddyChatUa('cn');
+}
+export function getWorkBuddyConfigUa(edition = 'cn') {
+    return getWorkBuddyChatUa(edition);
+}
 export const WB_CN_CHAT_ORIGIN = 'https://copilot.tencent.com';
 export const WB_CN_BILLING_ORIGIN = 'https://www.codebuddy.cn';
 export const WB_CN_WEB_ORIGIN = 'https://www.workbuddy.cn';

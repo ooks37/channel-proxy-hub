@@ -76,3 +76,14 @@
 - 14 路版本探测复用 `src/core/disguise/version-sync.js` 的 `probeVersion`（已导出），不再维护第二份探测实现；审计覆盖 14 项 `CLIENT_VERSION_DEFAULTS`、11 个通道版本常量、4 个 fallback 常量（含 phanthyLauncher）与 4 组 UA 字符串，并扫描旧版本残留。
 - 状态/配置存于 SQLite `app_meta`（`disguise_watch_config_v1` / `disguise_watch_state_v1`），同一 `key@version` 更新只告警一次（12 小时去重），基线追平后自动移出待同步列表。
 - 新增 API：`GET /api/system/disguise-watch/status`、`PATCH /api/system/disguise-watch/config`、`POST /api/system/disguise-watch/check`、`POST /api/system/disguise-watch/audit`。
+
+
+---
+
+## 2026-12-16 伪装更新选择性管线（v1.10.0）
+
+- 新增 `POST /api/system/disguise-watch/action`：对单个/批量待同步更新执行 `download` / `deploy` / `push` / `dismiss`；`deploy` 零重启热生效到运行时版本注册表并登记协议覆盖，`push` 单独推送给下游或随部署连带推送。
+- 新增配置开关 `autoDeploy` / `autoPush`（均默认关闭，保持「只探测、由管理员选择性执行」）；自动下载改为后台异步任务，不阻塞巡检。
+- 审计语义改为对照内置基线，运行时热升级不再产生 WARN；`versionRows` 新增 `upgraded`。
+- 外接协议同步：`/subscribe` 失败自动回退 `/feed`（`pull-fallback`）；新增 `autoApplyIncoming` 与 `incomingPending` 待确认列表、`POST /api/system/protocol-sync/incoming/apply`；上游增删立即重启拉取调度。
+- WorkBuddy Web UA / ModelScope Web UA / 远程浏览器 Chrome Profile 改为动态读取运行时 `chrome` 版本。

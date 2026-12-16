@@ -13,26 +13,33 @@ const SCREENCAST_MAX_HEIGHT = 684;
 const DRAG_FRAME_INTERVAL_MS = 55;
 const ACTIVE_FRAME_INTERVAL_MS = 100;
 const IDLE_FRAME_INTERVAL_MS = 450;
+import { getDynamicClientVersion } from '../disguise/version-sync.js';
 const CHROME_DISGUISE_MAJOR = '159';
 const CHROME_DISGUISE_FULL = '159.0.8154.59';
+export function getChromeDisguiseVersion() {
+    const full = getDynamicClientVersion('chrome', CHROME_DISGUISE_FULL);
+    const major = String(full || CHROME_DISGUISE_MAJOR).split('.')[0] || CHROME_DISGUISE_MAJOR;
+    return { full, major };
+}
 export function buildBrowserEmulationProfile(lang) {
     const isEn = String(lang || '').toLowerCase().startsWith('en');
+    const { full: CHROME_FULL, major: CHROME_MAJOR } = getChromeDisguiseVersion();
     return {
-        userAgent: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_DISGUISE_MAJOR}.0.0.0 Safari/537.36`,
+        userAgent: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36`,
         acceptLanguage: isEn ? 'en-US,en' : 'zh-CN,zh,en-US,en',
         platform: 'Win32',
         userAgentMetadata: {
             brands: [
-                { brand: 'Chromium', version: CHROME_DISGUISE_MAJOR },
-                { brand: 'Google Chrome', version: CHROME_DISGUISE_MAJOR },
+                { brand: 'Chromium', version: CHROME_MAJOR },
+                { brand: 'Google Chrome', version: CHROME_MAJOR },
                 { brand: 'Not.A/Brand', version: '99' },
             ],
             fullVersionList: [
-                { brand: 'Chromium', version: CHROME_DISGUISE_FULL },
-                { brand: 'Google Chrome', version: CHROME_DISGUISE_FULL },
+                { brand: 'Chromium', version: CHROME_FULL },
+                { brand: 'Google Chrome', version: CHROME_FULL },
                 { brand: 'Not.A/Brand', version: '99.0.0.0' },
             ],
-            fullVersion: CHROME_DISGUISE_FULL,
+            fullVersion: CHROME_FULL,
             platform: 'Windows',
             platformVersion: '15.0.0',
             architecture: 'x86',

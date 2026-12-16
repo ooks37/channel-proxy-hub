@@ -225,6 +225,7 @@ export class ProtocolSyncManager {
             publishKeys: [], // { id, label, key, enabled, allowedClients, createdAt, lastUsedAt, useCount }
             subscribers: [], // { id, name, callbackUrl, callbackKey, clientKeys, enabled, source, createdAt, lastPushAt, lastPushStatus, lastPushError, keyId }
             upstreams: [], // { id, name, baseUrl, apiKey, clientFilter, enabled, autoRegisterPush, autoApply, createdAt, lastSyncAt, lastSyncStatus, lastSyncError, lastRevision, subscribed }
+            incomingPending: [], // { key, label, channelId, version, previousVersion, userAgent, headers, notes, source, receivedAt }
             history: [],
         };
     }
@@ -243,6 +244,7 @@ export class ProtocolSyncManager {
                 publishKeys: Array.isArray(parsed.publishKeys) ? parsed.publishKeys : [],
                 subscribers: Array.isArray(parsed.subscribers) ? parsed.subscribers : [],
                 upstreams: Array.isArray(parsed.upstreams) ? parsed.upstreams : [],
+                incomingPending: Array.isArray(parsed.incomingPending) ? parsed.incomingPending.slice(0, 200) : [],
                 history: Array.isArray(parsed.history) ? parsed.history.slice(0, HISTORY_LIMIT) : [],
             };
         } catch {
@@ -397,6 +399,18 @@ export class ProtocolSyncManager {
                 lastSyncError: u.lastSyncError || null,
                 lastRevision: u.lastRevision || 0,
                 subscribed: Boolean(u.subscribed),
+            })),
+            incomingPending: (this._state.incomingPending || []).map((x) => ({
+                key: x.key,
+                label: x.label || x.key,
+                channelId: x.channelId || '',
+                version: x.version,
+                previousVersion: x.previousVersion || null,
+                userAgent: x.userAgent || '',
+                headers: x.headers || {},
+                notes: x.notes || '',
+                source: x.source || '',
+                receivedAt: x.receivedAt || null,
             })),
             history: (this._state.history || []).slice(0, 30),
         };
@@ -810,6 +824,7 @@ export class ProtocolSyncManager {
             status: 200,
             sourceNode,
             appliedCount: applied.applied.length,
+            pendingCount: applied.skipped.filter((x) => x.reason === 'pending_manual_apply').length,
             skippedCount: applied.skipped.length,
             applied: applied.applied,
             revision: this._state.revision,
@@ -847,7 +862,25 @@ export class ProtocolSyncManager {
                 continue;
             }
             if (!autoApply) {
-                skipped.push({ key: rawKey, reason: 'auto_apply_disabled' });
+                // Selective mode: keep the incoming item as a pending decision for the admin to apply or dismiss.
+                const pendingList = this._state.incomingPending || (this._state.incomingPending = []);
+                const idx = pendingList.findIndex((x) => x.key === rawKey && x.version === ver);
+                const entry = {
+                    key: rawKey,
+                    label: item.label || existing?.label || builtin?.label || rawKey,
+                    channelId: item.channelId ?? existing?.channelId ?? builtin?.channelId ?? '',
+                    version: ver,
+                    previousVersion: curVer || null,
+                    userAgent: item.userAgent ?? '',
+                    headers: sanitizeHeadersMap(item.headers),
+                    notes: item.notes ?? '',
+                    source,
+                    receivedAt: new Date().toISOString(),
+                };
+                if (idx >= 0) pendingList[idx] = entry;
+                else pendingList.unshift(entry);
+                if (pendingList.length > 200) pendingList.length = 200;
+                skipped.push({ key: rawKey, reason: 'pending_manual_apply' });
                 continue;
             }
             // Don't downgrade standard semver unless headers/UA changed
@@ -868,6 +901,50 @@ export class ProtocolSyncManager {
             applied.push({ key: saved.key, from: curVer || null, version: saved.version, channelId: saved.channelId });
         }
         return { applied, skipped };
+    }
+
+    applyIncomingPending({ keys = null, apply = true } = {}) {
+        const list = this._state.incomingPending || [];
+        if (list.length === 0) return { ok: true, applied: [], skipped: [], remaining: 0 };
+        const wanted = Array.isArray(keys) && keys.length > 0
+            ? new Set(keys.map((k) => typeof k === 'string' ? k : `${k?.key}@${k?.version}`))
+            : null;
+        const selected = [];
+        const rest = [];
+        for (const item of list) {
+            const id = `${item.key}@${item.version}`;
+            if (!wanted || wanted.has(id) || wanted.has(item.key)) selected.push(item);
+            else rest.push(item);
+        }
+        if (!apply) {
+            this._state.incomingPending = rest;
+            this._pushHistory({ type: 'incoming-dismissed', keys: selected.map((x) => `${x.key}@${x.version}`) });
+            this._saveState();
+            return { ok: true, dismissed: selected.length, remaining: rest.length };
+        }
+        const applied = [];
+        for (const item of selected) {
+            try {
+                const saved = this.upsertClientProtocol({
+                    key: item.key,
+                    label: item.label,
+                    channelId: item.channelId,
+                    version: item.version,
+                    userAgent: item.userAgent,
+                    headers: item.headers,
+                    notes: item.notes,
+                    enabled: true,
+                }, { source: item.source || 'incoming-manual' });
+                applied.push({ key: saved.key, from: item.previousVersion, version: saved.version, channelId: saved.channelId });
+            }
+            catch (err) {
+                rest.push({ ...item, error: err?.message || String(err) });
+            }
+        }
+        this._state.incomingPending = rest;
+        this._pushHistory({ type: 'incoming-applied', applied: applied.map((a) => `${a.key}@${a.version}`), dismissed: 0 });
+        this._saveState();
+        return { ok: true, applied, remaining: rest.length };
     }
 
     // ── Outbound Upstream Sources (connect using someone else's external Key!) ──
@@ -897,6 +974,7 @@ export class ProtocolSyncManager {
         };
         this._state.upstreams.unshift(rec);
         this._saveState();
+        this.startSchedule();
         return rec;
     }
 
@@ -905,6 +983,7 @@ export class ProtocolSyncManager {
         if (idx < 0) throw new Error('上游同步源不存在');
         this._state.upstreams.splice(idx, 1);
         this._saveState();
+        this.startSchedule();
         return { ok: true };
     }
 
@@ -938,6 +1017,21 @@ export class ProtocolSyncManager {
                     }),
                     timeoutMs: 15_000,
                 });
+                // Graceful fallback: if the upstream cannot register a push callback (e.g. URL unreachable
+                // from upstream / SSRF block / subscribe rejected), still pull the feed so sync keeps working.
+                if (!res.ok) {
+                    usedMode = 'pull-fallback';
+                    ups.subscribed = false;
+                    res = await this._doFetch(`${ups.baseUrl}/api/protocol-sync/feed`, {
+                        method: 'GET',
+                        headers: {
+                            Accept: 'application/json',
+                            Authorization: `Bearer ${ups.apiKey}`,
+                            'X-Protocol-Sync-Key': ups.apiKey,
+                        },
+                        timeoutMs: 15_000,
+                    });
+                }
             } else {
                 res = await this._doFetch(`${ups.baseUrl}/api/protocol-sync/feed`, {
                     method: 'GET',
@@ -968,7 +1062,7 @@ export class ProtocolSyncManager {
             ups.lastSyncStatus = 'ok';
             ups.lastSyncError = null;
             ups.lastRevision = Number(data.revision || ups.lastRevision || 0);
-            if (shouldRegisterPush) ups.subscribed = true;
+            if (shouldRegisterPush && usedMode === 'subscribe+pull') ups.subscribed = true;
             this._pushHistory({
                 type: 'upstream-sync',
                 mode: usedMode,
@@ -984,6 +1078,7 @@ export class ProtocolSyncManager {
                 receivedCount: items.length,
                 appliedCount: applied.applied.length,
                 applied: applied.applied,
+                pendingCount: applied.skipped.filter((x) => x.reason === 'pending_manual_apply').length,
                 skippedCount: applied.skipped.length,
                 revision: ups.lastRevision,
             };

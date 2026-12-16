@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { CLIENT_VERSION_DEFAULTS } from './version-sync.js';
+import { CLIENT_VERSION_DEFAULTS, compareSemver } from './version-sync.js';
 
 const PROBE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36';
 
@@ -82,7 +82,8 @@ export function readHubConstants(hubDir, activeVersions = {}) {
     }
     for (const spec of UA_SPECS) {
         const text = readText(path.join(hubDir, spec.file));
-        const v = activeVersions[spec.key] || CLIENT_VERSION_DEFAULTS[spec.key]?.version || '';
+        // Compare source UA literals against the baked module baseline (hot runtime overrides are tracked separately).
+        const v = CLIENT_VERSION_DEFAULTS[spec.key]?.version || '';
         const needle = spec.prefix === 'WorkBuddy/' && spec.edition === 'intl'
             ? `WorkBuddy/${v} workbuddy-ai/${v}`
             : `${spec.prefix}${v}`;
@@ -154,23 +155,26 @@ export function runDisguiseAudit(opts = {}) {
         const active = activeVersions[key] || def.version;
         const baked = defaults[key] ?? null;
         const ok = baked === def.version;
-        versionRows.push({ key, label: def.label, baked, defaultVersion: def.version, activeVersion: active, ok });
+        const upgraded = compareSemver(active, def.version) > 0;
+        versionRows.push({ key, label: def.label, baked, defaultVersion: def.version, activeVersion: active, upgraded, ok });
         if (!ok) findings.push({ level: 'FAIL', area: 'version-sync', message: `${key}: CLIENT_VERSION_DEFAULTS ${baked} != module default ${def.version}` });
     }
     if (defaults.error) findings.push({ level: 'FAIL', area: 'version-sync', message: defaults.error });
 
+    // Source constants are validated against the baked baseline. Runtime hot overrides
+    // (applied via deploy / protocol-sync) are surfaced as info in versionRows.upgraded instead of noisy WARNs.
     const constantRows = [];
     for (const spec of CONSTANT_SPECS) {
         const val = constants[spec.name];
-        const expect = activeVersions[spec.key] || CLIENT_VERSION_DEFAULTS[spec.key]?.version || null;
+        const expect = CLIENT_VERSION_DEFAULTS[spec.key]?.version || null;
         const ok = val === expect;
         constantRows.push({ name: spec.name, file: spec.file, value: val, expect, ok });
         if (val === null) findings.push({ level: 'WARN', area: 'constant', message: `${spec.name} not found in ${spec.file}` });
-        else if (!ok) findings.push({ level: 'WARN', area: 'constant', message: `${spec.name}=${val} != active ${expect} (source constant needs sync)` });
+        else if (!ok) findings.push({ level: 'WARN', area: 'constant', message: `${spec.name}=${val} != baked ${expect} (source constant needs sync)` });
     }
     for (const spec of FALLBACK_SPECS) {
         const val = constants[`fallback:${spec.name}`];
-        const expect = activeVersions[spec.key] || CLIENT_VERSION_DEFAULTS[spec.key]?.version || null;
+        const expect = CLIENT_VERSION_DEFAULTS[spec.key]?.version || null;
         const ok = spec.key === 'chrome' && spec.name === 'CHROME_DISGUISE_MAJOR'
             ? Boolean(val && (expect || '').startsWith(val))
             : val === expect;
@@ -183,7 +187,13 @@ export function runDisguiseAudit(opts = {}) {
         if (!info.ok) findings.push({ level: 'WARN', area: 'ua', message: `${spec.name} missing "${info.contains}"` });
     }
 
-    const stale = scanStaleVersions(hubDir, opts.previousVersions || {});
+    // Only scan stale residue for clients whose baked baseline has already advanced past the recorded previous version.
+    const staleCandidates = {};
+    for (const [key, prev] of Object.entries(opts.previousVersions || {})) {
+        const baked = CLIENT_VERSION_DEFAULTS[key]?.version || '';
+        if (prev && prev !== baked) staleCandidates[key] = prev;
+    }
+    const stale = scanStaleVersions(hubDir, staleCandidates);
     for (const h of stale) {
         findings.push({ level: 'WARN', area: 'stale', message: `old ${h.key} version ${h.version} still in ${h.file}:${h.line} — ${h.text}` });
     }

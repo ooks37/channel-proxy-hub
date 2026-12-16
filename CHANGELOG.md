@@ -7,6 +7,28 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.10.0] — 2026-12-16
+
+### 伪装更新选择性管线：可逐项选择「下载安装包 / 热部署生效 / 推送下游 / 忽略」，并修复外接对接体验
+- **逐项选择性操作（默认只探测、不自动执行）**：
+  - 新增 `POST /api/system/disguise-watch/action`，支持对单个或批量待同步更新执行 `download` / `deploy` / `push` / `dismiss`。
+  - `deploy` 通过 `protocol-sync-manager` 零重启热生效到运行时版本注册表（`setDynamicClientVersion` + 出站协议覆盖），无需修改源码或重启进程；`push` 可单独把版本推送给所有下游节点，也支持 `deploy` 后自动连带推送。
+  - 配置新增两个默认关闭的开关：`autoDeploy`（发现新版后自动热部署）与 `autoPush`（发现新版后自动推送给下游），分别独立可选；原有 `downloadEnabled` 保持默认开启，但改为**后台异步下载**，不阻塞巡检响应。
+- **修复外接协议同步对接问题**：
+  - 上游注册推送回调 `/subscribe` 失败（如对方无法访问本机回调地址、SSRF 拦截或拒绝）时，自动回退到 `GET /feed` 拉取模式（`pull-fallback`），不再整体报错失败。
+  - 上游新增/删除后立即重启定时拉取调度，无需手动保存配置触发。
+  - 新增 `autoApplyIncoming` 选择性接收：关闭后收到的上游协议更新进入「待确认」列表（`incomingPending`），由管理员逐项「热生效 / 忽略」；新增 `POST /api/system/protocol-sync/incoming/apply`。
+- **审计语义修正**：
+  - 源码伪装常量 / UA / 旧版本残留改为与**内置基线**比对；运行时热升级（deploy）不再产生误导性 WARN，`versionRows` 新增 `upgraded` 标记。
+- **动态伪装 UA 热生效**：
+  - WorkBuddy Web UA、ModelScope Web UA、远程浏览器 Chrome 仿真 Profile 改为读取运行时 `chrome` 动态版本（`getWorkBuddyWebUa` / `getModelScopeWebUa` / `getChromeDisguiseVersion`），热部署 Chrome 新版本后出站 UA 立即生效。
+- **控制台 UI（`#settings/disguise`）**：
+  - 每个待同步更新卡片新增「下载安装包 / 热部署生效 / 部署并推送下游 / 仅推送下游 / 忽略」按钮，展示下载、部署、推送结果与时间。
+  - 协议同步卡片新增「接收上游更新时自动热生效」开关与「待确认的上游协议更新」逐项应用区。
+- **测试覆盖**：新增第 84 项端到端测试，全量 84/84 smoke 通过。
+
+---
+
 ## [v1.9.1] — 2026-12-16
 
 ### 全 13 个支持邀请码的通道登录弹窗统一可选填写邀请码（支持直贴完整邀请链接）

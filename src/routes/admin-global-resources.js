@@ -1738,6 +1738,26 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(500).send({ error: err?.message || '伪装审计失败' });
         }
     });
+    app.post('/api/system/disguise-watch/action', async (req, reply) => {
+        if (!deps.disguiseWatchManager) {
+            return reply.code(503).send({ error: '客户端伪装监控模块不可用' });
+        }
+        const body = req.body || {};
+        try {
+            const res = await deps.disguiseWatchManager.performUpdateAction({
+                action: body.action,
+                key: body.key,
+                to: body.to,
+                keys: body.keys,
+                pushAfterDeploy: Boolean(body.pushAfterDeploy),
+            });
+            return res;
+        }
+        catch (err) {
+            const status = Number(err?.statusCode) || 400;
+            return reply.code(status).send({ ok: false, error: err?.message || '执行伪装更新操作失败' });
+        }
+    });
     // ── 6c. Optional Built-in Protocol Update & External-Key Push/Sync Hub ──
     // External key-authenticated federation endpoints (exempt from admin password; strictly key-verified)
     app.get('/api/protocol-sync/feed', async (req, reply) => {
@@ -1989,6 +2009,21 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(503).send({ error: '协议同步模块不可用' });
         }
         return deps.protocolSyncManager.syncAllUpstreams();
+    });
+    app.post('/api/system/protocol-sync/incoming/apply', async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        try {
+            const body = req.body || {};
+            return deps.protocolSyncManager.applyIncomingPending({
+                keys: Array.isArray(body.keys) ? body.keys : null,
+                apply: body.apply !== false,
+            });
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '处理待确认的协议更新失败' });
+        }
     });
     // ── 7. Universal OSS/S3 Cloud Backup Center ─────────────────────────
     app.get('/api/system/oss-backup/config', async (_req, reply) => {

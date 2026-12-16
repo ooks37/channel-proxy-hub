@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { buildWorkBuddyBillingHeaders, buildWorkBuddyChatHeaders, classifyWorkBuddyError, getWorkBuddyCooldownMs, getWorkBuddyEndpoint, getWorkBuddyToken, getWorkBuddyUid, WB_CN_BILLING_ORIGIN, WB_CN_CHAT_ORIGIN, WB_CN_WEB_ORIGIN, WB_GROWTH_CLI_UA, WB_MP_UA, WB_WEB_UA, } from '../workbuddy-shared/disguise.js';
+import { buildWorkBuddyBillingHeaders, buildWorkBuddyChatHeaders, classifyWorkBuddyError, getWorkBuddyCooldownMs, getWorkBuddyEndpoint, getWorkBuddyToken, getWorkBuddyUid, WB_CN_BILLING_ORIGIN, WB_CN_CHAT_ORIGIN, WB_CN_WEB_ORIGIN, getWorkBuddyGrowthCliUa, getWorkBuddyWebUa, WB_MP_UA, } from '../workbuddy-shared/disguise.js';
 import { buildWorkBuddyChatReportEvent, fetchWorkBuddyQuota, refreshWorkBuddyCredentials, syncWorkBuddyModels, } from '../workbuddy-shared/billing.js';
 import { normalizeWorkBuddyOutbound } from '../workbuddy-shared/normalize.js';
 export const GROWTH_WRITE_GAP_MS = 1200;
@@ -26,7 +26,7 @@ function buildGrowthHeaders(account, override) {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
         'Content-Type': 'application/json',
-        'User-Agent': WB_GROWTH_CLI_UA,
+        'User-Agent': getWorkBuddyGrowthCliUa(),
         Origin: WB_CN_BILLING_ORIGIN,
         Referer: `${WB_CN_BILLING_ORIGIN}/`,
         ...(override ?? {}),
@@ -249,7 +249,7 @@ export function createWorkBuddyCnChannel(transport) {
                     Origin: WB_CN_WEB_ORIGIN,
                     Referer: `${WB_CN_WEB_ORIGIN}/profile/growth-center`,
                     'x-client-platform': 'web',
-                    'User-Agent': WB_WEB_UA,
+                    'User-Agent': getWorkBuddyWebUa(),
                     'X-Domain': WB_CN_WEB_ORIGIN,
                 });
                 const fetchList = async (mp) => transport.requestJson(account, {
@@ -331,7 +331,7 @@ export function createWorkBuddyCnChannel(transport) {
                                     'x-client-platform': 'web',
                                     Origin: WB_CN_WEB_ORIGIN,
                                     Referer: `${WB_CN_WEB_ORIGIN}/space/d/o0KWYeynteVv06UnAZqIFm`,
-                                    'User-Agent': WB_WEB_UA,
+                                    'User-Agent': getWorkBuddyWebUa(),
                                     'X-Domain': WB_CN_WEB_ORIGIN,
                                 }),
                                 body: [
@@ -345,7 +345,7 @@ export function createWorkBuddyCnChannel(transport) {
                                         os: 'Win32',
                                         arch: '',
                                         osVersion: '10.0',
-                                        userAgent: WB_WEB_UA,
+                                        userAgent: getWorkBuddyWebUa(),
                                         machineId: deriveMd5Id('webmachine', uid),
                                         userId: uid,
                                         userNickname: String(account.name || ''),

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { buildWorkBuddyBillingHeaders, getWorkBuddyDomain, getWorkBuddyEndpoint, getWorkBuddyToken, getWorkBuddyUid, WB_CN_CHAT_UA, WB_INTL_CONFIG_UA, } from './disguise.js';
+import { buildWorkBuddyBillingHeaders, getWorkBuddyConfigUa, getWorkBuddyDomain, getWorkBuddyEndpoint, getWorkBuddyToken, getWorkBuddyUid, } from './disguise.js';
 const DAILY_PACKAGE_CODE = 'TCACA_code_001_PqouKr6QWV';
 const PAID_PACKAGE_CODES = new Set([
     '002_AkiJS3ZHF5',
@@ -303,7 +303,7 @@ export async function refreshWorkBuddyCredentials(transport, account, edition) {
     const headers = {
         Accept: 'application/json',
         'Content-Type': 'application/json',
-        'User-Agent': edition === 'intl' ? WB_INTL_CONFIG_UA : WB_CN_CHAT_UA,
+        'User-Agent': getWorkBuddyConfigUa(edition),
         'X-Product': 'SaaS',
         'X-Refresh-Token': refreshToken,
         'X-Auth-Refresh-Source': 'plugin',
@@ -408,7 +408,7 @@ export async function syncWorkBuddyModels(transport, account, edition) {
     const headers = {
         Accept: 'application/json',
         Authorization: `Bearer ${token}`,
-        'User-Agent': edition === 'intl' ? WB_INTL_CONFIG_UA : WB_CN_CHAT_UA,
+        'User-Agent': getWorkBuddyConfigUa(edition),
     };
     if (uid)
         headers['X-User-Id'] = uid;

@@ -1,4 +1,4 @@
-import { buildWorkBuddyBillingHeaders, buildWorkBuddyChatHeaders, classifyWorkBuddyError, getWorkBuddyCooldownMs, getWorkBuddyEndpoint, getWorkBuddyToken, getWorkBuddyUid, WB_INTL_ORIGIN, WB_WEB_UA, } from '../workbuddy-shared/disguise.js';
+import { buildWorkBuddyBillingHeaders, buildWorkBuddyChatHeaders, classifyWorkBuddyError, getWorkBuddyCooldownMs, getWorkBuddyEndpoint, getWorkBuddyToken, getWorkBuddyUid, getWorkBuddyWebUa, WB_INTL_ORIGIN, } from '../workbuddy-shared/disguise.js';
 import { buildWorkBuddyChatReportEvent, fetchWorkBuddyQuota, refreshWorkBuddyCredentials, syncWorkBuddyModels, } from '../workbuddy-shared/billing.js';
 import { normalizeWorkBuddyOutbound } from '../workbuddy-shared/normalize.js';
 const DEFAULT_INTL_KEEPALIVE_MODELS = ['deepseek-v4.1-flash', 'hy4flash-free', 'hy3', 'hy4-preview', 'hy4-preview-f'];
@@ -127,7 +127,7 @@ export function createWorkBuddyIntlChannel(transport) {
                         const webHeaders = {
                             'Content-Type': 'application/json',
                             Accept: 'application/json, text/plain, */*',
-                            'User-Agent': WB_WEB_UA,
+                            'User-Agent': getWorkBuddyWebUa(),
                             Origin: 'https://www.workbuddy.ai',
                             Referer: 'https://www.workbuddy.ai/app',
                             Authorization: `Bearer ${token}`,

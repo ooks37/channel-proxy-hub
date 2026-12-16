@@ -3,6 +3,10 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 import { isContextLengthError } from '../../core/router/context-window.js';
 export const MODELSCOPE_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
+export function getModelScopeWebUa() {
+    const chrome = getDynamicClientVersion('chrome', '159.0.8154.59');
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome} Safari/537.36`;
+}
 // api-inference.modelscope.cn is an OpenAI-compatible endpoint; real callers
 // reach it through the official OpenAI SDK, whose own User-Agent is OpenAI/JS <ver>.
 export const MODELSCOPE_SDK_UA = 'OpenAI/JS 7.72.0';
@@ -286,7 +290,7 @@ export function createModelScopeChannel(transport, region) {
             const cookieHeaders = {
                 Accept: 'application/json, text/plain, */*',
                 'Accept-Language': region === 'intl' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9,en;q=0.8',
-                'User-Agent': MODELSCOPE_WEB_UA,
+                'User-Agent': getModelScopeWebUa(),
                 Cookie: `m_session_id=${token}`,
                 Origin: site.webOrigin,
                 Referer: `${site.webOrigin}/`,

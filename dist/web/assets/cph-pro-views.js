@@ -1,6 +1,6 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.9.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.9.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.10.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.10.0';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -11635,7 +11635,8 @@ export function create_SettingsDisguiseWatchPanel() {
       const saving = ref(false);
       const checking = ref(false);
       const auditing = ref(false);
-      const form = ref({ enabled: false, intervalMin: 60, downloadEnabled: true, auditEnabled: true, notifyWebhook: true });
+      const actionBusy = ref('');
+      const form = ref({ enabled: false, intervalMin: 60, downloadEnabled: true, auditEnabled: true, notifyWebhook: true, autoDeploy: false, autoPush: false });
 
       // Protocol Sync Hub (external-key push/pull + extensible all-client protocol catalog)
       const psStatus = ref(null);
@@ -12060,6 +12061,8 @@ export function create_SettingsDisguiseWatchPanel() {
           downloadEnabled: c.downloadEnabled !== false,
           auditEnabled: c.auditEnabled !== false,
           notifyWebhook: c.notifyWebhook !== false,
+          autoDeploy: Boolean(c.autoDeploy),
+          autoPush: Boolean(c.autoPush),
         };
       }
 
@@ -12123,6 +12126,59 @@ export function create_SettingsDisguiseWatchPanel() {
         }
       }
 
+      async function runUpdateAction(action, key, to, extra = {}) {
+        const busyKey = `${action}:${key}`;
+        if (actionBusy.value) return;
+        actionBusy.value = busyKey;
+        try {
+          const res = await R.apiFetch('/api/system/disguise-watch/action', {
+            method: 'POST',
+            body: JSON.stringify({ action, key, to, ...extra }),
+            timeoutMs: 120000,
+          });
+          const r = (res?.results || [])[0];
+          const label = r ? `${r.key}${r.to ? ' v' + r.to : ''}` : key;
+          if (r && r.ok === false) {
+            emit('notify', `${action === 'deploy' ? '热部署' : action === 'download' ? '下载' : action === 'push' ? '推送' : '操作'} ${label} 失败：${r.error || r.result?.error || r.result?.reason || '未知错误'}`, 'error');
+          } else if (action === 'download') {
+            const st = r?.result?.status;
+            emit('notify', `安装包 ${label}：${st === 'downloaded' ? '下载完成' : st === 'exists' ? '已存在' : st === 'skipped' ? '跳过（' + (r?.result?.reason || '') + '）' : '已处理'}`);
+          } else if (action === 'deploy') {
+            emit('notify', `${label} 已热部署生效（零重启）${extra.pushAfterDeploy ? ' 并已推送给下游' : ''}`);
+          } else if (action === 'push') {
+            const rr = r?.result || {};
+            emit('notify', rr.status === 'skipped' ? `推送 ${label} 已跳过：${rr.reason || '未开启发布'}` : `已推送 ${label} 至 ${rr.pushedCount ?? 0}/${rr.totalTargets ?? 0} 台下游`);
+          } else {
+            emit('notify', `已忽略 ${label} 的更新提醒`);
+          }
+          await Promise.all([loadStatus(), loadPsStatus()]);
+        } catch (err) {
+          emit('notify', err?.message || '执行操作失败', 'error');
+        } finally {
+          actionBusy.value = '';
+        }
+      }
+
+      async function handleIncomingPending(keys, apply) {
+        const busyKey = apply ? 'incoming-apply' : 'incoming-dismiss';
+        if (psBusy.value) return;
+        psBusy.value = busyKey;
+        try {
+          const res = await R.apiFetch('/api/system/protocol-sync/incoming/apply', {
+            method: 'POST',
+            body: JSON.stringify({ keys, apply }),
+          });
+          emit('notify', apply
+            ? `已热生效 ${res?.applied?.length ?? 0} 项待确认协议更新，剩余 ${res?.remaining ?? 0} 项`
+            : `已忽略 ${res?.dismissed ?? 0} 项待确认协议更新`);
+          await Promise.all([loadPsStatus(), loadStatus()]);
+        } catch (err) {
+          emit('notify', err?.message || '处理待确认协议更新失败', 'error');
+        } finally {
+          psBusy.value = '';
+        }
+      }
+
       let timer = null;
       onMounted(() => {
         loadStatus();
@@ -12170,6 +12226,14 @@ export function create_SettingsDisguiseWatchPanel() {
                   h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
                     h('input', { type: 'checkbox', checked: !!form.value.downloadEnabled, onChange: (ev) => { form.value.downloadEnabled = ev.target.checked; } }),
                     h('span', null, '自动下载官方安装包'),
+                  ]),
+                  h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                    h('input', { type: 'checkbox', checked: !!form.value.autoDeploy, onChange: (ev) => { form.value.autoDeploy = ev.target.checked; } }),
+                    h('span', null, '自动热部署生效（零重启，可选）'),
+                  ]),
+                  h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                    h('input', { type: 'checkbox', checked: !!form.value.autoPush, onChange: (ev) => { form.value.autoPush = ev.target.checked; } }),
+                    h('span', null, '自动对接推送给下游（需开启协议发布端）'),
                   ]),
                   h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
                     h('input', { type: 'checkbox', checked: !!form.value.notifyWebhook, onChange: (ev) => { form.value.notifyWebhook = ev.target.checked; } }),
@@ -12220,6 +12284,28 @@ export function create_SettingsDisguiseWatchPanel() {
                           c.pending.download.status === 'downloaded' || c.pending.download.status === 'exists'
                             ? `安装包：${c.pending.download.status === 'downloaded' ? '已下载' : '已存在'} ${fmtSize(c.pending.download.size)}`
                             : `安装包：${c.pending.download.reason || c.pending.download.error || c.pending.download.status}`)
+                      : null,
+                    c.pending && c.pending.deploy && c.pending.deploy.status === 'deployed'
+                      ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } }, `已热部署 v${c.pending.deploy.version} · ${fmtTimeBj(c.pending.deploy.at)}`)
+                      : null,
+                    c.pending && c.pending.push
+                      ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
+                          c.pending.push.status === 'pushed'
+                            ? `已推送下游 ${c.pending.push.pushedCount ?? 0}/${c.pending.push.totalTargets ?? 0} · ${fmtTimeBj(c.pending.push.at)}`
+                            : `推送：${c.pending.push.reason || c.pending.push.error || c.pending.push.status}`)
+                      : null,
+                    c.pending
+                      ? h('div', { class: 'row', style: { gap: '4px', 'margin-top': '6px', 'flex-wrap': 'wrap' } }, [
+                          h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('download', c.key, c.pending.to) },
+                            actionBusy.value === `download:${c.key}` ? '下载中...' : (c.pending.download && (c.pending.download.status === 'downloaded' || c.pending.download.status === 'exists') ? '重新检查安装包' : '下载安装包')),
+                          h('button', { type: 'button', class: 'btn sm primary', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to) },
+                            actionBusy.value === `deploy:${c.key}` ? '部署中...' : '热部署生效'),
+                          h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to, { pushAfterDeploy: true }) },
+                            actionBusy.value === `deploy:${c.key}` ? '部署中...' : '部署并推送下游'),
+                          h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('push', c.key, c.pending.to) },
+                            actionBusy.value === `push:${c.key}` ? '推送中...' : '仅推送下游'),
+                          h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('dismiss', c.key, c.pending.to) }, '忽略'),
+                        ])
                       : null,
                   ]))
                 ),
@@ -12352,8 +12438,38 @@ export function create_SettingsDisguiseWatchPanel() {
                   h('input', { type: 'checkbox', checked: !!psForm.value.autoPushOnDetect, onChange: (ev) => { psForm.value.autoPushOnDetect = ev.target.checked; } }),
                   h('span', null, '本机检测到客户端新版时自动推送给所有下游'),
                 ]),
+                h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                  h('input', { type: 'checkbox', checked: psForm.value.autoApplyIncoming !== false, onChange: (ev) => { psForm.value.autoApplyIncoming = ev.target.checked; } }),
+                  h('span', null, '接收上游更新时自动热生效（关闭则进入待确认列表，由管理员选择性应用）'),
+                ]),
               ]),
             ]),
+
+            // Selective incoming pending updates (when autoApplyIncoming is off)
+            (psStatus.value?.incomingPending || []).length > 0
+              ? h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
+                    h('strong', { style: { 'font-size': '12.5px' } }, `待确认的上游协议更新（${psStatus.value.incomingPending.length} 项）`),
+                    h('button', { type: 'button', class: 'btn sm primary', disabled: !!psBusy.value, onClick: () => handleIncomingPending(null, true) }, psBusy.value === 'incoming-apply' ? '应用中...' : '全部热生效'),
+                  ]),
+                  h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px' } },
+                    psStatus.value.incomingPending.map((x) => h('div', {
+                      key: `${x.key}@${x.version}`,
+                      class: 'row',
+                      style: { 'justify-content': 'space-between', padding: '5px 8px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '11.5px', gap: '6px', 'flex-wrap': 'wrap' },
+                    }, [
+                      h('div', null, [
+                        h('strong', null, x.label || x.key),
+                        h('span', { class: 'mono text-muted', style: { 'margin-left': '6px' } }, `${x.key} v${x.previousVersion || '?'} → v${x.version}`),
+                        h('span', { class: 'text-muted', style: { 'margin-left': '6px' } }, `来源 ${x.source || '-'} · ${fmtTimeBj(x.receivedAt)}`),
+                      ]),
+                      h('div', { class: 'row', style: { gap: '4px' } }, [
+                        h('button', { type: 'button', class: 'btn sm primary', disabled: !!psBusy.value, onClick: () => handleIncomingPending([x.key], true) }, '热生效'),
+                        h('button', { type: 'button', class: 'btn sm', disabled: !!psBusy.value, onClick: () => handleIncomingPending([x.key], false) }, '忽略'),
+                      ]),
+                    ]))),
+                ])
+              : null,
 
             // Upstream connections (connect with someone else's external Key!)
             h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [

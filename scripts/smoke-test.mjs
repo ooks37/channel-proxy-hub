@@ -11900,6 +11900,8 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         const saved = mgr.saveConfig({ enabled: true, intervalMin: 30, downloadEnabled: false, notifyWebhook: true });
         assert.equal(saved.config.enabled, true);
         assert.equal(saved.config.intervalMin, 30);
+        assert.equal(defCfg.autoDeploy, false, "autoDeploy must default off (selective)");
+        assert.equal(defCfg.autoPush, false, "autoPush must default off (selective)");
 
         resetDynamicClientVersions();
         const mockFetcher = async (url) => {
@@ -11948,6 +11950,33 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         // Audit with previousVersions still finds no stale residue in raccoon files at current baseline
         const a2 = mgr.runAudit();
         assert.equal(a2.summary.fail, 0);
+        assert.equal(a2.summary.warn, 0, "runtime hot-upgrade must not raise audit WARNs against baked baseline");
+
+        // Selective per-update actions: deploy (hot runtime apply), push, dismiss
+        const deployCalls = [];
+        const pushCalls = [];
+        mgr.onDeployUpdate = async (key, version) => { deployCalls.push({ key, version }); };
+        mgr.onPushUpdate = async (key, version) => { pushCalls.push({ key, version }); return { ok: true, pushedCount: 1, totalTargets: 2 }; };
+        const actDeploy = await mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.3", pushAfterDeploy: false });
+        assert.equal(actDeploy.ok, true);
+        assert.equal(actDeploy.results[0].ok, true);
+        assert.equal(actDeploy.results[0].result.status, "deployed");
+        assert.equal(deployCalls.length, 1);
+        assert.equal(deployCalls[0].key, "raccoon");
+        assert.equal(pushCalls.length, 0, "deploy without pushAfterDeploy must not push");
+        assert.equal(actDeploy.pendingUpdates[0].deploy.status, "deployed");
+
+        const actPush = await mgr.performUpdateAction({ action: "push", key: "raccoon", to: "1.3.3" });
+        assert.equal(actPush.results[0].ok, true);
+        assert.equal(actPush.results[0].result.status, "pushed");
+        assert.equal(pushCalls.length, 1);
+        assert.equal(actPush.pendingUpdates[0].push.pushedCount, 1);
+
+        const actDismiss = await mgr.performUpdateAction({ action: "dismiss", key: "raccoon", to: "1.3.3" });
+        assert.equal(actDismiss.ok, true);
+        assert.equal(actDismiss.pendingUpdates.length, 0, "dismiss must remove the pending entry");
+        await assert.rejects(() => mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.3" }), /未找到对应的待同步更新项/);
+        await assert.rejects(() => mgr.performUpdateAction({ action: "bogus", key: "raccoon" }), /仅支持/);
     }
     finally {
         resetDynamicClientVersions();
@@ -12654,4 +12683,165 @@ test("83. v1.9.1: Optional Invite Code Input Across All 13 Invite-Capable Channe
     assert.ok(mainJs.includes('key:"cph-login-inv"'), "index bundle missing non-SMS inviteCode input");
     assert.ok(mainJs.includes('key:"pw-sms-inv"'), "index bundle missing SMS inviteCode input");
     assert.ok(mainJs.includes("inviteCode:b.value.inviteCode.trim()||void 0"), "index bundle must forward inviteCode on SMS send/verify");
+});
+
+
+test("84. v1.10.0: Selective Disguise Update Pipeline — per-item download/deploy/push/dismiss, audit baked-baseline semantics, selective incoming protocol apply & UI parity", async () => {
+    const fsMod = await import("node:fs");
+    const osMod = await import("node:os");
+    const pathMod = await import("node:path");
+    const { DisguiseWatchManager } = await import("../dist/core/disguise/disguise-watch-manager.js");
+    const { runDisguiseAudit } = await import("../dist/core/disguise/disguise-audit.js");
+    const { ProtocolSyncManager } = await import("../dist/core/disguise/protocol-sync-manager.js");
+    const { getClientVersionSnapshot, resetDynamicClientVersions, getDynamicClientVersion } = await import("../dist/core/disguise/version-sync.js");
+    const { getWorkBuddyWebUa, getModelScopeWebUa, buildBrowserEmulationProfile, getChromeDisguiseVersion } = await import("../dist/core/auth/remote-browser-session.js").then(async (rb) => ({
+        getWorkBuddyWebUa: (await import("../dist/channels/workbuddy-shared/disguise.js")).getWorkBuddyWebUa,
+        getModelScopeWebUa: (await import("../dist/channels/modelscope-shared/core.js")).getModelScopeWebUa,
+        buildBrowserEmulationProfile: rb.buildBrowserEmulationProfile,
+        getChromeDisguiseVersion: rb.getChromeDisguiseVersion,
+    }));
+
+    // 1. Dynamic UA getters follow runtime chrome version (no source edit needed for hot deploy)
+    resetDynamicClientVersions();
+    try {
+        const { setDynamicClientVersion } = await import("../dist/core/disguise/version-sync.js");
+        const { WB_WEB_UA, MODELSCOPE_WEB_UA } = await import("../dist/channels/workbuddy-shared/disguise.js").then(async (wb) => ({
+            WB_WEB_UA: wb.WB_WEB_UA,
+            MODELSCOPE_WEB_UA: (await import("../dist/channels/modelscope-shared/core.js")).MODELSCOPE_WEB_UA,
+        }));
+        assert.ok(WB_WEB_UA.includes("Chrome/159.0.8154.59"), "baked UA constant keeps baseline literal");
+        assert.ok(MODELSCOPE_WEB_UA.includes("Chrome/159.0.8154.59"));
+        assert.ok(getWorkBuddyWebUa().includes("Chrome/159.0.8154.59"));
+        assert.ok(getModelScopeWebUa().includes("Chrome/159.0.8154.59"));
+        assert.equal(buildBrowserEmulationProfile("zh-CN").userAgentMetadata.fullVersion, "159.0.8154.59");
+
+        setDynamicClientVersion("chrome", "159.0.8154.107");
+        assert.ok(getWorkBuddyWebUa().includes("Chrome/159.0.8154.107"), "WorkBuddy web UA must follow runtime chrome version");
+        assert.ok(getModelScopeWebUa().includes("Chrome/159.0.8154.107"), "ModelScope web UA must follow runtime chrome version");
+        const prof = buildBrowserEmulationProfile("zh-CN");
+        assert.equal(prof.userAgentMetadata.fullVersion, "159.0.8154.107");
+        assert.ok(prof.userAgent.includes("Chrome/159.0.0.0"));
+        assert.deepEqual(getChromeDisguiseVersion(), { full: "159.0.8154.107", major: "159" });
+    } finally {
+        resetDynamicClientVersions();
+    }
+
+    // 2. Audit semantics: runtime hot-upgraded versions do NOT produce WARNs against baked source baseline
+    const hubRoot = pathMod.resolve(pathMod.dirname(new URL(import.meta.url).pathname), "..");
+    const fakeSnap = {
+        clients: {
+            ...getClientVersionSnapshot().clients,
+            raccoon: { ...getClientVersionSnapshot().clients.raccoon, activeVersion: "1.3.3" },
+            chrome: { ...getClientVersionSnapshot().clients.chrome, activeVersion: "159.0.8154.107" },
+        },
+    };
+    const auditHot = runDisguiseAudit({ hubDir: hubRoot, snapshot: fakeSnap, previousVersions: { raccoon: "1.3.2", chrome: "159.0.8154.59" } });
+    assert.equal(auditHot.summary.fail, 0);
+    assert.equal(auditHot.summary.warn, 0, "hot-upgraded runtime versions must not trigger source WARNs");
+    assert.equal(auditHot.versionRows.find((r) => r.key === "raccoon").upgraded, true);
+
+    // 3. Selective incoming protocol apply (autoApplyIncoming=false queues pending; admin applies selectively)
+    const db = (await import("../dist/db/index.js")).createDatabase(":memory:");
+    const ps = new ProtocolSyncManager({ db });
+    try {
+        const cfg = ps.saveConfig({ enabled: true, receiverEnabled: true, autoApplyIncoming: false, nodeName: "node-selective" });
+        const receiveKey = ps.revealReceiveKey().receiveKey;
+        assert.ok(receiveKey && receiveKey.length > 8);
+        const fakeReq = { headers: { authorization: `Bearer ${receiveKey}` } };
+        const pushRes = ps.receivePush(fakeReq, {
+            sourceNode: "master",
+            clients: [
+                { key: "bohriumCustom", label: "Bohrium Custom", channelId: "bohrium", version: "2.5.0", userAgent: "Bohr/{{version}}" },
+                { key: "otherCli", label: "Other", channelId: "trae", version: "1.4.0" },
+            ],
+        });
+        assert.equal(pushRes.ok, true);
+        assert.equal(pushRes.appliedCount, 0, "autoApplyIncoming=false must not hot-apply automatically");
+        assert.equal(pushRes.pendingCount, 2);
+        const st = ps.getStatus();
+        assert.equal(st.incomingPending.length, 2);
+        assert.equal(st.clients.some((c) => c.key === "bohriumCustom"), false, "pending incoming client must not be active before apply");
+
+        const applied = ps.applyIncomingPending({ keys: ["bohriumCustom"], apply: true });
+        assert.equal(applied.ok, true);
+        assert.equal(applied.applied.length, 1);
+        assert.equal(applied.remaining, 1, "unselected pending items must stay pending");
+        const st2 = ps.getStatus();
+        assert.equal(st2.clients.find((c) => c.key === "bohriumCustom").version, "2.5.0");
+        assert.equal(st2.clients.find((c) => c.key === "bohriumCustom").source, "push:master");
+        const dismissed = ps.applyIncomingPending({ keys: ["otherCli"], apply: false });
+        assert.equal(dismissed.dismissed, 1);
+        assert.equal(dismissed.remaining, 0);
+        assert.equal(ps.getStatus().incomingPending.length, 0);
+    } finally {
+        db.close();
+    }
+
+    // 3b. Protocol sync: subscribe failure gracefully falls back to pull; upstream add restarts schedule
+    {
+        const db2 = (await import("../dist/db/index.js")).createDatabase(":memory:");
+        const ps2 = new ProtocolSyncManager({ db: db2 });
+        ps2.saveConfig({ enabled: true, receiverEnabled: true, nodeName: "node-b", selfPublicUrl: "https://node-b.example.com", pullIntervalMin: 15 });
+        ps2.addUpstream({ name: "Master", baseUrl: "https://master.example.com", apiKey: "cph_ps_1234567890abcdef", clientFilter: ["*"], autoRegisterPush: true });
+        // Inject fetcher: /subscribe returns 403 (SSRF/rejected), /feed returns ok payload
+        let subscribeCalls = 0;
+        let feedCalls = 0;
+        ps2.fetcher = async (url) => {
+            if (url.endsWith("/api/protocol-sync/subscribe")) {
+                subscribeCalls++;
+                return new Response(JSON.stringify({ ok: false, error: "blocked" }), { status: 403, headers: { "content-type": "application/json" } });
+            }
+            if (url.endsWith("/api/protocol-sync/feed")) {
+                feedCalls++;
+                return new Response(JSON.stringify({ ok: true, revision: 7, clients: [{ key: "bohriumCustom", version: "2.5.0", channelId: "bohrium" }] }), { status: 200, headers: { "content-type": "application/json" } });
+            }
+            throw new Error("unexpected " + url);
+        };
+        const upsId = ps2.getStatus().upstreams[0].id;
+        const syncOut = await ps2.syncFromUpstream(upsId);
+        assert.equal(subscribeCalls, 1);
+        assert.equal(feedCalls, 1, "failed subscribe must fall back to pull feed");
+        assert.equal(syncOut.ok, true);
+        assert.equal(syncOut.mode, "pull-fallback");
+        assert.equal(syncOut.subscribed, false);
+        assert.equal(syncOut.appliedCount, 1);
+        assert.equal(ps2.getStatus().upstreams[0].subscribed, false);
+        ps2.stopSchedule();
+        db2.close();
+    }
+
+    // 4. API routes: disguise-watch/action & protocol-sync/incoming/apply
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const badAct = await app.inject({ method: "POST", url: "/api/system/disguise-watch/action", payload: { action: "bogus", key: "raccoon" } });
+        assert.equal(badAct.statusCode, 400);
+        const missingAct = await app.inject({ method: "POST", url: "/api/system/disguise-watch/action", payload: { action: "deploy", key: "raccoon", to: "1.3.3" } });
+        assert.equal(missingAct.statusCode, 404);
+        const incRes = await app.inject({ method: "POST", url: "/api/system/protocol-sync/incoming/apply", payload: { apply: false } });
+        assert.equal(incRes.statusCode, 200);
+        assert.equal(incRes.json().ok, true);
+        const cfgStatus = (await app.inject({ method: "GET", url: "/api/system/disguise-watch/status" })).json();
+        assert.equal(cfgStatus.config.autoDeploy, false);
+        assert.equal(cfgStatus.config.autoPush, false);
+    } finally {
+        await app.close();
+    }
+
+    // 5. UI parity markers
+    const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const overlayJs = fsMod.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
+    assert.equal(proJs, overlayJs, "cph-pro-views.js overlay and dist asset must stay identical");
+    for (const marker of [
+        "/api/system/disguise-watch/action",
+        "/api/system/protocol-sync/incoming/apply",
+        "自动热部署生效（零重启，可选）",
+        "自动对接推送给下游（需开启协议发布端）",
+        "热部署生效",
+        "部署并推送下游",
+        "仅推送下游",
+        "待确认的上游协议更新",
+        "接收上游更新时自动热生效",
+    ]) {
+        assert.ok(proJs.includes(marker), "SettingsDisguiseWatchPanel missing selective-update marker: " + marker);
+    }
 });

@@ -223,7 +223,16 @@ export async function buildApp(options = {}) {
         db,
         rootDir: path.resolve(__dirname, '..'),
         notifier,
-        onVersionsUpdated: (updates) => protocolSyncManager.handleLocalVersionUpdates(updates),
+        // Explicit selective "deploy": hot-apply the new version to the runtime registry (zero restart)
+        // and register it in the protocol override catalog. Source constants still require a release sync.
+        onDeployUpdate: async (key, version) => {
+            protocolSyncManager.upsertClientProtocol({ key, version }, { source: 'disguise-deploy' });
+        },
+        // Explicit selective "push/对接": broadcast the deployed client version to downstream nodes.
+        onPushUpdate: async (key, version) => {
+            protocolSyncManager.upsertClientProtocol({ key, version }, { source: 'disguise-deploy' });
+            return protocolSyncManager.pushToSubscribers({ clientKeys: [key], trigger: 'disguise-watch' });
+        },
     });
     const app = Fastify({
         logger: false,
