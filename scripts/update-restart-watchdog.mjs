@@ -163,6 +163,12 @@ if (args.daemonized !== 'true' && process.env.CPH_WATCHDOG_NO_FORK !== '1') {
 
     appendStep('restart', 'running', '正在触发服务平滑重启...');
     const method = triggerProcessRestart();
+    if (method === 'signal-noop' && parentPid > 1 && isPidAlive(parentPid)) {
+        // Nothing restarted the hub: fail fast so the still-running old process releases the job lock.
+        appendStep('restart', 'error', '未能触发服务重启（pm2 不可用且无法向父进程发送 SIGTERM）');
+        writeState({ status: 'failed', healthOk: false, restarted: false, completedAt: Date.now(), error: '看门狗未能触发服务重启，请手动重启服务' });
+        process.exit(1);
+    }
     appendStep('restart', 'ok', `已执行重启 (${method})，等待新进程上线并探活 /health...`);
 
     const healthy = await waitForHealth(healthTimeoutMs, parentPid > 1);

@@ -145,6 +145,19 @@ async function runOnlineSqliteBackup(adapter, target) {
     return 'vacuum-into';
 }
 
+const RESTART_FINAL_STATUSES = new Set(['succeeded', 'failed', 'rolled_back']);
+
+/**
+ * How long a 'restarting' job may stay silent before it is declared failed. Measured from the watchdog's last
+ * state write (not job start: verify/smoke can take minutes). Rollback with `npm ci` needs far longer.
+ */
+export function computeRestartBudget(job = {}) {
+    const budgetMs = job.restoreDepsOnRollback ? 540_000 : 150_000;
+    const stepAts = Array.isArray(job.steps) ? job.steps.map((s) => Number(s?.at) || 0) : [];
+    const lastActivityAt = Math.max(Number(job.startedAt) || 0, Number(job.updatedAt) || 0, ...stepAts);
+    return { budgetMs, lastActivityAt, deadlineAt: lastActivityAt + budgetMs };
+}
+
 export function classifyUpdateMode(changedFiles) {
     const files = Array.isArray(changedFiles) ? changedFiles.map((f) => String(f || '').trim()).filter(Boolean) : [];
     if (files.length === 0) return 'up-to-date';
@@ -399,6 +412,47 @@ export class SystemUpdateManager {
         }
     }
 
+    /** Back-fill the real result of a restart (known only after the watchdog's health check) into history. */
+    _markHistoryOutcome(id, outcome, error = null) {
+        if (!id || !outcome) return;
+        try {
+            const hist = this.getHistory();
+            const entry = hist.find((h) => h && h.id === id);
+            if (!entry || entry.outcome === outcome) return;
+            entry.outcome = outcome;
+            if (error) entry.error = redactSensitiveText(String(error)).slice(0, 300);
+            this.db?.prepare?.('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')?.run(HISTORY_META_KEY, JSON.stringify(hist));
+        } catch {
+            // ignore
+        }
+    }
+
+    /** Old process still alive with a 'restarting' job: the restart never happened. Free the job lock. */
+    _releaseStuckRestart(job, persisted = null) {
+        if (!job || this.activeJob !== job || job.status !== 'restarting') return false;
+        const final = persisted && persisted.id === job.id && RESTART_FINAL_STATUSES.has(persisted.status) ? persisted : null;
+        const next = final || {
+            ...job,
+            ...(persisted && persisted.id === job.id ? { steps: persisted.steps || job.steps } : {}),
+            status: 'failed',
+            completedAt: Date.now(),
+            error: '看门狗未能触发服务重启（当前进程仍在运行），任务已释放；请手动重启服务或重试',
+        };
+        Object.assign(job, next);
+        try { this._writePersistedState(job); } catch { /* ignore */ }
+        this._markHistoryOutcome(job.id, job.status, job.error);
+        this.activeJob = null;
+        return true;
+    }
+
+    _armRestartGuard(job) {
+        const { budgetMs } = computeRestartBudget(job);
+        const t = setTimeout(() => {
+            try { this._releaseStuckRestart(job, this._readPersistedState()); } catch { /* ignore */ }
+        }, budgetMs + 5_000);
+        t.unref?.();
+    }
+
     getLocalGitInfo() {
         try {
             const gitDir = path.join(this.rootDir, '.git');
@@ -636,6 +690,9 @@ export class SystemUpdateManager {
         const local = this.getLocalGitInfo();
         const config = this.getConfig();
         let persisted = this._readPersistedState();
+        if (this.activeJob && this.activeJob.status === 'restarting' && persisted && persisted.id === this.activeJob.id && RESTART_FINAL_STATUSES.has(persisted.status)) {
+            this._releaseStuckRestart(this.activeJob, persisted);
+        }
         if (!this.activeJob && persisted && persisted.status === 'running' && Number(persisted.pid) !== process.pid) {
             // The process that owned this job died mid-update (crash/OOM/manual restart): never leave the UI spinning.
             persisted = {
@@ -657,7 +714,7 @@ export class SystemUpdateManager {
                     completedAt: persisted.completedAt || Date.now(),
                     error: null,
                 };
-            } else if (Date.now() - Number(persisted.startedAt || 0) > 75_000) {
+            } else if (Date.now() > computeRestartBudget(persisted).deadlineAt) {
                 persisted = {
                     ...persisted,
                     status: 'failed',
@@ -665,6 +722,9 @@ export class SystemUpdateManager {
                     error: persisted.error || '重启状态超时，请查看当前版本或 data/update-watchdog.log',
                 };
             }
+        }
+        if (!this.activeJob && persisted?.id && persisted.restarted && RESTART_FINAL_STATUSES.has(persisted.status)) {
+            this._markHistoryOutcome(persisted.id, persisted.status, persisted.status === 'succeeded' ? null : persisted.error);
         }
         const inFlightCount = this.router?.listInFlightRequests?.()?.length ?? 0;
         const pm2Managed = process.env.pm_id !== undefined || process.env.PM2_HOME !== undefined;
@@ -1375,7 +1435,10 @@ export class SystemUpdateManager {
             job.reloadWebSuggested = changedFiles.some((f) => f.startsWith('dist/web/'));
             pushStep('watchdog', 'ok', '正在启动独立看门狗执行平滑重启（启动异常将自动回滚）...');
             if (!options._dryRunNoRestart) {
+                job.restoreDepsOnRollback = depsInstalled;
+                this._writePersistedState(job);
                 this._spawnRestartWatchdog(job, false, depsInstalled, config.proxyId);
+                this._armRestartGuard(job);
             } else {
                 job.status = 'succeeded';
                 job.completedAt = Date.now();
@@ -1527,6 +1590,7 @@ export class SystemUpdateManager {
             pushStep('watchdog', 'ok', '正在启动独立看门狗重启回滚版本...');
             if (!options._dryRunNoRestart) {
                 this._spawnRestartWatchdog(job, true, false);
+                this._armRestartGuard(job);
             } else {
                 job.status = 'succeeded';
                 job.completedAt = Date.now();

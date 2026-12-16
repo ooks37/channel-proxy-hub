@@ -10304,6 +10304,9 @@ export function create_SettingsUpdatePanel() {
                             h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '3px', flex: '1', 'min-width': '180px' } }, [
                               h('div', { class: 'row', style: { gap: '6px', 'align-items': 'center' } }, [
                                 h('span', { class: wt(['pill', item.action === 'rollback' ? 'amber' : 'blue']), style: { 'font-size': '10px' } }, item.action === 'rollback' ? '回滚' : '热更新'),
+                                item.outcome === 'rolled_back' || item.outcome === 'failed'
+                                  ? h('span', { class: wt(['pill', item.outcome === 'rolled_back' ? 'amber' : 'red']), style: { 'font-size': '10px' }, title: item.error || '' }, item.outcome === 'rolled_back' ? '已自动回滚' : '重启失败')
+                                  : null,
                                 h('span', { class: 'mono', style: { 'font-size': '12px', 'font-weight': '600', color: 'var(--ink)' } }, `${item.fromShortSha} → ${item.toShortSha}`),
                                 item.durationMs ? h('span', { class: 'text-muted mono', style: { 'font-size': '10.5px' } }, `${(item.durationMs / 1000).toFixed(1)}s`) : null,
                               ]),

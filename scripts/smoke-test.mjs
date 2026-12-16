@@ -9236,6 +9236,44 @@ test("67. 2026-12-13b: GitHub Online Hot-Update Engine, APIs, Mode Classifier, R
     assert.equal(manifestsDifferBeyondVersion({ pkg: [pkgA, pkgB], lock: [lockA, lockC] }), true, "locked version change must be full-deps");
     const stripped = stripSensitiveEnv({ PATH: "/bin", ["ADMIN_" + "PASS" + "WORD"]: "x", GLOBAL_GATEWAY_KEY: "y", REQUIRE_CHANNEL_API_KEY: "1" });
     assert.deepEqual(stripped, { PATH: "/bin" }, "child env must not carry hub secrets");
+    {
+        // Restart budget is activity-based and longer when the watchdog may have to run npm ci
+        const { computeRestartBudget, SystemUpdateManager: SUM } = await import("../dist/core/system/update-manager.js");
+        assert.equal(computeRestartBudget({ startedAt: 1000 }).budgetMs, 150_000);
+        assert.equal(computeRestartBudget({ startedAt: 1000, restoreDepsOnRollback: true }).budgetMs, 540_000);
+        assert.equal(computeRestartBudget({ startedAt: 1000, steps: [{ at: 5000 }], updatedAt: 3000 }).lastActivityAt, 5000);
+        // A 'restarting' job is released once the watchdog has written a final state; history gets the outcome
+        const fsM = await import("node:fs");
+        const osM = await import("node:os");
+        const pathM = await import("node:path");
+        const { createDatabase: mkDb } = await import("../dist/db/index.js");
+        const tmpRoot = fsM.mkdtempSync(pathM.join(osM.tmpdir(), "cph-upd-guard-"));
+        const gdb = mkDb(":memory:");
+        try {
+            const um = new SUM({ db: gdb, dbPath: ":memory:", rootDir: tmpRoot });
+            const job = { id: "upd-guard1", action: "update", pid: process.pid, status: "restarting", restarted: true, startedAt: Date.now(), steps: [] };
+            um.activeJob = job;
+            um._recordHistory({ id: job.id, action: "update", fromSha: "a".repeat(40), toSha: "b".repeat(40), at: Date.now() });
+            // Simulate the watchdog writing its final state (the manager skips its own state IO for :memory: DBs)
+            const stPath = pathM.join(tmpRoot, "data", "update-state.json");
+            fsM.mkdirSync(pathM.dirname(stPath), { recursive: true });
+            fsM.writeFileSync(stPath, JSON.stringify({ ...job, status: "failed", error: "boom", completedAt: Date.now() }));
+            await um.getStatus();
+            assert.equal(um.activeJob, null, "final watchdog state must release the job lock in the old process");
+            assert.equal(um.getHistory()[0].outcome, "failed", "history entry must carry the real restart outcome");
+            // No final state and still running past the budget: guard releases it too
+            const job2 = { id: "upd-guard2", action: "update", pid: process.pid, status: "restarting", restarted: true, startedAt: Date.now(), steps: [] };
+            um.activeJob = job2;
+            um._writePersistedState(job2);
+            assert.equal(um._releaseStuckRestart(job2, um._readPersistedState()), true);
+            assert.equal(um.activeJob, null);
+            assert.equal(job2.status, "failed");
+        }
+        finally {
+            gdb.close?.();
+            fsM.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+    }
 
     // 3. Admin API routes: status, config validation & persistence, rollback guards
     const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
