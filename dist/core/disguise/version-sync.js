@@ -125,7 +125,7 @@ async function defaultFetch(url, init = {}) {
 
 export async function probeVersion(key, fetcher) {
     const f = fetcher || defaultFetch;
-    const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36';
+    const ua = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${getDynamicClientVersion('chrome')} Safari/537.36`;
     if (key === 'workbuddyCn' || key === 'workbuddyIntl') {
         const host = key === 'workbuddyIntl' ? 'https://www.workbuddy.ai' : 'https://www.workbuddy.cn';
         const res = await f(`${host}/v2/update?platform=workbuddy-win32-x64-user`, { headers: { Accept: 'application/json', 'User-Agent': ua } });

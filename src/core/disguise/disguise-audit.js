@@ -6,12 +6,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { CLIENT_VERSION_DEFAULTS, compareSemver } from './version-sync.js';
+import { CLIENT_VERSION_DEFAULTS, compareSemver, getDynamicClientVersion } from './version-sync.js';
 import { assertSafeOutboundUrl, assertSafeResolvedHost } from '../egress/ssrf-guard.js';
 
-const PROBE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36';
 const FETCH_TIMEOUT_MS = 20_000;
 const MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024; // 1 GiB safety cap
+const ARTIFACT_MAX_REDIRECTS = 5;
+const ARTIFACT_IDLE_TIMEOUT_MS = 60_000; // abort when no body bytes arrive for 60s
+const ARTIFACT_TOTAL_TIMEOUT_MS = 30 * 60_000; // hard cap for one artifact download
+const ARTIFACT_DISK_RESERVE_BYTES = 2 * 1024 * 1024 * 1024; // keep >= 2 GiB free for SQLite/WAL/logs
+const ARTIFACT_UNKNOWN_SIZE_ESTIMATE = 600 * 1024 * 1024; // assumed size when no Content-Length
+const ARTIFACT_DOWNLOADS_IN_FLIGHT = new Set();
+
+/** Probe/download UA follows the runtime (hot-deployed) Chrome disguise version instead of a frozen literal. */
+function getProbeUa() {
+    const v = getDynamicClientVersion('chrome', CLIENT_VERSION_DEFAULTS.chrome?.version) || '159.0.8154.59';
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v} Safari/537.36`;
+}
 
 function fetchWithTimeout(url, init = {}) {
     const ctrl = new AbortController();
@@ -230,13 +241,13 @@ export function runDisguiseAudit(opts = {}) {
 }
 
 async function fetchJson(url, init = {}) {
-    const res = await fetchWithTimeout(url, { ...init, headers: { Accept: 'application/json', 'User-Agent': PROBE_UA, ...(init.headers || {}) } });
+    const res = await fetchWithTimeout(url, { ...init, headers: { Accept: 'application/json', 'User-Agent': getProbeUa(), ...(init.headers || {}) } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
 }
 
 async function fetchText(url, init = {}) {
-    const res = await fetchWithTimeout(url, { ...init, headers: { 'User-Agent': PROBE_UA, ...(init.headers || {}) } });
+    const res = await fetchWithTimeout(url, { ...init, headers: { 'User-Agent': getProbeUa(), ...(init.headers || {}) } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.text();
 }
@@ -263,7 +274,7 @@ export async function resolveArtifactUrl(key, version) {
                 return { skipped: 'no url in latest.yml' };
             }
             case 'raccoon': {
-                const res = await fetchWithTimeout('https://www.xiaohuanxiong.com/download/catalog?platform=windows-x64', { redirect: 'manual', headers: { 'User-Agent': PROBE_UA } });
+                const res = await fetchWithTimeout('https://www.xiaohuanxiong.com/download/catalog?platform=windows-x64', { redirect: 'manual', headers: { 'User-Agent': getProbeUa() } });
                 if (res.status >= 300 && res.status < 400 && res.headers.get('location')) return { url: res.headers.get('location') };
                 return { skipped: `catalog HTTP ${res.status}` };
             }
@@ -345,29 +356,127 @@ export async function downloadArtifact(key, version, downloadsRoot) {
     if (fs.existsSync(file)) {
         return { status: 'exists', url: safeUrl, file, size: fs.statSync(file).size };
     }
-    const res = await fetchWithTimeout(safeUrl, { headers: { 'User-Agent': PROBE_UA }, timeoutMs: 120_000, redirect: 'error' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    fs.mkdirSync(dir, { recursive: true });
+    // One in-flight download per target file (background auto-download + manual action may race on the same .part).
+    if (ARTIFACT_DOWNLOADS_IN_FLIGHT.has(file)) {
+        return { status: 'skipped', reason: 'download_in_progress' };
+    }
+    ARTIFACT_DOWNLOADS_IN_FLIGHT.add(file);
+    const ctrl = new AbortController();
+    let idleTimer = null;
+    const armIdle = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => ctrl.abort(new Error('下载停滞超时')), ARTIFACT_IDLE_TIMEOUT_MS);
+        idleTimer.unref?.();
+    };
+    const totalTimer = setTimeout(() => ctrl.abort(new Error('下载总时长超时')), ARTIFACT_TOTAL_TIMEOUT_MS);
+    totalTimer.unref?.();
     const tmp = file + '.part';
-    const hash = crypto.createHash('sha256');
-    const out = fs.createWriteStream(tmp);
-    let size = 0;
+    let out = null;
     try {
+        armIdle();
+        // Follow redirects manually so every hop is re-validated against the SSRF guard
+        // (GitHub releases / VS Marketplace / npm tarballs all 30x to a CDN host).
+        let currentUrl = safeUrl;
+        let res = null;
+        for (let hop = 0; hop <= ARTIFACT_MAX_REDIRECTS; hop++) {
+            res = await fetch(currentUrl, { headers: { 'User-Agent': getProbeUa() }, redirect: 'manual', signal: ctrl.signal });
+            if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+                try { await res.body?.cancel(); } catch { /* ignore */ }
+                if (hop === ARTIFACT_MAX_REDIRECTS) throw new Error('重定向次数过多');
+                currentUrl = await assertSafeArtifactUrl(new URL(res.headers.get('location'), currentUrl).toString());
+                armIdle();
+                continue;
+            }
+            break;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const declared = Number(res.headers.get('content-length')) || 0;
+        if (declared > MAX_ARTIFACT_BYTES) throw new Error('安装包超过 1GiB 安全上限');
+        fs.mkdirSync(dir, { recursive: true });
+        assertDiskHeadroom(dir, declared);
+        const hash = crypto.createHash('sha256');
+        out = fs.createWriteStream(tmp);
+        let size = 0;
         for await (const chunk of res.body) {
+            armIdle();
             size += chunk.length;
             if (size > MAX_ARTIFACT_BYTES) {
                 throw new Error('安装包超过 1GiB 安全上限');
             }
-            out.write(chunk);
             hash.update(chunk);
+            if (!out.write(chunk)) {
+                await new Promise((resolve, reject) => {
+                    const onDrain = () => { out.off('error', onErr); resolve(); };
+                    const onErr = (e) => { out.off('drain', onDrain); reject(e); };
+                    out.once('drain', onDrain);
+                    out.once('error', onErr);
+                });
+            }
         }
         await new Promise((resolve, reject) => out.end((e) => (e ? reject(e) : resolve())));
         fs.renameSync(tmp, file);
+        return { status: 'downloaded', url: currentUrl, file, size, sha256: hash.digest('hex') };
     }
     catch (err) {
-        try { out.destroy(); } catch { /* ignore */ }
+        try { out?.destroy(); } catch { /* ignore */ }
         try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
         throw err;
     }
-    return { status: 'downloaded', url: safeUrl, file, size, sha256: hash.digest('hex') };
+    finally {
+        if (idleTimer) clearTimeout(idleTimer);
+        clearTimeout(totalTimer);
+        ARTIFACT_DOWNLOADS_IN_FLIGHT.delete(file);
+    }
+}
+
+/** Refuse to start a download that would leave the volume with less than the reserve headroom. */
+function assertDiskHeadroom(dir, declaredBytes) {
+    if (typeof fs.statfsSync !== 'function') return;
+    let st;
+    try {
+        st = fs.statfsSync(dir);
+    }
+    catch {
+        return;
+    }
+    const free = Number(st.bavail) * Number(st.bsize);
+    const need = (declaredBytes || ARTIFACT_UNKNOWN_SIZE_ESTIMATE) + ARTIFACT_DISK_RESERVE_BYTES;
+    if (Number.isFinite(free) && free < need) {
+        throw new Error(`磁盘剩余空间不足：可用 ${(free / 1073741824).toFixed(2)} GiB，需要至少 ${(need / 1073741824).toFixed(2)} GiB（含 ${(ARTIFACT_DISK_RESERVE_BYTES / 1073741824).toFixed(0)} GiB 保留），已跳过下载`);
+    }
+}
+
+/**
+ * Delete downloaded artifacts of `key` except the versions in `keepVersions`.
+ * Only touches <downloadsRoot>/<key>/<version>/ directories; never follows symlinks.
+ */
+export function pruneArtifactDownloads(downloadsRoot, key, keepVersions = []) {
+    const safeKey = String(key || '').trim();
+    if (!/^[A-Za-z][A-Za-z0-9_-]{1,48}$/.test(safeKey)) return { removed: [] };
+    const keyDir = path.join(path.resolve(downloadsRoot), safeKey);
+    const keep = new Set((keepVersions || []).map((v) => String(v)));
+    const removed = [];
+    let entries = [];
+    try {
+        entries = fs.readdirSync(keyDir, { withFileTypes: true });
+    }
+    catch {
+        return { removed };
+    }
+    for (const ent of entries) {
+        if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+        if (keep.has(ent.name)) continue;
+        if (!/^[0-9A-Za-z._-]{1,48}$/.test(ent.name) || ent.name.includes('..')) continue;
+        const target = path.join(keyDir, ent.name);
+        const inFlight = Array.from(ARTIFACT_DOWNLOADS_IN_FLIGHT).some((f) => f.startsWith(target + path.sep));
+        if (inFlight) continue;
+        try {
+            fs.rmSync(target, { recursive: true, force: true });
+            removed.push(ent.name);
+        }
+        catch {
+            // best-effort
+        }
+    }
+    return { removed };
 }

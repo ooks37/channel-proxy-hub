@@ -11970,7 +11970,14 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(actPush.results[0].ok, true);
         assert.equal(actPush.results[0].result.status, "pushed");
         assert.equal(pushCalls.length, 1);
-        assert.equal(actPush.pendingUpdates[0].push.pushedCount, 1);
+        assert.equal(actPush.results[0].result.pushedCount, 1);
+        assert.equal(actPush.pendingUpdates.length, 0, "deployed + pushed update must resolve immediately, not at the next check");
+        assert.ok(mgr.getStatus().state.history.some((h) => h.type === "update-resolved" && h.key === "raccoon" && h.to === "1.3.3"));
+
+        // Re-detect the same version (runtime reset to baseline) to exercise the dismiss path
+        resetDynamicClientVersions();
+        const r3 = await mgr.runCheck({ trigger: "manual", fetcher: mockFetcher });
+        assert.equal(r3.pendingUpdates.length, 1, "update must be detected again after runtime reset");
 
         const actDismiss = await mgr.performUpdateAction({ action: "dismiss", key: "raccoon", to: "1.3.3" });
         assert.equal(actDismiss.ok, true);

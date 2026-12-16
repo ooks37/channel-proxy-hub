@@ -234,6 +234,7 @@ export async function buildApp(options = {}) {
         },
         // Explicit selective "push/对接": ensure the hot version is live, then broadcast to downstream nodes.
         // Push does NOT bypass deploy: the runtime version is only applied when the admin explicitly asks.
+        canPush: () => protocolSyncManager.hasPushTargets(),
         onPushUpdate: async (key, version) => {
             return protocolSyncManager.pushToSubscribers({ clientKeys: [key], trigger: 'disguise-watch' });
         },
@@ -243,6 +244,8 @@ export async function buildApp(options = {}) {
         trustProxy: ['127.0.0.1', '::1', '::ffff:127.0.0.1'],
         bodyLimit: 100 * 1024 * 1024,
         keepAliveTimeout: 65_000,
+        // Hijacked SSE streams are invisible to Fastify; without this, close() waits on them until the 10s force-exit.
+        forceCloseConnections: true,
     });
     app.addContentTypeParser('multipart/form-data', { parseAs: 'buffer' }, async (req, body) => {
         const ct = String(req.headers['content-type'] || '');
@@ -525,6 +528,13 @@ export async function buildApp(options = {}) {
     app.addHook('onRequest', async (req, reply) => {
         const pathname = normalizeRequestPathname(req.url);
         if (isAdminApiPath(pathname) && !PUBLIC_ADMIN_PATHS.has(pathname)) {
+            const method = String(req.method || 'GET').toUpperCase();
+            const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+            // Browsers always send Sec-Fetch-Site; only same-origin (console) or none (typed/bookmark) may mutate.
+            // Blocks same-site subdomain pages whose requests would otherwise carry the SameSite=Strict cookie.
+            if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+                return reply.code(403).send({ error: '已拒绝跨站管理请求' });
+            }
             if (!verifyAdminRequest(req)) {
                 return reply.code(401).send({ error: '请先登录管理后台' });
             }
@@ -703,13 +713,33 @@ export async function buildApp(options = {}) {
         disguiseWatchManager.startSchedule();
         protocolSyncManager.startSchedule();
     }
+    // preClose runs before the HTTP server is closed: stop background work, give in-flight upstream requests
+    // a short grace period, then abort the rest so streams end instead of pinning the shutdown.
+    app.addHook('preClose', async () => {
+        protocolSyncManager.stopSchedule();
+        disguiseWatchManager.stopSchedule();
+        ossBackupManager.stopSchedule();
+        updateManager.stopAutoCheck();
+        scheduler.stopAll();
+        const deadline = Date.now() + 3_000;
+        while (router.listInFlightRequests().length > 0 && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 200));
+        }
+        for (const r of router.listInFlightRequests()) {
+            router.abortInFlightRequest(r.id);
+        }
+    });
     app.addHook('onClose', async () => {
         protocolSyncManager.stopSchedule();
         disguiseWatchManager.stopSchedule();
         ossBackupManager.stopSchedule();
         updateManager.stopAutoCheck();
         scheduler.stopAll();
-        await loginManager.shutdown();
+        // Chromium shutdown has no timeout of its own; never let it consume the whole close budget.
+        await Promise.race([
+            Promise.resolve().then(() => loginManager.shutdown()).catch(() => {}),
+            new Promise((r) => { const t = setTimeout(r, 4_000); t.unref?.(); }),
+        ]);
         transport.agentFactory?.evictAll?.();
         db.close();
     });

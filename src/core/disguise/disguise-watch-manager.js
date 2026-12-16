@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CLIENT_VERSION_DEFAULTS, getClientVersionSnapshot, refreshAllClientVersions, compareSemver, setDynamicClientVersion } from './version-sync.js';
-import { runDisguiseAudit, downloadArtifact, resolveArtifactUrl, CONSTANT_SPECS } from './disguise-audit.js';
+import { runDisguiseAudit, downloadArtifact, resolveArtifactUrl, CONSTANT_SPECS, pruneArtifactDownloads } from './disguise-audit.js';
 import { getDynamicClientVersion } from './version-sync.js';
 
 const CONFIG_META_KEY = 'disguise_watch_config_v1';
@@ -59,6 +59,8 @@ export class DisguiseWatchManager {
         this.notifier = deps.notifier || null;
         this.onDeployUpdate = typeof deps.onDeployUpdate === 'function' ? deps.onDeployUpdate : null;
         this.onPushUpdate = typeof deps.onPushUpdate === 'function' ? deps.onPushUpdate : null;
+        // Whether a push step is still meaningful (publisher on + enabled subscribers). Defaults to "push wired".
+        this.canPush = typeof deps.canPush === 'function' ? deps.canPush : null;
         this._timer = null;
         this._nextRunAt = null;
         this._running = false;
@@ -224,6 +226,31 @@ export class DisguiseWatchManager {
         this._nextRunAt = null;
     }
 
+    /** A pending item is finished once it is deployed and its installer step is no longer outstanding. */
+    _pushPossible() {
+        try {
+            return this.canPush ? Boolean(this.canPush()) : Boolean(this.onPushUpdate);
+        }
+        catch {
+            return false;
+        }
+    }
+
+    /**
+     * A pending item is finished once it is deployed, its installer step is no longer outstanding and
+     * there is nothing left to push (already pushed/skipped, or no downstream push target exists).
+     * Items that can still be pushed stay listed so the admin keeps the push action.
+     */
+    _isPendingDone(p) {
+        if (p?.deploy?.status !== 'deployed') return false;
+        const dl = p.download?.status;
+        const dlDone = !dl ? !this._readConfig().downloadEnabled : (dl === 'downloaded' || dl === 'exists' || dl === 'skipped' || dl === 'error');
+        if (!dlDone) return false;
+        const ps = p.push?.status;
+        if (ps === 'pushed' || ps === 'skipped') return true;
+        return !this._pushPossible();
+    }
+
     _findPending(state, key, to) {
         const list = state.pendingUpdates || [];
         return list.find((p) => p.key === key && (!to || p.to === to)) || null;
@@ -258,6 +285,10 @@ export class DisguiseWatchManager {
                 const target = this._findPending(fresh, key, to);
                 if (target) {
                     target.download = dl;
+                    if (this._isPendingDone(target)) {
+                        fresh.pendingUpdates = fresh.pendingUpdates.filter((x) => x !== target);
+                        this._pushHistory(fresh, { type: 'update-resolved', key: target.key, from: target.from, to: target.to, note: 'deployed' });
+                    }
                     this._saveState(fresh);
                 }
             }
@@ -369,9 +400,6 @@ export class DisguiseWatchManager {
                     results.push({ key: p.key, to: p.to, action: act, ok: r.status !== 'error', result: r });
                 }
                 else if (act === 'dismiss') {
-                    state.pendingUpdates = (state.pendingUpdates || []).filter((x) => !(x.key === p.key && x.to === p.to));
-                    state.dismissed = mergeDismissed(state.dismissed, p.key, p.to);
-                    this._pushHistory(state, { type: 'update-dismissed', key: p.key, from: p.from, to: p.to });
                     results.push({ key: p.key, to: p.to, action: act, ok: true });
                 }
             }
@@ -382,21 +410,99 @@ export class DisguiseWatchManager {
                 results.push({ key: p.key, to: p.to, action: act, ok: false, error: err?.message || String(err) });
             }
         }
+        // Downloads/pushes above may take minutes. Merge only the per-item fields this action produced into the
+        // freshest persisted state, so a concurrent runCheck / background download / other action is never clobbered.
+        const fresh = this._readState();
+        for (const p of targets) {
+            const idx = (fresh.pendingUpdates || []).findIndex((x) => x.key === p.key && x.to === p.to);
+            if (act === 'dismiss') {
+                if (idx >= 0) fresh.pendingUpdates.splice(idx, 1);
+                fresh.dismissed = mergeDismissed(fresh.dismissed, p.key, p.to);
+                this._pushHistory(fresh, { type: 'update-dismissed', key: p.key, from: p.from, to: p.to });
+                continue;
+            }
+            if (idx < 0) continue;
+            const target = fresh.pendingUpdates[idx];
+            if (act === 'download' && p.download) target.download = p.download;
+            if (act === 'deploy') {
+                if (p.deploy) target.deploy = p.deploy;
+                if (p.push) target.push = p.push;
+            }
+            if (act === 'push' && p.push) target.push = p.push;
+            if (this._isPendingDone(target)) {
+                // Deployed and installer handled: resolved now, not at the next scheduled check.
+                fresh.pendingUpdates.splice(idx, 1);
+                this._pushHistory(fresh, { type: 'update-resolved', key: target.key, from: target.from, to: target.to, note: 'deployed' });
+            }
+        }
         if (act === 'deploy' && results.some((r) => r.ok)) {
-            this._pushHistory(state, {
+            this._pushHistory(fresh, {
                 type: 'update-deployed',
                 updates: results.filter((r) => r.ok).map((r) => ({ key: r.key, to: r.to })),
                 pushed: Boolean(pushAfterDeploy),
             });
+            // Keep only the deployed version's installer for each key (older ones are dead weight on a near-full disk).
+            for (const r of results.filter((x) => x.ok)) {
+                try {
+                    pruneArtifactDownloads(this.downloadsRoot, r.key, [r.to]);
+                }
+                catch {
+                    // best-effort
+                }
+            }
         }
         if (act === 'push' && results.some((r) => r.ok)) {
-            this._pushHistory(state, {
+            this._pushHistory(fresh, {
                 type: 'update-pushed',
                 updates: results.filter((r) => r.ok).map((r) => ({ key: r.key, to: r.to })),
             });
         }
-        this._saveState(state);
-        return { ok: true, action: act, results, pendingUpdates: state.pendingUpdates };
+        this._saveState(fresh);
+        return { ok: true, action: act, results, pendingUpdates: fresh.pendingUpdates };
+    }
+
+    /**
+     * Merge writes that landed in app_meta while `state` was held in memory across awaits
+     * (background downloads, manual download/deploy/push/dismiss actions).
+     * Per pending item: newest download/deploy/push by `at` wins. Dismissals made meanwhile are kept
+     * (and drop the matching pending item) unless this run explicitly resolved them.
+     */
+    _mergeConcurrentWrites(state, prunedDismissed = []) {
+        const fresh = this._readState();
+        const pruned = new Set(prunedDismissed);
+        const newer = (a, b) => {
+            if (!a) return b || null;
+            if (!b) return a;
+            return String(b.at || '') > String(a.at || '') ? b : a;
+        };
+        const freshById = new Map((fresh.pendingUpdates || []).map((p) => [`${p.key}@${p.to}`, p]));
+        let dismissed = Array.isArray(state.dismissed) ? state.dismissed.slice() : [];
+        for (const d of Array.isArray(fresh.dismissed) ? fresh.dismissed : []) {
+            if (!d || pruned.has(`${d.key}@${d.version}`)) continue;
+            dismissed = mergeDismissed(dismissed, d.key, d.version);
+        }
+        state.dismissed = dismissed;
+        const dismissedMap = normalizeDismissed(dismissed);
+        state.pendingUpdates = (state.pendingUpdates || [])
+            .filter((p) => !isDismissed(dismissedMap, p.key, p.to))
+            .map((p) => {
+                const f = freshById.get(`${p.key}@${p.to}`);
+                if (!f) return p;
+                return {
+                    ...p,
+                    download: newer(p.download, f.download),
+                    deploy: newer(p.deploy, f.deploy) || undefined,
+                    push: newer(p.push, f.push) || undefined,
+                };
+            });
+        const seen = new Set((state.history || []).map((h) => JSON.stringify(h)));
+        const extra = (fresh.history || []).filter((h) => !seen.has(JSON.stringify(h)));
+        if (extra.length > 0) {
+            state.history = [...(state.history || []), ...extra]
+                .sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))
+                .slice(0, HISTORY_LIMIT);
+        }
+        return state;
     }
 
     runAudit() {
@@ -421,7 +527,6 @@ export class DisguiseWatchManager {
         this._running = true;
         try {
             const cfg = this._readConfig();
-            const state = this._readState();
             const trigger = opts.trigger || 'manual';
             const t0 = Date.now();
 
@@ -432,15 +537,19 @@ export class DisguiseWatchManager {
                 syncRes = await refreshAllClientVersions({ force: true, fetcher: opts.fetcher, apply: false });
             }
             catch (err) {
-                this._pushHistory(state, { type: 'check-error', trigger, error: err?.message || String(err) });
-                state.lastCheckAt = new Date().toISOString();
-                this._saveState(state);
+                const errState = this._readState();
+                this._pushHistory(errState, { type: 'check-error', trigger, error: err?.message || String(err) });
+                errState.lastCheckAt = new Date().toISOString();
+                this._saveState(errState);
                 throw err;
             }
             if (syncRes?.skipped === 'test_env') {
                 // In test env without a mock fetcher, probeVersion would be skipped.
-                return { ok: false, skipped: 'test_env', state };
+                return { ok: false, skipped: 'test_env', state: this._readState() };
             }
+            // Read state only AFTER the network probes so actions/downloads that finished meanwhile are included.
+            const state = this._readState();
+            const prunedDismissed = [];
 
             const results = syncRes?.results || {};
             const nowIso = new Date().toISOString();
@@ -495,6 +604,7 @@ export class DisguiseWatchManager {
                 if (compareSemver(p.to, baked) <= 0 || (p.deploy?.status === 'deployed' && compareSemver(p.to, runtime) <= 0)) {
                     pendingMap.delete(id);
                     state.dismissed = pruneDismissed(state.dismissed, p.key, p.to);
+                    prunedDismissed.push(`${p.key}@${p.to}`);
                     this._pushHistory(state, { type: 'update-resolved', key: p.key, from: p.from, to: p.to, note: 'baseline or runtime synced' });
                 }
             }
@@ -510,12 +620,25 @@ export class DisguiseWatchManager {
                 }
             }
             if (cfg.autoDeploy && !useMock) {
+                const autoDeployed = [];
                 for (const p of freshlyAdded) {
                     try {
                         await this._deployOne(p, { push: cfg.autoPush });
+                        autoDeployed.push({ key: p.key, to: p.to });
                     }
                     catch (err) {
                         p.deploy = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
+                    }
+                }
+                if (autoDeployed.length > 0) {
+                    this._pushHistory(state, { type: 'update-deployed', trigger, auto: true, updates: autoDeployed, pushed: Boolean(cfg.autoPush) });
+                    for (const d of autoDeployed) {
+                        try {
+                            pruneArtifactDownloads(this.downloadsRoot, d.key, [d.to]);
+                        }
+                        catch {
+                            // best-effort
+                        }
                     }
                 }
             }
@@ -563,6 +686,8 @@ export class DisguiseWatchManager {
                 }
             }
 
+            // Auto deploy/push above may await the network; fold in anything persisted meanwhile.
+            this._mergeConcurrentWrites(state, prunedDismissed);
             this._saveState(state);
 
             let audit = null;

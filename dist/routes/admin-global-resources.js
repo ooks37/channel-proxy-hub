@@ -1652,7 +1652,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return { ok: true, ...result };
         }
         catch (err) {
-            return reply.code(502).send({ error: err?.message || '检测 GitHub 更新失败' });
+            return reply.code(Number(err?.statusCode) || 502).send({ error: err?.message || '检测 GitHub 更新失败' });
         }
     });
     app.post('/api/system/update/preflight', async (_req, reply) => {
@@ -1677,7 +1677,13 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(503).send({ error: '系统更新管理器不可用' });
         }
         try {
-            const job = deps.updateManager.startUpdate(req.body || {});
+            const body = req.body || {};
+            // Internal/debug options (_dryRunNoRestart, allowDirty, runSmokeTest) are never accepted from HTTP.
+            const job = deps.updateManager.startUpdate({
+                ...(body.targetSha ? { targetSha: String(body.targetSha) } : {}),
+                forceReset: body.forceReset === true,
+                immediate: body.immediate === true,
+            });
             return { ok: true, job };
         }
         catch (err) {
@@ -1762,6 +1768,29 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
     });
     // ── 6c. Optional Built-in Protocol Update & External-Key Push/Sync Hub ──
     // External key-authenticated federation endpoints (exempt from admin password; strictly key-verified)
+    // Federation endpoints are public (no admin password). Authenticate from headers in onRequest so an
+    // unauthenticated caller never gets a body parsed, and cap each route's body far below the global 100MB.
+    const PROTOCOL_SYNC_SMALL_BODY = 64 * 1024;
+    const PROTOCOL_SYNC_PUSH_BODY = 4 * 1024 * 1024;
+    const protocolSyncPublishGate = async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ ok: false, error: '协议同步模块不可用' });
+        }
+        const auth = deps.protocolSyncManager.verifyPublishKey(req);
+        if (!auth.ok) {
+            return reply.code(auth.status || 401).send({ ok: false, error: auth.error });
+        }
+        req.protocolSyncAuth = auth;
+    };
+    const protocolSyncReceiveGate = async (req, reply) => {
+        if (!deps.protocolSyncManager) {
+            return reply.code(503).send({ ok: false, error: '协议同步模块不可用' });
+        }
+        const auth = deps.protocolSyncManager.verifyReceiveKey(req);
+        if (!auth.ok) {
+            return reply.code(auth.status || 401).send({ ok: false, error: auth.error });
+        }
+    };
     app.get('/api/protocol-sync/feed', async (req, reply) => {
         if (!deps.protocolSyncManager) {
             return reply.code(503).send({ ok: false, error: '协议同步模块不可用' });
@@ -1774,13 +1803,10 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             allowedClients: auth.keyRecord.allowedClients || ['*'],
         });
     });
-    app.post('/api/protocol-sync/subscribe', async (req, reply) => {
-        if (!deps.protocolSyncManager) {
-            return reply.code(503).send({ ok: false, error: '协议同步模块不可用' });
-        }
-        const auth = deps.protocolSyncManager.verifyPublishKey(req);
-        if (!auth.ok) {
-            return reply.code(auth.status || 401).send({ ok: false, error: auth.error });
+    app.post('/api/protocol-sync/subscribe', { bodyLimit: PROTOCOL_SYNC_SMALL_BODY, onRequest: protocolSyncPublishGate }, async (req, reply) => {
+        const auth = req.protocolSyncAuth;
+        if (!auth?.ok) {
+            return reply.code(401).send({ ok: false, error: '外接协议同步 Key 校验失败' });
         }
         const body = req.body || {};
         try {
@@ -1809,13 +1835,10 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(400).send({ ok: false, error: err?.message || '注册推送订阅失败' });
         }
     });
-    app.post('/api/protocol-sync/unsubscribe', async (req, reply) => {
-        if (!deps.protocolSyncManager) {
-            return reply.code(503).send({ ok: false, error: '协议同步模块不可用' });
-        }
-        const auth = deps.protocolSyncManager.verifyPublishKey(req);
-        if (!auth.ok) {
-            return reply.code(auth.status || 401).send({ ok: false, error: auth.error });
+    app.post('/api/protocol-sync/unsubscribe', { bodyLimit: PROTOCOL_SYNC_SMALL_BODY, onRequest: protocolSyncPublishGate }, async (req, reply) => {
+        const auth = req.protocolSyncAuth;
+        if (!auth?.ok) {
+            return reply.code(401).send({ ok: false, error: '外接协议同步 Key 校验失败' });
         }
         const body = req.body || {};
         try {
@@ -1825,10 +1848,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(404).send({ ok: false, error: err?.message || '取消订阅失败' });
         }
     });
-    app.post('/api/protocol-sync/receive', async (req, reply) => {
-        if (!deps.protocolSyncManager) {
-            return reply.code(503).send({ ok: false, error: '协议同步模块不可用' });
-        }
+    app.post('/api/protocol-sync/receive', { bodyLimit: PROTOCOL_SYNC_PUSH_BODY, onRequest: protocolSyncReceiveGate }, async (req, reply) => {
         const res = deps.protocolSyncManager.receivePush(req, req.body || {});
         return reply.code(res.status || (res.ok ? 200 : 400)).send(res);
     });

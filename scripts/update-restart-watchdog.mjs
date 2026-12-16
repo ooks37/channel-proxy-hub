@@ -7,7 +7,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 function parseArgs(argv) {
     const out = {};
@@ -141,6 +141,20 @@ async function waitForHealth(timeoutMs = healthTimeoutMs, requireOldPidGone = tr
         await sleep(600);
     }
     return false;
+}
+
+// Escape the hub's process tree. PM2 treekill walks children by ppid, so a watchdog that is still the hub's
+// child gets killed by the very `pm2 restart` it issues, and health-check/auto-rollback never run.
+// Re-spawn detached and exit immediately: the real watchdog is reparented to init.
+if (args.daemonized !== 'true' && process.env.CPH_WATCHDOG_NO_FORK !== '1') {
+    const child = spawn(process.execPath, [...process.argv.slice(1), '--daemonized', 'true'], {
+        cwd,
+        env: process.env,
+        detached: true,
+        stdio: ['ignore', 'inherit', 'inherit'],
+    });
+    child.unref();
+    process.exit(0);
 }
 
 (async () => {

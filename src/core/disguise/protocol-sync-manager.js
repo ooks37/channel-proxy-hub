@@ -429,6 +429,12 @@ export class ProtocolSyncManager {
         if (patch.enabled !== undefined) next.enabled = Boolean(patch.enabled);
         if (patch.publisherEnabled !== undefined) next.publisherEnabled = Boolean(patch.publisherEnabled);
         if (patch.receiverEnabled !== undefined) next.receiverEnabled = Boolean(patch.receiverEnabled);
+        // Master switch follows the roles unless set explicitly: enabling a role turns the module on,
+        // turning both roles off turns it off. Prevents "role shown on but every endpoint 403".
+        if (patch.enabled === undefined) {
+            if (patch.publisherEnabled === true || patch.receiverEnabled === true) next.enabled = true;
+            else if ((patch.publisherEnabled !== undefined || patch.receiverEnabled !== undefined) && !next.publisherEnabled && !next.receiverEnabled) next.enabled = false;
+        }
         if (patch.autoPushOnDetect !== undefined) next.autoPushOnDetect = Boolean(patch.autoPushOnDetect);
         if (patch.autoApplyIncoming !== undefined) next.autoApplyIncoming = Boolean(patch.autoApplyIncoming);
         if (patch.notifyWebhook !== undefined) next.notifyWebhook = Boolean(patch.notifyWebhook);
@@ -690,7 +696,8 @@ export class ProtocolSyncManager {
 
     removeSubscriber(idOrUrl, { keyId = null } = {}) {
         const idx = this._state.subscribers.findIndex((s) => {
-            if (keyId && s.keyId && s.keyId !== keyId) return false;
+            // An external key may only remove subscribers it registered itself (never manual/admin or other keys' entries).
+            if (keyId && s.keyId !== keyId) return false;
             return s.id === idOrUrl || s.callbackUrl === idOrUrl;
         });
         if (idx < 0) throw new Error('下游推送目标不存在');
@@ -698,6 +705,12 @@ export class ProtocolSyncManager {
         this._pushHistory({ type: 'subscriber-removed', name: removed.name, callbackUrl: removed.callbackUrl });
         this._saveState();
         return { ok: true };
+    }
+
+    /** True when a push would actually reach someone: publisher role on and at least one enabled subscriber. */
+    hasPushTargets() {
+        const cfg = this._state.config || {};
+        return Boolean(cfg.enabled && cfg.publisherEnabled && (this._state.subscribers || []).some((s) => s.enabled !== false));
     }
 
     buildFeedPayload({ allowedClients = ['*'], onlyKeys = null } = {}) {
@@ -805,7 +818,8 @@ export class ProtocolSyncManager {
     }
 
     // ── Inbound Push Receiver (authenticated by this machine's receiveKey) ──
-    receivePush(req, body = {}) {
+    /** Header-only receive-key check, usable from an onRequest hook before the body is parsed. */
+    verifyReceiveKey(req) {
         if (!this._state.config.enabled || !this._state.config.receiverEnabled) {
             return { ok: false, status: 403, error: '当前实例未开启协议更新接收端' };
         }
@@ -817,6 +831,12 @@ export class ProtocolSyncManager {
         if (!token || !timingSafeStrEqual(expected, token)) {
             return { ok: false, status: 401, error: '协议推送接收密钥校验失败' };
         }
+        return { ok: true };
+    }
+
+    receivePush(req, body = {}) {
+        const auth = this.verifyReceiveKey(req);
+        if (!auth.ok) return auth;
         const rawItems = Array.isArray(body?.clients) ? body.clients : [];
         const items = rawItems.slice(0, 500); // hard cap per push payload
         const sourceNode = String(body?.sourceNode || 'upstream').slice(0, 64);
@@ -875,6 +895,14 @@ export class ProtocolSyncManager {
                 skipped.push({ key: rawKey, reason: 'missing_version' });
                 continue;
             }
+            if (!/^[0-9A-Za-z._-]{1,48}$/.test(ver)) {
+                skipped.push({ key: rawKey, reason: 'invalid_version' });
+                continue;
+            }
+            if (!this._state.clients[rawKey] && !BUILTIN_BY_KEY.has(rawKey) && Object.keys(this._state.clients || {}).length >= 200) {
+                skipped.push({ key: rawKey, reason: 'client_limit' });
+                continue;
+            }
             const existing = this._state.clients[rawKey];
             const builtin = BUILTIN_BY_KEY.get(rawKey);
             const curVer = existing?.version || (Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, rawKey) ? getDynamicClientVersion(rawKey) : builtin?.version) || '';
@@ -892,13 +920,14 @@ export class ProtocolSyncManager {
                 const idx = pendingList.findIndex((x) => x.key === rawKey && x.version === ver);
                 const entry = {
                     key: rawKey,
-                    label: item.label || existing?.label || builtin?.label || rawKey,
-                    channelId: item.channelId ?? existing?.channelId ?? builtin?.channelId ?? '',
+                    label: String(item.label || existing?.label || builtin?.label || rawKey).slice(0, 80),
+                    // A remote may never re-target a builtin/existing client to another channel.
+                    channelId: builtin?.channelId ?? existing?.channelId ?? String(item.channelId ?? '').slice(0, 48),
                     version: ver,
                     previousVersion: curVer || null,
-                    userAgent: item.userAgent ?? '',
+                    userAgent: String(item.userAgent ?? '').slice(0, 512),
                     headers: sanitizeHeadersMap(item.headers),
-                    notes: item.notes ?? '',
+                    notes: String(item.notes ?? '').slice(0, 500),
                     source,
                     receivedAt: new Date().toISOString(),
                 };
@@ -908,15 +937,15 @@ export class ProtocolSyncManager {
                 skipped.push({ key: rawKey, reason: 'pending_manual_apply' });
                 continue;
             }
-            // Don't downgrade standard semver unless headers/UA changed
-            if (curVer && compareSemver(ver, curVer) < 0 && !(item.userAgent || (item.headers && Object.keys(item.headers).length > 0))) {
+            // Never downgrade from a remote source: attaching a UA/headers must not bypass this check.
+            if (curVer && compareSemver(ver, curVer) < 0) {
                 skipped.push({ key: rawKey, reason: 'older_version' });
                 continue;
             }
             const saved = this.upsertClientProtocol({
                 key: rawKey,
                 label: item.label || existing?.label || builtin?.label || rawKey,
-                channelId: item.channelId ?? existing?.channelId ?? builtin?.channelId ?? '',
+                channelId: builtin?.channelId ?? existing?.channelId ?? String(item.channelId ?? ''),
                 version: ver,
                 userAgent: item.userAgent ?? existing?.userAgent ?? '',
                 headers: item.headers ?? existing?.headers ?? {},
@@ -948,7 +977,16 @@ export class ProtocolSyncManager {
             return { ok: true, dismissed: selected.length, remaining: rest.length };
         }
         const applied = [];
+        const skipped = [];
         for (const item of selected) {
+            const existing = this._state.clients[item.key];
+            const builtin = BUILTIN_BY_KEY.get(item.key);
+            const curVer = existing?.version || (Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, item.key) ? getDynamicClientVersion(item.key) : builtin?.version) || '';
+            if (curVer && compareSemver(item.version, curVer) < 0) {
+                // Stale pending entry (runtime already moved past it): drop it instead of downgrading.
+                skipped.push({ key: item.key, version: item.version, reason: 'older_version', current: curVer });
+                continue;
+            }
             try {
                 const saved = this.upsertClientProtocol({
                     key: item.key,
@@ -967,9 +1005,9 @@ export class ProtocolSyncManager {
             }
         }
         this._state.incomingPending = rest;
-        this._pushHistory({ type: 'incoming-applied', applied: applied.map((a) => `${a.key}@${a.version}`), dismissed: 0 });
+        this._pushHistory({ type: 'incoming-applied', applied: applied.map((a) => `${a.key}@${a.version}`), skipped: skipped.map((x) => `${x.key}@${x.version}`), dismissed: 0 });
         this._saveState();
-        return { ok: true, applied, remaining: rest.length };
+        return { ok: true, applied, skipped, remaining: rest.length };
     }
 
     // ── Outbound Upstream Sources (connect using someone else's external Key!) ──
@@ -1119,7 +1157,7 @@ export class ProtocolSyncManager {
     }
 
     async syncAllUpstreams() {
-        if (!this._state.config.enabled) return { ok: true, skipped: 'disabled', results: [] };
+        if (!this._state.config.enabled || !this._state.config.receiverEnabled) return { ok: true, skipped: 'disabled', results: [] };
         const enabled = (this._state.upstreams || []).filter((u) => u.enabled !== false);
         const results = [];
         for (const u of enabled) {
@@ -1136,7 +1174,8 @@ export class ProtocolSyncManager {
     startSchedule() {
         this.stopSchedule();
         const cfg = this._state.config;
-        if (!cfg.enabled || !cfg.pullIntervalMin || cfg.pullIntervalMin <= 0) return;
+        if (!cfg.enabled || !cfg.receiverEnabled || !cfg.pullIntervalMin || cfg.pullIntervalMin <= 0) return;
+        const gen = (this._scheduleGen = (this._scheduleGen || 0) + 1);
         const enabledUpstreams = (this._state.upstreams || []).filter((u) => u.enabled !== false);
         if (enabledUpstreams.length === 0) return;
         const intervalMs = cfg.pullIntervalMin * 60_000;
@@ -1147,7 +1186,8 @@ export class ProtocolSyncManager {
                 } catch {
                     // ignore transient pull errors
                 }
-                if (this._state.config.enabled && this._state.config.pullIntervalMin > 0 && this._pullTimer) {
+                // A newer startSchedule() owns the timer now: this stale chain must stop instead of forking.
+                if (gen === this._scheduleGen && this._state.config.enabled && this._state.config.pullIntervalMin > 0 && this._pullTimer) {
                     scheduleNext(this._state.config.pullIntervalMin * 60_000);
                 }
             }, delayMs);

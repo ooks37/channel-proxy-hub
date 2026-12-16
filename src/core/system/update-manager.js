@@ -548,6 +548,17 @@ export class SystemUpdateManager {
         const local = this.getLocalGitInfo();
         const config = this.getConfig();
         let persisted = this._readPersistedState();
+        if (!this.activeJob && persisted && persisted.status === 'running' && Number(persisted.pid) !== process.pid) {
+            // The process that owned this job died mid-update (crash/OOM/manual restart): never leave the UI spinning.
+            persisted = {
+                ...persisted,
+                status: 'failed',
+                interrupted: true,
+                completedAt: persisted.completedAt || Date.now(),
+                error: persisted.error || '更新任务执行期间服务进程已退出（崩溃或被重启），任务已中断；请核对当前版本后重试',
+            };
+            try { this._writePersistedState(persisted); } catch { /* ignore */ }
+        }
         if (!this.activeJob && persisted && persisted.status === 'restarting') {
             const isNewProcess = !persisted.pid || Number(persisted.pid) !== process.pid;
             if (isNewProcess && local.commitSha && persisted.targetSha && local.commitSha === persisted.targetSha) {
@@ -598,19 +609,52 @@ export class SystemUpdateManager {
         };
     }
 
+    /**
+     * Network git always runs with an isolated config so ~/.gitconfig `url.*.insteadOf` (e.g. a third-party
+     * GitHub mirror) can never silently replace the code source. Credential helpers and safe.directory
+     * are carried over explicitly via GIT_CONFIG_COUNT so private repos / foreign-owned dirs keep working.
+     */
+    _isolatedGitConfigEnv() {
+        if (!this._isolatedGitCfg) {
+            const pairs = [];
+            try {
+                const out = execFileSync('git', ['config', '--global', '--get-regexp', '^(credential\\..*|safe\\.directory|http\\.version)$'], {
+                    env: this._gitEnv,
+                    encoding: 'utf8',
+                    timeout: 5_000,
+                    stdio: ['ignore', 'pipe', 'ignore'],
+                });
+                for (const line of String(out || '').split(/\r?\n/)) {
+                    const m = /^(\S+)(?:\s+(.*))?$/.exec(line.trim());
+                    if (m) pairs.push([m[1], m[2] ?? '']);
+                }
+            }
+            catch {
+                // no global config / no matching keys
+            }
+            const env = { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: String(pairs.length) };
+            pairs.forEach(([k, v], i) => {
+                env[`GIT_CONFIG_KEY_${i}`] = k;
+                env[`GIT_CONFIG_VALUE_${i}`] = v;
+            });
+            this._isolatedGitCfg = env;
+        }
+        return { ...this._isolatedGitCfg };
+    }
+
     _buildProxyEnvForGit(proxyId) {
-        if (!proxyId || !this.proxyRepo) return {};
+        const isolated = this._isolatedGitConfigEnv();
+        if (!proxyId || !this.proxyRepo) return isolated;
         const px = this.proxyRepo.getById(proxyId);
-        if (!px || !px.url) return {};
+        if (!px || !px.url) return isolated;
         return {
+            ...isolated,
             HTTPS_PROXY: px.url,
             https_proxy: px.url,
             HTTP_PROXY: px.url,
             http_proxy: px.url,
             ALL_PROXY: px.url,
             all_proxy: px.url,
-            GIT_CONFIG_NOSYSTEM: '1',
-            GIT_CONFIG_GLOBAL: '/dev/null',
         };
     }
 
@@ -661,6 +705,26 @@ export class SystemUpdateManager {
     }
 
     async checkForUpdates(opts = {}) {
+        if (this.activeJob && (this.activeJob.status === 'running' || this.activeJob.status === 'restarting')) {
+            const err = new Error('更新/回滚任务进行中，请稍后再检查更新');
+            err.statusCode = 409;
+            throw err;
+        }
+        if (this._checking) {
+            const err = new Error('已有一次更新检查正在进行');
+            err.statusCode = 409;
+            throw err;
+        }
+        this._checking = true;
+        try {
+            return await this._checkForUpdatesImpl(opts);
+        }
+        finally {
+            this._checking = false;
+        }
+    }
+
+    async _checkForUpdatesImpl(opts = {}) {
         const config = this.getConfig();
         const local = this.getLocalGitInfo();
         const localVersion = this.getLocalVersion();
@@ -1014,7 +1078,7 @@ export class SystemUpdateManager {
         try {
             if (this.dbPath && this.dbPath !== ':memory:') {
                 fs.mkdirSync(path.dirname(this.watchdogLogFile), { recursive: true });
-                logFd = fs.openSync(this.watchdogLogFile, 'w', 0o600);
+                logFd = fs.openSync(this.watchdogLogFile, 'a', 0o600);
             }
         } catch {
             logFd = 'ignore';
@@ -1037,6 +1101,11 @@ export class SystemUpdateManager {
     startUpdate(options = {}) {
         if (this.activeJob && (this.activeJob.status === 'running' || this.activeJob.status === 'restarting')) {
             const err = new Error('已有更新任务正在执行，请等待当前任务完成');
+            err.statusCode = 409;
+            throw err;
+        }
+        if (this._checking) {
+            const err = new Error('正在检查更新，请稍候几秒再执行热更新');
             err.statusCode = 409;
             throw err;
         }
@@ -1110,7 +1179,16 @@ export class SystemUpdateManager {
                 return;
             }
 
-            const { stdout: diffOut } = await this._execGit(['diff', '--name-only', `${job.previousSha}..${job.targetSha}`]);
+            if (!options.forceReset) {
+                try {
+                    await this._execGit(['merge-base', '--is-ancestor', job.previousSha, job.targetSha], { timeoutMs: 10_000 });
+                }
+                catch {
+                    throw new Error(`目标提交 ${job.targetShortSha} 不是当前版本 ${job.previousShortSha} 的后续提交（可能是旧版本或分叉提交），已拒绝更新；如需切换请使用回滚或强制重置`);
+                }
+            }
+            // --no-renames: a file moved out of src/ must list BOTH paths, otherwise it is misclassified as frontend-only.
+            const { stdout: diffOut } = await this._execGit(['diff', '--no-renames', '--name-only', `${job.previousSha}..${job.targetSha}`]);
             const changedFiles = diffOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
             job.updateMode = classifyUpdateMode(changedFiles);
             pushStep('fetch', 'ok', `发现新版本 ${job.targetShortSha}（变更 ${changedFiles.length} 个文件，模式：${job.updateMode}）`);
@@ -1126,12 +1204,17 @@ export class SystemUpdateManager {
                 }
             }
             appliedToWorktree = true;
+            const { stdout: headNow } = await this._execGit(['rev-parse', 'HEAD']);
+            if (headNow.trim() !== job.targetSha) {
+                throw new Error(`应用后 HEAD (${headNow.trim().slice(0, 7)}) 与目标 ${job.targetShortSha} 不一致`);
+            }
             pushStep('apply', 'ok', `代码已切换至 ${job.targetShortSha}`);
 
             if (job.updateMode === 'full-deps') {
                 pushStep('deps', 'running', '检测到依赖变更，正在执行 npm ci --omit=dev...');
-                await this._installProductionDeps(config.proxyId);
+                // npm ci removes node_modules before installing: mark as touched first so a failed install is restored.
                 depsInstalled = true;
+                await this._installProductionDeps(config.proxyId);
                 pushStep('deps', 'ok', '依赖安装完成');
             }
 
