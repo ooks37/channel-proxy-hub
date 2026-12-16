@@ -9,12 +9,14 @@
 //        machine's callback (/receive) for instant push delivery, plus optional periodic pull fallback for NAT hosts.
 
 import crypto from 'node:crypto';
-import { CLIENT_VERSION_DEFAULTS, compareSemver, getDynamicClientVersion, setDynamicClientVersion } from './version-sync.js';
+import { CLIENT_VERSION_DEFAULTS, clearDynamicClientVersion, compareSemver, getDynamicClientVersion, setDynamicClientVersion } from './version-sync.js';
 import { assertSafeOutboundUrl, assertSafeResolvedHost } from '../egress/ssrf-guard.js';
 
 const META_KEY = 'protocol_sync_state_v1';
 const VALID_PULL_INTERVALS = new Set([0, 5, 15, 30, 60, 120, 360, 720, 1440]);
 const HISTORY_LIMIT = 60;
+// CR/LF/NUL etc. in a header value make undici reject the whole outbound request.
+const HEADER_CTRL_RE = /[\x00-\x1f\x7f]/;
 // Push fan-out: a slow/dead subscriber must not serialize the whole broadcast.
 const PUSH_CONCURRENCY = 4;
 const PUSH_RETRY_DELAYS_MS = process.env.NODE_ENV === 'test' ? [5, 10] : [1000, 3000];
@@ -75,13 +77,22 @@ export function applyRuntimeProtocolOverrides(channelId, prepared) {
     const entries = runtimeChannelOverrides.get(channelId);
     if (!Array.isArray(entries) || entries.length === 0) return prepared;
     const headers = { ...(prepared.headers || {}) };
+    // Case-insensitive set: never leave both `user-agent` and `User-Agent` (or any other duplicate) behind.
+    const setHeader = (name, val) => {
+        const lower = name.toLowerCase();
+        for (const k of Object.keys(headers)) {
+            if (k.toLowerCase() === lower) delete headers[k];
+        }
+        headers[lower === 'user-agent' ? 'User-Agent' : name] = val;
+    };
     const tags = [];
     for (const entry of entries) {
         if (!entry || entry.enabled === false) continue;
         const ver = String(entry.version || '').trim();
         const interpolate = (val) => String(val ?? '').replace(/\{\{\s*version\s*\}\}/gi, ver);
         if (entry.userAgent && String(entry.userAgent).trim()) {
-            headers['User-Agent'] = interpolate(entry.userAgent).trim();
+            const ua = interpolate(entry.userAgent).trim();
+            if (ua && !HEADER_CTRL_RE.test(ua)) setHeader('User-Agent', ua);
         }
         if (entry.headers && typeof entry.headers === 'object') {
             for (const [hk, hv] of Object.entries(entry.headers)) {
@@ -89,7 +100,7 @@ export function applyRuntimeProtocolOverrides(channelId, prepared) {
                 if (!name || !/^[A-Za-z0-9-]+$/.test(name)) continue;
                 if (FORBIDDEN_OVERRIDE_HEADERS.has(name.toLowerCase())) continue;
                 const val = interpolate(hv).trim();
-                if (val) headers[name] = val;
+                if (val && !HEADER_CTRL_RE.test(val)) setHeader(name, val);
             }
         }
         if (ver) tags.push(`${entry.key}@${ver}`);
@@ -153,7 +164,7 @@ function sanitizeHeadersMap(raw) {
         if (!name || !/^[A-Za-z0-9-]+$/.test(name)) continue;
         if (FORBIDDEN_OVERRIDE_HEADERS.has(name.toLowerCase())) continue;
         const val = String(v ?? '').trim();
-        if (val) out[name] = val.slice(0, 512);
+        if (val && !HEADER_CTRL_RE.test(val)) out[name.toLowerCase() === 'user-agent' ? 'User-Agent' : name] = val.slice(0, 512);
     }
     return out;
 }
@@ -265,6 +276,7 @@ export class ProtocolSyncManager {
         }
     }
 
+    /** Persist state. Returns false (and logs) on failure instead of silently pretending it was saved. */
     _saveState() {
         try {
             this._state.history = (this._state.history || []).slice(0, HISTORY_LIMIT);
@@ -272,9 +284,19 @@ export class ProtocolSyncManager {
                 META_KEY,
                 JSON.stringify(this._state),
             );
-        } catch {
-            // ignore
+            this._lastSaveError = null;
+            return true;
+        } catch (err) {
+            this._lastSaveError = err?.message || String(err);
+            console.error(`[protocol-sync] state persist failed: ${this._lastSaveError}`);
+            return false;
         }
+    }
+
+    /** A deleted/disabled override that set the live runtime version hands the client back to its baseline. */
+    _releaseRuntimeVersion(prev) {
+        if (!prev || !prev.version || !Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, prev.key)) return;
+        if (getDynamicClientVersion(prev.key, '') === prev.version) clearDynamicClientVersion(prev.key);
     }
 
     _pushHistory(entry) {
@@ -472,11 +494,15 @@ export class ProtocolSyncManager {
             generatedReceiveKey = next.receiveKey;
         } else if (typeof patch.receiveKey === 'string' && patch.receiveKey.trim()) {
             const rk = patch.receiveKey.trim();
-            if (rk.length < 12) throw new Error('接收密钥长度不能少于 12 位');
+            if (rk.length < 24) throw new Error('接收密钥长度不能少于 24 位（建议留空由系统生成）');
             next.receiveKey = rk;
         }
+        const prevConfig = this._state.config;
         this._state.config = next;
-        this._saveState();
+        if (!this._saveState()) {
+            this._state.config = prevConfig;
+            throw new Error(`协议同步配置写入数据库失败：${this._lastSaveError || 'unknown'}`);
+        }
         this.startSchedule();
         return {
             ...this.getStatus(),
@@ -507,6 +533,9 @@ export class ProtocolSyncManager {
         const probeMode = ['none', 'json', 'regex', 'yaml', 'npm', 'pypi', 'github'].includes(String(input.probeMode || prev.probeMode || 'none'))
             ? String(input.probeMode || prev.probeMode || 'none')
             : 'none';
+        if (input.userAgent !== undefined && HEADER_CTRL_RE.test(String(input.userAgent || ''))) {
+            throw new Error('User-Agent 不能包含换行或控制字符');
+        }
         this._state.revision += 1;
         const entry = {
             key,
@@ -520,12 +549,13 @@ export class ProtocolSyncManager {
             probePath: input.probePath !== undefined ? String(input.probePath || '').trim().slice(0, 200) : (prev.probePath || ''),
             notes: input.notes !== undefined ? String(input.notes || '').trim().slice(0, 500) : (prev.notes || ''),
             enabled: input.enabled !== undefined ? Boolean(input.enabled) : (prev.enabled !== false),
-            allowDowngrade: Boolean(input.allowDowngrade),
+            allowDowngrade: input.allowDowngrade !== undefined ? Boolean(input.allowDowngrade) : Boolean(prev.allowDowngrade),
             source: opts.source || 'local',
             updatedAt: new Date().toISOString(),
             revision: this._state.revision,
         };
         this._state.clients[key] = entry;
+        if (prev.enabled !== false && entry.enabled === false) this._releaseRuntimeVersion(prev);
         this._syncRuntimeOverrides();
         this._pushHistory({
             type: 'client-updated',
@@ -543,6 +573,7 @@ export class ProtocolSyncManager {
         if (!clean || !this._state.clients[clean]) {
             throw new Error(`未找到自定义/覆写客户端记录: ${clean}`);
         }
+        this._releaseRuntimeVersion(this._state.clients[clean]);
         delete this._state.clients[clean];
         this._state.revision += 1;
         this._syncRuntimeOverrides();

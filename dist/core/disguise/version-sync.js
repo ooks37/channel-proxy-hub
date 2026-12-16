@@ -79,6 +79,20 @@ export function setDynamicClientVersion(key, rawVersion, meta = {}) {
     return { accepted: true, changed, version: v };
 }
 
+/** Drop the runtime (hot-applied) version of one client so it falls back to the baked baseline. */
+export function clearDynamicClientVersion(key) {
+    const had = runtimeState.delete(key);
+    if (key === 'zcode') {
+        try {
+            resetResolvedZCodeAppVersion();
+        }
+        catch {
+            // ignore
+        }
+    }
+    return had;
+}
+
 export function resetDynamicClientVersions() {
     runtimeState.clear();
     lastFullSyncAt = 0;

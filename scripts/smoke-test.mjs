@@ -12994,6 +12994,35 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
                 assert.equal(ps.getStatus().subscribers.find((s) => s.id === sub1.id).lastPushStatus, "HTTP 401");
             }
 
+            // 3b3. Override lifecycle: allowDowngrade inherits, delete/disable hand runtime back to baseline,
+            //      header overrides are case-insensitive and control characters are rejected
+            {
+                const vs = await import("../dist/core/disguise/version-sync.js");
+                const psMod = await import("../dist/core/disguise/protocol-sync-manager.js");
+                const base = vs.CLIENT_VERSION_DEFAULTS.opencode.version;
+                ps.upsertClientProtocol({ key: "opencode", version: "9.9.9", allowDowngrade: true }, { source: "local" });
+                assert.equal(vs.getDynamicClientVersion("opencode"), "9.9.9");
+                ps.upsertClientProtocol({ key: "opencode", version: "9.9.9", notes: "edit" }, { source: "local" });
+                assert.equal(ps.getStatus().clients.find((c) => c.key === "opencode").allowDowngrade, true, "allowDowngrade must survive an unrelated edit");
+                ps.upsertClientProtocol({ key: "opencode", enabled: false }, { source: "local" });
+                assert.equal(vs.getDynamicClientVersion("opencode"), base, "disabling the override must release the runtime version");
+                ps.upsertClientProtocol({ key: "opencode", enabled: true }, { source: "local" });
+                assert.equal(vs.getDynamicClientVersion("opencode"), "9.9.9");
+                ps.deleteClientProtocol("opencode");
+                assert.equal(vs.getDynamicClientVersion("opencode"), base, "deleting the override must release the runtime version");
+
+                assert.throws(() => ps.upsertClientProtocol({ key: "hdrCli", channelId: "stepcode", version: "1.0.0", userAgent: "evil\r\nX-Injected: 1" }, { source: "local" }), /控制字符/);
+                ps.upsertClientProtocol({ key: "hdrCli", channelId: "stepcode", version: "1.0.0", headers: { "user-agent": "StepCode/{{version}}", "X-Bad": "a\nb", "X-Ok": "1" } }, { source: "local" });
+                const out = psMod.applyRuntimeProtocolOverrides("stepcode", { headers: { "user-agent": "old", "x-ok": "0" } });
+                const uaKeys = Object.keys(out.headers).filter((k) => k.toLowerCase() === "user-agent");
+                assert.deepEqual(uaKeys, ["User-Agent"], "exactly one User-Agent header");
+                assert.equal(out.headers["User-Agent"], "StepCode/1.0.0");
+                assert.equal(Object.keys(out.headers).filter((k) => k.toLowerCase() === "x-ok").length, 1);
+                assert.ok(!("X-Bad" in out.headers), "header values with control chars are dropped");
+                ps.deleteClientProtocol("hdrCli");
+                assert.throws(() => ps.saveConfig({ receiveKey: "short_key_1234567" }), /不能少于 24 位/);
+            }
+
             // 3c. Push-time callback URL SSRF re-validation helper (prod default blocks loopback/private + metadata)
             await assert.rejects(() => validatePushCallbackUrl("http://127.0.0.1:1/api/protocol-sync/receive", { allowLocal: false }), /安全拦截/);
             await assert.rejects(() => validatePushCallbackUrl("http://169.254.169.254/latest/meta-data", { allowLocal: false }), /安全拦截/);
