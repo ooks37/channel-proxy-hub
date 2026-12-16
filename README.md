@@ -129,11 +129,11 @@ ADMIN_PASSWORD="change-me-strong-password" PORT=3065 npm start
 ADMIN_PASSWORD="dev-password" PORT=3065 npm run dev
 ```
 
-### 校验与 85 项回归测试
+### 校验与 86 项回归测试
 
 ```bash
 npm run build:check   # 校验 src/dist 一致性、web/overlays 一致性与版本号统一
-npm run test:smoke    # 运行 85 项端到端回归测试门禁
+npm run test:smoke    # 运行 86 项端到端回归测试门禁
 ```
 
 ---

@@ -12835,7 +12835,7 @@ test("84. v1.10.0: Selective Disguise Update Pipeline — per-item download/depl
         "/api/system/disguise-watch/action",
         "/api/system/protocol-sync/incoming/apply",
         "自动热部署生效（零重启，可选）",
-        "自动对接推送给下游（需开启协议发布端）",
+        "自动对接推送给下游",
         "热部署生效",
         "部署并推送下游",
         "仅推送下游",
@@ -13018,4 +13018,32 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
     for (const marker of ["探测（只看）", "探测并热生效", "已忽略提醒", "待同步 → v"]) {
         assert.ok(proJs.includes(marker), "UI missing audit marker: " + marker);
     }
+});
+
+test("86. v1.10.2: Disguise Watch panel redesign — receiver role is connect-only, publisher-only sections gated behind 发送端 switch", async () => {
+    const fsMod = await import("node:fs");
+    const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const overlayJs = fsMod.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
+    assert.equal(proJs, overlayJs, "cph-pro-views.js overlay and dist asset must stay identical");
+
+    // Role computed guards exist
+    assert.ok(proJs.includes("const isPublisher = computed(() => !!psForm.value.publisherEnabled)"), "missing isPublisher computed guard");
+    assert.ok(proJs.includes("const isReceiver = computed(() => !!psForm.value.receiverEnabled)"), "missing isReceiver computed guard");
+    // Publisher-only blocks are gated on isPublisher
+    assert.ok(proJs.includes("isPublisher.value\n              ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }"), "publisher sections must be gated by isPublisher");
+    assert.ok(proJs.includes("isPublisher.value && (!c.pending.deploy || c.pending.deploy.status !== 'deployed')"), "deploy+push button must be gated by isPublisher");
+    assert.ok(proJs.includes("isPublisher.value\n                            ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('push'"), "push-only button must be gated by isPublisher");
+    // Receiver block is gated on isReceiver and contains connect-only flow + collapsed advanced settings
+    assert.ok(proJs.includes("isReceiver.value\n              ? h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '10px' } }"), "receiver block must be gated by isReceiver");
+    for (const marker of ["对接上游协议源", "高级设置", "收起高级设置", "开启接收", "开启发送端", "接收端（对接上游，接收更新）", "发送端（对外签发 Key / 主动推下游）"]) {
+        assert.ok(proJs.includes(marker), "redesigned panel missing marker: " + marker);
+    }
+    // Role checkboxes auto-save via toggleRole
+    assert.ok(proJs.includes("async function toggleRole(field, val)"), "missing toggleRole handler");
+    assert.ok(proJs.includes("onChange: (ev) => toggleRole('receiverEnabled', ev.target.checked)"), "receiver checkbox must auto-save role");
+    assert.ok(proJs.includes("onChange: (ev) => toggleRole('publisherEnabled', ev.target.checked)"), "publisher checkbox must auto-save role");
+    // Receiver auto-fills selfPublicUrl from console origin when connecting
+    assert.ok(proJs.includes("if (psForm.value.receiverEnabled && !String(psForm.value.selfPublicUrl || '').trim())"), "receiver connect should auto-fill selfPublicUrl");
+    // autoPush checkbox only rendered when publisher is enabled
+    assert.ok(proJs.includes("isPublisher.value\n                    ? h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [\n                        h('input', { type: 'checkbox', checked: !!form.value.autoPush"), "autoPush checkbox must be gated by isPublisher");
 });

@@ -1,6 +1,6 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.10.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.10.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.10.2';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.10.2';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -11636,6 +11636,7 @@ export function create_SettingsDisguiseWatchPanel() {
       const checking = ref(false);
       const auditing = ref(false);
       const actionBusy = ref('');
+      const showReceiverAdvanced = ref(false);
       const form = ref({ enabled: false, intervalMin: 60, downloadEnabled: true, auditEnabled: true, notifyWebhook: true, autoDeploy: false, autoPush: false });
 
       // Protocol Sync Hub (external-key push/pull + extensible all-client protocol catalog)
@@ -11797,6 +11798,11 @@ export function create_SettingsDisguiseWatchPanel() {
         }
       }
 
+      async function toggleRole(field, val) {
+        psForm.value[field] = Boolean(val);
+        await savePsConfig();
+      }
+
       async function addUpstreamSource() {
         if (!newUps.value.baseUrl.trim() || !newUps.value.apiKey.trim()) {
           emit('notify', '请填写上游地址与外接 Key', 'warn');
@@ -11804,6 +11810,17 @@ export function create_SettingsDisguiseWatchPanel() {
         }
         psBusy.value = 'add-ups';
         try {
+          // Receiver only needs to connect: if no public URL configured, default to current console origin
+          // (skipped for localhost) so the upstream can register our push callback automatically.
+          if (psForm.value.receiverEnabled && !String(psForm.value.selfPublicUrl || '').trim()) {
+            try {
+              const origin = typeof window !== 'undefined' ? window.location.origin : '';
+              if (/^https?:\/\//i.test(origin) && !/^https?:\/\/(localhost|127\.0\.0\.1)(?::|$)/i.test(origin)) {
+                psForm.value.selfPublicUrl = origin;
+                await savePsConfig();
+              }
+            } catch { /* ignore */ }
+          }
           const filter = String(newUps.value.clientFilter || '*').split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
           const res = await R.apiFetch('/api/system/protocol-sync/upstreams', {
             method: 'POST',
@@ -12198,6 +12215,9 @@ export function create_SettingsDisguiseWatchPanel() {
         { v: 720, label: '12 小时' }, { v: 1440, label: '24 小时' },
       ];
 
+      const isPublisher = computed(() => !!psForm.value.publisherEnabled);
+      const isReceiver = computed(() => !!psForm.value.receiverEnabled);
+
       return () => h('div', { style: { 'grid-column': '1 / -1', display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
         h('section', { class: 'cph-cfg-card' }, [
           h('div', { class: 'cph-cfg-head' }, [
@@ -12236,10 +12256,12 @@ export function create_SettingsDisguiseWatchPanel() {
                     h('input', { type: 'checkbox', checked: !!form.value.autoDeploy, onChange: (ev) => { form.value.autoDeploy = ev.target.checked; } }),
                     h('span', null, '自动热部署生效（零重启，可选）'),
                   ]),
-                  h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
-                    h('input', { type: 'checkbox', checked: !!form.value.autoPush, onChange: (ev) => { form.value.autoPush = ev.target.checked; } }),
-                    h('span', null, '自动对接推送给下游（需开启协议发布端）'),
-                  ]),
+                  isPublisher.value
+                    ? h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                        h('input', { type: 'checkbox', checked: !!form.value.autoPush, onChange: (ev) => { form.value.autoPush = ev.target.checked; } }),
+                        h('span', null, '自动对接推送给下游'),
+                      ])
+                    : null,
                   h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
                     h('input', { type: 'checkbox', checked: !!form.value.notifyWebhook, onChange: (ev) => { form.value.notifyWebhook = ev.target.checked; } }),
                     h('span', null, '发送 Webhook 告警'),
@@ -12308,12 +12330,14 @@ export function create_SettingsDisguiseWatchPanel() {
                             ? null
                             : h('button', { type: 'button', class: 'btn sm primary', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to) },
                                 actionBusy.value === `deploy:${c.key}` ? '部署中...' : '热部署生效'),
-                          c.pending.deploy && c.pending.deploy.status === 'deployed'
-                            ? null
-                            : h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to, { pushAfterDeploy: true }) },
-                                actionBusy.value === `deploy:${c.key}` ? '部署中...' : '部署并推送下游'),
-                          h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('push', c.key, c.pending.to) },
-                            actionBusy.value === `push:${c.key}` ? '推送中...' : '仅推送下游'),
+                          isPublisher.value && (!c.pending.deploy || c.pending.deploy.status !== 'deployed')
+                            ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to, { pushAfterDeploy: true }) },
+                                actionBusy.value === `deploy:${c.key}` ? '部署中...' : '部署并推送下游')
+                            : null,
+                          isPublisher.value
+                            ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('push', c.key, c.pending.to) },
+                                actionBusy.value === `push:${c.key}` ? '推送中...' : '仅推送下游')
+                            : null,
                           h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('dismiss', c.key, c.pending.to) }, '忽略'),
                         ])
                       : null,
@@ -12379,7 +12403,10 @@ export function create_SettingsDisguiseWatchPanel() {
           h('div', { class: 'cph-cfg-head' }, [
             h('div', null, [
               h('div', { class: 'cph-cfg-title' }, '协议更新外接 Key 推送与同步（内置可选）'),
-              h('div', { class: 'cph-cfg-sub' }, `支持接入外部协议源 Key 实现对方更新自动推送到本机热生效，或对外签发 Key 主动推送给下游机子 · 当前修订 rev.${psStatus.value?.revision ?? 1}`),
+              h('div', { class: 'cph-cfg-sub' }, (isPublisher.value
+                ? '发送端已开启：可对外签发 Key、管理下游推送目标并一键推送全部客户端协议'
+                : (isReceiver.value ? '接收端已开启：只需填写上游地址与对方外接 Key 完成对接，上游更新会自动推送并热生效' : '支持接收上游协议更新（对接上游 Key），或开启发送端对外签发 Key 推送下游')
+                ) + ` · 当前修订 rev.${psStatus.value?.revision ?? 1}`),
             ]),
             h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
               h('span', { class: wt(['pill', psForm.value.enabled ? 'green' : 'slate']), style: { 'font-size': '10.5px' } }, psForm.value.enabled ? '已启用' : '未启用'),
@@ -12399,297 +12426,325 @@ export function create_SettingsDisguiseWatchPanel() {
                 h('label', null, '本机节点名称'),
                 h('input', { class: 'input', value: psForm.value.nodeName, placeholder: '例如: main-node', onInput: (ev) => { psForm.value.nodeName = ev.target.value; } }),
               ]),
-              h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                h('label', null, '本机公网地址（用于自动接收上游推送）'),
-                h('input', { class: 'input mono', value: psForm.value.selfPublicUrl, placeholder: 'https://your-domain.com', onInput: (ev) => { psForm.value.selfPublicUrl = ev.target.value; } }),
-              ]),
-              h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                h('label', null, '上游兜底定时拉取'),
-                h('select', { class: 'select', value: String(psForm.value.pullIntervalMin), onChange: (ev) => { psForm.value.pullIntervalMin = Number(ev.target.value); } }, [
-                  { v: 0, label: '关闭定时拉取（仅推送/手动）' },
-                  { v: 5, label: '每 5 分钟' },
-                  { v: 15, label: '每 15 分钟' },
-                  { v: 30, label: '每 30 分钟' },
-                  { v: 60, label: '每 1 小时' },
-                  { v: 360, label: '每 6 小时' },
-                  { v: 1440, label: '每 24 小时' },
-                ].map((it) => h('option', { key: it.v, value: String(it.v) }, it.label))),
-              ]),
             ]),
 
+            // Role switches: receiver vs publisher
             h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px' } }, [
               h('div', { style: { padding: '10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
                 h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px' } }, [
-                  h('strong', { style: { 'font-size': '12.5px' } }, '接收端（接收上游推送到本机）'),
+                  h('strong', { style: { 'font-size': '12.5px' } }, '接收端（对接上游，接收更新）'),
                   h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
-                    h('input', { type: 'checkbox', checked: !!psForm.value.receiverEnabled, onChange: (ev) => { psForm.value.receiverEnabled = ev.target.checked; } }),
+                    h('input', { type: 'checkbox', checked: !!psForm.value.receiverEnabled, onChange: (ev) => toggleRole('receiverEnabled', ev.target.checked) }),
                     h('span', null, '开启接收'),
                   ]),
                 ]),
-                h('div', { class: 'text-muted mono', style: { 'font-size': '11px', 'margin-bottom': '6px', 'word-break': 'break-all' } }, '推送接口：POST /api/protocol-sync/receive'),
-                h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
-                  h('span', { class: 'mono', style: { 'font-size': '11.5px', color: 'var(--ink-secondary)' } },
-                    revealedReceiveKey.value || psStatus.value?.config?.receiveKeyMasked || '尚未生成接收密钥'),
-                  h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === 'reveal-rx', onClick: revealReceiveKey }, '查看/复制密钥'),
-                  h('button', { type: 'button', class: 'btn sm', disabled: psSaving.value, onClick: () => savePsConfig({ rotateReceiveKey: true }) }, '轮换密钥'),
-                ]),
+                h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '开启后只需在下方填写上游地址与对方外接 Key 完成对接；本机仅暴露接收推送接口，不对外提供发布能力。'),
               ]),
-
               h('div', { style: { padding: '10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
                 h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px' } }, [
-                  h('strong', { style: { 'font-size': '12.5px' } }, '发布端（对外签发 Key / 主动推下游）'),
+                  h('strong', { style: { 'font-size': '12.5px' } }, '发送端（对外签发 Key / 主动推下游）'),
                   h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
-                    h('input', { type: 'checkbox', checked: !!psForm.value.publisherEnabled, onChange: (ev) => { psForm.value.publisherEnabled = ev.target.checked; } }),
-                    h('span', null, '开启发布'),
+                    h('input', { type: 'checkbox', checked: !!psForm.value.publisherEnabled, onChange: (ev) => toggleRole('publisherEnabled', ev.target.checked) }),
+                    h('span', null, '开启发送端'),
                   ]),
                 ]),
-                h('div', { class: 'text-muted mono', style: { 'font-size': '11px', 'margin-bottom': '6px', 'word-break': 'break-all' } }, '拉取/订阅：/api/protocol-sync/feed · /subscribe'),
-                h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
-                  h('input', { type: 'checkbox', checked: !!psForm.value.autoPushOnDetect, onChange: (ev) => { psForm.value.autoPushOnDetect = ev.target.checked; } }),
-                  h('span', null, '本机检测到客户端新版时自动推送给所有下游'),
-                ]),
-                h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
-                  h('input', { type: 'checkbox', checked: psForm.value.autoApplyIncoming !== false, onChange: (ev) => { psForm.value.autoApplyIncoming = ev.target.checked; } }),
-                  h('span', null, '接收上游更新时自动热生效（关闭则进入待确认列表，由管理员选择性应用）'),
-                ]),
+                h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '开启后才会显示外接 Key 签发、下游推送目标、全客户端协议目录与推送按钮。'),
               ]),
             ]),
 
-            // Selective incoming pending updates (when autoApplyIncoming is off)
-            (psStatus.value?.incomingPending || []).length > 0
-              ? h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
-                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
-                    h('strong', { style: { 'font-size': '12.5px' } }, `待确认的上游协议更新（${psStatus.value.incomingPending.length} 项）`),
-                    h('button', { type: 'button', class: 'btn sm primary', disabled: !!psBusy.value, onClick: () => handleIncomingPending(null, true) }, psBusy.value === 'incoming-apply' ? '应用中...' : '全部热生效'),
+            // ── Receiver: only needs to connect to upstream (advanced options collapsed) ──
+            isReceiver.value
+              ? h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '10px' } }, [
+                  h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
+                      h('strong', { style: { 'font-size': '12.5px' } }, '对接上游协议源'),
+                      h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, '填对方地址与外接 Key 即可完成对接；上游更新会自动推送到本机并热生效'),
+                    ]),
+                    h('div', { style: { display: 'grid', 'grid-template-columns': 'minmax(110px, 1fr) minmax(180px, 1.6fr) minmax(180px, 1.5fr) minmax(100px, 0.9fr) auto', gap: '6px', 'align-items': 'center' } }, [
+                      h('input', { class: 'input', value: newUps.value.name, placeholder: '备注名', onInput: (ev) => { newUps.value.name = ev.target.value; } }),
+                      h('input', { class: 'input mono', value: newUps.value.baseUrl, placeholder: '上游地址 https://master.example.com', onInput: (ev) => { newUps.value.baseUrl = ev.target.value; } }),
+                      h('input', { class: 'input mono', type: 'password', value: newUps.value.apiKey, placeholder: '对方的外接 Key (cph_ps_...)', onInput: (ev) => { newUps.value.apiKey = ev.target.value; } }),
+                      h('input', { class: 'input mono', value: newUps.value.clientFilter, placeholder: '* 或 bohrium,qoder', onInput: (ev) => { newUps.value.clientFilter = ev.target.value; } }),
+                      h('button', { type: 'button', class: 'btn primary sm', disabled: psBusy.value === 'add-ups', onClick: addUpstreamSource }, psBusy.value === 'add-ups' ? '接入中...' : '接入并同步'),
+                    ]),
+                    (psStatus.value?.upstreams || []).length > 0
+                      ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } },
+                          (psStatus.value.upstreams || []).map((u) => h('div', {
+                            key: u.id,
+                            class: 'row',
+                            style: { 'justify-content': 'space-between', padding: '6px 10px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '12px', gap: '8px', 'flex-wrap': 'wrap' },
+                          }, [
+                            h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                              h('strong', null, u.name),
+                              h('span', { class: 'mono text-muted', style: { 'font-size': '11.5px' } }, u.baseUrl),
+                              h('span', { class: wt(['pill', u.subscribed ? 'green' : 'blue']), style: { 'font-size': '10.5px' } }, u.subscribed ? '已注册实时推送' : '拉取模式'),
+                              h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, `范围: ${(u.clientFilter || ['*']).join(',')} · rev.${u.lastRevision || 0}`),
+                              u.lastSyncError ? h('span', { class: 'pill red', style: { 'font-size': '10.5px' } }, u.lastSyncError) : null,
+                            ]),
+                            h('div', { class: 'row', style: { gap: '6px' } }, [
+                              h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === `sync:${u.id}`, onClick: () => syncUpstream(u) }, psBusy.value === `sync:${u.id}` ? '同步中...' : '立即同步'),
+                              h('button', { type: 'button', class: 'btn sm danger', onClick: () => removeUpstream(u) }, '移除'),
+                            ]),
+                          ])))
+                      : h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '尚未对接任何外部协议源'),
                   ]),
-                  h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px' } },
-                    psStatus.value.incomingPending.map((x) => h('div', {
-                      key: `${x.key}@${x.version}`,
-                      class: 'row',
-                      style: { 'justify-content': 'space-between', padding: '5px 8px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '11.5px', gap: '6px', 'flex-wrap': 'wrap' },
-                    }, [
-                      h('div', null, [
-                        h('strong', null, x.label || x.key),
-                        h('span', { class: 'mono text-muted', style: { 'margin-left': '6px' } }, `${x.key} v${x.previousVersion || '?'} → v${x.version}`),
-                        h('span', { class: 'text-muted', style: { 'margin-left': '6px' } }, `来源 ${x.source || '-'} · ${fmtTimeBj(x.receivedAt)}`),
-                      ]),
-                      h('div', { class: 'row', style: { gap: '4px' } }, [
-                        h('button', { type: 'button', class: 'btn sm primary', disabled: !!psBusy.value, onClick: () => handleIncomingPending([x.key], true) }, '热生效'),
-                        h('button', { type: 'button', class: 'btn sm', disabled: !!psBusy.value, onClick: () => handleIncomingPending([x.key], false) }, '忽略'),
-                      ]),
-                    ]))),
+
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
+                    h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, `推送接口：POST /api/protocol-sync/receive${psForm.value.selfPublicUrl ? ` · 本机地址 ${psForm.value.selfPublicUrl}` : ''}${psStatus.value?.config?.hasReceiveKey ? ' · 接收密钥已生成' : ''}`),
+                    h('button', { type: 'button', class: 'btn sm', onClick: () => { showReceiverAdvanced.value = !showReceiverAdvanced.value; } }, showReceiverAdvanced.value ? '收起高级设置' : '高级设置'),
+                  ]),
+
+                  showReceiverAdvanced.value
+                    ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '10px', paddingTop: '8px', borderTop: '1px solid var(--border)' } }, [
+                        h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px', 'align-items': 'end' } }, [
+                          h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                            h('label', null, '本机公网地址（用于自动接收上游推送）'),
+                            h('input', { class: 'input mono', value: psForm.value.selfPublicUrl, placeholder: 'https://your-domain.com', onInput: (ev) => { psForm.value.selfPublicUrl = ev.target.value; } }),
+                          ]),
+                          h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                            h('label', null, '上游兜底定时拉取'),
+                            h('select', { class: 'select', value: String(psForm.value.pullIntervalMin), onChange: (ev) => { psForm.value.pullIntervalMin = Number(ev.target.value); } }, [
+                              { v: 0, label: '关闭定时拉取（仅推送/手动）' },
+                              { v: 5, label: '每 5 分钟' },
+                              { v: 15, label: '每 15 分钟' },
+                              { v: 30, label: '每 30 分钟' },
+                              { v: 60, label: '每 1 小时' },
+                              { v: 360, label: '每 6 小时' },
+                              { v: 1440, label: '每 24 小时' },
+                            ].map((it) => h('option', { key: it.v, value: String(it.v) }, it.label))),
+                          ]),
+                        ]),
+                        h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                          h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '本机接收密钥：'),
+                          h('span', { class: 'mono', style: { 'font-size': '11.5px', color: 'var(--ink-secondary)' } },
+                            revealedReceiveKey.value || psStatus.value?.config?.receiveKeyMasked || '尚未生成接收密钥'),
+                          h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === 'reveal-rx', onClick: revealReceiveKey }, '查看/复制密钥'),
+                          h('button', { type: 'button', class: 'btn sm', disabled: psSaving.value, onClick: () => savePsConfig({ rotateReceiveKey: true }) }, '轮换密钥'),
+                        ]),
+                        h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                          h('input', { type: 'checkbox', checked: psForm.value.autoApplyIncoming !== false, onChange: (ev) => { psForm.value.autoApplyIncoming = ev.target.checked; } }),
+                          h('span', null, '接收上游更新时自动热生效（关闭则进入待确认列表，由管理员选择性应用）'),
+                        ]),
+                      ])
+                    : null,
+
+                  // Selective incoming pending updates (when autoApplyIncoming is off)
+                  (psStatus.value?.incomingPending || []).length > 0
+                    ? h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
+                        h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
+                          h('strong', { style: { 'font-size': '12.5px' } }, `待确认的上游协议更新（${psStatus.value.incomingPending.length} 项）`),
+                          h('button', { type: 'button', class: 'btn sm primary', disabled: !!psBusy.value, onClick: () => handleIncomingPending(null, true) }, psBusy.value === 'incoming-apply' ? '应用中...' : '全部热生效'),
+                        ]),
+                        h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px' } },
+                          psStatus.value.incomingPending.map((x) => h('div', {
+                            key: `${x.key}@${x.version}`,
+                            class: 'row',
+                            style: { 'justify-content': 'space-between', padding: '5px 8px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '11.5px', gap: '6px', 'flex-wrap': 'wrap' },
+                          }, [
+                            h('div', null, [
+                              h('strong', null, x.label || x.key),
+                              h('span', { class: 'mono text-muted', style: { 'margin-left': '6px' } }, `${x.key} v${x.previousVersion || '?'} → v${x.version}`),
+                              h('span', { class: 'text-muted', style: { 'margin-left': '6px' } }, `来源 ${x.source || '-'} · ${fmtTimeBj(x.receivedAt)}`),
+                            ]),
+                            h('div', { class: 'row', style: { gap: '4px' } }, [
+                              h('button', { type: 'button', class: 'btn sm primary', disabled: !!psBusy.value, onClick: () => handleIncomingPending([x.key], true) }, '热生效'),
+                              h('button', { type: 'button', class: 'btn sm', disabled: !!psBusy.value, onClick: () => handleIncomingPending([x.key], false) }, '忽略'),
+                            ]),
+                          ]))),
+                      ])
+                    : null,
                 ])
               : null,
 
-            // Upstream connections (connect with someone else's external Key!)
-            h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
-              h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
-                h('strong', { style: { 'font-size': '12.5px' } }, '接入外部协议源（填别人的地址与外接 Key → 更新直接推送到本机）'),
-                h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, '已填本机公网地址且开启接收端时，接入后自动向对方注册推送回调'),
-              ]),
-              h('div', { style: { display: 'grid', 'grid-template-columns': 'minmax(110px, 1fr) minmax(180px, 1.6fr) minmax(180px, 1.5fr) minmax(100px, 0.9fr) auto', gap: '6px', 'align-items': 'center' } }, [
-                h('input', { class: 'input', value: newUps.value.name, placeholder: '备注名', onInput: (ev) => { newUps.value.name = ev.target.value; } }),
-                h('input', { class: 'input mono', value: newUps.value.baseUrl, placeholder: '上游地址 https://master.example.com', onInput: (ev) => { newUps.value.baseUrl = ev.target.value; } }),
-                h('input', { class: 'input mono', type: 'password', value: newUps.value.apiKey, placeholder: '对方的外接 Key (cph_ps_...)', onInput: (ev) => { newUps.value.apiKey = ev.target.value; } }),
-                h('input', { class: 'input mono', value: newUps.value.clientFilter, placeholder: '* 或 bohrium,qoder', onInput: (ev) => { newUps.value.clientFilter = ev.target.value; } }),
-                h('button', { type: 'button', class: 'btn primary sm', disabled: psBusy.value === 'add-ups', onClick: addUpstreamSource }, psBusy.value === 'add-ups' ? '接入中...' : '接入并同步'),
-              ]),
-              (psStatus.value?.upstreams || []).length > 0
-                ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } },
-                    (psStatus.value.upstreams || []).map((u) => h('div', {
-                      key: u.id,
-                      class: 'row',
-                      style: { 'justify-content': 'space-between', padding: '6px 10px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '12px', gap: '8px', 'flex-wrap': 'wrap' },
-                    }, [
-                      h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                        h('strong', null, u.name),
-                        h('span', { class: 'mono text-muted', style: { 'font-size': '11.5px' } }, u.baseUrl),
-                        h('span', { class: wt(['pill', u.subscribed ? 'green' : 'blue']), style: { 'font-size': '10.5px' } }, u.subscribed ? '已注册实时推送' : '拉取模式'),
-                        h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, `范围: ${(u.clientFilter || ['*']).join(',')} · rev.${u.lastRevision || 0}`),
-                        u.lastSyncError ? h('span', { class: 'pill red', style: { 'font-size': '10.5px' } }, u.lastSyncError) : null,
-                      ]),
+            // ── Publisher-only: keys, subscribers, push controls, catalog ──
+            isPublisher.value
+              ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
+                  h('div', { style: { padding: '10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '6px' } }, [
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
+                      h('strong', { style: { 'font-size': '12.5px' } }, '发送端设置'),
+                      h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, '拉取/订阅：/api/protocol-sync/feed · /subscribe'),
+                    ]),
+                    h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                      h('input', { type: 'checkbox', checked: !!psForm.value.autoPushOnDetect, onChange: (ev) => { psForm.value.autoPushOnDetect = ev.target.checked; } }),
+                      h('span', null, '本机检测到客户端新版时自动推送给所有下游'),
+                    ]),
+                  ]),
+
+                  // Publisher keys + downstream subscribers
+                  h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(320px, 1fr))', gap: '10px' } }, [
+                    h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
+                      h('strong', { style: { 'font-size': '12.5px' } }, '本机对外签发的外接 Key（给别人接入本机）'),
                       h('div', { class: 'row', style: { gap: '6px' } }, [
-                        h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === `sync:${u.id}`, onClick: () => syncUpstream(u) }, psBusy.value === `sync:${u.id}` ? '同步中...' : '立即同步'),
-                        h('button', { type: 'button', class: 'btn sm danger', onClick: () => removeUpstream(u) }, '移除'),
+                        h('input', { class: 'input', style: { flex: '1' }, value: newKeyLabel.value, placeholder: '备注（如：节点 B）', onInput: (ev) => { newKeyLabel.value = ev.target.value; } }),
+                        h('input', { class: 'input mono', style: { width: '130px' }, value: newKeyClients.value, placeholder: '* 或客户端key', onInput: (ev) => { newKeyClients.value = ev.target.value; } }),
+                        h('button', { type: 'button', class: 'btn sm primary', disabled: psBusy.value === 'new-key', onClick: createPubKey }, '签发 Key'),
                       ]),
-                    ])))
-                : h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '尚未接入任何外部协议源'),
-            ]),
+                      newlyCreatedPubKey.value
+                        ? h('div', { style: { padding: '6px 8px', border: '1px solid var(--border)', 'border-radius': '6px', background: 'var(--surface-subtle)', 'font-size': '11.5px' } }, [
+                            h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
+                              h('span', { class: 'mono', style: { 'word-break': 'break-all' } }, newlyCreatedPubKey.value),
+                              h('button', { type: 'button', class: 'btn sm', onClick: () => copyText(newlyCreatedPubKey.value, '外接同步 Key') }, '复制'),
+                            ]),
+                          ])
+                        : null,
+                      (psStatus.value?.publishKeys || []).length === 0
+                        ? h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '暂未签发外接 Key')
+                        : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px' } },
+                            (psStatus.value.publishKeys || []).map((k) => h('div', {
+                              key: k.id,
+                              class: 'row',
+                              style: { 'justify-content': 'space-between', padding: '5px 8px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '11.5px', gap: '6px' },
+                            }, [
+                              h('div', null, [
+                                h('strong', null, k.label),
+                                h('span', { class: 'mono text-muted', style: { 'margin-left': '6px' } }, k.keyMasked),
+                                h('span', { class: 'text-muted', style: { 'margin-left': '6px' } }, `调用 ${k.useCount || 0} 次`),
+                              ]),
+                              h('div', { class: 'row', style: { gap: '4px' } }, [
+                                h('button', { type: 'button', class: 'btn sm', onClick: () => togglePubKey(k) }, k.enabled ? '停用' : '启用'),
+                                h('button', { type: 'button', class: 'btn sm danger', onClick: () => deletePubKey(k) }, '删除'),
+                              ]),
+                            ]))),
+                    ]),
 
-            // Publisher keys + downstream subscribers
-            h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(320px, 1fr))', gap: '10px' } }, [
-              h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
-                h('strong', { style: { 'font-size': '12.5px' } }, '本机对外签发的外接 Key（给别人接入本机）'),
-                h('div', { class: 'row', style: { gap: '6px' } }, [
-                  h('input', { class: 'input', style: { flex: '1' }, value: newKeyLabel.value, placeholder: '备注（如：节点 B）', onInput: (ev) => { newKeyLabel.value = ev.target.value; } }),
-                  h('input', { class: 'input mono', style: { width: '130px' }, value: newKeyClients.value, placeholder: '* 或客户端key', onInput: (ev) => { newKeyClients.value = ev.target.value; } }),
-                  h('button', { type: 'button', class: 'btn sm primary', disabled: psBusy.value === 'new-key', onClick: createPubKey }, '签发 Key'),
-                ]),
-                newlyCreatedPubKey.value
-                  ? h('div', { style: { padding: '6px 8px', border: '1px solid var(--border)', 'border-radius': '6px', background: 'var(--surface-subtle)', 'font-size': '11.5px' } }, [
+                    h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
                       h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
-                        h('span', { class: 'mono', style: { 'word-break': 'break-all' } }, newlyCreatedPubKey.value),
-                        h('button', { type: 'button', class: 'btn sm', onClick: () => copyText(newlyCreatedPubKey.value, '外接同步 Key') }, '复制'),
+                        h('strong', { style: { 'font-size': '12.5px' } }, `下游推送目标（${(psStatus.value?.subscribers || []).length} 台）`),
+                        h('button', { type: 'button', class: 'btn sm primary', disabled: psBusy.value === 'push-all', onClick: () => pushNow({}) }, psBusy.value === 'push-all' ? '推送中...' : '一键全量推送'),
                       ]),
-                    ])
-                  : null,
-                (psStatus.value?.publishKeys || []).length === 0
-                  ? h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '暂未签发外接 Key')
-                  : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px' } },
-                      (psStatus.value.publishKeys || []).map((k) => h('div', {
-                        key: k.id,
-                        class: 'row',
-                        style: { 'justify-content': 'space-between', padding: '5px 8px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '11.5px', gap: '6px' },
-                      }, [
-                        h('div', null, [
-                          h('strong', null, k.label),
-                          h('span', { class: 'mono text-muted', style: { 'margin-left': '6px' } }, k.keyMasked),
-                          h('span', { class: 'text-muted', style: { 'margin-left': '6px' } }, `调用 ${k.useCount || 0} 次`),
-                        ]),
-                        h('div', { class: 'row', style: { gap: '4px' } }, [
-                          h('button', { type: 'button', class: 'btn sm', onClick: () => togglePubKey(k) }, k.enabled ? '停用' : '启用'),
-                          h('button', { type: 'button', class: 'btn sm danger', onClick: () => deletePubKey(k) }, '删除'),
-                        ]),
-                      ]))),
-              ]),
+                      h('div', { style: { display: 'grid', 'grid-template-columns': '1fr 1.4fr 1.2fr auto', gap: '5px' } }, [
+                        h('input', { class: 'input', value: newSub.value.name, placeholder: '下游名', onInput: (ev) => { newSub.value.name = ev.target.value; } }),
+                        h('input', { class: 'input mono', value: newSub.value.callbackUrl, placeholder: 'https://b.com/api/protocol-sync/receive', onInput: (ev) => { newSub.value.callbackUrl = ev.target.value; } }),
+                        h('input', { class: 'input mono', type: 'password', value: newSub.value.callbackKey, placeholder: '下游接收密钥', onInput: (ev) => { newSub.value.callbackKey = ev.target.value; } }),
+                        h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === 'add-sub', onClick: addManualSubscriber }, '添加'),
+                      ]),
+                      (psStatus.value?.subscribers || []).length === 0
+                        ? h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '暂无下游推送目标（下游拿本机 Key 订阅后会自动出现在这里）')
+                        : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px' } },
+                            (psStatus.value.subscribers || []).map((sub) => h('div', {
+                              key: sub.id,
+                              class: 'row',
+                              style: { 'justify-content': 'space-between', padding: '5px 8px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '11.5px', gap: '6px', 'flex-wrap': 'wrap' },
+                            }, [
+                              h('div', null, [
+                                h('strong', null, sub.name),
+                                h('span', { class: 'text-muted', style: { 'margin-left': '6px' } }, sub.source === 'key-subscribe' ? 'Key自动注册' : '手动'),
+                                sub.lastPushStatus
+                                  ? h('span', { class: wt(['pill', sub.lastPushStatus === 'ok' ? 'green' : 'red']), style: { 'font-size': '10px', 'margin-left': '6px' } }, sub.lastPushStatus)
+                                  : null,
+                              ]),
+                              h('div', { class: 'row', style: { gap: '4px' } }, [
+                                h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === `push:${sub.id}`, onClick: () => pushNow({ subscriberId: sub.id }) }, '推送'),
+                                h('button', { type: 'button', class: 'btn sm danger', onClick: () => removeSubscriber(sub) }, '移除'),
+                              ]),
+                            ]))),
+                    ]),
+                  ]),
 
-              h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
-                h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
-                  h('strong', { style: { 'font-size': '12.5px' } }, `下游推送目标（${(psStatus.value?.subscribers || []).length} 台）`),
-                  h('button', { type: 'button', class: 'btn sm primary', disabled: psBusy.value === 'push-all', onClick: () => pushNow({}) }, psBusy.value === 'push-all' ? '推送中...' : '一键全量推送'),
-                ]),
-                h('div', { style: { display: 'grid', 'grid-template-columns': '1fr 1.4fr 1.2fr auto', gap: '5px' } }, [
-                  h('input', { class: 'input', value: newSub.value.name, placeholder: '下游名', onInput: (ev) => { newSub.value.name = ev.target.value; } }),
-                  h('input', { class: 'input mono', value: newSub.value.callbackUrl, placeholder: 'https://b.com/api/protocol-sync/receive', onInput: (ev) => { newSub.value.callbackUrl = ev.target.value; } }),
-                  h('input', { class: 'input mono', type: 'password', value: newSub.value.callbackKey, placeholder: '下游接收密钥', onInput: (ev) => { newSub.value.callbackKey = ev.target.value; } }),
-                  h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === 'add-sub', onClick: addManualSubscriber }, '添加'),
-                ]),
-                (psStatus.value?.subscribers || []).length === 0
-                  ? h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '暂无下游推送目标（下游拿本机 Key 订阅后会自动出现在这里）')
-                  : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px' } },
-                      (psStatus.value.subscribers || []).map((sub) => h('div', {
-                        key: sub.id,
-                        class: 'row',
-                        style: { 'justify-content': 'space-between', padding: '5px 8px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '11.5px', gap: '6px', 'flex-wrap': 'wrap' },
+                  // Full client protocol catalog (publisher mode only)
+                  h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '10px' } }, [
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
+                      h('div', null, [
+                        h('strong', { style: { 'font-size': '12.5px' } }, `全客户端协议目录（${(psStatus.value?.clients || []).length} 个 · 每个客户端均可加入与热更新）`),
+                        h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } }, '涵盖全部内置通道客户端，支持自定义添加任意新客户端、版本号、User-Agent 模板、附加请求头与自定义探测源，保存后零重启生效并可一键推送至下游'),
+                      ]),
+                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                        h('input', { class: 'input', style: { width: '160px', height: '30px' }, value: clientFilterText.value, placeholder: '搜索客户端/通道...', onInput: (ev) => { clientFilterText.value = ev.target.value; } }),
+                        h('button', { type: 'button', class: 'btn primary sm', onClick: () => openEditClient(null) }, '+ 添加客户端协议'),
+                      ]),
+                    ]),
+                    showClientEditor.value
+                      ? h('div', { style: { padding: '12px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
+                          h('div', { class: 'row', style: { 'justify-content': 'space-between' } }, [
+                            h('strong', { style: { 'font-size': '12.5px' } }, '编辑 / 新增客户端协议配置'),
+                            h('button', { type: 'button', class: 'btn sm', onClick: () => { showClientEditor.value = false; } }, '收起'),
+                          ]),
+                          h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(170px, 1fr))', gap: '8px' } }, [
+                            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                              h('label', null, '客户端标识 key'),
+                              h('input', { class: 'input mono', value: clientForm.value.key, placeholder: '例如: bohrium / myClient', onInput: (ev) => { clientForm.value.key = ev.target.value; } }),
+                            ]),
+                            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                              h('label', null, '显示名称'),
+                              h('input', { class: 'input', value: clientForm.value.label, placeholder: '例如: 玻尔桌面端', onInput: (ev) => { clientForm.value.label = ev.target.value; } }),
+                            ]),
+                            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                              h('label', null, '绑定通道 channelId'),
+                              h('input', { class: 'input mono', value: clientForm.value.channelId, placeholder: '如 bohrium / trae / *', onInput: (ev) => { clientForm.value.channelId = ev.target.value; } }),
+                            ]),
+                            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                              h('label', null, '当前协议/客户端版本'),
+                              h('input', { class: 'input mono', value: clientForm.value.version, placeholder: '1.2.3', onInput: (ev) => { clientForm.value.version = ev.target.value; } }),
+                            ]),
+                          ]),
+                          h('div', { style: { display: 'grid', 'grid-template-columns': '1.4fr 1fr', gap: '8px' } }, [
+                            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                              h('label', null, 'User-Agent 覆盖模板（可选，支持 {{version}}）'),
+                              h('input', { class: 'input mono', value: clientForm.value.userAgent, placeholder: 'MyClient/{{version}}', onInput: (ev) => { clientForm.value.userAgent = ev.target.value; } }),
+                            ]),
+                            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                              h('label', null, '协议变更备注'),
+                              h('input', { class: 'input', value: clientForm.value.notes, placeholder: '可选说明', onInput: (ev) => { clientForm.value.notes = ev.target.value; } }),
+                            ]),
+                          ]),
+                          h('div', { style: { display: 'grid', 'grid-template-columns': '1.4fr 0.7fr 0.9fr', gap: '8px' } }, [
+                            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                              h('label', null, '自定义探测源 URL（可选）'),
+                              h('input', { class: 'input mono', value: clientForm.value.probeUrl, placeholder: 'https://.../latest.json', onInput: (ev) => { clientForm.value.probeUrl = ev.target.value; } }),
+                            ]),
+                            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                              h('label', null, '解析方式'),
+                              h('select', { class: 'select', value: clientForm.value.probeMode, onChange: (ev) => { clientForm.value.probeMode = ev.target.value; } }, [
+                                { v: 'none', l: '手动维护' }, { v: 'json', l: 'JSON 字段' }, { v: 'yaml', l: 'YAML/正则' },
+                                { v: 'npm', l: 'NPM Latest' }, { v: 'pypi', l: 'PyPI JSON' }, { v: 'github', l: 'GitHub Release' },
+                              ].map((o) => h('option', { key: o.v, value: o.v }, o.l))),
+                            ]),
+                            h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                              h('label', null, '字段路径 / 正则'),
+                              h('input', { class: 'input mono', value: clientForm.value.probePath, placeholder: '如 data.version', onInput: (ev) => { clientForm.value.probePath = ev.target.value; } }),
+                            ]),
+                          ]),
+                          h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
+                            h('label', null, '附加请求头覆盖 JSON（可选，支持 {{version}}，禁止覆盖鉴权头）'),
+                            h('textarea', { class: 'textarea mono', rows: '2', value: clientForm.value.headersJson, placeholder: '{"X-Client-Version":"{{version}}"}', onInput: (ev) => { clientForm.value.headersJson = ev.target.value; } }),
+                          ]),
+                          h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '6px' } }, [
+                            h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === 'save-client', onClick: () => saveClientProtocol(false) }, '保存并热生效'),
+                            h('button', { type: 'button', class: 'btn primary sm', disabled: psBusy.value === 'save-client-push', onClick: () => saveClientProtocol(true) }, '保存并推送全部下游'),
+                          ]),
+                        ])
+                      : null,
+
+                    h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fill, minmax(260px, 1fr))', gap: '8px' } },
+                      psClientsFiltered.value.map((c) => h('div', {
+                        key: c.key,
+                        style: { padding: '8px 10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' },
                       }, [
-                        h('div', null, [
-                          h('strong', null, sub.name),
-                          h('span', { class: 'text-muted', style: { 'margin-left': '6px' } }, sub.source === 'key-subscribe' ? 'Key自动注册' : '手动'),
-                          sub.lastPushStatus
-                            ? h('span', { class: wt(['pill', sub.lastPushStatus === 'ok' ? 'green' : 'red']), style: { 'font-size': '10px', 'margin-left': '6px' } }, sub.lastPushStatus)
+                        h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
+                          h('strong', { style: { 'font-size': '12.5px' } }, c.label),
+                          h('span', { class: wt(['pill', c.source && c.source !== 'builtin' ? 'blue' : 'slate']), style: { 'font-size': '10px' } }, c.source || 'builtin'),
+                        ]),
+                        h('div', { class: 'mono', style: { 'font-size': '11.5px', 'margin-top': '3px', color: 'var(--ink)' } }, `${c.key} · v${c.version}${c.channelId ? ` · ${c.channelId}` : ''}`),
+                        c.userAgent || (c.headers && Object.keys(c.headers).length > 0)
+                          ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
+                              `${c.userAgent ? '已覆写 UA' : ''}${c.userAgent && Object.keys(c.headers || {}).length > 0 ? ' · ' : ''}${Object.keys(c.headers || {}).length > 0 ? `附加 ${Object.keys(c.headers).length} 个请求头` : ''}`)
+                          : null,
+                        h('div', { class: 'row', style: { gap: '4px', 'margin-top': '6px', 'flex-wrap': 'wrap' } }, [
+                          h('button', { type: 'button', class: 'btn sm', onClick: () => openEditClient(c) }, '编辑'),
+                          c.probeUrl && c.probeMode !== 'none'
+                            ? h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === `probe:${c.key}`, onClick: () => probeCustomClientNow(c, false) }, '探测（只看）')
+                            : null,
+                          c.probeUrl && c.probeMode !== 'none'
+                            ? h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === `probe:${c.key}`, onClick: () => probeCustomClientNow(c, true) }, '探测并热生效')
+                            : null,
+                          c.source && c.source !== 'builtin'
+                            ? h('button', { type: 'button', class: 'btn sm danger', onClick: () => deleteClientOverride(c) }, c.builtin ? '还原' : '删除')
                             : null,
                         ]),
-                        h('div', { class: 'row', style: { gap: '4px' } }, [
-                          h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === `push:${sub.id}`, onClick: () => pushNow({ subscriberId: sub.id }) }, '推送'),
-                          h('button', { type: 'button', class: 'btn sm danger', onClick: () => removeSubscriber(sub) }, '移除'),
-                        ]),
                       ]))),
-              ]),
-            ]),
-          ]),
-        ]),
-
-        h('section', { class: 'cph-cfg-card' }, [
-          h('div', { class: 'cph-cfg-head' }, [
-            h('div', null, [
-              h('div', { class: 'cph-cfg-title' }, `全客户端协议目录（${(psStatus.value?.clients || []).length} 个 · 每个客户端均可加入与热更新）`),
-              h('div', { class: 'cph-cfg-sub' }, '涵盖全部内置通道客户端，支持自定义添加任意新客户端、版本号、User-Agent 模板、附加请求头与自定义探测源，保存后零重启生效并可一键推送至下游'),
-            ]),
-            h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
-              h('input', { class: 'input', style: { width: '160px', height: '30px' }, value: clientFilterText.value, placeholder: '搜索客户端/通道...', onInput: (ev) => { clientFilterText.value = ev.target.value; } }),
-              h('button', { type: 'button', class: 'btn primary sm', onClick: () => openEditClient(null) }, '+ 添加客户端协议'),
-            ]),
-          ]),
-          h('div', { class: 'cph-cfg-body', style: { display: 'flex', 'flex-direction': 'column', gap: '10px' } }, [
-            showClientEditor.value
-              ? h('div', { style: { padding: '12px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
-                  h('div', { class: 'row', style: { 'justify-content': 'space-between' } }, [
-                    h('strong', { style: { 'font-size': '12.5px' } }, '编辑 / 新增客户端协议配置'),
-                    h('button', { type: 'button', class: 'btn sm', onClick: () => { showClientEditor.value = false; } }, '收起'),
-                  ]),
-                  h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(170px, 1fr))', gap: '8px' } }, [
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '客户端标识 key'),
-                      h('input', { class: 'input mono', value: clientForm.value.key, placeholder: '例如: bohrium / myClient', onInput: (ev) => { clientForm.value.key = ev.target.value; } }),
-                    ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '显示名称'),
-                      h('input', { class: 'input', value: clientForm.value.label, placeholder: '例如: 玻尔桌面端', onInput: (ev) => { clientForm.value.label = ev.target.value; } }),
-                    ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '绑定通道 channelId'),
-                      h('input', { class: 'input mono', value: clientForm.value.channelId, placeholder: '如 bohrium / trae / *', onInput: (ev) => { clientForm.value.channelId = ev.target.value; } }),
-                    ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '当前协议/客户端版本'),
-                      h('input', { class: 'input mono', value: clientForm.value.version, placeholder: '1.2.3', onInput: (ev) => { clientForm.value.version = ev.target.value; } }),
-                    ]),
-                  ]),
-                  h('div', { style: { display: 'grid', 'grid-template-columns': '1.4fr 1fr', gap: '8px' } }, [
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, 'User-Agent 覆盖模板（可选，支持 {{version}}）'),
-                      h('input', { class: 'input mono', value: clientForm.value.userAgent, placeholder: 'MyClient/{{version}}', onInput: (ev) => { clientForm.value.userAgent = ev.target.value; } }),
-                    ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '协议变更备注'),
-                      h('input', { class: 'input', value: clientForm.value.notes, placeholder: '可选说明', onInput: (ev) => { clientForm.value.notes = ev.target.value; } }),
-                    ]),
-                  ]),
-                  h('div', { style: { display: 'grid', 'grid-template-columns': '1.4fr 0.7fr 0.9fr', gap: '8px' } }, [
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '自定义探测源 URL（可选）'),
-                      h('input', { class: 'input mono', value: clientForm.value.probeUrl, placeholder: 'https://.../latest.json', onInput: (ev) => { clientForm.value.probeUrl = ev.target.value; } }),
-                    ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '解析方式'),
-                      h('select', { class: 'select', value: clientForm.value.probeMode, onChange: (ev) => { clientForm.value.probeMode = ev.target.value; } }, [
-                        { v: 'none', l: '手动维护' }, { v: 'json', l: 'JSON 字段' }, { v: 'yaml', l: 'YAML/正则' },
-                        { v: 'npm', l: 'NPM Latest' }, { v: 'pypi', l: 'PyPI JSON' }, { v: 'github', l: 'GitHub Release' },
-                      ].map((o) => h('option', { key: o.v, value: o.v }, o.l))),
-                    ]),
-                    h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '字段路径 / 正则'),
-                      h('input', { class: 'input mono', value: clientForm.value.probePath, placeholder: '如 data.version', onInput: (ev) => { clientForm.value.probePath = ev.target.value; } }),
-                    ]),
-                  ]),
-                  h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                    h('label', null, '附加请求头覆盖 JSON（可选，支持 {{version}}，禁止覆盖鉴权头）'),
-                    h('textarea', { class: 'textarea mono', rows: '2', value: clientForm.value.headersJson, placeholder: '{"X-Client-Version":"{{version}}"}', onInput: (ev) => { clientForm.value.headersJson = ev.target.value; } }),
-                  ]),
-                  h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '6px' } }, [
-                    h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === 'save-client', onClick: () => saveClientProtocol(false) }, '保存并热生效'),
-                    h('button', { type: 'button', class: 'btn primary sm', disabled: psBusy.value === 'save-client-push', onClick: () => saveClientProtocol(true) }, '保存并推送全部下游'),
                   ]),
                 ])
               : null,
-
-            h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fill, minmax(260px, 1fr))', gap: '8px' } },
-              psClientsFiltered.value.map((c) => h('div', {
-                key: c.key,
-                style: { padding: '8px 10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' },
-              }, [
-                h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px' } }, [
-                  h('strong', { style: { 'font-size': '12.5px' } }, c.label),
-                  h('span', { class: wt(['pill', c.source && c.source !== 'builtin' ? 'blue' : 'slate']), style: { 'font-size': '10px' } }, c.source || 'builtin'),
-                ]),
-                h('div', { class: 'mono', style: { 'font-size': '11.5px', 'margin-top': '3px', color: 'var(--ink)' } }, `${c.key} · v${c.version}${c.channelId ? ` · ${c.channelId}` : ''}`),
-                c.userAgent || (c.headers && Object.keys(c.headers).length > 0)
-                  ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
-                      `${c.userAgent ? '已覆写 UA' : ''}${c.userAgent && Object.keys(c.headers || {}).length > 0 ? ' · ' : ''}${Object.keys(c.headers || {}).length > 0 ? `附加 ${Object.keys(c.headers).length} 个请求头` : ''}`)
-                  : null,
-                h('div', { class: 'row', style: { gap: '4px', 'margin-top': '6px', 'flex-wrap': 'wrap' } }, [
-                  h('button', { type: 'button', class: 'btn sm', onClick: () => openEditClient(c) }, '编辑'),
-                  c.probeUrl && c.probeMode !== 'none'
-                    ? h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === `probe:${c.key}`, onClick: () => probeCustomClientNow(c, false) }, '探测（只看）')
-                    : null,
-                  c.probeUrl && c.probeMode !== 'none'
-                    ? h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === `probe:${c.key}`, onClick: () => probeCustomClientNow(c, true) }, '探测并热生效')
-                    : null,
-                  c.source && c.source !== 'builtin'
-                    ? h('button', { type: 'button', class: 'btn sm danger', onClick: () => deleteClientOverride(c) }, c.builtin ? '还原' : '删除')
-                    : null,
-                ]),
-              ]))),
           ]),
         ]),
       ]);
