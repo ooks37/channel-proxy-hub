@@ -1627,16 +1627,51 @@ export function registerProxyGatewayRoutes(app, deps) {
             };
             try {
                 if (typeof pod.ensureReadyForChat === 'function') {
-                try {
-                    const updatedCreds = await pod.ensureReadyForChat(lease.account, { signal: abortController.signal });
-                    if (updatedCreds && typeof updatedCreds === 'object') {
-                        lease.account.credentials = updatedCreds;
-                        deps.accountRepo.update(lease.channelId, lease.account.id, { credentials: updatedCreds });
+                  try {
+                    const credentialFingerprint = (acc) => {
+                        const c = acc?.credentials || {};
+                        return JSON.stringify([
+                            c.accessToken || c.access_token || c.jwt || c.securityToken || c.accessKey || '',
+                            c.refreshToken || c.refresh_token || '',
+                        ]);
+                    };
+                    const staleFingerprint = credentialFingerprint(lease.account);
+                    const runReady = async () => {
+                        const fresh = deps.accountRepo.getById(lease.channelId, lease.account.id);
+                        if (!fresh)
+                            return null;
+                        const freshFingerprint = credentialFingerprint(fresh);
+                        // Another concurrent request refreshed/rotated credentials while this call waited for the lock.
+                        if (freshFingerprint !== staleFingerprint && (fresh.credentials?.accessToken || fresh.credentials?.access_token || fresh.credentials?.refreshToken || fresh.credentials?.refresh_token)) {
+                            return { account: fresh, credentials: fresh.credentials, alreadyRotated: true };
+                        }
+                        const updatedCreds = await pod.ensureReadyForChat(fresh, { signal: abortController.signal });
+                        if (updatedCreds && typeof updatedCreds === 'object') {
+                            const updated = deps.accountRepo.update(lease.channelId, lease.account.id, {
+                                credentials: updatedCreds,
+                                cooldownUntil: null,
+                                lastError: null,
+                            }) || { ...fresh, credentials: updatedCreds };
+                            (deps.cooldownRepo?.clearAuthCooldowns ?? deps.cooldownRepo?.clearAccountCooldowns)?.call(deps.cooldownRepo, lease.account.id);
+                            return { account: updated, credentials: updated.credentials || updatedCreds, alreadyRotated: false };
+                        }
+                        return null;
+                    };
+                    const readyRes = deps.refreshMutex
+                        ? await deps.refreshMutex.runExclusive(lease.account.id, runReady)
+                        : await runReady();
+                    if (readyRes?.credentials && typeof readyRes.credentials === 'object') {
+                        lease.account.credentials = readyRes.credentials;
                     }
-                } catch {
+                    // Always pick up the freshest persisted credentials so concurrent single-flight waiters never keep stale tokens.
+                    const freshAfter = deps.accountRepo.getById(lease.channelId, lease.account.id);
+                    if (freshAfter?.credentials && typeof freshAfter.credentials === 'object') {
+                        lease.account.credentials = freshAfter.credentials;
+                    }
+                  } catch {
                     // Best effort pre-chat bootstrap
+                  }
                 }
-            }
                 let prepared = buildPrepared(false);
                 currentPrepared = prepared;
                 const getEffTransportAccount = (p) => (p && p.transportAccount) || lease.account;

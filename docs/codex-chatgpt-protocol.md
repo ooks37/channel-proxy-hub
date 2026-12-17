@@ -134,7 +134,7 @@ User-Agent / originator: 同 2.2         // 走默认 client
 - 不带 `scope` 和 `resource`，超时 45 秒。
 - 响应 `{ id_token?, access_token?, refresh_token? }`，三个字段都可选。**refresh_token 会轮换**，返回新值就必须持久化，没返回则保留旧值。
 - 永久失败的判定：HTTP 401；`400 invalid_grant`；错误码 `refresh_token_expired`、`refresh_token_reused`、`refresh_token_invalidated`。其余错误按暂时失败处理。
-- 触发时机（`manager.rs:232/233/3667`）：access_token 的 `exp` 距现在 ≤ 5 分钟时主动刷新；否则当 `last_refresh` 早于 8 天前时定期刷新（scheduled）；推理返回 401 时恢复性刷新一次（unauthorized_recovery）。
+- 触发时机（`manager.rs:232/233/3667`）：access_token 的 `exp` 距现在 ≤ 5 分钟时主动刷新；否则当 `last_refresh` 早于 8 天前时定期刷新（scheduled）；推理返回 401 时恢复性刷新一次（unauthorized_recovery）。`shouldProactivelyRefreshAccount('codex')` 与 `ensureReadyForChat()` 均已实现 5 分钟 + 8 天（`lastRefresh`）双规则，并支持从 access JWT `exp` 推导过期时间。
 - `refresh_reason` 的取值在二进制中可见 `scheduled`、`unauthorized_recovery`、`forced`。主动刷新对应的字符串待验证。
 
 ### 3.4 auth.json 结构（`login/src/auth/storage.rs` `AuthDotJson`）
@@ -210,7 +210,15 @@ User-Agent / originator: 同 2.2         // 走默认 client
 | 400 | 其他 | 请求非法 → `fatal` |
 | 500 | — | `upstream_error` |
 
-额度查询走 `GET /backend-api/wham/usage`，返回 RateLimitStatusPayload，多个快照中优先取 `limit_id == "codex"` 的那个。返回字段的完整 schema 待验证。
+额度查询走 `GET /backend-api/wham/usage`，返回 `RateLimitStatusPayload`（源码 `backend-client/src/client.rs` `rate_limit_snapshots_from_payload`）：
+- `plan_type`（free/go/plus/pro/team/business/enterprise…）
+- `rate_limit: { primary_window, secondary_window }`，窗口字段：`used_percent`、`limit_window_seconds`、`reset_after_seconds`、`reset_at`（unix 秒）
+- `additional_rate_limits: [{ limit_name, metered_feature, rate_limit: { primary_window, secondary_window } }]`
+- `credits: { has_credits, unlimited, balance }`
+- `spend_control: { reached, individual_limit: { limit, used, remaining, used_percent, remaining_percent, reset_after_seconds, reset_at } }`
+- `rate_limit_reached_type: { kind }`
+
+`quotaUpdateFromUsage()` 同时兼容官方 schema 与旧版 `rate_limits.<name>.{used_percent,window_minutes}` 形状：取所有窗口中最高已用百分比（含 `additional_rate_limits` 与 `spend_control.individual_limit`），输出 `remain = 100 - maxUsed`、`total = 100`、`used` 与分窗口 `packages[]`（含 `expiryAt=reset_at`）。
 
 ---
 
@@ -232,7 +240,7 @@ User-Agent / originator: 同 2.2         // 走默认 client
 - **安装包**（`resolveArtifactUrl('codex', v)`）：
   - 主包 `@openai/codex@<v>` 的 tarball（`https://registry.npmjs.org/@openai/codex/-/codex-<v>.tgz`）**只含 JS 包装器，不含二进制**，审计价值很低。
   - 平台二进制是同一个包的预发布版本 `@openai/codex@<v>-linux-x64`，tarball 为 `https://registry.npmjs.org/@openai/codex/-/codex-<v>-linux-x64.tgz`，0.169.0 已验证存在，带 `dist.integrity`。
-  - 推荐解析方式：`fetchJson('https://registry.npmmirror.com/@openai/codex/<v>-linux-x64')` 取 `dist.tarball` 和 `dist.integrity`；失败回退到 registry.npmjs.org。
+  - 推荐解析方式：`fetchJson('https://registry.npmmirror.com/@openai/codex/<v>-linux-x64')` 取 `dist.tarball` 和 `dist.integrity`；失败回退到 registry.npmjs.org（已实现于 `src/core/disguise/disguise-audit.js` `resolveArtifactUrl('codex', v)`；`gemini` 同理取 `@google/gemini-cli/<v>` `dist.tarball`，`antigravity` 显式跳过）。
   - 解包后的二进制大约 294 MB，需要确认 `downloadArtifact` 的大小上限是否放得下。也可以只下载 tarball，不做解包分析。
 
 ---

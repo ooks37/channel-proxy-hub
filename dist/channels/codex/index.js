@@ -13,6 +13,7 @@ import {
     buildCodexTokenCredentials,
     buildCodexUserAgent,
     codexClientVersion,
+    decodeCodexJwt,
     parseCodexAuthInput,
     refreshCodexCredentials,
     resolveCodexEndpoint,
@@ -26,6 +27,7 @@ export {
     buildCodexTokenCredentials,
     buildCodexUserAgent,
     codexClientVersion,
+    decodeCodexJwt,
     parseCodexAuthInput,
     refreshCodexCredentials,
     resolveCodexEndpoint,
@@ -134,22 +136,74 @@ function normalizeRemoteModel(raw) {
     };
 }
 
-function quotaUpdateFromUsage(data) {
+export function quotaUpdateFromUsage(data) {
     const planName = String(data?.plan_type || data?.planType || data?.plan?.name || 'ChatGPT').trim();
     const parts = [`套餐 ${planName}`];
-    let remainKnown = false;
-    let remain = null;
-    let total = null;
-    const windows = data?.rate_limits && typeof data.rate_limits === 'object'
-        ? Object.values(data.rate_limits).filter((w) => w && typeof w === 'object')
-        : [];
-    for (const w of windows) {
-        const used = Number(w.used_percent ?? w.usedPercent ?? NaN);
-        const mins = Number(w.window_minutes ?? w.windowMinutes ?? NaN);
-        if (Number.isFinite(used) && used >= 0) {
-            const label = Number.isFinite(mins) ? `${mins} 分钟窗口` : '窗口';
-            parts.push(`${label}已用 ${Math.round(used)}%`);
+    const packages = [];
+    let maxUsed = null;
+    const clampPct = (n) => Math.max(0, Math.min(100, Math.round(n)));
+    const epochMs = (raw) => {
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n <= 0) return null;
+        return Math.trunc(n < 1e11 ? n * 1000 : n);
+    };
+    const addWindow = (w, prefix = '') => {
+        if (!w || typeof w !== 'object') return;
+        const usedRaw = Number(w.used_percent ?? w.usedPercent ?? w.usedPercentage ?? NaN);
+        if (!Number.isFinite(usedRaw) || usedRaw < 0) return;
+        const used = clampPct(usedRaw);
+        const secs = Number(w.limit_window_seconds ?? w.limitWindowSeconds ?? w.window_seconds ?? NaN);
+        const rawMins = Number(w.window_minutes ?? w.windowMinutes ?? NaN);
+        const mins = Number.isFinite(rawMins) && rawMins > 0
+            ? Math.round(rawMins)
+            : (Number.isFinite(secs) && secs > 0 ? Math.max(1, Math.round(secs / 60)) : NaN);
+        const label = Number.isFinite(mins) ? `${mins} 分钟窗口` : '窗口';
+        const remain = 100 - used;
+        parts.push(`${prefix}${label}已用 ${used}%`);
+        maxUsed = maxUsed == null ? used : Math.max(maxUsed, used);
+        packages.push({
+            name: `${prefix}${label}`,
+            remain,
+            total: 100,
+            used,
+            ...(epochMs(w.reset_at ?? w.resetAt) ? { expiryAt: epochMs(w.reset_at ?? w.resetAt) } : {}),
+        });
+    };
+    // Official /backend-api/wham/usage schema: rate_limit.{primary_window,secondary_window}
+    // with limit_window_seconds/reset_at, plus additional_rate_limits[].rate_limit.
+    const officialRate = data?.rate_limit && typeof data.rate_limit === 'object' ? data.rate_limit : null;
+    if (officialRate) {
+        addWindow(officialRate.primary_window || officialRate.primary);
+        addWindow(officialRate.secondary_window || officialRate.secondary);
+    }
+    if (Array.isArray(data?.additional_rate_limits)) {
+        for (const extra of data.additional_rate_limits) {
+            if (!extra || typeof extra !== 'object') continue;
+            const extraLabel = String(extra.limit_name || extra.metered_feature || '额外限额').trim();
+            const rl = extra.rate_limit && typeof extra.rate_limit === 'object' ? extra.rate_limit : null;
+            if (!rl) continue;
+            addWindow(rl.primary_window || rl.primary, `[${extraLabel}] `);
+            addWindow(rl.secondary_window || rl.secondary, `[${extraLabel}] `);
         }
+    }
+    // Legacy/alternate schema: rate_limits: { <name>: { used_percent, window_minutes } }
+    if (data?.rate_limits && typeof data.rate_limits === 'object') {
+        for (const w of Object.values(data.rate_limits)) {
+            if (w && typeof w === 'object') addWindow(w);
+        }
+    }
+    // Older flat response shape: primary_used_percent / secondary_used_percent + window_minutes.
+    if (!officialRate && maxUsed == null) {
+        addWindow({
+            used_percent: data?.primary_used_percent ?? data?.primaryUsedPercent,
+            window_minutes: data?.primary_window_minutes ?? data?.primaryWindowMinutes,
+            reset_at: data?.primary_reset_at ?? data?.primaryResetAt,
+        });
+        addWindow({
+            used_percent: data?.secondary_used_percent ?? data?.secondaryUsedPercent,
+            window_minutes: data?.secondary_window_minutes ?? data?.secondaryWindowMinutes,
+            reset_at: data?.secondary_reset_at ?? data?.secondaryResetAt,
+        });
     }
     const credits = data?.credits && typeof data.credits === 'object' ? data.credits : null;
     if (credits) {
@@ -157,14 +211,44 @@ function quotaUpdateFromUsage(data) {
             parts.push('额度不限');
         else if (credits.balance != null)
             parts.push(`余额 ${credits.balance}`);
+        else if (credits.has_credits === false)
+            parts.push('无 Credits');
     }
+    const spendControl = data?.spend_control && typeof data.spend_control === 'object' ? data.spend_control : null;
+    const indiv = spendControl?.individual_limit && typeof spendControl.individual_limit === 'object'
+        ? (Array.isArray(spendControl.individual_limit) ? spendControl.individual_limit[0] : spendControl.individual_limit)
+        : null;
+    if (indiv) {
+        const remainingPct = Number(indiv.remaining_percent ?? indiv.remainingPercent ?? NaN);
+        const usedPct = Number(indiv.used_percent ?? indiv.usedPercent ?? NaN);
+        if (Number.isFinite(remainingPct))
+            parts.push(`消费控制剩余 ${clampPct(remainingPct)}%`);
+        else if (Number.isFinite(usedPct))
+            parts.push(`消费控制已用 ${clampPct(usedPct)}%`);
+        const remainPct = Number.isFinite(remainingPct)
+            ? clampPct(remainingPct)
+            : (Number.isFinite(usedPct) ? 100 - clampPct(usedPct) : null);
+        if (remainPct != null) {
+            packages.push({
+                name: '消费控制 individual_limit',
+                remain: remainPct,
+                total: 100,
+                used: 100 - remainPct,
+                ...(epochMs(indiv.reset_at ?? indiv.resets_at) ? { expiryAt: epochMs(indiv.reset_at ?? indiv.resets_at) } : {}),
+            });
+        }
+    }
+    const remainKnown = maxUsed != null;
+    const remain = remainKnown ? 100 - maxUsed : null;
     return {
         message: `Codex 通道正常 · ${parts.join(' · ')}`,
         quotaUpdate: {
             planName,
             remainKnown,
             remain,
-            total,
+            total: remainKnown ? 100 : null,
+            ...(remainKnown ? { used: maxUsed } : {}),
+            ...(packages.length > 0 ? { packages } : {}),
         },
     };
 }
@@ -219,8 +303,14 @@ export function createCodexChannel(transport) {
             if (!rt)
                 return null;
             const access = String(c.accessToken || c.access_token || '').trim();
-            const exp = Number(c.expiresAt || 0);
-            if (!access || (exp > 0 && exp - Date.now() < 5 * 60_000)) {
+            const expRaw = Number(c.expiresAt || c.expires_at || 0);
+            const expMs = expRaw > 0 ? (expRaw < 1e11 ? expRaw * 1000 : expRaw) : Number(decodeCodexJwt(access).exp || 0) * 1000;
+            const lastRefreshRaw = Number(c.lastRefresh || c.last_refresh || 0);
+            const lastRefreshMs = lastRefreshRaw > 0 ? (lastRefreshRaw < 1e11 ? lastRefreshRaw * 1000 : lastRefreshRaw) : 0;
+            const nearExpiry = expMs > 0 && expMs - Date.now() < 5 * 60_000;
+            // Official Codex refresh rule: near expiry (<=5 min), or last refresh is at least 8 days old.
+            const staleRefresh = lastRefreshMs > 0 && Date.now() - lastRefreshMs >= 8 * 86400_000;
+            if (!access || nearExpiry || staleRefresh) {
                 const refreshed = await refreshCodexCredentials(transport, account, 'scheduled');
                 return refreshed?.credentials || null;
             }

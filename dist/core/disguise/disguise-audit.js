@@ -252,6 +252,12 @@ async function fetchText(url, init = {}) {
     return res.text();
 }
 
+function validArtifactVersion(raw) {
+    const v = String(raw || '').trim();
+    if (!/^[0-9A-Za-z._-]{1,48}$/.test(v) || v.includes('..')) return '';
+    return v;
+}
+
 /** Resolve the official download URL for one client key + version (best effort). */
 export async function resolveArtifactUrl(key, version) {
     try {
@@ -313,6 +319,32 @@ export async function resolveArtifactUrl(key, version) {
             }
             case 'chrome':
                 return { url: `https://storage.googleapis.com/chrome-for-testing-public/${version}/win64/chrome-win64.zip` };
+            case 'codex': {
+                // Platform binary is published as the prerelease package `@openai/codex@<v>-linux-x64`;
+                // the main package tarball only holds the JS wrapper. Prefer npmmirror, fallback npmjs.
+                const safeVer = validArtifactVersion(version);
+                if (!safeVer) return { skipped: 'invalid version' };
+                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
+                    try {
+                        const d = await fetchJson(`${reg}/@openai/codex/${safeVer}-linux-x64`);
+                        if (d?.dist?.tarball) return { url: d.dist.tarball, ...(d.dist.integrity ? { integrity: d.dist.integrity } : {}) };
+                    } catch {}
+                }
+                return { skipped: 'no dist.tarball for codex platform package' };
+            }
+            case 'gemini': {
+                const safeVer = validArtifactVersion(version);
+                if (!safeVer) return { skipped: 'invalid version' };
+                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
+                    try {
+                        const d = await fetchJson(`${reg}/@google/gemini-cli/${safeVer}`);
+                        if (d?.dist?.tarball) return { url: d.dist.tarball, ...(d.dist.integrity ? { integrity: d.dist.integrity } : {}) };
+                    } catch {}
+                }
+                return { skipped: 'no dist.tarball for gemini-cli package' };
+            }
+            case 'antigravity':
+                return { skipped: 'no public distribution URL (agy manual binary)' };
             default:
                 return { skipped: 'unknown client key' };
         }

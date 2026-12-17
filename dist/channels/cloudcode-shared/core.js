@@ -39,10 +39,10 @@ export function resolveCloudCodeEndpoint(credentials = {}, profile = 'gemini') {
         return profile === 'antigravity' ? CLOUDCODE_DAILY_ENDPOINT : CLOUDCODE_ENDPOINT;
     try {
         const u = new URL(raw);
-        if (u.protocol !== 'https:' && u.protocol !== 'http:')
-            return CLOUDCODE_ENDPOINT;
         if (process.env.NODE_ENV === 'test' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost'))
             return raw.replace(/\/+$/, '');
+        if (u.protocol !== 'https:')
+            return CLOUDCODE_ENDPOINT;
         if (!CLOUDCODE_ALLOWED_HOSTS.has(u.hostname.toLowerCase()))
             return CLOUDCODE_ENDPOINT;
         return raw.replace(/\/+$/, '');
@@ -52,17 +52,17 @@ export function resolveCloudCodeEndpoint(credentials = {}, profile = 'gemini') {
     }
 }
 
-/** Token endpoint override (test-only localhost or explicit creds.tokenUrl). */
+/** Token endpoint override (test-only localhost or explicit creds.tokenUrl; https only outside tests). */
 export function resolveGoogleTokenUrl(credentials = {}) {
     const raw = strVal(credentials.tokenUrl, credentials.token_url);
     if (!raw)
         return GOOGLE_TOKEN_URL;
     try {
         const u = new URL(raw);
-        if (u.protocol !== 'https:' && u.protocol !== 'http:')
-            return GOOGLE_TOKEN_URL;
         if (process.env.NODE_ENV === 'test' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost'))
             return raw;
+        if (u.protocol !== 'https:')
+            return GOOGLE_TOKEN_URL;
         if (u.hostname.toLowerCase() === 'oauth2.googleapis.com')
             return raw;
         return GOOGLE_TOKEN_URL;
@@ -170,6 +170,7 @@ export function parseCloudCodeAuthInput(raw, profile = 'gemini') {
         ...(strVal(obj.clientId, obj.client_id, obj.oauthClientId) ? { clientId: strVal(obj.clientId, obj.client_id, obj.oauthClientId) } : {}),
         ...(strVal(obj.clientSecret, obj.client_secret, obj.oauthClientSecret) ? { clientSecret: strVal(obj.clientSecret, obj.client_secret, obj.oauthClientSecret) } : {}),
         ...(strVal(obj.tier, obj.tierId, obj.userTier) ? { tier: strVal(obj.tier, obj.tierId, obj.userTier) } : {}),
+        ...(strVal(obj.tierName, obj.tier_name) ? { tierName: strVal(obj.tierName, obj.tier_name) } : {}),
         ...(strVal(obj.endpoint, obj.baseUrl, obj.base_url) ? { endpoint: strVal(obj.endpoint, obj.baseUrl, obj.base_url) } : {}),
         ...(strVal(obj.tokenUrl, obj.token_url) ? { tokenUrl: strVal(obj.tokenUrl, obj.token_url) } : {}),
     };
@@ -354,7 +355,9 @@ export async function ensureCloudCodeReady(transport, account, profile = 'gemini
     const creds = account?.credentials || {};
     const refreshToken = strVal(creds.refreshToken, creds.refresh_token);
     const accessToken = strVal(creds.accessToken, creds.access_token);
-    const exp = Number(creds.expiresAt || 0);
+    const expRaw = Number(creds.expiresAt || creds.expires_at || 0);
+    const accessPayload = accessToken ? decodeGoogleJwt(accessToken) : {};
+    const exp = expRaw > 0 ? (expRaw < 1e11 ? expRaw * 1000 : expRaw) : Number(accessPayload.exp || 0) * 1000;
     let next = { ...creds };
     let changed = false;
     if (refreshToken && (!accessToken || (exp > 0 && exp - Date.now() < 5 * 60_000))) {

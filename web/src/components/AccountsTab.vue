@@ -61,6 +61,23 @@ const loginForm = ref({
   jwt: '',
   apiKey: '',
   uid: '',
+  sessionJson: '',
+  idToken: '',
+  accountId: '',
+  projectId: '',
+  clientId: '',
+  clientSecret: '',
+  endpoint: '',
+  inviteRef: '',
+  inviteCode: '',
+  accessKey: '',
+  secretKey: '',
+  securityToken: '',
+  cookieHeader: '',
+  modelAppKey: '',
+  modelAppSecret: '',
+  baseUrl: '',
+  upstreamProtocol: 'auto',
 });
 const activeLoginSession = ref<any>(null);
 const batchTokenReport = ref<any[]>([]);
@@ -244,6 +261,23 @@ function openRemoteLogin() {
     jwt: '',
     apiKey: '',
     uid: '',
+    sessionJson: '',
+    idToken: '',
+    accountId: '',
+    projectId: '',
+    clientId: '',
+    clientSecret: '',
+    endpoint: '',
+    inviteRef: '',
+    inviteCode: '',
+    accessKey: '',
+    secretKey: '',
+    securityToken: '',
+    cookieHeader: '',
+    modelAppKey: '',
+    modelAppSecret: '',
+    baseUrl: '',
+    upstreamProtocol: 'auto',
   };
   showRemoteLogin.value = true;
   apiFetch(`/api/channels/${props.channelMeta.id}/login/capabilities`)
@@ -1569,6 +1603,14 @@ async function clearAccountCooldown(acc: any, model?: string) {
             <select v-if="f.type === 'select'" v-model="editForm.credentialsPatch[f.key]" class="select">
               <option v-for="opt in f.options" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
             </select>
+            <textarea
+              v-else-if="f.type === 'textarea'"
+              v-model="editForm.credentialsPatch[f.key]"
+              :disabled="editForm.clearCredentialKeys.includes(f.key)"
+              rows="3"
+              class="textarea mono"
+              :placeholder="editForm.credentialsSummary[f.key] ? '留空保持原凭证不变，输入新值即覆盖' : f.placeholder || ''"
+            ></textarea>
             <input
               v-else
               v-model="editForm.credentialsPatch[f.key]"
@@ -1790,6 +1832,39 @@ async function clearAccountCooldown(acc: any, model?: string) {
               <div class="field">
                 <label>JWT Token (start-plan / 领套餐，可选)</label>
                 <input v-model="loginForm.jwt" type="password" class="input mono" placeholder="eyJ..." />
+              </div>
+            </div>
+            <div v-else-if="channelMeta.id === 'codex' || channelMeta.id === 'gemini' || channelMeta.id === 'antigravity'">
+              <div class="field">
+                <label>{{ channelMeta.id === 'codex' ? 'Codex auth.json / 凭据 JSON（推荐）' : 'Google OAuth 凭据 JSON（推荐）' }}</label>
+                <textarea
+                  v-model="loginForm.sessionJson"
+                  rows="4"
+                  class="textarea mono"
+                  :placeholder="channelMeta.id === 'codex' ? '粘贴 ~/.codex/auth.json 全文，或只填下方 refresh_token' : '粘贴 oauth_creds.json 或 antigravity-oauth-token 全文'"
+                ></textarea>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Refresh Token（未贴 JSON 时必填）</label>
+                  <input v-model="loginForm.refreshToken" type="password" class="input mono" :placeholder="channelMeta.id === 'codex' ? 'rt_...' : 'Google OAuth refresh_token'" />
+                </div>
+                <div class="field">
+                  <label>Access Token（可选）</label>
+                  <input v-model="loginForm.accessToken" type="password" class="input mono" placeholder="临时 access_token" />
+                </div>
+                <div class="field">
+                  <label>Cloud Code Project / Account ID（可选）</label>
+                  <input v-model="loginForm.projectId" class="input mono" placeholder="留空自动识别" />
+                </div>
+                <div v-if="channelMeta.id !== 'codex'" class="field">
+                  <label>OAuth Client ID（可选）</label>
+                  <input v-model="loginForm.clientId" class="input mono" placeholder="默认官方客户端" />
+                </div>
+                <div v-if="channelMeta.id !== 'codex'" class="field">
+                  <label>OAuth Client Secret（可选）</label>
+                  <input v-model="loginForm.clientSecret" type="password" class="input mono" placeholder="默认官方客户端" />
+                </div>
               </div>
             </div>
             <div v-else class="grid-2">
@@ -2103,6 +2178,13 @@ async function clearAccountCooldown(acc: any, model?: string) {
           <select v-if="f.type === 'select'" v-model="manualForm.credentials[f.key]" class="select">
             <option v-for="opt in f.options" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
           </select>
+          <textarea
+            v-else-if="f.type === 'textarea'"
+            v-model="manualForm.credentials[f.key]"
+            rows="3"
+            class="textarea mono"
+            :placeholder="f.placeholder || ''"
+          ></textarea>
           <input
             v-else
             v-model="manualForm.credentials[f.key]"

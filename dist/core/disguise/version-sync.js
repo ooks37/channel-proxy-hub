@@ -24,6 +24,15 @@ export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     antigravity: { version: '1.5.32', label: 'Antigravity CLI (agy)', source: 'manual (agy 1.5.32 binary)' },
 });
 
+// Clients without any public upstream version source (manual-only binaries). They remain in
+// CLIENT_VERSION_DEFAULTS for disguise defaults/audit, but version probes must skip them instead of
+// recording a permanent failure every scheduler/watch cycle.
+export const NO_PROBE_CLIENT_KEYS = Object.freeze(['antigravity']);
+
+export function isProbeSupportedClient(key) {
+    return Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, key) && !NO_PROBE_CLIENT_KEYS.includes(key);
+}
+
 const runtimeState = new Map();
 let lastFullSyncAt = 0;
 let syncInFlight = null;
@@ -349,14 +358,20 @@ export async function refreshAllClientVersions(opts = {}) {
     if (syncInFlight) {
         return syncInFlight;
     }
-    const keys = Array.isArray(opts.keys) && opts.keys.length > 0
+    const requestedKeys = Array.isArray(opts.keys) && opts.keys.length > 0
         ? opts.keys.filter((k) => Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, k))
         : Object.keys(CLIENT_VERSION_DEFAULTS);
+    const skippedKeys = requestedKeys.filter((k) => !isProbeSupportedClient(k));
+    const keys = requestedKeys.filter((k) => isProbeSupportedClient(k));
     syncInFlight = (async () => {
         const results = {};
         let updatedCount = 0;
         let okCount = 0;
         let failCount = 0;
+        for (const key of skippedKeys) {
+            // No public upstream version source (manual-only binary): skip quietly, never mark as a probe failure.
+            results[key] = { ok: true, skipped: 'no_probe_source', active: getDynamicClientVersion(key), changed: false };
+        }
         await Promise.allSettled(keys.map(async (key) => {
             try {
                 const ver = await probeVersion(key, opts.fetcher);
@@ -397,6 +412,8 @@ export async function refreshAllClientVersions(opts = {}) {
             checkedCount: keys.length,
             okCount,
             failCount,
+            skippedCount: skippedKeys.length,
+            skippedKeys,
             updatedCount,
             results,
             ...getClientVersionSnapshot(),

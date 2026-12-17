@@ -1,6 +1,6 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.11.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.11.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.11.2';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.11.2';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -12060,7 +12060,8 @@ export function create_SettingsDisguiseWatchPanel() {
           const upstream = live?.version || active;
           let stateLabel = '已对齐';
           let tone = 'green';
-          if (live && live.ok === false) { stateLabel = '探测异常'; tone = 'red'; }
+          if (live && live.skipped) { stateLabel = '无公开源'; tone = ''; }
+          else if (live && live.ok === false) { stateLabel = '探测异常'; tone = 'red'; }
           else if (pending) { stateLabel = '待同步'; tone = 'amber'; }
           else if (live && live.updated) { stateLabel = '有更新'; tone = 'blue'; }
           else if (active !== baked) { stateLabel = '已热升级'; tone = 'blue'; }
@@ -12132,7 +12133,8 @@ export function create_SettingsDisguiseWatchPanel() {
           } else {
             const newly = (res?.newlyDetected || []).length;
             const pending = (res?.pendingUpdates || []).length;
-            emit('notify', `巡检完成：探测 ${res?.sync?.okCount ?? 0}/${res?.sync?.checkedCount ?? 0} 成功，新发现 ${newly} 项更新，待同步 ${pending} 项`);
+            const skippedTip = res?.sync?.skippedCount ? `，无公开源跳过 ${res.sync.skippedCount} 项` : '';
+            emit('notify', `巡检完成：探测 ${res?.sync?.okCount ?? 0}/${res?.sync?.checkedCount ?? 0} 成功${skippedTip}，新发现 ${newly} 项更新，待同步 ${pending} 项`);
           }
           await loadStatus();
         } catch (err) {
@@ -12314,7 +12316,7 @@ export function create_SettingsDisguiseWatchPanel() {
                     h('div', { class: 'mono', style: { 'font-size': '12px', 'margin-top': '4px', color: 'var(--ink)' } }, `内置 v${c.baked}${c.active !== c.baked ? ` · 生效 v${c.active}` : ''}`),
                     h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
                       c.live
-                        ? (c.live.ok === false ? `探测失败：${c.live.error || '未知错误'}` : `官方最新 v${c.live.version} · 检测于 ${fmtTimeBj(c.live.checkedAt)}${c.live.dismissed ? ' · 已忽略提醒' : ''}`)
+                        ? (c.live.skipped ? '无公开版本探测源（手动/协议同步维护）' : (c.live.ok === false ? `探测失败：${c.live.error || '未知错误'}` : `官方最新 v${c.live.version} · 检测于 ${fmtTimeBj(c.live.checkedAt)}${c.live.dismissed ? ' · 已忽略提醒' : ''}`))
                         : '尚未探测'),
                     c.pending && c.pending.download
                       ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },

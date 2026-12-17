@@ -3009,25 +3009,56 @@ export function registerAdminChannelRoutes(app, deps) {
             }
         }
         if (channelId === 'codex' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            try {
-                const parsedCodex = parseCodexAuthInput(nextCreds);
-                for (const k of ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'authJson', 'auth_json', 'access_token', 'refresh_token', 'id_token'])
-                    delete nextCreds[k];
-                Object.assign(nextCreds, parsedCodex.credentials);
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Codex 凭据解析失败' });
+            const incoming = body.credentials;
+            const hasCodexMaterial = ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'authJson', 'auth_json', 'accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token']
+                .some((k) => typeof incoming[k] === 'string' && incoming[k].trim().length > 0) ||
+                ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token'].some((k) => incoming[k] !== undefined && incoming[k] !== null && incoming[k] !== '');
+            if (hasCodexMaterial) {
+                try {
+                    // Parse only the incoming token material against stable non-secret fields; stale stored tokens must never
+                    // override newly pasted auth.json / token fields.
+                    const parseBase = { ...existing.credentials };
+                    for (const k of ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token', 'accountId', 'account_id', 'chatgptUserId', 'chatgpt_user_id', 'planType', 'plan_type', 'email', 'expiresAt', 'expires_at', 'lastRefresh', 'last_refresh', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'authJson', 'auth_json', 'tokens', 'endpoint', 'baseUrl', 'base_url', 'tokenUrl', 'token_url'])
+                        delete parseBase[k];
+                    const parsedCodex = parseCodexAuthInput({ ...parseBase, ...incoming });
+                    // Preserve token/identity metadata when the update only replaces part of the material (e.g. refresh token rotation).
+                    for (const k of ['accessToken', 'refreshToken', 'idToken', 'accountId', 'chatgptUserId', 'planType', 'email']) {
+                        if (!parsedCodex.credentials[k] && existing.credentials?.[k])
+                            parsedCodex.credentials[k] = existing.credentials[k];
+                    }
+                    for (const k of ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'authJson', 'auth_json', 'tokens', 'accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token', 'accountId', 'account_id', 'chatgptUserId', 'chatgpt_user_id', 'planType', 'plan_type', 'email', 'expiresAt', 'expires_at', 'lastRefresh', 'last_refresh'])
+                        delete nextCreds[k];
+                    Object.assign(nextCreds, parsedCodex.credentials);
+                }
+                catch (err) {
+                    return reply.code(400).send({ error: err?.message || 'Codex 凭据解析失败' });
+                }
             }
         }
         if ((channelId === 'gemini' || channelId === 'antigravity') && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            try {
-                const parsedCloud = parseCloudCodeAuthInput(nextCreds, channelId);
-                for (const k of ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'oauthJson', 'oauth_json', 'access_token', 'refresh_token', 'id_token'])
-                    delete nextCreds[k];
-                Object.assign(nextCreds, parsedCloud.credentials);
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || (channelId === 'gemini' ? 'Gemini CLI' : 'Antigravity') + ' 凭据解析失败' });
+            const incoming = body.credentials;
+            const hasCloudMaterial = ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'oauthJson', 'oauth_json', 'accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token']
+                .some((k) => typeof incoming[k] === 'string' && incoming[k].trim().length > 0) ||
+                ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token'].some((k) => incoming[k] !== undefined && incoming[k] !== null && incoming[k] !== '');
+            if (hasCloudMaterial) {
+                try {
+                    // Parse only the incoming credential (nested JSON wins over stale stored fields); stable
+                    // account settings below are restored from the existing record when not present in the new input.
+                    const parseBase = { ...existing.credentials };
+                    for (const k of ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token', 'email', 'id_token_email', 'google_account', 'projectId', 'project_id', 'cloudaicompanionProject', 'tier', 'tierId', 'userTier', 'tierName', 'tier_name', 'expiresAt', 'expires_at', 'expiry_date', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'oauthJson', 'oauth_json', 'token', 'clientId', 'client_id', 'oauthClientId', 'clientSecret', 'client_secret', 'oauthClientSecret', 'endpoint', 'baseUrl', 'base_url', 'tokenUrl', 'token_url'])
+                        delete parseBase[k];
+                    const parsedCloud = parseCloudCodeAuthInput({ ...parseBase, ...incoming }, channelId);
+                    for (const k of ['accessToken', 'refreshToken', 'idToken', 'projectId', 'tier', 'tierName', 'clientId', 'clientSecret', 'endpoint', 'tokenUrl', 'email']) {
+                        if (!parsedCloud.credentials[k] && existing.credentials?.[k])
+                            parsedCloud.credentials[k] = existing.credentials[k];
+                    }
+                    for (const k of ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'oauthJson', 'oauth_json', 'token', 'accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token', 'email', 'id_token_email', 'google_account', 'projectId', 'project_id', 'cloudaicompanionProject', 'tier', 'tierId', 'userTier', 'tierName', 'tier_name', 'expiresAt', 'expires_at', 'expiry_date', 'clientId', 'client_id', 'oauthClientId', 'clientSecret', 'client_secret', 'oauthClientSecret', 'endpoint', 'baseUrl', 'base_url', 'tokenUrl', 'token_url'])
+                        delete nextCreds[k];
+                    Object.assign(nextCreds, parsedCloud.credentials);
+                }
+                catch (err) {
+                    return reply.code(400).send({ error: err?.message || (channelId === 'gemini' ? 'Gemini CLI' : 'Antigravity') + ' 凭据解析失败' });
+                }
             }
         }
         if (channelId === 'custom-api' && nextCreds && (nextCreds.baseUrl !== existing.credentials?.baseUrl || nextCreds.apiKey !== existing.credentials?.apiKey)) {
@@ -4856,6 +4887,13 @@ export function registerAdminChannelRoutes(app, deps) {
             : undefined;
         const prev = deps.modelRepo.getById(channelId, originalModelId || modelId);
         const hasCaps = Boolean(body.capabilities && typeof body.capabilities === 'object');
+        // Newly created models are user-managed: mark capabilities.manual so remote catalog sync never prunes them
+        // (UI ModelsTab already sends manual; API-created models lacked the flag and were pruned on next sync).
+        const isNewModel = !prev && !originalModelId;
+        const incomingCaps = hasCaps ? { ...body.capabilities } : {};
+        if (isNewModel && incomingCaps.manual === undefined) {
+            incomingCaps.manual = true;
+        }
         try {
             const model = deps.modelRepo.upsert(channelId, {
                 modelId,
@@ -4869,8 +4907,8 @@ export function registerAdminChannelRoutes(app, deps) {
                     ? body.aliases.map((a) => String(a).trim()).filter(Boolean)
                     : prev?.aliases || [],
                 enabled: typeof body.enabled === 'boolean' ? body.enabled : prev ? prev.enabled : true,
-                capabilities: hasCaps ? body.capabilities : {},
-            }, originalModelId, { replaceCapabilities: hasCaps });
+                capabilities: hasCaps ? incomingCaps : (isNewModel ? { chat: true, manual: true } : {}),
+            }, originalModelId, { replaceCapabilities: hasCaps || isNewModel });
             return { model };
         }
         catch (err) {

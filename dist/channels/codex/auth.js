@@ -176,10 +176,10 @@ export function resolveCodexEndpoint(credentials = {}) {
         return CODEX_DEFAULT_ENDPOINT;
     try {
         const u = new URL(raw);
-        if (u.protocol !== 'https:' && u.protocol !== 'http:')
-            return CODEX_DEFAULT_ENDPOINT;
         if (process.env.NODE_ENV === 'test' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost'))
             return raw.replace(/\/+$/, '');
+        if (u.protocol !== 'https:')
+            return CODEX_DEFAULT_ENDPOINT;
         if (!CODEX_ALLOWED_HOSTS.has(u.hostname.toLowerCase()))
             return CODEX_DEFAULT_ENDPOINT;
         return raw.replace(/\/+$/, '');
@@ -189,17 +189,17 @@ export function resolveCodexEndpoint(credentials = {}) {
     }
 }
 
-/** Token endpoint override (test-only localhost or explicit creds.tokenUrl). */
+/** Token endpoint override (test-only localhost or explicit creds.tokenUrl; https only outside tests). */
 export function resolveCodexTokenUrl(credentials = {}) {
     const raw = strVal(credentials.tokenUrl, credentials.token_url);
     if (!raw)
         return CODEX_TOKEN_URL;
     try {
         const u = new URL(raw);
-        if (u.protocol !== 'https:' && u.protocol !== 'http:')
-            return CODEX_TOKEN_URL;
         if (process.env.NODE_ENV === 'test' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost'))
             return raw;
+        if (u.protocol !== 'https:')
+            return CODEX_TOKEN_URL;
         if (u.hostname.toLowerCase() === 'auth.openai.com')
             return raw;
         return CODEX_TOKEN_URL;

@@ -13922,3 +13922,401 @@ test("89. v1.11.1: Remaining deep-audit hardening — protocol-sync header/key/p
         }
     }
 });
+
+test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, official Codex quota schema, admin PATCH credential replacement, manual model retention, antigravity probe skip, codex/gemini artifact resolver, https-only endpoints, 8-day Codex refresh & CloudCode JWT expiry", async () => {
+    const fsMod = await import("node:fs");
+    const osMod = await import("node:os");
+    const pathMod = await import("node:path");
+    const http = await import("node:http");
+    const {
+        createCodexChannel,
+        quotaUpdateFromUsage,
+        parseCodexAuthInput,
+    } = await import("../dist/channels/codex/index.js");
+    const {
+        resolveCodexEndpoint,
+        resolveCodexTokenUrl,
+    } = await import("../dist/channels/codex/auth.js");
+    const {
+        resolveCloudCodeEndpoint,
+        resolveGoogleTokenUrl,
+        ensureCloudCodeReady,
+    } = await import("../dist/channels/cloudcode-shared/core.js");
+    const {
+        refreshAllClientVersions,
+        resetDynamicClientVersions,
+        isProbeSupportedClient,
+        NO_PROBE_CLIENT_KEYS,
+    } = await import("../dist/core/disguise/version-sync.js");
+    const { DisguiseWatchManager } = await import("../dist/core/disguise/disguise-watch-manager.js");
+    const { resolveArtifactUrl } = await import("../dist/core/disguise/disguise-audit.js");
+    const { shouldProactivelyRefreshAccount } = await import("../dist/core/scheduler/channel-scheduler.js");
+    const { createDatabase } = await import("../dist/db/index.js");
+
+    const mkJwt = (payload) => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const oldAccessTok = mkJwt({ exp: nowSec + 120, email: "old@example.com" });
+    const newAccessTok = mkJwt({ exp: nowSec + 3600, email: "new@example.com" });
+    const idTok = mkJwt({ email: "new@example.com", "https://api.openai.com/auth": { chatgpt_account_id: "acc_new_123", chatgpt_plan_type: "pro", chatgpt_user_id: "user_new_1" } });
+    const oldIdTok = mkJwt({ email: "old@example.com", "https://api.openai.com/auth": { chatgpt_account_id: "acc_old_123", chatgpt_plan_type: "plus", chatgpt_user_id: "user_old_1" } });
+
+    // 1. Official Codex /wham/usage schema (rate_limit windows, additional_rate_limits, credits, spend_control) + legacy compat
+    {
+        const official = quotaUpdateFromUsage({
+            plan_type: "pro",
+            rate_limit: {
+                primary_window: { used_percent: 42, limit_window_seconds: 18000, reset_at: nowSec + 3600 },
+                secondary_window: { used_percent: 15, limit_window_seconds: 604800 },
+            },
+            additional_rate_limits: [
+                { limit_name: "gpt-5.5-codex", metered_feature: "codex", rate_limit: { primary_window: { used_percent: 60, limit_window_seconds: 3600 } } },
+            ],
+            credits: { has_credits: true, unlimited: false, balance: 12.5 },
+            spend_control: { reached: false, individual_limit: { limit: 100, used: 30, remaining: 70, used_percent: 30, remaining_percent: 70, reset_at: nowSec + 86400 } },
+            rate_limit_reached_type: { kind: "none" },
+        });
+        assert.equal(official.quotaUpdate.planName, "pro");
+        assert.equal(official.quotaUpdate.remainKnown, true);
+        assert.equal(official.quotaUpdate.remain, 40, "remain must be 100 - max used across all windows (60)");
+        assert.equal(official.quotaUpdate.used, 60);
+        assert.equal(official.quotaUpdate.total, 100);
+        assert.ok(official.quotaUpdate.packages.length >= 4, "expected packages for primary/secondary/additional/spend_control");
+        assert.match(official.message, /300 分钟窗口已用 42%/);
+        assert.match(official.message, /\[gpt-5\.5-codex\] 60 分钟窗口已用 60%/);
+        assert.match(official.message, /余额 12\.5/);
+        assert.match(official.message, /消费控制剩余 70%/);
+        const primaryPkg = official.quotaUpdate.packages.find((p) => p.name === "300 分钟窗口");
+        assert.ok(primaryPkg && primaryPkg.remain === 58 && primaryPkg.expiryAt > Date.now());
+
+        const legacy = quotaUpdateFromUsage({ plan_type: "plus", rate_limits: { primary: { used_percent: 12, window_minutes: 300 } }, credits: { balance: 100, unlimited: false } });
+        assert.equal(legacy.quotaUpdate.remain, 88);
+        assert.match(legacy.message, /300 分钟窗口已用 12%/);
+        assert.match(legacy.message, /余额 100/);
+
+        const unlimited = quotaUpdateFromUsage({ plan_type: "enterprise", rate_limit: { primary_window: { used_percent: 0, limit_window_seconds: 18000 } }, credits: { has_credits: false, unlimited: true } });
+        assert.equal(unlimited.quotaUpdate.remain, 100);
+        assert.match(unlimited.message, /额度不限/);
+        const noCredits = quotaUpdateFromUsage({ plan_type: "free", rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18000 } }, credits: { has_credits: false, unlimited: false } });
+        assert.match(noCredits.message, /无 Credits/);
+        const noWindows = quotaUpdateFromUsage({ plan_type: "plus" });
+        assert.equal(noWindows.quotaUpdate.remainKnown, false);
+        assert.equal(noWindows.quotaUpdate.remain, null);
+    }
+
+    // 2. Endpoints are https-only + host-allowlisted outside tests
+    {
+        const prevNodeEnv = process.env.NODE_ENV;
+        process.env.NODE_ENV = "production";
+        try {
+            assert.equal(resolveCodexEndpoint({ endpoint: "http://chatgpt.com/backend-api/codex" }), "https://chatgpt.com/backend-api/codex", "plain http must fail closed outside tests");
+            assert.equal(resolveCodexEndpoint({ endpoint: "http://127.0.0.1:9999/backend-api/codex" }), "https://chatgpt.com/backend-api/codex", "localhost http must fail closed outside tests");
+            assert.equal(resolveCodexEndpoint({ endpoint: "https://chatgpt.com/backend-api/codex" }), "https://chatgpt.com/backend-api/codex");
+            assert.equal(resolveCodexTokenUrl({ tokenUrl: "http://auth.openai.com/oauth/token" }), "https://auth.openai.com/oauth/token");
+            assert.equal(resolveCodexTokenUrl({ tokenUrl: "http://127.0.0.1:9999/oauth/token" }), "https://auth.openai.com/oauth/token");
+            assert.equal(resolveCodexTokenUrl({ tokenUrl: "https://auth.openai.com/oauth/token" }), "https://auth.openai.com/oauth/token");
+            assert.equal(resolveCloudCodeEndpoint({ endpoint: "http://cloudcode-pa.googleapis.com" }, "gemini"), "https://cloudcode-pa.googleapis.com");
+            assert.equal(resolveCloudCodeEndpoint({ endpoint: "http://127.0.0.1:9999" }, "antigravity"), "https://cloudcode-pa.googleapis.com");
+            assert.equal(resolveCloudCodeEndpoint({ endpoint: "https://daily-cloudcode-pa.googleapis.com" }, "antigravity"), "https://daily-cloudcode-pa.googleapis.com");
+            assert.equal(resolveGoogleTokenUrl({ tokenUrl: "http://oauth2.googleapis.com/token" }), "https://oauth2.googleapis.com/token");
+            assert.equal(resolveGoogleTokenUrl({ tokenUrl: "https://oauth2.googleapis.com/token" }), "https://oauth2.googleapis.com/token");
+        } finally {
+            process.env.NODE_ENV = prevNodeEnv;
+        }
+    }
+
+    // 3. Codex 8-day lastRefresh rule (scheduler + pod ensureReadyForChat) & CloudCode JWT exp derivation
+    {
+        const farExpTok = mkJwt({ exp: nowSec + 3600 });
+        assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: farExpTok, refreshToken: "rt_1", lastRefresh: Date.now() - 9 * 86400_000 } }), true, "stale lastRefresh (>8d) must trigger refresh");
+        assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: farExpTok, refreshToken: "rt_1", lastRefresh: Date.now() - 86400_000 } }), false, "recent lastRefresh must not refresh");
+        assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: farExpTok, refreshToken: "rt_1", last_refresh: Date.now() - 9 * 86400_000 } }), true, "snake_case last_refresh must be honored");
+
+        let podCalls = 0;
+        const pod = createCodexChannel({
+            async requestJson(_acc, opts) {
+                podCalls++;
+                assert.equal(opts.method, "POST");
+                return { status: 200, data: { access_token: farExpTok, refresh_token: "rt_pod_new", id_token: idTok } };
+            },
+        });
+        const staleRes = await pod.ensureReadyForChat({ id: "cx1", credentials: { accessToken: farExpTok, refreshToken: "rt_pod_old", lastRefresh: Date.now() - 9 * 86400_000 } });
+        assert.equal(podCalls, 1, "pod must refresh when lastRefresh is older than 8 days");
+        assert.equal(staleRes.refreshToken, "rt_pod_new");
+        podCalls = 0;
+        const freshRes = await pod.ensureReadyForChat({ id: "cx1", credentials: { accessToken: farExpTok, refreshToken: "rt_pod_new", lastRefresh: Date.now() - 86400_000 } });
+        assert.equal(podCalls, 0, "fresh token within 8 days must not refresh");
+        assert.equal(freshRes, null);
+        podCalls = 0;
+        const jwtExpRes = await pod.ensureReadyForChat({ id: "cx1", credentials: { accessToken: oldAccessTok, refreshToken: "rt_pod_old" } });
+        assert.equal(podCalls, 1, "near-expiry JWT exp (no expiresAt field) must trigger refresh");
+        assert.equal(jwtExpRes.accessToken, farExpTok);
+
+        // CloudCode: derive expiry from access JWT exp when expiresAt is absent
+        const tokenCalls = [];
+        const ccTransport = {
+            async requestJson(_acc, opts) {
+                tokenCalls.push(opts.url);
+                return { status: 200, data: { access_token: farExpTok, expires_in: 3599 } };
+            },
+        };
+        const refreshed = await ensureCloudCodeReady(ccTransport, {
+            id: "g1",
+            credentials: { accessToken: oldAccessTok, refreshToken: "1//rt", projectId: "proj-1", clientId: "cid", clientSecret: "csec" },
+        }, "gemini");
+        assert.equal(tokenCalls.length, 1, "JWT exp within 5 min must trigger refresh even without expiresAt");
+        assert.equal(tokenCalls[0], "https://oauth2.googleapis.com/token");
+        assert.equal(refreshed.accessToken, farExpTok);
+        tokenCalls.length = 0;
+        const notNeeded = await ensureCloudCodeReady(ccTransport, {
+            id: "g2",
+            credentials: { accessToken: farExpTok, refreshToken: "1//rt", projectId: "proj-1", clientId: "cid", clientSecret: "csec" },
+        }, "gemini");
+        assert.equal(notNeeded, null);
+        assert.equal(tokenCalls.length, 0);
+    }
+
+    // 4. Antigravity probe skip (no permanent failure) + codex/gemini registry probes
+    {
+        resetDynamicClientVersions();
+        const probeFetcher = async (url) => {
+            if (url.includes("@openai/codex/latest")) return { ok: true, json: async () => ({ version: "0.170.0" }) };
+            if (url.includes("@google/gemini-cli/latest")) return { ok: true, json: async () => ({ version: "0.74.0" }) };
+            if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.2-win.exe" } };
+            if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.1" }) };
+            if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.12.5" }) };
+            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.8.1\n" };
+            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.8.2\n" };
+            if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
+            if (url.includes("pypi.org")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.1.113" }) };
+            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.5.1" } };
+            if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.50.0"}}}};</script>' };
+            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.1" }) };
+            if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
+            if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.59" } } }) };
+            throw new Error("unexpected url " + url);
+        };
+        assert.equal(isProbeSupportedClient("antigravity"), false);
+        assert.deepEqual([...NO_PROBE_CLIENT_KEYS], ["antigravity"]);
+        assert.equal(isProbeSupportedClient("codex"), true);
+        assert.equal(isProbeSupportedClient("gemini"), true);
+        const sync = await refreshAllClientVersions({ force: true, apply: false, fetcher: probeFetcher });
+        assert.equal(sync.results.antigravity.skipped, "no_probe_source");
+        assert.equal(sync.results.antigravity.ok, true);
+        assert.equal(sync.skippedCount, 1);
+        assert.deepEqual(sync.skippedKeys, ["antigravity"]);
+        assert.equal(sync.failCount, 0, "all probe-supported clients must succeed in mock");
+        assert.equal(sync.results.codex.discovered, "0.170.0");
+        assert.equal(sync.results.gemini.discovered, "0.74.0");
+        assert.equal(sync.clients.antigravity.lastError, null, "skipped antigravity must not record a probe error");
+        resetDynamicClientVersions();
+
+        // Watch manager surfaces skipped state without a probe failure
+        const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "cph-watch-v1112-"));
+        const db = createDatabase(":memory:");
+        const mgr = new DisguiseWatchManager({ db, rootDir: pathMod.resolve(pathMod.dirname(new URL(import.meta.url).pathname), ".."), downloadsRoot: tmpDir });
+        try {
+            mgr.saveConfig({ enabled: false, downloadEnabled: false, auditEnabled: false, notifyWebhook: false });
+            const res = await mgr.runCheck({ trigger: "manual", fetcher: probeFetcher });
+            assert.equal(res.ok, true);
+            assert.equal(res.state.latest.antigravity.skipped, "no_probe_source");
+            assert.equal(res.state.latest.antigravity.ok, true);
+            assert.equal(res.state.latest.antigravity.error, null);
+            assert.equal(res.sync.skippedCount, 1);
+            assert.equal(res.sync.failCount, 0);
+            assert.equal(res.state.lastCheckSummary.skippedCount, 1);
+        } finally {
+            resetDynamicClientVersions();
+            mgr.stopSchedule();
+            db.close();
+            fsMod.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    }
+
+    // 5. resolveArtifactUrl for codex / gemini / antigravity (stubbed fetch, no network)
+    {
+        const origFetch = globalThis.fetch;
+        try {
+            const calls = [];
+            globalThis.fetch = async (url, init) => {
+                calls.push(String(url));
+                if (String(url).includes("registry.npmmirror.com/@openai/codex/0.169.0-linux-x64")) {
+                    return new Response(JSON.stringify({ dist: { tarball: "https://registry.npmmirror.com/@openai/codex/-/codex-0.169.0-linux-x64.tgz", integrity: "sha512-abc" } }), { status: 200, headers: { "content-type": "application/json" } });
+                }
+                if (String(url).includes("registry.npmmirror.com/@google/gemini-cli/0.74.0")) {
+                    return new Response("nope", { status: 404 });
+                }
+                if (String(url).includes("registry.npmjs.org/@google/gemini-cli/0.74.0")) {
+                    return new Response(JSON.stringify({ dist: { tarball: "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.74.0.tgz" } }), { status: 200, headers: { "content-type": "application/json" } });
+                }
+                return new Response("not found", { status: 404 });
+            };
+            const codexRes = await resolveArtifactUrl("codex", "0.169.0");
+            assert.equal(codexRes.url, "https://registry.npmmirror.com/@openai/codex/-/codex-0.169.0-linux-x64.tgz");
+            assert.equal(codexRes.integrity, "sha512-abc");
+            const gemRes = await resolveArtifactUrl("gemini", "0.74.0");
+            assert.equal(gemRes.url, "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.74.0.tgz", "gemini must fall back to npmjs when npmmirror 404s");
+            const agyRes = await resolveArtifactUrl("antigravity", "1.5.32");
+            assert.match(agyRes.skipped, /no public distribution URL/);
+            const badRes = await resolveArtifactUrl("codex", "../evil");
+            assert.equal(badRes.skipped, "invalid version");
+        } finally {
+            globalThis.fetch = origFetch;
+        }
+    }
+
+    // 6. Admin API E2E: PATCH credential replacement, manual model retention, concurrent pre-chat refresh single-flight
+    let lastReq = null;
+    let refreshCalls = 0;
+    const responseAuthHeaders = [];
+    const mockSrv = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const json = (code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
+            lastReq = { url: req.url, method: req.method, headers: req.headers, rawBody: raw };
+            if (req.url === "/oauth/token") {
+                refreshCalls++;
+                const body = JSON.parse(raw || "{}");
+                assert.equal(body.grant_type, "refresh_token");
+                setTimeout(() => json(200, { access_token: newAccessTok, refresh_token: "rt_rotated_v2", id_token: idTok }), 60);
+                return;
+            }
+            if (req.url.startsWith("/backend-api/codex/responses")) {
+                responseAuthHeaders.push(req.headers.authorization);
+                res.writeHead(200, { "Content-Type": "text/event-stream" });
+                res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "CODEX_OK", item_id: "m1" })}\n\n`);
+                res.write(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_1", status: "completed", output: [{ type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "CODEX_OK" }] }], usage: { input_tokens: 10, output_tokens: 5, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } })}\n\n`);
+                res.end();
+                return;
+            }
+            if (req.url.startsWith("/backend-api/codex/models")) {
+                return json(200, { models: [{ slug: "gpt-5.5", display_name: "GPT-5.5", visibility: "list", supported_in_api: true }] });
+            }
+            if (req.url.startsWith("/backend-api/wham/usage")) {
+                return json(200, { plan_type: "pro", rate_limit: { primary_window: { used_percent: 25, limit_window_seconds: 18000 } }, credits: { balance: 50, unlimited: false } });
+            }
+            return json(404, { error: "not_found" });
+        });
+    });
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${mockSrv.address().port}`;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = "true";
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        // 6a. Codex PATCH: pasted auth.json replaces stale stored tokens, preserves endpoint & identity on token-only update
+        const cr = await app.inject({
+            method: "POST",
+            url: "/api/channels/codex/accounts",
+            payload: { name: "CodexPatch", proxyMode: "direct", credentials: { sessionJson: JSON.stringify({ tokens: { access_token: oldAccessTok, refresh_token: "rt_old", id_token: oldIdTok, account_id: "acc_old_123" }, endpoint: `${base}/backend-api/codex` }) } },
+        });
+        assert.equal(cr.statusCode, 200, cr.body);
+        const codexAccId = cr.json().account.id;
+        const patch1 = await app.inject({
+            method: "PATCH",
+            url: `/api/channels/codex/accounts/${codexAccId}`,
+            payload: { credentials: { sessionJson: JSON.stringify({ tokens: { access_token: newAccessTok, refresh_token: "rt_new", id_token: idTok, account_id: "acc_new_123" } }) } },
+        });
+        assert.equal(patch1.statusCode, 200, patch1.body);
+        let exp = await app.inject({ method: "GET", url: `/api/channels/codex/accounts/${codexAccId}/export-credential` });
+        assert.equal(exp.statusCode, 200, exp.body);
+        let creds = exp.json().bundle.account.credentials;
+        assert.equal(creds.accessToken, newAccessTok, "new sessionJson access_token must override stale stored token");
+        assert.equal(creds.refreshToken, "rt_new", "new sessionJson refresh_token must override stale stored token");
+        assert.equal(creds.accountId, "acc_new_123");
+        assert.equal(creds.planType, "pro");
+        assert.equal(creds.endpoint, `${base}/backend-api/codex`, "endpoint must survive sessionJson replacement");
+        const patch2 = await app.inject({
+            method: "PATCH",
+            url: `/api/channels/codex/accounts/${codexAccId}`,
+            payload: { credentials: { refreshToken: "rt_rot_only" } },
+        });
+        assert.equal(patch2.statusCode, 200, patch2.body);
+        exp = await app.inject({ method: "GET", url: `/api/channels/codex/accounts/${codexAccId}/export-credential` });
+        creds = exp.json().bundle.account.credentials;
+        assert.equal(creds.refreshToken, "rt_rot_only");
+        assert.equal(creds.accessToken, newAccessTok, "token-only PATCH must keep existing accessToken");
+        assert.equal(creds.accountId, "acc_new_123", "token-only PATCH must preserve accountId");
+        assert.equal(creds.planType, "pro", "token-only PATCH must preserve planType");
+
+        // 6b. Gemini/Antigravity PATCH: new sessionJson replaces tokens, preserves projectId/clientId/clientSecret/endpoint
+        const gr = await app.inject({
+            method: "POST",
+            url: "/api/channels/gemini/accounts",
+            payload: { name: "GemPatch", proxyMode: "direct", credentials: { access_token: oldAccessTok, refresh_token: "rt_g_old", expiry_date: Date.now() + 3600_000, projectId: "proj-keep", clientId: "cid-keep", clientSecret: "csec-keep", endpoint: base } },
+        });
+        assert.equal(gr.statusCode, 200, gr.body);
+        const gemAccId = gr.json().account.id;
+        const gPatch = await app.inject({
+            method: "PATCH",
+            url: `/api/channels/gemini/accounts/${gemAccId}`,
+            payload: { credentials: { sessionJson: JSON.stringify({ access_token: newAccessTok, refresh_token: "rt_g_new", expiry_date: Date.now() + 7200_000, email: "gnew@example.com" }) } },
+        });
+        assert.equal(gPatch.statusCode, 200, gPatch.body);
+        const gExp = await app.inject({ method: "GET", url: `/api/channels/gemini/accounts/${gemAccId}/export-credential` });
+        const gCreds = gExp.json().bundle.account.credentials;
+        assert.equal(gCreds.accessToken, newAccessTok);
+        assert.equal(gCreds.refreshToken, "rt_g_new");
+        assert.equal(gCreds.email, "gnew@example.com");
+        assert.equal(gCreds.projectId, "proj-keep", "projectId must survive sessionJson replacement");
+        assert.equal(gCreds.clientId, "cid-keep", "clientId override must survive sessionJson replacement");
+        assert.equal(gCreds.clientSecret, "csec-keep", "clientSecret override must survive sessionJson replacement");
+        assert.equal(gCreds.endpoint, base, "endpoint must survive sessionJson replacement");
+
+        // 6c. Newly created manual model keeps capabilities.manual and survives remote catalog sync prune
+        const mRes = await app.inject({ method: "POST", url: "/api/channels/codex/models", payload: { modelId: "my-custom-model", displayName: "My Custom" } });
+        assert.equal(mRes.statusCode, 200, mRes.body);
+        assert.equal(mRes.json().model.capabilities.manual, true, "API-created model must be marked manual");
+        const syncRes = await app.inject({ method: "POST", url: "/api/channels/codex/models/sync", payload: { accountId: codexAccId } });
+        assert.equal(syncRes.statusCode, 200, syncRes.body);
+        const syncJson = syncRes.json();
+        assert.ok(syncJson.models.some((m) => m.modelId === "my-custom-model"), "manual model must survive sync prune");
+        assert.ok(syncJson.models.some((m) => m.modelId === "gpt-5.5"), "remote model must be imported");
+
+        // 6d. Concurrent pre-chat ensureReadyForChat: only ONE refresh request, both chats use the rotated token
+        const cr2 = await app.inject({
+            method: "POST",
+            url: "/api/channels/codex/accounts",
+            payload: { name: "CodexRace", proxyMode: "direct", credentials: { access_token: oldAccessTok, refresh_token: "rt_race_old", id_token: oldIdTok, account_id: "acc_race_1", endpoint: `${base}/backend-api/codex`, tokenUrl: `${base}/oauth/token` } },
+        });
+        assert.equal(cr2.statusCode, 200, cr2.body);
+        const raceAccId = cr2.json().account.id;
+        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gpt-race", displayName: "GPT Race", enabled: true, targets: [{ channelId: "codex", accountId: raceAccId, upstreamModel: "gpt-5.5", priority: 1, enabled: true }] } });
+        refreshCalls = 0;
+        responseAuthHeaders.length = 0;
+        const [r1, r2] = await Promise.all([
+            app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gpt-race", messages: [{ role: "user", content: "hi" }], stream: false } }),
+            app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gpt-race", messages: [{ role: "user", content: "hi" }], stream: false } }),
+        ]);
+        assert.equal(r1.statusCode, 200, r1.body);
+        assert.equal(r2.statusCode, 200, r2.body);
+        assert.equal(refreshCalls, 1, "concurrent requests must single-flight the pre-chat refresh");
+        assert.equal(responseAuthHeaders.length, 2);
+        assert.ok(responseAuthHeaders.every((h) => h === `Bearer ${newAccessTok}`), "both concurrent requests must use the refreshed token");
+        const raceExp = await app.inject({ method: "GET", url: `/api/channels/codex/accounts/${raceAccId}/export-credential` });
+        const raceCreds = raceExp.json().bundle.account.credentials;
+        assert.equal(raceCreds.refreshToken, "rt_rotated_v2", "rotated refresh_token must be persisted");
+        assert.equal(raceCreds.accessToken, newAccessTok);
+    } finally {
+        await app.close();
+        await new Promise((r) => mockSrv.close(r));
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
+
+    // 7. UI parity markers for v1.11.2 fixes
+    {
+        const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+        const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+        const overlayJs = fsMod.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
+        assert.equal(proJs, overlayJs, "cph-pro-views.js overlay and dist asset must stay identical");
+        assert.ok(mainJs.includes('key:789') && mainJs.includes('key:790'), "existing codex / gemini token login forms must remain");
+        assert.ok(!mainJs.includes('key:791'), "duplicate dead token login branch must be removed");
+        assert.ok(mainJs.includes('X.type==="textarea"?gt((E(),R("textarea",{key:2'), "manual-add modal must render textarea auth fields");
+        assert.ok(proJs.includes("无公开源"), "watch panel must label skipped clients as 无公开源");
+        assert.ok(proJs.includes("无公开源跳过"), "watch panel notify must surface skipped count");
+    }
+});

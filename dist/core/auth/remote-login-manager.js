@@ -1113,7 +1113,7 @@ export class RemoteLoginManager {
                 accessToken: codexRawIsJson ? '' : (input.accessToken || (!input.refreshToken ? rawToken : '')),
                 refreshToken: input.refreshToken || '',
                 idToken: input.idToken || input.jwt || '',
-                accountId: input.accountId || input.chatgptAccountId || input.uid || '',
+                accountId: input.accountId || input.chatgptAccountId || input.projectId || input.uid || '',
                 email: input.email || '',
                 endpoint: sanitizeForeignBaseUrl(input.endpoint || input.baseUrl, 'codex'),
             });

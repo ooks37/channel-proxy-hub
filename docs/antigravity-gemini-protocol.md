@@ -2,7 +2,7 @@
 
 > 目标：为 channel-proxy-hub 新增两个 Google 系一等分舱 `gemini`（Gemini CLI 个人 Google 账号）与 `antigravity`（Antigravity CLI / agy）。
 > 参考实现：`google-gemini/gemini-cli`（`packages/core/src/code_assist`）与本机 agy 1.5.32 二进制字符串 + 运行时抓包。
-> 本文只记录字段名、端点与结构，不包含任何 token / cookie / 账号数据；OAuth client 凭据常量保存在 `src/channels/cloudcode-shared/oauth-defaults.js`。
+> 本文只记录字段名、端点与结构，不包含任何 token / cookie / 账号数据；OAuth client 默认值**不在仓库中硬编码**，由 `src/channels/cloudcode-shared/oauth-defaults.js` 按优先级读取：账号 `clientId/clientSecret` → 环境变量 `CPH_GEMINI_CLIENT_ID/SECRET` / `CPH_ANTIGRAVITY_CLIENT_ID/SECRET` → `data/oauth-defaults.json`（gitignored）。
 
 ---
 
@@ -191,7 +191,10 @@ GET {endpoint}/v1internal/operations/<id>
 ## 7. 版本伪装与动态版本同步
 
 - `version-sync.js` 新增 `CLIENT_VERSION_DEFAULTS.codex = 0.169.0`、`gemini = 0.74.0`、`antigravity = 1.5.32`。
-- `probeVersion('codex')` / `probeVersion('gemini')` 从 npm registry（npmmirror → npmjs 回退）读取 `@openai/codex` / `@google/gemini-cli` 的 `latest` 版本；`antigravity` 无公开源，`autoProbe: false`，由管理员手动/协议同步推送。
+- `probeVersion('codex')` / `probeVersion('gemini')` 从 npm registry（npmmirror → npmjs 回退）读取 `@openai/codex` / `@google/gemini-cli` 的 `latest` 版本。
+- `antigravity` 无公开版本源（`NO_PROBE_CLIENT_KEYS` / `autoProbe: false`）：`refreshAllClientVersions` 与伪装监控巡检会跳过该项（`skipped: 'no_probe_source'` / `skippedCount`），不会每轮记为探测失败；版本由管理员手动或协议同步推送。
+- 安装包解析（`resolveArtifactUrl`）：`codex` → npmmirror/npmjs 的 `@openai/codex@<v>-linux-x64` 平台包 `dist.tarball`；`gemini` → `@google/gemini-cli@<v>` `dist.tarball`；`antigravity` 明确返回 `no public distribution URL (agy manual binary)`。
+- `resolveCloudCodeEndpoint` / `resolveGoogleTokenUrl` / `resolveCodexEndpoint` / `resolveCodexTokenUrl`：非测试环境仅允许 `https:` 且域名白名单，测试环境（`NODE_ENV=test`）才允许 `127.0.0.1/localhost`。
 - `BUILTIN_CLIENT_CATALOG` 追加 `codex`、`gemini`、`antigravity` 三个 key，`channelId` 与分舱同名。
 - `buildCloudCodeHeaders()` / `codexClientVersion()` 均通过 `getDynamicClientVersion()` 实时取版本，热部署立即生效。
 
@@ -201,9 +204,10 @@ GET {endpoint}/v1internal/operations/<id>
 
 1. **端点 fail-closed**：`resolveCloudCodeEndpoint()` 与 `resolveCodexEndpoint()` 只接受官方域名白名单；测试环境（`NODE_ENV=test`）允许 `127.0.0.1/localhost` 用于本地 mock。`resolveGoogleTokenUrl()` / `resolveCodexTokenUrl()` 同理。
 2. **凭据脱敏**：日志与 `disguiseReport` 只包含版本/套餐/tier 名称，不输出 token。
-3. **刷新单飞**：网关 `tryRefreshToken()` 通过 `refreshMutex.runExclusive(accountId)` 串行化刷新，并把新凭据原子写回 `accountRepo.update`；Codex 的轮换 refresh_token 依赖这一点避免 `refresh_token_reused`。
+3. **刷新单飞**：网关 `tryRefreshToken()` 与聊天前 `ensureReadyForChat()`（`proxy-gateway.js` 中用 `refreshMutex.runExclusive(accountId)` 包裹、重新读取最新账号与 token 指纹，原子写回 `accountRepo.update` 并清认证冷却）串行化刷新；Codex 的轮换 refresh_token 依赖这一点避免 `refresh_token_reused`。`ensureCloudCodeReady()` 在缺 `expiresAt` 时从 access JWT `exp` 推导过期时间。
 4. **失败回退**：`loadCodeAssist` 401 抛 `token_expired` 让调度器先刷新再重试；`retrieveUserQuota` 401 内部自动刷新一次并返回 `updatedCredentials`。
 5. **活动**：两个渠道都只有 `get_balance`（category `quota`），走 `retrieveUserQuota` / `wham/usage`；`classifyActivity` 归类为 `query`，调度器不会把它们当作签到。
+6. **管理端更新**：`PATCH /api/channels/:channelId/accounts/:id` 对 `codex/gemini/antigravity` 只把本次提交的凭据字段（含 `sessionJson`）交给解析器，再覆盖回写，避免旧库中的 `accessToken/refreshToken` 覆盖新粘贴的 JSON；同时清理 camelCase 旧 token 字段。
 
 ---
 
@@ -211,7 +215,7 @@ GET {endpoint}/v1internal/operations/<id>
 
 | 文件 | 作用 |
 |---|---|
-| `src/channels/cloudcode-shared/oauth-defaults.js` | 两套 OAuth client 常量与 `cloudCodeOAuthClient(profile, creds)` |
+| `src/channels/cloudcode-shared/oauth-defaults.js` | `cloudCodeOAuthClient(profile, creds)`：账号凭据 → `CPH_*` 环境变量 → `data/oauth-defaults.json` 解析两套独立 Google OAuth 客户端（不提交密钥） |
 | `src/channels/cloudcode-shared/core.js` | 凭据解析、刷新、loadCodeAssist/onboard、quota、错误分类、请求体/头构造 |
 | `src/channels/cloudcode-shared/pod.js` | `createCloudCodeChannel(transport, profile, config)` 共享 pod 工厂 |
 | `src/channels/gemini/index.js` / `src/channels/antigravity/index.js` | 两个分舱的 meta、默认模型目录 |

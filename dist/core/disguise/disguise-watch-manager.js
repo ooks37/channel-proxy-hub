@@ -566,13 +566,15 @@ export class DisguiseWatchManager {
             for (const [key, def] of Object.entries(CLIENT_VERSION_DEFAULTS)) {
                 const r = results[key] || {};
                 const discovered = r.discovered || null;
-                const ok = Boolean(r.ok);
+                const skipped = Boolean(r.skipped);
+                const ok = skipped ? true : Boolean(r.ok);
                 const runtimeVer = getDynamicClientVersion(key, def.version);
                 // "Update" = newer than the baked baseline AND not already active at runtime.
                 const updated = Boolean(discovered && compareSemver(discovered, def.version) > 0 && compareSemver(discovered, runtimeVer) > 0);
                 latest[key] = {
                     version: discovered || state.latest?.[key]?.version || null,
                     ok,
+                    ...(skipped ? { skipped: r.skipped } : {}),
                     error: ok ? null : (r.error || 'probe_failed'),
                     checkedAt: nowIso,
                     updated,
@@ -669,6 +671,7 @@ export class DisguiseWatchManager {
                 checkedCount: syncRes?.checkedCount ?? Object.keys(CLIENT_VERSION_DEFAULTS).length,
                 okCount: syncRes?.okCount ?? 0,
                 failCount: syncRes?.failCount ?? 0,
+                skippedCount: syncRes?.skippedCount ?? 0,
                 updatedCount: newUpdates.length,
                 newlyDetected: freshlyAdded.map((e) => ({ key: e.key, from: e.from, to: e.to })),
             };
@@ -708,6 +711,7 @@ export class DisguiseWatchManager {
                     checkedCount: state.lastCheckSummary.checkedCount,
                     okCount: state.lastCheckSummary.okCount,
                     failCount: state.lastCheckSummary.failCount,
+                    skippedCount: state.lastCheckSummary.skippedCount,
                     updatedCount: newUpdates.length,
                 },
                 newlyDetected: state.lastCheckSummary.newlyDetected,

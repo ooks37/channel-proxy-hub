@@ -160,7 +160,11 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
         const rawExpCx = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
         const expMsCx = rawExpCx > 0 ? (rawExpCx < 1e11 ? rawExpCx * 1000 : rawExpCx) : decodeJwtIatAndExp(accessToken).expMs;
         if (!accessToken) return true;
-        return Boolean(expMsCx && expMsCx - now <= 5 * 60_000);
+        if (expMsCx && expMsCx - now <= 5 * 60_000) return true;
+        // Official Codex rule: refresh at least every 8 days even if the access token has not expired yet.
+        const rawLastRefresh = Number(account.credentials?.lastRefresh ?? account.credentials?.last_refresh ?? 0);
+        const lastRefreshMs = rawLastRefresh > 0 ? (rawLastRefresh < 1e11 ? rawLastRefresh * 1000 : rawLastRefresh) : 0;
+        return Boolean(lastRefreshMs && now - lastRefreshMs >= 8 * 86400_000);
     }
     if (channelId === 'gemini' || channelId === 'antigravity') {
         if (!refreshToken) return false;

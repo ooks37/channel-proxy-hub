@@ -7,6 +7,23 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.11.2] — 2026-12-17
+
+### 深度审计修复：v1.11.0 三分舱并发刷新、额度解析、凭据替换、模型保留、版本探测与安装包解析
+- **并发刷新单飞（`proxy-gateway.js`）**：聊天前 `ensureReadyForChat()` 改为在 `refreshMutex.runExclusive(accountId)` 内重新读取最新账号并比对 token 指纹，原子写回 `accountRepo.update` 并清理认证冷却；并发请求只触发一次刷新，Codex 轮换后的 `refresh_token` 不会互相覆盖或造成 `refresh_token_reused`。
+- **Codex 官方额度 schema（`src/channels/codex/index.js`）**：`quotaUpdateFromUsage()` 支持官方 `/backend-api/wham/usage` 结构（`rate_limit.primary_window/secondary_window` 的 `used_percent` / `limit_window_seconds` / `reset_at`、`additional_rate_limits`、`credits`、`spend_control.individual_limit`）并兼容旧版 `rate_limits` 形状；输出 `remain = 100 - maxUsed`、`total`、`used` 与分窗口 `packages[]`。
+- **Codex 刷新双规则（pod + 调度器）**：`ensureReadyForChat()` 与 `shouldProactivelyRefreshAccount('codex')` 同时实现「access_token 距过期 ≤5 分钟」与「`lastRefresh` 早于 8 天」两条官方刷新规则，并支持从 access JWT `exp` 推导过期时间。
+- **CloudCode 过期推导（`cloudcode-shared/core.js`）**：`ensureCloudCodeReady()` 缺 `expiresAt` 时从 access JWT `exp` 推导；`parseCloudCodeAuthInput` 保留 `tierName`。
+- **管理端 PATCH 凭据替换（`admin-channels.js`）**：`codex/gemini/antigravity` 更新时只把本次提交的凭据字段（含 `sessionJson`）交给解析器，旧库中的 `accessToken/refreshToken` 不再覆盖新粘贴的 JSON；同时清理 camelCase 旧字段，并保留 `endpoint/tokenUrl/projectId/tier/clientId/clientSecret` 与仅轮换单个 token 时的其余身份字段。
+- **手动模型保留**：`POST /api/channels/:channelId/models` 新建模型自动写入 `capabilities.manual: true`，不再被后续远端目录同步误删。
+- **版本探测跳过无源客户端**：新增 `NO_PROBE_CLIENT_KEYS` / `isProbeSupportedClient`，`antigravity` 无公开版本源时在 `refreshAllClientVersions` 与伪装监控巡检中记为 `skipped: 'no_probe_source'`（返回 `skippedCount/skippedKeys`），不再每轮显示探测失败；伪装监控面板显示「无公开源」并在巡检通知中提示跳过数量。
+- **安装包解析**：`resolveArtifactUrl()` 新增 `codex`（npmmirror → npmjs 的 `@openai/codex@<v>-linux-x64` 平台包 `dist.tarball` + `integrity`）、`gemini`（`@google/gemini-cli@<v>`）与 `antigravity`（明确跳过）；版本号做严格字符校验。
+- **端点加固**：`resolveCodexEndpoint/resolveCodexTokenUrl/resolveCloudCodeEndpoint/resolveGoogleTokenUrl` 非测试环境仅接受 `https:` + 官方域名白名单，`NODE_ENV=test` 才允许 `127.0.0.1/localhost`。
+- **界面与文档**：`web/src` 补齐 `CHANNEL_BRAND` 全渠道品牌、模型前缀归一化、textarea 凭据字段、codex/gemini/antigravity token 登录表单与 `loginForm` 字段；清理打包产物中重复的死分支；更新 `docs/codex-chatgpt-protocol.md` 与 `docs/antigravity-gemini-protocol.md`（OAuth 默认值加载顺序、额度 schema、探测与安装包解析行为）。
+- **测试**：新增第 90 项 v1.11.2 回归测试，全量 90/90 smoke 通过。
+
+---
+
 ## [v1.11.1] — 2026-12-17
 
 ### 深度审计收尾：协议外接同步、在线热更新、异步热备与监控调度加固
