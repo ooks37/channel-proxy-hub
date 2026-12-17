@@ -1,0 +1,32 @@
+[Unit]
+Description=Magpie gateway for ZYAPI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=zyapi-magpie
+Group=zyapi-magpie
+StateDirectory=zyapi-magpie
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/zyapi-magpie
+Environment=HOME=/var/lib/zyapi-magpie MAGPIE_NO_ACCOUNTS=1 MAGPIE_GATEWAY_PORT=3425 GOMAXPROCS=2
+ExecStart=/opt/zyapi-magpie/magpie serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+UMask=0077
+MemoryMax=768M
+TasksMax=192
+
+[Install]
+WantedBy=multi-user.target

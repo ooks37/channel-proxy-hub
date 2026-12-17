@@ -7,6 +7,10 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.13.0] — 2026-12-18
+
+- Optional, independently managed Magpie server gateway. Service controls, API-key providers, usage, catalog and explicit upstream routing; client export remains optional.
+
 ## [v1.12.2] — 2026-12-18
 
 - Magpie: install a standalone provider module, discover permitted models dynamically and delegate authenticated transport to Magpie. No placeholder models or synthetic usage errors.

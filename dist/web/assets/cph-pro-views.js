@@ -1,6 +1,7 @@
+import { createMagpieService } from './cph-magpie-service.js?v=1.13.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.12.2';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.12.2';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.13.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.13.0';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -12828,7 +12829,8 @@ export function create_SettingsMagpiePanel() {
       const accounts = computed(() => status.value?.accounts || []);
       const models = computed(() => status.value?.models || []);
       const gatewayKey = computed(() => status.value?.gatewayKey || null);
-      const tab = ref('export');
+      const tab = ref('service');
+      const service = createMagpieService(R, emit, { tab, accounts, connect: addLocalAccount, sync: syncModels });
       const saved = ref('');
       const dirty = computed(() => saved.value !== JSON.stringify(form.value));
       const locked = computed(() => Boolean(loading.value || saving.value || probing.value || busy.value));
@@ -13020,18 +13022,23 @@ export function create_SettingsMagpiePanel() {
         }
       }
 
-      async function addLocalAccount() {
+      async function addLocalAccount(managed = false) {
+        const isLocal = managed === true;
+        const baseUrl = isLocal ? 'http://127.0.0.1:3425' : form.value.baseUrl.trim();
+        if (accounts.value.some(a => a.baseUrl === baseUrl && !a.pin && a.appId === (isLocal ? 'zyapi' : form.value.appId.trim()))) {
+          return emit('notify', '此网关与应用标识已接入', 'warn');
+        }
         busy.value = 'add-account';
         try {
           const res = await R.apiFetch('/api/channels/magpie/accounts', {
             method: 'POST',
             body: JSON.stringify({
-              name: `Magpie-${new URL(form.value.baseUrl || 'http://127.0.0.1:3425').host}`,
+              name: `Magpie-${new URL(baseUrl).host}`,
               proxyMode: 'direct',
               credentials: {
-                baseUrl: form.value.baseUrl.trim(),
-                appId: form.value.appId.trim(),
-                upstreamProtocol: form.value.upstreamProtocol,
+                baseUrl,
+                appId: isLocal ? 'zyapi' : form.value.appId.trim(),
+                upstreamProtocol: isLocal ? 'auto' : form.value.upstreamProtocol,
               },
             }),
           });
@@ -13045,10 +13052,10 @@ export function create_SettingsMagpiePanel() {
         }
       }
 
-      async function syncModels() {
+      async function syncModels(accountId) {
         busy.value = 'sync-models';
         try {
-          const res = await R.apiFetch('/api/channels/magpie/models/sync', { method: 'POST', body: '{}' });
+          const res = await R.apiFetch('/api/channels/magpie/models/sync', { method: 'POST', body: JSON.stringify(typeof accountId === 'string' ? { accountId } : {}) });
           emit('notify', `已同步 Magpie 模型目录：新增 ${res?.addedCount ?? 0} · 更新 ${res?.updatedCount ?? 0}`);
           await loadStatus(false);
           emit('refresh-sidebar');
@@ -13099,7 +13106,7 @@ export function create_SettingsMagpiePanel() {
           '未能加载 Magpie 配置。', h('button', { class: 'btn', onClick: () => loadStatus(true) }, '重试'),
         ]);
         const online = Boolean(p && p.online);
-        const sections = [['export', '安装到 Magpie'], ['gateway', '连接网关'], ['models', '账号与模型']];
+        const sections = [['service', '服务管理'], ['vendors', '供应商与账号'], ['catalog', '模型与用量'], ['models', '分舱同步'], ['gateway', '连接网关'], ['export', '客户端导出']];
         const pages = [
           h('section', { class: 'panel' }, [
             h('div', { class: 'panel-header' }, [
@@ -13123,7 +13130,7 @@ export function create_SettingsMagpiePanel() {
                 row('模型目录', online ? `${p.modelsCount || 0} 个${(p.modelsPreview || []).length ? ' · ' + p.modelsPreview.join(', ') : ''}` : '—'),
                 row('订阅账户', online ? `${p.accountsOn || 0} 启用 / ${p.accountsCount || 0} 总计` : '—'),
                 row('额度读取', online ? (p.quotasOk ? `${(p.quotas || []).length} 条配额卡片` : (p.quotasError ? `已拒绝：${p.quotasError}` : '不可用')) : '—'),
-                row('本月用量', p?.usage ? `${fmtNum(p.usage.calls)} 次 · 输入 ${fmtNum(p.usage.input)} · 输出 ${fmtNum(p.usage.output)}${p.usage.cost ? ` · $${Number(p.usage.cost).toFixed(2)}` : ''}` : '—'),
+                row('近 30 天用量', p?.usage ? `${fmtNum(p.usage.calls)} 次 · 输入 ${fmtNum(p.usage.input)} · 输出 ${fmtNum(p.usage.output)}${p.usage.cost ? ` · $${Number(p.usage.cost).toFixed(2)}` : ''}` : '—'),
                 row('最近探测', fmtTimeBj(status.value?.lastProbeAt)),
               ]),
               h('div', null, [
@@ -13162,7 +13169,7 @@ export function create_SettingsMagpiePanel() {
                 h('div', { class: 'panel-subtitle' }, '使用已保存的地址添加直连账号。需要网关密钥时，请通过账号管理添加。'),
               ]),
               h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                h('button', { type: 'button', class: 'btn sm', disabled: dirty.value || busy.value === 'add-account', onClick: addLocalAccount }, [h(Icon, { name: 'plus', size: 13 }), ' 添加本机账号']),
+                h('button', { type: 'button', class: 'btn sm', disabled: dirty.value || busy.value === 'add-account', onClick: addLocalAccount }, [h(Icon, { name: 'plus', size: 13 }), ' 添加所配置网关']),
                 h('button', { type: 'button', class: 'btn sm primary', disabled: (busy.value === 'sync-models' || accounts.value.length === 0), onClick: syncModels }, [h(Icon, { name: 'refresh', size: 13 }), busy.value === 'sync-models' ? ' 同步中...' : ' 同步模型目录']),
               ]),
             ]),
@@ -13290,15 +13297,15 @@ export function create_SettingsMagpiePanel() {
             ]) : null,
           ]),
         ];
-        const content = tab.value === 'gateway' ? [pages[0]] : tab.value === 'models' ? [pages[1], pages[2]] : [pages[3]];
+        const content = ['service', 'vendors', 'catalog'].includes(tab.value) ? service.render(tab.value) : tab.value === 'gateway' ? [pages[0]] : tab.value === 'models' ? [pages[1], pages[2]] : [pages[3]];
         return h('div', { class: 'magpie-page', style: { height: '100%', display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'auto' } }, [
           h('style', null, `.magpie-page .row,.magpie-page .panel-header{flex-wrap:wrap;gap:8px}.magpie-page .panel,.magpie-page .panel *{min-width:0;overflow-wrap:anywhere}.magpie-page .table-wrap{overflow:auto}.magpie-page .table-wrap table{min-width:650px}.magpie-page .grid-2{grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))}.magpie-page .field{margin-bottom:10px}.magpie-page pre{white-space:pre-wrap}.magpie-page .panel-header>div:first-child{flex:1 1 275px}`),
           h('header', { class: 'page-header' }, [h('div', { class: 'page-header-inner' }, [
             h('div', { class: 'page-header-top' }, [h('h1', { class: 'page-title' }, 'Magpie 插件'),
-              tab.value === 'export' ? h('a', { class: 'btn sm', href: '#settings/keys' }, '管理 API Key') : h('button', { class: 'btn sm', onClick: () => emit('open-channel', 'magpie', 'accounts') }, '账号管理')]),
+              tab.value === 'export' ? h('a', { class: 'btn sm', href: '#settings/keys' }, '管理 API Key') : h('button', { class: 'btn sm', onClick: () => emit('open-channel', 'magpie', 'accounts') }, '分舱账号')]),
             h('nav', { class: 'row', 'aria-label': 'Magpie 功能' }, sections.map(([id, title]) => h('button', {
               class: wt(['tab-btn', { active: tab.value === id }]), 'aria-pressed': tab.value === id, disabled: locked.value || dirty.value,
-              onClick: () => { if (tab.value === id) return; tab.value = id; revealedKey.value = ''; importLink.value = null; },
+              onClick: () => { if (tab.value === id) return; service.clear(); tab.value = id; revealedKey.value = ''; importLink.value = null; },
             }, title))),
           ])]),
           h('div', { class: 'workspace-body', key: tab.value }, [

@@ -15644,6 +15644,12 @@ test("93. v1.12.0: Built-in Magpie local-gateway plugin pod — gateway config/i
         assert.equal(imp.statusCode, 200, imp.body);
 
         // 9f. Plugin center APIs: status/config/probe/gateway-key/import-link/plugin-source
+        const service = await app.inject({ method: 'GET', url: '/api/magpie/service' });
+        assert.equal(service.statusCode, 200);
+        assert.equal(typeof service.json().managed, 'boolean');
+        assert.ok(!service.body.includes('apiKey'));
+        const rejected = await app.inject({ method: 'POST', url: '/api/magpie/service', payload: { action: 'unknown' } });
+        assert.ok([400, 403].includes(rejected.statusCode));
         const st0 = await app.inject({ method: "GET", url: "/api/magpie/status?probe=0" });
         assert.equal(st0.statusCode, 200, st0.body);
         assert.equal(st0.json().config.port, 3425);
