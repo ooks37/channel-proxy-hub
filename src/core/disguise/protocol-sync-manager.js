@@ -97,6 +97,7 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'gemini', label: 'Gemini Web (gemini.google.com)', channelId: 'gemini', version: CLIENT_VERSION_DEFAULTS.gemini.version, autoProbe: false },
     { key: 'geminiCli', label: 'Gemini CLI (CloudCode reference)', channelId: 'antigravity', version: CLIENT_VERSION_DEFAULTS.geminiCli.version, autoProbe: true },
     { key: 'antigravity', label: 'Antigravity CLI (agy)', channelId: 'antigravity', version: CLIENT_VERSION_DEFAULTS.antigravity.version, autoProbe: false },
+    { key: 'magpie', label: 'Magpie 本地网关 (usemagpie.ai)', channelId: 'magpie', version: '1.0.0', autoProbe: false },
     { key: 'doubaoWork', label: '豆包工作桌面版', channelId: 'doubao-work', version: CLIENT_VERSION_DEFAULTS.doubao.version, autoProbe: false },
     { key: 'modelscopeIntl', label: 'ModelScope 国际版', channelId: 'modelscope-intl', version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: false },
     { key: 'qoderIntl', label: 'Qoder 国际版', channelId: 'qoder-intl', version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: false },

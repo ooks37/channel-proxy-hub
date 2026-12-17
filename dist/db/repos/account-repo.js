@@ -143,7 +143,18 @@ export function evaluateAccountRenewal(acc) {
             tokenExpiresAt: null,
         };
     }
-        if (channelId === 'custom-api') {
+        if (channelId === 'magpie') {
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: 'permanent',
+            badge: '本地网关',
+            method: 'Magpie Gateway Key',
+            detail: 'Magpie 本地 LLM 网关（默认 127.0.0.1:3425）：本机接入无需固定 Key，局域网共享需在 Magpie 设置 → 网络与共享 创建网关 Key；网关重启或配置变更后重新探测即可',
+            tokenExpiresAt: null,
+        };
+    }
+    if (channelId === 'custom-api') {
         return {
             channelSupportsRefresh: false,
             renewable: false,

@@ -5,6 +5,7 @@ import { parseLoomySessionInput } from '../../channels/loomy/index.js';
 import { parseCodexAuthInput } from '../../channels/codex/index.js';
 import { parseCloudCodeAuthInput } from '../../channels/cloudcode-shared/core.js';
 import { parseGeminiWebSessionInput } from '../../channels/gemini-web-shared/core.js';
+import { parseMagpieCredentialsInput } from '../../channels/magpie/index.js';
 function getLegacyCredFingerprint(creds) {
     if (!creds || typeof creds !== 'object')
         return '';
@@ -126,6 +127,9 @@ export function classifyLegacyAccountChannel(raw) {
     if (provider === 'bohrium' || provider === 'bohr' || provider === 'bohrium-scix' || endpoint.includes('bohrium.com') || Boolean(raw.brmToken || nested.brmToken)) {
         return 'bohrium';
     }
+    if (provider === 'magpie' || provider === 'magpie-gateway' || /^https?:\/\/(?:127\.0\.0\.1|localhost):3425(?:\/|$)/.test(endpoint) || Boolean(raw.magpieGateway || nested.magpieGateway || raw.magpieGatewayKey || nested.magpieGatewayKey || nested.gatewayName === 'magpie')) {
+        return 'magpie';
+    }
     if (provider === 'antigravity' || provider === 'agy' || endpoint.includes('daily-cloudcode-pa.googleapis.com') || Boolean(raw.antigravityOauthToken || nested.antigravityOauthToken)) {
         return 'antigravity';
     }
@@ -210,6 +214,10 @@ function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, e
         'rotate_url',
         'uploadUrl',
         'upload_url',
+        'appId',
+        'pin',
+        'magpieGateway',
+        'magpieGatewayKey',
     ]) {
         if (merged[k] !== undefined && merged[k] !== null && merged[k] !== '') {
             credentials[k] = merged[k];
@@ -273,6 +281,15 @@ function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, e
         try {
             const parsedCodex = parseCodexAuthInput(merged.tokens && typeof merged.tokens === 'object' ? { ...merged, ...merged.tokens } : merged);
             Object.assign(credentials, parsedCodex.credentials);
+        }
+        catch {
+            // fallback to copied keys
+        }
+    }
+    if (targetChannel === 'magpie') {
+        try {
+            const parsedMagpie = parseMagpieCredentialsInput(merged);
+            Object.assign(credentials, parsedMagpie.credentials);
         }
         catch {
             // fallback to copied keys

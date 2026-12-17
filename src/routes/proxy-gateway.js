@@ -1449,6 +1449,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     'x-autoclaw-session-id',
                     'x-autoclaw-agent-id',
                     'x-autoclaw-zcode-invocation-id',
+                    'x-magpie-session',
+                    'x-magpie-account',
                 ]) {
                     const val = req.headers[hk];
                     if (typeof val === 'string' && val.trim())

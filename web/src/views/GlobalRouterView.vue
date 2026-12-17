@@ -49,7 +49,7 @@ function normalizeCanonicalModelKey(raw: string): string {
     .trim()
     .toLowerCase()
     .replace(
-      /^(pro\/|sn-|trae-|zaicoding_|zai_|anthropic\/|openai\/|google\/|deepseek-ai\/|qwen\/|meta-llama\/|z-ai\/|raccoon\/|workbuddy-cn\/|workbuddy-intl\/|zcode-cn\/|zcode-intl\/|autoclaw-cn\/|autoclaw-intl\/|modelscope-cn\/|modelscope-intl\/|qoder-cn\/|qoder-intl\/|codearts\/|huawei\/|loomy\/|imodel\/|imodel-anthropic\/|opencode\/|officeace\/|doubao\/|doubao-work\/|stepcode\/|kimi-work\/|kiro\/|aws-quick\/|phanthy-work\/|bohrium\/|bohr\/|codex\/|chatgpt\/|gemini\/|antigravity\/|agy\/)/,
+      /^(pro\/|sn-|trae-|zaicoding_|zai_|anthropic\/|openai\/|google\/|deepseek-ai\/|qwen\/|meta-llama\/|z-ai\/|raccoon\/|workbuddy-cn\/|workbuddy-intl\/|zcode-cn\/|zcode-intl\/|autoclaw-cn\/|autoclaw-intl\/|modelscope-cn\/|modelscope-intl\/|qoder-cn\/|qoder-intl\/|codearts\/|huawei\/|loomy\/|imodel\/|imodel-anthropic\/|opencode\/|officeace\/|doubao\/|doubao-work\/|stepcode\/|kimi-work\/|kiro\/|aws-quick\/|phanthy-work\/|bohrium\/|bohr\/|codex\/|chatgpt\/|gemini\/|antigravity\/|agy\/|magpie\/)/,
       ''
     )
     .replace(/-(sg|1017)$/, '')

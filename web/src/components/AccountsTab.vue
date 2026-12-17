@@ -79,6 +79,9 @@ const loginForm = ref({
   modelAppSecret: '',
   baseUrl: '',
   upstreamProtocol: 'auto',
+  appId: '',
+  pin: '',
+  magpieSession: '',
 });
 const activeLoginSession = ref<any>(null);
 const batchTokenReport = ref<any[]>([]);
@@ -280,6 +283,9 @@ function openRemoteLogin() {
     modelAppSecret: '',
     baseUrl: '',
     upstreamProtocol: 'auto',
+    appId: '',
+    pin: '',
+    magpieSession: '',
   };
   showRemoteLogin.value = true;
   apiFetch(`/api/channels/${props.channelMeta.id}/login/capabilities`)
@@ -1849,6 +1855,39 @@ async function clearAccountCooldown(acc: any, model?: string) {
               <div class="field">
                 <label>界面语言（可选）</label>
                 <input v-model="loginForm.language" class="input mono" placeholder="默认 en-US，例如 zh-CN" />
+              </div>
+            </div>
+            <div v-else-if="channelMeta.id === 'magpie'">
+              <div class="field">
+                <label>Magpie 网关地址（默认 http://127.0.0.1:3425）</label>
+                <input v-model="loginForm.baseUrl" class="input mono" placeholder="http://127.0.0.1:3425" />
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>网关 Key（本机可留空）</label>
+                  <input v-model="loginForm.apiKey" type="password" class="input mono" placeholder="局域网共享时填 Magpie 网关 Key" />
+                </div>
+                <div class="field">
+                  <label>应用标识 appId（可选）</label>
+                  <input v-model="loginForm.appId" class="input mono" placeholder="Usage 计数名，默认 magpie-zyapi" />
+                </div>
+                <div class="field">
+                  <label>固定账户 Pin（可选）</label>
+                  <input v-model="loginForm.pin" class="input mono" placeholder="provider/account-id" />
+                </div>
+                <div class="field">
+                  <label>上游协议适配</label>
+                  <select v-model="loginForm.upstreamProtocol" class="select">
+                    <option value="auto">自动（Claude/Anthropic → Messages，其余 → Chat）</option>
+                    <option value="openai-chat">固定 OpenAI Chat (/v1/chat/completions)</option>
+                    <option value="anthropic-messages">固定 Anthropic Messages (/v1/messages)</option>
+                    <option value="openai-responses">固定 OpenAI Responses (/v1/responses)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label>默认会话标签（可选，X-Magpie-Session）</label>
+                <input v-model="loginForm.magpieSession" class="input mono" placeholder="可选：需求会话路由跟踪" />
               </div>
             </div>
             <div v-else-if="channelMeta.id === 'codex' || channelMeta.id === 'antigravity'">

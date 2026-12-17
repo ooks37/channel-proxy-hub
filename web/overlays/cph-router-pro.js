@@ -35,7 +35,7 @@ function normalizeCanonicalModelKey(raw) {
   return String(raw || '')
     .trim()
     .toLowerCase()
-    .replace(/^(sn-|trae-|zaicoding_|zai_|raccoon\/|workbuddy-cn\/|workbuddy-intl\/|zcode-cn\/|zcode-intl\/|autoclaw-cn\/|autoclaw-intl\/)/, '')
+    .replace(/^(sn-|trae-|zaicoding_|zai_|raccoon\/|workbuddy-cn\/|workbuddy-intl\/|zcode-cn\/|zcode-intl\/|autoclaw-cn\/|autoclaw-intl\/|magpie\/)/, '')
     .replace(/-(p|sg|1017|solo|free)$/, '')
     .replace(/-(1017|sg)$/, '')
     .replace(/(\d)-(\d)/g, '$1.$2')

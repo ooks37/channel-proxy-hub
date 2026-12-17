@@ -206,6 +206,18 @@ function isOpenCodeEngineTarget(parsed) {
     return host === '127.0.0.1' || host === '::1' || host === 'localhost';
 }
 
+function isMagpieGatewayTarget(parsed) {
+    // Narrow allowlist for the local Magpie gateway: exactly the configured
+    // magpie port on loopback (the hub's built-in Magpie plugin channel).
+    const portEnv = String(process.env.MAGPIE_GATEWAY_PORT || '').trim();
+    const magpiePort = /^\d{1,5}$/.test(portEnv) && Number(portEnv) >= 1 && Number(portEnv) <= 65535 ? portEnv : '3425';
+    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    if (String(port) !== magpiePort)
+        return false;
+    const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    return host === '127.0.0.1' || host === '::1' || host === 'localhost';
+}
+
 export function isAllowLocalUpstream() {
     return Boolean(process.env.VITEST || process.env.NODE_ENV === 'test' || process.env.ALLOW_LOCAL_UPSTREAM === 'true');
 }
@@ -226,7 +238,7 @@ export function assertSafeOutboundUrl(parsed, opts = {}) {
         throw new Error(`安全拦截：禁止出站请求云元数据地址 (${host})`);
     }
     const allowLocal = opts.allowLocal ?? isAllowLocalUpstream();
-    if (!allowLocal && !isOpenCodeEngineTarget(parsed)) {
+    if (!allowLocal && !isOpenCodeEngineTarget(parsed) && !isMagpieGatewayTarget(parsed)) {
         if (isLocalHostname(host)) {
             throw new Error(`安全拦截：禁止出站请求本机/内网域名 (${host})`);
         }

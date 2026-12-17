@@ -22,6 +22,7 @@ import { parseKimiWorkSessionInput } from '../../channels/kimi-work/index.js';
 import { buildCodexTokenCredentials } from '../../channels/codex/index.js';
 import { buildCloudCodeTokenCredentials } from '../../channels/cloudcode-shared/core.js';
 import { buildGeminiWebTokenCredentials, extractCookieValue, parseGeminiWebSessionInput } from '../../channels/gemini-web-shared/core.js';
+import { parseMagpieCredentialsInput } from '../../channels/magpie/index.js';
 import { buildKiroTokenCredentials } from '../../channels/kiro/index.js';
 import { QuickLoginFlow, buildAwsQuickTokenCredentials } from '../../channels/aws-quick/index.js';
 import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, PHANTHY_WEB_LOGIN_UA, buildNextActionMultipartBody, buildPhanthyAuthorizeUrl, discoverPhanthyLoginConfig, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, formatCookieHeader, generatePhanthyPkcePair, maskPhanthyPhone, mergeSetCookieHeader, normalizePhanthyPhone, parseNextActionFlightPayload, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation, resolvePhanthyBaseUrl } from '../../channels/phanthy-work/index.js';
@@ -459,7 +460,7 @@ export class RemoteLoginManager {
             const incomingExtraKey = channelId === 'officeace' ? String(creds.accountId || creds.modelAppKey || '').trim()
                 : (channelId === 'doubao' || channelId === 'doubao-work') ? String(creds.sessionid || '').trim()
                     : channelId === 'stepcode' ? String(creds.apiKey || '').trim()
-                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(creds.accountUuid || creds.email || creds.refreshToken || '').trim() : channelId === 'bohrium' ? String(creds.uid || creds.apiKey || creds.brmToken || '').trim() : channelId === 'codex' ? String(creds.chatgptUserId || creds.accountId || creds.email || creds.refreshToken || '').trim() : channelId === 'antigravity' ? String(creds.email || creds.projectId || creds.refreshToken || '').trim() : channelId === 'gemini' ? String(creds.psid || extractCookieValue(creds.cookieHeader || '', '__Secure-1PSID') || creds.email || '').trim() : '';
+                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(creds.accountUuid || creds.email || creds.refreshToken || '').trim() : channelId === 'bohrium' ? String(creds.uid || creds.apiKey || creds.brmToken || '').trim() : channelId === 'codex' ? String(creds.chatgptUserId || creds.accountId || creds.email || creds.refreshToken || '').trim() : channelId === 'antigravity' ? String(creds.email || creds.projectId || creds.refreshToken || '').trim() : channelId === 'gemini' ? String(creds.psid || extractCookieValue(creds.cookieHeader || '', '__Secure-1PSID') || creds.email || '').trim() : channelId === 'magpie' ? String(creds.pin || creds.appId || creds.baseUrl || 'magpie-local').trim() : '';
             if (incomingUid || incomingPhone || incomingAk || incomingOcKey || incomingExtraKey) {
                 const existing = this.accountRepo.listByChannel(channelId).find((acc) => {
                     const c = acc.credentials || {};
@@ -470,7 +471,7 @@ export class RemoteLoginManager {
                     const accExtraKey = channelId === 'officeace' ? String(c.accountId || c.modelAppKey || '').trim()
                         : (channelId === 'doubao' || channelId === 'doubao-work') ? String(c.sessionid || '').trim()
                             : channelId === 'stepcode' ? String(c.apiKey || '').trim()
-                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(c.accountUuid || c.email || c.refreshToken || '').trim() : channelId === 'bohrium' ? String(c.uid || c.apiKey || c.brmToken || '').trim() : channelId === 'codex' ? String(c.chatgptUserId || c.accountId || c.email || c.refreshToken || '').trim() : channelId === 'antigravity' ? String(c.email || c.projectId || c.refreshToken || '').trim() : channelId === 'gemini' ? String(c.psid || extractCookieValue(c.cookieHeader || '', '__Secure-1PSID') || c.email || '').trim() : '';
+                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(c.accountUuid || c.email || c.refreshToken || '').trim() : channelId === 'bohrium' ? String(c.uid || c.apiKey || c.brmToken || '').trim() : channelId === 'codex' ? String(c.chatgptUserId || c.accountId || c.email || c.refreshToken || '').trim() : channelId === 'antigravity' ? String(c.email || c.projectId || c.refreshToken || '').trim() : channelId === 'gemini' ? String(c.psid || extractCookieValue(c.cookieHeader || '', '__Secure-1PSID') || c.email || '').trim() : channelId === 'magpie' ? String(c.pin || c.appId || c.baseUrl || 'magpie-local').trim() : '';
                     if (incomingUid && accUid)
                         return incomingUid === accUid;
                     if (!incomingUid && incomingPhone && accPhone)
@@ -864,7 +865,7 @@ export class RemoteLoginManager {
         }
     }
     async handleDirectTokenMode(input, loginId, defaultName, now, expiresAt, proxy = null) {
-        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.brmToken || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || (input.channelId === 'aws-quick' ? (input.idToken || input.refreshToken) : '') || (input.channelId === 'kiro' || input.channelId === 'phanthy-work' || input.channelId === 'codex' || input.channelId === 'antigravity' ? input.refreshToken : '') || '').trim();
+        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.brmToken || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || (input.channelId === 'aws-quick' ? (input.idToken || input.refreshToken) : '') || (input.channelId === 'kiro' || input.channelId === 'phanthy-work' || input.channelId === 'codex' || input.channelId === 'antigravity' ? input.refreshToken : '') || (input.channelId === 'magpie' ? (input.apiKey || input.appId || 'magpie-zyapi') : '') || '').trim();
         if (!rawToken) {
             throw new Error('请输入有效的访问令牌 / API Key / JWT');
         }
@@ -1127,6 +1128,22 @@ export class RemoteLoginManager {
                 derivedName = 'Codex-' + (tail || Date.now().toString().slice(-4));
             }
             maxConcurrency = 2;
+        }
+        else if (input.channelId === 'magpie') {
+            const parsed = parseMagpieCredentialsInput({
+                baseUrl: input.baseUrl || input.endpoint || input.gatewayUrl || '',
+                apiKey: input.apiKey || rawToken,
+                appId: input.appId || input.agent || '',
+                pin: input.pin || input.accountPin || '',
+                upstreamProtocol: input.upstreamProtocol || 'auto',
+                session: input.sessionJson || input.magpieSession || '',
+            });
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim()) {
+                const tail = String(credentials.appId || credentials.pin || credentials.baseUrl || '').replace(/^https?:\/\//, '').slice(-14);
+                derivedName = 'Magpie-' + (tail || Date.now().toString().slice(-4));
+            }
+            maxConcurrency = 4;
         }
         else if (input.channelId === 'gemini') {
             const rawCookieInput = String(input.cookieHeader || '').trim();

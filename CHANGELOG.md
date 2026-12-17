@@ -7,6 +7,22 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.12.0] — 2026-12-17
+
+### 新增第 29 个内置分舱 `magpie`：Magpie 本地网关独立插件（usemagpie.ai）
+
+将上游 [`yetone/magpie`](https://github.com/yetone/magpie) 本地 LLM 网关作为**内置插件**直接集成进 ZYAPI：无需额外进程，新增 `magpie` 反代分舱 +「系统设置 → Magpie 插件」插件中心 + 伴随 Magpie 提供者插件源码生成。
+
+- **协议与配置核心（新增 `src/channels/magpie/config.js`）**：默认端口 `3425`（`MAGPIE_GATEWAY_PORT` / `MAGPIE_GATEWAY_URL` 可调）、URL 规范化（去 `/v1/...` 后缀、`localhost` → `127.0.0.1`、拒绝内嵌凭据）、`resolveMagpieProtocol`（`auto` 按客户端协议零翻译，Chat 请求 `anthropic/*`/`claude-*` 自动切原生 Messages）、模型别名（`magpie/<id>` 与裸 id）、导入链接生成（`magpie://import?...`、`https://usemagpie.ai/import#...`、`magpie import '...'`）与伴随提供者插件源码/包元数据生成。
+- **分舱 Pod（新增 `src/channels/magpie/index.js`）**：`parseMagpieCredentialsInput` 统一解析对象 / JSON / URL / 纯 Key，自动派生 `magpie-<appId>` 调用名、显式网关 Key 优先、`pin` 校验、生产模式回环仅允许 3425 端口、非回环强制 https + 网关 Key；`prepareMagpieRequest` 支持 OpenAI Chat / Anthropic Messages / OpenAI Responses 原生透传与互转、`/v1/images/generations|edits`，回环目标强制直连；`classifyMagpieUpstreamError` + `magpieCooldownMs`（`X-Magpie-Limit-Reset` RFC3339 优先，429 额度 10 分钟 / 401·403 5 分钟）；`syncModels` 拉取 `/v1/models` 并以 `?kind=all` 合并图像/媒体模型；`magpieQuotaUpdateFromApi` 将 `/v1/magpie/quotas` 窗口映射为 `packages[]`（百分比 / 余额 / unlimited / 文本，`minRemain` → `remainCredits`）并汇总 `accounts`；`executeActivity('get_balance')` 探活 `/api/hello`、统计模型数、读取额度与 `/v1/magpie/usage?period=month` 并回写 `gatewayVersion/gatewayModelsCount/gatewayProbedAt`；局域网未共享导致额度接口 403 时优雅降级为提示信息。
+- **插件中心 API（新增 `src/routes/admin-magpie.js`）**：`GET /api/magpie/status`、`GET/PATCH /api/magpie/config`（`app_meta.magpie_plugin_state_v1`）、`POST /api/magpie/probe`、`POST/DELETE /api/magpie/gateway-key`（一键签发/轮换仅允许 `magpie` 或 `*` 的网关 API Key，列表仅返回脱敏值）、`POST /api/magpie/import-link`、`GET /api/magpie/plugin-source`（生成 `index.mjs` + `package.json` 伴随插件与安装提示）。
+- **插件中心 UI**：`web/overlays/cph-pro-views.js` 新增 `create_SettingsMagpiePanel()`（网关状态/探活、账号管理、模型目录搜索、网关 Key 与导入链接、伴随插件源码下载），`dist/web/assets/index-BFEKiyvp.js` 注册 `Magpie 插件` 系统设置页签、品牌徽标 `MG`、`magpie` 登录表单分支（`key:795`）与 `magpie/` 模型前缀归一化；`AccountsTab.vue`、`clipboard.ts`、`GlobalRouterView.vue`、`cph-router-pro.js` 同步。
+- **管理端 / 登录 / 导入**：`admin-channels.js` 新增 `/api/channels/magpie/runtime`，建号 / PATCH / 导入 / 登录直录全部走 Magpie 凭据解析（PATCH 仅改 `appId` 时自动重派生调用名并清理旧网关探测缓存），模型同步触发列表加入 `magpie`；`legacy-importer.js` 识别 `magpie` / `magpie-gateway` / `127.0.0.1:3425` / `magpieGateway*`；`remote-login-manager.js` 支持 token 直录。
+- **安全与调度**：`ssrf-guard.js` 新增 `isMagpieGatewayTarget()` 窄白名单（仅回环 + 配置端口，内网/元数据地址继续拦截）；`proxy-gateway.js` 透传 `X-Magpie-Session` / `X-Magpie-Account`；`credit-token-ratios.js` 新增 `magpie` 计费档案；`account-repo.js` 续期徽标「本地网关」；`activity-catalog.js` 新增 `get_balance`；`protocol-sync-manager.js` 客户端目录加入 `magpie`（`autoProbe: false`）。
+- **文档与测试**：新增 `docs/magpie-plugin.md`，更新 `README.md`；新增 test 93 覆盖网关配置/导入链接/伴随插件、凭据解析、三协议原生透传与互转、mock 网关全链路（模型同步、额度、403 降级、Chat/流式/Anthropic/Responses/图像、PATCH、导出导入）、插件中心 API 与 UI 产物标记，全量 **93/93** smoke 通过。
+
+---
+
 ## [v1.11.4] — 2026-12-17
 
 ### `gemini`（Gemini Web 网页客户端反代）对照成熟开源实现补齐协议细节

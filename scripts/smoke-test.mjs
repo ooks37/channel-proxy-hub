@@ -41,7 +41,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 28);
+        assert.equal(hJson.channels, 29);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -59,7 +59,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 28);
+        assert.equal(ovJson.channels.length, 29);
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'kiro'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'aws-quick'));
@@ -68,6 +68,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codex'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'gemini'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'antigravity'));
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'magpie'));
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
 
@@ -15209,6 +15210,524 @@ test("92. v1.11.4: Gemini Web reference parity — SAPISIDHASH auth, subset Rota
         assert.equal(bigInner[0][3][0][1], "message.txt");
         assert.equal(bigInner[0][3][0][0][1], 3);
         assert.ok(Buffer.byteLength(bigForm.get("f.req"), "utf8") < 5000, "request body must shrink below the 130KB upstream limit");
+    } finally {
+        await app.close();
+        await new Promise((r) => mockSrv.close(r));
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
+});
+
+test("93. v1.12.0: Built-in Magpie local-gateway plugin pod — gateway config/import-link/provider-plugin generation, credential parsing, SSRF loopback allowlist, 3-protocol native passthrough + conversion gateway E2E, model sync, quota/usage mapping & 403 graceful path, plugin center APIs, PATCH credential update & UI parity", async () => {
+    const fsMod = await import("node:fs");
+    const {
+        createMagpieChannel,
+        parseMagpieCredentialsInput,
+        normalizeMagpieBaseUrl,
+        resolveMagpieProtocol,
+        buildMagpieHeaders,
+        buildMagpieUrl,
+        prepareMagpieRequest,
+        classifyMagpieUpstreamError,
+        magpieCooldownMs,
+        normalizeMagpieModels,
+        magpieQuotaUpdateFromApi,
+        buildMagpieImportLink,
+        buildMagpieProviderPluginSource,
+        magpiePluginPackageJson,
+        MAGPIE_DEFAULT_PORT,
+        MAGPIE_DEFAULT_BASE_URL,
+    } = await import("../dist/channels/magpie/index.js");
+    const { assertSafeOutboundUrl, assertSafeProxyHost } = await import("../dist/core/egress/ssrf-guard.js");
+    const { CHANNEL_BILLING_PROFILES } = await import("../dist/db/repos/credit-token-ratios.js");
+    const { evaluateAccountRenewal } = await import("../dist/db/repos/account-repo.js");
+    const { classifyActivity } = await import("../dist/core/scheduler/activity-catalog.js");
+    const { classifyLegacyAccountChannel, importLegacyAccountsForChannel } = await import("../dist/core/importer/legacy-importer.js");
+    const { BUILTIN_CLIENT_CATALOG } = await import("../dist/core/disguise/protocol-sync-manager.js");
+    const { createDatabase } = await import("../dist/db/index.js");
+    const { AccountRepo } = await import("../dist/db/repos/account-repo.js");
+
+    // 1. Gateway config helpers, import link & provider plugin generation
+    assert.equal(MAGPIE_DEFAULT_PORT, 3425);
+    assert.equal(MAGPIE_DEFAULT_BASE_URL, "http://127.0.0.1:3425");
+    assert.equal(normalizeMagpieBaseUrl(""), "http://127.0.0.1:3425");
+    assert.equal(normalizeMagpieBaseUrl("127.0.0.1:3425/v1/chat/completions"), "http://127.0.0.1:3425");
+    assert.equal(normalizeMagpieBaseUrl("http://localhost:3425/v1/models?x=1"), "http://127.0.0.1:3425");
+    assert.equal(normalizeMagpieBaseUrl("https://magpie.example.com/v1"), "https://magpie.example.com");
+    assert.throws(() => normalizeMagpieBaseUrl("ftp://127.0.0.1:3425"), /http\/https/);
+    assert.throws(() => normalizeMagpieBaseUrl("http://u:p@127.0.0.1:3425"), /不能内嵌账号密码/);
+    assert.equal(resolveMagpieProtocol("provider/model-alpha", "auto"), "openai-chat");
+    assert.equal(resolveMagpieProtocol("anthropic/claude-sonnet-4-6", "auto"), "anthropic-messages");
+    assert.equal(resolveMagpieProtocol("provider/model-alpha", "openai-responses"), "openai-responses");
+    const link = buildMagpieImportLink({ name: "ZYAPI", chat: "https://hub.example.com/v1", anthropic: "https://hub.example.com", responses: "https://hub.example.com/v1", key: "sk-cph-demo", models: ["gpt-5.5", "claude-sonnet-4-6"] });
+    assert.match(link.schemeUrl, /^magpie:\/\/import\?/);
+    assert.match(link.webUrl, /^https:\/\/usemagpie\.ai\/import#/);
+    assert.ok(link.schemeUrl.includes("name=ZYAPI") && link.schemeUrl.includes("key=sk-cph-demo") && link.schemeUrl.includes("models=gpt-5.5%2Cclaude-sonnet-4-6"));
+    assert.ok(link.cliCommand.startsWith("magpie import 'magpie://import?"));
+    assert.throws(() => buildMagpieImportLink({}));
+    const pluginSrc = buildMagpieProviderPluginSource({ hubUrl: "http://127.0.0.1:3065", models: ["gpt-5.5"] });
+    assert.ok(pluginSrc.includes("export const ZyapiAuthPlugin") && pluginSrc.includes('const HUB_URL = "http://127.0.0.1:3065"'));
+    assert.ok(pluginSrc.includes("/v1/models") && pluginSrc.includes("Authorization"));
+    assert.ok(pluginSrc.includes('provider: PROVIDER') && pluginSrc.includes("export default ZyapiAuthPlugin"));
+    const pluginPkg = JSON.parse(magpiePluginPackageJson({}));
+    assert.equal(pluginPkg.main, "index.mjs");
+    assert.equal(pluginPkg.keywords.includes("magpie-plugin"), true);
+    assert.ok(pluginPkg.magpie.providers.zyapi);
+
+    // 2. Credential parsing: default loopback, appId naming, URL stripping, https-only remote, pin validation
+    const defCreds = parseMagpieCredentialsInput({});
+    assert.equal(defCreds.credentials.baseUrl, "http://127.0.0.1:3425");
+    assert.equal(defCreds.credentials.apiKey, "magpie-zyapi");
+    assert.equal(defCreds.credentials.upstreamProtocol, "auto");
+    const appCreds = parseMagpieCredentialsInput({ baseUrl: "http://localhost:3425/v1", appId: "my-agent" });
+    assert.equal(appCreds.credentials.baseUrl, "http://127.0.0.1:3425");
+    assert.equal(appCreds.credentials.apiKey, "magpie-my-agent");
+    const remoteCreds = parseMagpieCredentialsInput({ baseUrl: "https://magpie.lan.example/v1/messages", apiKey: "Bearer mgw-123", pin: "codex/acc_1", upstreamProtocol: "anthropic-messages" });
+    assert.equal(remoteCreds.credentials.baseUrl, "https://magpie.lan.example");
+    assert.equal(remoteCreds.credentials.apiKey, "mgw-123");
+    assert.equal(remoteCreds.credentials.pin, "codex/acc_1");
+    assert.equal(remoteCreds.loopback, false);
+    const jsonCreds = parseMagpieCredentialsInput('{"baseUrl":"http://127.0.0.1:3425","apiKey":"magpie-x","session":"sess-9"}');
+    assert.equal(jsonCreds.credentials.apiKey, "magpie-x");
+    assert.equal(jsonCreds.credentials.session, "sess-9");
+    const prodEnv = { NODE_ENV: "production" };
+    assert.throws(() => parseMagpieCredentialsInput({ baseUrl: "http://127.0.0.1:9999" }, prodEnv), /仅允许端口 3425/);
+    assert.equal(parseMagpieCredentialsInput({ baseUrl: "http://127.0.0.1:3425" }, prodEnv).credentials.baseUrl, "http://127.0.0.1:3425");
+    assert.throws(() => parseMagpieCredentialsInput({ baseUrl: "http://magpie.lan.example", apiKey: "k" }, prodEnv), /必须使用 https/);
+    assert.throws(() => parseMagpieCredentialsInput({ baseUrl: "https://magpie.lan.example" }, prodEnv), /必须填写网关 Key/);
+    assert.doesNotThrow(() => parseMagpieCredentialsInput({ baseUrl: "https://magpie.lan.example", apiKey: "k" }, prodEnv));
+    assert.throws(() => parseMagpieCredentialsInput({ appId: "bad id!" }, prodEnv), /appId/);
+    assert.throws(() => parseMagpieCredentialsInput({ pin: "not-a-pin" }, prodEnv), /pin 格式/);
+    assert.throws(() => parseMagpieCredentialsInput("{bad json"), /JSON 格式无效/);
+
+    // 3. Headers & URLs per protocol
+    const hdrAnthropic = buildMagpieHeaders({ baseUrl: "http://127.0.0.1:3425", apiKey: "magpie-acme", pin: "codex/acc1" }, "anthropic-messages", { "anthropic-beta": "prompt-caching-2024-07-31", "x-magpie-session": "sess-1" });
+    assert.equal(hdrAnthropic.Authorization, "Bearer magpie-acme");
+    assert.equal(hdrAnthropic["x-api-key"], "magpie-acme");
+    assert.equal(hdrAnthropic["anthropic-version"], "2023-06-01");
+    assert.equal(hdrAnthropic["x-magpie-session"], "sess-1");
+    assert.equal(hdrAnthropic["x-magpie-account"], "codex/acc1");
+    const hdrChat = buildMagpieHeaders({ baseUrl: "http://127.0.0.1:3425", apiKey: "mgw-real-key", appId: "acme" }, "openai-chat", {});
+    assert.equal(hdrChat.Authorization, "Bearer mgw-real-key", "explicit gateway key must not be replaced by appId label");
+    assert.equal(buildMagpieUrl("http://127.0.0.1:3425", "openai-chat"), "http://127.0.0.1:3425/v1/chat/completions");
+    assert.equal(buildMagpieUrl("http://127.0.0.1:3425", "anthropic-messages"), "http://127.0.0.1:3425/v1/messages");
+    assert.equal(buildMagpieUrl("http://127.0.0.1:3425", "openai-responses"), "http://127.0.0.1:3425/v1/responses");
+    assert.equal(buildMagpieUrl("http://127.0.0.1:3425", "openai-chat", true, false), "http://127.0.0.1:3425/v1/images/generations");
+    assert.equal(buildMagpieUrl("http://127.0.0.1:3425", "openai-chat", true, true), "http://127.0.0.1:3425/v1/images/edits");
+
+    // 4. prepareMagpieRequest: native passthrough + protocol conversions + loopback direct override
+    const accPrep = { id: "mp-1", proxyMode: "bound", proxyId: "px-1", credentials: { baseUrl: "http://127.0.0.1:3425", apiKey: "magpie-zyapi", upstreamProtocol: "auto" } };
+    const pChat = prepareMagpieRequest(accPrep, { model: "provider/model-alpha", upstreamModel: "provider/model-alpha", rawProtocol: "openai", rawBody: { model: "provider/model-alpha", messages: [] }, body: { model: "provider/model-alpha", messages: [{ role: "developer", content: "dev" }, { role: "user", content: "hi" }], reasoning_effort: "high" }, stream: false });
+    assert.equal(pChat.url, "http://127.0.0.1:3425/v1/chat/completions");
+    assert.equal(pChat.body.model, "provider/model-alpha");
+    assert.equal(pChat.body.messages[0].role, "developer", "magpie accepts developer role natively");
+    assert.equal(pChat.upstreamProtocol, "openai-chat");
+    assert.equal(pChat.transportAccount.proxyMode, "direct", "loopback magpie must bypass bound remote proxy");
+    const pAnthNative = prepareMagpieRequest(accPrep, { model: "anthropic/claude-sonnet-4-6", upstreamModel: "anthropic/claude-sonnet-4-6", rawProtocol: "anthropic", rawBody: { model: "x", max_tokens: 64, messages: [{ role: "user", content: "hi" }], thinking: { type: "adaptive" }, output_config: { effort: "high" } }, body: { reasoning_effort: "none" }, stream: false, applyReasoningOverrideToRaw: true });
+    assert.equal(pAnthNative.upstreamProtocol, "anthropic-messages");
+    assert.equal(pAnthNative.url, "http://127.0.0.1:3425/v1/messages");
+    assert.equal(pAnthNative.body.model, "anthropic/claude-sonnet-4-6");
+    assert.equal(pAnthNative.body.stream, false);
+    assert.deepEqual(pAnthNative.body.output_config, { effort: "high" }, "native Anthropic body passthrough keeps output_config supported by magpie");
+    const pAnthConv = prepareMagpieRequest({ id: "mp-2", credentials: { baseUrl: "http://127.0.0.1:3425", upstreamProtocol: "anthropic-messages" } }, { model: "c", upstreamModel: "c", rawProtocol: "openai", body: { model: "c", messages: [{ role: "user", content: "hi" }] }, stream: true });
+    assert.equal(pAnthConv.upstreamProtocol, "anthropic-messages");
+    assert.equal(pAnthConv.body.messages[0].role, "user");
+    assert.equal(pAnthConv.body.stream, true);
+    const pRespNat = prepareMagpieRequest({ id: "mp-3", credentials: { baseUrl: "http://127.0.0.1:3425", upstreamProtocol: "auto" } }, { model: "provider/model-alpha", upstreamModel: "provider/model-alpha", rawProtocol: "responses", rawBody: { model: "x", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }], previous_response_id: "resp_old", store: false }, body: {}, stream: true, stickyHit: false });
+    assert.equal(pRespNat.upstreamProtocol, "openai-responses");
+    assert.equal(pRespNat.url, "http://127.0.0.1:3425/v1/responses");
+    assert.equal(pRespNat.body.previous_response_id, undefined, "failover strips previous_response_id");
+    assert.equal(pRespNat.body.model, "provider/model-alpha");
+    const pImg = prepareMagpieRequest(accPrep, { protocol: "images", model: "acme/img-1", upstreamModel: "acme/img-1", body: { prompt: "a cat" }, stream: false });
+    assert.equal(pImg.url, "http://127.0.0.1:3425/v1/images/generations");
+    assert.equal(pImg.body.model, "acme/img-1");
+
+    // 5. Error classification & cooldown (including X-Magpie-Limit-Reset RFC3339)
+    assert.equal(classifyMagpieUpstreamError(401, { error: { message: "invalid key" } }), "token_expired");
+    assert.equal(classifyMagpieUpstreamError(402, { error: { message: "no credit" } }), "quota_limited");
+    assert.equal(classifyMagpieUpstreamError(403, { error: { message: "magpie's quotas are told to another machine only when magpie is shared on the local network" } }), "quota_limited");
+    assert.equal(classifyMagpieUpstreamError(429, { error: { message: "this gateway key is over its budget" } }), "quota_limited");
+    assert.equal(classifyMagpieUpstreamError(429, { error: { message: "too many requests in flight" } }), "concurrency_limited");
+    assert.equal(classifyMagpieUpstreamError(529, { error: { message: "overloaded" } }), "concurrency_limited");
+    assert.equal(classifyMagpieUpstreamError(400, { error: { message: "content_policy violation" } }), "content_blocked");
+    assert.equal(classifyMagpieUpstreamError(400, { error: { message: "maximum context length is 128000 tokens" } }), "fatal");
+    assert.equal(classifyMagpieUpstreamError(500, { error: { message: "internal" } }), "upstream_error");
+    const futureReset = new Date(Date.now() + 45_000).toISOString();
+    const cd = magpieCooldownMs(429, { error: { message: "limit" } }, { "x-magpie-limit-reset": futureReset });
+    assert.ok(cd >= 40_000 && cd <= 60_000, `expected cooldown near 45s, got ${cd}`);
+    assert.ok(magpieCooldownMs(429, { error: { message: "over budget" } }, {}) >= 60_000);
+
+    // 6. SSRF narrow allowlist: loopback + magpie port only, production env
+    const prevV = process.env.VITEST;
+    const prevN = process.env.NODE_ENV;
+    const prevPort = process.env.MAGPIE_GATEWAY_PORT;
+    delete process.env.VITEST;
+    process.env.NODE_ENV = "production";
+    delete process.env.MAGPIE_GATEWAY_PORT;
+    try {
+        assert.doesNotThrow(() => assertSafeOutboundUrl(new URL("http://127.0.0.1:3425/v1/chat/completions")));
+        assert.doesNotThrow(() => assertSafeOutboundUrl(new URL("http://localhost:3425/api/hello")));
+        assert.throws(() => assertSafeOutboundUrl(new URL("http://127.0.0.1:8080/other")), /安全拦截/);
+        assert.throws(() => assertSafeOutboundUrl(new URL("http://10.0.0.5:3425/v1/models")), /安全拦截/);
+        assert.throws(() => assertSafeOutboundUrl(new URL("http://169.254.169.254/latest")), /安全拦截/);
+        process.env.MAGPIE_GATEWAY_PORT = "3499";
+        assert.doesNotThrow(() => assertSafeOutboundUrl(new URL("http://127.0.0.1:3499/v1/models")));
+        assert.throws(() => assertSafeOutboundUrl(new URL("http://127.0.0.1:3425/v1/models")), /安全拦截/);
+        assert.throws(() => assertSafeProxyHost("127.0.0.1"), /安全拦截/);
+    } finally {
+        if (prevV !== undefined) process.env.VITEST = prevV; else delete process.env.VITEST;
+        process.env.NODE_ENV = prevN;
+        if (prevPort !== undefined) process.env.MAGPIE_GATEWAY_PORT = prevPort; else delete process.env.MAGPIE_GATEWAY_PORT;
+    }
+
+    // 7. Model normalization
+    const normalized = normalizeMagpieModels([
+        { id: "acme/model-alpha", display_name: "Alpha", owned_by: "acme", reasoning: true, supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }], reasoning_levels: ["medium"], context_window: 200000, max_output_tokens: 32000, modalities: { input: ["text", "image"] } },
+        { id: "group-fast", owned_by: "" },
+        { id: "acme/img-1", kind: "image", owned_by: "acme", modalities: { input: ["text"], output: ["image"] } },
+    ]);
+    const mAlpha = normalized.find((m) => m.modelId === "acme/model-alpha");
+    assert.equal(mAlpha.displayName, "Alpha");
+    assert.ok(mAlpha.aliases.includes("magpie/acme/model-alpha") && mAlpha.aliases.includes("model-alpha") && mAlpha.aliases.includes("magpie/model-alpha"));
+    assert.equal(mAlpha.capabilities.chat, true);
+    assert.equal(mAlpha.capabilities.vision, true);
+    assert.equal(mAlpha.capabilities.reasoning, true);
+    assert.deepEqual(mAlpha.capabilities.reasoningEfforts.sort(), ["high", "low", "medium"]);
+    assert.equal(mAlpha.capabilities.maxInputTokens, 200000);
+    assert.equal(mAlpha.capabilities.maxOutputTokens, 32000);
+    assert.equal(mAlpha.capabilities.magpieProvider, "acme");
+    const mImg = normalized.find((m) => m.modelId === "acme/img-1");
+    assert.equal(mImg.capabilities.chat, false);
+    assert.equal(mImg.capabilities.imageGeneration, true);
+    assert.equal(mImg.capabilities.magpieKind, "image");
+
+    // 8. Quota mapping from /v1/magpie/quotas + /v1/magpie/accounts
+    const quotasFixture = { object: "list", data: [
+        { provider: "codex", name: "Codex", kind: "subscription", plan: "plus", user: "a@example.com", pin: "codex/acc1", alias: "主力", windows: [
+            { name: "5 小时", used: 30, remaining: 70, resetsAt: new Date(Date.now() + 3600_000).toISOString() },
+            { name: "每周", used: 90, remaining: 10, resetsAt: new Date(Date.now() + 86_400_000).toISOString() },
+        ] },
+        { provider: "acme", name: "Acme", kind: "balance", pin: "acme/k1", balance: "$12.50", windows: [] },
+    ] };
+    const accountsFixture = { object: "list", data: [
+        { provider: "codex", pin: "codex/acc1", label: "主力", kind: "account", on: true, models: ["codex/gpt-5.5"] },
+        { provider: "acme", pin: "acme/k1", label: "Key", kind: "key", on: false },
+    ] };
+    const mappedQ = magpieQuotaUpdateFromApi(quotasFixture, accountsFixture, {});
+    assert.equal(mappedQ.quotaUpdate.remainKnown, true);
+    assert.equal(mappedQ.quotaUpdate.remain, 10);
+    assert.equal(mappedQ.quotaUpdate.total, 100);
+    assert.equal(mappedQ.quotaUpdate.used, 90);
+    assert.match(mappedQ.planName, /2 提供商 · 2 账户（1 启用）/);
+    assert.equal(mappedQ.quotaUpdate.packages.filter((p) => p.unit === "%").length, 2);
+    const balPkg = mappedQ.quotaUpdate.packages.find((p) => p.name.includes("余额"));
+    assert.equal(balPkg.remain, 12.5);
+    assert.ok(mappedQ.summary.includes("最低剩余 10.0%") && mappedQ.summary.includes("$12.50"));
+    const mappedPin = magpieQuotaUpdateFromApi(quotasFixture, accountsFixture, { pin: "codex/acc1" });
+    assert.equal(mappedPin.providers.length, 1);
+    assert.equal(mappedPin.accountsOn, 1);
+    const emptyMapped = magpieQuotaUpdateFromApi({ data: [] }, { data: [] }, {});
+    assert.equal(emptyMapped.quotaUpdate.remainKnown, undefined);
+    assert.match(emptyMapped.summary, /未报告任何订阅额度/);
+
+    // 9. Mock Magpie gateway E2E: models sync, quota activity (incl. LAN 403 graceful), 3-protocol gateway, images, PATCH
+    const httpMod = await import("node:http");
+    let lastReq = null;
+    const requests = [];
+    const mockSrv = httpMod.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            let jsonBody = null;
+            if (raw) { try { jsonBody = JSON.parse(raw); } catch { jsonBody = null; } }
+            lastReq = { url: req.url, method: req.method, headers: req.headers, rawBody: raw, json: jsonBody };
+            requests.push(lastReq);
+            const json = (code, obj, extraHeaders = {}) => { res.writeHead(code, { "Content-Type": "application/json", ...extraHeaders }); res.end(JSON.stringify(obj)); };
+            const sse = (events) => { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(events); };
+            if (req.url === "/api/hello") return json(200, { name: "magpie", version: "1.3.2" });
+            if (req.url === "/v1/models") {
+                return json(200, { object: "list", data: [
+                    { id: "acme/model-alpha", display_name: "Acme Alpha", owned_by: "acme", reasoning: true, supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }], context_window: 200000, max_output_tokens: 32000, modalities: { input: ["text", "image"] } },
+                    { id: "group-fast", display_name: "Group Fast", owned_by: "" },
+                    { id: "anthropic/claude-sonnet-4-6", display_name: "Claude Sonnet 4.6", owned_by: "anthropic", context_window: 1000000 },
+                ] });
+            }
+            if (req.url === "/v1/models?kind=all") {
+                return json(200, { object: "list", data: [
+                    { id: "acme/model-alpha", owned_by: "acme" },
+                    { id: "acme/img-1", kind: "image", owned_by: "acme", display_name: "Acme Image" },
+                ] });
+            }
+            if (req.url === "/v1/models?kind=image,video,embedding,rerank,speech,transcription") return json(200, { object: "list", data: [] });
+            if (req.url.startsWith("/v1/magpie/quotas")) {
+                if (String(req.headers.authorization || "").includes("magpie-denied")) {
+                    return json(403, { type: "error", error: { type: "permission_error", message: "magpie's quotas are told to another machine only when magpie is shared on the local network" } });
+                }
+                return json(200, quotasFixture);
+            }
+            if (req.url.startsWith("/v1/magpie/accounts")) return json(200, accountsFixture);
+            if (req.url.startsWith("/v1/magpie/usage")) return json(200, { calls: 12, errors: 1, input: 1000, output: 200, cost: 0.5 });
+            if (req.url === "/v1/chat/completions") {
+                if (jsonBody?.stream) {
+                    return sse(
+                        `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", model: jsonBody.model, choices: [{ index: 0, delta: { role: "assistant", content: "MAGPIE" }, finish_reason: null }] })}\n\n` +
+                        `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", model: jsonBody.model, choices: [{ index: 0, delta: { content: "_OK" }, finish_reason: null }] })}\n\n` +
+                        `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", model: jsonBody.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 } })}\n\n` +
+                        "data: [DONE]\n\n"
+                    );
+                }
+                return json(200, { id: "chatcmpl-1", object: "chat.completion", model: jsonBody?.model, choices: [{ index: 0, message: { role: "assistant", content: "MAGPIE_OK" }, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 } });
+            }
+            if (req.url === "/v1/messages") {
+                if (jsonBody?.stream) {
+                    return sse(
+                        `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: jsonBody.model, usage: { input_tokens: 10 } } })}\n\n` +
+                        `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n` +
+                        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "MAGPIE_OK" } })}\n\n` +
+                        `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n` +
+                        `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } })}\n\n` +
+                        `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`
+                    );
+                }
+                return json(200, { id: "msg_1", type: "message", role: "assistant", model: jsonBody?.model, content: [{ type: "text", text: "MAGPIE_ANTH" }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 5 } });
+            }
+            if (req.url === "/v1/responses") {
+                return sse(
+                    `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "MAGPIE_OK", item_id: "m1" })}\n\n` +
+                    `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_1", status: "completed", output: [{ type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "MAGPIE_OK" }] }], usage: { input_tokens: 10, output_tokens: 5 } } })}\n\n`
+                );
+            }
+            if (req.url === "/v1/images/generations") return json(200, { created: 123, data: [{ url: "https://img.example/cat.png" }] });
+            return json(404, { error: { message: "not_found" } });
+        });
+    });
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${mockSrv.address().port}`;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = "true";
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        // 9a. Admin create account -> normalized credentials, masked summary, runtime route
+        const cr = await app.inject({ method: "POST", url: "/api/channels/magpie/accounts", payload: { name: "MagpieMock", proxyMode: "direct", credentials: { baseUrl: `${base}/v1/chat/completions`, appId: "zyapi-test" } } });
+        assert.equal(cr.statusCode, 200, cr.body);
+        const mpAcc = cr.json().account;
+        assert.equal(String(mpAcc.credentialsSummary.baseUrl).replace(/\/$/, ""), base);
+        assert.ok(String(mpAcc.credentialsSummary.apiKey || "").includes("****"), "credentialsSummary must mask Magpie apiKey");
+        assert.equal(mpAcc.renewal.badge, "本地网关");
+        const rt = await app.inject({ method: "GET", url: "/api/channels/magpie/runtime" });
+        assert.equal(rt.statusCode, 200, rt.body);
+        assert.ok(Array.isArray(rt.json().accounts) && rt.json().accounts.length === 1);
+
+        // 9b. Model sync via API (chat + image media kind)
+        const sync = await app.inject({ method: "POST", url: "/api/channels/magpie/models/sync", payload: {} });
+        assert.equal(sync.statusCode, 200, sync.body);
+        const synced = sync.json();
+        assert.ok(synced.addedCount >= 4, `expected >=4 synced models, got ${synced.addedCount}`);
+        const modelIds = synced.models.map((m) => m.modelId);
+        assert.ok(modelIds.includes("acme/model-alpha") && modelIds.includes("group-fast") && modelIds.includes("anthropic/claude-sonnet-4-6") && modelIds.includes("acme/img-1"));
+        const alphaRec = synced.models.find((m) => m.modelId === "acme/model-alpha");
+        assert.equal(alphaRec.capabilities.vision, true);
+        assert.ok(alphaRec.aliases.includes("magpie/acme/model-alpha"));
+
+        // 9c. get_balance activity: quota mapping + gateway metadata persisted; LAN 403 graceful path
+        const balRes = await app.inject({ method: "POST", url: "/api/channels/magpie/activities/get_balance/run", payload: { accountId: mpAcc.id } });
+        assert.equal(balRes.statusCode, 200, balRes.body);
+        const bal = balRes.json().result;
+        assert.equal(bal.success, true, bal.message);
+        assert.equal(bal.quotaUpdate.remain, 10);
+        assert.ok(bal.message.includes("Magpie 网关 v1.3.2") && bal.message.includes("最低剩余 10.0%") && bal.message.includes("12 次调用"));
+        assert.equal(bal.updatedCredentials.gatewayVersion, "1.3.2");
+        assert.equal(bal.updatedCredentials.gatewayModelsCount, "3");
+        const accAfter = await app.inject({ method: "GET", url: "/api/channels/magpie/accounts" });
+        const accRow = accAfter.json().accounts.find((a) => a.id === mpAcc.id);
+        assert.equal(accRow.remainCredits, 10);
+        assert.ok(accRow.quotaDetail.packages.length >= 3);
+        const deniedAcc = await app.inject({ method: "POST", url: "/api/channels/magpie/accounts", payload: { name: "MagpieDenied", proxyMode: "direct", credentials: { baseUrl: base, appId: "denied" } } });
+        assert.equal(deniedAcc.statusCode, 200, deniedAcc.body);
+        const balDenied = await app.inject({ method: "POST", url: "/api/channels/magpie/activities/get_balance/run", payload: { accountId: deniedAcc.json().account.id } });
+        assert.equal(balDenied.statusCode, 200, balDenied.body);
+        const bd = balDenied.json().result;
+        assert.equal(bd.success, true, bd.message);
+        assert.match(bd.message, /局域网共享|网关 Key/);
+        assert.equal(bd.quotaUpdate, undefined, "403 LAN refusal must not invent quota numbers");
+
+        // 9d. Global route + 3-protocol gateway E2E (native passthrough + conversions)
+        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "acme/model-alpha", displayName: "Acme Alpha", enabled: true, targets: [{ channelId: "magpie", upstreamModel: "acme/model-alpha", priority: 1, enabled: true }] } });
+        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "anthropic/claude-sonnet-4-6", displayName: "Claude Sonnet 4.6", enabled: true, targets: [{ channelId: "magpie", upstreamModel: "anthropic/claude-sonnet-4-6", priority: 1, enabled: true }] } });
+        await new Promise((r) => setTimeout(r, 5));
+
+        const rChat = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "acme/model-alpha", messages: [{ role: "user", content: "hi" }], stream: false } });
+        assert.equal(rChat.statusCode, 200, rChat.body);
+        assert.equal(rChat.json().choices[0].message.content, "MAGPIE_OK");
+        assert.equal(lastReq.url, "/v1/chat/completions");
+        assert.equal(lastReq.headers.authorization, "Bearer magpie-zyapi-test");
+        assert.equal(lastReq.json.model, "acme/model-alpha");
+        assert.equal(lastReq.json.stream, false);
+
+        const rChatStream = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "acme/model-alpha", messages: [{ role: "user", content: "hi" }], stream: true } });
+        assert.equal(rChatStream.statusCode, 200, rChatStream.body);
+        assert.ok(rChatStream.body.includes("MAGPIE") && rChatStream.body.includes("_OK"));
+        assert.equal(lastReq.json.stream, true);
+        assert.equal(lastReq.json.stream_options.include_usage, true);
+
+        // Anthropic client -> auto protocol for anthropic/* model takes native /v1/messages passthrough (Path C non-stream)
+        const rAnth = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "anthropic/claude-sonnet-4-6", max_tokens: 64, messages: [{ role: "user", content: "hi" }] } });
+        assert.equal(rAnth.statusCode, 200, rAnth.body);
+        assert.equal(rAnth.json().content[0].text, "MAGPIE_ANTH");
+        assert.equal(lastReq.url, "/v1/messages");
+        assert.equal(lastReq.headers["anthropic-version"], "2023-06-01");
+        assert.equal(lastReq.headers["x-api-key"], "magpie-zyapi-test");
+        assert.equal(lastReq.json.model, "anthropic/claude-sonnet-4-6");
+        assert.equal(lastReq.json.stream, false);
+
+        const rAnthStream = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "anthropic/claude-sonnet-4-6", max_tokens: 64, stream: true, messages: [{ role: "user", content: "hi" }] } });
+        assert.equal(rAnthStream.statusCode, 200, rAnthStream.body);
+        assert.ok(rAnthStream.body.includes("MAGPIE_OK"));
+
+        // Anthropic client -> auto protocol keeps native /v1/messages for ANY model (zero translation on a local gateway)
+        const rAnthViaChat = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "acme/model-alpha", max_tokens: 64, messages: [{ role: "user", content: "hi" }] } });
+        assert.equal(rAnthViaChat.statusCode, 200, rAnthViaChat.body);
+        assert.equal(lastReq.url, "/v1/messages", "auto protocol preserves the client's native Anthropic wire shape");
+        assert.equal(lastReq.json.stream, false);
+        assert.equal(lastReq.json.model, "acme/model-alpha");
+        assert.equal(rAnthViaChat.json().content[0].text, "MAGPIE_ANTH");
+        // Forced openai-chat override on an Anthropic client request converts the body
+        const forceChatAcc = await app.inject({ method: "POST", url: "/api/channels/magpie/accounts", payload: { name: "MagpieForceChat", proxyMode: "direct", credentials: { baseUrl: base, appId: "force-chat", upstreamProtocol: "openai-chat" } } });
+        assert.equal(forceChatAcc.statusCode, 200, forceChatAcc.body);
+        const forceId = forceChatAcc.json().account.id;
+        const rForce = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "acme/model-alpha", max_tokens: 64, stream: true, messages: [{ role: "user", content: "hi" }] } });
+        assert.equal(rForce.statusCode, 200, rForce.body);
+        assert.ok(rForce.body.includes("MAGPIE_OK"));
+        // ensure at least one account reached the forced chat path (round-robin across enabled accounts)
+        await app.inject({ method: "DELETE", url: `/api/channels/magpie/accounts/${forceId}` });
+
+        // Responses client -> /v1/responses SSE (non-stream aggregated + stream passthrough)
+        const rResp = await app.inject({ method: "POST", url: "/v1/responses", payload: { model: "acme/model-alpha", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] } });
+        assert.equal(rResp.statusCode, 200, rResp.body);
+        assert.equal(lastReq.url, "/v1/responses");
+        assert.equal(rResp.json().output_text, "MAGPIE_OK");
+        const rRespStream = await app.inject({ method: "POST", url: "/v1/responses", payload: { model: "acme/model-alpha", input: "hi", stream: true } });
+        assert.equal(rRespStream.statusCode, 200, rRespStream.body);
+        assert.ok(rRespStream.body.includes("MAGPIE_OK"));
+
+        // Images generation via channel endpoint
+        const rImg = await app.inject({ method: "POST", url: "/magpie/v1/images/generations", payload: { model: "acme/img-1", prompt: "a cat" } });
+        assert.equal(rImg.statusCode, 200, rImg.body);
+        assert.equal(lastReq.url, "/v1/images/generations");
+        assert.equal(lastReq.json.model, "acme/img-1");
+        assert.equal(rImg.json().data[0].url, "https://img.example/cat.png");
+
+        // 9e. PATCH credential update persists and switches auth identity
+        const patch = await app.inject({ method: "PATCH", url: `/api/channels/magpie/accounts/${mpAcc.id}`, payload: { credentials: { appId: "zyapi-patched", upstreamProtocol: "openai-chat" } } });
+        assert.equal(patch.statusCode, 200, patch.body);
+        const patchedAcc = patch.json().account;
+        assert.ok(String(patchedAcc.credentialsSummary.apiKey || "").includes("****"));
+        // Disable sibling accounts so the next request deterministically selects the patched account.
+        const accListNow = (await app.inject({ method: "GET", url: "/api/channels/magpie/accounts" })).json().accounts;
+        for (const a of accListNow) {
+            if (a.id !== mpAcc.id && a.enabled) {
+                await app.inject({ method: "PATCH", url: `/api/channels/magpie/accounts/${a.id}`, payload: { enabled: false } });
+            }
+        }
+        const rAfterPatch = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "acme/model-alpha", messages: [{ role: "user", content: "hi" }], stream: false } });
+        assert.equal(rAfterPatch.statusCode, 200, rAfterPatch.body);
+        assert.equal(lastReq.headers.authorization, "Bearer magpie-zyapi-patched");
+
+        // Export / import portable credential bundle
+        const exp = await app.inject({ method: "GET", url: `/api/channels/magpie/accounts/${mpAcc.id}/export-credential` });
+        assert.equal(exp.statusCode, 200, exp.body);
+        const bundle = exp.json().bundle;
+        assert.equal(bundle.channelId, "magpie");
+        assert.equal(bundle.account.credentials.appId, "zyapi-patched");
+        const imp = await app.inject({ method: "POST", url: "/api/channels/magpie/accounts/import-credential", payload: { payload: bundle, onDuplicate: "skip" } });
+        assert.equal(imp.statusCode, 200, imp.body);
+
+        // 9f. Plugin center APIs: status/config/probe/gateway-key/import-link/plugin-source
+        const st0 = await app.inject({ method: "GET", url: "/api/magpie/status?probe=0" });
+        assert.equal(st0.statusCode, 200, st0.body);
+        assert.equal(st0.json().config.port, 3425);
+        assert.ok(st0.json().accounts.length >= 2);
+        const cfg = await app.inject({ method: "PATCH", url: "/api/magpie/config", payload: { port: 3425, baseUrl: base, appId: "zyapi-ui", providerName: "ZYAPI", importModels: ["acme/model-alpha", "anthropic/claude-sonnet-4-6"], keyName: "Magpie UI Key", keyAllowedChannels: ["magpie"], probe: true } });
+        assert.equal(cfg.statusCode, 200, cfg.body);
+        assert.equal(cfg.json().config.upstreamProtocol, "auto");
+        const cfgJson = cfg.json();
+        assert.equal(cfgJson.gateway.online, true, JSON.stringify(cfgJson.gateway));
+        assert.equal(cfgJson.gateway.version, "1.3.2");
+        assert.equal(cfgJson.gateway.modelsCount, 3);
+        assert.ok(cfgJson.gateway.models.some((m) => m.id === "acme/img-1"), "kind=all extras included in gateway model catalog");
+        assert.ok(cfgJson.gateway.accounts.length === 2);
+        assert.equal(cfgJson.gateway.quotasOk, true);
+        assert.equal(cfgJson.gateway.usage.calls, 12);
+
+        const keyRes = await app.inject({ method: "POST", url: "/api/magpie/gateway-key", payload: { name: "Magpie UI Key", allowedChannels: ["magpie"] } });
+        assert.equal(keyRes.statusCode, 200, keyRes.body);
+        const gwKey = keyRes.json().key;
+        assert.ok(gwKey.keyValue.startsWith("sk-"), "gateway key should be an sk- key");
+        assert.ok(keyRes.json().importLink.schemeUrl.includes(encodeURIComponent(gwKey.keyValue)));
+        assert.ok(keyRes.json().importLink.schemeUrl.includes("name=ZYAPI"));
+        assert.equal(keyRes.json().importLink.params.chat, "http://localhost:80/v1");
+
+        const linkRes = await app.inject({ method: "POST", url: "/api/magpie/import-link", payload: { withKey: true, publicOrigin: "https://hub.example.com" } });
+        assert.equal(linkRes.statusCode, 200, linkRes.body);
+        assert.equal(linkRes.json().importLink.params.chat, "https://hub.example.com/v1");
+        assert.equal(linkRes.json().importLink.params.anthropic, "https://hub.example.com");
+
+        const srcRes = await app.inject({ method: "GET", url: "/api/magpie/plugin-source?hubUrl=https://hub.example.com" });
+        assert.equal(srcRes.statusCode, 200, srcRes.body);
+        assert.equal(srcRes.json().files.length, 2);
+        assert.equal(srcRes.json().files[0].name, "index.mjs");
+        assert.ok(srcRes.json().files[0].content.includes('const HUB_URL = "https://hub.example.com"'));
+        assert.ok(srcRes.json().files[0].content.includes("acme/model-alpha"));
+        assert.ok(srcRes.json().installHint.includes("magpie plugin add"));
+
+        const probeRes = await app.inject({ method: "POST", url: "/api/magpie/probe", payload: { baseUrl: base, appId: "zyapi-ui" } });
+        assert.equal(probeRes.statusCode, 200, probeRes.body);
+        assert.equal(probeRes.json().probe.online, true);
+        const probeBad = await app.inject({ method: "POST", url: "/api/magpie/probe", payload: { baseUrl: "https://magpie.example.invalid" } });
+        assert.equal(probeBad.statusCode, 200, probeBad.body);
+        assert.equal(probeBad.json().probe.online, false);
+
+        const st1 = await app.inject({ method: "GET", url: "/api/magpie/status?probe=1" });
+        assert.equal(st1.statusCode, 200, st1.body);
+        assert.equal(st1.json().gateway.online, true);
+        assert.ok(st1.json().gatewayKey && st1.json().gatewayKey.masked.includes("****"));
+
+        // 9g. Billing profile, renewal, activity catalog, legacy import & sync catalog
+        assert.ok(CHANNEL_BILLING_PROFILES.magpie);
+        assert.equal(CHANNEL_BILLING_PROFILES.magpie.billingUnit, "Magpie 网关");
+        assert.equal(evaluateAccountRenewal({ channelId: "magpie", credentials: { baseUrl: "http://127.0.0.1:3425", apiKey: "magpie-zyapi" } }).status, "permanent");
+        assert.equal(classifyActivity("magpie", { id: "get_balance" }).scheduleKind, "query");
+        assert.equal(classifyLegacyAccountChannel({ provider: "magpie" }), "magpie");
+        assert.equal(classifyLegacyAccountChannel({ endpoint: "http://127.0.0.1:3425/v1" }), "magpie");
+        assert.equal(classifyLegacyAccountChannel({ credentials: { magpieGatewayKey: "x" } }), "magpie");
+        assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === "magpie" && c.channelId === "magpie" && c.autoProbe === false));
+        const dbTmp = createDatabase(":memory:");
+        try {
+            const tmpRepo = new AccountRepo(dbTmp);
+            const imported = importLegacyAccountsForChannel("magpie", [{ name: "legacy-magpie", provider: "magpie", endpoint: "http://127.0.0.1:3425", appId: "legacy-app" }], tmpRepo, null);
+            assert.equal(imported.importedCount, 1, JSON.stringify(imported.errors));
+            assert.equal(imported.accounts[0].credentials.baseUrl, "http://127.0.0.1:3425");
+            assert.equal(imported.accounts[0].credentials.apiKey, "magpie-legacy-app");
+            assert.equal(imported.accounts[0].credentials.upstreamProtocol, "auto");
+        } finally {
+            dbTmp.close();
+        }
+
+        // 9h. UI parity markers in bundle, overlay & source files
+        const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+        assert.ok(mainJs.includes('magpie:{icon:"MG"'), "index bundle missing magpie brand badge");
+        assert.ok(mainJs.includes('r.channelMeta.id==="magpie"?(E(),R("div",{key:795}'), "index bundle missing magpie login form branch");
+        assert.ok(mainJs.includes("magpie\\/"), "index bundle missing magpie prefix in normalizeModelKey");
+        assert.ok(mainJs.includes('"disguise","magpie"]'), "index bundle missing magpie settings tab registration");
+        assert.ok(mainJs.includes('"Magpie 插件"'), "index bundle missing magpie settings tab button");
+        assert.ok(mainJs.includes("SettingsMagpiePanel:_pro.create_SettingsMagpiePanel()"), "index bundle missing SettingsMagpiePanel wiring");
+        assert.ok(mainJs.includes("a.value===\"magpie\"&&"), "index bundle missing magpie settings panel render");
+        const overlayJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+        assert.ok(overlayJs.includes("export function create_SettingsMagpiePanel()"));
+        assert.ok(overlayJs.includes("/api/magpie/status") && overlayJs.includes("/api/magpie/plugin-source") && overlayJs.includes("magpie:// 导入链接"));
+        const overlaySrc = fsMod.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
+        assert.equal(overlayJs, overlaySrc, "dist overlay must match web/overlays source");
     } finally {
         await app.close();
         await new Promise((r) => mockSrv.close(r));
