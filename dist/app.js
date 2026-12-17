@@ -55,6 +55,33 @@ const APP_VERSION = (() => {
         return '1.0.0';
     }
 })();
+// Commit this process booted from, read once from .git without spawning git. /health exposes it so the update
+// watchdog can confirm the restarted process really runs the target commit instead of a stale one.
+const APP_COMMIT = (() => {
+    const SHA_RE = /^[0-9a-f]{40}$/i;
+    try {
+        const gitDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.git');
+        const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+        if (SHA_RE.test(head)) return head.toLowerCase();
+        const m = /^ref:\s*(refs\/[\w./-]+)$/.exec(head);
+        if (!m || m[1].includes('..')) return '';
+        const ref = m[1];
+        try {
+            const loose = fs.readFileSync(path.join(gitDir, ref), 'utf8').trim();
+            if (SHA_RE.test(loose)) return loose.toLowerCase();
+        } catch {
+            // not a loose ref: fall through to packed-refs
+        }
+        const packed = fs.readFileSync(path.join(gitDir, 'packed-refs'), 'utf8');
+        for (const line of packed.split(/\r?\n/)) {
+            const [sha, name] = line.trim().split(' ');
+            if (name === ref && SHA_RE.test(sha || '')) return sha.toLowerCase();
+        }
+        return '';
+    } catch {
+        return '';
+    }
+})();
 import { SystemUpdateManager } from './core/system/update-manager.js';
 import { OssBackupManager } from './core/system/oss-backup-manager.js';
 import { buildFullBackupJson, importFullBackupJson } from './core/system/backup-io.js';
@@ -354,6 +381,7 @@ export async function buildApp(options = {}) {
         ok: true,
         service: 'zyapi',
         version: APP_VERSION,
+        commit: APP_COMMIT,
         channels: CHANNEL_IDS.length,
         uptimeSec: Math.round(process.uptime()),
     }));

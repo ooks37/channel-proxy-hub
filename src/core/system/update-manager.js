@@ -921,10 +921,10 @@ export class SystemUpdateManager {
                                 const [sha, shortSha, date, author, ...msgParts] = line.split('\t');
                                 return { sha, shortSha, date, author, message: msgParts.join('\t') };
                             });
-                        const { stdout: diffOut } = await this._execGit(['diff', '--name-only', `${local.commitSha}..${ref}`]);
+                        const { stdout: diffOut } = await this._execGit(['diff', '--no-renames', '--name-only', `${local.commitSha}..${ref}`]);
                         changedFiles = diffOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
                         try {
-                            const { stdout: numstatOut } = await this._execGit(['diff', '--numstat', `${local.commitSha}..${ref}`]);
+                            const { stdout: numstatOut } = await this._execGit(['diff', '--no-renames', '--numstat', `${local.commitSha}..${ref}`]);
                             changedFileStats = numstatOut
                                 .split(/\r?\n/)
                                 .filter(Boolean)
@@ -1331,11 +1331,6 @@ export class SystemUpdateManager {
         let appliedToWorktree = false;
         let depsInstalled = false;
         try {
-            pushStep('backup', 'running', '正在生成 SQLite 更新前一致性热备...');
-            const bak = await this._createHotBackup('pre-update');
-            job.backupFile = bak?.fileName || null;
-            pushStep('backup', 'ok', bak?.fileName ? `已备份 ${bak.fileName}` : '内存库模式跳过磁盘热备');
-
             pushStep('fetch', 'running', `正在从 GitHub (${config.repo}@${config.branch}) 拉取最新代码...`);
             const proxyEnv = this._buildProxyEnvForGit(config.proxyId);
             const { target: fetchTarget } = this._resolveFetchTarget(config);
@@ -1370,6 +1365,13 @@ export class SystemUpdateManager {
             const changedFiles = diffOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
             job.updateMode = await this._refineUpdateMode(classifyUpdateMode(changedFiles), job.previousSha, job.targetSha);
             pushStep('fetch', 'ok', `发现新版本 ${job.targetShortSha}（变更 ${changedFiles.length} 个文件，模式：${job.updateMode}）`);
+
+            // Hot backup only after fetch succeeded and a new commit is about to be applied: a failed fetch or an
+            // up-to-date / rejected update no longer leaves a useless pre-update snapshot behind.
+            pushStep('backup', 'running', '正在生成 SQLite 更新前一致性热备...');
+            const bak = await this._createHotBackup('pre-update');
+            job.backupFile = bak?.fileName || null;
+            pushStep('backup', 'ok', bak?.fileName ? `已备份 ${bak.fileName}` : '内存库模式跳过磁盘热备');
 
             pushStep('apply', 'running', `正在应用提交 ${job.targetShortSha}...`);
             try {
@@ -1549,7 +1551,7 @@ export class SystemUpdateManager {
 
             let changedFiles = [];
             try {
-                const { stdout } = await this._execGit(['diff', '--name-only', `${job.previousSha}..${job.targetSha}`]);
+                const { stdout } = await this._execGit(['diff', '--no-renames', '--name-only', `${job.previousSha}..${job.targetSha}`]);
                 changedFiles = stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
             } catch {
                 changedFiles = [];

@@ -118,7 +118,18 @@ function triggerProcessRestart() {
     return 'signal-noop';
 }
 
-async function waitForHealth(timeoutMs = healthTimeoutMs, requireOldPidGone = true) {
+// A process reporting a different commit is not the version we restarted into (HEAD moved, stale build...).
+// Builds without a `commit` field, or an unknown expected SHA, are accepted for backward compatibility.
+let lastCommitMismatch = '';
+function commitMatches(reported, expected) {
+    const exp = String(expected || '').trim().toLowerCase();
+    const got = String(reported || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{7,40}$/.test(exp) || !/^[0-9a-f]{7,40}$/.test(got)) return true;
+    return got.startsWith(exp) || exp.startsWith(got);
+}
+
+async function waitForHealth(timeoutMs = healthTimeoutMs, requireOldPidGone = true, expectedSha = '') {
+    lastCommitMismatch = '';
     const checkHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
     const url = `http://${checkHost}:${port}/health`;
     const deadline = Date.now() + timeoutMs;
@@ -133,7 +144,10 @@ async function waitForHealth(timeoutMs = healthTimeoutMs, requireOldPidGone = tr
             const res = await fetch(url, { signal: AbortSignal.timeout(2500) });
             if (res.ok) {
                 const json = await res.json().catch(() => null);
-                if (json && json.ok) return true;
+                if (json && json.ok) {
+                    if (commitMatches(json.commit, expectedSha)) return true;
+                    lastCommitMismatch = String(json.commit).slice(0, 12);
+                }
             }
         } catch {
             // still restarting
@@ -171,7 +185,7 @@ if (args.daemonized !== 'true' && process.env.CPH_WATCHDOG_NO_FORK !== '1') {
     }
     appendStep('restart', 'ok', `已执行重启 (${method})，等待新进程上线并探活 /health...`);
 
-    const healthy = await waitForHealth(healthTimeoutMs, parentPid > 1);
+    const healthy = await waitForHealth(healthTimeoutMs, parentPid > 1, targetSha);
     if (healthy) {
         appendStep('health', 'ok', '新版本 /health 探活通过，热更新已完成');
         writeState({
@@ -186,7 +200,9 @@ if (args.daemonized !== 'true' && process.env.CPH_WATCHDOG_NO_FORK !== '1') {
 
     // Health check failed -> automatic rollback if possible
     const secLabel = Math.round(healthTimeoutMs / 1000);
-    appendStep('health', 'error', `新版本 ${secLabel} 秒内未通过 /health 探活`);
+    appendStep('health', 'error', lastCommitMismatch
+        ? `新版本 ${secLabel} 秒内未通过 /health 探活（服务报告的 commit ${lastCommitMismatch} 与目标 ${targetSha.slice(0, 7)} 不一致）`
+        : `新版本 ${secLabel} 秒内未通过 /health 探活`);
     if (!isRollback && prevSha && /^[0-9a-f]{7,40}$/i.test(prevSha)) {
         try {
             const env = { ...process.env, HOME: process.env.HOME || '/root' };
@@ -207,7 +223,7 @@ if (args.daemonized !== 'true' && process.env.CPH_WATCHDOG_NO_FORK !== '1') {
                 }
             }
             const rbMethod = triggerProcessRestart();
-            const recovered = await waitForHealth(healthTimeoutMs, false);
+            const recovered = await waitForHealth(healthTimeoutMs, false, prevSha);
             appendStep('auto_rollback', recovered ? 'ok' : 'error', recovered
                 ? `已自动回滚至 ${prevSha.slice(0, 7)} 并恢复服务 (${rbMethod})`
                 : `已回滚至 ${prevSha.slice(0, 7)}，但探活未确认，请检查 pm2 logs`);
