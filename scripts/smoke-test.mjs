@@ -7820,7 +7820,7 @@ test("2026-12-08b: Deep Audit Fixes — requestJson/body contract, executeActivi
     const iO6 = mainJs.indexOf("R(\"div\",O6,");
     const iQr = mainJs.indexOf("key:\"cph-qr\"");
     assert.ok(iO6 > 0 && iQr > iO6 && iQr - iO6 < 1200, "QR code card must be inside non-cloud-browser O6 branch");
-    assert.ok(mainJs.includes("securityToken:\"\",cookieHeader:\"\",modelAppKey:\"\",modelAppSecret:\"\",maasBaseUrl:\"\",profile:\"step_plan\",webRefreshToken:\"\"},o.value=!0"));
+    assert.ok(mainJs.includes("securityToken:\"\",cookieHeader:\"\",language:\"\",modelAppKey:\"\",modelAppSecret:\"\",maasBaseUrl:\"\",profile:\"step_plan\",webRefreshToken:\"\"},o.value=!0"));
     assert.ok(mainJs.includes("X.type===\"textarea\"?gt((E(),R(\"textarea\""));
 });
 
@@ -11935,7 +11935,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
     const audit = runDisguiseAudit({ hubDir: hubRoot, snapshot: getClientVersionSnapshot(), previousVersions: {} });
     assert.equal(audit.summary.fail, 0, "baseline disguise audit must have 0 FAIL");
     assert.equal(audit.summary.warn, 0, "baseline disguise audit must have 0 WARN");
-    assert.equal(audit.versionRows.length, 17);
+    assert.equal(audit.versionRows.length, 18);
     assert.equal(readHubDefaults(hubRoot).raccoon, CLIENT_VERSION_DEFAULTS.raccoon.version);
 
     // 2. DisguiseWatchManager unit: config validation, runCheck with mock fetcher, pending dedupe & webhook
@@ -12060,7 +12060,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(sJson.ok, true);
         assert.equal(sJson.config.enabled, false);
         assert.ok(sJson.bakedDefaults && sJson.bakedDefaults.raccoon);
-        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 17);
+        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 18);
 
         const badCfg = await app.inject({ method: "PATCH", url: "/api/system/disguise-watch/config", payload: { intervalMin: 7 } });
         assert.equal(badCfg.statusCode, 400);
@@ -12074,7 +12074,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(auditRes.statusCode, 200);
         assert.equal(auditRes.json().ok, true);
         assert.equal(auditRes.json().audit.summary.fail, 0);
-        assert.equal(auditRes.json().audit.versionRows.length, 17);
+        assert.equal(auditRes.json().audit.versionRows.length, 18);
 
         // In NODE_ENV=test without mock fetcher, refreshAllClientVersions returns skipped:test_env
         const checkRes = await app.inject({ method: "POST", url: "/api/system/disguise-watch/check", payload: {} });
@@ -13395,12 +13395,8 @@ test("87. v1.11.0: OpenAI Codex (ChatGPT subscription) pod — OAuth auth.json/r
     assert.ok(mainJs.includes("codex\\/|chatgpt\\/"), "index bundle missing codex prefix in normalizeModelKey");
 });
 
-test("88. v1.11.0: Gemini CLI & Antigravity (agy) pods — Cloud Code Assist v1internal envelope, OAuth refresh (Gemini/Antigravity client pairs), loadCodeAssist/onboard, quota buckets, cloudcode-gemini SSE unwrap, 3-protocol gateway, model catalogs & UI parity", async () => {
+test("88. v1.11.0: Antigravity (agy) pod & Cloud Code Assist core — v1internal envelope, OAuth refresh (Gemini/Antigravity client pairs), loadCodeAssist/onboard, quota buckets, cloudcode-gemini SSE unwrap, 3-protocol gateway, model catalogs & UI parity", async () => {
     const fsMod = await import("node:fs");
-    const {
-        createGeminiChannel,
-        GEMINI_DEFAULT_MODELS,
-    } = await import("../dist/channels/gemini/index.js");
     const {
         createAntigravityChannel,
         ANTIGRAVITY_DEFAULT_MODELS,
@@ -13471,9 +13467,9 @@ test("88. v1.11.0: Gemini CLI & Antigravity (agy) pods — Cloud Code Assist v1i
     }
 
     // 3. Endpoint / version / header disguise (fail-closed for foreign hosts)
-    assert.equal(cloudCodeVersion("gemini"), CLIENT_VERSION_DEFAULTS.gemini.version);
+    assert.equal(cloudCodeVersion("gemini"), CLIENT_VERSION_DEFAULTS.geminiCli.version);
     assert.equal(cloudCodeVersion("antigravity"), CLIENT_VERSION_DEFAULTS.antigravity.version);
-    assert.equal(CLIENT_VERSION_DEFAULTS.gemini.version, "0.74.0");
+    assert.equal(CLIENT_VERSION_DEFAULTS.geminiCli.version, "0.74.0");
     assert.equal(CLIENT_VERSION_DEFAULTS.antigravity.version, "1.5.32");
     assert.equal(resolveCloudCodeEndpoint({}, "gemini"), "https://cloudcode-pa.googleapis.com");
     assert.equal(resolveCloudCodeEndpoint({}, "antigravity"), "https://daily-cloudcode-pa.googleapis.com");
@@ -13570,7 +13566,7 @@ test("88. v1.11.0: Gemini CLI & Antigravity (agy) pods — Cloud Code Assist v1i
                 return { status: r.status, headers: Object.fromEntries(r.headers.entries()), data, rawText };
             },
         };
-        // Refresh with Gemini profile & Antigravity profile → per-profile OAuth client pairs sent to token endpoint
+        // Refresh with Gemini CLI profile & Antigravity profile → per-profile OAuth client pairs sent to token endpoint
         const gRef = await refreshCloudCodeCredentials(fakeTransport, { id: "g1", credentials: { refreshToken: "1//rt_g", tokenUrl: `${base}/token`, ...(gemClient ? {} : { clientId: "gem-test-id", clientSecret: "gem-test-secret" }) } }, "gemini");
         assert.equal(gRef.credentials.accessToken, accessTok);
         assert.equal(gRef.credentials.refreshToken, "1//rt_rotated");
@@ -13598,40 +13594,35 @@ test("88. v1.11.0: Gemini CLI & Antigravity (agy) pods — Cloud Code Assist v1i
         assert.equal(qu.remain, 50, "minimum remainingFraction across buckets must be used");
         assert.ok(qu.packages.length >= 2);
 
-        // Create accounts via admin API with endpoint override and run 3-protocol gateway E2E
-        const gr = await app.inject({ method: "POST", url: "/api/channels/gemini/accounts", payload: { name: "GemMock", proxyMode: "direct", credentials: { access_token: accessTok, refresh_token: "1//rt", expiry_date: Date.now() + 3600_000, projectId: "proj-from-assist", endpoint: base } } });
-        assert.equal(gr.statusCode, 200, gr.body);
-        const gemId = gr.json().account.id;
-        assert.ok(String(gr.json().account.credentialsSummary.accessToken || "").includes("****"));
-        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gemini-3.1-pro-preview", displayName: "Gemini 3.1 Pro", enabled: true, targets: [{ channelId: "gemini", accountId: gemId, upstreamModel: "gemini-3.1-pro-preview", priority: 1, enabled: true }] } });
-
-        const rChat = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-3.1-pro-preview", messages: [{ role: "user", content: "hi" }], stream: false } });
-        assert.equal(rChat.statusCode, 200, rChat.body);
-        assert.equal(rChat.json().choices[0].message.content, "CLOUD_OK");
-        assert.match(lastReq.url, /\/v1internal:streamGenerateContent\?alt=sse$/);
-        assert.match(lastReq.headers["user-agent"], /^GeminiCLI\/0\.74\.0\/gemini-3\.1-pro-preview /);
-        assert.equal(lastReq.json.model, "gemini-3.1-pro-preview");
-        assert.equal(lastReq.json.project, "proj-from-assist");
-        assert.ok(Array.isArray(lastReq.json.request.contents));
-
-        const rMsg = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "gemini-3.1-pro-preview", max_tokens: 100, messages: [{ role: "user", content: "hi" }] } });
-        assert.equal(rMsg.statusCode, 200, rMsg.body);
-        assert.equal(rMsg.json().content[0].text, "CLOUD_OK");
-
-        const rResp = await app.inject({ method: "POST", url: "/v1/responses", payload: { model: "gemini-3.1-pro-preview", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] } });
-        assert.equal(rResp.statusCode, 200, rResp.body);
-        assert.equal(rResp.json().output_text, "CLOUD_OK");
-
-        // Antigravity account + streaming + activity quota route
+        // Create Antigravity account via admin API with endpoint override and run 3-protocol gateway E2E
         const ar = await app.inject({ method: "POST", url: "/api/channels/antigravity/accounts", payload: { name: "AgyMock", proxyMode: "direct", credentials: { access_token: accessTok, refresh_token: "1//rt", expiry_date: Date.now() + 3600_000, projectId: "proj-from-assist", endpoint: base } } });
         assert.equal(ar.statusCode, 200, ar.body);
         const agyId = ar.json().account.id;
+        assert.ok(String(ar.json().account.credentialsSummary.accessToken || "").includes("****"));
         await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gemini-4-argon-high", displayName: "Gemini 4 Argon", enabled: true, targets: [{ channelId: "antigravity", accountId: agyId, upstreamModel: "gemini-4-argon-high", priority: 1, enabled: true }] } });
+
+        const rChat = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-4-argon-high", messages: [{ role: "user", content: "hi" }], stream: false } });
+        assert.equal(rChat.statusCode, 200, rChat.body);
+        assert.equal(rChat.json().choices[0].message.content, "CLOUD_OK");
+        assert.match(lastReq.url, /\/v1internal:streamGenerateContent\?alt=sse$/);
+        assert.match(lastReq.headers["user-agent"], /^antigravity\/1\.5\.32 /);
+        assert.equal(lastReq.json.model, "gemini-4-argon-high");
+        assert.equal(lastReq.json.project, "proj-from-assist");
+        assert.ok(Array.isArray(lastReq.json.request.contents));
+
+        const rMsg = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "gemini-4-argon-high", max_tokens: 100, messages: [{ role: "user", content: "hi" }] } });
+        assert.equal(rMsg.statusCode, 200, rMsg.body);
+        assert.equal(rMsg.json().content[0].text, "CLOUD_OK");
+
+        const rResp = await app.inject({ method: "POST", url: "/v1/responses", payload: { model: "gemini-4-argon-high", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] } });
+        assert.equal(rResp.statusCode, 200, rResp.body);
+        assert.equal(rResp.json().output_text, "CLOUD_OK");
+
+        // Streaming + activity quota route
         const rStream = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-4-argon-high", messages: [{ role: "user", content: "hi" }], stream: true } });
         assert.equal(rStream.statusCode, 200, rStream.body);
         assert.ok(rStream.body.includes("CLOUD_OK"));
-        assert.match(lastReq.headers["user-agent"], /^antigravity\/1\.5\.32 /);
-        const balRes = await app.inject({ method: "POST", url: "/api/channels/gemini/activities/get_balance/run", payload: { accountId: gemId } });
+        const balRes = await app.inject({ method: "POST", url: "/api/channels/antigravity/activities/get_balance/run", payload: { accountId: agyId } });
         assert.equal(balRes.statusCode, 200, balRes.body);
         const bal = balRes.json().result;
         assert.equal(bal.success, true, bal.message);
@@ -13652,15 +13643,12 @@ test("88. v1.11.0: Gemini CLI & Antigravity (agy) pods — Cloud Code Assist v1i
 
     // 7. Billing, renewal, scheduler, importer, catalogs, version-sync & UI parity
     assert.ok(CHANNEL_BILLING_PROFILES.gemini && CHANNEL_BILLING_PROFILES.antigravity);
-    assert.equal(evaluateAccountRenewal({ channelId: "gemini", credentials: { accessToken: accessTok, refreshToken: "1//rt" } }).badge, "可续期·Google");
+    assert.equal(evaluateAccountRenewal({ channelId: "antigravity", credentials: { accessToken: accessTok, refreshToken: "1//rt" } }).badge, "可续期·Google");
     assert.equal(evaluateAccountRenewal({ channelId: "antigravity", credentials: { accessToken: accessTok } }).status, "missing_material");
-    assert.equal(shouldProactivelyRefreshAccount("gemini", { credentials: { accessToken: accessTok, refreshToken: "1//rt", expiresAt: Date.now() + 60_000 } }), true);
+    assert.equal(shouldProactivelyRefreshAccount("antigravity", { credentials: { accessToken: accessTok, refreshToken: "1//rt", expiresAt: Date.now() + 60_000 } }), true);
     assert.equal(shouldProactivelyRefreshAccount("antigravity", { credentials: { accessToken: accessTok, refreshToken: "1//rt", expiresAt: Date.now() + 3600_000 } }), false);
-    assert.equal(classifyLegacyAccountChannel({ provider: "gemini" }), "gemini");
-    assert.equal(classifyLegacyAccountChannel({ endpoint: "https://cloudcode-pa.googleapis.com/v1internal" }), "gemini");
     assert.equal(classifyLegacyAccountChannel({ provider: "agy" }), "antigravity");
     assert.equal(classifyLegacyAccountChannel({ endpoint: "https://daily-cloudcode-pa.googleapis.com/v1internal" }), "antigravity");
-    assert.ok(GEMINI_DEFAULT_MODELS.length >= 7);
     assert.ok(ANTIGRAVITY_DEFAULT_MODELS.length >= 20);
     assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === "codex" && c.channelId === "codex"));
     assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === "gemini" && c.channelId === "gemini"));
@@ -13668,7 +13656,8 @@ test("88. v1.11.0: Gemini CLI & Antigravity (agy) pods — Cloud Code Assist v1i
 
     const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
     assert.ok(mainJs.includes('gemini:{icon:"GM"') && mainJs.includes('antigravity:{icon:"AG"'), "index bundle missing gemini/antigravity branding badges");
-    assert.ok(mainJs.includes('r.channelMeta.id==="gemini"||r.channelMeta.id==="antigravity"?(E(),R("div",{key:790}'), "index bundle missing gemini/antigravity manual token form");
+    assert.ok(mainJs.includes('r.channelMeta.id==="gemini"?(E(),R("div",{key:790}'), "index bundle missing gemini web manual token form");
+    assert.ok(mainJs.includes('r.channelMeta.id==="antigravity"?(E(),R("div",{key:788}'), "index bundle missing antigravity manual token form");
     assert.ok(mainJs.includes("antigravity\\/|agy\\/"), "index bundle missing antigravity prefix in normalizeModelKey");
 });
 
@@ -14098,18 +14087,22 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
             throw new Error("unexpected url " + url);
         };
         assert.equal(isProbeSupportedClient("antigravity"), false);
-        assert.deepEqual([...NO_PROBE_CLIENT_KEYS], ["antigravity"]);
+        assert.equal(isProbeSupportedClient("gemini"), false);
+        assert.deepEqual([...NO_PROBE_CLIENT_KEYS].sort(), ["antigravity", "gemini"]);
         assert.equal(isProbeSupportedClient("codex"), true);
-        assert.equal(isProbeSupportedClient("gemini"), true);
+        assert.equal(isProbeSupportedClient("geminiCli"), true);
         const sync = await refreshAllClientVersions({ force: true, apply: false, fetcher: probeFetcher });
         assert.equal(sync.results.antigravity.skipped, "no_probe_source");
         assert.equal(sync.results.antigravity.ok, true);
-        assert.equal(sync.skippedCount, 1);
-        assert.deepEqual(sync.skippedKeys, ["antigravity"]);
+        assert.equal(sync.results.gemini.skipped, "no_probe_source");
+        assert.equal(sync.results.gemini.ok, true);
+        assert.equal(sync.skippedCount, 2);
+        assert.deepEqual([...sync.skippedKeys].sort(), ["antigravity", "gemini"]);
         assert.equal(sync.failCount, 0, "all probe-supported clients must succeed in mock");
         assert.equal(sync.results.codex.discovered, "0.170.0");
-        assert.equal(sync.results.gemini.discovered, "0.74.0");
+        assert.equal(sync.results.geminiCli.discovered, "0.74.0");
         assert.equal(sync.clients.antigravity.lastError, null, "skipped antigravity must not record a probe error");
+        assert.equal(sync.clients.gemini.lastError, null, "skipped gemini web must not record a probe error");
         resetDynamicClientVersions();
 
         // Watch manager surfaces skipped state without a probe failure
@@ -14123,9 +14116,12 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
             assert.equal(res.state.latest.antigravity.skipped, "no_probe_source");
             assert.equal(res.state.latest.antigravity.ok, true);
             assert.equal(res.state.latest.antigravity.error, null);
-            assert.equal(res.sync.skippedCount, 1);
+            assert.equal(res.state.latest.gemini.skipped, "no_probe_source");
+            assert.equal(res.state.latest.gemini.ok, true);
+            assert.equal(res.state.latest.gemini.error, null);
+            assert.equal(res.sync.skippedCount, 2);
             assert.equal(res.sync.failCount, 0);
-            assert.equal(res.state.lastCheckSummary.skippedCount, 1);
+            assert.equal(res.state.lastCheckSummary.skippedCount, 2);
         } finally {
             resetDynamicClientVersions();
             mgr.stopSchedule();
@@ -14155,8 +14151,10 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
             const codexRes = await resolveArtifactUrl("codex", "0.169.0");
             assert.equal(codexRes.url, "https://registry.npmmirror.com/@openai/codex/-/codex-0.169.0-linux-x64.tgz");
             assert.equal(codexRes.integrity, "sha512-abc");
-            const gemRes = await resolveArtifactUrl("gemini", "0.74.0");
-            assert.equal(gemRes.url, "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.74.0.tgz", "gemini must fall back to npmjs when npmmirror 404s");
+            const gemRes = await resolveArtifactUrl("gemini", "1.0.0");
+            assert.match(gemRes.skipped, /no public distribution URL/, "gemini web has no downloadable artifact");
+            const gemCliRes = await resolveArtifactUrl("geminiCli", "0.74.0");
+            assert.equal(gemCliRes.url, "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.74.0.tgz", "geminiCli must fall back to npmjs when npmmirror 404s");
             const agyRes = await resolveArtifactUrl("antigravity", "1.5.32");
             assert.match(agyRes.skipped, /no public distribution URL/);
             const badRes = await resolveArtifactUrl("codex", "../evil");
@@ -14242,21 +14240,21 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
         assert.equal(creds.accountId, "acc_new_123", "token-only PATCH must preserve accountId");
         assert.equal(creds.planType, "pro", "token-only PATCH must preserve planType");
 
-        // 6b. Gemini/Antigravity PATCH: new sessionJson replaces tokens, preserves projectId/clientId/clientSecret/endpoint
+        // 6b. Antigravity PATCH: new sessionJson replaces tokens, preserves projectId/clientId/clientSecret/endpoint
         const gr = await app.inject({
             method: "POST",
-            url: "/api/channels/gemini/accounts",
-            payload: { name: "GemPatch", proxyMode: "direct", credentials: { access_token: oldAccessTok, refresh_token: "rt_g_old", expiry_date: Date.now() + 3600_000, projectId: "proj-keep", clientId: "cid-keep", clientSecret: "csec-keep", endpoint: base } },
+            url: "/api/channels/antigravity/accounts",
+            payload: { name: "AgyPatch", proxyMode: "direct", credentials: { access_token: oldAccessTok, refresh_token: "rt_g_old", expiry_date: Date.now() + 3600_000, projectId: "proj-keep", clientId: "cid-keep", clientSecret: "csec-keep", endpoint: base } },
         });
         assert.equal(gr.statusCode, 200, gr.body);
         const gemAccId = gr.json().account.id;
         const gPatch = await app.inject({
             method: "PATCH",
-            url: `/api/channels/gemini/accounts/${gemAccId}`,
+            url: `/api/channels/antigravity/accounts/${gemAccId}`,
             payload: { credentials: { sessionJson: JSON.stringify({ access_token: newAccessTok, refresh_token: "rt_g_new", expiry_date: Date.now() + 7200_000, email: "gnew@example.com" }) } },
         });
         assert.equal(gPatch.statusCode, 200, gPatch.body);
-        const gExp = await app.inject({ method: "GET", url: `/api/channels/gemini/accounts/${gemAccId}/export-credential` });
+        const gExp = await app.inject({ method: "GET", url: `/api/channels/antigravity/accounts/${gemAccId}/export-credential` });
         const gCreds = gExp.json().bundle.account.credentials;
         assert.equal(gCreds.accessToken, newAccessTok);
         assert.equal(gCreds.refreshToken, "rt_g_new");
@@ -14313,10 +14311,493 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
         const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
         const overlayJs = fsMod.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
         assert.equal(proJs, overlayJs, "cph-pro-views.js overlay and dist asset must stay identical");
-        assert.ok(mainJs.includes('key:789') && mainJs.includes('key:790'), "existing codex / gemini token login forms must remain");
+        assert.ok(mainJs.includes('key:789') && mainJs.includes('key:790') && mainJs.includes('key:788'), "codex / gemini web / antigravity token login forms must remain");
         assert.ok(!mainJs.includes('key:791'), "duplicate dead token login branch must be removed");
         assert.ok(mainJs.includes('X.type==="textarea"?gt((E(),R("textarea",{key:2'), "manual-add modal must render textarea auth fields");
         assert.ok(proJs.includes("无公开源"), "watch panel must label skipped clients as 无公开源");
         assert.ok(proJs.includes("无公开源跳过"), "watch panel notify must surface skipped count");
     }
+});
+
+test("91. v1.11.3: Gemini Web (gemini.google.com) client reverse proxy — cookie session parse, RotateCookies, /app init tokens, StreamGenerate 81-field request + frame parser, GetUserStatus dynamic models, quota/usage, error codes, 3-protocol gateway E2E, PATCH cookie replacement, single-flight init & UI parity", async () => {
+    const fsMod = await import("node:fs");
+    const {
+        createGeminiChannel,
+        GEMINI_WEB_DEFAULT_MODELS,
+        GEMINI_DEFAULT_MODELS,
+        GEMINI_WEB_ORIGIN,
+        GEMINI_WEB_RPC,
+        parseGeminiWebSessionInput,
+        buildGeminiWebTokenCredentials,
+        normalizeGeminiWebCookieString,
+        mergeGeminiWebSetCookies,
+        extractCookieValue,
+        extractGeminiWebInitTokens,
+        GeminiWebFrameParser,
+        parseGeminiWebResponseItems,
+        extractGeminiWebRpcResults,
+        buildGeminiWebGenerateRequest,
+        buildGeminiWebModelHeader,
+        buildGeminiWebToolTurn,
+        computeGeminiWebCapacity,
+        parseGeminiWebAvailableModel,
+        resolveGeminiWebModel,
+        classifyGeminiWebError,
+        geminiWebCooldownMs,
+        resolveGeminiWebEndpoint,
+        resolveGeminiWebRotateUrl,
+        fetchGeminiWebUserStatus,
+        fetchGeminiWebUsageInfo,
+        fetchGeminiWebQuota,
+        buildGeminiWebQuotaUpdate,
+        initGeminiWebSession,
+        rotateGeminiWebCookies,
+        ensureGeminiWebReady,
+        refreshGeminiWebCredentials,
+    } = await import("../dist/channels/gemini/index.js");
+    const { parseUpstreamStreamToCanonical } = await import("../dist/core/protocol/stream-translator.js");
+    const { CHANNEL_BILLING_PROFILES } = await import("../dist/db/repos/credit-token-ratios.js");
+    const { CLIENT_VERSION_DEFAULTS, NO_PROBE_CLIENT_KEYS, isProbeSupportedClient } = await import("../dist/core/disguise/version-sync.js");
+    const { evaluateAccountRenewal } = await import("../dist/db/repos/account-repo.js");
+    const { shouldProactivelyRefreshAccount } = await import("../dist/core/scheduler/channel-scheduler.js");
+    const { classifyLegacyAccountChannel } = await import("../dist/core/importer/legacy-importer.js");
+    const { BUILTIN_CLIENT_CATALOG } = await import("../dist/core/disguise/protocol-sync-manager.js");
+    const { resolveArtifactUrl } = await import("../dist/core/disguise/disguise-audit.js");
+    const { AccountTransport } = await import("../dist/core/egress/account-transport.js");
+
+    // 1. Cookie / credential parsing across all accepted shapes
+    const psid = "g.a000-test-psid-value";
+    const psidts = "sidts-test-value";
+    const rawCookie = `__Secure-1PSID=${psid}; __Secure-1PSIDTS=${psidts}; SID=abc; NID=xyz`;
+    const fromStr = parseGeminiWebSessionInput(rawCookie);
+    assert.equal(fromStr.hasSession, true);
+    assert.equal(extractCookieValue(fromStr.credentials.cookieHeader, "__Secure-1PSID"), psid);
+    assert.equal(extractCookieValue(fromStr.credentials.cookieHeader, "__Secure-1PSIDTS"), psidts);
+    assert.equal(fromStr.credentials.language, "en-US");
+    const fromJsonArr = parseGeminiWebSessionInput(JSON.stringify([
+        { name: "__Secure-1PSID", value: psid, domain: ".google.com", path: "/" },
+        { name: "__Secure-1PSIDTS", value: psidts, domain: ".google.com", path: "/" },
+        { name: "evil", value: "x", domain: ".evil.com", path: "/" },
+        { name: "NID", value: "n", domain: ".google.com", path: "/" },
+    ]));
+    assert.equal(fromJsonArr.hasSession, true);
+    assert.equal(extractCookieValue(fromJsonArr.credentials.cookieHeader, "__Secure-1PSID"), psid);
+    assert.ok(!fromJsonArr.credentials.cookieHeader.includes("evil"));
+    const fromObj = parseGeminiWebSessionInput({ cookieHeader: "Cookie: __Secure-1PSID=quoted; __Secure-1PSIDTS=t", language: "zh-CN", email: "web@example.com" });
+    assert.equal(extractCookieValue(fromObj.credentials.cookieHeader, "__Secure-1PSID"), "quoted");
+    assert.equal(fromObj.credentials.language, "zh-CN");
+    assert.equal(fromObj.credentials.email, "web@example.com");
+    const fromNested = parseGeminiWebSessionInput({ sessionJson: JSON.stringify({ cookies: [{ name: "__Secure-1PSID", value: "nested-psid" }] }) });
+    assert.equal(extractCookieValue(fromNested.credentials.cookieHeader, "__Secure-1PSID"), "nested-psid");
+    assert.equal(parseGeminiWebSessionInput("no-cookie-here").hasSession, false);
+    const tokCreds = buildGeminiWebTokenCredentials({ cookieHeader: rawCookie, language: "ja" });
+    assert.equal(tokCreds.hasSession, true);
+    assert.equal(tokCreds.credentials.language, "ja");
+    assert.equal(normalizeGeminiWebCookieString([{ name: "__Secure-1PSID", value: "a" }]), "__Secure-1PSID=a");
+    // Set-Cookie merge must not let an expired deletion wipe a valid auth cookie
+    const merged = mergeGeminiWebSetCookies(rawCookie, ["__Secure-1PSIDTS=new-ts; Path=/; Max-Age=3600", "__Secure-1PSID=; Max-Age=0", "NID=2; Path=/"]);
+    assert.equal(extractCookieValue(merged, "__Secure-1PSID"), psid, "valid auth cookie must survive Max-Age=0 cleanup");
+    assert.equal(extractCookieValue(merged, "__Secure-1PSIDTS"), "new-ts");
+
+    // 2. Endpoint allow-list (https-only, foreign hosts fail closed outside tests)
+    assert.equal(resolveGeminiWebEndpoint({}), "https://gemini.google.com");
+    assert.equal(resolveGeminiWebEndpoint({ endpoint: "https://evil.example.com" }), "https://gemini.google.com");
+    assert.equal(resolveGeminiWebEndpoint({ endpoint: "http://gemini.google.com" }), "https://gemini.google.com");
+    assert.equal(resolveGeminiWebEndpoint({ endpoint: "http://127.0.0.1:9999" }), "http://127.0.0.1:9999", "localhost allowed in test env");
+    assert.equal(resolveGeminiWebRotateUrl({ rotateUrl: "https://evil.example.com/rot" }), "https://accounts.google.com/RotateCookies");
+    assert.equal(resolveGeminiWebRotateUrl({ rotateUrl: "http://127.0.0.1:9999/rot" }), "http://127.0.0.1:9999/rot");
+
+    // 3. /app init tokens extraction
+    const initHtml = `<html><script>window.WIZ_global_data = {"SNlM0e":"AT-TOKEN-1","cfb2h":"boq_gemini-web_20261216.07_p0","FdrFJe":"-123456789","TuX5cc":"en-US","qKIAYe":"feeds/mcudyrk2a4khkz"};</script></html>`;
+    const tokens = extractGeminiWebInitTokens(initHtml);
+    assert.deepEqual(tokens, { at: "AT-TOKEN-1", bl: "boq_gemini-web_20261216.07_p0", fsid: "-123456789", language: "en-US", pushId: "feeds/mcudyrk2a4khkz" });
+    assert.equal(extractGeminiWebInitTokens("<html>no tokens</html>"), null);
+
+    // 4. StreamGenerate request builder: 81-element inner list, model headers, session uuid, URL params, form body
+    const gen = buildGeminiWebGenerateRequest({ cookieHeader: rawCookie, at: "AT-1", bl: "bl-1", fsid: "-99", language: "en-US" }, {
+        prompt: "hello",
+        model: {
+            modelId: "gemini-flash",
+            upstreamId: "fbb127bbb056c959",
+            modelNumber: 1,
+            capacity: 1,
+            capacityField: 12,
+            modelHeader: buildGeminiWebModelHeader("fbb127bbb056c959", "1", 1),
+        },
+        reqid: 11111,
+        uuid: "11111111-2222-3333-4444-555555555555",
+    });
+    assert.match(gen.url, /^https:\/\/gemini\.google\.com\/_\/BardChatUi\/data\/assistant\.lamda\.BardFrontendService\/StreamGenerate\?hl=en-US&_reqid=11111&rt=c&bl=bl-1&f\.sid=-99$/);
+    assert.equal(gen.inner.length, 81);
+    assert.equal(gen.inner[0][0], "hello");
+    assert.equal(gen.inner[1][0], "en-US");
+    assert.equal(gen.inner[7], 1, "streaming flag must be set");
+    assert.equal(gen.inner[79], 1, "model number must be mirrored from header");
+    assert.equal(gen.inner[80], 1);
+    assert.equal(gen.inner[59], "11111111-2222-3333-4444-555555555555");
+    assert.equal(gen.headers.Origin, "https://gemini.google.com");
+    assert.equal(gen.headers["X-Same-Domain"], "1");
+    assert.match(gen.headers["x-goog-ext-525005358-jspb"], /^\["11111111-2222-3333-4444-555555555555",1\]$/);
+    const mh = JSON.parse(gen.headers["x-goog-ext-525001261-jspb"]);
+    assert.equal(mh[4], "fbb127bbb056c959");
+    assert.equal(mh[11], 1);
+    assert.equal(mh[mh.length - 2], 1);
+    assert.equal(typeof mh[mh.length - 1], "string");
+    assert.ok(gen.headers.Cookie.includes(`__Secure-1PSID=${psid}`));
+    const form = new URLSearchParams(gen.body);
+    assert.equal(form.get("at"), "AT-1");
+    const parsedFreq = JSON.parse(form.get("f.req"));
+    assert.equal(parsedFreq[0], null);
+    assert.equal(JSON.parse(parsedFreq[1])[0][0], "hello");
+    const extGen = buildGeminiWebGenerateRequest({ cookieHeader: rawCookie, at: "AT-1" }, { prompt: "x", model: { upstreamId: "fbb127bbb056c959", modelNumber: 1, modelHeader: buildGeminiWebModelHeader("fbb127bbb056c959", "1", 1) }, extendedThinking: true });
+    assert.equal(extGen.inner[80], 2);
+    // Tool turn prompt injection
+    const toolTurn = buildGeminiWebToolTurn({
+        messages: [{ role: "user", content: "weather?" }],
+        tools: [{ type: "function", function: { name: "get_weather", description: "d", parameters: { type: "object" } } }],
+    });
+    assert.equal(toolTurn.active, true);
+    assert.ok(toolTurn.prompt.includes(toolTurn.marker));
+    assert.ok(toolTurn.prompt.includes("get_weather"));
+    assert.equal(buildGeminiWebToolTurn({ messages: [{ role: "user", content: "hi" }] }).active, false);
+
+    // 5. Frame parser: length-prefixed UTF-16 frames, )]}' prefix, incremental chunking, RPC extraction
+    const frameItem = ["wrb.fr", null, JSON.stringify([null, ["c_1", "r_1"], null, null, [["rc_1", ["Hello."], null, null, null, null, null, null, [2], "en"]]])];
+    const frameJson = JSON.stringify([frameItem]);
+    const wire = `)]}'\n\n${frameJson.length}\n${frameJson}\n`;
+    const parser = new GeminiWebFrameParser();
+    const half = Math.floor(wire.length / 2);
+    const f1 = parser.feed(wire.slice(0, half));
+    const f2 = parser.feed(wire.slice(half));
+    const allFrames = [...f1, ...f2, ...parser.flush()];
+    assert.equal(allFrames.length, 1);
+    assert.equal(allFrames[0][0], "wrb.fr");
+    const rpcBody = JSON.stringify([null, null, null, null, null, null, null, null, null, null, null, null, null, null, 1000, [["cf41b0e0dd7d53e5", "Auto", "desc", [], 1, null, null, null, null, 6, "Auto", "Auto", "Auto"]]]);
+    const rpcFrame = JSON.stringify([["wrb.fr", "otAQ7b", rpcBody]]);
+    const rpcWire = `)]}'\n\n${rpcFrame.length}\n${rpcFrame}\n`;
+    assert.equal(parseGeminiWebResponseItems(rpcWire).length, 1);
+    const rpcRes = extractGeminiWebRpcResults(rpcWire, "otAQ7b");
+    assert.equal(rpcRes.rejected, false);
+    assert.equal(rpcRes.results[0][14], 1000);
+    const rejectedWire = `${JSON.stringify([["wrb.fr", "otAQ7b", null, null, null, [7]]]).length}\n${JSON.stringify([["wrb.fr", "otAQ7b", null, null, null, [7]]])}`;
+    assert.equal(extractGeminiWebRpcResults(rejectedWire, "otAQ7b").rejected, true);
+
+    // 6. Stream translator: text deltas, thoughts, artifacts cleanup, completion, error codes, tool-turn parsing
+    async function* chunksOf(arr) { for (const x of arr) yield x; }
+    const mkInner = (text, extra = {}) => { const c = ["rc_1", [text], null, null, null, null, null, null, [extra.indicator ?? 2], "en"]; while (c.length < 37) c.push(null); c[37] = extra.thoughts ? [[extra.thoughts]] : null; return JSON.stringify([null, ["c_1", "r_1"], null, null, [c]]); };
+    const mkFrame = (inner) => { const j = JSON.stringify([["wrb.fr", null, inner]]); return `${j.length}\n${j}\n`; };
+    const streamEv = async (chunks) => { const out = []; for await (const ev of parseUpstreamStreamToCanonical("gemini-web", chunks)) out.push(ev); return out; };
+    const ev1 = await streamEv(chunksOf([`)]}'\n\n${mkFrame(mkInner("Hel", { indicator: 1 }))}${mkFrame(mkInner("Hello.", { indicator: 2 }))}`]));
+    assert.deepEqual(ev1.filter((e) => e.type === "text").map((e) => e.text).join(""), "Hello.");
+    assert.ok(ev1.some((e) => e.type === "finish" && e.reason === "stop"));
+    const ev2 = await streamEv(chunksOf([mkFrame(mkInner("Answer", { thoughts: "think", indicator: 2 }))]));
+    assert.ok(ev2.some((e) => e.type === "reasoning" && e.text === "think"));
+    assert.ok(ev2.some((e) => e.type === "text" && e.text === "Answer"));
+    const evErr = await streamEv(chunksOf([`${JSON.stringify([["wrb.fr", null, null, null, null, [null, null, [[null, [1037]]]]]]).length}\n${JSON.stringify([["wrb.fr", null, null, null, null, [null, null, [[null, [1037]]]]]])}`]));
+    assert.ok(evErr.some((e) => e.type === "error" && /1037/.test(e.message) && e.statusCode === 429));
+    const evTool = await streamEv(chunksOf([mkFrame(mkInner(JSON.stringify({ cph_tool_calls_x: [{ name: "get_weather", arguments: { city: "BJ" } }] }), { indicator: 2 }))]));
+    // toolTurn is only active when the caller opts in; without it the raw text passes through.
+    assert.ok(evTool.some((e) => e.type === "text"));
+    const toolMarker = "cph_tool_calls_abc";
+    const toolInner = JSON.stringify([null, ["c_1", "r_1"], null, null, [["rc_1", [JSON.stringify({ [toolMarker]: [{ name: "get_weather", arguments: { city: "BJ" } }] })], null, null, null, null, null, null, [2], "en"]]]);
+    const evTool2 = [];
+    for await (const ev of parseUpstreamStreamToCanonical("gemini-web", chunksOf([mkFrame(toolInner)]), { toolTurn: { active: true, marker: toolMarker, names: ["get_weather"], forced: false, parallel: true } })) evTool2.push(ev);
+    assert.ok(evTool2.some((e) => e.type === "tool_call" && e.name === "get_weather" && JSON.parse(e.argumentsDelta).city === "BJ"));
+    assert.ok(evTool2.some((e) => e.type === "finish" && e.reason === "tool_calls"));
+
+    // 7. Model discovery / capacity / resolution
+    const capFree = computeGeminiWebCapacity([9, 38], [2, 140]);
+    assert.deepEqual(capFree, { capacity: 1, capacityField: 12 });
+    assert.deepEqual(computeGeminiWebCapacity([16], []), { capacity: 3, capacityField: 12 });
+    assert.deepEqual(computeGeminiWebCapacity([], [115]), { capacity: 4, capacityField: 12 });
+    assert.deepEqual(computeGeminiWebCapacity([21], []), { capacity: 1, capacityField: 13 });
+    const autoModel = parseGeminiWebAvailableModel(["cf41b0e0dd7d53e5", "Auto", "Adapts to your needs", [], 1, null, null, null, null, 6, "Auto", "Auto", "Auto"], capFree);
+    assert.equal(autoModel.modelId, "gemini-auto");
+    assert.equal(autoModel.upstreamId, "cf41b0e0dd7d53e5");
+    assert.equal(autoModel.modelNumber, 6);
+    assert.ok(autoModel.aliases.includes("gemini/gemini-auto"));
+    const flashModel = parseGeminiWebAvailableModel(["fbb127bbb056c959", "Flash", "Fast", [], 1, null, null, null, null, 1, "Flash", "Gemini Flash", "Fast"], capFree);
+    assert.equal(flashModel.displayName, "Gemini Flash");
+    assert.equal(flashModel.modelNumber, 1);
+    const resolved = resolveGeminiWebModel("gemini-flash", [autoModel, flashModel]);
+    assert.equal(resolved.upstreamId, "fbb127bbb056c959");
+    assert.equal(resolveGeminiWebModel("unknown-model", [autoModel, flashModel], { allowDefault: true }), null);
+    assert.equal(GEMINI_WEB_DEFAULT_MODELS.length >= 4, true);
+    assert.equal(GEMINI_DEFAULT_MODELS, GEMINI_WEB_DEFAULT_MODELS);
+
+    // 8. Error classification & cooldown
+    assert.equal(classifyGeminiWebError(401, ""), "token_expired");
+    assert.equal(classifyGeminiWebError(403, "forbidden"), "token_expired");
+    assert.equal(classifyGeminiWebError(200, { error_code: 1037 }), "quota_limited");
+    assert.equal(classifyGeminiWebError(200, "usage_limit"), "quota_limited");
+    assert.equal(classifyGeminiWebError(200, "1013 temporary error"), "transient");
+    assert.equal(classifyGeminiWebError(200, "1060 temporarily blocked"), "fatal");
+    assert.equal(classifyGeminiWebError(400, "model header invalid 1052"), "fatal");
+    assert.equal(classifyGeminiWebError(200, "safety blocked"), "content_blocked");
+    assert.equal(classifyGeminiWebError(503, "unavailable"), "upstream_error");
+    assert.equal(classifyGeminiWebError(429, ""), "quota_limited");
+    assert.ok(geminiWebCooldownMs(429, "1037 usage limit", {}) >= 30 * 60_000);
+    assert.ok(geminiWebCooldownMs(401, "", {}) > 0);
+
+    // 9. Mock upstream E2E: large headers (/app ~30KB), init tokens, RotateCookies, StreamGenerate, batchexecute RPCs, 3-protocol gateway, activity
+    const http = await import("node:http");
+    let lastReq = null;
+    let initCalls = 0;
+    let rotateCalls = 0;
+    let streamCalls = 0;
+    let rpcCalls = [];
+    const BIG_HEADER = "a".repeat(36000);
+    const mockSrv = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const json = (code, obj, extraHeaders = {}) => { res.writeHead(code, { "Content-Type": "application/json", ...extraHeaders }); res.end(JSON.stringify(obj)); };
+            lastReq = { url: req.url, method: req.method, headers: req.headers, rawBody: raw };
+            const u = new URL(req.url, "http://127.0.0.1");
+            if (u.pathname === "/app") {
+                initCalls++;
+                res.writeHead(200, { "Content-Type": "text/html", "Set-Cookie": ["__Secure-1PSIDTS=rotated-ts-1; Path=/; Secure; HttpOnly"], "X-Pad": BIG_HEADER });
+                res.end(`<html><script>window.WIZ_global_data = {"SNlM0e":"AT-MOCK-1","cfb2h":"boq_gemini-web_20261217.01_p0","FdrFJe":"-777777","TuX5cc":"en-US","qKIAYe":"feeds/mcudyrk2a4khkz"};</script></html>`);
+                return;
+            }
+            if (u.pathname === "/RotateCookies") {
+                rotateCalls++;
+                assert.equal(raw, '[000,"-0000000000000000000"]');
+                json(200, {}, { "Set-Cookie": ["__Secure-1PSIDTS=rotated-ts-2; Path=/; Secure; HttpOnly"] });
+                return;
+            }
+            if (u.pathname.endsWith("/StreamGenerate")) {
+                streamCalls++;
+                const form = new URLSearchParams(raw);
+                assert.equal(form.get("at"), "AT-MOCK-1");
+                const fReq = JSON.parse(form.get("f.req"));
+                const inner = JSON.parse(fReq[1]);
+                assert.equal(inner.length, 81);
+                assert.equal(u.searchParams.get("bl"), "boq_gemini-web_20261217.01_p0");
+                assert.equal(u.searchParams.get("f.sid"), "-777777");
+                assert.match(req.headers["x-goog-ext-525005358-jspb"], /^\["[0-9A-F-]{36}",1\]$/);
+                const mkInner = (text, ind) => JSON.stringify([null, ["c_mock", "r_mock"], null, null, [["rc_mock", [text], null, null, null, null, null, null, [ind], "en"]]]);
+                const mkFrame = (innerStr) => { const j = JSON.stringify([["wrb.fr", null, innerStr]]); return `${j.length}\n${j}\n`; };
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.write(`)]}'\n\n${mkFrame(mkInner("GEM", 1))}`);
+                res.write(mkFrame(mkInner("GEMINI_WEB_OK", 2)));
+                res.end();
+                return;
+            }
+            if (u.pathname.endsWith("/batchexecute")) {
+                const form = new URLSearchParams(raw);
+                const fReq = JSON.parse(form.get("f.req"));
+                const rpcid = fReq[0][0][0];
+                rpcCalls.push({ rpcid, sourcePath: u.searchParams.get("source-path"), at: form.get("at") });
+                const wrap = (id, bodyObj) => { const j = JSON.stringify([["wrb.fr", id, JSON.stringify(bodyObj)]]); return `${j.length}\n${j}\n`; };
+                if (rpcid === "otAQ7b") {
+                    const body = [];
+                    body[14] = 1000;
+                    body[15] = [
+                        ["cf41b0e0dd7d53e5", "Auto", "Adapts to your needs", [], 1, null, null, null, null, 6, "Auto", "Auto", "Auto"],
+                        ["fbb127bbb056c959", "Flash", "Fast", [], 1, null, null, null, null, 1, "Flash", "Gemini Flash", "Fast"],
+                    ];
+                    body[16] = [9, 38];
+                    body[17] = [2, 140];
+                    res.writeHead(200, { "Content-Type": "application/json" });
+                    res.end(`)]}'\n\n${wrap("otAQ7b", body)}`);
+                    return;
+                }
+                if (rpcid === "qpEbW") {
+                    const body = [[[[11, 11, 0, 1], null, 25, [Math.floor(Date.now() / 1000) + 3600], 100, 75]]];
+                    res.writeHead(200, { "Content-Type": "application/json" });
+                    res.end(`)]}'\n\n${wrap("qpEbW", body)}`);
+                    return;
+                }
+                if (rpcid === "jSf9Qc") {
+                    const body = [2, [[100, 0.2, 1, [[Math.floor(Date.now() / 1000) + 7200]]], [50, 0.5, 2, [[Math.floor(Date.now() / 1000) + 86400]]]], false];
+                    res.writeHead(200, { "Content-Type": "application/json" });
+                    res.end(`)]}'\n\n${wrap("jSf9Qc", body)}`);
+                    return;
+                }
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(`)]}'\n\n${wrap(rpcid, [])}`);
+                return;
+            }
+            return json(404, { error: "not_found" });
+        });
+    });
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${mockSrv.address().port}`;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = "true";
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        // 9a. AccountTransport must honor maxHeaderSize for the ~30KB /app response headers
+        const tr = new AccountTransport({ resolveProxy: () => null });
+        const accountStub = { id: "tr1", proxyMode: "direct" };
+        let defaultOverflowed = false;
+        try {
+            await tr.requestJson(accountStub, { method: "GET", url: `${base}/app`, timeoutMs: 5000 });
+        } catch (err) {
+            defaultOverflowed = /overflow|Parse Error/i.test(String(err?.message || err?.code || ""));
+        }
+        assert.equal(defaultOverflowed, true, "default 16KB header limit must overflow on ~30KB /app headers (regression guard for maxHeaderSize)");
+        const bigRes = await tr.requestJson(accountStub, { method: "GET", url: `${base}/app`, maxHeaderSize: 131072, timeoutMs: 5000 });
+        assert.equal(bigRes.status, 200);
+        assert.ok(bigRes.rawText.includes("SNlM0e"));
+
+        // 9b. Direct pod helpers against mock upstream
+        const mockAccount = { id: "gw1", name: "GemMock", proxyMode: "direct", credentials: { cookieHeader: rawCookie, endpoint: base, rotateUrl: `${base}/RotateCookies`, uploadUrl: `${base}/upload`, language: "en-US" } };
+        const pod = createGeminiChannel(tr);
+        initCalls = 0;
+        rotateCalls = 0;
+        const readyCreds = await ensureGeminiWebReady(tr, mockAccount);
+        assert.equal(initCalls, 1);
+        assert.equal(readyCreds.at, "AT-MOCK-1");
+        assert.equal(readyCreds.bl, "boq_gemini-web_20261217.01_p0");
+        assert.equal(readyCreds.fsid, "-777777");
+        assert.ok(["rotated-ts-1", "rotated-ts-2"].includes(extractCookieValue(readyCreds.cookieHeader, "__Secure-1PSIDTS")), "rotated __Secure-1PSIDTS must be persisted");
+        assert.equal(rotateCalls, 1, "ensureReadyForChat must rotate __Secure-1PSIDTS before /app init");
+        const refreshed = await refreshGeminiWebCredentials(tr, { ...mockAccount, credentials: { ...mockAccount.credentials, ...readyCreds } });
+        assert.equal(refreshed.credentials.at, "AT-MOCK-1");
+        assert.ok(rotateCalls >= 1);
+        const statusRes = await fetchGeminiWebUserStatus(tr, mockAccount, { ...mockAccount.credentials, ...readyCreds });
+        assert.equal(statusRes.statusCode, 1000);
+        assert.equal(statusRes.models.length, 2);
+        const usageRes = await fetchGeminiWebUsageInfo(tr, mockAccount, { ...mockAccount.credentials, ...readyCreds });
+        assert.equal(usageRes.usage.tierLabel, "PRO");
+        assert.equal(usageRes.usage.current_5h.usagePercentage, 20);
+        assert.equal(usageRes.usage.weekly.usagePercentage, 50);
+        assert.equal(rpcCalls.find((c) => c.rpcid === "jSf9Qc").sourcePath, "/usage");
+        const quotaRes = await fetchGeminiWebQuota(tr, mockAccount, { ...mockAccount.credentials, ...readyCreds });
+        assert.ok(Object.keys(quotaRes.quotas).length >= 1);
+        const qu = buildGeminiWebQuotaUpdate(usageRes.usage, quotaRes.quotas);
+        assert.equal(qu.remainKnown, true);
+        assert.equal(qu.remain, 50, "min remaining across usage windows and quotas");
+        assert.ok(qu.packages.length >= 2);
+        const syncModels = await pod.syncModels({ ...mockAccount, credentials: { ...mockAccount.credentials, ...readyCreds } });
+        assert.equal(syncModels.length, 2);
+        assert.equal(syncModels[0].modelId, "gemini-auto");
+        assert.equal(syncModels[1].upstreamId, "fbb127bbb056c959");
+        assert.equal(syncModels[1].capabilities.geminiWeb.hexId, "fbb127bbb056c959");
+
+        // 9c. Admin API E2E: create account from cookie, PATCH with new cookie JSON, 3-protocol gateway, activity, single-flight init
+        const cr = await app.inject({ method: "POST", url: "/api/channels/gemini/accounts", payload: { name: "GemWeb", proxyMode: "direct", credentials: { cookieHeader: rawCookie, endpoint: base, rotateUrl: `${base}/RotateCookies`, uploadUrl: `${base}/upload` } } });
+        assert.equal(cr.statusCode, 200, cr.body);
+        const gemId = cr.json().account.id;
+        assert.ok(String(cr.json().account.credentialsSummary.cookieHeader || "").includes("****"));
+        const badCreate = await app.inject({ method: "POST", url: "/api/channels/gemini/accounts", payload: { name: "Bad", proxyMode: "direct", credentials: { cookieHeader: "foo=bar" } } });
+        assert.equal(badCreate.statusCode, 400);
+        const patch = await app.inject({ method: "PATCH", url: `/api/channels/gemini/accounts/${gemId}`, payload: { credentials: { cookieHeader: JSON.stringify([{ name: "__Secure-1PSID", value: "patched-psid" }, { name: "__Secure-1PSIDTS", value: "patched-ts" }]) } } });
+        assert.equal(patch.statusCode, 200, patch.body);
+        const expRes = await app.inject({ method: "GET", url: `/api/channels/gemini/accounts/${gemId}/export-credential` });
+        const expCreds = expRes.json().bundle.account.credentials;
+        assert.equal(extractCookieValue(expCreds.cookieHeader, "__Secure-1PSID"), "patched-psid");
+        assert.equal(expCreds.endpoint, base, "endpoint must survive cookie replacement");
+        assert.equal(expCreds.rotateUrl, `${base}/RotateCookies`, "rotateUrl must survive cookie replacement");
+        // Restore original psid for mock assertions
+        await app.inject({ method: "PATCH", url: `/api/channels/gemini/accounts/${gemId}`, payload: { credentials: { cookieHeader: rawCookie } } });
+        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gemini-flash", displayName: "Gemini Flash", enabled: true, targets: [{ channelId: "gemini", accountId: gemId, upstreamModel: "gemini-flash", priority: 1, enabled: true }] } });
+        // RotateCookies freshness guard skips the first rotation within 30 minutes of lastRotateAt; clear the
+        // stored timestamps so the pre-chat ensureReadyForChat performs one rotation + one /app init.
+        await app.inject({ method: "PATCH", url: `/api/channels/gemini/accounts/${gemId}`, payload: { credentials: { lastInitAt: 0, lastRotateAt: 0 } } });
+        initCalls = 0;
+        rotateCalls = 0;
+        streamCalls = 0;
+        const [rChat, rChat2] = await Promise.all([
+            app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-flash", messages: [{ role: "user", content: "hi" }], stream: false } }),
+            app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-flash", messages: [{ role: "user", content: "hi" }], stream: false } }),
+        ]);
+        assert.equal(rChat.statusCode, 200, rChat.body);
+        assert.equal(rChat2.statusCode, 200, rChat2.body);
+        assert.equal(rChat.json().choices[0].message.content, "GEMINI_WEB_OK");
+        assert.equal(rChat2.json().choices[0].message.content, "GEMINI_WEB_OK");
+        assert.equal(initCalls, 1, "concurrent pre-chat /app init must single-flight");
+        assert.equal(rotateCalls, 1, "concurrent pre-chat rotation must single-flight");
+        assert.equal(streamCalls, 2);
+        assert.equal(lastReq.method, "POST");
+        assert.match(lastReq.headers["user-agent"], /Chrome\/159\.0\.0\.0/);
+        const rMsg = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "gemini-flash", max_tokens: 100, messages: [{ role: "user", content: "hi" }] } });
+        assert.equal(rMsg.statusCode, 200, rMsg.body);
+        assert.equal(rMsg.json().content[0].text, "GEMINI_WEB_OK");
+        const rResp = await app.inject({ method: "POST", url: "/v1/responses", payload: { model: "gemini-flash", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] } });
+        assert.equal(rResp.statusCode, 200, rResp.body);
+        assert.equal(rResp.json().output_text, "GEMINI_WEB_OK");
+        const rStream = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-flash", messages: [{ role: "user", content: "hi" }], stream: true } });
+        assert.equal(rStream.statusCode, 200, rStream.body);
+        const streamText = rStream.body.split("\n").filter((l) => l.startsWith("data: ") && !l.includes("[DONE]")).map((l) => { try { return JSON.parse(l.slice(6)).choices?.[0]?.delta?.content || ""; } catch { return ""; } }).join("");
+        assert.equal(streamText, "GEMINI_WEB_OK", "streamed SSE deltas must reassemble to the full text");
+        const balRes = await app.inject({ method: "POST", url: "/api/channels/gemini/activities/get_balance/run", payload: { accountId: gemId } });
+        assert.equal(balRes.statusCode, 200, balRes.body);
+        const bal = balRes.json().result;
+        assert.equal(bal.success, true, bal.message);
+        assert.match(bal.message, /Gemini Web/);
+        assert.match(bal.message, /剩余/);
+
+        // 9d. Error path: StreamGenerate 401 triggers refreshCredentials (RotateCookies + /app) and retry
+        let failOnce = true;
+        const authSrv = http.createServer((req, res) => {
+            const chunks = []; req.on("data", (c) => chunks.push(c));
+            req.on("end", () => {
+                const raw = Buffer.concat(chunks).toString("utf8");
+                const u = new URL(req.url, "http://127.0.0.1");
+                if (u.pathname === "/app") {
+                    res.writeHead(200, { "Content-Type": "text/html" });
+                    res.end(`<html>"SNlM0e":"AT-2" "cfb2h":"bl2" "FdrFJe":"-2" "TuX5cc":"en-US" "qKIAYe":"feeds/x"</html>`);
+                    return;
+                }
+                if (u.pathname === "/RotateCookies") { res.writeHead(200, { "Content-Type": "application/json" }); res.end("{}"); return; }
+                if (u.pathname.endsWith("/StreamGenerate")) {
+                    if (failOnce) {
+                        failOnce = false;
+                        res.writeHead(401, { "Content-Type": "application/json" });
+                        res.end(JSON.stringify({ error: "UNAUTHENTICATED" }));
+                        return;
+                    }
+                    const inner = JSON.stringify([null, ["c", "r"], null, null, [["rc", ["RETRY_OK"], null, null, null, null, null, null, [2], "en"]]]);
+                    const j = JSON.stringify([["wrb.fr", null, inner]]);
+                    res.writeHead(200, { "Content-Type": "application/json" });
+                    res.end(`${j.length}\n${j}\n`);
+                    return;
+                }
+                res.writeHead(404); res.end("{}");
+            });
+        });
+        await new Promise((r) => authSrv.listen(0, "127.0.0.1", r));
+        const authBase = `http://127.0.0.1:${authSrv.address().port}`;
+        const cr3 = await app.inject({ method: "POST", url: "/api/channels/gemini/accounts", payload: { name: "GemRetry", proxyMode: "direct", credentials: { cookieHeader: rawCookie, endpoint: authBase, rotateUrl: `${authBase}/RotateCookies` } } });
+        const retryId = cr3.json().account.id;
+        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gemini-retry", displayName: "Gemini Retry", enabled: true, targets: [{ channelId: "gemini", accountId: retryId, upstreamModel: "gemini-auto", priority: 1, enabled: true }] } });
+        const rr = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-retry", messages: [{ role: "user", content: "hi" }], stream: false } });
+        assert.equal(rr.statusCode, 200, rr.body);
+        assert.equal(rr.json().choices[0].message.content, "RETRY_OK");
+        await new Promise((r) => authSrv.close(r));
+    } finally {
+        await app.close();
+        await new Promise((r) => mockSrv.close(r));
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
+
+    // 10. Billing, renewal, scheduler, importer, catalogs, disguise metadata & UI parity
+    assert.ok(CHANNEL_BILLING_PROFILES.gemini && /网页客户端/.test(CHANNEL_BILLING_PROFILES.gemini.note));
+    assert.equal(evaluateAccountRenewal({ channelId: "gemini", credentials: { cookieHeader: rawCookie } }).badge, "Cookie 会话");
+    assert.equal(evaluateAccountRenewal({ channelId: "gemini", credentials: {} }).status, "missing_material");
+    assert.equal(shouldProactivelyRefreshAccount("gemini", { credentials: { cookieHeader: rawCookie, lastRotateAt: Date.now() - 31 * 60_000, lastInitAt: Date.now() } }), true);
+    assert.equal(shouldProactivelyRefreshAccount("gemini", { credentials: { cookieHeader: rawCookie, lastRotateAt: Date.now() - 5 * 60_000, lastInitAt: Date.now() - 5 * 60_000 } }), false);
+    assert.equal(classifyLegacyAccountChannel({ provider: "gemini" }), "gemini");
+    assert.equal(classifyLegacyAccountChannel({ provider: "gemini-web" }), "gemini");
+    assert.equal(classifyLegacyAccountChannel({ endpoint: "https://gemini.google.com/app" }), "gemini");
+    assert.equal(classifyLegacyAccountChannel({ endpoint: "https://cloudcode-pa.googleapis.com/v1internal" }), null);
+    assert.equal(CLIENT_VERSION_DEFAULTS.geminiCli.version, "0.74.0");
+    assert.equal(NO_PROBE_CLIENT_KEYS.includes("gemini"), true);
+    assert.equal(isProbeSupportedClient("gemini"), false);
+    assert.equal(isProbeSupportedClient("geminiCli"), true);
+    assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === "gemini" && c.channelId === "gemini" && c.autoProbe === false));
+    assert.match((await resolveArtifactUrl("gemini", "1.0.0")).skipped, /no public distribution URL/);
+
+    const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes('r.channelMeta.id==="gemini"?(E(),R("div",{key:790}'), "gemini web manual token form missing");
+    assert.ok(mainJs.includes("Gemini 网页 Cookie（需含 __Secure-1PSID"), "gemini web login form label missing");
+    assert.ok(mainJs.includes('r.channelMeta.id==="antigravity"?(E(),R("div",{key:788}'), "antigravity manual token form missing");
+    assert.ok(mainJs.includes("language:\"\""), "loginForm language field missing");
+    const accountsTab = fsMod.readFileSync(new URL("../web/src/components/AccountsTab.vue", import.meta.url), "utf8");
+    assert.ok(accountsTab.includes("channelMeta.id === 'gemini'") && accountsTab.includes("Gemini 网页 Cookie"));
 });

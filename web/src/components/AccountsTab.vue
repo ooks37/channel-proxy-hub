@@ -62,6 +62,7 @@ const loginForm = ref({
   apiKey: '',
   uid: '',
   sessionJson: '',
+  language: '',
   idToken: '',
   accountId: '',
   projectId: '',
@@ -262,6 +263,7 @@ function openRemoteLogin() {
     apiKey: '',
     uid: '',
     sessionJson: '',
+    language: '',
     idToken: '',
     accountId: '',
     projectId: '',
@@ -1834,14 +1836,29 @@ async function clearAccountCooldown(acc: any, model?: string) {
                 <input v-model="loginForm.jwt" type="password" class="input mono" placeholder="eyJ..." />
               </div>
             </div>
-            <div v-else-if="channelMeta.id === 'codex' || channelMeta.id === 'gemini' || channelMeta.id === 'antigravity'">
+            <div v-else-if="channelMeta.id === 'gemini'">
+              <div class="field">
+                <label>Gemini 网页 Cookie（需含 __Secure-1PSID / __Secure-1PSIDTS）</label>
+                <textarea
+                  v-model="loginForm.cookieHeader"
+                  rows="4"
+                  class="textarea mono"
+                  placeholder="粘贴 gemini.google.com 的 Cookie 字符串，或浏览器导出的 Cookie JSON 数组"
+                ></textarea>
+              </div>
+              <div class="field">
+                <label>界面语言（可选）</label>
+                <input v-model="loginForm.language" class="input mono" placeholder="默认 en-US，例如 zh-CN" />
+              </div>
+            </div>
+            <div v-else-if="channelMeta.id === 'codex' || channelMeta.id === 'antigravity'">
               <div class="field">
                 <label>{{ channelMeta.id === 'codex' ? 'Codex auth.json / 凭据 JSON（推荐）' : 'Google OAuth 凭据 JSON（推荐）' }}</label>
                 <textarea
                   v-model="loginForm.sessionJson"
                   rows="4"
                   class="textarea mono"
-                  :placeholder="channelMeta.id === 'codex' ? '粘贴 ~/.codex/auth.json 全文，或只填下方 refresh_token' : '粘贴 oauth_creds.json 或 antigravity-oauth-token 全文'"
+                  :placeholder="channelMeta.id === 'codex' ? '粘贴 ~/.codex/auth.json 全文，或只填下方 refresh_token' : '粘贴 antigravity-oauth-token 或 oauth_creds.json 全文'"
                 ></textarea>
               </div>
               <div class="grid-2">

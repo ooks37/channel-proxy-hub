@@ -20,14 +20,15 @@ export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     phanthyLauncher: { version: '0.4.4', label: 'Phanthy Code Launcher', source: 'https://registry.npmmirror.com/phanthy-code-launcher/latest' },
     chrome: { version: '159.0.8154.59', label: 'Chrome Stable', source: 'chrome-for-testing last-known-good-versions' },
     codex: { version: '0.169.0', label: 'OpenAI Codex CLI', source: 'https://registry.npmjs.org/@openai/codex/latest' },
-    gemini: { version: '0.74.0', label: 'Gemini CLI', source: 'https://registry.npmjs.org/@google/gemini-cli/latest' },
+    gemini: { version: '1.0.0', label: 'Gemini Web (gemini.google.com)', source: 'manual (web build label cfb2h synced per account at init)' },
+    geminiCli: { version: '0.74.0', label: 'Gemini CLI (legacy CloudCode reference)', source: 'https://registry.npmjs.org/@google/gemini-cli/latest' },
     antigravity: { version: '1.5.32', label: 'Antigravity CLI (agy)', source: 'manual (agy 1.5.32 binary)' },
 });
 
 // Clients without any public upstream version source (manual-only binaries). They remain in
 // CLIENT_VERSION_DEFAULTS for disguise defaults/audit, but version probes must skip them instead of
 // recording a permanent failure every scheduler/watch cycle.
-export const NO_PROBE_CLIENT_KEYS = Object.freeze(['antigravity']);
+export const NO_PROBE_CLIENT_KEYS = Object.freeze(['antigravity', 'gemini']);
 
 export function isProbeSupportedClient(key) {
     return Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, key) && !NO_PROBE_CLIENT_KEYS.includes(key);
@@ -320,7 +321,7 @@ export async function probeVersion(key, fetcher) {
         }
         throw new Error('codex_registry_unreachable');
     }
-    if (key === 'gemini') {
+    if (key === 'geminiCli') {
         for (const rUrl of [
             'https://registry.npmmirror.com/@google/gemini-cli/latest',
             'https://registry.npmjs.org/@google/gemini-cli/latest',
@@ -334,7 +335,7 @@ export async function probeVersion(key, fetcher) {
                 }
             } catch {}
         }
-        throw new Error('gemini_registry_unreachable');
+        throw new Error('gemini_cli_registry_unreachable');
     }
     if (key === 'chrome') {
         const res = await f('https://registry.npmmirror.com/-/binary/chrome-for-testing/last-known-good-versions.json', {

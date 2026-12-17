@@ -72,7 +72,7 @@
 | | `kimi-work` | **Kimi Work（桌面端）** | 桌面 `config.json` / Work Token | Kimi 桌面端协议伪装与自动续期 |
 | | `modelscope-cn` / `modelscope-intl` | **魔搭 ModelScope（国内 / 国际）** | SDK Token / Cookie 批量导入 | 免费额度池管理、专属工作台与单日次数追踪 |
 | **国际 AI 官方订阅** | `codex` | **OpenAI Codex（ChatGPT 订阅）** | `auth.json` / Refresh Token / Access Token | 1:1 Codex CLI 0.169.0 伪装（`codex_cli_rs` UA / `session-id` / `thread-id` / `prompt_cache_key`）、Responses 原生流、Chat/Anthropic/Responses 三协议入口、`refresh_token` 轮换原子持久化、ChatGPT 用量窗口查询 |
-| | `gemini` | **Gemini CLI（Google 账号）** | `oauth_creds.json` / Refresh Token | Cloud Code Assist `v1internal` 协议（`streamGenerateContent?alt=sse` 信封解包）、Google OAuth 自动续期、`loadCodeAssist`/`onboardUser` 自动开通、配额桶查询、三协议入口 |
+| | `gemini` | **Gemini Web（gemini.google.com 网页客户端）** | 网页 Cookie（`__Secure-1PSID` / `__Secure-1PSIDTS`，支持 Cookie 字符串 / JSON 数组 / 会话 JSON） | StreamGenerate 原生流式解析（81 项 `f.req` + 模型头伪装）、`batchexecute` RPC（GetUserStatus 动态模型目录 / 5 小时与每周用量 / 模型配额）、`RotateCookies` 自动轮换、三协议入口、工具调用提示词协议 |
 | | `antigravity` | **Antigravity（agy CLI）** | `antigravity-oauth-token` / Refresh Token | 独立 Antigravity OAuth 客户端与 `daily-cloudcode-pa` 端点、Gemini 4 三档位 + Claude 5.5 模型目录、三协议入口、配额桶查询 |
 | **国际 IDE / 云开发** | `trae` | **Trae（字节国际 IDE）** | 云端浏览器 / 回调粘贴 | 原生设备证明、积分同步与自动签到 |
 | | `kiro` | **Kiro（AWS Q Developer）** | Refresh Token / 凭据 JSON | 原生 AWS `event-stream` 二进制帧解析、OIDC 自动续期 |
@@ -101,7 +101,7 @@
 ├── scripts/
 │   ├── build-server.mjs  # 语法校验并同步 src/ -> dist/（--check 校验源码/产物/扩展/版本四维一致）
 │   ├── bump-version.mjs  # 统一升级并校验 package.json、web/package.json 与前端缓存版本号
-│   └── smoke-test.mjs    # 88 项全链路端到端冒烟与回归测试门禁
+│   └── smoke-test.mjs    # 91 项全链路端到端冒烟与回归测试门禁
 ├── tests/                # Vitest 单元测试与集成测试
 ├── deploy/               # PM2 与 systemd 生产部署模板
 ├── docs/                 # 客户端指纹与协议对齐技术文档
@@ -132,11 +132,11 @@ ADMIN_PASSWORD="change-me-strong-password" PORT=3065 npm start
 ADMIN_PASSWORD="dev-password" PORT=3065 npm run dev
 ```
 
-### 校验与 86 项回归测试
+### 校验与 91 项回归测试
 
 ```bash
 npm run build:check   # 校验 src/dist 一致性、web/overlays 一致性与版本号统一
-npm run test:smoke    # 运行 86 项端到端回归测试门禁
+npm run test:smoke    # 运行 91 项端到端回归测试门禁
 ```
 
 ---

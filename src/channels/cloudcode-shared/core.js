@@ -30,7 +30,7 @@ function strVal(...xs) {
 export function cloudCodeVersion(profile) {
     return profile === 'antigravity'
         ? getDynamicClientVersion('antigravity', '1.5.32')
-        : getDynamicClientVersion('gemini', '0.74.0');
+        : getDynamicClientVersion('geminiCli', '0.74.0');
 }
 
 export function resolveCloudCodeEndpoint(credentials = {}, profile = 'gemini') {

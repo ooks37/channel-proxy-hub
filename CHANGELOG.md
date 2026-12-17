@@ -7,6 +7,23 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.11.3] — 2026-12-17
+
+### `gemini` 分舱改为 Gemini Web（gemini.google.com 网页客户端）独立反代
+- **协议核心（新增 `src/channels/gemini-web-shared/core.js`）**：实现 gemini.google.com 网页客户端协议——Cookie 会话解析（Cookie 字符串 / 浏览器 Cookie JSON 数组 / Cookie 对象 / `sessionJson`，合并 `Set-Cookie` 时保护有效认证 Cookie）、`GET /app` 初始化提取 `SNlM0e`/`cfb2h`/`FdrFJe`/`TuX5cc`/`qKIAYe`（`maxHeaderSize` 提升到 128KB 以容纳约 30KB 响应头）、`POST accounts.google.com/RotateCookies` 轮换 `__Secure-1PSIDTS`、StreamGenerate 请求构造（81 项 `inner_req_list` + 模型头 `x-goog-ext-525001261-jspb` / 会话 UUID）、`batchexecute` RPC（`otAQ7b` GetUserStatus 模型目录与账号状态、`jSf9Qc` GetUsageInfo 5 小时/每周用量、`qpEbW` CheckGeminiQuota、`aPya6c`/`GPRiHf`）、`content-push.googleapis.com/upload` 文件上传、模型容量推导与解析、错误分类与冷却。
+- **流式解析（`stream-translator.js`）**：新增 `parseGeminiWebStream()` 与 `upstreamProtocol: 'gemini-web'` 分发，采用括号配对扫描器（字符串/转义感知）提取 `)]}'` 后的帧，不依赖长度标记；支持候选文本 delta 对齐、思考过程（`candidate[37]`）、卡片内容兜底、indicator 完成判定、上游错误码（1013/1037/1050/1052/1060）与工具调用提示词协议（`buildGeminiWebToolTurn`）。
+- **分舱 pod（`src/channels/gemini/index.js`）**：`meta` 改为「Gemini Web (gemini.google.com)」，登录方式为粘贴网页 Cookie + 可选 `language`/`endpoint`；`ensureReadyForChat`（30 分钟轮换 / 20 分钟初始化）、`prepareChatRequest`（模型解析 + StreamGenerate）、`refreshCredentials`、`syncModels`（GetUserStatus 动态模型目录，写入 `capabilities.geminiWeb`）、`executeActivity('get_balance')`（状态校验 + 用量/配额）；内置 4 个种子模型（`gemini-auto` / `gemini-flash` / `gemini-flash-lite` / `gemini-pro`）。
+- **网关（`proxy-gateway.js`）**：`streamPrepared()` 对字符串/表单体与 `gemini-web` 保留原请求体（不再被 `{ ...body, stream: true }` 破坏）并设置 `Accept: */*`；401 刷新与聊天前 `credentialFingerprint` 纳入 `cookieHeader/at/lastInitAt`；调试日志脱敏 `at=`。
+- **传输（`account-transport.js`）**：`sendRawHttp()` 支持 `maxHeaderSize` 选项（8KB–1MB 夹取）。
+- **管理端与登录（`admin-channels.js` / `remote-login-manager.js` / `legacy-importer.js`）**：创建/导入/登录直录/PATCH 凭据替换全部走 Gemini Web Cookie 解析；PATCH 替换 Cookie 时保留 `language/endpoint/rotateUrl/uploadUrl/email` 并清理缓存令牌；身份去重键改为 `psid`；旧数据识别 `gemini` / `gemini-web` / `gemini.google.com`。
+- **续期与调度（`account-repo.js` / `channel-scheduler.js` / `activity-catalog.js` / `credit-token-ratios.js`）**：续期徽标 `Cookie 会话` / `缺 Cookie`；调度器按 30 分钟轮换 / 20 分钟初始化主动刷新；活动描述与计费档案更新为 Gemini Web。
+- **伪装与版本同步（`version-sync.js` / `protocol-sync-manager.js` / `disguise-audit.js` / `cloudcode-shared/core.js`）**：`CLIENT_VERSION_DEFAULTS.gemini` 改为 Gemini Web 手动项（无公开探测源，加入 `NO_PROBE_CLIENT_KEYS`）；新增 `geminiCli`（0.74.0，保留 npm 探测与安装包解析）作为 CloudCode 参考客户端；客户端目录扩为 18 项；UA 动态 Chrome 版本。
+- **前端（`web/src/components/AccountsTab.vue` + `dist/web/assets/index-BFEKiyvp.js`）**：Gemini 登录表单改为 Cookie 文本框 + 语言输入，Antigravity 保留 OAuth 表单。
+- **文档**：新增 `docs/gemini-web-protocol.md`；更新 `docs/antigravity-gemini-protocol.md`（改为 Antigravity/CloudCode 参考说明）、`README.md` 渠道表与 smoke 数量。
+- **测试**：test 88 收敛为 Antigravity + CloudCode 回归；新增 test 91 覆盖 Gemini Web 协议全链路（Cookie 解析、端点白名单、初始化、StreamGenerate 构造、帧解析、流式翻译、模型/配额、错误分类、mock 上游三协议端到端、并发单飞刷新、管理端 PATCH、计费/续期/调度/导入/伪装与前端产物标记），全量 **91/91** smoke 通过。
+
+---
+
 ## [v1.11.2] — 2026-12-17
 
 ### 深度审计修复：v1.11.0 三分舱并发刷新、额度解析、凭据替换、模型保留、版本探测与安装包解析

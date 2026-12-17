@@ -28,7 +28,8 @@ function redactSecretsInText(raw, maxLen = 65536) {
         .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***REDACTED***')
         .replace(/(?<![A-Za-z0-9_-])(sk-cph-|sk-ant-|sk-proj-|ms-|pt-|drt-|cpa_|cph_ps_|cph_rx_)[A-Za-z0-9_-]{6,}/g, '$1***REDACTED***')
         .replace(/(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g, 'AIza***REDACTED***')
-        .replace(/([?&](?:api_?key|key|token|access_token|secret|auth|password|sig|signature)=)[^&\s"'\\]+/gi, '$1***REDACTED***');
+        .replace(/([?&](?:api_?key|key|token|access_token|secret|auth|password|sig|signature)=)[^&\s"'\\]+/gi, '$1***REDACTED***')
+        .replace(/(^|[&?\s"'])(at=)[^&\s"'\\]+/gi, '$1$2***REDACTED***');
     return maxLen > 0 && scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen)}... [truncated]` : scrubbed;
 }
 function redactAndShrinkValue(val, maxStrLen = 4096, maxArrayLen = 32, depth = 0) {
@@ -1549,6 +1550,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     lease.account.credentials.jwt ||
                     lease.account.credentials.securityToken ||
                     lease.account.credentials.accessKey ||
+                    lease.account.credentials.cookieHeader ||
+                    lease.account.credentials.cookies ||
                     '');
                 try {
                     const res = await deps.refreshMutex.runExclusive(lease.account.id, async () => {
@@ -1559,6 +1562,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 latest.credentials.jwt ||
                                 latest.credentials.securityToken ||
                                 latest.credentials.accessKey ||
+                                latest.credentials.cookieHeader ||
+                                latest.credentials.cookies ||
                                 '')
                             : '';
                         if (latest && latestToken && latestToken !== failedToken) {
@@ -1633,6 +1638,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                         return JSON.stringify([
                             c.accessToken || c.access_token || c.jwt || c.securityToken || c.accessKey || '',
                             c.refreshToken || c.refresh_token || '',
+                            c.cookieHeader || c.cookies || '',
+                            c.at || '',
+                            c.lastInitAt || '',
                         ]);
                     };
                     const staleFingerprint = credentialFingerprint(lease.account);
@@ -1642,7 +1650,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             return null;
                         const freshFingerprint = credentialFingerprint(fresh);
                         // Another concurrent request refreshed/rotated credentials while this call waited for the lock.
-                        if (freshFingerprint !== staleFingerprint && (fresh.credentials?.accessToken || fresh.credentials?.access_token || fresh.credentials?.refreshToken || fresh.credentials?.refresh_token)) {
+                        if (freshFingerprint !== staleFingerprint && (fresh.credentials?.accessToken || fresh.credentials?.access_token || fresh.credentials?.refreshToken || fresh.credentials?.refresh_token || fresh.credentials?.cookieHeader || fresh.credentials?.cookies || fresh.credentials?.at)) {
                             return { account: fresh, credentials: fresh.credentials, alreadyRotated: true };
                         }
                         const updatedCreds = await pod.ensureReadyForChat(fresh, { signal: abortController.signal });
@@ -1691,7 +1699,11 @@ export function registerProxyGatewayRoutes(app, deps) {
                     const proto = p.upstreamProtocol ?? 'openai-chat';
                     const isGemini = proto === 'google-gemini' || proto === 'cloudcode-gemini';
                     const isDoubao = proto === 'doubao-native';
-                    const nextBody = (isGemini || isDoubao) ? { ...p.body } : { ...p.body, stream: true };
+                    const isGeminiWeb = proto === 'gemini-web';
+                    const preserveBody = isGemini || isDoubao || isGeminiWeb || typeof p.body === 'string' || Buffer.isBuffer(p.body);
+                    const nextBody = preserveBody
+                        ? (p.body && typeof p.body === 'object' && !Buffer.isBuffer(p.body) ? { ...p.body } : p.body)
+                        : { ...p.body, stream: true };
                     if (proto === 'openai-chat' && !nextBody.stream_options) {
                         nextBody.stream_options = { include_usage: true };
                     }
@@ -1707,7 +1719,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     const next = {
                         ...p,
                         url: nextUrl,
-                        headers: { ...p.headers, Accept: isDoubao ? 'text/event-stream, application/json' : 'text/event-stream' },
+                        headers: { ...p.headers, Accept: isGeminiWeb ? '*/*' : isDoubao ? 'text/event-stream, application/json' : 'text/event-stream' },
                         body: nextBody,
                     };
                     return typeof pod.signPreparedRequest === 'function'

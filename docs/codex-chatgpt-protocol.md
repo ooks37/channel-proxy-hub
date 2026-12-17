@@ -240,7 +240,7 @@ User-Agent / originator: 同 2.2         // 走默认 client
 - **安装包**（`resolveArtifactUrl('codex', v)`）：
   - 主包 `@openai/codex@<v>` 的 tarball（`https://registry.npmjs.org/@openai/codex/-/codex-<v>.tgz`）**只含 JS 包装器，不含二进制**，审计价值很低。
   - 平台二进制是同一个包的预发布版本 `@openai/codex@<v>-linux-x64`，tarball 为 `https://registry.npmjs.org/@openai/codex/-/codex-<v>-linux-x64.tgz`，0.169.0 已验证存在，带 `dist.integrity`。
-  - 推荐解析方式：`fetchJson('https://registry.npmmirror.com/@openai/codex/<v>-linux-x64')` 取 `dist.tarball` 和 `dist.integrity`；失败回退到 registry.npmjs.org（已实现于 `src/core/disguise/disguise-audit.js` `resolveArtifactUrl('codex', v)`；`gemini` 同理取 `@google/gemini-cli/<v>` `dist.tarball`，`antigravity` 显式跳过）。
+  - 推荐解析方式：`fetchJson('https://registry.npmmirror.com/@openai/codex/<v>-linux-x64')` 取 `dist.tarball` 和 `dist.integrity`；失败回退到 registry.npmjs.org（已实现于 `src/core/disguise/disguise-audit.js` `resolveArtifactUrl('codex', v)`；`geminiCli` 同理取 `@google/gemini-cli/<v>` `dist.tarball`，`gemini`（Gemini Web）与 `antigravity` 显式跳过）。
   - 解包后的二进制大约 294 MB，需要确认 `downloadArtifact` 的大小上限是否放得下。也可以只下载 tarball，不做解包分析。
 
 ---

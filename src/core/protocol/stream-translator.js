@@ -1598,6 +1598,329 @@ export async function* parseKiroNativeStream(chunks, options = {}) {
         return;
     yield { type: 'finish', reason: nextToolIdx > 0 ? 'tool_calls' : 'stop' };
 }
+const GEMINI_WEB_ARTIFACTS_RE = /https?:\/\/googleusercontent\.com\/(?:\w+\/)+\d+\n*/g;
+const GEMINI_WEB_CARD_CONTENT_RE = /^https?:\/\/googleusercontent\.com\/card_content\/\d+/;
+const GEMINI_WEB_FLICKER_RE = /\\+[`*_~].*$/;
+
+function geminiWebNested(data, path, fallback = null) {
+    let cur = data;
+    for (const key of path) {
+        if (Array.isArray(cur) && typeof key === 'number') {
+            if (key < 0 || key >= cur.length) return fallback;
+            cur = cur[key];
+        }
+        else if (cur && typeof cur === 'object' && typeof key === 'string' && key in cur) {
+            cur = cur[key];
+        }
+        else {
+            return fallback;
+        }
+        if (cur === null || cur === undefined) return fallback;
+    }
+    return cur === null || cur === undefined ? fallback : cur;
+}
+
+function geminiWebCleanText(s) {
+    if (!s) return '';
+    let out = String(s);
+    if (out.endsWith('\n```')) out = out.slice(0, -4);
+    out = out.replace(GEMINI_WEB_FLICKER_RE, '');
+    return out;
+}
+
+function geminiWebDelta(newRaw, lastSent, isFinal) {
+    const nextClean = isFinal ? newRaw : geminiWebCleanText(newRaw);
+    if (!lastSent) return { delta: nextClean, state: nextClean };
+    if (nextClean === lastSent) return { delta: '', state: lastSent };
+    if (nextClean.startsWith(lastSent)) {
+        return { delta: nextClean.slice(lastSent.length), state: nextClean };
+    }
+    if (lastSent.startsWith(nextClean)) {
+        return { delta: '', state: lastSent };
+    }
+    // Gemini sometimes rewrites the tail (flicker) or changes escaping; align by the longest
+    // suffix of the previously sent text that still appears in the new text.
+    const maxLen = Math.min(3000, lastSent.length, nextClean.length);
+    for (let k = maxLen; k >= 1; k--) {
+        const tail = lastSent.slice(-k);
+        const pos = nextClean.lastIndexOf(tail);
+        if (pos >= 0) {
+            return { delta: nextClean.slice(pos + k), state: nextClean };
+        }
+    }
+    return { delta: nextClean, state: nextClean };
+}
+
+/**
+ * Parser for Gemini Web StreamGenerate length-prefixed JSON frames.
+ * Each `wrb.fr` item carries an inner JSON string `[null, [cid, rid], metadata, null, candidates, ...]`.
+ * Emits canonical text / reasoning / tool_call / finish events; error codes surface as `error` events.
+ */
+export async function* parseGeminiWebStream(chunks, options = {}) {
+    let buffer = '';
+    let prefixChecked = false;
+    let scanIndex = 0;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let frameStart = -1;
+    const toolTurn = options?.toolTurn && options.toolTurn.active ? options.toolTurn : null;
+    let bufferedToolText = '';
+    const lastTexts = new Map();
+    const lastThoughts = new Map();
+    let sawAny = false;
+    let completed = false;
+
+    const resetFrame = () => {
+        scanIndex = 0;
+        depth = 0;
+        inString = false;
+        escaped = false;
+        frameStart = -1;
+    };
+    const stripPrefix = () => {
+        if (prefixChecked) return;
+        const prefix = ")]}'";
+        if (buffer.length < prefix.length && prefix.startsWith(buffer)) return;
+        if (buffer.startsWith(prefix)) buffer = buffer.slice(prefix.length);
+        prefixChecked = true;
+    };
+    const skipLeading = () => {
+        while (true) {
+            let i = 0;
+            while (i < buffer.length && /\s/.test(buffer[i])) i++;
+            if (i > 0) {
+                buffer = buffer.slice(i);
+                resetFrame();
+            }
+            const m = /^(\d+)\n/.exec(buffer);
+            if (m) {
+                buffer = buffer.slice(m[1].length);
+                resetFrame();
+                continue;
+            }
+            if (/^\d+$/.test(buffer)) return false;
+            return true;
+        }
+    };
+    const extractFrames = () => {
+        stripPrefix();
+        const frames = [];
+        if (!skipLeading()) return frames;
+        while (buffer.length > 0) {
+            if (frameStart < 0) {
+                const ch = buffer[scanIndex];
+                if (ch === undefined) break;
+                if (ch !== '[' && ch !== '{') {
+                    buffer = buffer.slice(scanIndex + 1);
+                    resetFrame();
+                    if (!skipLeading()) break;
+                    continue;
+                }
+                frameStart = scanIndex;
+                depth = 0;
+                inString = false;
+                escaped = false;
+            }
+            let idx = scanIndex;
+            let done = false;
+            for (; idx < buffer.length; idx++) {
+                const ch = buffer[idx];
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (inString) {
+                    if (ch === '\\') escaped = true;
+                    else if (ch === '"') inString = false;
+                    continue;
+                }
+                if (ch === '"') {
+                    inString = true;
+                }
+                else if (ch === '[' || ch === '{') {
+                    depth++;
+                }
+                else if (ch === ']' || ch === '}') {
+                    depth--;
+                    if (depth === 0) {
+                        idx++;
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            scanIndex = idx;
+            if (!done) break;
+            const chunk = buffer.slice(frameStart, idx);
+            buffer = buffer.slice(idx);
+            resetFrame();
+            try {
+                const parsed = JSON.parse(chunk);
+                if (Array.isArray(parsed)) frames.push(...parsed);
+                else frames.push(parsed);
+            }
+            catch {
+                // skip malformed frame
+            }
+            if (!skipLeading()) break;
+        }
+        return frames;
+    };
+
+    const emitDelta = function* (raw, lastMap, key, isFinal, isThought) {
+        const prev = lastMap.get(key) || '';
+        const { delta, state } = geminiWebDelta(raw, prev, isFinal);
+        lastMap.set(key, state);
+        if (!delta) return;
+        if (isThought) {
+            yield { type: 'reasoning', text: delta };
+            return;
+        }
+        if (toolTurn) {
+            bufferedToolText += delta;
+            return;
+        }
+        yield { type: 'text', text: delta };
+    };
+
+    const processItem = function* (item) {
+        if (!Array.isArray(item)) return;
+        if (item[0] !== 'wrb.fr') return;
+        // Fatal error codes carried on the envelope: part[5][2][0][1][0]
+        const errorCode = geminiWebNested(item, [5, 2, 0, 1, 0]);
+        if (errorCode) {
+            const code = Number(errorCode);
+            const statusCode = code === 1037 ? 429 : code === 1060 ? 429 : code === 1013 ? 503 : code === 1050 || code === 1052 ? 400 : 502;
+            const msg = code === 1037
+                ? 'Gemini Web 用量已达上限 (1037)，请切换其他模型或等待配额重置'
+                : code === 1060
+                    ? 'Gemini Web 当前 IP 被临时限制 (1060)，请更换代理或稍后重试'
+                    : code === 1050
+                        ? 'Gemini Web 模型与对话上下文不一致 (1050)，请开启新对话重试'
+                        : code === 1052
+                            ? 'Gemini Web 模型标识无效或暂不可用 (1052)'
+                            : code === 1013
+                                ? 'Gemini Web 临时错误 (1013)，请稍后重试'
+                                : `Gemini Web 上游返回错误 code=${code}`;
+            yield { type: 'error', message: msg, statusCode, rawPayload: { error_code: String(code), message: msg } };
+            return;
+        }
+        const innerStr = item[2];
+        if (typeof innerStr !== 'string' || !innerStr) return;
+        let inner;
+        try {
+            inner = JSON.parse(innerStr);
+        }
+        catch {
+            return;
+        }
+        if (!Array.isArray(inner)) return;
+        const contextStr = inner[25];
+        const isFinalChunk = typeof contextStr === 'string';
+        const candidates = Array.isArray(inner[4]) ? inner[4] : [];
+        if (candidates.length === 0) {
+            if (isFinalChunk) completed = true;
+            return;
+        }
+        for (let i = 0; i < candidates.length; i++) {
+            const cand = candidates[i];
+            if (!Array.isArray(cand)) continue;
+            const rcid = String(cand[0] || `idx_${i}`);
+            let text = geminiWebNested(cand, [1, 0], '');
+            if (typeof text !== 'string') text = '';
+            if (GEMINI_WEB_CARD_CONTENT_RE.test(text)) {
+                const alt = geminiWebNested(cand, [22, 0], '');
+                if (typeof alt === 'string' && alt) text = alt;
+            }
+            text = text.replace(GEMINI_WEB_ARTIFACTS_RE, '');
+            const thoughtsRaw = geminiWebNested(cand, [37, 0, 0], '');
+            const thoughts = typeof thoughtsRaw === 'string' ? thoughtsRaw : '';
+            const indicator = geminiWebNested(cand, [8, 0], null);
+            const isCompleted = indicator === 2;
+            if (isCompleted) completed = true;
+            const isFinal = isCompleted || indicator === null || isFinalChunk;
+            if (thoughts) {
+                for (const ev of emitDelta(thoughts, lastThoughts, rcid, isFinal, true)) {
+                    sawAny = true;
+                    yield ev;
+                }
+            }
+            if (text) {
+                for (const ev of emitDelta(text, lastTexts, rcid, isFinal, false)) {
+                    sawAny = true;
+                    yield ev;
+                }
+            }
+        }
+    };
+
+    const processFrames = function* (frames) {
+        for (const item of frames) {
+            for (const ev of processItem(item)) {
+                yield ev;
+                if (ev.type === 'error') return true;
+            }
+        }
+        return false;
+    };
+
+    for await (const chunk of chunks) {
+        buffer += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+        const frames = extractFrames();
+        if (frames.length > 0) {
+            const stop = yield* processFrames(frames);
+            if (stop) return;
+        }
+    }
+    // Flush any trailing complete frame left in the buffer
+    const tailFrames = extractFrames();
+    if (tailFrames.length > 0) {
+        const stop = yield* processFrames(tailFrames);
+        if (stop) return;
+    }
+
+    let sawToolCall = false;
+    if (toolTurn) {
+        let parsed = null;
+        const rawToolStr = bufferedToolText.trim();
+        const unfenced = rawToolStr.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+        try { parsed = JSON.parse(unfenced); } catch {}
+        if (!parsed && unfenced.includes(toolTurn.marker)) {
+            const sIdx = unfenced.indexOf('{');
+            const eIdx = unfenced.lastIndexOf('}');
+            if (sIdx >= 0 && eIdx > sIdx) {
+                try { parsed = JSON.parse(unfenced.slice(sIdx, eIdx + 1)); } catch {}
+            }
+        }
+        const calls = parsed?.[toolTurn.marker];
+        if (Array.isArray(calls) && calls.length > 0) {
+            const allowed = new Set(toolTurn.names || []);
+            let idx = 0;
+            for (const c of calls) {
+                if (c && typeof c.name === 'string' && (!allowed.size || allowed.has(c.name))) {
+                    sawToolCall = true;
+                    yield {
+                        type: 'tool_call',
+                        index: idx++,
+                        id: 'call_' + Math.random().toString(36).slice(2, 12),
+                        name: c.name,
+                        argumentsDelta: typeof c.arguments === 'string' ? c.arguments : JSON.stringify(c.arguments ?? {}),
+                    };
+                }
+            }
+        }
+        if (!sawToolCall && bufferedToolText) {
+            yield { type: 'text', text: bufferedToolText };
+            sawAny = true;
+        }
+    }
+    if (!sawAny && !sawToolCall && !completed) {
+        return;
+    }
+    yield { type: 'finish', reason: sawToolCall ? 'tool_calls' : 'stop' };
+}
+
 export function parseUpstreamStreamToCanonical(upstreamProtocol, chunks, options = {}) {
     if (upstreamProtocol === 'openai-responses')
         return parseOpenAiResponsesSseStream(chunks);
@@ -1607,6 +1930,8 @@ export function parseUpstreamStreamToCanonical(upstreamProtocol, chunks, options
         return parseGeminiSseStream(chunks);
     if (upstreamProtocol === 'cloudcode-gemini')
         return parseCloudCodeGeminiSseStream(chunks);
+    if (upstreamProtocol === 'gemini-web')
+        return parseGeminiWebStream(chunks, options);
     if (upstreamProtocol === 'trae-native')
         return parseTraeSseStream(chunks);
     if (upstreamProtocol === 'doubao-native')

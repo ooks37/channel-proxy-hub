@@ -343,7 +343,7 @@ const ACTIVITY_CLASSIFICATION = {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 ChatGPT 订阅 Codex 使用窗口与 credits 余额', recommendedCron: '' },
     },
     gemini: {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Gemini CLI / Google Cloud Code Assist 配额桶与重置时间', recommendedCron: '' },
+        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '校验 Gemini Web 会话 Cookie、同步模型目录并查询 5 小时/每周用量与模型配额', recommendedCron: '' },
     },
     antigravity: {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Antigravity / Google Cloud Code Assist 配额桶与重置时间', recommendedCron: '' },

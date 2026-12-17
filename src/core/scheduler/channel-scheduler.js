@@ -40,7 +40,7 @@ function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
 }
 function getAccountTokenFingerprint(acc) {
-    return String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || acc?.credentials?.securityToken || acc?.credentials?.accessKey || acc?.credentials?.workToken || acc?.credentials?.sessionid || acc?.credentials?.brmToken || acc?.credentials?.apiKey || '');
+    return String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || acc?.credentials?.securityToken || acc?.credentials?.accessKey || acc?.credentials?.workToken || acc?.credentials?.sessionid || acc?.credentials?.brmToken || acc?.credentials?.apiKey || acc?.credentials?.cookieHeader || '');
 }
 function isActivityAuthFailure(msg) {
     return /\b401\b|\b403\b|APIG\.030[13]|APIG\.0602|STS5\.180[46]|invalid_grant|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|凭据.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
@@ -166,12 +166,21 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
         const lastRefreshMs = rawLastRefresh > 0 ? (rawLastRefresh < 1e11 ? rawLastRefresh * 1000 : rawLastRefresh) : 0;
         return Boolean(lastRefreshMs && now - lastRefreshMs >= 8 * 86400_000);
     }
-    if (channelId === 'gemini' || channelId === 'antigravity') {
+    if (channelId === 'antigravity') {
         if (!refreshToken) return false;
         const rawExpGc = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
         const expMsGc = rawExpGc > 0 ? (rawExpGc < 1e11 ? rawExpGc * 1000 : rawExpGc) : decodeJwtIatAndExp(accessToken).expMs;
         if (!accessToken) return true;
         return Boolean(expMsGc && expMsGc - now <= 5 * 60_000);
+    }
+    if (channelId === 'gemini') {
+        const cookieHeader = String(account.credentials?.cookieHeader || account.credentials?.cookie || '').trim();
+        if (!cookieHeader) return false;
+        const lastRotate = Number(account.credentials?.lastRotateAt ?? 0);
+        const lastInit = Number(account.credentials?.lastInitAt ?? 0);
+        // Rotate __Secure-1PSIDTS every 30 minutes and refresh page tokens every 20 minutes.
+        if (!lastRotate || now - lastRotate >= 30 * 60_000) return true;
+        return !lastInit || now - lastInit >= 20 * 60_000;
     }
     if (channelId === 'aws-quick') {
         if (!refreshToken) return false;

@@ -4,10 +4,11 @@ import { parseCodeArtsSessionInput } from '../../channels/codearts/index.js';
 import { parseLoomySessionInput } from '../../channels/loomy/index.js';
 import { parseCodexAuthInput } from '../../channels/codex/index.js';
 import { parseCloudCodeAuthInput } from '../../channels/cloudcode-shared/core.js';
+import { parseGeminiWebSessionInput } from '../../channels/gemini-web-shared/core.js';
 function getLegacyCredFingerprint(creds) {
     if (!creds || typeof creds !== 'object')
         return '';
-    return String(creds.accessToken || creds.access_token || creds.personalToken || creds.personal_token || creds.token || creds.apiKey || creds.api_key || creds.jwt || creds.accessKey || creds.access_key || creds.access_key_id || creds.ak || creds.refreshToken || creds.refresh_token || '').trim();
+    return String(creds.accessToken || creds.access_token || creds.personalToken || creds.personal_token || creds.token || creds.apiKey || creds.api_key || creds.jwt || creds.accessKey || creds.access_key || creds.access_key_id || creds.ak || creds.refreshToken || creds.refresh_token || creds.cookieHeader || creds.cookie || creds.psid || '').trim();
 }
 export function classifyLegacyAccountChannel(raw) {
     const nested = raw.credentials && typeof raw.credentials === 'object' ? raw.credentials : {};
@@ -128,7 +129,7 @@ export function classifyLegacyAccountChannel(raw) {
     if (provider === 'antigravity' || provider === 'agy' || endpoint.includes('daily-cloudcode-pa.googleapis.com') || Boolean(raw.antigravityOauthToken || nested.antigravityOauthToken)) {
         return 'antigravity';
     }
-    if (provider === 'gemini' || provider === 'gemini-cli' || provider === 'geminicli' || provider === 'cloudcode' || endpoint.includes('cloudcode-pa.googleapis.com')) {
+    if (provider === 'gemini' || provider === 'gemini-web' || provider === 'geminiweb' || endpoint.includes('gemini.google.com')) {
         return 'gemini';
     }
     if (provider === 'codex' || provider === 'chatgpt' || provider === 'openai-codex' || endpoint.includes('chatgpt.com/backend-api/codex') || Boolean(raw.chatgptAccountId || nested.chatgptAccountId || raw.accountId && raw.refreshToken)) {
@@ -195,6 +196,20 @@ function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, e
         'refreshTokenExpiresAt',
         'organizationId',
         'organizationName',
+        'cookieHeader',
+        'cookie_header',
+        'cookie',
+        'cookies',
+        'sessionJson',
+        'session_json',
+        'language',
+        'hl',
+        'psid',
+        'psidts',
+        'rotateUrl',
+        'rotate_url',
+        'uploadUrl',
+        'upload_url',
     ]) {
         if (merged[k] !== undefined && merged[k] !== null && merged[k] !== '') {
             credentials[k] = merged[k];
@@ -263,10 +278,19 @@ function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, e
             // fallback to copied keys
         }
     }
-    if (targetChannel === 'gemini' || targetChannel === 'antigravity') {
+    if (targetChannel === 'antigravity') {
         try {
             const parsedCloud = parseCloudCodeAuthInput(merged, targetChannel);
             Object.assign(credentials, parsedCloud.credentials);
+        }
+        catch {
+            // fallback to copied keys
+        }
+    }
+    if (targetChannel === 'gemini') {
+        try {
+            const parsedWeb = parseGeminiWebSessionInput(merged);
+            Object.assign(credentials, parsedWeb.credentials);
         }
         catch {
             // fallback to copied keys

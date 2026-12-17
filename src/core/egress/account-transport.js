@@ -106,6 +106,7 @@ function sendRawHttp(urlStr, options, agent, isBoundProxy, proxyLabel) {
             ...(!agent && !isBoundProxy ? { lookup: createSafeDnsLookup() } : {}),
             timeout: headerTimeoutMs,
             signal: options.signal,
+            ...(Number(options.maxHeaderSize) > 0 ? { maxHeaderSize: Math.min(Math.max(Number(options.maxHeaderSize), 8192), 1024 * 1024) } : {}),
         }, (res) => {
             if (options.isStream) {
                 try {

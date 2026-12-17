@@ -281,15 +281,14 @@ export function evaluateAccountRenewal(acc) {
             tokenExpiresAt,
         };
     }
-    if (channelId === 'gemini' || channelId === 'antigravity') {
-        const label = channelId === 'gemini' ? 'Gemini CLI' : 'Antigravity';
+    if (channelId === 'antigravity') {
         if (refreshToken) {
             return {
                 channelSupportsRefresh: true,
                 renewable: true,
                 status: 'renewable',
                 badge: '可续期·Google',
-                method: `${label} Google OAuth RefreshToken`,
+                method: 'Antigravity Google OAuth RefreshToken',
                 detail: '已含 Google refresh_token，临期单飞自动续期（每 15 分钟巡检 + 401 无感刷新）；project / tier 自动从 loadCodeAssist 获取',
                 tokenExpiresAt,
             };
@@ -300,8 +299,22 @@ export function evaluateAccountRenewal(acc) {
             status: 'missing_material',
             badge: '缺RefreshToken',
             method: '仅 AccessToken',
-            detail: `当前 ${label} 账号只保存了 AccessToken（约 1 小时过期）；请粘贴 oauth_creds.json 或 refresh_token 以启用自动续期`,
+            detail: '当前 Antigravity 账号只保存了 AccessToken（约 1 小时过期）；请粘贴 antigravity-oauth-token / oauth_creds.json 或 refresh_token 以启用自动续期',
             tokenExpiresAt,
+        };
+    }
+    if (channelId === 'gemini') {
+        const hasCookie = Boolean(str('cookieHeader', 'cookie', 'cookies', 'sessionJson', 'psid'));
+        return {
+            channelSupportsRefresh: hasCookie,
+            renewable: false,
+            status: hasCookie ? 'cookie_session' : 'missing_material',
+            badge: hasCookie ? 'Cookie 会话' : '缺 Cookie',
+            method: 'Gemini Web Cookie',
+            detail: hasCookie
+                ? 'Gemini Web 网页会话 Cookie（__Secure-1PSID / __Secure-1PSIDTS）；后台每 15 分钟自动轮换 __Secure-1PSIDTS 并刷新页面令牌，失效时需重新登录 gemini.google.com 粘贴 Cookie'
+                : '缺少有效 __Secure-1PSID Cookie，请登录 gemini.google.com 后粘贴 Cookie 或 Cookie JSON',
+            tokenExpiresAt: null,
         };
     }
     if (channelId === 'kiro') {

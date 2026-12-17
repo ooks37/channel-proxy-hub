@@ -184,10 +184,10 @@ export const CHANNEL_BILLING_PROFILES = {
     },
     gemini: {
         billingKind: 'credits_tiered',
-        billingUnit: 'Google Cloud Code',
+        billingUnit: 'Gemini Web',
         cacheWeight: 0.1,
         outputWeight: 4,
-        note: 'Google Gemini CLI（Cloud Code Assist v1internal）：Google 账号 OAuth 登录，按模型档位与配额桶（tokenType）扣减，支持 refresh_token 自动续期与 loadCodeAssist 自动开通',
+        note: 'Google Gemini 网页客户端（gemini.google.com）：Cookie 会话（__Secure-1PSID / __Secure-1PSIDTS），经 StreamGenerate 协议调用并按 5 小时/每周用量与模型配额计费，支持 __Secure-1PSIDTS 自动轮换与页面令牌刷新',
     },
     antigravity: {
         billingKind: 'credits_tiered',

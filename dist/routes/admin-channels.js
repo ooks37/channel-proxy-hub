@@ -22,6 +22,7 @@ import { parseKimiWorkSessionInput } from '../channels/kimi-work/index.js';
 import { parseKiroCredentialsInput } from '../channels/kiro/index.js';
 import { parseCodexAuthInput } from '../channels/codex/index.js';
 import { parseCloudCodeAuthInput } from '../channels/cloudcode-shared/core.js';
+import { parseGeminiWebSessionInput } from '../channels/gemini-web-shared/core.js';
 import { parseAwsQuickCredentialsInput } from '../channels/aws-quick/index.js';
 import { parsePhanthyWorkSessionInput } from '../channels/phanthy-work/index.js';
 import { parseBohriumSessionInput } from '../channels/bohrium/index.js';
@@ -2705,7 +2706,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || 'Codex 凭据解析失败' });
             }
         }
-        if (channelId === 'gemini' || channelId === 'antigravity') {
+        if (channelId === 'antigravity') {
             try {
                 const parsedCloud = parseCloudCodeAuthInput(rawCreds, channelId);
                 for (const k of Object.keys(rawCreds))
@@ -2713,7 +2714,21 @@ export function registerAdminChannelRoutes(app, deps) {
                 Object.assign(rawCreds, parsedCloud.credentials);
             }
             catch (err) {
-                return reply.code(400).send({ error: err?.message || (channelId === 'gemini' ? 'Gemini CLI' : 'Antigravity') + ' 凭据解析失败' });
+                return reply.code(400).send({ error: err?.message || 'Antigravity 凭据解析失败' });
+            }
+        }
+        if (channelId === 'gemini') {
+            try {
+                const parsedWeb = parseGeminiWebSessionInput(rawCreds);
+                if (!parsedWeb.hasSession) {
+                    return reply.code(400).send({ error: 'Gemini Web 账号必须提供包含 __Secure-1PSID 的有效 Cookie' });
+                }
+                for (const k of Object.keys(rawCreds))
+                    delete rawCreds[k];
+                Object.assign(rawCreds, parsedWeb.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'Gemini Web 凭据解析失败' });
             }
         }
         if (typeof rawCreds.refreshToken === 'string' && rawCreds.refreshToken.trim()) {
@@ -3035,7 +3050,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 }
             }
         }
-        if ((channelId === 'gemini' || channelId === 'antigravity') && nextCreds && body.credentials && typeof body.credentials === 'object') {
+        if (channelId === 'antigravity' && nextCreds && body.credentials && typeof body.credentials === 'object') {
             const incoming = body.credentials;
             const hasCloudMaterial = ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'oauthJson', 'oauth_json', 'accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token']
                 .some((k) => typeof incoming[k] === 'string' && incoming[k].trim().length > 0) ||
@@ -3057,7 +3072,34 @@ export function registerAdminChannelRoutes(app, deps) {
                     Object.assign(nextCreds, parsedCloud.credentials);
                 }
                 catch (err) {
-                    return reply.code(400).send({ error: err?.message || (channelId === 'gemini' ? 'Gemini CLI' : 'Antigravity') + ' 凭据解析失败' });
+                    return reply.code(400).send({ error: err?.message || 'Antigravity 凭据解析失败' });
+                }
+            }
+        }
+        if (channelId === 'gemini' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            const incoming = body.credentials;
+            const hasCookieMaterial = ['cookieHeader', 'cookie_header', 'cookie', 'cookies', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'psid']
+                .some((k) => (typeof incoming[k] === 'string' && incoming[k].trim().length > 0) || (Array.isArray(incoming[k]) && incoming[k].length > 0));
+            if (hasCookieMaterial) {
+                try {
+                    const parseBase = { ...existing.credentials };
+                    for (const k of ['cookieHeader', 'cookie_header', 'cookie', 'cookies', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'psid', 'psidts', 'at', 'bl', 'fsid', 'pushId', 'sessionId', 'language', 'hl', 'lastInitAt', 'lastRotateAt', 'endpoint', 'baseUrl', 'base_url', 'rotateUrl', 'rotate_url', 'email', '_discoveredModels', 'modelHeaders'])
+                        delete parseBase[k];
+                    const parsedWeb = parseGeminiWebSessionInput({ ...parseBase, ...incoming });
+                    if (!parsedWeb.hasSession) {
+                        return reply.code(400).send({ error: 'Gemini Web 账号必须提供包含 __Secure-1PSID 的有效 Cookie' });
+                    }
+                    for (const k of ['language', 'endpoint', 'rotateUrl', 'uploadUrl', 'email']) {
+                        if (!parsedWeb.credentials[k] && existing.credentials?.[k])
+                            parsedWeb.credentials[k] = existing.credentials[k];
+                    }
+                    // A new cookie invalidates cached init tokens / discovered model catalog.
+                    for (const k of ['cookieHeader', 'cookie_header', 'cookie', 'cookies', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'psid', 'psidts', 'at', 'bl', 'fsid', 'pushId', 'sessionId', 'hl', 'lastInitAt', 'lastRotateAt', 'rotateUrl', 'rotate_url', '_discoveredModels', 'modelHeaders', 'endpoint', 'baseUrl', 'base_url'])
+                        delete nextCreds[k];
+                    Object.assign(nextCreds, parsedWeb.credentials);
+                }
+                catch (err) {
+                    return reply.code(400).send({ error: err?.message || 'Gemini Web 凭据解析失败' });
                 }
             }
         }
@@ -3386,8 +3428,15 @@ export function registerAdminChannelRoutes(app, deps) {
             const parsed = parseCodexAuthInput(rawCreds);
             return { ...rawCreds, ...parsed.credentials };
         }
-        if (channelId === 'gemini' || channelId === 'antigravity') {
+        if (channelId === 'antigravity') {
             const parsed = parseCloudCodeAuthInput(rawCreds, channelId);
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        if (channelId === 'gemini') {
+            const parsed = parseGeminiWebSessionInput(rawCreds);
+            if (!parsed.hasSession) {
+                throw new Error('Gemini Web 凭证缺少包含 __Secure-1PSID 的有效 Cookie');
+            }
             return { ...rawCreds, ...parsed.credentials };
         }
         if (channelId === 'opencode') {
@@ -3791,6 +3840,8 @@ export function registerAdminChannelRoutes(app, deps) {
                 securityToken: body.securityToken ? String(body.securityToken) : undefined,
                 orgId: body.orgId ? String(body.orgId) : undefined,
                 cookieHeader: body.cookieHeader ? String(body.cookieHeader) : undefined,
+                cookies: body.cookies && typeof body.cookies === 'object' ? body.cookies : undefined,
+                language: body.language ? String(body.language) : undefined,
                 modelAppKey: body.modelAppKey ? String(body.modelAppKey) : undefined,
                 modelAppSecret: body.modelAppSecret ? String(body.modelAppSecret) : undefined,
                 maasBaseUrl: body.maasBaseUrl ? String(body.maasBaseUrl) : undefined,

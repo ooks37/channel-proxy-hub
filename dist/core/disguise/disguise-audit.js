@@ -332,7 +332,9 @@ export async function resolveArtifactUrl(key, version) {
                 }
                 return { skipped: 'no dist.tarball for codex platform package' };
             }
-            case 'gemini': {
+            case 'gemini':
+                return { skipped: 'no public distribution URL (Gemini Web uses live browser session)' };
+            case 'geminiCli': {
                 const safeVer = validArtifactVersion(version);
                 if (!safeVer) return { skipped: 'invalid version' };
                 for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
