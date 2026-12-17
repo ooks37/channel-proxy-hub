@@ -7,6 +7,27 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.11.1] — 2026-12-17
+
+### 深度审计收尾：协议外接同步、在线热更新、异步热备与监控调度加固
+- **协议外接同步（`protocol-sync`）**：
+  - 禁止覆写的请求头扩充到代理/转发/鉴权类（`proxy-*`、`x-forwarded-*`、`x-real-*`、`cf-connecting-*`、`api-key`、`x-goog-api-key`、`chatgpt-account-id` 等前缀与精确名单）。
+  - 外接发布 Key 只存 SHA-256 摘要与掩码前缀，明文仅签发时返回一次；历史明文 Key 在首次验证成功后自动迁移为摘要。
+  - 待确认更新每个客户端 key 只保留最高版本（旧版本不会入队，也不会覆盖更新的待确认项）；应用按 `key@version` 精确选择并按版本从高到低执行，已应用后自动清理同 key 旧条目。
+  - `syncFromUpstream` 在接收端/总开关关闭时 fail-closed；生成 `receiveKey` 后写入实时配置对象（不再写进过期引用），并在每次 await 后重新定位上游条目。
+  - 推送统计口径修正：`no_matching_clients` 的跳过目标不再计入 `totalTargets`，并透传下游 `pendingCount`。
+  - `_doFetch` 定时器 `unref`，支持外部 signal 与关闭时 `abortInFlightFetches()`；内置客户端目录条目的 `revision` 不再误报为全局修订号。
+- **在线热更新（`update-manager`）**：
+  - 重启后的 `succeeded` 必须等看门狗写入 `healthOk:true`，仅比对 commit SHA 不再直接判成功。
+  - 自动检查定时器增加 generation guard，避免并发改配置产生双定时器链。
+  - GitHub compare API 提交列表被截断（>250）时改为查询 `/commits/{branch}` 获取真实分支 head。
+- **异步 SQLite 热备**：新增共享 `src/core/system/sqlite-backup.js`（better-sqlite3 `backup()` / node:sqlite `backup()`，仅无 API 时回退 `VACUUM INTO`）；`stats-repo.createHotBackup`、OSS 备份、管理端手动快照均改为异步在线备份并做磁盘余量检查；`listHotBackups` 同时识别手工 `hub-pre-vX.Y.Z-*.db` 备份。
+- **伪装监控**：`startSchedule` 增加 generation guard；`_saveState` 写失败时记录日志并返回结果；合并重复 import。
+- **界面与安全**：`isReceiver`/`isPublisher` 联合判断总开关（关闭时不再误报“已开启”）；`toggleRole` / `addUpstreamSource` 只提交变更字段；待确认更新按钮按 `key@version` 传参；版本对照与探测数量改为按快照动态显示；`autoPushOnDetect` 文案澄清其只作用于自定义探测；管理员密码最小长度提升到 8 位。
+- **测试**：新增第 89 项审计回归测试，全量 89/89 smoke 通过。
+
+---
+
 ## [v1.11.0] — 2026-12-17
 
 ### 新增三大官方订阅/云代码分舱：OpenAI Codex、Gemini CLI、Antigravity（agy），分舱总数 25 → 28

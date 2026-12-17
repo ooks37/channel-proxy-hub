@@ -1557,7 +1557,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         const body = req.body || {};
         const keepDays = body.keepDays != null ? Number(body.keepDays) : 7;
         const dir = path.join(path.dirname(deps.dbPath), 'backups');
-        return deps.statsRepo.createHotBackup(dir, keepDays);
+        return await deps.statsRepo.createHotBackup(dir, keepDays);
     });
     app.post('/api/backup/vacuum', async () => {
         const gs = deps.globalSettingsRepo.get();

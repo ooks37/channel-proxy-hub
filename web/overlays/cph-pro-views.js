@@ -1,6 +1,6 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.11.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.11.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.11.1';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.11.1';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -11726,13 +11726,16 @@ export function create_SettingsDisguiseWatchPanel() {
         }
       }
 
-      async function savePsConfig(extra = {}) {
+      async function savePsConfig(extra = {}, fieldsOnly = null) {
         if (psSaving.value) return;
         psSaving.value = true;
         try {
+          const payload = fieldsOnly && typeof fieldsOnly === 'object'
+            ? { ...fieldsOnly, ...extra }
+            : { ...psForm.value, ...extra };
           const res = await R.apiFetch('/api/system/protocol-sync/config', {
             method: 'PATCH',
-            body: JSON.stringify({ ...psForm.value, ...extra }),
+            body: JSON.stringify(payload),
           });
           hydratePs(res);
           if (res?.generatedReceiveKey) {
@@ -11804,7 +11807,9 @@ export function create_SettingsDisguiseWatchPanel() {
 
       async function toggleRole(field, val) {
         psForm.value[field] = Boolean(val);
-        await savePsConfig();
+        // Only send the toggled role: posting the whole form would carry the local master-switch value and
+        // silently save unsaved edits, and would prevent the backend from auto-enabling the module for a role.
+        await savePsConfig({}, { [field]: Boolean(val) });
       }
 
       async function addUpstreamSource() {
@@ -11821,7 +11826,7 @@ export function create_SettingsDisguiseWatchPanel() {
               const origin = typeof window !== 'undefined' ? window.location.origin : '';
               if (/^https?:\/\//i.test(origin) && !/^https?:\/\/(localhost|127\.0\.0\.1)(?::|$)/i.test(origin)) {
                 psForm.value.selfPublicUrl = origin;
-                await savePsConfig();
+                await savePsConfig({}, { selfPublicUrl: origin });
               }
             } catch { /* ignore */ }
           }
@@ -12219,15 +12224,16 @@ export function create_SettingsDisguiseWatchPanel() {
         { v: 720, label: '12 小时' }, { v: 1440, label: '24 小时' },
       ];
 
-      const isPublisher = computed(() => !!psForm.value.publisherEnabled);
-      const isReceiver = computed(() => !!psForm.value.receiverEnabled);
+      const isPublisher = computed(() => !!psForm.value.enabled && !!psForm.value.publisherEnabled);
+      const isReceiver = computed(() => !!psForm.value.enabled && !!psForm.value.receiverEnabled);
+      const clientCount = computed(() => Object.keys(status.value?.snapshot?.clients || {}).length || Object.keys(status.value?.bakedDefaults || {}).length || 0);
 
       return () => h('div', { style: { 'grid-column': '1 / -1', display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
         h('section', { class: 'cph-cfg-card' }, [
           h('div', { class: 'cph-cfg-head' }, [
             h('div', null, [
               h('div', { class: 'cph-cfg-title' }, '客户端伪装版本监控（内置可选）'),
-              h('div', { class: 'cph-cfg-sub' }, '定时探测 14 路官方客户端版本源，发现新版自动下载安装包并做全量请求伪装审计 · 上次巡检：' + fmtTimeBj(status.value?.state?.lastCheckAt)),
+              h('div', { class: 'cph-cfg-sub' }, `定时探测 ${clientCount.value} 路官方客户端版本源，发现新版自动下载安装包并做全量请求伪装审计 · 上次巡检：` + fmtTimeBj(status.value?.state?.lastCheckAt)),
             ]),
             h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
               h('button', { type: 'button', class: 'btn sm', disabled: loading.value, onClick: loadStatus }, loading.value ? '刷新中...' : '刷新'),
@@ -12289,7 +12295,7 @@ export function create_SettingsDisguiseWatchPanel() {
         h('section', { class: 'cph-cfg-card' }, [
           h('div', { class: 'cph-cfg-head' }, [
             h('div', null, [
-              h('div', { class: 'cph-cfg-title' }, '14 路官方客户端版本对照'),
+              h('div', { class: 'cph-cfg-title' }, `${clientCount.value} 路官方客户端版本对照`),
               h('div', { class: 'cph-cfg-sub' }, '内置基线 / 运行时生效版本 / 官方上游最新版本；「待同步」表示源码伪装常量尚未更新到新版本'),
             ]),
           ]),
@@ -12551,8 +12557,8 @@ export function create_SettingsDisguiseWatchPanel() {
                               h('span', { class: 'text-muted', style: { 'margin-left': '6px' } }, `来源 ${x.source || '-'} · ${fmtTimeBj(x.receivedAt)}`),
                             ]),
                             h('div', { class: 'row', style: { gap: '4px' } }, [
-                              h('button', { type: 'button', class: 'btn sm primary', disabled: !!psBusy.value, onClick: () => handleIncomingPending([x.key], true) }, '热生效'),
-                              h('button', { type: 'button', class: 'btn sm', disabled: !!psBusy.value, onClick: () => handleIncomingPending([x.key], false) }, '忽略'),
+                              h('button', { type: 'button', class: 'btn sm primary', disabled: !!psBusy.value, onClick: () => handleIncomingPending([`${x.key}@${x.version}`], true) }, '热生效'),
+                              h('button', { type: 'button', class: 'btn sm', disabled: !!psBusy.value, onClick: () => handleIncomingPending([`${x.key}@${x.version}`], false) }, '忽略'),
                             ]),
                           ]))),
                       ])
@@ -12570,7 +12576,7 @@ export function create_SettingsDisguiseWatchPanel() {
                     ]),
                     h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
                       h('input', { type: 'checkbox', checked: !!psForm.value.autoPushOnDetect, onChange: (ev) => { psForm.value.autoPushOnDetect = ev.target.checked; } }),
-                      h('span', null, '本机检测到客户端新版时自动推送给所有下游'),
+                      h('span', null, '自定义探测源命中新版本时自动推送给所有下游（伪装监控的推送由各自「自动对接推送给下游」开关控制）'),
                     ]),
                   ]),
 

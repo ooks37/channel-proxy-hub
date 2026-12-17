@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { assertBackupHeadroom, runOnlineSqliteBackup } from './sqlite-backup.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -92,57 +93,13 @@ export function manifestsDifferBeyondVersion({ pkg = [], lock = [] } = {}) {
 }
 
 /** Refuse a hot backup that would leave the volume nearly full (half-written backups + WAL growth). */
-function assertBackupHeadroom(dbPath, backupDir) {
-    if (typeof fs.statfsSync !== 'function') return;
-    let dbBytes = 0;
-    for (const f of [dbPath, `${dbPath}-wal`]) {
-        try {
-            dbBytes += fs.statSync(f).size;
-        }
-        catch {
-            // missing wal is fine
-        }
-    }
-    let st;
+function assertBackupHeadroomOrThrow(dbPath, backupDir) {
     try {
-        st = fs.statfsSync(backupDir);
+        assertBackupHeadroom(dbPath, backupDir);
     }
-    catch {
-        return;
+    catch (err) {
+        throw new Error(`${err?.message || err}，已拒绝更新`);
     }
-    const free = Number(st.bavail) * Number(st.bsize);
-    const need = Math.ceil(dbBytes * 1.2) + 64 * 1024 * 1024;
-    if (Number.isFinite(free) && free < need) {
-        throw new Error(`磁盘剩余空间不足：可用 ${(free / 1048576).toFixed(0)} MiB，热备至少需要 ${(need / 1048576).toFixed(0)} MiB，已拒绝更新`);
-    }
-}
-
-/**
- * Consistent online backup without blocking the event loop for the whole copy:
- * better-sqlite3 `db.backup()` / node:sqlite `backup()` copy pages incrementally across ticks.
- * Falls back to the synchronous `VACUUM INTO` only when neither API exists.
- */
-async function runOnlineSqliteBackup(adapter, target) {
-    const raw = adapter?.db;
-    if (raw && typeof raw.backup === 'function') {
-        await raw.backup(target);
-        return 'better-sqlite3-backup';
-    }
-    if (raw) {
-        try {
-            const sqlite = await import('node:sqlite');
-            if (typeof sqlite.backup === 'function') {
-                await sqlite.backup(raw, target);
-                return 'node-sqlite-backup';
-            }
-        }
-        catch {
-            // fall through to VACUUM INTO
-        }
-    }
-    const escaped = target.replace(/'/g, "''");
-    adapter.exec(`VACUUM INTO '${escaped}'`);
-    return 'vacuum-into';
 }
 
 const RESTART_FINAL_STATUSES = new Set(['succeeded', 'failed', 'rolled_back']);
@@ -358,6 +315,9 @@ export class SystemUpdateManager {
             return;
         }
         const intervalMs = cfg.autoCheckIntervalMin * 60_000;
+        // Generation guard: a concurrent updateConfig()/startAutoCheck() while an auto-check is awaiting
+        // the network must not leave the old timer chain alive next to the new one.
+        const gen = (this._autoCheckGen = (this._autoCheckGen || 0) + 1);
         const scheduleNext = (delayMs) => {
             this._autoCheckNextAt = Date.now() + delayMs;
             this._autoCheckTimer = setTimeout(async () => {
@@ -368,6 +328,7 @@ export class SystemUpdateManager {
                 } catch {
                     // ignore transient auto-check network failures
                 }
+                if (gen !== this._autoCheckGen) return;
                 const latestCfg = this.getConfig();
                 if (latestCfg.autoCheckIntervalMin > 0 && this._autoCheckTimer) {
                     scheduleNext(latestCfg.autoCheckIntervalMin * 60_000);
@@ -706,7 +667,11 @@ export class SystemUpdateManager {
         }
         if (!this.activeJob && persisted && persisted.status === 'restarting') {
             const isNewProcess = !persisted.pid || Number(persisted.pid) !== process.pid;
-            if (isNewProcess && local.commitSha && persisted.targetSha && local.commitSha === persisted.targetSha) {
+            const commitMatchesTarget = Boolean(local.commitSha && persisted.targetSha && local.commitSha === persisted.targetSha);
+            // Only the watchdog's own health probe may declare success: a matching commit alone does not
+            // prove /health came back (the old process may still be the one answering, or the new one may
+            // be crash-looping). Wait for the watchdog to write status=succeeded + healthOk=true.
+            if (isNewProcess && commitMatchesTarget && persisted.healthOk === true) {
                 persisted = {
                     ...persisted,
                     status: 'succeeded',
@@ -959,10 +924,27 @@ export class SystemUpdateManager {
                     try {
                         const cmpUrl = `https://api.github.com/repos/${config.repo}/compare/${encodeURIComponent(local.commitSha)}...${encodeURIComponent(config.branch)}`;
                         const cmp = await this._fetchGitHubJson(cmpUrl, config.proxyId);
-                        remoteSha = String(cmp?.commits?.[cmp.commits.length - 1]?.sha || cmp?.base_commit?.sha || local.commitSha);
-                        aheadCount = Math.max(0, Number(cmp?.ahead_by || 0));
+                        const cmpCommits = Array.isArray(cmp?.commits) ? cmp.commits : [];
+                        const cmpAhead = Math.max(0, Number(cmp?.ahead_by || 0));
+                        if (cmpAhead > cmpCommits.length) {
+                            // The compare API truncates its commit list (250); the last returned commit is then
+                            // NOT the branch head. Resolve the true head explicitly.
+                            try {
+                                const head = await this._fetchGitHubJson(
+                                    `https://api.github.com/repos/${config.repo}/commits/${encodeURIComponent(config.branch)}`,
+                                    config.proxyId,
+                                );
+                                if (head?.sha) remoteSha = String(head.sha);
+                            } catch {
+                                // fall back to the newest commit returned by compare
+                            }
+                        }
+                        if (!remoteSha) {
+                            remoteSha = String(cmpCommits[cmpCommits.length - 1]?.sha || cmp?.base_commit?.sha || local.commitSha);
+                        }
+                        aheadCount = cmpAhead;
                         localAheadCount = Math.max(0, Number(cmp?.behind_by || 0));
-                        commits = (Array.isArray(cmp?.commits) ? cmp.commits : [])
+                        commits = cmpCommits
                             .slice(-15)
                             .reverse()
                             .map((c) => ({
@@ -1125,7 +1107,7 @@ export class SystemUpdateManager {
         if (fs.existsSync(target)) {
             fs.rmSync(target, { force: true });
         }
-        assertBackupHeadroom(this.dbPath, backupDir);
+        assertBackupHeadroomOrThrow(this.dbPath, backupDir);
         try {
             await runOnlineSqliteBackup(this.db, target);
         }

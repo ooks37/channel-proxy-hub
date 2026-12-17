@@ -24,13 +24,50 @@ const PUSH_RETRY_DELAYS_MS = process.env.NODE_ENV === 'test' ? [5, 10] : [1000, 
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const FORBIDDEN_OVERRIDE_HEADERS = new Set([
     'authorization',
+    'proxy-authorization',
     'x-api-key',
+    'api-key',
+    'x-goog-api-key',
+    'x-auth-token',
+    'x-access-token',
+    'x-session-token',
+    'x-protocol-sync-key',
+    'chatgpt-account-id',
     'cookie',
+    'set-cookie',
     'host',
+    'origin',
+    'referer',
     'content-length',
     'transfer-encoding',
     'connection',
+    'keep-alive',
+    'te',
+    'trailer',
+    'upgrade',
+    'expect',
 ]);
+const FORBIDDEN_OVERRIDE_PREFIXES = ['proxy-', 'x-forwarded-', 'x-real-', 'forwarded', 'via', 'cf-connecting-', 'cf-ray', 'x-original-', 'x-rewrite-'];
+
+function isForbiddenOverrideHeader(name) {
+    const lower = String(name || '').trim().toLowerCase();
+    if (!lower) return true;
+    if (FORBIDDEN_OVERRIDE_HEADERS.has(lower)) return true;
+    return FORBIDDEN_OVERRIDE_PREFIXES.some((p) => lower === p || lower.startsWith(p));
+}
+
+function hashSyncKey(key) {
+    return crypto.createHash('sha256').update(String(key || ''), 'utf8').digest('hex');
+}
+
+/** Return whichever of two version strings is higher (either may be empty). */
+function pickHigherVersion(a, b) {
+    const x = String(a || '').trim();
+    const y = String(b || '').trim();
+    if (!x) return y;
+    if (!y) return x;
+    return compareSemver(x, y) >= 0 ? x : y;
+}
 
 export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'workbuddyCn', label: 'WorkBuddy 国内版', channelId: 'workbuddy-cn', version: CLIENT_VERSION_DEFAULTS.workbuddyCn.version, autoProbe: true },
@@ -101,7 +138,7 @@ export function applyRuntimeProtocolOverrides(channelId, prepared) {
             for (const [hk, hv] of Object.entries(entry.headers)) {
                 const name = String(hk || '').trim();
                 if (!name || !/^[A-Za-z0-9-]+$/.test(name)) continue;
-                if (FORBIDDEN_OVERRIDE_HEADERS.has(name.toLowerCase())) continue;
+                if (isForbiddenOverrideHeader(name)) continue;
                 const val = interpolate(hv).trim();
                 if (val && !HEADER_CTRL_RE.test(val)) setHeader(name, val);
             }
@@ -165,7 +202,7 @@ function sanitizeHeadersMap(raw) {
     for (const [k, v] of Object.entries(raw)) {
         const name = String(k || '').trim();
         if (!name || !/^[A-Za-z0-9-]+$/.test(name)) continue;
-        if (FORBIDDEN_OVERRIDE_HEADERS.has(name.toLowerCase())) continue;
+        if (isForbiddenOverrideHeader(name)) continue;
         const val = String(v ?? '').trim();
         if (val && !HEADER_CTRL_RE.test(val)) out[name.toLowerCase() === 'user-agent' ? 'User-Agent' : name] = val.slice(0, 512);
     }
@@ -341,11 +378,32 @@ export class ProtocolSyncManager {
         const ctrl = new AbortController();
         const timeoutMs = Number(init.timeoutMs) || 15_000;
         const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-        const { timeoutMs: _ignore, redirect: _redirect, ...rest } = init;
+        timer.unref?.();
+        const { timeoutMs: _ignore, redirect: _redirect, signal: extSignal, ...rest } = init;
+        // Link an optional caller signal (e.g. shutdown abort) into this request's controller.
+        if (extSignal) {
+            if (extSignal.aborted) ctrl.abort();
+            else if (typeof extSignal.addEventListener === 'function') {
+                extSignal.addEventListener('abort', () => { try { ctrl.abort(); } catch { /* ignore */ } }, { once: true });
+            }
+        }
+        if (!this._inflightFetches) this._inflightFetches = new Set();
+        this._inflightFetches.add(ctrl);
         // Redirects are disallowed by default on federation calls to prevent redirect-based SSRF.
         return Promise.resolve()
             .then(() => f(url, { ...rest, redirect: 'error', signal: ctrl.signal }))
-            .finally(() => clearTimeout(timer));
+            .finally(() => {
+                clearTimeout(timer);
+                this._inflightFetches?.delete(ctrl);
+            });
+    }
+
+    /** Abort every in-flight federation request (used during graceful shutdown). */
+    abortInFlightFetches() {
+        for (const ctrl of this._inflightFetches || []) {
+            try { ctrl.abort(); } catch { /* ignore */ }
+        }
+        this._inflightFetches?.clear();
     }
 
     listEffectiveClients() {
@@ -408,7 +466,7 @@ export class ProtocolSyncManager {
             publishKeys: (this._state.publishKeys || []).map((k) => ({
                 id: k.id,
                 label: k.label,
-                keyMasked: maskSyncKey(k.key),
+                keyMasked: k.keyMasked || maskSyncKey(k.key),
                 enabled: k.enabled !== false,
                 allowedClients: k.allowedClients || ['*'],
                 createdAt: k.createdAt,
@@ -627,10 +685,12 @@ export class ProtocolSyncManager {
         const label = String(input.label || '').trim().slice(0, 64) || `外部同步密钥-${this._state.publishKeys.length + 1}`;
         const allowedClients = sanitizeClientFilter(input.allowedClients);
         const key = generateSyncKey('cph_ps_');
+        // Only a SHA-256 digest + masked display prefix are persisted; the plaintext is returned once.
         const rec = {
             id: `psk-${crypto.randomBytes(6).toString('hex')}`,
             label,
-            key,
+            keyHash: hashSyncKey(key),
+            keyMasked: maskSyncKey(key),
             enabled: true,
             allowedClients,
             createdAt: new Date().toISOString(),
@@ -639,7 +699,7 @@ export class ProtocolSyncManager {
         };
         this._state.publishKeys.unshift(rec);
         this._saveState();
-        return { ok: true, keyRecord: { ...rec, keyMasked: maskSyncKey(key) }, plainKey: key };
+        return { ok: true, keyRecord: { ...rec }, plainKey: key };
     }
 
     updatePublishKey(id, patch = {}) {
@@ -666,8 +726,19 @@ export class ProtocolSyncManager {
         }
         const token = extractBearerOrHeaderKey(req);
         if (!token) return { ok: false, status: 401, error: '缺少外接协议同步 Key (Authorization: Bearer / X-Protocol-Sync-Key)' };
-        const matched = this._state.publishKeys.find((k) => k.enabled !== false && timingSafeStrEqual(k.key, token));
+        const tokenHash = hashSyncKey(token);
+        const matched = this._state.publishKeys.find((k) => {
+            if (k.enabled === false) return false;
+            if (k.keyHash) return timingSafeStrEqual(k.keyHash, tokenHash);
+            return Boolean(k.key) && timingSafeStrEqual(k.key, token);
+        });
         if (!matched) return { ok: false, status: 401, error: '外接协议同步 Key 无效或已停用' };
+        if (!matched.keyHash && matched.key) {
+            // Lazy migration: replace legacy plaintext keys with their digest on first successful use.
+            matched.keyHash = hashSyncKey(matched.key);
+            matched.keyMasked = matched.keyMasked || maskSyncKey(matched.key);
+            delete matched.key;
+        }
         const now = Date.now();
         matched.lastUsedAt = new Date(now).toISOString();
         matched.useCount = Number(matched.useCount || 0) + 1;
@@ -777,7 +848,7 @@ export class ProtocolSyncManager {
             notes: c.notes || '',
             enabled: c.enabled !== false,
             updatedAt: c.updatedAt,
-            revision: c.revision || this._state.revision,
+            revision: Number.isFinite(Number(c.revision)) ? Number(c.revision) : 0,
         }));
         return {
             ok: true,
@@ -799,7 +870,7 @@ export class ProtocolSyncManager {
             return true;
         });
         if (targets.length === 0) {
-            return { ok: true, pushedCount: 0, results: [] };
+            return { ok: true, pushedCount: 0, totalTargets: 0, results: [] };
         }
         const onlyKeys = Array.isArray(clientKeys) && clientKeys.length > 0 ? clientKeys : null;
         // Bounded-concurrency fan-out; result order follows the target order.
@@ -812,16 +883,20 @@ export class ProtocolSyncManager {
             }
         };
         await Promise.all(Array.from({ length: Math.min(PUSH_CONCURRENCY, targets.length) }, worker));
-        const okCount = results.filter((r) => r.ok && !r.skipped).length;
+        // Skipped targets (no matching clients) are not counted as push targets so the UI ratio is truthful.
+        const effective = results.filter((r) => r && !r.skipped);
+        const okCount = effective.filter((r) => r.ok).length;
+        const pendingCount = effective.reduce((sum, r) => sum + (Number(r.pendingCount) || 0), 0);
         this._pushHistory({
             type: 'push-broadcast',
             trigger,
-            totalTargets: targets.length,
+            totalTargets: effective.length,
             okCount,
+            pendingCount,
             clientKeys: clientKeys || ['*'],
         });
         this._saveState();
-        return { ok: true, pushedCount: okCount, totalTargets: targets.length, results };
+        return { ok: true, pushedCount: okCount, totalTargets: effective.length, pendingCount, results };
     }
 
     /** One HTTP attempt. `retryable` is true only for transient failures (network/timeout, 429, 5xx). */
@@ -888,6 +963,7 @@ export class ProtocolSyncManager {
                 ok: true,
                 status: r.status,
                 appliedCount: Number(r.parsed?.appliedCount ?? payload.clients.length),
+                pendingCount: Number(r.parsed?.pendingCount ?? 0) || 0,
                 attempts,
                 latencyMs,
             };
@@ -985,7 +1061,8 @@ export class ProtocolSyncManager {
             }
             const existing = this._state.clients[rawKey];
             const builtin = BUILTIN_BY_KEY.get(rawKey);
-            const curVer = existing?.version || (Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, rawKey) ? getDynamicClientVersion(rawKey) : builtin?.version) || '';
+            const runtimeVer = Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, rawKey) ? getDynamicClientVersion(rawKey) : '';
+            const curVer = pickHigherVersion(existing?.version, runtimeVer) || builtin?.version || '';
             const sameMeta = existing
                 && existing.version === ver
                 && (existing.userAgent || '') === String(item.userAgent || '')
@@ -996,8 +1073,15 @@ export class ProtocolSyncManager {
             }
             if (!autoApply) {
                 // Selective mode: keep the incoming item as a pending decision for the admin to apply or dismiss.
+                // Only one pending entry per client key is kept: a newer version replaces older ones, an older
+                // version never displaces a newer pending version (prevents apply-order downgrades).
                 const pendingList = this._state.incomingPending || (this._state.incomingPending = []);
-                const idx = pendingList.findIndex((x) => x.key === rawKey && x.version === ver);
+                const sameKey = pendingList.filter((x) => x.key === rawKey);
+                const bestPending = sameKey.reduce((best, x) => (!best || compareSemver(x.version, best) > 0 ? x.version : best), '');
+                if (bestPending && compareSemver(ver, bestPending) < 0) {
+                    skipped.push({ key: rawKey, reason: 'older_than_pending', pendingVersion: bestPending });
+                    continue;
+                }
                 const entry = {
                     key: rawKey,
                     label: String(item.label || existing?.label || builtin?.label || rawKey).slice(0, 80),
@@ -1011,9 +1095,9 @@ export class ProtocolSyncManager {
                     source,
                     receivedAt: new Date().toISOString(),
                 };
-                if (idx >= 0) pendingList[idx] = entry;
-                else pendingList.unshift(entry);
-                if (pendingList.length > 200) pendingList.length = 200;
+                // Drop older pending entries for the same key, then upsert this one at the head.
+                this._state.incomingPending = [entry, ...pendingList.filter((x) => x.key !== rawKey)];
+                if (this._state.incomingPending.length > 200) this._state.incomingPending.length = 200;
                 skipped.push({ key: rawKey, reason: 'pending_manual_apply' });
                 continue;
             }
@@ -1021,6 +1105,10 @@ export class ProtocolSyncManager {
             if (curVer && compareSemver(ver, curVer) < 0) {
                 skipped.push({ key: rawKey, reason: 'older_version' });
                 continue;
+            }
+            // A successfully auto-applied update supersedes any stale pending entry for the same client key.
+            if (Array.isArray(this._state.incomingPending) && this._state.incomingPending.length > 0) {
+                this._state.incomingPending = this._state.incomingPending.filter((x) => x.key !== rawKey || compareSemver(x.version, ver) > 0);
             }
             const saved = this.upsertClientProtocol({
                 key: rawKey,
@@ -1040,14 +1128,17 @@ export class ProtocolSyncManager {
     applyIncomingPending({ keys = null, apply = true } = {}) {
         const list = this._state.incomingPending || [];
         if (list.length === 0) return { ok: true, applied: [], skipped: [], remaining: 0 };
-        const wanted = Array.isArray(keys) && keys.length > 0
-            ? new Set(keys.map((k) => typeof k === 'string' ? k : `${k?.key}@${k?.version}`))
+        // Keys may be "key@version" (exact row, as the UI sends) or a bare key (all versions of that key).
+        const rawWanted = Array.isArray(keys) && keys.length > 0
+            ? keys.map((k) => typeof k === 'string' ? k : `${k?.key}@${k?.version}`).filter(Boolean)
             : null;
+        const wantedIds = rawWanted ? new Set(rawWanted.filter((s) => s.includes('@'))) : null;
+        const wantedKeys = rawWanted ? new Set(rawWanted.filter((s) => !s.includes('@'))) : null;
         const selected = [];
         const rest = [];
         for (const item of list) {
             const id = `${item.key}@${item.version}`;
-            if (!wanted || wanted.has(id) || wanted.has(item.key)) selected.push(item);
+            if (!rawWanted || wantedIds.has(id) || wantedKeys.has(item.key)) selected.push(item);
             else rest.push(item);
         }
         if (!apply) {
@@ -1058,10 +1149,13 @@ export class ProtocolSyncManager {
         }
         const applied = [];
         const skipped = [];
-        for (const item of selected) {
+        // Apply the highest version first per key so a stale lower-version row can never overwrite a newer one.
+        const ordered = [...selected].sort((a, b) => compareSemver(b.version, a.version));
+        for (const item of ordered) {
             const existing = this._state.clients[item.key];
             const builtin = BUILTIN_BY_KEY.get(item.key);
-            const curVer = existing?.version || (Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, item.key) ? getDynamicClientVersion(item.key) : builtin?.version) || '';
+            const runtimeVer = Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, item.key) ? getDynamicClientVersion(item.key) : '';
+            const curVer = pickHigherVersion(existing?.version, runtimeVer) || builtin?.version || '';
             if (curVer && compareSemver(item.version, curVer) < 0) {
                 // Stale pending entry (runtime already moved past it): drop it instead of downgrading.
                 skipped.push({ key: item.key, version: item.version, reason: 'older_version', current: curVer });
@@ -1084,10 +1178,16 @@ export class ProtocolSyncManager {
                 rest.push({ ...item, error: err?.message || String(err) });
             }
         }
-        this._state.incomingPending = rest;
+        // Drop any remaining pending rows for keys that were applied at >= their version.
+        const appliedVerByKey = new Map(applied.map((a) => [a.key, a.version]));
+        const leftover = rest.filter((x) => {
+            const av = appliedVerByKey.get(x.key);
+            return !(av && compareSemver(x.version, av) <= 0);
+        });
+        this._state.incomingPending = leftover;
         this._pushHistory({ type: 'incoming-applied', applied: applied.map((a) => `${a.key}@${a.version}`), skipped: skipped.map((x) => `${x.key}@${x.version}`), dismissed: 0 });
         this._saveState();
-        return { ok: true, applied, skipped, remaining: rest.length };
+        return { ok: true, applied, skipped, remaining: leftover.length };
     }
 
     // ── Outbound Upstream Sources (connect using someone else's external Key!) ──
@@ -1133,18 +1233,30 @@ export class ProtocolSyncManager {
     async syncFromUpstream(id, { registerPush = null } = {}) {
         const ups = this._state.upstreams.find((u) => u.id === id);
         if (!ups) throw new Error('上游同步源不存在');
-        const cfg = this._state.config;
-        const shouldRegisterPush = (registerPush ?? ups.autoRegisterPush) && Boolean(cfg.selfPublicUrl) && Boolean(cfg.receiverEnabled);
+        // Fail closed when the receiver is switched off: registering a push callback on the upstream while
+        // our own /receive answers 403 only produces failed pushes on the upstream side.
+        if (!this._state.config.enabled || !this._state.config.receiverEnabled) {
+            const err = new Error('当前实例未开启协议更新接收端（总开关与接收端开关均需开启）');
+            err.statusCode = 409;
+            throw err;
+        }
+        const cfg0 = this._state.config;
+        const shouldRegisterPush = (registerPush ?? ups.autoRegisterPush) && Boolean(cfg0.selfPublicUrl) && Boolean(cfg0.receiverEnabled);
         let res;
         let usedMode = 'pull';
         try {
             await this._assertResolvedSafe(ups.baseUrl);
             if (shouldRegisterPush) {
-                if (!cfg.receiveKey) {
-                    cfg.receiveKey = generateSyncKey('cph_rx_');
+                // Re-read the live config after the await: saveConfig may have replaced this._state.config.
+                // Mutating a stale object would lose a freshly generated receiveKey while the upstream
+                // has already registered the callback with it.
+                if (!this._state.config.receiveKey) {
+                    this._state.config.receiveKey = generateSyncKey('cph_rx_');
+                    this._saveState();
                 }
+                const cfg = this._state.config;
                 usedMode = 'subscribe+pull';
-                const callbackUrl = `${cfg.selfPublicUrl.replace(/\/+$/, '')}/api/protocol-sync/receive`;
+                const callbackUrl = `${String(cfg.selfPublicUrl || '').replace(/\/+$/, '')}/api/protocol-sync/receive`;
                 res = await this._doFetch(`${ups.baseUrl}/api/protocol-sync/subscribe`, {
                     method: 'POST',
                     headers: {
@@ -1189,28 +1301,31 @@ export class ProtocolSyncManager {
             }
             const text = await res.text().catch(() => '');
             const data = safeJsonParse(text, null);
-            ups.lastSyncAt = new Date().toISOString();
+            // The upstream entry object itself is part of the live state; re-locate it defensively in case a
+            // concurrent saveConfig replaced the state object during the network awaits.
+            const liveUps = this._state.upstreams.find((u) => u.id === id) || ups;
+            liveUps.lastSyncAt = new Date().toISOString();
             if (!res.ok || !data?.ok) {
                 const errMsg = data?.error || text.slice(0, 200) || `HTTP ${res.status}`;
-                ups.lastSyncStatus = `HTTP ${res.status}`;
-                ups.lastSyncError = errMsg;
+                liveUps.lastSyncStatus = `HTTP ${res.status}`;
+                liveUps.lastSyncError = errMsg;
                 this._saveState();
-                throw new Error(`同步上游 [${ups.name}] 失败: ${errMsg}`);
+                throw new Error(`同步上游 [${liveUps.name}] 失败: ${errMsg}`);
             }
             const items = Array.isArray(data.clients) ? data.clients : [];
             const applied = this._applyIncomingClients(items, {
-                filter: ups.clientFilter || ['*'],
-                source: `upstream:${ups.name}`,
-                autoApply: ups.autoApply !== false,
+                filter: liveUps.clientFilter || ['*'],
+                source: `upstream:${liveUps.name}`,
+                autoApply: liveUps.autoApply !== false,
             });
-            ups.lastSyncStatus = 'ok';
-            ups.lastSyncError = null;
-            ups.lastRevision = Number(data.revision || ups.lastRevision || 0);
-            if (shouldRegisterPush && usedMode === 'subscribe+pull') ups.subscribed = true;
+            liveUps.lastSyncStatus = 'ok';
+            liveUps.lastSyncError = null;
+            liveUps.lastRevision = Number(data.revision || liveUps.lastRevision || 0);
+            if (shouldRegisterPush && usedMode === 'subscribe+pull') liveUps.subscribed = true;
             this._pushHistory({
                 type: 'upstream-sync',
                 mode: usedMode,
-                upstreamName: ups.name,
+                upstreamName: liveUps.name,
                 receivedCount: items.length,
                 appliedCount: applied.applied.length,
             });
@@ -1218,20 +1333,21 @@ export class ProtocolSyncManager {
             return {
                 ok: true,
                 mode: usedMode,
-                subscribed: Boolean(ups.subscribed),
+                subscribed: Boolean(liveUps.subscribed),
                 receivedCount: items.length,
                 appliedCount: applied.applied.length,
                 applied: applied.applied,
                 pendingCount: applied.skipped.filter((x) => x.reason === 'pending_manual_apply').length,
                 skippedCount: applied.skipped.length,
-                revision: ups.lastRevision,
+                revision: liveUps.lastRevision,
             };
         } catch (err) {
-            ups.lastSyncAt = new Date().toISOString();
-            if (!ups.lastSyncStatus || ups.lastSyncStatus === 'ok') {
-                ups.lastSyncStatus = 'error';
+            const liveUps = this._state.upstreams.find((u) => u.id === id) || ups;
+            liveUps.lastSyncAt = new Date().toISOString();
+            if (!liveUps.lastSyncStatus || liveUps.lastSyncStatus === 'ok') {
+                liveUps.lastSyncStatus = 'error';
             }
-            ups.lastSyncError = err?.message || String(err);
+            liveUps.lastSyncError = err?.message || String(err);
             this._saveState();
             throw err;
         }

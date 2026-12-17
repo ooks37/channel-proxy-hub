@@ -73,7 +73,7 @@
 ## 2026-12-16 内置可选客户端伪装监控（v1.7.0）
 
 - 原 `dd-disguise-watch` 附属项目的「官方版本巡检 → 下载安装包 → 请求伪装审计 → 告警」流程已作为**可选内置模块**合并进主项目：`src/core/disguise/disguise-audit.js` + `src/core/disguise/disguise-watch-manager.js`，控制台入口 `系统设置 → 伪装监控`（`#settings/disguise`），默认关闭。
-- 14 路版本探测复用 `src/core/disguise/version-sync.js` 的 `probeVersion`（已导出），不再维护第二份探测实现；审计覆盖 14 项 `CLIENT_VERSION_DEFAULTS`、11 个通道版本常量、4 个 fallback 常量（含 phanthyLauncher）与 4 组 UA 字符串，并扫描旧版本残留。
+- 14 路版本探测复用 `src/core/disguise/version-sync.js` 的 `probeVersion`（已导出），不再维护第二份探测实现；审计覆盖全部 `CLIENT_VERSION_DEFAULTS`（当前 17 项）、11 个通道版本常量、4 个 fallback 常量（含 phanthyLauncher）与 4 组 UA 字符串，并扫描旧版本残留。
 - 状态/配置存于 SQLite `app_meta`（`disguise_watch_config_v1` / `disguise_watch_state_v1`），同一 `key@version` 更新只告警一次（12 小时去重），基线追平后自动移出待同步列表。
 - 新增 API：`GET /api/system/disguise-watch/status`、`PATCH /api/system/disguise-watch/config`、`POST /api/system/disguise-watch/check`、`POST /api/system/disguise-watch/audit`。
 

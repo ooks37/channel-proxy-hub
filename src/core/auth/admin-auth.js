@@ -273,8 +273,8 @@ export function registerAdminAuthRoutes(app) {
             reply.header('Set-Cookie', buildAdminCookieHeader(req, '', 0));
             return { ok: true, passwordEnabled: false, passwordSource: 'none' };
         }
-        if (newPassword.length < 4) {
-            return reply.code(400).send({ error: '管理员密码长度至少 4 位' });
+        if (newPassword.length < 8) {
+            return reply.code(400).send({ error: '管理员密码长度至少 8 位' });
         }
         const hashed = hashAdminPasswordScrypt(newPassword);
         persistedDb

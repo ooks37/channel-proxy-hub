@@ -13,6 +13,7 @@ const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
 import { CHANNEL_IDS } from '../../types/channel.js';
 import { decryptCredentialsJson, encryptCredentialsJson } from '../security/credential-crypto.js';
+import { assertBackupHeadroom, runOnlineSqliteBackup } from './sqlite-backup.js';
 import {
     OSS_PROVIDERS,
     normalizeOssPrefix,
@@ -412,14 +413,16 @@ export class OssBackupManager {
                 });
             }
 
-            // 2. Full SQLite consistent hot snapshot (.db.gz) via VACUUM INTO
+            // 2. Full SQLite consistent hot snapshot (.db.gz) via async online backup (VACUUM INTO fallback)
             if (targetFormat === 'sqlite' || targetFormat === 'both') {
                 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-oss-snap-'));
                 try {
                     try { fs.chmodSync(tmpDir, 0o700); } catch {}
                     const tmpDb = path.join(tmpDir, 'snapshot.db');
-                    const escaped = tmpDb.replace(/'/g, "''");
-                    this.db.exec(`VACUUM INTO '${escaped}'`);
+                    if (this.dbPath && this.dbPath !== ':memory:') {
+                        assertBackupHeadroom(this.dbPath, tmpDir);
+                    }
+                    await runOnlineSqliteBackup(this.db, tmpDb);
                     const rawDbBuf = fs.readFileSync(tmpDb);
                     const gzBuf = await gzipAsync(rawDbBuf, { level: 6 });
                     const key = `${norm.prefix}cph-backup-${stamp}.db.gz`;
@@ -714,7 +717,7 @@ export class OssBackupManager {
         if (this.dbPath && this.dbPath !== ':memory:' && this.statsRepo?.createHotBackup) {
             try {
                 const dir = path.join(path.dirname(this.dbPath), 'backups');
-                const snapRes = this.statsRepo.createHotBackup(dir, 14);
+                const snapRes = await this.statsRepo.createHotBackup(dir, 14);
                 if (snapRes?.ok) preRestoreSnapshot = snapRes.fileName;
             }
             catch {

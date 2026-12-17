@@ -745,6 +745,7 @@ export async function buildApp(options = {}) {
     // a short grace period, then abort the rest so streams end instead of pinning the shutdown.
     app.addHook('preClose', async () => {
         protocolSyncManager.stopSchedule();
+        protocolSyncManager.abortInFlightFetches?.();
         disguiseWatchManager.stopSchedule();
         ossBackupManager.stopSchedule();
         updateManager.stopAutoCheck();

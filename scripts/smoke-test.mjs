@@ -7046,9 +7046,9 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
         assert.equal(debugRows[0].debug_req_json, null);
         assert.equal(debugRows[1].debug_req_json, '{"recent":true}');
 
-        // Hot backup via VACUUM INTO + listing
+        // Hot backup via async online SQLite backup + listing
         const bakDir = path.join(tmpDir, 'backups');
-        const bakRes = statsRepo.createHotBackup(bakDir, 7);
+        const bakRes = await statsRepo.createHotBackup(bakDir, 7);
         assert.equal(bakRes.ok, true);
         assert.ok(fs.existsSync(bakRes.filePath) && bakRes.sizeBytes > 0);
         const listed = statsRepo.listHotBackups(bakDir);
@@ -12103,7 +12103,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         "/api/system/disguise-watch/check",
         "/api/system/disguise-watch/audit",
         "客户端伪装版本监控（内置可选）",
-        "14 路官方客户端版本对照",
+        "路官方客户端版本对照",
         "请求伪装审计结果",
     ]) {
         assert.ok(proJs.includes(marker), "SettingsDisguiseWatchPanel missing marker: " + marker);
@@ -13137,9 +13137,9 @@ test("86. v1.10.2: Disguise Watch panel redesign — receiver role is connect-on
     const overlayJs = fsMod.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
     assert.equal(proJs, overlayJs, "cph-pro-views.js overlay and dist asset must stay identical");
 
-    // Role computed guards exist
-    assert.ok(proJs.includes("const isPublisher = computed(() => !!psForm.value.publisherEnabled)"), "missing isPublisher computed guard");
-    assert.ok(proJs.includes("const isReceiver = computed(() => !!psForm.value.receiverEnabled)"), "missing isReceiver computed guard");
+    // Role computed guards exist (gated by the master switch so a role never reads as active while disabled)
+    assert.ok(proJs.includes("const isPublisher = computed(() => !!psForm.value.enabled && !!psForm.value.publisherEnabled)"), "missing isPublisher computed guard");
+    assert.ok(proJs.includes("const isReceiver = computed(() => !!psForm.value.enabled && !!psForm.value.receiverEnabled)"), "missing isReceiver computed guard");
     // Publisher-only blocks are gated on isPublisher
     assert.ok(proJs.includes("isPublisher.value\n              ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }"), "publisher sections must be gated by isPublisher");
     assert.ok(proJs.includes("isPublisher.value && (!c.pending.deploy || c.pending.deploy.status !== 'deployed')"), "deploy+push button must be gated by isPublisher");
@@ -13670,4 +13670,255 @@ test("88. v1.11.0: Gemini CLI & Antigravity (agy) pods — Cloud Code Assist v1i
     assert.ok(mainJs.includes('gemini:{icon:"GM"') && mainJs.includes('antigravity:{icon:"AG"'), "index bundle missing gemini/antigravity branding badges");
     assert.ok(mainJs.includes('r.channelMeta.id==="gemini"||r.channelMeta.id==="antigravity"?(E(),R("div",{key:790}'), "index bundle missing gemini/antigravity manual token form");
     assert.ok(mainJs.includes("antigravity\\/|agy\\/"), "index bundle missing antigravity prefix in normalizeModelKey");
+});
+
+test("89. v1.11.1: Remaining deep-audit hardening — protocol-sync header/key/pending/push accounting, update restart health gate & compare truncation, async online backups, watch scheduler guard & password minimum", async () => {
+    const fsMod = await import("node:fs");
+    const osMod = await import("node:os");
+    const pathMod = await import("node:path");
+    const { execFileSync } = await import("node:child_process");
+    const { ProtocolSyncManager, applyRuntimeProtocolOverrides } = await import("../dist/core/disguise/protocol-sync-manager.js");
+    const { DisguiseWatchManager } = await import("../dist/core/disguise/disguise-watch-manager.js");
+    const { SystemUpdateManager } = await import("../dist/core/system/update-manager.js");
+    const { StatsRepo } = await import("../dist/db/repos/stats-repo.js");
+    const { createDatabase } = await import("../dist/db/index.js");
+
+    // 1. Protocol-sync: forbidden header override expansion + hashed publish keys + push accounting
+    {
+        const db = createDatabase(":memory:");
+        const ps = new ProtocolSyncManager({ db });
+        try {
+            ps.saveConfig({ enabled: true, publisherEnabled: true, receiverEnabled: true, autoApplyIncoming: false });
+            ps.upsertClientProtocol({
+                key: "hdrAuditCli",
+                channelId: "stepcode",
+                version: "1.2.3",
+                headers: {
+                    "Proxy-Authorization": "Basic x",
+                    "api-key": "x",
+                    "X-Goog-Api-Key": "x",
+                    "X-Forwarded-For": "1.2.3.4",
+                    "CF-Connecting-IP": "1.2.3.4",
+                    "X-Client-Ver": "{{version}}",
+                },
+            }, { source: "local" });
+            const prepared = applyRuntimeProtocolOverrides("stepcode", { headers: { Authorization: "Bearer real" } });
+            assert.equal(prepared.headers["X-Client-Ver"], "1.2.3");
+            for (const banned of ["Proxy-Authorization", "api-key", "X-Goog-Api-Key", "X-Forwarded-For", "CF-Connecting-IP"]) {
+                assert.ok(!Object.keys(prepared.headers).some((k) => k.toLowerCase() === banned.toLowerCase()), `forbidden override header leaked: ${banned}`);
+            }
+            ps.deleteClientProtocol("hdrAuditCli");
+
+            // Publish keys are stored as SHA-256 digests only; plaintext is returned once and still verifies
+            const created = ps.createPublishKey({ label: "hash-test", allowedClients: ["*"] });
+            assert.ok(created.plainKey.startsWith("cph_ps_"));
+            assert.equal(created.keyRecord.key, undefined, "keyRecord must not carry plaintext");
+            assert.ok(created.keyRecord.keyHash && created.keyRecord.keyHash.length === 64);
+            const st = ps.getStatus();
+            assert.ok(st.publishKeys.every((k) => k.key === undefined && k.keyMasked));
+            assert.equal(ps.verifyPublishKey({ headers: { authorization: `Bearer ${created.plainKey}` } }).ok, true);
+            // Legacy plaintext key records still verify and migrate lazily to a digest
+            ps._state.publishKeys.push({ id: "psk-legacy", label: "legacy", key: "cph_ps_legacy_plaintext_0123456789", enabled: true, allowedClients: ["*"] });
+            assert.equal(ps.verifyPublishKey({ headers: { authorization: "Bearer cph_ps_legacy_plaintext_0123456789" } }).ok, true);
+            const legacy = ps._state.publishKeys.find((k) => k.id === "psk-legacy");
+            assert.ok(legacy.keyHash && legacy.key === undefined, "legacy plaintext key must migrate to a hash on use");
+
+            // Push accounting: skipped subscribers are excluded from totalTargets; pendingCount is surfaced
+            const subA = ps.addSubscriber({ name: "a", callbackUrl: "https://a.example.com/api/protocol-sync/receive", callbackKey: "cph_rx_aaaaaaaaaaaaaaaa", clientKeys: ["hdrOnlyCli"] }, { source: "manual" });
+            const subB = ps.addSubscriber({ name: "b", callbackUrl: "https://b.example.com/api/protocol-sync/receive", callbackKey: "cph_rx_bbbbbbbbbbbbbbbb", clientKeys: ["*"] }, { source: "manual" });
+            ps.fetcher = async () => new Response(JSON.stringify({ ok: true, appliedCount: 0, pendingCount: 3 }), { status: 200, headers: { "content-type": "application/json" } });
+            ps.upsertClientProtocol({ key: "pushAuditCli", channelId: "custom-api", version: "1.0.0" }, { source: "local" });
+            const pr = await ps.pushToSubscribers({ clientKeys: ["pushAuditCli"], trigger: "manual" });
+            assert.equal(pr.totalTargets, 1, "skipped no_matching_clients target must not count in totalTargets");
+            assert.equal(pr.pushedCount, 1);
+            assert.equal(pr.pendingCount, 3);
+            assert.equal(pr.results.find((r) => r.id === subA.id).skipped, "no_matching_clients");
+            assert.ok(pr.results.find((r) => r.id === subB.id).ok);
+        } finally {
+            db.close();
+        }
+    }
+
+    // 2. Protocol-sync: one pending row per key (highest version wins), exact key@version selection, stale cleanup
+    {
+        const db = createDatabase(":memory:");
+        const ps = new ProtocolSyncManager({ db });
+        try {
+            ps.saveConfig({ enabled: true, receiverEnabled: true, autoApplyIncoming: false });
+            const rx = ps.revealReceiveKey().receiveKey;
+            const req = { headers: { authorization: `Bearer ${rx}` } };
+            ps.receivePush(req, { sourceNode: "m", clients: [{ key: "pendCli", channelId: "custom-api", version: "2.0.0" }] });
+            const r2 = ps.receivePush(req, { sourceNode: "m", clients: [{ key: "pendCli", channelId: "custom-api", version: "2.5.0" }] });
+            assert.equal(r2.pendingCount, 1);
+            const rOld = ps.receivePush(req, { sourceNode: "m", clients: [{ key: "pendCli", channelId: "custom-api", version: "1.9.0" }] });
+            assert.equal(rOld.pendingCount, 0, "older version must not enqueue a pending row");
+            let pending = ps.getStatus().incomingPending;
+            assert.equal(pending.length, 1, "only one pending row per client key");
+            assert.equal(pending[0].version, "2.5.0");
+            // Exact key@version selection
+            const applied = ps.applyIncomingPending({ keys: ["pendCli@2.5.0"], apply: true });
+            assert.equal(applied.applied.length, 1);
+            assert.equal(applied.applied[0].version, "2.5.0");
+            assert.equal(ps.getStatus().incomingPending.length, 0);
+        } finally {
+            db.close();
+        }
+    }
+
+    // 3. Protocol-sync: syncFromUpstream fail-closed when disabled + stale config object cannot lose a generated receiveKey
+    {
+        const db = createDatabase(":memory:");
+        const ps = new ProtocolSyncManager({ db });
+        try {
+            ps.addUpstream({ name: "M", baseUrl: "https://master.example.com", apiKey: "cph_ps_1234567890abcdef", clientFilter: ["*"], autoRegisterPush: true });
+            const upsId = ps.getStatus().upstreams[0].id;
+            await assert.rejects(() => ps.syncFromUpstream(upsId), /未开启协议更新接收端/, "sync must fail closed when receiver is off");
+            ps.saveConfig({ enabled: true, receiverEnabled: true, nodeName: "n", selfPublicUrl: "https://node.example.com", pullIntervalMin: 0 });
+            // Simulate a config replacement while the SSRF DNS check is awaiting
+            ps._assertResolvedSafe = async () => {
+                ps._state.config = { ...ps._state.config, receiveKey: "", nodeName: "replaced" };
+            };
+            let sentKey = "";
+            ps.fetcher = async (url, init) => {
+                if (url.endsWith("/api/protocol-sync/subscribe")) {
+                    sentKey = JSON.parse(init.body).callbackKey;
+                    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+                }
+                if (url.endsWith("/api/protocol-sync/feed")) {
+                    return new Response(JSON.stringify({ ok: true, revision: 3, clients: [] }), { status: 200, headers: { "content-type": "application/json" } });
+                }
+                throw new Error("unexpected " + url);
+            };
+            const out = await ps.syncFromUpstream(upsId);
+            assert.equal(out.ok, true);
+            assert.ok(sentKey.startsWith("cph_rx_"), "subscribe must send a generated receive key");
+            assert.equal(ps._state.config.receiveKey, sentKey, "generated receiveKey must land on the live config object");
+            assert.equal(ps._state.config.nodeName, "replaced");
+            ps.stopSchedule();
+        } finally {
+            db.close();
+        }
+    }
+
+    // 4. Update manager: restarting requires watchdog healthOk; auto-check timer generation guard; compare truncation
+    {
+        const tmp = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "cph-upd-audit-"));
+        const gitExec = (args) => execFileSync("git", args, {
+            cwd: tmp,
+            env: { ...process.env, GIT_AUTHOR_NAME: "A", GIT_AUTHOR_EMAIL: "a@e.com", GIT_COMMITTER_NAME: "A", GIT_COMMITTER_EMAIL: "a@e.com", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+            encoding: "utf8",
+            stdio: "pipe",
+        }).trim();
+        try {
+            gitExec(["init", "-b", "main"]);
+            fsMod.writeFileSync(pathMod.join(tmp, "package.json"), JSON.stringify({ name: "x", version: "1.0.0" }));
+            gitExec(["add", "-A"]);
+            gitExec(["commit", "-m", "init"]);
+            const head = gitExec(["rev-parse", "HEAD"]);
+            const db = createDatabase(":memory:");
+            const mgr = new SystemUpdateManager({ db, dbPath: ":memory:", rootDir: tmp });
+            const stPath = pathMod.join(tmp, "data", "update-state.json");
+            fsMod.mkdirSync(pathMod.dirname(stPath), { recursive: true });
+            const baseJob = { id: "u1", action: "update", pid: 999999, status: "restarting", restarted: true, targetSha: head, startedAt: Date.now(), steps: [] };
+            fsMod.writeFileSync(stPath, JSON.stringify(baseJob));
+            let st = await mgr.getStatus();
+            assert.equal(st.lastJob.status, "restarting", "matching commit alone must not declare restart success before watchdog healthOk");
+            fsMod.writeFileSync(stPath, JSON.stringify({ ...baseJob, healthOk: true }));
+            st = await mgr.getStatus();
+            assert.equal(st.lastJob.status, "succeeded");
+            assert.equal(st.lastJob.healthOk, true);
+
+            // Auto-check generation guard
+            mgr.startAutoCheck();
+            const gen1 = mgr._autoCheckGen;
+            mgr.startAutoCheck();
+            assert.ok(mgr._autoCheckGen > gen1, "restarting auto-check must bump the generation");
+            mgr.stopAutoCheck();
+
+            // GitHub compare API truncation (>250 commits): resolve real head from /commits/{branch}
+            const fake = new SystemUpdateManager({ db: null, dbPath: ":memory:", rootDir: tmp });
+            fake.getLocalGitInfo = () => ({ gitAvailable: false, commitSha: "a".repeat(40), shortSha: "aaaaaaa", branch: "main", dirtyFiles: [], commitMessage: "", commitDate: "" });
+            fake.getConfig = () => ({ repo: "ooks37/channel-proxy-hub", branch: "main", proxyId: null, notifyWebhook: false });
+            const headSha = "b".repeat(40);
+            const cmpCommits = Array.from({ length: 250 }, (_, i) => ({ sha: String(i).padStart(40, "0"), commit: { committer: { date: "2026-12-17T00:00:00Z" }, author: { name: "A" }, message: "m" + i } }));
+            fake._fetchGitHubJson = async (url) => {
+                if (url.includes("/compare/")) return { ahead_by: 300, behind_by: 0, commits: cmpCommits, files: [] };
+                if (url.includes("/commits/main")) return { sha: headSha, commit: { committer: { date: "2026-12-17T00:00:00Z" }, author: { name: "A" }, message: "head" } };
+                if (url.includes("/contents/package.json")) return { content: Buffer.from(JSON.stringify({ version: "9.9.9" })).toString("base64") };
+                throw new Error("unexpected " + url);
+            };
+            const chk = await fake.checkForUpdates();
+            assert.equal(chk.source, "github-api");
+            assert.equal(chk.remoteSha, headSha, "truncated compare must resolve the true branch head");
+            assert.equal(chk.aheadCount, 300);
+            db.close?.();
+        } finally {
+            fsMod.rmSync(tmp, { recursive: true, force: true });
+        }
+    }
+
+    // 5. Async online backups: manual backup naming recognized + watch scheduler guard + password minimum
+    {
+        const tmp = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "cph-bak-audit-"));
+        try {
+            const db = createDatabase(pathMod.join(tmp, "hub.db"));
+            const repo = new StatsRepo(db);
+            const dir = pathMod.join(tmp, "backups");
+            fsMod.mkdirSync(dir, { recursive: true });
+            fsMod.writeFileSync(pathMod.join(dir, "hub-pre-v1.11.0-20261217-101010.db"), "x");
+            const res = await repo.createHotBackup(dir, 7);
+            assert.equal(res.ok, true);
+            assert.ok(fsMod.existsSync(res.filePath));
+            const names = repo.listHotBackups(dir).map((x) => x.fileName);
+            assert.ok(names.includes(res.fileName));
+            assert.ok(names.includes("hub-pre-v1.11.0-20261217-101010.db"), "manual hub-pre-vX backups must be listed");
+            db.close();
+
+            const mdb = createDatabase(":memory:");
+            const wm = new DisguiseWatchManager({ db: mdb, rootDir: pathMod.resolve(pathMod.dirname(new URL(import.meta.url).pathname), ".."), downloadsRoot: tmp });
+            wm.saveConfig({ enabled: true, intervalMin: 60 });
+            const g1 = wm._scheduleGen;
+            wm.saveConfig({ intervalMin: 30 });
+            assert.ok(wm._scheduleGen > g1, "watch saveConfig must bump the scheduler generation");
+            assert.equal(wm._saveState({ history: [] }), true);
+            wm.stopSchedule();
+            mdb.close();
+        } finally {
+            fsMod.rmSync(tmp, { recursive: true, force: true });
+        }
+    }
+
+    // 6. Admin password minimum length raised to 8
+    {
+        const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+        try {
+            const shortRes = await app.inject({ method: "POST", url: "/api/auth/password", payload: { newPassword: "abcd" } });
+            assert.equal(shortRes.statusCode, 400);
+            assert.match(shortRes.json().error, /至少 8 位/);
+            const okRes = await app.inject({ method: "POST", url: "/api/auth/password", payload: { newPassword: "abcdefgh1234" } });
+            assert.equal(okRes.statusCode, 200);
+            assert.equal(okRes.json().passwordEnabled, true);
+        } finally {
+            await app.close();
+        }
+    }
+
+    // 7. UI parity markers for the audited semantics
+    {
+        const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+        const overlayJs = fsMod.readFileSync(new URL("../web/overlays/cph-pro-views.js", import.meta.url), "utf8");
+        assert.equal(proJs, overlayJs, "cph-pro-views.js overlay and dist asset must stay identical");
+        for (const marker of [
+            "const isPublisher = computed(() => !!psForm.value.enabled && !!psForm.value.publisherEnabled)",
+            "const isReceiver = computed(() => !!psForm.value.enabled && !!psForm.value.receiverEnabled)",
+            "const clientCount = computed(",
+            "await savePsConfig({}, { [field]: Boolean(val) })",
+            "await savePsConfig({}, { selfPublicUrl: origin })",
+            "handleIncomingPending([`${x.key}@${x.version}`], true)",
+            "自定义探测源命中新版本时自动推送给所有下游",
+            "async function savePsConfig(extra = {}, fieldsOnly = null)",
+        ]) {
+            assert.ok(proJs.includes(marker), "audit UI marker missing: " + marker);
+        }
+    }
 });

@@ -1079,7 +1079,7 @@ onMounted(loadAll);
                   type="password"
                   class="input"
                   style="flex: 1"
-                  placeholder="输入新管理员密码（至少 4 位）"
+                  placeholder="输入新管理员密码（至少 8 位）"
                 />
                 <button
                   class="btn primary sm"

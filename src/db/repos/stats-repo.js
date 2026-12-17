@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { computeCreditTokenRatios, deleteRatioOverride, getBillingProfile, saveRatioOverride } from './credit-token-ratios.js';
+import { assertBackupHeadroom, runOnlineSqliteBackup } from '../../core/system/sqlite-backup.js';
 export function computeOutputTps(outputTokens, latencyMs, ttftMs) {
     const out = Number(outputTokens || 0);
     const lat = Number(latencyMs || 0);
@@ -564,7 +565,7 @@ export class StatsRepo {
             reclaimedBytes: Math.max(0, beforeBytes - afterBytes),
         };
     }
-    createHotBackup(backupDir, keepDays = 7) {
+    async createHotBackup(backupDir, keepDays = 7) {
         if (!backupDir || typeof backupDir !== 'string')
             return { ok: false, skipped: 'missing_dir' };
         const dbList = this.db.prepare('PRAGMA database_list').all();
@@ -580,6 +581,13 @@ export class StatsRepo {
         catch {
             // ignore chmod failure on non-posix fs
         }
+        // Async online backup (incremental page copy) instead of a blocking VACUUM INTO.
+        try {
+            assertBackupHeadroom(mainDb.file, resolvedDir);
+        }
+        catch (err) {
+            return { ok: false, error: err?.message || String(err) };
+        }
         const bj = new Date(Date.now() + 8 * 3600_000);
         const pad2 = (n) => String(n).padStart(2, '0');
         const stamp = `${bj.getUTCFullYear()}${pad2(bj.getUTCMonth() + 1)}${pad2(bj.getUTCDate())}-${pad2(bj.getUTCHours())}${pad2(bj.getUTCMinutes())}${pad2(bj.getUTCSeconds())}`;
@@ -588,8 +596,13 @@ export class StatsRepo {
         if (fs.existsSync(filePath)) {
             fs.rmSync(filePath, { force: true });
         }
-        const escaped = filePath.replace(/'/g, "''");
-        this.db.exec(`VACUUM INTO '${escaped}'`);
+        try {
+            await runOnlineSqliteBackup(this.db, filePath);
+        }
+        catch (err) {
+            try { fs.rmSync(filePath, { force: true }); } catch { /* ignore */ }
+            return { ok: false, error: `热备失败：${err?.message || err}` };
+        }
         try {
             fs.chmodSync(filePath, 0o600);
         }
@@ -636,7 +649,8 @@ export class StatsRepo {
         const resolvedDir = path.resolve(backupDir);
         return fs
             .readdirSync(resolvedDir)
-            .filter((f) => /^hub-(?:pre-(?:update|rollback)-)?\d{8}-\d{6}\.db$/.test(f))
+            // hub-YYYYMMDD-HHMMSS.db, hub-pre-update-*.db, hub-pre-rollback-*.db and manual hub-pre-vX.Y.Z-*.db
+            .filter((f) => /^hub-(?:[A-Za-z0-9._-]+-)?\d{8}-\d{6}\.db$/.test(f))
             .map((f) => {
                 const full = path.join(resolvedDir, f);
                 const st = fs.statSync(full);

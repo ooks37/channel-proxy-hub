@@ -466,7 +466,8 @@ export class ChannelScheduler {
                 this.statsRepo.runMaintenance?.({ okDebugRetentionHours: okDebugHours, errDebugRetentionDays: 7 });
                 this.cooldownRepo?.pruneExpired?.();
                 if (this.dbPath && this.dbPath !== ':memory:') {
-                    this.statsRepo.createHotBackup?.(path.join(path.dirname(this.dbPath), 'backups'), 7);
+                    Promise.resolve(this.statsRepo.createHotBackup?.(path.join(path.dirname(this.dbPath), 'backups'), 7))
+                        .catch(() => { /* best-effort nightly hot backup */ });
                 }
             }
             catch {

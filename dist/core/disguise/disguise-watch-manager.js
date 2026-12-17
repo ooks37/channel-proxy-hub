@@ -6,9 +6,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { CLIENT_VERSION_DEFAULTS, getClientVersionSnapshot, refreshAllClientVersions, compareSemver, setDynamicClientVersion } from './version-sync.js';
+import { CLIENT_VERSION_DEFAULTS, getClientVersionSnapshot, refreshAllClientVersions, compareSemver, setDynamicClientVersion, getDynamicClientVersion } from './version-sync.js';
 import { runDisguiseAudit, downloadArtifact, resolveArtifactUrl, CONSTANT_SPECS, pruneArtifactDownloads } from './disguise-audit.js';
-import { getDynamicClientVersion } from './version-sync.js';
 
 const CONFIG_META_KEY = 'disguise_watch_config_v1';
 const STATE_META_KEY = 'disguise_watch_state_v1';
@@ -136,9 +135,13 @@ export class DisguiseWatchManager {
                 STATE_META_KEY,
                 JSON.stringify(state),
             );
+            this._lastSaveError = null;
+            return true;
         }
-        catch {
-            // ignore state persistence failure
+        catch (err) {
+            this._lastSaveError = err?.message || String(err);
+            console.error(`[disguise-watch] state persist failed: ${this._lastSaveError}`);
+            return false;
         }
     }
 
@@ -195,6 +198,9 @@ export class DisguiseWatchManager {
         const cfg = this._readConfig();
         if (!cfg.enabled) return;
         const intervalMs = cfg.intervalMin * 60_000;
+        // Generation guard: saveConfig() during an in-flight runCheck() starts a new chain; the old
+        // callback must exit instead of scheduling a second parallel timer chain.
+        const gen = (this._scheduleGen = (this._scheduleGen || 0) + 1);
         const scheduleNext = (delayMs) => {
             this._nextRunAt = Date.now() + delayMs;
             this._timer = setTimeout(async () => {
@@ -204,6 +210,7 @@ export class DisguiseWatchManager {
                 catch {
                     // ignore transient failures; state records last error
                 }
+                if (gen !== this._scheduleGen) return;
                 const latestCfg = this._readConfig();
                 if (latestCfg.enabled && this._timer) {
                     scheduleNext(latestCfg.intervalMin * 60_000);
