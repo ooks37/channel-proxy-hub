@@ -78,7 +78,7 @@
 | | `kiro` | **Kiro（AWS Q Developer）** | Refresh Token / 凭据 JSON | 原生 AWS `event-stream` 二进制帧解析、OIDC 自动续期 |
 | | `aws-quick` | **Amazon Quick / QuickWork** | OAuth PKCE / Refresh Token / JSON | AIDP/Gateway WebSocket 帧桥接、QBS 用量与工具调用 |
 | | `opencode` | **OpenCode Zen** | 官方 Console API Key / `opencode2api` 引擎 | 4 协议自动适配（含 Gemini SSE）、专属代理池轮询工作台 |
-| **通用聚合** | `magpie` | **Magpie 本地网关（usemagpie.ai 内置插件）** | 本机回环 `http://127.0.0.1:3425`（Key 可留空，自动记为 `magpie-zyapi` / `magpie-<appId>`）/ 局域网共享 https + 网关 Key | 第 29 个内置插件分舱：OpenAI Chat / Anthropic Messages / OpenAI Responses 三协议原生透传 + 图像接口、`/v1/models`（含 `kind=all`）模型同步、`/v1/magpie/quotas` + `accounts` 订阅窗口与余额映射、`/v1/magpie/usage` 用量、`X-Magpie-Session` / `X-Magpie-Account` 路由头、局域网 403 优雅降级、SSRF 回环端口窄白名单；**系统设置 → Magpie 插件**内置状态/探活、一键签发网关 Key、`magpie://import?...` 导入链接与伴随提供者插件源码生成（详见 [docs/magpie-plugin.md](./docs/magpie-plugin.md)） |
+| **通用聚合** | `magpie` | **Magpie 本地网关（usemagpie.ai 内置插件）** | 本机回环 `http://127.0.0.1:3425`（Key 可留空，自动记为 `magpie-zyapi` / `magpie-<appId>`）/ 局域网共享 https + 网关 Key | 第 29 个内置插件分舱：OpenAI Chat / Anthropic Messages / OpenAI Responses 三协议原生透传 + 图像接口、`/v1/models`（含 `kind=all`）模型同步、`/v1/magpie/quotas` + `accounts` 订阅窗口与余额映射、`/v1/magpie/usage` 用量、`X-Magpie-Session` / `X-Magpie-Account` 路由头、局域网 403 优雅降级、SSRF 回环端口窄白名单；**侧栏 → Magpie 插件（`#magpie`）**内置状态/探活、一键签发网关 Key、`magpie://import?...` 导入链接与伴随提供者插件源码生成（详见 [docs/magpie-plugin.md](./docs/magpie-plugin.md)） |
 | | `custom-api` | **自定义 API 端点池** | 多 Key 批量导入（每行一个，支持独立代理） | 支持 OpenAI Chat / Anthropic / Responses / Gemini、通配符模型映射、单 Key 并发均衡与失效自动剔除 |
 
 ---

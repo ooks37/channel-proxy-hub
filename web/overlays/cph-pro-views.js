@@ -1,6 +1,6 @@
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.12.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.12.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.12.1';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.12.1';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -12802,7 +12802,7 @@ export function create_SettingsMagpiePanel() {
 
   return defineComponent({
     name: 'SettingsMagpiePanel',
-    emits: ['notify'],
+    emits: ['notify', 'open-channel', 'refresh-sidebar'],
     setup(_props, { emit }) {
       const status = ref(null);
       const loading = ref(false);
@@ -12829,11 +12829,17 @@ export function create_SettingsMagpiePanel() {
       const accounts = computed(() => status.value?.accounts || []);
       const models = computed(() => status.value?.models || []);
       const gatewayKey = computed(() => status.value?.gatewayKey || null);
-      const allModels = ref([]);
+      const tab = ref('gateway');
+      const saved = ref('');
+      const dirty = computed(() => saved.value !== JSON.stringify(form.value));
+      const locked = computed(() => Boolean(loading.value || saving.value || probing.value || busy.value));
+      const allModels = computed(() => (probe.value?.models || []).map(m => ({
+        ...m, modelId: m.id, magpieProvider: m.provider,
+      })));
       const showAllModels = ref(false);
       const modelSearch = ref('');
       const filteredModels = computed(() => {
-        const list = showAllModels.value ? (allModels.value.length ? allModels.value : models.value) : models.value;
+        const list = showAllModels.value ? allModels.value : models.value;
         const q = String(modelSearch.value || '').trim().toLowerCase();
         if (!q) return list;
         return list.filter((m) => String(m.modelId || '').toLowerCase().includes(q)
@@ -12841,8 +12847,13 @@ export function create_SettingsMagpiePanel() {
           || String(m.displayName || '').toLowerCase().includes(q));
       });
 
-      function hydrate(st) {
-        status.value = st;
+      function hydrate(st, reset = false) {
+        const previous = status.value;
+        status.value = st.gateway ? { ...st, lastProbeAt: Date.now() } : {
+          ...st, gateway: previous?.gateway, lastProbeAt: previous?.lastProbeAt || st.lastProbeAt,
+        };
+        if (!allModels.value.length || !models.value.length) showAllModels.value = !!allModels.value.length;
+        if (previous && !reset) return;
         const c = st?.config || {};
         form.value = {
           port: Number(c.port || 3425),
@@ -12854,6 +12865,7 @@ export function create_SettingsMagpiePanel() {
           importModelsText: Array.isArray(c.importModels) ? c.importModels.join(', ') : '',
           allowAllChannels: Array.isArray(c.keyAllowedChannels) && c.keyAllowedChannels.includes('*'),
         };
+        saved.value = JSON.stringify(form.value);
       }
 
       async function copyText(txt, label = '内容') {
@@ -12880,7 +12892,15 @@ export function create_SettingsMagpiePanel() {
       }
 
       async function saveConfig(withProbe = false) {
-        if (saving.value) return;
+        if (locked.value) return;
+        try {
+          const url = new URL(form.value.baseUrl.trim());
+          if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw Error();
+          form.value.port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+        } catch {
+          return emit('notify', '请填写有效的 HTTP 或 HTTPS 网关地址，不含凭据、参数或片段', 'warn');
+        }
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(form.value.appId.trim())) return emit('notify', '应用标识需以字母或数字开头，最多 63 位，仅支持字母、数字、点、下划线和短横线', 'warn');
         saving.value = true;
         try {
           const payload = {
@@ -12895,7 +12915,9 @@ export function create_SettingsMagpiePanel() {
             probe: Boolean(withProbe),
           };
           const res = await R.apiFetch('/api/magpie/config', { method: 'PATCH', body: JSON.stringify(payload) });
-          hydrate(res);
+          hydrate(res, true);
+          importLink.value = null;
+          showPluginSource.value = false;
           emit('notify', 'Magpie 插件配置已保存');
         } catch (err) {
           emit('notify', err?.message || '保存 Magpie 插件配置失败', 'error');
@@ -12918,7 +12940,7 @@ export function create_SettingsMagpiePanel() {
           } else {
             emit('notify', p.error || 'Magpie 网关不在线', 'warn');
           }
-          await loadStatus(false);
+          hydrate({ ...status.value, gateway: p });
         } catch (err) {
           emit('notify', err?.message || '探测 Magpie 网关失败', 'error');
         } finally {
@@ -12941,6 +12963,7 @@ export function create_SettingsMagpiePanel() {
           if (res?.importLink) importLink.value = res.importLink;
           emit('notify', rotate ? '已轮换 Magpie 专用网关 API Key，请重新复制导入链接' : '已为 Magpie 生成 ZYAPI 网关专用 API Key');
           await loadStatus(false);
+          emit('refresh-sidebar');
         } catch (err) {
           emit('notify', err?.message || '生成网关 API Key 失败', 'error');
         } finally {
@@ -12958,6 +12981,7 @@ export function create_SettingsMagpiePanel() {
           importLink.value = res?.importLink || null;
           if (importLink.value?.schemeUrl) await copyText(importLink.value.schemeUrl, 'magpie:// 导入链接');
           await loadStatus(false);
+          emit('refresh-sidebar');
         } catch (err) {
           emit('notify', err?.message || '生成 Magpie 导入链接失败', 'error');
         } finally {
@@ -13012,6 +13036,7 @@ export function create_SettingsMagpiePanel() {
           });
           emit('notify', `已添加 Magpie 网关账号：${res?.account?.name || ''}`);
           await loadStatus(false);
+          emit('refresh-sidebar');
         } catch (err) {
           emit('notify', err?.message || '添加 Magpie 网关账号失败', 'error');
         } finally {
@@ -13023,8 +13048,9 @@ export function create_SettingsMagpiePanel() {
         busy.value = 'sync-models';
         try {
           const res = await R.apiFetch('/api/channels/magpie/models/sync', { method: 'POST', body: '{}' });
-          emit('notify', `已同步 Magpie 模型目录：新增 ${res?.addedCount ?? 0} · 更新 ${res?.updatedCount ?? 0} · 清理 ${res?.prunedCount ?? 0}`);
+          emit('notify', `已同步 Magpie 模型目录：新增 ${res?.addedCount ?? 0} · 更新 ${res?.updatedCount ?? 0}`);
           await loadStatus(false);
+          emit('refresh-sidebar');
         } catch (err) {
           emit('notify', err?.message || '同步 Magpie 模型目录失败', 'error');
         } finally {
@@ -13042,6 +13068,7 @@ export function create_SettingsMagpiePanel() {
           const r = res?.result || {};
           emit('notify', r.message || (r.success ? '额度查询完成' : '额度查询失败'), r.success ? undefined : 'warn');
           await loadStatus(false);
+          emit('refresh-sidebar');
         } catch (err) {
           emit('notify', err?.message || '查询 Magpie 网关额度失败', 'error');
         } finally {
@@ -13049,7 +13076,14 @@ export function create_SettingsMagpiePanel() {
         }
       }
 
-      onMounted(() => { void loadStatus(true); });
+      onMounted(() => { void loadStatus(false); });
+      R.vue.watch(() => [form.value.baseUrl, form.value.appId], () => {
+        if (dirty.value && status.value) {
+          status.value.gateway = null;
+          status.value.lastProbeAt = null;
+          showAllModels.value = false;
+        }
+      });
 
       function row(label, value) {
         return h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '10px', 'font-size': '12.5px', padding: '5px 0', 'border-bottom': '1px dashed var(--border)' } }, [
@@ -13060,27 +13094,31 @@ export function create_SettingsMagpiePanel() {
 
       return () => {
         const p = probe.value;
+        if (!status.value) return h('div', { class: 'workspace-body', role: 'status' }, loading.value ? '正在加载 Magpie 配置…' : [
+          '未能加载 Magpie 配置。', h('button', { class: 'btn', onClick: () => loadStatus(true) }, '重试'),
+        ]);
         const online = Boolean(p && p.online);
-        return h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+        const sections = [['gateway', '连接网关'], ['models', '账号与模型'], ['export', '导入到 Magpie']];
+        const pages = [
           h('section', { class: 'panel' }, [
             h('div', { class: 'panel-header' }, [
               h('div', null, [
-                h('div', { class: 'panel-title' }, 'Magpie 内置插件 · 本地网关状态'),
-                h('div', { class: 'panel-subtitle' }, 'Magpie（usemagpie.ai）在本机运行 LLM 网关（默认 127.0.0.1:3425）；ZYAPI 以独立插件舱 magpie 接入，不替换原客户端供应商配置。'),
+                h('div', { class: 'panel-title' }, '连接 Magpie 网关'),
+                h('div', { class: 'panel-subtitle' }, '由 ZYAPI 服务器发起连接。127.0.0.1 指服务器自身，不是浏览器所在的电脑。'),
               ]),
               h('div', { class: 'row', style: { gap: '8px' } }, [
-                h('button', { type: 'button', class: 'btn sm', disabled: loading.value, onClick: () => loadStatus(true) }, [h(Icon, { name: 'refresh', size: 13 }), ' 刷新状态']),
+                h('button', { type: 'button', class: 'btn sm', disabled: loading.value || dirty.value, title: dirty.value ? '请先保存配置，或直接探测当前地址' : '刷新已保存的网关', onClick: () => loadStatus(true) }, [h(Icon, { name: 'refresh', size: 13 }), ' 刷新状态']),
                 h('button', { type: 'button', class: 'btn sm primary', disabled: probing.value, onClick: probeNow }, [h(Icon, { name: 'zap', size: 13 }), probing.value ? ' 探测中...' : ' 探测网关']),
               ]),
             ]),
-            h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(320px, 1fr))', gap: '16px' } }, [
+            h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: '16px' } }, [
               h('div', null, [
                 h('div', { class: 'row', style: { gap: '8px', 'margin-bottom': '10px' } }, [
-                  h('span', { class: wt(['pill', online ? 'green' : 'red']) }, online ? '网关在线' : '网关离线'),
+                  h('span', { class: wt(['pill', !p ? 'slate' : online ? 'green' : 'red']) }, !p ? '尚未探测' : online ? '网关在线' : '网关离线'),
                   h('span', { class: 'mono', style: { 'font-size': '12px' } }, p?.baseUrl || form.value.baseUrl),
                   p?.version ? h('span', { class: 'pill blue' }, `v${p.version}`) : null,
                 ]),
-                row('连接状态', online ? `在线 · /api/hello name=magpie` : (p?.error || (loading.value ? '检测中...' : '未检测到 Magpie 网关'))),
+                row('连接状态', online ? `在线 · /api/hello name=magpie` : (p?.error || (loading.value || probing.value ? '检测中…' : '点击「探测网关」检查当前地址'))),
                 row('模型目录', online ? `${p.modelsCount || 0} 个${(p.modelsPreview || []).length ? ' · ' + p.modelsPreview.join(', ') : ''}` : '—'),
                 row('订阅账户', online ? `${p.accountsOn || 0} 启用 / ${p.accountsCount || 0} 总计` : '—'),
                 row('额度读取', online ? (p.quotasOk ? `${(p.quotas || []).length} 条配额卡片` : (p.quotasError ? `已拒绝：${p.quotasError}` : '不可用')) : '—'),
@@ -13089,10 +13127,6 @@ export function create_SettingsMagpiePanel() {
               ]),
               h('div', null, [
                 h('div', { class: 'grid-2' }, [
-                  h('div', { class: 'field' }, [
-                    h('label', null, '网关端口（MAGPIE_GATEWAY_PORT）'),
-                    h('input', { class: 'input mono', type: 'number', min: 1, max: 65535, value: form.value.port, onInput: (e) => { form.value.port = Number(e.target.value || 3425); } }),
-                  ]),
                   h('div', { class: 'field' }, [
                     h('label', null, '应用标识 appId（Usage 计数名）'),
                     h('input', { class: 'input mono', value: form.value.appId, onInput: (e) => { form.value.appId = e.target.value; } }),
@@ -13106,14 +13140,14 @@ export function create_SettingsMagpiePanel() {
                   h('div', { class: 'field' }, [
                     h('label', null, '上游协议适配'),
                     h('select', { class: 'select', value: form.value.upstreamProtocol, onChange: (e) => { form.value.upstreamProtocol = e.target.value; } }, [
-                      h('option', { value: 'auto' }, '自动（Claude→Messages，其余→Chat）'),
+                      h('option', { value: 'auto' }, '自动（按请求协议适配）'),
                       h('option', { value: 'openai-chat' }, 'OpenAI Chat'),
                       h('option', { value: 'anthropic-messages' }, 'Anthropic Messages'),
                       h('option', { value: 'openai-responses' }, 'OpenAI Responses'),
                     ]),
                   ]),
                   h('div', { class: 'field' }, [
-                    h('label', null, 'ZYAPI 侧供应者名称 / 网关 Key 名称'),
+                    h('label', null, '导入时显示的供应商名称'),
                     h('input', { class: 'input', value: form.value.providerName, onInput: (e) => { form.value.providerName = e.target.value; } }),
                   ]),
                 ]),
@@ -13121,6 +13155,7 @@ export function create_SettingsMagpiePanel() {
                   h('label', null, '导入模型白名单（留空 = 同步 magpie 舱的全部启用模型）'),
                   h('input', { class: 'input mono', value: form.value.importModelsText, placeholder: '如 gpt-5.5, claude-sonnet-4-6（逗号分隔）', onInput: (e) => { form.value.importModelsText = e.target.value; } }),
                 ]),
+                h('label', { class: 'field' }, ['网关 Key 名称', h('input', { class: 'input', maxlength: 80, value: form.value.keyName, onInput: e => { form.value.keyName = e.target.value; } })]),
                 h('label', { class: 'row', style: { gap: '6px', 'font-size': '12px' } }, [
                   h('input', { type: 'checkbox', checked: form.value.allowAllChannels, onChange: (e) => { form.value.allowAllChannels = Boolean(e.target.checked); } }),
                   h('span', null, 'Magpie 专用网关 Key 允许调用全部专区（默认仅允许 magpie 舱）'),
@@ -13136,10 +13171,10 @@ export function create_SettingsMagpiePanel() {
             h('div', { class: 'panel-header' }, [
               h('div', null, [
                 h('div', { class: 'panel-title' }, 'Magpie 通道账号与模型'),
-                h('div', { class: 'panel-subtitle' }, '在本机网关位置添加一个直连账号后，可同步模型目录并查询订阅窗口 / 余额；本机访问无需代理。'),
+                h('div', { class: 'panel-subtitle' }, '使用已保存的地址添加直连账号。需要网关密钥时，请通过账号管理添加。'),
               ]),
               h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                h('button', { type: 'button', class: 'btn sm', disabled: busy.value === 'add-account', onClick: addLocalAccount }, [h(Icon, { name: 'plus', size: 13 }), ' 添加本机账号']),
+                h('button', { type: 'button', class: 'btn sm', disabled: dirty.value || busy.value === 'add-account', onClick: addLocalAccount }, [h(Icon, { name: 'plus', size: 13 }), ' 添加本机账号']),
                 h('button', { type: 'button', class: 'btn sm primary', disabled: (busy.value === 'sync-models' || accounts.value.length === 0), onClick: syncModels }, [h(Icon, { name: 'refresh', size: 13 }), busy.value === 'sync-models' ? ' 同步中...' : ' 同步模型目录']),
               ]),
             ]),
@@ -13165,19 +13200,19 @@ export function create_SettingsMagpiePanel() {
           h('section', { class: 'panel' }, [
             h('div', { class: 'panel-header' }, [
               h('div', null, [
-                h('div', { class: 'panel-title' }, `Magpie 模型目录（${allModels.value.length || models.value.length} 个）`),
+                h('div', { class: 'panel-title' }, `Magpie 模型目录（${showAllModels.value ? allModels.value.length : models.value.length} 个）`),
                 h('div', { class: 'panel-subtitle' }, `在线网关 /v1/models 返回 ${p?.modelsCount ?? '—'} 个对话模型；ZYAPI 已同步 ${models.value.filter((m) => m.enabled).length} 个启用模型。`),
               ]),
               h('div', { class: 'row', style: { gap: '8px' } }, [
                 h('input', { class: 'input mono', style: { width: '200px', height: '28px', 'font-size': '12px' }, placeholder: '搜索模型 ID / 提供者', value: modelSearch.value, onInput: (e) => { modelSearch.value = e.target.value; } }),
-                h('button', { type: 'button', class: 'btn sm', onClick: () => { showAllModels.value = !showAllModels.value; } }, showAllModels.value ? '仅看 ZYAPI 已同步' : '查看全部网关模型'),
+                h('button', { type: 'button', class: 'btn sm', disabled: !allModels.value.length && !showAllModels.value, onClick: () => { showAllModels.value = !showAllModels.value; } }, showAllModels.value ? '仅看 ZYAPI 已同步' : '查看全部网关模型'),
               ]),
             ]),
             (allModels.value.length === 0 && models.value.length === 0)
               ? h('div', { class: 'text-muted', style: { 'font-size': '12.5px' } }, '暂无模型：请先探测在线 Magpie 网关，或在 magpie 分舱添加账号后点击「同步模型目录」。')
               : filteredModels.value.length === 0
-                ? h('div', { class: 'text-muted', style: { 'font-size': '12.5px' } }, showAllModels.value ? '没有匹配的模型' : 'ZYAPI 尚未同步模型，可切换到「查看全部网关模型」或在 magpie 分舱执行同步。')
-                : h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fill, minmax(220px, 1fr))', gap: '6px', 'max-height': '320px', overflow: 'auto' } }, filteredModels.value.map((m) => h('div', { key: m.modelId, style: { padding: '6px 8px', border: '1px solid var(--border)', 'border-radius': '6px', background: 'var(--surface-subtle)' } }, [
+                ? h('div', { class: 'text-muted', style: { 'font-size': '12.5px' } }, '没有匹配的模型')
+                : h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fill, minmax(min(100%, 220px), 1fr))', gap: '6px', 'max-height': '320px', overflow: 'auto' } }, filteredModels.value.map((m) => h('div', { key: m.modelId, style: { padding: '6px 8px', border: '1px solid var(--border)', 'border-radius': '6px', background: 'var(--surface-subtle)' } }, [
                     h('div', { class: 'mono', style: { 'font-size': '11.5px', 'font-weight': 600, 'word-break': 'break-all' } }, m.modelId),
                     h('div', { class: 'row', style: { gap: '4px', 'margin-top': '3px', 'flex-wrap': 'wrap' } }, [
                       m.magpieProvider ? h('span', { class: 'pill slate', style: { 'font-size': '10px' } }, m.magpieProvider) : null,
@@ -13192,11 +13227,11 @@ export function create_SettingsMagpiePanel() {
           h('section', { class: 'panel' }, [
             h('div', { class: 'panel-header' }, [
               h('div', null, [
-                h('div', { class: 'panel-title' }, '把 ZYAPI 作为 Magpie 的模型源（生成导入链接 / 提供者插件）'),
+                h('div', { class: 'panel-title' }, '在 Magpie 中使用 ZYAPI'),
                 h('div', { class: 'panel-subtitle' }, '两种方式任选其一：magpie:// 导入链接（让 Magpie 添加 ZYAPI 为 OpenAI/Anthropic 兼容提供者），或生成零依赖 magpie 提供者插件包（magpie plugin add）。'),
               ]),
               h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                h('button', { type: 'button', class: 'btn sm', disabled: busy.value === 'ensure-key' || busy.value === 'rotate-key', onClick: () => ensureGatewayKey(false) }, [h(Icon, { name: 'key', size: 13 }), ' 生成/查看网关 Key']),
+                h('button', { type: 'button', class: 'btn sm', disabled: busy.value === 'ensure-key' || busy.value === 'rotate-key', onClick: () => ensureGatewayKey(false) }, [h(Icon, { name: 'key', size: 13 }), ' 获取网关 Key']),
                 h('button', { type: 'button', class: 'btn sm primary', disabled: busy.value === 'import-link', onClick: makeImportLink }, [h(Icon, { name: 'route', size: 13 }), busy.value === 'import-link' ? ' 生成中...' : ' 生成导入链接并复制']),
                 h('button', { type: 'button', class: 'btn sm', disabled: busy.value === 'plugin-source', onClick: loadPluginSource }, [h(Icon, { name: 'code', size: 13 }), busy.value === 'plugin-source' ? ' 生成中...' : ' 生成提供者插件源码']),
               ]),
@@ -13205,8 +13240,8 @@ export function create_SettingsMagpiePanel() {
               h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
                 h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '专用网关 Key：'),
                 gatewayKey.value
-                  ? h('span', { class: 'mono', style: { 'font-size': '12px' } }, `${gatewayKey.value.name} · ${revealedKey.value || gatewayKey.value.masked} · 调用 ${gatewayKey.value.requestCount || 0} 次`)
-                  : h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '尚未生成（点击「生成/查看网关 Key」）'),
+                  ? h('span', { class: 'mono', style: { 'font-size': '12px' } }, `${gatewayKey.value.name} · ${gatewayKey.value.masked} · 调用 ${gatewayKey.value.requestCount || 0} 次`)
+                  : h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '尚未生成（点击「获取网关 Key」）'),
                 revealedKey.value
                   ? h('button', { type: 'button', class: 'btn sm', onClick: () => copyText(revealedKey.value, '网关 API Key') }, [h(Icon, { name: 'copy', size: 12 }), ' 复制 Key'])
                   : null,
@@ -13217,20 +13252,20 @@ export function create_SettingsMagpiePanel() {
               importLink.value
                 ? h('div', { style: { padding: '10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '6px' } }, [
                     h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px' } }, [
-                      h('strong', { style: { 'font-size': '12.5px' } }, 'magpie:// 导入链接'),
+                      h('strong', { style: { 'font-size': '12.5px' } }, 'magpie:// 导入链接（含密钥，请勿转发）'),
                       h('button', { type: 'button', class: 'btn sm', onClick: () => copyText(importLink.value.schemeUrl, 'magpie:// 导入链接') }, [h(Icon, { name: 'copy', size: 12 }), ' 复制']),
                     ]),
-                    h('div', { class: 'mono', style: { 'font-size': '11px', 'word-break': 'break-all', color: 'var(--ink)' } }, importLink.value.schemeUrl),
+
                     h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px' } }, [
                       h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '网页版 / GitHub 不支持自定义 scheme 时使用：'),
                       h('button', { type: 'button', class: 'btn sm', onClick: () => copyText(importLink.value.webUrl, 'usemagpie.ai 导入链接') }, [h(Icon, { name: 'globe', size: 12 }), ' 复制网页版链接']),
                     ]),
-                    h('div', { class: 'mono', style: { 'font-size': '11px', 'word-break': 'break-all', color: 'var(--muted)' } }, importLink.value.webUrl),
+
                     h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px' } }, [
                       h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '终端导入命令：'),
                       h('button', { type: 'button', class: 'btn sm', onClick: () => copyText(importLink.value.cliCommand, 'CLI 命令') }, [h(Icon, { name: 'copy', size: 12 }), ' 复制命令']),
                     ]),
-                    h('div', { class: 'mono', style: { 'font-size': '11px', 'word-break': 'break-all', color: 'var(--muted)' } }, importLink.value.cliCommand),
+
                   ])
                 : null,
               showPluginSource.value && pluginFiles.value.length > 0
@@ -13250,6 +13285,22 @@ export function create_SettingsMagpiePanel() {
                 '接入端点：', h('code', { class: 'mono' }, '/api/magpie/status'), ' · ', h('code', { class: 'mono' }, '/api/magpie/config'), ' · ', h('code', { class: 'mono' }, '/api/magpie/probe'), ' · ', h('code', { class: 'mono' }, '/api/magpie/import-link'), ' · ', h('code', { class: 'mono' }, '/api/magpie/plugin-source'), ' · ', h('code', { class: 'mono' }, '/api/magpie/gateway-key'),
               ]),
             ]),
+          ]),
+        ];
+        const content = tab.value === 'gateway' ? [pages[0]] : tab.value === 'models' ? [pages[1], pages[2]] : [pages[3]];
+        return h('div', { class: 'magpie-page', style: { height: '100%', display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'auto' } }, [
+          h('style', null, `.magpie-page .row,.magpie-page .panel-header{flex-wrap:wrap;gap:8px}.magpie-page .panel,.magpie-page .panel *{min-width:0;overflow-wrap:anywhere}.magpie-page .table-wrap{overflow:auto}.magpie-page .table-wrap table{min-width:650px}.magpie-page .grid-2{grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))}.magpie-page .field{margin-bottom:10px}.magpie-page pre{white-space:pre-wrap}.magpie-page .panel-header>div:first-child{flex:1 1 275px}`),
+          h('header', { class: 'page-header' }, [h('div', { class: 'page-header-inner' }, [
+            h('div', { class: 'page-header-top' }, [h('h1', { class: 'page-title' }, 'Magpie 插件'),
+              h('button', { class: 'btn sm', onClick: () => emit('open-channel', 'magpie', 'accounts') }, '账号管理')]),
+            h('nav', { class: 'row', 'aria-label': 'Magpie 功能' }, sections.map(([id, title]) => h('button', {
+              class: wt(['tab-btn', { active: tab.value === id }]), 'aria-pressed': tab.value === id, disabled: locked.value,
+              onClick: () => { if (tab.value === id) return; tab.value = id; revealedKey.value = ''; importLink.value = null; },
+            }, title))),
+          ])]),
+          h('div', { class: 'workspace-body', key: tab.value }, [
+            dirty.value && tab.value !== 'gateway' ? h('button', { class: 'btn', onClick: () => { tab.value = 'gateway'; } }, '配置未保存，添加账号或导入前请先返回保存') : null,
+            h('fieldset', { disabled: locked.value || (dirty.value && tab.value === 'export'), style: { display: 'grid', gridTemplateColumns: 'minmax(0,1fr)', gap: '14px', margin: 0, padding: 0, border: 0, minWidth: 0 } }, content),
           ]),
         ]);
       };

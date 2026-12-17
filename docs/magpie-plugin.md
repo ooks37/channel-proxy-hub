@@ -2,7 +2,7 @@
 
 > 对应上游项目：[`yetone/magpie`](https://github.com/yetone/magpie)（[usemagpie.ai](https://usemagpie.ai)）—— 一个把本机已登录的订阅账号（Codex、Claude、Gemini…）与 API Key 统一暴露为 OpenAI Chat / Anthropic Messages / OpenAI Responses 三协议的本地 LLM 网关，默认监听 `http://127.0.0.1:3425`。
 
-ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`magpie`）与「系统设置 → Magpie 插件」插件中心一起内置，无需额外部署任何外部插件进程。
+ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`magpie`）与「侧栏 → Magpie 插件（`#magpie`）」插件中心一起内置，无需额外部署任何外部插件进程。
 
 ---
 
@@ -13,7 +13,7 @@ ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`ma
 | 协议与配置核心 | `src/channels/magpie/config.js` | 默认端口 / 地址解析、URL 规范化、协议推断、别名生成、导入链接 `magpie://import?...` / `https://usemagpie.ai/import#...`、伴随提供者插件源码生成 |
 | 分舱 Pod | `src/channels/magpie/index.js` | 凭据解析、请求准备（三协议原生透传 + 互转 + 图像）、错误分类与冷却、模型同步、额度/用量映射、网关探活 |
 | 插件中心 API | `src/routes/admin-magpie.js` | `/api/magpie/*` 状态、配置、探活、网关 Key 签发、导入链接与插件源码 |
-| 插件中心 UI | `web/overlays/cph-pro-views.js` → `create_SettingsMagpiePanel()` | 系统设置 → Magpie 插件 |
+| 插件中心 UI | `web/overlays/cph-pro-views.js` → `create_SettingsMagpiePanel()` | 侧栏 → Magpie 插件（`#magpie`） |
 | 出站 SSRF 白名单 | `src/core/egress/ssrf-guard.js` | `isMagpieGatewayTarget()`：仅放行回环地址 + 端口 `MAGPIE_GATEWAY_PORT`（默认 3425） |
 | 计费 / 续期 / 活动 / 导入 | `credit-token-ratios.js`、`account-repo.js`、`activity-catalog.js`、`legacy-importer.js`、`remote-login-manager.js`、`protocol-sync-manager.js` | 计费档案 `credits_tiered`、续期徽标「本地网关」、`get_balance` 活动、旧数据识别与直录 |
 
@@ -63,7 +63,7 @@ ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`ma
 
 ---
 
-## 3. 插件中心（系统设置 → Magpie 插件）
+## 3. 插件中心（侧栏 → Magpie 插件（`#magpie`））
 
 - **网关状态**：在线/离线、版本、模型数、订阅账户数、额度读取、本月用量、最近探测时间，支持一键「保存并探测」。
 - **账号**：一键添加本机账号（默认 `http://127.0.0.1:3425`）、同步模型、逐号查询网关额度。

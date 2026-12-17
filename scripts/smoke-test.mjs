@@ -15719,10 +15719,10 @@ test("93. v1.12.0: Built-in Magpie local-gateway plugin pod — gateway config/i
         assert.ok(mainJs.includes('magpie:{icon:"MG"'), "index bundle missing magpie brand badge");
         assert.ok(mainJs.includes('r.channelMeta.id==="magpie"?(E(),R("div",{key:795}'), "index bundle missing magpie login form branch");
         assert.ok(mainJs.includes("magpie\\/"), "index bundle missing magpie prefix in normalizeModelKey");
-        assert.ok(mainJs.includes('"disguise","magpie"]'), "index bundle missing magpie settings tab registration");
+        assert.ok(mainJs.includes('if($==="settings"&&P[1]==="magpie")'), 'legacy magpie route redirect');
         assert.ok(mainJs.includes('"Magpie 插件"'), "index bundle missing magpie settings tab button");
         assert.ok(mainJs.includes("SettingsMagpiePanel:_pro.create_SettingsMagpiePanel()"), "index bundle missing SettingsMagpiePanel wiring");
-        assert.ok(mainJs.includes("a.value===\"magpie\"&&"), "index bundle missing magpie settings panel render");
+        assert.ok(mainJs.includes('n.value==="magpie"?(') && mainJs.includes('onClick:()=>x("magpie")') && !mainJs.includes('_setTab("magpie")'), 'standalone magpie route and navigation');
         const overlayJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
         assert.ok(overlayJs.includes("export function create_SettingsMagpiePanel()"));
         assert.ok(overlayJs.includes("/api/magpie/status") && overlayJs.includes("/api/magpie/plugin-source") && overlayJs.includes("magpie:// 导入链接"));
