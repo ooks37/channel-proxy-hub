@@ -20,6 +20,8 @@ import { parseDoubaoSessionInput } from '../channels/doubao-shared/index.js';
 import { parseStepCodeSessionInput } from '../channels/stepcode/index.js';
 import { parseKimiWorkSessionInput } from '../channels/kimi-work/index.js';
 import { parseKiroCredentialsInput } from '../channels/kiro/index.js';
+import { parseCodexAuthInput } from '../channels/codex/index.js';
+import { parseCloudCodeAuthInput } from '../channels/cloudcode-shared/core.js';
 import { parseAwsQuickCredentialsInput } from '../channels/aws-quick/index.js';
 import { parsePhanthyWorkSessionInput } from '../channels/phanthy-work/index.js';
 import { parseBohriumSessionInput } from '../channels/bohrium/index.js';
@@ -2692,6 +2694,28 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || 'AWS Quick 凭据解析失败' });
             }
         }
+        if (channelId === 'codex') {
+            try {
+                const parsedCodex = parseCodexAuthInput(rawCreds);
+                for (const k of Object.keys(rawCreds))
+                    delete rawCreds[k];
+                Object.assign(rawCreds, parsedCodex.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'Codex 凭据解析失败' });
+            }
+        }
+        if (channelId === 'gemini' || channelId === 'antigravity') {
+            try {
+                const parsedCloud = parseCloudCodeAuthInput(rawCreds, channelId);
+                for (const k of Object.keys(rawCreds))
+                    delete rawCreds[k];
+                Object.assign(rawCreds, parsedCloud.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || (channelId === 'gemini' ? 'Gemini CLI' : 'Antigravity') + ' 凭据解析失败' });
+            }
+        }
         if (typeof rawCreds.refreshToken === 'string' && rawCreds.refreshToken.trim()) {
             rawCreds.refreshToken = rawCreds.refreshToken.trim().replace(/^Bearer\s+/i, '').trim();
         }
@@ -2881,7 +2905,7 @@ export function registerAdminChannelRoutes(app, deps) {
             materializeCustomApiSeedModels(updated);
             triggerBestEffortCustomApiModelSync(updated.id);
         }
-        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(channelId)) {
+        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
             triggerBestEffortChannelModelSync(channelId, updated.id);
         }
         triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -2982,6 +3006,28 @@ export function registerAdminChannelRoutes(app, deps) {
             }
             catch (err) {
                 return reply.code(400).send({ error: err?.message || 'AWS Quick 凭据解析失败' });
+            }
+        }
+        if (channelId === 'codex' && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const parsedCodex = parseCodexAuthInput(nextCreds);
+                for (const k of ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'authJson', 'auth_json', 'access_token', 'refresh_token', 'id_token'])
+                    delete nextCreds[k];
+                Object.assign(nextCreds, parsedCodex.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || 'Codex 凭据解析失败' });
+            }
+        }
+        if ((channelId === 'gemini' || channelId === 'antigravity') && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const parsedCloud = parseCloudCodeAuthInput(nextCreds, channelId);
+                for (const k of ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'oauthJson', 'oauth_json', 'access_token', 'refresh_token', 'id_token'])
+                    delete nextCreds[k];
+                Object.assign(nextCreds, parsedCloud.credentials);
+            }
+            catch (err) {
+                return reply.code(400).send({ error: err?.message || (channelId === 'gemini' ? 'Gemini CLI' : 'Antigravity') + ' 凭据解析失败' });
             }
         }
         if (channelId === 'custom-api' && nextCreds && (nextCreds.baseUrl !== existing.credentials?.baseUrl || nextCreds.apiKey !== existing.credentials?.apiKey)) {
@@ -3143,7 +3189,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 clearCustomApiKeyCooldowns(accountId);
                 materializeCustomApiSeedModels(updated);
             }
-            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(channelId)) {
+            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
                 triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -3303,6 +3349,14 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         if (channelId === 'aws-quick') {
             const parsed = parseAwsQuickCredentialsInput(rawCreds);
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        if (channelId === 'codex') {
+            const parsed = parseCodexAuthInput(rawCreds);
+            return { ...rawCreds, ...parsed.credentials };
+        }
+        if (channelId === 'gemini' || channelId === 'antigravity') {
+            const parsed = parseCloudCodeAuthInput(rawCreds, channelId);
             return { ...rawCreds, ...parsed.credentials };
         }
         if (channelId === 'opencode') {
@@ -3565,7 +3619,7 @@ export function registerAdminChannelRoutes(app, deps) {
                         clearCustomApiKeyCooldowns(dupAcc.id);
                         materializeCustomApiSeedModels(upd);
                     }
-                    else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(channelId)) {
+                    else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
                         triggerBestEffortChannelModelSync(channelId, upd.id);
                     }
                     triggerBestEffortQuotaProbe(channelId, upd.id);
@@ -3614,7 +3668,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 materializeCustomApiSeedModels(updated);
                 triggerBestEffortCustomApiModelSync(updated.id);
             }
-            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(channelId)) {
+            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
                 triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -3718,6 +3772,8 @@ export function registerAdminChannelRoutes(app, deps) {
                 idToken: body.idToken ? String(body.idToken) : undefined,
                 clientId: body.clientId ? String(body.clientId) : undefined,
                 clientSecret: body.clientSecret ? String(body.clientSecret) : undefined,
+                accountId: body.accountId ? String(body.accountId) : undefined,
+                projectId: body.projectId ? String(body.projectId) : undefined,
                 brmToken: body.brmToken ? String(body.brmToken) : undefined,
                 inviteRef: body.inviteRef ? String(body.inviteRef) : (body.inviteCode ? String(body.inviteCode) : undefined),
                 inviteCode: body.inviteCode ? String(body.inviteCode) : (body.inviteRef ? String(body.inviteRef) : undefined),
@@ -3726,7 +3782,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 commitAutoProxyIfNeeded(resolvedPx);
             }
             if (result.account) {
-                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(channelId)) {
+                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
                     triggerBestEffortChannelModelSync(channelId, result.account.id);
                 }
                 triggerBestEffortQuotaProbe(channelId, result.account.id);
@@ -4853,7 +4909,7 @@ export function registerAdminChannelRoutes(app, deps) {
     const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
         deps.scheduler.triggerOneTimeActivitiesForAccount?.(cid, aid);
-        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium'].includes(cid)) {
+        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(cid)) {
             triggerBestEffortChannelModelSync(cid, aid);
         }
         triggerBestEffortQuotaProbe(cid, aid);

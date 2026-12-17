@@ -7,6 +7,24 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.11.0] — 2026-12-17
+
+### 新增三大官方订阅/云代码分舱：OpenAI Codex、Gemini CLI、Antigravity（agy），分舱总数 25 → 28
+- **OpenAI Codex（`codex`）**：
+  - 支持 `~/.codex/auth.json` 全文、纯 `refresh_token` 或 `access_token` 导入；自动从 `id_token` 解析 `chatgpt_account_id` / 套餐 / 邮箱。
+  - 1:1 Codex CLI 0.169.0 伪装：`originator: codex_cli_rs`、`codex_cli_rs/<ver> (<os>; <arch>) <terminal>` UA、`session-id` / `thread-id` / `x-client-request-id` / `x-codex-window-id` 稳定 UUID。
+  - 请求体按 ChatGPT Codex 后端规范改写：`instructions` → `input[0]` developer 消息、强制 `store:false` / `stream:true` / `tool_choice:auto` / `parallel_tool_calls`、`include:["reasoning.encrypted_content"]`、`reasoning:{effort,summary:"auto"}`、`prompt_cache_key` 与 `client_metadata`。
+  - 刷新 `POST auth.openai.com/oauth/token`（`refresh_token` 轮换，网关 `refreshMutex` 单飞原子写回）；Chat/Anthropic/Responses 三协议入口；`GET /models?client_version=` 模型同步；`wham/usage` 用量窗口与 credits 查询。
+- **Gemini CLI（`gemini`）与 Antigravity（`antigravity`）**：
+  - 共用 `src/channels/cloudcode-shared/`：Google OAuth 凭据解析（`oauth_creds.json` / `antigravity-oauth-token` / 纯 refresh_token）、`oauth2.googleapis.com/token` 刷新（Gemini CLI 与 Antigravity 两套独立 OAuth 客户端，支持 `clientId/clientSecret` 覆盖）、`loadCodeAssist` + `onboardUser` 长任务轮询自动开通、`retrieveUserQuota` 配额桶查询。
+  - OAuth 默认客户端不硬编码进仓库：按「账号 `clientId/clientSecret` → 环境变量 `CPH_GEMINI_CLIENT_ID/SECRET`、`CPH_ANTIGRAVITY_CLIENT_ID/SECRET`（或 `CPH_CLOUDCODE_*`）→ `data/oauth-defaults.json`」顺序读取；未配置时刷新会返回可操作的错误提示。
+  - 请求信封 `{ model, project, user_prompt_id, request: { contents, systemInstruction, tools, toolConfig, generationConfig, session_id } }`，端点为 `v1internal:streamGenerateContent?alt=sse`；新增 `cloudcode-gemini` 上游协议解析器解包 `{ response, traceId }` 信封并复用 Gemini SSE 解析。
+  - `antigravity` 默认 `daily-cloudcode-pa.googleapis.com` 与 `antigravity/<ver> (linux; x64)` UA，内置 23 个模型档位（Gemini 4 Argon/Carbon/Hydrogen/Neon 三档位、Gemini 3.5~3.8 Flash、Claude Opus/Sonnet 5.5）。
+- **全链路注册**：`CHANNEL_IDS` / `registry` / 活动目录（`get_balance`）/ 调度器临期主动刷新 / 登录管理器 token 直录 / 管理路由创建·更新·导入解析与模型同步 / 旧数据导入器识别 / 模型前缀剥离 / 账号限流前缀 / 计费档案 / 续期徽标（`可续期·Codex`、`可续期·Google`、`缺RefreshToken`）/ `version-sync`（`codex 0.169.0`、`gemini 0.74.0`、`antigravity 1.5.32` + npm 探测）/ 协议同步目录。
+- **前端**：品牌配色（`CX`/`GM`/`AG`）、手动令牌录入表单分支、模型前缀剥离（`codex/`、`chatgpt/`、`gemini/`、`antigravity/`、`agy/`）。
+- **测试**：`smoke-test.mjs` 渠道数断言 25 → 28、版本对照行数 14 → 17，新增第 87 项（Codex）与第 88 项（Gemini CLI + Antigravity），共 88/88 通过。
+- **文档**：新增 `docs/antigravity-gemini-protocol.md`。
+
 ## [v1.10.3] — 2026-12-16
 
 ### 深度审计修复：伪装更新下载、协议外接同步、在线热更新与优雅关闭

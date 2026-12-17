@@ -41,7 +41,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 25);
+        assert.equal(hJson.channels, 28);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -59,12 +59,15 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 25);
+        assert.equal(ovJson.channels.length, 28);
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'kiro'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'aws-quick'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'phanthy-work'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'bohrium'));
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'codex'));
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'gemini'));
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'antigravity'));
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
 
@@ -11932,7 +11935,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
     const audit = runDisguiseAudit({ hubDir: hubRoot, snapshot: getClientVersionSnapshot(), previousVersions: {} });
     assert.equal(audit.summary.fail, 0, "baseline disguise audit must have 0 FAIL");
     assert.equal(audit.summary.warn, 0, "baseline disguise audit must have 0 WARN");
-    assert.equal(audit.versionRows.length, 14);
+    assert.equal(audit.versionRows.length, 17);
     assert.equal(readHubDefaults(hubRoot).raccoon, CLIENT_VERSION_DEFAULTS.raccoon.version);
 
     // 2. DisguiseWatchManager unit: config validation, runCheck with mock fetcher, pending dedupe & webhook
@@ -12057,7 +12060,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(sJson.ok, true);
         assert.equal(sJson.config.enabled, false);
         assert.ok(sJson.bakedDefaults && sJson.bakedDefaults.raccoon);
-        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 14);
+        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 17);
 
         const badCfg = await app.inject({ method: "PATCH", url: "/api/system/disguise-watch/config", payload: { intervalMin: 7 } });
         assert.equal(badCfg.statusCode, 400);
@@ -12071,7 +12074,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(auditRes.statusCode, 200);
         assert.equal(auditRes.json().ok, true);
         assert.equal(auditRes.json().audit.summary.fail, 0);
-        assert.equal(auditRes.json().audit.versionRows.length, 14);
+        assert.equal(auditRes.json().audit.versionRows.length, 17);
 
         // In NODE_ENV=test without mock fetcher, refreshAllClientVersions returns skipped:test_env
         const checkRes = await app.inject({ method: "POST", url: "/api/system/disguise-watch/check", payload: {} });
@@ -13154,4 +13157,517 @@ test("86. v1.10.2: Disguise Watch panel redesign — receiver role is connect-on
     assert.ok(proJs.includes("if (psForm.value.receiverEnabled && !String(psForm.value.selfPublicUrl || '').trim())"), "receiver connect should auto-fill selfPublicUrl");
     // autoPush checkbox only rendered when publisher is enabled
     assert.ok(proJs.includes("isPublisher.value\n                    ? h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [\n                        h('input', { type: 'checkbox', checked: !!form.value.autoPush"), "autoPush checkbox must be gated by isPublisher");
+});
+
+test("87. v1.11.0: OpenAI Codex (ChatGPT subscription) pod — OAuth auth.json/refresh parsing, Responses body/header disguise, 3-protocol gateway, refresh rotation, usage quota, models sync & UI parity", async () => {
+    const fsMod = await import("node:fs");
+    const {
+        createCodexChannel,
+        buildCodexTokenCredentials,
+        parseCodexAuthInput,
+        refreshCodexCredentials,
+        codexClientVersion,
+        CODEX_DEFAULT_MODELS,
+    } = await import("../dist/channels/codex/index.js");
+    const {
+        buildCodexHeaders,
+        buildCodexUserAgent,
+        resolveCodexEndpoint,
+    } = await import("../dist/channels/codex/auth.js");
+    const { openAiChatToResponsesBody, toCodexBackendBody, codexStableUuid } = await import("../dist/channels/codex/body.js");
+    const { CHANNEL_BILLING_PROFILES } = await import("../dist/db/repos/credit-token-ratios.js");
+    const { CLIENT_VERSION_DEFAULTS } = await import("../dist/core/disguise/version-sync.js");
+    const { evaluateAccountRenewal } = await import("../dist/db/repos/account-repo.js");
+    const { shouldProactivelyRefreshAccount } = await import("../dist/core/scheduler/channel-scheduler.js");
+    const { classifyActivity } = await import("../dist/core/scheduler/activity-catalog.js");
+    const { classifyLegacyAccountChannel } = await import("../dist/core/importer/legacy-importer.js");
+
+    const mkJwt = (payload) => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+    const accessTok = mkJwt({ exp: Math.floor(Date.now() / 1000) + 3600, email: "codex@example.com" });
+    const idTok = mkJwt({
+        email: "codex@example.com",
+        "https://api.openai.com/auth": {
+            chatgpt_account_id: "acc_codex_123",
+            chatgpt_plan_type: "plus",
+            chatgpt_user_id: "user_codex_1",
+        },
+    });
+
+    // 1. Credential parsing: full auth.json, tokens nested, plain refresh_token string, overrides
+    const fromAuthJson = buildCodexTokenCredentials({
+        sessionJson: JSON.stringify({ tokens: { access_token: accessTok, refresh_token: "rt_initial_1", id_token: idTok, account_id: "acc_codex_123" } }),
+    });
+    assert.equal(fromAuthJson.credentials.accessToken, accessTok);
+    assert.equal(fromAuthJson.credentials.refreshToken, "rt_initial_1");
+    assert.equal(fromAuthJson.credentials.accountId, "acc_codex_123");
+    assert.equal(fromAuthJson.credentials.planType, "plus");
+    assert.equal(fromAuthJson.credentials.email, "codex@example.com");
+    assert.ok(fromAuthJson.credentials.expiresAt > Date.now());
+    assert.ok(fromAuthJson.credentials.installationId && fromAuthJson.credentials.uaOs && fromAuthJson.credentials.uaArch);
+
+    const fromPlain = parseCodexAuthInput("rt_plain_token_xyz");
+    assert.equal(fromPlain.credentials.refreshToken, "rt_plain_token_xyz");
+    assert.equal(fromPlain.credentials.accessToken, "");
+    assert.throws(() => parseCodexAuthInput("{}"), /必须提供 access_token 或 refresh_token/);
+    assert.throws(() => parseCodexAuthInput("{bad json"), /auth\.json 格式无效/);
+
+    // 2. Disguise headers & endpoint resolution (fail-closed to official host unless allowed)
+    assert.equal(codexClientVersion(), CLIENT_VERSION_DEFAULTS.codex.version);
+    assert.equal(CLIENT_VERSION_DEFAULTS.codex.version, "0.169.0");
+    assert.match(buildCodexUserAgent({ uaOs: "Mac OS 15.5.0", uaArch: "arm64", uaTerminal: "iTerm.app/3.5.14" }), /^codex_cli_rs\/0\.169\.0 \(Mac OS 15\.5\.0; arm64\) iTerm\.app\/3\.5\.14$/);
+    const hdrs = buildCodexHeaders({ accountId: "acc_codex_123", accessToken: accessTok }, accessTok, { "session-id": "s1" });
+    assert.equal(hdrs.Authorization, `Bearer ${accessTok}`);
+    assert.equal(hdrs["chatgpt-account-id"], "acc_codex_123");
+    assert.equal(hdrs.originator, "codex_cli_rs");
+    assert.equal(hdrs["session-id"], "s1");
+    assert.equal(resolveCodexEndpoint({ endpoint: "https://evil.example.com/x" }), "https://chatgpt.com/backend-api/codex", "foreign endpoint must fail closed");
+
+    // 3. Body conversion: chat -> responses -> codex backend quirks
+    const respBody = openAiChatToResponsesBody({
+        messages: [
+            { role: "system", content: "You are helpful." },
+            { role: "user", content: "hi" },
+            { role: "assistant", content: "calling", tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: "{\"city\":\"BJ\"}" } }] },
+            { role: "tool", tool_call_id: "call_1", content: "{\"temp\":20}" },
+        ],
+        tools: [{ type: "function", function: { name: "get_weather", description: "weather", parameters: { type: "object", properties: { city: { type: "string" } } } } }],
+        tool_choice: "auto",
+        reasoning_effort: "high",
+        temperature: 0.3,
+    }, "gpt-5.5", true);
+    assert.equal(respBody.instructions, "You are helpful.");
+    assert.equal(respBody.tools[0].name, "get_weather");
+    assert.equal(respBody.reasoning.effort, "high");
+    assert.ok(respBody.input.some((it) => it.type === "function_call" && it.call_id === "call_1"));
+    assert.ok(respBody.input.some((it) => it.type === "function_call_output" && it.call_id === "call_1"));
+    const sessionId = codexStableUuid("codex-session:acc:gpt-5.5");
+    assert.equal(sessionId, codexStableUuid("codex-session:acc:gpt-5.5"));
+    assert.match(sessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    const { body: backendBody, sessionId: bSid, threadId: bTid } = toCodexBackendBody(respBody, { model: "gpt-5.5", effort: "high", sessionId, threadId: codexStableUuid("t"), installationId: "inst-1" });
+    assert.equal(backendBody.model, "gpt-5.5");
+    assert.equal(backendBody.store, false);
+    assert.equal(backendBody.stream, true);
+    assert.equal(backendBody.tool_choice, "auto");
+    assert.equal(backendBody.parallel_tool_calls, true);
+    assert.deepEqual(backendBody.include, ["reasoning.encrypted_content"]);
+    assert.equal(backendBody.reasoning.effort, "high");
+    assert.equal(backendBody.reasoning.summary, "auto");
+    assert.equal(backendBody.temperature, undefined);
+    assert.equal(backendBody.prompt_cache_key, bSid);
+    assert.equal(backendBody.client_metadata.session_id, bSid);
+    assert.equal(backendBody.client_metadata.thread_id, bTid);
+    assert.equal(bSid, sessionId);
+
+    // 4. Mock upstream E2E: refresh rotation, prepareChatRequest, 3-protocol gateway, usage quota & model sync
+    const http = await import("node:http");
+    let lastReq = null;
+    let refreshCalls = 0;
+    const mockSrv = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const json = (code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
+            lastReq = { url: req.url, method: req.method, headers: req.headers, rawBody: raw, json: raw ? (() => { try { return JSON.parse(raw); } catch { return null; } })() : null };
+            if (req.url === "/oauth/token") {
+                refreshCalls++;
+                const body = JSON.parse(raw || "{}");
+                assert.equal(body.grant_type, "refresh_token");
+                assert.equal(body.client_id, "app_EMoamEEZ73f0CkXaXp7hrann");
+                assert.equal(body.refresh_token, "rt_rotating_old");
+                return json(200, { access_token: accessTok, refresh_token: "rt_rotating_new", id_token: idTok });
+            }
+            if (req.url.startsWith("/backend-api/codex/responses")) {
+                res.writeHead(200, { "Content-Type": "text/event-stream" });
+                res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "CODEX_OK", item_id: "m1" })}\n\n`);
+                res.write(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_1", status: "completed", output: [{ type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "CODEX_OK" }] }], usage: { input_tokens: 10, output_tokens: 5, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } })}\n\n`);
+                res.end();
+                return;
+            }
+            if (req.url.startsWith("/backend-api/codex/models")) {
+                assert.ok(req.url.includes("client_version="), "models sync must send client_version");
+                return json(200, { models: [{ slug: "gpt-5.5", display_name: "GPT-5.5", visibility: "list", supported_in_api: true }, { slug: "gpt-6-sol", display_name: "GPT-6 Sol", visibility: "list", supported_in_api: true, supported_reasoning_levels: ["low", "medium", "high", "xhigh"] }, { slug: "hidden-model", visibility: "hide" }] });
+            }
+            if (req.url.startsWith("/backend-api/wham/usage")) {
+                return json(200, { plan_type: "plus", rate_limits: { primary: { used_percent: 12, window_minutes: 300 } }, credits: { balance: 100, unlimited: false } });
+            }
+            return json(404, { error: "not_found" });
+        });
+    });
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${mockSrv.address().port}`;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = "true";
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        // Refresh rotation via pod.refreshCredentials (mock token endpoint)
+        const pod = createCodexChannel({
+            async requestJson(_acc, opts) {
+                const r = await fetch(opts.url, { method: opts.method || "GET", headers: opts.headers, body: typeof opts.body === "string" ? opts.body : opts.body ? JSON.stringify(opts.body) : undefined });
+                const rawText = await r.text();
+                let data = null; try { data = JSON.parse(rawText); } catch {}
+                return { status: r.status, headers: Object.fromEntries(r.headers.entries()), data, rawText };
+            },
+        });
+        const refreshed = await refreshCodexCredentials({ requestJson: async (_a, opts) => {
+            const r = await fetch(opts.url, { method: opts.method || "GET", headers: opts.headers, body: JSON.stringify(opts.body) });
+            return { status: r.status, data: await r.json() };
+        } }, { id: "a1", credentials: { refreshToken: "rt_rotating_old", accessToken: "old", tokenUrl: `${base}/oauth/token` } }, "scheduled");
+        assert.equal(refreshCalls, 1);
+        assert.equal(refreshed.credentials.refreshToken, "rt_rotating_new", "rotated refresh_token must be persisted");
+        assert.equal(refreshed.credentials.accessToken, accessTok);
+
+        // Create account via admin API with custom endpoint (test-only localhost allowed)
+        const cr = await app.inject({
+            method: "POST",
+            url: "/api/channels/codex/accounts",
+            payload: { name: "CodexMock", proxyMode: "direct", credentials: { sessionJson: JSON.stringify({ tokens: { access_token: accessTok, refresh_token: "rt_x", id_token: idTok, account_id: "acc_codex_123" }, endpoint: `${base}/backend-api/codex` }) } },
+        });
+        assert.equal(cr.statusCode, 200, cr.body);
+        const codexAccId = cr.json().account.id;
+        assert.ok(String(cr.json().account.credentialsSummary.accessToken || "").includes("****"), "credentialsSummary must mask accessToken");
+        await app.inject({
+            method: "POST",
+            url: "/api/global-router/routes",
+            payload: { unifiedModel: "gpt-5.5", displayName: "GPT-5.5", enabled: true, targets: [{ channelId: "codex", accountId: codexAccId, upstreamModel: "gpt-5.5", priority: 1, enabled: true }] },
+        });
+
+        // 4a. /v1/chat/completions
+        const rChat = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gpt-5.5", messages: [{ role: "system", content: "sys" }, { role: "user", content: "hi" }], stream: false } });
+        assert.equal(rChat.statusCode, 200, rChat.body);
+        assert.equal(rChat.json().choices[0].message.content, "CODEX_OK");
+        assert.equal(lastReq.url, "/backend-api/codex/responses");
+        assert.equal(lastReq.headers.originator, "codex_cli_rs");
+        assert.equal(lastReq.headers["chatgpt-account-id"], "acc_codex_123");
+        assert.match(lastReq.headers["user-agent"], /^codex_cli_rs\/0\.169\.0 /);
+        assert.equal(lastReq.json.store, false);
+        assert.equal(lastReq.json.instructions, undefined, "Codex 0.169.0 must not send top-level instructions");
+        assert.deepEqual(lastReq.json.input[0], { type: "message", role: "developer", content: [{ type: "input_text", text: "sys" }] });
+        assert.ok(lastReq.headers["session-id"] && lastReq.headers["thread-id"] && lastReq.headers["x-client-request-id"]);
+
+        // 4b. /v1/responses (native responses passthrough)
+        const rResp = await app.inject({ method: "POST", url: "/v1/responses", payload: { model: "gpt-5.5", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] } });
+        assert.equal(rResp.statusCode, 200, rResp.body);
+        assert.equal(rResp.json().output_text, "CODEX_OK");
+
+        // 4c. /v1/messages (Anthropic protocol)
+        const rMsg = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "gpt-5.5", max_tokens: 100, messages: [{ role: "user", content: "hi" }] } });
+        assert.equal(rMsg.statusCode, 200, rMsg.body);
+        assert.equal(rMsg.json().content[0].text, "CODEX_OK");
+
+        // 4d. streaming chat
+        const rStream = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gpt-5.5", messages: [{ role: "user", content: "hi" }], stream: true } });
+        assert.equal(rStream.statusCode, 200, rStream.body);
+        assert.ok(rStream.body.includes("CODEX_OK"));
+
+        // 4e. model sync + usage quota via activity route
+        const synced = await pod.syncModels({ id: "x", credentials: { accessToken: accessTok, accountId: "acc_codex_123", endpoint: `${base}/backend-api/codex` } });
+        assert.ok(synced.some((m) => m.modelId === "gpt-5.5"));
+        assert.ok(synced.some((m) => m.modelId === "gpt-6-sol" && m.capabilities.reasoningEfforts.includes("xhigh")));
+        assert.ok(!synced.some((m) => m.modelId === "hidden-model"), "hidden models must be filtered");
+        const balRes = await app.inject({ method: "POST", url: "/api/channels/codex/activities/get_balance/run", payload: { accountId: codexAccId } });
+        assert.equal(balRes.statusCode, 200, balRes.body);
+        const bal = balRes.json().result;
+        assert.equal(bal.success, true, bal.message);
+        assert.equal(bal.quotaUpdate.planName, "plus");
+        assert.match(bal.message, /300 分钟窗口已用 12%/);
+    } finally {
+        await app.close();
+        await new Promise((r) => mockSrv.close(r));
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
+
+    // 5. Billing profile, renewal badges, proactive refresh, activity catalog, legacy importer & UI parity
+    assert.equal(CHANNEL_BILLING_PROFILES.codex.billingUnit, "ChatGPT 订阅");
+    assert.equal(evaluateAccountRenewal({ channelId: "codex", credentials: { accessToken: accessTok, refreshToken: "rt_1" } }).badge, "可续期·Codex");
+    assert.equal(evaluateAccountRenewal({ channelId: "codex", credentials: { accessToken: accessTok } }).status, "missing_material");
+    assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: accessTok, refreshToken: "rt_1", expiresAt: Date.now() + 60_000 } }), true);
+    assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: accessTok, refreshToken: "rt_1", expiresAt: Date.now() + 3600_000 } }), false);
+    assert.equal(classifyActivity("codex", { id: "get_balance" }).scheduleKind, "query");
+    assert.equal(classifyLegacyAccountChannel({ provider: "codex" }), "codex");
+    assert.equal(classifyLegacyAccountChannel({ endpoint: "https://chatgpt.com/backend-api/codex/responses" }), "codex");
+    assert.ok(CODEX_DEFAULT_MODELS.length >= 9);
+
+    const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes('codex:{icon:"CX"'), "index bundle missing codex branding badge");
+    assert.ok(mainJs.includes('r.channelMeta.id==="codex"?(E(),R("div",{key:789}'), "index bundle missing codex manual token form");
+    assert.ok(mainJs.includes("codex\\/|chatgpt\\/"), "index bundle missing codex prefix in normalizeModelKey");
+});
+
+test("88. v1.11.0: Gemini CLI & Antigravity (agy) pods — Cloud Code Assist v1internal envelope, OAuth refresh (Gemini/Antigravity client pairs), loadCodeAssist/onboard, quota buckets, cloudcode-gemini SSE unwrap, 3-protocol gateway, model catalogs & UI parity", async () => {
+    const fsMod = await import("node:fs");
+    const {
+        createGeminiChannel,
+        GEMINI_DEFAULT_MODELS,
+    } = await import("../dist/channels/gemini/index.js");
+    const {
+        createAntigravityChannel,
+        ANTIGRAVITY_DEFAULT_MODELS,
+    } = await import("../dist/channels/antigravity/index.js");
+    const {
+        buildCloudCodeBody,
+        buildCloudCodeHeaders,
+        buildCloudCodeTokenCredentials,
+        cloudCodeVersion,
+        parseCloudCodeAuthInput,
+        refreshCloudCodeCredentials,
+        resolveCloudCodeEndpoint,
+        resolveGoogleTokenUrl,
+        loadCloudCodeAssist,
+        ensureCloudCodeReady,
+        fetchCloudCodeQuota,
+        buildQuotaUpdateFromBuckets,
+        classifyCloudCodeError,
+        cloudCodeCooldownMs,
+    } = await import("../dist/channels/cloudcode-shared/core.js");
+    const { cloudCodeOAuthClient } = await import("../dist/channels/cloudcode-shared/oauth-defaults.js");
+    const { parseUpstreamStreamToCanonical } = await import("../dist/core/protocol/stream-translator.js");
+    const { CHANNEL_BILLING_PROFILES } = await import("../dist/db/repos/credit-token-ratios.js");
+    const { CLIENT_VERSION_DEFAULTS } = await import("../dist/core/disguise/version-sync.js");
+    const { evaluateAccountRenewal } = await import("../dist/db/repos/account-repo.js");
+    const { shouldProactivelyRefreshAccount } = await import("../dist/core/scheduler/channel-scheduler.js");
+    const { classifyLegacyAccountChannel } = await import("../dist/core/importer/legacy-importer.js");
+    const { BUILTIN_CLIENT_CATALOG } = await import("../dist/core/disguise/protocol-sync-manager.js");
+
+    const mkJwt = (payload) => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+    const accessTok = mkJwt({ exp: Math.floor(Date.now() / 1000) + 3600, email: "cloud@example.com" });
+    const idTok = mkJwt({ email: "cloud@example.com" });
+
+    // 1. Credential parsing: oauth_creds.json, antigravity-oauth-token shape, plain refresh_token, projectId/client overrides
+    const fromGeminiJson = parseCloudCodeAuthInput(JSON.stringify({ access_token: accessTok, refresh_token: "1//rt_gem", id_token: idTok, expiry_date: Date.now() + 3600_000, email: "cloud@example.com" }), "gemini");
+    assert.equal(fromGeminiJson.credentials.accessToken, accessTok);
+    assert.equal(fromGeminiJson.credentials.refreshToken, "1//rt_gem");
+    assert.equal(fromGeminiJson.credentials.email, "cloud@example.com");
+    assert.ok(fromGeminiJson.credentials.expiresAt > Date.now());
+    const fromAgyJson = parseCloudCodeAuthInput(JSON.stringify({ token: { access_token: accessTok, refresh_token: "1//rt_agy", expires_in: 3599 }, id_token_email: "agy@example.com" }), "antigravity");
+    assert.equal(fromAgyJson.credentials.refreshToken, "1//rt_agy");
+    assert.equal(fromAgyJson.credentials.email, "agy@example.com");
+    assert.ok(fromAgyJson.credentials.expiresAt > Date.now());
+    const fromPlain = parseCloudCodeAuthInput("1//plain_refresh", "gemini");
+    assert.equal(fromPlain.credentials.refreshToken, "1//plain_refresh");
+    assert.equal(fromPlain.credentials.accessToken, "");
+    assert.throws(() => parseCloudCodeAuthInput("{}", "gemini"), /必须提供 access_token 或 refresh_token/);
+    const withOverrides = buildCloudCodeTokenCredentials({ refreshToken: "1//rt_x", projectId: "proj-override", clientId: "cid-1", clientSecret: "csec-1", email: "o@x.com" }, "gemini");
+    assert.equal(withOverrides.credentials.projectId, "proj-override");
+    assert.equal(withOverrides.credentials.clientId, "cid-1");
+    assert.equal(withOverrides.credentials.clientSecret, "csec-1");
+
+    // 2. OAuth client profiles: user override always wins; configured defaults (data/oauth-defaults.json or env) must be distinct per profile;
+    //    when no defaults are configured the lookup must fail with an actionable error (never embed secrets in source).
+    assert.deepEqual(cloudCodeOAuthClient("gemini", { clientId: "custom-id", clientSecret: "custom-sec" }), { id: "custom-id", secret: "custom-sec" });
+    let gemClient = null;
+    let agyClient = null;
+    try {
+        gemClient = cloudCodeOAuthClient("gemini", {});
+        agyClient = cloudCodeOAuthClient("antigravity", {});
+    } catch (err) {
+        assert.match(String(err.message), /clientId\/clientSecret|CPH_.*CLIENT_ID|oauth-defaults\.json/, "missing default client must produce an actionable error");
+    }
+    if (gemClient && agyClient) {
+        assert.ok(gemClient.id.endsWith(".apps.googleusercontent.com") && gemClient.secret.startsWith("GOCSPX-"));
+        assert.ok(agyClient.id.endsWith(".apps.googleusercontent.com") && agyClient.secret.startsWith("GOCSPX-"));
+        assert.notEqual(gemClient.id, agyClient.id, "Gemini CLI and Antigravity must use distinct OAuth clients");
+    }
+
+    // 3. Endpoint / version / header disguise (fail-closed for foreign hosts)
+    assert.equal(cloudCodeVersion("gemini"), CLIENT_VERSION_DEFAULTS.gemini.version);
+    assert.equal(cloudCodeVersion("antigravity"), CLIENT_VERSION_DEFAULTS.antigravity.version);
+    assert.equal(CLIENT_VERSION_DEFAULTS.gemini.version, "0.74.0");
+    assert.equal(CLIENT_VERSION_DEFAULTS.antigravity.version, "1.5.32");
+    assert.equal(resolveCloudCodeEndpoint({}, "gemini"), "https://cloudcode-pa.googleapis.com");
+    assert.equal(resolveCloudCodeEndpoint({}, "antigravity"), "https://daily-cloudcode-pa.googleapis.com");
+    assert.equal(resolveCloudCodeEndpoint({ endpoint: "https://evil.example.com" }, "gemini"), "https://cloudcode-pa.googleapis.com", "foreign endpoint must fail closed");
+    assert.equal(resolveGoogleTokenUrl({ tokenUrl: "https://evil.example.com/token" }), "https://oauth2.googleapis.com/token", "foreign token URL must fail closed");
+    const gemHdrs = buildCloudCodeHeaders({ accessToken: accessTok, projectId: "proj-1" }, "gemini", "gemini-3.1-pro-preview", "text/event-stream");
+    assert.equal(gemHdrs.Authorization, `Bearer ${accessTok}`);
+    assert.match(gemHdrs["User-Agent"], /^GeminiCLI\/0\.74\.0\/gemini-3\.1-pro-preview /);
+    const agyHdrs = buildCloudCodeHeaders({ accessToken: accessTok, projectId: "proj-1" }, "antigravity", "gemini-4-argon-high", "text/event-stream");
+    assert.match(agyHdrs["User-Agent"], /^antigravity\/1\.5\.32 /);
+
+    // 4. Request envelope: { model, project, user_prompt_id, request: { contents, systemInstruction, tools, toolConfig, generationConfig, session_id } }
+    const env = buildCloudCodeBody({
+        messages: [{ role: "system", content: "sys" }, { role: "user", content: "hi" }],
+        tools: [{ type: "function", function: { name: "get_x", description: "d", parameters: { type: "object", properties: { a: { type: "string" } } } } }],
+        tool_choice: "auto",
+        max_tokens: 512,
+        temperature: 0.2,
+    }, { model: "gemini-3.1-pro-preview", projectId: "proj-1", sessionId: "sess-1" });
+    assert.equal(env.model, "gemini-3.1-pro-preview");
+    assert.equal(env.project, "proj-1");
+    assert.ok(env.user_prompt_id);
+    assert.equal(env.request.session_id, "sess-1");
+    assert.equal(env.request.systemInstruction.parts[0].text, "sys");
+    assert.equal(env.request.contents[0].parts[0].text, "hi");
+    assert.equal(env.request.tools[0].functionDeclarations[0].name, "get_x");
+    assert.equal(env.request.toolConfig.functionCallingConfig.mode, "AUTO");
+    assert.equal(env.request.generationConfig.maxOutputTokens, 512);
+    assert.equal(env.request.generationConfig.temperature, 0.2);
+
+    // 5. cloudcode-gemini SSE unwrap parser (wrapped { response, traceId } envelope + error envelope)
+    async function* chunksOf(arr) { for (const x of arr) yield x; }
+    const parseEv = async (chunks) => { const out = []; for await (const ev of parseUpstreamStreamToCanonical("cloudcode-gemini", chunks)) out.push(ev); return out; };
+    const parsedOk = await parseEv(chunksOf([
+        `data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ text: "think", thought: true }, { text: "HELLO" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 4, thoughtsTokenCount: 2, totalTokenCount: 14 } }, traceId: "t1" })}\n\n`,
+    ]));
+    assert.ok(parsedOk.some((e) => e.type === "reasoning" && e.text === "think"), "thought parts must map to reasoning");
+    assert.ok(parsedOk.some((e) => e.type === "text" && e.text === "HELLO"));
+    assert.ok(parsedOk.some((e) => e.type === "usage" && e.input === 8 && e.output === 6 && e.reasoningTokens === 2));
+    assert.ok(parsedOk.some((e) => e.type === "finish" && e.reason === "stop"));
+    const parsedTool = await parseEv(chunksOf([
+        `data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ functionCall: { id: "fc_1", name: "get_x", args: { a: "1" } } }] }, finishReason: "STOP" }] }, traceId: "t2" })}\n\n`,
+    ]));
+    assert.ok(parsedTool.some((e) => e.type === "tool_call" && e.name === "get_x" && e.id === "fc_1" && JSON.parse(e.argumentsDelta).a === "1"));
+    assert.ok(parsedTool.some((e) => e.type === "finish" && e.reason === "tool_calls"));
+    const parsedErr = await parseEv(chunksOf([
+        `data: ${JSON.stringify({ error: { code: 429, message: "Resource exhausted", status: "RESOURCE_EXHAUSTED" } })}\n\n`,
+    ]));
+    assert.ok(parsedErr.some((e) => e.type === "error" && /Resource exhausted/.test(e.message)));
+
+    // 6. Mock upstream E2E: token refresh, loadCodeAssist/onboardUser, retrieveUserQuota, 3-protocol gateway, models
+    const http = await import("node:http");
+    let lastReq = null;
+    let tokenCalls = [];
+    const mockSrv = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const json = (code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
+            lastReq = { url: req.url, method: req.method, headers: req.headers, rawBody: raw, json: raw ? (() => { try { return JSON.parse(raw); } catch { return null; } })() : null };
+            if (req.url === "/token") {
+                const form = new URLSearchParams(raw);
+                tokenCalls.push({ client_id: form.get("client_id"), client_secret: form.get("client_secret"), refresh_token: form.get("refresh_token"), grant_type: form.get("grant_type") });
+                return json(200, { access_token: accessTok, refresh_token: "1//rt_rotated", expires_in: 3599, id_token: idTok });
+            }
+            if (req.url.includes("v1internal:streamGenerateContent")) {
+                res.writeHead(200, { "Content-Type": "text/event-stream" });
+                res.write(`data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ text: "CLOUD_OK" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 4, totalTokenCount: 12 } }, traceId: "t1" })}\n\n`);
+                res.end();
+                return;
+            }
+            if (req.url.includes("v1internal:loadCodeAssist")) {
+                return json(200, { currentTier: { id: "free-tier", name: "Free" }, cloudaicompanionProject: "proj-from-assist" });
+            }
+            if (req.url.includes("v1internal:retrieveUserQuota")) {
+                assert.equal(JSON.parse(raw).project, "proj-from-assist");
+                return json(200, { buckets: [{ modelId: "gemini-3.1-pro-preview", tokenType: "REQUESTS", remainingFraction: 0.8, resetTime: new Date(Date.now() + 3600_000).toISOString() }, { modelId: "gemini-3.1-pro-preview", tokenType: "TOKENS", remainingFraction: 0.5 }] });
+            }
+            return json(404, { error: "not_found" });
+        });
+    });
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${mockSrv.address().port}`;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = "true";
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const fakeTransport = {
+            async requestJson(_acc, opts) {
+                const r = await fetch(opts.url, { method: opts.method || "GET", headers: opts.headers, body: typeof opts.body === "string" ? opts.body : opts.body ? JSON.stringify(opts.body) : undefined });
+                const rawText = await r.text();
+                let data = null; try { data = JSON.parse(rawText); } catch {}
+                return { status: r.status, headers: Object.fromEntries(r.headers.entries()), data, rawText };
+            },
+        };
+        // Refresh with Gemini profile & Antigravity profile → per-profile OAuth client pairs sent to token endpoint
+        const gRef = await refreshCloudCodeCredentials(fakeTransport, { id: "g1", credentials: { refreshToken: "1//rt_g", tokenUrl: `${base}/token`, ...(gemClient ? {} : { clientId: "gem-test-id", clientSecret: "gem-test-secret" }) } }, "gemini");
+        assert.equal(gRef.credentials.accessToken, accessTok);
+        assert.equal(gRef.credentials.refreshToken, "1//rt_rotated");
+        assert.equal(tokenCalls[0].client_id, gemClient ? gemClient.id : "gem-test-id");
+        assert.equal(tokenCalls[0].client_secret, gemClient ? gemClient.secret : "gem-test-secret");
+        assert.equal(tokenCalls[0].grant_type, "refresh_token");
+        const aRef = await refreshCloudCodeCredentials(fakeTransport, { id: "a1", credentials: { refreshToken: "1//rt_a", tokenUrl: `${base}/token`, ...(agyClient ? {} : { clientId: "agy-test-id", clientSecret: "agy-test-secret" }) } }, "antigravity");
+        assert.equal(aRef.credentials.refreshToken, "1//rt_rotated");
+        assert.equal(tokenCalls[1].client_id, agyClient ? agyClient.id : "agy-test-id");
+        assert.equal(tokenCalls[1].client_secret, agyClient ? agyClient.secret : "agy-test-secret");
+        if (gemClient && agyClient) assert.notEqual(tokenCalls[0].client_id, tokenCalls[1].client_id);
+
+        // loadCodeAssist + ensureCloudCodeReady fills projectId/tier
+        const assist = await loadCloudCodeAssist(fakeTransport, { id: "g1", credentials: { accessToken: accessTok, endpoint: base } }, "gemini");
+        assert.equal(assist.projectId, "proj-from-assist");
+        assert.equal(assist.tier, "free-tier");
+        const ready = await ensureCloudCodeReady(fakeTransport, { id: "g1", credentials: { accessToken: accessTok, refreshToken: "1//rt", expiresAt: Date.now() + 3600_000, endpoint: base } }, "gemini");
+        assert.equal(ready.projectId, "proj-from-assist");
+        assert.equal(ready.tierName, "Free");
+
+        // Quota buckets → quotaUpdate
+        const q = await fetchCloudCodeQuota(fakeTransport, { id: "g1", credentials: { accessToken: accessTok, projectId: "proj-from-assist", endpoint: base } }, "gemini");
+        const qu = buildQuotaUpdateFromBuckets(q.data.buckets, "Free");
+        assert.equal(qu.remainKnown, true);
+        assert.equal(qu.remain, 50, "minimum remainingFraction across buckets must be used");
+        assert.ok(qu.packages.length >= 2);
+
+        // Create accounts via admin API with endpoint override and run 3-protocol gateway E2E
+        const gr = await app.inject({ method: "POST", url: "/api/channels/gemini/accounts", payload: { name: "GemMock", proxyMode: "direct", credentials: { access_token: accessTok, refresh_token: "1//rt", expiry_date: Date.now() + 3600_000, projectId: "proj-from-assist", endpoint: base } } });
+        assert.equal(gr.statusCode, 200, gr.body);
+        const gemId = gr.json().account.id;
+        assert.ok(String(gr.json().account.credentialsSummary.accessToken || "").includes("****"));
+        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gemini-3.1-pro-preview", displayName: "Gemini 3.1 Pro", enabled: true, targets: [{ channelId: "gemini", accountId: gemId, upstreamModel: "gemini-3.1-pro-preview", priority: 1, enabled: true }] } });
+
+        const rChat = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-3.1-pro-preview", messages: [{ role: "user", content: "hi" }], stream: false } });
+        assert.equal(rChat.statusCode, 200, rChat.body);
+        assert.equal(rChat.json().choices[0].message.content, "CLOUD_OK");
+        assert.match(lastReq.url, /\/v1internal:streamGenerateContent\?alt=sse$/);
+        assert.match(lastReq.headers["user-agent"], /^GeminiCLI\/0\.74\.0\/gemini-3\.1-pro-preview /);
+        assert.equal(lastReq.json.model, "gemini-3.1-pro-preview");
+        assert.equal(lastReq.json.project, "proj-from-assist");
+        assert.ok(Array.isArray(lastReq.json.request.contents));
+
+        const rMsg = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "gemini-3.1-pro-preview", max_tokens: 100, messages: [{ role: "user", content: "hi" }] } });
+        assert.equal(rMsg.statusCode, 200, rMsg.body);
+        assert.equal(rMsg.json().content[0].text, "CLOUD_OK");
+
+        const rResp = await app.inject({ method: "POST", url: "/v1/responses", payload: { model: "gemini-3.1-pro-preview", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] } });
+        assert.equal(rResp.statusCode, 200, rResp.body);
+        assert.equal(rResp.json().output_text, "CLOUD_OK");
+
+        // Antigravity account + streaming + activity quota route
+        const ar = await app.inject({ method: "POST", url: "/api/channels/antigravity/accounts", payload: { name: "AgyMock", proxyMode: "direct", credentials: { access_token: accessTok, refresh_token: "1//rt", expiry_date: Date.now() + 3600_000, projectId: "proj-from-assist", endpoint: base } } });
+        assert.equal(ar.statusCode, 200, ar.body);
+        const agyId = ar.json().account.id;
+        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gemini-4-argon-high", displayName: "Gemini 4 Argon", enabled: true, targets: [{ channelId: "antigravity", accountId: agyId, upstreamModel: "gemini-4-argon-high", priority: 1, enabled: true }] } });
+        const rStream = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-4-argon-high", messages: [{ role: "user", content: "hi" }], stream: true } });
+        assert.equal(rStream.statusCode, 200, rStream.body);
+        assert.ok(rStream.body.includes("CLOUD_OK"));
+        assert.match(lastReq.headers["user-agent"], /^antigravity\/1\.5\.32 /);
+        const balRes = await app.inject({ method: "POST", url: "/api/channels/gemini/activities/get_balance/run", payload: { accountId: gemId } });
+        assert.equal(balRes.statusCode, 200, balRes.body);
+        const bal = balRes.json().result;
+        assert.equal(bal.success, true, bal.message);
+        assert.match(bal.message, /剩余 50%/);
+
+        // Error classification & cooldown
+        assert.equal(classifyCloudCodeError(401, { error: { message: "UNAUTHENTICATED" } }), "token_expired");
+        assert.equal(classifyCloudCodeError(429, { error: { status: "RESOURCE_EXHAUSTED", message: "quota" } }), "quota_limited");
+        assert.equal(classifyCloudCodeError(400, { error: { message: "API key not valid" } }), "fatal");
+        assert.equal(classifyCloudCodeError(503, { error: { message: "UNAVAILABLE" } }), "upstream_error");
+        assert.ok(cloudCodeCooldownMs(429, { error: { message: "Resource exhausted, retry after 30s" } }, {}) > 0);
+    } finally {
+        await app.close();
+        await new Promise((r) => mockSrv.close(r));
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
+
+    // 7. Billing, renewal, scheduler, importer, catalogs, version-sync & UI parity
+    assert.ok(CHANNEL_BILLING_PROFILES.gemini && CHANNEL_BILLING_PROFILES.antigravity);
+    assert.equal(evaluateAccountRenewal({ channelId: "gemini", credentials: { accessToken: accessTok, refreshToken: "1//rt" } }).badge, "可续期·Google");
+    assert.equal(evaluateAccountRenewal({ channelId: "antigravity", credentials: { accessToken: accessTok } }).status, "missing_material");
+    assert.equal(shouldProactivelyRefreshAccount("gemini", { credentials: { accessToken: accessTok, refreshToken: "1//rt", expiresAt: Date.now() + 60_000 } }), true);
+    assert.equal(shouldProactivelyRefreshAccount("antigravity", { credentials: { accessToken: accessTok, refreshToken: "1//rt", expiresAt: Date.now() + 3600_000 } }), false);
+    assert.equal(classifyLegacyAccountChannel({ provider: "gemini" }), "gemini");
+    assert.equal(classifyLegacyAccountChannel({ endpoint: "https://cloudcode-pa.googleapis.com/v1internal" }), "gemini");
+    assert.equal(classifyLegacyAccountChannel({ provider: "agy" }), "antigravity");
+    assert.equal(classifyLegacyAccountChannel({ endpoint: "https://daily-cloudcode-pa.googleapis.com/v1internal" }), "antigravity");
+    assert.ok(GEMINI_DEFAULT_MODELS.length >= 7);
+    assert.ok(ANTIGRAVITY_DEFAULT_MODELS.length >= 20);
+    assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === "codex" && c.channelId === "codex"));
+    assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === "gemini" && c.channelId === "gemini"));
+    assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === "antigravity" && c.channelId === "antigravity"));
+
+    const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    assert.ok(mainJs.includes('gemini:{icon:"GM"') && mainJs.includes('antigravity:{icon:"AG"'), "index bundle missing gemini/antigravity branding badges");
+    assert.ok(mainJs.includes('r.channelMeta.id==="gemini"||r.channelMeta.id==="antigravity"?(E(),R("div",{key:790}'), "index bundle missing gemini/antigravity manual token form");
+    assert.ok(mainJs.includes("antigravity\\/|agy\\/"), "index bundle missing antigravity prefix in normalizeModelKey");
 });

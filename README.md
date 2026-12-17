@@ -1,17 +1,17 @@
-# ZYAPI · Channel Proxy Hub (`v1.9.1`)
+# ZYAPI · Channel Proxy Hub (`v1.11.0`)
 
 <p align="center">
-  <strong>25 独立反代分舱 · 物理隔离 · 1:1 原生客户端伪装 · 全局智能路由 · 积分性价比中心 · GitHub 在线热更新</strong>
+  <strong>28 独立反代分舱 · 物理隔离 · 1:1 原生客户端伪装 · 全局智能路由 · 积分性价比中心 · GitHub 在线热更新</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.9.1-blue" alt="Version v1.9.1" />
-  <img src="https://img.shields.io/badge/channels-25%20Isolated%20Pods-6366f1" alt="25 Channels" />
+  <img src="https://img.shields.io/badge/version-v1.11.0-blue" alt="Version v1.11.0" />
+  <img src="https://img.shields.io/badge/channels-28%20Isolated%20Pods-6366f1" alt="28 Channels" />
   <img src="https://img.shields.io/badge/node-%3E%3D22.0.0-16a34a" alt="Node 22+" />
   <img src="https://img.shields.io/badge/protocols-OpenAI%20%7C%20Anthropic%20%7C%20Responses-0ea5e9" alt="Protocols" />
 </p>
 
-**Channel Proxy Hub（ZYAPI）** 是一套面向生产环境的 **Node.js（ESM）+ Vue 3 多渠道 AI 反向代理与智能路由调度中枢**。内置 **25 个物理隔离的独立反代专区**，支持单账号 `socks5h` / HTTP Fail-Closed 强绑代理出口、1:1 原生客户端签名与指纹伪装、纯 HTTP 短信直登与云端隔离浏览器远程登录、三协议双向无损互转（含 **Codex Remote Compaction v2**）、全局多通道智能路由与账号权重轮询（SWRR）、积分与性价比分析中心、4-Track 自动化签到与礼包调度，以及控制台一键 **GitHub 在线热更新**。
+**Channel Proxy Hub（ZYAPI）** 是一套面向生产环境的 **Node.js（ESM）+ Vue 3 多渠道 AI 反向代理与智能路由调度中枢**。内置 **28 个物理隔离的独立反代专区**，支持单账号 `socks5h` / HTTP Fail-Closed 强绑代理出口、1:1 原生客户端签名与指纹伪装、纯 HTTP 短信直登与云端隔离浏览器远程登录、三协议双向无损互转（含 **Codex Remote Compaction v2**）、全局多通道智能路由与账号权重轮询（SWRR）、积分与性价比分析中心、4-Track 自动化签到与礼包调度，以及控制台一键 **GitHub 在线热更新**。
 
 > **版本与更新日志**：严格遵循 [Semantic Versioning](https://semver.org/)（`v1.0.0` → ... → `v1.8.0` → `v1.9.0`）。完整演进记录见 [CHANGELOG.md](./CHANGELOG.md) 与 [GitHub Releases](https://github.com/ooks37/channel-proxy-hub/releases)。
 
@@ -19,7 +19,7 @@
 
 ## 核心特性
 
-### 1. 24 个物理隔离反代分舱 & 1:1 原生客户端伪装
+### 1. 28 个物理隔离反代分舱 & 1:1 原生客户端伪装
 - **单号独立出口强绑定（Fail-Closed）**：每个账号可绑定独立的 `socks5h` / HTTP(S) 住宅代理与固定设备指纹，登录第 0 步起与后续推理/签到/续期全程走同一出口，代理不可达时严禁回退裸连。
 - **原生级加密签名与设备证明**：覆盖 Ed25519 桌面证明（`desktop-device-v1` / `desktop-inference-v2`）、华为云 `SDK-HMAC-SHA256` + `DPoP ES256`、AWS 原生 `event-stream` 二进制帧与 WebSocket 桥接、AES-128-CFB 加密登录、自动客户端版本同步（`version-sync`）等。
 - **专属分舱工作台（Pod Studios）**：为 OpenCode 代理池轮询、ModelScope 魔搭、华为云码道 CodeArts 等提供定制化交互工作台。
@@ -30,8 +30,8 @@
 - **OpenAI Responses API**：`/v1/responses`（支持 **Codex Remote Compaction v2**、多模态 `function_call_output` 图像提取）
 - **图像生成与编辑**：`/v1/images/generations`、`/v1/images/edits`
 
-### 3. 全局智能路由 & 全 24 通道账号权重体系
-- **全通道账号权重（`weight: 1–100`）**：24 个分舱均支持单号权重与批量设权重，分舱内与全局路由跨舱调度全面采用独立游标的平滑加权轮询（SWRR）。
+### 3. 全局智能路由 & 全 28 通道账号权重体系
+- **全通道账号权重（`weight: 1–100`）**：28 个分舱均支持单号权重与批量设权重，分舱内与全局路由跨舱调度全面采用独立游标的平滑加权轮询（SWRR）。
 - **多维智能调度策略**：支持 `expiring-then-channel`（优先消耗临期免费/每日积分）、`smart-health`（基于实时 EWMA 延迟与健康度动态打分）、`cost-first`（按性价比成本优先）、`priority`、`weighted`、`round-robin` 与上下文窗口智能路由（300K 免费 → 1M 溢出自动切档）。
 - **干跑决策仿真器 & 智能顺位优化**：内置无副作用路由仿真器（`POST /api/global-router/routes/:id/simulate`）与 24 小时遥测一键顺位优化（`/optimize`），并提供独立在线模型实测台。
 
@@ -42,18 +42,18 @@
 
 ### 5. 积分与性价比中心 v2 & 4-Track 自动化签到礼包
 - **多量纲资产隔离视图**：将纯积分池、1:1 Token 池（ZCode）、免费次数池（魔搭）分轨统计，支持 14 天趋势图、单号分包明细（`packages[]`）、临期预警与单号一键探活。
-- **同模型跨渠道实时比价雷达**：内置全部 24 通道计费模型，支持服务端 SQLite 持久化的自定义校准与单价配置。
+- **同模型跨渠道实时比价雷达**：内置全部 28 通道计费模型，支持服务端 SQLite 持久化的自定义校准与单价配置。
 - **4-Track 活动调度工作台**：按「每日签到 / 周期窗口 / 一次性礼包 / 余额查询」四轨独立排程，内置自动 cron、一键全量补签与邀请码提取。
 
 ### 6. 高可用 429 容灾、安全护栏与 GitHub 在线热更新
 - **全链路 429 & 并发容灾**：First-Chunk Gate（首包前无感故障转移）、AIMD 自适应并发控流、ZCode 释放锁冷却间距与按模型独立额度桶（`hasDepletedModelBucket`）、多 Key 池饱和秒切备用通道、失效 Keep-Alive 连接单次无感重试、SSE 心跳保活与空闲流断连保护。
-- **内置可选客户端伪装监控与外接 Key 协议推送同步（`系统设置 → 伪装监控`）**：默认关闭、按需开启；支持定时探测官方客户端版本源与全量请求伪装审计，发现新版本后可**逐项选择**下载安装包 / 零重启热部署生效 / 推送下游 / 忽略（`autoDeploy`、`autoPush` 均为可选开关，默认关闭）；并内置**外接 Key 联邦同步中心**（接入他人外接 Key 自动注册推送回调，注册失败自动回退拉取；可选择性确认上游更新，或对外签发 Key 主动推送给下游机子）与**全客户端可扩展协议目录**（覆盖全部 25 个通道并支持任意新增客户端版本/UA/请求头热覆写）。
+- **内置可选客户端伪装监控与外接 Key 协议推送同步（`系统设置 → 伪装监控`）**：默认关闭、按需开启；支持定时探测官方客户端版本源与全量请求伪装审计，发现新版本后可**逐项选择**下载安装包 / 零重启热部署生效 / 推送下游 / 忽略（`autoDeploy`、`autoPush` 均为可选开关，默认关闭）；并内置**外接 Key 联邦同步中心**（接入他人外接 Key 自动注册推送回调，注册失败自动回退拉取；可选择性确认上游更新，或对外签发 Key 主动推送给下游机子）与**全客户端可扩展协议目录**（覆盖全部 28 个通道并支持任意新增客户端版本/UA/请求头热覆写）。
 - **GitHub 在线热更新中心（`系统设置 → 在线更新`）**：支持一键检测 GitHub 新版本、5 阶段可视化升级流水线与实时终端日志；纯前端/文档变更**零重启即时生效**，后端变更自动执行 SQLite `VACUUM INTO` 热备份 → 语法与隔离干跑预检 → 流式请求优雅排空 → 独立 Watchdog 监控重启，健康检查失败自动 `git reset` 回滚。
 - **安全与观测**：Scrypt 管理员密码认证、多 API Key 模型/通道白名单与限流、可选 AES-256-GCM 凭据加密、SSRF 防护、敏感字段自动脱敏、Prometheus `/metrics` 指标与飞书/通用 Webhook 告警。
 
 ---
 
-## 25 个独立反代专区一览
+## 28 个独立反代专区一览
 
 | 分类 | 通道 ID | 平台名称 | 登录与鉴权方式 | 特色能力 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -71,6 +71,9 @@
 | | `stepcode` | **阶跃星辰 StepCode** | CLI 扫码 / API Key / `auth.json` | Step Plan 适配与多模型路由 |
 | | `kimi-work` | **Kimi Work（桌面端）** | 桌面 `config.json` / Work Token | Kimi 桌面端协议伪装与自动续期 |
 | | `modelscope-cn` / `modelscope-intl` | **魔搭 ModelScope（国内 / 国际）** | SDK Token / Cookie 批量导入 | 免费额度池管理、专属工作台与单日次数追踪 |
+| **国际 AI 官方订阅** | `codex` | **OpenAI Codex（ChatGPT 订阅）** | `auth.json` / Refresh Token / Access Token | 1:1 Codex CLI 0.169.0 伪装（`codex_cli_rs` UA / `session-id` / `thread-id` / `prompt_cache_key`）、Responses 原生流、Chat/Anthropic/Responses 三协议入口、`refresh_token` 轮换原子持久化、ChatGPT 用量窗口查询 |
+| | `gemini` | **Gemini CLI（Google 账号）** | `oauth_creds.json` / Refresh Token | Cloud Code Assist `v1internal` 协议（`streamGenerateContent?alt=sse` 信封解包）、Google OAuth 自动续期、`loadCodeAssist`/`onboardUser` 自动开通、配额桶查询、三协议入口 |
+| | `antigravity` | **Antigravity（agy CLI）** | `antigravity-oauth-token` / Refresh Token | 独立 Antigravity OAuth 客户端与 `daily-cloudcode-pa` 端点、Gemini 4 三档位 + Claude 5.5 模型目录、三协议入口、配额桶查询 |
 | **国际 IDE / 云开发** | `trae` | **Trae（字节国际 IDE）** | 云端浏览器 / 回调粘贴 | 原生设备证明、积分同步与自动签到 |
 | | `kiro` | **Kiro（AWS Q Developer）** | Refresh Token / 凭据 JSON | 原生 AWS `event-stream` 二进制帧解析、OIDC 自动续期 |
 | | `aws-quick` | **Amazon Quick / QuickWork** | OAuth PKCE / Refresh Token / JSON | AIDP/Gateway WebSocket 帧桥接、QBS 用量与工具调用 |
@@ -85,7 +88,7 @@
 ├── src/                  # 完整后端 ESM 源码（98 个模块，唯一真相源）
 │   ├── app.js            # Fastify 应用装配、CSP 安全头、压缩与静态控制台托管
 │   ├── index.js          # 进程入口与优雅停机
-│   ├── channels/         # 25 个物理隔离反代分舱实现（含加密签名、协议适配与活动签到）
+│   ├── channels/         # 28 个物理隔离反代分舱实现（含加密签名、协议适配与活动签到）
 │   ├── core/             # 智能路由（AIMD/SWRR/EWMA/模型桶/上下文窗口）、Fail-Closed 代理传输、协议互转、远程登录、热更新、调度器与告警
 │   ├── db/               # SQLite 架构迁移与仓储层（账号、冷却、代理、模型、路由、统计、API Keys）
 │   ├── routes/           # 代理网关（/v1/* & /:channelId/v1/*）、管理 API、AI 助手与 Prometheus 指标
@@ -98,7 +101,7 @@
 ├── scripts/
 │   ├── build-server.mjs  # 语法校验并同步 src/ -> dist/（--check 校验源码/产物/扩展/版本四维一致）
 │   ├── bump-version.mjs  # 统一升级并校验 package.json、web/package.json 与前端缓存版本号
-│   └── smoke-test.mjs    # 83 项全链路端到端冒烟与回归测试门禁
+│   └── smoke-test.mjs    # 88 项全链路端到端冒烟与回归测试门禁
 ├── tests/                # Vitest 单元测试与集成测试
 ├── deploy/               # PM2 与 systemd 生产部署模板
 ├── docs/                 # 客户端指纹与协议对齐技术文档

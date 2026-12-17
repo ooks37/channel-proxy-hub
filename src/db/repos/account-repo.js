@@ -259,6 +259,51 @@ export function evaluateAccountRenewal(acc) {
             tokenExpiresAt: null,
         };
     }
+    if (channelId === 'codex') {
+        if (refreshToken) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: true,
+                status: 'renewable',
+                badge: '可续期·Codex',
+                method: 'ChatGPT OAuth RefreshToken',
+                detail: '已含 ChatGPT refresh_token，临期单飞自动续期（每 15 分钟巡检 + 401 无感刷新）；refresh_token 会轮换，请勿在原机器同时使用同一账号',
+                tokenExpiresAt,
+            };
+        }
+        return {
+            channelSupportsRefresh: true,
+            renewable: false,
+            status: 'missing_material',
+            badge: '缺RefreshToken',
+            method: '仅 AccessToken',
+            detail: '当前 Codex 账号只保存了 AccessToken（约 1 小时过期）；请补充 refresh_token 以启用自动续期',
+            tokenExpiresAt,
+        };
+    }
+    if (channelId === 'gemini' || channelId === 'antigravity') {
+        const label = channelId === 'gemini' ? 'Gemini CLI' : 'Antigravity';
+        if (refreshToken) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: true,
+                status: 'renewable',
+                badge: '可续期·Google',
+                method: `${label} Google OAuth RefreshToken`,
+                detail: '已含 Google refresh_token，临期单飞自动续期（每 15 分钟巡检 + 401 无感刷新）；project / tier 自动从 loadCodeAssist 获取',
+                tokenExpiresAt,
+            };
+        }
+        return {
+            channelSupportsRefresh: true,
+            renewable: false,
+            status: 'missing_material',
+            badge: '缺RefreshToken',
+            method: '仅 AccessToken',
+            detail: `当前 ${label} 账号只保存了 AccessToken（约 1 小时过期）；请粘贴 oauth_creds.json 或 refresh_token 以启用自动续期`,
+            tokenExpiresAt,
+        };
+    }
     if (channelId === 'kiro') {
         const hasOidc = Boolean(str('clientId', 'client_id') && str('clientSecret', 'client_secret'));
         if (refreshToken) {

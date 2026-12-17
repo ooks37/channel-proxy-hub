@@ -1654,7 +1654,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 };
                 const streamPrepared = (p) => {
                     const proto = p.upstreamProtocol ?? 'openai-chat';
-                    const isGemini = proto === 'google-gemini';
+                    const isGemini = proto === 'google-gemini' || proto === 'cloudcode-gemini';
                     const isDoubao = proto === 'doubao-native';
                     const nextBody = (isGemini || isDoubao) ? { ...p.body } : { ...p.body, stream: true };
                     if (proto === 'openai-chat' && !nextBody.stream_options) {

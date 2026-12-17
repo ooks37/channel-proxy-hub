@@ -1081,6 +1081,54 @@ export async function* parseGeminiSseStream(chunks) {
     }
 }
 
+/**
+ * Cloud Code Assist (v1internal) wraps each GenerateContentResponse in a
+ * `{ response: {...}, traceId }` envelope. Unwrap it into the plain Gemini SSE
+ * shape before handing off to parseGeminiSseStream.
+ */
+async function* unwrapCloudCodeGeminiChunks(chunks) {
+    let buf = '';
+    const flushLine = function* (line) {
+        const raw = line.replace(/\r$/, '');
+        if (!raw.startsWith('data:'))
+            return;
+        const payload = raw.slice(5).trim();
+        if (!payload || payload === '[DONE]') {
+            yield `data: ${payload}\n\n`;
+            return;
+        }
+        try {
+            const obj = JSON.parse(payload);
+            if (obj && typeof obj === 'object' && obj.error) {
+                yield `data: ${JSON.stringify({ error: obj.error })}\n\n`;
+                return;
+            }
+            const inner = obj && typeof obj === 'object' && obj.response && typeof obj.response === 'object'
+                ? obj.response
+                : obj;
+            yield `data: ${JSON.stringify(inner)}\n\n`;
+        }
+        catch {
+            yield `data: ${payload}\n\n`;
+        }
+    };
+    for await (const chunk of chunks) {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\n')) !== -1) {
+            const line = buf.slice(0, idx);
+            buf = buf.slice(idx + 1);
+            yield* flushLine(line);
+        }
+    }
+    if (buf)
+        yield* flushLine(buf);
+}
+
+export function parseCloudCodeGeminiSseStream(chunks) {
+    return parseGeminiSseStream(unwrapCloudCodeGeminiChunks(chunks));
+}
+
 async function* parseDoubaoSseStream(chunks, options = {}) {
     let buf = "";
     let currentEvent = "";
@@ -1557,6 +1605,8 @@ export function parseUpstreamStreamToCanonical(upstreamProtocol, chunks, options
         return parseAnthropicSseStream(chunks);
     if (upstreamProtocol === 'google-gemini')
         return parseGeminiSseStream(chunks);
+    if (upstreamProtocol === 'cloudcode-gemini')
+        return parseCloudCodeGeminiSseStream(chunks);
     if (upstreamProtocol === 'trae-native')
         return parseTraeSseStream(chunks);
     if (upstreamProtocol === 'doubao-native')

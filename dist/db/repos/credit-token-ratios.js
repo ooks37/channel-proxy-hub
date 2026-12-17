@@ -175,6 +175,27 @@ export const CHANNEL_BILLING_PROFILES = {
         outputWeight: 4,
         note: '深势科技 玻尔·科学空间（Bohrium）：通过仅光子 cpa_ Key 调用原生 Chat/Responses/Messages 模型网关，按模型光子倍率扣减本月套餐光子与额外光子；支持每日 5 项社区任务、学术写作 +20,000 光子、桌面首登 +10,000 光子、新手 7 项礼包与邀请有礼',
     },
+    codex: {
+        billingKind: 'credits_tiered',
+        billingUnit: 'ChatGPT 订阅',
+        cacheWeight: 0.1,
+        outputWeight: 4,
+        note: 'OpenAI Codex CLI（ChatGPT Plus/Pro/Business 订阅）：经 chatgpt.com/backend-api/codex Responses 协议调用，按 ChatGPT 订阅 5h/周限额计费，支持 OAuth refresh_token 自动轮转续期',
+    },
+    gemini: {
+        billingKind: 'credits_tiered',
+        billingUnit: 'Google Cloud Code',
+        cacheWeight: 0.1,
+        outputWeight: 4,
+        note: 'Google Gemini CLI（Cloud Code Assist v1internal）：Google 账号 OAuth 登录，按模型档位与配额桶（tokenType）扣减，支持 refresh_token 自动续期与 loadCodeAssist 自动开通',
+    },
+    antigravity: {
+        billingKind: 'credits_tiered',
+        billingUnit: 'Google Cloud Code',
+        cacheWeight: 0.1,
+        outputWeight: 4,
+        note: 'Google Antigravity CLI（agy，daily-cloudcode-pa v1internal）：Google 账号 OAuth 登录，Gemini 4 / Claude 5.5 多档位模型，按配额桶扣减，支持 refresh_token 自动续期',
+    },
     'custom-api': {
         billingKind: 'custom',
         billingUnit: '自定义/余额',

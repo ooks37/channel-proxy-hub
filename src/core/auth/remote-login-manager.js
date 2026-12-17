@@ -19,6 +19,8 @@ import { buildOfficeAceAuthorizeUrl, exchangeOfficeAceAuthCode, fetchOfficeAceMo
 import { DOUBAO_ORIGIN, bootstrapDoubaoSession, fetchDoubaoIdentity, initDoubaoQrLogin, normalizeDoubaoCookieString, parseDoubaoSessionInput, pollDoubaoQrLogin } from '../../channels/doubao-shared/index.js';
 import { initStepCodeCliLogin, parseStepCodeSessionInput, pollStepCodeCliLogin } from '../../channels/stepcode/index.js';
 import { parseKimiWorkSessionInput } from '../../channels/kimi-work/index.js';
+import { buildCodexTokenCredentials } from '../../channels/codex/index.js';
+import { buildCloudCodeTokenCredentials } from '../../channels/cloudcode-shared/core.js';
 import { buildKiroTokenCredentials } from '../../channels/kiro/index.js';
 import { QuickLoginFlow, buildAwsQuickTokenCredentials } from '../../channels/aws-quick/index.js';
 import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, PHANTHY_WEB_LOGIN_UA, buildNextActionMultipartBody, buildPhanthyAuthorizeUrl, discoverPhanthyLoginConfig, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, formatCookieHeader, generatePhanthyPkcePair, maskPhanthyPhone, mergeSetCookieHeader, normalizePhanthyPhone, parseNextActionFlightPayload, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation, resolvePhanthyBaseUrl } from '../../channels/phanthy-work/index.js';
@@ -456,7 +458,7 @@ export class RemoteLoginManager {
             const incomingExtraKey = channelId === 'officeace' ? String(creds.accountId || creds.modelAppKey || '').trim()
                 : (channelId === 'doubao' || channelId === 'doubao-work') ? String(creds.sessionid || '').trim()
                     : channelId === 'stepcode' ? String(creds.apiKey || '').trim()
-                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(creds.accountUuid || creds.email || creds.refreshToken || '').trim() : channelId === 'bohrium' ? String(creds.uid || creds.apiKey || creds.brmToken || '').trim() : '';
+                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(creds.accountUuid || creds.email || creds.refreshToken || '').trim() : channelId === 'bohrium' ? String(creds.uid || creds.apiKey || creds.brmToken || '').trim() : channelId === 'codex' ? String(creds.chatgptUserId || creds.accountId || creds.email || creds.refreshToken || '').trim() : (channelId === 'gemini' || channelId === 'antigravity') ? String(creds.email || creds.projectId || creds.refreshToken || '').trim() : '';
             if (incomingUid || incomingPhone || incomingAk || incomingOcKey || incomingExtraKey) {
                 const existing = this.accountRepo.listByChannel(channelId).find((acc) => {
                     const c = acc.credentials || {};
@@ -467,7 +469,7 @@ export class RemoteLoginManager {
                     const accExtraKey = channelId === 'officeace' ? String(c.accountId || c.modelAppKey || '').trim()
                         : (channelId === 'doubao' || channelId === 'doubao-work') ? String(c.sessionid || '').trim()
                             : channelId === 'stepcode' ? String(c.apiKey || '').trim()
-                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(c.accountUuid || c.email || c.refreshToken || '').trim() : channelId === 'bohrium' ? String(c.uid || c.apiKey || c.brmToken || '').trim() : '';
+                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(c.accountUuid || c.email || c.refreshToken || '').trim() : channelId === 'bohrium' ? String(c.uid || c.apiKey || c.brmToken || '').trim() : channelId === 'codex' ? String(c.chatgptUserId || c.accountId || c.email || c.refreshToken || '').trim() : (channelId === 'gemini' || channelId === 'antigravity') ? String(c.email || c.projectId || c.refreshToken || '').trim() : '';
                     if (incomingUid && accUid)
                         return incomingUid === accUid;
                     if (!incomingUid && incomingPhone && accPhone)
@@ -861,7 +863,7 @@ export class RemoteLoginManager {
         }
     }
     async handleDirectTokenMode(input, loginId, defaultName, now, expiresAt, proxy = null) {
-        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.brmToken || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || (input.channelId === 'aws-quick' ? (input.idToken || input.refreshToken) : '') || (input.channelId === 'kiro' || input.channelId === 'phanthy-work' ? input.refreshToken : '') || '').trim();
+        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.brmToken || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || (input.channelId === 'aws-quick' ? (input.idToken || input.refreshToken) : '') || (input.channelId === 'kiro' || input.channelId === 'phanthy-work' || input.channelId === 'codex' || input.channelId === 'gemini' || input.channelId === 'antigravity' ? input.refreshToken : '') || '').trim();
         if (!rawToken) {
             throw new Error('请输入有效的访问令牌 / API Key / JWT');
         }
@@ -1103,6 +1105,51 @@ export class RemoteLoginManager {
                 derivedName = `StepCode-${parsed.uid.slice(-6)}`;
             }
             maxConcurrency = 4;
+        }
+        else if (input.channelId === 'codex') {
+            const codexRawIsJson = rawToken.startsWith('{');
+            const parsed = buildCodexTokenCredentials({
+                sessionJson: input.sessionJson || input.credentialsJson || input.authJson || (codexRawIsJson ? rawToken : ''),
+                accessToken: codexRawIsJson ? '' : (input.accessToken || (!input.refreshToken ? rawToken : '')),
+                refreshToken: input.refreshToken || '',
+                idToken: input.idToken || input.jwt || '',
+                accountId: input.accountId || input.chatgptAccountId || input.uid || '',
+                email: input.email || '',
+                endpoint: sanitizeForeignBaseUrl(input.endpoint || input.baseUrl, 'codex'),
+            });
+            if (!parsed.credentials.accessToken && !parsed.credentials.refreshToken) {
+                throw new Error('Codex 必须提供 auth.json 内容、access_token 或 refresh_token');
+            }
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim()) {
+                const tail = String(credentials.email || credentials.accountId || credentials.chatgptUserId || '').slice(-8);
+                derivedName = 'Codex-' + (tail || Date.now().toString().slice(-4));
+            }
+            maxConcurrency = 2;
+        }
+        else if (input.channelId === 'gemini' || input.channelId === 'antigravity') {
+            const profile = input.channelId;
+            const ccRawIsJson = rawToken.startsWith('{');
+            const parsed = buildCloudCodeTokenCredentials({
+                sessionJson: input.sessionJson || input.credentialsJson || input.oauthJson || (ccRawIsJson ? rawToken : ''),
+                accessToken: ccRawIsJson ? '' : (input.accessToken || (!input.refreshToken ? rawToken : '')),
+                refreshToken: input.refreshToken || '',
+                idToken: input.idToken || input.jwt || '',
+                projectId: input.projectId || input.uid || '',
+                clientId: input.clientId || '',
+                clientSecret: input.clientSecret || '',
+                email: input.email || '',
+                endpoint: sanitizeForeignBaseUrl(input.endpoint || input.baseUrl, profile),
+            }, profile);
+            if (!parsed.credentials.accessToken && !parsed.credentials.refreshToken) {
+                throw new Error((profile === 'gemini' ? 'Gemini CLI' : 'Antigravity') + ' 必须提供 oauth_creds.json 内容、access_token 或 refresh_token');
+            }
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim()) {
+                const tail = String(credentials.email || credentials.projectId || '').slice(-8);
+                derivedName = (profile === 'gemini' ? 'Gemini-' : 'Antigravity-') + (tail || Date.now().toString().slice(-4));
+            }
+            maxConcurrency = 2;
         }
         else if (input.channelId === 'kiro') {
             const parsed = buildKiroTokenCredentials({

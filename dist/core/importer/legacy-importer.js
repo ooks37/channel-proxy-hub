@@ -2,10 +2,12 @@ import { normalizeFlexibleProxyLine } from '../../db/repos/proxy-repo.js';
 import { isChannelId } from '../../types/channel.js';
 import { parseCodeArtsSessionInput } from '../../channels/codearts/index.js';
 import { parseLoomySessionInput } from '../../channels/loomy/index.js';
+import { parseCodexAuthInput } from '../../channels/codex/index.js';
+import { parseCloudCodeAuthInput } from '../../channels/cloudcode-shared/core.js';
 function getLegacyCredFingerprint(creds) {
     if (!creds || typeof creds !== 'object')
         return '';
-    return String(creds.accessToken || creds.access_token || creds.personalToken || creds.personal_token || creds.token || creds.apiKey || creds.api_key || creds.jwt || creds.accessKey || creds.access_key || creds.access_key_id || creds.ak || '').trim();
+    return String(creds.accessToken || creds.access_token || creds.personalToken || creds.personal_token || creds.token || creds.apiKey || creds.api_key || creds.jwt || creds.accessKey || creds.access_key || creds.access_key_id || creds.ak || creds.refreshToken || creds.refresh_token || '').trim();
 }
 export function classifyLegacyAccountChannel(raw) {
     const nested = raw.credentials && typeof raw.credentials === 'object' ? raw.credentials : {};
@@ -123,6 +125,15 @@ export function classifyLegacyAccountChannel(raw) {
     if (provider === 'bohrium' || provider === 'bohr' || provider === 'bohrium-scix' || endpoint.includes('bohrium.com') || Boolean(raw.brmToken || nested.brmToken)) {
         return 'bohrium';
     }
+    if (provider === 'antigravity' || provider === 'agy' || endpoint.includes('daily-cloudcode-pa.googleapis.com') || Boolean(raw.antigravityOauthToken || nested.antigravityOauthToken)) {
+        return 'antigravity';
+    }
+    if (provider === 'gemini' || provider === 'gemini-cli' || provider === 'geminicli' || provider === 'cloudcode' || endpoint.includes('cloudcode-pa.googleapis.com')) {
+        return 'gemini';
+    }
+    if (provider === 'codex' || provider === 'chatgpt' || provider === 'openai-codex' || endpoint.includes('chatgpt.com/backend-api/codex') || Boolean(raw.chatgptAccountId || nested.chatgptAccountId || raw.accountId && raw.refreshToken)) {
+        return 'codex';
+    }
     if (provider === 'codearts' ||
         provider === 'codearts-agent' ||
         provider === 'codearts-cn' ||
@@ -238,6 +249,24 @@ function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, e
         try {
             const parsedLoomy = parseLoomySessionInput(merged);
             Object.assign(credentials, parsedLoomy.credentials);
+        }
+        catch {
+            // fallback to copied keys
+        }
+    }
+    if (targetChannel === 'codex') {
+        try {
+            const parsedCodex = parseCodexAuthInput(merged.tokens && typeof merged.tokens === 'object' ? { ...merged, ...merged.tokens } : merged);
+            Object.assign(credentials, parsedCodex.credentials);
+        }
+        catch {
+            // fallback to copied keys
+        }
+    }
+    if (targetChannel === 'gemini' || targetChannel === 'antigravity') {
+        try {
+            const parsedCloud = parseCloudCodeAuthInput(merged, targetChannel);
+            Object.assign(credentials, parsedCloud.credentials);
         }
         catch {
             // fallback to copied keys

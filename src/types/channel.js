@@ -23,6 +23,9 @@ export const CHANNEL_IDS = [
     'aws-quick',
     'phanthy-work',
     'bohrium',
+    'codex',
+    'gemini',
+    'antigravity',
     'custom-api',
 ];
 export function isChannelId(value) {

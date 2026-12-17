@@ -19,6 +19,9 @@ export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     phanthyWork: { version: '2.56.1', label: 'PhanthyWork 桌面端', source: 'https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/releases/work/updater-v3/windows-x86_64.json' },
     phanthyLauncher: { version: '0.4.4', label: 'Phanthy Code Launcher', source: 'https://registry.npmmirror.com/phanthy-code-launcher/latest' },
     chrome: { version: '159.0.8154.59', label: 'Chrome Stable', source: 'chrome-for-testing last-known-good-versions' },
+    codex: { version: '0.169.0', label: 'OpenAI Codex CLI', source: 'https://registry.npmjs.org/@openai/codex/latest' },
+    gemini: { version: '0.74.0', label: 'Gemini CLI', source: 'https://registry.npmjs.org/@google/gemini-cli/latest' },
+    antigravity: { version: '1.5.32', label: 'Antigravity CLI (agy)', source: 'manual (agy 1.5.32 binary)' },
 });
 
 const runtimeState = new Map();
@@ -291,6 +294,38 @@ export async function probeVersion(key, fetcher) {
             } catch {}
         }
         throw new Error('phanthy_launcher_registry_unreachable');
+    }
+    if (key === 'codex') {
+        for (const rUrl of [
+            'https://registry.npmmirror.com/@openai/codex/latest',
+            'https://registry.npmjs.org/@openai/codex/latest',
+        ]) {
+            try {
+                const res = await f(rUrl, { headers: { Accept: 'application/json', 'User-Agent': ua } });
+                if (res.ok) {
+                    const data = await res.json();
+                    const v = sanitizeVersion(data?.version);
+                    if (v) return v;
+                }
+            } catch {}
+        }
+        throw new Error('codex_registry_unreachable');
+    }
+    if (key === 'gemini') {
+        for (const rUrl of [
+            'https://registry.npmmirror.com/@google/gemini-cli/latest',
+            'https://registry.npmjs.org/@google/gemini-cli/latest',
+        ]) {
+            try {
+                const res = await f(rUrl, { headers: { Accept: 'application/json', 'User-Agent': ua } });
+                if (res.ok) {
+                    const data = await res.json();
+                    const v = sanitizeVersion(data?.version);
+                    if (v) return v;
+                }
+            } catch {}
+        }
+        throw new Error('gemini_registry_unreachable');
     }
     if (key === 'chrome') {
         const res = await f('https://registry.npmmirror.com/-/binary/chrome-for-testing/last-known-good-versions.json', {

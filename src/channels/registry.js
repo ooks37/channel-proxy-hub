@@ -23,6 +23,9 @@ import { createKiroChannel } from './kiro/index.js';
 import { createAwsQuickChannel } from './aws-quick/index.js';
 import { createPhanthyWorkChannel } from './phanthy-work/index.js';
 import { createBohriumChannel } from './bohrium/index.js';
+import { createCodexChannel } from './codex/index.js';
+import { createGeminiChannel } from './gemini/index.js';
+import { createAntigravityChannel } from './antigravity/index.js';
 import { createCustomApiChannel } from './custom-api/index.js';
 export function createChannelRegistry(transport) {
     const raw = {
@@ -50,6 +53,9 @@ export function createChannelRegistry(transport) {
         'aws-quick': createAwsQuickChannel(transport),
         'phanthy-work': createPhanthyWorkChannel(transport),
         bohrium: createBohriumChannel(transport),
+        codex: createCodexChannel(transport),
+        gemini: createGeminiChannel(transport),
+        antigravity: createAntigravityChannel(transport),
         'custom-api': createCustomApiChannel(transport),
     };
     for (const pod of Object.values(raw)) {

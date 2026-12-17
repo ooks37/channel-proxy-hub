@@ -155,6 +155,20 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
         if (!accessToken) return true;
         return Boolean(expMsKi && expMsKi - now <= STANDARD_EXPIRY_LEAD_MS);
     }
+    if (channelId === 'codex') {
+        if (!refreshToken) return false;
+        const rawExpCx = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
+        const expMsCx = rawExpCx > 0 ? (rawExpCx < 1e11 ? rawExpCx * 1000 : rawExpCx) : decodeJwtIatAndExp(accessToken).expMs;
+        if (!accessToken) return true;
+        return Boolean(expMsCx && expMsCx - now <= 5 * 60_000);
+    }
+    if (channelId === 'gemini' || channelId === 'antigravity') {
+        if (!refreshToken) return false;
+        const rawExpGc = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
+        const expMsGc = rawExpGc > 0 ? (rawExpGc < 1e11 ? rawExpGc * 1000 : rawExpGc) : decodeJwtIatAndExp(accessToken).expMs;
+        if (!accessToken) return true;
+        return Boolean(expMsGc && expMsGc - now <= 5 * 60_000);
+    }
     if (channelId === 'aws-quick') {
         if (!refreshToken) return false;
         const idTok = String(account.credentials?.idToken || account.credentials?.id_token || '').trim();
