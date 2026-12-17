@@ -15681,6 +15681,22 @@ test("93. v1.12.0: Built-in Magpie local-gateway plugin pod — gateway config/i
         assert.ok(srcRes.json().files[0].content.includes("acme/model-alpha"));
         assert.ok(srcRes.json().installHint.includes("magpie plugin add"));
 
+        const generated = srcRes.json().files[0].content;
+        assert.ok(!generated.includes(gwKey.keyValue));
+        assert.match(srcRes.json().installHint, /magpie provider refresh zyapi/);
+        const plugin = await (await import('data:text/javascript;base64,' + Buffer.from(generated).toString('base64'))).default();
+        const providerConfig = {};
+        await plugin.config(providerConfig);
+        assert.deepEqual(providerConfig.provider.zyapi.models, {});
+        assert.deepEqual(await plugin.provider.models({}, {}), {});
+        const localSource = buildMagpieProviderPluginSource({ hubUrl: base, models: ['acme/model-alpha'] });
+        const localPlugin = await (await import('data:text/javascript;base64,' + Buffer.from(localSource).toString('base64'))).default();
+        const testAuth = { type: 'api', key: 'magpie-zyapi' };
+        const discovered = await localPlugin.provider.models({}, { auth: testAuth });
+        assert.deepEqual(Object.keys(discovered), ['acme/model-alpha']);
+        assert.equal((await localPlugin.auth.loader(async () => testAuth)).baseURL, base + '/v1');
+        assert.throws(() => buildMagpieProviderPluginSource({ hubUrl: 'http://example.com' }));
+
         const probeRes = await app.inject({ method: "POST", url: "/api/magpie/probe", payload: { baseUrl: base, appId: "zyapi-ui" } });
         assert.equal(probeRes.statusCode, 200, probeRes.body);
         assert.equal(probeRes.json().probe.online, true);

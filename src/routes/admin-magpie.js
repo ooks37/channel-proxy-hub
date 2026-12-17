@@ -160,9 +160,8 @@ export function registerAdminMagpieRoutes(app, deps) {
         const publicOrigin = normalizePublicOrigin(opts.publicOrigin) || deriveBaseUrlFromRequest(opts.req);
         const chat = publicOrigin ? `${publicOrigin}/v1` : `${resolveMagpieDefaultBaseUrl()}/v1`;
         const anthropic = publicOrigin || resolveMagpieDefaultBaseUrl();
-        const models = config.importModels.length > 0
-            ? config.importModels
-            : Array.from(new Set(deps.modelRepo.listByChannel('magpie').filter((m) => m.enabled && (m.capabilities?.chat !== false)).map((m) => m.modelId))).slice(0, 40);
+        // Omit models for native discovery instead of exporting the inbound gateway back to itself.
+        const models = config.importModels;
         return buildMagpieImportLink({
             name: config.providerName,
             chat,
@@ -198,7 +197,7 @@ export function registerAdminMagpieRoutes(app, deps) {
                 providerName: config.providerName,
                 packageName: 'zyapi-magpie-provider',
                 protocol: config.upstreamProtocol,
-                version: '1.0.0',
+                version: '1.1.0',
             },
             helpers: {
                 defaultPort: MAGPIE_DEFAULT_PORT,
@@ -371,15 +370,17 @@ export function registerAdminMagpieRoutes(app, deps) {
         }
     });
 
-    app.get('/api/magpie/plugin-source', async (req) => {
+    app.get('/api/magpie/plugin-source', async (req, reply) => {
         const q = req.query || {};
         const config = getEffectiveConfig();
         const hubUrl = resolvePublicOriginFromReqOrConfig(q, config, req);
-        const models = config.importModels.length > 0
-            ? config.importModels
-            : deps.modelRepo.listByChannel('magpie').filter((m) => m.enabled && m.capabilities?.chat !== false).map((m) => m.modelId).slice(0, 40);
-        const source = buildMagpieProviderPluginSource({ hubUrl, models, packageName: 'zyapi-magpie-provider' });
-        const packageJson = magpiePluginPackageJson({ version: '1.0.0' });
+        let source;
+        try {
+            source = buildMagpieProviderPluginSource({ hubUrl, models: config.importModels, providerName: config.providerName });
+        } catch (err) {
+            return reply.code(400).send({ error: err.message });
+        }
+        const packageJson = magpiePluginPackageJson({ version: '1.1.0' });
         const formats = [{
             name: 'index.mjs',
             content: source,
@@ -387,10 +388,7 @@ export function registerAdminMagpieRoutes(app, deps) {
             name: 'package.json',
             content: packageJson,
         }];
-        const installHint = `mkdir -p ~/zyapi-magpie-provider && cd ~/zyapi-magpie-provider\n# 写入 packet 中的 index.mjs 与 package.json 两个文件后:\nmagpie plugin add "$(pwd)"`;
-        if (String(q.format || '').toLowerCase() === 'json') {
-            return { ok: true, packageName: 'zyapi-magpie-provider', files: formats, installHint };
-        }
+        const installHint = 'magpie plugin add ./zyapi.mjs\nmagpie plugin login zyapi\nmagpie provider refresh zyapi\nmagpie models';
         return {
             ok: true,
             packageName: 'zyapi-magpie-provider',
@@ -405,5 +403,5 @@ function resolvePublicOriginFromReqOrConfig(query, config, req) {
     const clean = normalizePublicOrigin(raw);
     if (clean)
         return clean;
-    return 'http://127.0.0.1:3065';
+    return 'invalid-origin';
 }

@@ -7,6 +7,14 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.12.2] — 2026-12-18
+
+- Magpie: install a standalone provider module, discover permitted models dynamically and delegate authenticated transport to Magpie. No placeholder models or synthetic usage errors.
+
+## [v1.12.1] — 2026-12-18
+
+- Standalone Magpie console, legacy link redirect and probe/draft state fixes.
+
 ## [v1.12.0] — 2026-12-17
 
 ### 新增第 29 个内置分舱 `magpie`：Magpie 本地网关独立插件（usemagpie.ai）

@@ -71,7 +71,16 @@ ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`ma
 - **ZYAPI 作为 Magpie 提供者**：
   - 一键签发 / 轮换仅允许 `magpie` 分舱（或 `*`）的网关 API Key（`POST /api/magpie/gateway-key`），列表与状态接口只返回脱敏后的 Key。
   - 生成 `magpie://import?...` 协议链接、`https://usemagpie.ai/import#...` 网页链接与 `magpie import '...'` CLI 命令。
-  - 生成可直接安装的伴随 Magpie 提供者插件源码（`index.mjs` + `package.json`，`magpie plugin add <dir>` 安装），内置 `/v1/models` 动态拉取与 `Authorization` 注入。
+  - 推荐下载 `zyapi.mjs`，无需服务器运行 Magpie。将文件保存在客户端固定目录，在该目录按顺序运行：
+
+```sh
+magpie plugin add ./zyapi.mjs
+magpie plugin login zyapi
+magpie provider refresh zyapi
+magpie models
+```
+
+登录时使用有目标路由权限的网关密钥。请勿使用只授权 `magpie` 分舱的密钥将流量发回同一个网关。插件按 `/v1/models` 和可选白名单取交集，不编造模型；更改白名单后重新下载并刷新。普通 API 兼容接入可改用原生导入，无需同时安装。参考 [Magpie 宿主](https://github.com/yetone/magpie/blob/2cf5f35ef09add4d86eb5d5bdf613897b12688be/internal/plugin/host.js) 和 [原生导入](https://github.com/yetone/magpie/blob/2cf5f35ef09add4d86eb5d5bdf613897b12688be/internal/provider/importurl.go)。
 
 ### 插件中心 API
 
