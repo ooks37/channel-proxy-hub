@@ -1601,6 +1601,26 @@ export async function* parseKiroNativeStream(chunks, options = {}) {
 const GEMINI_WEB_ARTIFACTS_RE = /https?:\/\/googleusercontent\.com\/(?:\w+\/)+\d+\n*/g;
 const GEMINI_WEB_CARD_CONTENT_RE = /^https?:\/\/googleusercontent\.com\/card_content\/\d+/;
 const GEMINI_WEB_FLICKER_RE = /\\+[`*_~].*$/;
+const GEMINI_WEB_CODE_ARTIFACT_RE = /```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\n[\s\S]*?```\n?/g;
+const GEMINI_WEB_CODE_MARKER_RE = /```(python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+/g;
+const GEMINI_WEB_CITE_ANY_RE = /\[cite(?:_start|_end|:[^\]\n]*)\]/g;
+const GEMINI_WEB_GOOGLE_USERCONTENT_PREFIX = 'http://googleusercontent.com/';
+const GEMINI_WEB_IMAGE_AGENT_PREFIX = 'image_agent_tag_';
+const GEMINI_WEB_IMAGE_GEN_PREFIX = 'image_generation_content/';
+const GEMINI_WEB_PLACEHOLDER_PREFIXES = [
+    'http://googleusercontent.com/image_generation_content/',
+    'http://googleusercontent.com/action_card_content/',
+];
+const GEMINI_WEB_IMAGE_PLACEHOLDER_RE = /(?:http:\/\/googleusercontent\.com\/image_generation_content\/|http:\/\/googleusercontent\.com\/action_card_content\/)\d+(?:_\d+)?[ \t]*\n?/g;
+const GEMINI_WEB_UI_BLOCK_TAGS = new Set(['Sequence', 'Steps', 'Carousel', 'ElicitationsGroup', 'FollowUp', 'TemplateWidget', 'Timeline', 'Image']);
+const GEMINI_WEB_UI_OPEN_RE = /^<([A-Z][A-Za-z]*)(?:[\s/>]|$)/;
+const GEMINI_WEB_UI_ATTR_RE = /([A-Za-z_][\w-]*)="([^"]*)"/g;
+const GEMINI_WEB_UI_VIDEO_RE = /^youtube_video_(\d+)$/;
+const GEMINI_WEB_UI_NUMBERED_LABEL_RE = /^\d+\.\s/;
+const GEMINI_WEB_TRAILING_AUTOLINK_RE = /\[https?:\/\/[^\s\]]+\]\(https?:\/\/[^\s)]+\)$/;
+const GEMINI_WEB_TRAILING_OPENLINK_RE = /\[https?:\/\/[^\s\]]*(?:\]\([^)]*)?$/;
+const GEMINI_WEB_TRAILING_BAREURL_RE = /https?:\/\/[^\s)\]>`"'<]+$/;
+const GEMINI_WEB_TRAILING_CITE_RE = /\[(?:c(?:i(?:t(?:e(?:_[a-z]*|:[^\]\n]*)?)?)?)?)?$/;
 
 function geminiWebNested(data, path, fallback = null) {
     let cur = data;
@@ -1620,40 +1640,533 @@ function geminiWebNested(data, path, fallback = null) {
     return cur === null || cur === undefined ? fallback : cur;
 }
 
-function geminiWebCleanText(s) {
-    if (!s) return '';
-    let out = String(s);
-    if (out.endsWith('\n```')) out = out.slice(0, -4);
-    out = out.replace(GEMINI_WEB_FLICKER_RE, '');
+function geminiWebHtmlUnescape(s) {
+    return String(s || '')
+        .replace(/&quot;/g, '"')
+        .replace(/&#34;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&apos;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
+}
+
+function geminiWebUiAttrs(tagLine) {
+    const attrs = {};
+    GEMINI_WEB_UI_ATTR_RE.lastIndex = 0;
+    let m;
+    while ((m = GEMINI_WEB_UI_ATTR_RE.exec(String(tagLine || ''))) !== null) {
+        attrs[m[1]] = geminiWebHtmlUnescape(m[2]);
+    }
+    return attrs;
+}
+
+function geminiWebUiChildItems(body, child) {
+    const open = `<${child}`;
+    const closeTag = `</${child}>`;
+    const items = [];
+    for (let i = 0; i < body.length; i++) {
+        const t = body[i].trim();
+        if (!t.startsWith(open)) continue;
+        const it = { attrs: geminiWebUiAttrs(t), content: [] };
+        if (!t.endsWith('/>')) {
+            for (i++; i < body.length && body[i].trim() !== closeTag; i++) it.content.push(body[i]);
+        }
+        items.push(it);
+    }
+    return items;
+}
+
+function geminiWebUiChildrenWellFormed(body, child) {
+    const open = `<${child}`;
+    const closeTag = `</${child}>`;
+    let inChild = false;
+    for (const l of body) {
+        const t = l.trim();
+        if (inChild && t === closeTag) inChild = false;
+        else if (inChild) continue;
+        else if (t.startsWith(open) && t.endsWith('/>')) continue;
+        else if (t.startsWith(open) && t.endsWith('>')) inChild = true;
+        else if (t !== '') return false;
+    }
+    return !inChild;
+}
+
+function geminiWebUiBlockWellFormed(name, open, body) {
+    if (!open.endsWith('>')) return false;
+    const child = name === 'Carousel' ? '<Video' : name === 'ElicitationsGroup' ? '<Elicitation' : '';
+    if (name === 'Carousel' || name === 'ElicitationsGroup') {
+        for (const l of body) {
+            const t = l.trim();
+            if (t !== '' && !(t.startsWith(child) && t.endsWith('/>'))) return false;
+        }
+        return true;
+    }
+    if (name === 'Sequence' || name === 'Steps') return geminiWebUiChildrenWellFormed(body, 'Step');
+    if (name === 'Timeline') return geminiWebUiChildrenWellFormed(body, 'TimelineEvent');
+    if (name === 'Image') {
+        const src = geminiWebUiAttrs(open).src || '';
+        const clean = src.startsWith(GEMINI_WEB_GOOGLE_USERCONTENT_PREFIX) ? src.slice(GEMINI_WEB_GOOGLE_USERCONTENT_PREFIX.length) : src;
+        return open.endsWith('/>') && (clean.startsWith(GEMINI_WEB_IMAGE_AGENT_PREFIX) || clean.startsWith(GEMINI_WEB_IMAGE_GEN_PREFIX));
+    }
+    return true;
+}
+
+function geminiWebUiMaybeOpening(trimmed) {
+    if (!trimmed.startsWith('<')) return false;
+    const name = trimmed.slice(1);
+    const k = name.search(/[ \t/>]/);
+    if (k >= 0) return GEMINI_WEB_UI_BLOCK_TAGS.has(name.slice(0, k));
+    for (const tag of GEMINI_WEB_UI_BLOCK_TAGS) {
+        if (tag.startsWith(name)) return true;
+    }
+    return false;
+}
+
+function geminiWebDedent(lines) {
+    let common = -1;
+    for (const l of lines) {
+        if (l.trim() === '') continue;
+        const n = l.length - l.replace(/^[ \t]+/, '').length;
+        if (common < 0 || n < common) common = n;
+    }
+    if (common <= 0) return lines.join('\n');
+    return lines.map((l) => (l.length >= common ? l.slice(common) : l.replace(/^[ \t]+/, ''))).join('\n');
+}
+
+function geminiWebMdEscape(s) {
+    return String(s || '').replace(/[\\[\]*]/g, (c) => `\\${c}`);
+}
+
+function geminiWebMdUrl(u) {
+    return String(u || '').replace(/[()\n\r ]/g, (c) => (c === '(' ? '%28' : c === ')' ? '%29' : c === ' ' ? '%20' : ''));
+}
+
+function geminiWebRenderUiComponentNodes(nodes, blocks) {
+    let items = [];
+    const flush = () => {
+        if (items.length > 0) {
+            blocks.push(items.join('\n'));
+            items = [];
+        }
+    };
+    for (const n of Array.isArray(nodes) ? nodes : []) {
+        if (!n || typeof n !== 'object') return false;
+        if (n.type === 'heading') {
+            flush();
+            if (n.title) blocks.push(`**${geminiWebMdEscape(n.title)}**`);
+            if (n.subtitle) blocks.push(`*${geminiWebMdEscape(n.subtitle)}*`);
+        }
+        else if (n.type === 'progress') {
+            let v = n.value_label || '';
+            if (!v && typeof n.value === 'number') v = String(n.value);
+            let item = String(n.label || '');
+            if (v) item += ` — ${v}`;
+            if (!GEMINI_WEB_UI_NUMBERED_LABEL_RE.test(item)) item = `- ${item}`;
+            items.push(item);
+        }
+        else if (n.type === 'text') {
+            flush();
+            if (!n.text) continue;
+            blocks.push(n.tone === 'muted' ? `*${geminiWebMdEscape(n.text)}*` : String(n.text));
+        }
+        else if (n.type === 'stack') {
+            flush();
+            if (!geminiWebRenderUiComponentNodes(n.children, blocks)) return false;
+        }
+        else {
+            return false;
+        }
+    }
+    flush();
+    return true;
+}
+
+function geminiWebRenderUiComponents(js) {
+    let root;
+    try { root = JSON.parse(js); } catch { return null; }
+    if (!root || !Array.isArray(root.children) || root.children.length === 0) return null;
+    const blocks = [];
+    if (!geminiWebRenderUiComponentNodes(root.children, blocks) || blocks.length === 0) return null;
+    return blocks.join('\n\n');
+}
+
+function geminiWebRenderUiTemplate(attrs, body) {
+    let head = attrs.header_title ? `**${attrs.header_title}**\n\n` : '';
+    const raw = geminiWebDedent(body).trim();
+    if (attrs.templateName === 'checklist') {
+        const js = raw.replace(/^```json/, '').replace(/```$/, '');
+        try {
+            const data = JSON.parse(js);
+            if (Array.isArray(data?.items) && data.items.length > 0) {
+                const lines = data.items.map((it) => {
+                    let line = `- ${it.checked ? '[x]' : '[ ]'} ${it.label || ''}`;
+                    if (Array.isArray(it.sublines) && it.sublines.length > 0) line += ` — ${it.sublines.join('; ')}`;
+                    return line;
+                });
+                return head + lines.join('\n');
+            }
+        }
+        catch {
+            // fall through to raw
+        }
+    }
+    if (attrs.templateName === 'component_library') {
+        const js = raw.replace(/^```json/, '').replace(/```$/, '');
+        const md = geminiWebRenderUiComponents(js);
+        if (md) {
+            if (attrs.hide_header === 'true') head = '';
+            return head + md;
+        }
+    }
+    return (head + raw).trim();
+}
+
+function geminiWebRenderUiBlock(name, attrs, body, data) {
+    switch (name) {
+        case 'Sequence':
+        case 'Steps': {
+            const parts = [];
+            geminiWebUiChildItems(body, 'Step').forEach((it, i) => {
+                const a = it.attrs;
+                let head = `**${i + 1}. ${a.title || ''}**`;
+                if (a.subtitle) head += ` — ${a.subtitle}`;
+                const c = geminiWebDedent(it.content).trim();
+                if (c) head += `\n\n${c}`;
+                parts.push(head);
+            });
+            return parts.join('\n\n');
+        }
+        case 'Carousel': {
+            const items = [];
+            for (const l of body) {
+                const m = GEMINI_WEB_UI_VIDEO_RE.exec(geminiWebUiAttrs(l).component_placeholder_id || '');
+                if (!m) continue;
+                const n = Number(m[1]);
+                const videos = (data.videos || [])[n];
+                if (!videos) continue;
+                for (const v of videos) {
+                    let item = `- [${v.title}](${v.url})`;
+                    if (v.channel) item += ` — ${v.channel}`;
+                    items.push(item);
+                }
+            }
+            return items.join('\n');
+        }
+        case 'ElicitationsGroup': {
+            const lines = [attrs.message || ''];
+            for (const l of body) {
+                const a = geminiWebUiAttrs(l);
+                if (a.label) lines.push(`- ${a.label}`);
+            }
+            return lines.join('\n').trim();
+        }
+        case 'FollowUp':
+            return attrs.label || '';
+        case 'TemplateWidget':
+            return geminiWebRenderUiTemplate(attrs, body);
+        case 'Timeline': {
+            const parts = [];
+            for (const it of geminiWebUiChildItems(body, 'TimelineEvent')) {
+                let item = `- **${it.attrs.title || ''}**`;
+                if (it.attrs.time) item += `\n  *${it.attrs.time}*`;
+                const c = geminiWebDedent(it.content).trim();
+                if (c) {
+                    const lines = c.split('\n').map((l) => (l.trim() !== '' ? `  ${l}` : l));
+                    item += `\n\n${lines.join('\n')}`;
+                }
+                parts.push(item);
+            }
+            return parts.join('\n\n');
+        }
+        case 'Image': {
+            const src = attrs.src || '';
+            const clean = src.startsWith(GEMINI_WEB_GOOGLE_USERCONTENT_PREFIX) ? src.slice(GEMINI_WEB_GOOGLE_USERCONTENT_PREFIX.length) : src;
+            if (!clean.startsWith(GEMINI_WEB_IMAGE_AGENT_PREFIX)) return '';
+            const caption = attrs.caption || '';
+            const img = data.images?.[clean];
+            const parts = [];
+            if (img) {
+                const alt = attrs.alt || caption;
+                let md = `![${geminiWebMdEscape(alt)}](${geminiWebMdUrl(img.thumb)})`;
+                if (img.page) md = `[${md}](${geminiWebMdUrl(img.page)})`;
+                parts.push(md);
+            }
+            let desc = caption;
+            if (img && img.credit) desc = desc ? `${desc} — ${img.credit}` : img.credit;
+            if (!desc && !img) desc = attrs.alt || '';
+            if (desc) parts.push(`*${geminiWebMdEscape(desc)}*`);
+            return parts.join('\n\n');
+        }
+        default:
+            return '';
+    }
+}
+
+/** Render Gemini Web generative-UI component tags into Markdown outside code fences. */
+function geminiWebRenderUiMarkup(text, data = {}, final = false) {
+    if (!text || !text.includes('<')) return text;
+    const lines = String(text).split('\n');
+    const out = [];
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (trimmed.startsWith('```')) {
+            inFence = !inFence;
+            out.push(line);
+            continue;
+        }
+        if (inFence) {
+            out.push(line);
+            continue;
+        }
+        const last = i === lines.length - 1;
+        if (!final && last && geminiWebUiMaybeOpening(trimmed)) break;
+        const m = GEMINI_WEB_UI_OPEN_RE.exec(trimmed);
+        if (!m || !GEMINI_WEB_UI_BLOCK_TAGS.has(m[1])) {
+            out.push(line);
+            continue;
+        }
+        const name = m[1];
+        let endIdx = -1;
+        if (trimmed.endsWith('/>')) endIdx = i;
+        else {
+            for (let j = i + 1; j < lines.length; j++) {
+                if (lines[j].trim() === `</${name}>`) { endIdx = j; break; }
+            }
+        }
+        if (endIdx < 0) {
+            if (final) {
+                out.push(line);
+                continue;
+            }
+            break;
+        }
+        const body = lines.slice(i + 1, Math.max(endIdx, i + 1));
+        if (!geminiWebUiBlockWellFormed(name, trimmed, body)) {
+            out.push(...lines.slice(i, endIdx + 1));
+            i = endIdx;
+            continue;
+        }
+        const rendered = geminiWebRenderUiBlock(name, geminiWebUiAttrs(trimmed), body, data);
+        if (rendered === '') {
+            if (endIdx + 1 < lines.length && lines[endIdx + 1].trim() === '' && out.length > 0 && out[out.length - 1].trim() === '') endIdx++;
+        }
+        else {
+            out.push(rendered);
+        }
+        i = endIdx;
+    }
+    return out.join('\n');
+}
+
+function geminiWebStripImagePlaceholders(text, final) {
+    let out = String(text || '');
+    if (!final) {
+        for (const p of GEMINI_WEB_PLACEHOLDER_PREFIXES) {
+            const i = out.lastIndexOf(p);
+            if (i >= 0 && out.slice(i + p.length).replace(/[0-9_]/g, '') === '') out = out.slice(0, i);
+        }
+    }
+    if (out.includes(GEMINI_WEB_GOOGLE_USERCONTENT_PREFIX)) {
+        GEMINI_WEB_IMAGE_PLACEHOLDER_RE.lastIndex = 0;
+        out = out.replace(GEMINI_WEB_IMAGE_PLACEHOLDER_RE, '');
+    }
+    if (!final) {
+        const cut = Math.max(out.lastIndexOf(' '), out.lastIndexOf('\t'), out.lastIndexOf('\n'));
+        const tail = out.slice(cut + 1);
+        if (tail) {
+            for (const p of GEMINI_WEB_PLACEHOLDER_PREFIXES) {
+                if (p.startsWith(tail)) {
+                    out = out.slice(0, out.length - tail.length);
+                    break;
+                }
+            }
+        }
+    }
     return out;
 }
 
-function geminiWebDelta(newRaw, lastSent, isFinal) {
-    const nextClean = isFinal ? newRaw : geminiWebCleanText(newRaw);
-    if (!lastSent) return { delta: nextClean, state: nextClean };
-    if (nextClean === lastSent) return { delta: '', state: lastSent };
-    if (nextClean.startsWith(lastSent)) {
-        return { delta: nextClean.slice(lastSent.length), state: nextClean };
-    }
-    if (lastSent.startsWith(nextClean)) {
-        return { delta: '', state: lastSent };
-    }
-    // Gemini sometimes rewrites the tail (flicker) or changes escaping; align by the longest
-    // suffix of the previously sent text that still appears in the new text.
-    const maxLen = Math.min(3000, lastSent.length, nextClean.length);
-    for (let k = maxLen; k >= 1; k--) {
-        const tail = lastSent.slice(-k);
-        const pos = nextClean.lastIndexOf(tail);
-        if (pos >= 0) {
-            return { delta: nextClean.slice(pos + k), state: nextClean };
+function geminiWebStripCiteMarkers(text) {
+    if (!String(text || '').includes('[cite')) return text;
+    const lines = String(text).split('\n');
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+        if (lines[i].trim().startsWith('```')) {
+            inFence = !inFence;
+            continue;
+        }
+        if (!inFence) {
+            GEMINI_WEB_CITE_ANY_RE.lastIndex = 0;
+            lines[i] = lines[i].replace(GEMINI_WEB_CITE_ANY_RE, '');
         }
     }
-    return { delta: nextClean, state: nextClean };
+    return lines.join('\n');
+}
+
+function geminiWebExtractUiFrameData(inner) {
+    const data = {};
+    const cand = geminiWebNested(inner, [4, 0], null);
+    if (!cand) return data;
+    const videoGroups = geminiWebNested(cand, [12, 4], null);
+    if (Array.isArray(videoGroups)) {
+        data.videos = videoGroups.map((g) => {
+            const items = geminiWebNested(g, [4, 0], []);
+            const vs = [];
+            if (Array.isArray(items)) {
+                for (const it of items) {
+                    const title = geminiWebNested(it, [0], '');
+                    const url = geminiWebNested(it, [2], '');
+                    const channel = geminiWebNested(it, [3], '');
+                    if (typeof title === 'string' && title && typeof url === 'string' && url) vs.push({ title, url, channel: typeof channel === 'string' ? channel : '' });
+                }
+            }
+            return vs;
+        });
+    }
+    const imageItems = geminiWebNested(cand, [12, 1], null);
+    if (Array.isArray(imageItems)) {
+        const images = {};
+        for (const it of imageItems) {
+            let key = geminiWebNested(it, [7, 0], '');
+            if (typeof key !== 'string') continue;
+            if (key.startsWith(GEMINI_WEB_GOOGLE_USERCONTENT_PREFIX)) key = key.slice(GEMINI_WEB_GOOGLE_USERCONTENT_PREFIX.length);
+            const thumb = geminiWebNested(it, [3, 0, 0], '');
+            if (!key.startsWith(GEMINI_WEB_IMAGE_AGENT_PREFIX) || typeof thumb !== 'string' || !thumb.startsWith('https://')) continue;
+            let page = geminiWebNested(it, [1, 0, 0], '');
+            let credit = geminiWebNested(it, [1, 5], '');
+            if (!credit) credit = geminiWebNested(it, [0, 10], '');
+            if (typeof page !== 'string' || !/^https?:\/\//.test(page)) page = '';
+            images[key] = { thumb, page, credit: typeof credit === 'string' ? credit : '' };
+        }
+        data.images = images;
+    }
+    return data;
+}
+
+function geminiWebRenderedTexts(text, frameData, final) {
+    let out = String(text || '');
+    out = geminiWebRenderUiMarkup(out, frameData, final);
+    out = geminiWebStripImagePlaceholders(out, final);
+    out = out.replace(GEMINI_WEB_ARTIFACTS_RE, '');
+    return out;
+}
+
+function geminiWebCleanText(s, final = false, frameData = {}) {
+    if (!s) return '';
+    let out = geminiWebRenderedTexts(s, frameData, final);
+    out = out.replace(GEMINI_WEB_CODE_ARTIFACT_RE, '');
+    if (final && out.trim() === '' && String(s).trim() !== '') {
+        // Whole reply was a code-execution artifact; downgrade the marker to a normal code fence.
+        out = String(s).replace(GEMINI_WEB_CODE_MARKER_RE, '```$1');
+    }
+    out = geminiWebStripCiteMarkers(out);
+    out = out.replace(GEMINI_WEB_FLICKER_RE, '');
+    return out.trim();
+}
+
+function geminiWebTrimUnstableTrailingLink(s) {
+    for (const re of [GEMINI_WEB_TRAILING_AUTOLINK_RE, GEMINI_WEB_TRAILING_OPENLINK_RE, GEMINI_WEB_TRAILING_BAREURL_RE, GEMINI_WEB_TRAILING_CITE_RE]) {
+        const m = re.exec(s);
+        if (m) return s.slice(0, m.index);
+    }
+    return s;
+}
+
+function geminiWebCommonPrefixLen(a, b) {
+    const n = Math.min(a.length, b.length);
+    let i = 0;
+    while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+    return i;
+}
+
+function geminiWebAlignPrefix(oldRunes, rest) {
+    const win = [];
+    const offs = [0];
+    let unitPos = 0;
+    for (const ch of rest) {
+        if (win.length >= 2 * oldRunes.length + 64) break;
+        win.push(ch);
+        unitPos += ch.length;
+        offs.push(unitPos);
+    }
+    const prev = new Array(win.length + 1);
+    const cur = new Array(win.length + 1);
+    for (let j = 0; j <= win.length; j++) prev[j] = j;
+    for (let i = 1; i <= oldRunes.length; i++) {
+        cur[0] = i;
+        for (let j = 1; j <= win.length; j++) {
+            const c = prev[j - 1] + (oldRunes[i - 1] === win[j - 1] ? 0 : 1);
+            cur[j] = Math.min(c, prev[j] + 1, cur[j - 1] + 1);
+        }
+        for (let j = 0; j <= win.length; j++) prev[j] = cur[j];
+    }
+    let bestJ = 0;
+    for (let j = 1; j <= win.length; j++) {
+        if (prev[j] <= prev[bestJ]) bestJ = j;
+    }
+    return { offset: offs[bestJ], cost: prev[bestJ] };
+}
+
+/**
+ * Find where to resume emitting after upstream rewrote already-sent text.
+ * Common prefix, then edit-distance alignment for short rewrites (<=512 code points), else a 64-byte anchor.
+ */
+function geminiWebResyncOffset(sent, full) {
+    let cp = geminiWebCommonPrefixLen(sent, full);
+    if (cp > 0 && cp < full.length && /[\uDC00-\uDFFF]/.test(full[cp])) cp--;
+    if (cp > 0 && cp < sent.length && /[\uDC00-\uDFFF]/.test(sent[cp])) cp--;
+    const oldSeg = sent.slice(cp);
+    const rest = full.slice(cp);
+    if (!rest) return { resume: full.length, cp, cost: 0 };
+    const old = Array.from(oldSeg);
+    if (old.length <= 512) {
+        const { offset, cost } = geminiWebAlignPrefix(old, rest);
+        return { resume: cp + offset, cp, cost };
+    }
+    let a = Math.max(0, sent.length - 64);
+    if (a > 0 && /[\uDC00-\uDFFF]/.test(sent[a])) a++;
+    const anchor = sent.slice(a);
+    const want = oldSeg.length;
+    let best = -1;
+    let bestDiff = 0;
+    let from = 0;
+    while (anchor) {
+        const i = rest.indexOf(anchor, from);
+        if (i < 0) break;
+        const end = i + anchor.length;
+        const diff = Math.abs(end - want);
+        if (best < 0 || diff < bestDiff) {
+            best = end;
+            bestDiff = diff;
+        }
+        from = i + 1;
+    }
+    if (best >= 0) return { resume: cp + best, cp, cost: -1 };
+    let j = Math.min(want, rest.length);
+    if (j < rest.length && /[\uDC00-\uDFFF]/.test(rest[j])) j++;
+    return { resume: cp + j, cp, cost: -2 };
+}
+
+function geminiWebPushDelta(state, rawText, final, frameData) {
+    let safe = geminiWebCleanText(rawText, final, frameData);
+    if (!final) safe = geminiWebTrimUnstableTrailingLink(safe);
+    if (safe.length <= state.emitted.length) return '';
+    if (!safe.startsWith(state.emitted)) {
+        const { resume } = geminiWebResyncOffset(state.emitted, safe);
+        state.emitted = safe;
+        return safe.slice(resume);
+    }
+    const delta = safe.slice(state.emitted.length);
+    state.emitted = safe;
+    return delta;
 }
 
 /**
  * Parser for Gemini Web StreamGenerate length-prefixed JSON frames.
  * Each `wrb.fr` item carries an inner JSON string `[null, [cid, rid], metadata, null, candidates, ...]`.
+ * Frames carry cumulative full text; deltas are produced by prefix diff with resync on rewrites.
  * Emits canonical text / reasoning / tool_call / finish events; error codes surface as `error` events.
  */
 export async function* parseGeminiWebStream(chunks, options = {}) {
@@ -1666,10 +2179,12 @@ export async function* parseGeminiWebStream(chunks, options = {}) {
     let frameStart = -1;
     const toolTurn = options?.toolTurn && options.toolTurn.active ? options.toolTurn : null;
     let bufferedToolText = '';
-    const lastTexts = new Map();
-    const lastThoughts = new Map();
+    const textStates = new Map();
+    const thoughtStates = new Map();
     let sawAny = false;
     let completed = false;
+    let reportedModel = '';
+    let failureReplySeen = false;
 
     const resetFrame = () => {
         scanIndex = 0;
@@ -1768,10 +2283,12 @@ export async function* parseGeminiWebStream(chunks, options = {}) {
         return frames;
     };
 
-    const emitDelta = function* (raw, lastMap, key, isFinal, isThought) {
-        const prev = lastMap.get(key) || '';
-        const { delta, state } = geminiWebDelta(raw, prev, isFinal);
-        lastMap.set(key, state);
+    const emitDelta = function* (raw, states, key, isFinal, isThought, frameData) {
+        const state = states.get(key) || { emitted: '', lastRaw: '', lastData: {} };
+        state.lastRaw = raw;
+        state.lastData = frameData || {};
+        const delta = geminiWebPushDelta(state, raw, isFinal, frameData);
+        states.set(key, state);
         if (!delta) return;
         if (isThought) {
             yield { type: 'reasoning', text: delta };
@@ -1785,44 +2302,75 @@ export async function* parseGeminiWebStream(chunks, options = {}) {
     };
 
     const processItem = function* (item) {
-        if (!Array.isArray(item)) return;
-        if (item[0] !== 'wrb.fr') return;
+        if (!Array.isArray(item)) return false;
+        if (item[0] !== 'wrb.fr') return false;
         // Fatal error codes carried on the envelope: part[5][2][0][1][0]
         const errorCode = geminiWebNested(item, [5, 2, 0, 1, 0]);
         if (errorCode) {
             const code = Number(errorCode);
-            const statusCode = code === 1037 ? 429 : code === 1060 ? 429 : code === 1013 ? 503 : code === 1050 || code === 1052 ? 400 : 502;
+            const statusCode = code === 1037 ? 429 : code === 1060 ? 429 : code === 1061 ? 403 : code === 1016 ? 401 : code === 1100 ? 400 : (code === 1050 || code === 1052 || code === 1100) ? 400 : code === 1013 || code === 1155 ? 503 : 502;
             const msg = code === 1037
                 ? 'Gemini Web 用量已达上限 (1037)，请切换其他模型或等待配额重置'
                 : code === 1060
                     ? 'Gemini Web 当前 IP 被临时限制 (1060)，请更换代理或稍后重试'
-                    : code === 1050
-                        ? 'Gemini Web 模型与对话上下文不一致 (1050)，请开启新对话重试'
-                        : code === 1052
-                            ? 'Gemini Web 模型标识无效或暂不可用 (1052)'
-                            : code === 1013
-                                ? 'Gemini Web 临时错误 (1013)，请稍后重试'
-                                : `Gemini Web 上游返回错误 code=${code}`;
+                    : code === 1061
+                        ? 'Gemini Web 当前账号不可用 (1061)，该 Google 账号无法使用 Gemini'
+                        : code === 1100
+                            ? 'Gemini Web 附件被拒绝 (1100)：匿名会话或账号无法引用上传文件'
+                            : code === 1050
+                                ? 'Gemini Web 模型与对话上下文不一致 (1050)，请开启新对话重试'
+                                : code === 1052
+                                    ? 'Gemini Web 模型标识无效或暂不可用 (1052)'
+                                    : code === 1013
+                                        ? 'Gemini Web 临时错误 (1013)，请稍后重试'
+                                        : code === 1155
+                                            ? 'Gemini Web 上游瞬时拒绝 (1155)，请重试'
+                                            : `Gemini Web 上游返回错误 code=${code}`;
             yield { type: 'error', message: msg, statusCode, rawPayload: { error_code: String(code), message: msg } };
-            return;
+            return true;
         }
         const innerStr = item[2];
-        if (typeof innerStr !== 'string' || !innerStr) return;
+        if (typeof innerStr !== 'string' || !innerStr) return false;
         let inner;
         try {
             inner = JSON.parse(innerStr);
         }
         catch {
-            return;
+            return false;
         }
-        if (!Array.isArray(inner)) return;
+        if (!Array.isArray(inner)) return false;
+        let reported = '';
+        for (const cand of (Array.isArray(inner[4]) ? inner[4] : [])) {
+            if (Array.isArray(cand) && typeof cand[42] === 'string' && cand[42].trim()) {
+                reported = cand[42].trim();
+                break;
+            }
+        }
+        if (!reported) {
+            const m = /\\"[0-9a-f]{16}\\",null,null,\\"([^"\\]{1,40})\\"/.exec(innerStr);
+            if (m) reported = m[1];
+        }
+        if (reported && reported !== reportedModel) {
+            reportedModel = reported;
+            if (typeof options.onUpstreamModel === 'function') {
+                try { options.onUpstreamModel(reportedModel); } catch {}
+            }
+        }
+        // inner[31] = upstream "failure reply" marker (fixed error sentence, not a model answer).
+        if (inner.length > 31 && (inner[31] === true || (typeof inner[31] === 'number' && inner[31] !== 0))) {
+            failureReplySeen = true;
+            const msg = 'Gemini Web 上游返回失败回复 (inner[31])，请重试';
+            yield { type: 'error', message: msg, statusCode: 503, rawPayload: { error_code: '1155', message: msg } };
+            return true;
+        }
         const contextStr = inner[25];
         const isFinalChunk = typeof contextStr === 'string';
         const candidates = Array.isArray(inner[4]) ? inner[4] : [];
         if (candidates.length === 0) {
             if (isFinalChunk) completed = true;
-            return;
+            return false;
         }
+        const frameData = geminiWebExtractUiFrameData(inner);
         for (let i = 0; i < candidates.length; i++) {
             const cand = candidates[i];
             if (!Array.isArray(cand)) continue;
@@ -1833,7 +2381,6 @@ export async function* parseGeminiWebStream(chunks, options = {}) {
                 const alt = geminiWebNested(cand, [22, 0], '');
                 if (typeof alt === 'string' && alt) text = alt;
             }
-            text = text.replace(GEMINI_WEB_ARTIFACTS_RE, '');
             const thoughtsRaw = geminiWebNested(cand, [37, 0, 0], '');
             const thoughts = typeof thoughtsRaw === 'string' ? thoughtsRaw : '';
             const indicator = geminiWebNested(cand, [8, 0], null);
@@ -1841,26 +2388,25 @@ export async function* parseGeminiWebStream(chunks, options = {}) {
             if (isCompleted) completed = true;
             const isFinal = isCompleted || indicator === null || isFinalChunk;
             if (thoughts) {
-                for (const ev of emitDelta(thoughts, lastThoughts, rcid, isFinal, true)) {
+                for (const ev of emitDelta(thoughts, thoughtStates, rcid, isFinal, true, frameData)) {
                     sawAny = true;
                     yield ev;
                 }
             }
             if (text) {
-                for (const ev of emitDelta(text, lastTexts, rcid, isFinal, false)) {
+                for (const ev of emitDelta(text, textStates, rcid, isFinal, false, frameData)) {
                     sawAny = true;
                     yield ev;
                 }
             }
         }
+        return false;
     };
 
     const processFrames = function* (frames) {
         for (const item of frames) {
-            for (const ev of processItem(item)) {
-                yield ev;
-                if (ev.type === 'error') return true;
-            }
+            const stopped = yield* processItem(item);
+            if (stopped) return true;
         }
         return false;
     };
@@ -1878,6 +2424,22 @@ export async function* parseGeminiWebStream(chunks, options = {}) {
     if (tailFrames.length > 0) {
         const stop = yield* processFrames(tailFrames);
         if (stop) return;
+    }
+    // Final flush: re-clean the last cumulative text with final=true so held-back trailing
+    // tags/links/code artifacts are released (emits only the remaining suffix).
+    for (const [key, state] of textStates) {
+        if (!state.lastRaw) continue;
+        for (const ev of emitDelta(state.lastRaw, textStates, key, true, false, state.lastData || {})) {
+            if (ev.type === 'text') sawAny = true;
+            yield ev;
+        }
+    }
+    for (const [key, state] of thoughtStates) {
+        if (!state.lastRaw) continue;
+        for (const ev of emitDelta(state.lastRaw, thoughtStates, key, true, true, state.lastData || {})) {
+            if (ev.type === 'reasoning') sawAny = true;
+            yield ev;
+        }
     }
 
     let sawToolCall = false;
@@ -1915,7 +2477,7 @@ export async function* parseGeminiWebStream(chunks, options = {}) {
             sawAny = true;
         }
     }
-    if (!sawAny && !sawToolCall && !completed) {
+    if (!sawAny && !sawToolCall) {
         return;
     }
     yield { type: 'finish', reason: sawToolCall ? 'tool_calls' : 'stop' };

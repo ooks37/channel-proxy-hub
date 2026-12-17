@@ -178,8 +178,10 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
         if (!cookieHeader) return false;
         const lastRotate = Number(account.credentials?.lastRotateAt ?? 0);
         const lastInit = Number(account.credentials?.lastInitAt ?? 0);
-        // Rotate __Secure-1PSIDTS every 30 minutes and refresh page tokens every 20 minutes.
-        if (!lastRotate || now - lastRotate >= 30 * 60_000) return true;
+        // Rotate __Secure-1PSIDTS every 10 minutes (the ticket lives ~30 min; browser refreshes every
+        // 10 min) and refresh page tokens every 20 minutes. Respect 429 backoff windows.
+        const backoffUntil = Number(account.credentials?.rotateBackoffUntil ?? 0);
+        if ((!lastRotate || now - lastRotate >= 10 * 60_000) && now >= backoffUntil) return true;
         return !lastInit || now - lastInit >= 20 * 60_000;
     }
     if (channelId === 'aws-quick') {

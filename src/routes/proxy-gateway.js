@@ -1426,7 +1426,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 ? deps.promptSanitizer.sanitizeNativeBody(rawBody, lease.channelId, protocol)
                 : { body: rawBody, hitCount: 0 };
             let activeBodyOverride = null;
-            const buildPrepared = (degradedMode, overrides = null) => {
+            const buildPrepared = async (degradedMode, overrides = null) => {
                 const effOverrides = overrides || activeBodyOverride;
                 const passthroughHeaders = {};
                 for (const hk of [
@@ -1499,7 +1499,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         effectiveReasoning = `client:${clientReasoningDesc}`;
                     }
                 }
-                const p = pod.prepareChatRequest(lease.account, {
+                const p = await pod.prepareChatRequest(lease.account, {
                     model: requestedModel,
                     upstreamModel: lease.upstreamModel,
                     body: outboundBody,
@@ -1680,7 +1680,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     // Best effort pre-chat bootstrap
                   }
                 }
-                let prepared = buildPrepared(false);
+                let prepared = await buildPrepared(false);
                 currentPrepared = prepared;
                 const getEffTransportAccount = (p) => (p && p.transportAccount) || lease.account;
                 const syncEffectiveProxyInfo = (p) => {
@@ -1726,20 +1726,38 @@ export function registerProxyGatewayRoutes(app, deps) {
                         ? pod.signPreparedRequest(lease.account, next)
                         : next;
                 };
-                const execStream = (p) => typeof pod.executeStream === 'function'
-                    ? pod.executeStream(getEffTransportAccount(p), p, {
-                        transport: deps.transport,
-                        headerTimeoutMs: streamHeaderTimeoutMs,
-                        signal: abortController.signal,
-                    })
-                    : deps.transport.requestStream(getEffTransportAccount(p), {
-                        method: p.method,
-                        url: p.url,
-                        headers: p.headers,
-                        body: p.body,
-                        headerTimeoutMs: streamHeaderTimeoutMs,
-                        signal: abortController.signal,
-                    });
+                const absorbUpstreamCookies = (headers) => {
+                    if (!headers || typeof pod.absorbUpstreamResponse !== 'function') return;
+                    try {
+                        const nextCreds = pod.absorbUpstreamResponse(lease.account, headers);
+                        if (!nextCreds) return;
+                        lease.account.credentials = nextCreds;
+                        const updated = deps.accountRepo.update(lease.channelId, lease.account.id, { credentials: nextCreds });
+                        if (updated?.credentials && typeof updated.credentials === 'object')
+                            lease.account.credentials = updated.credentials;
+                    }
+                    catch {
+                        // best-effort cookie rotation persistence
+                    }
+                };
+                const execStream = async (p) => {
+                    const res = typeof pod.executeStream === 'function'
+                        ? await pod.executeStream(getEffTransportAccount(p), p, {
+                            transport: deps.transport,
+                            headerTimeoutMs: streamHeaderTimeoutMs,
+                            signal: abortController.signal,
+                        })
+                        : await deps.transport.requestStream(getEffTransportAccount(p), {
+                            method: p.method,
+                            url: p.url,
+                            headers: p.headers,
+                            body: p.body,
+                            headerTimeoutMs: streamHeaderTimeoutMs,
+                            signal: abortController.signal,
+                        });
+                    absorbUpstreamCookies(res?.headers);
+                    return res;
+                };
                 // ── Anthropic context_management & compact_20260112 gateway orchestration ──
                 let appliedAnthropicEdits = [];
                 let anthropicCompactionMode = false;
@@ -1763,11 +1781,11 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 skipReasoningOverride: true,
                                 extraReportTag: '[Anthropic Auto-Compact · pause]',
                             };
-                            prepared = buildPrepared(false);
+                            prepared = await buildPrepared(false);
                             currentPrepared = prepared;
                         }
                         else {
-                            const cmpPrepared = streamPrepared(buildPrepared(false, {
+                            const cmpPrepared = streamPrepared(await buildPrepared(false, {
                                 body: sanitizedCmp,
                                 rawProtocol: 'openai',
                                 rawBody: sanitizedCmp,
@@ -1820,7 +1838,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 rawBody: postSanitizedRaw,
                                 extraReportTag: '[Anthropic Auto-Compact · continue]',
                             };
-                            prepared = buildPrepared(false);
+                            prepared = await buildPrepared(false);
                             currentPrepared = prepared;
                         }
                     }
@@ -1843,7 +1861,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 rawBody: cmSanitizedRaw,
                                 extraReportTag: `[Anthropic Context-Edit ×${appliedAnthropicEdits.length}]`,
                             };
-                            prepared = buildPrepared(false);
+                            prepared = await buildPrepared(false);
                             currentPrepared = prepared;
                         }
                     }
@@ -1969,14 +1987,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                         let errKind = pod.classifyUpstreamError(upstreamRes.status, parsedErr);
                         if (errKind === 'content_blocked') {
                             degradedAttempted = true;
-                            prepared = streamPrepared(buildPrepared(true));
+                            prepared = streamPrepared(await buildPrepared(true));
                             currentPrepared = prepared;
                             syncEffectiveProxyInfo(prepared);
                 syncCustomKeySlot(prepared);
                             upstreamRes = await execStream(prepared);
                         }
                         else if (errKind === 'token_expired' && (await tryRefreshToken())) {
-                            prepared = streamPrepared(buildPrepared(false));
+                            prepared = streamPrepared(await buildPrepared(false));
                             currentPrepared = prepared;
                             syncEffectiveProxyInfo(prepared);
                 syncCustomKeySlot(prepared);
@@ -2113,7 +2131,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 const gateKind = pod.classifyUpstreamError(gateErr.statusCode, gateErr.rawPayload ?? gateErr.message);
                                 if (gateKind === 'content_blocked' && !degradedAttempted) {
                                     degradedAttempted = true;
-                                    prepared = streamPrepared(buildPrepared(true));
+                                    prepared = streamPrepared(await buildPrepared(true));
                                     currentPrepared = prepared;
                                     syncEffectiveProxyInfo(prepared);
                                     syncCustomKeySlot(prepared);
@@ -2125,7 +2143,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     throw new UpstreamStreamError(String(upstreamRes.rawErrorText || `HTTP ${upstreamRes.status}`).slice(0, 300), upstreamRes.status || 502, retryPayload);
                                 }
                                 if (gateKind === 'token_expired' && (await tryRefreshToken())) {
-                                    prepared = streamPrepared(buildPrepared(degradedAttempted));
+                                    prepared = streamPrepared(await buildPrepared(degradedAttempted));
                                     currentPrepared = prepared;
                                     syncEffectiveProxyInfo(prepared);
                                     syncCustomKeySlot(prepared);
@@ -2308,12 +2326,13 @@ export function registerProxyGatewayRoutes(app, deps) {
                     timeoutMs: effReqTimeoutMs,
                     signal: abortController.signal,
                 });
+                absorbUpstreamCookies(res?.headers);
                 if (isPathCError(res)) {
                     const effectiveStatus = resolvePathCStatus(res);
                     let errKind = pod.classifyUpstreamError(effectiveStatus, res.data ?? res.rawText);
                     if (errKind === 'content_blocked') {
                         degradedAttempted = true;
-                        prepared = buildPrepared(true);
+                        prepared = await buildPrepared(true);
                         if (typeof pod.signPreparedRequest === 'function') {
                             prepared = pod.signPreparedRequest(lease.account, prepared);
                         }
@@ -2328,9 +2347,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                             timeoutMs: effReqTimeoutMs,
                             signal: abortController.signal,
                         });
+                        absorbUpstreamCookies(res?.headers);
                     }
                     else if (errKind === 'token_expired' && (await tryRefreshToken())) {
-                        prepared = buildPrepared(degradedAttempted);
+                        prepared = await buildPrepared(degradedAttempted);
                         if (typeof pod.signPreparedRequest === 'function') {
                             prepared = pod.signPreparedRequest(lease.account, prepared);
                         }
@@ -2345,6 +2365,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             timeoutMs: effReqTimeoutMs,
                             signal: abortController.signal,
                         });
+                        absorbUpstreamCookies(res?.headers);
                     }
                     if (isPathCError(res)) {
                         const finalErrStatus = resolvePathCStatus(res) || 502;

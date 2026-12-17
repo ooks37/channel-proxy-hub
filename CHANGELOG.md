@@ -7,6 +7,23 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.11.4] — 2026-12-17
+
+### `gemini`（Gemini Web 网页客户端反代）对照成熟开源实现补齐协议细节
+参考项目：`HanaokaYuzu/Gemini-API`（gemini-webapi）、`Sophomoresty/gemini-web2api`、`zexadev/gemini-web2api-go`（4.36.0，实网抓包与测试）。本次按实网抓包逐项对齐，保留原有接口与三协议入口。
+
+- **认证与请求头（`core.js`）**：所有 `/app`、StreamGenerate、batchexecute 与上传请求携带 `Authorization: SAPISIDHASH <ts>_<sha1>`；补齐 `X-Goog-AuthUser`、`Referer /app`、`Accept: */*`、`Accept-Language`、`Sec-Fetch-*`；多账号 `authuser` 走 `/u/N` 路径（`geminiWebBaseForCreds`）。新增 `buildGeminiWebSapisidHash` / `geminiWebCookieSubset` / `geminiWebCookieIdentity` / `absorbGeminiWebSetCookies` / `resolveGeminiWebThinkWire` / `detectGeminiWebMime`。
+- **初始化与 Cookie 轮换**：`/app` 响应头改为 document/navigation 风格，提取 `Ylro7b`（`X-Client-Pctx`），校验 `cfb2h` 形状（`boq_*_YYYYMMDD.NN_pN`），检测登录态重定向与 200 匿名页（有 Cookie 但无 `SNlM0e` 判 Cookie 失效 401）；`RotateCookies` 仅发送 `__Secure-1PSID`+`__Secure-1PSIDTS` 子集（额外 Cookie 会 401），补齐完整浏览器头与 `Referer`，401/403 判失效、429 解析 `identity.hfcr` 回退秒数（60–3600s）写入 `rotateBackoffUntil`；轮换改为 10 分钟（对应 PSIDTS 约 30 分钟寿命）并保留 60s 最小间隔与退避；Set-Cookie 吸收带身份守卫（`SAPISID`+`__Secure-1PSID` 变化即整包丢弃，防串号）。
+- **StreamGenerate（99 槽）**：`inner_req_list` 由 81 扩为 99（`GEMINI_WEB_INNER_SLOTS`）；`inner[6]=[1]`、`inner[79]=mode`、`inner[80]=thinkWire`（1 普通 / 2 扩展 / 4 中等）、`inner[91]=0`、`inner[96]=think!==1?1:0`；无挂起槽 `inner[49]=40`（付费档 mode 1/3/6/8 按档位与思考档填充；Workspace 档（`jSf9Qc` 1007 → `-1`）mode 3/8 置 0；mode 8 补齐 `[6,30,49,68,83,91,96,98]` 抓包槽位）；媒体工具槽 `inner[49]=14/21/2`、`inner[55]=[[toolOption]]` / `[[videoAspect]]`；临时对话 `inner[45]=1` 仅登录态签发；匿名请求按模型 `anonMode` 发送（Flash mode 1 → 匿名 Auto mode 6、Flash-Lite → mode 1）。模型头 `x-goog-ext-525001261-jspb` 下标 14=mode、15=think、16=独立 UUID（不同于 `inner[59]`，后者与 `x-goog-ext-525005358-jspb` 一致）；`XSRF 400` 自愈（`isGeminiWebXsrfError` + 分类为 `token_expired` 触发刷新重试）。
+- **上传与长上下文**：`uploadGeminiWebFile()` 改为浏览器抓包的两步 resumable 上传（`push.clients6.google.com/upload/`，`start` 返回 `x-goog-upload-url` → `upload, finalize`，带 `Push-ID`/`X-Client-Pctx`/SAPISIDHASH，`?authuser=N`），保留 `content-push.googleapis.com` 单次 multipart 兜底；`buildGeminiWebAttachmentRefs()` 按浏览器格式 `[[[ref,kind,null,mime], name, null×6, [0]]]`（kind 1 图 / 2 视频 / 3 文件 / 4 音频）；`extractGeminiWebFileData()` 支持 `image_url`/`input_image` 与 `file`/`input_file` 的 data URL，限制 10 个 / 50MiB 总量 / 25MiB 单文件（`GEMINI_WEB_MAX_*`）；提示词超过 128KB 时登录态自动把对话转成 `message.txt` 附件 + 短指令（`buildGeminiWebContextFilePrompt`，最新提问在 4–16KB 内联），匿名直接报 413。
+- **用量/配额**：`parseGeminiWebUsageInfo()` 解析 `jSf9Qc` 桶：kind 1=5h、2=weekly、6=AI credits（兼容旧 metric 3）；`parseGeminiWebTier()` 识别 Workspace 1007（`GEMINI_WEB_TIER_WORKSPACE=-1`）；`fetchGeminiWebExtraQuota()`（`aPya6c`：`is_blocked`/usage%/reset）与 `fetchGeminiWebAbuseStatus()`（`GPRiHf`：`is_clean`/`status_code`/`signal`）接入 `get_balance` 活动；`buildGeminiWebQuotaUpdate()` 增加 AI Credits 包与 Workspace 显示。
+- **流式解析（`stream-translator.js`）**：`parseGeminiWebStream()` 重写文本管线——`resyncOffset`（公共前缀 → ≤512 码点编辑距离对齐 → 64 字节尾部锚点，字节边界安全）解决上游改写已发正文导致后文丢失；`cleanGeminiText` 剥离代码产物块（整条产物回复降级为普通围栏）、代码围栏外 `[cite*]` 标记、生图/动作卡占位链、流尾闪烁转义；未完成流尾自动扣住半截 URL / Markdown 自动链接 / 引用标记，收尾帧统一 flush；生成式 UI 组件标签（`<Sequence>/<Steps>/<Step>/<Carousel>/<ElicitationsGroup>/<FollowUp>/<TemplateWidget>/<Timeline>/<Image>`）在代码围栏外渲染为 Markdown（流式时扣住未闭合块保证前缀稳定，`component_library` 排行/清单模板转列表）；`inner[31]` 失败话术在吐出正文前转为错误；`BardErrorInfo` 仅按具体码判定（1096 为正常结束帧，不误报），新增 1061/1100/1155 处理；从 `inner[42]`/候选提取服务端自报模型名并通过 `onUpstreamModel` 回调上报。
+- **错误与冷却**：`classifyGeminiWebError` 新增 1061 账号不可用（fatal，优先于 403 判定）、1100 附件/内容拒绝（content_blocked）、1155 空响应（transient）、400 XSRF（token_expired），BardErrorInfo 具体码匹配。
+- **网关与 pod**：`prepareChatRequest` 改为 async（`proxy-gateway.js` / `admin-channels.js` 调用处已 `await`），负责附件上传、长上下文转附件、档位解析（12h 缓存并持久化到 `_tier/_tierAt`）、思考档线；`absorbUpstreamResponse()` + 网关 `absorbUpstreamCookies()` 在流式与 JSON 响应后吸收 `Set-Cookie`（SIDCC / `__Secure-1PSIDTS`）并写回账号；`syncModels`/`get_balance` 透传吸收后的 Cookie；调度器轮换周期 30→10 分钟并尊重 `rotateBackoffUntil`；种子模型扩为 6 个（新增 `gemini-4-hydrogen` / `gemini-4-carbon`，合并别名）；管理端 PATCH 替换 Cookie 清理新增缓存字段并保留 `uploadStartUrl`。
+- **文档与测试**：更新 `docs/gemini-web-protocol.md`、`README.md`；test 91 更新为 99 槽；新增 test 92 覆盖 SAPISIDHASH、子集轮换、XSRF 自愈、99 槽/头双写/无挂起矩阵、两步上传/附件/长上下文、Set-Cookie 吸收回写、用量 kind 6/1007/附加配额/风控、resync/清理/UI 组件渲染/1061/1100/1155/`inner[31]`，全量 **92/92** smoke 通过。
+
+---
+
 ## [v1.11.3] — 2026-12-17
 
 ### `gemini` 分舱改为 Gemini Web（gemini.google.com 网页客户端）独立反代

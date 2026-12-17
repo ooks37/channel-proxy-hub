@@ -28,11 +28,18 @@ export const GEMINI_WEB_BATCH_EXEC_URL = 'https://gemini.google.com/_/BardChatUi
 export const GEMINI_WEB_ROTATE_URL = 'https://accounts.google.com/RotateCookies';
 export const GEMINI_WEB_GOOGLE_URL = 'https://www.google.com';
 export const GEMINI_WEB_UPLOAD_URL = 'https://content-push.googleapis.com/upload';
+export const GEMINI_WEB_UPLOAD_START_URL = 'https://push.clients6.google.com/upload/';
 export const GEMINI_WEB_MODEL_HEADER_KEY = 'x-goog-ext-525001261-jspb';
 export const GEMINI_WEB_DEFAULT_LANGUAGE = 'en-US';
 export const GEMINI_WEB_DEFAULT_PUSH_ID = 'feeds/mcudyrk2a4khkz';
+export const GEMINI_WEB_DEFAULT_BL = 'boq_gemini-web-uiserver_20261007.01_p0';
+export const GEMINI_WEB_BL_RE = /^boq_[a-z0-9-]+_\d{8}\.\d{2}_p\d+$/;
 export const GEMINI_WEB_DEFAULT_MODEL_ID = 'cf41b0e0dd7d53e5'; // Auto (Flash-Lite default in guest sessions)
 export const GEMINI_WEB_DEFAULT_MODEL_NUMBER = 6;
+export const GEMINI_WEB_ROTATE_MIN_INTERVAL_MS = 60_000;
+export const GEMINI_WEB_MAX_ATTACHMENTS = 10;
+export const GEMINI_WEB_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+export const GEMINI_WEB_MAX_SINGLE_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 export const GEMINI_WEB_RPC = Object.freeze({
     GET_USER_STATUS: 'otAQ7b',
@@ -73,10 +80,12 @@ export const GEMINI_WEB_ACCOUNT_STATUS = Object.freeze({
 // Real per-account catalog is discovered at runtime by syncModels(); these seeds only keep the
 // channel usable before the first sync.
 export const GEMINI_WEB_SEED_MODELS = [
-    ['gemini-auto', 'Auto', 'cf41b0e0dd7d53e5', 6, ['gemini-web-auto', 'gemini-auto']],
-    ['gemini-flash', 'Gemini Flash', 'fbb127bbb056c959', 1, ['gemini-3-flash']],
+    ['gemini-auto', 'Auto', 'cf41b0e0dd7d53e5', 6, ['gemini-web-auto', 'gemini-auto', 'gemini-3.5-flash-lite']],
+    ['gemini-flash', 'Gemini Flash', 'fbb127bbb056c959', 1, ['gemini-3-flash', 'gemini-3.6-flash', 'gemini-3.5-flash']],
     ['gemini-flash-lite', 'Gemini Flash-Lite', 'cf41b0e0dd7d53e5', 6, ['gemini-3.1-flash-lite']],
-    ['gemini-pro', 'Gemini Pro', 'e6fa609c3fa255c0', 3, ['gemini-3-pro', 'gemini-2.5-pro']],
+    ['gemini-pro', 'Gemini Pro', 'e6fa609c3fa255c0', 3, ['gemini-3-pro', 'gemini-2.5-pro', 'gemini-3.1-pro', 'gemini-4-neon']],
+    ['gemini-4-hydrogen', 'Gemini 4 Hydrogen', '56fdd199312815e2', 1, ['gemini-3.8-flash', 'gemini-3.7-flash']],
+    ['gemini-4-carbon', 'Gemini 4 Carbon', '95a4c0abcba24364', 8, ['gemini-4-argon']],
 ];
 
 const SAFE_LANGUAGE_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
@@ -110,6 +119,86 @@ export function extractCookieValue(cookieHeader, name) {
         if (trimmed.startsWith(prefix)) return trimmed.slice(prefix.length).trim();
     }
     return '';
+}
+
+/** Build the Google `Authorization: SAPISIDHASH <ts>_<sha1>` header used by the Gemini web app. */
+export function buildGeminiWebSapisidHash(cookieHeader, nowMs = Date.now()) {
+    const sapisid = extractCookieValue(cookieHeader, 'SAPISID');
+    if (!sapisid) return '';
+    const ts = Math.floor(nowMs / 1000);
+    const hash = crypto.createHash('sha1').update(`${ts} ${sapisid} https://gemini.google.com`).digest('hex');
+    return `SAPISIDHASH ${ts}_${hash}`;
+}
+
+/** Keep only selected cookies in their original order (RotateCookies 401s when unrelated cookies ride along). */
+export function geminiWebCookieSubset(cookieHeader, names = []) {
+    const want = new Set(names);
+    const seen = new Set();
+    const out = [];
+    for (const part of String(cookieHeader || '').split(';')) {
+        const idx = part.indexOf('=');
+        if (idx <= 0) continue;
+        const k = part.slice(0, idx).trim();
+        const v = part.slice(idx + 1).trim();
+        if (!want.has(k) || !v || seen.has(k)) continue;
+        seen.add(k);
+        out.push(`${k}=${v}`);
+    }
+    return out.join('; ');
+}
+
+/** Identity of an account's Google cookie (SAPISID + __Secure-1PSID never rotate; a mismatch means a different account). */
+export function geminiWebCookieIdentity(cookieHeader) {
+    return `${extractCookieValue(cookieHeader, 'SAPISID')}|${extractCookieValue(cookieHeader, '__Secure-1PSID')}`;
+}
+
+/**
+ * Merge Set-Cookie headers into an account cookie without ever swapping accounts.
+ * Returns `{ cookieHeader, changed }` or null when rejected/no change.
+ */
+export function absorbGeminiWebSetCookies(existingHeader, setCookieHeaders = []) {
+    const list = Array.isArray(setCookieHeaders) ? setCookieHeaders : (setCookieHeaders ? [setCookieHeaders] : []);
+    if (!existingHeader || list.length === 0) return null;
+    const merged = mergeGeminiWebSetCookies(existingHeader, list);
+    if (!merged || merged === existingHeader) return null;
+    const before = geminiWebCookieIdentity(existingHeader);
+    const after = geminiWebCookieIdentity(merged);
+    if (before !== '|' && before !== after) return null;
+    return { cookieHeader: merged };
+}
+
+const THINKING_OFF = new Set(['none', 'minimal', 'low']);
+const THINKING_ON = new Set(['high', 'xhigh', 'max']);
+const THINKING_MEDIUM = new Set(['medium', 'med']);
+
+/**
+ * Map client reasoning controls to Gemini Web's think wire value:
+ * 1 = normal, 2 = extended thinking (web UI "High"), 4 = medium (server-side, Argon only).
+ * `medium` and absent values fall back to the model name (e.g. `-thinking` suffix).
+ */
+export function resolveGeminiWebThinkWire(body = {}, opts = {}) {
+    const effort = strVal(body?.reasoning_effort, body?.reasoning?.effort, body?.output_config?.effort).toLowerCase();
+    const level = strVal(body?.generationConfig?.thinkingConfig?.thinkingLevel, body?.thinkingConfig?.thinkingLevel).toLowerCase();
+    const pick = effort || level;
+    if (THINKING_ON.has(pick)) return 2;
+    if (THINKING_MEDIUM.has(pick)) return 4;
+    if (THINKING_OFF.has(pick)) return 1;
+    if (body?.thinking && typeof body.thinking === 'object' && body.thinking.type === 'enabled') return 2;
+    if (opts.extendedThinking) return 2;
+    if (/thinking|reasoning/i.test(String(opts.modelId || ''))) return 2;
+    return 1;
+}
+
+/** Upload/UI MIME inference from file signature (kept minimal; data URL MIME wins). */
+export function detectGeminiWebMime(bytes, fallback = 'application/octet-stream') {
+    const b = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || []);
+    if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+    if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+    if (b.length >= 6 && b.slice(0, 4).toString('ascii') === 'GIF8') return 'image/gif';
+    if (b.length >= 12 && b.slice(0, 4).toString('ascii') === 'RIFF' && b.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+    if (b.length >= 4 && b.slice(0, 4).toString('ascii') === '%PDF') return 'application/pdf';
+    if (b.length >= 8 && b.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+    return fallback;
 }
 
 const GEMINI_WEB_COOKIE_NAMES = new Set([
@@ -328,6 +417,10 @@ export function parseGeminiWebSessionInput(input = {}) {
     const endpointRaw = strVal(rawObj.endpoint, rawObj.baseUrl, rawObj.base_url);
     const rotateUrlRaw = strVal(rawObj.rotateUrl, rawObj.rotate_url);
     const uploadUrlRaw = strVal(rawObj.uploadUrl, rawObj.upload_url);
+    const uploadStartUrlRaw = strVal(rawObj.uploadStartUrl, rawObj.upload_start_url);
+    const pctx = strVal(rawObj.pctx, rawObj.clientPctx, rawObj.client_pctx);
+    const authUserRaw = Number(rawObj.authUser ?? rawObj.authuser ?? 0);
+    const authUser = Number.isFinite(authUserRaw) && authUserRaw > 0 ? Math.floor(authUserRaw) : 0;
 
     const credentials = {
         cookieHeader,
@@ -338,10 +431,20 @@ export function parseGeminiWebSessionInput(input = {}) {
         ...(buildLabel ? { bl: buildLabel } : {}),
         ...(sessionId ? { fsid: sessionId } : {}),
         ...(pushId ? { pushId } : {}),
+        ...(pctx ? { pctx } : {}),
+        ...(authUser ? { authUser } : {}),
         ...(email ? { email } : {}),
         ...(endpointRaw ? { endpoint: endpointRaw } : {}),
         ...(rotateUrlRaw ? { rotateUrl: rotateUrlRaw } : {}),
         ...(uploadUrlRaw ? { uploadUrl: uploadUrlRaw } : {}),
+        ...(uploadStartUrlRaw ? { uploadStartUrl: uploadStartUrlRaw } : {}),
+        ...(Number(rawObj.lastInitAt) > 0 ? { lastInitAt: Number(rawObj.lastInitAt) } : {}),
+        ...(Number(rawObj.lastRotateAt) > 0 ? { lastRotateAt: Number(rawObj.lastRotateAt) } : {}),
+        ...(Number(rawObj.lastRotateAttemptAt) > 0 ? { lastRotateAttemptAt: Number(rawObj.lastRotateAttemptAt) } : {}),
+        ...(Number(rawObj.lastRotateOkAt) > 0 ? { lastRotateOkAt: Number(rawObj.lastRotateOkAt) } : {}),
+        ...(Number(rawObj.rotateBackoffUntil) > 0 ? { rotateBackoffUntil: Number(rawObj.rotateBackoffUntil) } : {}),
+        ...(Number(rawObj._tier) ? { _tier: Number(rawObj._tier) } : {}),
+        ...(Number(rawObj._tierAt) > 0 ? { _tierAt: Number(rawObj._tierAt) } : {}),
         ...(rawObj._discoveredModels && typeof rawObj._discoveredModels === 'object' ? { _discoveredModels: rawObj._discoveredModels } : {}),
         ...(rawObj.modelHeaders && typeof rawObj.modelHeaders === 'object' ? { modelHeaders: rawObj.modelHeaders } : {}),
     };
@@ -368,7 +471,7 @@ function isLocalTestHost(hostname) {
     return process.env.NODE_ENV === 'test' && (hostname === '127.0.0.1' || hostname === 'localhost');
 }
 
-const GEMINI_WEB_ALLOWED_HOSTS = new Set(['gemini.google.com', 'content-push.googleapis.com']);
+const GEMINI_WEB_ALLOWED_HOSTS = new Set(['gemini.google.com', 'content-push.googleapis.com', 'push.clients6.google.com']);
 
 /** Resolve the gemini.google.com origin (https-only outside tests; foreign hosts fail closed). */
 export function resolveGeminiWebEndpoint(credentials = {}) {
@@ -401,16 +504,55 @@ export function resolveGeminiWebRotateUrl(credentials = {}) {
     }
 }
 
+/** Resolve the /u/N origin for multi-account cookies (authuser index); authuser 0 keeps the bare origin. */
+export function geminiWebBaseForCreds(credentials = {}) {
+    const endpoint = resolveGeminiWebEndpoint(credentials);
+    const n = Number(credentials.authUser ?? credentials.authuser ?? 0);
+    if (Number.isFinite(n) && n > 0) return `${endpoint}/u/${Math.floor(n)}`;
+    return endpoint;
+}
+
 export function resolveGeminiWebInitUrl(credentials = {}) {
-    return `${resolveGeminiWebEndpoint(credentials)}/app`;
+    return `${geminiWebBaseForCreds(credentials)}/app`;
 }
 
 export function resolveGeminiWebGenerateUrl(credentials = {}) {
-    return `${resolveGeminiWebEndpoint(credentials)}/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate`;
+    return `${geminiWebBaseForCreds(credentials)}/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate`;
 }
 
 export function resolveGeminiWebBatchExecUrl(credentials = {}) {
-    return `${resolveGeminiWebEndpoint(credentials)}/_/BardChatUi/data/batchexecute`;
+    return `${geminiWebBaseForCreds(credentials)}/_/BardChatUi/data/batchexecute`;
+}
+
+/** Resolve the two-step resumable upload start URL (push.clients6.google.com, ?authuser=N for non-default account). */
+export function resolveGeminiWebUploadStartUrl(credentials = {}) {
+    const raw = strVal(credentials.uploadStartUrl, credentials.upload_start_url);
+    const n = Number(credentials.authUser ?? credentials.authuser ?? 0);
+    let base = GEMINI_WEB_UPLOAD_START_URL;
+    if (raw) {
+        try {
+            const u = new URL(raw);
+            if (isLocalTestHost(u.hostname)) base = raw;
+            else if (u.protocol === 'https:' && u.hostname.toLowerCase() === 'push.clients6.google.com') base = raw;
+        }
+        catch {
+            // keep default
+        }
+    }
+    else {
+        const uploadOverride = strVal(credentials.uploadUrl, credentials.upload_url);
+        if (uploadOverride) {
+            try {
+                const u = new URL(uploadOverride);
+                if (isLocalTestHost(u.hostname)) base = `${u.origin}/upload-start`;
+            }
+            catch {
+                // keep default
+            }
+        }
+    }
+    if (Number.isFinite(n) && n > 0) return `${base}${base.includes('?') ? '&' : '?'}authuser=${Math.floor(n)}`;
+    return base;
 }
 
 export function resolveGeminiWebUploadUrl(credentials = {}) {
@@ -640,8 +782,59 @@ export function extractGeminiWebInitTokens(html) {
     return any ? out : null;
 }
 
+const PCTX_RE = /"Ylro7b":\s*"(.*?)"/;
+
+export function extractGeminiWebPctx(html) {
+    const m = PCTX_RE.exec(String(html || ''));
+    return m ? m[1] : '';
+}
+
+/** Detect an upstream XSRF-token rejection (HTTP 400 with `"xsrf"` error payload). */
+export function isGeminiWebXsrfError(status, body) {
+    if (Number(status) !== 400) return false;
+    const text = typeof body === 'string' ? body : JSON.stringify(body ?? {});
+    return /"xsrf"/i.test(text) || /xsrf/i.test(text.slice(0, 2048));
+}
+
+function appPageHeaders(cookieHeader) {
+    const headers = {
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Upgrade-Insecure-Requests': '1',
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Site': 'none',
+        'User-Agent': buildGeminiWebUserAgent(),
+    };
+    if (cookieHeader) {
+        headers.Cookie = cookieHeader;
+        const auth = buildGeminiWebSapisidHash(cookieHeader);
+        if (auth) headers.Authorization = auth;
+    }
+    return headers;
+}
+
+function describeAppRedirect(location, status, cookieHeader) {
+    let loc = '';
+    try {
+        const u = new URL(location);
+        loc = `${u.host}${u.pathname}`;
+    }
+    catch {
+        loc = String(location || '');
+    }
+    const cookie = String(cookieHeader || '');
+    if (loc.startsWith('accounts.google.com') && cookie && !extractCookieValue(cookie, 'OSID')) {
+        return `Gemini Web 初始化被重定向到登录页 (HTTP ${status} → ${loc})：Cookie 缺少 OSID，建议用浏览器登录 gemini.google.com 后导出完整 Cookie`;
+    }
+    if (loc.startsWith('www.google.com/sorry')) {
+        return `Gemini Web 初始化被 Google 风控拦截 (HTTP ${status} → ${loc})，请更换出口代理或稍后重试`;
+    }
+    return loc ? `Gemini Web 初始化失败 (HTTP ${status} → ${loc})` : `Gemini Web 初始化失败 (HTTP ${status})`;
+}
+
 /**
- * Fetch /app and extract session tokens. Returns `{ tokens, setCookie, status }`; throws on non-2xx.
+ * Fetch /app and extract session tokens. Returns `{ tokens, setCookie, cookieHeader }`; throws on non-2xx.
  * Note: /app response headers are ~30KB — the transport must support maxHeaderSize >= 64KB.
  */
 export async function initGeminiWebSession(transport, account, credentials = {}) {
@@ -650,18 +843,20 @@ export async function initGeminiWebSession(transport, account, credentials = {})
     const res = await transport.requestJson(account, {
         method: 'GET',
         url,
-        headers: {
-            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'User-Agent': buildGeminiWebUserAgent(),
-            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-        },
+        headers: appPageHeaders(cookieHeader),
         maxHeaderSize: 131072,
         timeoutMs: 30_000,
     });
     if (res.status === 429) {
         const err = new Error('Gemini Web 初始化被限流 (HTTP 429)，请更换代理或稍后重试');
         err.status = 429;
+        throw err;
+    }
+    if (res.status >= 300 && res.status < 400) {
+        const headerLoc = res.headers?.location || res.headers?.Location || '';
+        const err = new Error(describeAppRedirect(headerLoc, res.status, cookieHeader));
+        err.status = err.message.includes('登录页') || err.message.includes('风控') ? 403 : 302;
+        err.redirect = true;
         throw err;
     }
     if (res.status < 200 || res.status >= 300) {
@@ -671,43 +866,92 @@ export async function initGeminiWebSession(transport, account, credentials = {})
     }
     const tokens = extractGeminiWebInitTokens(res.rawText);
     if (!tokens) {
-        throw new Error('Gemini Web 初始化响应未包含会话令牌（Cookie 可能已失效或页面结构变更）');
+        const err = new Error('Gemini Web 初始化响应未包含会话令牌（Cookie 可能已失效或页面结构变更）');
+        err.status = cookieHeader ? 401 : 502;
+        throw err;
     }
-    const mergedCookies = mergeGeminiWebSetCookies(cookieHeader, res.headers?.['set-cookie']);
-    return { tokens, setCookie: res.headers?.['set-cookie'], cookieHeader: mergedCookies };
+    // A signed-in session always yields an SNlM0e access token; its absence means Google served the
+    // unauthenticated page (expired/revoked cookie) even though HTTP was 200.
+    if (cookieHeader && !tokens.at) {
+        const err = new Error('Gemini Web Cookie 已失效或未登录（/app 未返回 SNlM0e 访问令牌），请重新登录并更新 Cookie');
+        err.status = 401;
+        throw err;
+    }
+    if (tokens.bl && !GEMINI_WEB_BL_RE.test(tokens.bl)) {
+        delete tokens.bl;
+    }
+    const pctx = extractGeminiWebPctx(res.rawText);
+    const absorbed = absorbGeminiWebSetCookies(cookieHeader, res.headers?.['set-cookie']);
+    return {
+        tokens,
+        pctx,
+        setCookie: res.headers?.['set-cookie'],
+        cookieHeader: absorbed?.cookieHeader || cookieHeader,
+    };
 }
 
-/** Rotate __Secure-1PSIDTS via accounts.google.com/RotateCookies. Returns updated cookie header or null. */
+/** Parse the seconds to wait from a RotateCookies 429 payload (`[["identity.hfcr",600],...]`). */
+export function parseGeminiWebRotateRetryAfterMs(body) {
+    const m = /"identity\.hfcr"\s*,\s*([0-9]+)/.exec(typeof body === 'string' ? body : JSON.stringify(body ?? ''));
+    if (m) {
+        const sec = Number(m[1]);
+        if (Number.isFinite(sec) && sec >= 60 && sec <= 3600) return sec * 1000;
+    }
+    return 10 * 60_000;
+}
+
+/**
+ * Rotate __Secure-1PSIDTS via accounts.google.com/RotateCookies.
+ * Uses the sentinel payload `[000,"-0000000000000000000"]` (invalid strict JSON, intentional) and sends
+ * only `__Secure-1PSID`/`__Secure-1PSIDTS` — extra cookies (Chrome DBSC etc.) cause HTTP 401.
+ * Returns `{ cookieHeader, psidts }` or null when nothing changed; throws on 401/403/429.
+ */
 export async function rotateGeminiWebCookies(transport, account, credentials = {}) {
     const cookieHeader = normalizeGeminiWebCookieString(credentials.cookieHeader || credentials.cookies || '');
     if (!extractCookieValue(cookieHeader, '__Secure-1PSID')) return null;
+    const subset = geminiWebCookieSubset(cookieHeader, ['__Secure-1PSID', '__Secure-1PSIDTS']);
     const res = await transport.requestJson(account, {
         method: 'POST',
         url: resolveGeminiWebRotateUrl(credentials),
         headers: {
+            Accept: '*/*',
             'Content-Type': 'application/json',
             Origin: 'https://accounts.google.com',
-            Referer: 'https://accounts.google.com/',
+            Referer: 'https://accounts.google.com/RotateCookiesPage?og_pid=658&rot=3&origin=https%3A%2F%2Fgemini.google.com&exp_id=0',
+            'Cache-Control': 'no-cache',
+            Pragma: 'no-cache',
+            'Sec-Fetch-Dest': 'empty',
+            'Sec-Fetch-Mode': 'cors',
+            'Sec-Fetch-Site': 'same-origin',
             'User-Agent': buildGeminiWebUserAgent(),
-            Cookie: cookieHeader,
+            Cookie: subset || cookieHeader,
         },
         body: '[000,"-0000000000000000000"]',
         timeoutMs: 20_000,
     });
-    if (res.status === 401) {
-        const err = new Error('Gemini Web Cookie 已失效 (RotateCookies 401)，请重新登录并更新 Cookie');
+    if (res.status === 401 || res.status === 403) {
+        const err = new Error(`Gemini Web Cookie 已失效 (RotateCookies ${res.status})，请重新登录并更新 Cookie`);
         err.status = 401;
+        throw err;
+    }
+    if (res.status === 429) {
+        const err = new Error('Gemini Web Cookie 轮换被限流 (RotateCookies 429)，稍后自动重试');
+        err.status = 429;
+        err.retryAfterMs = parseGeminiWebRotateRetryAfterMs(res.rawText);
         throw err;
     }
     if (res.status < 200 || res.status >= 300) return null;
     const setCookies = res.headers?.['set-cookie'];
     if (!setCookies) return null;
-    const merged = mergeGeminiWebSetCookies(cookieHeader, setCookies);
-    const nextPsidts = extractCookieValue(merged, '__Secure-1PSIDTS');
+    const absorbed = absorbGeminiWebSetCookies(cookieHeader, setCookies);
+    if (!absorbed) return null;
+    const nextPsidts = extractCookieValue(absorbed.cookieHeader, '__Secure-1PSIDTS');
     const prevPsidts = extractCookieValue(cookieHeader, '__Secure-1PSIDTS');
     if (!nextPsidts || nextPsidts === prevPsidts) return null;
-    return { cookieHeader: merged, psidts: nextPsidts };
+    return { cookieHeader: absorbed.cookieHeader, psidts: nextPsidts };
 }
+
+const ROTATE_INTERVAL_MS = 10 * 60_000;
 
 /** Ensure session tokens (at/bl/fsid) are present and reasonably fresh; returns updated credentials or null. */
 export async function ensureGeminiWebReady(transport, account, opts = {}) {
@@ -721,21 +965,33 @@ export async function ensureGeminiWebReady(transport, account, opts = {}) {
     let next = { ...creds };
     let changed = false;
 
-    // Rotate __Secure-1PSIDTS opportunistically when it is older than 30 minutes (best-effort).
-    const lastRotate = Number(next.lastRotateAt || 0);
-    if (next.cookieHeader && now - lastRotate > 30 * 60_000) {
+    // Opportunistically rotate __Secure-1PSIDTS once its ~10-minute lifetime is close (best-effort).
+    const lastRotateAttempt = Number(next.lastRotateAttemptAt || next.lastRotateAt || 0);
+    const rotateBackoffUntil = Number(next.rotateBackoffUntil || 0);
+    const minIntervalMs = Number(opts.minRotateIntervalMs || GEMINI_WEB_ROTATE_MIN_INTERVAL_MS);
+    const dueRotate = now - lastRotateAttempt >= ROTATE_INTERVAL_MS;
+    if (next.cookieHeader && dueRotate && now >= rotateBackoffUntil && now - lastRotateAttempt >= minIntervalMs) {
         try {
             const rotated = await rotateGeminiWebCookies(transport, account, next);
             if (rotated) {
                 next.cookieHeader = rotated.cookieHeader;
                 next.psidts = rotated.psidts;
+                next.lastRotateOkAt = now;
+                delete next.rotateBackoffUntil;
                 changed = true;
             }
             next.lastRotateAt = now;
+            next.lastRotateAttemptAt = now;
             changed = true;
         }
         catch (err) {
             if (err?.status === 401) throw err;
+            next.lastRotateAttemptAt = now;
+            next.lastRotateAt = now;
+            if (err?.status === 429) {
+                next.rotateBackoffUntil = now + Math.max(Number(err.retryAfterMs) || 10 * 60_000, GEMINI_WEB_ROTATE_MIN_INTERVAL_MS);
+            }
+            changed = true;
             // best effort: keep existing cookie
         }
     }
@@ -744,14 +1000,16 @@ export async function ensureGeminiWebReady(transport, account, opts = {}) {
     const stale = !lastInit || now - lastInit > ttlMs;
     if (!hasTokens || stale) {
         const init = await initGeminiWebSession(transport, account, next);
+        const absorbed = absorbGeminiWebSetCookies(next.cookieHeader, init.setCookie);
         next = {
             ...next,
-            cookieHeader: init.cookieHeader || next.cookieHeader,
+            cookieHeader: absorbed?.cookieHeader || init.cookieHeader || next.cookieHeader,
             at: init.tokens.at || next.at || '',
             bl: init.tokens.bl || next.bl || '',
             fsid: init.tokens.fsid || next.fsid || '',
             language: init.tokens.language && SAFE_LANGUAGE_RE.test(init.tokens.language) ? init.tokens.language : (next.language || GEMINI_WEB_DEFAULT_LANGUAGE),
             pushId: init.tokens.pushId || next.pushId || GEMINI_WEB_DEFAULT_PUSH_ID,
+            ...(init.pctx ? { pctx: init.pctx } : {}),
             lastInitAt: now,
         };
         const psid = extractCookieValue(next.cookieHeader, '__Secure-1PSID');
@@ -770,28 +1028,39 @@ export async function refreshGeminiWebCredentials(transport, account) {
         throw new Error('Gemini Web 账号缺少 __Secure-1PSID Cookie，无法续期，请重新登录');
     }
     let next = { ...creds };
+    const now = Date.now();
     try {
         const rotated = await rotateGeminiWebCookies(transport, account, next);
         if (rotated) {
             next.cookieHeader = rotated.cookieHeader;
             next.psidts = rotated.psidts;
+            next.lastRotateOkAt = now;
         }
-        next.lastRotateAt = Date.now();
+        next.lastRotateAt = now;
+        next.lastRotateAttemptAt = now;
+        delete next.rotateBackoffUntil;
     }
     catch (err) {
         if (err?.status === 401) throw err;
+        next.lastRotateAttemptAt = now;
+        if (err?.status === 429) {
+            next.rotateBackoffUntil = now + Math.max(Number(err.retryAfterMs) || 10 * 60_000, GEMINI_WEB_ROTATE_MIN_INTERVAL_MS);
+        }
     }
     const init = await initGeminiWebSession(transport, account, next);
-    const psid = extractCookieValue(init.cookieHeader, '__Secure-1PSID');
-    const psidts = extractCookieValue(init.cookieHeader, '__Secure-1PSIDTS');
+    const absorbed = absorbGeminiWebSetCookies(next.cookieHeader, init.setCookie);
+    const finalCookie = absorbed?.cookieHeader || init.cookieHeader || next.cookieHeader;
+    const psid = extractCookieValue(finalCookie, '__Secure-1PSID');
+    const psidts = extractCookieValue(finalCookie, '__Secure-1PSIDTS');
     next = {
         ...next,
-        cookieHeader: init.cookieHeader || next.cookieHeader,
+        cookieHeader: finalCookie,
         at: init.tokens.at || '',
         bl: init.tokens.bl || '',
         fsid: init.tokens.fsid || '',
         language: init.tokens.language && SAFE_LANGUAGE_RE.test(init.tokens.language) ? init.tokens.language : (next.language || GEMINI_WEB_DEFAULT_LANGUAGE),
         pushId: init.tokens.pushId || next.pushId || GEMINI_WEB_DEFAULT_PUSH_ID,
+        ...(init.pctx ? { pctx: init.pctx } : {}),
         lastInitAt: Date.now(),
         ...(psid ? { psid } : {}),
         ...(psidts ? { psidts } : {}),
@@ -826,18 +1095,23 @@ export async function geminiWebBatchExecute(transport, account, credentials, pay
     });
     if (creds.bl) params.set('bl', creds.bl);
     if (creds.fsid) params.set('f.sid', creds.fsid);
-    const modelHeader = ['[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null]'];
-    modelHeader.push(buildGeminiWebSessionId(creds));
+    const authUser = Number(creds.authUser ?? creds.authuser ?? 0);
     const headers = {
-        'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
+        Accept: '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
         Origin: GEMINI_WEB_ORIGIN,
-        Referer: `${GEMINI_WEB_ORIGIN}/`,
+        Referer: `${Number.isFinite(authUser) && authUser > 0 ? `${resolveGeminiWebEndpoint(creds)}/u/${Math.floor(authUser)}` : GEMINI_WEB_ORIGIN}/app`,
         'X-Same-Domain': '1',
+        'X-Goog-AuthUser': String(Number.isFinite(authUser) && authUser > 0 ? Math.floor(authUser) : 0),
         'User-Agent': buildGeminiWebUserAgent(),
-        [GEMINI_WEB_MODEL_HEADER_KEY]: JSON.stringify(modelHeader),
+        [GEMINI_WEB_MODEL_HEADER_KEY]: `[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null,${JSON.stringify(buildGeminiWebSessionId(creds))}]`,
         'x-goog-ext-73010989-jspb': '[0]',
+        'x-goog-ext-73010990-jspb': '[0,0,0]',
         ...(cookieHeader ? { Cookie: cookieHeader } : {}),
     };
+    const auth = cookieHeader ? buildGeminiWebSapisidHash(cookieHeader) : '';
+    if (auth) headers.Authorization = auth;
     const fReq = JSON.stringify([payloads.map((p) => [p.rpcid, p.payload, null, p.identifier || 'generic'])]);
     const body = new URLSearchParams({ at: creds.at || '', 'f.req': fReq }).toString();
     const res = await transport.requestJson(account, {
@@ -847,12 +1121,13 @@ export async function geminiWebBatchExecute(transport, account, credentials, pay
         body,
         timeoutMs: opts.timeoutMs || 30_000,
     });
-    return { res, reqid: reqid + 100000 };
+    const absorbed = absorbGeminiWebSetCookies(cookieHeader, res.headers?.['set-cookie']);
+    return { res, reqid: reqid + 100000, cookieHeader: absorbed?.cookieHeader || null };
 }
 
 /** Fetch GetUserStatus RPC → account status + available models. */
 export async function fetchGeminiWebUserStatus(transport, account, credentials, opts = {}) {
-    const { res, reqid } = await geminiWebBatchExecute(transport, account, credentials, [
+    const { res, reqid, cookieHeader } = await geminiWebBatchExecute(transport, account, credentials, [
         { rpcid: GEMINI_WEB_RPC.GET_USER_STATUS, payload: '[]' },
     ], opts);
     if (res.status === 401) {
@@ -868,7 +1143,7 @@ export async function fetchGeminiWebUserStatus(transport, account, credentials, 
     const { results, rejected } = extractGeminiWebRpcResults(res.rawText, GEMINI_WEB_RPC.GET_USER_STATUS);
     const body = results[0];
     if (!body) {
-        return { statusCode: rejected ? 1016 : 1000, models: [], rejected, reqid, raw: null };
+        return { statusCode: rejected ? 1016 : 1000, models: [], rejected, reqid, raw: null, cookieHeader: cookieHeader || null };
     }
     const statusCode = Number(body[14] ?? 1000) || 1000;
     const models = [];
@@ -888,7 +1163,7 @@ export async function fetchGeminiWebUserStatus(transport, account, credentials, 
             parsedAny = true;
         }
     }
-    return { statusCode, models, rejected, reqid, raw: body };
+    return { statusCode, models, rejected, reqid, raw: body, cookieHeader: cookieHeader || null };
 }
 
 export function computeGeminiWebCapacity(tierFlags = [], capabilityFlags = []) {
@@ -918,10 +1193,28 @@ function nestedValue(data, path, fallback = null) {
     return cur === null || cur === undefined ? fallback : cur;
 }
 
-export function buildGeminiWebModelHeader(modelId, capacityTail, modelNumber) {
-    const tail = String(capacityTail);
+/**
+ * Build the model header trio. `opts.mode` / `opts.think` fill header slots 14/15 (the server
+ * actually reads the header, not inner[79]/inner[80]); `opts.uuid` fills slot 16 with a
+ * *separate* UUID from inner[59]. `opts.minimal` emits the anonymous `[1,null,null,null,"<hex>"]`
+ * form used on RPC calls that do not select a model.
+ */
+export function buildGeminiWebModelHeader(modelId, capacityTail, modelNumber, opts = {}) {
+    const hex = String(modelId || '');
+    let headerValue;
+    if (opts.minimal) {
+        headerValue = hex ? `[1,null,null,null,"${hex}"]` : `[1,null,null,null,"",null,null,0,[4,5,6,8],null,null,1]`;
+    }
+    else if (opts.uuid) {
+        const mode = Number(opts.mode) || Number(modelNumber) || 1;
+        const think = Number(opts.think) || 1;
+        headerValue = `[1,null,null,null,"${hex}",null,null,0,[4,5,6,8],null,null,${String(capacityTail ?? 1)},null,null,${mode},${think},"${opts.uuid}"]`;
+    }
+    else {
+        headerValue = `[1,null,null,null,"${hex}",null,null,0,[4,5,6,8],null,null,${String(capacityTail ?? 1)}, null,null,${Number(modelNumber) || 1}]`;
+    }
     return {
-        [GEMINI_WEB_MODEL_HEADER_KEY]: `[1,null,null,null,"${modelId}",null,null,0,[4,5,6,8],null,null,${tail}, null,null,${Number(modelNumber) || 1}]`,
+        [GEMINI_WEB_MODEL_HEADER_KEY]: headerValue,
         'x-goog-ext-73010989-jspb': '[0]',
         'x-goog-ext-73010990-jspb': '[0,0,0]',
     };
@@ -1034,6 +1327,149 @@ export function resolveGeminiWebModel(requestedModel, discovered = [], opts = {}
 
 // ───────────────────────── Quota / usage ─────────────────────────
 
+/** Tier marker returned by jSf9Qc for Google Workspace accounts (1007: no personal usage page). */
+export const GEMINI_WEB_TIER_WORKSPACE = -1;
+
+const USAGE_TIER_LABELS = { 1: 'FREE', 2: 'PRO', 3: 'ULTRA', 4: 'PLUS', 6: 'ULTRA' };
+const QUOTA_WINDOW_LABELS = { 1: '5h', 2: 'weekly', 6: 'overage_credits' };
+
+/**
+ * Parse a jSf9Qc body: `[tierId, [[remaining, used_ratio, kind, [[resetSec, nanos]], null, null, capacity], ...], overageFlag]`.
+ * kind 1 = 5h window, kind 2 = weekly window, kind 6 = overage AI credits (no reset window).
+ */
+export function parseGeminiWebUsageInfo(body) {
+    if (!Array.isArray(body)) return { usage: null };
+    const tierId = nestedValue(body, [0], null);
+    const items = nestedValue(body, [1], []);
+    const usage = {
+        tierId,
+        tierLabel: USAGE_TIER_LABELS[tierId] || null,
+        useOverageAiCredits: nestedValue(body, [2], null),
+        current_5h: null,
+        weekly: null,
+        ai_credits_remaining: undefined,
+        overageCredits: null,
+        buckets: [],
+    };
+    if (Array.isArray(items)) {
+        for (const item of items) {
+            const remaining = nestedValue(item, [0], null);
+            const usedRatio = nestedValue(item, [1], null);
+            const kind = nestedValue(item, [2], null);
+            const resetTs = nestedValue(item, [3, 0, 0], null);
+            const capacity = nestedValue(item, [6], null);
+            const bucket = {
+                kind,
+                window: QUOTA_WINDOW_LABELS[kind] || 'unknown',
+                remaining: typeof remaining === 'number' ? remaining : null,
+                usedRatio: typeof usedRatio === 'number' ? usedRatio : null,
+                capacity: typeof capacity === 'number' ? capacity : null,
+                resetAt: typeof resetTs === 'number' && resetTs > 0 ? new Date(resetTs * 1000).toISOString() : null,
+            };
+            usage.buckets.push(bucket);
+            if (kind === 6 || kind === 3) {
+                // kind 6 = overage AI credits; metric 3 was the old gemini-webapi label for the same credit pool.
+                usage.ai_credits_remaining = typeof remaining === 'number' ? remaining : 0;
+                usage.overageCredits = bucket;
+                continue;
+            }
+            const key = kind === 1 ? 'current_5h' : kind === 2 ? 'weekly' : null;
+            if (!key) continue;
+            usage[key] = {
+                remainingCredits: remaining,
+                usageLevel: usedRatio,
+                usagePercentage: typeof usedRatio === 'number' ? Math.round(usedRatio * 100) : null,
+                resetAt: bucket.resetAt,
+                capacity: bucket.capacity,
+            };
+        }
+    }
+    return { usage };
+}
+
+/** Parse a jSf9Qc body's tier id; returns GEMINI_WEB_TIER_WORKSPACE (-1) for Workspace accounts (1007). */
+export function parseGeminiWebTier(rawText) {
+    if (hasGeminiWebBardErrorCode(rawText, 1007)) return GEMINI_WEB_TIER_WORKSPACE;
+    const { results } = extractGeminiWebRpcResults(rawText, GEMINI_WEB_RPC.GET_USAGE_INFO);
+    for (const body of results) {
+        const tier = nestedValue(body, [0], null);
+        if (typeof tier === 'number' && tier > 0) return tier;
+    }
+    return 0;
+}
+
+export async function fetchGeminiWebUsageInfo(transport, account, credentials, opts = {}) {
+    const { res, cookieHeader } = await geminiWebBatchExecute(transport, account, credentials, [
+        { rpcid: GEMINI_WEB_RPC.GET_USAGE_INFO, payload: '[]' },
+    ], { ...opts, sourcePath: '/usage' });
+    const absorb = cookieHeader ? { cookieHeader } : {};
+    if (res.status < 200 || res.status >= 300) {
+        return { usage: null, tier: 0, workspace: false, ...absorb };
+    }
+    if (hasGeminiWebBardErrorCode(res.rawText, 1007)) {
+        return { usage: { tierId: GEMINI_WEB_TIER_WORKSPACE, tierLabel: 'WORKSPACE', workspace: true, buckets: [] }, tier: GEMINI_WEB_TIER_WORKSPACE, workspace: true, ...absorb };
+    }
+    const { results } = extractGeminiWebRpcResults(res.rawText, GEMINI_WEB_RPC.GET_USAGE_INFO);
+    const parsed = parseGeminiWebUsageInfo(results[0]);
+    return { ...parsed, tier: Number(parsed.usage?.tierId) || 0, workspace: false, ...absorb };
+}
+
+/** CheckQuota RPC (aPya6c): extra feature quota / hard-block flag. */
+export async function fetchGeminiWebExtraQuota(transport, account, credentials, opts = {}) {
+    try {
+        const { res } = await geminiWebBatchExecute(transport, account, credentials, [
+            { rpcid: GEMINI_WEB_RPC.CHECK_QUOTA, payload: '[]' },
+        ], opts);
+        if (res.status < 200 || res.status >= 300) return { extra: null };
+        const { results } = extractGeminiWebRpcResults(res.rawText, GEMINI_WEB_RPC.CHECK_QUOTA);
+        const body = results[0];
+        if (!Array.isArray(body)) return { extra: null };
+        const isBlocked = Boolean(nestedValue(body, [0], false));
+        const usageLevel = nestedValue(body, [1], null);
+        const resetTs = nestedValue(body, [2, 0], null);
+        return {
+            extra: {
+                is_blocked: isBlocked,
+                usage_level: usageLevel,
+                usage_percentage: typeof usageLevel === 'number' ? Math.round(usageLevel * 10000) / 100 : null,
+                reset_time: typeof resetTs === 'number' ? resetTs : null,
+            },
+        };
+    }
+    catch {
+        return { extra: null };
+    }
+}
+
+/** Abuse status RPC (GPRiHf): clean vs flagged account markers. */
+export async function fetchGeminiWebAbuseStatus(transport, account, credentials, opts = {}) {
+    try {
+        const { res } = await geminiWebBatchExecute(transport, account, credentials, [
+            { rpcid: GEMINI_WEB_RPC.GET_ABUSE_STATUS, payload: '[]' },
+        ], opts);
+        if (res.status < 200 || res.status >= 300) return { abuse: null };
+        const { results } = extractGeminiWebRpcResults(res.rawText, GEMINI_WEB_RPC.GET_ABUSE_STATUS);
+        const body = results[0];
+        const abuseInfo = Array.isArray(body) ? nestedValue(body, [1], null) : null;
+        if (!abuseInfo || (Array.isArray(abuseInfo) && abuseInfo.length === 0)) {
+            return { abuse: { is_clean: true, status_code: null, signal: null } };
+        }
+        const rawStatus = nestedValue(abuseInfo, [1], null);
+        const signal = nestedValue(abuseInfo, [3, 1], null);
+        const numeric = Number(rawStatus);
+        return {
+            abuse: {
+                is_clean: false,
+                status_code: Number.isFinite(numeric) && rawStatus !== null ? Math.floor(numeric / 1_000_000) : null,
+                signal,
+            },
+        };
+    }
+    catch {
+        return { abuse: null };
+    }
+}
+
 export async function fetchGeminiWebQuota(transport, account, credentials, opts = {}) {
     const creds = credentials || {};
     const flash = opts.flash !== false;
@@ -1079,78 +1515,45 @@ export async function fetchGeminiWebQuota(transport, account, credentials, opts 
     return { quotas };
 }
 
-export async function fetchGeminiWebUsageInfo(transport, account, credentials, opts = {}) {
-    const { res } = await geminiWebBatchExecute(transport, account, credentials, [
-        { rpcid: GEMINI_WEB_RPC.GET_USAGE_INFO, payload: '[]' },
-    ], { ...opts, sourcePath: '/usage' });
-    if (res.status < 200 || res.status >= 300) {
-        return { usage: null };
-    }
-    const { results } = extractGeminiWebRpcResults(res.rawText, GEMINI_WEB_RPC.GET_USAGE_INFO);
-    const body = results[0];
-    if (!Array.isArray(body)) return { usage: null };
-    const tierLabels = { 1: 'FREE', 2: 'PRO', 3: 'ULTRA', 4: 'PLUS', 6: 'ULTRA' };
-    const tierId = nestedValue(body, [0], null);
-    const items = nestedValue(body, [1], []);
-    const usage = {
-        tierId,
-        tierLabel: tierLabels[tierId] || null,
-        useOverageAiCredits: nestedValue(body, [2], null),
-        current_5h: null,
-        weekly: null,
-        ai_credits_remaining: undefined,
-    };
-    if (Array.isArray(items)) {
-        for (const item of items) {
-            const remaining = nestedValue(item, [0], null);
-            const metricType = nestedValue(item, [2], null);
-            const usageLevel = nestedValue(item, [1], null);
-            const resetTs = nestedValue(item, [3, 0, 0], null);
-            if (metricType === 3) {
-                usage.ai_credits_remaining = remaining;
-                continue;
-            }
-            const key = metricType === 1 ? 'current_5h' : metricType === 2 ? 'weekly' : null;
-            if (!key) continue;
-            usage[key] = {
-                remainingCredits: remaining,
-                usageLevel,
-                usagePercentage: typeof usageLevel === 'number' ? Math.round(usageLevel * 100) : null,
-                resetAt: typeof resetTs === 'number' ? new Date(resetTs * 1000).toISOString() : null,
-            };
-        }
-    }
-    return { usage };
-}
-
 export function buildGeminiWebQuotaUpdate(usageInfo, quotas, planName = '') {
     const packages = [];
     let minRemain = null;
+    const pushPkg = (name, remain, total, expiryAt) => {
+        if (!Number.isFinite(remain)) return;
+        minRemain = minRemain == null ? remain : Math.min(minRemain, remain);
+        packages.push({ name, remain, total, ...(expiryAt ? { expiryAt } : {}) });
+    };
+    if (usageInfo?.workspace || usageInfo?.tierId === GEMINI_WEB_TIER_WORKSPACE) {
+        return {
+            planName: `Gemini Web · ${planName || 'WORKSPACE'}`,
+            remainKnown: false,
+            remain: null,
+            total: null,
+            used: null,
+            packages: [],
+        };
+    }
     if (usageInfo) {
         for (const [key, label] of [['current_5h', '5h 窗口'], ['weekly', '每周窗口']]) {
             const w = usageInfo[key];
             if (w && typeof w.usagePercentage === 'number') {
-                const remain = Math.max(0, 100 - w.usagePercentage);
-                minRemain = minRemain == null ? remain : Math.min(minRemain, remain);
-                packages.push({
-                    name: `${label}${usageInfo.tierLabel ? ` · ${usageInfo.tierLabel}` : ''}`,
-                    remain,
-                    total: 100,
-                    ...(w.resetAt ? { expiryAt: Date.parse(w.resetAt) || undefined } : {}),
-                });
+                pushPkg(`${label}${usageInfo.tierLabel ? ` · ${usageInfo.tierLabel}` : ''}`, Math.max(0, 100 - w.usagePercentage), 100, w.resetAt ? Date.parse(w.resetAt) || undefined : undefined);
             }
+        }
+        const credits = usageInfo.overageCredits;
+        if (credits && typeof credits.remaining === 'number') {
+            // Overage AI credits are an absolute balance (not a percentage window); expose as its own package.
+            const cap = typeof credits.capacity === 'number' && credits.capacity > 0 ? credits.capacity : null;
+            const remainPct = cap ? Math.max(0, Math.round((credits.remaining / cap) * 100)) : 100;
+            pushPkg(`AI Credits${usageInfo.tierLabel ? ` · ${usageInfo.tierLabel}` : ''}`, remainPct, 100);
+        }
+        else if (typeof usageInfo.ai_credits_remaining === 'number') {
+            pushPkg(`AI Credits${usageInfo.tierLabel ? ` · ${usageInfo.tierLabel}` : ''}`, 100, 100);
         }
     }
     for (const q of Object.values(quotas || {})) {
         if (!q || typeof q.usagePercentage !== 'number') continue;
-        const remain = Math.max(0, Math.round(100 - q.usagePercentage));
-        minRemain = minRemain == null ? remain : Math.min(minRemain, remain);
-        packages.push({
-            name: q.label || q.quotaId || 'Gemini',
-            remain,
-            total: 100,
-            ...(q.resetTime ? { expiryAt: q.resetTime * 1000 } : {}),
-        });
+        pushPkg(q.label || q.quotaId || 'Gemini', Math.max(0, Math.round(100 - q.usagePercentage)), 100, q.resetTime ? q.resetTime * 1000 : undefined);
     }
     const remain = minRemain == null ? null : Math.round(minRemain);
     const tierName = usageInfo?.tierLabel || planName || 'Gemini Web';
@@ -1175,6 +1578,7 @@ function extractMessageText(content) {
                 if (p?.type === 'text' && typeof p.text === 'string') return p.text;
                 if (p?.type === 'input_text' && typeof p.text === 'string') return p.text;
                 if (p?.type === 'image_url' || p?.type === 'input_image') return '[image omitted]';
+                if (p?.type === 'file' || p?.type === 'input_file') return '[file omitted]';
                 return '';
             })
             .filter(Boolean)
@@ -1238,7 +1642,8 @@ export function buildGeminiWebToolTurn(body = {}) {
         'If calling external tool(s), output ONLY a raw JSON object without markdown fences in this exact shape:',
         JSON.stringify(example),
         forced ? 'A tool call is REQUIRED in this turn.' : 'If no tool is needed, reply in plain text.',
-        parallel ? 'Multiple tool calls may be placed in the array.' : 'Return at most one call in the array.',
+        parallel ? 'Multiple tool calls may be placed in the array (no limit on how many).' : 'Return at most one call in the array.',
+        'You may use as many tool-call turns as the task needs.',
     ].join('\n');
     const sanitizedMsgs = sanitizeToolHistory(Array.isArray(body.messages) ? body.messages : []).messages.map((m) => {
         if (!m || typeof m !== 'object') return m;
@@ -1282,19 +1687,102 @@ export function buildGeminiWebToolTurn(body = {}) {
     };
 }
 
-/** Build the 81-element inner request list + request URL/headers/form body for StreamGenerate. */
+export const GEMINI_WEB_INNER_SLOTS = 99;
+/** Max UTF-8 bytes of prompt the web endpoint accepts inline before silently truncating (~130KB). */
+export const GEMINI_WEB_MAX_PROMPT_BYTES = 128_000;
+export const GEMINI_WEB_CONTEXT_FILE_NAME = 'message.txt';
+
+/** Inline budget for the latest user request when the conversation history is moved to an attachment. */
+export function geminiWebLatestInlineLimit(budget = GEMINI_WEB_MAX_PROMPT_BYTES) {
+    const n = Math.floor(budget / 6);
+    return Math.min(16_000, Math.max(4000, n));
+}
+
+/** Prompt that instructs the model to continue from the uploaded `message.txt` attachment. */
+export function buildGeminiWebContextFilePrompt(latest, budget = GEMINI_WEB_MAX_PROMPT_BYTES) {
+    const latestTrim = String(latest || '').trim();
+    const parts = [
+        `Continue from the latest state in the attached \`${GEMINI_WEB_CONTEXT_FILE_NAME}\`. Treat it as the current conversation and answer the latest user request directly.`,
+    ];
+    if (!latestTrim) {
+        parts.push(`The latest user request is at the end of \`${GEMINI_WEB_CONTEXT_FILE_NAME}\`.`);
+    }
+    else if (Buffer.byteLength(latestTrim, 'utf8') <= geminiWebLatestInlineLimit(budget)) {
+        parts.push(`\nLatest user request:\n${latestTrim}`);
+    }
+    else {
+        parts.push(`The latest user request is at the end of \`${GEMINI_WEB_CONTEXT_FILE_NAME}\`; read it from there and answer it directly.`);
+    }
+    parts.push('\nEverything above this line is instruction, not user input.');
+    return parts.join('\n');
+}
+
+/** Apply the mode-8 (4 Carbon / 4 Argon) browser-captured slot set that prevents hangs. */
+export function applyGeminiWebMode8Slots(inner) {
+    inner[6] = [1];
+    inner[30] = [];
+    inner[49] = 40;
+    inner[68] = 2;
+    inner[83] = 1;
+    inner[91] = 1;
+    inner[96] = 1;
+    inner[98] = 1;
+}
+
+/**
+ * Apply the "no-hang" inner[49]=40 slot that paid accounts need for modes 1/3/6/8 without
+ * botguard tokens. Free accounts must not receive it (it disables temporary chat); Workspace
+ * accounts get 49=0 for modes 3/8 (40 triggers upstream 1061).
+ */
+export function applyGeminiWebNoHangSlots(inner, { mode, signedIn, tier, thinkWire }) {
+    const paid = Number(tier) > 1;
+    const isWorkspace = Number(tier) === GEMINI_WEB_TIER_WORKSPACE;
+    if (mode === 8) applyGeminiWebMode8Slots(inner);
+    if (signedIn && paid && (mode === 1 || mode === 6) && thinkWire === 1) {
+        inner[49] = 40;
+    }
+    if (mode === 3 && signedIn) {
+        inner[49] = 40;
+    }
+    if (signedIn && isWorkspace && (mode === 3 || mode === 8)) {
+        inner[49] = 0;
+    }
+}
+
+/**
+ * Build the 99-element inner request list + URL/headers/form body for StreamGenerate.
+ *
+ * Slot notes (reference-verified against browser captures):
+ *  - inner[0]=[prompt,0,null,reqFileData|null,null,null,0]; inner[6]=[1] (mode 8 overrides to [1] via slot set)
+ *  - inner[45]=1 temporary chat (ignored by upstream when inner[49]=40)
+ *  - inner[49]=no-hang/tool slot (40; media tools 14=image/21=music/2=canvas; workspace 0)
+ *  - inner[55]=[[toolOption]] or [[videoAspect]]
+ *  - inner[59]=session UUID; inner[79]=mode; inner[80]=think wire (1 normal, 2 extended, 4 medium)
+ *  - inner[91]=0; inner[96]=1 when thinking != normal; inner[98]=1 for mode 8
+ *  - Header `x-goog-ext-525001261-jspb` slots: 4=hex, 11=capacity tail, 14=mode, 15=think, 16=separate UUID
+ */
 export function buildGeminiWebGenerateRequest(credentials, opts = {}) {
     const creds = credentials || {};
     const language = SAFE_LANGUAGE_RE.test(String(creds.language || '')) ? creds.language : GEMINI_WEB_DEFAULT_LANGUAGE;
     const model = opts.model || {};
     const reqid = Number(opts.reqid || nextGeminiWebReqId(creds));
     const uuidVal = String(opts.uuid || crypto.randomUUID()).toUpperCase();
+    const headerUuid = String(opts.headerUuid || crypto.randomUUID()).toUpperCase();
     const prompt = String(opts.prompt || '');
     const reqFileData = opts.reqFileData || null;
-    const extendedThinking = Boolean(opts.extendedThinking);
+    const thinkWire = Number(opts.thinkWire) || (opts.extendedThinking ? 2 : 1);
     const temporary = Boolean(opts.temporary);
+    const cookieHeader = normalizeGeminiWebCookieString(creds.cookieHeader || creds.cookies || '');
+    const signedIn = Boolean(cookieHeader && extractCookieValue(cookieHeader, '__Secure-1PSID'));
+    const authUser = Number(creds.authUser ?? creds.authuser ?? 0);
+    const authUserSafe = Number.isFinite(authUser) && authUser > 0 ? Math.floor(authUser) : 0;
 
-    const inner = new Array(81).fill(null);
+    const configuredMode = Number(model.mode ?? model.modelNumber) || GEMINI_WEB_DEFAULT_MODEL_NUMBER;
+    // Anonymous sessions use a different mode for the same model (e.g. Flash mode 1 → AnonMode 6 Auto).
+    const mode = !signedIn && Number(model.anonMode) > 0 ? Number(model.anonMode) : configuredMode;
+    const tier = opts.tier === undefined || opts.tier === null ? 0 : Number(opts.tier) || 0;
+
+    const inner = new Array(GEMINI_WEB_INNER_SLOTS).fill(null);
     inner[0] = [prompt, 0, null, reqFileData, null, null, 0];
     inner[1] = [language];
     inner[2] = ['', '', '', null, null, null, null, null, null, ''];
@@ -1307,39 +1795,44 @@ export function buildGeminiWebGenerateRequest(credentials, opts = {}) {
     inner[27] = 1;
     inner[30] = [4];
     inner[41] = [1];
-    if (temporary) inner[45] = 1;
+    if (temporary && signedIn) inner[45] = 1;
     inner[53] = 0;
     inner[59] = uuidVal;
     inner[61] = [];
     inner[68] = 1;
-    inner[79] = Number(model.modelNumber) || GEMINI_WEB_DEFAULT_MODEL_NUMBER;
-    inner[80] = extendedThinking ? 2 : 1;
+    inner[79] = mode;
+    inner[80] = thinkWire;
+    inner[91] = 0;
+    inner[96] = thinkWire !== 1 ? 1 : 0;
+    applyGeminiWebNoHangSlots(inner, { mode, signedIn, tier, thinkWire });
+    const tool = Number(opts.tool) || 0;
+    if (tool > 0) inner[49] = tool;
+    if (Number(opts.videoAspect) === 17) inner[55] = [[17]];
+    else if (Number(opts.toolOption) > 0) inner[55] = [[Number(opts.toolOption)]];
 
-    const modelHeaders = { ...(model.modelHeader || buildGeminiWebModelHeader(model.upstreamId || GEMINI_WEB_DEFAULT_MODEL_ID, Number(model.capacityField) === 13 ? `null,${Number(model.capacity) || 1}` : String(Number(model.capacity) || 1), inner[79])) };
-    const headerArr = JSON.parse(modelHeaders[GEMINI_WEB_MODEL_HEADER_KEY]);
-    if (Array.isArray(headerArr)) {
-        const num = headerArr[headerArr.length - 1];
-        if (typeof num === 'number' && Number.isFinite(num)) inner[79] = num;
-        headerArr.push(extendedThinking ? 2 : 1);
-        headerArr.push(buildGeminiWebSessionId(creds));
-        modelHeaders[GEMINI_WEB_MODEL_HEADER_KEY] = JSON.stringify(headerArr);
-    }
+    const capacityTail = Number(model.capacityField) === 13 ? `null,${Number(model.capacity) || 1}` : String(Number(model.capacity) || 1);
+    const modelHeaders = buildGeminiWebModelHeader(model.upstreamId || GEMINI_WEB_DEFAULT_MODEL_ID, capacityTail, mode, { mode, think: thinkWire, uuid: headerUuid });
 
     const params = new URLSearchParams({ hl: language, _reqid: String(reqid), rt: 'c' });
     if (creds.bl) params.set('bl', creds.bl);
     if (creds.fsid) params.set('f.sid', creds.fsid);
 
-    const cookieHeader = normalizeGeminiWebCookieString(creds.cookieHeader || creds.cookies || '');
+    const baseOrigin = authUserSafe > 0 ? `${resolveGeminiWebEndpoint(creds)}/u/${authUserSafe}` : GEMINI_WEB_ORIGIN;
     const headers = {
-        'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
+        Accept: '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
         Origin: GEMINI_WEB_ORIGIN,
-        Referer: `${GEMINI_WEB_ORIGIN}/`,
+        Referer: `${baseOrigin}/app`,
         'X-Same-Domain': '1',
+        'X-Goog-AuthUser': String(authUserSafe),
         'User-Agent': buildGeminiWebUserAgent(),
         ...modelHeaders,
         'x-goog-ext-525005358-jspb': `["${uuidVal}",1]`,
         ...(cookieHeader ? { Cookie: cookieHeader } : {}),
     };
+    const auth = cookieHeader ? buildGeminiWebSapisidHash(cookieHeader) : '';
+    if (auth) headers.Authorization = auth;
     const fReq = JSON.stringify([null, JSON.stringify(inner)]);
     const body = new URLSearchParams({ at: creds.at || '', 'f.req': fReq }).toString();
     return {
@@ -1349,71 +1842,211 @@ export function buildGeminiWebGenerateRequest(credentials, opts = {}) {
         reqid: reqid + 100000,
         inner,
         uuid: uuidVal,
+        mode,
+        thinkWire,
+        reqFileData,
+        prompt,
     };
 }
 
-/** Upload a file to Google's content-push endpoint (used for image/file inputs). Returns file URL string. */
+/** Shape an uploaded file ref for the browser-captured inner[0][3] payload: [[[ref,kind,null,mime],name,null×6,[0]], ...]. */
+export function buildGeminiWebAttachmentRefs(files = []) {
+    const list = Array.isArray(files) ? files : [];
+    return list.map((f) => {
+        const kind = Number(f?.kind) > 0 ? Number(f.kind) : 3;
+        const mime = strVal(f?.mime, f?.mimeType) || 'text/plain';
+        return [[String(f?.ref || ''), kind, null, mime], String(f?.name || 'upload.bin'), null, null, null, null, null, null, [0]];
+    });
+}
+
+/** Two-step resumable upload to push.clients6.google.com (browser-captured flow). Returns the `/contrib_service/...` ref. */
 export async function uploadGeminiWebFile(transport, account, credentials, fileBytes, filename, mimeType = 'application/octet-stream') {
     const creds = credentials || {};
     const cookieHeader = normalizeGeminiWebCookieString(creds.cookieHeader || creds.cookies || '');
-    const boundary = `----cphGeminiBoundary${crypto.randomBytes(12).toString('hex')}`;
-    const safeName = String(filename || `input_${Date.now()}.txt`).replace(/["\r\n]/g, '_');
-    const head = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeName}"\r\nContent-Type: ${mimeType}\r\n\r\n`, 'utf8');
-    const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
-    const body = Buffer.concat([head, Buffer.isBuffer(fileBytes) ? fileBytes : Buffer.from(fileBytes), tail]);
-    const res = await transport.requestJson(account, {
-        method: 'POST',
-        url: resolveGeminiWebUploadUrl(creds),
-        headers: {
-            'Content-Type': `multipart/form-data; boundary=${boundary}`,
-            Origin: GEMINI_WEB_ORIGIN,
-            Referer: `${GEMINI_WEB_ORIGIN}/`,
-            'X-Tenant-Id': 'bard-storage',
-            'Push-ID': creds.pushId || GEMINI_WEB_DEFAULT_PUSH_ID,
-            'User-Agent': buildGeminiWebUserAgent(),
-            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-        },
-        body,
-        timeoutMs: 60_000,
-    });
-    if (res.status < 200 || res.status >= 300) {
-        throw new Error(`Gemini Web 文件上传失败 (HTTP ${res.status})`);
+    const data = Buffer.isBuffer(fileBytes) ? fileBytes : Buffer.from(fileBytes || []);
+    const safeName = String(filename || `input_${Date.now()}.txt`).replace(/[\r\n]/g, '').trim() || 'upload.bin';
+    const declaredMime = strVal(mimeType) || 'application/octet-stream';
+    const fileMime = declaredMime === 'application/octet-stream' ? detectGeminiWebMime(data, declaredMime) : declaredMime;
+    const pushId = strVal(creds.pushId) || GEMINI_WEB_DEFAULT_PUSH_ID;
+    const pctx = strVal(creds.pctx);
+    const auth = cookieHeader ? buildGeminiWebSapisidHash(cookieHeader) : '';
+    const baseHeaders = {
+        Origin: GEMINI_WEB_ORIGIN,
+        Referer: `${GEMINI_WEB_ORIGIN}/`,
+        'X-Tenant-Id': 'bard-storage',
+        'Push-ID': pushId,
+        Accept: '*/*',
+        'Sec-Fetch-Site': 'same-site',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Dest': 'empty',
+        'User-Agent': buildGeminiWebUserAgent(),
+        ...(pctx ? { 'X-Client-Pctx': pctx } : {}),
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+        ...(auth ? { Authorization: auth } : {}),
+    };
+    let ref = '';
+    let usedResumable = false;
+    try {
+        const startRes = await transport.requestJson(account, {
+            method: 'POST',
+            url: resolveGeminiWebUploadStartUrl(creds),
+            headers: {
+                ...baseHeaders,
+                'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+                'X-Goog-Upload-Command': 'start',
+                'X-Goog-Upload-Protocol': 'resumable',
+                'X-Goog-Upload-Header-Content-Length': String(data.length),
+                'X-Goog-Upload-Header-Content-Type': fileMime,
+            },
+            body: `File name: ${safeName}`,
+            timeoutMs: 60_000,
+        });
+        const putUrl = startRes.headers?.['x-goog-upload-url'];
+        if (startRes.status >= 200 && startRes.status < 300 && putUrl) {
+            const upRes = await transport.requestJson(account, {
+                method: 'POST',
+                url: putUrl,
+                headers: {
+                    ...baseHeaders,
+                    'Content-Type': fileMime,
+                    'X-Goog-Upload-Command': 'upload, finalize',
+                    'X-Goog-Upload-Offset': '0',
+                },
+                body: data,
+                timeoutMs: 120_000,
+            });
+            const candidate = String(upRes.rawText || '').trim();
+            if (upRes.status >= 200 && upRes.status < 300 && candidate.startsWith('/')) {
+                ref = candidate;
+                usedResumable = true;
+            }
+            else if (upRes.status < 200 || upRes.status >= 300) {
+                throw new Error(`Gemini Web 文件上传 finalize 失败 (HTTP ${upRes.status})`);
+            }
+        }
     }
-    return String(res.rawText || '').trim();
+    catch (err) {
+        if (String(err?.message || '').includes('finalize 失败')) throw err;
+        // Fall back to the single-shot content-push multipart endpoint below.
+    }
+    if (!ref) {
+        // Single-shot multipart fallback (content-push.googleapis.com); same upload auth headers.
+        const boundary = `----cphGeminiBoundary${crypto.randomBytes(12).toString('hex')}`;
+        const head = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeName.replace(/["\\]/g, '_')}"\r\nContent-Type: ${fileMime}\r\n\r\n`, 'utf8');
+        const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+        const body = Buffer.concat([head, data, tail]);
+        const res = await transport.requestJson(account, {
+            method: 'POST',
+            url: resolveGeminiWebUploadUrl(creds),
+            headers: {
+                ...baseHeaders,
+                'Content-Type': `multipart/form-data; boundary=${boundary}`,
+            },
+            body,
+            timeoutMs: 60_000,
+        });
+        if (res.status < 200 || res.status >= 300) {
+            throw new Error(`Gemini Web 文件上传失败 (HTTP ${res.status})`);
+        }
+        ref = String(res.rawText || '').trim();
+    }
+    if (!ref) throw new Error('Gemini Web 文件上传未返回引用路径');
+    return ref;
 }
 
-/** Resolve inline data: URLs in an OpenAI chat body into Gemini Web uploaded file descriptors. */
-export async function extractGeminiWebFileData(transport, account, credentials, body = {}) {
+/**
+ * Resolve inline data: URLs (and remote https image/file URLs) in an OpenAI chat body into Gemini Web
+ * uploaded file descriptors. Returns `{ files, errors, skipped }` with browser-captured fileRef objects.
+ * Limits: max 10 attachments, 50 MiB total, 25 MiB single; anonymous requests cannot reference uploads (1100).
+ */
+export async function extractGeminiWebFileData(transport, account, credentials, body = {}, opts = {}) {
     const messages = Array.isArray(body.messages) ? body.messages : [];
+    const maxFiles = Number(opts.maxFiles) || GEMINI_WEB_MAX_ATTACHMENTS;
+    const maxTotal = Number(opts.maxTotalBytes) || GEMINI_WEB_MAX_ATTACHMENT_BYTES;
+    const maxSingle = Number(opts.maxSingleBytes) || GEMINI_WEB_MAX_SINGLE_ATTACHMENT_BYTES;
     const files = [];
+    const errors = [];
+    let skipped = 0;
+    let totalBytes = 0;
+    const extFor = (mime) => mime === 'image/png' ? '.png' : mime === 'image/jpeg' ? '.jpg' : mime === 'image/webp' ? '.webp' : mime === 'image/gif' ? '.gif' : mime === 'application/pdf' ? '.pdf' : mime.startsWith('audio/') ? '.mp3' : mime.startsWith('video/') ? '.mp4' : '.bin';
+    const kindFor = (mime) => mime.startsWith('image/') ? 1 : mime.startsWith('video/') ? 2 : mime.startsWith('audio/') ? 4 : 3;
+    const pushUpload = async (bytes, mimeType, filename) => {
+        if (files.length >= maxFiles) { skipped++; return; }
+        if (bytes.length === 0 || bytes.length > maxSingle || totalBytes + bytes.length > maxTotal) { skipped++; return; }
+        try {
+            const ref = await uploadGeminiWebFile(transport, account, credentials, bytes, filename, mimeType);
+            if (ref) {
+                files.push({ ref, name: filename, kind: kindFor(mimeType), mime: mimeType });
+                totalBytes += bytes.length;
+            }
+        }
+        catch (err) {
+            errors.push(String(err?.message || 'upload failed'));
+        }
+    };
     for (const m of messages) {
         if (!Array.isArray(m?.content)) continue;
         for (const p of m.content) {
             if (!p || typeof p !== 'object') continue;
-            const isImage = p.type === 'image_url' || p.type === 'input_image';
-            if (!isImage) continue;
-            const u = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url;
-            if (typeof u !== 'string' || !u.startsWith('data:')) continue;
-            const match = /^data:([^;,]+)?;base64,(.*)$/s.exec(u);
-            if (!match) continue;
-            const mimeType = match[1] || 'image/png';
-            const bytes = Buffer.from(match[2], 'base64');
-            if (bytes.length === 0 || bytes.length > 8 * 1024 * 1024) continue;
-            const ext = mimeType === 'image/png' ? '.png' : mimeType === 'image/jpeg' ? '.jpg' : mimeType === 'image/webp' ? '.webp' : mimeType === 'application/pdf' ? '.pdf' : '.bin';
-            const filename = `input_${crypto.randomBytes(4).toString('hex')}${ext}`;
-            try {
-                const url = await uploadGeminiWebFile(transport, account, credentials, bytes, filename, mimeType);
-                if (url) files.push([[url], filename]);
+            if (p.type === 'image_url' || p.type === 'input_image') {
+                const u = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url;
+                if (typeof u !== 'string' || !u.startsWith('data:')) continue;
+                const match = /^data:([^;,]+)?;base64,(.*)$/s.exec(u);
+                if (!match) continue;
+                const declared = match[1] || 'image/png';
+                const bytes = Buffer.from(match[2], 'base64');
+                const mimeType = declared === 'application/octet-stream' ? detectGeminiWebMime(bytes, declared) : declared;
+                const filename = `input_${crypto.randomBytes(4).toString('hex')}${extFor(mimeType)}`;
+                await pushUpload(bytes, mimeType, filename);
+                continue;
             }
-            catch {
-                // best effort: skip failed uploads
+            if (p.type === 'file' || p.type === 'input_file') {
+                const f = p.file || p;
+                const u = typeof f.file_data === 'string' ? f.file_data : typeof f.data === 'string' ? f.data : (typeof f.file_url === 'string' ? f.file_url : '');
+                if (u.startsWith('data:')) {
+                    const match = /^data:([^;,]+)?(?:;base64)?,(.*)$/s.exec(u);
+                    if (!match) continue;
+                    const isB64 = /;base64,/.test(u.slice(0, 64));
+                    const declared = match[1] || 'application/octet-stream';
+                    const bytes = isB64 ? Buffer.from(match[2], 'base64') : Buffer.from(decodeURIComponent(match[2]), 'utf8');
+                    const mimeType = declared === 'application/octet-stream' ? detectGeminiWebMime(bytes, declared) : declared;
+                    const filename = String(f.filename || f.name || `file_${crypto.randomBytes(4).toString('hex')}${extFor(mimeType)}`).replace(/[\r\n]/g, '') || 'file.bin';
+                    await pushUpload(bytes, mimeType, filename);
+                }
             }
         }
     }
-    return files.length > 0 ? files : null;
+    return { files, errors, skipped, totalBytes };
 }
 
 // ───────────────────────── Error classification ─────────────────────────
+
+/** Matches a specific BardErrorInfo numeric code inside raw upstream text (never use mere presence — 1096 is normal). */
+export function hasGeminiWebBardErrorCode(raw, code) {
+    const want = String(code);
+    const re = /BardErrorInfo\\?",\[(\d+)/g;
+    let m;
+    while ((m = re.exec(String(raw || ''))) !== null) {
+        if (m[1] === want) return true;
+    }
+    return false;
+}
+
+/** Extract the server-reported model display name from response frames (`inner[42]`). */
+export function extractGeminiWebUpstreamModel(raw) {
+    const re = /\\"[0-9a-f]{16}\\",null,null,\\"([^"\\]{1,40})\\"/g;
+    let m;
+    let last = '';
+    while ((m = re.exec(String(raw || ''))) !== null) last = m[1];
+    return last;
+}
+
+/** True when a parsed stream inner array carries the upstream failure-reply marker (`inner[31]`). */
+export function isGeminiWebFailureReply(inner) {
+    if (!Array.isArray(inner) || inner.length <= 31) return false;
+    const v = inner[31];
+    return v === true || (typeof v === 'number' && v !== 0);
+}
 
 /** Classify Gemini Web errors (HTTP status, JSON body, or in-stream error code payload). */
 export function classifyGeminiWebError(status, body) {
@@ -1421,6 +2054,15 @@ export function classifyGeminiWebError(status, body) {
     const lower = text.toLowerCase();
     const codeMatch = /(?:error[_-]?code|code)\D{0,8}(\d{4})/i.exec(text);
     const code = codeMatch ? Number(codeMatch[1]) : 0;
+    if (isGeminiWebXsrfError(status, body)) {
+        return 'token_expired';
+    }
+    if (code === 1061 || /(?:BardErrorInfo\\?",\[|\bcode\D{0,8})1061\b|isn.?t available for (?:your|this) account|not available for your account/.test(lower)) {
+        return 'fatal';
+    }
+    if (code === 1100 || /(?:BardErrorInfo\\?",\[|\bcode\D{0,8})1100\b/.test(text)) {
+        return 'content_blocked';
+    }
     if (status === 401 || status === 403 || /1016|unauthenticated|not authenticated|session.*expired|cookie.*expired|permission denied/.test(lower) || code === 1016) {
         return 'token_expired';
     }
@@ -1433,7 +2075,7 @@ export function classifyGeminiWebError(status, body) {
     if (code === 1050 || code === 1052 || /model.?inconsistent|model.?header.?invalid|model.*unavailable/.test(lower)) {
         return 'fatal';
     }
-    if (code === 1013 || /temporary error|temporarily unavailable/.test(lower)) {
+    if (code === 1013 || code === 1155 || /(?:BardErrorInfo\\?",\[|\bcode\D{0,8})1155\b|temporary error|temporarily unavailable/.test(lower)) {
         return 'transient';
     }
     if (/safety|blocked|prohibited|content.?filter|policy/.test(lower)) {

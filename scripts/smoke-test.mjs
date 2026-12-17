@@ -14319,7 +14319,7 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
     }
 });
 
-test("91. v1.11.3: Gemini Web (gemini.google.com) client reverse proxy — cookie session parse, RotateCookies, /app init tokens, StreamGenerate 81-field request + frame parser, GetUserStatus dynamic models, quota/usage, error codes, 3-protocol gateway E2E, PATCH cookie replacement, single-flight init & UI parity", async () => {
+test("91. v1.11.3: Gemini Web (gemini.google.com) client reverse proxy — cookie session parse, RotateCookies, /app init tokens, StreamGenerate request (99 slots) + frame parser, GetUserStatus dynamic models, quota/usage, error codes, 3-protocol gateway E2E, PATCH cookie replacement, single-flight init & UI parity", async () => {
     const fsMod = await import("node:fs");
     const {
         createGeminiChannel,
@@ -14428,7 +14428,7 @@ test("91. v1.11.3: Gemini Web (gemini.google.com) client reverse proxy — cooki
         uuid: "11111111-2222-3333-4444-555555555555",
     });
     assert.match(gen.url, /^https:\/\/gemini\.google\.com\/_\/BardChatUi\/data\/assistant\.lamda\.BardFrontendService\/StreamGenerate\?hl=en-US&_reqid=11111&rt=c&bl=bl-1&f\.sid=-99$/);
-    assert.equal(gen.inner.length, 81);
+    assert.equal(gen.inner.length, 99);
     assert.equal(gen.inner[0][0], "hello");
     assert.equal(gen.inner[1][0], "en-US");
     assert.equal(gen.inner[7], 1, "streaming flag must be set");
@@ -14558,7 +14558,7 @@ test("91. v1.11.3: Gemini Web (gemini.google.com) client reverse proxy — cooki
             if (u.pathname === "/app") {
                 initCalls++;
                 res.writeHead(200, { "Content-Type": "text/html", "Set-Cookie": ["__Secure-1PSIDTS=rotated-ts-1; Path=/; Secure; HttpOnly"], "X-Pad": BIG_HEADER });
-                res.end(`<html><script>window.WIZ_global_data = {"SNlM0e":"AT-MOCK-1","cfb2h":"boq_gemini-web_20261217.01_p0","FdrFJe":"-777777","TuX5cc":"en-US","qKIAYe":"feeds/mcudyrk2a4khkz"};</script></html>`);
+                res.end(`<html><script>window.WIZ_global_data = {"SNlM0e":"AT-MOCK-1","cfb2h":"boq_gemini-web_20261217.01_p0","FdrFJe":"-777777","TuX5cc":"en-US","qKIAYe":"feeds/mcudyrk2a4khkz","Ylro7b":"pctx-mock-1"};</script></html>`);
                 return;
             }
             if (u.pathname === "/RotateCookies") {
@@ -14573,7 +14573,7 @@ test("91. v1.11.3: Gemini Web (gemini.google.com) client reverse proxy — cooki
                 assert.equal(form.get("at"), "AT-MOCK-1");
                 const fReq = JSON.parse(form.get("f.req"));
                 const inner = JSON.parse(fReq[1]);
-                assert.equal(inner.length, 81);
+                assert.equal(inner.length, 99);
                 assert.equal(u.searchParams.get("bl"), "boq_gemini-web_20261217.01_p0");
                 assert.equal(u.searchParams.get("f.sid"), "-777777");
                 assert.match(req.headers["x-goog-ext-525005358-jspb"], /^\["[0-9A-F-]{36}",1\]$/);
@@ -14800,4 +14800,419 @@ test("91. v1.11.3: Gemini Web (gemini.google.com) client reverse proxy — cooki
     assert.ok(mainJs.includes("language:\"\""), "loginForm language field missing");
     const accountsTab = fsMod.readFileSync(new URL("../web/src/components/AccountsTab.vue", import.meta.url), "utf8");
     assert.ok(accountsTab.includes("channelMeta.id === 'gemini'") && accountsTab.includes("Gemini 网页 Cookie"));
+});
+
+test("92. v1.11.4: Gemini Web reference parity — SAPISIDHASH auth, subset RotateCookies + 429 backoff, XSRF self-heal, 99-slot request with mode/think header split & no-hang/tool slots, two-step upload + attachments + context file, Set-Cookie absorption, quota kind 6/Workspace 1007/extra quota/abuse, resync & cleanup & UI markup, 1061/1100/1155/inner[31] classification", async () => {
+    const http = await import("node:http");
+    const cryptoMod = await import("node:crypto");
+    const { createGeminiChannel } = await import("../dist/channels/gemini/index.js");
+    const {
+        buildGeminiWebSapisidHash,
+        geminiWebCookieSubset,
+        geminiWebCookieIdentity,
+        absorbGeminiWebSetCookies,
+        resolveGeminiWebThinkWire,
+        detectGeminiWebMime,
+        buildGeminiWebGenerateRequest,
+        buildGeminiWebModelHeader,
+        buildGeminiWebAttachmentRefs,
+        buildGeminiWebContextFilePrompt,
+        applyGeminiWebMode8Slots,
+        applyGeminiWebNoHangSlots,
+        parseGeminiWebUsageInfo,
+        parseGeminiWebTier,
+        parseGeminiWebRotateRetryAfterMs,
+        fetchGeminiWebUsageInfo,
+        fetchGeminiWebExtraQuota,
+        fetchGeminiWebAbuseStatus,
+        buildGeminiWebQuotaUpdate,
+        hasGeminiWebBardErrorCode,
+        extractGeminiWebUpstreamModel,
+        classifyGeminiWebError,
+        initGeminiWebSession,
+        ensureGeminiWebReady,
+        rotateGeminiWebCookies,
+        extractCookieValue,
+        GEMINI_WEB_TIER_WORKSPACE,
+        GEMINI_WEB_MAX_PROMPT_BYTES,
+    } = await import("../dist/channels/gemini-web-shared/core.js");
+    const { parseUpstreamStreamToCanonical } = await import("../dist/core/protocol/stream-translator.js");
+    const { AccountTransport } = await import("../dist/core/egress/account-transport.js");
+
+    // 1. Auth/cookie helpers
+    const cookie = "__Secure-1PSID=psid-1; __Secure-1PSIDTS=ts-1; SAPISID=sapisid-abc; SIDCC=scc; NID=nid";
+    const auth = buildGeminiWebSapisidHash(cookie, 1700000000000);
+    const expectHash = cryptoMod.createHash("sha1").update("1700000000 sapisid-abc https://gemini.google.com").digest("hex");
+    assert.equal(auth, `SAPISIDHASH 1700000000_${expectHash}`);
+    assert.equal(buildGeminiWebSapisidHash("NID=x"), "");
+    assert.equal(geminiWebCookieSubset(cookie, ["__Secure-1PSID", "__Secure-1PSIDTS"]), "__Secure-1PSID=psid-1; __Secure-1PSIDTS=ts-1");
+    assert.equal(geminiWebCookieIdentity(cookie), "sapisid-abc|psid-1");
+    // Set-Cookie absorption rotates non-identity cookies but rejects account swaps
+    const abs = absorbGeminiWebSetCookies(cookie, ["__Secure-1PSIDTS=ts-2; Path=/", "SIDCC=newcc; Path=/"]);
+    assert.ok(abs && abs.cookieHeader.includes("__Secure-1PSIDTS=ts-2") && abs.cookieHeader.includes("SIDCC=newcc"));
+    assert.equal(absorbGeminiWebSetCookies(cookie, ["__Secure-1PSID=other-psid; Path=/"]), null, "identity cookie swap must be rejected");
+    assert.equal(absorbGeminiWebSetCookies(cookie, ["__Secure-1PSIDTS=ts-1; Path=/"]), null, "no-op returns null");
+    assert.equal(resolveGeminiWebThinkWire({ reasoning_effort: "high" }), 2);
+    assert.equal(resolveGeminiWebThinkWire({ reasoning_effort: "medium" }), 4);
+    assert.equal(resolveGeminiWebThinkWire({ reasoning_effort: "none" }), 1);
+    assert.equal(resolveGeminiWebThinkWire({}, { modelId: "gemini-x-thinking" }), 2);
+    assert.equal(resolveGeminiWebThinkWire({ reasoning_effort: "low" }, { extendedThinking: true }), 1);
+    assert.equal(detectGeminiWebMime(Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])), "image/png");
+    assert.equal(detectGeminiWebMime(Buffer.from("%PDF-1.7")), "application/pdf");
+    assert.equal(detectGeminiWebMime(Buffer.from("plain"), "application/octet-stream"), "application/octet-stream");
+
+    // 2. Request builder: 99 slots, header mode/think/uuid split, no-hang matrix, anon mode, tools, attachments
+    const modelFlash = { modelId: "gemini-flash", upstreamId: "fbb127bbb056c959", modelNumber: 1, mode: 1, anonMode: 6, capacity: 1, capacityField: 12 };
+    const credsBase = { cookieHeader: cookie, at: "AT-1", bl: "boq_gemini-web-uiserver_20261007.01_p0", fsid: "-9", language: "en-US" };
+    const g1 = buildGeminiWebGenerateRequest(credsBase, { prompt: "hi", model: modelFlash, tier: 2, thinkWire: 1, uuid: "AAAA-1111", headerUuid: "BBBB-2222" });
+    assert.equal(g1.inner.length, 99);
+    assert.equal(g1.inner[79], 1);
+    assert.equal(g1.inner[80], 1);
+    assert.equal(g1.inner[49], 40, "paid signed-in mode 1 normal think gets no-hang slot 40");
+    assert.equal(g1.inner[96], 0);
+    assert.equal(g1.inner[6][0], 1);
+    assert.equal(g1.inner[55], null);
+    const h1 = JSON.parse(g1.headers["x-goog-ext-525001261-jspb"]);
+    assert.equal(h1[4], "fbb127bbb056c959");
+    assert.equal(h1[11], 1);
+    assert.equal(h1[14], 1);
+    assert.equal(h1[15], 1);
+    assert.equal(h1[16], "BBBB-2222", "header uuid is separate from inner[59]");
+    assert.equal(g1.inner[59], "AAAA-1111");
+    assert.equal(g1.headers["x-goog-ext-525005358-jspb"], '["AAAA-1111",1]');
+    assert.match(g1.headers.Authorization, /^SAPISIDHASH \d+_[0-9a-f]{40}$/);
+    assert.equal(g1.headers["X-Goog-AuthUser"], "0");
+    assert.equal(g1.headers.Referer, "https://gemini.google.com/app");
+    assert.equal(g1.headers["x-goog-ext-73010990-jspb"], "[0,0,0]");
+    // Free account: no 49; think=2 adds 96=1 and header slot 15=2 while no-hang is skipped
+    const g2 = buildGeminiWebGenerateRequest(credsBase, { prompt: "hi", model: modelFlash, tier: 1, thinkWire: 2, temporary: true });
+    assert.equal(g2.inner[49], null);
+    assert.equal(g2.inner[80], 2);
+    assert.equal(g2.inner[96], 1);
+    assert.equal(g2.inner[45], 1, "temporary chat on signed-in");
+    assert.equal(JSON.parse(g2.headers["x-goog-ext-525001261-jspb"])[15], 2);
+    // Workspace: mode 3 gets 49=0 instead of 40
+    const modelPro = { modelId: "gemini-pro", upstreamId: "e6fa609c3fa255c0", modelNumber: 3, mode: 3, capacity: 1, capacityField: 12 };
+    const g3 = buildGeminiWebGenerateRequest(credsBase, { prompt: "hi", model: modelPro, tier: GEMINI_WEB_TIER_WORKSPACE });
+    assert.equal(g3.inner[49], 0);
+    const g3b = buildGeminiWebGenerateRequest(credsBase, { prompt: "hi", model: modelPro, tier: 2 });
+    assert.equal(g3b.inner[49], 40);
+    // Mode 8 slot set
+    const inner8 = new Array(99).fill(null);
+    applyGeminiWebMode8Slots(inner8);
+    assert.equal(inner8[6][0], 1); assert.deepEqual(inner8[30], []); assert.equal(inner8[49], 40);
+    assert.equal(inner8[68], 2); assert.equal(inner8[83], 1); assert.equal(inner8[91], 1); assert.equal(inner8[96], 1); assert.equal(inner8[98], 1);
+    // Anonymous uses anon mode and never sends 45/49/tier slots
+    const gAnon = buildGeminiWebGenerateRequest({ at: "AT-GUEST", bl: "bl" }, { prompt: "hi", model: modelFlash, tier: 2, temporary: true });
+    assert.equal(gAnon.inner[79], 6);
+    assert.equal(gAnon.inner[49], null);
+    assert.equal(gAnon.inner[45], null);
+    assert.equal(gAnon.headers.Authorization, undefined);
+    // Media tool / aspect / attachment refs
+    const gTool = buildGeminiWebGenerateRequest(credsBase, { prompt: "draw", model: modelFlash, tool: 14, toolOption: 64 });
+    assert.equal(gTool.inner[49], 14);
+    assert.deepEqual(gTool.inner[55], [[64]]);
+    const gVid = buildGeminiWebGenerateRequest(credsBase, { prompt: "vid", model: modelFlash, tool: 2, videoAspect: 17 });
+    assert.deepEqual(gVid.inner[55], [[17]]);
+    const refs = buildGeminiWebAttachmentRefs([{ ref: "/contrib_service/ttl_1d/a", name: "a.png", kind: 1, mime: "image/png" }, { ref: "/x", name: "f.txt" }]);
+    assert.deepEqual(refs[0], [["/contrib_service/ttl_1d/a", 1, null, "image/png"], "a.png", null, null, null, null, null, null, [0]]);
+    assert.equal(refs[1][0][1], 3);
+    assert.equal(refs[1][0][3], "text/plain");
+    const gAtt = buildGeminiWebGenerateRequest(credsBase, { prompt: "see", model: modelFlash, reqFileData: refs });
+    assert.equal(gAtt.inner[0][3], refs);
+    // Context-file prompt
+    assert.ok(buildGeminiWebContextFilePrompt("hello").includes("message.txt"));
+    assert.ok(buildGeminiWebContextFilePrompt("hello").includes("hello"));
+    const huge = "x".repeat(20000);
+    assert.ok(buildGeminiWebContextFilePrompt(huge).includes("read it from there"));
+
+    // 3. Usage / quota parsing
+    const nowSec = Math.floor(Date.now() / 1000);
+    const usageBody = [2, [[100, 0.2, 1, [[nowSec + 3600]]], [50, 0.5, 2, [[nowSec + 86400]]], [15, 0, 6, null, null, [[nowSec + 86400]], 15]], false];
+    const parsedUsage = parseGeminiWebUsageInfo(usageBody).usage;
+    assert.equal(parsedUsage.tierLabel, "PRO");
+    assert.equal(parsedUsage.ai_credits_remaining, 15);
+    assert.equal(parsedUsage.overageCredits.kind, 6);
+    assert.equal(parsedUsage.buckets.length, 3);
+    const wrapRpc = (rpcid, body, extra = "") => {
+        const j = `[["wrb.fr","${rpcid}",${JSON.stringify(JSON.stringify(body))}]]`;
+        return `)]}'\n\n${j.length}\n${j}\n${extra}`;
+    };
+    assert.equal(parseGeminiWebTier(wrapRpc("jSf9Qc", usageBody)), 2);
+    const wsBody = `["er",null,null,null,[[["BardErrorInfo",[1007]]]]]`;
+    assert.equal(parseGeminiWebTier(wrapRpc("jSf9Qc", null, wsBody)), GEMINI_WEB_TIER_WORKSPACE);
+    assert.equal(parseGeminiWebRotateRetryAfterMs(`)]}'\n\n[["identity.hfcr",600],["di",12]]`), 600000);
+    assert.equal(parseGeminiWebRotateRetryAfterMs("garbage"), 600000);
+    const qu = buildGeminiWebQuotaUpdate(parsedUsage, {});
+    assert.ok(qu.packages.some((p) => /AI Credits/.test(p.name)));
+    assert.equal(qu.remain, 50);
+    const wsQu = buildGeminiWebQuotaUpdate({ workspace: true, tierLabel: "WORKSPACE" }, {});
+    assert.equal(wsQu.remainKnown, false);
+    assert.match(wsQu.planName, /WORKSPACE/);
+
+    // 4. Error classification & BardErrorInfo helpers
+    assert.equal(classifyGeminiWebError(200, { error_code: 1061 }), "fatal");
+    assert.equal(classifyGeminiWebError(403, { error_code: 1061 }), "fatal");
+    assert.equal(classifyGeminiWebError(200, "BardErrorInfo\\\",[1100]"), "content_blocked");
+    assert.equal(classifyGeminiWebError(200, "1155 empty response"), "transient");
+    assert.equal(classifyGeminiWebError(400, `[["er",null,null,400,[[{"48448350":["xsrf",1]}]]]]`), "token_expired");
+    assert.equal(hasGeminiWebBardErrorCode('x "BardErrorInfo\\",[1096] y "BardErrorInfo\\",[1061]', 1061), true);
+    assert.equal(hasGeminiWebBardErrorCode('x "BardErrorInfo\\",[1096]', 1061), false);
+    assert.equal(extractGeminiWebUpstreamModel('\\"fbb127bbb056c959\\",null,null,\\"4 Hydrogen\\",true'), "4 Hydrogen");
+
+    // 5. Stream translator: resync after rewrite, citations, code artifacts, UI markup, placeholders, failure reply, upstream model
+    async function* chunksOf(arr) { for (const x of arr) yield x; }
+    const mkInner = (text, extra = {}) => {
+        const c = ["rc_1", [text], null, null, null, null, null, null, [extra.indicator ?? 2], "en"];
+        while (c.length < 43) c.push(null);
+        c[37] = extra.thoughts ? [[extra.thoughts]] : null;
+        if (extra.model) c[42] = extra.model;
+        const inner = [null, ["c_1", "r_1"], null, null, [c]];
+        while (inner.length < 32) inner.push(null);
+        if (extra.fail) inner[31] = true;
+        return JSON.stringify(inner);
+    };
+    const mkFrame = (inner) => { const j = JSON.stringify([["wrb.fr", null, inner]]); return `${j.length}\n${j}\n`; };
+    const streamEv = async (chunks, opts) => { const out = []; for await (const ev of parseUpstreamStreamToCanonical("gemini-web", chunks, opts)) out.push(ev); return out; };
+    const textOf = (evs) => evs.filter((e) => e.type === "text").map((e) => e.text).join("");
+    // Rewrite resync (#135/#137): previously sent truncated text is replaced, remaining content still delivered
+    const rw1 = await streamEv(chunksOf([mkFrame(mkInner("第一步运行 `x. ", { indicator: 1 }))]));
+    assert.equal(textOf(rw1), "第一步运行 `x.");
+    const rw2 = await streamEv(chunksOf([mkFrame(mkInner("第一步运行 `x. ", { indicator: 1 })), mkFrame(mkInner("第一步运行 `x.` 然后看输出。", { indicator: 2 }))]));
+    assert.equal(textOf(rw2), "第一步运行 `x.` 然后看输出。");
+    // Citation stripping outside fences, kept inside code fences
+    const citeEv = await streamEv(chunksOf([mkFrame(mkInner("Hello [cite: 1] world [cite_start]ok[cite_end]\n```\nlet a=[cite: 2]\n```", { indicator: 2 }))]));
+    assert.equal(textOf(citeEv), "Hello  world ok\n```\nlet a=[cite: 2]\n```");
+    // Code artifacts stripped; artifact-only reply falls back to normal fence
+    const artEv = await streamEv(chunksOf([mkFrame(mkInner("before\n```python?code_reference&code_event_index=0\nprint(1)\n```\nafter", { indicator: 2 }))]));
+    assert.equal(textOf(artEv), "before\nafter");
+    const artOnly = await streamEv(chunksOf([mkFrame(mkInner("```python?code_reference&code_event_index=0\nprint(1)\n```", { indicator: 2 }))]));
+    assert.match(textOf(artOnly), /```python[\s\S]*print\(1\)/);
+    // Placeholders removed
+    const phEv = await streamEv(chunksOf([mkFrame(mkInner("A http://googleusercontent.com/image_generation_content/0_1\nB http://googleusercontent.com/action_card_content/2\nC", { indicator: 2 }))]));
+    assert.equal(textOf(phEv), "A B C");
+    // UI markup -> Markdown
+    const seqEv = await streamEv(chunksOf([mkFrame(mkInner('<Sequence>\n<Step title="One" subtitle="s1">\nBody A\n</Step>\n<Step title="Two">\nBody B\n</Step>\n</Sequence>', { indicator: 2 }))]));
+    assert.equal(textOf(seqEv), "**1. One** — s1\n\nBody A\n\n**2. Two**\n\nBody B");
+    const tplEv = await streamEv(chunksOf([mkFrame(mkInner('<TemplateWidget header_title="List" templateName="checklist">\n```json\n{"items":[{"label":"a","checked":true},{"label":"b","sublines":["x"]}]}\n```\n</TemplateWidget>', { indicator: 2 }))]));
+    assert.equal(textOf(tplEv), "**List**\n\n- [x] a\n- [ ] b — x");
+    const followEv = await streamEv(chunksOf([mkFrame(mkInner('Pick:\n<FollowUp label="More" query="more"/>\nNext', { indicator: 2 }))]));
+    assert.equal(textOf(followEv), "Pick:\nMore\nNext");
+    // Streaming UI tag held until closed: prefixes stay stable (no partial tag leakage before the next frame)
+    {
+        let releaseGate;
+        const gate = new Promise((r) => { releaseGate = r; });
+        async function* slowChunks() {
+            yield mkFrame(mkInner("Hi\n<Sequence>\n<Step title=\"A\">\nbody", { indicator: 1 }));
+            await gate;
+            yield mkFrame(mkInner("Hi\n<Sequence>\n<Step title=\"A\">\nbody\n</Step>\n</Sequence>", { indicator: 2 }));
+        }
+        const slowIt = parseUpstreamStreamToCanonical("gemini-web", slowChunks())[Symbol.asyncIterator]();
+        const firstEv = await slowIt.next();
+        assert.equal(firstEv.value.type, "text");
+        assert.equal(firstEv.value.text, "Hi", "open UI block must be held until its closing tag arrives");
+        const pendingNext = slowIt.next();
+        const raced = await Promise.race([pendingNext.then((v) => ({ v })), new Promise((r) => setTimeout(() => r("waiting"), 5))]);
+        assert.equal(raced, "waiting", "parser must wait for the closing frame while holding incomplete markup");
+        releaseGate();
+        const rest = [await pendingNext];
+        for (let nx = await slowIt.next(); !nx.done; nx = await slowIt.next()) rest.push(nx);
+        const slowText = [firstEv, ...rest].map((x) => x.value).filter((e) => e && e.type === "text").map((e) => e.text).join("");
+        assert.equal(slowText, "Hi\n**1. A**\n\nbody");
+    }
+    // Trailing unstable link trimmed while streaming, released on final
+    const linkEv = await streamEv(chunksOf([mkFrame(mkInner("See https://exa", { indicator: 1 })), mkFrame(mkInner("See https://example.com/x", { indicator: 2 }))]));
+    assert.equal(textOf(linkEv), "See https://example.com/x");
+    // Failure reply (inner[31]) surfaces as error before emitting text
+    const failEv = await streamEv(chunksOf([mkFrame(mkInner("I seem to be encountering an error", { fail: true }))]));
+    assert.ok(failEv.some((e) => e.type === "error" && e.statusCode === 503));
+    assert.equal(textOf(failEv), "");
+    // Upstream reported model detection
+    let reported = "";
+    await streamEv(chunksOf([mkFrame(mkInner("hi", { model: "4 Hydrogen" }))]), { onUpstreamModel: (m) => { reported = m; } });
+    assert.equal(reported, "4 Hydrogen");
+
+    // 6. Mock upstream E2E: subset rotation + headers, XSRF self-heal, upload flow, Set-Cookie absorption, tier/usage/extra/abuse
+    const calls = [];
+    let streamAttempt = 0;
+    let xsrf = "AT-1";
+    let uploadStage = 0;
+    const mockSrv = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const u = new URL(req.url, "http://127.0.0.1");
+            calls.push({ path: u.pathname, method: req.method, headers: req.headers, raw, query: u.searchParams });
+            const json = (code, obj, extra = {}) => { res.writeHead(code, { "Content-Type": "application/json", ...extra }); res.end(JSON.stringify(obj)); };
+            if (u.pathname === "/app") {
+                res.writeHead(200, { "Content-Type": "text/html", "Set-Cookie": ["SIDCC=app-cc; Path=/"] });
+                res.end(`<html>"SNlM0e":"${xsrf}":"cfb2h":"boq_gemini-web-uiserver_20261007.01_p0" "FdrFJe":"-777" "TuX5cc":"en-US" "qKIAYe":"feeds/mock" "Ylro7b":"pctx-mock"</html>`);
+                return;
+            }
+            if (u.pathname === "/RotateCookies") {
+                assert.equal(req.headers.cookie.replace(/__Secure-1PSID=[^;]+/, "__Secure-1PSID=X").replace(/__Secure-1PSIDTS=[^;]+/, "__Secure-1PSIDTS=Y"), "__Secure-1PSID=X; __Secure-1PSIDTS=Y", "RotateCookies must send only PSID+PSIDTS subset");
+                assert.equal(req.headers.accept, "*/*");
+                assert.equal(req.headers["sec-fetch-mode"], "cors");
+                assert.equal(req.headers.origin, "https://accounts.google.com");
+                assert.equal(raw, '[000,"-0000000000000000000"]');
+                if (process.env.MOCK_ROTATE_429 === "1") {
+                    res.writeHead(429, { "Content-Type": "application/json" });
+                    res.end(`)]}'\n\n[["identity.hfcr",600],["di",12]]`);
+                    return;
+                }
+                json(200, {}, { "Set-Cookie": ["__Secure-1PSIDTS=ts-rotated; Path=/; Secure"] });
+                return;
+            }
+            if (u.pathname === "/upload-start") {
+                uploadStage = 1;
+                assert.match(req.headers["content-type"], /x-www-form-urlencoded/);
+                assert.equal(req.headers["x-goog-upload-command"], "start");
+                assert.equal(req.headers["x-goog-upload-protocol"], "resumable");
+                assert.equal(req.headers["push-id"], "feeds/mock");
+                assert.equal(req.headers["x-client-pctx"], "pctx-mock");
+                assert.match(raw, /^File name: /);
+                res.writeHead(200, { "x-goog-upload-url": `http://127.0.0.1:${mockSrv.address().port}/upload-finalize`, "Content-Type": "text/plain" });
+                res.end("");
+                return;
+            }
+            if (u.pathname === "/upload-finalize") {
+                assert.equal(req.headers["x-goog-upload-command"], "upload, finalize");
+                assert.equal(req.headers["x-goog-upload-offset"], "0");
+                res.writeHead(200, { "Content-Type": "text/plain" });
+                res.end("/contrib_service/ttl_1d/mock-ref");
+                return;
+            }
+            if (u.pathname.endsWith("/StreamGenerate")) {
+                streamAttempt++;
+                const form = new URLSearchParams(raw);
+                assert.match(req.headers.authorization || "", /^SAPISIDHASH \d+_[0-9a-f]{40}$/, "StreamGenerate must carry SAPISIDHASH");
+                assert.equal(req.headers["x-goog-authuser"], "0");
+                assert.equal(req.headers["user-agent"].includes("Mozilla/5.0"), true);
+                // XSRF self-heal: first attempt gets HTTP 400 xsrf, gateway refreshing credentials then retries with AT-2
+                if (streamAttempt === 1) {
+                    json(400, `[["er",null,null,400,[[{"48448350":["xsrf",1]}]]]]`);
+                    xsrf = "AT-2";
+                    return;
+                }
+                assert.equal(form.get("at"), "AT-2", "retry after XSRF heal must use refreshed token");
+                const inner = JSON.parse(JSON.parse(form.get("f.req"))[1]);
+                assert.equal(inner.length, 99);
+                const mh = JSON.parse(req.headers["x-goog-ext-525001261-jspb"]);
+                assert.equal(mh[14], inner[79]);
+                assert.equal(mh[15], inner[80]);
+                assert.equal(typeof mh[16], "string");
+                if (inner[0][3]) {
+                    assert.equal(Array.isArray(inner[0][3]), true);
+                    assert.equal(inner[0][3][0][0][0], "/contrib_service/ttl_1d/mock-ref");
+                    assert.equal(inner[0][3][0][0][1], 1);
+                }
+                const mk = (text, ind) => JSON.stringify([null, ["c_e2e", "r_e2e"], null, null, [["rc_e2e", [text], null, null, null, null, null, null, [ind], "en"]]]);
+                const fr = (s) => { const j = JSON.stringify([["wrb.fr", null, s]]); return `${j.length}\n${j}\n`; };
+                res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": ["__Secure-1PSIDTS=ts-from-stream; Path=/; Secure"] });
+                res.end(`)]}'\n\n${fr(mk("E2E_ATTACH_OK", 2))}`);
+                return;
+            }
+            if (u.pathname.endsWith("/batchexecute")) {
+                const form = new URLSearchParams(raw);
+                const fReq = JSON.parse(form.get("f.req"));
+                const rpcid = fReq[0][0][0];
+                const wrap = (id, bodyObj) => { const j = `[["wrb.fr","${id}",${JSON.stringify(JSON.stringify(bodyObj))}]]`; return `)]}'\n\n${j.length}\n${j}\n`; };
+                if (rpcid === "otAQ7b") {
+                    const body = [];
+                    body[14] = 1000;
+                    body[15] = [["fbb127bbb056c959", "Flash", "Fast", [], 1, null, null, null, null, 1, "Flash", "Gemini Flash", "Fast"]];
+                    body[16] = [9, 38]; body[17] = [2, 140];
+                    res.writeHead(200, { "Content-Type": "application/json" }); res.end(wrap("otAQ7b", body)); return;
+                }
+                if (rpcid === "jSf9Qc") {
+                    res.writeHead(200, { "Content-Type": "application/json" }); res.end(wrap("jSf9Qc", usageBody)); return;
+                }
+                if (rpcid === "aPya6c") {
+                    res.writeHead(200, { "Content-Type": "application/json" }); res.end(wrap("aPya6c", [false, 0.25, [nowSec + 3600]])); return;
+                }
+                if (rpcid === "GPRiHf") {
+                    res.writeHead(200, { "Content-Type": "application/json" }); res.end(wrap("GPRiHf", [[], [null, 2000000, null, [null, "signal-x"]]])); return;
+                }
+                res.writeHead(200, { "Content-Type": "application/json" }); res.end(wrap(rpcid, [])); return;
+            }
+            res.writeHead(404); res.end("{}");
+        });
+    });
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${mockSrv.address().port}`;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
+    process.env.ALLOW_LOCAL_PROXY = "true";
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const tr = new AccountTransport({ resolveProxy: () => null });
+        const acc = { id: "p1", name: "P", proxyMode: "direct", credentials: { cookieHeader: "__Secure-1PSID=psid-e2e; __Secure-1PSIDTS=ts-e2e; SAPISID=sap-e2e; SIDCC=old", endpoint: base, rotateUrl: `${base}/RotateCookies`, uploadUrl: `${base}/upload`, language: "en-US" } };
+        // ensureGeminiWebReady: rotation uses subset + full headers, /app returns tokens+pctx, absorbs cookies
+        const ready = await ensureGeminiWebReady(tr, acc);
+        assert.equal(ready.at, "AT-1");
+        assert.equal(ready.pctx, "pctx-mock");
+        assert.equal(ready.pushId, "feeds/mock");
+        assert.equal(ready.bl, "boq_gemini-web-uiserver_20261007.01_p0");
+        assert.equal(extractCookieValue(ready.cookieHeader, "__Secure-1PSIDTS"), "ts-rotated");
+        assert.ok(ready.cookieHeader.includes("SIDCC=app-cc"));
+        assert.ok(ready.lastRotateAttemptAt > 0);
+        // XSRF error detection + validation
+        const appRes = await initGeminiWebSession(tr, acc, ready);
+        assert.equal(appRes.tokens.at, "AT-1");
+        // Extra quota / abuse / usage helpers
+        const credsFull = { ...acc.credentials, ...ready };
+        const usageFull = await fetchGeminiWebUsageInfo(tr, acc, credsFull);
+        assert.equal(usageFull.usage.ai_credits_remaining, 15);
+        const extra = await fetchGeminiWebExtraQuota(tr, acc, credsFull);
+        assert.equal(extra.extra.is_blocked, false);
+        assert.equal(extra.extra.usage_percentage, 25);
+        const abuse = await fetchGeminiWebAbuseStatus(tr, acc, credsFull);
+        assert.equal(abuse.abuse.is_clean, false);
+        assert.equal(abuse.abuse.status_code, 2);
+        assert.equal(abuse.abuse.signal, "signal-x");
+        // RotateCookies 429 backoff parsing via ensure (mock 429 path not enabled here; parse helper covered above)
+
+        // Gateway E2E: XSRF 400 self-heal -> refresh (RotateCookies + /app) -> retry; attachments via two-step upload; cookie absorption persisted
+        const pod = createGeminiChannel(tr);
+        const prep = await pod.prepareChatRequest({ id: "prep", credentials: credsFull }, {
+            model: "gemini-flash", upstreamModel: "gemini-flash", stream: true,
+            body: { messages: [{ role: "user", content: [{ type: "text", text: "look" }, { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" } }] }] },
+        });
+        assert.equal(prep.headers.Authorization.startsWith("SAPISIDHASH "), true);
+        assert.match(prep.disguiseReport, /attachments=1/);
+        const prepInner = JSON.parse(JSON.parse(new URLSearchParams(prep.body).get("f.req"))[1]);
+        assert.equal(prepInner[0][3][0][0][0], "/contrib_service/ttl_1d/mock-ref");
+
+        const cr = await app.inject({ method: "POST", url: "/api/channels/gemini/accounts", payload: { name: "Parity", proxyMode: "direct", credentials: { cookieHeader: "__Secure-1PSID=psid-e2e; __Secure-1PSIDTS=ts-e2e; SAPISID=sap-e2e; SIDCC=old", endpoint: base, rotateUrl: `${base}/RotateCookies`, uploadUrl: `${base}/upload` } } });
+        assert.equal(cr.statusCode, 200, cr.body);
+        const gemId = cr.json().account.id;
+        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gemini-parity", displayName: "GP", enabled: true, targets: [{ channelId: "gemini", accountId: gemId, upstreamModel: "gemini-flash", priority: 1, enabled: true }] } });
+        await app.inject({ method: "PATCH", url: `/api/channels/gemini/accounts/${gemId}`, payload: { credentials: { lastInitAt: 0, lastRotateAt: 0 } } });
+        const r = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-parity", messages: [{ role: "user", content: [{ type: "text", text: "look" }, { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" } }] }], stream: false } });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.equal(r.json().choices[0].message.content, "E2E_ATTACH_OK");
+        assert.ok(calls.some((c) => c.path === "/upload-start"), "two-step upload start must be called");
+        assert.ok(calls.some((c) => c.path === "/upload-finalize"), "two-step upload finalize must be called");
+        assert.ok(streamAttempt >= 2, "XSRF 400 must self-heal and retry");
+        const exp = await app.inject({ method: "GET", url: `/api/channels/gemini/accounts/${gemId}/export-credential` });
+        assert.equal(extractCookieValue(exp.json().bundle.account.credentials.cookieHeader, "__Secure-1PSIDTS"), "ts-from-stream", "Set-Cookie absorption from StreamGenerate must persist to the account");
+
+        // Long prompt (>128KB) with signed-in cookie: converted to message.txt attachment + short instruction
+        const bigText = "A".repeat(GEMINI_WEB_MAX_PROMPT_BYTES + 2000);
+        const prepBig = await pod.prepareChatRequest({ id: "prep-big", credentials: credsFull }, {
+            model: "gemini-flash", upstreamModel: "gemini-flash", stream: true,
+            body: { messages: [{ role: "user", content: bigText }] },
+        });
+        const bigForm = new URLSearchParams(prepBig.body);
+        const bigInner = JSON.parse(JSON.parse(bigForm.get("f.req"))[1]);
+        assert.ok(typeof bigInner[0][0] === "string" && bigInner[0][0].length < 500, "long prompt must be replaced by a short instruction");
+        assert.equal(bigInner[0][3][0][1], "message.txt");
+        assert.equal(bigInner[0][3][0][0][1], 3);
+        assert.ok(Buffer.byteLength(bigForm.get("f.req"), "utf8") < 5000, "request body must shrink below the 130KB upstream limit");
+    } finally {
+        await app.close();
+        await new Promise((r) => mockSrv.close(r));
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_PROXY;
+    }
 });

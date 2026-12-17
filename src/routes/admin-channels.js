@@ -1957,7 +1957,7 @@ export function registerAdminChannelRoutes(app, deps) {
         const t0 = Date.now();
         if (specificKeyIndex !== null) {
             try {
-                const prep = pod.prepareChatRequest(acc, {
+                const prep = await pod.prepareChatRequest(acc, {
                     model: chosenModel,
                     upstreamModel: chosenModel,
                     protocol: testProtocol,
@@ -3083,18 +3083,18 @@ export function registerAdminChannelRoutes(app, deps) {
             if (hasCookieMaterial) {
                 try {
                     const parseBase = { ...existing.credentials };
-                    for (const k of ['cookieHeader', 'cookie_header', 'cookie', 'cookies', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'psid', 'psidts', 'at', 'bl', 'fsid', 'pushId', 'sessionId', 'language', 'hl', 'lastInitAt', 'lastRotateAt', 'endpoint', 'baseUrl', 'base_url', 'rotateUrl', 'rotate_url', 'email', '_discoveredModels', 'modelHeaders'])
+                    for (const k of ['cookieHeader', 'cookie_header', 'cookie', 'cookies', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'psid', 'psidts', 'at', 'bl', 'fsid', 'pushId', 'pctx', 'sessionId', 'language', 'hl', 'lastInitAt', 'lastRotateAt', 'lastRotateAttemptAt', 'lastRotateOkAt', 'rotateBackoffUntil', 'lastCookieSyncAt', 'endpoint', 'baseUrl', 'base_url', 'rotateUrl', 'rotate_url', 'email', '_tier', '_tierAt', '_discoveredModels', 'modelHeaders'])
                         delete parseBase[k];
                     const parsedWeb = parseGeminiWebSessionInput({ ...parseBase, ...incoming });
                     if (!parsedWeb.hasSession) {
                         return reply.code(400).send({ error: 'Gemini Web 账号必须提供包含 __Secure-1PSID 的有效 Cookie' });
                     }
-                    for (const k of ['language', 'endpoint', 'rotateUrl', 'uploadUrl', 'email']) {
+                    for (const k of ['language', 'endpoint', 'rotateUrl', 'uploadUrl', 'uploadStartUrl', 'email']) {
                         if (!parsedWeb.credentials[k] && existing.credentials?.[k])
                             parsedWeb.credentials[k] = existing.credentials[k];
                     }
                     // A new cookie invalidates cached init tokens / discovered model catalog.
-                    for (const k of ['cookieHeader', 'cookie_header', 'cookie', 'cookies', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'psid', 'psidts', 'at', 'bl', 'fsid', 'pushId', 'sessionId', 'hl', 'lastInitAt', 'lastRotateAt', 'rotateUrl', 'rotate_url', '_discoveredModels', 'modelHeaders', 'endpoint', 'baseUrl', 'base_url'])
+                    for (const k of ['cookieHeader', 'cookie_header', 'cookie', 'cookies', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'psid', 'psidts', 'at', 'bl', 'fsid', 'pushId', 'pctx', 'sessionId', 'hl', 'lastInitAt', 'lastRotateAt', 'lastRotateAttemptAt', 'lastRotateOkAt', 'rotateBackoffUntil', 'lastCookieSyncAt', 'rotateUrl', 'rotate_url', '_tier', '_tierAt', '_discoveredModels', 'modelHeaders', 'endpoint', 'baseUrl', 'base_url'])
                         delete nextCreds[k];
                     Object.assign(nextCreds, parsedWeb.credentials);
                 }
