@@ -699,6 +699,7 @@ export class DisguiseWatchManager {
             // Auto deploy/push above may await the network; fold in anything persisted meanwhile.
             this._mergeConcurrentWrites(state, prunedDismissed);
             this._saveState(state);
+            if (!useMock && freshlyAdded.length) this.onNewVersions?.(state.lastCheckSummary.newlyDetected);
 
             let audit = null;
             if (cfg.auditEnabled && !opts.skipAudit) {

@@ -15964,6 +15964,7 @@ test('96. Magpie account console proxies the loopback web API with strict allowl
               { agent: 'plugin:zcode', user: 'API key …real', active: false, on: true },
           ] } },
     ]);
+    let mockSettings = { version: '0.1.6651', theme: 'dark', lang: 'zh' };
     const webSrv = httpMod.createServer((req, res) => {
         const chunks = [];
         req.on('data', (c) => chunks.push(c));
@@ -15974,6 +15975,10 @@ test('96. Magpie account console proxies the loopback web API with strict allowl
             const expectedCookie = `magpie_web_${webPort}=${webKey}`;
             const json = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
             if (req.headers.cookie !== expectedCookie) return json(401, { error: 'bad cookie' });
+            if (req.url === '/api/settings') {
+                if (req.method === 'POST') mockSettings = body;
+                return json(200, mockSettings);
+            }
             if (req.url === '/?view=providers') {
                 res.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'upstream=private' });
                 return res.end('<nav id="nav"></nav>');
@@ -16066,6 +16071,22 @@ test('96. Magpie account console proxies the loopback web API with strict allowl
         const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { password: 'magpie-console-pass' } });
         assert.equal(login.statusCode, 200, login.body);
         const auth = { authorization: `Bearer ${login.json().token}` };
+        const proxyPath = '/api/magpie/egress';
+        assert.equal((await app.inject({ url: proxyPath })).statusCode, 401);
+        const node = await app.inject({ method: 'POST', url: '/api/proxies', headers: auth, payload: { label: 'lab', url: 'socks5h://user:lab-password@192.0.2.1:1080' } });
+        assert.equal(node.statusCode, 200);
+        const selection = node.json().proxy.id;
+        const patch = payload => app.inject({ method: 'PATCH', headers: auth, url: proxyPath, payload });
+        assert.equal((await patch({ selection: 'unknown' })).statusCode, 400);
+        assert.equal((await patch({ selection })).statusCode, 400);
+        const applied = await patch({ selection, confirmCredentials: true });
+        assert.equal(applied.statusCode, 200, applied.body);
+        assert.equal(applied.json().selection, selection);
+        assert.ok(!applied.body.includes('lab-password'));
+        assert.equal(mockSettings.theme, 'dark');
+        assert.match(mockSettings.proxy, /^socks5h:/);
+        assert.equal((await patch({ selection: 'direct' })).json().selection, 'direct');
+        assert.equal((await patch({ selection: 'auto' })).json().selection, 'auto');
         const mount = '/api/magpie/web/';
         assert.equal((await app.inject({ url: mount })).statusCode, 401);
         assert.equal((await app.inject({ url: mount + 'app.js' })).statusCode, 401);
@@ -16286,4 +16307,56 @@ test('96. Magpie account console proxies the loopback web API with strict allowl
             else process.env[k] = v;
         }
     }
+});
+
+
+test('97. Version health reports use aggregate samples, explicit opt-in, and no write tools', async () => {
+    const { default: Fastify } = await import('fastify');
+    const { createDatabase } = await import('../dist/db/index.js');
+    const { registerUpdateHealth } = await import('../dist/routes/update-health.js');
+    const db = createDatabase(':memory:');
+    const app = Fastify();
+    const url = '/api/system/update-health';
+    const requests = [];
+    const notify = registerUpdateHealth(app, {
+        db, registry: {}, routerRepo: { listAll: () => [{ enabled: true, unifiedModel: 'lab', targets: [{ enabled: true, channelId: 'test' }] }] },
+        accountRepo: { listByChannel: () => [{ enabled: true }] },
+    }, async req => {
+        requests.push(req.body);
+        return { choices: [{ message: { content: '样本有限，请复测。' } }] };
+    });
+    const get = async () => (await app.inject({ url })).json();
+    const wait = async () => {
+        for (let i = 0; i < 50; i++) {
+            const data = await get();
+            if (!data.running) return data;
+            await new Promise(r => setTimeout(r, 10));
+        }
+        assert.fail('analysis did not finish');
+    };
+    try {
+        const batch = [{ key: 'demo', from: '1', to: '2' }];
+        notify(batch);
+        assert.equal((await get()).reports.length, 0);
+        const patch = payload => app.inject({ method: 'PATCH', url, payload });
+        assert.equal((await patch({modelKey:'bogus', auto:true})).statusCode,400);
+        assert.equal((await patch({modelKey:'global::lab', auto:true})).statusCode,200);
+        notify(batch);
+        assert.equal((await wait()).reports[0].ok, false);
+        assert.equal(requests.length, 0);
+        const insert = db.prepare(`INSERT INTO channel_request_logs(channel_id,account_id,model,status_code,error_msg,created_at,is_test) VALUES('private-channel','private-account','private-model',?,'private-error',?,?)`);
+        insert.run(429, Date.now() - 5000, 0);
+        insert.run(200, Date.now() - 3700000, 0);
+        insert.run(500, Date.now() - 5000, 1);
+        notify(batch);
+        const data = await wait();
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0].tools, undefined);
+        assert.ok(!JSON.stringify(requests[0]).includes('private-'));
+        assert.equal(data.rows[0].current.limited, 1);
+        assert.equal(data.rows[0].current.calls, 1);
+        assert.equal(data.rows[0].previous.successes, 1);
+        assert.equal(data.reports[0].text, '样本有限，请复测。');
+        assert.equal(data.reports[0].trigger, 'update');
+    } finally { await app.close(); db.close(); }
 });

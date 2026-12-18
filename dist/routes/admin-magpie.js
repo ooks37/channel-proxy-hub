@@ -109,7 +109,7 @@ function normalizePublicOrigin(raw) {
 
 export function registerAdminMagpieRoutes(app, deps) {
     registerMagpieService(app);
-    registerMagpieWeb(app);
+    registerMagpieWeb(app, deps.proxyRepo);
     const db = deps.db;
     const readRow = () => db.prepare('SELECT value FROM app_meta WHERE key = ?').get(STATE_KEY)?.value || '';
     const saveState = (state) => {

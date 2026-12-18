@@ -44,6 +44,7 @@ import { registerAdminGlobalRouterRoutes } from './routes/admin-global-router.js
 import { registerAdminGlobalResourceRoutes } from './routes/admin-global-resources.js';
 import { registerAdminAiAssistantRoutes } from './routes/admin-ai-assistant.js';
 import { registerAdminMagpieRoutes } from './routes/admin-magpie.js';
+import { registerUpdateHealth } from './routes/update-health.js';
 import { registerProxyGatewayRoutes } from './routes/proxy-gateway.js';
 import { registerMetricsRoutes } from './routes/metrics.js';
 import { WebhookNotifier } from './core/alerts/webhook-notifier.js';
@@ -638,6 +639,7 @@ export async function buildApp(options = {}) {
     });
     registerAdminMagpieRoutes(app, {
         db,
+        proxyRepo,
         accountRepo,
         modelRepo,
         routerRepo,
@@ -654,7 +656,7 @@ export async function buildApp(options = {}) {
         cooldownRepo,
         responseCache,
     });
-    registerProxyGatewayRoutes(app, {
+    const testModel = registerProxyGatewayRoutes(app, {
         notifier,
         registry,
         accountRepo,
@@ -674,6 +676,7 @@ export async function buildApp(options = {}) {
         responseCache,
         isAllowedAdminOrigin,
     });
+    disguiseWatchManager.onNewVersions = registerUpdateHealth(app, { db, registry, accountRepo, modelRepo, routerRepo }, testModel);
     // Serve built Vue 3 console if present
     const webDistCandidates = [
         path.resolve(__dirname, '..', 'dist', 'web'),

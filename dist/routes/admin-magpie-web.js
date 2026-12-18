@@ -752,7 +752,41 @@ function isPermitted() {
  * Register the account console API. All writes stay on a fixed allowlist and
  * are proxied to the loopback Magpie web API; the web key is never returned.
  */
-export function registerMagpieWeb(app) {
+export function registerMagpieWeb(app, proxyRepo) {
+    let writingProxy = false;
+    const options = () => proxyRepo.listAll().filter(p => ['http', 'https', 'socks5', 'socks5h'].includes(p.protocol));
+    const summarize = (settings) => {
+        const list = options();
+        const selected = list.find(p => p.url === settings.proxy);
+        return {
+            selection: selected?.id || (!settings.proxy ? 'auto' : settings.proxy === 'direct' ? 'direct' : 'custom'),
+            nodes: list.map(({id, label, protocol, probeOk, hasAuth}) => ({id, label, protocol, probeOk, hasAuth})),
+        };
+    };
+    app.get('/api/magpie/egress', async (_req, reply) => {
+        if (!isPermitted() || !getAdminPasswordConfig().enabled) return reply.code(403).send({error: '请启用管理员登录和托管服务'});
+        try { return summarize(await webFetch('/api/settings')); }
+        catch { return reply.code(503).send({error: '无法读取 Magpie 网络设置，请检查服务状态'}); }
+    });
+    app.patch('/api/magpie/egress', async (req, reply) => {
+        if (!isPermitted() || !getAdminPasswordConfig().enabled) return reply.code(403).send({error: '请启用管理员登录和托管服务'});
+        if (writingProxy) return reply.code(409).send({error: '代理配置正在保存'});
+        const id = req.body?.selection;
+        const node = options().find(p => p.id === id);
+        if (!node && id !== 'auto' && id !== 'direct') return reply.code(400).send({error: '请选择有效的代理节点'});
+        if (node?.hasAuth && req.body?.confirmCredentials !== true) return reply.code(400).send({error: '请确认将节点认证信息保存至本机 Magpie'});
+        writingProxy = true;
+        try {
+            const before = await webFetch('/api/settings');
+            if (!before?.version || !before.theme) throw Error();
+            const proxy = node?.url || (id === 'direct' ? 'direct' : '');
+            await webFetch('/api/settings', {method: 'POST', body: {...before, proxy}});
+            const actual = await webFetch('/api/settings');
+            if ((actual.proxy || '') !== proxy) return reply.code(409).send({error: '回读与所选代理不一致，请刷新核对'});
+            return summarize(actual);
+        } catch { return reply.code(502).send({error: '未能确认 Magpie 代理设置，请刷新核对'}); }
+        finally { writingProxy = false; }
+    });
     registerEmbeddedMagpie(app, webConfig, isPermitted);
     app.get('/api/magpie/console', async () => await consoleState());
 

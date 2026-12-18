@@ -1,4 +1,4 @@
-import { createDirectory } from './cph-magpie-directory.js?v=1.14.1';
+import { createDirectory } from './cph-magpie-directory.js?v=1.15.0';
 // The managed gateway is separate from a manually configured remote Magpie.
 export function createMagpieService(R, emit, bridge) {
   const { ref, onMounted, onUnmounted, createVNode: h } = R.vue;
@@ -52,7 +52,33 @@ export function createMagpieService(R, emit, bridge) {
   const panel = (title, children) => h('section', { class: 'panel' }, [h('div', { class: 'panel-title' }, title), ...children]);
   const button = (label, fn, disabled = false, primary = false) => h('button', { class: 'btn sm' + (primary ? ' primary' : ''), type: 'button', onClick: fn, disabled: disabled || busy() }, label);
   const directory = createDirectory(R, emit, bridge, { state, live, request, act, refresh, busy });
+  const proxy = ref(null), selected = ref(''), proxyBusy = ref(false), proxyError = ref('');
+  async function loadProxy(apply = false) {
+    if (proxyBusy.value) return;
+    const node = proxy.value?.nodes.find(n => n.id === selected.value);
+    if (apply && !window.confirm('将更新 Magpie 全局出口。' + (node?.hasAuth ? '节点认证信息会复制到本机 Magpie 的独立配置中。' : '') + '确认保存？')) return;
+    proxyBusy.value = true;
+    proxyError.value = '';
+    try {
+      const opts = apply ? { method: 'PATCH', body: JSON.stringify({ selection: selected.value, confirmCredentials: !!node?.hasAuth }) } : {};
+      proxy.value = await R.apiFetch('/api/magpie/egress', opts);
+      selected.value = proxy.value.selection;
+      if (apply) emit('notify', 'Magpie 代理已保存并回读确认。请刷新原版页面以更新显示。');
+    } catch (e) { proxyError.value = e.message || '读取代理设置失败'; }
+    finally { proxyBusy.value = false; }
+  }
   function render(tab) {
+    if (tab === 'egress') return [panel('Magpie 全局出口', [
+      text('连接本机网关和管理页始终直连。未单独配置代理的供应商使用此出口，账号和供应商单独指定的代理优先。插件下载和更新可在原版设置中单独配置。'),
+      proxyError.value && h('p', {role:'alert'}, proxyError.value),
+      proxy.value && h('select', { class:'select', 'aria-label':'Magpie 出口代理', disabled:proxyBusy.value, value:selected.value, onChange:e=>{selected.value=e.target.value;} }, [
+        h('option', {value:'auto'}, '跟随 Magpie 系统设置'), h('option', {value:'direct'}, '直连'),
+        proxy.value.selection === 'custom' && h('option', {value:'custom'}, '原版页面单独配置的代理'),
+        ...proxy.value.nodes.map(n=>h('option', {key:n.id,value:n.id}, `${n.label} · ${n.protocol}${n.probeOk === false ? ' · 最近检测失败' : ''}`)),
+      ]),
+      text('仅显示 HTTP、HTTPS、SOCKS5 和 SOCKS5H。此操作复制当前配置，代理池修改或删除节点后需在此重新选择。'),
+      line([button('保存出口', () => loadProxy(true), !proxy.value || proxyBusy.value || selected.value === 'custom' || selected.value === proxy.value?.selection, true), button('刷新节点', () => loadProxy(), proxyBusy.value), h('a', {class:'btn sm',href:'#proxies'}, '管理代理池')]),
+    ])];
     if (tab === 'directory') return [...directory.render()];
     const st = state.value;
     if (failure.value || !st) return [panel('Magpie 服务', [text(failure.value || '正在读取服务状态…'), failure.value && h('button', { class: 'btn sm', onClick: refresh }, '重试')])];
@@ -107,5 +133,5 @@ export function createMagpieService(R, emit, bridge) {
     }
     return result;
   }
-  return { render, refresh, clear: directory.clear };
+  return { render, refresh, loadProxy, clear: directory.clear };
 }

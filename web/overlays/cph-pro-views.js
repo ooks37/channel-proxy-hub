@@ -1,7 +1,8 @@
-import { createMagpieService } from './cph-magpie-service.js?v=1.14.1';
+import { healthPanel } from './cph-update-health.js?v=1.15.0';
+import { createMagpieService } from './cph-magpie-service.js?v=1.15.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.14.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.14.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.15.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.15.0';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -11690,6 +11691,7 @@ export function create_SettingsDisguiseWatchPanel() {
           || String(c.channelId || '').toLowerCase().includes(q));
       });
 
+      const Health = healthPanel(R);
       const view = ref('versions');
       const focusRole = ref('');
       const query = ref('');
@@ -12892,7 +12894,7 @@ export function create_SettingsDisguiseWatchPanel() {
         const data = syncView ? psStatus.value : status.value;
         const error = syncView ? syncError.value : watchError.value;
         const edit = syncView ? syncDraft : watchDraft;
-        const tabs = [['versions', '版本对照'], ['audit', '审计与历史'], ['settings', '巡检设置'], ['sync', '协议同步']];
+        const tabs = [['versions', '版本对照'], ['health', 'AI 调用分析'], ['audit', '审计与历史'], ['settings', '巡检设置'], ['sync', '协议同步']];
         const content = { settings, versions, audit, sync }[view.value];
         return h('div', { class: 'watch-page' }, [
           h('style', null, `.watch-page{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}.watch-page .row,.watch-page .cph-cfg-head{flex-wrap:wrap}.watch-page .cph-cfg-head{gap:10px}.watch-page :is(div,section,fieldset,input,select){min-width:0;overflow-wrap:anywhere}.watch-page fieldset{display:grid;gap:12px;grid-template-columns:minmax(0,1fr);border:0;padding:0;margin:0}.watch-page .watch-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.watch-page .watch-tabs{border-bottom:1px solid var(--border);gap:2px}.watch-tabs button{background:none;border:0;border-bottom:2px solid transparent;padding:10px 12px;color:var(--muted);font:inherit;cursor:pointer}.watch-tabs button[aria-pressed=true]{color:var(--ink);border-color:currentColor;font-weight:600}.watch-page .watch-filter{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}.watch-filter input{flex:1 1 160px}.watch-filter select{width:auto}.watch-page .watch-alert{font-size:13px;color:#b45309}.watch-page .cph-cfg-card{box-shadow:none}.watch-page .watch-bar .text-muted{font-size:12px}`),
@@ -12908,8 +12910,8 @@ export function create_SettingsDisguiseWatchPanel() {
             !syncView && lastRead.value && h('span', { class: 'text-muted' }, '读取于 ' + fmtTimeBj(lastRead.value)),
             edit.dirty.value && h('button', { class: 'btn sm', disabled: busy.value, onClick: edit.discard }, '放弃未保存修改'),
           ]),
-          error && h('div', { role: 'alert', class: 'watch-alert' }, `${error}。${data ? '当前保留上次数据，' : ''}请刷新重试。`),
-          data ? h('fieldset', { key: view.value, disabled: busy.value || !!error, 'aria-label': tabs.find(([id]) => id === view.value)[1] }, [content()])
+          view.value !== 'health' && error && h('div', { role: 'alert', class: 'watch-alert' }, `${error}。${data ? '当前保留上次数据，' : ''}请刷新重试。`),
+          view.value === 'health' ? h(Health) : data ? h('fieldset', { key: view.value, disabled: busy.value || !!error, 'aria-label': tabs.find(([id]) => id === view.value)[1] }, [content()])
             : !error && h('div', { role: 'status' }, '正在读取配置…'),
         ]);
       };
@@ -13264,7 +13266,7 @@ export function create_SettingsMagpiePanel() {
           '未能加载 Magpie 配置。', h('button', { class: 'btn', onClick: () => loadStatus(true) }, '重试'),
         ]);
         const online = Boolean(p && p.online);
-        const sections = [['native', 'Magpie 原版'], ['directory', '反代专区'], ['vendors', '已接入账号'], ['catalog', '模型与用量'], ['models', '分舱同步'], ['service', '服务管理'], ['gateway', '连接网关'], ['export', '客户端导出']];
+        const sections = [['native', 'Magpie 原版'], ['directory', '反代专区'], ['vendors', '已接入账号'], ['catalog', '模型与用量'], ['egress', '出口代理'], ['models', '分舱同步'], ['service', '服务管理'], ['gateway', '连接网关'], ['export', '客户端导出']];
         const pages = ['native', 'service'].includes(tab.value) ? [] : [
           h('section', { class: 'panel' }, [
             h('div', { class: 'panel-header' }, [
@@ -13455,7 +13457,7 @@ export function create_SettingsMagpiePanel() {
             ]) : null,
           ]),
         ];
-        const content = ['directory', 'service', 'vendors', 'catalog'].includes(tab.value) ? service.render(tab.value) : tab.value === 'gateway' ? [pages[0]] : tab.value === 'models' ? [pages[1], pages[2]] : [pages[3]];
+        const content = ['directory', 'service', 'vendors', 'catalog', 'egress'].includes(tab.value) ? service.render(tab.value) : tab.value === 'gateway' ? [pages[0]] : tab.value === 'models' ? [pages[1], pages[2]] : [pages[3]];
         return h('div', { class: 'magpie-page', style: { height: '100%', display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'auto' } }, [
           h('style', null, `.magpie-page .row,.magpie-page .panel-header{flex-wrap:wrap;gap:8px}.magpie-page .panel,.magpie-page .panel *{min-width:0;overflow-wrap:anywhere}.magpie-page .table-wrap{overflow:auto}.magpie-page .table-wrap table{min-width:650px}.magpie-page .grid-2{grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))}.magpie-page .field{margin-bottom:10px}.magpie-page pre{white-space:pre-wrap}.magpie-page .panel-header>div:first-child{flex:1 1 275px}`),
           h('header', { class: 'page-header' }, [h('div', { class: 'page-header-inner' }, [
@@ -13466,7 +13468,7 @@ export function create_SettingsMagpiePanel() {
               ]) : tab.value === 'export' ? h('a', { class: 'btn sm', href: '#settings/keys' }, '管理 API Key') : h('button', { class: 'btn sm', onClick: () => emit('open-channel', 'magpie', 'accounts') }, '分舱账号')]),
             h('nav', { class: 'row', 'aria-label': 'Magpie 功能' }, sections.map(([id, title]) => h('button', {
               class: wt(['tab-btn', { active: tab.value === id }]), 'aria-pressed': tab.value === id, disabled: locked.value || dirty.value,
-              onClick: () => { if (tab.value === id) return; if (tab.value === 'native') service.refresh(); service.clear(); tab.value = id; revealedKey.value = ''; importLink.value = null; },
+              onClick: () => { if (tab.value === id) return; if (tab.value === 'native') service.refresh(); service.clear(); tab.value = id; if (id === 'egress') service.loadProxy(); revealedKey.value = ''; importLink.value = null; },
             }, title))),
           ])]),
           h('div', { class: 'magpie-native', style: { flex: '1 1 auto', display: tab.value === 'native' ? 'flex' : 'none', flexDirection: 'column', minHeight: 'max(420px, calc(100dvh - 250px))' } }, [

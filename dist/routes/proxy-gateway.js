@@ -3282,7 +3282,7 @@ export function registerProxyGatewayRoutes(app, deps) {
         await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'images-edits', auth });
     });
     // ── 2. Real-Pipeline Interactive Model Tester (Admin Console API) ───
-    app.post('/api/test-model', async (req, reply) => {
+    const testModel = async (req, reply) => {
         const body = req.body || {};
         const rawChannel = body.channelId ? String(body.channelId).trim() : '';
         const forcedChannelId = rawChannel && isChannelId(rawChannel) ? rawChannel : undefined;
@@ -3308,7 +3308,8 @@ export function registerProxyGatewayRoutes(app, deps) {
             protocol,
             auth: { ok: true, apiKey: null, keyLabel: '控制台实测' },
         });
-    });
+    };
+    app.post('/api/test-model', testModel);
     // ── 3. Backward-Compatible Channel Routes (/:channelId/v1/*) ────────
     app.get('/:channelId/v1/models', async (req, reply) => {
         const cid = String(req.params.channelId || '');
@@ -3481,4 +3482,5 @@ export function registerProxyGatewayRoutes(app, deps) {
             return;
         await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'images-edits', auth });
     });
+    return testModel;
 }

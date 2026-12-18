@@ -7,6 +7,11 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.15.0] — 2026-12-18
+
+- Magpie: apply a shared proxy to the native gateway with explicit credential confirmation and settings readback. Existing overrides are preserved.
+- Optional model-call health reports after version detection, with manual analysis, last-hour comparisons, anonymous aggregate input and read-only recommendations. Off by default.
+
 ## [v1.14.1] — 2026-12-18
 
 - Embed the official Magpie Web console as the first tab. Preserve the native page across tab changes and keep the ZYAPI directory, service controls and model sync available.
