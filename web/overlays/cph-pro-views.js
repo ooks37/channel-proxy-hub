@@ -1,7 +1,7 @@
-import { createMagpieService } from './cph-magpie-service.js?v=1.13.2';
+import { createMagpieService } from './cph-magpie-service.js?v=1.13.3';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.13.2';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.13.2';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.13.3';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.13.3';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -11691,6 +11691,7 @@ export function create_SettingsDisguiseWatchPanel() {
       });
 
       const view = ref('versions');
+      const focusRole = ref('');
       const query = ref('');
       const filter = ref('all');
       const watchError = ref(''), syncError = ref('');
@@ -12351,7 +12352,7 @@ export function create_SettingsDisguiseWatchPanel() {
                         h('input', { type: 'checkbox', checked: !!form.value.autoPush, onChange: (ev) => { form.value.autoPush = ev.target.checked; } }),
                         h('span', null, '自动对接推送给下游'),
                       ])
-                    : null,
+                    : h('button', { class: 'btn sm', type: 'button', onClick: () => navigate('sync', 'down') }, '自动推送：前往发送端设置'),
                   h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
                     h('input', { type: 'checkbox', checked: form.value.auditEnabled, onChange: ev => { form.value.auditEnabled = ev.target.checked; } }),
                     h('span', null, '巡检后执行审计'),
@@ -12529,34 +12530,40 @@ export function create_SettingsDisguiseWatchPanel() {
 
             // Role switches: receiver vs publisher
             h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: '10px' } }, [
-              h('div', { style: { padding: '10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
+              h('div', { class: 'watch-role', 'data-role': 'up', style: { padding: '12px', border: focusRole.value === 'up' ? '1px solid var(--ink)' : '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
                 h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px' } }, [
                   h('strong', { style: { 'font-size': '12.5px' } }, '接收端（对接上游，接收更新）'),
                   h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
                     h('input', { type: 'checkbox', checked: !!psForm.value.receiverEnabled, onChange: (ev) => toggleRole('receiverEnabled', ev.target.checked) }),
-                    h('span', null, '开启接收'),
+                    h('span', null, '开启接收（立即保存）'),
                   ]),
                 ]),
                 h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '开启后只需在下方填写上游地址与对方外接 Key 完成对接；本机仅暴露接收推送接口，不对外提供发布能力。'),
               ]),
-              h('div', { style: { padding: '10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
+              h('div', { class: 'watch-role', 'data-role': 'down', style: { padding: '12px', border: focusRole.value === 'down' ? '1px solid var(--ink)' : '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
                 h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px' } }, [
                   h('strong', { style: { 'font-size': '12.5px' } }, '发送端（对外签发 Key / 主动推下游）'),
                   h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
                     h('input', { type: 'checkbox', checked: !!psForm.value.publisherEnabled, onChange: (ev) => toggleRole('publisherEnabled', ev.target.checked) }),
-                    h('span', null, '开启发送端'),
+                    h('span', null, '开启发送端（立即保存）'),
                   ]),
                 ]),
                 h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '开启后才会显示外接 Key 签发、下游推送目标、全客户端协议目录与推送按钮。'),
               ]),
             ]),
 
+            !psForm.value.enabled && (psForm.value.receiverEnabled || psForm.value.publisherEnabled)
+              ? h('p', { class: 'watch-alert' }, '同步总开关已关闭。开启总开关并保存同步配置后，已选角色才会运行。') : null,
+            focusRole.value === 'up' && !isReceiver.value
+              ? h('p', { class: 'cph-cfg-sub' }, '上游对接未运行。开启接收后，可填写上游地址、外接 Key，并设置自动拉取与更新确认方式。') : null,
+            focusRole.value === 'down' && !isPublisher.value
+              ? h('p', { class: 'cph-cfg-sub' }, '下游推送未运行。开启发送端后，可签发外接 Key、添加下游并管理推送。') : null,
             // ── Receiver: only needs to connect to upstream (advanced options collapsed) ──
             isReceiver.value
               ? h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '10px' } }, [
                   h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
                     h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
-                      h('strong', { style: { 'font-size': '12.5px' } }, '对接上游协议源'),
+                      h('strong', { class: 'watch-upstream', style: { 'font-size': '12.5px' } }, '对接上游协议源'),
                       h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, '填写上游地址和外接 Key。是否自动生效由高级设置决定。'),
                     ]),
                     h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(min(100%, 168px), 1fr))', gap: '6px', 'align-items': 'center' } }, [
@@ -12660,7 +12667,7 @@ export function create_SettingsDisguiseWatchPanel() {
               ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
                   h('div', { style: { padding: '10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '6px' } }, [
                     h('div', { class: 'row', style: { 'justify-content': 'space-between', 'flex-wrap': 'wrap', gap: '6px' } }, [
-                      h('strong', { style: { 'font-size': '12.5px' } }, '发送端设置'),
+                      h('strong', { class: 'watch-downstream', style: { 'font-size': '12.5px' } }, '发送端设置'),
                       h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, '拉取/订阅：/api/protocol-sync/feed · /subscribe'),
                     ]),
                     h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
@@ -12711,7 +12718,7 @@ export function create_SettingsDisguiseWatchPanel() {
                         h('strong', { style: { 'font-size': '12.5px' } }, `下游推送目标（${(psStatus.value?.subscribers || []).length} 台）`),
                         h('button', { type: 'button', class: 'btn sm primary', disabled: psBusy.value === 'push-all', onClick: () => pushNow({}) }, psBusy.value === 'push-all' ? '推送中...' : '一键全量推送'),
                       ]),
-                      h('div', { style: { display: 'grid', 'grid-template-columns': '1fr 1.4fr 1.2fr auto', gap: '5px' } }, [
+                      h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit,minmax(min(100%,140px),1fr))', gap: '5px' } }, [
                         h('input', { class: 'input', value: newSub.value.name, placeholder: '下游名', onInput: (ev) => { newSub.value.name = ev.target.value; } }),
                         h('input', { class: 'input mono', value: newSub.value.callbackUrl, placeholder: 'https://b.com/api/protocol-sync/receive', onInput: (ev) => { newSub.value.callbackUrl = ev.target.value; } }),
                         h('input', { class: 'input mono', type: 'password', value: newSub.value.callbackKey, placeholder: '下游接收密钥', onInput: (ev) => { newSub.value.callbackKey = ev.target.value; } }),
@@ -12847,6 +12854,39 @@ export function create_SettingsDisguiseWatchPanel() {
           ]),
         ]);
 
+      function navigate(target, role = '') {
+        view.value = target;
+        focusRole.value = role;
+        if (role === 'up') showReceiverAdvanced.value = true;
+        if (role && R.vue.nextTick) R.vue.nextTick(() => {
+          const root = document.querySelector('.watch-page');
+          const selector = role === 'up' && isReceiver.value ? '.watch-upstream' : role === 'down' && isPublisher.value ? '.watch-downstream' : `[data-role="${role}"]`;
+          root?.querySelector(selector)?.scrollIntoView({ block: 'nearest' });
+        });
+      }
+      function shortcuts() {
+        const w = status.value?.config;
+        const p = psStatus.value?.config;
+        const receiver = p?.enabled && p.receiverEnabled;
+        const publisher = p?.enabled && p.publisherEnabled;
+        const summary = (cfg, error, value) => error ? '读取失败 · 点击重试' : !cfg ? '正在读取…' : value;
+        const entry = (id, name, detail, hint, target, role = '') => h('button', {
+          key: id, class: 'watch-entry', type: 'button', 'aria-label': name,
+          onClick: () => {
+            navigate(target, role);
+            if ((target === 'sync' ? syncError : watchError).value) refresh();
+          },
+        }, [h('strong', null, name), h('span', null, detail), h('small', null, hint)]);
+        return h('div', { class: 'watch-entries' }, [
+          entry('schedule', '自动更新', summary(w, watchError.value, w?.enabled ? `每 ${w?.intervalMin} 分钟巡检` : '定时巡检未开启'),
+            `自动下载 · 热部署 · 告警${w?.autoDeploy ? '（已设自动部署）' : ''}`, 'settings'),
+          entry('up', '上游对接', summary(p, syncError.value, `${receiver ? '接收中' : '接收端关闭'} · ${psStatus.value?.upstreams?.length ?? 0} 个上游`),
+            receiver ? `${p.pullIntervalMin ? '每 ' + p.pullIntervalMin + ' 分钟拉取' : '仅推送或手动'} · ${p.autoApplyIncoming ? '自动生效' : '人工确认'}` : '接入上游 · 定时拉取 · 自动生效', 'sync', 'up'),
+          entry('down', '下游推送', summary(p, syncError.value, `${publisher ? '发送端开启' : '发送端关闭'} · ${psStatus.value?.subscribers?.length ?? 0} 个下游`),
+            '签发密钥 · 下游管理 · 推送设置', 'sync', 'down'),
+        ]);
+      }
+
       return () => {
         const syncView = view.value === 'sync';
         const data = syncView ? psStatus.value : status.value;
@@ -12856,9 +12896,11 @@ export function create_SettingsDisguiseWatchPanel() {
         const content = { settings, versions, audit, sync }[view.value];
         return h('div', { class: 'watch-page' }, [
           h('style', null, `.watch-page{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}.watch-page .row,.watch-page .cph-cfg-head{flex-wrap:wrap}.watch-page .cph-cfg-head{gap:10px}.watch-page :is(div,section,fieldset,input,select){min-width:0;overflow-wrap:anywhere}.watch-page fieldset{display:grid;gap:12px;grid-template-columns:minmax(0,1fr);border:0;padding:0;margin:0}.watch-page .watch-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.watch-page .watch-tabs{border-bottom:1px solid var(--border);gap:2px}.watch-tabs button{background:none;border:0;border-bottom:2px solid transparent;padding:10px 12px;color:var(--muted);font:inherit;cursor:pointer}.watch-tabs button[aria-pressed=true]{color:var(--ink);border-color:currentColor;font-weight:600}.watch-page .watch-filter{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}.watch-filter input{flex:1 1 160px}.watch-filter select{width:auto}.watch-page .watch-alert{font-size:13px;color:#b45309}.watch-page .cph-cfg-card{box-shadow:none}.watch-page .watch-bar .text-muted{font-size:12px}`),
+          h('style', null, `.watch-entries{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:10px}.watch-entry{display:grid;gap:6px;text-align:left;background:var(--surface);padding:12px 14px;border:1px solid var(--border);border-radius:9px;cursor:pointer;color:var(--ink);font:inherit}.watch-entry:hover,.watch-entry:focus-visible{border-color:var(--ink)}.watch-entry strong{font-size:14px}.watch-entry strong:after{content:'›';float:right}.watch-entry span{font-size:13px}.watch-entry small{color:var(--muted);font-size:12px}.watch-page .watch-role{scroll-margin:14px}@media(max-width:550px){.watch-entry{grid-template-columns:auto 1fr;gap:4px 10px}.watch-entry strong:after{display:none}.watch-entry span{text-align:right}.watch-entry small{grid-column:1/-1}}`),
+          shortcuts(),
           h('nav', { class: 'watch-bar watch-tabs', 'aria-label': '伪装监控分区' }, tabs.map(([id, title]) => h('button', {
             type: 'button', key: id, 'aria-pressed': view.value === id,
-            onClick: () => { view.value = id; },
+            onClick: () => navigate(id),
           }, title + (id === 'settings' && watchDraft.dirty.value || id === 'sync' && syncDraft.dirty.value ? ' · 未保存' : '')))),
           h('div', { class: 'watch-bar' }, [
             h('span', { class: 'text-muted' }, syncView ? `同步配置 · 修订 ${psStatus.value?.revision ?? '—'}` : `上次巡检：${fmtTimeBj(status.value?.state?.lastCheckAt)} · ${status.value?.running ? '巡检中' : status.value?.config?.enabled ? '定时巡检已开启' : '手动巡检'}`),

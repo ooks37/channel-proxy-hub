@@ -15808,6 +15808,13 @@ test('94. Monitor renders server settings, preserves edits across refresh and is
     const tick = () => new Promise(resolve => setImmediate(resolve));
     mount();
     await tick();
+    const openEntry = label => find('button', v => v.props['aria-label'] === label).props.onClick();
+    openEntry('上游对接');
+    assert.ok(find('div', v => v.props['data-role'] === 'up'));
+    openEntry('下游推送');
+    assert.ok(find('div', v => v.props['data-role'] === 'down'));
+    openEntry('自动更新');
+    assert.deepEqual(patch, [], 'navigation must not enable roles or change scheduling');
     click('巡检设置');
     const interval = () => find('select', () => true).props;
     assert.equal(interval().value, '120');
