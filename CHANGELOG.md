@@ -7,6 +7,14 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.16.3] — 2026-12-18
+
+- Gemini Web exposes a per-account (tier-dependent) model list. Its model sync now merges every enabled account instead of pruning the channel catalog down to the first account's list (production had shrunk to one model).
+
+## [v1.16.2] — 2026-12-18
+
+- Global router: canonical model keys now come from the backend for every channel, so newly added channels group correctly in the model matrix; target model dropdowns show readable names instead of internal ids (Gemini Web).
+
 ## [v1.16.1] — 2026-12-18
 
 - Manage which projects appear in the pod grid, sidebar and Magpie directory. Browser-local display preferences never disable accounts or change routing, and can be restored even after hiding every project.
