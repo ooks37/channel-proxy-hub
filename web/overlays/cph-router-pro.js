@@ -31,11 +31,17 @@ const CTX_SIM_PRESETS = [
   { label: '800K 极限(1M档)', tokens: 800000 },
 ];
 
-function normalizeCanonicalModelKey(raw) {
+export const CANONICAL_PREFIXES = ['pro/', 'sn-', 'trae-', 'zaicoding_', 'zai_', 'anthropic/', 'openai/', 'google/', 'deepseek-ai/', 'qwen/', 'meta-llama/', 'z-ai/', 'raccoon/', 'workbuddy-cn/', 'workbuddy-intl/', 'zcode-cn/', 'zcode-intl/', 'autoclaw-cn/', 'autoclaw-intl/', 'modelscope-cn/', 'modelscope-intl/', 'qoder-cn/', 'qoder-intl/', 'codearts/', 'huawei/', 'loomy/', 'imodel/', 'imodel-anthropic/', 'opencode/', 'officeace/', 'doubao/', 'doubao-work/', 'stepcode/', 'kimi-work/', 'kiro/', 'aws-quick/', 'phanthy-work/', 'bohrium/', 'bohr/', 'codex/', 'chatgpt/', 'gemini/', 'antigravity/', 'agy/', 'magpie/'];
+export function modelOptionLabel(m) {
+  const uid = String(m?.upstreamId || m?.modelId || '').trim();
+  const name = String(m?.displayName || m?.modelId || uid).trim();
+  return uid && uid !== m?.modelId ? `${name} · ${m.modelId}` : name;
+}
+export function normalizeCanonicalModelKey(raw) {
   return String(raw || '')
     .trim()
     .toLowerCase()
-    .replace(/^(sn-|trae-|zaicoding_|zai_|raccoon\/|workbuddy-cn\/|workbuddy-intl\/|zcode-cn\/|zcode-intl\/|autoclaw-cn\/|autoclaw-intl\/|magpie\/)/, '')
+    .replace(/^(pro\/|sn\-|trae\-|zaicoding\_|zai\_|anthropic\/|openai\/|google\/|deepseek\-ai\/|qwen\/|meta\-llama\/|z\-ai\/|raccoon\/|workbuddy\-cn\/|workbuddy\-intl\/|zcode\-cn\/|zcode\-intl\/|autoclaw\-cn\/|autoclaw\-intl\/|modelscope\-cn\/|modelscope\-intl\/|qoder\-cn\/|qoder\-intl\/|codearts\/|huawei\/|loomy\/|imodel\/|imodel\-anthropic\/|opencode\/|officeace\/|doubao\/|doubao\-work\/|stepcode\/|kimi\-work\/|kiro\/|aws\-quick\/|phanthy\-work\/|bohrium\/|bohr\/|codex\/|chatgpt\/|gemini\/|antigravity\/|agy\/|magpie\/)/, '')
     .replace(/-(p|sg|1017|solo|free)$/, '')
     .replace(/-(1017|sg)$/, '')
     .replace(/(\d)-(\d)/g, '$1.$2')
@@ -215,8 +221,8 @@ export function create_GlobalRouterView() {
         const map = new Map();
         const routedKeys = new Set();
         for (const r of routes.value) {
-          routedKeys.add(normalizeCanonicalModelKey(r.unifiedModel));
-          for (const al of r.aliases || []) routedKeys.add(normalizeCanonicalModelKey(al));
+          routedKeys.add(r.canonicalKey || normalizeCanonicalModelKey(r.unifiedModel));
+          for (const al of r.aliasKeys || (r.aliases || []).map(normalizeCanonicalModelKey)) routedKeys.add(al);
         }
         for (const ch of sortedChannels.value) {
           const cid = ch.meta?.id;
@@ -226,7 +232,7 @@ export function create_GlobalRouterView() {
             const uid = String(m.upstreamId || m.modelId || '').trim();
             const mid = String(m.modelId || uid).trim();
             if (!uid || mid.toLowerCase() === 'auto') continue;
-            const key = normalizeCanonicalModelKey(mid) || normalizeCanonicalModelKey(uid);
+            const key = m.canonicalKey || normalizeCanonicalModelKey(mid) || normalizeCanonicalModelKey(uid);
             if (!key) continue;
             let grp = map.get(key);
             if (!grp) {
@@ -241,7 +247,7 @@ export function create_GlobalRouterView() {
               map.set(key, grp);
             }
             if (!grp.entries.some((e) => e.channelId === cid)) {
-              grp.entries.push({ channelId: cid, upstreamModel: uid, enabledAccounts: accCnt, credits: String(m.capabilities?.credits || '').trim() });
+              grp.entries.push({ channelId: cid, upstreamModel: uid, upstreamLabel: modelOptionLabel(m), enabledAccounts: accCnt, credits: String(m.capabilities?.credits || '').trim() });
               if (accCnt > 0) grp.enabledChannelCount++;
             }
           }
@@ -1439,7 +1445,7 @@ export function create_GlobalRouterView() {
                               style: { flex: '1', 'min-width': '140px', height: '30px', 'font-size': '12px' },
                               value: t.upstreamModel,
                               onChange: (ev) => { t.upstreamModel = ev.target.value; },
-                            }, chModels.map((m) => h('option', { key: m.upstreamId || m.modelId, value: m.upstreamId || m.modelId }, m.upstreamId || m.modelId)))
+                            }, chModels.map((m) => h('option', { key: m.upstreamId || m.modelId, value: m.upstreamId || m.modelId }, modelOptionLabel(m))))
                           : h('input', {
                               type: 'text',
                               class: 'input mono',

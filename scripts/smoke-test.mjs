@@ -16479,3 +16479,26 @@ test('100. Directory visibility is local, reversible and scoped to the displayed
     click('管理显示'); click('全部恢复'); click('保存显示');
     assert.ok(prefs.visible('one') && !prefs.visible('two'));
 });
+
+
+test('101. Global router canonical keys and labels cover every channel (gemini web hex upstream ids)', async () => {
+    const fsMod = await import('node:fs');
+    const { normalizeModelKey } = await import('../dist/db/repos/model-repo.js');
+    const { CHANNEL_IDS } = await import('../dist/types/channel.js');
+    const ui = await import('../dist/web/assets/cph-router-pro.js');
+    for (const p of ui.CANONICAL_PREFIXES) assert.equal(normalizeModelKey(p + 'probe-model'), 'probe-model', 'backend must strip ' + p);
+    for (const cid of CHANNEL_IDS) {
+        const sample = `${cid}/sample-model`;
+        assert.equal(ui.normalizeCanonicalModelKey(sample), normalizeModelKey(sample), 'frontend/backend normalization drift for ' + cid);
+    }
+    assert.equal(ui.modelOptionLabel({ modelId: 'gemini-pro', upstreamId: 'e6fa609c3fa255c0', displayName: 'Gemini Pro' }), 'Gemini Pro · gemini-pro');
+    assert.equal(ui.modelOptionLabel({ modelId: 'kimi-k3-1', upstreamId: 'kimi-k3-1' }), 'kimi-k3-1');
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        const j = (await app.inject({ method: 'GET', url: '/api/global-router/routes' })).json();
+        assert.equal(j.channelModels.gemini.find((m) => m.modelId === 'gemini-pro').canonicalKey, 'gemini-pro');
+        assert.ok(j.routes.every((x) => typeof x.canonicalKey === 'string'));
+        const src = fsMod.readFileSync(new URL('../web/overlays/cph-router-pro.js', import.meta.url), 'utf8');
+        assert.ok(src.includes('modelOptionLabel(m)') && !src.includes('}, m.upstreamId || m.modelId)))'), 'target dropdown must show readable labels');
+    } finally { await app.close(); }
+});

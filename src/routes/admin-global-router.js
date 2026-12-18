@@ -1,4 +1,5 @@
 import { CHANNEL_IDS, isChannelId } from '../types/channel.js';
+import { normalizeModelKey } from '../db/repos/model-repo.js';
 import { getEffectiveNearestExpiryAt, getShortTermExpiringInfo } from '../core/router/account-selector.js';
 import { getCustomApiKeyCount, getCustomApiWeight, getCustomApiLatencyMs } from '../channels/custom-api/index.js';
 function redactEndpointBaseUrl(rawUrl) {
@@ -140,7 +141,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             const rawModels = deps.modelRepo
                 ? deps.modelRepo.listByChannel(cid)
                 : deps.registry[cid].meta.defaultModels;
-            channelModels[cid] = rawModels;
+            channelModels[cid] = rawModels.map((m) => ({ ...m, canonicalKey: normalizeModelKey(m.modelId) || normalizeModelKey(m.upstreamId) }));
             if (enabled.length > 0) {
                 const blocked = [];
                 for (const m of rawModels) {
@@ -210,7 +211,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             discoveredModels: Array.isArray(a.credentials?._discoveredModels) ? a.credentials._discoveredModels : [],
         }));
         return {
-            routes,
+            routes: routes.map((r) => ({ ...r, canonicalKey: normalizeModelKey(r.unifiedModel), aliasKeys: (r.aliases || []).map(normalizeModelKey).filter(Boolean) })),
             runtime,
             channelPools,
             channelModels,

@@ -1,8 +1,8 @@
-import { healthPanel } from './cph-update-health.js?v=1.16.1';
-import { createMagpieService } from './cph-magpie-service.js?v=1.16.1';
+import { healthPanel } from './cph-update-health.js?v=1.16.2';
+import { createMagpieService } from './cph-magpie-service.js?v=1.16.2';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.16.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.16.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.16.2';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.16.2';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
