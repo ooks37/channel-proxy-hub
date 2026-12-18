@@ -9,8 +9,12 @@ Group=zyapi-magpie
 StateDirectory=zyapi-magpie
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/zyapi-magpie
-Environment=HOME=/var/lib/zyapi-magpie MAGPIE_NO_ACCOUNTS=1 MAGPIE_GATEWAY_PORT=3425 GOMAXPROCS=2
-ExecStart=/opt/zyapi-magpie/magpie serve
+Environment=HOME=/var/lib/zyapi-magpie MAGPIE_GATEWAY_PORT=3425 GOMAXPROCS=2
+Environment=PATH=/opt/zyapi-magpie/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# The loopback web API behind ZYAPI's account management. The key is generated once
+# by magpie-controller.sh and read by ZYAPI from the same file (root only, 0600).
+EnvironmentFile=/opt/zyapi-magpie/web.env
+ExecStart=/opt/zyapi-magpie/magpie serve --web=127.0.0.1:3430
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15
@@ -25,8 +29,9 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 CapabilityBoundingSet=
 UMask=0077
-MemoryMax=768M
-TasksMax=192
+# Plugin installs run Bun and providers may be signed in through their own CLIs.
+MemoryMax=1536M
+TasksMax=256
 
 [Install]
 WantedBy=multi-user.target

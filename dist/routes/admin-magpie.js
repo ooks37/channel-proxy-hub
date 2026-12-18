@@ -4,6 +4,7 @@
 
 import crypto from 'node:crypto';
 import { registerMagpieService } from './admin-magpie-service.js';
+import { registerMagpieWeb } from './admin-magpie-web.js';
 import {
     MAGPIE_DEFAULT_PORT,
     MAGPIE_PROTOCOL_VALUES,
@@ -108,6 +109,7 @@ function normalizePublicOrigin(raw) {
 
 export function registerAdminMagpieRoutes(app, deps) {
     registerMagpieService(app);
+    registerMagpieWeb(app);
     const db = deps.db;
     const readRow = () => db.prepare('SELECT value FROM app_meta WHERE key = ?').get(STATE_KEY)?.value || '';
     const saveState = (state) => {

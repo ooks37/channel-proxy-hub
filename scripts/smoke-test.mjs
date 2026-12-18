@@ -15853,3 +15853,417 @@ test('95. Magpie directory separates sources and agents, matches accounts and re
     assert.ok(rows.some(e => e.key === 'live:my-local' && !e.enabled));
     assert.ok(rows.filter(e => e.kind === 'agent').every(e => !e.direct && !e.rows.length));
 });
+
+test('96. Magpie account console proxies the loopback web API with strict allowlists, sanitized secrets and full UI account flows', async () => {
+    const fsMod = await import('node:fs');
+    const httpMod = await import('node:http');
+    const {
+        buildProviderSaveBody,
+        publicProvider,
+        publicSignIn,
+        publicPluginProvider,
+        publicHeld,
+        publicPrompt,
+        safeErrorText,
+        publicError,
+    } = await import('../dist/routes/admin-magpie-web.js');
+
+    // 1. Provider save bodies for every non-direct catalog preset
+    assert.throws(() => buildProviderSaveBody({ preset: 'not-a-preset', apiKey: 'k' }), /未知的供应商预设/);
+    assert.deepEqual(buildProviderSaveBody({ preset: 'anthropic', apiKey: 'sk-ant-123' }), { preset: 'anthropic', new: true, key: 'sk-ant-123' });
+    assert.deepEqual(buildProviderSaveBody({ preset: 'anthropic', apiKey: 'sk-ant-123', name: 'Claude 主账号' }), { preset: 'anthropic', new: true, name: 'Claude 主账号', key: 'sk-ant-123' });
+    assert.throws(() => buildProviderSaveBody({ preset: 'anthropic' }), /请填写 API Key/);
+    assert.throws(() => buildProviderSaveBody({ preset: 'anthropic', apiKey: 'line1\nline2' }), /单行可打印字符/);
+    assert.deepEqual(buildProviderSaveBody({ preset: 'opencode-zen' }), { preset: 'opencode-zen', new: true });
+    assert.deepEqual(buildProviderSaveBody({ preset: 'kilo', apiKey: '' }), { preset: 'kilo', new: true });
+
+    assert.deepEqual(buildProviderSaveBody({ preset: 'azure', endpoint: 'myres', apiKey: 'az-key' }), { preset: 'azure', new: true, chat: 'https://myres.openai.azure.com', key: 'az-key' });
+    assert.deepEqual(buildProviderSaveBody({ preset: 'azure', endpoint: 'https://myres.openai.azure.com/', apiKey: 'az-key' }), { preset: 'azure', new: true, chat: 'https://myres.openai.azure.com', key: 'az-key' });
+    assert.throws(() => buildProviderSaveBody({ preset: 'azure', apiKey: 'az-key' }), /Azure 端点不能为空/);
+    assert.throws(() => buildProviderSaveBody({ preset: 'azure', endpoint: 'ftp://x.example', apiKey: 'az-key' }), /只支持 http 或 https/);
+
+    assert.deepEqual(buildProviderSaveBody({ preset: 'remote-magpie', endpoint: '192.168.1.20:3425', apiKey: 'mgw-123' }), { preset: 'remote-magpie', new: true, chat: 'http://192.168.1.20:3425', key: 'mgw-123' });
+    assert.throws(() => buildProviderSaveBody({ preset: 'remote-magpie', endpoint: 'http://u:p@192.168.1.20:3425', apiKey: 'mgw-123' }), /不能包含账号或密码/);
+
+    assert.deepEqual(buildProviderSaveBody({ preset: 'bailian-decision', region: 'cn-beijing', workspace: 'ws-abc123', apiKey: 'sk-b' }), {
+        preset: 'bailian-decision', new: true, decide: 'https://ws-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', key: 'sk-b',
+    });
+    assert.deepEqual(buildProviderSaveBody({ preset: 'bailian-decision', region: 'token-plan', apiKey: 'sk-b' }), {
+        preset: 'bailian-decision', new: true, decide: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', key: 'sk-b',
+    });
+    assert.throws(() => buildProviderSaveBody({ preset: 'bailian-decision', region: 'cn-beijing', apiKey: 'sk-b' }), /Workspace ID/);
+    assert.throws(() => buildProviderSaveBody({ preset: 'bailian-decision', region: 'mars-1', workspace: 'ws-abc123', apiKey: 'sk-b' }), /未知的百炼区域/);
+    // A live preset definition overrides the baked-in region template.
+    const liveBailian = { id: 'bailian-decision', regions: [{ id: 'cn-beijing', decide: 'https://{WorkspaceId}.live.example/v1' }] };
+    assert.equal(buildProviderSaveBody({ preset: 'bailian-decision', region: 'cn-beijing', workspace: 'ws-live', apiKey: 'sk-b' }, liveBailian).decide, 'https://ws-live.live.example/v1');
+
+    assert.deepEqual(buildProviderSaveBody({ preset: 'cloudflare-jev', apiKey: 'cf-key' }), { preset: 'cloudflare-jev', new: true, key: 'cf-key' });
+    assert.deepEqual(buildProviderSaveBody({ preset: 'cloudflare-jev', decide: 'https://api.cloudflare.com/client/v4/accounts/abc/ai/run', apiKey: 'cf-key' }), {
+        preset: 'cloudflare-jev', new: true, decide: 'https://api.cloudflare.com/client/v4/accounts/abc/ai/run', key: 'cf-key',
+    });
+
+    assert.deepEqual(buildProviderSaveBody({ preset: 'google-vertex', project: 'my-proj-123' }), { preset: 'google-vertex', new: true, vertex: { project: 'my-proj-123', location: 'global' } });
+    assert.deepEqual(buildProviderSaveBody({ preset: 'google-vertex', apiKey: 'vk' }), { preset: 'google-vertex', new: true, vertex: { location: 'global' }, key: 'vk' });
+    assert.throws(() => buildProviderSaveBody({ preset: 'google-vertex' }), /Vertex 需要 Cloud 项目 ID 或 API Key/);
+    assert.throws(() => buildProviderSaveBody({ preset: 'google-vertex', project: 'bad project' }), /项目 ID 格式无效/);
+    assert.throws(() => buildProviderSaveBody({ preset: 'google-vertex', project: 'my-proj-123', location: 'moon-1' }), /Vertex 区域格式无效/);
+    assert.throws(() => buildProviderSaveBody({ preset: 'google-vertex', project: 'my-proj-123', credentials: 'relative/path.json' }), /绝对路径/);
+
+    assert.deepEqual(buildProviderSaveBody({ preset: 'ollama', address: 'http://127.0.0.1:11434' }), {
+        preset: 'ollama', new: true,
+        chat: 'http://127.0.0.1:11434/v1', anthropic: 'http://127.0.0.1:11434', decide: 'http://127.0.0.1:11434/v1',
+    });
+    assert.deepEqual(buildProviderSaveBody({ preset: 'gpustack', address: '10.0.0.5:8080', apiKey: 'gp' }), { preset: 'gpustack', new: true, chat: 'http://10.0.0.5:8080/v1', key: 'gp' });
+    assert.deepEqual(buildProviderSaveBody({ preset: 'llamacpp' }), { preset: 'llamacpp', new: true });
+    assert.throws(() => buildProviderSaveBody({ preset: 'ollama', address: 'ftp://localhost:1' }), /只支持 http 或 https/);
+
+    // 2. Sanitizers drop secrets and unknown fields
+    const rawProvider = {
+        id: 'deepseek', name: 'DeepSeek', preset: 'deepseek', rawKey: 'sk-leaked-raw-key', key: { set: true, masked: 'sk-l…-aaa', optional: false, value: 'sk-secret' },
+        keyList: [{ id: '57b584bf90', masked: 'sk-l…-aaa', active: true, on: true, secret: 'sk-secret-2' }],
+        account: { agent: 'zcode', user: 'API key …-123', token: 'tok-secret', logins: [{ agent: 'plugin:zcode', user: 'API key …-123', on: true, active: true, token: 'tok-secret', secret: 'x' }] },
+        models: [{ id: 'm1' }, { id: 'm2' }],
+    };
+    const clean = publicProvider(rawProvider);
+    assert.deepEqual(Object.keys(clean.key).sort(), ['masked', 'optional', 'set']);
+    assert.deepEqual(Object.keys(clean.keys[0]).sort(), ['active', 'id', 'masked', 'name', 'on', 'plan', 'protocol']);
+    assert.deepEqual(Object.keys(clean.account.logins[0]).sort(), ['active', 'agent', 'lapsed', 'on', 'own', 'plan', 'user']);
+    const providerText = JSON.stringify(clean);
+    assert.ok(!providerText.includes('sk-secret') && !providerText.includes('tok-secret') && !providerText.includes('rawKey'));
+    assert.equal(clean.modelsCount, 2);
+    const signIn = publicSignIn({ id: 'sess-1234', agent: 'claude', state: 'waiting', url: 'https://claude.ai/oauth', pasteCode: true, secret: 'hidden' });
+    assert.equal(signIn.id, 'sess-1234');
+    assert.ok(!('secret' in signIn));
+    const pp = publicPluginProvider({ id: 'zcode', pid: 'zcode', name: 'ZCode', spec: '@magpie-community/opencode-zcode-auth@latest', methods: [{ type: 'oauth', label: 'Z.ai', secret: 'hidden' }], raw: 'hidden' });
+    assert.deepEqual(pp.methods, [{ type: 'oauth', label: 'Z.ai', placeholder: '', keyless: false, keyAsked: false }]);
+    assert.ok(!JSON.stringify(pp).includes('hidden'));
+    assert.deepEqual(publicHeld({ spec: 'pkg', report: { warns: 1, findings: [{ level: 'warn', file: 'a.js', line: 1, text: 'careful', extra: 'x' }] } }), {
+        spec: 'pkg', report: { warns: 1, more: 0, findings: [{ kind: '', level: 'warn', file: 'a.js', line: 1, text: 'careful' }] },
+    });
+    assert.equal(publicPrompt({ type: 'select', key: 'site', message: 'Pick', options: [{ label: 'A', value: 'a', extra: 1 }] }).options[0].value, 'a');
+    const leaked = safeErrorText('failed MAGPIE_WEB_KEY=abcdef1234567890 magpie_web_3430=abcdef1234567890 sk-abcdefgh12345678 ?k=abcdef&x=1');
+    assert.ok(!leaked.includes('abcdef1234567890') && !leaked.includes('sk-abcdefgh12345678') && !leaked.includes('?k=abcdef'));
+    assert.equal(publicError({ error: 'bad key sk-abcdefgh12345678' }), 'bad key sk-***');
+
+    // 3. Mock loopback Magpie web server enforcing the cookie contract
+    const webKey = 'testwebkey1234567890';
+    let webPort = 0;
+    const calls = [];
+    const signins = new Map();
+    let heldMode = true;
+    const providersFixture = () => ([
+        { id: 'deepseek', name: 'DeepSeek', preset: 'deepseek', icon: 'deepseek', host: 'api.deepseek.com', off: false, ready: true, modelsCount: 2,
+          key: { set: true, masked: 'sk-l…-aaa', optional: false }, rawKey: 'sk-leaked-raw-key',
+          keyList: [{ id: '57b584bf90', masked: 'sk-l…-aaa', active: true, on: true, secret: 'sk-secret-2' }, { id: '2537c361c0', name: 'second', masked: 'sk-l…-bbb', active: false, on: true }] },
+        { id: 'azure', name: 'Azure', preset: 'azure', host: 'myres.openai.azure.com', off: false, ready: true, modelsCount: 1,
+          key: { set: true, masked: 'az-k…-123', optional: false }, keyList: [] },
+        { id: 'zcode', name: 'ZCode', preset: '', host: 'api.z.ai', off: false, ready: true, modelsCount: 5,
+          key: { set: false, masked: '', optional: true }, keyList: [],
+          account: { user: 'API key …-123', agent: 'zcode', agentName: 'ZCode', token: 'tok-secret', logins: [
+              { agent: 'plugin:zcode', user: 'API key …-123', active: true, on: true, token: 'tok-secret' },
+              { agent: 'plugin:zcode', user: 'API key …real', active: false, on: true },
+          ] } },
+    ]);
+    const webSrv = httpMod.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8');
+            let body = null;
+            if (raw) { try { body = JSON.parse(raw); } catch { body = null; } }
+            const expectedCookie = `magpie_web_${webPort}=${webKey}`;
+            const json = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+            if (req.headers.cookie !== expectedCookie) return json(401, { error: 'bad cookie' });
+            calls.push({ method: req.method, url: req.url, body });
+            if (req.url === '/api/providers') return json(200, {
+                providers: providersFixture(),
+                presets: [{ id: 'ollama', kind: 'local', chat: 'http://localhost:11434/v1', anthropic: 'http://localhost:11434', decide: 'http://localhost:11434/v1', noKey: true }],
+                plugins: [{ id: 'zcode', pid: 'zcode', name: 'ZCode', spec: '@magpie-community/opencode-zcode-auth@latest', signedIn: true,
+                    methods: [{ type: 'oauth', label: 'Z.ai GLM Coding Plan' }, { type: 'api', label: 'GLM API key' }] }],
+                movable: ['zcode'], movesTo: { zcode: '@magpie-community/opencode-zcode-auth' }, noNew: ['antigravity'], onPlugins: [],
+            });
+            if (req.url === '/api/plugins') return json(200, {
+                plugins: [{ spec: '@magpie-community/opencode-zcode-auth@latest', version: '0.1.84', providers: ['ZCode'], moved: ['zcode'], auto: true, secret: 'hidden' }],
+                bun: true,
+            });
+            if (req.url === '/api/provider/save') return json(200, { providers: providersFixture() });
+            if (req.url === '/api/provider/on' || req.url === '/api/provider/off' || req.url === '/api/provider/delete' || req.url === '/api/provider/models') return json(200, { providers: providersFixture() });
+            if (req.url === '/api/keys/add') {
+                if (body?.key === 'sk-bad-key') return json(400, { error: 'provider refused sk-supersecret12345678' });
+                return json(200, { providers: providersFixture() });
+            }
+            if (req.url === '/api/keys/on' || req.url === '/api/keys/off' || req.url === '/api/keys/remove') return json(200, { providers: providersFixture() });
+            if (req.url === '/api/signin') {
+                const id = body?.agent === 'codex' && body?.site === 'device' ? 'dev-1234' : 'sess-1234';
+                const state = { id, agent: body?.agent || '', state: 'waiting', url: 'https://auth.example/' + (body?.agent || 'x'), pasteCode: body?.agent === 'claude', secret: 'hidden' };
+                if (body?.agent === 'codex' && body?.site === 'device') { state.url = 'https://auth.openai.com/codex/device'; state.code = 'ABCD-1234'; state.pasteCode = false; }
+                signins.set(id, state);
+                return json(200, state);
+            }
+            if (req.url.startsWith('/api/signin/claude-token')) return json(200, { user: 'Claude setup-token abc123' });
+            if (req.url.startsWith('/api/signin/') && req.url.endsWith('/callback')) {
+                const id = req.url.split('/')[3];
+                const s = signins.get(id);
+                if (!s) return json(404, { error: 'not found' });
+                s.state = 'done'; s.user = 'Claude user';
+                return json(200, s);
+            }
+            if (req.url.startsWith('/api/signin/') && req.url.endsWith('/cancel')) { res.writeHead(204); res.end(); return; }
+            if (req.url.startsWith('/api/signin/')) {
+                const id = req.url.split('/')[3];
+                const s = signins.get(id);
+                return s ? json(200, s) : json(404, { error: 'not found' });
+            }
+            if (req.url === '/api/plugin-signin/prompt') {
+                if (!body?.key) return json(200, { inputs: {}, prompt: { type: 'select', key: 'site', message: 'Where is the key from?', options: [{ label: 'Z.ai', value: 'zai' }, { label: 'BigModel', value: 'bigmodel' }] } });
+                return json(200, { inputs: { ...(body.inputs || {}), site: body.value }, prompt: null });
+            }
+            if (req.url === '/api/plugin-signin') {
+                if (body?.key === 'sk-bad-key') return json(200, { error: 'bad key sk-supersecret12345678' });
+                if (body?.method === 0) {
+                    const state = { id: 'plug-5678', agent: 'zcode', state: 'waiting', url: 'https://chat.z.ai/oauth/authorize?x=1', instructions: 'Sign in to Z.ai', secret: 'hidden' };
+                    signins.set('plug-5678', state);
+                    return json(200, state);
+                }
+                return json(200, { id: '', agent: 'zcode', url: '', state: 'done' });
+            }
+            if (req.url === '/api/plugins/add') {
+                if (heldMode && body?.seen === 0) {
+                    return json(200, { held: { spec: body.spec, report: { warns: 2, findings: [
+                        { kind: 'skill', level: 'warn', file: 'index.mjs', line: 3, text: 'warning one' },
+                        { kind: 'skill', level: 'warn', file: 'package.json', line: 0, text: 'warning two' },
+                    ] } } });
+                }
+                return json(200, { plugins: [{ spec: body.spec + '@latest', version: '1.0.0' }] });
+            }
+            if (req.url === '/api/plugins/remove' || req.url === '/api/plugins/off') return json(200, { plugins: [] });
+            if (req.url === '/api/login/on' || req.url === '/api/login/off' || req.url === '/api/login/forget' || req.url === '/api/login/switch') return json(200, { providers: providersFixture() });
+            return json(404, { error: 'not_found' });
+        });
+    });
+    await new Promise((r) => webSrv.listen(0, '127.0.0.1', r));
+    webPort = webSrv.address().port;
+
+    const prev = {
+        ADMIN_PASSWORD: process.env.ADMIN_PASSWORD,
+        CPH_MAGPIE_WEB_URL: process.env.CPH_MAGPIE_WEB_URL,
+        CPH_MAGPIE_WEB_KEY: process.env.CPH_MAGPIE_WEB_KEY,
+    };
+    process.env.ADMIN_PASSWORD = 'magpie-console-pass';
+    process.env.CPH_MAGPIE_WEB_URL = `http://127.0.0.1:${webPort}`;
+    process.env.CPH_MAGPIE_WEB_KEY = webKey;
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        // Admin auth is required for every console route
+        const unauth = await app.inject({ method: 'GET', url: '/api/magpie/console' });
+        assert.equal(unauth.statusCode, 401);
+        const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { password: 'magpie-console-pass' } });
+        assert.equal(login.statusCode, 200, login.body);
+        const auth = { authorization: `Bearer ${login.json().token}` };
+        const getConsole = async () => {
+            const r = await app.inject({ method: 'GET', url: '/api/magpie/console', headers: auth });
+            assert.equal(r.statusCode, 200, r.body);
+            return r.json();
+        };
+        const postConsole = (payload) => app.inject({ method: 'POST', url: '/api/magpie/console', headers: auth, payload });
+        const waitJob = async () => {
+            for (let i = 0; i < 80; i += 1) {
+                const st = await getConsole();
+                if (!st.job) return st;
+                await new Promise((r) => setTimeout(r, 25));
+            }
+            throw new Error('job did not finish');
+        };
+        const lastCall = (url) => [...calls].reverse().find((c) => c.url === url);
+
+        // 4. Console state is rebuilt and sanitized
+        const st0 = await getConsole();
+        assert.equal(st0.available, true, JSON.stringify(st0));
+        assert.ok(!JSON.stringify(st0).includes('sk-secret') && !JSON.stringify(st0).includes('tok-secret') && !JSON.stringify(st0).includes('rawKey'));
+        assert.ok(!JSON.stringify(st0).includes(webKey));
+        assert.equal(st0.providers.length, 3);
+        assert.equal(st0.providers[0].keys.length, 2);
+        assert.equal(st0.providers[2].account.logins.length, 2);
+        assert.equal(st0.pluginProviders[0].pid, 'zcode');
+        assert.equal(st0.installed[0].spec, '@magpie-community/opencode-zcode-auth@latest');
+        assert.equal(st0.movesTo.zcode, '@magpie-community/opencode-zcode-auth');
+        assert.deepEqual(st0.noNew, ['antigravity']);
+
+        // 5. Provider save/toggle/delete/refresh and key management
+        let r = await postConsole({ action: 'provider.save', preset: 'anthropic', apiKey: 'sk-ant-123' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/provider/save').body, { preset: 'anthropic', new: true, key: 'sk-ant-123' });
+        r = await postConsole({ action: 'provider.save', preset: 'azure', endpoint: 'myres', apiKey: 'az-key' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/provider/save').body, { preset: 'azure', new: true, chat: 'https://myres.openai.azure.com', key: 'az-key' });
+        r = await postConsole({ action: 'provider.save', preset: 'nope', apiKey: 'k' });
+        assert.equal(r.statusCode, 400);
+        r = await postConsole({ action: 'provider.save', preset: 'anthropic', apiKey: 'sk-ant-123', name: 'bad\nname' });
+        assert.equal(r.statusCode, 400);
+        r = await postConsole({ action: 'provider.save', preset: 'remote-magpie', endpoint: 'http://u:p@host:1', apiKey: 'k' });
+        assert.equal(r.statusCode, 400);
+
+        r = await postConsole({ action: 'provider.toggle', provider: 'deepseek', on: false });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/provider/off').body, { id: 'deepseek' });
+        r = await postConsole({ action: 'provider.toggle', provider: 'deepseek', on: true });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/provider/on').body, { id: 'deepseek' });
+        r = await postConsole({ action: 'provider.toggle', provider: '../bad', on: true });
+        assert.equal(r.statusCode, 400);
+        r = await postConsole({ action: 'provider.delete', provider: 'deepseek' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/provider/delete').body, { id: 'deepseek' });
+        r = await postConsole({ action: 'provider.refresh', provider: 'deepseek' });
+        assert.equal(r.statusCode, 202, r.body);
+        const afterRefresh = await waitJob();
+        assert.ok(afterRefresh.history.some((h) => h.label === '刷新供应商模型' && h.success));
+        assert.deepEqual(lastCall('/api/provider/models').body, { id: 'deepseek' });
+
+        r = await postConsole({ action: 'key.add', provider: 'deepseek', apiKey: 'sk-second-key' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/keys/add').body, { id: 'deepseek', key: 'sk-second-key' });
+        r = await postConsole({ action: 'key.add', provider: 'deepseek', apiKey: 'sk-bad-key' });
+        assert.equal(r.statusCode, 502);
+        assert.ok(!r.body.includes('sk-supersecret12345678') && r.body.includes('sk-***'), r.body);
+        r = await postConsole({ action: 'key.toggle', provider: 'deepseek', ref: '2537c361c0', on: false });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/keys/off').body, { id: 'deepseek', ref: '2537c361c0' });
+        r = await postConsole({ action: 'key.remove', provider: 'deepseek', ref: '2537c361c0' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/keys/remove').body, { id: 'deepseek', ref: '2537c361c0' });
+        r = await postConsole({ action: 'key.toggle', provider: 'deepseek', ref: 'bad ref!' });
+        assert.equal(r.statusCode, 400);
+
+        // 6. Built-in subscription sign-in lifecycle
+        r = await postConsole({ action: 'signin.start', agent: 'zcode' });
+        assert.equal(r.statusCode, 400, 'plugin-backed subscriptions must not use built-in signin');
+        r = await postConsole({ action: 'signin.start', agent: 'claude' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.equal(r.json().signin.id, 'sess-1234');
+        assert.equal(r.json().signin.pasteCode, true);
+        assert.ok(!r.body.includes('hidden'));
+        assert.deepEqual(lastCall('/api/signin').body, { agent: 'claude', linkOnly: true, away: true });
+        r = await postConsole({ action: 'signin.start', agent: 'codex', site: 'device' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.equal(r.json().signin.code, 'ABCD-1234');
+        assert.deepEqual(lastCall('/api/signin').body, { agent: 'codex', site: 'device', linkOnly: true, away: true });
+        r = await postConsole({ action: 'signin.start', agent: 'codex', site: 'weird' });
+        assert.equal(r.statusCode, 400);
+        r = await postConsole({ action: 'signin.status', id: 'sess-1234' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.equal(r.json().signin.state, 'waiting');
+        r = await postConsole({ action: 'signin.callback', id: 'sess-1234', url: 'https://auth.example/cb?code=abc' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/signin/sess-1234/callback').body, { url: 'https://auth.example/cb?code=abc' });
+        r = await postConsole({ action: 'signin.status', id: 'sess-1234' });
+        assert.equal(r.json().signin.state, 'done');
+        r = await postConsole({ action: 'signin.cancel', id: 'sess-1234' });
+        assert.equal(r.statusCode, 200, r.body);
+        r = await postConsole({ action: 'signin.status', id: '../bad' });
+        assert.equal(r.statusCode, 400);
+        r = await postConsole({ action: 'signin.claudeToken', token: 'sk-ant-oat01-1234567890abcdef' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/signin/claude-token').body, { token: 'sk-ant-oat01-1234567890abcdef' });
+        r = await postConsole({ action: 'signin.claudeToken', token: 'short' });
+        assert.equal(r.statusCode, 400);
+
+        // 7. Plugin prompt / sign-in flows
+        r = await postConsole({ action: 'plugin.prompt', pid: 'nope', method: 0, inputs: {} });
+        assert.equal(r.statusCode, 400);
+        r = await postConsole({ action: 'plugin.prompt', pid: 'zcode', method: 0, inputs: {} });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.equal(r.json().prompt.key, 'site');
+        assert.deepEqual(r.json().prompt.options.map((o) => o.value), ['zai', 'bigmodel']);
+        r = await postConsole({ action: 'plugin.prompt', pid: 'zcode', method: 0, inputs: {}, key: 'site', value: 'zai' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.equal(r.json().prompt, null);
+        assert.deepEqual(r.json().inputs, { site: 'zai' });
+        r = await postConsole({ action: 'plugin.signin', pid: 'zcode', method: 0, inputs: { site: 'zai' } });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.equal(r.json().done, false);
+        assert.equal(r.json().signin.id, 'plug-5678');
+        assert.equal(r.json().signin.url, 'https://chat.z.ai/oauth/authorize?x=1');
+        r = await postConsole({ action: 'plugin.signin', pid: 'zcode', method: 1, inputs: { site: 'zai' }, key: 'sk-zcode-key' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.equal(r.json().done, true);
+        assert.deepEqual(lastCall('/api/plugin-signin').body, { provider: 'zcode', method: 1, inputs: { site: 'zai' }, key: 'sk-zcode-key' });
+        r = await postConsole({ action: 'plugin.signin', pid: 'zcode', method: 1, inputs: {}, key: 'sk-bad-key' });
+        assert.equal(r.statusCode, 400, r.body);
+        assert.ok(!r.body.includes('sk-supersecret12345678') && r.body.includes('sk-***'), r.body);
+
+        // 8. Plugin install job: held warning report, then confirm with seen count
+        r = await postConsole({ action: 'plugin.add', spec: 'left-pad', seen: 0 });
+        assert.equal(r.statusCode, 400);
+        r = await postConsole({ action: 'plugin.add', spec: '@magpie-community/opencode-zcode-auth', seen: 0 });
+        assert.equal(r.statusCode, 202, r.body);
+        const afterHeld = await waitJob();
+        assert.equal(afterHeld.history[0].success, false);
+        assert.equal(afterHeld.history[0].held.spec, '@magpie-community/opencode-zcode-auth');
+        assert.equal(afterHeld.history[0].held.report.warns, 2);
+        assert.equal(afterHeld.history[0].held.report.findings.length, 2);
+        assert.ok(!JSON.stringify(afterHeld.history[0].held).includes('hidden'));
+        r = await postConsole({ action: 'plugin.add', spec: '@magpie-community/opencode-zcode-auth', seen: 2 });
+        assert.equal(r.statusCode, 202, r.body);
+        const afterInstall = await waitJob();
+        assert.equal(afterInstall.history[0].success, true);
+        assert.equal(lastCall('/api/plugins/add').body.seen, 2);
+        r = await postConsole({ action: 'plugin.add', spec: '@magpie-community/opencode-zcode-auth', seen: -1 });
+        assert.equal(r.statusCode, 400);
+        r = await postConsole({ action: 'plugin.toggle', spec: '@magpie-community/opencode-zcode-auth', off: true });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/plugins/off').body, { spec: '@magpie-community/opencode-zcode-auth', off: true });
+        r = await postConsole({ action: 'plugin.toggle', spec: '@magpie-community/opencode-zcode-auth', off: 'yes' });
+        assert.equal(r.statusCode, 400);
+        r = await postConsole({ action: 'plugin.remove', spec: '@magpie-community/opencode-zcode-auth' });
+        assert.equal(r.statusCode, 202, r.body);
+        const afterRemove = await waitJob();
+        assert.ok(afterRemove.history.some((h) => h.label === '卸载插件' && h.success));
+
+        // 9. Account login management
+        r = await postConsole({ action: 'account.switch', agent: 'plugin:zcode', user: 'API key …real' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/login/switch').body, { agent: 'plugin:zcode', user: 'API key …real' });
+        r = await postConsole({ action: 'account.toggle', agent: 'plugin:zcode', user: 'API key …real', on: false });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/login/off').body, { agent: 'plugin:zcode', user: 'API key …real' });
+        r = await postConsole({ action: 'account.forget', agent: 'plugin:zcode', user: 'API key …real' });
+        assert.equal(r.statusCode, 200, r.body);
+        assert.deepEqual(lastCall('/api/login/forget').body, { agent: 'plugin:zcode', user: 'API key …real' });
+        r = await postConsole({ action: 'account.toggle', agent: 'plugin:zcode', user: 'API key …real' });
+        assert.equal(r.statusCode, 400);
+        r = await postConsole({ action: 'account.forget', agent: '../bad', user: 'x' });
+        assert.equal(r.statusCode, 400);
+
+        // 10. Unknown actions and wrong HTTP shape
+        r = await postConsole({ action: 'shell.exec' });
+        assert.equal(r.statusCode, 400);
+        r = await postConsole({});
+        assert.equal(r.statusCode, 400);
+
+        // 11. UI markers: every entry exposes an add-account path; no stale read-only copy
+        const directoryUi = fsMod.readFileSync(new URL('../web/overlays/cph-magpie-directory.js', import.meta.url), 'utf8');
+        for (const marker of ['添加账号', '订阅授权', '安装插件', '仍然安装', '插件登录', '粘贴回调地址或授权码', '仍然安装', '设为当前', '退出登录', '/api/magpie/console', 'provider.save', 'signin.start', 'plugin.signin']) {
+            assert.ok(directoryUi.includes(marker), `directory overlay missing ${marker}`);
+        }
+        assert.ok(!directoryUi.includes('查看接入'), 'no read-only detail entry remains');
+        assert.ok(!directoryUi.includes('这里不会自动安装'), 'plugin installation is now available from the console');
+        const serviceUi = fsMod.readFileSync(new URL('../web/overlays/cph-magpie-service.js', import.meta.url), 'utf8');
+        assert.ok(serviceUi.includes('/api/magpie/console'));
+        const unitText = fsMod.readFileSync(new URL('../deploy/zyapi-magpie.service', import.meta.url), 'utf8');
+        assert.ok(unitText.includes('--web=127.0.0.1:3430') && unitText.includes('EnvironmentFile=/opt/zyapi-magpie/web.env'));
+        assert.ok(!unitText.includes('MAGPIE_NO_ACCOUNTS'));
+        const controllerText = fsMod.readFileSync(new URL('../deploy/magpie-controller.sh', import.meta.url), 'utf8');
+        for (const marker of ['ensure_runtime', 'web.env', 'accounts discovery on', '/usr/bin/claude.orig', 'http://127.0.0.1:3430/manifest.json']) {
+            assert.ok(controllerText.includes(marker), `controller missing ${marker}`);
+        }
+        assert.ok(!controllerText.includes('MAGPIE_NO_ACCOUNTS'));
+    } finally {
+        await app.close();
+        await new Promise((r) => webSrv.close(r));
+        for (const [k, v] of Object.entries(prev)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+    }
+});

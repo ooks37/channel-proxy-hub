@@ -4,7 +4,7 @@
 
 ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`magpie`）与「侧栏 → Magpie 插件（`#magpie`）」插件中心一起内置，网关由 Magpie 独立进程提供。
 
-默认「反代专区」展示目录，账号和模型状态来自当前托管网关。目录基于 [Magpie 0.1.6651](https://github.com/yetone/magpie/tree/v0.1.6651) 的 `presets`、`agents` 和 GUI `SUBS`，以及 [社区提供者注册表快照](https://github.com/magpie-community/plugins/blob/020ecc61a5e47439c06957cbaba7ebad77ab86c6/registry.json)。同一平台可能对应多种接入方式。目录不是已安装清单，更新网关不会自动更换目录快照。仅标有 Key 的预设可直接添加，订阅和社区插件需独立授权。使用端不是上游。
+默认「反代专区」展示目录，账号和模型状态来自当前托管网关。目录基于 [Magpie 0.1.6651](https://github.com/yetone/magpie/tree/v0.1.6651) 的 `presets`、`agents` 和 GUI `SUBS`，以及 [社区提供者注册表快照](https://github.com/magpie-community/plugins/blob/020ecc61a5e47439c06957cbaba7ebad77ab86c6/registry.json)。同一平台可能对应多种接入方式。目录不是已安装清单，更新网关不会自动更换目录快照。自 v1.14.0 起，目录中每个上游条目（API 预设、本地/远程服务、订阅、社区插件）都可以在页面内直接添加或管理账号：Key 预设填写 Key（Azure / 远程 Magpie / 百炼 / Cloudflare Jev / Vertex / 本地服务提供各自所需字段），内置订阅走官方授权流程，插件型订阅与社区插件可一键安装后按插件提供的登录方式授权。使用端不是上游。
 
 ---
 
@@ -14,7 +14,7 @@ ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`ma
 | :--- | :--- | :--- |
 | 协议与配置核心 | `src/channels/magpie/config.js` | 默认端口 / 地址解析、URL 规范化、协议推断、别名生成、导入链接 `magpie://import?...` / `https://usemagpie.ai/import#...`、伴随提供者插件源码生成 |
 | 分舱 Pod | `src/channels/magpie/index.js` | 凭据解析、请求准备（三协议原生透传 + 互转 + 图像）、错误分类与冷却、模型同步、额度/用量映射、网关探活 |
-| 插件中心 API | `src/routes/admin-magpie.js` | `/api/magpie/*` 状态、配置、探活、网关 Key 签发、导入链接与插件源码 |
+| 插件中心 API | `src/routes/admin-magpie.js`、`admin-magpie-service.js`、`admin-magpie-web.js` | `/api/magpie/*` 状态、配置、探活、网关 Key 签发、导入链接、插件源码、托管服务与账号控制台 |
 | 插件中心 UI | `web/overlays/cph-pro-views.js` → `create_SettingsMagpiePanel()` | 侧栏 → Magpie 插件（`#magpie`） |
 | 出站 SSRF 白名单 | `src/core/egress/ssrf-guard.js` | `isMagpieGatewayTarget()`：仅放行回环地址 + 端口 `MAGPIE_GATEWAY_PORT`（默认 3425） |
 | 计费 / 续期 / 活动 / 导入 | `credit-token-ratios.js`、`account-repo.js`、`activity-catalog.js`、`legacy-importer.js`、`remote-login-manager.js`、`protocol-sync-manager.js` | 计费档案 `credits_tiered`、续期徽标「本地网关」、`get_balance` 活动、旧数据识别与直录 |
@@ -69,7 +69,39 @@ ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`ma
 
 「服务管理」负责网关进程。此模式无需桌面客户端。面向启用管理密码、以 root 运行 ZYAPI 的 Debian x86-64 / systemd 主机；未配置控制器时仍可连接独立网关。系统管理员首次部署时需创建独立系统账号和 0700 数据目录 `/var/lib/zyapi-magpie`，将 `deploy/zyapi-magpie.service` 安装到 `/etc/systemd/system/`，将 `deploy/magpie-controller.sh` 安装为 `/opt/zyapi-magpie/controller`（root 所有、0700），重载 systemd 后在页面安装。控制器仅执行固定子命令，安装时校验官方 CLI 摘要，更新时从官方 GitHub Release 获取新版本和摘要，保留上一版程序和数据快照。
 
-在「反代专区」选择 API 供应商并添加 API Key，点击「服务管理 → 接入本机网关」，确认可用模型后同步到分舱，按需配置全局路由。停用服务保留数据，不会修改已有全局路由。不要将请求转回本机的同一网关。服务日志仅展示系统生命周期和近期操作，不展示供应商密钥。独立目录不包含在 ZYAPI 数据库备份内。
+托管网关同时开启仅监听回环地址的网页控制接口（`127.0.0.1:3430`），网页密钥由控制器在首次启动前生成到 `/opt/zyapi-magpie/web.env`（`MAGPIE_WEB_KEY`，0600、root 所有）。服务单元通过 `EnvironmentFile` 读取该密钥，不再设置 `MAGPIE_NO_ACCOUNTS`，并执行 `accounts discovery on`；`/opt/zyapi-magpie/bin/claude` 指向系统 `claude.orig` 作为登录用 CLI 入口。ZYAPI 的 `/api/magpie/console` 使用该密钥在服务器本机调用 Magpie 网页 API，浏览器只与本机 ZYAPI 交互，永远拿不到网页密钥或供应商密钥。
+
+在「反代专区」选择任一上游条目添加账号（Key、授权或安装插件），点击「服务管理 → 接入本机网关」，确认可用模型后同步到分舱，按需配置全局路由。停用服务保留数据，不会修改已有全局路由。不要将请求转回本机的同一网关。服务日志仅展示系统生命周期和近期操作，不展示供应商密钥。独立目录不包含在 ZYAPI 数据库备份内。
+
+### 账号控制台（v1.14.0）
+
+- **API / 本地 / 远程预设**：页面按预设类型显示表单——普通预设只需 API Key；Azure 填资源端点（短名称自动补全 `https://<name>.openai.azure.com`）；Remote magpie 填局域网地址与网关 Key；百炼填区域（7 个区域含 Token Plan）与 Workspace；Cloudflare Jev 可覆盖地址；Google Vertex 支持项目 ID + 区域、凭据文件绝对路径或 API Key；Ollama / LM Studio / oMLX / MLX-Serve / llama.cpp / GPUStack 可改本机地址，Key 可留空。保存后同一供应商可继续追加 / 启停 / 移除多个 Key，或停用、刷新模型、移除供应商。
+- **内置订阅**：Claude Code、Codex / ChatGPT、ChatGPT API、GitHub Copilot、Gemini 使用官方授权流程。登录以 `linkOnly` 方式启动，服务器不会自动打开浏览器：页面展示授权链接、设备码或一次性验证码，支持粘贴回调地址或授权码、轮询状态、取消登录；Claude 另支持直接保存 Setup Token。
+- **插件型订阅与社区插件**：安装目录内的固定 npm 包（`@magpie-community/...`，不执行任意地址代码），安装为后台任务并轮询进度。若 Magpie 技能检查返回告警（`held`），页面列出告警摘要，确认后带 `seen` 重新提交。已安装插件可停用、启用、卸载；插件提供的每种登录方式（浏览器授权、设备码、API Key、引导问题）都可从页面发起，按提示逐步回答后轮询完成。Magpie 已撤回的订阅插件（如 Antigravity）自动引导到目录中对应的 `agy` 插件。
+- **账号管理**：对已有 Key 或订阅登录执行启用 / 停用 / 设为当前 / 移除 / 退出登录。
+
+### 账号控制台 API
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| GET | `/api/magpie/console` | 重建并返回脱敏后的控制台状态（供应商、预设、插件提供者、已安装插件、可迁移项、后台任务与历史） |
+| POST | `/api/magpie/console` | 固定白名单动作代理到 Magpie 网页 API，需管理员登录且主机已安装控制器（测试可通过 `CPH_MAGPIE_WEB_URL` / `CPH_MAGPIE_WEB_KEY` 覆盖回环地址与密钥） |
+
+`POST /api/magpie/console` 支持的 `action`：
+
+| action | 参数 | 说明 |
+| :--- | :--- | :--- |
+| `provider.save` | `preset`、`apiKey`、`endpoint`、`workspace`、`region`、`project`、`location`、`credentials`、`decide`、`address`、`name` | 校验并构造 Magpie `POST /api/provider/save` 请求体 |
+| `provider.toggle` / `provider.delete` | `provider`、`on`（toggle） | 启停 / 移除供应商 |
+| `provider.refresh` | `provider` | 后台任务刷新该供应商模型 |
+| `key.add` / `key.toggle` / `key.remove` | `provider`、`apiKey`、`name`；`ref`、`on` | 多 Key 管理（`/api/keys/*`） |
+| `signin.start` / `signin.status` / `signin.callback` / `signin.cancel` | `agent`、`site`（codex `device` 等）；`id`；`url` | 内置订阅授权流程（仅 claude / codex / chatgpt-api / copilot / gemini） |
+| `signin.claudeToken` | `token` | 保存 Claude Setup Token |
+| `plugin.prompt` / `plugin.signin` | `pid`、`method`、`inputs`、`key`、`value` | 插件登录引导问题与登录执行 |
+| `plugin.add` / `plugin.remove` / `plugin.toggle` | `spec`、`seen`；`off` | 安装（支持告警确认）、卸载、启停插件 |
+| `account.toggle` / `account.forget` / `account.switch` | `agent`、`user`、`on`（toggle） | 订阅 / 插件账号管理（`/api/login/*`） |
+
+所有响应在服务端按白名单重建：`keyList`、`account.logins`、插件方法、授权状态等字段逐项截取，绝不回传密钥、Token 或网页 Cookie；错误文本会脱敏 `MAGPIE_WEB_KEY=`、`magpie_web_<port>=`、`sk-/mgw-/cf-/fk-` 前缀与 `?k=` 参数。
 
 ## 3. 插件中心（侧栏 → Magpie 插件（`#magpie`））
 
@@ -144,3 +176,10 @@ magpie models
 - 额度映射（百分比窗口、余额、pin 过滤、空额度）；
 - mock Magpie 网关全链路：管理端建号、模型同步（含 `kind=all`）、`get_balance`、局域网 403 优雅降级、全局路由 + Chat/流式 / Anthropic / Responses / 图像端到端、PATCH 凭据替换、导出导入；
 - 插件中心 API 与 UI 产物标记（品牌、登录表单、设置页签、面板、overlay 一致性）。
+
+`scripts/smoke-test.mjs` test **96** 覆盖账号控制台：
+
+- `buildProviderSaveBody` 对全部非直连预设（Azure、Remote magpie、百炼各区域与实时预设覆盖、Cloudflare Jev、Vertex、本地服务）的请求体与非法输入拒绝；
+- 脱敏器：供应商 Key / Key 列表 / 账号登录 / 插件方法 / 授权状态 / 告警报告 / 错误文本；
+- mock Magpie 网页服务器强制 Cookie 契约，验证管理员鉴权、`GET /api/magpie/console` 状态重建、供应商保存/启停/删除/刷新、多 Key 管理、内置订阅登录全流程、插件引导问题与登录、插件安装告警确认与 `seen` 重试、账号切换/停用/退出、未知动作与越界参数拒绝；
+- 控制器与服务单元文本（`--web=127.0.0.1:3430`、`EnvironmentFile`、`ensure_runtime`、`accounts discovery on`、`claude.orig` 链接、无 `MAGPIE_NO_ACCOUNTS`）以及目录 UI 可添加账号标记。

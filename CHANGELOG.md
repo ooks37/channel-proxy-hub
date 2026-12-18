@@ -7,6 +7,19 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.14.0] — 2026-12-18
+
+### Magpie 反代专区每个条目都可直接添加账号
+
+修复「Magpie 插件 → 反代专区」中除 64 个 Key 预设外，订阅、社区插件、非直连预设均无法添加账号的问题。托管网关开启仅回环的网页控制接口，ZYAPI 通过管理员鉴权的白名单代理接管账号流程，页面内即可完成全部接入。
+
+- **托管网关运行方式（`deploy/zyapi-magpie.service`、`deploy/magpie-controller.sh`）**：`magpie serve --web=127.0.0.1:3430`，移除 `MAGPIE_NO_ACCOUNTS=1`，通过 `EnvironmentFile=/opt/zyapi-magpie/web.env` 注入随机 `MAGPIE_WEB_KEY`（0600，控制器 `ensure_runtime` 生成）；控制器补齐 `accounts discovery on`、`/opt/zyapi-magpie/bin/claude -> /usr/bin/claude.orig` 登录 CLI 入口与 3430 `/manifest.json` 就绪检查；内存与任务上限提高到 1536M / 256 以容纳 Bun 插件与 Claude 登录。
+- **账号控制台 API（新增 `src/routes/admin-magpie-web.js`，注册于 `admin-magpie.js`）**：`GET /api/magpie/console` 聚合供应商、预设、插件提供者、已安装插件、可迁移项、后台任务与历史并逐字段白名单重建；`POST /api/magpie/console` 支持 `provider.save|toggle|delete|refresh`、`key.add|toggle|remove`、`signin.start|status|callback|cancel`、`signin.claudeToken`、`plugin.prompt|signin|add|remove|toggle`、`account.toggle|forget|switch`。所有写入走固定预设 / 插件包 / 供应商标识校验；`buildProviderSaveBody` 精确构造 Azure、Remote magpie、百炼（7 区域 + 实时预设覆盖）、Cloudflare Jev、Vertex、本地服务等保存体；网页密钥仅保存在服务器端并以 Cookie 发往回环接口，错误文本与日志脱敏所有 Key / Token / `?k=` / 网页密钥；`admin-magpie-service.js` 日志同样脱敏。
+- **反代专区 UI（`web/overlays/cph-magpie-directory.js`、`cph-magpie-service.js`）**：191 个非使用端条目全部可添加或管理账号——普通预设填 Key；特殊预设按类型显示端点 / Workspace / 区域 / 项目 / 凭据 / 本地地址表单；内置订阅（Claude、Codex、ChatGPT API、Copilot、Gemini）提供授权链接、设备码、验证码复制、回调粘贴、轮询、取消与 Claude Setup Token；插件型订阅与社区插件支持一键安装（后台任务轮询、告警列表与「仍然安装」确认）、停用 / 启用 / 卸载、按插件声明的登录方式（授权 / 设备码 / API Key / 引导问题）逐步登录；已有账号可启停 Key、添加 Key、移除、切换当前登录、停用、退出登录、刷新模型、移除供应商；Magpie 已撤回的 Antigravity 旧插件自动引导到目录中的 `agy` 插件。目录与账号按显式 ID、预设名与编号后缀统一匹配。
+- **测试与文档**：新增 smoke test 96（构造器 / 脱敏器单测 + mock 网页 API 全链路 + 控制器与 UI 标记），更新 `docs/magpie-plugin.md`。
+
+---
+
 ## [v1.13.3] — 2026-12-18
 
 - Keep automatic updates, upstream connections and downstream publishing visible on the monitor home screen even when roles are off. Navigation never changes settings.

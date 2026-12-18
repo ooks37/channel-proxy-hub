@@ -1,7 +1,7 @@
 #!/bin/bash
 # Fixed operations only. Never source files from the Magpie account's home.
 set -euo pipefail
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/opt/zyapi-magpie/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 unit=zyapi-magpie.service
 root=/opt/zyapi-magpie
@@ -14,11 +14,29 @@ cd /
 exec 9>/run/zyapi-magpie.lock
 flock -n 9 || exit 2
 as_user() {
-  (cd "$state" && runuser -u zyapi-magpie -- env -i PATH=/usr/bin:/bin HOME="$state" MAGPIE_NO_ACCOUNTS=1 MAGPIE_GATEWAY_PORT=3425 GOMAXPROCS=2 "$bin" "$@")
+  (cd "$state" && runuser -u zyapi-magpie -- env -i PATH="$root/bin:/usr/bin:/bin" HOME="$state" MAGPIE_GATEWAY_PORT=3425 GOMAXPROCS=2 "$bin" "$@")
+}
+# ensure_runtime prepares what the unit needs before it starts: the loopback web
+# API's key, the CLI shim the service user can execute, and account discovery.
+ensure_runtime() {
+  mkdir -p "$root/bin"
+  chmod 755 "$root" "$root/bin"
+  if [ -x /usr/bin/claude.orig ] && [ ! -e "$root/bin/claude" ]; then
+    ln -s /usr/bin/claude.orig "$root/bin/claude"
+  fi
+  if [ ! -s "$root/web.env" ] || ! grep -Eq '^MAGPIE_WEB_KEY=[A-Za-z0-9._~-]{16,128}$' "$root/web.env"; then
+    key=$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')
+    printf 'MAGPIE_WEB_KEY=%s\n' "$key" > "$root/web.env"
+    chmod 600 "$root/web.env"
+  fi
 }
 ready() {
-  for i in {1..25}; do
-    if systemctl is-active --quiet "$unit" && curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:3425/api/hello 2>/dev/null | grep -q '"name":"magpie"'; then return 0; fi
+  for i in {1..40}; do
+    if systemctl is-active --quiet "$unit" \
+      && curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:3425/api/hello 2>/dev/null | grep -q '"name":"magpie"' \
+      && curl --noproxy '*' -fsS --max-time 2 -o /dev/null http://127.0.0.1:3430/manifest.json 2>/dev/null; then
+      return 0
+    fi
     sleep .4
   done
   return 1
@@ -38,6 +56,7 @@ case ${1:-} in
       [[ $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 5
       dpkg --compare-versions "$version" gt "$current" || { printf 'current\n'; exit 0; }
     fi
+    ensure_runtime
     stage=$(mktemp -d "$root/stage.XXXXXXXX")
     curl --proto '=https' --proto-redir '=https' -fLsS --max-time 110 "https://github.com/yetone/magpie/releases/download/v$version/magpie-cli-linux-amd64" -o "$stage/magpie"
     printf '%s  %s\n' "$sha" "$stage/magpie" | sha256sum -c - >/dev/null
@@ -48,7 +67,7 @@ case ${1:-} in
       tar -C /var/lib -czf "$stage/state-before.tgz" zyapi-magpie || { systemctl start "$unit"; exit 6; }
     fi
     mv "$stage/magpie" "$bin"
-    if ! as_user update auto off >/dev/null || ! systemctl enable --now "$unit" || ! ready; then
+    if ! as_user update auto off >/dev/null || ! as_user accounts discovery on >/dev/null || ! systemctl enable --now "$unit" || ! ready; then
       systemctl stop "$unit"
       mv "$bin" "$stage/failed"
       if [ -f "$stage/previous" ]; then cp -p "$stage/previous" "$bin"; systemctl start "$unit"; else systemctl disable "$unit"; fi
@@ -56,8 +75,8 @@ case ${1:-} in
     fi
     printf 'installed\n';;
   stop) systemctl disable --now "$unit";;
-  start) systemctl enable --now "$unit"; ready;;
-  restart) systemctl restart "$unit"; ready;;
+  start) ensure_runtime; systemctl enable --now "$unit"; ready;;
+  restart) ensure_runtime; systemctl restart "$unit"; ready;;
   add|on|off|refresh)
     systemctl is-active --quiet "$unit" || exit 8
     [[ ${2:-} =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || exit 9

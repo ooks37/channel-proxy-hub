@@ -37,11 +37,14 @@ export function registerMagpieService(app) {
         const events = managed ? await run('/usr/bin/journalctl', ['-u', unit, '_PID=1', '-n', '12', '--no-pager', '-o', 'short-iso']).catch(() => '') : '';
         return {
             managed, installed: managed && installed(), running, endpoint, presets, job, history,
-            events: events.split('\n').filter(line => line.includes('zyapi-magpie.service')).map(line => line.slice(0, 250)),
+            events: events.split('\n').filter(line => line.includes('zyapi-magpie.service')).map(redact),
             online: Boolean(probe?.online), version: probe?.version || '', usage: probe?.usage || null,
             models: probe?.models || [], accounts: (probe?.accounts || []).map(({ provider, providerName, on, kind, modelsCount }, index) => ({ provider, providerName, on, kind, modelsCount, index })),
         };
     });
+    // The web key lives in the start-up link; journal lines are shown to an
+    // administrator, so keep the link but never the key behind it.
+    const redact = (line) => line.replace(/\?k=[^\s"'&]+/g, '?k=***').replace(/MAGPIE_WEB_KEY=\S+/g, 'MAGPIE_WEB_KEY=***').slice(0, 250);
     app.post('/api/magpie/service', async (req, reply) => {
         if (!permitted()) return reply.code(403).send({ error: '需要启用管理员密码，并由系统管理员安装服务控制器' });
         if (job) return reply.code(409).send({ error: '已有操作进行中' });

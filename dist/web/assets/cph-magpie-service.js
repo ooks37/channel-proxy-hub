@@ -1,25 +1,37 @@
-import { createDirectory } from './cph-magpie-directory.js?v=1.13.3';
+import { createDirectory } from './cph-magpie-directory.js?v=1.14.0';
 // The managed gateway is separate from a manually configured remote Magpie.
 export function createMagpieService(R, emit, bridge) {
   const { ref, onMounted, onUnmounted, createVNode: h } = R.vue;
-  const state = ref(null), loading = ref(false), failure = ref('');
+  const state = ref(null), live = ref(null), loading = ref(false), failure = ref('');
   const vendor = ref('openai'), key = ref(''), filter = ref('');
-  let timer, disposed = false;
+  let timer, disposed = false, refreshing = false;
   const endpoint = '/api/magpie/service';
   async function refresh() {
-    if (disposed || loading.value) return;
+    if (disposed) return;
     clearTimeout(timer);
-    loading.value = true;
+    if (refreshing) { timer = setTimeout(refresh, 800); return; }
+    refreshing = true;
     try {
-      state.value = await R.apiFetch(endpoint);
-      failure.value = '';
-      if (state.value.job && !disposed) timer = setTimeout(refresh, 1500);
-    } catch (err) {
-      failure.value = err.message || '无法读取服务状态';
-    } finally { loading.value = false; }
+      const svc = R.apiFetch(endpoint).then(v => { if (!disposed) { state.value = v; failure.value = ''; } },
+        err => { if (!disposed && !state.value) failure.value = err.message || '无法读取服务状态'; });
+      const con = R.apiFetch('/api/magpie/console').then(v => { if (!disposed) live.value = v; }, () => {});
+      await Promise.allSettled([svc, con]);
+    } finally { refreshing = false; }
+    if (!disposed && (state.value?.job || live.value?.job)) timer = setTimeout(refresh, 1500);
   }
   onMounted(refresh);
   onUnmounted(() => { disposed = true; clearTimeout(timer); key.value = ''; });
+  async function request(body) {
+    const res = await R.apiFetch('/api/magpie/console', { method: 'POST', body: JSON.stringify(body) });
+    if (res?.state) live.value = res.state;
+    else if (res?.job) live.value = { ...(live.value || {}), job: res.job };
+    return res;
+  }
+  async function act(body) {
+    const res = await request(body);
+    await refresh();
+    return res;
+  }
   async function execute(action, provider) {
     if (loading.value || state.value?.job) return;
     if (['stop', 'restart', 'update', 'off'].includes(action) && !window.confirm('此操作可能中断正在使用该服务或供应商的请求，继续？')) return;
@@ -34,13 +46,14 @@ export function createMagpieService(R, emit, bridge) {
     } catch (err) { emit('notify', err.message || '请求未提交', 'error'); }
     finally { loading.value = false; await refresh(); }
   }
+  const busy = () => !!(loading.value || state.value?.job || live.value?.job);
   const text = msg => h('p', { class: 'panel-subtitle', style: { margin: '8px 0', lineHeight: 1.65 } }, msg);
   const line = children => h('div', { class: 'row', style: { margin: '10px 0', gap: '10px', flexWrap: 'wrap' } }, children);
   const panel = (title, children) => h('section', { class: 'panel' }, [h('div', { class: 'panel-title' }, title), ...children]);
-  const button = (label, fn, disabled = false, primary = false) => h('button', { class: 'btn sm' + (primary ? ' primary' : ''), type: 'button', onClick: fn, disabled: disabled || loading.value || !!state.value?.job }, label);
-  const directory = createDirectory(R, emit, bridge, state, refresh, execute, key, () => !!(loading.value || state.value?.job));
+  const button = (label, fn, disabled = false, primary = false) => h('button', { class: 'btn sm' + (primary ? ' primary' : ''), type: 'button', onClick: fn, disabled: disabled || busy() }, label);
+  const directory = createDirectory(R, emit, bridge, { state, live, request, act, refresh, busy });
   function render(tab) {
-    if (tab === 'directory') return [failure.value && text(failure.value), ...directory.render()];
+    if (tab === 'directory') return [...directory.render()];
     const st = state.value;
     if (failure.value || !st) return [panel('Magpie 服务', [text(failure.value || '正在读取服务状态…'), failure.value && h('button', { class: 'btn sm', onClick: refresh }, '重试')])];
     if (!st.managed) return [panel('未启用托管服务', [text('请先设置后台管理员密码，并在 Linux 服务器安装 Magpie 服务控制器。已有远程网关仍可在「连接网关」中配置。')])];
