@@ -16502,3 +16502,18 @@ test('101. Global router canonical keys and labels cover every channel (gemini w
         assert.ok(src.includes('modelOptionLabel(m)') && !src.includes('}, m.upstreamId || m.modelId)))'), 'target dropdown must show readable labels');
     } finally { await app.close(); }
 });
+
+
+test('102. Account-dependent catalogs (Gemini Web) union every enabled account on model sync instead of the first account only', async () => {
+    const fsMod = await import('node:fs');
+    const syncSrc = fsMod.readFileSync(new URL('../dist/routes/admin-channels.js', import.meta.url), 'utf8');
+    assert.ok(syncSrc.includes('pod.meta.unionModelSync === true) && !requestedAccountId'), 'sync must honor unionModelSync');
+    const { CHANNEL_IDS } = await import('../dist/types/channel.js');
+    const { createChannelRegistry } = await import('../dist/channels/registry.js');
+    const registry = createChannelRegistry({});
+    assert.deepEqual(CHANNEL_IDS.filter((cid) => registry[cid].meta.unionModelSync === true), ['gemini']);
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+        assert.equal((await app.inject({ method: 'GET', url: '/api/channels/gemini/models' })).json().models.length, 6);
+    } finally { await app.close(); }
+});

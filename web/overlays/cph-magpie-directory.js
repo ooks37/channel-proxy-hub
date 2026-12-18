@@ -1,4 +1,4 @@
-import { createVisibility } from './cph-visibility.js?v=1.16.2';
+import { createVisibility } from './cph-visibility.js?v=1.16.3';
 // Same card anatomy as PodsDirectoryView. Catalog membership is not runtime
 // availability. Every non-agent entry can add and manage accounts through the
 // loopback Magpie web API (proxied by /api/magpie/console).

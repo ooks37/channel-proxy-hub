@@ -308,7 +308,8 @@ export function registerAdminChannelRoutes(app, deps) {
         let remoteModels = null;
         let lastSyncErr = null;
         let hasFailedTargets = false;
-        if (channelId === 'custom-api' && !requestedAccountId) {
+        // Channels whose upstream catalog depends on the account (tier/plan) merge every enabled account's list.
+        if ((channelId === 'custom-api' || pod.meta.unionModelSync === true) && !requestedAccountId) {
             const enabledOnes = candidates.filter((a) => a.enabled);
             const syncTargets = enabledOnes.length > 0 ? enabledOnes : candidates;
             const merged = new Map();
@@ -337,7 +338,7 @@ export function registerAdminChannelRoutes(app, deps) {
             }
             if (okAccounts.length > 0) {
                 chosen = okAccounts.length > 1
-                    ? { id: okAccounts[0].id, name: `${okAccounts.length} 个端点聚合` }
+                    ? { id: okAccounts[0].id, name: `${okAccounts.length} 个${channelId === 'custom-api' ? '端点' : '账号'}聚合` }
                     : okAccounts[0];
                 remoteModels = Array.from(merged.values());
             }

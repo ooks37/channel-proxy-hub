@@ -333,6 +333,8 @@ export function createGeminiChannel(transport) {
                 },
             ],
             defaultModels: GEMINI_WEB_DEFAULT_MODELS,
+            // Gemini Web exposes a per-account (tier-dependent) model list: sync must union all enabled accounts.
+            unionModelSync: true,
         },
 
         async ensureReadyForChat(account) {
