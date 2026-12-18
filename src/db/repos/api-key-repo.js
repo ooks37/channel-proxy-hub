@@ -118,15 +118,28 @@ export class ApiKeyRepo {
         const cutoff = now - 60_000;
         let b = this.rateBuckets.get(keyId);
         if (!b) {
-            b = { reqTs: [], tokEvents: [] };
-            if (this.rateBuckets.size > 4096)
-                this.rateBuckets.clear();
+            // Expire idle entries only. A large key pool must never reset active windows.
+            if (this.rateBuckets.size >= 4096 && (!this.lastSweep || now - this.lastSweep >= 60000)) {
+                for (const [id, bucket] of this.rateBuckets) {
+                    if (bucket.lastSeen <= cutoff) this.rateBuckets.delete(id);
+                }
+                this.lastSweep = now;
+            }
+            b = { reqTs: [], tokEvents: [], reqHead: 0, tokHead: 0, total: 0 };
             this.rateBuckets.set(keyId, b);
         }
-        while (b.reqTs.length > 0 && b.reqTs[0] <= cutoff)
-            b.reqTs.shift();
-        while (b.tokEvents.length > 0 && b.tokEvents[0].ts <= cutoff)
-            b.tokEvents.shift();
+        b.lastSeen = now;
+        while (b.reqHead < b.reqTs.length && b.reqTs[b.reqHead] <= cutoff) b.reqHead++;
+        while (b.tokHead < b.tokEvents.length && b.tokEvents[b.tokHead].ts <= cutoff)
+            b.total -= b.tokEvents[b.tokHead++].tokens;
+        if (b.reqHead && b.reqHead * 2 >= b.reqTs.length) {
+            b.reqTs = b.reqTs.slice(b.reqHead);
+            b.reqHead = 0;
+        }
+        if (b.tokHead && b.tokHead * 2 >= b.tokEvents.length) {
+            b.tokEvents = b.tokEvents.slice(b.tokHead);
+            b.tokHead = 0;
+        }
         return b;
     }
     _nextQuotaResetAt(period, now = Date.now()) {
@@ -185,21 +198,29 @@ export class ApiKeyRepo {
             return { ok: false, status: 403, type: 'permission_error', message: `API Key (${apiKey.name}) 已于 ${new Date(apiKey.expiresAt).toLocaleString('zh-CN', { hour12: false })} 过期` };
         }
         if (apiKey.maxTotalTokens && apiKey.totalTokens >= apiKey.maxTotalTokens) {
-            return { ok: false, status: 429, type: 'quota_exceeded', retryAfterSec: 60, message: `API Key (${apiKey.name}) 累计 Token 已达额度上限 (${apiKey.totalTokens} / ${apiKey.maxTotalTokens})` };
+            return { ok: false, status: 429, type: 'quota_exceeded', retryAfterSec: apiKey.quotaResetAt > now ? Math.ceil((apiKey.quotaResetAt - now) / 1000) : undefined, message: `API Key (${apiKey.name}) 累计 Token 已达额度上限 (${apiKey.totalTokens} / ${apiKey.maxTotalTokens})` };
         }
         const bucket = this._getBucket(apiKey.id, now);
-        if (apiKey.rpmLimit && bucket.reqTs.length >= apiKey.rpmLimit) {
-            const oldest = bucket.reqTs[0] ?? now;
-            const retryAfterSec = Math.max(1, Math.ceil((oldest + 60_000 - now) / 1000));
-            return { ok: false, status: 429, type: 'rate_limit_error', retryAfterSec, message: `API Key (${apiKey.name}) 触发每分钟请求上限 (${apiKey.rpmLimit} RPM)` };
-        }
-        if (apiKey.tpmLimit) {
-            const sumTok = bucket.tokEvents.reduce((s, e) => s + e.tokens, 0);
-            if (sumTok >= apiKey.tpmLimit) {
-                const oldest = bucket.tokEvents[0]?.ts ?? now;
-                const retryAfterSec = Math.max(1, Math.ceil((oldest + 60_000 - now) / 1000));
-                return { ok: false, status: 429, type: 'rate_limit_error', retryAfterSec, message: `API Key (${apiKey.name}) 触发每分钟 Token 上限 (${sumTok} / ${apiKey.tpmLimit} TPM)` };
+        const rpm = bucket.reqTs.length - bucket.reqHead;
+        const rpmBlocked = apiKey.rpmLimit && rpm >= apiKey.rpmLimit;
+        const tpmBlocked = apiKey.tpmLimit && bucket.total >= apiKey.tpmLimit;
+        if (rpmBlocked || tpmBlocked) {
+            // A lowered RPM or one large completion can require multiple expirations.
+            let unlock = rpmBlocked ? bucket.reqTs[bucket.reqTs.length - apiKey.rpmLimit] + 60000 : now;
+            if (tpmBlocked) {
+                let remaining = bucket.total;
+                for (let i = bucket.tokHead; i < bucket.tokEvents.length; i++) {
+                    const event = bucket.tokEvents[i];
+                    remaining -= event.tokens;
+                    if (remaining < apiKey.tpmLimit) {
+                        unlock = Math.max(unlock, event.ts + 60000);
+                        break;
+                    }
+                }
             }
+            const limits = [rpmBlocked && `${rpm} / ${apiKey.rpmLimit} RPM`, tpmBlocked && `${bucket.total} / ${apiKey.tpmLimit} TPM`].filter(Boolean);
+            return { ok: false, status: 429, type: 'rate_limit_error', source: rpmBlocked && tpmBlocked ? 'key-rpm-tpm' : rpmBlocked ? 'key-rpm' : 'key-tpm',
+                retryAfterSec: Math.max(1, Math.ceil((unlock - now) / 1000)), message: `API Key (${apiKey.name}) 触发每分钟上限 (${limits.join('，')})` };
         }
         if (consumeRequest) {
             bucket.reqTs.push(now);
@@ -208,16 +229,19 @@ export class ApiKeyRepo {
     }
     recordTokenRate(keyId, tokens, now = Date.now()) {
         const t = Math.max(0, Math.round(Number(tokens || 0)));
-        if (!keyId || t <= 0)
+        if (!keyId || !Number.isFinite(t) || t <= 0)
             return;
         const bucket = this._getBucket(keyId, now);
-        bucket.tokEvents.push({ ts: now, tokens: t });
+        bucket.total += t;
+        const last = bucket.tokEvents.at(-1);
+        if (last?.ts === now) last.tokens += t;
+        else bucket.tokEvents.push({ ts: now, tokens: t });
     }
     getLiveRates(keyId, now = Date.now()) {
         const b = this._getBucket(keyId, now);
         return {
-            rpm: b.reqTs.length,
-            tpm: b.tokEvents.reduce((s, e) => s + e.tokens, 0),
+            rpm: b.reqTs.length - b.reqHead,
+            tpm: b.total,
         };
     }
     create(input) {

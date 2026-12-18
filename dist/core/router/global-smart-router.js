@@ -64,6 +64,7 @@ export class NoAvailableAccountError extends Error {
         this.name = 'NoAvailableAccountError';
         this.statusCode = statusCode;
         this.retryAfterSec = meta.retryAfterSec;
+        this.limitSource = meta.limitSource || 'router';
         this.primaryChannelId = meta.primaryChannelId;
         this.primaryUpstreamModel = meta.primaryUpstreamModel;
     }
@@ -74,6 +75,8 @@ export class GlobalSmartRouter {
     inFlightRequests = new Map();
     stickyMap = new Map();
     waiters = [];
+    queueSeq = 0;
+    queueStats = { admitted: 0, timedOut: 0, full: 0, cancelled: 0, peak: 0, waitedMs: 0 };
     activeLeases = new Set();
     _rrCounter = 0;
     routeCursors = new Map();
@@ -422,15 +425,16 @@ export class GlobalSmartRouter {
             if ((this.pacingUntil.get(accountId) ?? 0) <= Date.now()) {
                 this.pacingUntil.delete(accountId);
             }
-            this.wakeOneWaiter(channelId);
+            this.wakeOneWaiter(channelId, accountId);
         }, ms + 15);
         t.unref?.();
         this.pacingTimers.set(accountId, t);
     }
-    wakeOneWaiter(channelId) {
+    wakeOneWaiter(channelId, accountId) {
         if (this.waiters.length === 0)
             return;
-        const matchIdx = this.waiters.findIndex((w) => !w.channelIds || w.channelIds.size === 0 || w.channelIds.has(channelId));
+        const matchIdx = this.waiters.findIndex(w => (!w.channelIds?.size || w.channelIds.has(channelId)) &&
+            (!accountId || !w.accepts || w.accepts(channelId, accountId)));
         if (matchIdx >= 0) {
             const [w] = this.waiters.splice(matchIdx, 1);
             if (w) {
@@ -502,6 +506,7 @@ export class GlobalSmartRouter {
             activeStickySessions: this.stickyMap.size,
             queuedRequests: this.waiters.length,
             maxWaiters: MAX_WAITERS,
+            queueStats: { ...this.queueStats, oldestMs: this.waiters.length ? Math.max(0, now - this.waiters[0].ticket.startedAt) : 0 },
         };
     }
     canonicalModel(channelId, upstreamModel) {
@@ -749,6 +754,13 @@ export class GlobalSmartRouter {
         };
         return this.reserveSlot(syntheticRoute, `test:${channelId}:${upstreamModel}`, syntheticRoute.targets[0], acc, false, undefined, false, true);
     }
+    matchedCooldown(accountId, model, canon, now) {
+        const repo = this.deps.cooldownRepo;
+        if (repo?.activeForModel) return repo.activeForModel(accountId, model, canon, now);
+        const names = ['*', model.toLowerCase(), canon.toLowerCase()];
+        return repo?.listActiveForAccount?.(accountId, now)?.reduce((best, rec) =>
+            names.includes(String(rec.model).toLowerCase()) && rec.cooldownUntil > (best?.cooldownUntil ?? now) ? rec : best, null);
+    }
     hasPotentiallyRecoverableAccount(route, excludeAccountIds, deadline, now = Date.now()) {
         const enabledTargets = route.targets.filter((t) => t.enabled);
         for (const t of enabledTargets) {
@@ -767,13 +779,10 @@ export class GlobalSmartRouter {
                 const canon = this.canonicalModel(t.channelId, t.upstreamModel);
                 if (hasDepletedModelBucket(acc, t.upstreamModel, canon, now))
                     continue;
-                if (this.deps.accountLimiter?.evaluate(acc, false, now, canon)?.limited)
-                    continue;
-                const activeList = this.deps.cooldownRepo?.listActiveForAccount?.(acc.id, now) ?? [];
-                const matchedCooldown = activeList.find((c) => {
-                    const cm = String(c.model || '').toLowerCase();
-                    return cm === '*' || cm === String(t.upstreamModel || '').toLowerCase() || cm === canon.toLowerCase();
-                });
+                const limit = this.deps.accountLimiter?.evaluate(acc, false, now, canon);
+                if (limit?.temporary) return true;
+                if (limit?.limited) continue;
+                const matchedCooldown = this.matchedCooldown(acc.id, t.upstreamModel, canon, now);
                 const pacingUnlock = this.getPacingUnlockAt(acc.id, now);
                 const blockUntil = Math.max(acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0, matchedCooldown?.cooldownUntil || 0, pacingUnlock);
                 if (blockUntil > now) {
@@ -814,11 +823,7 @@ export class GlobalSmartRouter {
                     continue;
                 if (this.deps.accountLimiter?.evaluate(acc, false, now, canon)?.limited)
                     continue;
-                const activeList = this.deps.cooldownRepo?.listActiveForAccount?.(acc.id, now) ?? [];
-                const matchedCooldown = activeList.find((c) => {
-                    const cm = String(c.model || '').toLowerCase();
-                    return cm === '*' || cm === String(t.upstreamModel || '').toLowerCase() || cm === canon.toLowerCase();
-                });
+                const matchedCooldown = this.matchedCooldown(acc.id, t.upstreamModel, canon, now);
                 const pacingUnlock = this.getPacingUnlockAt(acc.id, now);
                 const blockUntil = Math.max(acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0, matchedCooldown?.cooldownUntil || 0, pacingUnlock);
                 if (blockUntil > now && blockUntil - now <= maxCooldownWindowMs) {
@@ -855,8 +860,12 @@ export class GlobalSmartRouter {
             : Math.min(Math.max(0, waitMs), Math.max(0, Math.min(10_000, Number(gs.stickyBusyWaitMs ?? 1500))));
         const stickyWaitDeadline = startedAt + stickyWaitMs;
         const preserveStickyOnOverflow = gs.stickyPreserveOnOverflow !== false;
+        let ticket;
+        const accepts = (channelId, accountId) => !context.excludeAccountIds?.has(accountId) && effectiveRoute.targets.some(t =>
+            t.enabled && t.channelId === channelId && (!t.accountId || t.accountId === accountId));
         while (true) {
             if (context.signal?.aborted) {
+                if (ticket) this.queueStats.cancelled++;
                 throw new NoAvailableAccountError('请求在排队等待槽位期间已取消', 499);
             }
             const nowLoop = Date.now();
@@ -865,8 +874,13 @@ export class GlobalSmartRouter {
                 allowStickyOverflow,
                 preserveStickyOnOverflow,
             });
-            if (lease)
+            if (lease) {
+                if (ticket) {
+                    this.queueStats.admitted++;
+                    this.queueStats.waitedMs += Date.now() - startedAt;
+                }
                 return lease;
+            }
             let recoverable = this.hasPotentiallyRecoverableAccount(effectiveRoute, context.excludeAccountIds, deadline, nowLoop);
             if (shortCooldownCapMs > 0 && !recoverable) {
                 const maxShortDeadline = startedAt + shortCooldownCapMs;
@@ -884,20 +898,22 @@ export class GlobalSmartRouter {
             }
             const remaining = deadline - Date.now();
             if (remaining <= 0 || !recoverable) {
+                if (ticket && remaining <= 0) this.queueStats.timedOut++;
                 const diag = this.diagnoseUnavailableRoute(effectiveRoute, context.excludeAccountIds);
                 throw new NoAvailableAccountError(diag.message, 429, {
+                    limitSource: ticket && remaining <= 0 ? 'queue-timeout' : diag.limitSource,
                     retryAfterSec: diag.retryAfterSec,
                     primaryChannelId: diag.primaryChannelId,
                     primaryUpstreamModel: diag.primaryUpstreamModel,
                 });
             }
-            const wantedChannels = new Set(effectiveRoute.targets.filter((t) => t.enabled).map((t) => t.channelId));
+            ticket ??= { order: ++this.queueSeq, startedAt, channels: new Set(effectiveRoute.targets.filter(t => t.enabled).map(t => t.channelId)) };
             // releaseLease immediately wakes a waiter via wakeOneWaiter(); use jittered 600ms fallback poll to avoid lockstep thundering herd
             const fallbackPollMs = 600 + Math.floor(Math.random() * 120);
             const waitStep = !allowStickyOverflow && stickyWaitDeadline > nowLoop
                 ? Math.min(remaining, Math.max(50, stickyWaitDeadline - nowLoop), 350)
                 : Math.min(remaining, fallbackPollMs);
-            await this.waitForSlot(waitStep, wantedChannels, context.signal);
+            await this.waitForSlot(waitStep, ticket.channels, context.signal, ticket, accepts);
         }
     }
     diagnoseUnavailableRoute(route, excludeAccountIds) {
@@ -922,7 +938,7 @@ export class GlobalSmartRouter {
         let limiterBlocked = 0;
         let cooldownBlocked = 0;
         let earliestUnlockAt = null;
-        let latestReason = '';
+
         for (const t of enabledTargets) {
             if (!this.isTargetModelEnabled(t.channelId, t.upstreamModel)) {
                 disabledModelTargets++;
@@ -943,13 +959,7 @@ export class GlobalSmartRouter {
                 if (excludeAccountIds?.has(acc.id))
                     continue;
                 const canon = this.canonicalModel(t.channelId, t.upstreamModel);
-                const activeList = this.deps.cooldownRepo?.listActiveForAccount?.(acc.id, now) ?? [];
-                const matchedCooldown = activeList.find((c) => {
-                    const cm = String(c.model || '').toLowerCase();
-                    const um = String(t.upstreamModel || '').toLowerCase();
-                    const uCanon = canon.toLowerCase();
-                    return cm === '*' || cm === um || cm === uCanon;
-                });
+                const matchedCooldown = this.matchedCooldown(acc.id, t.upstreamModel, canon, now);
                 const accCooldown = acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0;
                 if (this.isModelBlockedByCooldown(acc, t.upstreamModel, now) || accCooldown > 0) {
                     cooldownBlocked++;
@@ -957,9 +967,7 @@ export class GlobalSmartRouter {
                     if (until > now && (earliestUnlockAt === null || until < earliestUnlockAt)) {
                         earliestUnlockAt = until;
                     }
-                    if (!latestReason && matchedCooldown?.reason) {
-                        latestReason = String(matchedCooldown.reason);
-                    }
+
                     continue;
                 }
                 if (acc.remainCredits !== null && acc.remainCredits <= 0 && !acc.quotaDetail?.unlimited) {
@@ -970,8 +978,10 @@ export class GlobalSmartRouter {
                     zeroCredits++;
                     continue;
                 }
-                if (this.deps.accountLimiter?.evaluate(acc, false, now, canon)?.limited) {
-                    limiterBlocked++;
+                const limit = this.deps.accountLimiter?.evaluate(acc, false, now, canon);
+                if (limit?.limited) {
+                    if (limit.temporary) busyCount++;
+                    else limiterBlocked++;
                     continue;
                 }
                 if (this.getInFlightCount(acc.id) >= this.getEffectiveMaxConcurrency(acc, now) || this.getPacingUnlockAt(acc.id, now) > now) {
@@ -1001,20 +1011,18 @@ export class GlobalSmartRouter {
             }
             if (busyCount > 0) {
                 parts.push(`${busyCount} 个账号并发占满`);
-                if (!retryAfterSec)
-                    retryAfterSec = 3;
+                retryAfterSec = Math.min(retryAfterSec ?? 3, 3);
             }
             if (limiterBlocked > 0)
                 parts.push(`${limiterBlocked} 个账号触发本地限流配额`);
             if (zeroCredits > 0)
                 parts.push(`${zeroCredits} 个账号积分余额为 0`);
         }
-        if (latestReason) {
-            parts.push(`最近上游原因: ${latestReason.slice(0, 140)}`);
-        }
+
         const suffix = parts.length > 0 ? `（${parts.join('；')}）` : '';
         return {
-            message: `模型 "${route.unifiedModel}" 所有顺位渠道账号均不可用、冷却中或已达并发/限额上限${suffix}`,
+            limitSource: busyCount ? 'concurrency' : cooldownBlocked ? 'cooldown' : limiterBlocked ? 'account-quota' : zeroCredits ? 'balance' : 'unavailable',
+            message: `模型 "${route.unifiedModel}" 暂无可用账号${suffix}`,
             retryAfterSec,
             primaryChannelId: primaryTarget?.channelId,
             primaryUpstreamModel: primaryTarget?.upstreamModel,
@@ -1610,6 +1618,7 @@ export class GlobalSmartRouter {
                         cooldownMs: outcome.cooldownMs,
                         reason: outcome.reason,
                         transientConcurrency: Boolean(outcome.transientConcurrency),
+                        retryAfterMs: outcome.retryAfterMs,
                     });
                 }
                 else {
@@ -1646,13 +1655,14 @@ export class GlobalSmartRouter {
             }
         }
         // Wake 1 waiter targeting this freed channel only (never spurious-wake unrelated channel waiters)
-        this.wakeOneWaiter(lease.channelId);
+        this.wakeOneWaiter(lease.channelId, lease.account.id);
     }
-    waitForSlot(ms, channelIds, signal) {
+    waitForSlot(ms, channelIds, signal, ticket = { order: ++this.queueSeq, startedAt: Date.now() }, accepts) {
         if (signal?.aborted)
             return Promise.resolve();
         if (this.waiters.length >= MAX_WAITERS) {
-            return Promise.reject(new NoAvailableAccountError('网关请求并发排队已达上限，请稍后重试', 429, { retryAfterSec: 3 }));
+            this.queueStats.full++;
+            return Promise.reject(new NoAvailableAccountError('网关请求并发排队已达上限，请稍后重试', 429, { retryAfterSec: 3, limitSource: 'queue-full' }));
         }
         return new Promise((resolve) => {
             const onAbort = () => {
@@ -1666,7 +1676,7 @@ export class GlobalSmartRouter {
                 signal?.removeEventListener?.('abort', onAbort);
             };
             const waiter = {
-                channelIds,
+                channelIds, ticket, accepts,
                 resolve,
                 cleanup,
                 timer: setTimeout(() => {
@@ -1678,7 +1688,11 @@ export class GlobalSmartRouter {
                 }, ms),
             };
             signal?.addEventListener?.('abort', onAbort, { once: true });
-            this.waiters.push(waiter);
+            // Polling is a safety net, not a reason to lose the original queue position.
+            let pos = this.waiters.length;
+            while (pos > 0 && this.waiters[pos - 1].ticket.order > ticket.order) pos--;
+            this.waiters.splice(pos, 0, waiter);
+            this.queueStats.peak = Math.max(this.queueStats.peak, this.waiters.length);
         });
     }
 }

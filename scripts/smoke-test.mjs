@@ -11324,6 +11324,8 @@ test("76. v1.6.3: High-Concurrency 429 Storm Resilience — AccountRepo write-th
             payload: { model: "storm-test-model", messages: [{ role: "user", content: bigPrompt }] },
         });
         assert.equal(res429.statusCode, 429, res429.body);
+        assert.equal(res429.headers['x-cph-limit-source'], 'balance');
+        assert.ok(Number(res429.headers['x-cph-queue-ms']) >= 0);
 
         // Request log MUST still be recorded for analytics, but debug_req_json MUST be null (hasDebug=false)
         const logsRes = await app.inject({ method: "GET", url: "/api/logs?limit=5" });
@@ -16341,6 +16343,8 @@ test('97. Version health reports use aggregate samples, explicit opt-in, and no 
         const patch = payload => app.inject({ method: 'PATCH', url, payload });
         assert.equal((await patch({modelKey:'bogus', auto:true})).statusCode,400);
         assert.equal((await patch({modelKey:'global::lab', auto:true})).statusCode,200);
+        notify([]);
+        assert.equal((await get()).reports.length, 0);
         notify(batch);
         assert.equal((await wait()).reports[0].ok, false);
         assert.equal(requests.length, 0);
@@ -16358,5 +16362,94 @@ test('97. Version health reports use aggregate samples, explicit opt-in, and no 
         assert.equal(data.rows[0].previous.successes, 1);
         assert.equal(data.reports[0].text, '样本有限，请复测。');
         assert.equal(data.reports[0].trigger, 'update');
+        assert.equal(requests[0].max_tokens, 320);
+        notify(batch);
+        assert.equal((await app.inject({ method: 'POST', url, payload: {} })).statusCode, 409);
+        assert.equal(requests.length, 1);
+        for (let n = 3; n <= 6; n++) { notify([{key:'demo',from:'1',to:String(n)}]); await wait(); }
+        assert.equal(requests.length, 4);
+        assert.match((await get()).reports[0].text, /上限/);
     } finally { await app.close(); db.close(); }
+});
+
+
+test('98. Sliding limits, temporary reservations, cooldown overlap, queue saturation and cancellation', async () => {
+    const { ApiKeyRepo } = await import('../dist/db/repos/api-key-repo.js');
+    const { CooldownRepo } = await import('../dist/db/repos/cooldown-repo.js');
+    const { AccountLimiter } = await import('../dist/core/router/account-limiter.js');
+    const { GlobalSmartRouter } = await import('../dist/core/router/global-smart-router.js');
+    const { createDatabase } = await import('../dist/db/index.js');
+    const db = createDatabase(':memory:');
+    try {
+        const repo = new ApiKeyRepo(db);
+        const key = repo.create({name:'lab', rpmLimit:3, tpmLimit:100});
+        const t = Date.now();
+        for (const ms of [0, 10000, 20000]) assert.ok(repo.checkAndConsumeRateLimit(key, t + ms).ok);
+        for (const [ms, n] of [[0,10],[10000,40],[20000,105]]) repo.recordTokenRate(key.id, n, t + ms);
+        for (let i = 0; i < 4100; i++) repo.getLiveRates(`other-${i}`, t + 20000);
+        const blocked = repo.checkAndConsumeRateLimit({...key,rpmLimit:1}, t + 21000);
+        assert.equal(blocked.source,'key-rpm-tpm');
+        assert.equal(blocked.retryAfterSec,59);
+        assert.deepEqual(repo.getLiveRates(key.id,t+60000),{rpm:2,tpm:145});
+        assert.deepEqual(repo.getLiveRates(key.id,t+80000),{rpm:0,tpm:0});
+        let disabled = 0;
+        const limiter = new AccountLimiter(db, () => disabled++, {getInFlightCount:()=>1});
+        limiter.saveRules([{channelId:'raccoon', scope:'channel', action:'auto-disable', maxDailyRequests:1}]);
+        const a = {id:'a',channelId:'raccoon',enabled:true,remainCredits:null,maxConcurrency:1};
+        assert.equal(limiter.evaluate(a,true).temporary,true);
+        assert.equal(disabled,0);
+        const cool = new CooldownRepo(db);
+        const wild = cool.recordFailure('a','*',{cooldownMs:120000});
+        cool.recordFailure('a','m',{cooldownMs:5000});
+        assert.equal(cool.activeForModel('a','m','m').cooldownUntil,wild.cooldownUntil);
+        const long = cool.recordFailure('a','z',{transientConcurrency:true,retryAfterMs:90000});
+        assert.ok(long.cooldownUntil >= t + 90000);
+        assert.ok(cool.recordFailure('a','z',{transientConcurrency:true}).cooldownUntil >= long.cooldownUntil);
+        const router = new GlobalSmartRouter({listChannelAccounts:()=>[a]});
+        const lease = await router.acquireChannelLease('raccoon','m',{queueTimeoutMs:0});
+        const slots = Array.from({length:256},()=>new AbortController());
+        const waits = slots.map(c=>router.acquireChannelLease('raccoon','m',{queueTimeoutMs:4000,signal:c.signal}).catch(e=>e));
+        await assert.rejects(router.acquireChannelLease('raccoon','m',{queueTimeoutMs:4000}), e=>e.limitSource==='queue-full');
+        router.releaseLease(lease);
+        const first = await waits[0];
+        assert.equal(first.account.id,'a');
+        for (const c of slots.slice(1)) c.abort();
+        assert.ok((await Promise.all(waits.slice(1))).every(e=>e.statusCode===499));
+        const rt = router.getRuntimeSnapshot();
+        assert.equal(rt.queuedRequests,0);
+        assert.equal(rt.queueStats.full,1);
+        assert.equal(rt.queueStats.cancelled,255);
+        assert.equal(rt.queueStats.admitted,1);
+        await assert.rejects(router.acquireChannelLease('raccoon','m',{queueTimeoutMs:25}), e=>e.limitSource==='queue-timeout');
+        router.releaseLease(first);
+        assert.equal(router.activeLeases.size,0);
+    } finally {db.close();}
+});
+
+test('99. Automatic release gate: opt-in, no downgrade, no busy installs, no repeat after failure', async () => {
+    const {SystemUpdateManager} = await import('../dist/core/system/update-manager.js');
+    const {createDatabase} = await import('../dist/db/index.js');
+    const db = createDatabase(':memory:');
+    const mgr = new SystemUpdateManager({db,rootDir:process.cwd()});
+    try {
+        mgr.updateConfig({repo:'ooks37/channel-proxy-hub',branch:'main',autoCheckIntervalMin:0});
+        mgr.startAutoCheck();
+        assert.equal(mgr._autoCheckTimer,null);
+        mgr.updateConfig({autoCheckIntervalMin:360,autoInstall:true});
+        assert.ok(mgr._autoCheckTimer);
+        const check={hasUpdate:true,source:'git',repo:'ooks37/channel-proxy-hub',branch:'main',localSha:'1'.repeat(40),remoteSha:'2'.repeat(40),localVersion:'1.9.0',remoteVersion:'1.10.0'};
+        const run = opts => mgr.tryAutoInstall({...check,...opts},mgr._autoCheckGen);
+        const jobs=[];
+        mgr.startUpdate = opts => jobs.push(opts);
+        mgr.getLocalGitInfo = () => ({branch:'main',commitSha:check.localSha,dirtyFiles:[]});
+        mgr.runPreflight = async()=>({ok:true,checks:[{status:'warn'}]});
+        assert.equal(await run(),false);
+        mgr.runPreflight = async()=>({ok:true,checks:[{id:'disk',status:'ok'}]});
+        for (const opts of [{hasUpdate:false},{remoteVersion:'1.8.0'},{diverged:true},{dirtyFiles:['file']},{updateMode:'full-deps'},{branch:'other'}]) assert.equal(await run(opts),false);
+        assert.equal(await run(),true);
+        assert.equal(await run(),false);
+        assert.equal(jobs.length,1);
+        assert.equal(jobs[0].runSmokeTest,true);
+        assert.equal(jobs[0].targetSha,check.remoteSha);
+    } finally {mgr.stopAutoCheck();db.close();}
 });

@@ -7,6 +7,12 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.16.0] — 2026-12-18
+
+- Correct rate windows and Retry-After, keep queue priority through polling, release slots before backoff, enforce configured retry ceilings and expose queue diagnostics.
+- Gate AI reports on detected changes and abnormal samples. Persist per-version deduplication and a rolling 24-hour call budget.
+- Optional idle automatic installation for newer stable project versions on the default main branch, with mandatory checks, backup and smoke tests. Dependency and service changes require review.
+
 ## [v1.15.0] — 2026-12-18
 
 - Magpie: apply a shared proxy to the native gateway with explicit credential confirmation and settings readback. Existing overrides are preserved.

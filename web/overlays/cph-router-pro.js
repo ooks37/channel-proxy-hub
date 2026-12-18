@@ -1208,6 +1208,11 @@ export function create_GlobalRouterView() {
             // ─── TAB 3: RUNTIME STICKY + LEARNED CONTEXT + CHANNEL WEIGHT POOLS ───
             : activeTab.value === 'runtime'
               ? h('div', { key: 'tab-runtime', style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+                  runtime.value.queueStats && h('section', { class: 'panel' }, [
+                    h('div', { class: 'panel-title' }, '排队与限速'),
+                    h('p', { class: 'panel-subtitle' }, `当前排队 ${runtime.value.queuedRequests} / ${runtime.value.maxWaiters} · 最久等待 ${runtime.value.queueStats.oldestMs} ms · 峰值 ${runtime.value.queueStats.peak}`),
+                    h('p', { class: 'panel-subtitle' }, `本次进程启动后：排队后获准 ${runtime.value.queueStats.admitted} 次，平均等待 ${runtime.value.queueStats.admitted ? Math.round(runtime.value.queueStats.waitedMs / runtime.value.queueStats.admitted) + ' ms' : '—'} · 超时 ${runtime.value.queueStats.timedOut} · 队满 ${runtime.value.queueStats.full} · 取消 ${runtime.value.queueStats.cancelled}`),
+                  ]),
                   h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
                     h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
                       h('div', null, [

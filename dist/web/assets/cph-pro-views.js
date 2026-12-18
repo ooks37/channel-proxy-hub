@@ -1,8 +1,8 @@
-import { healthPanel } from './cph-update-health.js?v=1.15.0';
-import { createMagpieService } from './cph-magpie-service.js?v=1.15.0';
+import { healthPanel } from './cph-update-health.js?v=1.16.0';
+import { createMagpieService } from './cph-magpie-service.js?v=1.16.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.15.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.15.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.16.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.16.0';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -9157,6 +9157,7 @@ export function create_SettingsUpdatePanel() {
         autoDrainSec: 15,
         runSmokeTest: false,
         autoCheckIntervalMin: 360,
+        autoInstall: false,
         notifyWebhook: true,
       });
       let pollTimer = null;
@@ -9293,6 +9294,7 @@ export function create_SettingsUpdatePanel() {
           proxyId: cfg.proxyId || '',
           autoDrainSec: Number.isFinite(Number(cfg.autoDrainSec)) ? Number(cfg.autoDrainSec) : 15,
           runSmokeTest: Boolean(cfg.runSmokeTest),
+          autoInstall: cfg.autoInstall === true,
           autoCheckIntervalMin: Number.isFinite(Number(cfg.autoCheckIntervalMin)) ? Number(cfg.autoCheckIntervalMin) : 360,
           notifyWebhook: cfg.notifyWebhook !== false,
         };
@@ -9453,6 +9455,7 @@ export function create_SettingsUpdatePanel() {
             proxyId: updForm.value.proxyId ? String(updForm.value.proxyId).trim() : null,
             autoDrainSec: updForm.value.autoDrainSec === '' || updForm.value.autoDrainSec == null ? 15 : Number(updForm.value.autoDrainSec),
             runSmokeTest: Boolean(updForm.value.runSmokeTest),
+            autoInstall: updForm.value.autoInstall === true,
             autoCheckIntervalMin: Number(updForm.value.autoCheckIntervalMin ?? 360),
             notifyWebhook: Boolean(updForm.value.notifyWebhook),
           };
@@ -10209,6 +10212,12 @@ export function create_SettingsUpdatePanel() {
                     onClick: () => { formDirty = true; updForm.value.runSmokeTest = !updForm.value.runSmokeTest; },
                   }, [h('span', { class: 'cph-switch-dot' })]),
                 ]),
+              ]),
+              h('label', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, [
+                h('input', { type: 'checkbox', checked: !!updForm.value.autoInstall, onChange: e => {
+                  if (e.target.checked && !window.confirm('允许服务器自动安装默认仓库 main 分支的新版本并重启？仅空闲、预检通过且不涉及依赖或服务配置变更时执行。')) { e.target.checked = false; return; }
+                  formDirty = true; updForm.value.autoInstall = e.target.checked;
+                }}), '空闲时自动安装新版（强制备份与完整测试，不消耗 AI Token）',
               ]),
               h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap' } }, [
                 h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } },

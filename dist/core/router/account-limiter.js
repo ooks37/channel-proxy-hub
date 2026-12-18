@@ -245,6 +245,7 @@ export class AccountLimiter {
             const effectiveReqs = usage.requests + inFlightReqs;
             const scopeTag = isModelRule ? `[模型 ${rule.model}] ` : '';
             let reason = null;
+            let temporary = false;
             if (rule.minRemainCredits !== null &&
                 account.remainCredits !== null &&
                 !account.quotaDetail?.unlimited &&
@@ -255,15 +256,18 @@ export class AccountLimiter {
                 reason = `${scopeTag}今日 Tokens ${usage.tokens} ≥ 上限 ${rule.maxDailyTokens} (${rule.name})`;
             }
             else if (rule.maxDailyRequests !== null && effectiveReqs >= rule.maxDailyRequests) {
+                temporary = usage.requests < rule.maxDailyRequests;
                 reason = `${scopeTag}今日请求 ${effectiveReqs} 次 ≥ 上限 ${rule.maxDailyRequests} (${rule.name})`;
             }
             if (reason) {
+                // In-flight reservations are not completed daily usage. A cancelled request may release them.
                 // Model-scoped rules ONLY rate-limit that model until midnight; NEVER disable the whole account!
-                if (!isModelRule && enforceAutoDisable && rule.action === 'auto-disable' && account.enabled) {
+                if (!temporary && !isModelRule && enforceAutoDisable && rule.action === 'auto-disable' && account.enabled) {
                     this.onAutoDisable?.(account.channelId, account.id, reason);
                 }
                 return {
                     limited: true,
+                    temporary,
                     modelScoped: isModelRule,
                     model: rule.model ?? null,
                     action: isModelRule ? 'auto-skip' : rule.action,

@@ -1,5 +1,5 @@
 import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
-import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, getCustomApiKeyCount, countHealthyCustomApiKeys, acquireCustomApiKeySlot, releaseCustomApiKeySlot, isCustomApiPoolSaturationError } from '../channels/custom-api/index.js';
+import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, countHealthyCustomApiKeys, acquireCustomApiKeySlot, releaseCustomApiKeySlot, isCustomApiPoolSaturationError } from '../channels/custom-api/index.js';
 import { matchesAllowedModelList } from '../db/repos/api-key-repo.js';
 import { NoAvailableAccountError, } from '../core/router/global-smart-router.js';
 import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js';
@@ -658,7 +658,8 @@ export function registerProxyGatewayRoutes(app, deps) {
             return false;
         }
         if (rolled.maxTotalTokens && rolled.totalTokens >= rolled.maxTotalTokens) {
-            reply.header('Retry-After', '60').code(429).send(formatProtocolError(authErrProto, `API Key (${rolled.name}) 累计 Token 已达额度上限 (${rolled.totalTokens} / ${rolled.maxTotalTokens})`, 'quota_exceeded'));
+            if (rolled.quotaResetAt > now) reply.header('Retry-After', String(Math.ceil((rolled.quotaResetAt - now) / 1000)));
+            reply.header('X-CPH-Limit-Source', 'key-budget').code(429).send(formatProtocolError(authErrProto, `API Key (${rolled.name}) 累计 Token 已达额度上限 (${rolled.totalTokens} / ${rolled.maxTotalTokens})`, 'quota_exceeded'));
             return false;
         }
         return true;
@@ -840,6 +841,7 @@ export function registerProxyGatewayRoutes(app, deps) {
         if (apiKey) {
             const rl = deps.apiKeyRepo.checkAndConsumeRateLimit(apiKey, Date.now(), true);
             if (!rl.ok) {
+                if (rl.status === 429) reply.header('X-CPH-Limit-Source', rl.source || 'key-budget');
                 if (rl.retryAfterSec) {
                     reply.header('Retry-After', String(rl.retryAfterSec));
                 }
@@ -893,7 +895,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 : matchedRoute?.maxRetries != null
                     ? matchedRoute.maxRetries
                     : globalSettings.maxRetries);
-        const configuredRetries = Math.max(0, Math.min(15, Number(rawMaxRetries ?? 3)));
+        const configuredRetries = params.analysisOnly ? 0 : Math.max(0, Math.min(15, Number(rawMaxRetries ?? 3)));
         const clientWantsStream = isImageReq || compactionEndpointMode ? false : Boolean(rawBody.stream);
         const streamKeepaliveSec = Math.max(0, Math.min(120, Number(globalSettings.streamKeepaliveSec ?? 15)));
         const cacheEligible = !isResponsesCompactionV2 && !anthropicCompactionCfg && !hasAnthropicContextEdits && Boolean(deps.responseCache?.isCacheable({
@@ -969,24 +971,13 @@ export function registerProxyGatewayRoutes(app, deps) {
         let concurrencyBackoffRounds = 0;
         const refreshedAccountIds = new Set();
         const attemptsTrace = [];
-        const enabledCustomAccounts = (!forcedChannelId || forcedChannelId === 'custom-api')
-            ? deps.accountRepo.listByChannel('custom-api').filter((a) => a.enabled)
-            : [];
-        const enabledCustomCount = enabledCustomAccounts.length;
-        const totalCustomKeys = enabledCustomAccounts.reduce((sum, a) => sum + Math.max(1, getCustomApiKeyCount(a)), 0);
-        const explicitRetryOverride = forcedCfg?.maxRetries != null || matchedRoute?.maxRetries != null;
-        const minCustomPool = !explicitRetryOverride && configuredRetries >= 3 && (enabledCustomCount > 1 || totalCustomKeys > 1)
-            ? Math.min(12, Math.max(enabledCustomCount, totalCustomKeys))
-            : 0;
         const autoFallbackTargets = !forcedChannelId && !matchedRoute ? buildFallbackTargetsForModel(lookupModel) : null;
         const routeTargets = !forcedChannelId ? (matchedRoute?.targets ?? autoFallbackTargets) : null;
         const enabledRouteTargets = routeTargets
             ? routeTargets.filter((t) => t.enabled && (!allowedChannels || allowedChannels.has(t.channelId)))
             : [];
-        const minRouteFloor = !forcedChannelId && !explicitRetryOverride && configuredRetries >= 3 && enabledRouteTargets.length > 1
-            ? Math.min(16, enabledRouteTargets.length * 2 + 2)
-            : 0;
-        const maxAttempts = pinnedAccountId ? 1 : (configuredRetries === 0 ? 1 : Math.min(20, Math.max(1 + configuredRetries, minCustomPool, minRouteFloor)));
+        // A configured retry budget is a hard ceiling, independent of unrelated pool sizes.
+        const maxAttempts = pinnedAccountId ? 1 : 1 + Math.floor(configuredRetries);
         const isModelOrEndpointError = (statusCode, errSnippet = '') => !isContextLengthError(statusCode, errSnippet) && (statusCode === 404 ||
             ([400, 403, 422].includes(statusCode) &&
                 /非法模型|模型不存在|不支持该?模型|无权调用|无.*模型|param model unsupport|model[^"}\n]{0,40}(not.?found|not.?exist|unsupport|invalid|unknown)|invalid.?model|unknown.?model|does not exist|100004|forbidden.*model|not.*authorized.*model/i.test(String(errSnippet))));
@@ -1173,6 +1164,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     errKind === 'token_expired' ||
                     isProxyErr),
                 transientConcurrency: isConc,
+                retryAfterMs: parseRetryAfterMs(headers),
                 accountWide: errKind === 'token_expired' || isProxyErr,
                 cooldownMs: errKind === 'fatal' && isModelOrEndpointError(statusCode, errSnippet)
                     ? (podRef?.meta?.id === 'custom-api' ? 15_000 : 15 * 60_000)
@@ -1184,14 +1176,14 @@ export function registerProxyGatewayRoutes(app, deps) {
         const shouldRetryError = (statusCode, errKind, attempt, failedLease, _errSnippet = '', hasHealthyMultiKey = false) => {
             if (attempt + 1 >= maxAttempts)
                 return false;
+            if (statusCode === 429 || errKind === 'quota_limited' || errKind === 'concurrency_limited')
+                return retryOn429;
+            if (statusCode >= 500 || statusCode === 408 || errKind === 'upstream_error' || errKind === 'transient')
+                return retryOn5xx;
             if (hasHealthyMultiKey)
                 return true;
             if (hasRouteFailoverCandidate(failedLease, statusCode, errKind))
                 return true;
-            if (statusCode >= 500 || statusCode === 408 || errKind === 'upstream_error' || errKind === 'transient')
-                return retryOn5xx;
-            if (statusCode === 429 || errKind === 'quota_limited' || errKind === 'concurrency_limited')
-                return retryOn429;
             if (errKind === 'fatal' || ((statusCode === 400 || statusCode === 404 || statusCode === 413 || statusCode === 414 || statusCode === 422) && errKind !== 'quota_limited' && errKind !== 'concurrency_limited' && errKind !== 'token_expired'))
                 return false;
             return true;
@@ -1211,11 +1203,12 @@ export function registerProxyGatewayRoutes(app, deps) {
                 });
             }
         };
-        const waitBeforeRetry = async (errKind) => {
+        let pendingRetryDelay = 0;
+        const scheduleRetry = (errKind) => {
             const delay = retryDelayMs > 0
                 ? retryDelayMs
                 : (errKind === 'concurrency_limited' ? 150 + Math.floor(Math.random() * 200) : 0);
-            await waitInterruptible(delay);
+            pendingRetryDelay = delay;
         };
         const resolveCreditMultiplier = (l) => {
             const mRec = findChannelModelRec(l.channelId, l.upstreamModel, true) ||
@@ -1227,10 +1220,21 @@ export function registerProxyGatewayRoutes(app, deps) {
             Boolean(reply.raw.socket?.destroyed) ||
             req.raw.aborted ||
             (!req.raw.complete && req.raw.destroyed);
+        let retryDeadline = 0;
+        const rememberRetry = (status, headers) => {
+            const delay = status === 429 ? parseRetryAfterMs(headers) : null;
+            retryDeadline = delay ? Date.now() + delay : 0;
+        };
+        const upstreamRetrySec = () => retryDeadline ? Math.max(1, Math.ceil((retryDeadline - Date.now()) / 1000)) : 5;
         let lastErrorStatus = 502;
         let lastErrorBody = formatProtocolError(protocol, '无可用上游账号');
         let pendingFailureRecord = null;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            // Backoff only after the previous lease, key slot and listeners were released in finally.
+            if (pendingRetryDelay) {
+                await waitInterruptible(pendingRetryDelay);
+                pendingRetryDelay = 0;
+            }
             if (isClientGone()) {
                 if (pendingFailureRecord) {
                     safeRecordRequest(pendingFailureRecord, apiKey);
@@ -1238,6 +1242,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
                 return;
             }
+            const queuedAt = Date.now();
             const queueAbort = new AbortController();
             const onQueueClientAbort = () => queueAbort.abort();
             req.raw.once('aborted', onQueueClientAbort);
@@ -1305,6 +1310,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         attempt--;
                         continue;
                     }
+                    reply.header('X-CPH-Queue-Ms', String(Math.max(0, Date.now() - queuedAt)));
                     const replyStatus = attempt > 0 ? lastErrorStatus : err.statusCode;
                     const errType = replyStatus === 404
                         ? 'not_found_error'
@@ -1335,14 +1341,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                             inputTokens: 0,
                             outputTokens: 0,
                             cachedTokens: 0,
-                            latencyMs: 0,
+                            latencyMs: Math.max(0, Date.now() - queuedAt),
                             ttftMs: null,
                             outputTps: null,
                             apiKeyId: apiKey?.id ?? null,
                             apiKeyName: auth?.keyLabel ?? null,
                             isTest,
                             trace: null,
-                            disguiseReport: `[Router Rejected HTTP ${replyStatus}]`,
+                            disguiseReport: `[Router Rejected HTTP ${replyStatus}] ${err.limitSource}`,
                             errorMsg: err.message.slice(0, 300),
                             debugReqJson: null,
                             debugResJson: null,
@@ -1351,8 +1357,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                             reply.header('Retry-After', String(err.retryAfterSec));
                         }
                     }
-                    if (replyStatus === 429 && !reply.getHeader('Retry-After')) {
-                        reply.header('Retry-After', String(err.retryAfterSec || 5));
+                    if (replyStatus === 429) {
+                        reply.header('X-CPH-Limit-Source', attempt > 0 ? 'upstream' : err.limitSource);
+                        if (!reply.getHeader('Retry-After')) reply.header('Retry-After', String(attempt > 0 ? upstreamRetrySec() : (err.retryAfterSec || 5)));
                     }
                     reply.code(replyStatus).send(replyBody);
                     return;
@@ -1363,6 +1370,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 req.raw.off('aborted', onQueueClientAbort);
                 reply.raw.off('close', onQueueClientAbort);
             }
+            reply.header('X-CPH-Queue-Ms', String(Math.max(0, Date.now() - queuedAt)));
             const pod = deps.registry[lease.channelId];
             const proxy = lease.account.proxyMode === 'bound' && lease.account.proxyId
                 ? deps.proxyRepo.getById(lease.account.proxyId)
@@ -1952,12 +1960,13 @@ export function registerProxyGatewayRoutes(app, deps) {
                     excludedAccountIds.add(lease.account.id);
                     if (imgErrKind === 'concurrency_limited')
                         concurrencyExcludedIds.add(lease.account.id);
+                    rememberRetry(imgRes.status, imgRes.headers);
                     lastErrorStatus = imgRes.status;
                     lastErrorBody = imgRes.data;
                     releaseOutcome = buildFailureReleaseOutcome(pod, imgRes.status, imgErrKind, imgRes.data, imgRes.headers, imgErrSnippet);
                     if (!shouldRetryError(imgRes.status, imgErrKind, attempt, lease, imgErrSnippet))
                         break;
-                    await waitBeforeRetry(imgErrKind);
+                    scheduleRetry(imgErrKind);
                     continue;
                 }
                 // ── Path B: Unified Streaming / Translated / Stream-Aggregated Pipeline ─
@@ -2073,6 +2082,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     .send(clientErr.body);
                                 return;
                             }
+                            rememberRetry(upstreamRes.status, upstreamRes.headers);
                             excludeChannelIfScopedFatal(lease, upstreamRes.status, errKind, errSnippet);
                             if (shouldRotateCustomKeyInPlace(lease, prepared, upstreamRes.status, errKind, errSnippet, false, parsedErr, upstreamRes.headers)) {
                                 const normErr = formatGatewayClientError(protocol, upstreamRes.status || 502, parsedErr, errSnippet, ctxEst.estInputTokens);
@@ -2081,7 +2091,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 releaseOutcome = { cancelled: true, breakSticky: true };
                                 if (!shouldRetryError(upstreamRes.status, errKind, attempt, lease, errSnippet, true))
                                     break;
-                                await waitBeforeRetry(errKind);
+                                scheduleRetry(errKind);
                                 continue;
                             }
                             excludedAccountIds.add(lease.account.id);
@@ -2104,7 +2114,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             releaseOutcome = buildFailureReleaseOutcome(pod, upstreamRes.status, errKind, parsedErr, upstreamRes.headers, errSnippet);
                             if (!shouldRetryError(upstreamRes.status, errKind, attempt, lease, errSnippet))
                                 break;
-                            await waitBeforeRetry(errKind);
+                            scheduleRetry(errKind);
                             continue;
                         }
                     }
@@ -2437,6 +2447,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 .send(clientErr.body);
                             return;
                         }
+                        rememberRetry(finalErrStatus, res.headers);
                         excludeChannelIfScopedFatal(lease, finalErrStatus, errKind, errSnippet);
                         if (shouldRotateCustomKeyInPlace(lease, prepared, finalErrStatus, errKind, errSnippet, false, res.data ?? res.rawText, res.headers)) {
                             const normErr = formatGatewayClientError(protocol, finalErrStatus, res.data ?? res.rawText, errSnippet, ctxEst.estInputTokens);
@@ -2445,7 +2456,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             releaseOutcome = { cancelled: true, breakSticky: true };
                             if (!shouldRetryError(finalErrStatus, errKind, attempt, lease, errSnippet, true))
                                 break;
-                            await waitBeforeRetry(errKind);
+                            scheduleRetry(errKind);
                             continue;
                         }
                         excludedAccountIds.add(lease.account.id);
@@ -2468,7 +2479,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         releaseOutcome = buildFailureReleaseOutcome(pod, finalErrStatus, errKind, res.data ?? res.rawText, res.headers, errSnippet);
                         if (!shouldRetryError(finalErrStatus, errKind, attempt, lease, errSnippet))
                             break;
-                        await waitBeforeRetry(errKind);
+                        scheduleRetry(errKind);
                         continue;
                     }
                 }
@@ -2654,6 +2665,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         .send(clientErr.body);
                     return;
                 }
+                rememberRetry(statusCode, err?.headers);
                 excludeChannelIfScopedFatal(lease, statusCode, catchErrKind, msg);
                 if (willMarkCustomKeyPool && shouldRotateCustomKeyInPlace(lease, currentPrepared, statusCode, catchErrKind, msg, catchKeyProxyFailed, err?.rawPayload ?? msg, undefined)) {
                     const normErr = formatGatewayClientError(protocol, statusCode, err?.rawPayload ?? msg, msg || '上游或代理连接失败', ctxEst.estInputTokens);
@@ -2662,7 +2674,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     releaseOutcome = { cancelled: true, breakSticky: true };
                     if (!shouldRetryError(statusCode, catchErrKind, attempt, lease, msg, true))
                         break;
-                    await waitBeforeRetry(catchErrKind);
+                    scheduleRetry(catchErrKind);
                     continue;
                 }
                 excludedAccountIds.add(lease.account.id);
@@ -2686,7 +2698,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 releaseOutcome = buildFailureReleaseOutcome(pod, statusCode, catchErrKind, err?.rawPayload ?? msg, undefined, msg, catchIsProxyErr);
                 if (!shouldRetryError(statusCode, catchErrKind, attempt, lease, msg))
                     break;
-                await waitBeforeRetry(catchErrKind);
+                scheduleRetry(catchErrKind);
             }
             finally {
                 if (!leaseTransferredToStream) {
@@ -2705,7 +2717,8 @@ export function registerProxyGatewayRoutes(app, deps) {
             pendingFailureRecord = null;
         }
         if (lastErrorStatus === 429 && !reply.getHeader('Retry-After')) {
-            reply.header('Retry-After', '5');
+            reply.header('X-CPH-Limit-Source', 'upstream');
+            reply.header('Retry-After', String(upstreamRetrySec()));
         }
         reply
             .code(lastErrorStatus)
@@ -3282,7 +3295,7 @@ export function registerProxyGatewayRoutes(app, deps) {
         await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'images-edits', auth });
     });
     // ── 2. Real-Pipeline Interactive Model Tester (Admin Console API) ───
-    const testModel = async (req, reply) => {
+    const testModel = async (req, reply, analysisOnly = false) => {
         const body = req.body || {};
         const rawChannel = body.channelId ? String(body.channelId).trim() : '';
         const forcedChannelId = rawChannel && isChannelId(rawChannel) ? rawChannel : undefined;
@@ -3301,6 +3314,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             req,
             reply,
             routeSource: 'test',
+            analysisOnly,
             forcedChannelId,
             pinnedAccountId,
             ignoreModelGate: true,
@@ -3482,5 +3496,5 @@ export function registerProxyGatewayRoutes(app, deps) {
             return;
         await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'images-edits', auth });
     });
-    return testModel;
+    return (req, reply) => testModel(req, reply, true);
 }

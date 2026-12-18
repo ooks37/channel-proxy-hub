@@ -218,6 +218,7 @@ export class SystemUpdateManager {
             autoDrainSec: 15,
             runSmokeTest: false,
             autoCheckIntervalMin: 360,
+            autoInstall: false,
             notifyWebhook: true,
         };
         try {
@@ -234,6 +235,7 @@ export class SystemUpdateManager {
                     if (parsed.autoDrainSec != null && Number.isFinite(Number(parsed.autoDrainSec))) {
                         base.autoDrainSec = Math.max(0, Math.min(60, Math.round(Number(parsed.autoDrainSec))));
                     }
+                    base.autoInstall = parsed.autoInstall === true;
                     if (parsed.runSmokeTest !== undefined) {
                         base.runSmokeTest = Boolean(parsed.runSmokeTest);
                     }
@@ -295,13 +297,16 @@ export class SystemUpdateManager {
             }
             next.autoCheckIntervalMin = mins;
         }
+        if (patch.autoInstall !== undefined) next.autoInstall = patch.autoInstall === true;
+        if (next.autoInstall && (!next.autoCheckIntervalMin || next.repo !== DEFAULT_REPO || next.branch !== DEFAULT_BRANCH))
+            throw new Error('自动安装仅限默认仓库 main 分支，请先开启周期检查');
         if (patch.notifyWebhook !== undefined) {
             next.notifyWebhook = Boolean(patch.notifyWebhook);
         }
         this.db?.prepare?.('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')?.run(CONFIG_META_KEY, JSON.stringify(next));
         this.lastCheck = null;
         this.lastPreflight = null;
-        if (this._autoCheckTimer) {
+        if (this._schedulerStarted) {
             this.startAutoCheck();
         }
         return next;
@@ -309,6 +314,7 @@ export class SystemUpdateManager {
 
     startAutoCheck() {
         this.stopAutoCheck();
+        this._schedulerStarted = true;
         const cfg = this.getConfig();
         if (!cfg.autoCheckIntervalMin || cfg.autoCheckIntervalMin <= 0) {
             this._autoCheckNextAt = null;
@@ -323,7 +329,8 @@ export class SystemUpdateManager {
             this._autoCheckTimer = setTimeout(async () => {
                 try {
                     if (!this.activeJob) {
-                        await this.checkForUpdates({ silentAuto: true });
+                        const result = await this.checkForUpdates({ silentAuto: true });
+                        if (gen === this._autoCheckGen && cfg.autoInstall) await this.tryAutoInstall(result, gen);
                     }
                 } catch {
                     // ignore transient auto-check network failures
@@ -342,7 +349,29 @@ export class SystemUpdateManager {
         scheduleNext(Math.min(intervalMs, 25_000));
     }
 
+    async tryAutoInstall(result, gen) {
+        const cfg = this.getConfig();
+        const valid = v => /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(v);
+        const version = v => v.split('.').map(n => String(Number(n)).padStart(6, '0')).join('');
+        if (!cfg.autoInstall || !this._schedulerStarted || !cfg.autoCheckIntervalMin || cfg.repo !== DEFAULT_REPO || cfg.branch !== DEFAULT_BRANCH ||
+            !result.hasUpdate || result.source !== 'git' || result.diverged || result.dirtyFiles?.length ||
+            !valid(result.remoteVersion) || !valid(result.localVersion) || version(result.remoteVersion) <= version(result.localVersion) ||
+            !/^[a-f0-9]{40}$/.test(result.remoteSha) || result.repo !== cfg.repo || result.branch !== cfg.branch ||
+            !this.db || this.activeJob || result.updateMode === 'full-deps') return false;
+        const key = 'system_auto_attempt_sha';
+        if (this.db.prepare('SELECT value FROM app_meta WHERE key=?').get(key)?.value === result.remoteSha) return false;
+        const pre = await this.runPreflight();
+        if (!pre.ok || !pre.checks.some(c => c.id === 'disk') || pre.checks.some(c => c.status !== 'ok') || gen !== this._autoCheckGen || this.activeJob || this._checking) return false;
+        const local = this.getLocalGitInfo();
+        if (local.branch !== cfg.branch || local.commitSha !== result.localSha || local.dirtyFiles.length || !this.getConfig().autoInstall) return false;
+        this.db.prepare('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)').run(key, result.remoteSha);
+        this.startUpdate({ targetSha: result.remoteSha, expectedVersion: result.remoteVersion, automatic: true, runSmokeTest: true });
+        return true;
+    }
+
     stopAutoCheck() {
+        this._schedulerStarted = false;
+        this._autoCheckGen = (this._autoCheckGen || 0) + 1;
         if (this._autoCheckTimer) {
             clearTimeout(this._autoCheckTimer);
             this._autoCheckTimer = null;
@@ -1315,8 +1344,10 @@ export class SystemUpdateManager {
         try {
             pushStep('fetch', 'running', `正在从 GitHub (${config.repo}@${config.branch}) 拉取最新代码...`);
             const proxyEnv = this._buildProxyEnvForGit(config.proxyId);
-            const { target: fetchTarget } = this._resolveFetchTarget(config);
+            const fetchTarget = options.automatic ? `https://github.com/${DEFAULT_REPO}.git` : this._resolveFetchTarget(config).target;
             await this._execGit(['fetch', '--quiet', fetchTarget, config.branch], { env: proxyEnv, timeoutMs: 45_000 });
+            if (options.automatic && this._execGitSync(['rev-parse', 'FETCH_HEAD']) !== options.targetSha)
+                throw new Error('远端版本已变化，停止本轮自动安装');
 
             const targetRef = options.targetSha && VALID_SHA_RE.test(String(options.targetSha))
                 ? String(options.targetSha).trim()
@@ -1346,6 +1377,15 @@ export class SystemUpdateManager {
             const { stdout: diffOut } = await this._execGit(['diff', '--no-renames', '--name-only', `${job.previousSha}..${job.targetSha}`]);
             const changedFiles = diffOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
             job.updateMode = await this._refineUpdateMode(classifyUpdateMode(changedFiles), job.previousSha, job.targetSha);
+            if (options.automatic) {
+                const pkg = JSON.parse(this._execGitSync(['show', `${job.targetSha}:package.json`]));
+                if (pkg.version !== options.expectedVersion || this._execGitSync(['status', '--porcelain', '--untracked-files=no']))
+                    throw new Error('版本或本地状态已变化，停止自动更新');
+                if (job.updateMode === 'full-deps' || changedFiles.some(f => f.startsWith('deploy/') || f === 'ecosystem.config.cjs'))
+                    throw new Error('依赖或系统服务变更需要手动确认');
+                for (const file of ['scripts/smoke-test.mjs', 'scripts/build-server.mjs', 'dist/app.js', 'scripts/update-restart-watchdog.mjs'])
+                    this._execGitSync(['cat-file', '-e', `${job.targetSha}:${file}`]);
+            }
             pushStep('fetch', 'ok', `发现新版本 ${job.targetShortSha}（变更 ${changedFiles.length} 个文件，模式：${job.updateMode}）`);
 
             // Hot backup only after fetch succeeded and a new commit is about to be applied: a failed fetch or an
@@ -1353,6 +1393,7 @@ export class SystemUpdateManager {
             pushStep('backup', 'running', '正在生成 SQLite 更新前一致性热备...');
             const bak = await this._createHotBackup('pre-update');
             job.backupFile = bak?.fileName || null;
+            if (options.automatic && !job.backupFile) throw new Error('自动更新要求数据库备份成功');
             pushStep('backup', 'ok', bak?.fileName ? `已备份 ${bak.fileName}` : '内存库模式跳过磁盘热备');
 
             pushStep('apply', 'running', `正在应用提交 ${job.targetShortSha}...`);

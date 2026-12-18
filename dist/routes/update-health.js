@@ -8,7 +8,7 @@ const path = '/api/system/update-health';
 export function metrics(db, now = Date.now()) {
     const rows = db.prepare(`SELECT channel_id channel, model, created_at >= ? recent,
         count(*) calls, sum(status_code BETWEEN 200 AND 299) successes,
-        sum(status_code = 429) limited, sum(status_code >= 500) serverErrors,
+        sum(status_code = 429) limited, sum(status_code = 429 AND account_id='router-blocked') localLimited, sum(status_code >= 500) serverErrors,
         round(avg(latency_ms)) latency, round(avg(ttft_ms)) firstToken,
         sum(input_tokens + output_tokens) tokens, sum(attempts_count > 1) retries,
         sum(proxy_id IS NOT NULL) proxied
@@ -37,35 +37,52 @@ export function registerUpdateHealth(app, deps, testModel) {
     }
     function save(patch) { set.run(stateKey, JSON.stringify({ ...read(), ...patch })); }
     const choices = () => listAssistantModels(deps).map(({ key, channelId, model, label }) => ({ key, channelId, model, label }));
+    const updateId = u => `${u.key}@${u.to}`;
+    const fresh = (updates, config) => {
+        const seen = new Set(config.processed || []);
+        return updates.filter(u => u?.key && u.to && u.from !== u.to && !seen.has(updateId(u)));
+    };
     function status() {
-        const { auto, modelKey, reports } = read();
-        return { auto, modelKey, reports, running, models: choices(), rows: metrics(db), at: Date.now() };
+        const config = read();
+        const { auto, modelKey, reports } = config;
+        return { auto, modelKey, reports, running, models: choices(), rows: metrics(db), at: Date.now(),
+            eligible: fresh(config.detected || [], config).length };
+    }
+    function compact(x) {
+        return x ? [x.calls, x.calls - x.successes, x.limited, x.localLimited, x.serverErrors, x.latency, x.firstToken, x.retries] : null;
     }
     async function analyze(trigger, updates) {
         if (closed) return;
+        const config = read();
+        updates = fresh(updates, config);
+        if (!updates.length || (trigger === 'update' && !config.auto)) return;
         if (running) {
-            if (trigger === 'update' && read().auto) for (const u of updates) pending.set(u.key, u);
+            for (const u of updates) pending.set(u.key, u);
             return;
         }
-        const config = read();
-        if (trigger === 'update' && !config.auto) return;
         const at = Date.now();
-        const report = { trigger, at, modelKey: config.modelKey, updates, ok: false };
+        const report = { trigger, at, modelKey: config.modelKey, updates, ok: false, called: false };
         running = true;
         try {
-            const choice = choices().find(m => m.key === config.modelKey);
-            const groups = metrics(db, at);
-            if (!choice) report.text = '所选分析模型当前不可用，请重新选择。';
-            else if (!groups.length) report.text = '最近两小时没有生产调用，不发起模型请求。';
+            const groups = metrics(db, at).filter(({current: c, previous: p}) => c && (
+                c.calls > c.successes || c.retries > 0 || (p && p.calls >= 3 && c.calls >= 3 && c.latency > p.latency * 1.5 + 500)
+            )).sort((a, b) => (b.current.calls - b.current.successes) - (a.current.calls - a.current.successes)).slice(0, 6);
+            const choice = groups.length && choices().find(m => m.key === config.modelKey);
+            const recent = (config.callTimes || []).filter(ts => ts > at - 86400000);
+            if (!groups.length) report.text = '无异常样本，跳过 AI 调用。';
+            else if (!choice) report.text = '所选分析模型不可用，请重新选择。';
+            else if (recent.length >= 4) report.text = '已达 24 小时 4 批分析上限，未调用模型。';
             else {
-                // Only aggregate numbers and opaque IDs leave the process. Names stay in the local report.
-                const samples = groups.map(({current, previous}, i) => ({ id: i + 1, current, previous }));
+                const samples = groups.map(({current, previous}, i) => [i + 1, compact(current), compact(previous)]);
                 report.legend = groups.map(({channel, model}) => `${channel} / ${String(model).slice(0, 100)}`);
+                // Reserve before dispatch so retries and restarts cannot double spend the same update.
+                save({ processed: [...(config.processed || []), ...updates.map(updateId)].slice(-256), callTimes: [...recent, at] });
+                report.called = true;
                 const res = await runner.inject({ method: 'POST', url: '/api/test-model', payload: {
-                    model: choice.model, channelId: choice.channelId || undefined, protocol: 'openai', stream: false, max_tokens: 1200,
+                    model: choice.model, channelId: choice.channelId || undefined, protocol: 'openai', stream: false, max_tokens: 320,
                     messages: [
-                        { role: 'system', content: '你是可靠性工程师。用中文简要比较两小时内各编号模型的错误率、429、5xx、重试、首字及平均延迟（毫秒）。按影响排序，引用编号和样本数。标记小样本与缺失数据，版本发现不代表已部署，不得推断因果。只给出兼容性回归测试、容量、退避和回滚建议，不提供身份伪装、认证绕过或规避限制方案。不要请求凭据、生成命令或调用工具。' },
-                        { role: 'user', content: JSON.stringify({ detectedUpdates: updates.length, current: '近一小时', previous: '之前一小时', samples }) },
+                        { role: 'system', content: '按[编号,近1小时,前1小时]分析，指标依次为请求、失败、429、其中本地429、5xx、均延迟ms、首字ms、重试。中文列出主要异常和兼容性测试或退避建议，勿推断因果，不改配置。' },
+                        { role: 'user', content: JSON.stringify(samples) },
                     ],
                 }});
                 const content = res.statusCode === 200 ? res.json()?.choices?.[0]?.message?.content : null;
@@ -94,11 +111,17 @@ export function registerUpdateHealth(app, deps, testModel) {
     app.post(path, async (_req, reply) => {
         if (running) return reply.code(409).send({ error: '正在分析，请稍后查看' });
         if (!read().modelKey) return reply.code(400).send({ error: '请先保存分析模型' });
-        void analyze('manual', []).catch(() => {});
+        const config = read();
+        const updates = fresh(config.detected || [], config);
+        if (!updates.length) return reply.code(409).send({ error: '没有新版本需要分析，无模型消耗' });
+        void analyze('manual', updates).catch(() => {});
         return reply.code(202).send({ accepted: true });
     });
     app.addHook('preClose', async () => { closed = true; await runner.close(); });
     return updates => {
-        if (!closed && updates.length) void analyze('update', updates.map(({key, from, to}) => ({key, from, to}))).catch(() => {});
+        if (closed || !updates.length) return;
+        const detected = updates.map(({key, from, to}) => ({key, from, to}));
+        save({ detected });
+        void analyze('update', detected).catch(() => {});
     };
 }

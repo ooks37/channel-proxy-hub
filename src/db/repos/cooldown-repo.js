@@ -166,7 +166,7 @@ export class CooldownRepo {
         const rec = {
             accountId,
             model: normModel,
-            cooldownUntil: now + durationMs,
+            cooldownUntil: Math.max(now + durationMs, prev?.cooldownUntil ?? 0, now + (opts.retryAfterMs || 0)),
             consecutiveFailures: failures,
             last429At: isTransientConc ? (prev?.last429At ?? null) : (opts.is429 ? now : prev?.last429At ?? null),
             failedAt: now,
@@ -189,7 +189,7 @@ export class CooldownRepo {
             if (!prev)
                 return;
             // Do not let an earlier in-flight request wipe out a newer active cooldown (e.g. concurrent 429/daily quota hit)
-            if (prev.cooldownUntil > now && acquiredAt && prev.failedAt && acquiredAt < prev.failedAt) {
+            if (prev.cooldownUntil > now && acquiredAt && prev.failedAt && acquiredAt <= prev.failedAt) {
                 return;
             }
             // Reset failure counter & active cooldown; keep last429At history intact for 30m sink only if still recent
@@ -295,6 +295,16 @@ export class CooldownRepo {
             .prepare('DELETE FROM account_model_cooldowns WHERE account_id = ?')
             .run(accountId);
         return Number(res.changes);
+    }
+    // A wildcard and a per-model lock must BOTH expire. Avoid scanning the entire pool per candidate.
+    activeForModel(accountId, model, canonical, now = Date.now()) {
+        let active = null;
+        for (const name of ['*', model, canonical]) {
+            if (!name) continue;
+            const rec = this.cache.get(this.key(accountId, name));
+            if (rec && rec.cooldownUntil > (active?.cooldownUntil ?? now)) active = rec;
+        }
+        return active;
     }
     listActiveForAccount(accountId, now = Date.now()) {
         const list = [];
