@@ -1,7 +1,7 @@
-import { createMagpieService } from './cph-magpie-service.js?v=1.14.0';
+import { createMagpieService } from './cph-magpie-service.js?v=1.14.1';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.14.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.14.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.14.1';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.14.1';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -12971,7 +12971,23 @@ export function create_SettingsMagpiePanel() {
       const accounts = computed(() => status.value?.accounts || []);
       const models = computed(() => status.value?.models || []);
       const gatewayKey = computed(() => status.value?.gatewayKey || null);
-      const tab = ref('directory');
+      const tab = ref('native');
+      const nativeUrl = ref('/api/magpie/web/?view=providers');
+      const startUrl = ref(nativeUrl.value);
+      const frame = ref(null), frameError = ref(''), frameKey = ref(0);
+      function frameLoaded() {
+        try {
+          const doc = frame.value?.contentDocument;
+          if (doc?.querySelector('#nav')) {
+            const syncLocation = () => {
+              const url = new URL(doc.location.href);
+              if (url.pathname === '/api/magpie/web/' && !url.searchParams.has('k')) nativeUrl.value = url.pathname + url.search;
+            };
+            doc.addEventListener('click', () => setTimeout(() => { if (frame.value?.contentDocument === doc) syncLocation(); }, 350));
+          }
+          frameError.value = doc?.querySelector('#nav') ? '' : '原生页面没有正常加载，请检查服务状态或重新登录后台。';
+        } catch { frameError.value = '无法读取 Magpie 页面，请检查同源代理配置。'; }
+      }
       const service = createMagpieService(R, emit, { tab, accounts, connect: addLocalAccount, sync: syncModels, copy: copyText });
       const saved = ref('');
       const dirty = computed(() => saved.value !== JSON.stringify(form.value));
@@ -13244,12 +13260,12 @@ export function create_SettingsMagpiePanel() {
 
       return () => {
         const p = probe.value;
-        if (!status.value) return h('div', { class: 'workspace-body', role: 'status' }, loading.value ? '正在加载 Magpie 配置…' : [
+        if (!['native', 'service'].includes(tab.value) && !status.value) return h('div', { class: 'workspace-body', role: 'status' }, loading.value ? '正在加载 Magpie 配置…' : [
           '未能加载 Magpie 配置。', h('button', { class: 'btn', onClick: () => loadStatus(true) }, '重试'),
         ]);
         const online = Boolean(p && p.online);
-        const sections = [['directory', '反代专区'], ['vendors', '已接入账号'], ['catalog', '模型与用量'], ['models', '分舱同步'], ['service', '服务管理'], ['gateway', '连接网关'], ['export', '客户端导出']];
-        const pages = [
+        const sections = [['native', 'Magpie 原版'], ['directory', '反代专区'], ['vendors', '已接入账号'], ['catalog', '模型与用量'], ['models', '分舱同步'], ['service', '服务管理'], ['gateway', '连接网关'], ['export', '客户端导出']];
+        const pages = ['native', 'service'].includes(tab.value) ? [] : [
           h('section', { class: 'panel' }, [
             h('div', { class: 'panel-header' }, [
               h('div', null, [
@@ -13443,14 +13459,22 @@ export function create_SettingsMagpiePanel() {
         return h('div', { class: 'magpie-page', style: { height: '100%', display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'auto' } }, [
           h('style', null, `.magpie-page .row,.magpie-page .panel-header{flex-wrap:wrap;gap:8px}.magpie-page .panel,.magpie-page .panel *{min-width:0;overflow-wrap:anywhere}.magpie-page .table-wrap{overflow:auto}.magpie-page .table-wrap table{min-width:650px}.magpie-page .grid-2{grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))}.magpie-page .field{margin-bottom:10px}.magpie-page pre{white-space:pre-wrap}.magpie-page .panel-header>div:first-child{flex:1 1 275px}`),
           h('header', { class: 'page-header' }, [h('div', { class: 'page-header-inner' }, [
-            h('div', { class: 'page-header-top' }, [h('h1', { class: 'page-title' }, 'Magpie 反代专区'),
-              tab.value === 'export' ? h('a', { class: 'btn sm', href: '#settings/keys' }, '管理 API Key') : h('button', { class: 'btn sm', onClick: () => emit('open-channel', 'magpie', 'accounts') }, '分舱账号')]),
+            h('div', { class: 'page-header-top' }, [h('h1', { class: 'page-title' }, 'Magpie'),
+              tab.value === 'native' ? h('div', {class: 'row', style: {gap: '8px'}}, [
+                h('button', {class: 'btn sm', onClick: () => { frameError.value = ''; startUrl.value = nativeUrl.value; frameKey.value++; }}, '刷新原版'),
+                h('a', {class: 'btn sm', href: nativeUrl.value, target: '_blank', rel: 'noopener noreferrer'}, '独立窗口'),
+              ]) : tab.value === 'export' ? h('a', { class: 'btn sm', href: '#settings/keys' }, '管理 API Key') : h('button', { class: 'btn sm', onClick: () => emit('open-channel', 'magpie', 'accounts') }, '分舱账号')]),
             h('nav', { class: 'row', 'aria-label': 'Magpie 功能' }, sections.map(([id, title]) => h('button', {
               class: wt(['tab-btn', { active: tab.value === id }]), 'aria-pressed': tab.value === id, disabled: locked.value || dirty.value,
-              onClick: () => { if (tab.value === id) return; service.clear(); tab.value = id; revealedKey.value = ''; importLink.value = null; },
+              onClick: () => { if (tab.value === id) return; if (tab.value === 'native') service.refresh(); service.clear(); tab.value = id; revealedKey.value = ''; importLink.value = null; },
             }, title))),
           ])]),
-          h('div', { class: 'workspace-body', key: tab.value }, [
+          h('div', { class: 'magpie-native', style: { flex: '1 1 auto', display: tab.value === 'native' ? 'flex' : 'none', flexDirection: 'column', minHeight: 'max(420px, calc(100dvh - 250px))' } }, [
+            frameError.value && h('div', {role: 'alert', class: 'panel'}, [frameError.value, h('button', {class: 'btn sm', onClick: () => { tab.value = 'service'; }}, '服务管理')]),
+            h('iframe', { key: frameKey.value, ref: frame, src: startUrl.value, title: 'Magpie 原生控制台', onLoad: frameLoaded,
+              allow: 'clipboard-write', style: { width: '100%', border: 0, display: 'block', flex: '1 1 auto', minHeight: '420px' } }),
+          ]),
+          tab.value !== 'native' && h('div', { class: 'workspace-body', key: tab.value }, [
             dirty.value ? h('div', { role: 'status' }, ['有未保存的配置。', h('button', { class: 'btn sm', disabled: locked.value, onClick: () => { form.value = JSON.parse(saved.value); } }, '放弃修改')]) : null,
             h('fieldset', { disabled: locked.value, style: { display: 'grid', gridTemplateColumns: 'minmax(0,1fr)', gap: '14px', margin: 0, padding: 0, border: 0, minWidth: 0 } }, content),
           ]),

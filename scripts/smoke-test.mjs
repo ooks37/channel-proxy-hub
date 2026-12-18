@@ -15974,6 +15974,12 @@ test('96. Magpie account console proxies the loopback web API with strict allowl
             const expectedCookie = `magpie_web_${webPort}=${webKey}`;
             const json = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
             if (req.headers.cookie !== expectedCookie) return json(401, { error: 'bad cookie' });
+            if (req.url === '/?view=providers') {
+                res.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'upstream=private' });
+                return res.end('<nav id="nav"></nav>');
+            }
+            if (req.url === '/api/embed-test') return json(200, { method: req.method, body, forwardedAuth: !!req.headers.authorization });
+            if (req.url === '/api/redirect-test') { res.writeHead(302, { Location: '/login' }); return res.end(); }
             calls.push({ method: req.method, url: req.url, body });
             if (req.url === '/api/providers') return json(200, {
                 providers: providersFixture(),
@@ -16060,6 +16066,20 @@ test('96. Magpie account console proxies the loopback web API with strict allowl
         const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { password: 'magpie-console-pass' } });
         assert.equal(login.statusCode, 200, login.body);
         const auth = { authorization: `Bearer ${login.json().token}` };
+        const mount = '/api/magpie/web/';
+        assert.equal((await app.inject({ url: mount })).statusCode, 401);
+        assert.equal((await app.inject({ url: mount + 'app.js' })).statusCode, 401);
+        const embedded = await app.inject({ url: mount + '?view=providers', headers: auth });
+        assert.equal(embedded.statusCode, 200, embedded.body);
+        assert.match(embedded.body, /id="nav"/);
+        assert.equal(embedded.headers['set-cookie'], undefined);
+        assert.match(embedded.headers['cache-control'], /no-store/);
+        assert.equal((await app.inject({ url: mount + 'api/redirect-test', headers: auth })).statusCode, 502);
+        assert.equal((await app.inject({ url: mount + '?k=bad', headers: auth })).statusCode, 400);
+        const request = { url: mount + 'api/embed-test', method: 'POST', payload: { value: 4 } };
+        assert.equal((await app.inject({ ...request, headers: { ...auth, origin: 'https://other.invalid' } })).statusCode, 403);
+        const forwarded = await app.inject({ ...request, headers: { ...auth, host: 'hub.example', 'x-forwarded-proto': 'https', origin: 'https://hub.example' } });
+        assert.deepEqual(forwarded.json(), { method: 'POST', body: request.payload, forwardedAuth: false });
         const getConsole = async () => {
             const r = await app.inject({ method: 'GET', url: '/api/magpie/console', headers: auth });
             assert.equal(r.statusCode, 200, r.body);

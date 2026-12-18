@@ -7,6 +7,10 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.14.1] — 2026-12-18
+
+- Embed the official Magpie Web console as the first tab. Preserve the native page across tab changes and keep the ZYAPI directory, service controls and model sync available.
+
 ## [v1.14.0] — 2026-12-18
 
 ### Magpie 反代专区每个条目都可直接添加账号

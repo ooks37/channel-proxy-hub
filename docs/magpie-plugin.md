@@ -4,7 +4,9 @@
 
 ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`magpie`）与「侧栏 → Magpie 插件（`#magpie`）」插件中心一起内置，网关由 Magpie 独立进程提供。
 
-默认「反代专区」展示目录，账号和模型状态来自当前托管网关。目录基于 [Magpie 0.1.6651](https://github.com/yetone/magpie/tree/v0.1.6651) 的 `presets`、`agents` 和 GUI `SUBS`，以及 [社区提供者注册表快照](https://github.com/magpie-community/plugins/blob/020ecc61a5e47439c06957cbaba7ebad77ab86c6/registry.json)。同一平台可能对应多种接入方式。目录不是已安装清单，更新网关不会自动更换目录快照。自 v1.14.0 起，目录中每个上游条目（API 预设、本地/远程服务、订阅、社区插件）都可以在页面内直接添加或管理账号：Key 预设填写 Key（Azure / 远程 Magpie / 百炼 / Cloudflare Jev / Vertex / 本地服务提供各自所需字段），内置订阅走官方授权流程，插件型订阅与社区插件可一键安装后按插件提供的登录方式授权。使用端不是上游。
+v1.14.1 默认显示服务器上运行的 Magpie Web 原版网页，直接打开供应商页。管理路径 `/api/magpie/web/` 需要登录 ZYAPI 且管理密码已启用；仅将此管理权限授予可信管理员，原生界面提供 Magpie 自身的完整管理权限。Web 端口仅监听本机。
+
+「反代专区」展示目录，账号和模型状态来自当前托管网关。目录基于 [Magpie 0.1.6651](https://github.com/yetone/magpie/tree/v0.1.6651) 的 `presets`、`agents` 和 GUI `SUBS`，以及 [社区提供者注册表快照](https://github.com/magpie-community/plugins/blob/020ecc61a5e47439c06957cbaba7ebad77ab86c6/registry.json)。同一平台可能对应多种接入方式。目录不是已安装清单，更新网关不会自动更换目录快照。自 v1.14.0 起，目录中每个上游条目（API 预设、本地/远程服务、订阅、社区插件）都可以在页面内直接添加或管理账号：Key 预设填写 Key（Azure / 远程 Magpie / 百炼 / Cloudflare Jev / Vertex / 本地服务提供各自所需字段），内置订阅走官方授权流程，插件型订阅与社区插件可一键安装后按插件提供的登录方式授权。使用端不是上游。
 
 ---
 

@@ -3,6 +3,7 @@
 // the web key; every response is rebuilt from a small whitelist so API keys,
 // tokens and internal provider fields cannot leak back to the console.
 
+import { registerEmbeddedMagpie } from './magpie-embedded.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { getAdminPasswordConfig } from '../core/auth/admin-auth.js';
 import { vendors, subscriptions, plugins } from '../channels/magpie/directory.js';
@@ -752,6 +753,7 @@ function isPermitted() {
  * are proxied to the loopback Magpie web API; the web key is never returned.
  */
 export function registerMagpieWeb(app) {
+    registerEmbeddedMagpie(app, webConfig, isPermitted);
     app.get('/api/magpie/console', async () => await consoleState());
 
     app.post('/api/magpie/console', async (req, reply) => {

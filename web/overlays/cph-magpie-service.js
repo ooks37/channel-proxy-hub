@@ -1,4 +1,4 @@
-import { createDirectory } from './cph-magpie-directory.js?v=1.14.0';
+import { createDirectory } from './cph-magpie-directory.js?v=1.14.1';
 // The managed gateway is separate from a manually configured remote Magpie.
 export function createMagpieService(R, emit, bridge) {
   const { ref, onMounted, onUnmounted, createVNode: h } = R.vue;
@@ -107,5 +107,5 @@ export function createMagpieService(R, emit, bridge) {
     }
     return result;
   }
-  return { render, clear: directory.clear };
+  return { render, refresh, clear: directory.clear };
 }
