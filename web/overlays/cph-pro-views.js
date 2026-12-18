@@ -1,7 +1,7 @@
-import { createMagpieService } from './cph-magpie-service.js?v=1.13.1';
+import { createMagpieService } from './cph-magpie-service.js?v=1.13.2';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.13.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.13.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.13.2';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.13.2';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -12929,8 +12929,8 @@ export function create_SettingsMagpiePanel() {
       const accounts = computed(() => status.value?.accounts || []);
       const models = computed(() => status.value?.models || []);
       const gatewayKey = computed(() => status.value?.gatewayKey || null);
-      const tab = ref('service');
-      const service = createMagpieService(R, emit, { tab, accounts, connect: addLocalAccount, sync: syncModels });
+      const tab = ref('directory');
+      const service = createMagpieService(R, emit, { tab, accounts, connect: addLocalAccount, sync: syncModels, copy: copyText });
       const saved = ref('');
       const dirty = computed(() => saved.value !== JSON.stringify(form.value));
       const locked = computed(() => Boolean(loading.value || saving.value || probing.value || busy.value));
@@ -13206,7 +13206,7 @@ export function create_SettingsMagpiePanel() {
           '未能加载 Magpie 配置。', h('button', { class: 'btn', onClick: () => loadStatus(true) }, '重试'),
         ]);
         const online = Boolean(p && p.online);
-        const sections = [['service', '服务管理'], ['vendors', '供应商与账号'], ['catalog', '模型与用量'], ['models', '分舱同步'], ['gateway', '连接网关'], ['export', '客户端导出']];
+        const sections = [['directory', '反代专区'], ['vendors', '已接入账号'], ['catalog', '模型与用量'], ['models', '分舱同步'], ['service', '服务管理'], ['gateway', '连接网关'], ['export', '客户端导出']];
         const pages = [
           h('section', { class: 'panel' }, [
             h('div', { class: 'panel-header' }, [
@@ -13397,11 +13397,11 @@ export function create_SettingsMagpiePanel() {
             ]) : null,
           ]),
         ];
-        const content = ['service', 'vendors', 'catalog'].includes(tab.value) ? service.render(tab.value) : tab.value === 'gateway' ? [pages[0]] : tab.value === 'models' ? [pages[1], pages[2]] : [pages[3]];
+        const content = ['directory', 'service', 'vendors', 'catalog'].includes(tab.value) ? service.render(tab.value) : tab.value === 'gateway' ? [pages[0]] : tab.value === 'models' ? [pages[1], pages[2]] : [pages[3]];
         return h('div', { class: 'magpie-page', style: { height: '100%', display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'auto' } }, [
           h('style', null, `.magpie-page .row,.magpie-page .panel-header{flex-wrap:wrap;gap:8px}.magpie-page .panel,.magpie-page .panel *{min-width:0;overflow-wrap:anywhere}.magpie-page .table-wrap{overflow:auto}.magpie-page .table-wrap table{min-width:650px}.magpie-page .grid-2{grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))}.magpie-page .field{margin-bottom:10px}.magpie-page pre{white-space:pre-wrap}.magpie-page .panel-header>div:first-child{flex:1 1 275px}`),
           h('header', { class: 'page-header' }, [h('div', { class: 'page-header-inner' }, [
-            h('div', { class: 'page-header-top' }, [h('h1', { class: 'page-title' }, 'Magpie 插件'),
+            h('div', { class: 'page-header-top' }, [h('h1', { class: 'page-title' }, 'Magpie 反代专区'),
               tab.value === 'export' ? h('a', { class: 'btn sm', href: '#settings/keys' }, '管理 API Key') : h('button', { class: 'btn sm', onClick: () => emit('open-channel', 'magpie', 'accounts') }, '分舱账号')]),
             h('nav', { class: 'row', 'aria-label': 'Magpie 功能' }, sections.map(([id, title]) => h('button', {
               class: wt(['tab-btn', { active: tab.value === id }]), 'aria-pressed': tab.value === id, disabled: locked.value || dirty.value,

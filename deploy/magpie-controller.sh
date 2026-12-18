@@ -60,9 +60,9 @@ case ${1:-} in
   restart) systemctl restart "$unit"; ready;;
   add|on|off|refresh)
     systemctl is-active --quiet "$unit" || exit 8
-    [[ ${2:-} =~ ^[a-z][a-z0-9-]{0,63}$ ]] || exit 9
+    [[ ${2:-} =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || exit 9
     if [ "$1" = add ]; then
-      case "$2" in anthropic|openai|google|deepseek|xai|moonshot|moonshot-cn|zhipu|zai|minimax) ;; *) exit 9;; esac
+      case "$2" in anthropic|openai|google|deepseek|xai|meta|moonshot|moonshot-cn|kimi-code|kimi-code-cn|zhipu|zai|minimax|minimax-cn|stepfun|stepfun-cn|xiaomi|longcat|teleai|baidu-qianfan|tencent-cloud|huaweicloud|volcengine|qwen|qwen-cn|qwen-token-plan|bailian-token-plan|alibaba-token-plan|qwencloud-token-plan|qwencloud|mistral|voyage|groq|bedrock|bedrock-mantle|ollama-cloud|nous|openrouter|vercel|gmicloud|nebius|synthetic|aiand|opencode-go|clinepass|commandcode|together|fireworks|fireworks-nexus|siliconflow|nvidia|modelscope|aihubmix|pipellm|302ai|cherryin|yylx|aigocode|typesafe|vercel-jev|bailian-decision|qwen-decision|volcengine-decision|perplexity-decision) ;; *) exit 9;; esac
       as_user provider add "$2" - >/dev/null
     else
       as_user provider "$1" "$2" >/dev/null

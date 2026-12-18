@@ -95,7 +95,7 @@ function checkParity() {
             if (m[1] !== ver) errors.push(`dist/web/assets/index-BFEKiyvp.js imports ?v=${m[1]} (expected ${ver})`);
         }
     }
-    for (const rel of ['dist/web/assets/cph-pro-views.js', 'web/overlays/cph-pro-views.js']) {
+    for (const rel of ['dist/web/assets/cph-pro-views.js', 'web/overlays/cph-pro-views.js', 'dist/web/assets/cph-magpie-service.js', 'web/overlays/cph-magpie-service.js']) {
         const full = path.join(rootDir, rel);
         if (!fs.existsSync(full)) continue;
         const js = fs.readFileSync(full, 'utf8');
@@ -154,7 +154,7 @@ replaceVersionInFile('dist/web/assets/index-BFEKiyvp.js', [
     [/(cph-[a-z0-9-]+\.js)\?v=[A-Za-z0-9_.-]+/g, `$1?v=${nextVer}`],
 ]);
 
-for (const rel of ['dist/web/assets/cph-pro-views.js', 'web/overlays/cph-pro-views.js']) {
+for (const rel of ['dist/web/assets/cph-pro-views.js', 'web/overlays/cph-pro-views.js', 'dist/web/assets/cph-magpie-service.js', 'web/overlays/cph-magpie-service.js']) {
     replaceVersionInFile(rel, [
         [/(cph-[a-z0-9-]+\.js)\?v=[A-Za-z0-9_.-]+/g, `$1?v=${nextVer}`],
     ]);

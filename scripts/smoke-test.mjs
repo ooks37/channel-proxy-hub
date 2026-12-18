@@ -15644,6 +15644,9 @@ test("93. v1.12.0: Built-in Magpie local-gateway plugin pod — gateway config/i
         assert.equal(imp.statusCode, 200, imp.body);
 
         // 9f. Plugin center APIs: status/config/probe/gateway-key/import-link/plugin-source
+        const directory = await app.inject({ method: 'GET', url: '/api/magpie/directory' });
+        assert.equal(directory.statusCode, 200);
+        assert.equal(directory.json().agents.length, 107);
         const service = await app.inject({ method: 'GET', url: '/api/magpie/service' });
         assert.equal(service.statusCode, 200);
         assert.equal(typeof service.json().managed, 'boolean');
@@ -15822,4 +15825,24 @@ test('94. Monitor renders server settings, preserves edits across refresh and is
     assert.deepEqual(patch, [{ intervalMin: 15 }, { receiverEnabled: true }]);
     click('放弃未保存修改');
     assert.equal(node().value, 'saved');
+});
+
+test('95. Magpie directory separates sources and agents, matches accounts and respects controller presets', async () => {
+    const data = await import('../dist/channels/magpie/directory.js');
+    const { directoryRows } = await import('../dist/web/assets/cph-magpie-directory.js');
+    const empty = directoryRows(data, [], []);
+    assert.equal(empty.filter(e => e.kind !== 'agent').length, 191);
+    assert.equal(new Set(empty.map(e => e.key)).size, empty.length);
+    assert.ok(empty.every(e => !e.enabled && !e.available.length));
+    assert.deepEqual(empty.find(e => e.key === 'sub:workbuddy').pods, ['workbuddy-cn']);
+    assert.equal(empty.filter(e => e.direct).length, 64);
+    const script = fs.readFileSync(new URL('../deploy/magpie-controller.sh', import.meta.url), 'utf8');
+    const allowed = script.match(/case "\$2" in ([a-z0-9|-]+)\)/)[1].split('|');
+    assert.deepEqual(allowed, data.vendors.filter(row => row[3]).map(row => row[0]));
+    const rows = directoryRows(data, [{ provider: 'openai-2', on: true }, { provider: 'my-local', on: false }], [{id:'openai-2/example'}]);
+    const openai = rows.find(e => e.key === 'api:openai');
+    assert.equal(openai.enabled, 1);
+    assert.equal(openai.available.length, 1);
+    assert.ok(rows.some(e => e.key === 'live:my-local' && !e.enabled));
+    assert.ok(rows.filter(e => e.kind === 'agent').every(e => !e.direct && !e.rows.length));
 });

@@ -2,7 +2,9 @@
 
 > 对应上游项目：[`yetone/magpie`](https://github.com/yetone/magpie)（[usemagpie.ai](https://usemagpie.ai)）—— 一个把本机已登录的订阅账号（Codex、Claude、Gemini…）与 API Key 统一暴露为 OpenAI Chat / Anthropic Messages / OpenAI Responses 三协议的本地 LLM 网关，默认监听 `http://127.0.0.1:3425`。
 
-ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`magpie`）与「侧栏 → Magpie 插件（`#magpie`）」插件中心一起内置，无需额外部署任何外部插件进程。
+ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`magpie`）与「侧栏 → Magpie 插件（`#magpie`）」插件中心一起内置，网关由 Magpie 独立进程提供。
+
+默认「反代专区」展示目录，账号和模型状态来自当前托管网关。目录基于 [Magpie 0.1.6651](https://github.com/yetone/magpie/tree/v0.1.6651) 的 `presets`、`agents` 和 GUI `SUBS`，以及 [社区提供者注册表快照](https://github.com/magpie-community/plugins/blob/020ecc61a5e47439c06957cbaba7ebad77ab86c6/registry.json)。同一平台可能对应多种接入方式。目录不是已安装清单，更新网关不会自动更换目录快照。仅标有 Key 的预设可直接添加，订阅和社区插件需独立授权。使用端不是上游。
 
 ---
 
@@ -65,9 +67,9 @@ ZYAPI 从 **v1.12.0** 起将 Magpie 作为第 **29** 个内置反代分舱（`ma
 
 ## 托管官方网关（v1.13.0）
 
-服务管理是默认入口。此模式无需桌面客户端。面向启用管理密码、以 root 运行 ZYAPI 的 Debian x86-64 / systemd 主机；未配置控制器时仍可连接独立网关。系统管理员首次部署时需创建独立系统账号和 0700 数据目录 `/var/lib/zyapi-magpie`，将 `deploy/zyapi-magpie.service` 安装到 `/etc/systemd/system/`，将 `deploy/magpie-controller.sh` 安装为 `/opt/zyapi-magpie/controller`（root 所有、0700），重载 systemd 后在页面安装。控制器仅执行固定子命令，安装时校验官方 CLI 摘要，更新时从官方 GitHub Release 获取新版本和摘要，保留上一版程序和数据快照。
+「服务管理」负责网关进程。此模式无需桌面客户端。面向启用管理密码、以 root 运行 ZYAPI 的 Debian x86-64 / systemd 主机；未配置控制器时仍可连接独立网关。系统管理员首次部署时需创建独立系统账号和 0700 数据目录 `/var/lib/zyapi-magpie`，将 `deploy/zyapi-magpie.service` 安装到 `/etc/systemd/system/`，将 `deploy/magpie-controller.sh` 安装为 `/opt/zyapi-magpie/controller`（root 所有、0700），重载 systemd 后在页面安装。控制器仅执行固定子命令，安装时校验官方 CLI 摘要，更新时从官方 GitHub Release 获取新版本和摘要，保留上一版程序和数据快照。
 
-在「供应商与账号」使用官方预设添加 API Key，点击「服务管理 → 接入本机网关」，确认可用模型后同步到分舱，按需配置全局路由。停用服务保留数据，不会修改已有全局路由。不要将请求转回本机的同一网关。服务日志仅展示系统生命周期和近期操作，不展示供应商密钥。独立目录不包含在 ZYAPI 数据库备份内。
+在「反代专区」选择 API 供应商并添加 API Key，点击「服务管理 → 接入本机网关」，确认可用模型后同步到分舱，按需配置全局路由。停用服务保留数据，不会修改已有全局路由。不要将请求转回本机的同一网关。服务日志仅展示系统生命周期和近期操作，不展示供应商密钥。独立目录不包含在 ZYAPI 数据库备份内。
 
 ## 3. 插件中心（侧栏 → Magpie 插件（`#magpie`））
 

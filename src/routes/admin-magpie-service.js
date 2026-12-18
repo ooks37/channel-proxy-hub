@@ -2,11 +2,12 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { getAdminPasswordConfig } from '../core/auth/admin-auth.js';
 import { probeMagpieGateway } from '../channels/magpie/index.js';
+import { vendors, subscriptions, plugins, agents } from '../channels/magpie/directory.js';
 
 const controller = '/opt/zyapi-magpie/controller';
 const unit = 'zyapi-magpie.service';
 const endpoint = 'http://127.0.0.1:3425';
-const presets = ['openai', 'anthropic', 'google', 'deepseek', 'xai', 'moonshot', 'moonshot-cn', 'zhipu', 'zai', 'minimax'];
+const presets = vendors.filter(row => row[3]).map(row => row[0]);
 const providerOps = ['add', 'on', 'off', 'refresh'];
 const messages = { install: '安装', update: '更新', start: '启动', stop: '停用', restart: '重启', add: '添加供应商', on: '启用供应商', off: '停用供应商', refresh: '刷新供应商模型' };
 
@@ -28,6 +29,7 @@ export function registerMagpieService(app) {
     const permitted = () => process.platform === 'linux' && process.getuid?.() === 0 && getAdminPasswordConfig().enabled && existsSync(controller);
     const installed = () => existsSync('/opt/zyapi-magpie/magpie');
     const active = async () => installed() && await run('/usr/bin/systemctl', ['is-active', unit]).catch(() => '') === 'active';
+    app.get('/api/magpie/directory', async () => ({ version: '0.1.6651', vendors, subscriptions, plugins, agents }));
     app.get('/api/magpie/service', async () => {
         const managed = permitted();
         const running = managed && await active();
@@ -47,7 +49,7 @@ export function registerMagpieService(app) {
         if (typeof action !== 'string' || !Object.hasOwn(messages, action)) return reply.code(400).send({ error: '不支持的服务操作' });
         const args = [action];
         if (providerOps.includes(action)) {
-            if (typeof provider !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(provider)) return reply.code(400).send({ error: '供应商标识无效' });
+            if (typeof provider !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(provider)) return reply.code(400).send({ error: '供应商标识无效' });
             args.push(provider);
         }
         if (action === 'add' && (!presets.includes(provider) || typeof apiKey !== 'string' || !/^[!-~]{1,4096}$/.test(apiKey))) return reply.code(400).send({ error: '请选择预设并填写单行 API Key' });

@@ -1,3 +1,4 @@
+import { createDirectory } from './cph-magpie-directory.js?v=1.13.2';
 // The managed gateway is separate from a manually configured remote Magpie.
 export function createMagpieService(R, emit, bridge) {
   const { ref, onMounted, onUnmounted, createVNode: h } = R.vue;
@@ -37,7 +38,9 @@ export function createMagpieService(R, emit, bridge) {
   const line = children => h('div', { class: 'row', style: { margin: '10px 0', gap: '10px', flexWrap: 'wrap' } }, children);
   const panel = (title, children) => h('section', { class: 'panel' }, [h('div', { class: 'panel-title' }, title), ...children]);
   const button = (label, fn, disabled = false, primary = false) => h('button', { class: 'btn sm' + (primary ? ' primary' : ''), type: 'button', onClick: fn, disabled: disabled || loading.value || !!state.value?.job }, label);
+  const directory = createDirectory(R, emit, bridge, state, refresh, execute, key, () => !!(loading.value || state.value?.job));
   function render(tab) {
+    if (tab === 'directory') return [failure.value && text(failure.value), ...directory.render()];
     const st = state.value;
     if (failure.value || !st) return [panel('Magpie 服务', [text(failure.value || '正在读取服务状态…'), failure.value && h('button', { class: 'btn sm', onClick: refresh }, '重试')])];
     if (!st.managed) return [panel('未启用托管服务', [text('请先设置后台管理员密码，并在 Linux 服务器安装 Magpie 服务控制器。已有远程网关仍可在「连接网关」中配置。')])];
@@ -59,7 +62,7 @@ export function createMagpieService(R, emit, bridge) {
     if (tab === 'service') {
       result.push(panel('接入 ZYAPI', [
         text('Magpie 在服务器本机独立运行。先添加供应商，再将网关接入分舱并同步模型。无需在电脑安装客户端。'),
-        line([button(`供应商与账号（${items.length}）`, () => bridge.tab.value = 'vendors', !st.online, !items.length),
+        line([button(`已接入账号（${items.length}）`, () => bridge.tab.value = 'vendors', !st.online, !items.length),
           local ? h('span', null, local.enabled ? '已接入本机网关' : '本机网关账号已停用') : button('接入本机网关', () => bridge.connect(true), !st.online),
           button('同步到分舱', () => bridge.sync(local.id), !st.online || !local?.enabled || !st.models?.length),
           h('a', { class: 'btn sm', href: '#router' }, '配置全局路由')]),
@@ -91,5 +94,5 @@ export function createMagpieService(R, emit, bridge) {
     }
     return result;
   }
-  return { render, clear: () => { key.value = ''; } };
+  return { render, clear: directory.clear };
 }

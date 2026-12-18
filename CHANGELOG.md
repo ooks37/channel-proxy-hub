@@ -7,6 +7,10 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.13.2] — 2026-12-18
+
+- Magpie opens on a native pod directory with subscriptions, community providers, vendor presets and separate downstream agents. The server controller and API share the same 64 supported key-only presets, checked by a regression test.
+
 ## [v1.13.1] — 2026-12-18
 
 - Repair the monitor's initial configuration load and retain per-field drafts through background refreshes and role changes. Split version comparison, audit history, scheduled settings and synchronization into separate views.
