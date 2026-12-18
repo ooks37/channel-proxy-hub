@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../src/app.js';
 import {
+  AUTOCLAW_CN_VERSION,
   AUTOCLAW_AUTH_APP_ID,
   AUTOCLAW_AUTH_APP_KEY,
   AUTOCLAW_IDENTITY_LINE,
@@ -29,14 +30,15 @@ describe('AutoClaw CN & Intl Channels (1:1 Protocol, Signing, Prompt Normalizati
     expect(chatHeaders['Authorization']).toBeUndefined();
     expect(chatHeaders['X-Harness-Type']).toBeUndefined();
     expect(chatHeaders['X-Tm']).toBe('win');
-    expect(chatHeaders['X-Version']).toBe('1.17.8');
+    expect(chatHeaders['X-Version']).toBe(AUTOCLAW_CN_VERSION);
     expect(chatHeaders['x_trace_id']).toBe('autoclaw-desktop');
     expect(chatHeaders['X-Request-Model']).toBe('zaicoding_glm-5.3');
     expect(chatHeaders['X-Session-Id']).toBe('sess-1');
 
     const signed = buildAutoClawSignedHeaders('tok-abc');
-    expect(signed['X-Version']).toBe('1.18.5');
-    expect(signed['X-Harness-Type']).toBe('zcode');
+    expect(signed['X-Version']).toBe(AUTOCLAW_CN_VERSION);
+    expect(signed['X-Harness-Type']).toBeUndefined();
+    expect(signed['X-Product']).toBe('autoclaw');
     expect(signed['X-Auth-Appid']).toBe(AUTOCLAW_AUTH_APP_ID);
     expect(signed.authorization).toBe('Bearer tok-abc');
     const expectedSign = crypto
@@ -135,6 +137,7 @@ describe('AutoClaw CN & Intl Channels (1:1 Protocol, Signing, Prompt Normalizati
           return { status: 200, data: { code: 0, data: { productName: 'AutoClaw Pro', expireAt: Date.now() + 86400_000 * 10 } } };
         }
         if (opts.url.includes('autoclaw-task-complete')) {
+          if (opts.body?.task_id === 'daily_inspiration_center') return { status: 200, data: { code: 0, data: { already_completed: true, reward_points: 0 } } };
           return { status: 200, data: { code: 0, data: { success: true, already_completed: false, reward_points: 300 } } };
         }
         if (opts.url.includes('ledgers_std')) {

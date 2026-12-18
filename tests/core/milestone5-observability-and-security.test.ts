@@ -86,10 +86,15 @@ describe('Milestone 5: SQL Log Filtering, In-Flight Abort, Debug Capture Redacti
       const errLogs = errLogsRes.json();
       expect(errLogs.requestTotal).toBe(1);
       expect(errLogs.requestLogs[0].account_name).toBe('raccoon-m5-acc');
+      expect(errLogs.requestLogs[0].has_debug).toBe(1);
+      expect(errLogs.requestLogs[0].debug_req_json).toBeUndefined();
+      const detail = await app.inject({ method: 'GET', url: `/api/logs/${errLogs.requestLogs[0].id}` });
+      expect(detail.statusCode).toBe(200);
+      const { log } = detail.json();
       // Verify Debug Capture was recorded for the 500 error and redacted the JWT!
-      expect(errLogs.requestLogs[0].debug_req_json).toContain('REDACTED');
-      expect(errLogs.requestLogs[0].debug_req_json).not.toContain('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJyYWNjb29uLW01In0');
-      expect(errLogs.requestLogs[0].debug_res_json).toContain('REDACTED_JWT');
+      expect(log.debug_req_json).toContain('REDACTED');
+      expect(log.debug_req_json).not.toContain('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJyYWNjb29uLW01In0');
+      expect(log.debug_res_json).toContain('REDACTED_JWT');
 
       // 4. Test DB-managed console password (scrypt)
       const setPwdRes = await app.inject({

@@ -5,6 +5,7 @@ import {
   normalizeGlmReasoningEffort,
   resolveZCodeCodingKey,
   ZCODE_APP_VERSION,
+  ZCODE_OPENAI_COMPAT_UA_SUFFIX,
 } from '../../src/channels/zcode-shared/disguise.js';
 import { createZCodeCnChannel } from '../../src/channels/zcode-cn/index.js';
 import { createZCodeIntlChannel } from '../../src/channels/zcode-intl/index.js';
@@ -20,7 +21,7 @@ describe('Task 5 / M2: ZCode CN & Intl Pods (Unified zcode.z.ai Control Plane, 3
     };
 
     const codingHeaders = buildZCodeCodingHeaders(acc);
-    expect(codingHeaders['User-Agent']).toBe(`ZCode/${ZCODE_APP_VERSION}`);
+    expect(codingHeaders['User-Agent']).toBe(`ZCode/${ZCODE_APP_VERSION} ${ZCODE_OPENAI_COMPAT_UA_SUFFIX}`);
     expect(codingHeaders['X-Title']).toBe('Z Code@cli');
     expect(codingHeaders['X-ZCode-Agent']).toBe('glm');
     // Inference MUST NOT send X-Device-Mid header

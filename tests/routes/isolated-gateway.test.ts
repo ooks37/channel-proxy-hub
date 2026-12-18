@@ -187,8 +187,8 @@ describe('Task 7: Isolated Channel Admin APIs, Remote Headless Linux Login, Lega
     });
     expect(chatRes.statusCode).toBe(200);
     expect(chatRes.json().choices[0].message.content).toBe('hello from raccoon');
-    expect(upstreamCalls[0].model).toBe('sn-deepseek-v4-1-flash-1017');
-    expect(upstreamCalls[0].ua).toContain('RaccoonWork/1.2.6');
+    expect(upstreamCalls[0].model).toBe('sn-deepseek-v4-1-flash-1017-p');
+    expect(upstreamCalls[0].ua).toBe('AsyncOpenAI/Python 2.8.0');
 
     // Verify stats landed in raccoon's isolated report (and NOT in workbuddy-cn)
     const racReport = (await app.inject({ method: 'GET', url: '/api/channels/raccoon/reports' })).json();

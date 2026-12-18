@@ -15757,3 +15757,69 @@ test("93. v1.12.0: Built-in Magpie local-gateway plugin pod — gateway config/i
         else delete process.env.ALLOW_LOCAL_PROXY;
     }
 });
+
+
+test('94. Monitor renders server settings, preserves edits across refresh and isolates role saves', async (t) => {
+    const { create_SettingsDisguiseWatchPanel } = await import('../dist/web/assets/cph-pro-views.js');
+    const doc = new EventTarget();
+    let mount, unmount;
+    const patch = [];
+    const runtime = {
+        vue: {
+            defineComponent: component => component,
+            ref: value => ({ value }),
+            computed: fn => ({ get value() { return fn(); } }),
+            createVNode: (tag, props, children) => ({ tag, props: props || {}, children }),
+            normalizeClass: value => value,
+            onMounted: cb => { mount = cb; },
+            onUnmounted: cb => { unmount = cb; },
+        },
+        async apiFetch(path, options) {
+            const watch = path.includes('disguise-watch');
+            const config = watch ? { intervalMin: 120, enabled: true } : { nodeName: 'saved' };
+            if (options?.method === 'PATCH') {
+                const changes = JSON.parse(options.body);
+                patch.push(changes);
+                Object.assign(config, changes);
+            }
+            return { config, state: {}, snapshot: { clients: {} } };
+        },
+    };
+    const prev = { document: globalThis.document, __CPH_RUNTIME__: globalThis.__CPH_RUNTIME__ };
+    t.after(() => {
+        unmount?.();
+        for (const [k, v] of Object.entries(prev)) {
+            if (v === undefined) delete globalThis[k];
+            else globalThis[k] = v;
+        }
+    });
+    globalThis.document = doc;
+    globalThis.__CPH_RUNTIME__ = runtime;
+    const render = create_SettingsDisguiseWatchPanel().setup({}, { emit() {} });
+    function nodes(v) {
+        if (Array.isArray(v)) return v.flatMap(nodes);
+        return v?.tag ? [v, ...nodes(v.children)] : [];
+    }
+    const find = (tag, predicate) => nodes(render()).find(v => v.tag === tag && predicate(v));
+    const click = label => find('button', v => v.children === label).props.onClick();
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    mount();
+    await tick();
+    click('巡检设置');
+    const interval = () => find('select', () => true).props;
+    assert.equal(interval().value, '120');
+    interval().onChange({ target: { value: '15' } });
+    doc.dispatchEvent(new Event('visibilitychange'));
+    await tick();
+    assert.equal(interval().value, '15');
+    await click('保存监控配置');
+    click('协议同步');
+    const node = () => find('input', v => v.props.placeholder?.includes('main-node')).props;
+    node().onInput({ target: { value: 'unsaved' } });
+    const roles = nodes(render()).filter(v => v.props.type === 'checkbox');
+    await roles[1].props.onChange({ target: { checked: true } });
+    assert.equal(node().value, 'unsaved');
+    assert.deepEqual(patch, [{ intervalMin: 15 }, { receiverEnabled: true }]);
+    click('放弃未保存修改');
+    assert.equal(node().value, 'saved');
+});

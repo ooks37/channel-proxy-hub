@@ -49,7 +49,10 @@ describe('Milestone 1: Bidirectional Protocol Translation, Codex Responses, Firs
     const back = openAiChatToAnthropicBody(oai);
     expect(Array.isArray(back.system)).toBe(true);
     expect((back.tools as any[])[0].input_schema).toBeDefined();
-    expect((back.tool_choice as any)).toEqual({ type: 'tool', name: 'bash' });
+    // Anthropic does not allow a forced tool together with extended thinking.
+    expect(back.tool_choice).toEqual({ type: 'auto' });
+    const plain = openAiChatToAnthropicBody({ ...oai, reasoning_effort: undefined, thinking: undefined });
+    expect(plain.tool_choice).toEqual({ type: 'tool', name: 'bash' });
     expect((back.messages as any[]).some((m) => m.content.some((b: any) => b.type === 'tool_result'))).toBe(true);
   });
 

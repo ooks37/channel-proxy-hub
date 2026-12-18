@@ -7,6 +7,11 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.13.1] — 2026-12-18
+
+- Repair the monitor's initial configuration load and retain per-field drafts through background refreshes and role changes. Split version comparison, audit history, scheduled settings and synchronization into separate views.
+- Fix both OpenCode account dialogs and refresh outdated test fixtures. Add a runtime monitor regression test.
+
 ## [v1.13.0] — 2026-12-18
 
 - Optional, independently managed Magpie server gateway. Service controls, API-key providers, usage, catalog and explicit upstream routing; client export remains optional.

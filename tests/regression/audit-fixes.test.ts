@@ -292,7 +292,8 @@ describe('Audit Regression Suite (Critical & Important Findings)', () => {
     // Global overview reports across all isolated pods
     const ov = (await app.inject({ method: 'GET', url: '/api/global/overview' })).json();
     expect(ov.totalProxies).toBe(2);
-    expect(ov.channels).toHaveLength(10);
+    const { CHANNEL_IDS } = await import('../../src/types/channel.js');
+    expect(ov.channels).toHaveLength(CHANNEL_IDS.length);
 
     await app.close();
   });

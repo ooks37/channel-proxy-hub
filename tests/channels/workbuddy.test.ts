@@ -4,8 +4,8 @@ import { buildWorkBuddyChatHeaders } from '../../src/channels/workbuddy-shared/d
 import { createWorkBuddyCnChannel } from '../../src/channels/workbuddy-cn/index.js';
 import { createWorkBuddyIntlChannel } from '../../src/channels/workbuddy-intl/index.js';
 
-describe('Task 4 / M2: WorkBuddy CN & Intl Pods (5.5.4/5.8.4 Disguise, Real Billing, Refresh & Growth)', () => {
-  it('replicates exact CN 5.5.4 and Intl 5.8.4 headers including workbuddy-ai CLI/2.161.0', () => {
+describe('Task 4 / M2: WorkBuddy CN & Intl Pods (5.13.1/5.12.5 Disguise, Real Billing, Refresh & Growth)', () => {
+  it('replicates exact CN 5.13.1 and Intl 5.12.5 headers including workbuddy-ai CLI/2.181.0', () => {
     const cnAcc: any = {
       id: 'workbuddy-cn-1',
       channelId: 'workbuddy-cn',
@@ -13,12 +13,13 @@ describe('Task 4 / M2: WorkBuddy CN & Intl Pods (5.5.4/5.8.4 Disguise, Real Bill
       fingerprint: {},
     };
     const cnHeaders = buildWorkBuddyChatHeaders(cnAcc, 'cn');
-    expect(cnHeaders['User-Agent']).toBe('WorkBuddy/5.5.4 WorkBuddy/5.5.4 CLI/2.137.1');
+    expect(cnHeaders['User-Agent']).toBe('WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0');
     expect(cnHeaders['X-IDE-Type']).toBe('WorkBuddy');
-    expect(cnHeaders['X-IDE-Version']).toBe('5.5.4');
-    expect(cnHeaders['X-CodeBuddy-Request']).toBe('1');
+    expect(cnHeaders['X-IDE-Version']).toBe('5.13.1');
+    expect(cnHeaders['x-codebuddy-request']).toBe('1');
     expect(cnHeaders['traceparent']).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
-    expect(cnHeaders['Origin']).toBe('https://copilot.tencent.com');
+    expect(cnHeaders['Origin']).toBeUndefined();
+    expect(cnHeaders['X-Domain']).toBe('copilot.tencent.com');
 
     const intlAcc: any = {
       id: 'workbuddy-intl-1',
@@ -27,9 +28,9 @@ describe('Task 4 / M2: WorkBuddy CN & Intl Pods (5.5.4/5.8.4 Disguise, Real Bill
       fingerprint: {},
     };
     const intlHeaders = buildWorkBuddyChatHeaders(intlAcc, 'intl');
-    expect(intlHeaders['User-Agent']).toBe('WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0');
-    expect(intlHeaders['X-IDE-Version']).toBe('5.8.4');
-    expect(intlHeaders['Origin']).toBe('https://www.workbuddy.ai');
+    expect(intlHeaders['User-Agent']).toBe('WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
+    expect(intlHeaders['X-IDE-Version']).toBe('5.12.5');
+    expect(intlHeaders['Origin']).toBeUndefined();
     expect(intlHeaders['X-Domain']).toBe('www.workbuddy.ai');
   });
 

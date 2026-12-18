@@ -1,6 +1,12 @@
 import { describe, it, expect, vi } from 'vitest';
 import { buildApp } from '../../src/app.js';
 
+// Keep the TCP preflight offline, just like the mocked transport below.
+vi.mock('../../src/core/egress/account-transport.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/core/egress/account-transport.js')>(),
+  tcpPingHost: vi.fn(async () => ({ ok: true, latencyMs: 1 })),
+}));
+
 describe('Milestone 4: Full Account Edit/Batch/Rotate-FP, Proxy Online Edit & Failure Persistence, Route Weight & Model Rename', () => {
   it('supports explicit credential field clearing, fingerprint rotation, batch account ops, online proxy edit & probe failure persistence, and non-duplicating model rename', async () => {
     let shouldFailProbe = false;
@@ -15,7 +21,7 @@ describe('Milestone 4: Full Account Edit/Batch/Rotate-FP, Proxy Online Edit & Fa
           data: {
             success: true,
             ip: '203.0.113.88',
-            country_code: 'HK',
+            country: 'HK',
             city: 'Hong Kong',
             connection: { asn: 45102, isp: 'Alibaba' },
           },

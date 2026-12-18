@@ -632,13 +632,13 @@ export function create_OpenCodePodView() {
           baseUrl: 'https://opencode.ai/zen/v1',
           upstreamProtocol: 'auto',
           orgId: '',
-          proxyMode: mode === 'direct' && proxies.value.length > 0 ? 'auto' : 'direct',
+          proxyMode: defaultMode === 'direct' && proxies.value.length > 0 ? 'auto' : 'direct',
           proxyId: '',
           maxConcurrency: 5,
           priority: 100,
           enabled: true,
         };
-        if (mode === 'direct' && proxies.value.length > 0) void loadNextProxyHint();
+        if (defaultMode === 'direct' && proxies.value.length > 0) void loadNextProxyHint();
         accModalOpen.value = true;
       }
 

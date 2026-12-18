@@ -154,11 +154,11 @@ describe('Anti-Ban Hardening, Fail-Closed Proxy Bridge & Gateway Security Regres
       });
       expect(traeSession.authUrl).toContain('code_challenge_method=S256');
       const traeGuidance = seenHeaders.find((h) => h.url.includes('GetLoginGuidance'));
-      expect(traeGuidance?.headers['User-Agent']).toBe('Trae/0.1.61');
+      expect(traeGuidance?.headers['User-Agent']).toBe('Trae/3.4.21');
       expect(traeGuidance?.headers['User-Agent']).not.toContain('antigravity-cockpit-tools');
 
       // WorkBuddy UA + cache key + telemetry prefix checks
-      expect(WB_WEB_UA).toContain('Chrome/134.0.0.0');
+      expect(WB_WEB_UA).toContain('Chrome/159.0.8154.59');
       const normNormal = normalizeWorkBuddyOutbound(
         {
           messages: [
@@ -687,7 +687,7 @@ describe('Anti-Ban Hardening, Fail-Closed Proxy Bridge & Gateway Security Regres
       const keys = (await app.inject({ method: 'GET', url: '/api/keys' })).json().keys;
       const v1Models = await app.inject({
         method: 'GET',
-        url: '/v1/models',
+        url: '/v1/models?includeChannels=1',
         headers: { authorization: `Bearer ${keys[0].keyValue}` },
       });
       const kimiPublic = v1Models.json().data.find((m: any) => m.id === 'kimi-k3-1');

@@ -1,3 +1,4 @@
+import { CHANNEL_IDS } from '../../src/types/channel.js';
 import { describe, it, expect, vi } from 'vitest';
 import {
   buildRaccoonHeaders,
@@ -21,11 +22,11 @@ describe('Task 6 / M2: Raccoon, Trae, and ModelScope CN/Intl Pods', () => {
       fingerprint: { deviceId: '11111111-2222-3333-4444-555555555555' },
     };
     const headers = buildRaccoonHeaders(acc);
-    expect(headers['User-Agent']).toContain('RaccoonWork/1.2.6');
+    expect(Buffer.from(headers['User-Agent'], 'latin1').toString('utf8')).toContain('商汤小浣熊/1.3.2');
     expect(headers['User-Agent']).toContain('Chrome/146.0.7680.72 Electron/41.0.1');
     expect(headers['X-Client-Name']).toBe('raccoon-work');
     expect(headers['X-Client-Platform']).toBe('desktop-windows');
-    expect(headers['X-Client-Version']).toBe('1.2.6');
+    expect(headers['X-Client-Version']).toBe('1.3.2');
 
     const encrypted = encryptRaccoonPhone('13800138000');
     // Official Raccoon client encodes IV(16) + AES-128-CFB ciphertext(11) as base64 (27 bytes -> 36 base64 chars)
@@ -38,7 +39,7 @@ describe('Task 6 / M2: Raccoon, Trae, and ModelScope CN/Intl Pods', () => {
     expect(decrypted).toBe('13800138000');
   });
 
-  it('builds Trae SOLO real llm_utils_chat strict whitelist body, 20260820 headers, and 16-digit checkin device id', () => {
+  it('builds Trae SOLO real llm_utils_chat strict whitelist body, 20261117 headers, and 16-digit checkin device id', () => {
     const headers = buildTraeSoloHeaders(
       {
         accessToken: 'trae-jwt-abc',
@@ -48,11 +49,11 @@ describe('Task 6 / M2: Raccoon, Trae, and ModelScope CN/Intl Pods', () => {
       },
       true
     );
-    expect(headers['User-Agent']).toBe('Trae/0.1.61');
+    expect(headers['User-Agent']).toBe('Trae/3.4.21');
     expect(headers['Authorization']).toBe('Cloud-IDE-JWT trae-jwt-abc');
     expect(headers['X-Cloudide-Token']).toBe('trae-jwt-abc');
     expect(headers['X-Ide-Token']).toBe('trae-jwt-abc');
-    expect(headers['X-Ide-Version-Code']).toBe('20260820');
+    expect(headers['X-Ide-Version-Code']).toBe('20261117');
     expect(headers['X-Machine-Id']).toBe('mach-01');
     expect('X-Uid' in headers).toBe(false);
     expect('X-Device-Id' in headers).toBe(false);
@@ -123,7 +124,7 @@ describe('Task 6 / M2: Raccoon, Trae, and ModelScope CN/Intl Pods', () => {
         if (opts.url.includes('setting_info')) {
           return { status: 200, data: { code: 0, data: { ok: true } } };
         }
-        if (opts.url.includes('/points/v1/bills')) {
+        if (opts.url.includes('/points/v2/bills')) {
           const bjToday = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
           return {
             status: 200,
@@ -202,20 +203,10 @@ describe('Task 6 / M2: Raccoon, Trae, and ModelScope CN/Intl Pods', () => {
     expect(msRes.quotaUpdate?.remainCredits).toBe(420);
   });
 
-  it('registers all 10 isolated channels in createChannelRegistry', () => {
+  it('registers all isolated channels in createChannelRegistry', () => {
     const registry = createChannelRegistry({} as any);
-    expect(Object.keys(registry)).toEqual([
-      'workbuddy-cn',
-      'workbuddy-intl',
-      'zcode-cn',
-      'zcode-intl',
-      'autoclaw-cn',
-      'autoclaw-intl',
-      'raccoon',
-      'trae',
-      'modelscope-cn',
-      'modelscope-intl',
-    ]);
+    expect(Object.keys(registry).sort()).toEqual([...CHANNEL_IDS].sort());
+    for (const id of CHANNEL_IDS) expect(registry[id].meta.id).toBe(id);
   });
 
   it('supports Raccoon native SMS login (same deviceId, captcha retry flag, AES-128-CFB phone) and fixed login_with_password', async () => {
@@ -254,6 +245,7 @@ describe('Task 6 / M2: Raccoon, Trae, and ModelScope CN/Intl Pods', () => {
       }),
     };
     const mockAccountRepo: any = {
+      listByChannel: (id: string) => createdAccounts.filter(a => a.channelId === id),
       create: vi.fn((_cid: string, input: any) => {
         const rec = { id: `raccoon-${createdAccounts.length + 1}`, channelId: 'raccoon', ...input };
         createdAccounts.push(rec);
@@ -373,6 +365,7 @@ describe('Task 6 / M2: Raccoon, Trae, and ModelScope CN/Intl Pods', () => {
       }),
     };
     const mockAccountRepo: any = {
+      listByChannel: (id: string) => createdAccounts.filter(a => a.channelId === id),
       create: vi.fn((_cid: string, input: any) => {
         const rec = { id: `trae-${createdAccounts.length + 1}`, channelId: 'trae', ...input };
         createdAccounts.push(rec);

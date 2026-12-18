@@ -6,6 +6,7 @@ describe('Milestone 2: RemoteLoginManager token mode, ModelScope batch probe, Tr
     const mockTransport: any = {
       agentFactory: { evictAccount: vi.fn(), evictAll: vi.fn() },
       requestWithExplicitProxy: vi.fn(async (_pm: any, _px: any, opts: any) => {
+        if (opts.url.includes('/v1/chat/completions')) return { status: 401, data: { error: { message: 'invalid token' } } };
         if (opts.url.includes('/api/v1/users/login/info')) {
           const cookie = String(opts.headers?.Cookie || '');
           if (cookie.includes('ms-good-1')) {
