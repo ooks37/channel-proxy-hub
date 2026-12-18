@@ -1,3 +1,4 @@
+import { createVisibility } from './cph-visibility.js?v=1.16.1';
 // Same card anatomy as PodsDirectoryView. Catalog membership is not runtime
 // availability. Every non-agent entry can add and manage accounts through the
 // loopback Magpie web API (proxied by /api/magpie/console).
@@ -106,7 +107,8 @@ export function createDirectory(R, emit, bridge, ctx) {
     const accounts = online.value ? providersToAccounts(live.value) : (state.value?.accounts || []);
     return directoryRows(data.value, accounts, state.value?.models || []);
   });
-  const query = computed(() => entries.value.filter(e => e.search.includes(search.value.trim().toLowerCase())));
+  const visibility = createVisibility(R.vue, 'magpie');
+  const query = computed(() => entries.value.filter(e => visibility.visible(e.key) && e.search.includes(search.value.trim().toLowerCase())));
 
   function select(id) {
     const page = document.querySelector('.magpie-page');
@@ -694,6 +696,7 @@ export function createDirectory(R, emit, bridge, ctx) {
     const item = entries.value.find(e => e.key === current.value);
     const summary = line([
       muted(lv.available ? `账号接口在线 · ${(lv.providers || []).length} 个供应商 · ${(lv.installed || []).length} 个插件` : (lv.error || '账号接口未连接 · 浏览支持目录')),
+      h(visibility.Manager, { items: entries.value.filter(e => (group.value === 'agent') === (e.kind === 'agent')).map(e => ({id: e.key, name: e.name, note: [kinds[e.kind], ...e.ids].join(' · ')})) }),
       btn('刷新状态', ctx.refresh, busy()), btn('服务管理', () => bridge.tab.value = 'service'),
     ]);
     const last = (lv.history || [])[0];
@@ -710,7 +713,7 @@ export function createDirectory(R, emit, bridge, ctx) {
         }, [label, h('span', { class: 'seg-count' }, String(matches(id).length))]))),
         h('div', { class: 'search-box', style: { maxWidth: '100%' } }, [h(R.Icon, { name: 'search', size: 14, class: 'search-icon' }), h('input', { type: 'search', class: 'input', value: search.value, placeholder: '搜索名称、标识或插件包', 'aria-label': '搜索反代项目', onInput: ev => { search.value = ev.target.value; } })]),
       ]),
-      list.length ? h('div', { class: 'pod-grid' }, list.map(e => card(e))) : muted('本分类没有匹配项，请切换分类或清空搜索。'),
+      list.length ? h('div', { class: 'pod-grid' }, list.map(e => card(e))) : muted('本分类没有匹配项。请清除搜索或在「管理显示」中恢复项目。'),
     ];
   }
   return { render, clear: () => { clearFlow(true); current.value = ''; form.value = blankForm(); keyInputs.value = {}; } };

@@ -7,6 +7,10 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.16.1] — 2026-12-18
+
+- Manage which projects appear in the pod grid, sidebar and Magpie directory. Browser-local display preferences never disable accounts or change routing, and can be restored even after hiding every project.
+
 ## [v1.16.0] — 2026-12-18
 
 - Correct rate windows and Retry-After, keep queue priority through polling, release slots before backoff, enforce configured retry ceilings and expose queue diagnostics.

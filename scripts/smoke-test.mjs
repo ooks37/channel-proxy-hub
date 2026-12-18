@@ -16453,3 +16453,29 @@ test('99. Automatic release gate: opt-in, no downgrade, no busy installs, no rep
         assert.equal(jobs[0].targetSha,check.remoteSha);
     } finally {mgr.stopAutoCheck();db.close();}
 });
+
+
+test('100. Directory visibility is local, reversible and scoped to the displayed collection', async t => {
+    const { createVisibility } = await import('../dist/web/assets/cph-visibility.js');
+    const previous = globalThis.localStorage;
+    const storage = new Map();
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v) } });
+    t.after(() => { if (previous === undefined) delete globalThis.localStorage; else Object.defineProperty(globalThis, 'localStorage', {configurable:true,value:previous}); });
+    const vue = { ref: value => ({value}), computed: fn => ({get value(){return fn();}}), createVNode: (tag, props, children) => ({tag,props,children}), onMounted(){}, onUnmounted(){} };
+    const prefs = createVisibility(vue,'pods');
+    const props = {items: [{id:'one',name:'First'},{id:'two',name:'Second'}]};
+    const render = prefs.Manager.setup(props);
+    function flatten(v) {return Array.isArray(v) ? v.flatMap(flatten) : v?.tag ? [v,...flatten(v.children)] : [];}
+    const find = fn => flatten(render()).find(fn);
+    const click = label => find(v => v.tag === 'button' && v.children.startsWith(label)).props.onClick();
+    find(v=>v.tag==='dialog').props.ref.value = {showModal(){},close(){}};
+    click('管理显示'); click('隐藏筛选结果'); click('取消');
+    assert.ok(prefs.visible('one'));
+    click('管理显示'); click('隐藏筛选结果'); click('保存显示');
+    assert.ok(!createVisibility(vue,'pods').visible('one'));
+    assert.ok(createVisibility(vue,'magpie').visible('one'));
+    assert.ok(prefs.visible('new'));
+    props.items = props.items.slice(0,1);
+    click('管理显示'); click('全部恢复'); click('保存显示');
+    assert.ok(prefs.visible('one') && !prefs.visible('two'));
+});

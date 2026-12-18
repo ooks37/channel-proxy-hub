@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, createVNode, onMounted, onUnmounted } from 'vue';
+import { createVisibility } from '../../overlays/cph-visibility.js';
+const { Manager, visible } = createVisibility({ ref, computed, createVNode, onMounted, onUnmounted }, 'pods');
 import { getChannelBrand, formatNumber } from '../utils/clipboard';
 import Icon from '../components/Icon.vue';
 
@@ -18,9 +20,10 @@ const emit = defineEmits<{
 const regionFilter = ref<'all' | 'cn' | 'intl'>('all');
 const searchQuery = ref('');
 
+const shown = computed(() => props.channels.filter(ch => visible(ch.meta.id)));
 const filteredChannels = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
-  return props.channels.filter((ch) => {
+  return shown.value.filter((ch) => {
     const r = ch.meta.region;
     if (regionFilter.value === 'cn' && r !== 'cn' && r !== 'global') return false;
     if (regionFilter.value === 'intl' && r !== 'intl') return false;
@@ -47,9 +50,9 @@ const totalModels = computed(() =>
   props.channels.reduce((s, c) => s + Number(c.stats?.modelCount || 0), 0)
 );
 const cnCount = computed(
-  () => props.channels.filter((c) => c.meta.region === 'cn' || c.meta.region === 'global').length
+  () => shown.value.filter((c) => c.meta.region === 'cn' || c.meta.region === 'global').length
 );
-const intlCount = computed(() => props.channels.filter((c) => c.meta.region === 'intl').length);
+const intlCount = computed(() => shown.value.filter((c) => c.meta.region === 'intl').length);
 </script>
 
 <template>
@@ -152,7 +155,7 @@ const intlCount = computed(() => props.channels.filter((c) => c.meta.region === 
       <!-- Filter Bar -->
       <div
         class="row"
-        style="justify-content: space-between; margin-bottom: 14px; gap: 10px"
+        style="justify-content: space-between; margin-bottom: 14px; gap: 10px; flex-wrap: wrap"
       >
         <div class="segmented" role="tablist" aria-label="区域筛选">
           <button
@@ -162,7 +165,7 @@ const intlCount = computed(() => props.channels.filter((c) => c.meta.region === 
             @click="regionFilter = 'all'"
           >
             <span>全部专区</span>
-            <span class="seg-count">{{ channels.length }}</span>
+            <span class="seg-count">{{ shown.length }}</span>
           </button>
           <button
             type="button"
@@ -184,6 +187,7 @@ const intlCount = computed(() => props.channels.filter((c) => c.meta.region === 
           </button>
         </div>
 
+        <Manager :items="channels.map(ch => ({ id: ch.meta.id, name: ch.meta.name }))" />
         <div class="search-box">
           <Icon name="search" :size="14" class="search-icon" />
           <input v-model="searchQuery" class="input" placeholder="筛选反代项目或域名..." />
