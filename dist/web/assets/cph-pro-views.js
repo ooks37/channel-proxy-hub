@@ -1,8 +1,8 @@
-import { healthPanel } from './cph-update-health.js?v=1.17.0';
-import { createVisibility } from './cph-visibility.js?v=1.17.0';
+import { healthPanel } from './cph-update-health.js?v=1.17.3';
+import { createVisibility } from './cph-visibility.js?v=1.17.3';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.17.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.17.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.17.3';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.17.3';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -12300,10 +12300,17 @@ export function create_SettingsDisguiseWatchPanel() {
           const r = (res?.results || [])[0];
           const label = r ? `${r.key}${r.to ? ' v' + r.to : ''}` : key;
           if (r && r.ok === false) {
-            emit('notify', `${action === 'deploy' ? '热部署' : action === 'download' ? '下载' : action === 'push' ? '推送' : '操作'} ${label} 失败：${r.error || r.result?.error || r.result?.reason || '未知错误'}`, 'error');
+            emit('notify', `${action === 'deploy' ? '热部署' : action === 'ai-upgrade' ? 'AI 分析升级' : action === 'analyze' ? 'AI 分析' : action === 'download' ? '下载' : action === 'push' ? '推送' : '操作'} ${label} 失败：${r.error || r.result?.error || r.result?.reason || '未知错误'}`, 'error');
           } else if (action === 'download') {
             const st = r?.result?.status;
             emit('notify', `安装包 ${label}：${st === 'downloaded' ? '下载完成' : st === 'exists' ? '已存在' : st === 'skipped' ? '跳过（' + (r?.result?.reason || '') + '）' : '已处理'}`);
+          } else if (action === 'analyze') {
+            const diff = r?.result?.diff || {};
+            emit('notify', `AI 分析完成 ${label}（风险：${diff.breakingRisk || 'low'}）：${(diff.summary || '已完成对比').slice(0, 80)}`);
+          } else if (action === 'ai-upgrade') {
+            const dep = r?.result?.deploy || {};
+            const ai = r?.result?.analysis || {};
+            emit('notify', `${label} 已完成 AI 分析并热升级覆盖${dep.appliedAiOverrides ? '（含请求头覆写）' : ''}${ai.modelUsed ? ' · 模型 ' + ai.modelUsed : ''}`);
           } else if (action === 'deploy') {
             emit('notify', `${label} 已热部署生效（零重启）${extra.pushAfterDeploy ? ' 并已推送给下游' : ''}`);
           } else if (action === 'push') {
@@ -12481,15 +12488,28 @@ export function create_SettingsDisguiseWatchPanel() {
                             ? `已推送下游 ${c.pending.push.pushedCount ?? 0}/${c.pending.push.totalTargets ?? 0} · ${fmtTimeBj(c.pending.push.at)}`
                             : `推送：${c.pending.push.reason || c.pending.push.error || c.pending.push.status}`)
                       : null,
+                    c.pending && c.pending.analysis && c.pending.analysis.diff
+                      ? h('div', { style: { 'font-size': '11px', 'margin-top': '5px', padding: '6px 8px', background: 'rgba(59,130,246,0.08)', 'border-radius': '6px', color: 'var(--text)' } }, [
+                          h('div', { style: { 'font-weight': '600', 'margin-bottom': '2px' } },
+                            `AI 对比结论（风险: ${c.pending.analysis.diff.breakingRisk || 'low'}${c.pending.analysis.modelUsed ? ' · ' + c.pending.analysis.modelUsed : ''}）`),
+                          h('div', { class: 'muted' }, c.pending.analysis.diff.summary || ''),
+                        ])
+                      : null,
                     c.pending
                       ? h('div', { class: 'row', style: { gap: '4px', 'margin-top': '6px', 'flex-wrap': 'wrap' } }, [
                           h('span', { class: 'pill amber', style: { 'font-size': '10px' } }, `待同步 → v${c.pending.to}`),
                           h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('download', c.key, c.pending.to) },
                             actionBusy.value === `download:${c.key}` ? '下载中...' : (c.pending.download && (c.pending.download.status === 'downloaded' || c.pending.download.status === 'exists') ? '重新检查安装包' : '下载安装包')),
+                          h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('analyze', c.key, c.pending.to) },
+                            actionBusy.value === `analyze:${c.key}` ? 'AI分析中...' : 'AI分析对比'),
                           c.pending.deploy && c.pending.deploy.status === 'deployed'
                             ? null
-                            : h('button', { type: 'button', class: 'btn sm primary', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to) },
-                                actionBusy.value === `deploy:${c.key}` ? '部署中...' : '热部署生效'),
+                            : h('button', { type: 'button', class: 'btn sm primary', disabled: !!actionBusy.value, onClick: () => runUpdateAction('ai-upgrade', c.key, c.pending.to) },
+                                actionBusy.value === `ai-upgrade:${c.key}` ? 'AI升级中...' : 'AI分析并升级覆盖'),
+                          c.pending.deploy && c.pending.deploy.status === 'deployed'
+                            ? null
+                            : h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to) },
+                                actionBusy.value === `deploy:${c.key}` ? '部署中...' : '仅热部署版本'),
                           isPublisher.value && (!c.pending.deploy || c.pending.deploy.status !== 'deployed')
                             ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('deploy', c.key, c.pending.to, { pushAfterDeploy: true }) },
                                 actionBusy.value === `deploy:${c.key}` ? '部署中...' : '部署并推送下游')

@@ -295,6 +295,11 @@ export function createGeminiChannel(transport) {
             supportAutoRefresh: true,
             loginModes: [
                 {
+                    id: 'browser',
+                    label: '云端同代理浏览器登录 Google / Gemini Web（推荐）',
+                    description: '在云端隔离 Chromium 中直接通过所选代理打开 gemini.google.com（自动放行 Google 登录），登录成功后自动捕获 __Secure-1PSID / __Secure-1PSIDTS 全量 Cookie 入库。',
+                },
+                {
                     id: 'token',
                     label: '粘贴 Gemini 网页 Cookie',
                     description: '粘贴 gemini.google.com 的 Cookie 字符串（需含 __Secure-1PSID 与 __Secure-1PSIDTS），或浏览器导出的 Cookie JSON 数组 / 会话 JSON。',

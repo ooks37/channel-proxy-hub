@@ -3,6 +3,8 @@ import { ref, computed, onUnmounted } from 'vue';
 import { apiFetch } from '../api/client';
 import { copyToClipboard, formatExpiryCountdown, formatNumber } from '../utils/clipboard';
 import { triggerAliyunCaptcha } from '../utils/aliyun-captcha';
+import { triggerGeetest4Captcha } from '../utils/geetest-captcha';
+import { triggerTencentCaptcha } from '../utils/tencent-captcha';
 import Icon from './Icon.vue';
 
 const props = defineProps<{ channelMeta: any; accounts: any[]; proxies: any[] }>();
@@ -81,6 +83,19 @@ const loginForm = ref({
   upstreamProtocol: 'auto',
   appId: '',
   pin: '',
+  workToken: '',
+  webRefreshToken: '',
+  quickProvider: 'social',
+  region: '',
+  tenantUrl: '',
+  brmToken: '',
+  profile: 'step_plan',
+  profileArn: '',
+  engineBaseUrl: 'http://127.0.0.1:18080/v1',
+  maasBaseUrl: '',
+  orgId: '',
+  customHeaders: '',
+  supportedModels: '',
 });
 const activeLoginSession = ref<any>(null);
 const batchTokenReport = ref<any[]>([]);
@@ -115,15 +130,28 @@ const isZCodeChannel = computed(
   () => props.channelMeta.id === 'zcode-cn' || props.channelMeta.id === 'zcode-intl'
 );
 const isRaccoonChannel = computed(() => props.channelMeta.id === 'raccoon');
+const isLoomyChannel = computed(() => props.channelMeta.id === 'loomy');
+const isPhanthyWorkChannel = computed(() => props.channelMeta.id === 'phanthy-work');
+const isDoubaoChannel = computed(
+  () => props.channelMeta.id === 'doubao' || props.channelMeta.id === 'doubao-work'
+);
+const isBohriumChannel = computed(() => props.channelMeta.id === 'bohrium');
+const isAwsQuickChannel = computed(() => props.channelMeta.id === 'aws-quick');
 const isAutoClawIntl = computed(() => props.channelMeta.id === 'autoclaw-intl');
 const isAutoClawChannel = computed(
   () => props.channelMeta.id === 'autoclaw-cn' || props.channelMeta.id === 'autoclaw-intl'
 );
 const isBrowserLoginMode = computed(
-  () => loginForm.value.mode === 'poll' || loginForm.value.mode === 'paste_callback'
+  () =>
+    loginForm.value.mode === 'poll' ||
+    loginForm.value.mode === 'paste_callback' ||
+    loginForm.value.mode === 'browser'
 );
 const isDirectHighRisk = computed(
-  () => loginForm.value.proxyMode === 'direct' && loginForm.value.mode !== 'token'
+  () =>
+    loginForm.value.proxyMode === 'direct' &&
+    loginForm.value.mode !== 'token' &&
+    loginForm.value.mode !== 'engine'
 );
 const canStartRemoteLogin = computed(
   () => !loginBusy.value && (!isDirectHighRisk.value || confirmDirectRisk.value)
@@ -284,6 +312,19 @@ function openRemoteLogin() {
     upstreamProtocol: 'auto',
     appId: '',
     pin: '',
+    workToken: '',
+    webRefreshToken: '',
+    quickProvider: 'social',
+    region: '',
+    tenantUrl: '',
+    brmToken: '',
+    profile: 'step_plan',
+    profileArn: '',
+    engineBaseUrl: 'http://127.0.0.1:18080/v1',
+    maasBaseUrl: '',
+    orgId: '',
+    customHeaders: '',
+    supportedModels: '',
   };
   showRemoteLogin.value = true;
   apiFetch(`/api/channels/${props.channelMeta.id}/login/capabilities`)
@@ -720,6 +761,7 @@ async function sendAutoClawSmsCode() {
                 nationCode: '86',
                 captchaVerifyParam,
                 accountName: loginForm.value.accountName.trim() || undefined,
+                inviteCode: loginForm.value.inviteCode.trim() || undefined,
               }),
             });
             return { ok: true, result: sendRes };
@@ -732,6 +774,59 @@ async function sendAutoClawSmsCode() {
         },
       });
       res = verified.result;
+    } else if (isLoomyChannel.value) {
+      const capCfg = await apiFetch('/api/channels/loomy/login/captcha-config', {
+        method: 'POST',
+        body: JSON.stringify({
+          proxyMode: loginForm.value.proxyMode,
+          proxyId: loginForm.value.proxyMode === 'bound' ? loginForm.value.proxyId : null,
+        }),
+      });
+      emit('notify', '请在本机弹出的极验滑块中完成人机验证…');
+      const captcha = await triggerGeetest4Captcha({
+        captchaId: capCfg.captchaId,
+        apiServers: capCfg.apiServers,
+        staticServers: capCfg.staticServers,
+      });
+      res = await apiFetch('/api/channels/loomy/login/sms/send', {
+        method: 'POST',
+        body: JSON.stringify({
+          proxyMode: loginForm.value.proxyMode,
+          proxyId: loginForm.value.proxyMode === 'bound' ? loginForm.value.proxyId : null,
+          phone: loginForm.value.phone.trim(),
+          captcha,
+          accountName: loginForm.value.accountName.trim() || undefined,
+          inviteCode: loginForm.value.inviteCode.trim() || undefined,
+        }),
+      });
+    } else if (isPhanthyWorkChannel.value) {
+      const capCfg = await apiFetch('/api/channels/phanthy-work/login/captcha-config', {
+        method: 'POST',
+        body: JSON.stringify({
+          proxyMode: loginForm.value.proxyMode,
+          proxyId: loginForm.value.proxyMode === 'bound' ? loginForm.value.proxyId : null,
+        }),
+      });
+      let captchaTicket = '';
+      let captchaRandstr = '';
+      if (capCfg?.enabled && capCfg?.captchaAppId) {
+        emit('notify', '请在本机弹出的腾讯安全滑块中完成人机验证…');
+        const cap = await triggerTencentCaptcha(capCfg.captchaAppId);
+        captchaTicket = cap.ticket;
+        captchaRandstr = cap.randstr;
+      }
+      res = await apiFetch('/api/channels/phanthy-work/login/sms/send', {
+        method: 'POST',
+        body: JSON.stringify({
+          proxyMode: loginForm.value.proxyMode,
+          proxyId: loginForm.value.proxyMode === 'bound' ? loginForm.value.proxyId : null,
+          phone: loginForm.value.phone.trim(),
+          ...(captchaTicket ? { captchaTicket } : {}),
+          ...(captchaRandstr ? { captchaRandstr } : {}),
+          accountName: loginForm.value.accountName.trim() || undefined,
+          inviteCode: loginForm.value.inviteCode.trim() || undefined,
+        }),
+      });
     } else {
       res = await apiFetch(`/api/channels/${props.channelMeta.id}/login/sms/send`, {
         method: 'POST',
@@ -740,6 +835,7 @@ async function sendAutoClawSmsCode() {
           proxyId: loginForm.value.proxyMode === 'bound' ? loginForm.value.proxyId : null,
           phone: loginForm.value.phone.trim(),
           accountName: loginForm.value.accountName.trim() || undefined,
+          inviteCode: loginForm.value.inviteCode.trim() || undefined,
         }),
       });
     }
@@ -778,14 +874,10 @@ async function verifyAutoClawSmsCode() {
         loginId: smsLoginId.value,
         code: loginForm.value.smsCode.trim(),
         accountName: loginForm.value.accountName.trim() || undefined,
+        inviteCode: loginForm.value.inviteCode.trim() || undefined,
       }),
     });
-    emit(
-      'notify',
-      isRaccoonChannel.value
-        ? '商汤小浣熊短信登录成功，账号已绑定代理入库'
-        : 'AutoClaw 国内版短信登录成功，账号已绑定代理入库'
-    );
+    emit('notify', `${props.channelMeta.name} 短信登录成功，账号已绑定代理入库`);
     stopPolling();
     showRemoteLogin.value = false;
     emit('refresh');
@@ -858,7 +950,7 @@ async function startRemoteLogin() {
     if (res.cloudBrowserActive) {
       connectBrowserStream(res.loginId);
     }
-    if (res.mode === 'poll' || res.cloudBrowserActive) {
+    if (res.mode === 'poll' || res.mode === 'qr' || res.cloudBrowserActive) {
       ensureSessionPolling(res.loginId);
     }
   } catch (err: any) {
@@ -872,13 +964,19 @@ async function submitPastedCallback() {
   if (!activeLoginSession.value?.loginId || !pastedCallbackUrl.value.trim()) return;
   loginBusy.value = true;
   try {
-    await apiFetch(`/api/channels/${props.channelMeta.id}/login/submit-callback`, {
+    const res = await apiFetch(`/api/channels/${props.channelMeta.id}/login/submit-callback`, {
       method: 'POST',
       body: JSON.stringify({
         loginId: activeLoginSession.value.loginId,
         callbackUrl: pastedCallbackUrl.value.trim(),
       }),
     });
+    if (res?.session?.status === 'pending') {
+      activeLoginSession.value = res.session;
+      pastedCallbackUrl.value = '';
+      emit('notify', res.session.hint || '已完成第 1 步回调，请继续打开更新后的授权链接完成登录');
+      return;
+    }
     emit('notify', '回调链接换证成功，账号已绑定代理入库');
     showRemoteLogin.value = false;
     emit('refresh');
@@ -1777,6 +1875,62 @@ async function clearAccountCooldown(acc: any, model?: string) {
             </div>
           </div>
 
+          <div v-if="isBohriumChannel && loginForm.mode === 'browser' && !activeLoginSession" class="field">
+            <label>玻尔·科学空间登录区域</label>
+            <div class="row" style="gap: 8px">
+              <button
+                type="button"
+                class="btn sm"
+                :class="{ primary: loginForm.region !== 'intl' }"
+                @click="loginForm.region = 'cn'"
+              >
+                国内版（手机 / 微信 / 邮箱 / CARSI 高校）
+              </button>
+              <button
+                type="button"
+                class="btn sm"
+                :class="{ primary: loginForm.region === 'intl' }"
+                @click="loginForm.region = 'intl'"
+              >
+                国际版（Google / 邮箱）
+              </button>
+            </div>
+          </div>
+
+          <div v-if="isAwsQuickChannel && loginForm.mode === 'paste_callback' && !activeLoginSession" class="grid-2">
+            <div class="field">
+              <label>Amazon Quick 账号类型</label>
+              <select v-model="loginForm.quickProvider" class="select">
+                <option value="social">个人 / Social 登录（默认）</option>
+                <option value="enterprise">企业 IAM Identity Center (Enterprise)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>AWS 区域 (Region，可选)</label>
+              <input v-model="loginForm.region" class="input mono" placeholder="默认 us-east-1" />
+            </div>
+          </div>
+
+          <div v-if="loginForm.mode === 'engine'" class="grid-2">
+            <div class="field">
+              <label>本地 opencode2api 引擎地址</label>
+              <input
+                v-model="loginForm.engineBaseUrl"
+                class="input mono"
+                placeholder="http://127.0.0.1:18080/v1"
+              />
+            </div>
+            <div class="field">
+              <label>引擎 Server Key（config.json 中的 server_keys）</label>
+              <input
+                v-model="loginForm.apiKey"
+                type="password"
+                class="input mono"
+                placeholder="填写至少 8 位 server_key"
+              />
+            </div>
+          </div>
+
           <div v-if="loginForm.mode === 'sms'">
             <div class="grid-2">
               <div class="field">
@@ -1886,6 +2040,271 @@ async function clearAccountCooldown(acc: any, model?: string) {
                   <label>OAuth Client Secret（可选）</label>
                   <input v-model="loginForm.clientSecret" type="password" class="input mono" placeholder="默认官方客户端" />
                 </div>
+              </div>
+            </div>
+            <div v-else-if="channelMeta.id === 'custom-api'">
+              <div class="grid-2">
+                <div class="field">
+                  <label>上游 Base URL（必填）</label>
+                  <input v-model="loginForm.baseUrl" class="input mono" placeholder="https://api.example.com/v1" />
+                </div>
+                <div class="field">
+                  <label>API Key（必填）</label>
+                  <input v-model="loginForm.apiKey" type="password" class="input mono" placeholder="sk-..." />
+                </div>
+                <div class="field">
+                  <label>上游协议</label>
+                  <select v-model="loginForm.upstreamProtocol" class="select">
+                    <option value="auto">自动识别 (auto)</option>
+                    <option value="openai-chat">OpenAI Chat Completions</option>
+                    <option value="openai-responses">OpenAI Responses</option>
+                    <option value="anthropic">Anthropic Messages</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>支持模型列表（逗号分隔，可选）</label>
+                  <input v-model="loginForm.supportedModels" class="input mono" placeholder="留空自动拉取 /models" />
+                </div>
+              </div>
+              <div class="field">
+                <label>自定义请求头 JSON（可选）</label>
+                <input v-model="loginForm.customHeaders" class="input mono" placeholder='例如 {"X-Custom-Header":"value"}' />
+              </div>
+            </div>
+            <div v-else-if="channelMeta.id === 'officeace'">
+              <div class="field">
+                <label>果办 OfficeAce 凭据 JSON（推荐，与下方 AppKey/AppSecret 二选一）</label>
+                <textarea
+                  v-model="loginForm.sessionJson"
+                  rows="4"
+                  class="textarea mono"
+                  placeholder="粘贴完整凭据 JSON"
+                ></textarea>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>MaaS AppKey（未贴 JSON 时必填）</label>
+                  <input v-model="loginForm.modelAppKey" class="input mono" placeholder="modelAppKey" />
+                </div>
+                <div class="field">
+                  <label>MaaS AppSecret（未贴 JSON 时必填）</label>
+                  <input v-model="loginForm.modelAppSecret" type="password" class="input mono" placeholder="modelAppSecret" />
+                </div>
+              </div>
+              <div class="field">
+                <label>MaaS Base URL（可选）</label>
+                <input v-model="loginForm.maasBaseUrl" class="input mono" placeholder="留空使用官方默认地址" />
+              </div>
+            </div>
+            <div v-else-if="channelMeta.id === 'codearts'">
+              <div class="field">
+                <label>华为码道 Session JSON（推荐，含 DPoP 自动续期密钥）</label>
+                <textarea
+                  v-model="loginForm.sessionJson"
+                  rows="4"
+                  class="textarea mono"
+                  placeholder="粘贴桌面端 Session JSON，或填写下方 AK/SK"
+                ></textarea>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Access Key (AK)</label>
+                  <input v-model="loginForm.accessKey" class="input mono" placeholder="永久 AK 或临时 STS AK" />
+                </div>
+                <div class="field">
+                  <label>Secret Key (SK)</label>
+                  <input v-model="loginForm.secretKey" type="password" class="input mono" placeholder="对应 SK" />
+                </div>
+                <div class="field">
+                  <label>Security Token（临时 STS 可选）</label>
+                  <input v-model="loginForm.securityToken" type="password" class="input mono" placeholder="可选" />
+                </div>
+                <div class="field">
+                  <label>Refresh Token（可选）</label>
+                  <input v-model="loginForm.refreshToken" type="password" class="input mono" placeholder="可选" />
+                </div>
+              </div>
+            </div>
+            <div v-else-if="isDoubaoChannel">
+              <div class="field">
+                <label>豆包 Cookie / 账号备份 JSON（需含 sessionid=...）</label>
+                <textarea
+                  v-model="loginForm.cookieHeader"
+                  rows="4"
+                  class="textarea mono"
+                  placeholder="粘贴完整 Cookie 字符串（含 sessionid=...）或账号备份 JSON"
+                ></textarea>
+              </div>
+              <div class="field">
+                <label>Device ID（可选）</label>
+                <input v-model="loginForm.deviceId" class="input mono" placeholder="留空自动生成/识别" />
+              </div>
+            </div>
+            <div v-else-if="channelMeta.id === 'kimi-work'">
+              <div class="field">
+                <label>Kimi 桌面端 config.json 全文（推荐）</label>
+                <textarea
+                  v-model="loginForm.sessionJson"
+                  rows="4"
+                  class="textarea mono"
+                  placeholder="粘贴 Kimi 桌面端 config.json 内容，或填写下方 Work Token"
+                ></textarea>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Work Token（未贴 JSON 时必填）</label>
+                  <input v-model="loginForm.workToken" type="password" class="input mono" placeholder="Work Token" />
+                </div>
+                <div class="field">
+                  <label>Web Refresh Token（可选）</label>
+                  <input v-model="loginForm.webRefreshToken" type="password" class="input mono" placeholder="可选自动续期" />
+                </div>
+              </div>
+            </div>
+            <div v-else-if="channelMeta.id === 'kiro'">
+              <div class="field">
+                <label>Kiro 凭据 JSON（推荐，例如 kiro-auth-token.json）</label>
+                <textarea
+                  v-model="loginForm.sessionJson"
+                  rows="4"
+                  class="textarea mono"
+                  placeholder="粘贴 Kiro 凭据 JSON，或填写下方 Refresh Token"
+                ></textarea>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Refresh Token（未贴 JSON 时必填）</label>
+                  <input v-model="loginForm.refreshToken" type="password" class="input mono" placeholder="aor..." />
+                </div>
+                <div class="field">
+                  <label>Profile ARN（可选）</label>
+                  <input v-model="loginForm.profileArn" class="input mono" placeholder="arn:aws:codewhisperer:..." />
+                </div>
+                <div class="field">
+                  <label>AWS Region（可选）</label>
+                  <input v-model="loginForm.region" class="input mono" placeholder="默认 us-east-1" />
+                </div>
+                <div class="field">
+                  <label>OAuth Client ID（IDC 可选）</label>
+                  <input v-model="loginForm.clientId" class="input mono" placeholder="可选" />
+                </div>
+              </div>
+            </div>
+            <div v-else-if="isAwsQuickChannel">
+              <div class="field">
+                <label>Amazon Quick 凭据 JSON（推荐）</label>
+                <textarea
+                  v-model="loginForm.sessionJson"
+                  rows="4"
+                  class="textarea mono"
+                  placeholder="粘贴凭据 JSON，或填写下方 Refresh Token / ID Token"
+                ></textarea>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Refresh Token</label>
+                  <input v-model="loginForm.refreshToken" type="password" class="input mono" placeholder="Refresh Token" />
+                </div>
+                <div class="field">
+                  <label>ID Token（可选）</label>
+                  <input v-model="loginForm.idToken" type="password" class="input mono" placeholder="可选" />
+                </div>
+                <div class="field">
+                  <label>Tenant URL（可选）</label>
+                  <input v-model="loginForm.tenantUrl" class="input mono" placeholder="https://..." />
+                </div>
+                <div class="field">
+                  <label>AWS Region（可选）</label>
+                  <input v-model="loginForm.region" class="input mono" placeholder="默认 us-east-1" />
+                </div>
+              </div>
+            </div>
+            <div v-else-if="isBohriumChannel">
+              <div class="field">
+                <label>玻尔凭据（brmToken / Cookie / 导出 JSON / 桌面 .cookies / cpa_ Key）</label>
+                <textarea
+                  v-model="loginForm.sessionJson"
+                  rows="4"
+                  class="textarea mono"
+                  placeholder="直接粘贴 brmToken、Cookie、JSON 或 cpa_ 模型网关 API Key"
+                ></textarea>
+              </div>
+              <div class="field">
+                <label>邀请码（可选）</label>
+                <input v-model="loginForm.inviteRef" class="input mono" placeholder="可选邀请码或链接" />
+              </div>
+            </div>
+            <div v-else-if="isLoomyChannel">
+              <div class="field">
+                <label>Loomy Auth Session JSON / Session Token / Web Cookie</label>
+                <textarea
+                  v-model="loginForm.sessionJson"
+                  rows="4"
+                  class="textarea mono"
+                  placeholder="粘贴 auth-session.json、loomy_web_session Cookie 或 Session Token"
+                ></textarea>
+              </div>
+            </div>
+            <div v-else-if="isPhanthyWorkChannel">
+              <div class="field">
+                <label>PhanthyWork credentials.json（推荐）</label>
+                <textarea
+                  v-model="loginForm.sessionJson"
+                  rows="4"
+                  class="textarea mono"
+                  placeholder="粘贴 credentials.json，或填写下方 Access Token / Refresh Token"
+                ></textarea>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Access Token</label>
+                  <input v-model="loginForm.accessToken" type="password" class="input mono" placeholder="Access Token" />
+                </div>
+                <div class="field">
+                  <label>Refresh Token（可选）</label>
+                  <input v-model="loginForm.refreshToken" type="password" class="input mono" placeholder="Refresh Token" />
+                </div>
+              </div>
+            </div>
+            <div v-else-if="channelMeta.id === 'opencode'" class="grid-2">
+              <div class="field">
+                <label>OpenCode API Key（必填）</label>
+                <input v-model="loginForm.apiKey" type="password" class="input mono" placeholder="粘贴 OpenCode Console API Key" />
+              </div>
+              <div class="field">
+                <label>Base URL（可选）</label>
+                <input v-model="loginForm.baseUrl" class="input mono" placeholder="留空使用官方默认" />
+              </div>
+              <div class="field">
+                <label>Organization ID（可选）</label>
+                <input v-model="loginForm.orgId" class="input mono" placeholder="可选 orgId" />
+              </div>
+              <div class="field">
+                <label>上游协议</label>
+                <select v-model="loginForm.upstreamProtocol" class="select">
+                  <option value="auto">自动 (auto)</option>
+                  <option value="openai-chat">OpenAI Chat</option>
+                  <option value="openai-responses">OpenAI Responses</option>
+                  <option value="anthropic">Anthropic</option>
+                </select>
+              </div>
+            </div>
+            <div v-else-if="channelMeta.id === 'stepcode'">
+              <div class="field">
+                <label>StepFun API Key 或 ~/.stepcode/auth.json 全文</label>
+                <textarea
+                  v-model="loginForm.apiKey"
+                  rows="3"
+                  class="textarea mono"
+                  placeholder="粘贴 StepFun API Key 或 auth.json 内容"
+                ></textarea>
+              </div>
+              <div class="field">
+                <label>计费档位 (profile)</label>
+                <select v-model="loginForm.profile" class="select">
+                  <option value="step_plan">Step Plan 套餐（推荐）</option>
+                  <option value="default">通用默认 (default)</option>
+                </select>
               </div>
             </div>
             <div v-else class="grid-2">
@@ -2107,7 +2526,7 @@ async function clearAccountCooldown(acc: any, model?: string) {
               {{ activeLoginSession.hint }}
             </div>
             <button
-              v-if="cloudBrowserAvailable && activeLoginSession.authUrl && activeLoginSession.status === 'pending'"
+              v-if="cloudBrowserAvailable && activeLoginSession.mode !== 'qr' && activeLoginSession.authUrl && activeLoginSession.status === 'pending'"
               type="button"
               class="btn primary sm"
               :disabled="loginBusy"
@@ -2115,6 +2534,21 @@ async function clearAccountCooldown(acc: any, model?: string) {
             >
               改用云端同代理浏览器打开
             </button>
+          </div>
+          <div v-if="activeLoginSession.qrDataUrl" style="margin: 12px 0; text-align: center">
+            <img
+              :src="activeLoginSession.qrDataUrl"
+              alt="登录二维码"
+              style="
+                width: 210px;
+                height: 210px;
+                background: #ffffff;
+                padding: 10px;
+                border-radius: 12px;
+                border: 1px solid var(--border);
+                display: inline-block;
+              "
+            />
           </div>
           <div v-if="activeLoginSession.authUrl" class="field">
             <label>官方授权链接（请务必在无痕窗口 + 相同代理节点下打开，避免双 IP / Cookie 串号风控）</label>

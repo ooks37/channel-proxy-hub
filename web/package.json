@@ -1,6 +1,6 @@
 {
   "name": "channel-proxy-hub-web",
-  "version": "1.17.0",
+  "version": "1.17.3",
   "private": true,
   "type": "module",
   "scripts": {

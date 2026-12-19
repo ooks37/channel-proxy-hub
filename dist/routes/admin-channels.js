@@ -3803,7 +3803,7 @@ export function registerAdminChannelRoutes(app, deps) {
         const body = req.body || {};
         let resolvedPx = null;
         try {
-            const isModelScopeBatch = (channelId === 'modelscope-cn' || channelId === 'modelscope-intl');
+            const isModelScopeBatch = (channelId === 'modelscope-cn' || channelId === 'modelscope-intl') && (!body.mode || body.mode === 'token');
             const wantsAuto = String(body.proxyMode || '').trim().toLowerCase() === 'auto' || String(body.proxyId || '').trim() === '__auto__';
             resolvedPx = resolveRequestedProxy(channelId, body, { advance: false });
             const result = await deps.loginManager.start({
@@ -3853,6 +3853,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 modelAppSecret: body.modelAppSecret ? String(body.modelAppSecret) : undefined,
                 maasBaseUrl: body.maasBaseUrl ? String(body.maasBaseUrl) : undefined,
                 profile: body.profile ? String(body.profile) : undefined,
+                profileArn: body.profileArn ? String(body.profileArn) : undefined,
                 workToken: body.workToken ? String(body.workToken) : undefined,
                 webRefreshToken: body.webRefreshToken ? String(body.webRefreshToken) : undefined,
                 quickProvider: body.quickProvider ? String(body.quickProvider) : undefined,
@@ -3899,6 +3900,26 @@ export function registerAdminChannelRoutes(app, deps) {
                 ...(err?.captchaFailed ? { captchaFailed: true } : {}),
                 ...(rotated ? { proxyRotated: true } : {}),
             });
+        }
+    });
+    app.get('/api/channels/autoclaw-cn/login/captcha-config', async (req, reply) => {
+        try {
+            const q = req.query || {};
+            const resolvedPx = resolveRequestedProxy('autoclaw-cn', { proxyMode: q.proxyMode || 'direct', proxyId: q.proxyId || null }, { advance: false });
+            return await deps.loginManager.getAutoClawCnCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '获取 AutoClaw 国内版滑块配置失败' });
+        }
+    });
+    app.post('/api/channels/autoclaw-cn/login/captcha-config', async (req, reply) => {
+        try {
+            const body = req.body || {};
+            const resolvedPx = resolveRequestedProxy('autoclaw-cn', body, { advance: false });
+            return await deps.loginManager.getAutoClawCnCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '获取 AutoClaw 国内版滑块配置失败' });
         }
     });
     app.post('/api/channels/autoclaw-cn/login/sms/send', async (req, reply) => {

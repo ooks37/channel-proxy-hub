@@ -679,7 +679,8 @@ export function createKiroChannel(transport) {
             defaultEndpoint: KIRO_API_HOST_TEMPLATE.replace('{region}', KIRO_DEFAULT_REGION),
             defaultMaxConcurrency: 2,
             loginModes: [
-                { id: 'token', label: '粘贴 Kiro 凭据 JSON / Refresh Token（推荐）', description: '支持 credentials.json 全文、纯 refreshToken，或带 clientId/clientSecret 的 AWS SSO OIDC 凭据' },
+                { id: 'poll', label: 'AWS Builder ID 在线授权登录（推荐 · 设备码轮询 / 云端浏览器）', description: '通过 AWS SSO OIDC 设备码流程登录 AWS Builder ID，支持云端隔离浏览器或本地浏览器一键确认后自动入库并支持 OIDC 自动续期' },
+                { id: 'token', label: '粘贴 Kiro 凭据 JSON / Refresh Token', description: '支持 credentials.json 全文、纯 refreshToken，或带 clientId/clientSecret 的 AWS SSO OIDC 凭据' },
             ],
             authFields: [
                 { key: 'refreshToken', label: 'Refresh Token', type: 'password', required: true, placeholder: 'Kiro Desktop refreshToken 或 AWS SSO refresh_token' },

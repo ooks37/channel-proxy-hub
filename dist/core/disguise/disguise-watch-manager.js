@@ -58,12 +58,14 @@ export class DisguiseWatchManager {
         this.notifier = deps.notifier || null;
         this.onDeployUpdate = typeof deps.onDeployUpdate === 'function' ? deps.onDeployUpdate : null;
         this.onPushUpdate = typeof deps.onPushUpdate === 'function' ? deps.onPushUpdate : null;
+        this.aiAnalyzer = typeof deps.aiAnalyzer === 'function' ? deps.aiAnalyzer : null;
         // Whether a push step is still meaningful (publisher on + enabled subscribers). Defaults to "push wired".
         this.canPush = typeof deps.canPush === 'function' ? deps.canPush : null;
         this._timer = null;
         this._nextRunAt = null;
         this._running = false;
         this._bgDownloads = new Set();
+        this._bgDownloadPromises = new Map();
     }
 
     _readConfig() {
@@ -75,6 +77,8 @@ export class DisguiseWatchManager {
             notifyWebhook: true,
             autoDeploy: false,
             autoPush: false,
+            aiAnalyzeEnabled: true,
+            aiModelKey: '',
         };
         try {
             const row = this.db?.prepare?.('SELECT value FROM app_meta WHERE key = ?')?.get(CONFIG_META_KEY);
@@ -89,6 +93,8 @@ export class DisguiseWatchManager {
                 notifyWebhook: parsed.notifyWebhook !== false,
                 autoDeploy: Boolean(parsed.autoDeploy),
                 autoPush: Boolean(parsed.autoPush),
+                aiAnalyzeEnabled: parsed.aiAnalyzeEnabled !== false,
+                aiModelKey: typeof parsed.aiModelKey === 'string' ? parsed.aiModelKey.trim().slice(0, 120) : '',
             };
         }
         catch {
@@ -187,6 +193,8 @@ export class DisguiseWatchManager {
         if (patch.notifyWebhook !== undefined) next.notifyWebhook = Boolean(patch.notifyWebhook);
         if (patch.autoDeploy !== undefined) next.autoDeploy = Boolean(patch.autoDeploy);
         if (patch.autoPush !== undefined) next.autoPush = Boolean(patch.autoPush);
+        if (patch.aiAnalyzeEnabled !== undefined) next.aiAnalyzeEnabled = Boolean(patch.aiAnalyzeEnabled);
+        if (patch.aiModelKey !== undefined) next.aiModelKey = String(patch.aiModelKey || '').trim().slice(0, 120);
         this.db?.prepare?.('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')?.run(CONFIG_META_KEY, JSON.stringify(next));
         // Restart timer to apply new enabled/interval immediately
         this.startSchedule();
@@ -265,6 +273,16 @@ export class DisguiseWatchManager {
 
     async _downloadOne(p) {
         if (p.download && (p.download.status === 'downloaded' || p.download.status === 'exists')) return p.download;
+        const id = `${p.key}@${p.to}`;
+        const inFlight = this._bgDownloadPromises?.get(id);
+        if (inFlight) {
+            await inFlight;
+            const fresh = this._findPending(this._readState(), p.key, p.to);
+            if (fresh?.download && (fresh.download.status === 'downloaded' || fresh.download.status === 'exists')) {
+                p.download = fresh.download;
+                return p.download;
+            }
+        }
         try {
             const dl = await downloadArtifact(p.key, p.to, this.downloadsRoot);
             p.download = { ...dl, at: new Date().toISOString() };
@@ -279,14 +297,21 @@ export class DisguiseWatchManager {
         const id = `${key}@${to}`;
         if (this._bgDownloads.has(id)) return;
         this._bgDownloads.add(id);
-        void (async () => {
+        const task = (async () => {
             try {
                 // Re-read state right before writing so a concurrent runCheck/action is never clobbered.
                 const state = this._readState();
                 const p = this._findPending(state, key, to);
                 if (!p) return;
                 if (p.download && (p.download.status === 'downloaded' || p.download.status === 'exists')) return;
-                const dl = await this._downloadOne(p);
+                let dl;
+                try {
+                    const rawDl = await downloadArtifact(p.key, p.to, this.downloadsRoot);
+                    dl = { ...rawDl, at: new Date().toISOString() };
+                }
+                catch (err) {
+                    dl = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
+                }
                 // Merge only the download field into the freshest state.
                 const fresh = this._readState();
                 const target = this._findPending(fresh, key, to);
@@ -304,14 +329,43 @@ export class DisguiseWatchManager {
             }
             finally {
                 this._bgDownloads.delete(id);
+                this._bgDownloadPromises.delete(id);
             }
         })();
+        this._bgDownloadPromises.set(id, task);
+        void task;
     }
 
-    async _deployOne(p, { push = false } = {}) {
+    async _analyzeOne(p, { modelKey = '' } = {}) {
+        if (!this.aiAnalyzer) {
+            p.analysis = { status: 'error', error: 'AI 分析引擎未挂载', at: new Date().toISOString() };
+            return p.analysis;
+        }
+        // Ensure the official package is downloaded first so we can extract its real request signatures
+        if (!p.download || (p.download.status !== 'downloaded' && p.download.status !== 'exists' && p.download.status !== 'skipped')) {
+            await this._downloadOne(p);
+        }
+        try {
+            const cfg = this._readConfig();
+            const report = await this.aiAnalyzer(p, { modelKey: modelKey || cfg.aiModelKey || '' });
+            p.analysis = report;
+        }
+        catch (err) {
+            p.analysis = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
+        }
+        return p.analysis;
+    }
+
+    async _deployOne(p, { push = false, applyAiOverrides = true } = {}) {
         const label = p.label || CLIENT_VERSION_DEFAULTS[p.key]?.label || p.key;
+        const aiRec = applyAiOverrides ? p.analysis?.diff?.recommendedOverride : null;
+        const overridePayload = aiRec ? {
+            userAgent: aiRec.userAgent || undefined,
+            headers: aiRec.headers && Object.keys(aiRec.headers).length > 0 ? aiRec.headers : undefined,
+            notes: p.analysis?.diff?.notes || p.analysis?.diff?.summary?.slice(0, 200) || undefined,
+        } : null;
         if (this.onDeployUpdate) {
-            await this.onDeployUpdate(p.key, p.to);
+            await this.onDeployUpdate(p.key, p.to, overridePayload);
         }
         // Always verify + apply in the runtime registry: registered keys (incl. extended catalog
         // clients such as trae/bohrium) accept dynamic versions; others keep their own source constants.
@@ -322,15 +376,24 @@ export class DisguiseWatchManager {
         if (res?.reason === 'older_than_current') {
             throw new Error(`热部署被拒绝：目标版本 ${p.to} 低于运行时版本 ${res.current}`);
         }
-        p.deploy = { status: 'deployed', version: p.to, at: new Date().toISOString() };
+        p.deploy = {
+            status: 'deployed',
+            version: p.to,
+            at: new Date().toISOString(),
+            appliedAiOverrides: Boolean(overridePayload && (overridePayload.userAgent || overridePayload.headers)),
+            overrideSummary: overridePayload ? {
+                userAgent: overridePayload.userAgent || '',
+                headerKeys: overridePayload.headers ? Object.keys(overridePayload.headers) : [],
+            } : null,
+        };
         if (push) await this._pushOne(p);
         void this.notifier?.notify({
             event: 'client_version_deployed',
             level: 'info',
             targetId: p.key,
             title: `[伪装监控] ${label} ${p.from} → ${p.to} 已热部署生效`,
-            message: `${label} (${p.key}) 已按管理员选择热部署至 v${p.to}，运行时伪装头已生效（源码基线仍需随下次发版同步）。`,
-            details: { key: p.key, from: p.from, to: p.to, pushed: Boolean(push) },
+            message: `${label} (${p.key}) 已按管理员选择热部署至 v${p.to}，运行时伪装头已生效${p.deploy.appliedAiOverrides ? '（含 AI 对比覆写请求头）' : ''}（源码基线仍需随下次发版同步）。`,
+            details: { key: p.key, from: p.from, to: p.to, pushed: Boolean(push), appliedAiOverrides: p.deploy.appliedAiOverrides },
         }, { dedupeKey: `disguise-watch-deploy:${p.key}:${p.to}`, dedupeMs: 5 * 60_000 });
         return p.deploy;
     }
@@ -364,13 +427,13 @@ export class DisguiseWatchManager {
 
     /**
      * Perform a selective action on one or more pending updates.
-     * action: 'download' | 'deploy' | 'push' | 'dismiss'
+     * action: 'download' | 'analyze' | 'deploy' | 'ai-upgrade' | 'push' | 'dismiss'
      * target: { key, to? } or keys: [{key, to}] / string[]
      */
-    async performUpdateAction({ action, key, to, keys, pushAfterDeploy = false } = {}) {
+    async performUpdateAction({ action, key, to, keys, pushAfterDeploy = false, modelKey = '', applyOverrides = true } = {}) {
         const act = String(action || '').trim().toLowerCase();
-        if (!['download', 'deploy', 'push', 'dismiss'].includes(act)) {
-            throw new Error('仅支持 download / deploy / push / dismiss 操作');
+        if (!['download', 'analyze', 'deploy', 'ai-upgrade', 'push', 'dismiss'].includes(act)) {
+            throw new Error('仅支持 download / analyze / deploy / ai-upgrade / push / dismiss 操作');
         }
         const state = this._readState();
         const targets = [];
@@ -398,9 +461,24 @@ export class DisguiseWatchManager {
                     const r = await this._downloadOne(p);
                     results.push({ key: p.key, to: p.to, action: act, ok: r.status === 'downloaded' || r.status === 'exists', result: r });
                 }
+                else if (act === 'analyze') {
+                    const r = await this._analyzeOne(p, { modelKey });
+                    results.push({ key: p.key, to: p.to, action: act, ok: r.status === 'analyzed', result: r, download: p.download || null });
+                }
                 else if (act === 'deploy') {
-                    const r = await this._deployOne(p, { push: Boolean(pushAfterDeploy) });
+                    const r = await this._deployOne(p, { push: Boolean(pushAfterDeploy), applyAiOverrides: applyOverrides !== false });
                     results.push({ key: p.key, to: p.to, action: act, ok: true, result: r });
+                }
+                else if (act === 'ai-upgrade') {
+                    const analysis = await this._analyzeOne(p, { modelKey });
+                    const deploy = await this._deployOne(p, { push: Boolean(pushAfterDeploy), applyAiOverrides: applyOverrides !== false });
+                    results.push({
+                        key: p.key,
+                        to: p.to,
+                        action: act,
+                        ok: deploy.status === 'deployed',
+                        result: { download: p.download || null, analysis, deploy, push: p.push || null },
+                    });
                 }
                 else if (act === 'push') {
                     const r = await this._pushOne(p);
@@ -411,13 +489,14 @@ export class DisguiseWatchManager {
                 }
             }
             catch (err) {
-                if (act === 'deploy') p.deploy = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
+                if (act === 'deploy' || act === 'ai-upgrade') p.deploy = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
+                else if (act === 'analyze') p.analysis = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
                 else if (act === 'download') p.download = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
                 else if (act === 'push') p.push = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
                 results.push({ key: p.key, to: p.to, action: act, ok: false, error: err?.message || String(err) });
             }
         }
-        // Downloads/pushes above may take minutes. Merge only the per-item fields this action produced into the
+        // Downloads/pushes/AI analyses above may take minutes. Merge only the per-item fields this action produced into the
         // freshest persisted state, so a concurrent runCheck / background download / other action is never clobbered.
         const fresh = this._readState();
         for (const p of targets) {
@@ -430,8 +509,9 @@ export class DisguiseWatchManager {
             }
             if (idx < 0) continue;
             const target = fresh.pendingUpdates[idx];
-            if (act === 'download' && p.download) target.download = p.download;
-            if (act === 'deploy') {
+            if ((act === 'download' || act === 'analyze' || act === 'ai-upgrade') && p.download) target.download = p.download;
+            if ((act === 'analyze' || act === 'ai-upgrade') && p.analysis) target.analysis = p.analysis;
+            if (act === 'deploy' || act === 'ai-upgrade') {
                 if (p.deploy) target.deploy = p.deploy;
                 if (p.push) target.push = p.push;
             }
@@ -439,12 +519,12 @@ export class DisguiseWatchManager {
             if (this._isPendingDone(target)) {
                 // Deployed and installer handled: resolved now, not at the next scheduled check.
                 fresh.pendingUpdates.splice(idx, 1);
-                this._pushHistory(fresh, { type: 'update-resolved', key: target.key, from: target.from, to: target.to, note: 'deployed' });
+                this._pushHistory(fresh, { type: 'update-resolved', key: target.key, from: target.from, to: target.to, note: act === 'ai-upgrade' ? 'ai-upgraded' : 'deployed' });
             }
         }
-        if (act === 'deploy' && results.some((r) => r.ok)) {
+        if ((act === 'deploy' || act === 'ai-upgrade') && results.some((r) => r.ok)) {
             this._pushHistory(fresh, {
-                type: 'update-deployed',
+                type: act === 'ai-upgrade' ? 'update-ai-upgraded' : 'update-deployed',
                 updates: results.filter((r) => r.ok).map((r) => ({ key: r.key, to: r.to })),
                 pushed: Boolean(pushAfterDeploy),
             });
@@ -457,6 +537,17 @@ export class DisguiseWatchManager {
                     // best-effort
                 }
             }
+        }
+        if (act === 'analyze' && results.some((r) => r.ok)) {
+            this._pushHistory(fresh, {
+                type: 'update-analyzed',
+                updates: results.filter((r) => r.ok).map((r) => ({
+                    key: r.key,
+                    to: r.to,
+                    aiUsed: Boolean(r.result?.aiUsed),
+                    breakingRisk: r.result?.diff?.breakingRisk || 'low',
+                })),
+            });
         }
         if (act === 'push' && results.some((r) => r.ok)) {
             this._pushHistory(fresh, {
@@ -498,6 +589,7 @@ export class DisguiseWatchManager {
                 return {
                     ...p,
                     download: newer(p.download, f.download),
+                    analysis: newer(p.analysis, f.analysis) || undefined,
                     deploy: newer(p.deploy, f.deploy) || undefined,
                     push: newer(p.push, f.push) || undefined,
                 };
@@ -619,21 +711,30 @@ export class DisguiseWatchManager {
             }
 
             // Optional automatic pipeline for freshly detected updates:
-            //   auto-download (downloadEnabled) -> optional auto-deploy (autoDeploy) -> optional auto-push/对接 (autoPush).
-            // Each step is independently configurable; by default only detection happens and the admin chooses per item.
+            //   auto-download (downloadEnabled) -> optional AI analyze (aiAnalyzeEnabled) ->
+            //   optional auto-deploy (autoDeploy) -> optional auto-push/对接 (autoPush).
+            // IMPORTANT: background downloads are scheduled AFTER _saveState(state) below so
+            // _scheduleBackgroundDownload can always find the freshly persisted pending items.
             const useMock = Boolean(opts.fetcher && !opts.downloadWithMock);
+            const bgDownloadQueue = [];
             if (cfg.downloadEnabled && !opts.skipDownload) {
                 for (const p of freshlyAdded) {
                     if (useMock) await this._downloadOne(p);
-                    else this._scheduleBackgroundDownload(p.key, p.to);
+                    else if (!cfg.autoDeploy) bgDownloadQueue.push({ key: p.key, to: p.to });
                 }
             }
             if (cfg.autoDeploy && !useMock) {
                 const autoDeployed = [];
                 for (const p of freshlyAdded) {
                     try {
-                        await this._deployOne(p, { push: cfg.autoPush });
-                        autoDeployed.push({ key: p.key, to: p.to });
+                        if (cfg.downloadEnabled && !opts.skipDownload) {
+                            await this._downloadOne(p);
+                        }
+                        if (cfg.aiAnalyzeEnabled && this.aiAnalyzer) {
+                            await this._analyzeOne(p);
+                        }
+                        await this._deployOne(p, { push: cfg.autoPush, applyAiOverrides: Boolean(cfg.aiAnalyzeEnabled) });
+                        autoDeployed.push({ key: p.key, to: p.to, aiUsed: Boolean(p.analysis?.aiUsed) });
                     }
                     catch (err) {
                         p.deploy = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
@@ -684,13 +785,13 @@ export class DisguiseWatchManager {
                 });
                 for (const e of freshlyAdded) {
                     const dl = pendingMap.get(`${e.key}@${e.to}`)?.download;
-                    const dlNote = dl ? (dl.status === 'downloaded' ? `已下载安装包 (${dl.size} bytes)` : dl.status === 'exists' ? '安装包已存在' : `下载：${dl.reason || dl.error || dl.status}`) : '未下载';
+                    const dlNote = dl ? (dl.status === 'downloaded' ? `已下载安装包 (${dl.size} bytes)` : dl.status === 'exists' ? '安装包已存在' : `下载：${dl.reason || dl.error || dl.status}`) : (bgDownloadQueue.some((q) => q.key === e.key && q.to === e.to) ? '已排队后台下载' : '未下载');
                     void this.notifier?.notify({
                         event: 'client_version_update',
                         level: 'warn',
                         targetId: e.key,
                         title: `[伪装监控] ${e.label} 官方发布新版本 ${e.from} → ${e.to}`,
-                        message: `${e.label} (${e.key}) 检测到官方新版本 ${e.from} → ${e.to}，${dlNote}。请同步源码伪装常量后重新部署（或等待在线更新）。`,
+                        message: `${e.label} (${e.key}) 检测到官方新版本 ${e.from} → ${e.to}，${dlNote}。可执行「AI分析并升级覆盖」对比新客户端请求特征并热部署生效。`,
                         details: { key: e.key, from: e.from, to: e.to, download: dl || null },
                     }, { dedupeKey: `disguise-watch:${e.key}:${e.to}`, dedupeMs: 12 * 3600_000 });
                 }
@@ -699,6 +800,19 @@ export class DisguiseWatchManager {
             // Auto deploy/push above may await the network; fold in anything persisted meanwhile.
             this._mergeConcurrentWrites(state, prunedDismissed);
             this._saveState(state);
+            // Schedule background downloads AFTER state is persisted so _findPending() always finds them.
+            if (cfg.downloadEnabled && !opts.skipDownload && !useMock) {
+                const queuedSet = new Set(bgDownloadQueue.map((q) => `${q.key}@${q.to}`));
+                for (const p of state.pendingUpdates) {
+                    if (!p.download && !queuedSet.has(`${p.key}@${p.to}`)) {
+                        bgDownloadQueue.push({ key: p.key, to: p.to });
+                        queuedSet.add(`${p.key}@${p.to}`);
+                    }
+                }
+                for (const item of bgDownloadQueue) {
+                    this._scheduleBackgroundDownload(item.key, item.to);
+                }
+            }
             if (!useMock && freshlyAdded.length) this.onNewVersions?.(state.lastCheckSummary.newlyDetected);
 
             let audit = null;

@@ -7820,7 +7820,7 @@ test("2026-12-08b: Deep Audit Fixes — requestJson/body contract, executeActivi
     const iO6 = mainJs.indexOf("R(\"div\",O6,");
     const iQr = mainJs.indexOf("key:\"cph-qr\"");
     assert.ok(iO6 > 0 && iQr > iO6 && iQr - iO6 < 1200, "QR code card must be inside non-cloud-browser O6 branch");
-    assert.ok(mainJs.includes("securityToken:\"\",cookieHeader:\"\",language:\"\",modelAppKey:\"\",modelAppSecret:\"\",maasBaseUrl:\"\",profile:\"step_plan\",webRefreshToken:\"\"},o.value=!0"));
+    assert.ok(mainJs.includes("securityToken:\"\",cookieHeader:\"\",language:\"\",modelAppKey:\"\",modelAppSecret:\"\",maasBaseUrl:\"\",profile:\"step_plan\",webRefreshToken:\"\",engineBaseUrl:\"http://127.0.0.1:18080/v1\"},o.value=!0"));
     assert.ok(mainJs.includes("X.type===\"textarea\"?gt((E(),R(\"textarea\""));
 });
 
@@ -12712,7 +12712,7 @@ test("83. v1.9.1: Optional Invite Code Input Across All 13 Invite-Capable Channe
         "https://example.com/auth?a=1&referral_code=QDR555",
     );
 
-    // 3. Capabilities endpoint exposes inviteSupport for all 13 invite-capable channels and null for others
+    // 3. Capabilities endpoint exposes inviteSupport for all 16 invite-capable channels and null for others
     const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
     try {
         const expectedChannels = [
@@ -12722,6 +12722,7 @@ test("83. v1.9.1: Optional Invite Code Input Across All 13 Invite-Capable Channe
             "qoder-cn", "qoder-intl",
             "autoclaw-cn", "autoclaw-intl",
             "trae", "loomy",
+            "stepcode", "modelscope-cn", "modelscope-intl",
         ];
         assert.equal(Object.keys(CHANNEL_INVITE_SUPPORT).length, expectedChannels.length);
         for (const cid of expectedChannels) {

@@ -159,6 +159,7 @@ export function createModelScopeChannel(transport, region) {
             defaultCheckinCron: region === 'cn' ? '25 9 * * *' : '30 9 * * *',
             defaultClaimCron: region === 'cn' ? '30 9 * * *' : '35 9 * * *',
             loginModes: [
+                { id: 'browser', label: `云端同代理浏览器登录 ${site.shortName}（自动捕获 m_session_id Cookie · 推荐）`, description: `在云端隔离浏览器中通过所选代理打开 ${site.badge} 登录页，完成后自动捕获 m_session_id Cookie 并同步魔粒余额入库（支持每日签到）` },
                 { id: 'token', label: 'ms- 令牌 / m_session_id 走代理探活入库（支持多行批量）', description: `支持单条或多行批量粘贴 ${site.badge} 的 ms- SDK 推理令牌或网页 m_session_id Cookie；SDK 令牌将校验推理鉴权并入库，m_session_id 可额外读取 HavanaId 与魔粒余额` },
             ],
             authFields: [

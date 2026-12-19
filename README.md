@@ -1,11 +1,11 @@
-# ZYAPI · Channel Proxy Hub (`v1.17.0`)
+# ZYAPI · Channel Proxy Hub (`v1.17.3`)
 
 <p align="center">
   <strong>28 独立反代分舱 · 物理隔离 · 1:1 原生客户端伪装 · 全局智能路由 · 积分性价比中心 · GitHub 在线热更新</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.17.0-blue" alt="Version v1.17.0" />
+  <img src="https://img.shields.io/badge/version-v1.17.3-blue" alt="Version v1.17.3" />
   <img src="https://img.shields.io/badge/channels-28%20Isolated%20Pods-6366f1" alt="28 Channels" />
   <img src="https://img.shields.io/badge/node-%3E%3D22.0.0-16a34a" alt="Node 22+" />
   <img src="https://img.shields.io/badge/protocols-OpenAI%20%7C%20Anthropic%20%7C%20Responses-0ea5e9" alt="Protocols" />
@@ -85,7 +85,7 @@
 ## 仓库源码结构（完整前后端源码）
 
 ```text
-├── src/                  # 完整后端 ESM 源码（109 个模块，唯一真相源）
+├── src/                  # 完整后端 ESM 源码（110 个模块，唯一真相源）
 │   ├── app.js            # Fastify 应用装配、CSP 安全头、压缩与静态控制台托管
 │   ├── index.js          # 进程入口与优雅停机
 │   ├── channels/         # 28 个物理隔离反代分舱实现（含加密签名、协议适配与活动签到）

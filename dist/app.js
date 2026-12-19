@@ -32,6 +32,7 @@ import { SingleFlightRefreshMutex } from './core/router/single-flight-refresh.js
 import { AccountLimiter } from './core/router/account-limiter.js';
 import { PromptSanitizer } from './core/disguise/prompt-sanitizer.js';
 import { DisguiseWatchManager } from './core/disguise/disguise-watch-manager.js';
+import { analyzeAndPlanDisguiseUpgrade } from './core/disguise/disguise-ai-analyzer.js';
 import { CLIENT_VERSION_DEFAULTS } from './core/disguise/version-sync.js';
 import { ProtocolSyncManager } from './core/disguise/protocol-sync-manager.js';
 import { GatewayResponseCache } from './core/cache/response-cache.js';
@@ -42,7 +43,7 @@ import { createChannelRegistry } from './channels/registry.js';
 import { registerAdminChannelRoutes } from './routes/admin-channels.js';
 import { registerAdminGlobalRouterRoutes } from './routes/admin-global-router.js';
 import { registerAdminGlobalResourceRoutes } from './routes/admin-global-resources.js';
-import { registerAdminAiAssistantRoutes } from './routes/admin-ai-assistant.js';
+import { listAssistantModels, registerAdminAiAssistantRoutes } from './routes/admin-ai-assistant.js';
 import { registerUpdateHealth } from './routes/update-health.js';
 import { registerProxyGatewayRoutes } from './routes/proxy-gateway.js';
 import { registerMetricsRoutes } from './routes/metrics.js';
@@ -254,11 +255,17 @@ export async function buildApp(options = {}) {
         db,
         rootDir: path.resolve(__dirname, '..'),
         notifier,
-        // Explicit selective "deploy": hot-apply the new version to the runtime registry (zero restart)
-        // and register it in the protocol override catalog. Source constants still require a release sync.
-        onDeployUpdate: async (key, version) => {
+        // Explicit selective "deploy" / "ai-upgrade": hot-apply the new version (and optional AI-recommended
+        // userAgent/headers overrides) to the runtime registry (zero restart) and protocol override catalog.
+        onDeployUpdate: async (key, version, overridePayload = null) => {
             if (key && version) {
-                protocolSyncManager.upsertClientProtocol({ key, version }, { source: 'disguise-deploy' });
+                const patch = { key, version };
+                if (overridePayload && typeof overridePayload === 'object') {
+                    if (overridePayload.userAgent) patch.userAgent = overridePayload.userAgent;
+                    if (overridePayload.headers && Object.keys(overridePayload.headers).length > 0) patch.headers = overridePayload.headers;
+                    if (overridePayload.notes) patch.notes = overridePayload.notes;
+                }
+                protocolSyncManager.upsertClientProtocol(patch, { source: overridePayload ? 'disguise-ai-upgrade' : 'disguise-deploy' });
             }
         },
         // Explicit selective "push/对接": broadcast the newly detected version to downstream nodes.
@@ -673,6 +680,75 @@ export async function buildApp(options = {}) {
         isAllowedAdminOrigin,
     });
     disguiseWatchManager.onNewVersions = registerUpdateHealth(app, { db, registry, accountRepo, modelRepo, routerRepo }, testModel);
+    // Private in-process runner for AI disguise analysis (reuses live hub routing & fallback without admin cookies)
+    const disguiseAiRunner = Fastify({ logger: false });
+    disguiseAiRunner.post('/api/test-model', testModel);
+    app.addHook('preClose', async () => { await disguiseAiRunner.close(); });
+    disguiseWatchManager.aiAnalyzer = async (pendingItem, { modelKey = '' } = {}) => {
+        const invokeAi = async ({ messages, modelKey: requestedKey }) => {
+            const allModels = listAssistantModels({ registry, accountRepo, modelRepo, routerRepo });
+            const candidates = [];
+            const pushUnique = (m) => { if (m && !candidates.includes(m)) candidates.push(m); };
+            if (requestedKey) {
+                pushUnique(allModels.find((m) => m.key === requestedKey || m.model === requestedKey));
+            }
+            // Prefer 'smart' global router first, then other global routes, then 1 model per distinct channel
+            pushUnique(allModels.find((m) => m.source === 'global' && m.model === 'smart'));
+            for (const m of allModels.filter((x) => x.source === 'global')) pushUnique(m);
+            const seenChannels = new Set();
+            for (const m of allModels.filter((x) => x.source !== 'global')) {
+                const ch = m.channelId || '';
+                if (!ch || seenChannels.has(ch)) continue;
+                seenChannels.add(ch);
+                pushUnique(m);
+            }
+            if (candidates.length === 0) {
+                return { ok: false, error: '当前没有可用的全局路由或专区对话模型' };
+            }
+            let lastErr = '模型调用失败';
+            for (const choice of candidates.slice(0, 8)) {
+                try {
+                    const res = await disguiseAiRunner.inject({
+                        method: 'POST',
+                        url: '/api/test-model',
+                        payload: {
+                            model: choice.model,
+                            ...(choice.channelId ? { channelId: choice.channelId } : {}),
+                            protocol: 'openai',
+                            stream: false,
+                            temperature: 0.1,
+                            max_tokens: 1800,
+                            messages,
+                        },
+                    });
+                    if (res.statusCode === 200) {
+                        const data = res.json();
+                        const content = data?.choices?.[0]?.message?.content;
+                        if (typeof content === 'string' && content.includes('{') && content.includes('}')) {
+                            return { ok: true, content, modelUsed: choice.key || choice.model };
+                        }
+                        lastErr = `模型 ${choice.model} 未返回 JSON 内容`;
+                        continue;
+                    }
+                    lastErr = `模型 ${choice.model} 返回 HTTP ${res.statusCode}`;
+                }
+                catch (err) {
+                    lastErr = `模型 ${choice.model} 异常: ${err?.message || err}`;
+                }
+            }
+            return { ok: false, error: lastErr };
+        };
+        return analyzeAndPlanDisguiseUpgrade({
+            key: pendingItem.key,
+            from: pendingItem.from,
+            to: pendingItem.to,
+            artifactFile: pendingItem.download?.file || null,
+            rootDir: path.resolve(__dirname, '..'),
+            protocolSyncManager,
+            invokeAi,
+            modelKey,
+        });
+    };
     // Serve built Vue 3 console if present
     const webDistCandidates = [
         path.resolve(__dirname, '..', 'dist', 'web'),

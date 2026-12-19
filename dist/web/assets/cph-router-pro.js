@@ -1,5 +1,5 @@
 /* ZYAPI Flagship Global Router Command Center (v2 — Telemetry, Smart Health/Cost, Dry-Run Simulator & Optimizer) */
-import { createVisibility } from './cph-visibility.js?v=1.17.0';
+import { createVisibility } from './cph-visibility.js?v=1.17.3';
 
 const ROUTE_STRATEGIES = [
   { value: 'channel-then-expiry', short: '顺位 · 舱内策略', label: '按渠道顺位优先（舱内尊重各分舱选号/权重策略）', pill: 'blue', desc: '按 P1→P2→P3 顺位逐级兜底；进入目标分舱后自动执行该分舱配置的选号策略（如按账号权重 Weighted-RR / FEFO / 低延迟）。' },

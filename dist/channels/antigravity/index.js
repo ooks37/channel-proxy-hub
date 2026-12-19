@@ -73,6 +73,11 @@ export function createAntigravityChannel(transport) {
             supportAutoRefresh: true,
             loginModes: [
                 {
+                    id: 'paste_callback',
+                    label: 'Google OAuth 浏览器登录（推荐，支持云端浏览器自动拦截 / 粘贴回调）',
+                    description: '在云端隔离浏览器（自动放行 Google OAuth）或本地浏览器完成 Google 授权并自动拦截回环回调，换取 Refresh Token 入库。',
+                },
+                {
                     id: 'token',
                     label: '粘贴 antigravity-oauth-token / Refresh Token',
                     description: '支持 agy CLI 的 ~/.gemini/antigravity-cli/antigravity-oauth-token 或 ~/.gemini/oauth_creds.json，也可直接粘贴 Google refresh_token。',

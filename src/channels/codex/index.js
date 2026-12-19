@@ -267,6 +267,11 @@ export function createCodexChannel(transport) {
             supportAutoRefresh: true,
             loginModes: [
                 {
+                    id: 'paste_callback',
+                    label: 'OpenAI OAuth 浏览器登录（推荐，支持云端浏览器自动拦截 / 粘贴回调）',
+                    description: '通过官方 Codex CLI PKCE OAuth 授权登录 ChatGPT 账号，云端同代理浏览器自动接管 localhost:1455 回调换证入库；也可使用本地无痕浏览器登录后粘贴回调 URL。',
+                },
+                {
                     id: 'token',
                     label: '粘贴 auth.json / Refresh Token',
                     description: '支持 Codex CLI 的 ~/.codex/auth.json 全文，或直接粘贴 refresh_token。导入后请勿在原机器继续使用同一账号，避免 refresh_token 轮换冲突。',

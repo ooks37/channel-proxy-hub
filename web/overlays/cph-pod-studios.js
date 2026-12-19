@@ -1858,7 +1858,7 @@ export function create_ModelScopePodView() {
   const fmtNum = R.formatNumber || ((v) => String(v ?? '—'));
   const fmtTok = R.formatTokens || ((v) => String(v || 0));
 
-  const VALID_TABS = ['accounts', 'models', 'activities', 'reports', 'logs'];
+  const VALID_TABS = ['accounts', 'login', 'models', 'activities', 'reports', 'logs'];
 
   function classifyModelScopeModel(m) {
     const id = String(m.modelId || '').toLowerCase();
@@ -2215,7 +2215,8 @@ export function create_ModelScopePodView() {
                   h('button', { type: 'button', class: wt(['cph-st-ep-btn mono', { copied: copiedKey.value === 'pod' }]), onClick: () => copyEndpoint('pod') }, [
                     h('span', { class: 'k' }, '入口'), h('span', null, `/${cid.value}/v1`), h(Icon, { name: copiedKey.value === 'pod' ? 'check' : 'copy', size: 12 }),
                   ]),
-                  h('button', { type: 'button', class: 'cph-st-btn primary', onClick: openImportModal }, [h(Icon, { name: 'upload', size: 13 }), ' 批量导入令牌']),
+                  h('button', { type: 'button', class: 'cph-st-btn primary', onClick: () => setTab('login') }, [h(Icon, { name: 'globe', size: 13 }), ' 云端浏览器登录']),
+                  h('button', { type: 'button', class: 'cph-st-btn', onClick: openImportModal }, [h(Icon, { name: 'upload', size: 13 }), ' 批量导入令牌']),
                   h('button', { type: 'button', class: 'cph-st-btn', disabled: isBusy('act:checkin:all') || accounts.value.length === 0, onClick: () => runActivity('checkin') }, [h(Icon, { name: 'gift', size: 13 }), isBusy('act:checkin:all') ? ' 签到中' : ' 魔粒签到']),
                   h('button', { type: 'button', class: 'cph-st-btn', disabled: isBusy('act:probe_balance:all') || accounts.value.length === 0, onClick: () => runActivity('probe_balance') }, [h(Icon, { name: 'refresh', size: 13 }), ' 刷新余量']),
                   h('button', { type: 'button', class: 'cph-st-btn', onClick: () => openPublish('') }, [h(Icon, { name: 'route', size: 13 }), ' 发布 /v1']),
@@ -2225,6 +2226,9 @@ export function create_ModelScopePodView() {
               h('nav', { class: 'cph-st-tabs' }, [
                 h('button', { type: 'button', class: wt(['cph-st-tab', { active: activeTab.value === 'accounts' }]), onClick: () => setTab('accounts') }, [
                   h(Icon, { name: 'key', size: 14 }), h('span', null, '令牌池与额度'), h('span', { class: 'cph-st-tab-cnt' }, String(accounts.value.length)),
+                ]),
+                h('button', { type: 'button', class: wt(['cph-st-tab', { active: activeTab.value === 'login' }]), onClick: () => setTab('login') }, [
+                  h(Icon, { name: 'globe', size: 14 }), h('span', null, '云端浏览器登录'),
                 ]),
                 h('button', { type: 'button', class: wt(['cph-st-tab', { active: activeTab.value === 'models' }]), onClick: () => setTab('models') }, [
                   h(Icon, { name: 'cpu', size: 14 }), h('span', null, '模型画廊与生图实测'), h('span', { class: 'cph-st-tab-cnt' }, String(models.value.length)),
@@ -2246,6 +2250,15 @@ export function create_ModelScopePodView() {
           h('div', { class: 'workspace-body cph-st-body' }, [
             loading.value && accounts.value.length === 0
               ? h('div', { class: 'panel cph-st-loading' }, [h('span', { class: 'cph-spinner' }), h('span', { class: 'text-muted' }, '正在加载 ModelScope Studio…')])
+              : activeTab.value === 'login'
+                ? (comps.AccountsTab ? h(comps.AccountsTab, {
+                    channelMeta: props.channelMeta,
+                    accounts: accounts.value,
+                    proxies: proxies.value,
+                    onRefresh: () => { loadAll(true); emit('refresh-sidebar'); },
+                    onNotify: (m, lv) => emit('notify', m, lv),
+                    onOpenGlobalProxies: () => emit('open-global-proxies'),
+                  }) : null)
               : activeTab.value === 'accounts'
                 ? h('div', { class: 'cph-st-stack' }, [
                     /* Dual-Auth + Quota Summary Strip */
@@ -2780,7 +2793,7 @@ export function create_CodeArtsPodView() {
           const ses = res.session || res;
           oauthState.value = {
             loginId: ses.loginId || ses.id || '',
-            authorizeUrl: ses.authorizeUrl || ses.url || '',
+            authorizeUrl: ses.authUrl || ses.authorizeUrl || ses.url || '',
             callbackUrl: '',
             hint: ses.hint || '请在浏览器打开授权链接完成登录，并将跳转后的 127.0.0.1 回调 URL 粘贴到下方。',
           };

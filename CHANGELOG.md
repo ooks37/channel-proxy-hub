@@ -7,6 +7,29 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.17.3] — 2026-12-19
+
+### 客户端伪装监控 AI 对比分析与一键 AI 升级
+
+- 新增 `src/core/disguise/disguise-ai-analyzer.js`：解包已下载的官方客户端安装包（npm tarball、wheel/zip/vsix、原生可执行文件），提取真实 User-Agent、请求头与 API 端点签名，并与现有通道伪装实现及运行时协议覆写对比。
+- 伪装监控新增 `analyze`（仅生成差异结论与风险等级）与 `ai-upgrade`（分析后热部署并按需套用 AI 推荐的 User-Agent / 安全请求头覆写）动作；`/api/system/disguise-watch/action` 支持 `modelKey` 与 `applyOverrides`，配置项新增 `aiAnalyzeEnabled`（默认开启）与 `aiModelKey`。
+- 控制台伪装监控面板展示 AI 对比结论（风险等级 / 摘要 / 使用模型），提供「AI分析对比」与「AI分析并升级覆盖」按钮；覆写头经过安全白名单过滤（禁用鉴权、Cookie、代理转发类头）。
+
+## [v1.17.2] — 2026-12-19
+
+### 魔搭工作台云端浏览器登录入口
+
+- ModelScope 分舱工作台新增「云端浏览器登录」按钮与登录标签页，内嵌账号登录组件；CodeArts 授权链接兼容 `authUrl` 字段。
+
+## [v1.17.1] — 2026-12-19
+
+### 云端同代理浏览器登录全覆盖与滑块验证码支持
+
+- 远程登录新增云端隔离浏览器模式：Gemini Web 直接浏览器登录并自动捕获 `__Secure-1PSID` / `__Secure-1PSIDTS`；Codex 与 Antigravity 支持云端浏览器自动拦截 OAuth 回调（`paste_callback`）；Kiro 新增 AWS Builder ID 设备码在线授权（`poll`）；ModelScope 国内/国际版支持浏览器登录自动捕获 `m_session_id`。
+- 短信直登新增滑块支持：Loomy 接入官方极验 v4（`web/src/utils/geetest-captcha.ts`），PhanthyWork 接入腾讯防水墙（`web/src/utils/tencent-captcha.ts`）；AutoClaw 国内版新增 `captcha-config` 查询接口。
+- OpenCode 新增 `engine` 登录模式与 `engineBaseUrl` 配置；邀请码支持扩展至 `stepcode`、`modelscope-cn`、`modelscope-intl`（共 16 个支持通道）。
+- 账号登录表单补齐 `profileArn`、`workToken`、`webRefreshToken`、`quickProvider`、`region`、`tenantUrl`、`brmToken`、`maasBaseUrl`、`orgId`、`customHeaders`、`supportedModels` 等字段。
+
 ## [v1.17.0] — 2026-12-19
 
 ### 精简为 28 个内置分舱（移除 `magpie`）与 429 容灾 / 控制台运维增强

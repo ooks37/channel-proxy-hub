@@ -1777,6 +1777,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 to: body.to,
                 keys: body.keys,
                 pushAfterDeploy: Boolean(body.pushAfterDeploy),
+                modelKey: typeof body.modelKey === 'string' ? body.modelKey.trim() : '',
+                applyOverrides: body.applyOverrides !== false,
             });
             return res;
         }

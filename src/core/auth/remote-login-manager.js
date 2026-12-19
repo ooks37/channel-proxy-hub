@@ -20,8 +20,10 @@ import { DOUBAO_ORIGIN, bootstrapDoubaoSession, fetchDoubaoIdentity, initDoubaoQ
 import { initStepCodeCliLogin, parseStepCodeSessionInput, pollStepCodeCliLogin } from '../../channels/stepcode/index.js';
 import { parseKimiWorkSessionInput } from '../../channels/kimi-work/index.js';
 import { buildCodexTokenCredentials } from '../../channels/codex/index.js';
-import { buildCloudCodeTokenCredentials } from '../../channels/cloudcode-shared/core.js';
-import { buildGeminiWebTokenCredentials, extractCookieValue, parseGeminiWebSessionInput } from '../../channels/gemini-web-shared/core.js';
+import { CODEX_OAUTH_CLIENT_ID, CODEX_SCOPE, CODEX_TOKEN_URL } from '../../channels/codex/auth.js';
+import { GOOGLE_TOKEN_URL, buildCloudCodeTokenCredentials } from '../../channels/cloudcode-shared/core.js';
+import { cloudCodeOAuthClient } from '../../channels/cloudcode-shared/oauth-defaults.js';
+import { GEMINI_WEB_ORIGIN, buildGeminiWebTokenCredentials, extractCookieValue, parseGeminiWebSessionInput } from '../../channels/gemini-web-shared/core.js';
 import { buildKiroTokenCredentials } from '../../channels/kiro/index.js';
 import { QuickLoginFlow, buildAwsQuickTokenCredentials } from '../../channels/aws-quick/index.js';
 import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, PHANTHY_WEB_LOGIN_UA, buildNextActionMultipartBody, buildPhanthyAuthorizeUrl, discoverPhanthyLoginConfig, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, formatCookieHeader, generatePhanthyPkcePair, maskPhanthyPhone, mergeSetCookieHeader, normalizePhanthyPhone, parseNextActionFlightPayload, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation, resolvePhanthyBaseUrl } from '../../channels/phanthy-work/index.js';
@@ -56,7 +58,7 @@ export const CHANNEL_INVITE_SUPPORT = Object.freeze({
     },
     raccoon: {
         supported: true,
-        modes: ['sms', 'paste_callback'],
+        modes: ['sms', 'phone', 'paste_callback'],
         param: 'inviter_user_id',
         label: '邀请人 ID / 邀请码（选填 · 随登录写入 inviter_user_id）',
         placeholder: '留空跳过，或粘贴邀请人 ID / 邀请链接',
@@ -129,6 +131,27 @@ export const CHANNEL_INVITE_SUPPORT = Object.freeze({
         modes: ['sms', 'paste_callback'],
         param: 'inviteCode',
         label: '邀请码（选填 · 随短信/桌面 OAuth 登录提交）',
+        placeholder: '留空跳过，或粘贴邀请码 / 邀请链接',
+    },
+    stepcode: {
+        supported: true,
+        modes: ['poll'],
+        param: 'invite_code',
+        label: '邀请码（选填 · 附加 invite_code 到 StepFun 授权链接）',
+        placeholder: '留空跳过，或粘贴邀请码 / 邀请链接',
+    },
+    'modelscope-cn': {
+        supported: true,
+        modes: ['browser'],
+        param: 'inviteCode',
+        label: '邀请码（选填 · 附加 inviteCode 到魔搭登录页）',
+        placeholder: '留空跳过，或粘贴邀请码 / 邀请链接',
+    },
+    'modelscope-intl': {
+        supported: true,
+        modes: ['browser'],
+        param: 'inviteCode',
+        label: '邀请码（选填 · 附加 inviteCode 到魔搭国际版登录页）',
         placeholder: '留空跳过，或粘贴邀请码 / 邀请链接',
     },
 });
@@ -641,7 +664,12 @@ export class RemoteLoginManager {
             channelId === 'zcode-intl' ||
             channelId === 'autoclaw-intl' ||
             channelId === 'modelscope-intl' ||
-            channelId === 'qoder-intl'
+            channelId === 'qoder-intl' ||
+            channelId === 'gemini' ||
+            channelId === 'codex' ||
+            channelId === 'antigravity' ||
+            channelId === 'aws-quick' ||
+            channelId === 'kiro'
             ? 'intl'
             : 'cn';
         let callbackMatcher;
@@ -770,10 +798,48 @@ export class RemoteLoginManager {
                 });
             };
         }
+        else if (channelId === 'codex') {
+            callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/auth\/callback\b/i.test(u) && /[?&](code|error)=/i.test(u);
+            onCallbackUrl = (caughtUrl) => {
+                if (session.status !== 'pending' || session._internal?.submitting)
+                    return;
+                session.hint = '已自动拦截 OpenAI Codex OAuth 回调，正在通过同出口代理换取 Token…';
+                void this.submitCallback('codex', loginId, caughtUrl).catch((err) => {
+                    const msg = String(err?.message || '');
+                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理|已结束|无法重复提交/.test(msg))
+                        return;
+                    session.status = 'failed';
+                    session.error = msg || '自动拦截 Codex 回调换证失败';
+                    this.stopTimer(session);
+                    session._internal = undefined;
+                    void this.browserManager.close(loginId, '回调换证失败');
+                });
+            };
+        }
+        else if (channelId === 'antigravity') {
+            callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/oauth2callback\b/i.test(u) && /[?&](code|error)=/i.test(u);
+            onCallbackUrl = (caughtUrl) => {
+                if (session.status !== 'pending' || session._internal?.submitting)
+                    return;
+                session.hint = '已自动拦截 Google OAuth 回调，正在通过同出口代理换取 Refresh Token…';
+                void this.submitCallback('antigravity', loginId, caughtUrl).catch((err) => {
+                    const msg = String(err?.message || '');
+                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理|已结束|无法重复提交/.test(msg))
+                        return;
+                    session.status = 'failed';
+                    session.error = msg || '自动拦截 Antigravity 回调换证失败';
+                    this.stopTimer(session);
+                    session._internal = undefined;
+                    void this.browserManager.close(loginId, '回调换证失败');
+                });
+            };
+        }
         const wantGoogleOAuth = Boolean(
             opts?.allowGoogleOAuth ||
             session.allowGoogleOAuth ||
             session._internal?.allowGoogleOAuth ||
+            channelId === 'gemini' ||
+            channelId === 'antigravity' ||
             (channelId === 'autoclaw-intl' && session._internal?.oauthVendor === 'google') ||
             (proxy && proxy.protocol === 'https')
         );
@@ -1330,6 +1396,9 @@ export class RemoteLoginManager {
         if (input.channelId === 'codearts' && input.mode === 'token') {
             return this.handleCodeArtsTokenMode(input, loginId, defaultName, now, expiresAt, proxy);
         }
+        if (input.channelId === 'opencode' && input.mode === 'engine') {
+            return this.handleDirectTokenMode({ ...input, engineMode: 'opencode2api' }, loginId, defaultName, now, expiresAt, proxy);
+        }
         if (input.mode === 'token' &&
             input.channelId !== 'modelscope-cn' &&
             input.channelId !== 'modelscope-intl') {
@@ -1578,11 +1647,17 @@ export class RemoteLoginManager {
                 const encryptedPhone = encryptRaccoonPhone(phone);
                 const encryptedPassword = encryptRaccoonPhone(password);
                 const deviceId = crypto.randomUUID();
+                const rcPhoneInv = extractInviteCodeInput(input.inviteCode);
                 const loginRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
                     method: 'POST',
                     url: `${RACCOON_ORIGIN}/api/web/auth/v1/login_with_password`,
                     headers: buildRaccoonAuthHeaders(),
-                    body: { nation_code: nationCode, phone: encryptedPhone, password: encryptedPassword },
+                    body: {
+                        nation_code: nationCode,
+                        phone: encryptedPhone,
+                        password: encryptedPassword,
+                        ...(rcPhoneInv ? { inviter_user_id: rcPhoneInv } : {}),
+                    },
                     timeoutMs: 20_000,
                 });
                 const bizCode = Number(loginRes.data?.code ?? (loginRes.status >= 200 && loginRes.status < 300 ? 0 : loginRes.status));
@@ -1653,8 +1728,11 @@ export class RemoteLoginManager {
             await this.maybeLaunchCloudBrowser(input, session);
             return this.publicSession(session);
         }
-        // 5. ModelScope CN / Intl: Batch multi-line ms- Token Probe via Cookie: m_session_id=<token>
+        // 5. ModelScope CN / Intl: Cloud Browser login OR Batch multi-line ms- Token Probe
         if (input.channelId === 'modelscope-cn' || input.channelId === 'modelscope-intl') {
+            if (input.mode === 'browser') {
+                return this.startModelScopeBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+            }
             const region = input.channelId === 'modelscope-cn' ? 'cn' : 'intl';
             const site = MODELSCOPE_SITES[region];
             const rawTokens = (input.accessToken || '')
@@ -2040,6 +2118,18 @@ export class RemoteLoginManager {
         if (input.channelId === 'bohrium') {
             return this.startBohriumBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
+        if (input.channelId === 'gemini') {
+            return this.startGeminiBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'codex') {
+            return this.startCodexOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'antigravity') {
+            return this.startAntigravityOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'kiro') {
+            return this.startKiroOidcLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
         if (input.channelId === 'autoclaw-cn') {
             throw new Error('AutoClaw 国内版请使用短信验证码登录 (/login/sms/send + /login/sms/verify) 或切换为手动粘贴 JWT');
         }
@@ -2067,6 +2157,34 @@ export class RemoteLoginManager {
             sceneId: String(d.scene_id || d.sceneId || '').trim(),
             supplier: String(d.captcha_supplier || 'aliyun').trim(),
         };
+    }
+    async getAutoClawCnCaptchaConfig(proxyMode = 'direct', proxyId = null) {
+        const effMode = proxyMode === 'bound' || proxyId ? 'bound' : 'direct';
+        const proxy = this.resolveProxyStrict('autoclaw-cn', effMode, effMode === 'bound' ? proxyId : null);
+        const cfg = getAutoClawRegionConfig('cn');
+        try {
+            const res = await this.transport.requestWithExplicitProxy(effMode, proxy, {
+                method: 'POST',
+                url: `${cfg.userapiBaseUrl}/userapi/v1/captcha-config`,
+                headers: buildAutoClawSignedHeaders('', 'cn'),
+                body: { source_id: 'autoclaw' },
+                timeoutMs: 10_000,
+            });
+            const d = res.data?.data ?? {};
+            const prefix = String(d.prefix || '').trim();
+            const sceneId = String(d.scene_id || d.sceneId || '').trim();
+            if (res.status >= 200 && res.status < 300 && prefix && sceneId) {
+                return {
+                    enabled: d.enabled !== false,
+                    region: String(d.region || 'cn').trim() || 'cn',
+                    prefix,
+                    sceneId,
+                };
+            }
+        } catch {
+            // fallback gracefully when upstream does not require captcha
+        }
+        return { enabled: false, region: 'cn', prefix: '', sceneId: '' };
     }
     async sendAutoClawSms(input) {
         this.pruneOldSessions();
@@ -2874,6 +2992,12 @@ export class RemoteLoginManager {
         }
         if (channelId === 'phanthy-work') {
             return this.completePhanthyWorkCallback(loginId, session, proxy, trimmed);
+        }
+        if (channelId === 'codex') {
+            return this.completeCodexCallback(loginId, session, proxy, trimmed);
+        }
+        if (channelId === 'antigravity') {
+            return this.completeAntigravityCallback(loginId, session, proxy, trimmed);
         }
         throw new Error(`专区 ${channelId} 不需要回调 URL 粘贴`);
     }
@@ -5503,7 +5627,7 @@ export class RemoteLoginManager {
             proxyId: input.proxyId,
             accountName: defaultName,
             status: 'pending',
-            authUrl: flow.authUrl,
+            authUrl: appendInviteQueryParam(flow.authUrl, 'invite_code', input.inviteCode),
             exitLabel,
             hint: '请在下方云端浏览器（或外部链接）登录 StepFun 并确认授权，服务器将自动轮询获取 StepCode API Key 与活动额度会话…',
             createdAt: now,
@@ -5586,6 +5710,693 @@ export class RemoteLoginManager {
                 if (session._internal) session._internal.polling = false;
             }
         }, interval);
+        session._internal.timer = timer;
+    }
+    async startGeminiBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        if (!this.browserManager.isAvailable()) {
+            throw new Error('当前服务器未检测到可用的 Chromium 环境，无法使用「云端同代理浏览器登录」，请切换为「粘贴 Gemini 网页 Cookie」');
+        }
+        const loginUrl = `${GEMINI_WEB_ORIGIN}/app`;
+        const session = {
+            loginId,
+            channelId: 'gemini',
+            mode: 'poll',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: loginUrl,
+            allowGoogleOAuth: true,
+            exitLabel,
+            hint: `正在通过 ${exitLabel} 打开 Gemini Web（已自动放行 Google 登录）…`,
+            createdAt: now,
+            expiresAt,
+            _internal: {
+                language: String(input.language || '').trim(),
+                allowGoogleOAuth: true,
+                polling: false,
+                finalizing: false,
+                psidSeenAt: 0,
+            },
+        };
+        this.sessions.set(loginId, session);
+        try {
+            await this.openCloudBrowser('gemini', loginId, { allowGoogleOAuth: true });
+            session.hint = `云端隔离浏览器已通过 ${exitLabel} 打开 gemini.google.com：请在下方画面完成 Google 账号登录，成功后将自动捕获 __Secure-1PSID / __Secure-1PSIDTS 全量 Cookie 入库…`;
+        } catch (err) {
+            this.sessions.delete(loginId);
+            throw err;
+        }
+        this.startGeminiBrowserPolling(session, proxy);
+        return this.publicSession(session);
+    }
+    startGeminiBrowserPolling(session, proxy) {
+        const timer = setInterval(async () => {
+            if (session.status !== 'pending') { this.stopTimer(session); return; }
+            if (Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                session.status = 'failed';
+                session.error = 'Gemini Web 云端浏览器登录已超时，请重新发起';
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '登录超时');
+                return;
+            }
+            const internal = session._internal;
+            if (!internal || internal.polling || internal.finalizing) return;
+            internal.polling = true;
+            try {
+                const browser = this.browserManager.get(session.loginId);
+                if (!browser || browser.isClosed) {
+                    session.hint = '云端浏览器窗口已关闭，如需继续请重新打开或取消后重新发起。';
+                    return;
+                }
+                const snap = browser.getSnapshot?.() || {};
+                const curUrl = String(snap.url || '');
+                const rawCookies = await browser.getCookies();
+                const cookieMap = {};
+                for (const c of (Array.isArray(rawCookies) ? rawCookies : [])) {
+                    const name = String(c?.name || '').trim();
+                    const val = String(c?.value || '').trim();
+                    const dom = String(c?.domain || '').trim().toLowerCase();
+                    if (!name || !val) continue;
+                    if (dom.includes('google.com') || dom.includes('gemini.google.com')) {
+                        cookieMap[name] = val;
+                    }
+                }
+                const hasPsid = Boolean(cookieMap['__Secure-1PSID']);
+                const hasPsidts = Boolean(cookieMap['__Secure-1PSIDTS']);
+                const onGemini = /^https:\/\/gemini\.google\.com\//i.test(curUrl);
+                if (!hasPsid) return;
+                if (!internal.psidSeenAt) internal.psidSeenAt = Date.now();
+                // Wait up to 4s after __Secure-1PSID appears so Google finishes setting __Secure-1PSIDTS on gemini.google.com
+                if ((!hasPsidts || !onGemini) && Date.now() - internal.psidSeenAt < 4000) {
+                    return;
+                }
+                internal.finalizing = true;
+                this.stopTimer(session);
+                session.hint = '已捕获 Gemini Web Google Cookie，正在整理凭据并入库…';
+                const parsed = parseGeminiWebSessionInput({
+                    cookies: cookieMap,
+                    language: internal.language || '',
+                });
+                if (!parsed.hasSession) {
+                    throw new Error('捕获到的 Cookie 缺少有效的 __Secure-1PSID');
+                }
+                const tail = String(parsed.credentials.psid || '').slice(-8);
+                const derivedName = session.accountName.startsWith('gemini-')
+                    ? `Gemini-${tail || Date.now().toString().slice(-4)}`
+                    : session.accountName;
+                const account = this.upsertAccountByIdentity('gemini', {
+                    name: derivedName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency: 2,
+                    credentials: parsed.credentials,
+                });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, 'Gemini Web 登录成功');
+                this.onAccountCreated?.('gemini', account.id);
+            } catch (err) {
+                if (internal.finalizing) {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = err?.message || String(err);
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, 'Gemini Web 登录失败');
+                }
+            } finally {
+                if (session._internal) session._internal.polling = false;
+            }
+        }, 1500);
+        session._internal.timer = timer;
+    }
+    async startModelScopeBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        if (!this.browserManager.isAvailable()) {
+            throw new Error('当前服务器未检测到可用的 Chromium 环境，请切换为「ms- 令牌 / m_session_id 粘贴导入」');
+        }
+        const region = input.channelId === 'modelscope-intl' ? 'intl' : 'cn';
+        const site = MODELSCOPE_SITES[region];
+        const loginUrl = appendInviteQueryParam(`${site.webOrigin}/login`, 'inviteCode', input.inviteCode);
+        const session = {
+            loginId,
+            channelId: input.channelId,
+            mode: 'poll',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: loginUrl,
+            exitLabel,
+            hint: `正在通过 ${exitLabel} 打开 ${site.name} 登录页…`,
+            createdAt: now,
+            expiresAt,
+            _internal: { region, site, polling: false, finalizing: false },
+        };
+        this.sessions.set(loginId, session);
+        try {
+            await this.openCloudBrowser(input.channelId, loginId);
+            session.hint = `云端隔离浏览器已通过 ${exitLabel} 打开 ${site.badge}：请在下方画面完成登录，成功后将自动捕获 m_session_id Cookie 并同步魔粒余额入库…`;
+        } catch (err) {
+            this.sessions.delete(loginId);
+            throw err;
+        }
+        this.startModelScopeBrowserPolling(session, proxy);
+        return this.publicSession(session);
+    }
+    startModelScopeBrowserPolling(session, proxy) {
+        const timer = setInterval(async () => {
+            if (session.status !== 'pending') { this.stopTimer(session); return; }
+            if (Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                session.status = 'failed';
+                session.error = '魔搭云端浏览器登录已超时，请重新发起';
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '登录超时');
+                return;
+            }
+            const internal = session._internal;
+            if (!internal || internal.polling || internal.finalizing) return;
+            internal.polling = true;
+            try {
+                const browser = this.browserManager.get(session.loginId);
+                if (!browser || browser.isClosed) {
+                    session.hint = '云端浏览器窗口已关闭，如需继续请重新打开或取消后重新发起。';
+                    return;
+                }
+                const rawCookies = await browser.getCookies();
+                let mSessionId = '';
+                for (const c of (Array.isArray(rawCookies) ? rawCookies : [])) {
+                    const name = String(c?.name || '').trim();
+                    const dom = String(c?.domain || '').trim().toLowerCase();
+                    if (name === 'm_session_id' && (dom.includes('modelscope.cn') || dom.includes('modelscope.ai')) && String(c?.value || '').trim()) {
+                        mSessionId = String(c.value).trim();
+                        break;
+                    }
+                }
+                if (!mSessionId) return;
+                const { region, site } = internal;
+                const cookieHeaders = {
+                    Accept: 'application/json',
+                    'User-Agent': MODELSCOPE_WEB_UA,
+                    'Accept-Language': region === 'cn' ? 'zh-CN,zh;q=0.9,en;q=0.8' : 'en-US,en;q=0.9',
+                    Cookie: `m_session_id=${mSessionId}`,
+                    Origin: site.webOrigin,
+                    Referer: `${site.webOrigin}/`,
+                };
+                const probeRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                    method: 'GET',
+                    url: `${site.webOrigin}/api/v1/users/login/info`,
+                    headers: cookieHeaders,
+                    timeoutMs: 15_000,
+                });
+                const ok = probeRes.status >= 200 && probeRes.status < 300 && !isModelScopeEnvelopeFailed(probeRes.data);
+                if (!ok) return;
+                const extracted = extractModelScopeIdentity(probeRes.data);
+                if (!extracted.havanaId) return;
+
+                internal.finalizing = true;
+                this.stopTimer(session);
+                session.hint = '已捕获 ModelScope m_session_id，正在同步魔粒余额并入库…';
+                let moli = null;
+                try {
+                    const bRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                        method: 'GET',
+                        url: `${site.webOrigin}/openapi/v1/magicubes/balance`,
+                        headers: cookieHeaders,
+                        timeoutMs: 10_000,
+                    });
+                    const bd = bRes.data?.Data ?? bRes.data?.data ?? {};
+                    if (bd.available_balance != null && Number.isFinite(Number(bd.available_balance))) {
+                        moli = Number(bd.available_balance);
+                    }
+                } catch {}
+                const targetId = `${session.channelId}-${extracted.havanaId}`;
+                const existingAcc = this.accountRepo.getById(session.channelId, targetId);
+                const finalName = !session.accountName.startsWith(`${session.channelId}-`)
+                    ? session.accountName
+                    : (extracted.displayName || `${site.shortName}-${extracted.havanaId.slice(-6)}`);
+                const account = existingAcc
+                    ? this.accountRepo.update(session.channelId, existingAcc.id, {
+                        name: finalName || existingAcc.name,
+                        proxyMode: session.proxyMode,
+                        proxyId: session.proxyId,
+                        remainCredits: moli !== null ? moli : existingAcc.remainCredits,
+                        cooldownUntil: null,
+                        lastError: null,
+                        credentials: { ...existingAcc.credentials, accessToken: mSessionId, userId: extracted.havanaId, authType: 'session' },
+                    })
+                    : this.accountRepo.create(session.channelId, {
+                        id: targetId,
+                        name: finalName,
+                        proxyMode: session.proxyMode,
+                        proxyId: session.proxyId,
+                        remainCredits: moli,
+                        credentials: { accessToken: mSessionId, userId: extracted.havanaId, authType: 'session' },
+                    });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, 'ModelScope 登录成功');
+                this.onAccountCreated?.(session.channelId, account.id);
+            } catch (err) {
+                if (internal.finalizing) {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = err?.message || String(err);
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, 'ModelScope 登录失败');
+                }
+            } finally {
+                if (session._internal) session._internal.polling = false;
+            }
+        }, 1500);
+        session._internal.timer = timer;
+    }
+    async startCodexOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        const pkce = generatePkcePair();
+        const state = crypto.randomBytes(24).toString('hex');
+        const redirectPort = 1455;
+        let callbackServer = null;
+        try {
+            const bound = await new Promise((resolve, reject) => {
+                const srv = http.createServer((req, res) => {
+                    const reqUrl = new URL(req.url || '/', `http://localhost:${redirectPort}`);
+                    if (!reqUrl.pathname.startsWith('/auth/callback')) {
+                        res.writeHead(404).end('Not found');
+                        return;
+                    }
+                    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+                        .end('<!doctype html><meta charset="utf-8"><title>Codex 授权成功</title><body style="font-family:sans-serif;padding:32px"><h3>OpenAI Codex 授权已收到</h3><p>正在自动换取 Token 并入库，请稍候…</p></body>');
+                    const curPre = this.sessions.get(loginId);
+                    if (!curPre || curPre.status !== 'pending' || curPre._internal?.submitting) return;
+                    void this.submitCallback('codex', loginId, reqUrl.toString()).catch((err) => {
+                        const cur = this.sessions.get(loginId);
+                        const msg = String(err?.message || '');
+                        if (!cur || cur.status !== 'pending' || cur._internal?.submitting || /正在处理|已结束|无法重复提交/.test(msg)) return;
+                        cur.status = 'failed';
+                        cur.error = msg || 'Codex 回调换证失败';
+                        this.stopTimer(cur);
+                        cur._internal = undefined;
+                        void this.browserManager.close(loginId, '回调换证失败');
+                    });
+                });
+                srv.unref();
+                srv.once('error', reject);
+                srv.listen(redirectPort, '127.0.0.1', () => resolve({ server: srv, port: redirectPort }));
+            });
+            callbackServer = bound.server;
+        } catch {
+            callbackServer = null;
+        }
+        const redirectUri = `http://localhost:${redirectPort}/auth/callback`;
+        const authUrlObj = new URL('https://auth.openai.com/oauth/authorize');
+        authUrlObj.searchParams.set('response_type', 'code');
+        authUrlObj.searchParams.set('client_id', CODEX_OAUTH_CLIENT_ID);
+        authUrlObj.searchParams.set('redirect_uri', redirectUri);
+        authUrlObj.searchParams.set('scope', CODEX_SCOPE);
+        authUrlObj.searchParams.set('code_challenge', pkce.challenge);
+        authUrlObj.searchParams.set('code_challenge_method', 'S256');
+        authUrlObj.searchParams.set('id_token_add_organizations', 'true');
+        authUrlObj.searchParams.set('codex_cli_simplified_flow', 'true');
+        authUrlObj.searchParams.set('state', state);
+        const session = {
+            loginId,
+            channelId: 'codex',
+            mode: 'paste_callback',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: authUrlObj.toString(),
+            state,
+            exitLabel,
+            hint: '在云端隔离浏览器中登录 ChatGPT 账号并授权后将自动拦截回调换证；若使用本地无痕浏览器，跳转 localhost:1455 失败页后复制完整地址栏 URL 粘贴到下方即可。',
+            createdAt: now,
+            expiresAt,
+            _internal: { codeVerifier: pkce.verifier, redirectUri, state, callbackServer, submitting: false },
+        };
+        this.sessions.set(loginId, session);
+        await this.maybeLaunchCloudBrowser(input, session);
+        return this.publicSession(session);
+    }
+    async completeCodexCallback(loginId, session, proxy, rawCallbackUrl) {
+        const internal = session._internal;
+        if (!internal) {
+            throw new Error('Codex 登录会话上下文已失效，请重新发起登录');
+        }
+        let parsed;
+        try {
+            parsed = new URL(rawCallbackUrl);
+        } catch {
+            throw new Error('回调 URL 格式无效，请粘贴完整的 http://localhost:1455/auth/callback?code=... 地址');
+        }
+        const errCode = parsed.searchParams.get('error');
+        if (errCode) {
+            throw new Error(`OpenAI 授权被拒绝: ${parsed.searchParams.get('error_description') || errCode}`);
+        }
+        const code = String(parsed.searchParams.get('code') || '').trim();
+        const cbState = String(parsed.searchParams.get('state') || '').trim();
+        if (!code) throw new Error('回调 URL 缺少 code 参数');
+        if (internal.state && cbState && cbState !== internal.state) {
+            throw new Error('OAuth state 校验不匹配，请重新发起登录');
+        }
+        const form = new URLSearchParams({
+            grant_type: 'authorization_code',
+            client_id: CODEX_OAUTH_CLIENT_ID,
+            code,
+            redirect_uri: internal.redirectUri,
+            code_verifier: internal.codeVerifier,
+        });
+        const tokRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+            method: 'POST',
+            url: CODEX_TOKEN_URL,
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+            body: form.toString(),
+            timeoutMs: 20_000,
+        });
+        const td = tokRes.data || {};
+        if (tokRes.status < 200 || tokRes.status >= 300 || !td.access_token) {
+            throw new Error(`Codex 换取 Token 失败 (HTTP ${tokRes.status}): ${td.error_description || td.error || tokRes.rawText.slice(0, 160)}`);
+        }
+        const built = buildCodexTokenCredentials({
+            accessToken: td.access_token,
+            refreshToken: td.refresh_token || '',
+            idToken: td.id_token || '',
+        });
+        const tail = String(built.credentials.email || built.credentials.accountId || '').slice(-8);
+        const finalName = session.accountName.startsWith('codex-')
+            ? `Codex-${tail || Date.now().toString().slice(-4)}`
+            : session.accountName;
+        const account = this.upsertAccountByIdentity('codex', {
+            name: finalName,
+            proxyMode: session.proxyMode,
+            proxyId: session.proxyId,
+            maxConcurrency: 2,
+            credentials: built.credentials,
+        });
+        this.stopTimer(session);
+        session.status = 'completed';
+        session.accountId = account.id;
+        session._internal = undefined;
+        void this.browserManager.close(loginId, 'Codex OAuth 登录成功');
+        this.onAccountCreated?.('codex', account.id);
+        return { session: this.publicSession(session), account };
+    }
+    async startAntigravityOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        const oauthClient = cloudCodeOAuthClient('antigravity', {
+            clientId: input.clientId,
+            clientSecret: input.clientSecret,
+        });
+        if (!oauthClient?.id || !oauthClient?.secret) {
+            throw new Error('缺少 Google OAuth Client ID / Secret：请在服务器 data/oauth-defaults.json 中配置 antigravity 客户端，或切换为「粘贴 antigravity-oauth-token / Refresh Token」');
+        }
+        const pkce = generatePkcePair();
+        const state = crypto.randomBytes(24).toString('hex');
+        let callbackServer = null;
+        let port = 41200 + crypto.randomInt(0, 18000);
+        try {
+            const bound = await this.listenCodeArtsLoopback((req, res) => {
+                const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+                if (!reqUrl.pathname.startsWith('/oauth2callback')) {
+                    res.writeHead(404).end('Not found');
+                    return;
+                }
+                res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+                    .end('<!doctype html><meta charset="utf-8"><title>Google 授权成功</title><body style="font-family:sans-serif;padding:32px"><h3>Antigravity Google OAuth 授权已收到</h3><p>正在自动换取 Refresh Token 并入库…</p></body>');
+                const curPre = this.sessions.get(loginId);
+                if (!curPre || curPre.status !== 'pending' || curPre._internal?.submitting) return;
+                void this.submitCallback('antigravity', loginId, reqUrl.toString()).catch((err) => {
+                    const cur = this.sessions.get(loginId);
+                    const msg = String(err?.message || '');
+                    if (!cur || cur.status !== 'pending' || cur._internal?.submitting || /正在处理|已结束|无法重复提交/.test(msg)) return;
+                    cur.status = 'failed';
+                    cur.error = msg || 'Antigravity 回调换证失败';
+                    this.stopTimer(cur);
+                    cur._internal = undefined;
+                    void this.browserManager.close(loginId, '回调换证失败');
+                });
+            });
+            callbackServer = bound.server;
+            port = bound.port;
+        } catch {
+            callbackServer = null;
+        }
+        const redirectUri = `http://127.0.0.1:${port}/oauth2callback`;
+        const authUrlObj = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+        authUrlObj.searchParams.set('client_id', oauthClient.id);
+        authUrlObj.searchParams.set('redirect_uri', redirectUri);
+        authUrlObj.searchParams.set('response_type', 'code');
+        authUrlObj.searchParams.set('scope', 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile openid');
+        authUrlObj.searchParams.set('access_type', 'offline');
+        authUrlObj.searchParams.set('prompt', 'consent');
+        authUrlObj.searchParams.set('code_challenge', pkce.challenge);
+        authUrlObj.searchParams.set('code_challenge_method', 'S256');
+        authUrlObj.searchParams.set('state', state);
+        const session = {
+            loginId,
+            channelId: 'antigravity',
+            mode: 'paste_callback',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: authUrlObj.toString(),
+            allowGoogleOAuth: true,
+            state,
+            exitLabel,
+            hint: '在云端隔离浏览器（已自动放行 Google OAuth）中完成 Google 账号授权后将自动拦截回调换证；若使用本地无痕浏览器，跳转 127.0.0.1 后粘贴完整地址栏 URL 即可。',
+            createdAt: now,
+            expiresAt,
+            _internal: {
+                codeVerifier: pkce.verifier,
+                redirectUri,
+                state,
+                clientId: oauthClient.id,
+                clientSecret: oauthClient.secret,
+                allowGoogleOAuth: true,
+                callbackServer,
+                submitting: false,
+            },
+        };
+        this.sessions.set(loginId, session);
+        await this.maybeLaunchCloudBrowser(input, session);
+        return this.publicSession(session);
+    }
+    async completeAntigravityCallback(loginId, session, proxy, rawCallbackUrl) {
+        const internal = session._internal;
+        if (!internal) {
+            throw new Error('Antigravity 登录会话上下文已失效，请重新发起登录');
+        }
+        let parsed;
+        try {
+            parsed = new URL(rawCallbackUrl);
+        } catch {
+            throw new Error('回调 URL 格式无效，请粘贴完整的回调地址');
+        }
+        const errCode = parsed.searchParams.get('error');
+        if (errCode) {
+            throw new Error(`Google 授权被拒绝: ${parsed.searchParams.get('error_description') || errCode}`);
+        }
+        const code = String(parsed.searchParams.get('code') || '').trim();
+        const cbState = String(parsed.searchParams.get('state') || '').trim();
+        if (!code) throw new Error('回调 URL 缺少 code 参数');
+        if (internal.state && cbState && cbState !== internal.state) {
+            throw new Error('OAuth state 校验不匹配，请重新发起登录');
+        }
+        const form = new URLSearchParams({
+            grant_type: 'authorization_code',
+            client_id: internal.clientId,
+            client_secret: internal.clientSecret,
+            code,
+            redirect_uri: internal.redirectUri,
+            code_verifier: internal.codeVerifier,
+        });
+        const tokRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+            method: 'POST',
+            url: GOOGLE_TOKEN_URL,
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+            body: form.toString(),
+            timeoutMs: 20_000,
+        });
+        const td = tokRes.data || {};
+        if (tokRes.status < 200 || tokRes.status >= 300 || !td.access_token) {
+            throw new Error(`Google OAuth 换取 Token 失败 (HTTP ${tokRes.status}): ${td.error_description || td.error || tokRes.rawText.slice(0, 160)}`);
+        }
+        const built = buildCloudCodeTokenCredentials({
+            accessToken: td.access_token,
+            refreshToken: td.refresh_token || '',
+            idToken: td.id_token || '',
+            clientId: internal.clientId,
+            clientSecret: internal.clientSecret,
+        }, 'antigravity');
+        const tail = String(built.credentials.email || built.credentials.projectId || '').slice(-8);
+        const finalName = session.accountName.startsWith('antigravity-')
+            ? `Antigravity-${tail || Date.now().toString().slice(-4)}`
+            : session.accountName;
+        const account = this.upsertAccountByIdentity('antigravity', {
+            name: finalName,
+            proxyMode: session.proxyMode,
+            proxyId: session.proxyId,
+            maxConcurrency: 2,
+            credentials: built.credentials,
+        });
+        this.stopTimer(session);
+        session.status = 'completed';
+        session.accountId = account.id;
+        session._internal = undefined;
+        void this.browserManager.close(loginId, 'Antigravity OAuth 登录成功');
+        this.onAccountCreated?.('antigravity', account.id);
+        return { session: this.publicSession(session), account };
+    }
+    async startKiroOidcLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        const region = String(input.region || 'us-east-1').trim() || 'us-east-1';
+        const oidcOrigin = `https://oidc.${region}.amazonaws.com`;
+        const regRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+            method: 'POST',
+            url: `${oidcOrigin}/client/register`,
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: {
+                clientName: 'Kiro IDE',
+                clientType: 'public',
+                scopes: [
+                    'codewhisperer:completions',
+                    'codewhisperer:analysis',
+                    'codewhisperer:conversations',
+                    'codewhisperer:transformations',
+                    'codewhisperer:taskassist',
+                ],
+                grantTypes: ['urn:ietf:params:oauth:grant-type:device_code', 'refresh_token'],
+            },
+            timeoutMs: 20_000,
+        });
+        const rc = regRes.data || {};
+        if (regRes.status < 200 || regRes.status >= 300 || !rc.clientId || !rc.clientSecret) {
+            throw new Error(`Kiro AWS OIDC 注册客户端失败 (HTTP ${regRes.status}): ${rc.message || rc.error_description || regRes.rawText.slice(0, 160)}`);
+        }
+        const devRes = await this.transport.requestWithExplicitProxy(input.proxyMode, proxy, {
+            method: 'POST',
+            url: `${oidcOrigin}/device_authorization`,
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: {
+                clientId: rc.clientId,
+                clientSecret: rc.clientSecret,
+                startUrl: 'https://view.awsapps.com/start',
+            },
+            timeoutMs: 20_000,
+        });
+        const dd = devRes.data || {};
+        if (devRes.status < 200 || devRes.status >= 300 || !dd.deviceCode || !dd.verificationUriComplete) {
+            throw new Error(`Kiro AWS Builder ID 发起设备码授权失败 (HTTP ${devRes.status}): ${dd.message || dd.error_description || devRes.rawText.slice(0, 160)}`);
+        }
+        const pollMs = Math.max(2000, Math.min(10_000, (Number(dd.interval) || 5) * 1000));
+        const devExpiresAt = Math.min(expiresAt, now + (Number(dd.expiresIn) || 600) * 1000);
+        const userCode = String(dd.userCode || '').trim();
+        const session = {
+            loginId,
+            channelId: 'kiro',
+            mode: 'poll',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: String(dd.verificationUriComplete),
+            state: userCode,
+            exitLabel,
+            hint: `请在云端浏览器或本地浏览器打开授权链接，登录 AWS Builder ID 并确认授权码 ${userCode}；服务器正通过 ${exitLabel} 轮询换取 OIDC Token…`,
+            createdAt: now,
+            expiresAt: devExpiresAt,
+            _internal: {
+                region,
+                oidcOrigin,
+                clientId: rc.clientId,
+                clientSecret: rc.clientSecret,
+                deviceCode: dd.deviceCode,
+                profileArn: String(input.profileArn || '').trim(),
+                polling: false,
+            },
+        };
+        this.sessions.set(loginId, session);
+        this.startKiroOidcPolling(session, proxy, pollMs);
+        await this.maybeLaunchCloudBrowser(input, session);
+        return this.publicSession(session);
+    }
+    startKiroOidcPolling(session, proxy, pollMs = 5000) {
+        const timer = setInterval(async () => {
+            if (session.status !== 'pending') { this.stopTimer(session); return; }
+            if (Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                session.status = 'failed';
+                session.error = 'Kiro AWS Builder ID 授权已超时，请重新发起';
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '登录超时');
+                return;
+            }
+            const internal = session._internal;
+            if (!internal || internal.polling) return;
+            internal.polling = true;
+            try {
+                const tokRes = await this.transport.requestWithExplicitProxy(session.proxyMode, proxy, {
+                    method: 'POST',
+                    url: `${internal.oidcOrigin}/token`,
+                    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                    body: {
+                        clientId: internal.clientId,
+                        clientSecret: internal.clientSecret,
+                        grantType: 'urn:ietf:params:oauth:grant-type:device_code',
+                        deviceCode: internal.deviceCode,
+                    },
+                    timeoutMs: 15_000,
+                });
+                const td = tokRes.data || {};
+                const errCode = String(td.error || '').trim();
+                if (tokRes.status === 400 && (errCode === 'authorization_pending' || errCode === 'slow_down')) {
+                    return;
+                }
+                if (tokRes.status < 200 || tokRes.status >= 300 || !td.accessToken) {
+                    if (errCode === 'expired_token' || errCode === 'access_denied') {
+                        this.stopTimer(session);
+                        session.status = 'failed';
+                        session.error = `AWS Builder ID 授权失败: ${td.error_description || errCode}`;
+                        session._internal = undefined;
+                        void this.browserManager.close(session.loginId, '授权失败');
+                    }
+                    return;
+                }
+                const expiresAt = Date.now() + (Number(td.expiresIn) || 3600) * 1000;
+                const finalName = session.accountName.startsWith('kiro-')
+                    ? `Kiro-BuilderID-${crypto.randomBytes(2).toString('hex')}`
+                    : session.accountName;
+                const account = this.upsertAccountByIdentity('kiro', {
+                    name: finalName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency: 2,
+                    credentials: {
+                        accessToken: td.accessToken,
+                        refreshToken: td.refreshToken || '',
+                        clientId: internal.clientId,
+                        clientSecret: internal.clientSecret,
+                        region: internal.region,
+                        ssoRegion: internal.region,
+                        authMethod: 'IdC',
+                        expiresAt,
+                        ...(internal.profileArn ? { profileArn: internal.profileArn } : {}),
+                    },
+                });
+                this.stopTimer(session);
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, 'Kiro Builder ID 登录成功');
+                this.onAccountCreated?.('kiro', account.id);
+            } catch {
+                // retry on transient network error
+            } finally {
+                if (session._internal) session._internal.polling = false;
+            }
+        }, pollMs);
         session._internal.timer = timer;
     }
     async shutdown() {
