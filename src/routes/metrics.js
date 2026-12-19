@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { CHANNEL_IDS } from '../types/channel.js';
 import { verifyAdminRequest, timingSafeEqualStr } from '../core/auth/admin-auth.js';
 
@@ -27,6 +28,19 @@ function fileSizeSafe(p) {
     try { return fs.statSync(p).size || 0; } catch { return 0; }
 }
 
+function diskFreeBytesSafe(dirPath) {
+    try {
+        if (typeof fs.statfsSync !== 'function') return -1;
+        const st = fs.statfsSync(dirPath || process.cwd());
+        const bavail = Number(st.bavail || 0);
+        const bsize = Number(st.bsize || 0);
+        return bavail >= 0 && bsize > 0 ? bavail * bsize : -1;
+    }
+    catch {
+        return -1;
+    }
+}
+
 export function registerMetricsRoutes(app, deps) {
     const handler = async (req, reply) => {
         if (!isAuthorizedMetrics(req)) {
@@ -42,6 +56,9 @@ export function registerMetricsRoutes(app, deps) {
         const perChannelTotals = deps.statsRepo?.getChannelTotalsForMetrics?.() ?? {};
         const dbPath = deps.dbPath && deps.dbPath !== ':memory:' ? String(deps.dbPath) : '';
         const dbBytes = dbPath ? fileSizeSafe(dbPath) + fileSizeSafe(dbPath + '-wal') + fileSizeSafe(dbPath + '-shm') : 0;
+        const diskFreeBytes = diskFreeBytesSafe(dbPath ? path.dirname(dbPath) : process.cwd());
+        const qStats = rtSnap.queueStats || {};
+        const syncRev = Number(deps.protocolSyncManager?.getStatus?.()?.revision ?? 0);
 
         const lines = [
             '# HELP cph_uptime_seconds Process uptime in seconds.',
@@ -56,6 +73,14 @@ export function registerMetricsRoutes(app, deps) {
             '# HELP cph_db_size_bytes SQLite database total size in bytes.',
             '# TYPE cph_db_size_bytes gauge',
             `cph_db_size_bytes ${dbBytes}`,
+            ...(diskFreeBytes >= 0 ? [
+                '# HELP cph_disk_free_bytes Available free disk space in bytes on the database filesystem.',
+                '# TYPE cph_disk_free_bytes gauge',
+                `cph_disk_free_bytes ${diskFreeBytes}`,
+            ] : []),
+            '# HELP cph_protocol_sync_revision Current protocol/disguise sync revision number.',
+            '# TYPE cph_protocol_sync_revision gauge',
+            `cph_protocol_sync_revision ${syncRev}`,
             '# HELP cph_router_in_flight Current active upstream requests.',
             '# TYPE cph_router_in_flight gauge',
             `cph_router_in_flight ${inFlightTotal}`,
@@ -65,6 +90,15 @@ export function registerMetricsRoutes(app, deps) {
             '# HELP cph_router_queued_requests Current queued slot waiters.',
             '# TYPE cph_router_queued_requests gauge',
             `cph_router_queued_requests ${Number(rtSnap.queuedRequests || 0)}`,
+            '# HELP cph_router_queue_admitted_total Total queued requests admitted to an account slot.',
+            '# TYPE cph_router_queue_admitted_total counter',
+            `cph_router_queue_admitted_total ${Number(qStats.admitted || 0)}`,
+            '# HELP cph_router_queue_timed_out_total Total queued requests that timed out waiting for a slot.',
+            '# TYPE cph_router_queue_timed_out_total counter',
+            `cph_router_queue_timed_out_total ${Number(qStats.timedOut || 0)}`,
+            '# HELP cph_router_queue_full_total Total requests rejected because the wait queue was full.',
+            '# TYPE cph_router_queue_full_total counter',
+            `cph_router_queue_full_total ${Number(qStats.full || 0)}`,
             '# HELP cph_proxies_total Configured global egress proxies.',
             '# TYPE cph_proxies_total gauge',
             `cph_proxies_total ${proxies.length}`,
@@ -83,6 +117,8 @@ export function registerMetricsRoutes(app, deps) {
             '# TYPE cph_channel_accounts_enabled gauge',
             '# HELP cph_channel_cooldowns_active Active cooldowns per channel.',
             '# TYPE cph_channel_cooldowns_active gauge',
+            '# HELP cph_channel_sunk429_accounts Enabled accounts currently in the 30-minute 429 sink window per channel.',
+            '# TYPE cph_channel_sunk429_accounts gauge',
             '# HELP cph_channel_requests_total Historical requests per channel.',
             '# TYPE cph_channel_requests_total counter',
             '# HELP cph_channel_tokens_total Historical tokens per channel.',
@@ -94,11 +130,18 @@ export function registerMetricsRoutes(app, deps) {
                 const mc = activeCooldowns[a.id]?.length ?? 0;
                 return sum + (mc > 0 ? mc : (a.cooldownUntil && a.cooldownUntil > now ? 1 : 0));
             }, 0);
+            const sunk429Cnt = accs.reduce((sum, a) => {
+                if (!a.enabled) return sum;
+                const isSunk = deps.cooldownRepo?.isIn429Sink?.(a.id, '*', now) ||
+                    (activeCooldowns[a.id]?.some((rec) => rec.last429At && now - rec.last429At < 30 * 60_000) ?? false);
+                return sum + (isSunk ? 1 : 0);
+            }, 0);
             const st = perChannelTotals[cid] || {};
             const l = `channel="${escLabel(cid)}"`;
             lines.push(`cph_channel_accounts_total{${l}} ${accs.length}`);
             lines.push(`cph_channel_accounts_enabled{${l}} ${accs.filter((a) => a.enabled).length}`);
             lines.push(`cph_channel_cooldowns_active{${l}} ${cdCnt}`);
+            lines.push(`cph_channel_sunk429_accounts{${l}} ${sunk429Cnt}`);
             lines.push(`cph_channel_requests_total{${l}} ${Number(st.requests || 0)}`);
             lines.push(`cph_channel_tokens_total{${l}} ${Number(st.totalTokens || 0)}`);
         }

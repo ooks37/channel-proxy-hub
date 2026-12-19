@@ -43,7 +43,6 @@ import { registerAdminChannelRoutes } from './routes/admin-channels.js';
 import { registerAdminGlobalRouterRoutes } from './routes/admin-global-router.js';
 import { registerAdminGlobalResourceRoutes } from './routes/admin-global-resources.js';
 import { registerAdminAiAssistantRoutes } from './routes/admin-ai-assistant.js';
-import { registerAdminMagpieRoutes } from './routes/admin-magpie.js';
 import { registerUpdateHealth } from './routes/update-health.js';
 import { registerProxyGatewayRoutes } from './routes/proxy-gateway.js';
 import { registerMetricsRoutes } from './routes/metrics.js';
@@ -166,6 +165,8 @@ export async function buildApp(options = {}) {
         }
         setMetaSentinel('initial_global_route_seeded');
     }
+    const refreshMutex = new SingleFlightRefreshMutex();
+    const notifier = new WebhookNotifier({ getSettings: () => globalSettingsRepo.get() });
     const router = new GlobalSmartRouter({
         getGlobalSettings: () => globalSettingsRepo.get(),
         findRoute: (model) => routerRepo.findByModelOrAlias(model),
@@ -197,13 +198,13 @@ export async function buildApp(options = {}) {
         },
         cooldownRepo,
         accountLimiter,
+        proxyRepo,
+        notifier,
     });
     accountLimiter.setRuntimeHooks({
         resolveCanonicalModel: (cid, model) => { const ex = modelRepo.findAnyByModelOrAlias(cid, model); return (ex && ex.enabled ? ex.upstreamId : null) || modelRepo.findNormalizedMatch?.(cid, model)?.upstreamId || ex?.upstreamId || model; },
         getInFlightCount: (accId, modelScope, cid) => router.getInFlightCountForModel(accId, modelScope, cid),
     });
-    const refreshMutex = new SingleFlightRefreshMutex();
-    const notifier = new WebhookNotifier({ getSettings: () => globalSettingsRepo.get() });
     const scheduler = new ChannelScheduler(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier);
     scheduler.setAgentFactory?.(transport.agentFactory);
     scheduler.setDbPath?.(dbPath);
@@ -256,16 +257,19 @@ export async function buildApp(options = {}) {
         // Explicit selective "deploy": hot-apply the new version to the runtime registry (zero restart)
         // and register it in the protocol override catalog. Source constants still require a release sync.
         onDeployUpdate: async (key, version) => {
-            // Registry keys are applied by the manager itself; only mirror top-level catalog clients here.
-            if (Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, key)) {
+            if (key && version) {
                 protocolSyncManager.upsertClientProtocol({ key, version }, { source: 'disguise-deploy' });
             }
         },
-        // Explicit selective "push/对接": ensure the hot version is live, then broadcast to downstream nodes.
-        // Push does NOT bypass deploy: the runtime version is only applied when the admin explicitly asks.
+        // Explicit selective "push/对接": broadcast the newly detected version to downstream nodes.
+        // Push does NOT bypass deploy: local runtime version is only mutated when the admin explicitly deploys.
         canPush: () => protocolSyncManager.hasPushTargets(),
         onPushUpdate: async (key, version) => {
-            return protocolSyncManager.pushToSubscribers({ clientKeys: [key], trigger: 'disguise-watch' });
+            return protocolSyncManager.pushToSubscribers({
+                clientKeys: [key],
+                trigger: 'disguise-watch',
+                overrideVersions: version ? { [key]: version } : null,
+            });
         },
     });
     const app = Fastify({
@@ -631,21 +635,12 @@ export async function buildApp(options = {}) {
         accountRepo,
         modelRepo,
         routerRepo,
+        router,
         configRepo,
         statsRepo,
         scheduler,
         cooldownRepo,
         proxyRepo,
-    });
-    registerAdminMagpieRoutes(app, {
-        db,
-        proxyRepo,
-        accountRepo,
-        modelRepo,
-        routerRepo,
-        apiKeyRepo,
-        globalSettingsRepo,
-        registry,
     });
     registerMetricsRoutes(app, {
         dbPath,
@@ -655,6 +650,7 @@ export async function buildApp(options = {}) {
         statsRepo,
         cooldownRepo,
         responseCache,
+        protocolSyncManager,
     });
     const testModel = registerProxyGatewayRoutes(app, {
         notifier,

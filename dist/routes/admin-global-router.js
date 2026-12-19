@@ -67,7 +67,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                         SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
                         SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END) as r429,
                         SUM(CASE WHEN status_code >= 500 THEN 1 ELSE 0 END) as r5xx,
-                        SUM(CASE WHEN attempts_count > 1 THEN 1 ELSE 0 END) as failovers,
+                        SUM(CASE WHEN COALESCE(account_id, '') != 'router-blocked' AND attempts_count > 1 THEN 1 ELSE 0 END) as failovers,
                         ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN latency_ms END)) as avg_ms,
                         ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN ttft_ms END)) as avg_ttft,
                         ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN output_tps END), 1) as avg_tps
@@ -97,7 +97,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                         COUNT(*) as reqs,
                         SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
                         SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END) as r429,
-                        SUM(CASE WHEN attempts_count > 1 THEN 1 ELSE 0 END) as failovers,
+                        SUM(CASE WHEN COALESCE(account_id, '') != 'router-blocked' AND attempts_count > 1 THEN 1 ELSE 0 END) as failovers,
                         ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN ttft_ms END)) as avg_ttft,
                         ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN output_tps END), 1) as avg_tps
                     FROM channel_request_logs
@@ -159,12 +159,18 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                     blockedModelsByChannel[cid] = blocked;
             }
             let activeCooldownCount = 0;
+            let sunk429Count = 0;
+            const sinkWindowMs = 30 * 60_000;
             for (const a of accounts) {
-                const mc = activeModelCooldowns[a.id]?.length ?? 0;
+                const mcList = activeModelCooldowns[a.id] || [];
+                const mc = mcList.length;
                 if (mc > 0)
                     activeCooldownCount += mc;
                 else if (a.cooldownUntil && a.cooldownUntil > now)
                     activeCooldownCount += 1;
+                if (mcList.some((m) => m.last429At && (now - m.last429At) <= sinkWindowMs)) {
+                    sunk429Count += 1;
+                }
             }
             let shortExpiringCredits = 0;
             let shortExpiringAccounts = 0;
@@ -194,6 +200,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                 maxCapTotal,
                 soonestExpiry,
                 activeCooldownCount,
+                sunk429Count,
             };
         });
         const customApiEndpoints = deps.accountRepo.listByChannel('custom-api').map((a) => ({
@@ -486,7 +493,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                     SELECT channel_id, upstream_model, COUNT(*) as reqs,
                         SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
                         SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END) as r429,
-                        SUM(CASE WHEN attempts_count > 1 THEN 1 ELSE 0 END) as failovers,
+                        SUM(CASE WHEN COALESCE(account_id, '') != 'router-blocked' AND attempts_count > 1 THEN 1 ELSE 0 END) as failovers,
                         ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN ttft_ms END)) as avg_ttft
                     FROM channel_request_logs
                     WHERE is_test = 0 AND created_at >= ?
@@ -553,8 +560,8 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             priority: idx + 1,
         }));
         const recommendedQueueTimeoutMs = Math.max(15000, Number(route.queueTimeoutMs || 0));
-        const changed = JSON.stringify(recommendedTargets.map((t) => `${t.channelId}:${t.upstreamModel}:${t.priority}`)) !==
-            JSON.stringify((route.targets || []).map((t) => `${t.channelId}:${t.upstreamModel}:${t.priority}`)) ||
+        const changed = JSON.stringify(recommendedTargets.map((t) => `${t.channelId}:${t.accountId || ''}:${t.upstreamModel}:${t.priority}`)) !==
+            JSON.stringify((route.targets || []).map((t) => `${t.channelId}:${t.accountId || ''}:${t.upstreamModel}:${t.priority}`)) ||
             recommendedQueueTimeoutMs !== Number(route.queueTimeoutMs || 0);
         if (body.apply === true && changed) {
             const updated = deps.routerRepo.upsert({
@@ -624,5 +631,62 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         }
         const cleared = deps.router.clearStickySessions();
         return { ok: true, cleared };
+    });
+    app.delete('/api/global-router/context-limits', async () => {
+        const cleared = deps.router.clearLearnedContextLimits?.() ?? 0;
+        return { ok: true, cleared };
+    });
+    app.post('/api/global-router/routes/:id/reorder-targets', async (req, reply) => {
+        const id = String(req.params.id);
+        const route = deps.routerRepo.getById(id);
+        if (!route)
+            return reply.code(404).send({ error: '全局路由规则不存在' });
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const targets = (route.targets || []).map((t) => ({ ...t }));
+        if (typeof body.toggleIndex === 'number' && targets[body.toggleIndex]) {
+            const nextEnabled = !targets[body.toggleIndex].enabled;
+            if (!nextEnabled && route.enabled && targets.filter((t, i) => (i === body.toggleIndex ? false : t.enabled)).length === 0) {
+                return reply.code(400).send({ error: '启用的全局路由至少保留一个启用的目标顺位' });
+            }
+            targets[body.toggleIndex].enabled = nextEnabled;
+        }
+        else if (typeof body.fromIndex === 'number' && typeof body.toIndex === 'number' &&
+            targets[body.fromIndex] && targets[body.toIndex] && body.fromIndex !== body.toIndex) {
+            const [moved] = targets.splice(body.fromIndex, 1);
+            targets.splice(body.toIndex, 0, moved);
+        }
+        else {
+            return reply.code(400).send({ error: '缺少有效的顺位调整参数' });
+        }
+        const normalized = targets.map((t, idx) => ({ ...t, priority: idx + 1 }));
+        const updated = deps.routerRepo.upsert({ ...route, targets: normalized });
+        deps.responseCache?.clear?.();
+        deps.router.clearStickyForRoute?.(updated);
+        return { ok: true, route: updated };
+    });
+    app.post('/api/global-router/optimize-all', async (req) => {
+        const apply = Boolean(req.body?.apply);
+        const routes = deps.routerRepo.listAll().filter((r) => r.enabled && (r.targets || []).length > 1);
+        const headers = { 'content-type': 'application/json' };
+        if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
+        if (req.headers.cookie) headers.cookie = String(req.headers.cookie);
+        const items = [];
+        let changedCount = 0;
+        let appliedCount = 0;
+        for (const r of routes) {
+            const res = await app.inject({
+                method: 'POST',
+                url: `/api/global-router/routes/${encodeURIComponent(r.id)}/optimize`,
+                headers,
+                payload: { apply },
+            });
+            if (res.statusCode >= 200 && res.statusCode < 300) {
+                const j = JSON.parse(res.body);
+                if (j.changed) changedCount++;
+                if (j.applied) appliedCount++;
+                items.push({ routeId: r.id, unifiedModel: r.unifiedModel, changed: Boolean(j.changed), applied: Boolean(j.applied) });
+            }
+        }
+        return { ok: true, totalChecked: routes.length, changedCount, appliedCount, items };
     });
 }

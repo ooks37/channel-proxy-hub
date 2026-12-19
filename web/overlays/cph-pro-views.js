@@ -1,8 +1,8 @@
-import { healthPanel } from './cph-update-health.js?v=1.16.3';
-import { createMagpieService } from './cph-magpie-service.js?v=1.16.3';
+import { healthPanel } from './cph-update-health.js?v=1.17.0';
+import { createVisibility } from './cph-visibility.js?v=1.17.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.16.3';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.16.3';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.17.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.17.0';
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -320,8 +320,16 @@ const getChannelMetrics = (ch) => {
   if (sc === 'month' && ch?.periodStats?.month) return ch.periodStats.month;
   return ch;
 };
+const podVis = createVisibility({ ref, computed, createVNode: _createVNode, onMounted, onUnmounted }, 'pods');
+const visibleChannels = computed(() => (data.value?.channels || []).filter((c) => c.channelId === 'custom-api' || podVis.visible(c.channelId)));
+const podVisItems = computed(() => (data.value?.channels || []).filter((c) => c.channelId !== 'custom-api').map((c) => ({
+  id: c.channelId,
+  name: c.name || c.channelId,
+  accountCount: Number(c.accountCount || 0),
+  note: c.accountCount > 0 ? `${c.enabledAccountCount}/${c.accountCount} 号 · ${c.channelId}` : `无账号 · ${c.channelId}`,
+})));
 const sortedPeriodChannels = computed(() => {
-  const list = [...(data.value?.channels || [])];
+  const list = [...visibleChannels.value];
   return list.sort((a, b) => {
     const ma = getChannelMetrics(a);
     const mb = getChannelMetrics(b);
@@ -334,7 +342,7 @@ const sortedPeriodChannels = computed(() => {
 });
 const maxRankModelTok = computed(() => Math.max(1, ...modelList.value.map((m) => Number(m.totalTokens || 0))));
 const maxRankKeyTok = computed(() => Math.max(1, ...apiKeyList.value.map((k) => Number(k.totalTokens || 0))));
-const maxRankChTok = computed(() => Math.max(1, ...(data.value?.channels || []).map((c) => Number(getChannelMetrics(c)?.totalTokens || 0))));
+const maxRankChTok = computed(() => Math.max(1, ...visibleChannels.value.map((c) => Number(getChannelMetrics(c)?.totalTokens || 0))));
 const channelsCount = computed(() => data.value?.channels?.length || 15);
 const stickyList = computed(() => data.value?.stickySessions || []);
 const cooldownList = computed(() => data.value?.activeCooldowns || []);
@@ -354,10 +362,10 @@ const filteredAccountList = computed(() => {
   return arr;
 });
 const automationChannels = computed(() =>
-  (data.value?.channels || []).filter((ch) => ch.enabledAccountCount > 0 && ch.hasCheckinActivity)
+  visibleChannels.value.filter((ch) => ch.enabledAccountCount > 0 && ch.hasCheckinActivity)
 );
 const sortedChannels = computed(() => {
-  const list = [...(data.value?.channels || [])];
+  const list = [...visibleChannels.value];
   return list.sort((a, b) => {
     const aScore = (a.enabledAccountCount > 0 ? 100 : 0) + (a.requests > 0 ? 50 : 0) + (a.accountCount > 0 ? 10 : 0);
     const bScore = (b.enabledAccountCount > 0 ? 100 : 0) + (b.requests > 0 ? 50 : 0) + (b.accountCount > 0 ? 10 : 0);
@@ -365,7 +373,14 @@ const sortedChannels = computed(() => {
     return Number(b.requests || 0) - Number(a.requests || 0);
   });
 });
-const recentPreview = computed(() => (data.value?.recentLogs || []).slice(0, 6));
+const hideBlocked429Preview = ref(true);
+const recentPreview = computed(() => {
+  const raw = data.value?.recentLogs || [];
+  const filtered = hideBlocked429Preview.value
+    ? raw.filter((r) => !(r.account_id === 'router-blocked' && (r.status_code === 429 || r.status_code === 503)))
+    : raw;
+  return filtered.slice(0, 6);
+});
 const podActiveCount = computed(() => (data.value?.channels || []).filter(c => c.channelId !== 'custom-api' && c.enabledAccountCount > 0).length);
 const capiTotalCount = computed(() => Number(((data.value?.channels || []).find(c => c.channelId === 'custom-api')?.accountCount) || 0));
 const apiKeyList = computed(() => data.value?.byApiKey || []);
@@ -767,6 +782,7 @@ async function loadOverview(silent = false) {
     }
     if (filters.value.onlyErrors) qs.set('onlyErrors', '1');
     if (filters.value.onlyFailover) qs.set('onlyFailover', '1');
+    if (hideBlocked429Preview.value) qs.set('excludeBlocked429', '1');
     if (filters.value.q.trim()) qs.set('q', filters.value.q.trim());
     if (selectedPeriod.value && selectedPeriod.value !== 'all') qs.set('period', selectedPeriod.value);
     if (analyticsChannelId.value) qs.set('analyticsChannelId', analyticsChannelId.value);
@@ -809,6 +825,7 @@ async function loadLiveLogs(silent = false) {
     if (filters.value.stickyHit === '1' || filters.value.stickyHit === '0') qs.set('stickyHit', filters.value.stickyHit);
     if (filters.value.onlyErrors) qs.set('onlyErrors', '1');
     if (filters.value.onlyFailover) qs.set('onlyFailover', '1');
+    if (hideBlocked429Preview.value) qs.set('excludeBlocked429', '1');
     if (filters.value.q.trim()) qs.set('q', filters.value.q.trim());
     const res = await rt().apiFetch(`/api/logs?${qs.toString()}`);
     if (seq !== _liveSeq) return;
@@ -1141,6 +1158,17 @@ function exportLogs(fmt) {
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
+async function deduplicateLogs() {
+  try {
+    const res = await rt().apiFetch('/api/logs/deduplicate', { method: 'POST', body: JSON.stringify({ windowMs: 30000 }) });
+    emit('notify', res?.deletedRows > 0 ? `已合并 ${res.groupsMerged} 组突发 429 排队日志，清理 ${res.deletedRows} 条冗余记录` : '当前日志已很干净，无需合并');
+    logOffset.value = 0;
+    await Promise.all([loadLiveLogs(false), loadOverview(true)]);
+  } catch (err) {
+    emit('notify', err?.message || '日志去重失败', 'error');
+  }
+}
+
 async function clearLogs() {
   const scopeDesc = filters.value.channelId ? `专区 [${filters.value.channelId}] 的` : '全站全部专区的';
   if (!confirm(`确定清空${scopeDesc}请求流水吗？`)) return;
@@ -1243,7 +1271,7 @@ onUnmounted(() => {
   disposeCharts();
 });
 
-const __returned__ = { logLimit, liveLogs, liveLogsTotal, liveLogsLoading, liveStreaming, liveLastUpdatedAt, detailTab, hasActiveLogFilters, logTotalCount, logTotalPages, logCurrentPage, liveStats, fmtShortTime, fmtShortDate, fmtCompactTok, fmtMs, fmtStrategy, loadLiveLogs, onSearchInput, clearAllFilters, setQuickFilter, changeLogLimit, goFirstLogPage, copyDetailText, CreditTokenRatioTab, selectedPeriod, analyticsChannelId, intradayMode, historyGranularity, rankingTab, channelTableScope, periodsInfo, pMeta, pToday, pYesterday, pWeek, pLast7d, pPrev7d, pMonth, pPrevMonth, pPrevMonthSame, scopedOv, fmtTok, deltaBadge, monthDailyAvgTokens, monthProjectedTokens, PERIOD_LABELS, activePeriodLabel, setGlobalPeriod, effectiveChannelScope, getChannelMetrics, sortedPeriodChannels, maxRankModelTok, maxRankKeyTok, maxRankChTok, srv, runningProactive, copiedHomeEp, fmtBytes, fmtDuration, fmtRelTime, usageTone, goHash, copyHomeV1, triggerProactiveRefresh, sortedChannels, recentPreview, podActiveCount, capiTotalCount, VALID_TABS, LOG_LIMIT, CphIcon, emit, parseHashTab, activeTab, data, loading, errorMsg, syncingQuotas, savingSettings, syncStickyToChannels, clearRetryOverridesOnSave, detailRow, openDetailRow, inFlightList, logOffset, nowTick, filters, inlineSettings, trendEl, dailyEl, cacheChartEl, creditChartEl, creditChartMode, creditChannelFilter, creditSort, filteredAccountList, automationChannels, autoRefreshSec, runningCheckins, togglingAutoCid, runAllCheckins, toggleChannelAutoCheckin, copyCurlReplay, get trendChart() { return trendChart }, set trendChart(v) { trendChart = v }, get dailyChart() { return dailyChart }, set dailyChart(v) { dailyChart = v }, get cacheChart() { return cacheChart }, set cacheChart(v) { cacheChart = v }, get secTimer() { return secTimer }, set secTimer(v) { secTimer = v }, rt, fmtNum, brand, expiryInfo, rowTps, fmtDebug, pct, fmtCredits, fmtTime, parseTrace, ov, channelsCount, stickyList, cooldownList, modelList, accountList, apiKeyList, logRows, failoverInfo, globalRetryNum, SUB_TABS, switchTab, disposeCharts, resizeCharts, CHART_TOOLTIP_STYLE, renderCharts, loadOverview, resetLogQuery, pageLogs, refreshInFlight, abortInFlight, syncAllQuotas, saveInlineSettings, cacheStats, evictSticky, clearAllSticky, clearResponseCache, clearCooldown, exportLogs, clearLogs, onHashChange, ref, computed, watch, onMounted, onUnmounted, nextTick }
+const __returned__ = { podVis, visibleChannels, podVisItems, hideBlocked429Preview, deduplicateLogs, logLimit, liveLogs, liveLogsTotal, liveLogsLoading, liveStreaming, liveLastUpdatedAt, detailTab, hasActiveLogFilters, logTotalCount, logTotalPages, logCurrentPage, liveStats, fmtShortTime, fmtShortDate, fmtCompactTok, fmtMs, fmtStrategy, loadLiveLogs, onSearchInput, clearAllFilters, setQuickFilter, changeLogLimit, goFirstLogPage, copyDetailText, CreditTokenRatioTab, selectedPeriod, analyticsChannelId, intradayMode, historyGranularity, rankingTab, channelTableScope, periodsInfo, pMeta, pToday, pYesterday, pWeek, pLast7d, pPrev7d, pMonth, pPrevMonth, pPrevMonthSame, scopedOv, fmtTok, deltaBadge, monthDailyAvgTokens, monthProjectedTokens, PERIOD_LABELS, activePeriodLabel, setGlobalPeriod, effectiveChannelScope, getChannelMetrics, sortedPeriodChannels, maxRankModelTok, maxRankKeyTok, maxRankChTok, srv, runningProactive, copiedHomeEp, fmtBytes, fmtDuration, fmtRelTime, usageTone, goHash, copyHomeV1, triggerProactiveRefresh, sortedChannels, recentPreview, podActiveCount, capiTotalCount, VALID_TABS, LOG_LIMIT, CphIcon, emit, parseHashTab, activeTab, data, loading, errorMsg, syncingQuotas, savingSettings, syncStickyToChannels, clearRetryOverridesOnSave, detailRow, openDetailRow, inFlightList, logOffset, nowTick, filters, inlineSettings, trendEl, dailyEl, cacheChartEl, creditChartEl, creditChartMode, creditChannelFilter, creditSort, filteredAccountList, automationChannels, autoRefreshSec, runningCheckins, togglingAutoCid, runAllCheckins, toggleChannelAutoCheckin, copyCurlReplay, get trendChart() { return trendChart }, set trendChart(v) { trendChart = v }, get dailyChart() { return dailyChart }, set dailyChart(v) { dailyChart = v }, get cacheChart() { return cacheChart }, set cacheChart(v) { cacheChart = v }, get secTimer() { return secTimer }, set secTimer(v) { secTimer = v }, rt, fmtNum, brand, expiryInfo, rowTps, fmtDebug, pct, fmtCredits, fmtTime, parseTrace, ov, channelsCount, stickyList, cooldownList, modelList, accountList, apiKeyList, logRows, failoverInfo, globalRetryNum, SUB_TABS, switchTab, disposeCharts, resizeCharts, CHART_TOOLTIP_STYLE, renderCharts, loadOverview, resetLogQuery, pageLogs, refreshInFlight, abortInFlight, syncAllQuotas, saveInlineSettings, cacheStats, evictSticky, clearAllSticky, clearResponseCache, clearCooldown, exportLogs, clearLogs, onHashChange, ref, computed, watch, onMounted, onUnmounted, nextTick }
 Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true })
 return __returned__
 }
@@ -2113,6 +2141,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                     }, _toDisplayString($setup.runningProactive ? "续签中..." : "主动续签"), 9, ["disabled"])
                   ]),
                   _createElementVNode("div", { class: "cph-unified-right" }, [
+                    _createVNode($setup.podVis.Manager, { items: $setup.podVisItems }, null, 8, ["items"]),
                     _createElementVNode("span", { class: "pill blue tabular cph-hide-sm", style: { "font-size": "11px" } }, "均耗 " + _toDisplayString($setup.fmtMs($setup.scopedOv.avgLatencyMs || 0)), 1),
                     _createElementVNode("select", {
                       class: "select cph-select-inline",
@@ -2120,8 +2149,8 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                       value: $setup.analyticsChannelId,
                       onChange: ($event) => { $setup.analyticsChannelId = $event.target.value; }
                     }, [
-                      _createElementVNode("option", { value: "" }, "全部通道"),
-                      (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.data.channels || [], (ch) => {
+                      _createElementVNode("option", { value: "" }, "全部可见通道"),
+                      (_openBlock(true), _createElementBlock(_Fragment, null, _renderList($setup.visibleChannels || [], (ch) => {
                         return (_openBlock(), _createElementBlock("option", { key: "ac-" + ch.channelId, value: ch.channelId }, _toDisplayString(ch.name), 1));
                       }), 128))
                     ], 40, ["value"]),
@@ -2424,7 +2453,16 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                               ])
                             : _createCommentVNode("v-if", true)
                         ]),
-                        _createElementVNode("button", { type: "button", class: "cph-link-btn", style: { "font-size": "12px", color: "var(--accent)" }, onClick: () => $setup.switchTab("live") }, "实时流水 →")
+                        _createElementVNode("div", { class: "row", style: { gap: "6px" } }, [
+                          _createElementVNode("button", {
+                            type: "button",
+                            class: _normalizeClass(["pill", $setup.hideBlocked429Preview ? "blue" : "slate"]),
+                            style: { cursor: "pointer", "font-size": "10.5px", padding: "1px 7px" },
+                            title: "过滤本地 429 排队刷屏记录，只看真实上游调用",
+                            onClick: () => { $setup.hideBlocked429Preview = !$setup.hideBlocked429Preview; }
+                          }, _toDisplayString($setup.hideBlocked429Preview ? "已滤429排队" : "含429排队"), 3),
+                          _createElementVNode("button", { type: "button", class: "cph-link-btn", style: { "font-size": "12px", color: "var(--accent)" }, onClick: () => $setup.switchTab("live") }, "实时流水 →")
+                        ])
                       ]),
                       _createElementVNode("div", { class: "panel-body", style: { padding: "9px 11px" } }, [
                         ($setup.recentPreview.length > 0)
@@ -2512,7 +2550,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                       _createElementVNode("div", { class: "panel-body", style: { padding: "9px 11px" } }, [
                         _createElementVNode("div", { class: "cph-ops-grid" }, [
                           _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#pods") }, [
-                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (" + _toDisplayString(($setup.data && Array.isArray($setup.data.channels) ? $setup.data.channels.filter(c => c.channelId !== "custom-api").length : 15)) + ")", 1),
+                            _createElementVNode("span", { class: "cph-op-k" }, "反代分舱 (" + _toDisplayString(($setup.visibleChannels || []).filter(c => c.channelId !== "custom-api").length) + ")", 1),
                             _createElementVNode("span", { class: "cph-op-v" }, _toDisplayString($setup.srv ? $setup.srv.enabledAccounts + "/" + $setup.srv.totalAccounts + " 活跃号" : "进入分舱"), 1)
                           ]),
                           _createElementVNode("button", { type: "button", class: "cph-op-tile", onClick: () => $setup.goHash("#router") }, [
@@ -2887,6 +2925,8 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                   _createElementVNode("option", { value: "50" }, "50/页"),
                                   _createElementVNode("option", { value: "100" }, "100/页")
                                 ], 40, ["value"]),
+                                _createElementVNode("button", { type: "button", class: _normalizeClass(["btn sm", $setup.hideBlocked429Preview ? "primary" : ""]), onClick: () => { $setup.hideBlocked429Preview = !$setup.hideBlocked429Preview; $setup.resetLogQuery(); $setup.loadOverview(true); } }, _toDisplayString($setup.hideBlocked429Preview ? "已滤429排队" : "含429排队"), 3),
+                                _createElementVNode("button", { type: "button", class: "btn sm", onClick: $setup.deduplicateLogs }, "合并去重"),
                                 _createElementVNode("button", { type: "button", class: "btn sm", onClick: () => $setup.exportLogs("csv") }, "CSV"),
                                 _createElementVNode("button", { type: "button", class: "btn sm", onClick: () => $setup.exportLogs("json") }, "JSON"),
                                 _createElementVNode("button", { type: "button", class: "btn sm danger", onClick: $setup.clearLogs }, "清空")
@@ -2956,7 +2996,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                           ? _createElementVNode("span", { class: "pill green", style: { "font-size": "10px", padding: "0 5px" } }, "粘性")
                                           : _createCommentVNode("v-if", true),
                                         (isFailover)
-                                          ? _createElementVNode("span", { class: "pill amber", style: { "font-size": "10px", padding: "0 5px" } }, "切号×" + _toDisplayString(attempts), 1)
+                                          ? _createElementVNode("span", { class: _normalizeClass(["pill", row.account_id === "router-blocked" ? "slate" : "amber"]), style: { "font-size": "10px", padding: "0 5px" } }, (row.account_id === "router-blocked" ? "合并×" : "切号×") + _toDisplayString(attempts), 3)
                                           : _createCommentVNode("v-if", true)
                                       ]),
                                       (row.upstream_model && row.upstream_model !== row.model)
@@ -3080,7 +3120,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
               _createElementVNode("span", { class: "pill mono" }, "总耗时 " + _toDisplayString($setup.fmtMs($setup.detailRow.latency_ms)), 1),
               ($setup.rowTps($setup.detailRow)) ? _createElementVNode("span", { class: "pill green mono" }, _toDisplayString($setup.rowTps($setup.detailRow).toFixed(1)) + " tok/s", 1) : _createCommentVNode("v-if", true),
               (Number($setup.detailRow.sticky_hit) === 1) ? _createElementVNode("span", { class: "pill green" }, "粘性命中") : _createCommentVNode("v-if", true),
-              (($setup.detailRow.attempts_count || 1) > 1) ? _createElementVNode("span", { class: "pill amber" }, "切号尝试 " + _toDisplayString($setup.detailRow.attempts_count) + " 次", 1) : _createCommentVNode("v-if", true),
+              (($setup.detailRow.attempts_count || 1) > 1) ? _createElementVNode("span", { class: _normalizeClass(["pill", $setup.detailRow.account_id === "router-blocked" ? "slate" : "amber"]) }, ($setup.detailRow.account_id === "router-blocked" ? "合并拦截 " : "切号尝试 ") + _toDisplayString($setup.detailRow.attempts_count) + " 次", 3) : _createCommentVNode("v-if", true),
               _createElementVNode("span", { class: "pill mono" }, "入 " + _toDisplayString($setup.fmtNum($setup.detailRow.input_tokens)) + " · 出 " + _toDisplayString($setup.fmtNum($setup.detailRow.output_tokens)) + ($setup.detailRow.cached_tokens ? " · 缓 " + $setup.fmtNum($setup.detailRow.cached_tokens) : ""), 1),
               (Number($setup.detailRow.credits_cost || 0) > 0) ? _createElementVNode("span", { class: "pill amber mono" }, "积分 " + _toDisplayString($setup.fmtCredits($setup.detailRow.credits_cost)) + ($setup.detailRow.credit_multiplier != null ? " (×" + $setup.detailRow.credit_multiplier + ")" : ""), 1) : _createCommentVNode("v-if", true)
             ]),
@@ -7359,7 +7399,11 @@ export function create_SettingsRetryPanel() {
                           h('strong', null, cd.accountName),
                         ]),
                         h('td', { class: 'mono', style: { 'font-size': '12px' } }, cd.model === '*' ? '全部模型 (*)' : cd.model),
-                        h('td', { class: 'tabular' }, [h('span', { class: 'pill red' }, `${cd.consecutiveFailures} 次`)]),
+                        h('td', { class: 'tabular' }, [
+                          h('span', { class: 'pill red' }, `${cd.consecutiveFailures} 次`),
+                          cd.in429Sink ? h('span', { class: 'pill amber', style: { 'margin-left': '4px', 'font-size': '10px' } }, '429沉降') : null,
+                          cd.transientConcurrency ? h('span', { class: 'pill slate', style: { 'margin-left': '4px', 'font-size': '10px' } }, '并发退避') : null,
+                        ]),
                         h('td', { class: 'mono tabular', style: { 'font-weight': '600', color: 'var(--danger)' } }, fmtDur(remSec)),
                         h('td', { class: 'mono text-muted', style: { 'font-size': '11.5px', 'max-width': '280px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: cd.reason || '' }, cd.reason || '—'),
                         h('td', null, [
@@ -11898,7 +11942,7 @@ export function create_SettingsDisguiseWatchPanel() {
           newUps.value = { name: '', baseUrl: '', apiKey: '', clientFilter: '*', autoRegisterPush: true };
           const sr = res?.syncResult;
           if (sr?.ok) {
-            emit('notify', `已接入上游并同步 ${sr.appliedCount ?? 0} 项更新${sr.subscribed ? '（已自动注册实时推送回调）' : ''}`);
+            emit('notify', `已接入上游并同步 ${sr.appliedCount ?? 0} 项更新${sr.subscribed ? '（已自动注册实时推送回调）' : ''}${sr.pushWarning ? ` · ${sr.pushWarning}` : ''}`, sr.pushWarning ? 'warn' : undefined);
           } else if (sr?.error) {
             emit('notify', `上游已保存，首次同步未成功：${sr.error}`, 'warn');
           } else {
@@ -11919,7 +11963,7 @@ export function create_SettingsDisguiseWatchPanel() {
             method: 'POST',
             body: '{}',
           });
-          emit('notify', `同步 [${ups.name}] 完成：收到 ${res.receivedCount} 项，热生效 ${res.appliedCount} 项${res.subscribed ? '（推送回调已绑定）' : ''}`);
+          emit('notify', `同步 [${ups.name}] 完成：收到 ${res.receivedCount} 项，热生效 ${res.appliedCount} 项${res.subscribed ? '（推送回调已绑定）' : ''}${res.pushWarning ? ` · ${res.pushWarning}` : ''}`, res.pushWarning ? 'warn' : undefined);
           await Promise.all([loadPsStatus(), loadStatus()]);
         } catch (err) {
           emit('notify', err?.message || '同步上游失败', 'error');
@@ -12363,7 +12407,9 @@ export function create_SettingsDisguiseWatchPanel() {
                         h('input', { type: 'checkbox', checked: !!form.value.autoPush, onChange: (ev) => { form.value.autoPush = ev.target.checked; } }),
                         h('span', null, '自动对接推送给下游'),
                       ])
-                    : h('button', { class: 'btn sm', type: 'button', onClick: () => navigate('sync', 'down') }, '自动推送：前往发送端设置'),
+                    : (isReceiver.value
+                        ? null
+                        : h('button', { class: 'btn sm', type: 'button', onClick: () => navigate('sync', 'down') }, '自动推送：前往发送端设置')),
                   h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
                     h('input', { type: 'checkbox', checked: form.value.auditEnabled, onChange: ev => { form.value.auditEnabled = ev.target.checked; } }),
                     h('span', null, '巡检后执行审计'),
@@ -12539,29 +12585,37 @@ export function create_SettingsDisguiseWatchPanel() {
               ]),
             ]),
 
-            // Role switches: receiver vs publisher
-            h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: '10px' } }, [
-              h('div', { class: 'watch-role', 'data-role': 'up', style: { padding: '12px', border: focusRole.value === 'up' ? '1px solid var(--ink)' : '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
-                h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px' } }, [
-                  h('strong', { style: { 'font-size': '12.5px' } }, '接收端（对接上游，接收更新）'),
-                  h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
-                    h('input', { type: 'checkbox', checked: !!psForm.value.receiverEnabled, onChange: (ev) => toggleRole('receiverEnabled', ev.target.checked) }),
-                    h('span', null, '开启接收（立即保存）'),
-                  ]),
-                ]),
-                h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '开启后只需在下方填写上游地址与对方外接 Key 完成对接；本机仅暴露接收推送接口，不对外提供发布能力。'),
-              ]),
-              h('div', { class: 'watch-role', 'data-role': 'down', style: { padding: '12px', border: focusRole.value === 'down' ? '1px solid var(--ink)' : '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
-                h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px' } }, [
-                  h('strong', { style: { 'font-size': '12.5px' } }, '发送端（对外签发 Key / 主动推下游）'),
-                  h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
-                    h('input', { type: 'checkbox', checked: !!psForm.value.publisherEnabled, onChange: (ev) => toggleRole('publisherEnabled', ev.target.checked) }),
-                    h('span', null, '开启发送端（立即保存）'),
-                  ]),
-                ]),
-                h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '开启后才会显示外接 Key 签发、下游推送目标、全客户端协议目录与推送按钮。'),
-              ]),
-            ]),
+            // Role switches: isolate active single role (receiver-only hides sender UI, publisher-only hides receiver UI)
+            (() => {
+              const receiverOnly = isReceiver.value && !isPublisher.value;
+              const publisherOnly = isPublisher.value && !isReceiver.value;
+              return h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: '10px' } }, [
+                !publisherOnly
+                  ? h('div', { class: 'watch-role', 'data-role': 'up', style: { padding: '12px', border: focusRole.value === 'up' ? '1px solid var(--ink)' : '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
+                      h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px' } }, [
+                        h('strong', { style: { 'font-size': '12.5px' } }, '接收端（对接上游，接收更新）'),
+                        h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                          h('input', { type: 'checkbox', checked: !!psForm.value.receiverEnabled, onChange: (ev) => toggleRole('receiverEnabled', ev.target.checked) }),
+                          h('span', null, '开启接收（立即保存）'),
+                        ]),
+                      ]),
+                      h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '开启后只需在下方填写上游地址与对方外接 Key 完成对接；本机仅暴露接收推送接口，不对外提供发布能力。'),
+                    ])
+                  : null,
+                !receiverOnly
+                  ? h('div', { class: 'watch-role', 'data-role': 'down', style: { padding: '12px', border: focusRole.value === 'down' ? '1px solid var(--ink)' : '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)' } }, [
+                      h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px' } }, [
+                        h('strong', { style: { 'font-size': '12.5px' } }, '发送端（对外签发 Key / 主动推下游）'),
+                        h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                          h('input', { type: 'checkbox', checked: !!psForm.value.publisherEnabled, onChange: (ev) => toggleRole('publisherEnabled', ev.target.checked) }),
+                          h('span', null, '开启发送端（立即保存）'),
+                        ]),
+                      ]),
+                      h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, '开启后才会显示外接 Key 签发、下游推送目标、全客户端协议目录与推送按钮。'),
+                    ])
+                  : null,
+              ]);
+            })(),
 
             !psForm.value.enabled && (psForm.value.receiverEnabled || psForm.value.publisherEnabled)
               ? h('p', { class: 'watch-alert' }, '同步总开关已关闭。开启总开关并保存同步配置后，已选角色才会运行。') : null,
@@ -12731,7 +12785,7 @@ export function create_SettingsDisguiseWatchPanel() {
                       ]),
                       h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit,minmax(min(100%,140px),1fr))', gap: '5px' } }, [
                         h('input', { class: 'input', value: newSub.value.name, placeholder: '下游名', onInput: (ev) => { newSub.value.name = ev.target.value; } }),
-                        h('input', { class: 'input mono', value: newSub.value.callbackUrl, placeholder: 'https://b.com/api/protocol-sync/receive', onInput: (ev) => { newSub.value.callbackUrl = ev.target.value; } }),
+                        h('input', { class: 'input mono', value: newSub.value.callbackUrl, placeholder: 'https://b.com（自动补全 /api/protocol-sync/receive）', onInput: (ev) => { newSub.value.callbackUrl = ev.target.value; } }),
                         h('input', { class: 'input mono', type: 'password', value: newSub.value.callbackKey, placeholder: '下游接收密钥', onInput: (ev) => { newSub.value.callbackKey = ev.target.value; } }),
                         h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === 'add-sub', onClick: addManualSubscriber }, '添加'),
                       ]),
@@ -12748,6 +12802,9 @@ export function create_SettingsDisguiseWatchPanel() {
                                 h('span', { class: 'text-muted', style: { 'margin-left': '6px' } }, sub.source === 'key-subscribe' ? 'Key自动注册' : '手动'),
                                 sub.lastPushStatus
                                   ? h('span', { class: wt(['pill', sub.lastPushStatus === 'ok' ? 'green' : 'red']), style: { 'font-size': '10px', 'margin-left': '6px' } }, sub.lastPushStatus)
+                                  : null,
+                                sub.lastPushError
+                                  ? h('div', { style: { color: '#DC2626', 'font-size': '11px', 'margin-top': '2px' } }, `上次推送失败：${sub.lastPushError}`)
                                   : null,
                               ]),
                               h('div', { class: 'row', style: { gap: '4px' } }, [
@@ -12862,6 +12919,19 @@ export function create_SettingsDisguiseWatchPanel() {
                   ]),
                 ])
               : null,
+
+            // Subtle role-switch footer when single-role isolation is active
+            (isReceiver.value && !isPublisher.value)
+              ? h('div', { class: 'row', style: { 'justify-content': 'space-between', paddingTop: '8px', borderTop: '1px dashed var(--border)', gap: '8px' } }, [
+                  h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '当前为纯接收端模式，发送端界面与对外发布接口均已隐藏并禁用。'),
+                  h('button', { type: 'button', class: 'btn sm', disabled: psSaving.value, onClick: () => savePsConfig({}, { roleMode: 'publisher' }) }, '切换为纯发送端'),
+                ])
+              : (isPublisher.value && !isReceiver.value)
+                ? h('div', { class: 'row', style: { 'justify-content': 'space-between', paddingTop: '8px', borderTop: '1px dashed var(--border)', gap: '8px' } }, [
+                    h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '当前为纯发送端模式，接收端界面与上游接收接口均已隐藏并禁用。'),
+                    h('button', { type: 'button', class: 'btn sm', disabled: psSaving.value, onClick: () => savePsConfig({}, { roleMode: 'receiver' }) }, '切换为纯接收端'),
+                  ])
+                : null,
           ]),
         ]);
 
@@ -12888,13 +12958,19 @@ export function create_SettingsDisguiseWatchPanel() {
             if ((target === 'sync' ? syncError : watchError).value) refresh();
           },
         }, [h('strong', null, name), h('span', null, detail), h('small', null, hint)]);
+        const receiverOnly = receiver && !publisher;
+        const publisherOnly = publisher && !receiver;
         return h('div', { class: 'watch-entries' }, [
           entry('schedule', '自动更新', summary(w, watchError.value, w?.enabled ? `每 ${w?.intervalMin} 分钟巡检` : '定时巡检未开启'),
             `自动下载 · 热部署 · 告警${w?.autoDeploy ? '（已设自动部署）' : ''}`, 'settings'),
-          entry('up', '上游对接', summary(p, syncError.value, `${receiver ? '接收中' : '接收端关闭'} · ${psStatus.value?.upstreams?.length ?? 0} 个上游`),
-            receiver ? `${p.pullIntervalMin ? '每 ' + p.pullIntervalMin + ' 分钟拉取' : '仅推送或手动'} · ${p.autoApplyIncoming ? '自动生效' : '人工确认'}` : '接入上游 · 定时拉取 · 自动生效', 'sync', 'up'),
-          entry('down', '下游推送', summary(p, syncError.value, `${publisher ? '发送端开启' : '发送端关闭'} · ${psStatus.value?.subscribers?.length ?? 0} 个下游`),
-            '签发密钥 · 下游管理 · 推送设置', 'sync', 'down'),
+          !publisherOnly
+            ? entry('up', '上游对接', summary(p, syncError.value, `${receiver ? '接收中' : '接收端关闭'} · ${psStatus.value?.upstreams?.length ?? 0} 个上游`),
+                receiver ? `${p.pullIntervalMin ? '每 ' + p.pullIntervalMin + ' 分钟拉取' : '仅推送或手动'} · ${p.autoApplyIncoming ? '自动生效' : '人工确认'}` : '接入上游 · 定时拉取 · 自动生效', 'sync', 'up')
+            : null,
+          !receiverOnly
+            ? entry('down', '下游推送', summary(p, syncError.value, `${publisher ? '发送端开启' : '发送端关闭'} · ${psStatus.value?.subscribers?.length ?? 0} 个下游`),
+                '签发密钥 · 下游管理 · 推送设置', 'sync', 'down')
+            : null,
         ]);
       }
 
@@ -12929,568 +13005,3 @@ export function create_SettingsDisguiseWatchPanel() {
   });
 }
 
-export function create_SettingsMagpiePanel() {
-  const R = globalThis.__CPH_RUNTIME__;
-  const { defineComponent, ref, computed, onMounted, createVNode: h, normalizeClass: wt } = R.vue;
-  const Icon = R.Icon;
-
-  function fmtTimeBj(ts) {
-    if (!ts) return '—';
-    const ms = typeof ts === 'number' ? ts : Date.parse(String(ts));
-    if (!Number.isFinite(ms) || ms <= 0) return '—';
-    const d = new Date(ms + 8 * 3600_000);
-    const p = (n) => String(n).padStart(2, '0');
-    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
-  }
-  function fmtNum(n) {
-    const v = Number(n || 0);
-    if (!Number.isFinite(v)) return '0';
-    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
-    return v.toLocaleString();
-  }
-  function maskKey(k) {
-    const s = String(k || '');
-    if (!s) return '';
-    return s.length <= 8 ? '****' : `${s.slice(0, 4)}****${s.slice(-4)}`;
-  }
-
-  return defineComponent({
-    name: 'SettingsMagpiePanel',
-    emits: ['notify', 'open-channel', 'refresh-sidebar'],
-    setup(_props, { emit }) {
-      const status = ref(null);
-      const loading = ref(false);
-      const saving = ref(false);
-      const probing = ref(false);
-      const busy = ref('');
-      const revealedKey = ref('');
-      const importLink = ref(null);
-      const pluginFiles = ref([]);
-      const showPluginSource = ref(false);
-      const form = ref({
-        port: 3425,
-        baseUrl: 'http://127.0.0.1:3425',
-        appId: 'zyapi',
-        upstreamProtocol: 'auto',
-        providerName: 'ZYAPI',
-        keyName: 'Magpie 本地网关',
-        importModelsText: '',
-        allowAllChannels: false,
-      });
-
-      const probe = computed(() => status.value?.gateway || null);
-      const accounts = computed(() => status.value?.accounts || []);
-      const models = computed(() => status.value?.models || []);
-      const gatewayKey = computed(() => status.value?.gatewayKey || null);
-      const tab = ref('native');
-      const nativeUrl = ref('/api/magpie/web/?view=providers');
-      const startUrl = ref(nativeUrl.value);
-      const frame = ref(null), frameError = ref(''), frameKey = ref(0);
-      function frameLoaded() {
-        try {
-          const doc = frame.value?.contentDocument;
-          if (doc?.querySelector('#nav')) {
-            const syncLocation = () => {
-              const url = new URL(doc.location.href);
-              if (url.pathname === '/api/magpie/web/' && !url.searchParams.has('k')) nativeUrl.value = url.pathname + url.search;
-            };
-            doc.addEventListener('click', () => setTimeout(() => { if (frame.value?.contentDocument === doc) syncLocation(); }, 350));
-          }
-          frameError.value = doc?.querySelector('#nav') ? '' : '原生页面没有正常加载，请检查服务状态或重新登录后台。';
-        } catch { frameError.value = '无法读取 Magpie 页面，请检查同源代理配置。'; }
-      }
-      const service = createMagpieService(R, emit, { tab, accounts, connect: addLocalAccount, sync: syncModels, copy: copyText });
-      const saved = ref('');
-      const dirty = computed(() => saved.value !== JSON.stringify(form.value));
-      const locked = computed(() => Boolean(loading.value || saving.value || probing.value || busy.value));
-      const allModels = computed(() => (probe.value?.models || []).map(m => ({
-        ...m, modelId: m.id, magpieProvider: m.provider,
-      })));
-      const showAllModels = ref(false);
-      const modelSearch = ref('');
-      const filteredModels = computed(() => {
-        const list = showAllModels.value ? allModels.value : models.value;
-        const q = String(modelSearch.value || '').trim().toLowerCase();
-        if (!q) return list;
-        return list.filter((m) => String(m.modelId || '').toLowerCase().includes(q)
-          || String(m.magpieProvider || '').toLowerCase().includes(q)
-          || String(m.displayName || '').toLowerCase().includes(q));
-      });
-
-      function hydrate(st, reset = false) {
-        const previous = status.value;
-        status.value = st.gateway ? { ...st, lastProbeAt: Date.now() } : {
-          ...st, gateway: previous?.gateway, lastProbeAt: previous?.lastProbeAt || st.lastProbeAt,
-        };
-        if (!allModels.value.length || !models.value.length) showAllModels.value = !!allModels.value.length;
-        if (previous && !reset) return;
-        const c = st?.config || {};
-        form.value = {
-          port: Number(c.port || 3425),
-          baseUrl: c.baseUrl || `http://127.0.0.1:${Number(c.port || 3425)}`,
-          appId: c.appId || 'zyapi',
-          upstreamProtocol: c.upstreamProtocol || 'auto',
-          providerName: c.providerName || 'ZYAPI',
-          keyName: c.keyName || 'Magpie 本地网关',
-          importModelsText: Array.isArray(c.importModels) ? c.importModels.join(', ') : '',
-          allowAllChannels: Array.isArray(c.keyAllowedChannels) && c.keyAllowedChannels.includes('*'),
-        };
-        saved.value = JSON.stringify(form.value);
-      }
-
-      async function copyText(txt, label = '内容') {
-        if (!txt) return;
-        try {
-          if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(txt);
-            emit('notify', `已复制${label}`);
-            return;
-          }
-        } catch {}
-        window.prompt(`请复制${label}：`, txt);
-      }
-
-      async function loadStatus(doProbe = true) {
-        loading.value = true;
-        try {
-          hydrate(await R.apiFetch(`/api/magpie/status?probe=${doProbe ? '1' : '0'}`));
-        } catch (err) {
-          emit('notify', err?.message || '加载 Magpie 插件状态失败', 'error');
-        } finally {
-          loading.value = false;
-        }
-      }
-
-      async function saveConfig(withProbe = false) {
-        if (locked.value) return;
-        try {
-          const url = new URL(form.value.baseUrl.trim());
-          if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw Error();
-          form.value.port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
-        } catch {
-          return emit('notify', '请填写有效的 HTTP 或 HTTPS 网关地址，不含凭据、参数或片段', 'warn');
-        }
-        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(form.value.appId.trim())) return emit('notify', '应用标识需以字母或数字开头，最多 63 位，仅支持字母、数字、点、下划线和短横线', 'warn');
-        saving.value = true;
-        try {
-          const payload = {
-            port: Number(form.value.port),
-            baseUrl: form.value.baseUrl.trim(),
-            appId: form.value.appId.trim(),
-            upstreamProtocol: form.value.upstreamProtocol,
-            providerName: form.value.providerName.trim(),
-            keyName: form.value.keyName.trim(),
-            importModels: String(form.value.importModelsText || '').split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean),
-            keyAllowedChannels: form.value.allowAllChannels ? ['*'] : ['magpie'],
-            probe: Boolean(withProbe),
-          };
-          const res = await R.apiFetch('/api/magpie/config', { method: 'PATCH', body: JSON.stringify(payload) });
-          hydrate(res, true);
-          importLink.value = null;
-          showPluginSource.value = false;
-          emit('notify', 'Magpie 插件配置已保存');
-        } catch (err) {
-          emit('notify', err?.message || '保存 Magpie 插件配置失败', 'error');
-        } finally {
-          saving.value = false;
-        }
-      }
-
-      async function probeNow() {
-        if (probing.value) return;
-        probing.value = true;
-        try {
-          const res = await R.apiFetch('/api/magpie/probe', {
-            method: 'POST',
-            body: JSON.stringify({ baseUrl: form.value.baseUrl.trim(), appId: form.value.appId.trim(), timeoutMs: 3000 }),
-          });
-          const p = res?.probe || {};
-          if (p.online) {
-            emit('notify', `Magpie 网关在线 · v${p.version || '?'} · ${p.modelsCount || 0} 个模型 · ${p.accountsOn || 0}/${p.accountsCount || 0} 账户启用`);
-          } else {
-            emit('notify', p.error || 'Magpie 网关不在线', 'warn');
-          }
-          hydrate({ ...status.value, gateway: p });
-        } catch (err) {
-          emit('notify', err?.message || '探测 Magpie 网关失败', 'error');
-        } finally {
-          probing.value = false;
-        }
-      }
-
-      async function ensureGatewayKey(rotate = false) {
-        busy.value = rotate ? 'rotate-key' : 'ensure-key';
-        try {
-          const res = await R.apiFetch('/api/magpie/gateway-key', {
-            method: 'POST',
-            body: JSON.stringify({
-              rotate: Boolean(rotate),
-              name: form.value.keyName.trim(),
-              allowedChannels: form.value.allowAllChannels ? ['*'] : ['magpie'],
-            }),
-          });
-          revealedKey.value = res?.key?.keyValue || '';
-          importLink.value = null;
-          emit('notify', rotate ? '已轮换 Magpie 专用网关 API Key，请重新复制导入链接' : '已为 Magpie 生成 ZYAPI 网关专用 API Key');
-          await loadStatus(false);
-          emit('refresh-sidebar');
-        } catch (err) {
-          emit('notify', err?.message || '生成网关 API Key 失败', 'error');
-        } finally {
-          busy.value = '';
-        }
-      }
-
-      async function makeImportLink() {
-        busy.value = 'import-link';
-        try {
-          const res = await R.apiFetch('/api/magpie/import-link', {
-            method: 'POST',
-            body: JSON.stringify({ withKey: true }),
-          });
-          importLink.value = res?.importLink || null;
-          if (importLink.value?.schemeUrl) await copyText(importLink.value.schemeUrl, 'magpie:// 导入链接');
-          await loadStatus(false);
-          emit('refresh-sidebar');
-        } catch (err) {
-          emit('notify', err?.message || '生成 Magpie 导入链接失败', 'error');
-        } finally {
-          busy.value = '';
-        }
-      }
-
-      async function loadPluginSource() {
-        busy.value = 'plugin-source';
-        try {
-          const res = await R.apiFetch('/api/magpie/plugin-source?hubUrl=' + encodeURIComponent(location.origin));
-          pluginFiles.value = Array.isArray(res?.files) ? res.files : [];
-          const entry = pluginFiles.value.find(f => f.name === 'index.mjs');
-          if (!entry?.content) throw Error('未收到插件文件');
-          downloadFile('zyapi.mjs', entry.content);
-          showPluginSource.value = true;
-        } catch (err) {
-          emit('notify', err?.message || '获取 Magpie 提供者插件源码失败', 'error');
-        } finally {
-          busy.value = '';
-        }
-      }
-
-      function downloadFile(name, content) {
-        try {
-          const blob = new Blob([String(content || '')], { type: 'text/plain;charset=utf-8' });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = name;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 1500);
-        } catch (err) {
-          emit('notify', `下载失败：${err?.message || err}`, 'error');
-        }
-      }
-
-      async function addLocalAccount(managed = false) {
-        const isLocal = managed === true;
-        const baseUrl = isLocal ? 'http://127.0.0.1:3425' : form.value.baseUrl.trim();
-        if (accounts.value.some(a => a.baseUrl === baseUrl && !a.pin && a.appId === (isLocal ? 'zyapi' : form.value.appId.trim()))) {
-          return emit('notify', '此网关与应用标识已接入', 'warn');
-        }
-        busy.value = 'add-account';
-        try {
-          const res = await R.apiFetch('/api/channels/magpie/accounts', {
-            method: 'POST',
-            body: JSON.stringify({
-              name: `Magpie-${new URL(baseUrl).host}`,
-              proxyMode: 'direct',
-              credentials: {
-                baseUrl,
-                appId: isLocal ? 'zyapi' : form.value.appId.trim(),
-                upstreamProtocol: isLocal ? 'auto' : form.value.upstreamProtocol,
-              },
-            }),
-          });
-          emit('notify', `已添加 Magpie 网关账号：${res?.account?.name || ''}`);
-          await loadStatus(false);
-          emit('refresh-sidebar');
-        } catch (err) {
-          emit('notify', err?.message || '添加 Magpie 网关账号失败', 'error');
-        } finally {
-          busy.value = '';
-        }
-      }
-
-      async function syncModels(accountId) {
-        busy.value = 'sync-models';
-        try {
-          const res = await R.apiFetch('/api/channels/magpie/models/sync', { method: 'POST', body: JSON.stringify(typeof accountId === 'string' ? { accountId } : {}) });
-          emit('notify', `已同步 Magpie 模型目录：新增 ${res?.addedCount ?? 0} · 更新 ${res?.updatedCount ?? 0}`);
-          await loadStatus(false);
-          emit('refresh-sidebar');
-        } catch (err) {
-          emit('notify', err?.message || '同步 Magpie 模型目录失败', 'error');
-        } finally {
-          busy.value = '';
-        }
-      }
-
-      async function runBalance(accId) {
-        busy.value = `balance:${accId}`;
-        try {
-          const res = await R.apiFetch('/api/channels/magpie/activities/get_balance/run', {
-            method: 'POST',
-            body: JSON.stringify({ accountId: accId }),
-          });
-          const r = res?.result || {};
-          emit('notify', r.message || (r.success ? '额度查询完成' : '额度查询失败'), r.success ? undefined : 'warn');
-          await loadStatus(false);
-          emit('refresh-sidebar');
-        } catch (err) {
-          emit('notify', err?.message || '查询 Magpie 网关额度失败', 'error');
-        } finally {
-          busy.value = '';
-        }
-      }
-
-      onMounted(() => { void loadStatus(false); });
-      R.vue.watch(() => [form.value.baseUrl, form.value.appId], () => {
-        if (dirty.value && status.value) {
-          status.value.gateway = null;
-          status.value.lastProbeAt = null;
-          showAllModels.value = false;
-        }
-      });
-
-      function row(label, value) {
-        return h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '10px', 'font-size': '12.5px', padding: '5px 0', 'border-bottom': '1px dashed var(--border)' } }, [
-          h('span', { class: 'text-muted' }, label),
-          h('span', { class: 'mono', style: { 'text-align': 'right' } }, value),
-        ]);
-      }
-
-      return () => {
-        const p = probe.value;
-        if (!['native', 'service'].includes(tab.value) && !status.value) return h('div', { class: 'workspace-body', role: 'status' }, loading.value ? '正在加载 Magpie 配置…' : [
-          '未能加载 Magpie 配置。', h('button', { class: 'btn', onClick: () => loadStatus(true) }, '重试'),
-        ]);
-        const online = Boolean(p && p.online);
-        const sections = [['native', 'Magpie 原版'], ['directory', '反代专区'], ['vendors', '已接入账号'], ['catalog', '模型与用量'], ['egress', '出口代理'], ['models', '分舱同步'], ['service', '服务管理'], ['gateway', '连接网关'], ['export', '客户端导出']];
-        const pages = ['native', 'service'].includes(tab.value) ? [] : [
-          h('section', { class: 'panel' }, [
-            h('div', { class: 'panel-header' }, [
-              h('div', null, [
-                h('div', { class: 'panel-title' }, '连接 Magpie 网关'),
-                h('div', { class: 'panel-subtitle' }, '由 ZYAPI 服务器发起连接。127.0.0.1 指服务器自身，不是浏览器所在的电脑。'),
-              ]),
-              h('div', { class: 'row', style: { gap: '8px' } }, [
-                h('button', { type: 'button', class: 'btn sm', disabled: loading.value || dirty.value, title: dirty.value ? '请先保存配置，或直接探测当前地址' : '刷新已保存的网关', onClick: () => loadStatus(true) }, [h(Icon, { name: 'refresh', size: 13 }), ' 刷新状态']),
-                h('button', { type: 'button', class: 'btn sm primary', disabled: probing.value, onClick: probeNow }, [h(Icon, { name: 'zap', size: 13 }), probing.value ? ' 探测中...' : ' 探测网关']),
-              ]),
-            ]),
-            h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: '16px' } }, [
-              h('div', null, [
-                h('div', { class: 'row', style: { gap: '8px', 'margin-bottom': '10px' } }, [
-                  h('span', { class: wt(['pill', !p ? 'slate' : online ? 'green' : 'red']) }, !p ? '尚未探测' : online ? '网关在线' : '网关离线'),
-                  h('span', { class: 'mono', style: { 'font-size': '12px' } }, p?.baseUrl || form.value.baseUrl),
-                  p?.version ? h('span', { class: 'pill blue' }, `v${p.version}`) : null,
-                ]),
-                row('连接状态', online ? `在线 · /api/hello name=magpie` : (p?.error || (loading.value || probing.value ? '检测中…' : '点击「探测网关」检查当前地址'))),
-                row('模型目录', online ? `${p.modelsCount || 0} 个${(p.modelsPreview || []).length ? ' · ' + p.modelsPreview.join(', ') : ''}` : '—'),
-                row('订阅账户', online ? `${p.accountsOn || 0} 启用 / ${p.accountsCount || 0} 总计` : '—'),
-                row('额度读取', online ? (p.quotasOk ? `${(p.quotas || []).length} 条配额卡片` : (p.quotasError ? `已拒绝：${p.quotasError}` : '不可用')) : '—'),
-                row('近 30 天用量', p?.usage ? `${fmtNum(p.usage.calls)} 次 · 输入 ${fmtNum(p.usage.input)} · 输出 ${fmtNum(p.usage.output)}${p.usage.cost ? ` · $${Number(p.usage.cost).toFixed(2)}` : ''}` : '—'),
-                row('最近探测', fmtTimeBj(status.value?.lastProbeAt)),
-              ]),
-              h('div', null, [
-                h('div', { class: 'grid-2' }, [
-                  h('div', { class: 'field' }, [
-                    h('label', null, '应用标识 appId（Usage 计数名）'),
-                    h('input', { class: 'input mono', value: form.value.appId, onInput: (e) => { form.value.appId = e.target.value; } }),
-                  ]),
-                ]),
-                h('div', { class: 'field' }, [
-                  h('label', null, 'Magpie 网关地址'),
-                  h('input', { class: 'input mono', value: form.value.baseUrl, placeholder: 'http://127.0.0.1:3425', onInput: (e) => { form.value.baseUrl = e.target.value; } }),
-                ]),
-                h('div', { class: 'grid-2' }, [
-                  h('div', { class: 'field' }, [
-                    h('label', null, '上游协议适配'),
-                    h('select', { class: 'select', value: form.value.upstreamProtocol, onChange: (e) => { form.value.upstreamProtocol = e.target.value; } }, [
-                      h('option', { value: 'auto' }, '自动（按请求协议适配）'),
-                      h('option', { value: 'openai-chat' }, 'OpenAI Chat'),
-                      h('option', { value: 'anthropic-messages' }, 'Anthropic Messages'),
-                      h('option', { value: 'openai-responses' }, 'OpenAI Responses'),
-                    ]),
-                  ]),
-                ]),
-                h('div', { class: 'row', style: { 'justify-content': 'flex-end', 'margin-top': '10px' } }, [
-                  h('button', { type: 'button', class: 'btn primary sm', disabled: saving.value, onClick: () => saveConfig(true) }, [h(Icon, { name: 'check', size: 13 }), saving.value ? ' 保存中...' : ' 保存并探测']),
-                ]),
-              ]),
-            ]),
-          ]),
-
-          h('section', { class: 'panel' }, [
-            h('div', { class: 'panel-header' }, [
-              h('div', null, [
-                h('div', { class: 'panel-title' }, 'Magpie 通道账号与模型'),
-                h('div', { class: 'panel-subtitle' }, '使用已保存的地址添加直连账号。需要网关密钥时，请通过账号管理添加。'),
-              ]),
-              h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                h('button', { type: 'button', class: 'btn sm', disabled: dirty.value || busy.value === 'add-account', onClick: addLocalAccount }, [h(Icon, { name: 'plus', size: 13 }), ' 添加所配置网关']),
-                h('button', { type: 'button', class: 'btn sm primary', disabled: (busy.value === 'sync-models' || accounts.value.length === 0), onClick: syncModels }, [h(Icon, { name: 'refresh', size: 13 }), busy.value === 'sync-models' ? ' 同步中...' : ' 同步模型目录']),
-              ]),
-            ]),
-            accounts.value.length === 0
-              ? h('div', { class: 'text-muted', style: { 'font-size': '12.5px' } }, '尚未添加 Magpie 网关账号。Magpie 未运行时也可先保存配置，稍后在分舱中手动添加。')
-              : h('div', { class: 'table-wrap' }, [
-                  h('table', null, [
-                    h('thead', null, [h('tr', null, [h('th', null, '账号'), h('th', null, '网关地址'), h('th', null, 'appId / pin'), h('th', null, '协议'), h('th', null, '额度'), h('th', null, '操作')])]),
-                    h('tbody', null, accounts.value.map((a) => h('tr', { key: a.id }, [
-                      h('td', null, [h('strong', null, a.name), a.enabled ? null : h('span', { class: 'pill red', style: { 'margin-left': '6px' } }, '停用')]),
-                      h('td', { class: 'mono', style: { 'font-size': '11.5px' } }, a.baseUrl || '—'),
-                      h('td', { class: 'mono', style: { 'font-size': '11.5px' } }, [a.appId || '—', a.pin ? ` / ${a.pin}` : '']),
-                      h('td', null, [h('span', { class: 'pill slate' }, a.upstreamProtocol || 'auto')]),
-                      h('td', { style: { 'font-size': '11.5px' } }, a.planName || (a.remainCredits != null ? `剩余 ${a.remainCredits}` : '—')),
-                      h('td', null, [
-                        h('button', { type: 'button', class: 'btn sm', disabled: busy.value === `balance:${a.id}`, onClick: () => runBalance(a.id) }, [h(Icon, { name: 'chart', size: 12 }), busy.value === `balance:${a.id}` ? ' 查询中...' : ' 查网关额度']),
-                      ]),
-                    ]))),
-                  ]),
-                ]),
-          ]),
-
-          h('section', { class: 'panel' }, [
-            h('div', { class: 'panel-header' }, [
-              h('div', null, [
-                h('div', { class: 'panel-title' }, `Magpie 模型目录（${showAllModels.value ? allModels.value.length : models.value.length} 个）`),
-                h('div', { class: 'panel-subtitle' }, `在线网关 /v1/models 返回 ${p?.modelsCount ?? '—'} 个对话模型；ZYAPI 已同步 ${models.value.filter((m) => m.enabled).length} 个启用模型。`),
-              ]),
-              h('div', { class: 'row', style: { gap: '8px' } }, [
-                h('input', { class: 'input mono', style: { width: '200px', height: '28px', 'font-size': '12px' }, placeholder: '搜索模型 ID / 提供者', value: modelSearch.value, onInput: (e) => { modelSearch.value = e.target.value; } }),
-                h('button', { type: 'button', class: 'btn sm', disabled: !allModels.value.length && !showAllModels.value, onClick: () => { showAllModels.value = !showAllModels.value; } }, showAllModels.value ? '仅看 ZYAPI 已同步' : '查看全部网关模型'),
-              ]),
-            ]),
-            (allModels.value.length === 0 && models.value.length === 0)
-              ? h('div', { class: 'text-muted', style: { 'font-size': '12.5px' } }, '暂无模型：请先探测在线 Magpie 网关，或在 magpie 分舱添加账号后点击「同步模型目录」。')
-              : filteredModels.value.length === 0
-                ? h('div', { class: 'text-muted', style: { 'font-size': '12.5px' } }, '没有匹配的模型')
-                : h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fill, minmax(min(100%, 220px), 1fr))', gap: '6px', 'max-height': '320px', overflow: 'auto' } }, filteredModels.value.map((m) => h('div', { key: m.modelId, style: { padding: '6px 8px', border: '1px solid var(--border)', 'border-radius': '6px', background: 'var(--surface-subtle)' } }, [
-                    h('div', { class: 'mono', style: { 'font-size': '11.5px', 'font-weight': 600, 'word-break': 'break-all' } }, m.modelId),
-                    h('div', { class: 'row', style: { gap: '4px', 'margin-top': '3px', 'flex-wrap': 'wrap' } }, [
-                      m.magpieProvider ? h('span', { class: 'pill slate', style: { 'font-size': '10px' } }, m.magpieProvider) : null,
-                      m.kind ? h('span', { class: 'pill blue', style: { 'font-size': '10px' } }, m.kind) : null,
-                      m.magpieKind && m.magpieKind !== 'chat' ? h('span', { class: 'pill amber', style: { 'font-size': '10px' } }, m.magpieKind) : null,
-                      m.reasoningEfforts && m.reasoningEfforts.length ? h('span', { class: 'pill slate', style: { 'font-size': '10px' } }, `思考 ${m.reasoningEfforts.join('/')}`) : null,
-                      m.contextWindow ? h('span', { class: 'pill slate', style: { 'font-size': '10px' } }, `${Math.round(m.contextWindow / 1000)}K`) : null,
-                    ]),
-                  ]))),
-          ]),
-
-          h('section', { class: 'panel' }, [
-            h('div', { class: 'panel-header' }, [
-              h('div', null, [
-                h('div', { class: 'panel-title' }, '安装 ZYAPI 提供者插件'),
-                h('div', { class: 'panel-subtitle' }, '在运行 Magpie 的电脑上安装，不需要在 ZYAPI 服务器启动 Magpie。'),
-              ]),
-              h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                h('button', { type: 'button', class: 'btn sm primary', disabled: dirty.value, onClick: loadPluginSource }, busy.value === 'plugin-source' ? '准备中…' : '下载 zyapi.mjs'),
-              ]),
-            ]),
-            h('div', { style: { display: 'grid', gap: '12px', fontSize: '13px', lineHeight: '1.7' } }, [
-              h('div', null, ['1. 下载单文件插件并保存在固定目录。文件不含密钥，连接到 ', h('code', null, location.origin)]),
-              h('div', null, '2. 在该目录打开终端，逐行执行。登录提示出现时，粘贴有目标模型权限的 ZYAPI 网关 API Key，不是管理员密码。'),
-              h('pre', { class: 'mono', style: { padding: '12px', background: 'var(--surface-subtle)', margin: 0 } }, 'magpie plugin add ./zyapi.mjs\nmagpie plugin login zyapi\nmagpie provider refresh zyapi\nmagpie models'),
-              h('div', null, '3. 在 Magpie 选择 zyapi/ 开头的模型。若列表为空，检查密钥权限、可用路由和模型白名单。不要把路由指回同一个 Magpie。'),
-              h('div', {class: 'text-muted'}, '只想使用兼容接口？也可以用下方的原生导入链接，不必重复安装。'),
-            ]),
-            h('details', { style: { marginTop: '18px' } }, [
-              h('summary', { style: { cursor: 'pointer' } }, '高级设置 · 模型白名单、专用密钥和原生导入'),
-            h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
-                  h('div', { class: 'field' }, [
-                    h('label', null, '导入时显示的供应商名称'),
-                    h('input', { class: 'input', value: form.value.providerName, onInput: (e) => { form.value.providerName = e.target.value; } }),
-                  ]),
-                h('div', { class: 'field' }, [
-                  h('label', null, '模型白名单（留空 = 由当前登录密钥发现模型）'),
-                  h('input', { class: 'input mono', value: form.value.importModelsText, placeholder: '如 gpt-5.5, claude-sonnet-4-6（逗号分隔）', onInput: (e) => { form.value.importModelsText = e.target.value; } }),
-                ]),
-                h('label', { class: 'field' }, ['网关 Key 名称', h('input', { class: 'input', maxlength: 80, value: form.value.keyName, onInput: e => { form.value.keyName = e.target.value; } })]),
-                h('label', { class: 'row', style: { gap: '6px', 'font-size': '12px' } }, [
-                  h('input', { type: 'checkbox', checked: form.value.allowAllChannels, onChange: (e) => { form.value.allowAllChannels = Boolean(e.target.checked); } }),
-                  h('span', null, 'Magpie 专用网关 Key 允许调用全部专区（默认仅允许 magpie 舱）'),
-                ]),
-              h('button', { class: 'btn sm', disabled: !dirty.value, onClick: () => saveConfig(false) }, '保存配置'),
-              h('div', {class: 'text-muted'}, '默认专用密钥只能访问 Magpie 分舱，不适合反向调用自身。建议在「管理 API Key」中单独授权所需的其他分舱。原生导入链接包含密钥，请勿分享。'),
-              h('div', { class: 'row' }, [
-                h('button', { type: 'button', class: 'btn sm', disabled: dirty.value || busy.value === 'ensure-key' || busy.value === 'rotate-key', onClick: () => ensureGatewayKey(false) }, [h(Icon, { name: 'key', size: 13 }), ' 获取网关 Key']),
-                h('button', { type: 'button', class: 'btn sm primary', disabled: dirty.value || busy.value === 'import-link', onClick: makeImportLink }, [h(Icon, { name: 'route', size: 13 }), busy.value === 'import-link' ? ' 生成中...' : ' 生成导入链接并复制']),
-              ]),
-              h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '专用网关 Key：'),
-                gatewayKey.value
-                  ? h('span', { class: 'mono', style: { 'font-size': '12px' } }, `${gatewayKey.value.name} · ${gatewayKey.value.masked} · 调用 ${gatewayKey.value.requestCount || 0} 次`)
-                  : h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, '尚未生成（点击「获取网关 Key」）'),
-                revealedKey.value
-                  ? h('button', { type: 'button', class: 'btn sm', onClick: () => copyText(revealedKey.value, '网关 API Key') }, [h(Icon, { name: 'copy', size: 12 }), ' 复制 Key'])
-                  : null,
-                gatewayKey.value
-                  ? h('button', { type: 'button', class: 'btn sm', onClick: () => { if (!dirty.value && window.confirm('轮换后旧导入链接立即失效，确认轮换？')) void ensureGatewayKey(true); } }, '轮换 Key')
-                  : null,
-              ]),
-              importLink.value
-                ? h('div', { style: { padding: '10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '6px' } }, [
-                    h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px' } }, [
-                      h('strong', { style: { 'font-size': '12.5px' } }, 'magpie:// 导入链接（含密钥，请勿转发）'),
-                      h('button', { type: 'button', class: 'btn sm', onClick: () => copyText(importLink.value.schemeUrl, 'magpie:// 导入链接') }, [h(Icon, { name: 'copy', size: 12 }), ' 复制']),
-                    ]),
-
-                    h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px' } }, [
-                      h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '网页版 / GitHub 不支持自定义 scheme 时使用：'),
-                      h('button', { type: 'button', class: 'btn sm', onClick: () => copyText(importLink.value.webUrl, 'usemagpie.ai 导入链接') }, [h(Icon, { name: 'globe', size: 12 }), ' 复制网页版链接']),
-                    ]),
-
-                    h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px' } }, [
-                      h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '终端导入命令：'),
-                      h('button', { type: 'button', class: 'btn sm', onClick: () => copyText(importLink.value.cliCommand, 'CLI 命令') }, [h(Icon, { name: 'copy', size: 12 }), ' 复制命令']),
-                    ]),
-
-                  ])
-                : null,
-            ]),
-            ]),
-            showPluginSource.value ? h('details', { style: { marginTop: '14px' } }, [
-              h('summary', { style: { cursor: 'pointer' } }, '查看已下载的插件源码'),
-              h('pre', { class: 'mono', style: { maxHeight: '300px', overflow: 'auto' } }, pluginFiles.value.find(f => f.name === 'index.mjs')?.content),
-            ]) : null,
-          ]),
-        ];
-        const content = ['directory', 'service', 'vendors', 'catalog', 'egress'].includes(tab.value) ? service.render(tab.value) : tab.value === 'gateway' ? [pages[0]] : tab.value === 'models' ? [pages[1], pages[2]] : [pages[3]];
-        return h('div', { class: 'magpie-page', style: { height: '100%', display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'auto' } }, [
-          h('style', null, `.magpie-page .row,.magpie-page .panel-header{flex-wrap:wrap;gap:8px}.magpie-page .panel,.magpie-page .panel *{min-width:0;overflow-wrap:anywhere}.magpie-page .table-wrap{overflow:auto}.magpie-page .table-wrap table{min-width:650px}.magpie-page .grid-2{grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))}.magpie-page .field{margin-bottom:10px}.magpie-page pre{white-space:pre-wrap}.magpie-page .panel-header>div:first-child{flex:1 1 275px}`),
-          h('header', { class: 'page-header' }, [h('div', { class: 'page-header-inner' }, [
-            h('div', { class: 'page-header-top' }, [h('h1', { class: 'page-title' }, 'Magpie'),
-              tab.value === 'native' ? h('div', {class: 'row', style: {gap: '8px'}}, [
-                h('button', {class: 'btn sm', onClick: () => { frameError.value = ''; startUrl.value = nativeUrl.value; frameKey.value++; }}, '刷新原版'),
-                h('a', {class: 'btn sm', href: nativeUrl.value, target: '_blank', rel: 'noopener noreferrer'}, '独立窗口'),
-              ]) : tab.value === 'export' ? h('a', { class: 'btn sm', href: '#settings/keys' }, '管理 API Key') : h('button', { class: 'btn sm', onClick: () => emit('open-channel', 'magpie', 'accounts') }, '分舱账号')]),
-            h('nav', { class: 'row', 'aria-label': 'Magpie 功能' }, sections.map(([id, title]) => h('button', {
-              class: wt(['tab-btn', { active: tab.value === id }]), 'aria-pressed': tab.value === id, disabled: locked.value || dirty.value,
-              onClick: () => { if (tab.value === id) return; if (tab.value === 'native') service.refresh(); service.clear(); tab.value = id; if (id === 'egress') service.loadProxy(); revealedKey.value = ''; importLink.value = null; },
-            }, title))),
-          ])]),
-          h('div', { class: 'magpie-native', style: { flex: '1 1 auto', display: tab.value === 'native' ? 'flex' : 'none', flexDirection: 'column', minHeight: 'max(420px, calc(100dvh - 250px))' } }, [
-            frameError.value && h('div', {role: 'alert', class: 'panel'}, [frameError.value, h('button', {class: 'btn sm', onClick: () => { tab.value = 'service'; }}, '服务管理')]),
-            h('iframe', { key: frameKey.value, ref: frame, src: startUrl.value, title: 'Magpie 原生控制台', onLoad: frameLoaded,
-              allow: 'clipboard-write', style: { width: '100%', border: 0, display: 'block', flex: '1 1 auto', minHeight: '420px' } }),
-          ]),
-          tab.value !== 'native' && h('div', { class: 'workspace-body', key: tab.value }, [
-            dirty.value ? h('div', { role: 'status' }, ['有未保存的配置。', h('button', { class: 'btn sm', disabled: locked.value, onClick: () => { form.value = JSON.parse(saved.value); } }, '放弃修改')]) : null,
-            h('fieldset', { disabled: locked.value, style: { display: 'grid', gridTemplateColumns: 'minmax(0,1fr)', gap: '14px', margin: 0, padding: 0, border: 0, minWidth: 0 } }, content),
-          ]),
-        ]);
-      };
-    },
-  });
-}

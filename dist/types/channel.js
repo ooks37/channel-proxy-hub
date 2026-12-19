@@ -26,7 +26,6 @@ export const CHANNEL_IDS = [
     'codex',
     'gemini',
     'antigravity',
-    'magpie',
     'custom-api',
 ];
 export function isChannelId(value) {

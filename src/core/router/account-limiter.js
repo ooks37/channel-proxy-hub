@@ -10,7 +10,7 @@ function stripKnownModelPrefix(m) {
         const prefix = s.slice(0, slashIdx);
         if ([
             'autoclaw-cn', 'autoclaw-intl', 'zcode-cn', 'zcode-intl', 'raccoon', 'modelscope-cn', 'modelscope-intl',
-            'qoder-cn', 'qoder-intl', 'codearts', 'huawei', 'loomy', 'imodel', 'imodel-anthropic', 'opencode', 'trae', 'workbuddy-cn', 'workbuddy-intl', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'bohr', 'codex', 'gemini', 'antigravity', 'agy', 'magpie',
+            'qoder-cn', 'qoder-intl', 'codearts', 'huawei', 'loomy', 'imodel', 'imodel-anthropic', 'opencode', 'trae', 'workbuddy-cn', 'workbuddy-intl', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'bohr', 'codex', 'gemini', 'antigravity', 'agy',
             'deepseek-ai', 'qwen', 'zhipuai', 'anthropic', 'openai', 'google', 'moonshotai', 'minimax',
         ].includes(prefix)) {
             s = s.slice(slashIdx + 1);

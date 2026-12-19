@@ -97,7 +97,6 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'gemini', label: 'Gemini Web (gemini.google.com)', channelId: 'gemini', version: CLIENT_VERSION_DEFAULTS.gemini.version, autoProbe: false },
     { key: 'geminiCli', label: 'Gemini CLI (CloudCode reference)', channelId: 'antigravity', version: CLIENT_VERSION_DEFAULTS.geminiCli.version, autoProbe: true },
     { key: 'antigravity', label: 'Antigravity CLI (agy)', channelId: 'antigravity', version: CLIENT_VERSION_DEFAULTS.antigravity.version, autoProbe: false },
-    { key: 'magpie', label: 'Magpie 本地网关 (usemagpie.ai)', channelId: 'magpie', version: '1.0.0', autoProbe: false },
     { key: 'doubaoWork', label: '豆包工作桌面版', channelId: 'doubao-work', version: CLIENT_VERSION_DEFAULTS.doubao.version, autoProbe: false },
     { key: 'modelscopeIntl', label: 'ModelScope 国际版', channelId: 'modelscope-intl', version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: false },
     { key: 'qoderIntl', label: 'Qoder 国际版', channelId: 'qoder-intl', version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: false },
@@ -223,9 +222,12 @@ function matchesClientFilter(filterList, clientKey) {
     return filterList.includes(clientKey);
 }
 
-function normalizeUrlOrThrow(raw, label = 'URL', { allowLocalInTest = true } = {}) {
-    const s = String(raw || '').trim().replace(/\/+$/, '');
+function normalizeUrlOrThrow(raw, label = 'URL', { allowLocalInTest = true, stripSyncEndpoint = false } = {}) {
+    let s = String(raw || '').trim().replace(/\/+$/, '');
     if (!s) throw new Error(`${label} 不能为空`);
+    if (stripSyncEndpoint) {
+        s = s.replace(/\/api\/protocol-sync\/(?:receive|feed|subscribe|unsubscribe)\/?$/i, '').replace(/\/+$/, '');
+    }
     let parsed;
     try {
         parsed = new URL(s);
@@ -453,12 +455,22 @@ export class ProtocolSyncManager {
         return Array.from(merged.values());
     }
 
+    getRoleMode() {
+        const cfg = this._state.config || {};
+        if (!cfg.enabled || (!cfg.receiverEnabled && !cfg.publisherEnabled)) return 'off';
+        if (cfg.receiverEnabled && cfg.publisherEnabled) return 'relay';
+        return cfg.receiverEnabled ? 'receiver' : 'publisher';
+    }
+
     getStatus() {
         const cfg = this._state.config;
+        const roleMode = this.getRoleMode();
         return {
             ok: true,
+            roleMode,
             config: {
                 ...cfg,
+                roleMode,
                 hasReceiveKey: Boolean(cfg.receiveKey),
                 receiveKeyMasked: maskSyncKey(cfg.receiveKey),
                 receiveKey: undefined,
@@ -524,12 +536,34 @@ export class ProtocolSyncManager {
 
     saveConfig(patch = {}) {
         const next = { ...this._state.config };
+        if (typeof patch.roleMode === 'string') {
+            const mode = patch.roleMode.trim().toLowerCase();
+            if (mode === 'off') {
+                next.enabled = false;
+                next.receiverEnabled = false;
+                next.publisherEnabled = false;
+            } else if (mode === 'receiver') {
+                next.enabled = true;
+                next.receiverEnabled = true;
+                next.publisherEnabled = false;
+            } else if (mode === 'publisher') {
+                next.enabled = true;
+                next.receiverEnabled = false;
+                next.publisherEnabled = true;
+            } else if (mode === 'relay') {
+                next.enabled = true;
+                next.receiverEnabled = true;
+                next.publisherEnabled = true;
+            } else {
+                throw new Error('roleMode 仅支持 off / receiver / publisher / relay');
+            }
+        }
         if (patch.enabled !== undefined) next.enabled = Boolean(patch.enabled);
         if (patch.publisherEnabled !== undefined) next.publisherEnabled = Boolean(patch.publisherEnabled);
         if (patch.receiverEnabled !== undefined) next.receiverEnabled = Boolean(patch.receiverEnabled);
         // Master switch follows the roles unless set explicitly: enabling a role turns the module on,
         // turning both roles off turns it off. Prevents "role shown on but every endpoint 403".
-        if (patch.enabled === undefined) {
+        if (patch.enabled === undefined && patch.roleMode === undefined) {
             if (patch.publisherEnabled === true || patch.receiverEnabled === true) next.enabled = true;
             else if ((patch.publisherEnabled !== undefined || patch.receiverEnabled !== undefined) && !next.publisherEnabled && !next.receiverEnabled) next.enabled = false;
         }
@@ -539,7 +573,7 @@ export class ProtocolSyncManager {
         if (patch.nodeName !== undefined) next.nodeName = String(patch.nodeName || '').trim().slice(0, 64) || 'channel-proxy-hub';
         if (patch.selfPublicUrl !== undefined) {
             const raw = String(patch.selfPublicUrl || '').trim();
-            next.selfPublicUrl = raw ? normalizeUrlOrThrow(raw, '本机公网地址') : '';
+            next.selfPublicUrl = raw ? normalizeUrlOrThrow(raw, '本机公网地址', { stripSyncEndpoint: true }) : '';
         }
         if (patch.receiveAllowedClients !== undefined) {
             next.receiveAllowedClients = sanitizeClientFilter(patch.receiveAllowedClients);
@@ -754,7 +788,13 @@ export class ProtocolSyncManager {
 
     // ── Downstream Push Subscribers ───────────────────────────────────────
     addSubscriber(input = {}, opts = {}) {
-        const callbackUrl = normalizeUrlOrThrow(input.callbackUrl, '下游推送地址');
+        let callbackUrl = normalizeUrlOrThrow(input.callbackUrl, '下游推送地址');
+        try {
+            const parsedCb = new URL(callbackUrl);
+            if (!parsedCb.pathname || parsedCb.pathname === '/') {
+                callbackUrl = `${parsedCb.origin}/api/protocol-sync/receive`;
+            }
+        } catch { /* already validated */ }
         const callbackKey = String(input.callbackKey || '').trim();
         if (!callbackKey || callbackKey.length < 12) {
             throw new Error('下游接收密钥长度不能少于 12 位');
@@ -834,8 +874,9 @@ export class ProtocolSyncManager {
         return Boolean(cfg.enabled && cfg.publisherEnabled && (this._state.subscribers || []).some((s) => s.enabled !== false));
     }
 
-    buildFeedPayload({ allowedClients = ['*'], onlyKeys = null } = {}) {
+    buildFeedPayload({ allowedClients = ['*'], onlyKeys = null, overrideVersions = null } = {}) {
         const all = this.listEffectiveClients();
+        const overrides = overrideVersions && typeof overrideVersions === 'object' ? overrideVersions : null;
         const items = all.filter((c) => {
             if (!matchesClientFilter(allowedClients, c.key)) return false;
             if (Array.isArray(onlyKeys) && onlyKeys.length > 0 && !onlyKeys.includes(c.key)) return false;
@@ -844,7 +885,7 @@ export class ProtocolSyncManager {
             key: c.key,
             label: c.label,
             channelId: c.channelId,
-            version: c.version,
+            version: (overrides && typeof overrides[c.key] === 'string' && overrides[c.key].trim()) ? overrides[c.key].trim() : c.version,
             userAgent: c.userAgent || '',
             headers: c.headers || {},
             notes: c.notes || '',
@@ -856,19 +897,29 @@ export class ProtocolSyncManager {
             ok: true,
             protocolVersion: 1,
             sourceNode: this._state.config.nodeName || 'channel-proxy-hub',
+            sourceOrigin: this._state.config.selfPublicUrl ? (() => { try { return new URL(this._state.config.selfPublicUrl).origin; } catch { return ''; } })() : '',
             revision: this._state.revision,
             generatedAt: new Date().toISOString(),
             clients: items,
         };
     }
 
-    async pushToSubscribers({ clientKeys = null, trigger = 'manual', subscriberId = null } = {}) {
+    async pushToSubscribers({ clientKeys = null, trigger = 'manual', subscriberId = null, overrideVersions = null, excludeOrigins = null } = {}) {
         if (!this._state.config.enabled || !this._state.config.publisherEnabled) {
             return { ok: false, skipped: 'publisher_disabled', results: [] };
         }
+        const excludedSet = excludeOrigins
+            ? new Set(Array.from(excludeOrigins).map((o) => String(o || '').trim().toLowerCase()).filter(Boolean))
+            : null;
         const targets = (this._state.subscribers || []).filter((s) => {
             if (s.enabled === false) return false;
             if (subscriberId && s.id !== subscriberId) return false;
+            if (excludedSet && excludedSet.size > 0) {
+                try {
+                    const subOrigin = new URL(s.callbackUrl).origin.toLowerCase();
+                    if (excludedSet.has(subOrigin)) return false;
+                } catch { /* ignore */ }
+            }
             return true;
         });
         if (targets.length === 0) {
@@ -881,7 +932,7 @@ export class ProtocolSyncManager {
         const worker = async () => {
             while (cursor < targets.length) {
                 const i = cursor++;
-                results[i] = await this._pushOneSubscriber(targets[i], { onlyKeys, trigger });
+                results[i] = await this._pushOneSubscriber(targets[i], { onlyKeys, trigger, overrideVersions });
             }
         };
         await Promise.all(Array.from({ length: Math.min(PUSH_CONCURRENCY, targets.length) }, worker));
@@ -938,8 +989,8 @@ export class ProtocolSyncManager {
         }
     }
 
-    async _pushOneSubscriber(sub, { onlyKeys, trigger }) {
-        const payload = this.buildFeedPayload({ allowedClients: sub.clientKeys || ['*'], onlyKeys });
+    async _pushOneSubscriber(sub, { onlyKeys, trigger, overrideVersions = null }) {
+        const payload = this.buildFeedPayload({ allowedClients: sub.clientKeys || ['*'], onlyKeys, overrideVersions });
         if (payload.clients.length === 0) {
             return { id: sub.id, name: sub.name, ok: true, skipped: 'no_matching_clients' };
         }
@@ -1021,6 +1072,18 @@ export class ProtocolSyncManager {
                 message: `已实时热生效：${summary}${applied.applied.length > 5 ? ` 等共 ${applied.applied.length} 项` : ''}。`,
                 details: { sourceNode, applied: applied.applied },
             });
+        }
+        if (applied.applied.length > 0 && this._state.config.enabled && this._state.config.publisherEnabled && this._state.config.autoPushOnDetect) {
+            const excludeOrigins = [];
+            if (body?.sourceOrigin) excludeOrigins.push(String(body.sourceOrigin));
+            if (this._state.config.selfPublicUrl) {
+                try { excludeOrigins.push(new URL(this._state.config.selfPublicUrl).origin); } catch { /* ignore */ }
+            }
+            void this.pushToSubscribers({
+                clientKeys: applied.applied.map((a) => a.key),
+                trigger: 'cascade-receive',
+                excludeOrigins,
+            }).catch(() => {});
         }
         return {
             ok: true,
@@ -1189,12 +1252,23 @@ export class ProtocolSyncManager {
         this._state.incomingPending = leftover;
         this._pushHistory({ type: 'incoming-applied', applied: applied.map((a) => `${a.key}@${a.version}`), skipped: skipped.map((x) => `${x.key}@${x.version}`), dismissed: 0 });
         this._saveState();
+        if (applied.length > 0 && this._state.config.enabled && this._state.config.publisherEnabled && this._state.config.autoPushOnDetect) {
+            const excludeOrigins = [];
+            if (this._state.config.selfPublicUrl) {
+                try { excludeOrigins.push(new URL(this._state.config.selfPublicUrl).origin); } catch { /* ignore */ }
+            }
+            void this.pushToSubscribers({
+                clientKeys: applied.map((a) => a.key),
+                trigger: 'cascade-apply',
+                excludeOrigins,
+            }).catch(() => {});
+        }
         return { ok: true, applied, skipped, remaining: leftover.length };
     }
 
     // ── Outbound Upstream Sources (connect using someone else's external Key!) ──
     addUpstream(input = {}) {
-        const baseUrl = normalizeUrlOrThrow(input.baseUrl, '上游同步源地址');
+        const baseUrl = normalizeUrlOrThrow(input.baseUrl, '上游同步源地址', { stripSyncEndpoint: true });
         const apiKey = String(input.apiKey || '').trim();
         if (!apiKey || apiKey.length < 8) {
             throw new Error('请输入有效的上游外接 Key');
@@ -1243,7 +1317,11 @@ export class ProtocolSyncManager {
             throw err;
         }
         const cfg0 = this._state.config;
-        const shouldRegisterPush = (registerPush ?? ups.autoRegisterPush) && Boolean(cfg0.selfPublicUrl) && Boolean(cfg0.receiverEnabled);
+        const wantsPush = Boolean(registerPush ?? ups.autoRegisterPush);
+        const shouldRegisterPush = wantsPush && Boolean(cfg0.selfPublicUrl) && Boolean(cfg0.receiverEnabled);
+        let pushWarning = (wantsPush && !cfg0.selfPublicUrl)
+            ? '未配置本机公网地址，已降级为纯拉取模式（填写本机公网地址后可自动注册实时推送）'
+            : null;
         let res;
         let usedMode = 'pull';
         try {
@@ -1279,6 +1357,7 @@ export class ProtocolSyncManager {
                 // from upstream / SSRF block / subscribe rejected), still pull the feed so sync keeps working.
                 if (!res.ok) {
                     usedMode = 'pull-fallback';
+                    pushWarning = `上游实时推送订阅失败 (HTTP ${res.status})，已自动降级为拉取模式并完成同步`;
                     ups.subscribed = false;
                     res = await this._doFetch(`${ups.baseUrl}/api/protocol-sync/feed`, {
                         method: 'GET',
@@ -1336,6 +1415,7 @@ export class ProtocolSyncManager {
                 ok: true,
                 mode: usedMode,
                 subscribed: Boolean(liveUps.subscribed),
+                ...(pushWarning ? { pushWarning } : {}),
                 receivedCount: items.length,
                 appliedCount: applied.applied.length,
                 applied: applied.applied,

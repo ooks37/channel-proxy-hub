@@ -259,15 +259,41 @@ export class GlobalSmartRouter {
         const weight = this.getAccountWeight(cand.account);
         let score = 100;
         score += h.recentSuccessRate * 45;
-        if (cand.sunk)
-            score -= 40;
+        if (cand.sunk) {
+            const canon = this.canonicalModel(cand.target.channelId, cand.target.upstreamModel);
+            const last429At = this.deps.cooldownRepo?.getLast429At
+                ? Math.max(
+                    this.deps.cooldownRepo.getLast429At(cand.account.id, canon, now),
+                    canon !== cand.target.upstreamModel ? this.deps.cooldownRepo.getLast429At(cand.account.id, cand.target.upstreamModel, now) : 0
+                )
+                : 0;
+            // Time-decayed 429 penalty: -50 right after 429, smoothly decaying to -20 near 30m window end
+            const freshness = last429At > 0 ? Math.max(0, Math.min(1, 1 - (now - last429At) / (30 * 60_000))) : 0.7;
+            score -= 20 + freshness * 30;
+        }
+        score -= Math.min(18, (h.rateLimitCount || 0) * 4);
         score -= Math.min(30, h.consecutiveErrors * 10);
         if (latMs != null && Number.isFinite(latMs)) {
             score -= Math.min(25, (latMs / 1000) * 1.4);
         }
-        score -= loadRatio * 18;
+        score -= loadRatio * 22;
         score -= Math.min(15, Math.max(0, (Number(cand.target.priority || 1) - 1) * 3));
         score += Math.min(10, Math.log2(Math.max(1, weight)) * 2.2);
+        if (!cand.sunk && h.consecutiveErrors === 0 && cand.expInfo?.hasExpiring) {
+            score += 8;
+        }
+        // Deprioritize accounts bound to a known-unhealthy proxy so healthy-proxy accounts always win first
+        if (cand.account.proxyMode === 'bound' && cand.account.proxyId && this.deps.proxyRepo?.getById) {
+            try {
+                const boundPx = this.deps.proxyRepo.getById(cand.account.proxyId);
+                if (boundPx && boundPx.probeOk === false) {
+                    score -= 120;
+                }
+            }
+            catch {
+                // ignore proxy lookup failure
+            }
+        }
         return Math.round(score * 10) / 10;
     }
     registerInFlightRequest(entry) {
@@ -586,7 +612,7 @@ export class GlobalSmartRouter {
             return false;
         return this.getInFlightCount(acc.id) >= this.getEffectiveMaxConcurrency(acc, now) || this.getPacingUnlockAt(acc.id, now) > now;
     }
-    /** Deprioritizes accounts that hit 429 within the past 30 minutes (30m 429-Sink) below clean accounts */
+    /** Deprioritizes accounts that hit 429 within the past 30 minutes (30m 429-Sink) below clean accounts, ordering sunk accounts oldest-429 first */
     apply429SinkSort(accounts, upstreamModel, now) {
         if (!this.deps.cooldownRepo || accounts.length <= 1)
             return accounts;
@@ -594,15 +620,24 @@ export class GlobalSmartRouter {
         const sunk = [];
         for (const acc of accounts) {
             const canon = this.canonicalModel(acc.channelId, upstreamModel);
-            if (this.deps.cooldownRepo.isIn429Sink(acc.id, canon, now) ||
-                (canon !== upstreamModel && this.deps.cooldownRepo.isIn429Sink(acc.id, upstreamModel, now))) {
-                sunk.push(acc);
+            const last429At = this.deps.cooldownRepo.getLast429At
+                ? Math.max(
+                    this.deps.cooldownRepo.getLast429At(acc.id, canon, now),
+                    canon !== upstreamModel ? this.deps.cooldownRepo.getLast429At(acc.id, upstreamModel, now) : 0
+                )
+                : (this.deps.cooldownRepo.isIn429Sink(acc.id, canon, now) ||
+                    (canon !== upstreamModel && this.deps.cooldownRepo.isIn429Sink(acc.id, upstreamModel, now)) ? now : 0);
+            if (last429At > 0) {
+                sunk.push({ acc, last429At });
             }
             else {
                 clean.push(acc);
             }
         }
-        return clean.length > 0 && sunk.length > 0 ? [...clean, ...sunk] : accounts;
+        if (sunk.length > 1) {
+            sunk.sort((a, b) => a.last429At - b.last429At);
+        }
+        return sunk.length > 0 ? [...clean, ...sunk.map((x) => x.acc)] : accounts;
     }
     async acquireChannelLease(channelId, upstreamModel, options = {}) {
         const directStrat = options.strategy || 'expiry-first';
@@ -647,6 +682,11 @@ export class GlobalSmartRouter {
     }
     listLearnedContextLimits() {
         return this.contextLimits.listAll();
+    }
+    clearLearnedContextLimits() {
+        const count = this.contextLimits.listAll().length;
+        this.contextLimits.clear();
+        return count;
     }
     async acquireRouteLease(requestedModel, context = {}) {
         let route = this.deps.findRoute(requestedModel);
@@ -1091,8 +1131,21 @@ export class GlobalSmartRouter {
                     const accounts = this.deps.listChannelAccounts(sticky.channelId);
                     const acc = accounts.find((a) => a.id === sticky.accountId);
                     if (acc && this.isEligibleForModel(acc, target.upstreamModel, now, excludeAccountIds) && allowStickyForExpiringStrategy(target, acc)) {
-                        sticky.expiresAt = now + route.stickyTtlSec * 1000;
-                        return this.reserveSlot(route, stickyScope, target, acc, true, sessionKey, false);
+                        const canon = this.canonicalModel(target.channelId, target.upstreamModel);
+                        const stickySunk = Boolean(this.deps.cooldownRepo?.isIn429Sink(acc.id, canon, now) ||
+                            (canon !== target.upstreamModel && this.deps.cooldownRepo?.isIn429Sink(acc.id, target.upstreamModel, now)));
+                        const stickyHealth = this.getAccountHealth(acc.id, now);
+                        const stickyDegraded = stickySunk || stickyHealth.consecutiveErrors >= 2 || (stickyHealth.errCount >= 3 && stickyHealth.recentSuccessRate < 0.55);
+                        const hasCleanAlternative = stickyDegraded && getCandidates().some((c) => {
+                            if (c.account.id === acc.id) return false;
+                            if (c.sunk) return false;
+                            const ch = this.getAccountHealth(c.account.id, now);
+                            return ch.consecutiveErrors === 0;
+                        });
+                        if (!hasCleanAlternative) {
+                            sticky.expiresAt = now + route.stickyTtlSec * 1000;
+                            return this.reserveSlot(route, stickyScope, target, acc, true, sessionKey, false);
+                        }
                     }
                     if (acc && this.isStickyBusyOnly(acc, target.upstreamModel, now, excludeAccountIds)) {
                         if (!stickyOpts.allowStickyOverflow) {
@@ -1213,6 +1266,7 @@ export class GlobalSmartRouter {
                     return a.target.priority - b.target.priority;
                 })
                 .map((x) => x.target);
+            let sunkFallback = null;
             for (const target of costOrdered) {
                 const pinnedAcc = target.accountId ? String(target.accountId).trim() : '';
                 const accs = this.deps
@@ -1227,7 +1281,18 @@ export class GlobalSmartRouter {
                     getLatencyMs: (a) => this.getAccountLatencyMs(a, now),
                 };
                 const sorted = this.apply429SinkSort(sortEligibleAccounts(accs, effInner, this.inFlight, this.nextChannelCursor(target.channelId), now, selectorExtra), target.upstreamModel, now);
-                return this.reserveSlot(route, stickyScope, target, sorted[0], false, sessionKey, preserveExistingSticky);
+                const first = sorted[0];
+                const isSunk = Boolean(this.deps.cooldownRepo?.isIn429Sink?.(first.id, target.upstreamModel, now));
+                if (!isSunk) {
+                    return this.reserveSlot(route, stickyScope, target, first, false, sessionKey, preserveExistingSticky);
+                }
+                const last429At = this.deps.cooldownRepo?.getLast429At?.(first.id, target.upstreamModel, now) ?? Number.MAX_SAFE_INTEGER;
+                if (!sunkFallback || last429At < sunkFallback.last429At) {
+                    sunkFallback = { target, account: first, last429At };
+                }
+            }
+            if (sunkFallback) {
+                return this.reserveSlot(route, stickyScope, sunkFallback.target, sunkFallback.account, false, sessionKey, preserveExistingSticky);
             }
             return null;
         }
@@ -1240,6 +1305,7 @@ export class GlobalSmartRouter {
                 (t) => `${t.channelId}::${t.accountId || '*'}::${t.upstreamModel}`
             )
             : enabledTargets;
+        let sunkFallback = null;
         for (const target of orderedTargets) {
             const pinnedAcc = target.accountId ? String(target.accountId).trim() : '';
             let accs = this.deps
@@ -1280,7 +1346,18 @@ export class GlobalSmartRouter {
                 }
             }
             const sorted = this.apply429SinkSort(sortEligibleAccounts(accs, effectiveInnerStrategy, this.inFlight, this.nextChannelCursor(target.channelId), now, selectorExtra), target.upstreamModel, now);
-            return this.reserveSlot(route, stickyScope, target, sorted[0], false, sessionKey, preserveExistingSticky);
+            const first = sorted[0];
+            const isSunk = Boolean(this.deps.cooldownRepo?.isIn429Sink?.(first.id, target.upstreamModel, now));
+            if (!isSunk) {
+                return this.reserveSlot(route, stickyScope, target, first, false, sessionKey, preserveExistingSticky);
+            }
+            const last429At = this.deps.cooldownRepo?.getLast429At?.(first.id, target.upstreamModel, now) ?? Number.MAX_SAFE_INTEGER;
+            if (!sunkFallback || last429At < sunkFallback.last429At) {
+                sunkFallback = { target, account: first, last429At };
+            }
+        }
+        if (sunkFallback) {
+            return this.reserveSlot(route, stickyScope, sunkFallback.target, sunkFallback.account, false, sessionKey, preserveExistingSticky);
         }
         return null;
     }
@@ -1410,7 +1487,9 @@ export class GlobalSmartRouter {
             const cCfg = this.deps.getChannelConfig?.(t.channelId);
             const innerStrategy = route.strategy === 'balance-first'
                 ? 'balance-first'
-                : (cCfg?.loadBalanceStrategy || 'expiry-first');
+                : route.strategy === 'weighted-rr'
+                    ? (cCfg?.loadBalanceStrategy && cCfg.loadBalanceStrategy !== 'expiry-first' ? cCfg.loadBalanceStrategy : 'round-robin')
+                    : (cCfg?.loadBalanceStrategy || 'expiry-first');
             const totalW = eligibleAccs.reduce((s, a) => s + this.getAccountWeight(a), 0) || 1;
             const selectorExtra = {
                 getWeight: (a) => this.getAccountWeight(a),
@@ -1433,6 +1512,7 @@ export class GlobalSmartRouter {
                 };
                 rankedCandidates.push({
                     channelId: t.channelId,
+                    targetAccountId: t.accountId || '',
                     upstreamModel: t.upstreamModel,
                     targetPriority: t.priority,
                     targetWeight: Math.max(1, Number(t.weight ?? 1)),
@@ -1463,17 +1543,17 @@ export class GlobalSmartRouter {
         }
         else if (route.strategy === 'cost-first') {
             rankedCandidates.sort((a, b) => {
+                if (a.sunk429 !== b.sunk429) return a.sunk429 ? 1 : -1;
                 if (a.costTier !== b.costTier) return a.costTier - b.costTier;
                 if (a.costValue !== b.costValue) return a.costValue - b.costValue;
-                if (a.sunk429 !== b.sunk429) return a.sunk429 ? 1 : -1;
                 return a.targetPriority - b.targetPriority;
             });
         }
         else if (route.strategy === 'expiring-then-channel') {
             rankedCandidates.sort((a, b) => {
                 if (a.hasShortExpiring !== b.hasShortExpiring) return a.hasShortExpiring ? -1 : 1;
+                if (a.sunk429 !== b.sunk429) return a.sunk429 ? 1 : -1;
                 if (a.hasShortExpiring && b.hasShortExpiring) {
-                    if (a.sunk429 !== b.sunk429) return a.sunk429 ? 1 : -1;
                     const ae = a.nearestExpiryAt ?? Number.MAX_SAFE_INTEGER;
                     const be = b.nearestExpiryAt ?? Number.MAX_SAFE_INTEGER;
                     if (ae !== be) return ae - be;
@@ -1492,9 +1572,19 @@ export class GlobalSmartRouter {
         }
         else if (route.strategy === 'weighted-rr' && activeTargets.length > 1) {
             const curRt = this.routeCursors.get(route.id) ?? 0;
-            const order = buildSmoothWeightedOrder(activeTargets, (t) => Math.max(1, Math.min(20, Math.round(t.weight ?? 1))), curRt, (t) => `${t.channelId}::${t.accountId || '*'}::${t.upstreamModel}`);
-            const rankMap = new Map(order.map((t, idx) => [`${t.channelId}::${t.upstreamModel}`, idx]));
-            rankedCandidates.sort((a, b) => (rankMap.get(`${a.channelId}::${a.upstreamModel}`) ?? 999) - (rankMap.get(`${b.channelId}::${b.upstreamModel}`) ?? 999));
+            const targetKey = (t) => `${t.channelId}::${t.accountId || '*'}::${t.upstreamModel}`;
+            const order = buildSmoothWeightedOrder(activeTargets, (t) => Math.max(1, Math.min(20, Math.round(t.weight ?? 1))), curRt, targetKey);
+            const rankMap = new Map(order.map((t, idx) => [targetKey(t), idx]));
+            rankedCandidates.sort((a, b) => {
+                if (a.sunk429 !== b.sunk429) return a.sunk429 ? 1 : -1;
+                return (rankMap.get(`${a.channelId}::${a.targetAccountId || '*'}::${a.upstreamModel}`) ?? 999) - (rankMap.get(`${b.channelId}::${b.targetAccountId || '*'}::${b.upstreamModel}`) ?? 999);
+            });
+        }
+        else {
+            rankedCandidates.sort((a, b) => {
+                if (a.sunk429 !== b.sunk429) return a.sunk429 ? 1 : -1;
+                return a.targetPriority - b.targetPriority;
+            });
         }
         const selected = stickyMatch?.eligible
             ? rankedCandidates.find((c) => c.accountId === stickyMatch.accountId && c.channelId === stickyMatch.channelId) || rankedCandidates[0] || null
@@ -1613,13 +1703,35 @@ export class GlobalSmartRouter {
                 }
                 const targetModelKey = outcome.accountWide ? '*' : canonModel;
                 if (this.deps.cooldownRepo) {
-                    this.deps.cooldownRepo.recordFailure(lease.account.id, targetModelKey, {
+                    const cdRec = this.deps.cooldownRepo.recordFailure(lease.account.id, targetModelKey, {
                         is429: outcome.is429 ?? outcome.rateLimited,
                         cooldownMs: outcome.cooldownMs,
                         reason: outcome.reason,
                         transientConcurrency: Boolean(outcome.transientConcurrency),
                         retryAfterMs: outcome.retryAfterMs,
                     });
+                    // Auto-isolate dead accounts after >= 3 consecutive 401/403 auth failures (12h cooldown + deduplicated alert)
+                    if (outcome.authFailure && cdRec && cdRec.consecutiveFailures >= 3) {
+                        const isoReason = `[自动隔离·连续${cdRec.consecutiveFailures}次鉴权失效] ${String(outcome.reason || '401/403').slice(0, 90)}`;
+                        this.deps.cooldownRepo.recordFailure(lease.account.id, '*', {
+                            is429: false,
+                            cooldownMs: 12 * 3600_000,
+                            reason: isoReason,
+                        });
+                        void this.deps.notifier?.notify({
+                            event: 'account_auth_isolated',
+                            level: 'critical',
+                            targetId: lease.account.id,
+                            title: `[${lease.channelId}] 账号连续鉴权失效已自动隔离 12 小时`,
+                            message: `账号 ${lease.account.name} (${lease.account.id}) 连续 ${cdRec.consecutiveFailures} 次触发 401/403 令牌失效，已自动进入 12 小时全模型隔离冷却。请前往面板重新登录或停用该账号。`,
+                            details: {
+                                channelId: lease.channelId,
+                                accountId: lease.account.id,
+                                accountName: lease.account.name,
+                                consecutiveFailures: cdRec.consecutiveFailures,
+                            },
+                        });
+                    }
                 }
                 else {
                     const cooldownUntil = nowRel + (outcome.cooldownMs ?? 60_000);

@@ -1,4 +1,5 @@
 /* ZYAPI Flagship Global Router Command Center (v2 — Telemetry, Smart Health/Cost, Dry-Run Simulator & Optimizer) */
+import { createVisibility } from './cph-visibility.js?v=1.17.0';
 
 const ROUTE_STRATEGIES = [
   { value: 'channel-then-expiry', short: '顺位 · 舱内策略', label: '按渠道顺位优先（舱内尊重各分舱选号/权重策略）', pill: 'blue', desc: '按 P1→P2→P3 顺位逐级兜底；进入目标分舱后自动执行该分舱配置的选号策略（如按账号权重 Weighted-RR / FEFO / 低延迟）。' },
@@ -31,7 +32,7 @@ const CTX_SIM_PRESETS = [
   { label: '800K 极限(1M档)', tokens: 800000 },
 ];
 
-export const CANONICAL_PREFIXES = ['pro/', 'sn-', 'trae-', 'zaicoding_', 'zai_', 'anthropic/', 'openai/', 'google/', 'deepseek-ai/', 'qwen/', 'meta-llama/', 'z-ai/', 'raccoon/', 'workbuddy-cn/', 'workbuddy-intl/', 'zcode-cn/', 'zcode-intl/', 'autoclaw-cn/', 'autoclaw-intl/', 'modelscope-cn/', 'modelscope-intl/', 'qoder-cn/', 'qoder-intl/', 'codearts/', 'huawei/', 'loomy/', 'imodel/', 'imodel-anthropic/', 'opencode/', 'officeace/', 'doubao/', 'doubao-work/', 'stepcode/', 'kimi-work/', 'kiro/', 'aws-quick/', 'phanthy-work/', 'bohrium/', 'bohr/', 'codex/', 'chatgpt/', 'gemini/', 'antigravity/', 'agy/', 'magpie/'];
+export const CANONICAL_PREFIXES = ['pro/', 'sn-', 'trae-', 'zaicoding_', 'zai_', 'anthropic/', 'openai/', 'google/', 'deepseek-ai/', 'qwen/', 'meta-llama/', 'z-ai/', 'raccoon/', 'workbuddy-cn/', 'workbuddy-intl/', 'zcode-cn/', 'zcode-intl/', 'autoclaw-cn/', 'autoclaw-intl/', 'modelscope-cn/', 'modelscope-intl/', 'qoder-cn/', 'qoder-intl/', 'codearts/', 'huawei/', 'loomy/', 'imodel/', 'imodel-anthropic/', 'opencode/', 'officeace/', 'doubao/', 'doubao-work/', 'stepcode/', 'kimi-work/', 'kiro/', 'aws-quick/', 'phanthy-work/', 'bohrium/', 'bohr/', 'codex/', 'chatgpt/', 'gemini/', 'antigravity/', 'agy/'];
 export function modelOptionLabel(m) {
   const uid = String(m?.upstreamId || m?.modelId || '').trim();
   const name = String(m?.displayName || m?.modelId || uid).trim();
@@ -41,7 +42,7 @@ export function normalizeCanonicalModelKey(raw) {
   return String(raw || '')
     .trim()
     .toLowerCase()
-    .replace(/^(pro\/|sn\-|trae\-|zaicoding\_|zai\_|anthropic\/|openai\/|google\/|deepseek\-ai\/|qwen\/|meta\-llama\/|z\-ai\/|raccoon\/|workbuddy\-cn\/|workbuddy\-intl\/|zcode\-cn\/|zcode\-intl\/|autoclaw\-cn\/|autoclaw\-intl\/|modelscope\-cn\/|modelscope\-intl\/|qoder\-cn\/|qoder\-intl\/|codearts\/|huawei\/|loomy\/|imodel\/|imodel\-anthropic\/|opencode\/|officeace\/|doubao\/|doubao\-work\/|stepcode\/|kimi\-work\/|kiro\/|aws\-quick\/|phanthy\-work\/|bohrium\/|bohr\/|codex\/|chatgpt\/|gemini\/|antigravity\/|agy\/|magpie\/)/, '')
+    .replace(/^(pro\/|sn\-|trae\-|zaicoding\_|zai\_|anthropic\/|openai\/|google\/|deepseek\-ai\/|qwen\/|meta\-llama\/|z\-ai\/|raccoon\/|workbuddy\-cn\/|workbuddy\-intl\/|zcode\-cn\/|zcode\-intl\/|autoclaw\-cn\/|autoclaw\-intl\/|modelscope\-cn\/|modelscope\-intl\/|qoder\-cn\/|qoder\-intl\/|codearts\/|huawei\/|loomy\/|imodel\/|imodel\-anthropic\/|opencode\/|officeace\/|doubao\/|doubao\-work\/|stepcode\/|kimi\-work\/|kiro\/|aws\-quick\/|phanthy\-work\/|bohrium\/|bohr\/|codex\/|chatgpt\/|gemini\/|antigravity\/|agy\/)/, '')
     .replace(/-(p|sg|1017|solo|free)$/, '')
     .replace(/-(1017|sg)$/, '')
     .replace(/(\d)-(\d)/g, '$1.$2')
@@ -95,6 +96,7 @@ export function create_GlobalRouterView() {
     },
     emits: ['notify', 'open-channel', 'tab-change', 'refresh-sidebar'],
     setup(props, { emit }) {
+      const podVis = createVisibility({ ref, computed, createVNode: h, onMounted, onUnmounted }, 'pods');
       const parseTab = (tb) => (VALID_TABS.includes(tb) ? tb : 'routes');
       const activeTab = ref(parseTab(props.initialTab));
       watch(() => props.initialTab, (tb) => {
@@ -226,14 +228,14 @@ export function create_GlobalRouterView() {
         }
         for (const ch of sortedChannels.value) {
           const cid = ch.meta?.id;
-          if (!cid || cid === 'custom-api') continue;
+          if (!cid || cid === 'custom-api' || !podVis.visible(cid)) continue;
           const accCnt = enabledAccountsForChannel(cid);
           for (const m of enabledModelsForChannel(cid)) {
             const uid = String(m.upstreamId || m.modelId || '').trim();
             const mid = String(m.modelId || uid).trim();
             if (!uid || mid.toLowerCase() === 'auto') continue;
             const key = m.canonicalKey || normalizeCanonicalModelKey(mid) || normalizeCanonicalModelKey(uid);
-            if (!key) continue;
+            if (!key || /^[0-9a-f]{12,}$/i.test(key)) continue;
             let grp = map.get(key);
             if (!grp) {
               grp = {
@@ -775,6 +777,56 @@ export function create_GlobalRouterView() {
         }
       }
 
+      const optimizingAll = ref(false);
+      const reorderingKey = ref('');
+
+      async function optimizeAllRoutes() {
+        if (optimizingAll.value) return;
+        if (!window.confirm('将根据近 24 小时成功率、TTFT、429 频次与实时健康度自动重排所有启用的多顺位全局路由，确认执行？')) return;
+        optimizingAll.value = true;
+        try {
+          const res = await R.apiFetch('/api/global-router/optimize-all', {
+            method: 'POST',
+            body: JSON.stringify({ apply: true }),
+          });
+          emit('notify', res?.appliedCount > 0
+            ? `已优化 ${res.appliedCount} / ${res.totalChecked} 条多顺位路由`
+            : `已检查 ${res?.totalChecked ?? 0} 条多顺位路由，当前顺位均已最优`);
+          await loadData(true);
+        } catch (err) {
+          emit('notify', `批量优化失败：${err?.message}`, 'error');
+        } finally {
+          optimizingAll.value = false;
+        }
+      }
+
+      async function reorderTarget(r, payload) {
+        const key = `${r.id}:${payload.fromIndex ?? payload.toggleIndex}`;
+        if (reorderingKey.value) return;
+        reorderingKey.value = key;
+        try {
+          await R.apiFetch(`/api/global-router/routes/${encodeURIComponent(r.id)}/reorder-targets`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          await loadData(true);
+        } catch (err) {
+          emit('notify', err?.message || '调整顺位失败', 'error');
+        } finally {
+          reorderingKey.value = '';
+        }
+      }
+
+      async function clearLearnedCtxLimits() {
+        try {
+          const res = await R.apiFetch('/api/global-router/context-limits', { method: 'DELETE' });
+          emit('notify', `已重置 ${res?.cleared ?? 0} 条动态学习上下文上限`);
+          await loadData(true);
+        } catch (err) {
+          emit('notify', err?.message || '重置失败', 'error');
+        }
+      }
+
       function switchTab(id) {
         if (!VALID_TABS.includes(id)) return;
         activeTab.value = id;
@@ -832,6 +884,7 @@ export function create_GlobalRouterView() {
                     h(R.Icon, { name: 'refresh', size: 13 }),
                     syncingAllModels.value ? ' 同步中...' : ' 同步模型',
                   ]),
+                  h('button', { type: 'button', class: 'btn sm', disabled: optimizingAll.value || routes.value.length === 0, onClick: optimizeAllRoutes }, optimizingAll.value ? '批量优化中...' : '一键优化全部'),
                   h('button', { type: 'button', class: 'btn primary sm', onClick: () => openCreate('') }, [
                     h(R.Icon, { name: 'plus', size: 13 }),
                     ' 新建路由',
@@ -1041,14 +1094,31 @@ export function create_GlobalRouterView() {
                                       ]),
                                       t.maxContextTokens ? h('span', { class: 'cph-ctx-badge is-long' }, fmtCtx(t.maxContextTokens)) : null,
                                       blocked ? h('span', { class: 'pill red', style: { 'font-size': '10px', padding: '0 5px' } }, '冷却中') : null,
+                                      (r.targets || []).length > 1
+                                        ? h('div', { class: 'row', style: { gap: '2px', 'flex-shrink': '0' } }, [
+                                            tIdx > 0
+                                              ? h('button', { type: 'button', class: 'btn ghost sm', style: { padding: '0 4px', height: '20px', 'font-size': '11px' }, title: '上移顺位', disabled: !!reorderingKey.value, onClick: () => reorderTarget(r, { fromIndex: tIdx, toIndex: tIdx - 1 }) }, '↑')
+                                              : null,
+                                            tIdx < (r.targets || []).length - 1
+                                              ? h('button', { type: 'button', class: 'btn ghost sm', style: { padding: '0 4px', height: '20px', 'font-size': '11px' }, title: '下移顺位', disabled: !!reorderingKey.value, onClick: () => reorderTarget(r, { fromIndex: tIdx, toIndex: tIdx + 1 }) }, '↓')
+                                              : null,
+                                            h('button', { type: 'button', class: 'btn ghost sm', style: { padding: '0 4px', height: '20px', 'font-size': '10px' }, title: t.enabled ? '停用该顺位' : '启用该顺位', disabled: !!reorderingKey.value, onClick: () => reorderTarget(r, { toggleIndex: tIdx }) }, t.enabled ? '停' : '启'),
+                                          ])
+                                        : null,
                                     ]),
                                     h('div', { class: 'mono', style: { 'font-size': '11.5px', color: 'var(--ink-secondary)', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: t.upstreamModel }, t.upstreamModel),
                                     h('div', { class: 'cph-rt-target-meta tabular' }, [
                                       h('span', { class: wt(['pill', (pool?.enabledAccounts || 0) > 0 ? 'slate' : 'red']), style: { 'font-size': '10px', padding: '0 5px' } }, `${pool?.enabledAccounts ?? 0} 号`),
+                                      pool && pool.maxCapTotal > 0
+                                        ? h('span', { class: wt(['pill', pool.inFlightTotal >= pool.maxCapTotal ? 'amber' : 'slate']), style: { 'font-size': '10px', padding: '0 5px' } }, `并发 ${pool.inFlightTotal}/${pool.maxCapTotal}`)
+                                        : null,
                                       h('span', { class: wt(['pill', pool?.loadBalanceStrategy === 'weighted-rr' ? 'purple' : 'slate']), style: { 'font-size': '10px', padding: '0 5px' } }, `舱内:${innerLbl}`),
+                                      pool && pool.sunk429Count > 0
+                                        ? h('span', { class: 'pill amber', style: { 'font-size': '10px', padding: '0 5px' } }, `429沉降:${pool.sunk429Count}`)
+                                        : null,
                                       tele && tele.requests24h > 0
                                         ? h('span', { class: wt(['pill', tele.successRate24h >= 0.95 ? 'green' : tele.successRate24h >= 0.85 ? 'amber' : 'red']), style: { 'font-size': '10px', padding: '0 5px' } },
-                                            `${fmtPct(tele.successRate24h)}` + (tele.avgTtftMs ? ` · ${fmtMs(tele.avgTtftMs)}` : '') + (tele.avgOutputTps ? ` · ${tele.avgOutputTps}t/s` : '')
+                                            `${fmtPct(tele.successRate24h)}` + (tele.r429 > 0 ? ` · 429×${tele.r429}` : '') + (tele.avgTtftMs ? ` · ${fmtMs(tele.avgTtftMs)}` : '') + (tele.avgOutputTps ? ` · ${tele.avgOutputTps}t/s` : '')
                                           )
                                         : null,
                                     ]),
@@ -1178,7 +1248,10 @@ export function create_GlobalRouterView() {
                                         ]),
                                       ]),
                                       h('td', { class: 'tabular mono' }, [
-                                        h('strong', { class: c.sunk429 ? 'text-amber' : 'text-emerald' }, String(c.healthScore)),
+                                        h('div', { class: 'row', style: { gap: '4px' } }, [
+                                          h('strong', { class: c.sunk429 ? 'text-amber' : 'text-emerald' }, String(c.healthScore)),
+                                          c.sunk429 ? h('span', { class: 'pill amber', style: { 'font-size': '9.5px', padding: '0 4px' } }, '429沉降') : null,
+                                        ]),
                                         h('div', { class: 'text-muted', style: { 'font-size': '10.5px' } }, `${c.ewmaLatencyMs ? fmtMs(c.ewmaLatencyMs) : '待测'} · ${fmtPct(c.recentSuccessRate)}`),
                                       ]),
                                       h('td', { class: 'mono' }, [h('span', { class: wt(['pill', c.costTier === 0 ? 'green' : 'slate']) }, c.costLabel)]),
@@ -1257,7 +1330,8 @@ export function create_GlobalRouterView() {
                                 h('td', { class: 'tabular mono' }, `${p.inFlightTotal} / ${p.maxCapTotal}`),
                                 h('td', { class: 'tabular' }, [
                                   h('span', { class: 'mono' }, p.totalRemainCredits != null ? fmtNum(Math.round(p.totalRemainCredits)) : '—'),
-                                  p.activeCooldownCount > 0 ? h('span', { class: 'pill amber', style: { 'margin-left': '6px', 'font-size': '10px' } }, `冷却 ${p.activeCooldownCount}`) : null,
+                                  p.activeCooldownCount > 0 ? h('span', { class: 'pill red', style: { 'margin-left': '6px', 'font-size': '10px' } }, `冷却 ${p.activeCooldownCount}`) : null,
+                                  p.sunk429Count > 0 ? h('span', { class: 'pill amber', style: { 'margin-left': '4px', 'font-size': '10px' } }, `429沉降 ${p.sunk429Count}`) : null,
                                 ]),
                                 h('td', null, [
                                   h('button', { type: 'button', class: 'cph-ratio-chip accent', onClick: () => emit('open-channel', p.channelId, 'accounts') }, '去配权重 →'),
@@ -1319,8 +1393,9 @@ export function create_GlobalRouterView() {
 
                   learnedCtx.value.length > 0
                     ? h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
-                        h('div', { class: 'panel-header' }, [
+                        h('div', { class: 'panel-header', style: { 'justify-content': 'space-between', gap: '8px' } }, [
                           h('div', { class: 'panel-title' }, `动态学习上下文上限 (${learnedCtx.value.length})`),
+                          h('button', { type: 'button', class: 'btn sm danger', onClick: clearLearnedCtxLimits }, '重置已学习上限'),
                         ]),
                         h('div', { class: 'panel-body', style: { display: 'flex', 'flex-wrap': 'wrap', gap: '8px' } },
                           learnedCtx.value.map((lc, i) =>

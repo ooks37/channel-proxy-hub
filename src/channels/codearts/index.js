@@ -1053,6 +1053,8 @@ export function createCodeArtsChannel(transport) {
         };
     }
 
+    const refreshInFlight = new Map();
+
     return {
         meta: {
             id: 'codearts',
@@ -1240,24 +1242,33 @@ export function createCodeArtsChannel(transport) {
             if (!isCodeArtsRefreshable(creds)) {
                 return null;
             }
-            const doReq = (req) => transport.requestJson(account, req);
-            const refreshed = await refreshCodeArtsToken(doReq, creds);
-            if (!refreshed) {
-                return null;
+            const inflightKey = `${account.id}:${creds.refreshToken}`;
+            if (!refreshInFlight.has(inflightKey)) {
+                const promise = (async () => {
+                    const doReq = (req) => transport.requestJson(account, req);
+                    const refreshed = await refreshCodeArtsToken(doReq, creds);
+                    if (!refreshed) {
+                        return null;
+                    }
+                    return {
+                        credentials: {
+                            ...account.credentials,
+                            credentialKind: 'sts',
+                            accessKey: refreshed.accessKey,
+                            secretKey: refreshed.secretKey,
+                            securityToken: refreshed.securityToken,
+                            refreshToken: refreshed.refreshToken,
+                            expiresAt: refreshed.expiresAt,
+                            refreshedAt: Date.now(),
+                        },
+                        expiresAt: refreshed.expiresAt,
+                    };
+                })().finally(() => {
+                    refreshInFlight.delete(inflightKey);
+                });
+                refreshInFlight.set(inflightKey, promise);
             }
-            return {
-                credentials: {
-                    ...account.credentials,
-                    credentialKind: 'sts',
-                    accessKey: refreshed.accessKey,
-                    secretKey: refreshed.secretKey,
-                    securityToken: refreshed.securityToken,
-                    refreshToken: refreshed.refreshToken,
-                    expiresAt: refreshed.expiresAt,
-                    refreshedAt: Date.now(),
-                },
-                expiresAt: refreshed.expiresAt,
-            };
+            return refreshInFlight.get(inflightKey);
         },
 
         async syncModels(account) {

@@ -348,9 +348,6 @@ const ACTIVITY_CLASSIFICATION = {
     antigravity: {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Antigravity / Google Cloud Code Assist 配额桶与重置时间', recommendedCron: '' },
     },
-    magpie: {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '网关状态与额度', windowHint: '探活本地 Magpie 网关 /api/hello 与 /v1/models，汇总 /v1/magpie/quotas 与 accounts 的订阅窗口、余额与本月用量', recommendedCron: '' },
-    },
     'aws-quick': {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Amazon Quick 月度/会话额度与账户可用模型档位', recommendedCron: '' },
     },

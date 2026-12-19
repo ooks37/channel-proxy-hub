@@ -709,12 +709,12 @@ export function createBohriumChannel(transport) {
                 },
                 {
                     id: 'token',
-                    label: '导入 brmToken / Cookie / Magpie JSON / 桌面 .cookies / cpa_ Key',
-                    description: '粘贴 brmToken JWT、浏览器 Cookie、Magpie 导出 JSON、玻尔桌面 .cookies 数组（自动换取仅光子 Key 并支持全部礼包与余额查询），或直接粘贴 cpa_ 网关 Key。',
+                    label: '导入 brmToken / Cookie / 导出 JSON / 桌面 .cookies / cpa_ Key',
+                    description: '粘贴 brmToken JWT、浏览器 Cookie、外部导出 JSON、玻尔桌面 .cookies 数组（自动换取仅光子 Key 并支持全部礼包与余额查询），或直接粘贴 cpa_ 网关 Key。',
                 },
             ],
             authFields: [
-                { key: 'sessionJson', label: 'brmToken / Cookie / JSON（推荐，支持每日任务、礼包领取与光子查询）', type: 'textarea', required: false, placeholder: '粘贴 brmToken JWT、Cookie: brmToken=...、Magpie JSON 或 .cookies 数组' },
+                { key: 'sessionJson', label: 'brmToken / Cookie / JSON（推荐，支持每日任务、礼包领取与光子查询）', type: 'textarea', required: false, placeholder: '粘贴 brmToken JWT、Cookie: brmToken=...、导出 JSON 或 .cookies 数组' },
                 { key: 'apiKey', label: '模型网关 API Key（可选，cpa_ 开头；有 brmToken 时自动获取/创建仅光子 Key）', type: 'password', required: false, placeholder: 'cpa_...' },
                 { key: 'inviteRef', label: '绑定邀请码（选填 · 新号或90天回流号绑定后做活跃可获 10,000 光子）', type: 'text', required: false, placeholder: '留空不绑定' },
                 {

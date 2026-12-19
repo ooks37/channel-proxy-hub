@@ -7,6 +7,20 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.17.0] — 2026-12-19
+
+### 精简为 28 个内置分舱（移除 `magpie`）与 429 容灾 / 控制台运维增强
+
+- **移除 `magpie` 内置分舱**：删除 `src/channels/magpie/*`、`src/routes/admin-magpie*.js`、`src/routes/magpie-embedded.js`、`web/overlays/cph-magpie-*.js`、`deploy/magpie-controller.sh`、`deploy/zyapi-magpie.service`、`docs/magpie-plugin.md`；通道注册表、模型前缀归一化、SSRF 回环白名单、计费档案、续期徽标、活动目录、协议目录、远程登录与旧数据导入同步清理。内置分舱数 29 → 28。
+- **全局路由 429 沉降与健康评分**：`apply429SinkSort` 按最近 429 时间排序（最久未 429 优先），429 惩罚按 30 分钟窗口时间衰减（-50 → -20）；`cost-first` / `expiring-then-channel` / `weighted-rr` 优先避开 429 沉降目标；粘性会话在账号沉降或连续错误时自动切换健康备选；绑定 `probeOk === false` 代理的账号降权 120 分；账号连续 ≥3 次 401/403 鉴权失败自动隔离 12 小时并发送告警；冷却时长增加生产环境抖动避免惊群。
+- **请求日志瘦身与可观测性**：30 秒滑窗内重复 `router-blocked` 429/503 记录合并计数（`attempts_count`）并提供 `POST /api/logs/deduplicate` 清理；`excludeBlocked429` 过滤开关；HTML 错误页与错误消息清洗为摘要；API Key 24h 统计与即将过期标记；Prometheus 新增 `cph_disk_free_bytes` 与 `cph_channel_sunk429_accounts`；网关响应统一回传 `X-CPH-Request-Id` 并在伪装报告追加 `[req:...]`。
+- **控制台运维操作**：全局路由页新增「一键优化全部」（`POST /api/global-router/optimize-all`）、目标顺位上移/下移/启停（`POST /api/global-router/routes/:id/reorder-targets`）、重置动态学习上下文上限（`DELETE /api/global-router/context-limits`）；首页日志新增「已滤 429 排队 / 合并去重」；项目显示管理新增「隐藏无号项」与跨组件即时同步；AI 助手新增 `optimize_all_routes` / `deduplicate_logs` / `clear_cooldowns` / `clear_sticky_sessions` 四个工具（工具数 5 → 9）。
+- **协议同步与调度**：新增 `roleMode`（off / receiver / publisher / relay）与仅接收端/仅发送端接口隔离（403）；上游地址自动剥离 `/api/protocol-sync/*` 后缀；级联推送（cascade）与 `autoPushOnDetect`；订阅失败自动降级拉取并提示 `pushWarning`；`onDeployUpdate` 覆盖任意客户端版本。
+- **渠道与维护**：CodeArts STS 刷新单飞（`refreshInFlight`）；`aws-quick` 内容策略/自动检查错误映射 400；`bohrium`/`aws-quick` 文案去除 Magpie 引用；代理探测频率提升至每 2 小时；`data/disguise-downloads` 超过 3 天自动清理；夜间热备保留 5 天且 `hub-pre-v*.db` 最多保留 2 份；刷新令牌永久失效（invalid_grant / revoked 等）退避 12 小时并升级为 critical 告警；代理绑定变更时清理残留代理错误；清理冗余 SQLite 索引。
+- **文档与测试**：README 更新为 28 分舱 / 109 模块 / 99 项 smoke；smoke 断言同步为 28 通道与 9 个 AI 助手工具。
+
+---
+
 ## [v1.16.3] — 2026-12-18
 
 - Gemini Web exposes a per-account (tier-dependent) model list. Its model sync now merges every enabled account instead of pruning the channel catalog down to the first account's list (production had shrunk to one model).

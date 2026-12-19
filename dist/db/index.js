@@ -496,10 +496,10 @@ export function createDatabase(dbPath) {
     }
 
     db.exec(`
-CREATE INDEX IF NOT EXISTS idx_req_logs_created_at ON channel_request_logs(created_at DESC);
+DROP INDEX IF EXISTS idx_req_logs_created_at;
+DROP INDEX IF EXISTS idx_req_logs_test_channel;
 CREATE INDEX IF NOT EXISTS idx_req_logs_test_time ON channel_request_logs(is_test, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_req_logs_account_test_time ON channel_request_logs(account_id, is_test, created_at);
-CREATE INDEX IF NOT EXISTS idx_req_logs_test_channel ON channel_request_logs(is_test, channel_id);
 CREATE INDEX IF NOT EXISTS idx_req_logs_sticky_time ON channel_request_logs(is_test, sticky_hit, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_req_logs_created_id ON channel_request_logs(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_req_logs_test_channel_time ON channel_request_logs(is_test, channel_id, created_at DESC);

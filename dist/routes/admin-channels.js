@@ -23,7 +23,6 @@ import { parseKiroCredentialsInput } from '../channels/kiro/index.js';
 import { parseCodexAuthInput } from '../channels/codex/index.js';
 import { parseCloudCodeAuthInput } from '../channels/cloudcode-shared/core.js';
 import { parseGeminiWebSessionInput } from '../channels/gemini-web-shared/core.js';
-import { parseMagpieCredentialsInput, assertSafeMagpieBaseUrl } from '../channels/magpie/index.js';
 import { parseAwsQuickCredentialsInput } from '../channels/aws-quick/index.js';
 import { parsePhanthyWorkSessionInput } from '../channels/phanthy-work/index.js';
 import { parseBohriumSessionInput } from '../channels/bohrium/index.js';
@@ -2250,28 +2249,6 @@ export function registerAdminChannelRoutes(app, deps) {
         };
     }
 
-    app.get('/api/channels/magpie/runtime', async () => {
-        const pod = deps.registry['magpie'];
-        const config = deps.configRepo.getOrCreate('magpie', {
-            checkinCron: pod.meta.defaultCheckinCron,
-            claimCron: pod.meta.defaultClaimCron,
-            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
-        });
-        const accounts = deps.accountRepo.listByChannel('magpie');
-        const base = collectChannelRuntimeSummary('magpie');
-        const publicAccounts = accounts.map((a) => deps.accountRepo.toPublicAccount(a));
-        return {
-            channelId: 'magpie',
-            config,
-            accounts: publicAccounts,
-            ...base,
-            gateway: {
-                defaultBaseUrl: pod.meta.defaultEndpoint,
-            },
-            meta: pod.meta,
-        };
-    });
-
     app.get('/api/channels/opencode/runtime', async () => {
         const pod = deps.registry['opencode'];
         const config = deps.configRepo.getOrCreate('opencode', {
@@ -2755,17 +2732,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || 'Gemini Web 凭据解析失败' });
             }
         }
-        if (channelId === 'magpie') {
-            try {
-                const parsedMagpie = parseMagpieCredentialsInput(rawCreds);
-                for (const k of Object.keys(rawCreds))
-                    delete rawCreds[k];
-                Object.assign(rawCreds, parsedMagpie.credentials);
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Magpie 网关凭据解析失败' });
-            }
-        }
         if (typeof rawCreds.refreshToken === 'string' && rawCreds.refreshToken.trim()) {
             rawCreds.refreshToken = rawCreds.refreshToken.trim().replace(/^Bearer\s+/i, '').trim();
         }
@@ -2878,7 +2844,7 @@ export function registerAdminChannelRoutes(app, deps) {
             try {
                 const parsed = parseBohriumSessionInput(rawCreds);
                 if (!parsed.hasCredential) {
-                    return reply.code(400).send({ error: 'Bohrium 账号必须提供 brmToken / Cookie / Magpie JSON / 桌面 .cookies 或 cpa_ API Key' });
+                    return reply.code(400).send({ error: 'Bohrium 账号必须提供 brmToken / Cookie / 导出 JSON / 桌面 .cookies 或 cpa_ API Key' });
                 }
                 for (const k of Object.keys(rawCreds)) delete rawCreds[k];
                 Object.assign(rawCreds, parsed.credentials);
@@ -2955,7 +2921,7 @@ export function registerAdminChannelRoutes(app, deps) {
             materializeCustomApiSeedModels(updated);
             triggerBestEffortCustomApiModelSync(updated.id);
         }
-        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity', 'magpie'].includes(channelId)) {
+        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
             triggerBestEffortChannelModelSync(channelId, updated.id);
         }
         triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -3138,34 +3104,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 }
             }
         }
-        if (channelId === 'magpie' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            try {
-                const endpointChanged = nextCreds.baseUrl !== existing.credentials?.baseUrl || nextCreds.apiKey !== existing.credentials?.apiKey || nextCreds.appId !== existing.credentials?.appId;
-                // Changing only appId must re-derive the caller label key (magpie-<appId>)
-                // unless the user explicitly supplied a new gateway key in this PATCH.
-                const incoming = body.credentials;
-                if (typeof incoming.appId === 'string' && incoming.appId.trim() && !incoming.apiKey && !incoming.key && !incoming.token) {
-                    const oldKey = String(existing.credentials?.apiKey || '').trim();
-                    const oldDerived = existing.credentials?.appId ? `magpie-${existing.credentials.appId}` : 'magpie-zyapi';
-                    if (oldKey === oldDerived || !oldKey)
-                        delete nextCreds.apiKey;
-                }
-                const parsedMagpie = parseMagpieCredentialsInput(nextCreds);
-                for (const k of ['baseUrl', 'endpoint', 'url', 'gatewayUrl', 'gateway_url', 'base_url', 'apiKey', 'key', 'token', 'accessKey', 'authorization', 'appId', 'app_id', 'agent', 'caller', 'clientId', 'pin', 'accountPin', 'account', 'upstreamProtocol', 'protocol', 'session', 'magpieSession', 'sessionId'])
-                    delete nextCreds[k];
-                Object.assign(nextCreds, parsedMagpie.credentials);
-                if (endpointChanged) {
-                    delete nextCreds._discoveredModels;
-                    delete nextCreds.gatewayName;
-                    delete nextCreds.gatewayVersion;
-                    delete nextCreds.gatewayModelsCount;
-                    delete nextCreds.gatewayProbedAt;
-                }
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Magpie 网关凭据解析失败' });
-            }
-        }
         if (channelId === 'custom-api' && nextCreds && (nextCreds.baseUrl !== existing.credentials?.baseUrl || nextCreds.apiKey !== existing.credentials?.apiKey)) {
             delete nextCreds._discoveredModels;
         }
@@ -3305,6 +3243,9 @@ export function registerAdminChannelRoutes(app, deps) {
         const parsedRemain = body.remainCredits !== undefined ? parseOptionalNumber(body.remainCredits) : undefined;
         const parsedExpiry = body.nearestExpiryAt !== undefined ? parseOptionalNumber(body.nearestExpiryAt) : undefined;
         const nextName = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined;
+        const proxyChangedPre = (body.proxyMode !== undefined && body.proxyMode !== existing.proxyMode) ||
+            (body.proxyId !== undefined && (body.proxyId || null) !== (existing.proxyId || null));
+        const shouldClearStaleProxyErr = proxyChangedPre && String(existing.lastError || '').includes('绑定的代理节点已被删除');
         const updated = deps.accountRepo.update(channelId, accountId, {
             name: nextName,
             enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
@@ -3317,7 +3258,7 @@ export function registerAdminChannelRoutes(app, deps) {
             nearestExpiryAt: parsedExpiry,
             credentials: nextCreds,
             cooldownUntil: credsChanged ? null : undefined,
-            lastError: body.lastError !== undefined ? body.lastError : credsChanged ? null : undefined,
+            lastError: body.lastError !== undefined ? body.lastError : (credsChanged || shouldClearStaleProxyErr) ? null : undefined,
         });
         if (credsChanged) {
             deps.cooldownRepo?.clearAccountCooldowns(accountId);
@@ -3325,7 +3266,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 clearCustomApiKeyCooldowns(accountId);
                 materializeCustomApiSeedModels(updated);
             }
-            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity', 'magpie'].includes(channelId)) {
+            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
                 triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -3462,9 +3403,7 @@ export function registerAdminChannelRoutes(app, deps) {
         };
         const primary = channelId === 'custom-api'
             ? `${String(c.baseUrl || '').trim()}::${String(c.apiKey || c.accessToken || '').trim()}`
-            : channelId === 'magpie'
-                ? `${String(c.baseUrl || '').trim()}::${String(c.apiKey || c.appId || '').trim()}`
-                : pick('refreshToken', 'refresh_token', 'workToken', 'personalToken', 'apiKey', 'api_key', 'cookieHeader', 'cookie', 'accessKey', 'modelAppKey', 'accessToken', 'access_token', 'jwt', 'webSessionCookie');
+            : pick('refreshToken', 'refresh_token', 'workToken', 'personalToken', 'apiKey', 'api_key', 'cookieHeader', 'cookie', 'accessKey', 'modelAppKey', 'accessToken', 'access_token', 'jwt', 'webSessionCookie');
         const raw = primary || JSON.stringify(c);
         return crypto.createHash('sha256').update(`${channelId}::${raw}`).digest('hex');
     };
@@ -3568,13 +3507,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 throw new Error('Bohrium 凭证缺少 brmToken 或 cpa_ API Key');
             }
             return { ...rawCreds, ...parsed.credentials };
-        }
-        if (channelId === 'magpie') {
-            const parsed = parseMagpieCredentialsInput(rawCreds);
-            for (const k of ['baseUrl', 'endpoint', 'url', 'gatewayUrl', 'gateway_url', 'base_url', 'apiKey', 'key', 'token', 'accessKey', 'authorization', 'appId', 'app_id', 'agent', 'caller', 'clientId', 'pin', 'accountPin', 'account', 'upstreamProtocol', 'protocol', 'session', 'magpieSession', 'sessionId'])
-                delete rawCreds[k];
-            Object.assign(rawCreds, parsed.credentials);
-            return rawCreds;
         }
         if (channelId === 'loomy') {
             const parsed = parseLoomySessionInput(rawCreds);
@@ -3771,7 +3703,7 @@ export function registerAdminChannelRoutes(app, deps) {
                         clearCustomApiKeyCooldowns(dupAcc.id);
                         materializeCustomApiSeedModels(upd);
                     }
-                    else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity', 'magpie'].includes(channelId)) {
+                    else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
                         triggerBestEffortChannelModelSync(channelId, upd.id);
                     }
                     triggerBestEffortQuotaProbe(channelId, upd.id);
@@ -3820,7 +3752,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 materializeCustomApiSeedModels(updated);
                 triggerBestEffortCustomApiModelSync(updated.id);
             }
-            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity', 'magpie'].includes(channelId)) {
+            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
                 triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -3939,7 +3871,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 commitAutoProxyIfNeeded(resolvedPx);
             }
             if (result.account) {
-                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity', 'magpie'].includes(channelId)) {
+                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
                     triggerBestEffortChannelModelSync(channelId, result.account.id);
                 }
                 triggerBestEffortQuotaProbe(channelId, result.account.id);
@@ -5073,7 +5005,7 @@ export function registerAdminChannelRoutes(app, deps) {
     const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
         deps.scheduler.triggerOneTimeActivitiesForAccount?.(cid, aid);
-        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity', 'magpie'].includes(cid)) {
+        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(cid)) {
             triggerBestEffortChannelModelSync(cid, aid);
         }
         triggerBestEffortQuotaProbe(cid, aid);

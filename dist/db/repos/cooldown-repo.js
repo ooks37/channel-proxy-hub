@@ -92,13 +92,17 @@ export class CooldownRepo {
     }
     /** Returns true if (accountId, model) or account wildcard suffered a 429 within the last 30 minutes */
     isIn429Sink(accountId, model, now = Date.now()) {
+        return this.getLast429At(accountId, model, now) > 0;
+    }
+    /** Returns the most recent last429At timestamp within the 30m 429-sink window (0 if clean) */
+    getLast429At(accountId, model, now = Date.now()) {
         const k = this.key(accountId, model);
         const wildcardKey = this.key(accountId, '*');
         const rec = this.cache.get(k);
-        if (rec?.last429At && now - rec.last429At < SINK_429_WINDOW_MS)
-            return true;
+        const mAt = rec?.last429At && now - rec.last429At < SINK_429_WINDOW_MS ? rec.last429At : 0;
         const wildRec = wildcardKey !== k ? this.cache.get(wildcardKey) : undefined;
-        return Boolean(wildRec?.last429At && now - wildRec.last429At < SINK_429_WINDOW_MS);
+        const wAt = wildRec?.last429At && now - wildRec.last429At < SINK_429_WINDOW_MS ? wildRec.last429At : 0;
+        return Math.max(mAt, wAt);
     }
     /** Prunes expired cooldown records from memory and SQLite */
     pruneExpired(now = Date.now()) {
@@ -163,10 +167,17 @@ export class CooldownRepo {
             const stepMs = BACKOFF_STEPS_MS[Math.min(failures - 1, BACKOFF_STEPS_MS.length - 1)];
             durationMs = opts.cooldownMs != null ? Math.max(opts.cooldownMs, failures > 1 ? stepMs : opts.cooldownMs) : stepMs;
         }
+        // Add bounded jitter in production so concurrent 429 bursts don't unlock in lockstep (thundering herd)
+        const applyJitter = process.env.NODE_ENV !== 'test' && !opts.noJitter;
+        const jitterSpread = applyJitter ? Math.min(8_000, Math.round(durationMs * 0.12)) : 0;
+        const jitteredDurationMs = jitterSpread > 0
+            ? Math.max(1_000, durationMs + Math.round((Math.random() * 2 - 1) * jitterSpread))
+            : durationMs;
+        const retryAfterSpread = applyJitter && opts.retryAfterMs ? Math.floor(Math.random() * 1_200) : 0;
         const rec = {
             accountId,
             model: normModel,
-            cooldownUntil: Math.max(now + durationMs, prev?.cooldownUntil ?? 0, now + (opts.retryAfterMs || 0)),
+            cooldownUntil: Math.max(now + jitteredDurationMs, prev?.cooldownUntil ?? 0, now + (opts.retryAfterMs || 0) + retryAfterSpread),
             consecutiveFailures: failures,
             last429At: isTransientConc ? (prev?.last429At ?? null) : (opts.is429 ? now : prev?.last429At ?? null),
             failedAt: now,

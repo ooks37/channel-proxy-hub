@@ -203,16 +203,41 @@ export class StatsRepo {
                     multiplier: creditMultiplier,
                 }))
             : 0;
+        const cleanErrorMsg = entry.errorMsg
+            ? String(entry.errorMsg).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 280)
+            : entry.errorMsg;
+        const canCoalesceBlocked = isTest === 0 && entry.accountId === 'router-blocked' && (entry.statusCode === 429 || entry.statusCode === 503);
         const txRes = this.db.transaction(() => {
-            this.db
-                .prepare(`INSERT INTO channel_request_logs
+            let coalesced = false;
+            if (canCoalesceBlocked) {
+                const prevRow = this.db
+                    .prepare(`SELECT id FROM channel_request_logs
+                              WHERE channel_id = ? AND account_id = 'router-blocked' AND model = ? AND status_code = ? AND is_test = 0 AND created_at >= ?
+                              ORDER BY id DESC LIMIT 1`)
+                    .get(entry.channelId, entry.model, entry.statusCode, now - 30_000);
+                if (prevRow && prevRow.id) {
+                    this.db
+                        .prepare(`UPDATE channel_request_logs
+                                  SET attempts_count = COALESCE(attempts_count, 1) + 1,
+                                      created_at = ?,
+                                      latency_ms = ?,
+                                      error_msg = ?
+                                  WHERE id = ?`)
+                        .run(now, entry.latencyMs, cleanErrorMsg, prevRow.id);
+                    coalesced = true;
+                }
+            }
+            if (!coalesced) {
+                this.db
+                    .prepare(`INSERT INTO channel_request_logs
            (channel_id, account_id, proxy_id, proxy_label, model, upstream_model, route_source,
             status_code, input_tokens, output_tokens, cached_tokens, latency_ms,
             ttft_ms, output_tps, api_key_id, api_key_name, is_test, trace_json,
             disguise_report, error_msg, debug_req_json, debug_res_json,
             sticky_hit, credits_cost, credit_multiplier, attempts_count, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-                .run(entry.channelId, entry.accountId, entry.proxyId, entry.proxyLabel ?? null, entry.model, entry.upstreamModel ?? null, entry.routeSource ?? 'channel', entry.statusCode, entry.inputTokens, entry.outputTokens, entry.cachedTokens, entry.latencyMs, entry.ttftMs ?? null, outputTps, entry.apiKeyId ?? null, entry.apiKeyName ?? null, isTest, entry.trace && entry.trace.length ? JSON.stringify(entry.trace) : null, entry.disguiseReport, entry.errorMsg, entry.debugReqJson ?? null, entry.debugResJson ?? null, stickyHit, creditsCost, creditMultiplier, attemptsCount, now);
+                    .run(entry.channelId, entry.accountId, entry.proxyId, entry.proxyLabel ?? null, entry.model, entry.upstreamModel ?? null, entry.routeSource ?? 'channel', entry.statusCode, entry.inputTokens, entry.outputTokens, entry.cachedTokens, entry.latencyMs, entry.ttftMs ?? null, outputTps, entry.apiKeyId ?? null, entry.apiKeyName ?? null, isTest, entry.trace && entry.trace.length ? JSON.stringify(entry.trace) : null, entry.disguiseReport, cleanErrorMsg, entry.debugReqJson ?? null, entry.debugResJson ?? null, stickyHit, creditsCost, creditMultiplier, attemptsCount, now);
+            }
             // Exclude interactive Playground/model-tester runs from production billing/analytics rollups
             if (isTest === 0) {
                 const errFlag = ok ? 0 : 1;
@@ -277,12 +302,19 @@ export class StatsRepo {
     }
     recordActivity(entry) {
         const now = entry.createdAt ?? Date.now();
+        let cleanMsg = entry.message;
+        if (typeof cleanMsg === 'string' && /<(?:!doctype|html|head|body|title|center)\b/i.test(cleanMsg)) {
+            const titleMatch = cleanMsg.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+            const prefixMatch = cleanMsg.match(/^(.*?HTTP\s+\d{3})[\s:：-]*/i);
+            const summary = (titleMatch?.[1] || '上游网关返回 HTML 错误页').replace(/\s+/g, ' ').trim();
+            cleanMsg = prefixMatch ? `${prefixMatch[1]}: ${summary}` : summary;
+        }
         this.db
             .prepare(`INSERT INTO channel_activity_logs
          (channel_id, account_id, account_name, proxy_id, proxy_url, activity_id, activity_name,
           success, already_completed, reward_summary, message, raw_detail_json, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-            .run(entry.channelId, entry.accountId, entry.accountName ?? '', entry.proxyId, entry.proxyUrl ?? null, entry.activityId, entry.activityName, entry.success ? 1 : 0, entry.alreadyCompleted ? 1 : 0, entry.rewardSummary ?? null, entry.message, entry.rawDetail ? JSON.stringify(entry.rawDetail) : null, now);
+            .run(entry.channelId, entry.accountId, entry.accountName ?? '', entry.proxyId, entry.proxyUrl ?? null, entry.activityId, entry.activityName, entry.success ? 1 : 0, entry.alreadyCompleted ? 1 : 0, entry.rewardSummary ?? null, cleanMsg, entry.rawDetail ? JSON.stringify(entry.rawDetail) : null, now);
     }
     buildRequestLogWhere(filters) {
         const clauses = [];
@@ -304,7 +336,10 @@ export class StatsRepo {
             clauses.push('(l.status_code < 200 OR l.status_code >= 300 OR l.error_msg IS NOT NULL)');
         }
         if (filters.onlyFailover) {
-            clauses.push("(l.attempts_count > 1 OR l.trace_json LIKE '%\"attempt\":2%')");
+            clauses.push("(COALESCE(l.account_id, '') != 'router-blocked' AND (l.attempts_count > 1 OR l.trace_json LIKE '%\"attempt\":2%'))");
+        }
+        if (filters.excludeBlocked429) {
+            clauses.push("NOT (l.account_id = 'router-blocked' AND l.status_code IN (429, 503))");
         }
         if (filters.stickyHit === '1' || filters.stickyHit === '0') {
             clauses.push('l.sticky_hit = ?');
@@ -436,6 +471,65 @@ export class StatsRepo {
             offset,
         };
     }
+    getApiKeyStats24h(now = Date.now()) {
+        const since = now - 24 * 3600_000;
+        const rows = this.db
+            .prepare(`SELECT api_key_id,
+                COUNT(*) AS requests,
+                SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) AS ok_requests,
+                SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END) AS r429_requests,
+                COALESCE(SUM(input_tokens + output_tokens), 0) AS total_tokens,
+                COALESCE(SUM(credits_cost), 0) AS credits_cost
+              FROM channel_request_logs
+              WHERE is_test = 0 AND created_at >= ? AND api_key_id IS NOT NULL
+              GROUP BY api_key_id`)
+            .all(since);
+        const map = {};
+        for (const r of rows) {
+            const reqs = Number(r.requests || 0);
+            const ok = Number(r.ok_requests || 0);
+            map[String(r.api_key_id)] = {
+                requests: reqs,
+                okRequests: ok,
+                successRate: reqs > 0 ? Math.round((ok / reqs) * 1000) / 10 : 100,
+                r429Count: Number(r.r429_requests || 0),
+                totalTokens: Number(r.total_tokens || 0),
+                creditsCost: Math.round(Number(r.credits_cost || 0) * 1000) / 1000,
+            };
+        }
+        return map;
+    }
+    deduplicateBlockedLogs(windowMs = 30_000) {
+        const win = Math.max(5_000, Math.min(300_000, Math.floor(Number(windowMs) || 30_000)));
+        const run = this.db.transaction(() => {
+            const groups = this.db.prepare(`
+                SELECT
+                    MAX(id) AS keep_id,
+                    SUM(COALESCE(attempts_count, 1)) AS total_attempts
+                FROM channel_request_logs
+                WHERE account_id = 'router-blocked' AND status_code IN (429, 503)
+                GROUP BY channel_id, COALESCE(model, ''), status_code, CAST(created_at / ? AS INTEGER)
+                HAVING COUNT(*) > 1
+            `).all(win);
+            const upd = this.db.prepare('UPDATE channel_request_logs SET attempts_count = ? WHERE id = ?');
+            for (const g of groups) {
+                upd.run(g.total_attempts, g.keep_id);
+            }
+            const del = this.db.prepare(`
+                DELETE FROM channel_request_logs
+                WHERE account_id = 'router-blocked'
+                  AND status_code IN (429, 503)
+                  AND id NOT IN (
+                      SELECT MAX(id)
+                      FROM channel_request_logs
+                      WHERE account_id = 'router-blocked' AND status_code IN (429, 503)
+                      GROUP BY channel_id, COALESCE(model, ''), status_code, CAST(created_at / ? AS INTEGER)
+                  )
+            `).run(win);
+            return { ok: true, groupsMerged: groups.length, deletedRows: Number(del.changes || 0), windowMs: win };
+        });
+        return run();
+    }
     clearLogs(options = {}) {
         const type = options.type || 'all';
         const cutoffMs = options.olderThanDays != null && options.olderThanDays > 0
@@ -565,7 +659,7 @@ export class StatsRepo {
             reclaimedBytes: Math.max(0, beforeBytes - afterBytes),
         };
     }
-    async createHotBackup(backupDir, keepDays = 7) {
+    async createHotBackup(backupDir, keepDays = 5, maxPreUpgrade = 2) {
         if (!backupDir || typeof backupDir !== 'string')
             return { ok: false, skipped: 'missing_dir' };
         const dbList = this.db.prepare('PRAGMA database_list').all();
@@ -610,10 +704,11 @@ export class StatsRepo {
             // ignore chmod failure
         }
         const stat = fs.statSync(filePath);
-        const safeKeepDays = Math.max(1, Math.min(90, Number(keepDays || 7)));
+        const safeKeepDays = Math.max(1, Math.min(90, Number(keepDays || 5)));
+        const safeMaxPre = Math.max(1, Math.min(10, Number(maxPreUpgrade || 2)));
         const cutoffMs = Date.now() - safeKeepDays * 86400_000;
-        const files = fs
-            .readdirSync(resolvedDir)
+        const allEntries = fs.readdirSync(resolvedDir);
+        const files = allEntries
             .filter((f) => /^hub-\d{8}-\d{6}\.db$/.test(f))
             .map((f) => {
                 const full = path.join(resolvedDir, f);
@@ -622,11 +717,41 @@ export class StatsRepo {
             })
             .sort((a, b) => b.mtimeMs - a.mtimeMs);
         let prunedFiles = 0;
-        // Always retain at least the newest 3 backups regardless of age
+        // Always retain at least the newest 3 backups regardless of age, and cap total count to safeKeepDays (min 3)
+        const maxDailyRetain = Math.max(3, safeKeepDays);
         for (let i = 3; i < files.length; i++) {
-            if (files[i].mtimeMs < cutoffMs) {
+            if (i >= maxDailyRetain || files[i].mtimeMs < cutoffMs) {
                 try {
                     fs.rmSync(files[i].full, { force: true });
+                    prunedFiles++;
+                }
+                catch {
+                    // ignore unlink error
+                }
+            }
+        }
+        // Also prune accumulated pre-upgrade snapshots (hub-pre-v*.db) and orphaned WAL/SHM files
+        const preFiles = allEntries
+            .filter((f) => /^hub-pre-v.*\.db$/.test(f))
+            .map((f) => {
+                const full = path.join(resolvedDir, f);
+                const st = fs.statSync(full);
+                return { name: f, full, mtimeMs: st.mtimeMs, size: st.size };
+            })
+            .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (let i = safeMaxPre; i < preFiles.length; i++) {
+            try {
+                fs.rmSync(preFiles[i].full, { force: true });
+                prunedFiles++;
+            }
+            catch {
+                // ignore unlink error
+            }
+        }
+        for (const f of allEntries) {
+            if (/\.db-(shm|wal)$/.test(f)) {
+                try {
+                    fs.rmSync(path.join(resolvedDir, f), { force: true });
                     prunedFiles++;
                 }
                 catch {
@@ -640,7 +765,7 @@ export class StatsRepo {
             filePath,
             sizeBytes: stat.size,
             prunedFiles,
-            totalBackups: Math.max(0, files.length - prunedFiles),
+            totalBackups: Math.max(0, files.length - Math.min(files.length, Math.max(0, files.length - maxDailyRetain))),
         };
     }
     listHotBackups(backupDir) {

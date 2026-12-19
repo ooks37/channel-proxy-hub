@@ -101,6 +101,56 @@ const ASSISTANT_TOOLS = [
             },
         },
     },
+    {
+        type: 'function',
+        function: {
+            name: 'optimize_all_routes',
+            description: '一键按当前健康分、429 沉降状态与成本档位重排全部全局智能路由的下游目标优先级（P1/P2/P3），提升命中率与低成本优先。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    reason: { type: 'string', description: '简短说明本次路由优化原因' },
+                },
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'deduplicate_logs',
+            description: '清理请求日志中 30 秒滑窗内的重复 429/503 router-blocked 排队刷屏记录，瘦身数据库并恢复日志可读性。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    windowMs: { type: 'number', description: '可选，合并时间窗口（毫秒），默认 30000' },
+                },
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'clear_cooldowns',
+            description: '解除账号的活跃 429/鉴权冷却隔离状态（可指定单个专区或全部专区），让已恢复的账号立即重新参与调度。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    channelId: { type: 'string', description: '可选，仅清除指定专区的冷却；留空则清除全部专区活跃冷却' },
+                },
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'clear_sticky_sessions',
+            description: '清空全局智能路由器的会话粘性（Sticky Session）缓存，强制后续请求按最新健康分与优先级重新选号。',
+            parameters: {
+                type: 'object',
+                properties: {},
+            },
+        },
+    },
 ];
 
 function buildSystemPrompt(allowAutoExecute) {
@@ -211,6 +261,15 @@ export function listAssistantModels(deps) {
             });
         }
     }
+    // Keep human-readable model names ahead of opaque 16-hex IDs (e.g. Gemini Web internal IDs)
+    const isOpaqueHex = (id) => /^[0-9a-f]{12,}$/i.test(String(id || ''));
+    models.sort((a, b) => {
+        if (a.source !== b.source) return a.source === 'global' ? -1 : 1;
+        const aHex = isOpaqueHex(a.model) ? 1 : 0;
+        const bHex = isOpaqueHex(b.model) ? 1 : 0;
+        if (aHex !== bHex) return aHex - bHex;
+        return String(a.label || a.model).localeCompare(String(b.label || b.model));
+    });
     return models;
 }
 
@@ -488,7 +547,88 @@ export function registerAdminAiAssistantRoutes(app, deps) {
                 windowEnd,
             });
         }
+        if (name === 'optimize_all_routes' || name === 'deduplicate_logs' || name === 'clear_cooldowns' || name === 'clear_sticky_sessions') {
+            const opLabels = {
+                optimize_all_routes: '一键优化全部全局路由优先级',
+                deduplicate_logs: '清理 30 秒滑窗重复 429/503 日志',
+                clear_cooldowns: args.channelId ? `清除专区 ${args.channelId} 活跃冷却` : '清除全部专区活跃冷却',
+                clear_sticky_sessions: '清空全局路由会话粘性缓存',
+            };
+            const opParams = {
+                op: name,
+                channelId: typeof args.channelId === 'string' && isChannelId(args.channelId.trim()) ? args.channelId.trim() : undefined,
+                windowMs: Number(args.windowMs) > 0 ? Number(args.windowMs) : 30_000,
+                reason: typeof args.reason === 'string' ? args.reason.trim().slice(0, 140) : '',
+            };
+            if (!allowAutoExecute) {
+                const action = {
+                    actionId: `ops_${crypto.randomBytes(5).toString('hex')}`,
+                    type: 'ops_action',
+                    op: name,
+                    label: opLabels[name],
+                    ...opParams,
+                };
+                pendingActions.push(action);
+                return {
+                    queuedForConfirmation: true,
+                    action,
+                    note: `已生成运维操作确认卡片（${opLabels[name]}），等待用户在界面点击确认执行。`,
+                };
+            }
+            return executeOpsAction(opParams);
+        }
         return { error: `未知工具: ${name}` };
+    };
+
+    const executeOpsAction = (params) => {
+        const op = String(params?.op || '').trim();
+        if (op === 'optimize_all_routes') {
+            const routes = deps.routerRepo?.listAll?.() ?? [];
+            const now = Date.now();
+            let updatedRoutes = 0;
+            for (const route of routes) {
+                if (!Array.isArray(route.targets) || route.targets.length <= 1) continue;
+                const scored = route.targets.map((t, idx) => {
+                    const accs = deps.accountRepo.listByChannel(t.channelId).filter((a) => a.enabled && (!t.accountId || a.id === t.accountId));
+                    const healthy = accs.filter((a) => !deps.cooldownRepo?.isBlocked?.(a.id, t.upstreamModel, now) && !deps.cooldownRepo?.isIn429Sink?.(a.id, t.upstreamModel, now));
+                    const tierInfo = deps.router?.classifyTargetCostTier?.(t) || { tier: 3, cost: 100 };
+                    const rankScore = (t.enabled ? 1000 : 0) + (healthy.length > 0 ? 500 : 0) - tierInfo.tier * 60 + Math.min(40, healthy.length * 4);
+                    return { t, idx, rankScore };
+                });
+                scored.sort((a, b) => (b.rankScore - a.rankScore) || (a.idx - b.idx));
+                const nextTargets = scored.map((s, i) => ({ ...s.t, priority: i + 1 }));
+                const changed = nextTargets.some((nt, i) => nt.channelId !== route.targets[i]?.channelId || nt.upstreamModel !== route.targets[i]?.upstreamModel || nt.priority !== route.targets[i]?.priority);
+                if (changed) {
+                    deps.routerRepo.update(route.id, { targets: nextTargets });
+                    deps.router?.clearStickyForRoute?.(route);
+                    updatedRoutes++;
+                }
+            }
+            return { ok: true, op, totalRoutes: routes.length, updatedRoutes };
+        }
+        if (op === 'deduplicate_logs') {
+            const windowMs = Math.max(5_000, Math.min(300_000, Number(params?.windowMs || 30_000)));
+            const res = deps.statsRepo?.deduplicateBlockedLogs?.(windowMs) ?? { deleted: 0, groups: 0 };
+            return { ok: true, op, windowMs, ...res };
+        }
+        if (op === 'clear_cooldowns') {
+            const cid = params?.channelId && isChannelId(String(params.channelId).trim()) ? String(params.channelId).trim() : null;
+            const cids = cid ? [cid] : CHANNEL_IDS;
+            let clearedAccounts = 0;
+            for (const ch of cids) {
+                for (const acc of deps.accountRepo.listByChannel(ch)) {
+                    const n = deps.cooldownRepo?.clearAccountCooldowns?.(acc.id) ?? 0;
+                    if (n > 0) clearedAccounts++;
+                }
+            }
+            return { ok: true, op, channelId: cid || 'all', clearedAccounts };
+        }
+        if (op === 'clear_sticky_sessions') {
+            const before = deps.router?.getRuntimeSnapshot?.()?.activeStickySessions ?? 0;
+            deps.router?.clearStickySessions?.();
+            return { ok: true, op, clearedSessions: before };
+        }
+        throw new Error(`不支持的运维操作: ${op}`);
     };
 
     app.get('/api/assistant/models', async () => {
@@ -506,6 +646,9 @@ export function registerAdminAiAssistantRoutes(app, deps) {
             }
             if (body.type === 'run_activity') {
                 return await executeRunActivity(body);
+            }
+            if (body.type === 'ops_action') {
+                return executeOpsAction(body);
             }
             return reply.code(400).send({ error: `不支持的操作类型: ${body.type}` });
         }

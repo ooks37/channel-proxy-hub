@@ -533,6 +533,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             statusGroup: q.statusGroup || q.status,
             onlyErrors: q.onlyErrors === 'true' || q.onlyErrors === '1',
             onlyFailover: q.onlyFailover === 'true' || q.onlyFailover === '1',
+            excludeBlocked429: q.excludeBlocked429 === 'true' || q.excludeBlocked429 === '1',
             stickyHit: q.stickyHit,
             isTest: q.isTest,
             model: q.model,
@@ -1136,6 +1137,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             statusGroup: q.statusGroup || q.status,
             onlyErrors: q.onlyErrors === 'true' || q.onlyErrors === '1',
             onlyFailover: q.onlyFailover === 'true' || q.onlyFailover === '1',
+            excludeBlocked429: q.excludeBlocked429 === 'true' || q.excludeBlocked429 === '1',
             stickyHit: q.stickyHit,
             isTest: q.isTest,
             model: q.model,
@@ -1185,10 +1187,14 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             };
         });
         const activeCooldowns = [];
+        const sinkWindowMs = 30 * 60_000;
+        let sinkCount = 0;
         for (const [accId, list] of Object.entries(modelCooldownMap)) {
             const acc = accountLookup.get(accId);
             const chId = acc?.channelId || 'unknown';
             for (const item of list) {
+                const in429Sink = Boolean(item.last429At && (now - item.last429At) <= sinkWindowMs);
+                if (in429Sink) sinkCount++;
                 activeCooldowns.push({
                     accountId: accId,
                     accountName: acc?.name || accId,
@@ -1199,6 +1205,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     remainingSec: Math.max(0, Math.ceil((item.cooldownUntil - now) / 1000)),
                     consecutiveFailures: item.consecutiveFailures,
                     last429At: item.last429At,
+                    in429Sink,
+                    transientConcurrency: Boolean(item.transientConcurrency),
                     reason: item.reason,
                 });
             }
@@ -1215,6 +1223,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     remainingSec: Math.max(0, Math.ceil((acc.cooldownUntil - now) / 1000)),
                     consecutiveFailures: 1,
                     last429At: null,
+                    in429Sink: false,
+                    transientConcurrency: false,
                     reason: acc.lastError || null,
                 });
             }
@@ -1224,9 +1234,14 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         return {
             globalSettings: deps.globalSettingsRepo.get(),
             activeCooldowns,
+            sinkCount,
             failoverSummary: report.failoverSummary,
             channels,
         };
+    });
+    app.post('/api/logs/deduplicate', async (req) => {
+        const windowMs = Number(req.body?.windowMs || 30_000);
+        return deps.statsRepo.deduplicateBlockedLogs(windowMs);
     });
     app.get('/api/logs/:logId', async (req, reply) => {
         const log = deps.statsRepo.getRequestLogById(req.params.logId);
@@ -1269,10 +1284,14 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
     // ── 3. Scoped Multi-API-Key Management (/api/keys) ──────────────────
     app.get('/api/keys', async () => {
         const now = Date.now();
+        const stats24hMap = deps.statsRepo?.getApiKeyStats24h?.(now) ?? {};
+        const emptyStats = { requests: 0, okRequests: 0, successRate: 100, r429Count: 0, totalTokens: 0, creditsCost: 0 };
         return {
             keys: deps.apiKeyRepo.listAll().map((k) => ({
                 ...k,
                 ...(deps.apiKeyRepo.getLiveRates ? { liveRates: deps.apiKeyRepo.getLiveRates(k.id, now) } : {}),
+                stats24h: stats24hMap[k.id] || emptyStats,
+                isExpiringSoon: Boolean(k.expiresAt && k.expiresAt > now && k.expiresAt - now <= 7 * 86400_000),
             })),
         };
     });
@@ -1921,6 +1940,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         if (!deps.protocolSyncManager) {
             return reply.code(503).send({ error: '协议同步模块不可用' });
         }
+        if (deps.protocolSyncManager.getRoleMode?.() === 'receiver') {
+            return reply.code(403).send({ error: '当前为仅接收端模式，已禁用发送端操作' });
+        }
         try {
             return deps.protocolSyncManager.createPublishKey(req.body || {});
         }
@@ -1954,6 +1976,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         if (!deps.protocolSyncManager) {
             return reply.code(503).send({ error: '协议同步模块不可用' });
         }
+        if (deps.protocolSyncManager.getRoleMode?.() === 'receiver') {
+            return reply.code(403).send({ error: '当前为仅接收端模式，已禁用发送端操作' });
+        }
         try {
             const sub = deps.protocolSyncManager.addSubscriber(req.body || {}, { source: 'manual' });
             return { ok: true, subscriber: { ...sub, callbackKey: undefined, hasCallbackKey: true } };
@@ -1977,6 +2002,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         if (!deps.protocolSyncManager) {
             return reply.code(503).send({ error: '协议同步模块不可用' });
         }
+        if (deps.protocolSyncManager.getRoleMode?.() === 'receiver') {
+            return reply.code(403).send({ error: '当前为仅接收端模式，已禁用发送端推送' });
+        }
         const body = req.body || {};
         try {
             return await deps.protocolSyncManager.pushToSubscribers({
@@ -1992,6 +2020,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
     app.post('/api/system/protocol-sync/upstreams', async (req, reply) => {
         if (!deps.protocolSyncManager) {
             return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        if (deps.protocolSyncManager.getRoleMode?.() === 'publisher') {
+            return reply.code(403).send({ error: '当前为仅发送端模式，已禁用接收端操作' });
         }
         try {
             const ups = deps.protocolSyncManager.addUpstream(req.body || {});
@@ -2024,6 +2055,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         if (!deps.protocolSyncManager) {
             return reply.code(503).send({ error: '协议同步模块不可用' });
         }
+        if (deps.protocolSyncManager.getRoleMode?.() === 'publisher') {
+            return reply.code(403).send({ error: '当前为仅发送端模式，已禁用接收端操作' });
+        }
         try {
             return await deps.protocolSyncManager.syncFromUpstream(req.params.id, {
                 registerPush: req.body?.registerPush,
@@ -2037,11 +2071,17 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         if (!deps.protocolSyncManager) {
             return reply.code(503).send({ error: '协议同步模块不可用' });
         }
+        if (deps.protocolSyncManager.getRoleMode?.() === 'publisher') {
+            return reply.code(403).send({ error: '当前为仅发送端模式，已禁用接收端操作' });
+        }
         return deps.protocolSyncManager.syncAllUpstreams();
     });
     app.post('/api/system/protocol-sync/incoming/apply', async (req, reply) => {
         if (!deps.protocolSyncManager) {
             return reply.code(503).send({ error: '协议同步模块不可用' });
+        }
+        if (deps.protocolSyncManager.getRoleMode?.() === 'publisher') {
+            return reply.code(403).send({ error: '当前为仅发送端模式，已禁用接收端操作' });
         }
         try {
             const body = req.body || {};

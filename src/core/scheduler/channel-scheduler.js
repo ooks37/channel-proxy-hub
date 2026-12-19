@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import cron from 'node-cron';
 import { refreshAllClientVersions } from '../disguise/version-sync.js';
@@ -455,7 +456,7 @@ export class ChannelScheduler {
                 }
             }
         };
-        this.proxyProbeJob = cron.schedule('15 */6 * * *', () => {
+        this.proxyProbeJob = cron.schedule('15 */2 * * *', () => {
             void runProbePass(false);
         }, { timezone: 'Asia/Shanghai' });
         if (!isTestEnv()) {
@@ -478,11 +479,38 @@ export class ChannelScheduler {
                     this.statsRepo.clearLogs({ olderThanDays: days });
                 }
                 const okDebugHours = this.globalSettingsRepo?.get().debugOkRetentionHours ?? 24;
+                this.statsRepo.deduplicateBlockedLogs?.(30_000);
                 this.statsRepo.runMaintenance?.({ okDebugRetentionHours: okDebugHours, errDebugRetentionDays: 7 });
                 this.cooldownRepo?.pruneExpired?.();
                 if (this.dbPath && this.dbPath !== ':memory:') {
-                    Promise.resolve(this.statsRepo.createHotBackup?.(path.join(path.dirname(this.dbPath), 'backups'), 7))
+                    const dataDir = path.dirname(this.dbPath);
+                    Promise.resolve(this.statsRepo.createHotBackup?.(path.join(dataDir, 'backups'), 5, 2))
                         .catch(() => { /* best-effort nightly hot backup */ });
+                    // Prune stale downloaded installer packages in data/disguise-downloads older than 3 days
+                    try {
+                        const dlRoot = path.join(dataDir, 'disguise-downloads');
+                        const dlCutoff = Date.now() - 3 * 86400_000;
+                        const pruneDir = (dir) => {
+                            if (!fs.existsSync(dir)) return;
+                            for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                                const full = path.join(dir, ent.name);
+                                if (ent.isDirectory()) {
+                                    pruneDir(full);
+                                    try { if (fs.readdirSync(full).length === 0) fs.rmdirSync(full); } catch { /* ignore */ }
+                                }
+                                else if (ent.isFile()) {
+                                    try {
+                                        if (fs.statSync(full).mtimeMs < dlCutoff) {
+                                            fs.rmSync(full, { force: true });
+                                        }
+                                    }
+                                    catch { /* ignore */ }
+                                }
+                            }
+                        };
+                        pruneDir(dlRoot);
+                    }
+                    catch { /* ignore download prune error */ }
                 }
             }
             catch {
@@ -561,16 +589,23 @@ export class ChannelScheduler {
                     }
                     catch (err) {
                         failed++;
-                        this.proactiveRefreshBackoffUntil.set(acc.id, Date.now() + 3600_000);
+                        const errMsg = err?.message || String(err);
+                        const isPermanentRevoked = /STS5\.1806|refresh token has been used|invalid_grant|expiredrefreshtoken|token[_\s-]?revoked|refresh token.*(?:expired|invalid|revoked)/i.test(errMsg);
+                        const backoffMs = isPermanentRevoked ? 12 * 3600_000 : 3600_000;
+                        this.proactiveRefreshBackoffUntil.set(acc.id, Date.now() + backoffMs);
                         this.accountRepo.update(channelId, acc.id, {
-                            lastError: `后台自动续期失败: ${err?.message || String(err)}`,
+                            lastError: isPermanentRevoked
+                                ? `后台自动续期失败（刷新令牌已失效/吊销，需重新登录，12 小时后重试）: ${errMsg}`
+                                : `后台自动续期失败: ${errMsg}`,
                         });
                         void this.notifier?.notify({
                             event: 'token_refresh_failed',
-                            level: 'warn',
+                            level: isPermanentRevoked ? 'critical' : 'warn',
                             targetId: acc.id,
-                            title: `[${channelId}] 自动续期异常`,
-                            message: `账号 ${acc.name}: ${err?.message || String(err)}`,
+                            title: isPermanentRevoked
+                                ? `[${channelId}] 刷新令牌已失效，需重新登录`
+                                : `[${channelId}] 自动续期异常`,
+                            message: `账号 ${acc.name}: ${errMsg}`,
                             details: { channelId, accountId: acc.id, accountName: acc.name },
                         });
                     }

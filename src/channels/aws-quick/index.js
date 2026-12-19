@@ -166,7 +166,7 @@ export function createAwsQuickChannel(transport) {
                 {
                     id: 'token',
                     label: '导入凭据 JSON / Refresh Token',
-                    description: '支持粘贴 magpie-AWS-Quick-bridge、aws-quickwork-2api、quick2api 导出的账号 JSON 或直接填写 Refresh Token',
+                    description: '支持粘贴 aws-quickwork-2api、quick2api 或外部导出的账号 JSON，也可直接填写 Refresh Token',
                 },
             ],
             authFields: [
@@ -175,7 +175,7 @@ export function createAwsQuickChannel(transport) {
                     label: '账号 JSON 一键导入（可选）',
                     type: 'textarea',
                     required: false,
-                    placeholder: '粘贴 magpie / aws-quickwork-2api / quick2api 账号 JSON（自动提取 token / tenantUrl / clientId）',
+                    placeholder: '粘贴 aws-quickwork-2api / quick2api / 外部导出账号 JSON（自动提取 token / tenantUrl / clientId）',
                 },
                 {
                     key: 'quickProvider',

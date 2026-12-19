@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
 import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, countHealthyCustomApiKeys, acquireCustomApiKeySlot, releaseCustomApiKeySlot, isCustomApiPoolSaturationError } from '../channels/custom-api/index.js';
 import { matchesAllowedModelList } from '../db/repos/api-key-repo.js';
@@ -897,6 +898,11 @@ export function registerProxyGatewayRoutes(app, deps) {
                     : globalSettings.maxRetries);
         const configuredRetries = params.analysisOnly ? 0 : Math.max(0, Math.min(15, Number(rawMaxRetries ?? 3)));
         const clientWantsStream = isImageReq || compactionEndpointMode ? false : Boolean(rawBody.stream);
+        const incomingReqId = typeof req.headers['x-request-id'] === 'string'
+            ? req.headers['x-request-id'].trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 48)
+            : '';
+        const cphRequestId = incomingReqId || `cph_${crypto.randomBytes(6).toString('hex')}`;
+        reply.header('X-CPH-Request-Id', cphRequestId);
         const streamKeepaliveSec = Math.max(0, Math.min(120, Number(globalSettings.streamKeepaliveSec ?? 15)));
         const cacheEligible = !isResponsesCompactionV2 && !anthropicCompactionCfg && !hasAnthropicContextEdits && Boolean(deps.responseCache?.isCacheable({
             protocol,
@@ -947,18 +953,19 @@ export function registerProxyGatewayRoutes(app, deps) {
                     creditMultiplier: 0,
                     creditsCost: 0,
                     trace: [{ attempt: 1, channelId: cachedHit.channelId || 'cache', accountId: 'gateway-cache', accountName: '响应缓存命中', proxyLabel: 'cache', statusCode: 200, latencyMs: 1, stickyHit: true }],
-                    disguiseReport: `[Gateway Response Cache HIT · TTL ${globalSettings.responseCacheTtlSec}s]`,
+                    disguiseReport: `[Gateway Response Cache HIT · TTL ${globalSettings.responseCacheTtlSec}s] [req:${cphRequestId}]`,
                     errorMsg: null,
                     debugReqJson: null,
                     debugResJson: null,
                 }, null);
                 reply
                     .code(200)
+                    .header('X-CPH-Request-Id', cphRequestId)
                     .header('X-CPH-Cache', 'HIT')
                     .header('X-CPH-Channel', cachedHit.channelId || forcedChannelId || 'cache')
                     .header('X-CPH-Account', encodeURIComponent('response-cache'))
                     .header('X-CPH-Upstream-Model', encodeURIComponent(cachedHit.upstreamModel || lookupModel))
-                    .header('Access-Control-Expose-Headers', 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache')
+                    .header('Access-Control-Expose-Headers', 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache')
                     .send(hitPayload);
                 return;
             }
@@ -1166,6 +1173,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 transientConcurrency: isConc,
                 retryAfterMs: parseRetryAfterMs(headers),
                 accountWide: errKind === 'token_expired' || isProxyErr,
+                authFailure: !isProxyErr && errKind === 'token_expired',
                 cooldownMs: errKind === 'fatal' && isModelOrEndpointError(statusCode, errSnippet)
                     ? (podRef?.meta?.id === 'custom-api' ? 15_000 : 15 * 60_000)
                     : resolveUpstreamCooldownMs(podRef, statusCode, errPayload, headers, errKind, globalSettings),
@@ -1457,8 +1465,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                     'x-autoclaw-session-id',
                     'x-autoclaw-agent-id',
                     'x-autoclaw-zcode-invocation-id',
-                    'x-magpie-session',
-                    'x-magpie-account',
                 ]) {
                     const val = req.headers[hk];
                     if (typeof val === 'string' && val.trim())
@@ -1549,6 +1555,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 if (effOverrides?.extraReportTag) {
                     p.disguiseReport = `${p.disguiseReport} ${effOverrides.extraReportTag}`;
                 }
+                if (cphRequestId && !String(p.disguiseReport || '').includes('[req:')) {
+                    p.disguiseReport = `${p.disguiseReport || ''} [req:${cphRequestId}]`.trim();
+                }
                 return p;
             };
             const tryRefreshToken = async () => {
@@ -1610,13 +1619,14 @@ export function registerProxyGatewayRoutes(app, deps) {
             };
             const exposeHeaders = (r, attemptsCount, effectiveReasoning = '') => {
                 let base = r
+                    .header('X-CPH-Request-Id', cphRequestId)
                     .header('X-CPH-Channel', lease.channelId)
                     .header('X-CPH-Account', encodeURIComponent(lease.account.name))
                     .header('X-CPH-Proxy', encodeURIComponent(proxyLabel))
                     .header('X-CPH-Upstream-Model', encodeURIComponent(lease.upstreamModel))
                     .header('X-CPH-Sticky', lease.stickyHit ? 'hit' : 'miss')
                     .header('X-CPH-Attempts', String(attemptsCount))
-                    .header('Access-Control-Expose-Headers', 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache,X-CPH-Context-Est,X-CPH-Context-Routed');
+                    .header('Access-Control-Expose-Headers', 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache,X-CPH-Context-Est,X-CPH-Context-Routed');
                 if (ctxEst.estInputTokens > 0) {
                     base = base.header('X-CPH-Context-Est', String(ctxEst.estInputTokens));
                 }
@@ -2292,6 +2302,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         keepaliveSec: streamKeepaliveSec,
                         creditMultiplier: resolveCreditMultiplier(lease),
                         customKeySlot: activeCustomKeySlot,
+                        cphRequestId,
                     });
                     return;
                 }
@@ -2575,7 +2586,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         ? err.message
                         : `上游流式输出超过 ${Math.round(idleStallMs / 1000)} 秒无新数据（已触发假死熔断）`)
                     : (err?.message || String(err));
-                const statusCode = isIdleStall
+                const rawStatusCode = isIdleStall
                     ? 504
                     : err instanceof UpstreamStreamError || err instanceof UncertainImageChargeError
                         ? err.statusCode
@@ -2584,12 +2595,15 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const catchErrKind = isIdleStall
                     ? 'transient'
                     : err instanceof UpstreamStreamError
-                        ? pod.classifyUpstreamError(statusCode, err.rawPayload ?? msg)
-                        : statusCode === 429
-                            ? 'quota_limited'
-                            : (statusCode === 401 || statusCode === 403)
-                                ? 'token_expired'
-                                : 'upstream_error';
+                        ? pod.classifyUpstreamError(rawStatusCode, err.rawPayload ?? msg)
+                        : pod.classifyUpstreamError
+                            ? pod.classifyUpstreamError(rawStatusCode, msg)
+                            : rawStatusCode === 429
+                                ? 'quota_limited'
+                                : (rawStatusCode === 401 || rawStatusCode === 403)
+                                    ? 'token_expired'
+                                    : 'upstream_error';
+                const statusCode = (!isIdleStall && catchErrKind === 'content_blocked' && rawStatusCode >= 500) ? 400 : rawStatusCode;
                 const catchKeyProxyFailed = Boolean(currentPrepared?.selectedKeyHasOwnProxy && (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError'));
                 const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
                     currentPrepared &&
@@ -2722,12 +2736,13 @@ export function registerProxyGatewayRoutes(app, deps) {
         }
         reply
             .code(lastErrorStatus)
+            .header('X-CPH-Request-Id', cphRequestId)
             .header('X-CPH-Attempts', String(Math.max(1, attemptsTrace.length)))
-            .header('Access-Control-Expose-Headers', 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache')
+            .header('Access-Control-Expose-Headers', 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache')
             .send(lastErrorBody);
     }
     async function pipeFormattedStreamToReply(ctx) {
-        const { stream, req, reply, abortController, detachPreStreamListeners, getAbortState, inFlightId, lease, effectiveProxyId, proxyLabel, requestedModel, protocol, routeSource, disguiseReport, effectiveReasoning, preparedForDebug, inboundForDebug, streamCapture, shouldCaptureDebug, startMs, ttftMs, usageState, apiKey, keyLabel, isTest, priorAttempts, idleStallMs = STREAM_IDLE_STALL_MS, keepaliveSec = 15, creditMultiplier = null, customKeySlot = null, } = ctx;
+        const { stream, req, reply, abortController, detachPreStreamListeners, getAbortState, inFlightId, lease, effectiveProxyId, proxyLabel, requestedModel, protocol, routeSource, disguiseReport, effectiveReasoning, preparedForDebug, inboundForDebug, streamCapture, shouldCaptureDebug, startMs, ttftMs, usageState, apiKey, keyLabel, isTest, priorAttempts, idleStallMs = STREAM_IDLE_STALL_MS, keepaliveSec = 15, creditMultiplier = null, customKeySlot = null, cphRequestId = '', } = ctx;
         const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
         const rawReqPath = String(req.url || '').split('?')[0];
         let normReqPath = rawReqPath;
@@ -2748,7 +2763,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                 'X-Accel-Buffering': 'no',
                 'X-Content-Type-Options': 'nosniff',
                 'Referrer-Policy': 'strict-origin-when-cross-origin',
-                'Access-Control-Expose-Headers': 'X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning',
+                'Access-Control-Expose-Headers': 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning',
+                ...(cphRequestId ? { 'X-CPH-Request-Id': cphRequestId } : {}),
                 'X-CPH-Channel': lease.channelId,
                 'X-CPH-Account': encodeURIComponent(lease.account.name),
                 'X-CPH-Proxy': encodeURIComponent(proxyLabel),

@@ -196,13 +196,6 @@ export const CHANNEL_BILLING_PROFILES = {
         outputWeight: 4,
         note: 'Google Antigravity CLI（agy，daily-cloudcode-pa v1internal）：Google 账号 OAuth 登录，Gemini 4 / Claude 5.5 多档位模型，按配额桶扣减，支持 refresh_token 自动续期',
     },
-    magpie: {
-        billingKind: 'credits_tiered',
-        billingUnit: 'Magpie 网关',
-        cacheWeight: 0.1,
-        outputWeight: 4,
-        note: 'Magpie（usemagpie.ai）本地 LLM 网关内置插件舱：原样透传 OpenAI Chat / Responses / Anthropic Messages，订阅窗口与余额由 /v1/magpie/quotas 实时汇总，上游计费取决于 Magpie 内所选提供者',
-    },
     'custom-api': {
         billingKind: 'custom',
         billingUnit: '自定义/余额',

@@ -721,7 +721,7 @@ export function parseAwsQuickCredentialsInput(raw) {
     const refreshToken = refreshTokenRaw === 'none' ? '' : refreshTokenRaw;
 
     if (!refreshToken && !idToken && !accessToken) {
-        throw new Error('AWS Quick 账号必须提供 idToken / accessToken 或 refreshToken（支持粘贴 magpie / aws-quickwork-2api / quick2api 导出 JSON）');
+        throw new Error('AWS Quick 账号必须提供 idToken / accessToken 或 refreshToken（支持粘贴 aws-quickwork-2api / quick2api / 外部导出 JSON）');
     }
 
     const stage = normalizedStage(pickStr(obj.stage, obj.build_stage, 'prod'));

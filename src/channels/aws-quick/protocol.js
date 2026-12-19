@@ -1314,6 +1314,9 @@ function mapFailureToHttp(error, spent) {
     if (error.kind === 'upstream' && THROTTLED_RE.test(error.message)) {
         return { status: 429, headers: {}, message: error.message };
     }
+    if (error.kind === 'upstream' && /automated check|content\s*(?:policy|filter|moderation|blocked)|guardrail|violat(?:es|ed)\s+(?:our\s+)?(?:usage|safety|content)\s+policy|inappropriate\s+content/i.test(error.message)) {
+        return { status: 400, headers: {}, message: error.message };
+    }
     return { status: 502, headers: {}, message: error.message };
 }
 

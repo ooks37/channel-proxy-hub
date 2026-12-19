@@ -145,7 +145,6 @@ export const CHANNEL_BRAND: Record<string, ChannelBrandStyle> = {
   codex: { icon: 'CX', color: '#10A37F', bg: '#ECFDF5', border: '#A7F3D0', regionTag: '国际' },
   gemini: { icon: 'GM', color: '#1A73E8', bg: '#E8F0FE', border: '#BFDBFE', regionTag: '国际' },
   antigravity: { icon: 'AG', color: '#7C3AED', bg: '#F3E8FF', border: '#DDD6FE', regionTag: '国际' },
-  magpie: { icon: 'MG', color: '#0F766E', bg: '#F0FDFA', border: '#99F6E4', regionTag: '内置插件' },
   'custom-api': { icon: 'API', color: '#0F766E', bg: '#CCFBF1', border: '#99F6E4', regionTag: '直连' },
 };
 
