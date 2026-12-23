@@ -14,7 +14,7 @@
     "start": "node dist/index.js",
     "test": "NODE_ENV=test node --test scripts/smoke-test.mjs",
     "test:smoke": "NODE_ENV=test node --test scripts/smoke-test.mjs",
-    "test:unit": "vitest run",
+    "test:unit": "NODE_ENV=test vitest run",
     "test:watch": "vitest"
   },
   "dependencies": {

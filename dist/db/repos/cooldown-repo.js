@@ -168,7 +168,7 @@ export class CooldownRepo {
             durationMs = opts.cooldownMs != null ? Math.max(opts.cooldownMs, failures > 1 ? stepMs : opts.cooldownMs) : stepMs;
         }
         // Add bounded jitter in production so concurrent 429 bursts don't unlock in lockstep (thundering herd)
-        const applyJitter = process.env.NODE_ENV !== 'test' && !opts.noJitter;
+        const applyJitter = process.env.NODE_ENV !== 'test' && !process.env.VITEST && !opts.noJitter;
         const jitterSpread = applyJitter ? Math.min(8_000, Math.round(durationMs * 0.12)) : 0;
         const jitteredDurationMs = jitterSpread > 0
             ? Math.max(1_000, durationMs + Math.round((Math.random() * 2 - 1) * jitterSpread))

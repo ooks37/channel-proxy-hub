@@ -7,21 +7,71 @@
  * Uses only Node.js built-ins (`node:crypto`, `node:http`, `node:https`).
  */
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
 import { buildAgentForProxyUrl } from '../egress/proxy-agent-factory.js';
 
 export const OSS_PROVIDERS = new Set(['aliyun', 'cos', 'r2', 'minio', 'qiniu', 'aws', 's3']);
+export const MAX_OSS_RESPONSE_BYTES = 260 * 1024 * 1024;
 
 const BLOCKED_METADATA_HOSTS = new Set([
     '169.254.169.254',
+    '169.254.170.2',
     '100.100.100.200',
     'metadata.google.internal',
     'metadata.goog',
+    'metadata.azure.internal',
+    'metadata.packet.net',
     'fd00:ec2::254',
     '::ffff:169.254.169.254',
+    '::ffff:169.254.170.2',
     '::ffff:100.100.100.200',
 ]);
+
+export function isBlockedMetadataIp(rawIp) {
+    const clean = String(rawIp || '').trim().replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+    if (!clean) return false;
+    if (BLOCKED_METADATA_HOSTS.has(clean)) return true;
+    const v4 = clean.startsWith('::ffff:') ? clean.slice(7) : clean;
+    // Block entire link-local 169.254.0.0/16 metadata range & Alibaba Cloud 100.100.100.200
+    if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(v4)) return true;
+    if (v4 === '100.100.100.200') return true;
+    if (clean.startsWith('fd00:ec2:')) return true;
+    return false;
+}
+
+function createOssMetadataSafeLookup() {
+    return function ossSafeLookup(hostname, options, callback) {
+        let cb = callback;
+        let opts = options;
+        if (typeof options === 'function') {
+            cb = options;
+            opts = {};
+        }
+        dns.lookup(hostname, opts, (err, address, family) => {
+            if (err) {
+                cb(err);
+                return;
+            }
+            if (Array.isArray(address)) {
+                for (const item of address) {
+                    if (isBlockedMetadataIp(item?.address)) {
+                        cb(new Error('安全拦截：OSS 目标域名解析指向云元数据地址'));
+                        return;
+                    }
+                }
+                cb(null, address);
+                return;
+            }
+            if (isBlockedMetadataIp(address)) {
+                cb(new Error('安全拦截：OSS 目标域名解析指向云元数据地址'));
+                return;
+            }
+            cb(null, address, family);
+        });
+    };
+}
 
 function encodeRfc3986(str) {
     return encodeURIComponent(String(str)).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
@@ -77,7 +127,7 @@ export function validateOssConfig(cfg, requireSecret = true) {
         throw new Error('Endpoint 仅支持 http:// 或 https:// 协议');
     }
     const hostLower = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-    if (BLOCKED_METADATA_HOSTS.has(hostLower)) {
+    if (BLOCKED_METADATA_HOSTS.has(hostLower) || isBlockedMetadataIp(hostLower)) {
         throw new Error('安全拦截：不允许访问云元数据地址');
     }
     const bucket = String(cfg.bucket || '').trim();
@@ -201,7 +251,7 @@ function redactOssError(msg, norm) {
     return s;
 }
 
-async function ossRequest(cfg, { method, key = '', query = {}, body = null, contentType = '', timeoutMs = 45000 }) {
+async function ossRequest(cfg, { method, key = '', query = {}, body = null, contentType = '', timeoutMs = 45000, maxResponseBytes = MAX_OSS_RESPONSE_BYTES }) {
     const norm = validateOssConfig(cfg, true);
     const bodyBuf = body === null || body === undefined ? null : (Buffer.isBuffer(body) ? body : Buffer.from(body));
     const { reqHost, reqHostname, canonicalPath, canonicalQuery, pathWithQuery, url, cleanKey } = buildTarget(norm, key, query);
@@ -238,10 +288,30 @@ async function ossRequest(cfg, { method, key = '', query = {}, body = null, cont
                 path: pathWithQuery,
                 method,
                 headers,
-                ...(proxyAgent ? { agent: proxyAgent } : {}),
+                ...(proxyAgent ? { agent: proxyAgent } : { lookup: createOssMetadataSafeLookup() }),
             }, (response) => {
+                const declaredLen = Number(response.headers?.['content-length'] || 0);
+                if (maxResponseBytes > 0 && Number.isFinite(declaredLen) && declaredLen > maxResponseBytes) {
+                    const err = new Error(`OSS 响应体超过安全上限 (${Math.round(maxResponseBytes / 1048576)}MB)`);
+                    response.destroy();
+                    req.destroy(err);
+                    done(err);
+                    return;
+                }
                 const chunks = [];
-                response.on('data', (c) => chunks.push(c));
+                let totalBytes = 0;
+                response.on('data', (c) => {
+                    const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+                    totalBytes += buf.length;
+                    if (maxResponseBytes > 0 && totalBytes > maxResponseBytes) {
+                        const err = new Error(`OSS 响应体超过安全上限 (${Math.round(maxResponseBytes / 1048576)}MB)`);
+                        response.destroy();
+                        req.destroy(err);
+                        done(err);
+                        return;
+                    }
+                    chunks.push(buf);
+                });
                 response.on('end', () => {
                     done(null, {
                         status: Number(response.statusCode || 0),

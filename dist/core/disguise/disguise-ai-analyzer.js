@@ -8,9 +8,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { CLIENT_VERSION_DEFAULTS, getDynamicClientVersion } from './version-sync.js';
 import { BUILTIN_CLIENT_CATALOG } from './protocol-sync-manager.js';
+
+const execFileAsync = promisify(execFile);
+const EXECUTABLE_CACHE = new Map();
 
 const MAX_SCAN_FILES = 350;
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
@@ -60,14 +64,58 @@ function addUnique(set, value, max = 40) {
 }
 
 function findExecutable(names) {
+    const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
     for (const name of names) {
-        try {
-            const p = execFileSync('which', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
-            if (p) return p;
+        if (EXECUTABLE_CACHE.has(name)) {
+            const cached = EXECUTABLE_CACHE.get(name);
+            if (cached) return cached;
+            continue;
         }
-        catch { /* try next */ }
+        let found = null;
+        for (const dir of pathDirs) {
+            const candidate = path.join(dir, name);
+            try {
+                fs.accessSync(candidate, fs.constants.X_OK);
+                if (fs.statSync(candidate).isFile()) {
+                    found = candidate;
+                    break;
+                }
+            }
+            catch { /* try next dir */ }
+        }
+        EXECUTABLE_CACHE.set(name, found);
+        if (found) return found;
     }
     return null;
+}
+
+export function isSafeArchiveEntry(rel) {
+    const raw = String(rel || '').trim();
+    if (!raw || raw.length > 512) return false;
+    if (/[\x00-\x1f\x7f]/.test(raw)) return false;
+    // Reject 7z/CLI option flags (-...) and listfile references (@...)
+    if (raw.startsWith('-') || raw.startsWith('@')) return false;
+    // Reject absolute paths and Windows drive-letter paths
+    if (raw.startsWith('/') || raw.startsWith('\\') || /^[A-Za-z]:/.test(raw)) return false;
+    const segments = raw.split(/[\\/]+/);
+    if (segments.some((seg) => seg === '..')) return false;
+    return true;
+}
+
+export function resolveInsideDir(baseDir, rel) {
+    if (!isSafeArchiveEntry(rel)) return null;
+    const baseAbs = path.resolve(baseDir);
+    const normalizedRel = String(rel).replace(/\\/g, '/');
+    const full = path.resolve(baseAbs, normalizedRel);
+    if (!full.startsWith(baseAbs + path.sep)) return null;
+    try {
+        const lst = fs.lstatSync(full);
+        if (lst.isSymbolicLink()) return null;
+    }
+    catch {
+        // non-existent is handled by caller
+    }
+    return full;
 }
 
 export function detectExtractorTools() {
@@ -171,12 +219,12 @@ function scanTextContent(text, out, fileLabel) {
     }
 }
 
-function scanBinaryStrings(binPath, out, fileLabel) {
+async function scanBinaryStrings(binPath, out, fileLabel) {
     try {
         const st = fs.statSync(binPath);
         if (st.size === 0 || st.size > MAX_BINARY_STRINGS_BYTES) return;
         const pattern = '(codex_cli_rs/[0-9a-zA-Z._-]+|opencode/[0-9a-zA-Z._-]+|GeminiCLI/[0-9a-zA-Z._/-]+|WorkBuddy/[0-9a-zA-Z._-]+|Qoder/[0-9a-zA-Z._-]+|AutoClaw/[0-9a-zA-Z._-]+|KiroIDE-[0-9a-zA-Z._-]+|Trae/[0-9a-zA-Z._-]+|Loomy/[0-9a-zA-Z._-]+|kimi-code-cli/[0-9a-zA-Z._-]+|Chrome/[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+|Electron/[0-9]+\\.[0-9]+\\.[0-9]+|Bun/[0-9]+\\.[0-9]+\\.[0-9]+|runtime/bun/[0-9]+\\.[0-9]+\\.[0-9]+|ai-sdk/provider-utils/[0-9]+\\.[0-9]+\\.[0-9]+|CLI/[0-9]+\\.[0-9]+\\.[0-9]+|Cosy-[A-Za-z0-9-]{2,32}|x-(codex|goog|client|app|stainless|qoder|opencode|workbuddy|request|loomy|msh|ide|oai|openai|step)-[a-z0-9-]{2,36}|openai-beta|anthropic-version|anthropic-beta|originator|User-Agent[:= ]+[A-Za-z0-9_./+$;:() -]{4,80}|https://[a-z0-9.-]+\\.[a-z]{2,}/[A-Za-z0-9._~:/?#@!$&()*+,;=%-]{1,100})';
-        const raw = execFileSync(
+        const { stdout: raw } = await execFileAsync(
             'bash',
             [
                 '-lc',
@@ -299,43 +347,44 @@ export function scanAsarArchive(asarPath, out, result, labelPrefix = 'app.asar')
     }
 }
 
-function list7zPaths(sevenZipBin, archivePath, forceNsis = false) {
+async function list7zPaths(sevenZipBin, archivePath, forceNsis = false) {
     const args = ['l', '-slt'];
     if (forceNsis) args.push('-tnsis');
-    args.push(archivePath);
-    const out = execFileSync(sevenZipBin, args, { encoding: 'utf8', timeout: 35_000, maxBuffer: 16 * 1024 * 1024 });
+    args.push('--', archivePath);
+    const { stdout: out } = await execFileAsync(sevenZipBin, args, { encoding: 'utf8', timeout: 35_000, maxBuffer: 16 * 1024 * 1024 });
     const paths = [];
-    for (const line of out.split(/\r?\n/)) {
+    for (const line of String(out || '').split(/\r?\n/)) {
         const m = /^Path = (.+)$/.exec(line);
-        if (m?.[1] && m[1] !== archivePath) paths.push(m[1]);
+        if (m?.[1] && m[1] !== archivePath && isSafeArchiveEntry(m[1])) paths.push(m[1]);
     }
     return { paths, raw: out };
 }
 
-function extract7zSelected(sevenZipBin, archivePath, destDir, items, forceNsis = false) {
-    if (!items || items.length === 0) return;
-    const args = ['x', '-y'];
+async function extract7zSelected(sevenZipBin, archivePath, destDir, items, forceNsis = false) {
+    const safeItems = (items || []).filter(isSafeArchiveEntry);
+    if (safeItems.length === 0) return;
+    const args = ['x', '-y', '-snl'];
     if (forceNsis) args.push('-tnsis');
-    args.push(`-o${destDir}`, archivePath, ...items);
-    execFileSync(sevenZipBin, args, { stdio: 'ignore', timeout: 90_000 });
+    args.push(`-o${destDir}`, '--', archivePath, ...safeItems);
+    await execFileAsync(sevenZipBin, args, { timeout: 90_000, maxBuffer: 4 * 1024 * 1024 });
 }
 
-function unpackExeInstaller(exePath, tmpDir, out, result) {
+async function unpackExeInstaller(exePath, tmpDir, out, result) {
     const sevenZipBin = findExecutable(['7z', '7zz']);
     if (!sevenZipBin) {
         result.extractError = '未安装 7z 工具，无法解包 Windows .exe 安装包';
-        scanBinaryStrings(exePath, out, path.basename(exePath));
+        await scanBinaryStrings(exePath, out, path.basename(exePath));
         result.scannedFiles = 1;
         return;
     }
     let forceNsis = false;
     let listed;
     try {
-        listed = list7zPaths(sevenZipBin, exePath, false);
+        listed = await list7zPaths(sevenZipBin, exePath, false);
         const hasUseful = listed.paths.some((p) => /app-64\.7z|app-32\.7z|app\.asar|resources\//i.test(p));
         if (!hasUseful) {
             try {
-                const nsisListed = list7zPaths(sevenZipBin, exePath, true);
+                const nsisListed = await list7zPaths(sevenZipBin, exePath, true);
                 if (nsisListed.paths.length > 0) {
                     listed = nsisListed;
                     forceNsis = true;
@@ -345,7 +394,7 @@ function unpackExeInstaller(exePath, tmpDir, out, result) {
         }
     }
     catch {
-        listed = list7zPaths(sevenZipBin, exePath, true);
+        listed = await list7zPaths(sevenZipBin, exePath, true);
         forceNsis = true;
     }
 
@@ -358,12 +407,12 @@ function unpackExeInstaller(exePath, tmpDir, out, result) {
     if (nested7z) {
         const nestedDir = path.join(tmpDir, 'nested');
         fs.mkdirSync(nestedDir, { recursive: true });
-        extract7zSelected(sevenZipBin, exePath, nestedDir, [nested7z], forceNsis);
-        const nestedFull = path.join(nestedDir, nested7z);
-        if (fs.existsSync(nestedFull)) {
+        await extract7zSelected(sevenZipBin, exePath, nestedDir, [nested7z], forceNsis);
+        const nestedFull = resolveInsideDir(nestedDir, nested7z);
+        if (nestedFull && fs.existsSync(nestedFull)) {
             targetArchive = nestedFull;
             targetForceNsis = false;
-            paths = list7zPaths(sevenZipBin, targetArchive, false).paths;
+            paths = (await list7zPaths(sevenZipBin, targetArchive, false)).paths;
         }
     }
 
@@ -386,21 +435,21 @@ function unpackExeInstaller(exePath, tmpDir, out, result) {
     const exDir = path.join(tmpDir, 'extracted');
     fs.mkdirSync(exDir, { recursive: true });
     if (wanted.length > 0) {
-        extract7zSelected(sevenZipBin, targetArchive, exDir, wanted, targetForceNsis);
+        await extract7zSelected(sevenZipBin, targetArchive, exDir, wanted, targetForceNsis);
     }
 
     for (const rel of asars) {
-        const full = path.join(exDir, rel);
-        if (fs.existsSync(full)) {
+        const full = resolveInsideDir(exDir, rel);
+        if (full && fs.existsSync(full)) {
             result.scannedFiles += scanAsarArchive(full, out, result, rel);
         }
     }
     for (const rel of [...metaFiles, ...distJs]) {
-        const full = path.join(exDir, rel);
-        if (!fs.existsSync(full)) continue;
+        const full = resolveInsideDir(exDir, rel);
+        if (!full || !fs.existsSync(full)) continue;
         try {
-            const st = fs.statSync(full);
-            if (!st.isFile() || st.size > MAX_ASAR_FILE_BYTES) continue;
+            const st = fs.lstatSync(full);
+            if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_ASAR_FILE_BYTES) continue;
             const txt = fs.readFileSync(full, 'utf8');
             if (rel.endsWith('package.json')) {
                 try {
@@ -424,9 +473,9 @@ function unpackExeInstaller(exePath, tmpDir, out, result) {
         catch { /* ignore */ }
     }
     for (const rel of mainExes) {
-        const full = path.join(exDir, rel);
-        if (fs.existsSync(full)) {
-            scanBinaryStrings(full, out, rel);
+        const full = resolveInsideDir(exDir, rel);
+        if (full && fs.existsSync(full)) {
+            await scanBinaryStrings(full, out, rel);
             result.scannedFiles++;
         }
     }
@@ -459,7 +508,7 @@ function walkFiles(dir, files = [], depth = 0) {
 /**
  * Unpack and inspect a downloaded client artifact to extract HTTP request signatures.
  */
-export function extractArtifactSignals(artifactFile, { key = '', version = '' } = {}) {
+export async function extractArtifactSignals(artifactFile, { key = '', version = '' } = {}) {
     const out = {
         userAgents: new Set(),
         headers: new Set(),
@@ -492,7 +541,7 @@ export function extractArtifactSignals(artifactFile, { key = '', version = '' } 
         if (lower.endsWith('.tgz') || lower.endsWith('.tar.gz')) {
             result.fileType = 'tar.gz';
             tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-disguise-'));
-            execFileSync('tar', ['-xzf', artifactFile, '-C', tmpDir], { timeout: 25_000 });
+            await execFileAsync('tar', ['--no-same-owner', '--no-same-permissions', '-xzf', artifactFile, '-C', tmpDir], { timeout: 25_000, maxBuffer: 4 * 1024 * 1024 });
         }
         else if (lower.endsWith('.zip') || lower.endsWith('.vsix') || lower.endsWith('.whl')) {
             result.fileType = path.extname(lower).slice(1);
@@ -500,13 +549,31 @@ export function extractArtifactSignals(artifactFile, { key = '', version = '' } 
             const unzipBin = findExecutable(['unzip']);
             const sevenZipBin = findExecutable(['7z', '7zz']);
             if (unzipBin) {
-                execFileSync(unzipBin, ['-qo', artifactFile, '-d', tmpDir], { timeout: 30_000 });
+                await execFileAsync(unzipBin, ['-qo', artifactFile, '-d', tmpDir], { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
             }
             else if (sevenZipBin) {
-                execFileSync(sevenZipBin, ['x', '-y', `-o${tmpDir}`, artifactFile], { stdio: 'ignore', timeout: 35_000 });
+                await execFileAsync(sevenZipBin, ['x', '-y', '-snl', `-o${tmpDir}`, '--', artifactFile], { timeout: 35_000, maxBuffer: 4 * 1024 * 1024 });
             }
             else {
-                execFileSync('python3', ['-c', 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])', artifactFile, tmpDir], { timeout: 35_000 });
+                const safePyZip = [
+                    'import os, sys, zipfile',
+                    'dest = os.path.realpath(sys.argv[2])',
+                    'total = 0',
+                    'with zipfile.ZipFile(sys.argv[1]) as zf:',
+                    '  for info in zf.infolist():',
+                    '    if info.is_dir() or info.filename.startswith("/") or ".." in info.filename.replace("\\\\", "/").split("/"):',
+                    '      continue',
+                    '    total += info.file_size',
+                    '    if total > 512 * 1024 * 1024:',
+                    '      raise RuntimeError("zip exceeds 512MB safety cap")',
+                    '    target = os.path.realpath(os.path.join(dest, info.filename))',
+                    '    if not target.startswith(dest + os.sep):',
+                    '      continue',
+                    '    os.makedirs(os.path.dirname(target), exist_ok=True)',
+                    '    with zf.open(info) as src, open(target, "wb") as dst:',
+                    '      dst.write(src.read())',
+                ].join('\n');
+                await execFileAsync('python3', ['-c', safePyZip, artifactFile, tmpDir], { timeout: 35_000, maxBuffer: 4 * 1024 * 1024 });
             }
         }
         else if (lower.endsWith('.asar')) {
@@ -516,7 +583,7 @@ export function extractArtifactSignals(artifactFile, { key = '', version = '' } 
         else if (lower.endsWith('.exe') || lower.endsWith('.7z')) {
             result.fileType = path.extname(lower).slice(1);
             tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-disguise-'));
-            unpackExeInstaller(artifactFile, tmpDir, out, result);
+            await unpackExeInstaller(artifactFile, tmpDir, out, result);
             // Already extracted & scanned selectively; skip generic walkFiles below
             tmpDir && fs.rmSync(tmpDir, { recursive: true, force: true });
             tmpDir = null;
@@ -528,7 +595,7 @@ export function extractArtifactSignals(artifactFile, { key = '', version = '' } 
                 scanTextContent(fs.readFileSync(artifactFile, 'utf8'), out, path.basename(artifactFile));
             }
             else {
-                scanBinaryStrings(artifactFile, out, path.basename(artifactFile));
+                await scanBinaryStrings(artifactFile, out, path.basename(artifactFile));
             }
         }
 
@@ -574,7 +641,7 @@ export function extractArtifactSignals(artifactFile, { key = '', version = '' } 
             }
             binCandidates.sort((a, b) => b.size - a.size);
             for (const bin of binCandidates.slice(0, 2)) {
-                scanBinaryStrings(bin.f, out, bin.rel);
+                await scanBinaryStrings(bin.f, out, bin.rel);
                 result.scannedFiles++;
             }
         }
@@ -709,7 +776,7 @@ export async function analyzeAndPlanDisguiseUpgrade({
     invokeAi,
     modelKey = '',
 } = {}) {
-    const extracted = extractArtifactSignals(artifactFile, { key, version: to });
+    const extracted = await extractArtifactSignals(artifactFile, { key, version: to });
     const existing = collectExistingDisguise({ rootDir, key, protocolSyncManager });
 
     const systemPrompt = [

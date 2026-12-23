@@ -162,23 +162,43 @@ export function verifyAdminPassword(supplied) {
     const derivedHex = crypto.scryptSync(supplied, salt, 32).toString('hex');
     return timingSafeEqualStr(derivedHex, expectedHex);
 }
-export function createAdminSessionToken(secretOrPassword) {
+export const ADMIN_SESSION_TTL_SEC = 7 * 86400; // 7 days server-side TTL matching cookie Max-Age
+
+export function createAdminSessionToken(secretOrPassword, issuedAtSec = Math.floor(Date.now() / 1000)) {
     const secret = secretOrPassword ?? getAdminPasswordConfig().secretForToken;
-    return crypto
+    const iat = Math.floor(Number(issuedAtSec));
+    const sig = crypto
         .createHmac('sha256', `${persistedSalt}:${persistedEpoch}:${secret}`)
-        .update('zyapi-admin-v1')
+        .update(`zyapi-admin-v2:${iat}`)
         .digest('hex');
+    return `v2.${iat}.${sig}`;
 }
+
+export function verifyAdminSessionToken(token, secretOrPassword, nowSec = Math.floor(Date.now() / 1000)) {
+    const raw = String(token || '').trim();
+    if (!raw.startsWith('v2.'))
+        return false;
+    const parts = raw.split('.');
+    if (parts.length !== 3)
+        return false;
+    const iat = Number(parts[1]);
+    if (!Number.isSafeInteger(iat) || iat <= 0)
+        return false;
+    if (iat > nowSec + 60 || nowSec - iat > ADMIN_SESSION_TTL_SEC)
+        return false;
+    const expected = createAdminSessionToken(secretOrPassword, iat);
+    return timingSafeEqualStr(raw, expected);
+}
+
 export function verifyAdminRequest(req) {
     const cfg = getAdminPasswordConfig();
     if (!cfg.enabled)
         return true;
-    const expectedToken = createAdminSessionToken(cfg.secretForToken);
     const authHeader = String(req.headers.authorization || '').trim();
     const bearerMatch = authHeader.match(/^bearer\s+(.+)$/i);
     if (bearerMatch) {
         const token = bearerMatch[1].trim();
-        if (timingSafeEqualStr(token, expectedToken))
+        if (verifyAdminSessionToken(token, cfg.secretForToken))
             return true;
     }
     const cookieHeader = String(req.headers.cookie || '');
@@ -188,7 +208,7 @@ export function verifyAdminRequest(req) {
             continue;
         const k = part.slice(0, idx).trim();
         const v = part.slice(idx + 1).trim();
-        if (k === 'cph_admin_token' && timingSafeEqualStr(v, expectedToken))
+        if (k === 'cph_admin_token' && verifyAdminSessionToken(v, cfg.secretForToken))
             return true;
     }
     // Allow single-use short-lived ?ticket= strictly on exact SSE browser stream pathname (never leak long-lived session token in URL!)
@@ -266,6 +286,11 @@ export function registerAdminAuthRoutes(app) {
             return reply.code(500).send({ error: '数据库未就绪' });
         }
         const body = req.body || {};
+        if (cfg.enabled && body.currentPassword !== undefined) {
+            if (!verifyAdminPassword(String(body.currentPassword || ''))) {
+                return reply.code(403).send({ error: '当前管理员密码校验失败' });
+            }
+        }
         const newPassword = String(body.newPassword ?? body.password ?? '').trim();
         if (!newPassword) {
             persistedDb.prepare("DELETE FROM app_meta WHERE key = 'admin_password_hash'").run();
@@ -297,6 +322,10 @@ export function registerAdminAuthRoutes(app) {
         return { ok: true, ticket: issueSseTicket(), expiresInMs: SSE_TICKET_TTL_MS };
     });
     app.post('/api/auth/logout', async (req, reply) => {
+        const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+        if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+            return reply.code(403).send({ error: '已拒绝跨站登出请求' });
+        }
         if (verifyAdminRequest(req)) {
             rotateAdminSessionEpoch();
         }

@@ -13,6 +13,7 @@ import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 import { getBillingProfile } from '../db/repos/credit-token-ratios.js';
 import { getClientVersionSnapshot, refreshAllClientVersions } from '../core/disguise/version-sync.js';
 import { buildFullBackupJson, importFullBackupJson } from '../core/system/backup-io.js';
+import { runOnlineSqliteBackup } from '../core/system/sqlite-backup.js';
 let _prevCpuSnapshot = null;
 function sampleHostCpuPercent() {
     const cpus = os.cpus() || [];
@@ -103,6 +104,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     if (acc.proxyId === proxyId && acc.proxyMode === 'bound') {
                         deps.accountRepo.update(cid, acc.id, {
                             enabled: false,
+                            proxyId: null,
                             lastError: '绑定的代理节点已被删除，已自动停用并保持 Fail-Closed 防止直连泄漏',
                         });
                         disabledAccountCount++;
@@ -1588,7 +1590,13 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         return deps.scheduler.runProactiveTokenRefreshPass();
     });
     // ── 6. Full Config JSON Export/Import & Online SQLite Snapshot Backup (Milestone 5) ──
-    app.get('/api/backup/export-json', async () => buildFullBackupJson(deps));
+    app.get('/api/backup/export-json', async (req, reply) => {
+        const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+        if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+            return reply.code(403).send({ error: '禁止跨站导出全量备份' });
+        }
+        return buildFullBackupJson(deps);
+    });
     app.post('/api/backup/import-json', async (req, reply) => {
         const body = req.body || {};
         try {
@@ -1600,7 +1608,11 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(code).send({ error: msg });
         }
     });
-    app.get('/api/backup/sqlite', async (_req, reply) => {
+    app.get('/api/backup/sqlite', async (req, reply) => {
+        const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+        if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+            return reply.code(403).send({ error: '禁止跨站下载数据库备份' });
+        }
         if (!deps.db) {
             return reply.code(500).send({ error: 'SQLite 数据库实例不可用' });
         }
@@ -1621,8 +1633,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             }
         };
         try {
-            const escaped = tmpFile.replace(/'/g, "''");
-            deps.db.exec(`VACUUM INTO '${escaped}'`);
+            await runOnlineSqliteBackup(deps.db, tmpFile);
             try {
                 fs.chmodSync(tmpFile, 0o600);
             }

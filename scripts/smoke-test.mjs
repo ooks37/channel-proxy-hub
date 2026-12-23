@@ -15601,7 +15601,7 @@ test("103. Comprehensive Disguise Upgrade — 24-client probes, dynamic Kiro/Tra
         const asarFile = pathMod.join(tmpDir, "app.asar");
         fsMod.writeFileSync(asarFile, Buffer.concat([pickle, jsonBuf, pad, jsPayload]));
 
-        const sig = extractArtifactSignals(asarFile, { key: "workbuddyCn", version: "5.14.0" });
+        const sig = await extractArtifactSignals(asarFile, { key: "workbuddyCn", version: "5.14.0" });
         assert.equal(sig.available, true);
         assert.equal(sig.fileType, "asar");
         assert.equal(sig.scannedFiles, 1);
@@ -15790,5 +15790,117 @@ test("104. End-to-End Workflow Hardening — SQLite incremental auto_vacuum, Fai
         assert.equal(isNonFatalActivityMessage("无需签到"), true);
     } finally {
         fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+
+test("105. Security Audit Hardening — async non-blocking archive extraction + 7z/traversal guard, global DELETE /api/proxies proxyId cleanup, backup export Sec-Fetch-Site + async SQLite snapshot, expirable admin v2 tokens + logout CSRF + currentPassword check, OSS metadata IP & response cap", async () => {
+    const fsMod = await import("node:fs");
+    const osMod = await import("node:os");
+    const pathMod = await import("node:path");
+    const { isSafeArchiveEntry, resolveInsideDir } = await import("../dist/core/disguise/disguise-ai-analyzer.js");
+    const { isBlockedMetadataIp, MAX_OSS_RESPONSE_BYTES } = await import("../dist/core/system/oss-client.js");
+    const { createAdminSessionToken, verifyAdminSessionToken, ADMIN_SESSION_TTL_SEC } = await import("../dist/core/auth/admin-auth.js");
+
+    // 1. Archive entry sanitization & directory containment
+    assert.equal(isSafeArchiveEntry("resources/app.asar"), true);
+    assert.equal(isSafeArchiveEntry("$PLUGINSDIR/app-64.7z"), true);
+    assert.equal(isSafeArchiveEntry("-o/etc/cron.d"), false, "must reject CLI switch injection");
+    assert.equal(isSafeArchiveEntry("@/etc/passwd"), false, "must reject 7z @listfile injection");
+    assert.equal(isSafeArchiveEntry("../escape.js"), false, "must reject parent traversal");
+    assert.equal(isSafeArchiveEntry("a/../../escape.js"), false, "must reject nested traversal");
+    assert.equal(isSafeArchiveEntry("/etc/passwd"), false, "must reject absolute unix path");
+    assert.equal(isSafeArchiveEntry("C:\\Windows\\win.ini"), false, "must reject drive-letter path");
+    const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "cph-t105-"));
+    try {
+        const normalFile = pathMod.join(tmpDir, "ok.js");
+        fsMod.writeFileSync(normalFile, "console.log(1)");
+        assert.equal(resolveInsideDir(tmpDir, "ok.js"), normalFile);
+        assert.equal(resolveInsideDir(tmpDir, "../outside.js"), null);
+        const symLink = pathMod.join(tmpDir, "link.js");
+        fsMod.symlinkSync(normalFile, symLink);
+        assert.equal(resolveInsideDir(tmpDir, "link.js"), null, "must reject symlinks inside extraction dir");
+    } finally {
+        fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 2. OSS metadata IP guard & response cap constant
+    assert.equal(isBlockedMetadataIp("169.254.169.254"), true);
+    assert.equal(isBlockedMetadataIp("169.254.170.2"), true);
+    assert.equal(isBlockedMetadataIp("100.100.100.200"), true);
+    assert.equal(isBlockedMetadataIp("::ffff:169.254.169.254"), true);
+    assert.equal(isBlockedMetadataIp("fd00:ec2::254"), true);
+    assert.equal(isBlockedMetadataIp("127.0.0.1"), false, "LAN/local MinIO loopback must remain allowed");
+    assert.equal(isBlockedMetadataIp("192.168.1.50"), false);
+    assert.ok(MAX_OSS_RESPONSE_BYTES >= 256 * 1024 * 1024);
+
+    // 3. Server-side expirable admin v2 session tokens
+    const nowSec = Math.floor(Date.now() / 1000);
+    const freshTok = createAdminSessionToken("secret-t105", nowSec);
+    assert.ok(freshTok.startsWith("v2."));
+    assert.equal(verifyAdminSessionToken(freshTok, "secret-t105", nowSec), true);
+    assert.equal(verifyAdminSessionToken(freshTok, "secret-t105", nowSec + ADMIN_SESSION_TTL_SEC + 5), false, "expired v2 token must be rejected server-side");
+    assert.equal(verifyAdminSessionToken(freshTok + "a", "secret-t105", nowSec), false, "tampered token must be rejected");
+    assert.equal(verifyAdminSessionToken("0".repeat(64), "secret-t105", nowSec), false, "legacy non-expiring token must be rejected");
+
+    // 4. Global proxy delete proxyId cleanup + backup Sec-Fetch-Site + logout CSRF + currentPassword verification
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const pxRes = await app.inject({ method: "POST", url: "/api/proxies", payload: { label: "t105-global-px", url: "http://9.8.7.6:8080" } });
+        assert.equal(pxRes.statusCode, 200);
+        const pxId = pxRes.json().proxy.id;
+        const accRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/workbuddy-cn/accounts",
+            payload: { name: "t105-acc", proxyMode: "bound", proxyId: pxId, credentials: { accessToken: "tok-105" } },
+        });
+        assert.equal(accRes.statusCode, 200);
+        const accId = accRes.json().account.id;
+        const delGlobal = await app.inject({ method: "DELETE", url: `/api/proxies/${pxId}` });
+        assert.equal(delGlobal.statusCode, 200);
+        assert.equal(delGlobal.json().disabledAccountCount, 1);
+        const afterAcc = (await app.inject({ method: "GET", url: "/api/channels/workbuddy-cn/accounts" })).json().accounts.find((a) => a.id === accId);
+        assert.equal(afterAcc.enabled, false);
+        assert.equal(afterAcc.proxyMode, "bound");
+        assert.equal(afterAcc.proxyId, null, "global DELETE /api/proxies/:proxyId must clear dangling proxyId");
+
+        // Backup export Sec-Fetch-Site protection
+        assert.equal((await app.inject({ method: "GET", url: "/api/backup/export-json", headers: { "sec-fetch-site": "cross-site" } })).statusCode, 403);
+        assert.equal((await app.inject({ method: "GET", url: "/api/backup/export-json", headers: { "sec-fetch-site": "same-site" } })).statusCode, 403);
+        assert.equal((await app.inject({ method: "GET", url: "/api/backup/export-json", headers: { "sec-fetch-site": "same-origin" } })).statusCode, 200);
+        assert.equal((await app.inject({ method: "GET", url: "/api/backup/sqlite", headers: { "sec-fetch-site": "same-site" } })).statusCode, 403);
+        const sqliteOk = await app.inject({ method: "GET", url: "/api/backup/sqlite", headers: { "sec-fetch-site": "same-origin" } });
+        assert.equal(sqliteOk.statusCode, 200);
+        assert.ok(sqliteOk.rawPayload.subarray(0, 15).toString("utf8").includes("SQLite format 3"));
+
+        // Password currentPassword guard + logout CSRF guard
+        const setPwd = await app.inject({ method: "POST", url: "/api/auth/password", payload: { newPassword: "t105-password-1" } });
+        assert.equal(setPwd.statusCode, 200);
+        const tok = setPwd.json().token;
+        assert.ok(tok.startsWith("v2."));
+        const badCur = await app.inject({
+            method: "POST",
+            url: "/api/auth/password",
+            headers: { authorization: `Bearer ${tok}` },
+            payload: { currentPassword: "wrong-password", newPassword: "t105-password-2" },
+        });
+        assert.equal(badCur.statusCode, 403, "wrong currentPassword must be rejected");
+        const csrfLogout = await app.inject({
+            method: "POST",
+            url: "/api/auth/logout",
+            headers: { authorization: `Bearer ${tok}`, "sec-fetch-site": "same-site" },
+        });
+        assert.equal(csrfLogout.statusCode, 403, "same-site subdomain logout CSRF must be rejected");
+        // Token must still work after blocked CSRF logout
+        assert.equal((await app.inject({ method: "GET", url: "/api/channels", headers: { authorization: `Bearer ${tok}` } })).statusCode, 200);
+        const realLogout = await app.inject({
+            method: "POST",
+            url: "/api/auth/logout",
+            headers: { authorization: `Bearer ${tok}`, "sec-fetch-site": "same-origin" },
+        });
+        assert.equal(realLogout.statusCode, 200);
+        assert.equal((await app.inject({ method: "GET", url: "/api/channels", headers: { authorization: `Bearer ${tok}` } })).statusCode, 401);
+    } finally {
+        await app.close();
     }
 });
