@@ -154,7 +154,7 @@ describe('Anti-Ban Hardening, Fail-Closed Proxy Bridge & Gateway Security Regres
       });
       expect(traeSession.authUrl).toContain('code_challenge_method=S256');
       const traeGuidance = seenHeaders.find((h) => h.url.includes('GetLoginGuidance'));
-      expect(traeGuidance?.headers['User-Agent']).toBe('Trae/3.4.21');
+      expect(traeGuidance?.headers['User-Agent']).toBe('Trae/3.6.38');
       expect(traeGuidance?.headers['User-Agent']).not.toContain('antigravity-cockpit-tools');
 
       // WorkBuddy UA + cache key + telemetry prefix checks

@@ -49,7 +49,7 @@ describe('Task 6 / M2: Raccoon, Trae, and ModelScope CN/Intl Pods', () => {
       },
       true
     );
-    expect(headers['User-Agent']).toBe('Trae/3.4.21');
+    expect(headers['User-Agent']).toBe('Trae/3.6.38');
     expect(headers['Authorization']).toBe('Cloud-IDE-JWT trae-jwt-abc');
     expect(headers['X-Cloudide-Token']).toBe('trae-jwt-abc');
     expect(headers['X-Ide-Token']).toBe('trae-jwt-abc');

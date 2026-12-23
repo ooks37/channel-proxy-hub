@@ -30,6 +30,9 @@ jobs:
         run: |
           find src dist -type f -name "*.js" -print0 | xargs -0 -n 1 node --check
 
+      - name: Run Vitest unit test suite
+        run: npm run test:unit
+
       - name: Run full smoke & regression test suite
         env:
           NODE_ENV: test
