@@ -59,6 +59,8 @@ export class DisguiseWatchManager {
         this.onDeployUpdate = typeof deps.onDeployUpdate === 'function' ? deps.onDeployUpdate : null;
         this.onPushUpdate = typeof deps.onPushUpdate === 'function' ? deps.onPushUpdate : null;
         this.aiAnalyzer = typeof deps.aiAnalyzer === 'function' ? deps.aiAnalyzer : null;
+        this.isAlertOnly = typeof deps.isAlertOnly === 'function' ? deps.isAlertOnly : null;
+        this.onBreakingChangeDetected = typeof deps.onBreakingChangeDetected === 'function' ? deps.onBreakingChangeDetected : null;
         // Whether a push step is still meaningful (publisher on + enabled subscribers). Defaults to "push wired".
         this.canPush = typeof deps.canPush === 'function' ? deps.canPush : null;
         this._timer = null;
@@ -339,12 +341,34 @@ export class DisguiseWatchManager {
         void task;
     }
 
+    _evaluateAutoDeployBlock(p) {
+        const diff = p?.analysis?.diff;
+        if (!diff) return null;
+        const risk = String(diff.breakingRisk || '').toLowerCase();
+        const endpointChanges = Array.isArray(diff.changes)
+            ? diff.changes.filter((c) => /^endpoint$/i.test(String(c?.field || '')))
+            : [];
+        if (risk !== 'high' && !diff.hasEndpointChanges && endpointChanges.length === 0) return null;
+        const parts = [];
+        if (risk === 'high') parts.push('高破坏风险 (breakingRisk=high)');
+        if (endpointChanges.length > 0 || diff.hasEndpointChanges) {
+            parts.push(`检测到 ${Math.max(1, endpointChanges.length)} 处上游接口 (Endpoint) 变更`);
+        }
+        return {
+            reason: `已自动拦截热部署：${parts.join('，')}，需人工审核接口兼容性后再手动部署`,
+            breakingRisk: risk || 'high',
+            endpointChanges,
+            summary: diff.summary || '',
+        };
+    }
+
     _scheduleBackgroundAutoDeploy(key, to, opts = {}) {
         const id = `${key}@${to}`;
         if (this._bgAutoDeploys.has(id)) return;
         this._bgAutoDeploys.add(id);
         const task = (async () => {
             try {
+                if (this.isAlertOnly?.()) return;
                 const state = this._readState();
                 const p = this._findPending(state, key, to);
                 if (!p) return;
@@ -353,6 +377,44 @@ export class DisguiseWatchManager {
                 }
                 if (opts.aiAnalyzeEnabled && this.aiAnalyzer) {
                     await this._analyzeOne(p);
+                }
+                const block = this._evaluateAutoDeployBlock(p);
+                if (block) {
+                    p.deploy = { status: 'blocked_manual_review', reason: block.reason, at: new Date().toISOString() };
+                    try { pruneArtifactDownloads(this.downloadsRoot, p.key, []); } catch { /* best-effort */ }
+                    const fresh = this._readState();
+                    const target = this._findPending(fresh, key, to);
+                    if (target) {
+                        if (p.download) target.download = p.download;
+                        if (p.analysis) target.analysis = p.analysis;
+                        target.deploy = p.deploy;
+                    }
+                    this._pushHistory(fresh, {
+                        type: 'update-blocked-manual',
+                        trigger: opts.trigger || 'scheduled',
+                        key: p.key,
+                        from: p.from,
+                        to: p.to,
+                        breakingRisk: block.breakingRisk,
+                        endpointChangesCount: block.endpointChanges.length,
+                        reason: block.reason,
+                    });
+                    this._saveState(fresh);
+                    try {
+                        this.onBreakingChangeDetected?.({
+                            key: p.key,
+                            label: p.label || CLIENT_VERSION_DEFAULTS[p.key]?.label || p.key,
+                            from: p.from,
+                            to: p.to,
+                            channelId: p.analysis?.existing?.channelId || p.key,
+                            breakingRisk: block.breakingRisk,
+                            endpointChanges: block.endpointChanges,
+                            summary: block.summary,
+                            reason: block.reason,
+                        });
+                    }
+                    catch { /* ignore */ }
+                    return;
                 }
                 await this._deployOne(p, { push: Boolean(opts.autoPush), applyAiOverrides: Boolean(opts.aiAnalyzeEnabled) });
                 try {
@@ -794,7 +856,8 @@ export class DisguiseWatchManager {
                     else if (!cfg.autoDeploy) bgDownloadQueue.push({ key: p.key, to: p.to });
                 }
             }
-            if (cfg.autoDeploy && !useMock) {
+            const alertOnlyActive = Boolean(this.isAlertOnly?.());
+            if (cfg.autoDeploy && !useMock && !alertOnlyActive) {
                 if (opts.syncAutoDeploy === true) {
                     const autoDeployed = [];
                     for (const p of freshlyAdded) {
@@ -804,6 +867,35 @@ export class DisguiseWatchManager {
                             }
                             if (cfg.aiAnalyzeEnabled && this.aiAnalyzer) {
                                 await this._analyzeOne(p);
+                            }
+                            const block = this._evaluateAutoDeployBlock(p);
+                            if (block) {
+                                p.deploy = { status: 'blocked_manual_review', reason: block.reason, at: new Date().toISOString() };
+                                this._pushHistory(state, {
+                                    type: 'update-blocked-manual',
+                                    trigger,
+                                    key: p.key,
+                                    from: p.from,
+                                    to: p.to,
+                                    breakingRisk: block.breakingRisk,
+                                    endpointChangesCount: block.endpointChanges.length,
+                                    reason: block.reason,
+                                });
+                                try {
+                                    this.onBreakingChangeDetected?.({
+                                        key: p.key,
+                                        label: p.label || CLIENT_VERSION_DEFAULTS[p.key]?.label || p.key,
+                                        from: p.from,
+                                        to: p.to,
+                                        channelId: p.analysis?.existing?.channelId || p.key,
+                                        breakingRisk: block.breakingRisk,
+                                        endpointChanges: block.endpointChanges,
+                                        summary: block.summary,
+                                        reason: block.reason,
+                                    });
+                                }
+                                catch { /* ignore */ }
+                                continue;
                             }
                             await this._deployOne(p, { push: cfg.autoPush, applyAiOverrides: Boolean(cfg.aiAnalyzeEnabled) });
                             autoDeployed.push({ key: p.key, to: p.to, aiUsed: Boolean(p.analysis?.aiUsed) });

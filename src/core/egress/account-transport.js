@@ -46,6 +46,7 @@ export function tcpPingHost(host, port, timeoutMs = 3500) {
 }
 import { buildAgentForProxyUrl, createSafeDnsLookup, EgressProxyMissingError, EgressProxyUnreachableError, invalidateDnsCache, ProxyAgentFactory, } from './proxy-agent-factory.js';
 import { applyRuntimeProtocolOverrides } from '../disguise/protocol-sync-manager.js';
+import { rewriteChannelEndpointUrl } from '../disguise/activity-endpoints.js';
 export async function* decodeUtf8Stream(source) {
     const decoder = new TextDecoder('utf-8', { fatal: false });
     for await (const chunk of source) {
@@ -272,10 +273,14 @@ export class AccountTransport {
         const channelId = options.channelId || account?.channelId;
         let effectiveOptions = options;
         if (channelId && !options.skipProtocolOverrides) {
-            const probe = { headers: options.headers || {} };
+            const rewrittenUrl = rewriteChannelEndpointUrl(channelId, effectiveOptions.url);
+            if (rewrittenUrl !== effectiveOptions.url) {
+                effectiveOptions = { ...effectiveOptions, url: rewrittenUrl };
+            }
+            const probe = { headers: effectiveOptions.headers || {} };
             applyRuntimeProtocolOverrides(channelId, probe);
-            if (probe.headers !== options.headers) {
-                effectiveOptions = { ...options, headers: probe.headers };
+            if (probe.headers !== effectiveOptions.headers) {
+                effectiveOptions = { ...effectiveOptions, headers: probe.headers };
             }
         }
         const { agent, isBound, proxyLabel } = this.resolveAgentForAccount(account, effectiveOptions.url);

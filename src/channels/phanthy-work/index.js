@@ -38,10 +38,15 @@ export {
     parsePhanthyCallbackInput,
 };
 
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export const PHANTHY_DEFAULT_CAPTCHA_APP_ID = '199564173';
 export const PHANTHY_DEFAULT_SEND_SMS_ACTION = '60f080150601b43eadcfd2fd3726cc6acc89f117cc';
 export const PHANTHY_DEFAULT_PHONE_LOGIN_ACTION = '70d0fe5a9f3cd286bda46dd9a3dfd8a63e202724f2';
-export const PHANTHY_WEB_LOGIN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+export const PHANTHY_WEB_LOGIN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.112 Safari/537.36';
+export function getPhanthyWebLoginUa() {
+    const chrome = getDynamicClientVersion('chrome', '159.0.8154.112');
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome} Safari/537.36`;
+}
 
 export function normalizePhanthyPhone(raw) {
     let s = String(raw ?? '').trim().replace(/[\s\-()]/g, '');
@@ -193,7 +198,7 @@ export async function discoverPhanthyLoginConfig(doReq, { baseUrl = PHANTHY_BASE
             headers: {
                 Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                'User-Agent': PHANTHY_WEB_LOGIN_UA,
+                'User-Agent': getPhanthyWebLoginUa(),
             },
             timeoutMs: 12_000,
         });
@@ -227,7 +232,7 @@ export async function discoverPhanthyLoginConfig(doReq, { baseUrl = PHANTHY_BASE
                         url: `${cleanBase}${chunkPath}`,
                         headers: {
                             Accept: '*/*',
-                            'User-Agent': PHANTHY_WEB_LOGIN_UA,
+                            'User-Agent': getPhanthyWebLoginUa(),
                             Referer: `${cleanBase}/login`,
                         },
                         timeoutMs: 10_000,

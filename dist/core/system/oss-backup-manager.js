@@ -602,8 +602,9 @@ export class OssBackupManager {
                 }))
                 : [];
 
-            const apiKeys = hasTable('api_keys')
-                ? snapDb.prepare('SELECT * FROM api_keys').all().map((r) => ({
+            const apiKeyTable = hasTable('gateway_api_keys') ? 'gateway_api_keys' : (hasTable('api_keys') ? 'api_keys' : null);
+            const apiKeys = apiKeyTable
+                ? snapDb.prepare(`SELECT * FROM ${apiKeyTable}`).all().map((r) => ({
                     name: String(r.name || ''),
                     keyValue: String(r.key_value || ''),
                     enabled: Number(r.enabled) === 1,

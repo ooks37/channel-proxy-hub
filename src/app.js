@@ -256,6 +256,7 @@ export async function buildApp(options = {}) {
         db,
         notifier,
         getSettings: () => globalSettingsRepo.get(),
+        getOverridesSnapshot: () => protocolSyncManager.getClientOverridesSnapshot(),
         onRollbackVersion: (key, version) => {
             try {
                 protocolSyncManager.upsertClientProtocol({ key, version, allowDowngrade: true }, { source: 'protocol-watch-rollback' });
@@ -263,11 +264,32 @@ export async function buildApp(options = {}) {
                 // ignore unknown/custom keys during rollback
             }
         },
+        onRollbackOverrides: (snapshot) => protocolSyncManager.restoreClientOverridesSnapshot(snapshot),
     });
     const disguiseWatchManager = new DisguiseWatchManager({
         db,
         rootDir: path.resolve(__dirname, '..'),
         notifier,
+        isAlertOnly: () => protocolWatchManager.isAlertOnly(),
+        onBreakingChangeDetected: (info) => {
+            protocolWatchManager.reportExternalIncident({
+                id: `disguise-breaking:${info.key}@${info.to}`,
+                scope: 'disguise',
+                channelId: info.channelId || info.key,
+                category: info.endpointChanges?.length ? 'endpoint_gone' : 'structure_changed',
+                label: `${info.label || info.key} ${info.from} → ${info.to} 检测到接口/高风险变更`,
+                suggestion: info.reason || '已拦截自动热部署，请人工对比新客户端接口路径与签名后再手动升级。',
+                evidence: {
+                    key: info.key,
+                    from: info.from,
+                    to: info.to,
+                    breakingRisk: info.breakingRisk,
+                    endpointChanges: info.endpointChanges || [],
+                    sample: info.summary || '',
+                },
+                needsManual: true,
+            });
+        },
         // Explicit selective "deploy" / "ai-upgrade": hot-apply the new version (and optional AI-recommended
         // userAgent/headers overrides) to the runtime registry (zero restart) and protocol override catalog,
         // while keeping ProtocolWatchManager's rollback configPackage in sync before & after every deploy.

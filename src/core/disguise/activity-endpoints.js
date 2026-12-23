@@ -34,10 +34,58 @@ export const ACTIVITY_ENDPOINT_CATALOG = {
 };
 
 const CONFIG_KEY = 'activity_endpoint_config_v1';
+const runtimeEndpointRewrites = new Map();
 
 function validHttps(u) {
-  try { const x = new URL(String(u || '')); return x.protocol === 'https:' ? x.origin + (x.pathname === '/' ? '' : x.pathname.replace(/\/+$/, '')) : null; }
+  try {
+    const x = new URL(String(u || ''));
+    const allowTestLocalHttp = (process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST))
+      && process.env.ALLOW_LOCAL_UPSTREAM === 'true'
+      && x.protocol === 'http:'
+      && (x.hostname === '127.0.0.1' || x.hostname === 'localhost');
+    if (x.protocol !== 'https:' && !allowTestLocalHttp) return null;
+    return x.origin + (x.pathname === '/' ? '' : x.pathname.replace(/\/+$/, ''));
+  }
   catch { return null; }
+}
+
+export function syncActivityEndpointCache(db) {
+  runtimeEndpointRewrites.clear();
+  if (!db) return;
+  const all = readEndpointConfig(db);
+  for (const channelId of Object.keys(ACTIVITY_ENDPOINT_CATALOG)) {
+    const cat = ACTIVITY_ENDPOINT_CATALOG[channelId];
+    const cfg = all[channelId];
+    if (!cfg || typeof cfg !== 'object') continue;
+    const primary = validHttps(cfg.primary) || cat?.primary || null;
+    const active = validHttps(cfg.active) || primary;
+    const catalogPrimary = cat?.primary || null;
+    const sources = [...new Set([catalogPrimary, primary].filter((s) => s && s !== active))];
+    if (active && sources.length > 0) {
+      runtimeEndpointRewrites.set(channelId, { sources, active });
+    }
+  }
+}
+
+export function clearActivityEndpointCache() {
+  runtimeEndpointRewrites.clear();
+}
+
+export function rewriteChannelEndpointUrl(channelId, rawUrl) {
+  if (!channelId || !rawUrl) return rawUrl;
+  const rule = runtimeEndpointRewrites.get(channelId);
+  if (!rule || !rule.active || !Array.isArray(rule.sources) || rule.sources.length === 0) return rawUrl;
+  const urlStr = String(rawUrl);
+  for (const src of rule.sources) {
+    if (urlStr === src) return rule.active;
+    if (urlStr.startsWith(src)) {
+      const nextCh = urlStr[src.length];
+      if (nextCh === '/' || nextCh === '?' || nextCh === '#') {
+        return rule.active + urlStr.slice(src.length);
+      }
+    }
+  }
+  return rawUrl;
 }
 
 export function readEndpointConfig(db) {
@@ -69,6 +117,7 @@ export function allEndpointStates(db) {
 
 function saveAll(db, all) {
   db?.prepare?.('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')?.run(CONFIG_KEY, JSON.stringify(all));
+  syncActivityEndpointCache(db);
 }
 
 export function saveEndpointConfig(db, channelId, patch = {}) {

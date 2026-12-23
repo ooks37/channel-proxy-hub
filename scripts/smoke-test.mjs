@@ -15904,3 +15904,212 @@ test("105. Security Audit Hardening — async non-blocking archive extraction + 
         await app.close();
     }
 });
+
+
+test("106. Functional Disconnection Audit Fixes — live AccountTransport activity-endpoint URL rewrite & rollback, multi-channel sibling protocol overrides (CN+Intl), full ProtocolWatch override rollback + disabled-account ghost filter, DisguiseWatch breaking/endpoint auto-deploy gate + alertOnly + no_artifact skip, OSS SQLite gateway_api_keys restore & dynamic Phanthy/ZCode UAs", async () => {
+    const httpMod = await import("node:http");
+    const zlibMod = await import("node:zlib");
+    const { createDatabase } = await import("../dist/db/index.js");
+    const { AccountTransport } = await import("../dist/core/egress/account-transport.js");
+    const { saveEndpointConfig, switchEndpoint, rollbackEndpoint, rewriteChannelEndpointUrl, clearActivityEndpointCache } = await import("../dist/core/disguise/activity-endpoints.js");
+    const { ProtocolSyncManager, applyRuntimeProtocolOverrides } = await import("../dist/core/disguise/protocol-sync-manager.js");
+    const { ProtocolWatchManager } = await import("../dist/core/disguise/protocol-watch-manager.js");
+    const { DisguiseWatchManager } = await import("../dist/core/disguise/disguise-watch-manager.js");
+    const { analyzeAndPlanDisguiseUpgrade } = await import("../dist/core/disguise/disguise-ai-analyzer.js");
+    const { OssBackupManager } = await import("../dist/core/system/oss-backup-manager.js");
+    const { setDynamicClientVersion, resetDynamicClientVersions } = await import("../dist/core/disguise/version-sync.js");
+    const { getPhanthyWebLoginUa } = await import("../dist/channels/phanthy-work/index.js");
+
+    // 1. activity-endpoints switch & rollback actually rewrite outbound URLs in AccountTransport
+    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    process.env.ALLOW_LOCAL_UPSTREAM = "true";
+    const hits = [];
+    const srvPrimary = httpMod.createServer((req, res) => { hits.push("primary:" + req.url); res.writeHead(200, { "Content-Type": "application/json", Connection: "close" }); res.end('{"from":"primary"}'); });
+    const srvBackup = httpMod.createServer((req, res) => { hits.push("backup:" + req.url); res.writeHead(200, { "Content-Type": "application/json", Connection: "close" }); res.end('{"from":"backup"}'); });
+    await Promise.all([new Promise((r) => srvPrimary.listen(0, "127.0.0.1", r)), new Promise((r) => srvBackup.listen(0, "127.0.0.1", r))]);
+    const pUrl = `http://127.0.0.1:${srvPrimary.address().port}`;
+    const bUrl = `http://127.0.0.1:${srvBackup.address().port}`;
+    const dbEp = createDatabase(":memory:");
+    const transport = new AccountTransport({ resolveProxy: () => null });
+    try {
+        saveEndpointConfig(dbEp, "raccoon", { primary: pUrl, candidates: [bUrl] });
+        const acc = { id: "rac-t106", channelId: "raccoon", proxyMode: "direct", proxyId: null };
+        const r1 = await transport.requestJson(acc, { method: "GET", url: `${pUrl}/api/checkin?day=1` });
+        assert.equal(r1.data.from, "primary");
+        switchEndpoint(dbEp, "raccoon", bUrl, "test-switch");
+        assert.equal(rewriteChannelEndpointUrl("raccoon", `${pUrl}/api/checkin?day=1`), `${bUrl}/api/checkin?day=1`);
+        const r2 = await transport.requestJson(acc, { method: "GET", url: `${pUrl}/api/checkin?day=1` });
+        assert.equal(r2.data.from, "backup", "switched endpoint must actually redirect AccountTransport traffic");
+        rollbackEndpoint(dbEp, "raccoon");
+        const r3 = await transport.requestJson(acc, { method: "GET", url: `${pUrl}/api/checkin?day=1` });
+        assert.equal(r3.data.from, "primary", "rolled-back endpoint must restore primary traffic");
+    } finally {
+        clearActivityEndpointCache();
+        transport.agentFactory?.destroyAll?.();
+        dbEp.close();
+        srvPrimary.closeAllConnections?.();
+        srvBackup.closeAllConnections?.();
+        await Promise.all([new Promise((r) => srvPrimary.close(r)), new Promise((r) => srvBackup.close(r))]);
+        if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM;
+        else process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
+    }
+
+    // 2. Multi-channel sibling overrides (qoder -> qoder-cn + qoder-intl, openaiJs -> modelscope-cn + modelscope-intl)
+    //    AND full ProtocolWatch rollback restores BOTH version AND clears bad AI header overrides
+    const dbSync = createDatabase(":memory:");
+    try {
+        const ps = new ProtocolSyncManager({ db: dbSync });
+        const pw = new ProtocolWatchManager({
+            db: dbSync,
+            getOverridesSnapshot: () => ps.getClientOverridesSnapshot(),
+            onRollbackVersion: (k, v) => ps.upsertClientProtocol({ key: k, version: v, allowDowngrade: true }, { source: "protocol-watch-rollback" }),
+            onRollbackOverrides: (snap) => ps.restoreClientOverridesSnapshot(snap),
+        });
+        pw.recordDeploySnapshot("pre-bad-deploy");
+        ps.upsertClientProtocol({ key: "qoder", version: "1.9.9", userAgent: "QoderBad/{{version}}", headers: { "X-Bad-Hdr": "oops" } }, { source: "disguise-ai-upgrade" });
+        pw.recordDeploySnapshot("post-bad-deploy");
+
+        const cnProbe = { headers: {} };
+        const intlProbe = { headers: {} };
+        applyRuntimeProtocolOverrides("qoder-cn", cnProbe);
+        applyRuntimeProtocolOverrides("qoder-intl", intlProbe);
+        assert.equal(cnProbe.headers["User-Agent"], "QoderBad/1.9.9");
+        assert.equal(intlProbe.headers["User-Agent"], "QoderBad/1.9.9", "sibling qoder-intl must receive shared qoder override");
+        assert.equal(intlProbe.headers["X-Bad-Hdr"], "oops");
+
+        pw.performAction({ action: "rollback" });
+        const afterProbe = { headers: { "User-Agent": "Orig/1.0" } };
+        applyRuntimeProtocolOverrides("qoder-intl", afterProbe);
+        assert.equal(afterProbe.headers["User-Agent"], "Orig/1.0", "rollback must remove bad AI User-Agent override");
+        assert.equal(afterProbe.headers["X-Bad-Hdr"], undefined, "rollback must remove bad AI header override");
+    } finally {
+        resetDynamicClientVersions();
+        dbSync.close();
+    }
+
+    // 3. No-artifact skips blind LLM call (aiUsed=false, skippedReason=no_artifact) +
+    //    DisguiseWatch blocks autoDeploy on high risk / Endpoint change AND honors alertOnly
+    let llmCalled = 0;
+    const noArtRes = await analyzeAndPlanDisguiseUpgrade({
+        key: "doubao",
+        from: "3.51.0",
+        to: "3.51.1",
+        artifactFile: null,
+        invokeAi: async () => { llmCalled++; return { ok: true, content: "{}" }; },
+    });
+    assert.equal(llmCalled, 0, "must not call LLM when no installer artifact is available");
+    assert.equal(noArtRes.aiUsed, false);
+    assert.equal(noArtRes.skippedReason, "no_artifact");
+
+    const dbGate = createDatabase(":memory:");
+    try {
+        const pw = new ProtocolWatchManager({ db: dbGate });
+        let deployCalls = 0;
+        const dw = new DisguiseWatchManager({
+            db: dbGate,
+            isAlertOnly: () => pw.isAlertOnly(),
+            onDeployUpdate: async () => { deployCalls++; },
+            onBreakingChangeDetected: (info) => pw.reportExternalIncident({
+                id: `disguise-breaking:${info.key}@${info.to}`,
+                channelId: info.channelId,
+                category: "endpoint_gone",
+                label: `${info.key} breaking`,
+                suggestion: info.reason,
+                evidence: info,
+            }),
+            aiAnalyzer: async () => ({
+                status: "analyzed",
+                aiUsed: true,
+                existing: { channelId: "qoder-cn" },
+                diff: {
+                    summary: "API 路径变更",
+                    breakingRisk: "high",
+                    hasEndpointChanges: true,
+                    changes: [{ field: "Endpoint", before: "/v1/old", after: "/v2/new", reason: "上游改路径" }],
+                    recommendedOverride: { version: "9.9.9", userAgent: "", headers: {} },
+                },
+            }),
+        });
+        dw.saveConfig({ enabled: true, autoDeploy: true, downloadEnabled: false, aiAnalyzeEnabled: true });
+        await dw.runCheck({
+            trigger: "manual",
+            syncAutoDeploy: true,
+            skipAudit: true,
+            skipDownload: true,
+            downloadWithMock: true,
+            fetcher: async (url) => ({
+                ok: true,
+                status: 200,
+                json: async () => ({ version: url.includes("qodercli") ? "9.9.9" : "0.0.1" }),
+                text: async () => "version: 0.0.1",
+                headers: { get: () => "" },
+            }),
+        });
+        assert.equal(deployCalls, 0, "autoDeploy must be blocked when AI detects Endpoint change / breakingRisk=high");
+        const pwStatus = pw.getStatus();
+        assert.ok(pwStatus.layers.needsHuman.some((i) => i.id === "disguise-breaking:qoder@9.9.9" && i.needsManual), "blocked breaking upgrade must open needsManual ProtocolWatch incident");
+
+        // Alert-only mode suppresses DisguiseWatch autoDeploy even for low-risk updates
+        pw.saveConfig({ alertOnly: true });
+        const dw2 = new DisguiseWatchManager({
+            db: dbGate,
+            isAlertOnly: () => pw.isAlertOnly(),
+            onDeployUpdate: async () => { deployCalls++; },
+        });
+        dw2.saveConfig({ enabled: true, autoDeploy: true, downloadEnabled: false, aiAnalyzeEnabled: false });
+        await dw2.runCheck({
+            trigger: "manual",
+            syncAutoDeploy: true,
+            skipAudit: true,
+            skipDownload: true,
+            downloadWithMock: true,
+            fetcher: async (url) => ({
+                ok: true,
+                status: 200,
+                json: async () => ({ version: url.includes("codex") ? "9.8.8" : "0.0.1" }),
+                text: async () => "version: 0.0.1",
+                headers: { get: () => "" },
+            }),
+        });
+        assert.equal(deployCalls, 0, "ProtocolWatch alertOnly=true must prevent DisguiseWatch autoDeploy");
+    } finally {
+        resetDynamicClientVersions();
+        dbGate.close();
+    }
+
+    // 4. ProtocolWatch ignores disabled-account activity failures (no ghost incidents)
+    const dbGhost = createDatabase(":memory:");
+    try {
+        const now = Date.now();
+        dbGhost.prepare("INSERT INTO channel_accounts (id, channel_id, name, enabled, proxy_mode, credentials_json, created_at, updated_at) VALUES (?, ?, ?, 0, 'direct', '{}', ?, ?)").run("oa-dis-1", "officeace", "disabled-oa", now, now);
+        for (let i = 0; i < 5; i++) {
+            dbGhost.prepare("INSERT INTO channel_activity_logs (channel_id, account_id, account_name, activity_id, activity_name, success, already_completed, message, created_at) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)").run("officeace", "oa-dis-1", "disabled-oa", "daily_checkin", "签到", "HTTP 401 APIG.0301 Unauthorized", now - i * 3600_000);
+        }
+        const pwGhost = new ProtocolWatchManager({ db: dbGhost });
+        await pwGhost.runCheck({ trigger: "test" });
+        await pwGhost.runCheck({ trigger: "test" });
+        assert.equal(pwGhost.getStatus().layers.activity.incidents.length, 0, "disabled accounts must not create ghost activity incidents");
+    } finally {
+        dbGhost.close();
+    }
+
+    // 5. OSS SQLite restore reads real `gateway_api_keys` table (never silently drops API keys)
+    const appOss = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const keyRes = await appOss.inject({ method: "POST", url: "/api/keys", payload: { name: "t106-restore-key", rpmLimit: 123 } });
+        assert.equal(keyRes.statusCode, 200);
+        const snapRes = await appOss.inject({ method: "GET", url: "/api/backup/sqlite" });
+        assert.equal(snapRes.statusCode, 200);
+        const mgr = new OssBackupManager({ db: null, dbPath: ":memory:" });
+        const extracted = mgr._extractExportFromSqliteBuffer(snapRes.rawPayload);
+        assert.ok(extracted.apiKeys.some((k) => k.name === "t106-restore-key" && k.rpmLimit === 123), "OSS SQLite restore must extract keys from gateway_api_keys");
+    } finally {
+        await appOss.close();
+    }
+
+    // 6. PhanthyWork web login UA tracks dynamic chrome version (no stale Chrome/136)
+    assert.ok(!getPhanthyWebLoginUa().includes("Chrome/136."), "Phanthy web login UA must not be stuck on Chrome/136");
+    setDynamicClientVersion("chrome", "162.0.9999.1");
+    assert.ok(getPhanthyWebLoginUa().includes("Chrome/162.0.9999.1"));
+    resetDynamicClientVersions();
+});

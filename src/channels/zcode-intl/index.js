@@ -211,7 +211,7 @@ export function createZCodeIntlChannel(transport) {
                 if (res.error)
                     return { success: false, message: res.error };
                 if (res.notDeployed)
-                    return { success: true, message: `当前暂无活动套餐开窗（ZCode/${res.appVersion || ZCODE_APP_VERSION}，上游返回 404）`, data: { ...res, items: [] } };
+                    return { success: true, message: `当前暂无活动套餐开窗（ZCode/${res.appVersion || getEffectiveZCodeAppVersion()}，上游返回 404）`, data: { ...res, items: [] } };
                 const items = [
                     ...res.ownedPlans.map((p) => ({
                         name: String(p.name || p.plan_name || p.plan_id || 'Owned Plan'),
@@ -229,8 +229,8 @@ export function createZCodeIntlChannel(transport) {
                 return {
                     success: true,
                     message: res.plans.length > 0
-                        ? `国际站探测到 ${res.plans.length} 个可领套餐，已拥有 ${res.ownedPlans.length} 个套餐（ZCode/${res.appVersion || ZCODE_APP_VERSION}）`
-                        : `国际站上游当前未投放可领活动套餐（ZCode/${res.appVersion || ZCODE_APP_VERSION}，已拥有 ${res.ownedPlans.length} 个套餐）`,
+                        ? `国际站探测到 ${res.plans.length} 个可领套餐，已拥有 ${res.ownedPlans.length} 个套餐（ZCode/${res.appVersion || getEffectiveZCodeAppVersion()}）`
+                        : `国际站上游当前未投放可领活动套餐（ZCode/${res.appVersion || getEffectiveZCodeAppVersion()}，已拥有 ${res.ownedPlans.length} 个套餐）`,
                     data: { ...res, items },
                 };
             }

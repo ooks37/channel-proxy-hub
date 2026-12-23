@@ -814,11 +814,18 @@ export async function analyzeAndPlanDisguiseUpgrade({
     };
 
     let aiUsed = false;
+    let skippedReason = null;
     let modelUsed = null;
     let aiError = null;
     let parsed = null;
 
-    if (typeof invokeAi === 'function') {
+    if (!extracted.available) {
+        // Avoid blind LLM calls when no official package could be downloaded/extracted:
+        // never fabricate header/endpoint diffs or falsely report aiUsed=true without real signals.
+        skippedReason = 'no_artifact';
+        aiError = '该客户端暂无可下载的公开安装包，已跳过空壳 AI 分析（仅版本号同步，接口/头变化需人工核对）';
+    }
+    else if (typeof invokeAi === 'function') {
         try {
             const aiRes = await invokeAi({
                 modelKey,
@@ -873,11 +880,14 @@ export async function analyzeAndPlanDisguiseUpgrade({
         }))
         : [];
     const recommendedOverride = sanitizeRecommendedOverride(parsed.recommendedOverride, to);
+    const hasEndpointChanges = changes.some((c) => /^endpoint$/i.test(c.field));
+    const requiresManualReview = breakingRisk === 'high' || hasEndpointChanges;
 
     return {
         status: 'analyzed',
         at: new Date().toISOString(),
         aiUsed,
+        ...(skippedReason ? { skippedReason } : {}),
         modelUsed,
         aiError: aiUsed ? null : aiError,
         extracted: {
@@ -906,6 +916,8 @@ export async function analyzeAndPlanDisguiseUpgrade({
             summary: String(parsed.summary || '').trim().slice(0, 800),
             changed: Boolean(parsed.changed !== false),
             breakingRisk,
+            hasEndpointChanges,
+            requiresManualReview,
             changes,
             recommendedOverride,
             notes: String(parsed.notes || '').trim().slice(0, 240),

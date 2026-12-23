@@ -7,7 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { randomDesktopDeviceName, randomDesktopModel, randomDigits, } from '../disguise/fingerprint-store.js';
 import { decodeWorkBuddyJwtMeta, getWorkBuddyChatUa, getWorkBuddyIdeVersion, WB_CN_CHAT_ORIGIN, WB_INTL_ORIGIN, } from '../../channels/workbuddy-shared/disguise.js';
-import { decodeJwtUserId, resolveZCodeCodingKey, ZCODE_APP_VERSION, ZCODE_REGIONS, } from '../../channels/zcode-shared/disguise.js';
+import { decodeJwtUserId, getEffectiveZCodeAppVersion, resolveZCodeCodingKey, ZCODE_APP_VERSION, ZCODE_REGIONS, } from '../../channels/zcode-shared/disguise.js';
 import { buildRaccoonAuthHeaders, buildRaccoonNodeFetchHeaders, decodeRaccoonJwtClaims, encryptRaccoonPhone, maskRaccoonPhone, normalizeRaccoonNationCode, normalizeRaccoonPhone, RACCOON_CAPTCHA_DEFAULT, RACCOON_ORIGIN, stripBearerPrefix, } from '../../channels/raccoon/index.js';
 import { buildTraeDeviceProof, parseTraeExchangeResult, TRAE_CLIENT_UA, TRAE_DEVICE_BRAND, TRAE_DEVICE_NAME, TRAE_IDE_VERSION, getTraeIdeVersion, TRAE_OS_VERSION, TRAE_PLUGIN_VERSION, TRAE_SOLO_CLIENT_ID, } from '../../channels/trae/index.js';
 import { extractModelScopeIdentity, isModelScopeEnvelopeFailed, MODELSCOPE_SITES, MODELSCOPE_WEB_UA, getModelScopeWebUa, probeModelScopeSdkToken, } from '../../channels/modelscope-shared/core.js';
@@ -26,7 +26,7 @@ import { cloudCodeOAuthClient } from '../../channels/cloudcode-shared/oauth-defa
 import { GEMINI_WEB_ORIGIN, buildGeminiWebTokenCredentials, extractCookieValue, parseGeminiWebSessionInput } from '../../channels/gemini-web-shared/core.js';
 import { buildKiroTokenCredentials } from '../../channels/kiro/index.js';
 import { QuickLoginFlow, buildAwsQuickTokenCredentials } from '../../channels/aws-quick/index.js';
-import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, PHANTHY_WEB_LOGIN_UA, buildNextActionMultipartBody, buildPhanthyAuthorizeUrl, discoverPhanthyLoginConfig, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, formatCookieHeader, generatePhanthyPkcePair, maskPhanthyPhone, mergeSetCookieHeader, normalizePhanthyPhone, parseNextActionFlightPayload, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation, resolvePhanthyBaseUrl } from '../../channels/phanthy-work/index.js';
+import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, getPhanthyWebLoginUa, buildNextActionMultipartBody, buildPhanthyAuthorizeUrl, discoverPhanthyLoginConfig, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, formatCookieHeader, generatePhanthyPkcePair, maskPhanthyPhone, mergeSetCookieHeader, normalizePhanthyPhone, parseNextActionFlightPayload, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation, resolvePhanthyBaseUrl } from '../../channels/phanthy-work/index.js';
 import { BOHRIUM_DESKTOP_LOGIN_URL, BOHRIUM_INTL_LOGIN_URL, bootstrapBohriumAccount, parseBohriumSessionInput, resolveBohriumBaseUrl } from '../../channels/bohrium/index.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 /**
@@ -320,7 +320,7 @@ function applyZCodeInterstitial(region, authorizeUrl) {
             return authorizeUrl;
         }
         const zcodeOrigin = ZCODE_REGIONS[region].zcodeOrigin;
-        const interstitial = `${zcodeOrigin}/app/oauth/login?redirect=${encodeURIComponent('zcode://oauth/callback')}&app_version=${ZCODE_APP_VERSION}`;
+        const interstitial = `${zcodeOrigin}/app/oauth/login?redirect=${encodeURIComponent('zcode://oauth/callback')}&app_version=${getEffectiveZCodeAppVersion()}`;
         const paramName = region === 'cn' ? 'redirect' : 'redirect_uri';
         u.searchParams.set(paramName, interstitial);
         return u.toString();
@@ -1456,7 +1456,7 @@ export class RemoteLoginManager {
                 headers: {
                     Authorization: `Bearer ${pollToken}`,
                     'Content-Type': 'application/json',
-                    'User-Agent': `ZCode/${ZCODE_APP_VERSION}`,
+                    'User-Agent': `ZCode/${getEffectiveZCodeAppVersion()}`,
                     'HTTP-Referer': cfg.zcodeOrigin,
                 },
                 body: { provider: cfg.upstreamProvider },
@@ -3996,7 +3996,7 @@ export class RemoteLoginManager {
                     'Next-Action': actionId,
                     Origin: baseUrl,
                     Referer: `${baseUrl}/login`,
-                    'User-Agent': PHANTHY_WEB_LOGIN_UA,
+                    'User-Agent': getPhanthyWebLoginUa(),
                     ...(cookieStr ? { Cookie: cookieStr } : {}),
                 },
                 body: mp.body,
@@ -4114,7 +4114,7 @@ export class RemoteLoginManager {
                         'Next-Action': actionId,
                         Origin: baseUrl,
                         Referer: `${baseUrl}/login?next=${encodeURIComponent(nextPath)}`,
-                        'User-Agent': PHANTHY_WEB_LOGIN_UA,
+                        'User-Agent': getPhanthyWebLoginUa(),
                         ...(cookieStr ? { Cookie: cookieStr } : {}),
                     },
                     body: mp.body,
@@ -4185,7 +4185,7 @@ export class RemoteLoginManager {
                         headers: {
                             Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
                             Referer: `${baseUrl}/login`,
-                            'User-Agent': PHANTHY_WEB_LOGIN_UA,
+                            'User-Agent': getPhanthyWebLoginUa(),
                             ...(cookieStr ? { Cookie: cookieStr } : {}),
                         },
                         timeoutMs: 15_000,
@@ -4781,7 +4781,7 @@ export class RemoteLoginManager {
                     headers: {
                         Authorization: `Bearer ${pollToken}`,
                         Accept: 'application/json',
-                        'User-Agent': `ZCode/${ZCODE_APP_VERSION}`,
+                        'User-Agent': `ZCode/${getEffectiveZCodeAppVersion()}`,
                         'HTTP-Referer': cfg.zcodeOrigin,
                     },
                     timeoutMs: 15_000,
@@ -4856,7 +4856,7 @@ export class RemoteLoginManager {
                             url: `${cfg.monitorBase}/api/monitor/usage/quota/limit`,
                             headers: {
                                 Accept: 'application/json',
-                                'User-Agent': `ZCode/${ZCODE_APP_VERSION}`,
+                                'User-Agent': `ZCode/${getEffectiveZCodeAppVersion()}`,
                                 'HTTP-Referer': 'https://zcode.z.ai',
                                 Authorization: `Bearer ${apiKey}`,
                             },

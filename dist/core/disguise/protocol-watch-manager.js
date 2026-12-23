@@ -5,7 +5,7 @@
 // they become pending-repair incidents for a human. Baselines store structure only, no secrets.
 import crypto from 'node:crypto';
 import { getClientVersionSnapshot, setDynamicClientVersion } from './version-sync.js';
-import { ACTIVITY_ENDPOINT_CATALOG, allEndpointStates, endpointStateFor, probeEndpoint, rollbackEndpoint, saveEndpointConfig, switchEndpoint } from './activity-endpoints.js';
+import { ACTIVITY_ENDPOINT_CATALOG, allEndpointStates, endpointStateFor, probeEndpoint, rollbackEndpoint, saveEndpointConfig, switchEndpoint, syncActivityEndpointCache } from './activity-endpoints.js';
 
 const CONFIG_KEY = 'protocol_watch_config_v1';
 const STATE_KEY = 'protocol_watch_state_v1';
@@ -78,9 +78,18 @@ export class ProtocolWatchManager {
     this.notifier = deps.notifier || null;
     this.getSettings = typeof deps.getSettings === 'function' ? deps.getSettings : null;
     this.onRollbackVersion = typeof deps.onRollbackVersion === 'function' ? deps.onRollbackVersion : null;
+    this.getOverridesSnapshot = typeof deps.getOverridesSnapshot === 'function' ? deps.getOverridesSnapshot : null;
+    this.onRollbackOverrides = typeof deps.onRollbackOverrides === 'function' ? deps.onRollbackOverrides : null;
     this._timer = null;
     this._nextRunAt = null;
     this._running = false;
+    if (this.db) {
+      try { syncActivityEndpointCache(this.db); } catch { /* ignore */ }
+    }
+  }
+
+  isAlertOnly() {
+    return Boolean(this._readConfig().alertOnly);
   }
 
   _readConfig() {
@@ -213,7 +222,8 @@ export class ProtocolWatchManager {
   snapshotConfigPackage(state, label = 'snapshot') {
     const snap = getClientVersionSnapshot();
     const versions = Object.fromEntries(Object.entries(snap.clients || {}).map(([k, v]) => [k, v.activeVersion]));
-    const pkg = { id: hashOf(versions), label, versions, at: new Date().toISOString() };
+    const overrides = this.getOverridesSnapshot ? this.getOverridesSnapshot() : null;
+    const pkg = { id: hashOf({ versions, overrides }), label, versions, ...(overrides ? { overrides } : {}), at: new Date().toISOString() };
     if (state.configPackage && state.configPackage.id !== pkg.id) {
       state.previousConfigPackage = state.configPackage;
     }
@@ -233,23 +243,70 @@ export class ProtocolWatchManager {
     }
   }
 
+  reportExternalIncident({ id, scope = 'disguise', channelId, activityId = null, category = 'structure_changed', label, suggestion, evidence = {}, needsManual = true } = {}) {
+    if (!id || !channelId) return null;
+    const state = this._readState();
+    const nowIso = new Date().toISOString();
+    const existing = state.incidents.find((i) => i.id === id && i.status === 'open');
+    const incident = existing || {
+      id,
+      scope,
+      channelId,
+      ...(activityId ? { activityId } : {}),
+      category,
+      label: label || CATEGORY_LABELS[category] || category,
+      needsManual: Boolean(needsManual),
+      autoAction: 'blocked-manual-review',
+      suggestion: suggestion || SUGGESTIONS[category] || '检测到高风险或接口变更，已拦截自动热部署，请人工审核后再升级。',
+      status: 'open',
+      firstSeenAt: nowIso,
+    };
+    incident.lastSeenAt = nowIso;
+    incident.evidence = evidence;
+    if (!existing) {
+      state.incidents.unshift(incident);
+      this._audit(state, { type: 'external-incident-open', id, channelId, category });
+      void this.notifier?.notify({
+        event: 'protocol_watch_incident',
+        level: 'critical',
+        targetId: channelId,
+        title: `[伪装升级拦截] ${channelId} 检测到高风险/接口变更`,
+        message: `${incident.label}：${incident.suggestion}`,
+        details: { id, channelId, category, evidence },
+      }, { dedupeKey: `protocol-watch:${id}`, dedupeMs: 6 * 3600_000 });
+    }
+    this._save(state);
+    return incident;
+  }
+
   rollbackConfigPackage(state, reason = 'manual') {
     const prev = state.previousConfigPackage;
     if (!prev?.versions) throw new Error('没有可回滚的上一版配置包');
+    let overridesRestored = null;
+    if (prev.overrides && this.onRollbackOverrides) {
+      try {
+        overridesRestored = this.onRollbackOverrides(prev.overrides);
+      } catch {
+        // best-effort override rollback
+      }
+    }
     const applied = [];
     for (const [key, version] of Object.entries(prev.versions)) {
       const res = setDynamicClientVersion(key, version, { allowDowngrade: true });
       if (res?.accepted) {
         applied.push(key);
-        try { this.onRollbackVersion?.(key, version); } catch { /* best-effort persist */ }
+        // Only persist via onRollbackVersion when legacy snapshots lack an overrides map
+        if (!prev.overrides) {
+          try { this.onRollbackVersion?.(key, version); } catch { /* best-effort persist */ }
+        }
       }
     }
     const cur = state.configPackage;
     state.configPackage = prev;
     state.previousConfigPackage = cur;
     state.rollbackCooldownUntil = Date.now() + 6 * 3600_000;
-    this._audit(state, { type: 'rollback', reason, packageId: prev.id, applied });
-    return { rolledBackTo: prev.id, applied };
+    this._audit(state, { type: 'rollback', reason, packageId: prev.id, applied, ...(overridesRestored ? { overridesRestored } : {}) });
+    return { rolledBackTo: prev.id, applied, overridesRestored };
   }
 
   async runCheck(opts = {}) {
@@ -363,6 +420,19 @@ export class ProtocolWatchManager {
       // Reads channel_activity_logs (7d window for multi-day rule). Address-gone
       // needs >=2 accounts or >=2 Beijing days, else it is just 未开窗 noise.
       const actSince = Date.now() - 7 * 24 * 3600_000;
+      const disabledAccountIds = new Set();
+      const channelAccountStats = new Map();
+      try {
+        const accRows = this.db?.prepare?.('SELECT id, channel_id, enabled FROM channel_accounts')?.all() || [];
+        for (const ar of accRows) {
+          const cid = String(ar.channel_id || '');
+          const stAcc = channelAccountStats.get(cid) || { total: 0, enabled: 0 };
+          stAcc.total++;
+          if (Number(ar.enabled) === 1) stAcc.enabled++;
+          else disabledAccountIds.add(String(ar.id));
+          channelAccountStats.set(cid, stAcc);
+        }
+      } catch { /* ignore if table absent in minimal unit tests */ }
       let actRows = [];
       try {
         actRows = this.db?.prepare?.(
@@ -372,6 +442,11 @@ export class ProtocolWatchManager {
       } catch { actRows = []; }
       const byAct = {};
       for (const r of actRows) {
+        const accIdStr = String(r.account_id || '');
+        const chStat = channelAccountStats.get(String(r.channel_id || ''));
+        // Ignore stale failure logs from accounts that have already been disabled (prevents ghost incidents)
+        if (accIdStr && disabledAccountIds.has(accIdStr)) continue;
+        if (chStat && chStat.total > 0 && chStat.enabled === 0) continue;
         const key = `${r.channel_id}:${r.activity_id}`;
         const a = byAct[key] || (byAct[key] = {
           channelId: String(r.channel_id), activityId: String(r.activity_id),
@@ -457,6 +532,17 @@ export class ProtocolWatchManager {
               inc.status = 'resolved'; inc.resolvedAt = nowIso;
               this._audit(state, { type: 'activity-incident-resolved', channelId: a.channelId, activityId: a.activityId, category: inc.category });
             }
+          }
+        }
+      }
+      // Auto-resolve stale open activity incidents for channels whose accounts are all disabled
+      for (const inc of state.incidents) {
+        if (inc.scope === 'activity' && inc.status === 'open') {
+          const chStat = channelAccountStats.get(String(inc.channelId || ''));
+          if (chStat && chStat.total > 0 && chStat.enabled === 0) {
+            inc.status = 'resolved';
+            inc.resolvedAt = nowIso;
+            this._audit(state, { type: 'activity-incident-resolved', channelId: inc.channelId, activityId: inc.activityId, category: inc.category, note: 'all-accounts-disabled' });
           }
         }
       }

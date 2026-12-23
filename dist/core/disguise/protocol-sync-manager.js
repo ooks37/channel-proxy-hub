@@ -76,11 +76,11 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'autoclawIntl', label: 'AutoClaw 国际版', channelId: 'autoclaw-intl', version: CLIENT_VERSION_DEFAULTS.autoclawIntl.version, autoProbe: true },
     { key: 'raccoon', label: 'Raccoon 商汤小浣熊', channelId: 'raccoon', version: CLIENT_VERSION_DEFAULTS.raccoon.version, autoProbe: true },
     { key: 'codearts', label: 'CodeArts 华为云码道', channelId: 'codearts', version: CLIENT_VERSION_DEFAULTS.codearts.version, autoProbe: true },
-    { key: 'modelscopeSdk', label: 'ModelScope 魔搭 SDK', channelId: 'modelscope-cn', version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: true },
-    { key: 'qoder', label: 'Qoder CLI', channelId: 'qoder-cn', version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: true },
+    { key: 'modelscopeSdk', label: 'ModelScope 魔搭 SDK', channelId: 'modelscope-cn', channelIds: ['modelscope-cn', 'modelscope-intl'], version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: true },
+    { key: 'qoder', label: 'Qoder CLI', channelId: 'qoder-cn', channelIds: ['qoder-cn', 'qoder-intl'], version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: true },
     { key: 'opencode', label: 'OpenCode CLI', channelId: 'opencode', version: CLIENT_VERSION_DEFAULTS.opencode.version, autoProbe: true },
-    { key: 'zcode', label: 'ZCode Desktop', channelId: 'zcode-cn', version: CLIENT_VERSION_DEFAULTS.zcode.version, autoProbe: true },
-    { key: 'doubao', label: '豆包 / 豆包工作 PC', channelId: 'doubao', version: CLIENT_VERSION_DEFAULTS.doubao.version, autoProbe: true },
+    { key: 'zcode', label: 'ZCode Desktop', channelId: 'zcode-cn', channelIds: ['zcode-cn', 'zcode-intl'], version: CLIENT_VERSION_DEFAULTS.zcode.version, autoProbe: true },
+    { key: 'doubao', label: '豆包 / 豆包工作 PC', channelId: 'doubao', channelIds: ['doubao', 'doubao-work'], version: CLIENT_VERSION_DEFAULTS.doubao.version, autoProbe: true },
     { key: 'phanthyWork', label: 'PhanthyWork 桌面端', channelId: 'phanthy-work', version: CLIENT_VERSION_DEFAULTS.phanthyWork.version, autoProbe: true },
     { key: 'phanthyLauncher', label: 'Phanthy Code Launcher', channelId: 'phanthy-work', version: CLIENT_VERSION_DEFAULTS.phanthyLauncher.version, autoProbe: true },
     { key: 'chrome', label: 'Chrome Stable', channelId: '*', version: CLIENT_VERSION_DEFAULTS.chrome.version, autoProbe: true },
@@ -94,7 +94,7 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'kiro', label: 'AWS Kiro IDE', channelId: 'kiro', version: CLIENT_VERSION_DEFAULTS.kiro.version, autoProbe: true },
     { key: 'awsQuick', label: 'Amazon Quick Suite', channelId: 'aws-quick', version: '1.2.4660', autoProbe: false },
     { key: 'bohrium', label: 'Bohrium 玻尔·科学空间', channelId: 'bohrium', version: '1.0.0', autoProbe: false },
-    { key: 'openaiJs', label: 'OpenAI JS SDK (ModelScope)', channelId: 'modelscope-cn', version: CLIENT_VERSION_DEFAULTS.openaiJs.version, autoProbe: true },
+    { key: 'openaiJs', label: 'OpenAI JS SDK (ModelScope)', channelId: 'modelscope-cn', channelIds: ['modelscope-cn', 'modelscope-intl'], version: CLIENT_VERSION_DEFAULTS.openaiJs.version, autoProbe: true },
     { key: 'aiSdkUtils', label: 'AI SDK Provider Utils (OpenCode)', channelId: 'opencode', version: CLIENT_VERSION_DEFAULTS.aiSdkUtils.version, autoProbe: true },
     { key: 'codex', label: 'OpenAI Codex CLI', channelId: 'codex', version: CLIENT_VERSION_DEFAULTS.codex.version, autoProbe: true },
     { key: 'gemini', label: 'Gemini Web (gemini.google.com)', channelId: 'gemini', version: CLIENT_VERSION_DEFAULTS.gemini.version, autoProbe: false },
@@ -358,19 +358,75 @@ export class ProtocolSyncManager {
             if ((Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, entry.key) || BUILTIN_BY_KEY.has(entry.key)) && entry.version) {
                 setDynamicClientVersion(entry.key, entry.version, { allowDowngrade: Boolean(entry.allowDowngrade) });
             }
-            const cid = String(entry.channelId || '').trim();
-            if (cid && cid !== '*' && (entry.userAgent || (entry.headers && Object.keys(entry.headers).length > 0))) {
-                const list = runtimeChannelOverrides.get(cid) || [];
-                list.push({
+            const builtinMeta = BUILTIN_BY_KEY.get(entry.key);
+            const rawCids = Array.isArray(entry.channelIds) && entry.channelIds.length > 0
+                ? entry.channelIds
+                : Array.isArray(builtinMeta?.channelIds) && builtinMeta.channelIds.length > 0
+                    ? builtinMeta.channelIds
+                    : [entry.channelId];
+            const targetCids = [...new Set(rawCids.map((x) => String(x || '').trim()).filter((x) => x && x !== '*'))];
+            if (targetCids.length > 0 && (entry.userAgent || (entry.headers && Object.keys(entry.headers).length > 0))) {
+                const overrideObj = {
                     key: entry.key,
                     version: entry.version || '',
                     userAgent: entry.userAgent || '',
                     headers: entry.headers || {},
                     enabled: true,
-                });
-                runtimeChannelOverrides.set(cid, list);
+                };
+                for (const cid of targetCids) {
+                    const list = runtimeChannelOverrides.get(cid) || [];
+                    list.push(overrideObj);
+                    runtimeChannelOverrides.set(cid, list);
+                }
             }
         }
+    }
+
+    /** Capture a clean snapshot of all current client overrides (version + userAgent + headers) for rollback. */
+    getClientOverridesSnapshot() {
+        const snap = {};
+        for (const [key, entry] of Object.entries(this._state.clients || {})) {
+            if (!entry) continue;
+            snap[key] = {
+                version: entry.version || '',
+                userAgent: entry.userAgent || '',
+                headers: entry.headers && typeof entry.headers === 'object' ? { ...entry.headers } : {},
+                notes: entry.notes || '',
+                enabled: entry.enabled !== false,
+            };
+        }
+        return snap;
+    }
+
+    /** Restore client overrides (including clearing bad userAgent/headers introduced after snapshot). */
+    restoreClientOverridesSnapshot(snapshot) {
+        if (!snapshot || typeof snapshot !== 'object') return { restored: 0, cleared: 0 };
+        let restored = 0;
+        let cleared = 0;
+        for (const [key, existing] of Object.entries(this._state.clients || {})) {
+            const target = snapshot[key];
+            if (!target) {
+                // Only clear overrides introduced by disguise deploys or prior rollbacks; keep unrelated custom probes intact
+                if (existing?.source === 'disguise-ai-upgrade' || existing?.source === 'disguise-deploy' || existing?.source === 'protocol-watch-rollback') {
+                    this._releaseRuntimeVersion(existing);
+                    delete this._state.clients[key];
+                    cleared++;
+                }
+                continue;
+            }
+            existing.version = target.version || existing.version;
+            existing.userAgent = target.userAgent || '';
+            existing.headers = target.headers && typeof target.headers === 'object' ? { ...target.headers } : {};
+            existing.notes = target.notes || '';
+            existing.enabled = target.enabled !== false;
+            existing.allowDowngrade = true;
+            existing.source = 'protocol-watch-rollback';
+            existing.updatedAt = new Date().toISOString();
+            restored++;
+        }
+        this._syncRuntimeOverrides();
+        this._saveState();
+        return { restored, cleared };
     }
 
     /** DNS-level SSRF check (hostname resolving to loopback/private/metadata), same policy as push callbacks. */
