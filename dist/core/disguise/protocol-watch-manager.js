@@ -63,10 +63,10 @@ export function classifyFailure(statusCode, errorMsg) {
 }
 
 // Activity (claim/checkin/quota) failures: message-only classification.
-// "未开窗/已领取/无可领" is a normal outcome, never an incident.
+// "未开窗/已领取/无可领/需网页排队/防封止损" is a normal outcome, never an incident.
 export function classifyActivityFailure(message) {
   const m = String(message || '').toLowerCase();
-  if (/已领取|已签到|already|未开窗|未开放|没有可领|无可领|未检测到可领取|not deployed|notdeployed|活动未开始|已结束|no plan|暂无/.test(m)) return null;
+  if (/已领取|已签到|already|未开窗|未开放|没有可领|无可领|未检测到可领取|not deployed|notdeployed|活动未开始|已结束|no plan|暂无|link the web queue record|free ?套餐|无需签到|按防封策略|\b9074\b|free_reward_rejected|ineligible/.test(m)) return null;
   if (/404|410|not found|enotfound|getaddrinfo|dns|no such host|路径不存在|地址失效|endpoint.*gone/.test(m)) return 'endpoint_gone';
   if (/401|403|unauthor|unauthenticated|登录态已失效|请先登录|iam authentication/.test(m)) return 'auth_expired';
   return classifyFailure(0, message) === 'unknown' && /失败|error|exception|异常/.test(m) ? 'unknown' : classifyFailure(0, message);
@@ -451,18 +451,26 @@ export class ProtocolWatchManager {
         const a = byAct[key] || (byAct[key] = {
           channelId: String(r.channel_id), activityId: String(r.activity_id),
           activityName: r.activity_name || r.activity_id, total: 0, ok: 0,
+          recentOkStreak: 0, streakBroken: false,
           categories: {}, accounts: new Set(), days: new Set(), sample: null,
         });
         a.total++;
         a.accounts.add(String(r.account_id || ''));
         a.days.add(new Date(Number(r.created_at) + 8 * 3600_000).toISOString().slice(0, 10));
-        if (r.success || r.already_completed) a.ok++;
+        if (r.success || r.already_completed) {
+          a.ok++;
+          if (!a.streakBroken) a.recentOkStreak++;
+        }
         else {
           const cat = classifyActivityFailure(r.message);
           if (cat) {
+            a.streakBroken = true;
             a.categories[cat] = (a.categories[cat] || 0) + 1;
             if (!a.sample && r.message) a.sample = redact(r.message);
-          } else a.ok++; // normal no-claim outcome
+          } else {
+            a.ok++; // normal no-claim outcome
+            if (!a.streakBroken) a.recentOkStreak++;
+          }
         }
       }
       const activities = {};
@@ -472,13 +480,16 @@ export class ProtocolWatchManager {
         const failures = a.total - a.ok;
         const rate = a.total ? a.ok / a.total : null;
         const [dominant, dominantCount] = Object.entries(a.categories).sort((x, y) => y[1] - x[1])[0] || [null, 0];
-        let problem = failures >= 3 && dominant && dominantCount >= Math.max(3, failures * 0.5) && rate < 0.8 ? dominant : null;
+        // If the most recent >=2 consecutive runs all succeeded, the activity has already recovered
+        // (do not let 2-6 day old pre-fix failure logs keep re-opening a resolved incident).
+        const recentlyRecovered = a.recentOkStreak >= 2;
+        let problem = !recentlyRecovered && failures >= 3 && dominant && dominantCount >= Math.max(3, failures * 0.5) && rate < 0.8 ? dominant : null;
         if (problem === 'endpoint_gone' && a.accounts.size < 2 && a.days.size < 2) problem = null;
         const obsKey = `act:${key}`;
         const obs = (state.observations[obsKey] || []).slice(-2);
         obs.push(problem); state.observations[obsKey] = obs;
         const hits = problem ? obs.filter((x) => x === problem).length : 0;
-        const healthy = a.total >= 3 && rate >= 0.8;
+        const healthy = recentlyRecovered || (a.total >= 3 && rate >= 0.8);
         activities[key] = {
           channelId: a.channelId, activityId: a.activityId, activityName: a.activityName,
           total: a.total, ok: a.ok, failures, accounts: a.accounts.size, days: a.days.size,
@@ -528,14 +539,14 @@ export class ProtocolWatchManager {
         }
         if (healthy) {
           for (const inc of state.incidents) {
-            if (inc.scope === 'activity' && inc.channelId === a.channelId && inc.activityId === a.activityId && inc.status === 'open' && !inc.needsManual) {
+            if (inc.scope === 'activity' && inc.channelId === a.channelId && inc.activityId === a.activityId && inc.status === 'open' && (!inc.needsManual || recentlyRecovered)) {
               inc.status = 'resolved'; inc.resolvedAt = nowIso;
-              this._audit(state, { type: 'activity-incident-resolved', channelId: a.channelId, activityId: a.activityId, category: inc.category });
+              this._audit(state, { type: 'activity-incident-resolved', channelId: a.channelId, activityId: a.activityId, category: inc.category, ...(recentlyRecovered ? { note: 'recent-runs-recovered' } : {}) });
             }
           }
         }
       }
-      // Auto-resolve stale open activity incidents for channels whose accounts are all disabled
+      // Auto-resolve stale open activity incidents for channels whose accounts are all disabled OR have no recent failures
       for (const inc of state.incidents) {
         if (inc.scope === 'activity' && inc.status === 'open') {
           const chStat = channelAccountStats.get(String(inc.channelId || ''));
@@ -543,6 +554,13 @@ export class ProtocolWatchManager {
             inc.status = 'resolved';
             inc.resolvedAt = nowIso;
             this._audit(state, { type: 'activity-incident-resolved', channelId: inc.channelId, activityId: inc.activityId, category: inc.category, note: 'all-accounts-disabled' });
+          } else {
+            const actState = activities[`${inc.channelId}:${inc.activityId}`];
+            if (!actState || actState.failures === 0) {
+              inc.status = 'resolved';
+              inc.resolvedAt = nowIso;
+              this._audit(state, { type: 'activity-incident-resolved', channelId: inc.channelId, activityId: inc.activityId, category: inc.category, note: !actState ? 'no-enabled-failures-in-window' : 'non-fatal-cleared' });
+            }
           }
         }
       }

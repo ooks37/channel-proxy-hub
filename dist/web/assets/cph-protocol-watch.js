@@ -73,12 +73,29 @@
           return '<div style="margin-top:10px;padding:11px 12px;border:1px solid ' + (i.needsManual ? '#fecaca' : '#fde68a') + ';border-radius:8px;background:' + (i.needsManual ? '#fff7f7' : '#fffbeb') + '">' +
             '<div style="font-size:13px;color:#0f172a"><b>' + esc(i.channelId) + '</b> · ' + esc(i.label) + (i.needsManual ? ' · 需人工确认' : ' · 系统观察中') + '</div>' +
             '<div style="font-size:12.5px;color:#475569;margin-top:4px">发生了什么：近窗口失败 ' + esc(i.evidence && i.evidence.failures) + ' 次，首次 ' + esc(fmtTime(i.firstSeenAt)) + '，最近 ' + esc(fmtTime(i.lastSeenAt)) + (i.evidence && i.evidence.sample ? '，样本：' + esc(i.evidence.sample) : '') + '</div>' +
-            '<div style="font-size:12.5px;color:#475569;margin-top:3px">建议：' + esc(i.suggestion) + '</div>' +
+            '<div style="font-size:12.5px;color:#475569;margin-top:3px">建议：' + esc(i.suggestion) + (i.autoSwitchedTo ? '（已自动切换至 ' + esc(i.autoSwitchedTo) + '）' : '') + '</div>' +
             '<button type="button" data-pw-resolve="' + esc(i.id) + '" style="margin-top:8px;min-height:30px;padding:0 11px;border:1px solid #cbd5e1;border-radius:7px;background:#fff;cursor:pointer;font-size:12.5px">已处理</button>' +
             '<button type="button" data-pw-dismiss="' + esc(i.id) + '" style="margin-top:8px;margin-left:7px;min-height:30px;padding:0 11px;border:1px solid #cbd5e1;border-radius:7px;background:#fff;cursor:pointer;font-size:12.5px">忽略</button>' +
           '</div>';
         }).join('') : '<div style="font-size:12.5px;color:#475569;margin-top:7px">没有待处理项。</div>') +
-      '</div>';
+      '</div>' +
+
+      (Array.isArray(act.coverage) && act.coverage.length ? (
+        '<details style="margin-top:14px;border-top:1px solid #e2e8f0;padding-top:10px">' +
+          '<summary style="font-size:12.5px;font-weight:600;color:#334155;cursor:pointer">活动/接口备用地址池（' + act.coverage.filter(function (c) { return c.active && c.primary && c.active !== c.primary; }).length + ' 项已切换 / 共 ' + act.coverage.length + ' 通道）</summary>' +
+          '<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;max-height:240px;overflow:auto">' +
+          act.coverage.filter(function (c) { return c.primary || (c.candidates && c.candidates.length); }).map(function (c) {
+            var switched = c.active && c.primary && c.active !== c.primary;
+            return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;padding:6px 8px;border:1px solid #e2e8f0;border-radius:7px;background:' + (switched ? '#f0fdf4' : '#f8fafc') + '">' +
+              '<div style="min-width:0;overflow:hidden;text-overflow:ellipsis"><b>' + esc(c.channelId) + '</b> · ' + esc(c.active || c.primary || '-') + (switched ? ' <span style="color:#15803d">[已切备用]</span>' : '') + (c.candidates && c.candidates.length ? ' · 候选 ' + c.candidates.length : '') + '</div>' +
+              '<div style="flex-shrink:0;display:flex;gap:5px">' +
+                '<button type="button" data-pw-ep-edit="' + esc(c.channelId) + '" data-pw-ep-cands="' + esc((c.candidates || []).join(',')) + '" style="padding:2px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer;font-size:11.5px">配备用</button>' +
+                (c.autoSwitchReady ? '<button type="button" data-pw-ep-switch="' + esc(c.channelId) + '" style="padding:2px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer;font-size:11.5px">切换</button>' : '') +
+                (c.previous ? '<button type="button" data-pw-ep-rollback="' + esc(c.channelId) + '" style="padding:2px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer;font-size:11.5px">回滚</button>' : '') +
+              '</div></div>';
+          }).join('') +
+          '</div></details>'
+      ) : '');
 
     el.querySelectorAll('[data-pw-cfg]').forEach(function (box) {
       box.addEventListener('change', async function () {
@@ -105,6 +122,32 @@
         var action = btn.hasAttribute('data-pw-resolve') ? 'resolve' : 'dismiss';
         var id = btn.getAttribute('data-pw-resolve') || btn.getAttribute('data-pw-dismiss');
         try { await api('/api/system/protocol-watch/action', { method: 'POST', body: JSON.stringify({ action: action, id: id }) }); refresh(el); }
+        catch (e) { alert(e.message); }
+      });
+    });
+    el.querySelectorAll('[data-pw-ep-edit]').forEach(function (btn) {
+      btn.addEventListener('click', async function () {
+        var cid = btn.getAttribute('data-pw-ep-edit');
+        var cur = btn.getAttribute('data-pw-ep-cands') || '';
+        var val = prompt('输入 ' + cid + ' 的备用 HTTPS 地址（多个用逗号分隔，留空清空）：', cur);
+        if (val === null) return;
+        var list = val.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+        try { await api('/api/system/protocol-watch/endpoints/' + encodeURIComponent(cid), { method: 'PATCH', body: JSON.stringify({ candidates: list }) }); refresh(el); }
+        catch (e) { alert(e.message); }
+      });
+    });
+    el.querySelectorAll('[data-pw-ep-switch]').forEach(function (btn) {
+      btn.addEventListener('click', async function () {
+        var cid = btn.getAttribute('data-pw-ep-switch');
+        if (!confirm('确认将 ' + cid + ' 切换到候选备用地址？')) return;
+        try { await api('/api/system/protocol-watch/action', { method: 'POST', body: JSON.stringify({ action: 'endpoint-switch', channelId: cid }) }); refresh(el); }
+        catch (e) { alert(e.message); }
+      });
+    });
+    el.querySelectorAll('[data-pw-ep-rollback]').forEach(function (btn) {
+      btn.addEventListener('click', async function () {
+        var cid = btn.getAttribute('data-pw-ep-rollback');
+        try { await api('/api/system/protocol-watch/action', { method: 'POST', body: JSON.stringify({ action: 'endpoint-rollback', channelId: cid }) }); refresh(el); }
         catch (e) { alert(e.message); }
       });
     });

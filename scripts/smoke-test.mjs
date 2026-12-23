@@ -16107,9 +16107,31 @@ test("106. Functional Disconnection Audit Fixes — live AccountTransport activi
         await appOss.close();
     }
 
-    // 6. PhanthyWork web login UA tracks dynamic chrome version (no stale Chrome/136)
+    // 6. PhanthyWork web login UA tracks dynamic chrome version (no stale Chrome/136) +
+    //    ProtocolWatch recentlyRecovered auto-resolves stale 7d pre-fix failures & non-fatal 409 queue msg
     assert.ok(!getPhanthyWebLoginUa().includes("Chrome/136."), "Phanthy web login UA must not be stuck on Chrome/136");
     setDynamicClientVersion("chrome", "162.0.9999.1");
     assert.ok(getPhanthyWebLoginUa().includes("Chrome/162.0.9999.1"));
     resetDynamicClientVersions();
+
+    const dbRec = createDatabase(":memory:");
+    try {
+        const now = Date.now();
+        // 5 old 404 failures followed by 2 recent successes -> must be treated as recovered, NOT re-opening endpoint_gone
+        for (let i = 0; i < 5; i++) {
+            dbRec.prepare("INSERT INTO channel_activity_logs (channel_id, account_id, account_name, activity_id, activity_name, success, already_completed, message, created_at) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)").run("autoclaw-cn", `ac-${i}`, `ac-${i}`, "checkin", "签到", "HTTP 404", now - (2 + i) * 86400_000);
+        }
+        dbRec.prepare("INSERT INTO channel_activity_logs (channel_id, account_id, account_name, activity_id, activity_name, success, already_completed, message, created_at) VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?)").run("autoclaw-cn", "ac-0", "ac-0", "checkin", "签到", "AutoClaw 2.9+ fallback ok", now - 3600_000);
+        dbRec.prepare("INSERT INTO channel_activity_logs (channel_id, account_id, account_name, activity_id, activity_name, success, already_completed, message, created_at) VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?)").run("autoclaw-cn", "ac-1", "ac-1", "checkin", "签到", "AutoClaw 2.9+ fallback ok", now - 1800_000);
+        // Non-fatal 409 Link the web queue record must not create incident
+        for (let i = 0; i < 4; i++) {
+            dbRec.prepare("INSERT INTO channel_activity_logs (channel_id, account_id, account_name, activity_id, activity_name, success, already_completed, message, created_at) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)").run("phanthy-work", "pw-1", "pw-1", "token_factory_activate", "激活", "Token Factory 激活失败 (HTTP 409): Link the web queue record before app activation.", now - (i + 1) * 3600_000);
+        }
+        const pwRec = new ProtocolWatchManager({ db: dbRec });
+        await pwRec.runCheck({ trigger: "test" });
+        await pwRec.runCheck({ trigger: "test" });
+        assert.equal(pwRec.getStatus().layers.activity.incidents.length, 0, "recovered AutoClaw & non-fatal 409 Phanthy must not open activity incidents");
+    } finally {
+        dbRec.close();
+    }
 });

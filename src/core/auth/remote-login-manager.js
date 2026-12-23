@@ -2333,7 +2333,7 @@ export class RemoteLoginManager {
                 url: `${RACCOON_ORIGIN}/login`,
                 headers: {
                     Accept: 'text/html',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36',
+                    'User-Agent': getPhanthyWebLoginUa(),
                     'Accept-Language': 'zh-CN,zh;q=0.9',
                 },
                 timeoutMs: 6_000,
@@ -3016,7 +3016,7 @@ export class RemoteLoginManager {
                 headers: {
                     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                     'Accept-Language': 'zh-CN,zh;q=0.9',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36',
+                    'User-Agent': getPhanthyWebLoginUa(),
                 },
                 timeoutMs: 8_000,
             });
@@ -3058,7 +3058,7 @@ export class RemoteLoginManager {
             err.captchaFailed = true;
             throw err;
         }
-        const browserUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
+        const browserUa = getPhanthyWebLoginUa();
         const codeVerifier = crypto.randomBytes(32).toString('base64url');
         const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
         const state = crypto.randomBytes(32).toString('base64url');
@@ -3313,7 +3313,7 @@ export class RemoteLoginManager {
                     'Accept-Language': 'zh-CN,zh;q=0.9',
                     Origin: LOOMY_AUTH_ORIGIN,
                     Referer: internal.authorizeUrl || `${LOOMY_AUTH_ORIGIN}/auth/desktop/authorize?request_id=${encodeURIComponent(internal.requestId)}`,
-                    'User-Agent': internal.browserUa || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36',
+                    'User-Agent': internal.browserUa || getPhanthyWebLoginUa(),
                     ...(internal.cookieHeader ? { Cookie: internal.cookieHeader } : {}),
                 },
                 body: {
