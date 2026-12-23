@@ -1,4 +1,4 @@
-import { LOOMY_APP_VERSION, LOOMY_AUTH_ORIGIN, LOOMY_CAPTCHA_DEFAULT, LOOMY_DESKTOP_CLIENT_ID, LOOMY_DESKTOP_REDIRECT_URI, buildLoomyClientHeader, buildLoomyDesktopUserAgent, buildLoomyWorkspaceHeaders, exchangeLoomyModelSession, generateLoomyTraceparent, maskLoomyPhone, mergeLoomySetCookies, normalizeLoomyPhone, parseLoomySessionInput, parseLoomyTokenExchangePayload } from '../../channels/loomy/index.js';
+import { LOOMY_APP_VERSION, getLoomyAppVersion, LOOMY_AUTH_ORIGIN, LOOMY_CAPTCHA_DEFAULT, LOOMY_DESKTOP_CLIENT_ID, LOOMY_DESKTOP_REDIRECT_URI, buildLoomyClientHeader, buildLoomyDesktopUserAgent, buildLoomyWorkspaceHeaders, exchangeLoomyModelSession, generateLoomyTraceparent, maskLoomyPhone, mergeLoomySetCookies, normalizeLoomyPhone, parseLoomySessionInput, parseLoomyTokenExchangePayload } from '../../channels/loomy/index.js';
 import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../../channels/opencode/index.js';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -9,11 +9,11 @@ import { randomDesktopDeviceName, randomDesktopModel, randomDigits, } from '../d
 import { decodeWorkBuddyJwtMeta, getWorkBuddyChatUa, getWorkBuddyIdeVersion, WB_CN_CHAT_ORIGIN, WB_INTL_ORIGIN, } from '../../channels/workbuddy-shared/disguise.js';
 import { decodeJwtUserId, resolveZCodeCodingKey, ZCODE_APP_VERSION, ZCODE_REGIONS, } from '../../channels/zcode-shared/disguise.js';
 import { buildRaccoonAuthHeaders, buildRaccoonNodeFetchHeaders, decodeRaccoonJwtClaims, encryptRaccoonPhone, maskRaccoonPhone, normalizeRaccoonNationCode, normalizeRaccoonPhone, RACCOON_CAPTCHA_DEFAULT, RACCOON_ORIGIN, stripBearerPrefix, } from '../../channels/raccoon/index.js';
-import { buildTraeDeviceProof, parseTraeExchangeResult, TRAE_CLIENT_UA, TRAE_DEVICE_BRAND, TRAE_DEVICE_NAME, TRAE_IDE_VERSION, TRAE_OS_VERSION, TRAE_PLUGIN_VERSION, TRAE_SOLO_CLIENT_ID, } from '../../channels/trae/index.js';
-import { extractModelScopeIdentity, isModelScopeEnvelopeFailed, MODELSCOPE_SITES, MODELSCOPE_WEB_UA, probeModelScopeSdkToken, } from '../../channels/modelscope-shared/core.js';
+import { buildTraeDeviceProof, parseTraeExchangeResult, TRAE_CLIENT_UA, TRAE_DEVICE_BRAND, TRAE_DEVICE_NAME, TRAE_IDE_VERSION, getTraeIdeVersion, TRAE_OS_VERSION, TRAE_PLUGIN_VERSION, TRAE_SOLO_CLIENT_ID, } from '../../channels/trae/index.js';
+import { extractModelScopeIdentity, isModelScopeEnvelopeFailed, MODELSCOPE_SITES, MODELSCOPE_WEB_UA, getModelScopeWebUa, probeModelScopeSdkToken, } from '../../channels/modelscope-shared/core.js';
 import { AUTOCLAW_CALLBACK_PORTS, buildAutoClawSignedHeaders, decodeAutoClawJwt, describeAutoClawUpstreamCode, fetchAutoClawUserProfile, generateAutoClawDeviceId, getAutoClawRegionConfig, maskPhoneShort, normalizeAutoClawPhone, stripAutoClawBearer, } from '../../channels/autoclaw-shared/core.js';
 import { buildQoderAuthUrl, buildQoderIdentityHeaders, createQoderPkcePair, decodeQoderJwt, exchangeQoderPat, fetchQoderUserInfo, getQoderRegionConfig, isQoderPatToken, parseQoderTimestampMs, QODER_DEFAULT_TOKEN_TTL_MS, stripQoderBearer, } from '../../channels/qoder-shared/core.js';
-import { buildCodeArtsAuthorizeUrl, buildCodeArtsLoginResultUrl, CODEARTS_LOGIN_PLUGIN_NAME, CODEARTS_LOGIN_TICKET_PATH, CODEARTS_MIN_CALLBACK_PORT, CODEARTS_PLUGIN_VERSION, CODEARTS_PORTAL_HOST, CODEARTS_REDIRECT_PATH, CODEARTS_SNAP_HOST, exchangeCodeArtsAuthCode, fetchCodeArtsCallerIdentity, isAllowedCodeArtsChaseUrl, isLoopbackHostname, parseCodeArtsSessionInput, } from '../../channels/codearts/index.js';
+import { buildCodeArtsAuthorizeUrl, buildCodeArtsLoginResultUrl, CODEARTS_LOGIN_PLUGIN_NAME, CODEARTS_LOGIN_TICKET_PATH, CODEARTS_MIN_CALLBACK_PORT, CODEARTS_PLUGIN_VERSION, getCodeArtsVersion, CODEARTS_PORTAL_HOST, CODEARTS_REDIRECT_PATH, CODEARTS_SNAP_HOST, exchangeCodeArtsAuthCode, fetchCodeArtsCallerIdentity, isAllowedCodeArtsChaseUrl, isLoopbackHostname, parseCodeArtsSessionInput, } from '../../channels/codearts/index.js';
 import { generateCodeArtsDpopKeyPair, generateCodeArtsPkcePair } from '../../channels/codearts/signer.js';
 import { buildOfficeAceAuthorizeUrl, exchangeOfficeAceAuthCode, fetchOfficeAceModelInfo, generateOfficeAceDpopKeyPair, generateOfficeAcePkcePair, parseOfficeAceSessionInput, pollOfficeAceAuthCode, registerOfficeAceAuthState } from '../../channels/officeace/index.js';
 import { DOUBAO_ORIGIN, bootstrapDoubaoSession, fetchDoubaoIdentity, initDoubaoQrLogin, normalizeDoubaoCookieString, parseDoubaoSessionInput, pollDoubaoQrLogin } from '../../channels/doubao-shared/index.js';
@@ -1074,7 +1074,7 @@ export class RemoteLoginManager {
                 const exchanged = await exchangeLoomyModelSession(
                     (req) => this.transport.requestWithExplicitProxy(input.proxyMode, resolvedProxy, req),
                     credentials.webSessionCookie,
-                    { appVersion: credentials.appVersion || LOOMY_APP_VERSION }
+                    { appVersion: credentials.appVersion || getLoomyAppVersion() }
                 );
                 credentials.accessToken = exchanged.session;
                 credentials.webSessionCookie = exchanged.cookieHeader || credentials.webSessionCookie;
@@ -1593,7 +1593,7 @@ export class RemoteLoginManager {
                 `x_device_type=${goQueryEscape('windows')}`,
                 `x_os_version=${goQueryEscape(TRAE_OS_VERSION)}`,
                 `x_env=${goQueryEscape('prod')}`,
-                `x_app_version=${goQueryEscape(TRAE_IDE_VERSION)}`,
+                `x_app_version=${goQueryEscape(getTraeIdeVersion())}`,
                 `x_app_type=${goQueryEscape('trae')}`,
                 `code_challenge=${goQueryEscape(pkce.challenge)}`,
                 'code_challenge_method=S256',
@@ -1786,7 +1786,7 @@ export class RemoteLoginManager {
                 try {
                     const cookieHeaders = {
                         Accept: 'application/json',
-                        'User-Agent': MODELSCOPE_WEB_UA,
+                        'User-Agent': getModelScopeWebUa(),
                         'Accept-Language': region === 'cn' ? 'zh-CN,zh;q=0.9,en;q=0.8' : 'en-US,en;q=0.9',
                         Cookie: `m_session_id=${token}`,
                         Origin: site.webOrigin,
@@ -2655,7 +2655,7 @@ export class RemoteLoginManager {
                                 AuthCode: authCode,
                                 CodeVerifier: session._internal?.codeVerifier || '',
                                 CanUseNewUIDToken: true,
-                                IDEVersion: TRAE_IDE_VERSION,
+                                IDEVersion: getTraeIdeVersion(),
                                 DeviceInfo: {
                                     DeviceID: session._internal?.deviceId || '',
                                     MachineID: session._internal?.machineId || '',
@@ -2663,7 +2663,7 @@ export class RemoteLoginManager {
                                     DeviceType: 'PC',
                                     DeviceName: session._internal?.deviceName || TRAE_DEVICE_NAME,
                                     DeviceModel: session._internal?.deviceModel || TRAE_DEVICE_BRAND,
-                                    ClientVersion: TRAE_IDE_VERSION,
+                                    ClientVersion: getTraeIdeVersion(),
                                     DevicePublicKey: session._internal?.devicePublicKey || '',
                                     DeviceBrand: 'Microsoft',
                                     DeviceCPU: '',
@@ -2723,7 +2723,7 @@ export class RemoteLoginManager {
                                         ClientID: TRAE_SOLO_CLIENT_ID,
                                         ClientSecret: '',
                                         RefreshToken: directRefresh,
-                                        IDEVersion: TRAE_IDE_VERSION,
+                                        IDEVersion: getTraeIdeVersion(),
                                         DeviceInfo: {
                                             DeviceID: session._internal?.deviceId || '',
                                             MachineID: session._internal?.machineId || '',
@@ -2731,7 +2731,7 @@ export class RemoteLoginManager {
                                             DeviceType: 'PC',
                                             DeviceName: session._internal?.deviceName || TRAE_DEVICE_NAME,
                                             DeviceModel: session._internal?.deviceModel || TRAE_DEVICE_BRAND,
-                                            ClientVersion: TRAE_IDE_VERSION,
+                                            ClientVersion: getTraeIdeVersion(),
                                             DevicePublicKey: pubKey,
                                             DeviceBrand: 'Microsoft',
                                             DeviceCPU: '',
@@ -2786,7 +2786,7 @@ export class RemoteLoginManager {
                                 'X-Cloudide-Token': accessToken,
                                 'User-Agent': TRAE_CLIENT_UA,
                             },
-                            body: { ReqSource: 'IDE', IDEVersion: TRAE_IDE_VERSION },
+                            body: { ReqSource: 'IDE', IDEVersion: getTraeIdeVersion() },
                             timeoutMs: 10_000,
                         });
                         const ur = uiRes.data?.Result ?? uiRes.data?.result ?? uiRes.data ?? {};
@@ -3075,8 +3075,8 @@ export class RemoteLoginManager {
                 'Content-Type': 'application/json',
                 Accept: 'application/json',
                 'Accept-Language': 'zh-CN',
-                'X-Loomy-Client': buildLoomyClientHeader(LOOMY_APP_VERSION),
-                'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
+                'X-Loomy-Client': buildLoomyClientHeader(getLoomyAppVersion()),
+                'User-Agent': buildLoomyDesktopUserAgent(getLoomyAppVersion()),
                 traceparent: generateLoomyTraceparent(),
             },
             body: {
@@ -3357,8 +3357,8 @@ export class RemoteLoginManager {
                 'Content-Type': 'application/json',
                 Accept: 'application/json',
                 'Accept-Language': 'zh-CN',
-                'X-Loomy-Client': buildLoomyClientHeader(LOOMY_APP_VERSION),
-                'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
+                'X-Loomy-Client': buildLoomyClientHeader(getLoomyAppVersion()),
+                'User-Agent': buildLoomyDesktopUserAgent(getLoomyAppVersion()),
                 traceparent: generateLoomyTraceparent(),
             },
             body: {
@@ -3443,8 +3443,8 @@ export class RemoteLoginManager {
                     'Content-Type': 'application/json',
                     Accept: 'application/json',
                     'Accept-Language': 'zh-CN',
-                    'X-Loomy-Client': buildLoomyClientHeader(LOOMY_APP_VERSION),
-                    'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
+                    'X-Loomy-Client': buildLoomyClientHeader(getLoomyAppVersion()),
+                    'User-Agent': buildLoomyDesktopUserAgent(getLoomyAppVersion()),
                         traceparent: generateLoomyTraceparent(),
                 },
                 body: {
@@ -3468,7 +3468,7 @@ export class RemoteLoginManager {
                 phone: internal.phone || '',
                 endpoint: internal.endpoint,
                 upstreamProtocol: internal.upstreamProtocol,
-                appVersion: LOOMY_APP_VERSION,
+                appVersion: getLoomyAppVersion(),
                 webSessionCookie: activeWebCookie,
             });
             const creds = parsedLoomy.credentials;
@@ -3484,7 +3484,7 @@ export class RemoteLoginManager {
                     const meRes = await doReq({
                         method: 'GET',
                         url: `${LOOMY_AUTH_ORIGIN}/api/workspace/auth/me`,
-                        headers: buildLoomyWorkspaceHeaders({ method: 'GET', cookieHeader: activeWebCookie, appVersion: LOOMY_APP_VERSION }),
+                        headers: buildLoomyWorkspaceHeaders({ method: 'GET', cookieHeader: activeWebCookie, appVersion: getLoomyAppVersion() }),
                         timeoutMs: 12_000,
                     });
                     activeWebCookie = mergeLoomySetCookies(meRes.headers, activeWebCookie).cookieHeader || activeWebCookie;
@@ -3502,7 +3502,7 @@ export class RemoteLoginManager {
                     // non-fatal; proceed to model-session exchange
                 }
                 // Loomy 2.0.0: exchange loomy_web_session Cookie for short-lived Core Bearer credential
-                const modelSess = await exchangeLoomyModelSession(doReq, activeWebCookie, { appVersion: LOOMY_APP_VERSION });
+                const modelSess = await exchangeLoomyModelSession(doReq, activeWebCookie, { appVersion: getLoomyAppVersion() });
                 activeWebCookie = modelSess.cookieHeader || activeWebCookie;
                 creds.accessToken = modelSess.session;
                 creds.webSessionCookie = activeWebCookie;
@@ -3525,8 +3525,8 @@ export class RemoteLoginManager {
                         headers: {
                             'Content-Type': 'application/json',
                             Accept: 'application/json',
-                            'X-Loomy-Client': buildLoomyClientHeader(LOOMY_APP_VERSION),
-                            'User-Agent': buildLoomyDesktopUserAgent(LOOMY_APP_VERSION),
+                            'X-Loomy-Client': buildLoomyClientHeader(getLoomyAppVersion()),
+                            'User-Agent': buildLoomyDesktopUserAgent(getLoomyAppVersion()),
                             ...(activeWebCookie ? { Cookie: activeWebCookie } : {}),
                         },
                         body: {
@@ -4513,7 +4513,7 @@ export class RemoteLoginManager {
                 method: 'GET',
                 url: cur,
                 headers: {
-                    'User-Agent': `codearts2api/${CODEARTS_PLUGIN_VERSION}`,
+                    'User-Agent': `codearts2api/${getCodeArtsVersion()}`,
                     Accept: 'text/html,application/json,*/*',
                 },
                 timeoutMs: 15_000,
@@ -4557,7 +4557,7 @@ export class RemoteLoginManager {
                     headers: {
                         'Content-Type': 'application/json;charset=UTF-8',
                         'plugin-name': CODEARTS_LOGIN_PLUGIN_NAME,
-                        'plugin-version': CODEARTS_PLUGIN_VERSION,
+                        'plugin-version': getCodeArtsVersion(),
                     },
                     timeoutMs: 15_000,
                 });
@@ -5899,7 +5899,7 @@ export class RemoteLoginManager {
                 const { region, site } = internal;
                 const cookieHeaders = {
                     Accept: 'application/json',
-                    'User-Agent': MODELSCOPE_WEB_UA,
+                    'User-Agent': getModelScopeWebUa(),
                     'Accept-Language': region === 'cn' ? 'zh-CN,zh;q=0.9,en;q=0.8' : 'en-US,en;q=0.9',
                     Cookie: `m_session_id=${mSessionId}`,
                     Origin: site.webOrigin,

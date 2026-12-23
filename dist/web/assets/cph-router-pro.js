@@ -1,14 +1,14 @@
-/* ZYAPI Flagship Global Router Command Center (v2 — Telemetry, Smart Health/Cost, Dry-Run Simulator & Optimizer) */
-import { createVisibility } from './cph-visibility.js?v=1.17.3';
+/* ZYAPI Flagship Global Router Command Center (v3 — Master-Detail Workbench, Drag-Reorder Pipeline, Telemetry & Dry-Run Simulator) */
+import { createVisibility } from './cph-visibility.js?v=1.18.5';
 
 const ROUTE_STRATEGIES = [
-  { value: 'channel-then-expiry', short: '顺位 · 舱内策略', label: '按渠道顺位优先（舱内尊重各分舱选号/权重策略）', pill: 'blue', desc: '按 P1→P2→P3 顺位逐级兜底；进入目标分舱后自动执行该分舱配置的选号策略（如按账号权重 Weighted-RR / FEFO / 低延迟）。' },
-  { value: 'smart-health', short: '智能健康 / 低延迟', label: '智能健康感知（综合成功率 · EWMA 延迟 · 负载 · 权重）', pill: 'green', desc: '实时追踪各账号 EWMA 首字延迟、近期成功率与并发饱和度，自动绕开 429 高发或变慢的渠道，同时保留账号权重倾向。' },
-  { value: 'cost-first', short: '低成本 / 性价比', label: '低成本优先（免费通道 → ¥/1M 最低 → 积分消耗最少）', pill: 'emerald', desc: '优先调度免费通道（0x/Free），其次按「积分与性价比」中配置的 ¥/1M 单价或实测积分消耗从低到高自动路由。' },
-  { value: 'expiring-then-channel', short: '临期优先 · 兜底顺位', label: '跨渠道短期临期积分优先 → 再按顺位兜底', pill: 'amber', desc: '先耗尽全站短期签到/临期积分包（防止过期浪费），耗完后自动回归 P1→P2 顺位。' },
-  { value: 'global-expiry-first', short: '全局 FEFO', label: '全局最早过期优先 (FEFO)', pill: 'amber', desc: '无视渠道顺位，全站所有目标中谁的积分包最早到期就先用谁。' },
-  { value: 'weighted-rr', short: '目标加权轮询', label: '多渠道平滑加权轮询 (SWRR)', pill: 'purple', desc: '按各目标配置的权重比例（如 3:1）精确平滑分流，不扎堆冲击单一渠道。' },
-  { value: 'balance-first', short: '高余额优先', label: '剩余积分最多优先', pill: 'slate', desc: '优先选择剩余积分最充裕的目标与账号。' },
+  { value: 'channel-then-expiry', short: '顺位 · 舱内策略', label: '按渠道顺位优先（舱内尊重各分舱选号/权重策略）', pill: 'blue', desc: '按 P1→P2→P3 顺位逐级兜底；进入目标分舱后自动执行该分舱配置的选号策略（如按账号权重 Weighted-RR / FEFO / 低延迟）。' , plain: '先用 P1，P1 不行才用 P2，依次往后兜底。' },
+  { value: 'smart-health', short: '智能健康 / 低延迟', label: '智能健康感知（综合成功率 · EWMA 延迟 · 负载 · 权重）', pill: 'green', desc: '实时追踪各账号 EWMA 首字延迟、近期成功率与并发饱和度，自动绕开 429 高发或变慢的渠道，同时保留账号权重倾向。' , plain: '系统看谁最近又快又稳，就优先用谁，顺位只是参考。' },
+  { value: 'cost-first', short: '低成本 / 性价比', label: '低成本优先（免费通道 → ¥/1M 最低 → 积分消耗最少）', pill: 'emerald', desc: '优先调度免费通道（0x/Free），其次按「积分与性价比」中配置的 ¥/1M 单价或实测积分消耗从低到高自动路由。' , plain: '先用免费的，再用便宜的，尽量少花积分。' },
+  { value: 'expiring-then-channel', short: '临期优先 · 兜底顺位', label: '跨渠道短期临期积分优先 → 再按顺位兜底', pill: 'amber', desc: '先耗尽全站短期签到/临期积分包（防止过期浪费），耗完后自动回归 P1→P2 顺位。' , plain: '先把快过期的积分用掉，用完再按 P1、P2 顺序走。' },
+  { value: 'global-expiry-first', short: '全局 FEFO', label: '全局最早过期优先 (FEFO)', pill: 'amber', desc: '无视渠道顺位，全站所有目标中谁的积分包最早到期就先用谁。' , plain: '不管顺位，谁的积分最快过期就先用谁。' },
+  { value: 'weighted-rr', short: '目标加权轮询', label: '多渠道平滑加权轮询 (SWRR)', pill: 'purple', desc: '按各目标配置的权重比例（如 3:1）精确平滑分流，不扎堆冲击单一渠道。' , plain: '按权重分流量：权重越大，分到的请求越多。' },
+  { value: 'balance-first', short: '高余额优先', label: '剩余积分最多优先', pill: 'slate', desc: '优先选择剩余积分最充裕的目标与账号。' , plain: '谁剩的积分最多，就优先用谁。' },
 ];
 
 const INNER_STRAT_LABELS = {
@@ -33,11 +33,13 @@ const CTX_SIM_PRESETS = [
 ];
 
 export const CANONICAL_PREFIXES = ['pro/', 'sn-', 'trae-', 'zaicoding_', 'zai_', 'anthropic/', 'openai/', 'google/', 'deepseek-ai/', 'qwen/', 'meta-llama/', 'z-ai/', 'raccoon/', 'workbuddy-cn/', 'workbuddy-intl/', 'zcode-cn/', 'zcode-intl/', 'autoclaw-cn/', 'autoclaw-intl/', 'modelscope-cn/', 'modelscope-intl/', 'qoder-cn/', 'qoder-intl/', 'codearts/', 'huawei/', 'loomy/', 'imodel/', 'imodel-anthropic/', 'opencode/', 'officeace/', 'doubao/', 'doubao-work/', 'stepcode/', 'kimi-work/', 'kiro/', 'aws-quick/', 'phanthy-work/', 'bohrium/', 'bohr/', 'codex/', 'chatgpt/', 'gemini/', 'antigravity/', 'agy/'];
+
 export function modelOptionLabel(m) {
   const uid = String(m?.upstreamId || m?.modelId || '').trim();
   const name = String(m?.displayName || m?.modelId || uid).trim();
   return uid && uid !== m?.modelId ? `${name} · ${m.modelId}` : name;
 }
+
 export function normalizeCanonicalModelKey(raw) {
   return String(raw || '')
     .trim()
@@ -51,6 +53,38 @@ export function normalizeCanonicalModelKey(raw) {
 
 function stratMeta(val) {
   return ROUTE_STRATEGIES.find((s) => s.value === val) || ROUTE_STRATEGIES[0];
+}
+
+// 人话：这个候选为什么排在这里（只解释现有策略，不改变后端调度）
+function largestRemainderPcts(weights) {
+  const total = weights.reduce((a, b) => a + b, 0) || 1;
+  const raw = weights.map((w) => (w / total) * 100);
+  const base = raw.map((v) => Math.floor(v));
+  let rest = 100 - base.reduce((a, b) => a + b, 0);
+  const order = raw.map((v, i) => [v - base[i], i]).sort((a, b) => b[0] - a[0]);
+  for (let k = 0; k < order.length && rest > 0; k++, rest--) base[order[k][1]]++;
+  return base;
+}
+function candidateReason(route, t, idx, pool, blocked, weightPct) {
+  const pos = `P${idx + 1}`;
+  if (!t.enabled) return `${pos} 已停用：不会被选中，启用后才参与调度。`;
+  if (blocked) return `${pos} 当前被冷却/屏蔽：暂时跳过，恢复后按原顺位参与。`;
+  if (pool && Number(pool.enabledAccounts || 0) === 0) return `${pos} 没有可用账号：现在选不中，给这个渠道加账号后才会生效。`;
+  switch (route?.strategy) {
+    case 'weighted-rr': return `${pos} 按权重分流：权重 ${Math.max(1, Number(t.weight || 1))}，约占启用候选流量的 ${weightPct}%。`;
+    case 'smart-health': return `${pos} 只是参考顺位：实际按近期成功率、延迟和负载动态挑，健康时可能被提前。`;
+    case 'cost-first': return idx === 0 ? `${pos} 成本优先时的靠前候选：免费/便宜的先用，顺位用于同价时兜底。` : `${pos} 成本兜底：前面的更贵或不可用时才轮到它。`;
+    case 'expiring-then-channel': return `${pos} 兜底顺位：先用快过期的积分，临期积分用完后按 P1→P2 走到这里。`;
+    case 'global-expiry-first': return `${pos} 仅作记录：全局 FEFO 不看顺位，谁的积分最早到期先用谁。`;
+    case 'balance-first': return `${pos} 仅作参考：实际优先用剩余积分最多的候选。`;
+    default: return idx === 0 ? `${pos} 首选：请求先发到这里，失败或不可用才切到下一个。` : `${pos} 第 ${idx + 1} 顺位兜底：前面 ${idx} 个都失败/不可用时才轮到它。`;
+  }
+}
+function candidateStatus(t, pool, blocked) {
+  if (!t.enabled) return { label: '已停用', pill: 'slate' };
+  if (blocked) return { label: '冷却/屏蔽中', pill: 'red' };
+  if (!pool || Number(pool.enabledAccounts || 0) === 0) return { label: '无可用账号', pill: 'red' };
+  return { label: `可用 · ${pool.enabledAccounts} 个账号`, pill: 'green' };
 }
 
 function fmtPct(v) {
@@ -70,6 +104,118 @@ function fmtCtx(n) {
   if (!Number.isFinite(v) || v <= 0) return '';
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(v % 1_000_000 === 0 ? 0 : 1)}M`;
   return `${Math.round(v / 1000)}K`;
+}
+
+function injectRouterWorkbenchStyles() {
+  if (typeof document === 'undefined' || document.getElementById('cph-rt-v3-style')) return;
+  const style = document.createElement('style');
+  style.id = 'cph-rt-v3-style';
+  style.textContent = `
+.cph-rt-kpi-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.cph-rt-kpi-mini { background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--rt-accent, var(--accent)); border-radius: 10px; padding: 9px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; transition: border-color .14s, box-shadow .14s; }
+.cph-rt-kpi-mini.clickable { cursor: pointer; }
+.cph-rt-kpi-mini.clickable:hover { border-color: var(--rt-accent, var(--accent)); box-shadow: var(--shadow-xs); }
+.cph-rt-kpi-mini-l { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cph-rt-kpi-mini-lbl { font-size: 11px; color: var(--muted); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cph-rt-kpi-mini-val { font-size: 17px; font-weight: 800; letter-spacing: -0.02em; color: var(--ink); line-height: 1.2; white-space: nowrap; }
+.cph-rt-kpi-mini-r { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex-shrink: 0; }
+.cph-rt-discover-bar { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cph-rt-workbench { display: grid; grid-template-columns: 318px minmax(0, 1fr); gap: 14px; align-items: start; }
+.cph-rt-rail { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; position: sticky; top: 12px; display: flex; flex-direction: column; max-height: calc(100vh - 180px); }
+.cph-rt-rail-head { padding: 10px 11px; border-bottom: 1px solid var(--border-subtle); background: var(--surface-subtle); display: flex; flex-direction: column; gap: 7px; }
+.cph-rt-rail-list { overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+.cph-rt-rail-item { width: 100%; text-align: left; border: 1px solid transparent; border-radius: 9px; background: transparent; padding: 9px 10px; cursor: pointer; display: flex; flex-direction: column; gap: 5px; transition: background .12s, border-color .12s, box-shadow .12s; position: relative; }
+.cph-rt-rail-item:hover { background: var(--surface-subtle); border-color: var(--border); }
+.cph-rt-rail-item.active { background: var(--accent-soft, #EEF2FF); border-color: var(--accent, #4F46E5); box-shadow: 0 1px 4px rgba(79, 70, 229, .10); }
+.cph-rt-rail-item.is-disabled { opacity: .62; }
+.cph-rt-rail-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.cph-rt-rail-name { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.cph-rt-rail-model { font-size: 13px; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cph-rt-rail-row2 { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+.cph-rt-copy-mini { border: 1px solid var(--border); background: var(--surface); color: var(--muted); border-radius: 5px; padding: 1px 5px; font-size: 10px; cursor: pointer; flex-shrink: 0; line-height: 1.4; }
+.cph-rt-copy-mini:hover { border-color: var(--accent); color: var(--accent); }
+.cph-rt-detail { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; min-width: 0; }
+.cph-rt-detail-head { padding: 14px 16px; border-bottom: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 10px; background: var(--surface); }
+.cph-rt-detail-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.cph-rt-detail-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 8px 10px; border-radius: 9px; background: var(--surface-subtle); border: 1px solid var(--border-subtle); }
+.cph-rt-pipe-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--border-subtle); background: var(--surface-subtle); flex-wrap: wrap; }
+.cph-rt-pipe-list { padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 8px; }
+.cph-rt-pipe-row { display: grid; grid-template-columns: 22px 76px minmax(180px, 1.4fr) minmax(180px, 1.3fr) auto; gap: 10px; align-items: center; padding: 10px 12px; border-radius: 10px; background: var(--surface-subtle); border: 1px solid var(--border); transition: border-color .12s, background .12s, opacity .12s, transform .12s; }
+.cph-rt-pipe-row:hover { border-color: var(--border-strong, #CBD5E1); background: var(--surface); }
+.cph-rt-pipe-row.is-off { opacity: .55; background: #F8FAFC; }
+.cph-rt-pipe-row.is-blocked { border-color: #FCA5A5; background: #FFF7F7; }
+.cph-rt-pipe-row.is-dragging { opacity: .45; }
+.cph-rt-pipe-row.is-drag-over { border-color: var(--accent, #4F46E5); box-shadow: 0 0 0 2px rgba(79, 70, 229, .18); }
+.cph-rt-drag-handle { cursor: grab; color: var(--muted); font-size: 14px; user-select: none; text-align: center; line-height: 1; }
+.cph-rt-drag-handle:active { cursor: grabbing; }
+.cph-rt-pipe-prio { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.cph-rt-prio-p1 { background: var(--accent, #4F46E5); color: #fff; border-color: var(--accent, #4F46E5); }
+.cph-rt-weight-stepper { display: inline-flex; align-items: center; gap: 2px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); padding: 1px 2px; }
+.cph-rt-weight-stepper button { border: 0; background: transparent; cursor: pointer; padding: 0 4px; font-size: 11px; color: var(--ink-secondary); font-weight: 700; }
+.cph-rt-weight-stepper button:hover { color: var(--accent); }
+.cph-rt-pipe-ch { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.cph-rt-pipe-stats { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.cph-rt-pipe-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.cph-rt-act-btn { border: 1px solid var(--border); background: var(--surface); color: var(--ink-secondary); border-radius: 6px; padding: 3px 7px; font-size: 11px; font-weight: 600; cursor: pointer; line-height: 1.3; transition: all .12s; }
+.cph-rt-act-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.cph-rt-act-btn:disabled { opacity: .4; cursor: not-allowed; }
+.cph-rt-act-btn.pin { color: #4338CA; border-color: #C7D2FE; background: #EEF2FF; }
+.cph-rt-act-btn.on { color: #047857; border-color: #A7F3D0; background: #ECFDF5; }
+.cph-rt-act-btn.off { color: #B45309; border-color: #FDE68A; background: #FFFBEB; }
+.cph-rt-edit-cols { display: grid; grid-template-columns: 38px 155px 1fr 64px 92px 86px; gap: 6px; padding: 0 10px 4px; font-size: 11px; font-weight: 600; color: var(--muted); }
+@media (max-width: 1080px) {
+  .cph-rt-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cph-rt-workbench { grid-template-columns: 1fr; }
+  .cph-rt-rail { position: static; max-height: 300px; }
+  .cph-rt-pipe-row { grid-template-columns: 20px 68px minmax(0, 1fr); }
+  .cph-rt-pipe-stats { grid-column: 1 / -1; }
+  .cph-rt-pipe-actions { grid-column: 1 / -1; justify-content: flex-end; }
+}
+@media (max-width: 640px) {
+  .cph-rt-kpi-strip { grid-template-columns: 1fr; }
+  .cph-rt-edit-cols { display: none; }
+}
+/* ── 人类使用习惯重构 ── */
+.cph-rt-intro { background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--accent, #4F46E5); border-radius: 12px; padding: 12px 16px; display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.cph-rt-intro-main { font-size: 13.5px; line-height: 1.55; color: var(--ink); }
+.cph-rt-intro-cur { font-size: 12.5px; line-height: 1.55; color: var(--ink-secondary); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.cph-rt-intro-order { font-family: monospace; font-size: 12px; word-break: break-all; }
+.cph-rt-skel { display: flex; flex-direction: column; gap: 12px; }
+.cph-rt-skel-bar { border-radius: 10px; background: linear-gradient(90deg, var(--surface-subtle) 25%, var(--border-subtle) 50%, var(--surface-subtle) 75%); background-size: 200% 100%; animation: cph-rt-shimmer 1.2s infinite; }
+@keyframes cph-rt-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .cph-rt-skel-bar { animation: none; } }
+.cph-rt-rail-main { width: 100%; text-align: left; border: 0; background: transparent; padding: 0 52px 0 0; cursor: pointer; display: flex; flex-direction: column; gap: 5px; font: inherit; }
+.cph-rt-rail-item .cph-rt-copy-mini { position: absolute; top: 8px; right: 8px; }
+.cph-rt-reason { font-size: 11.5px; line-height: 1.45; color: var(--muted); }
+.cph-rt-wbar { height: 6px; border-radius: 999px; background: var(--border-subtle); overflow: hidden; min-width: 64px; }
+.cph-rt-wbar > div { height: 100%; background: var(--accent, #4F46E5); border-radius: 999px; transition: width .15s; }
+.cph-rt-save-state { font-size: 11.5px; color: var(--muted); }
+.cph-rt-model-search { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+.cph-rt-model-list { display: flex; flex-direction: column; gap: 4px; max-height: 320px; overflow-y: auto; }
+.cph-rt-model-opt { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; text-align: left; border: 1px solid var(--border); background: var(--surface); border-radius: 9px; padding: 8px 10px; cursor: pointer; font: inherit; min-height: 40px; }
+.cph-rt-model-opt:hover:not(:disabled) { border-color: var(--accent); }
+.cph-rt-model-opt.active { border-color: var(--accent, #4F46E5); background: var(--accent-soft, #EEF2FF); }
+.cph-rt-model-opt:disabled { opacity: .55; cursor: not-allowed; }
+.cph-rt-model-opt-name { font-family: monospace; font-size: 12.5px; font-weight: 600; word-break: break-all; }
+.cph-rt-empty-note { text-align: center; padding: 28px 16px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+@media (max-width: 1080px) {
+  .cph-rt-workbench { grid-template-columns: 1fr; }
+  .cph-rt-rail { position: static; max-height: 320px; }
+}
+@media (max-width: 720px) {
+  .cph-rt-workbench { grid-template-columns: 1fr; }
+  .cph-rt-rail { max-height: 280px; }
+  .cph-rt-detail-controls, .cph-rt-detail-top, .cph-rt-pipe-head { flex-direction: column; align-items: stretch; }
+  .cph-rt-pipe-row { grid-template-columns: 20px minmax(0, 1fr); }
+  .cph-rt-pipe-prio, .cph-rt-pipe-stats, .cph-rt-pipe-actions { grid-column: 1 / -1; }
+  .cph-rt-pipe-actions { justify-content: flex-start; flex-wrap: wrap; }
+  .cph-rt-act-btn, .cph-rt-copy-mini, .cph-rt-weight-stepper button, .cph-rt-model-opt, .tab-btn { min-height: 40px; min-width: 40px; }
+  .cph-rt-rail-item { min-height: 40px; }
+  .cph-rt-intro { padding: 10px 12px; }
+  .table-wrap { overflow-x: auto; }
+}
+`;
+  document.head.appendChild(style);
 }
 
 export function create_GlobalRouterView() {
@@ -96,6 +242,7 @@ export function create_GlobalRouterView() {
     },
     emits: ['notify', 'open-channel', 'tab-change', 'refresh-sidebar'],
     setup(props, { emit }) {
+      injectRouterWorkbenchStyles();
       const podVis = createVisibility({ ref, computed, createVNode: h, onMounted, onUnmounted }, 'pods');
       const parseTab = (tb) => (VALID_TABS.includes(tb) ? tb : 'routes');
       const activeTab = ref(parseTab(props.initialTab));
@@ -115,19 +262,25 @@ export function create_GlobalRouterView() {
       const stickySessions = ref([]);
       const learnedCtx = ref([]);
 
-      const loading = ref(false);
+      const loading = ref(true);
+      const loadedOnce = ref(false);
+      const weightSaveState = ref('');
+      const playgroundSearch = ref('');
       const syncingAllModels = ref(false);
       const copiedGateway = ref(false);
+      const copiedModelId = ref('');
       const probingRouteId = ref('');
       const probeResults = ref({});
 
-      // Route list filters
+      const selectedRouteId = ref('');
       const routeSearch = ref('');
       const routeStrategyFilter = ref('');
-      const routeStatusFilter = ref('all'); // 'all' | 'enabled' | 'warn'
+      const routeStatusFilter = ref('all');
       const showSuggestions = ref(true);
 
-      // Route editor modal
+      const dragFromIdx = ref(-1);
+      const dragOverIdx = ref(-1);
+
       const showModal = ref(false);
       const savingRoute = ref(false);
       const quickPickKey = ref('');
@@ -144,23 +297,20 @@ export function create_GlobalRouterView() {
         targets: [],
       });
 
-      // Snippet modal
       const showSnippet = ref(false);
-
-      // Optimizer modal
-      const optModal = ref(null); // { route, plan, changed, recommendedQueueTimeoutMs, applying }
+      const optModal = ref(null);
       const loadingOptId = ref('');
 
-      // Dry-run simulator state
       const simRouteId = ref('');
       const simInputTokens = ref(8000);
       const simSessionKey = ref('');
       const simBusy = ref(false);
       const simResult = ref(null);
 
-      // Sticky filter
       const stickySearch = ref('');
       const playgroundModel = ref('');
+      const optimizingAll = ref(false);
+      const reorderingKey = ref('');
 
       let pollTimer = null;
 
@@ -276,7 +426,7 @@ export function create_GlobalRouterView() {
       }
 
       function getRouteStat(r) {
-        const keys = [r.unifiedModel, ...(r.aliases || [])].map((k) => String(k || '').toLowerCase()).filter(Boolean);
+        const keys = Array.from(new Set([r.unifiedModel, ...(r.aliases || [])].map((k) => String(k || '').toLowerCase()).filter(Boolean)));
         let reqs = 0;
         let ok = 0;
         let failovers = 0;
@@ -323,6 +473,7 @@ export function create_GlobalRouterView() {
 
       const kpiMetrics = computed(() => {
         const enabledRoutes = routes.value.filter((r) => r.enabled).length;
+        const warnRoutes = routes.value.filter(routeHasWarning).length;
         const totalTargets = routes.value.reduce((s, r) => s + (r.targets || []).filter((t) => t.enabled).length, 0);
         let req24h = 0;
         let ok24h = 0;
@@ -338,6 +489,7 @@ export function create_GlobalRouterView() {
         return {
           totalRoutes: routes.value.length,
           enabledRoutes,
+          warnRoutes,
           totalTargets,
           req24h,
           okRate24h: req24h > 0 ? ok24h / req24h : 1,
@@ -358,11 +510,27 @@ export function create_GlobalRouterView() {
             r.unifiedModel,
             r.displayName,
             ...(r.aliases || []),
-            ...(r.targets || []).flatMap((t) => [t.channelId, t.upstreamModel]),
+            ...(r.targets || []).flatMap((t) => [t.channelId, getPool(t.channelId)?.channelName || '', t.upstreamModel]),
           ].join(' ').toLowerCase();
           return hay.includes(q);
         });
       });
+
+      const selectedRoute = computed(() => {
+        const list = filteredRoutes.value;
+        if (!list.length) return null;
+        return list.find((r) => r.id === selectedRouteId.value) || list[0];
+      });
+
+      watch(filteredRoutes, (list) => {
+        if (!list.length) {
+          selectedRouteId.value = '';
+          return;
+        }
+        if (!selectedRouteId.value || !list.some((r) => r.id === selectedRouteId.value)) {
+          selectedRouteId.value = list[0].id;
+        }
+      }, { immediate: true });
 
       const filteredSticky = computed(() => {
         const q = stickySearch.value.trim().toLowerCase();
@@ -373,26 +541,47 @@ export function create_GlobalRouterView() {
       });
 
       const playgroundModelOptions = computed(() => {
-        const seen = new Set();
-        const opts = [];
+        // 按模型名去重合并多渠道；标注可用账号数，0 账号明确标不可用；可用在前
+        const byId = new Map();
         for (const r of routes.value) {
-          if (!seen.has(r.unifiedModel)) {
-            seen.add(r.unifiedModel);
-            opts.push({ id: r.unifiedModel, label: `${r.unifiedModel}（全局路由 · ${r.displayName || ''} · ${(r.targets || []).length} 顺位）` });
-          }
+          byId.set(r.unifiedModel, {
+            id: r.unifiedModel, isRoute: true, accounts: null, channels: ['全局路由'],
+            label: `${r.unifiedModel}（全局路由 · ${r.displayName || ''} · ${(r.targets || []).length} 个候选）`,
+          });
         }
         for (const ch of sortedChannels.value) {
           const cid = ch.meta?.id;
           const accCnt = enabledAccountsForChannel(cid);
           for (const m of modelsForChannel(cid)) {
-            if (m.enabled === false) continue;
-            if (!seen.has(m.modelId)) {
-              seen.add(m.modelId);
-              opts.push({ id: m.modelId, label: `${m.modelId}（${ch.meta.name}${accCnt > 0 ? ` · ${accCnt}号` : ''}）` });
-            }
+            if (m.enabled === false || !m.modelId) continue;
+            const cur = byId.get(m.modelId);
+            if (cur && cur.isRoute) continue;
+            if (cur) { cur.accounts += accCnt; if (!cur.channels.includes(ch.meta.name)) cur.channels.push(ch.meta.name); }
+            else byId.set(m.modelId, { id: m.modelId, isRoute: false, accounts: accCnt, channels: [ch.meta.name], label: '' });
           }
         }
-        return opts;
+        const opts = Array.from(byId.values());
+        for (const o of opts) {
+          if (!o.isRoute) o.label = o.accounts > 0
+            ? `${o.id}（${o.channels.join(' / ')} · ${o.accounts} 个账号可用）`
+            : `${o.id}（${o.channels.join(' / ')} · 0 个账号 · 不可用）`;
+          o.usable = o.isRoute || o.accounts > 0;
+        }
+        return opts.sort((a, b) =>
+          (Number(b.isRoute) - Number(a.isRoute)) ||
+          (Number(b.usable) - Number(a.usable)) ||
+          ((b.accounts || 0) - (a.accounts || 0)) ||
+          a.id.localeCompare(b.id));
+      });
+
+      const filteredPlaygroundOptions = computed(() => {
+        const q = playgroundSearch.value.trim().toLowerCase();
+        const all = playgroundModelOptions.value;
+        const hit = q ? all.filter((o) => `${o.id} ${o.label} ${o.channels.join(' ')}`.toLowerCase().includes(q)) : all;
+        const capped = hit.slice(0, 50);
+        const cur = all.find((o) => o.id === playgroundModel.value);
+        if (cur && !capped.some((o) => o.id === cur.id)) capped.unshift(cur);
+        return { list: capped, total: hit.length, allTotal: all.length };
       });
 
       const selectedPlaygroundModel = computed(() => {
@@ -436,6 +625,7 @@ export function create_GlobalRouterView() {
           if (!silent) emit('notify', err?.message || '加载全局路由数据失败', 'error');
         } finally {
           loading.value = false;
+          loadedOnce.value = true;
         }
       }
 
@@ -459,6 +649,16 @@ export function create_GlobalRouterView() {
         if (ok) {
           copiedGateway.value = true;
           setTimeout(() => { copiedGateway.value = false; }, 1600);
+        }
+      }
+
+      async function copyModelName(name, ev) {
+        ev?.stopPropagation?.();
+        const ok = await R.copyToClipboard(name);
+        emit('notify', ok ? `已复制模型名 ${name}` : '复制失败');
+        if (ok) {
+          copiedModelId.value = name;
+          setTimeout(() => { if (copiedModelId.value === name) copiedModelId.value = ''; }, 1400);
         }
       }
 
@@ -601,6 +801,11 @@ export function create_GlobalRouterView() {
         form.value.targets = arr;
       }
 
+      function removeTargetRow(idx) {
+        form.value.targets.splice(idx, 1);
+        form.value.targets.forEach((t, i) => { t.priority = i + 1; });
+      }
+
       function onTargetChannelChange(t, newCid) {
         t.channelId = newCid;
         t.accountId = '';
@@ -621,34 +826,55 @@ export function create_GlobalRouterView() {
           emit('notify', '对外统一模型名不能为空', 'warn');
           return;
         }
+        const cleanedTargets = form.value.targets
+          .map((t, idx) => ({
+            channelId: t.channelId,
+            ...(t.accountId ? { accountId: t.accountId } : {}),
+            upstreamModel: String(t.upstreamModel || unifiedModel).trim(),
+            priority: idx + 1,
+            weight: Math.max(1, Math.min(20, Math.round(Number(t.weight || 1)))),
+            ...(String(t.maxContextTokens || '').trim() ? { maxContextTokens: Math.max(0, Number(t.maxContextTokens)) } : {}),
+            enabled: t.enabled !== false,
+          }))
+          .filter((t) => t.channelId && t.upstreamModel);
+
+        if (cleanedTargets.length === 0) {
+          emit('notify', '请至少配置 1 个上游目标顺位', 'warn');
+          return;
+        }
+        if (form.value.enabled && !cleanedTargets.some((t) => t.enabled)) {
+          emit('notify', '启用的全局路由至少需保留 1 个启用的目标顺位', 'warn');
+          return;
+        }
+
+        const rawRetries = String(form.value.maxRetries ?? '').trim();
+        const parsedRetries = rawRetries === '' ? null : Math.max(0, Math.min(15, Math.round(Number(rawRetries) || 0)));
+
         savingRoute.value = true;
         try {
-          const aliases = form.value.aliasesText.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean);
+          const aliases = Array.from(new Set(form.value.aliasesText.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean)));
           const payload = {
             id: form.value.id || undefined,
             unifiedModel,
             displayName: form.value.displayName.trim() || unifiedModel,
             aliases,
             strategy: form.value.strategy,
-            stickyTtlSec: Number(form.value.stickyTtlSec || 0),
-            queueTimeoutMs: Number(form.value.queueTimeoutMs || 0),
-            maxRetries: String(form.value.maxRetries ?? '').trim() === '' ? null : Number(form.value.maxRetries),
+            stickyTtlSec: Math.max(0, Math.min(86400, Number(form.value.stickyTtlSec || 0))),
+            queueTimeoutMs: Math.max(0, Math.min(60000, Number(form.value.queueTimeoutMs || 0))),
+            maxRetries: parsedRetries,
             enabled: Boolean(form.value.enabled),
-            targets: form.value.targets.map((t, idx) => ({
-              channelId: t.channelId,
-              ...(t.accountId ? { accountId: t.accountId } : {}),
-              upstreamModel: String(t.upstreamModel || unifiedModel).trim(),
-              priority: idx + 1,
-              weight: Math.max(1, Math.min(20, Math.round(Number(t.weight || 1)))),
-              ...(String(t.maxContextTokens || '').trim() ? { maxContextTokens: Number(t.maxContextTokens) } : {}),
-              enabled: t.enabled !== false,
-            })),
+            targets: cleanedTargets,
           };
           const url = form.value.id ? `/api/global-router/routes/${encodeURIComponent(form.value.id)}` : '/api/global-router/routes';
-          await R.apiFetch(url, { method: form.value.id ? 'PUT' : 'POST', body: JSON.stringify(payload) });
+          const saved = await R.apiFetch(url, { method: form.value.id ? 'PUT' : 'POST', body: JSON.stringify(payload) });
           showModal.value = false;
           emit('notify', `全局路由 [${unifiedModel}] 已保存`);
           await loadData(true);
+          if (saved?.route?.id) selectedRouteId.value = saved.route.id;
+          else {
+            const match = routes.value.find((x) => x.unifiedModel === unifiedModel);
+            if (match) selectedRouteId.value = match.id;
+          }
           emit('refresh-sidebar');
         } catch (err) {
           emit('notify', err?.message || '保存全局路由失败', 'error');
@@ -752,15 +978,21 @@ export function create_GlobalRouterView() {
       }
 
       function jumpToSimulate(r) {
+        // 只带入路由，不自动推演：用户确认参数后点「开始推演」
+        if (simRouteId.value !== r.id) simResult.value = null;
         simRouteId.value = r.id;
         switchTab('simulate');
-        void runSimulation(r.id);
+      }
+
+      function jumpToPlayground(r) {
+        playgroundModel.value = r.unifiedModel;
+        switchTab('playground');
       }
 
       async function deleteStickyOne(key) {
         try {
           await R.apiFetch(`/api/global-router/sticky/${encodeURIComponent(key)}`, { method: 'DELETE' });
-          emit('notify', '已解绑该粘性会话');
+          emit('notify', '已解绑该会话保持');
           await loadData(true);
         } catch (err) {
           emit('notify', err?.message || '解绑失败', 'error');
@@ -770,15 +1002,12 @@ export function create_GlobalRouterView() {
       async function clearAllSticky() {
         try {
           const res = await R.apiFetch('/api/global-router/sticky', { method: 'DELETE' });
-          emit('notify', `已清空 ${res.cleared ?? 0} 条活跃粘性会话`);
+          emit('notify', `已清空 ${res.cleared ?? 0} 条活跃会话保持`);
           await loadData(true);
         } catch (err) {
           emit('notify', err?.message || '清空失败', 'error');
         }
       }
-
-      const optimizingAll = ref(false);
-      const reorderingKey = ref('');
 
       async function optimizeAllRoutes() {
         if (optimizingAll.value) return;
@@ -800,18 +1029,25 @@ export function create_GlobalRouterView() {
         }
       }
 
-      async function reorderTarget(r, payload) {
-        const key = `${r.id}:${payload.fromIndex ?? payload.toggleIndex}`;
+      async function reorderTarget(r, payload, toastMsg = '') {
+        const key = `${r.id}:${payload.fromIndex ?? payload.toggleIndex ?? payload.weightIndex ?? payload.strategy ?? 'op'}`;
         if (reorderingKey.value) return;
         reorderingKey.value = key;
+        if (payload.weightIndex != null) weightSaveState.value = '权重保存中…';
         try {
           await R.apiFetch(`/api/global-router/routes/${encodeURIComponent(r.id)}/reorder-targets`, {
             method: 'POST',
             body: JSON.stringify(payload),
           });
+          if (toastMsg) emit('notify', toastMsg);
           await loadData(true);
+          if (payload.weightIndex != null) {
+            weightSaveState.value = '权重已保存 ✓';
+            setTimeout(() => { if (weightSaveState.value === '权重已保存 ✓') weightSaveState.value = ''; }, 2500);
+          }
         } catch (err) {
-          emit('notify', err?.message || '调整顺位失败', 'error');
+          if (payload.weightIndex != null) weightSaveState.value = '权重保存失败，请重试';
+          emit('notify', err?.message || '调整路由配置失败', 'error');
         } finally {
           reorderingKey.value = '';
         }
@@ -831,30 +1067,58 @@ export function create_GlobalRouterView() {
         if (!VALID_TABS.includes(id)) return;
         activeTab.value = id;
         emit('tab-change', id);
-        if (id === 'simulate' && simRouteId.value && !simResult.value) {
-          void runSimulation(simRouteId.value);
-        }
+        // 进入仿真页不自动推演，等用户填好参数点「开始推演」
       }
 
       const curlSnippet = computed(() => {
-        const sampleModel = routes.value[0]?.unifiedModel || 'glm-5.4';
+        const sampleModel = selectedRoute.value?.unifiedModel || routes.value[0]?.unifiedModel || 'glm-5.4';
         return `curl -X POST "${gatewayBaseUrl}/chat/completions" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer YOUR_API_KEY" \\\n  -d '{"model":"${sampleModel}","messages":[{"role":"user","content":"Hello"}]}'`;
       });
 
+      const onKeyDown = (ev) => {
+        if (ev.key === 'Escape') {
+          if (showModal.value) showModal.value = false;
+          else if (optModal.value) optModal.value = null;
+          else if (showSnippet.value) showSnippet.value = false;
+        }
+      };
+
       onMounted(() => {
         loadData(false);
+        if (typeof window !== 'undefined') window.addEventListener('keydown', onKeyDown);
         pollTimer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return;
+          if (showModal.value || optModal.value) return;
           if (activeTab.value === 'routes' || activeTab.value === 'runtime') loadData(true);
         }, 15000);
       });
       onUnmounted(() => {
         if (pollTimer) clearInterval(pollTimer);
+        if (typeof window !== 'undefined') window.removeEventListener('keydown', onKeyDown);
       });
 
       return () => {
         const km = kpiMetrics.value;
         const activeStrat = stratMeta(form.value.strategy);
         const targetWeightSum = form.value.targets.filter((t) => t.enabled !== false).reduce((s, t) => s + Math.max(1, Number(t.weight || 1)), 0) || 1;
+        const curRoute = selectedRoute.value;
+        const curSm = curRoute ? stratMeta(curRoute.strategy) : null;
+        const curSt = curRoute ? getRouteStat(curRoute) : null;
+        const curWarn = curRoute ? routeHasWarning(curRoute) : false;
+        const curProbeList = curRoute ? (probeResults.value[curRoute.id] || null) : null;
+        const curTargets = curRoute ? (curRoute.targets || []) : [];
+        const curEnabledTargets = curTargets.filter((t) => t.enabled);
+        const curWeightSum = curEnabledTargets.reduce((s, t) => s + Math.max(1, Number(t.weight || 1)), 0) || 1;
+        const previewPcts = largestRemainderPcts(curEnabledTargets.map((t) => Math.max(1, Number(t.weight || 1))));
+        let previewPctIdx = 0;
+        const previewRows = curTargets.map((t, i) => {
+          const pool = getPool(t.channelId);
+          const acc = pool ? (pool.enabledAccounts ?? pool.accounts ?? null) : null;
+          const excluded = !curRoute?.enabled ? '路由已停用' : !t.enabled ? '候选已停用' : acc === 0 ? '没有可用账号' : null;
+          return { t, i, name: pool?.channelName || t.channelId, acc, excluded,
+            pct: t.enabled ? previewPcts[previewPctIdx++] : 0 };
+        });
+        const previewHit = previewRows.find((r) => !r.excluded) || null;
 
         return h('div', null, [
           h('header', { class: 'page-header' }, [
@@ -867,11 +1131,11 @@ export function create_GlobalRouterView() {
                   h('div', { style: { 'min-width': '0', flex: '1' } }, [
                     h('div', { class: 'page-title-row' }, [
                       h('h1', { class: 'page-title' }, '全局智能路由'),
-                      h('span', { class: 'pill blue' }, `${km.enabledRoutes}/${km.totalRoutes} 条启用`),
+                      loadedOnce.value ? h('span', { class: 'pill blue' }, `${km.enabledRoutes}/${km.totalRoutes} 条路由已启用`) : h('span', { class: 'pill slate' }, '加载中…'),
                       totalInFlight.value > 0 ? h('span', { class: 'pill green' }, `并发中 ${totalInFlight.value}`) : null,
                       km.cooledChannels > 0 ? h('span', { class: 'pill amber' }, `${km.cooledChannels} 舱冷却`) : null,
                     ]),
-                    h('p', { class: 'page-desc' }, '跨渠道异名聚合、上下文自动分层、智能健康/低成本调度、舱内账号权重联动与全链路仿真诊断。'),
+                    h('p', { class: 'page-desc' }, '一个对外模型名，背后排好几个渠道候选：请求进来按你选的策略挑一个能用的，坏了自动换下一个。'),
                   ]),
                 ]),
                 h('div', { class: 'header-actions' }, [
@@ -884,7 +1148,7 @@ export function create_GlobalRouterView() {
                     h(R.Icon, { name: 'refresh', size: 13 }),
                     syncingAllModels.value ? ' 同步中...' : ' 同步模型',
                   ]),
-                  h('button', { type: 'button', class: 'btn sm', disabled: optimizingAll.value || routes.value.length === 0, onClick: optimizeAllRoutes }, optimizingAll.value ? '批量优化中...' : '一键优化全部'),
+                  h('button', { type: 'button', class: 'btn sm', disabled: optimizingAll.value || routes.value.length === 0, onClick: optimizeAllRoutes }, optimizingAll.value ? '优化中...' : '一键优化全部'),
                   h('button', { type: 'button', class: 'btn primary sm', onClick: () => openCreate('') }, [
                     h(R.Icon, { name: 'plus', size: 13 }),
                     ' 新建路由',
@@ -894,246 +1158,467 @@ export function create_GlobalRouterView() {
               h('nav', { class: 'tabs-bar' }, [
                 h('button', { type: 'button', class: wt(['tab-btn', { active: activeTab.value === 'routes' }]), onClick: () => switchTab('routes') }, [
                   h(R.Icon, { name: 'route', size: 14 }),
-                  h('span', null, '路由规则'),
-                  h('span', { class: 'tab-count' }, String(routes.value.length)),
+                  h('span', null, '路由工作台'),
+                  h('span', { class: 'tab-count', title: '全局路由条数' }, loadedOnce.value ? `${routes.value.length} 条` : '…'),
                 ]),
                 h('button', { type: 'button', class: wt(['tab-btn', { active: activeTab.value === 'simulate' }]), onClick: () => switchTab('simulate') }, [
                   h(R.Icon, { name: 'cpu', size: 14 }),
-                  h('span', null, '路由决策仿真'),
+                  h('span', null, '决策仿真（不发请求）'),
                 ]),
                 h('button', { type: 'button', class: wt(['tab-btn', { active: activeTab.value === 'runtime' }]), onClick: () => switchTab('runtime') }, [
                   h(R.Icon, { name: 'zap', size: 14 }),
-                  h('span', null, '粘性 & 通道权重池'),
-                  h('span', { class: 'tab-count' }, String(stickySessions.value.length)),
+                  h('span', null, '会话保持 & 通道权重'),
+                  h('span', { class: 'tab-count', title: '当前活跃的会话保持数（不是粘性开关）' }, loadedOnce.value ? `${stickySessions.value.length} 个会话` : '…'),
                 ]),
                 h('button', { type: 'button', class: wt(['tab-btn', { active: activeTab.value === 'playground' }]), onClick: () => switchTab('playground') }, [
                   h(R.Icon, { name: 'play', size: 14 }),
-                  h('span', null, '模型测试场'),
+                  h('span', null, '模型测试场（真实调用）'),
                 ]),
               ]),
             ]),
           ]),
 
           h('div', { class: 'workspace-body' }, [
-            // ─── TAB 1: ROUTES ───
+            h('section', { class: 'cph-rt-intro', 'aria-label': '本页说明与当前生效策略' }, [
+              h('div', { class: 'cph-rt-intro-main' }, [
+                h('strong', null, '这页是干什么的：'),
+                '给每个对外模型名排一队候选渠道。左边选一条路由，右边看它现在按什么策略、什么顺序挑渠道；改顺位/权重会直接影响真实请求。',
+              ]),
+              !loadedOnce.value
+                ? h('div', { class: 'cph-rt-intro-cur' }, '正在加载路由与渠道状态…')
+                : curRoute
+                  ? h('div', { class: 'cph-rt-intro-cur' }, [
+                      h('span', { class: wt(['pill', curSm.pill]) }, `当前选中「${curRoute.unifiedModel}」· 策略：${curSm.short}`),
+                      h('span', null, curSm.plain || curSm.desc),
+                      h('span', { class: 'cph-rt-intro-order' },
+                        curEnabledTargets.length
+                          ? `候选顺序：${curEnabledTargets.map((t, i) => `P${i + 1} ${getPool(t.channelId)?.channelName || t.channelId}`).join(' → ')}`
+                          : '候选顺序：没有启用的候选，这条路由现在选不中任何渠道'),
+                      curRoute.enabled ? null : h('span', { class: 'pill slate' }, '这条路由已停用，不会生效'),
+                    ])
+                  : h('div', { class: 'cph-rt-intro-cur' }, '还没有选中的路由：在下方列表点一条，或新建一条。'),
+            ]),
+            loadedOnce.value && curRoute ? h('section', { class: 'panel', 'aria-label': '决策预览', style: { padding: '12px 14px', 'margin-bottom': '12px' } }, [
+              h('div', { class: 'panel-title' }, '决策预览（示例请求会怎么走）'),
+              h('div', { style: { 'font-size': '13px', 'line-height': '1.8' } }, [
+                h('div', null, `示例请求模型「${curRoute.unifiedModel}」→ 命中策略「${curSm.short}」`),
+                previewHit
+                  ? h('div', null, `预计先选：P${previewHit.i + 1} ${previewHit.name}${previewHit.acc != null ? `（${previewHit.acc} 个账号可用）` : ''} · 权重约占 ${previewHit.pct}%`)
+                  : h('div', { style: { color: '#b91c1c', 'font-weight': '700' } }, '预计结果：没有可用候选，请求会失败——请启用候选或给渠道加账号。'),
+                ...previewRows.filter((r) => r !== previewHit).map((r) => h('div', { class: 'text-muted' },
+                  `P${r.i + 1} ${r.name}：${r.excluded ? `被排除（${r.excluded}）` : `排队兜底 · 权重约占 ${r.pct}%`}`)),
+                h('div', { style: { display: 'flex', gap: '8px', 'flex-wrap': 'wrap', 'margin-top': '8px' } }, [
+                  h('button', { type: 'button', class: 'btn sm', onClick: () => { try { localStorage.setItem('cph_router_draft_' + curRoute.id, JSON.stringify(curRoute)); emit('notify', '已存为本地草稿（未发布，不影响真实请求）'); } catch (e) { emit('notify', '草稿保存失败', 'error'); } } }, '存本地草稿'),
+                  h('button', { type: 'button', class: 'btn sm', onClick: () => { const d = localStorage.getItem('cph_router_draft_' + curRoute.id); if (!d) { emit('notify', '没有本地草稿', 'warn'); return; } const draft = JSON.parse(d); const diff = JSON.stringify(draft.targets) === JSON.stringify(curRoute.targets) && draft.strategy === curRoute.strategy ? '草稿与当前生效配置一致，无差异。' : '草稿与当前生效配置有差异（策略或候选/权重不同）。发布前请先到「决策仿真（不发请求）」验证，再在编辑里保存发布。'; window.alert(diff); } }, '对比草稿与生效配置'),
+                  h('button', { type: 'button', class: 'btn sm', onClick: () => { localStorage.removeItem('cph_router_draft_' + curRoute.id); emit('notify', '本地草稿已放弃'); } }, '放弃草稿'),
+                ]),
+                h('div', { class: 'text-muted' }, '说明：决策仿真不发真实请求、不耗积分；模型测试场是真实调用、会耗积分。权重是相对值，占比按启用候选自动换算。'),
+              ]),
+            ]) : null,
+            !loadedOnce.value
+              ? h('div', { class: 'cph-rt-skel', 'aria-busy': 'true', 'aria-label': '加载中' }, [
+                  h('div', { class: 'cph-rt-skel-bar', style: { height: '64px' } }),
+                  h('div', { class: 'cph-rt-skel-bar', style: { height: '180px' } }),
+                  h('div', { class: 'text-muted', style: { 'text-align': 'center', 'font-size': '12.5px' } }, '加载中…数据回来前不显示条数，避免把「还没加载」看成「没有数据」。'),
+                ])
+              : (
+            // ─── TAB 1: MASTER-DETAIL ROUTES WORKBENCH ───
             activeTab.value === 'routes'
-              ? h('div', { key: 'tab-routes', style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
-                  // KPI strip
-                  h('div', { class: 'cph-cr-kpi-grid' }, [
-                    h('div', { class: 'cph-cr-kpi', style: { '--cr-accent': '#0284C7' } }, [
-                      h('div', { class: 'cph-cr-kpi-head' }, [
-                        h('span', null, '全局路由 / 活跃顺位'),
-                        h('span', { class: 'pill blue' }, `${km.totalTargets} 顺位`),
+              ? h('div', { key: 'tab-routes', style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
+                  h('div', { class: 'cph-rt-kpi-strip' }, [
+                    h('div', { class: 'cph-rt-kpi-mini clickable', style: { '--rt-accent': '#0284C7' }, onClick: () => { routeStatusFilter.value = 'all'; } }, [
+                      h('div', { class: 'cph-rt-kpi-mini-l' }, [
+                        h('span', { class: 'cph-rt-kpi-mini-lbl' }, '全局路由 / 活跃顺位'),
+                        h('span', { class: 'cph-rt-kpi-mini-val tabular' }, `${km.enabledRoutes}/${km.totalRoutes} · ${km.totalTargets} 顺位`),
                       ]),
-                      h('div', { class: 'cph-cr-kpi-val tabular' }, `${km.enabledRoutes} / ${km.totalRoutes}`),
-                      h('div', { class: 'cph-cr-kpi-sub' }, `已配置舱内账号权重/加权轮询的渠道：${km.weightedChannels} 个`),
-                    ]),
-                    h('div', { class: 'cph-cr-kpi', style: { '--cr-accent': '#059669' } }, [
-                      h('div', { class: 'cph-cr-kpi-head' }, [
-                        h('span', null, '24h 路由请求 & 成功率'),
-                        km.req24h > 0 ? h('span', { class: wt(['pill', km.okRate24h >= 0.97 ? 'green' : km.okRate24h >= 0.9 ? 'amber' : 'red']) }, fmtPct(km.okRate24h)) : null,
-                      ]),
-                      h('div', { class: 'cph-cr-kpi-val tabular text-emerald' }, fmtNum(km.req24h)),
-                      h('div', { class: 'cph-cr-kpi-sub tabular' }, `24h 故障切换率 ${fmtPct(km.failoverRate24h)} · 实时 EWMA 健康追踪已开启`),
-                    ]),
-                    h('div', { class: 'cph-cr-kpi', style: { '--cr-accent': '#4F46E5' } }, [
-                      h('div', { class: 'cph-cr-kpi-head' }, [
-                        h('span', null, '实时并发 / 活跃粘性'),
-                        runtime.value.queuedRequests > 0 ? h('span', { class: 'pill amber' }, `排队 ${runtime.value.queuedRequests}`) : null,
-                      ]),
-                      h('div', { class: 'cph-cr-kpi-val tabular text-accent' }, `${totalInFlight.value} / ${stickySessions.value.length}`),
-                      h('div', { class: 'cph-cr-kpi-sub' }, [
-                        h('span', null, '粘性缓存命中保持同号同通道'),
-                        h('button', { type: 'button', class: 'cph-kpi-inline-link', onClick: () => switchTab('runtime') }, '管理粘性 →'),
+                      h('div', { class: 'cph-rt-kpi-mini-r' }, [
+                        h('span', { class: 'pill blue', style: { 'font-size': '10px' } }, `${km.weightedChannels} 加权舱`),
                       ]),
                     ]),
-                    h('div', { class: 'cph-cr-kpi', style: { '--cr-accent': km.cooledChannels > 0 ? '#D97706' : '#10B981' } }, [
-                      h('div', { class: 'cph-cr-kpi-head' }, [
-                        h('span', null, '通道冷却 & 上下文学习'),
-                        learnedCtx.value.length > 0 ? h('span', { class: 'pill purple' }, `${learnedCtx.value.length} 条上限`) : null,
+                    h('div', { class: 'cph-rt-kpi-mini', style: { '--rt-accent': '#059669' } }, [
+                      h('div', { class: 'cph-rt-kpi-mini-l' }, [
+                        h('span', { class: 'cph-rt-kpi-mini-lbl' }, '24h 路由请求 / 切换率'),
+                        h('span', { class: 'cph-rt-kpi-mini-val tabular text-emerald' }, `${fmtNum(km.req24h)} 次`),
                       ]),
-                      h('div', { class: wt(['cph-cr-kpi-val tabular', km.cooledChannels > 0 ? 'text-amber' : 'text-emerald']) }, km.cooledChannels > 0 ? `${km.cooledChannels} 舱冷却` : '全部健康'),
-                      h('div', { class: 'cph-cr-kpi-sub' }, [
-                        h('span', null, '超长上下文自动分流 1M 通道'),
-                        h('button', { type: 'button', class: 'cph-kpi-inline-link', onClick: () => switchTab('simulate') }, '去仿真 →'),
+                      h('div', { class: 'cph-rt-kpi-mini-r' }, [
+                        km.req24h > 0 ? h('span', { class: wt(['pill', km.okRate24h >= 0.97 ? 'green' : km.okRate24h >= 0.9 ? 'amber' : 'red']), style: { 'font-size': '10px' } }, fmtPct(km.okRate24h)) : h('span', { class: 'pill slate', style: { 'font-size': '10px' } }, '待调用'),
+                        h('span', { class: 'text-muted tabular', style: { 'font-size': '10px' } }, `切换 ${fmtPct(km.failoverRate24h)}`),
+                      ]),
+                    ]),
+                    h('div', { class: 'cph-rt-kpi-mini clickable', style: { '--rt-accent': '#4F46E5' }, onClick: () => switchTab('runtime') }, [
+                      h('div', { class: 'cph-rt-kpi-mini-l' }, [
+                        h('span', { class: 'cph-rt-kpi-mini-lbl' }, '正在跑的请求 / 会话保持数'),
+                        h('span', { class: 'cph-rt-kpi-mini-val tabular text-accent' }, `${totalInFlight.value} 个请求 · ${stickySessions.value.length} 个会话`),
+                      ]),
+                      h('div', { class: 'cph-rt-kpi-mini-r' }, [
+                        runtime.value.queuedRequests > 0 ? h('span', { class: 'pill amber', style: { 'font-size': '10px' } }, `排队 ${runtime.value.queuedRequests}`) : null,
+                        h('span', { class: 'cph-kpi-inline-link', style: { 'font-size': '11px' } }, '管理 →'),
+                      ]),
+                    ]),
+                    h('div', {
+                      class: 'cph-rt-kpi-mini clickable',
+                      style: { '--rt-accent': (km.warnRoutes > 0 || km.cooledChannels > 0) ? '#D97706' : '#10B981' },
+                      onClick: () => { if (km.warnRoutes > 0) routeStatusFilter.value = 'warn'; else switchTab('simulate'); },
+                    }, [
+                      h('div', { class: 'cph-rt-kpi-mini-l' }, [
+                        h('span', { class: 'cph-rt-kpi-mini-lbl' }, '路由告警 / 通道冷却'),
+                        h('span', { class: wt(['cph-rt-kpi-mini-val tabular', (km.warnRoutes > 0 || km.cooledChannels > 0) ? 'text-amber' : 'text-emerald']) },
+                          km.warnRoutes > 0 ? `${km.warnRoutes} 条告警` : km.cooledChannels > 0 ? `${km.cooledChannels} 舱冷却` : '全部健康'
+                        ),
+                      ]),
+                      h('div', { class: 'cph-rt-kpi-mini-r' }, [
+                        learnedCtx.value.length > 0 ? h('span', { class: 'pill purple', style: { 'font-size': '10px' } }, `${learnedCtx.value.length} 上限`) : null,
+                        h('span', { class: 'cph-kpi-inline-link', style: { 'font-size': '11px' } }, km.warnRoutes > 0 ? '筛告警 →' : '去仿真 →'),
                       ]),
                     ]),
                   ]),
 
-                  // Suggested unrouted cross-channel models
-                  suggestedCrossChannelGroups.value.length > 0 && showSuggestions.value
-                    ? h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
-                        h('div', { class: 'panel-header', style: { padding: '9px 14px' } }, [
-                          h('div', { class: 'row', style: { gap: '8px' } }, [
-                            h('span', { class: 'pill blue' }, '自动发现'),
-                            h('strong', { style: { 'font-size': '13px' } }, `发现 ${suggestedCrossChannelGroups.value.length} 个跨多渠道可聚合模型，一键创建全局容灾路由`),
-                          ]),
-                          h('button', { type: 'button', class: 'btn ghost sm', onClick: () => { showSuggestions.value = false; } }, '收起'),
-                        ]),
-                        h('div', { class: 'panel-body', style: { padding: '10px 14px', display: 'flex', 'flex-wrap': 'wrap', gap: '8px' } },
-                          suggestedCrossChannelGroups.value.map((g) =>
-                            h('button', {
-                              key: g.key,
-                              type: 'button',
-                              class: 'cph-capi-route-pill',
-                              onClick: () => openCreate(g.key),
-                            }, [
-                              h('span', { class: 'mono', style: { 'font-weight': '600' } }, g.unifiedModel),
-                              h('span', { class: 'pill green', style: { 'font-size': '10px', padding: '0 5px' } }, `${g.enabledChannelCount} 渠道`),
-                              h('span', { style: { color: 'var(--accent)', 'font-weight': '600' } }, '+ 聚合'),
-                            ])
-                          )
-                        ),
+                  suggestedCrossChannelGroups.value.length > 0
+                    ? h('div', { class: 'cph-rt-discover-bar' }, [
+                        h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, '可聚合发现'),
+                        showSuggestions.value
+                          ? [
+                              ...suggestedCrossChannelGroups.value.map((g) =>
+                                h('button', {
+                                  key: g.key,
+                                  type: 'button',
+                                  class: 'cph-capi-route-pill',
+                                  style: { padding: '2px 8px', 'font-size': '11.5px' },
+                                  onClick: () => openCreate(g.key),
+                                }, [
+                                  h('span', { class: 'mono', style: { 'font-weight': '600' } }, g.unifiedModel),
+                                  h('span', { class: 'pill green', style: { 'font-size': '10px', padding: '0 4px' } }, `${g.enabledChannelCount}舱`),
+                                  h('span', { style: { color: 'var(--accent)', 'font-weight': '700' } }, '+'),
+                                ])
+                              ),
+                              h('button', { type: 'button', class: 'btn ghost sm', style: { 'margin-left': 'auto', padding: '2px 7px', 'font-size': '11px' }, onClick: () => { showSuggestions.value = false; } }, '收起'),
+                            ]
+                          : [
+                              h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, `发现 ${suggestedCrossChannelGroups.value.length} 个跨渠道未聚合模型`),
+                              h('button', { type: 'button', class: 'btn ghost sm', style: { 'margin-left': 'auto', padding: '2px 7px', 'font-size': '11px' }, onClick: () => { showSuggestions.value = true; } }, '展开'),
+                            ],
                       ])
                     : null,
 
-                  // Filter toolbar
-                  h('div', { class: 'cph-capi-toolbar', style: { 'margin-bottom': '0' } }, [
-                    h('div', { class: 'cph-capi-toolbar-left' }, [
-                      h('input', {
-                        type: 'text',
-                        class: 'input cph-cr-search',
-                        placeholder: '搜模型名 / 别名 / 目标渠道...',
-                        value: routeSearch.value,
-                        onInput: (ev) => { routeSearch.value = ev.target.value; },
-                      }),
-                      h('select', {
-                        class: 'select',
-                        style: { width: '165px', height: '32px', padding: '0 26px 0 10px', 'font-size': '12px' },
-                        value: routeStrategyFilter.value,
-                        onChange: (ev) => { routeStrategyFilter.value = ev.target.value; },
-                      }, [
-                        h('option', { value: '' }, '全部路由策略'),
-                        ...ROUTE_STRATEGIES.map((s) => h('option', { key: s.value, value: s.value }, s.short)),
-                      ]),
-                    ]),
-                    h('div', { class: 'cph-capi-toolbar-right' }, [
-                      h('div', { class: 'cph-seg-sm' }, [
-                        ['all', `全部 (${routes.value.length})`],
-                        ['enabled', `已启用 (${km.enabledRoutes})`],
-                        ['warn', `含告警 (${routes.value.filter(routeHasWarning).length})`],
-                      ].map(([id, lbl]) => h('button', {
-                        key: id,
-                        type: 'button',
-                        class: wt(['cph-seg-sm-btn', { active: routeStatusFilter.value === id }]),
-                        onClick: () => { routeStatusFilter.value = id; },
-                      }, lbl))),
-                      h('button', { type: 'button', class: 'btn sm', disabled: loading.value, onClick: () => loadData(false) }, [
-                        h(R.Icon, { name: 'refresh', size: 13 }),
-                        loading.value ? ' 刷新中' : ' 刷新',
-                      ]),
-                    ]),
-                  ]),
-
-                  // Route cards
-                  filteredRoutes.value.length === 0
+                  routes.value.length === 0
                     ? h('section', { class: 'panel' }, [
-                        h('div', { class: 'panel-body', style: { 'text-align': 'center', padding: '36px 16px' } }, [
-                          h('div', { class: 'text-muted', style: { 'margin-bottom': '12px' } }, routes.value.length === 0 ? '暂无全局路由规则，点击右上角「新建路由」聚合多渠道同模型' : '当前筛选条件下无匹配路由'),
-                          routes.value.length === 0 ? h('button', { type: 'button', class: 'btn primary sm', onClick: () => openCreate('') }, '+ 创建首条全局路由') : null,
+                        h('div', { class: 'panel-body', style: { 'text-align': 'center', padding: '40px 16px' } }, [
+                          h('div', { class: 'text-muted', style: { 'margin-bottom': '12px' } }, '暂无全局路由规则，点击下方按钮聚合多渠道同模型'),
+                          h('button', { type: 'button', class: 'btn primary sm', onClick: () => openCreate('') }, '+ 创建首条全局路由'),
                         ]),
                       ])
-                    : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } },
-                        filteredRoutes.value.map((r) => {
-                          const sm = stratMeta(r.strategy);
-                          const st = getRouteStat(r);
-                          const hasWarn = routeHasWarning(r);
-                          const pResList = probeResults.value[r.id] || null;
-                          const enTargets = (r.targets || []).filter((t) => t.enabled);
-                          const wSum = enTargets.reduce((s, t) => s + Math.max(1, Number(t.weight || 1)), 0) || 1;
-                          return h('section', { key: r.id, class: wt(['panel cph-rt-card', { 'is-disabled': !r.enabled, 'is-warn': hasWarn }]) }, [
-                            h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '10px', padding: '11px 16px' } }, [
-                              h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'min-width': '0', flex: '1' } }, [
-                                h('span', { class: wt(['cph-capi-dot', !r.enabled ? 'off' : hasWarn ? 'warn' : 'ok']) }),
-                                h('strong', { class: 'mono', style: { 'font-size': '14.5px', color: 'var(--ink)' } }, r.unifiedModel),
-                                r.displayName && r.displayName !== r.unifiedModel ? h('span', { class: 'text-muted', style: { 'font-size': '12px' } }, r.displayName) : null,
-                                h('span', { class: wt(['pill', sm.pill]) }, sm.short),
-                                ...(r.aliases || []).slice(0, 3).map((al) => h('span', { key: al, class: 'pill slate mono', style: { 'font-size': '10.5px' } }, `别名:${al}`)),
-                                h('span', { class: 'text-muted tabular', style: { 'font-size': '11.5px' } }, `粘性 ${r.stickyTtlSec}s · 排队 ${Math.round((r.queueTimeoutMs || 0) / 1000)}s · 重试 ${r.maxRetries != null ? r.maxRetries : '继承'}`),
-                                st.requests24h > 0
-                                  ? h('span', { class: wt(['pill', st.successRate24h >= 0.96 ? 'green' : st.successRate24h >= 0.88 ? 'amber' : 'red']), style: { 'font-size': '11px' } },
-                                      `24h ${st.requests24h}次 · 成功 ${fmtPct(st.successRate24h)}` +
-                                      (st.failovers24h > 0 ? ` · 切换 ${st.failovers24h}` : '') +
-                                      (st.avgTtftMs ? ` · 首字 ${fmtMs(st.avgTtftMs)}` : '')
-                                    )
-                                  : null,
-                              ]),
-                              h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
-                                h('button', { type: 'button', class: 'btn sm', disabled: probingRouteId.value === r.id, onClick: () => probeRoute(r) }, probingRouteId.value === r.id ? '探测中...' : '全顺位探针'),
-                                h('button', { type: 'button', class: 'btn sm', onClick: () => jumpToSimulate(r) }, '仿真'),
-                                h('button', { type: 'button', class: 'btn sm', disabled: loadingOptId.value === r.id, onClick: () => previewOptimize(r) }, loadingOptId.value === r.id ? '分析中...' : '智能优化'),
-                                h('button', { type: 'button', class: 'btn sm', onClick: () => openEdit(r) }, '编辑'),
-                                h('button', { type: 'button', class: 'btn sm', onClick: () => toggleRouteEnabled(r) }, r.enabled ? '停用' : '启用'),
-                                h('button', { type: 'button', class: 'btn danger sm', onClick: () => deleteRoute(r) }, '删除'),
-                              ]),
+                    : h('div', { class: 'cph-rt-workbench' }, [
+                        h('aside', { class: 'cph-rt-rail' }, [
+                          h('div', { class: 'cph-rt-rail-head' }, [
+                            h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'nowrap' } }, [
+                              h('input', {
+                                type: 'text',
+                                class: 'input',
+                                style: { flex: '1', height: '30px', 'font-size': '12px', padding: '0 9px' },
+                                placeholder: '搜模型 / 别名 / 渠道...',
+                                value: routeSearch.value,
+                                onInput: (ev) => { routeSearch.value = ev.target.value; },
+                              }),
+                              h('button', {
+                                type: 'button',
+                                class: 'btn sm',
+                                style: { height: '30px', padding: '0 8px' },
+                                title: '刷新数据',
+                                disabled: loading.value,
+                                onClick: () => loadData(false),
+                              }, [h(R.Icon, { name: 'refresh', size: 13 })]),
                             ]),
-                            h('div', { class: 'panel-body', style: { padding: '12px 16px' } }, [
-                              h('div', { class: 'cph-rt-target-grid' },
-                                (r.targets || []).map((t, tIdx) => {
-                                  const br = brand(t.channelId);
-                                  const pool = getPool(t.channelId);
-                                  const tele = getTargetTele(t.channelId, t.upstreamModel);
-                                  const blocked = isTargetBlocked(t.channelId, t.upstreamModel);
-                                  const pHit = pResList ? pResList.find((x) => x.channelId === t.channelId && x.upstreamModel === t.upstreamModel) : null;
-                                  const innerLbl = INNER_STRAT_LABELS[pool?.loadBalanceStrategy] || pool?.loadBalanceStrategy || 'FEFO';
-                                  const wPct = Math.round((Math.max(1, Number(t.weight || 1)) / wSum) * 100);
+                            h('div', { class: 'row', style: { gap: '6px', 'justify-content': 'space-between', 'flex-wrap': 'nowrap' } }, [
+                              h('div', { class: 'cph-seg-sm', style: { flex: '1' } }, [
+                                ['all', `全部 ${routes.value.length}`],
+                                ['enabled', `启用 ${km.enabledRoutes}`],
+                                ['warn', `告警 ${km.warnRoutes}`],
+                              ].map(([id, lbl]) => h('button', {
+                                key: id,
+                                type: 'button',
+                                class: wt(['cph-seg-sm-btn', { active: routeStatusFilter.value === id }]),
+                                style: { flex: '1', padding: '3px 5px', 'font-size': '11px' },
+                                onClick: () => { routeStatusFilter.value = id; },
+                              }, lbl))),
+                            ]),
+                            h('select', {
+                              class: 'select',
+                              style: { width: '100%', height: '28px', padding: '0 24px 0 8px', 'font-size': '11.5px' },
+                              value: routeStrategyFilter.value,
+                              onChange: (ev) => { routeStrategyFilter.value = ev.target.value; },
+                            }, [
+                              h('option', { value: '' }, '全部路由策略'),
+                              ...ROUTE_STRATEGIES.map((s) => h('option', { key: s.value, value: s.value }, s.short)),
+                            ]),
+                          ]),
+
+                          h('div', { class: 'cph-rt-rail-list' },
+                            filteredRoutes.value.length === 0
+                              ? [h('div', { key: 'no-match', class: 'text-muted', style: { 'text-align': 'center', padding: '24px 10px', 'font-size': '12px' } }, '无匹配路由规则')]
+                              : filteredRoutes.value.map((r) => {
+                                  const sm = stratMeta(r.strategy);
+                                  const st = getRouteStat(r);
+                                  const warn = routeHasWarning(r);
+                                  const active = curRoute && curRoute.id === r.id;
+                                  const enCnt = (r.targets || []).filter((t) => t.enabled).length;
+                                  const totCnt = (r.targets || []).length;
                                   return h('div', {
-                                    key: `${t.channelId}:${t.accountId || ''}:${t.upstreamModel}:${tIdx}`,
-                                    class: wt(['cph-rt-target-item', { 'is-off': !t.enabled, 'is-blocked': blocked || (pool && pool.enabledAccounts === 0) }]),
+                                    key: r.id,
+                                    class: wt(['cph-rt-rail-item', { active, 'is-disabled': !r.enabled }]),
                                   }, [
-                                    h('div', { class: 'cph-rt-target-top' }, [
-                                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'nowrap', 'min-width': '0', flex: '1' } }, [
-                                        h('span', { class: 'cph-rt-prio mono' }, r.strategy === 'weighted-rr' ? `权${t.weight || 1}(${wPct}%)` : `P${t.priority}`),
-                                        h('span', { class: 'ch-badge', style: { width: '20px', height: '20px', 'font-size': '9px', background: br.bg, color: br.color, borderColor: br.border } }, br.icon || t.channelId.slice(0, 2)),
-                                        h('button', {
-                                          type: 'button',
-                                          class: 'cph-link-btn',
-                                          style: { 'font-weight': '600', 'font-size': '12.5px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' },
-                                          onClick: () => emit('open-channel', t.channelId, 'accounts'),
-                                        }, pool?.channelName || t.channelId),
+                                    h('button', {
+                                      type: 'button',
+                                      class: 'cph-rt-rail-main',
+                                      'aria-label': `选择路由 ${r.unifiedModel}，策略 ${sm.short}，${enCnt}/${totCnt} 个候选已启用${r.enabled ? '' : '，路由已停用'}`,
+                                      'aria-current': active ? 'true' : undefined,
+                                      onClick: () => { selectedRouteId.value = r.id; },
+                                    }, [
+                                    h('div', { class: 'cph-rt-rail-row1' }, [
+                                      h('div', { class: 'cph-rt-rail-name' }, [
+                                        h('span', { class: wt(['cph-capi-dot', !r.enabled ? 'off' : warn ? 'warn' : 'ok']) }),
+                                        h('span', { class: 'cph-rt-rail-model mono', title: r.unifiedModel }, r.unifiedModel),
                                       ]),
-                                      t.maxContextTokens ? h('span', { class: 'cph-ctx-badge is-long' }, fmtCtx(t.maxContextTokens)) : null,
-                                      blocked ? h('span', { class: 'pill red', style: { 'font-size': '10px', padding: '0 5px' } }, '冷却中') : null,
-                                      (r.targets || []).length > 1
-                                        ? h('div', { class: 'row', style: { gap: '2px', 'flex-shrink': '0' } }, [
-                                            tIdx > 0
-                                              ? h('button', { type: 'button', class: 'btn ghost sm', style: { padding: '0 4px', height: '20px', 'font-size': '11px' }, title: '上移顺位', disabled: !!reorderingKey.value, onClick: () => reorderTarget(r, { fromIndex: tIdx, toIndex: tIdx - 1 }) }, '↑')
-                                              : null,
-                                            tIdx < (r.targets || []).length - 1
-                                              ? h('button', { type: 'button', class: 'btn ghost sm', style: { padding: '0 4px', height: '20px', 'font-size': '11px' }, title: '下移顺位', disabled: !!reorderingKey.value, onClick: () => reorderTarget(r, { fromIndex: tIdx, toIndex: tIdx + 1 }) }, '↓')
-                                              : null,
-                                            h('button', { type: 'button', class: 'btn ghost sm', style: { padding: '0 4px', height: '20px', 'font-size': '10px' }, title: t.enabled ? '停用该顺位' : '启用该顺位', disabled: !!reorderingKey.value, onClick: () => reorderTarget(r, { toggleIndex: tIdx }) }, t.enabled ? '停' : '启'),
-                                          ])
-                                        : null,
                                     ]),
-                                    h('div', { class: 'mono', style: { 'font-size': '11.5px', color: 'var(--ink-secondary)', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: t.upstreamModel }, t.upstreamModel),
-                                    h('div', { class: 'cph-rt-target-meta tabular' }, [
-                                      h('span', { class: wt(['pill', (pool?.enabledAccounts || 0) > 0 ? 'slate' : 'red']), style: { 'font-size': '10px', padding: '0 5px' } }, `${pool?.enabledAccounts ?? 0} 号`),
-                                      pool && pool.maxCapTotal > 0
-                                        ? h('span', { class: wt(['pill', pool.inFlightTotal >= pool.maxCapTotal ? 'amber' : 'slate']), style: { 'font-size': '10px', padding: '0 5px' } }, `并发 ${pool.inFlightTotal}/${pool.maxCapTotal}`)
+                                    h('div', { class: 'cph-rt-rail-row2 tabular' }, [
+                                      h('span', { class: wt(['pill', sm.pill]), style: { 'font-size': '10px', padding: '0 5px' } }, sm.short),
+                                      h('span', null, `${enCnt}/${totCnt} 个候选启用`),
+                                      st.requests24h > 0
+                                        ? h('span', {
+                                            style: {
+                                              'margin-left': 'auto',
+                                              'font-weight': '600',
+                                              color: st.successRate24h >= 0.95 ? '#059669' : st.successRate24h >= 0.85 ? '#D97706' : '#DC2626',
+                                            },
+                                          }, `${st.requests24h}次 · ${fmtPct(st.successRate24h)}`)
+                                        : (warn ? h('span', { class: 'pill amber', style: { 'margin-left': 'auto', 'font-size': '9.5px', padding: '0 4px' } }, '告警') : null),
+                                    ]),
+                                    ]),
+                                    h('button', {
+                                      type: 'button',
+                                      class: 'cph-rt-copy-mini',
+                                      title: `复制模型名 ${r.unifiedModel}`,
+                                      'aria-label': `复制模型名 ${r.unifiedModel}`,
+                                      onClick: (ev) => copyModelName(r.unifiedModel, ev),
+                                    }, copiedModelId.value === r.unifiedModel ? '✓ 已复制' : '复制'),
+                                  ]);
+                                })
+                          ),
+                        ]),
+
+                        curRoute
+                          ? h('section', { key: curRoute.id, class: 'cph-rt-detail' }, [
+                              h('div', { class: 'cph-rt-detail-head' }, [
+                                h('div', { class: 'cph-rt-detail-top' }, [
+                                  h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px', 'min-width': '0', flex: '1' } }, [
+                                    h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                                      h('span', { class: wt(['cph-capi-dot', !curRoute.enabled ? 'off' : curWarn ? 'warn' : 'ok']) }),
+                                      h('h2', { class: 'mono', style: { margin: '0', 'font-size': '17px', 'font-weight': '800', color: 'var(--ink)' } }, curRoute.unifiedModel),
+                                      h('button', {
+                                        type: 'button',
+                                        class: 'cph-rt-act-btn',
+                                        onClick: (ev) => copyModelName(curRoute.unifiedModel, ev),
+                                      }, copiedModelId.value === curRoute.unifiedModel ? '✓ 已复制' : '复制模型名'),
+                                      curRoute.displayName && curRoute.displayName !== curRoute.unifiedModel
+                                        ? h('span', { class: 'text-muted', style: { 'font-size': '12.5px' } }, curRoute.displayName)
                                         : null,
-                                      h('span', { class: wt(['pill', pool?.loadBalanceStrategy === 'weighted-rr' ? 'purple' : 'slate']), style: { 'font-size': '10px', padding: '0 5px' } }, `舱内:${innerLbl}`),
-                                      pool && pool.sunk429Count > 0
-                                        ? h('span', { class: 'pill amber', style: { 'font-size': '10px', padding: '0 5px' } }, `429沉降:${pool.sunk429Count}`)
-                                        : null,
-                                      tele && tele.requests24h > 0
-                                        ? h('span', { class: wt(['pill', tele.successRate24h >= 0.95 ? 'green' : tele.successRate24h >= 0.85 ? 'amber' : 'red']), style: { 'font-size': '10px', padding: '0 5px' } },
-                                            `${fmtPct(tele.successRate24h)}` + (tele.r429 > 0 ? ` · 429×${tele.r429}` : '') + (tele.avgTtftMs ? ` · ${fmtMs(tele.avgTtftMs)}` : '') + (tele.avgOutputTps ? ` · ${tele.avgOutputTps}t/s` : '')
+                                      !curRoute.enabled ? h('span', { class: 'pill slate' }, '已停用') : null,
+                                    ]),
+                                    h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                                      ...(curRoute.aliases || []).map((al) =>
+                                        h('span', { key: al, class: 'pill slate mono', style: { 'font-size': '10.5px' } }, `别名: ${al}`)
+                                      ),
+                                      h('span', { class: 'text-muted tabular', style: { 'font-size': '11.5px' } },
+                                        `同一会话粘住同一账号 ${curRoute.stickyTtlSec} 秒 · 排队最多等 ${Math.round((curRoute.queueTimeoutMs || 0) / 1000)} 秒 · 失败重试 ${curRoute.maxRetries != null ? curRoute.maxRetries + ' 次' : '继承全局'}`
+                                      ),
+                                      curSt && curSt.requests24h > 0
+                                        ? h('span', {
+                                            class: wt(['pill', curSt.successRate24h >= 0.96 ? 'green' : curSt.successRate24h >= 0.88 ? 'amber' : 'red']),
+                                            style: { 'font-size': '11px' },
+                                          },
+                                            `24h ${curSt.requests24h}次 · 成功 ${fmtPct(curSt.successRate24h)}` +
+                                            (curSt.failovers24h > 0 ? ` · 切换 ${curSt.failovers24h}` : '') +
+                                            (curSt.avgTtftMs ? ` · 首字 ${fmtMs(curSt.avgTtftMs)}` : '')
                                           )
                                         : null,
                                     ]),
-                                    pHit
-                                      ? h('div', { class: wt(['cph-rt-probe-bar', pHit.ok ? 'ok' : 'fail']) },
-                                          pHit.ok ? `✓ HTTP ${pHit.statusCode} · ${pHit.latencyMs}ms${pHit.accountName ? ` · ${pHit.accountName}` : ''}` : `✕ HTTP ${pHit.statusCode} · ${pHit.error || '不可用'}`
-                                        )
-                                      : null,
-                                  ]);
-                                })
+                                  ]),
+                                  h('div', { class: 'row', style: { gap: '6px', 'flex-shrink': '0', 'flex-wrap': 'wrap' } }, [
+                                    h('button', { type: 'button', class: 'btn primary sm', onClick: () => openEdit(curRoute) }, '编辑配置'),
+                                    h('button', { type: 'button', class: 'btn sm', onClick: () => toggleRouteEnabled(curRoute) }, curRoute.enabled ? '停用' : '启用'),
+                                    h('button', { type: 'button', class: 'btn danger sm', onClick: () => deleteRoute(curRoute) }, '删除'),
+                                  ]),
+                                ]),
+
+                                h('div', { class: 'cph-rt-detail-controls' }, [
+                                  h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                                    h('span', { style: { 'font-size': '12px', 'font-weight': '600', color: 'var(--ink-secondary)' } }, '调度策略:'),
+                                    h('select', {
+                                      class: 'select',
+                                      style: { height: '30px', 'font-size': '12px', padding: '0 26px 0 9px', 'min-width': '195px' },
+                                      disabled: !!reorderingKey.value,
+                                      value: curRoute.strategy,
+                                      onChange: (ev) => reorderTarget(curRoute, { strategy: ev.target.value }, `已切换 [${curRoute.unifiedModel}] 策略为 ${stratMeta(ev.target.value).short}`),
+                                    }, ROUTE_STRATEGIES.map((s) => h('option', { key: s.value, value: s.value }, s.short))),
+                                  ]),
+                                  h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                                    h('button', { type: 'button', class: 'btn sm', disabled: probingRouteId.value === curRoute.id, onClick: () => probeRoute(curRoute) }, probingRouteId.value === curRoute.id ? '探测中...' : '全顺位探针'),
+                                    h('button', { type: 'button', class: 'btn sm', onClick: () => jumpToSimulate(curRoute) }, '决策仿真'),
+                                    h('button', { type: 'button', class: 'btn sm', disabled: loadingOptId.value === curRoute.id, onClick: () => previewOptimize(curRoute) }, loadingOptId.value === curRoute.id ? '分析中...' : '智能优化'),
+                                    h('button', { type: 'button', class: 'btn sm', onClick: () => jumpToPlayground(curRoute) }, '测试场实测'),
+                                  ]),
+                                ]),
+                                curSm ? h('div', { style: { 'font-size': '12px', color: 'var(--ink-secondary)', 'line-height': '1.5' } }, [h('strong', null, '现在怎么挑：'), `${curSm.plain || ''} `, h('span', { class: 'text-muted' }, curSm.desc)]) : null,
+                              ]),
+
+                              h('div', { class: 'cph-rt-pipe-head' }, [
+                                h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                                  h('strong', { style: { 'font-size': '13px' } }, `候选渠道（按顺序排队，${curEnabledTargets.length}/${curTargets.length} 个已启用）`),
+                                  weightSaveState.value ? h('span', { class: 'cph-rt-save-state', role: 'status' }, weightSaveState.value) : null,
+                                  curTargets.length > 1
+                                    ? h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '支持拖动左侧 ⋮⋮ 直接排顺位，或点击「顶」一键置顶 P1')
+                                    : null,
+                                ]),
+                                h('button', { type: 'button', class: 'btn sm', onClick: () => openEdit(curRoute) }, '+ 添加/管理顺位'),
+                              ]),
+
+                              h('div', { class: 'cph-rt-pipe-list' },
+                                curTargets.length === 0
+                                  ? [h('div', { key: 'empty-t', class: 'text-muted', style: { 'text-align': 'center', padding: '24px' } }, '该路由暂无上游目标，请点击右上角「+ 添加/管理顺位」')]
+                                  : curTargets.map((t, tIdx) => {
+                                      const br = brand(t.channelId);
+                                      const pool = getPool(t.channelId);
+                                      const tele = getTargetTele(t.channelId, t.upstreamModel);
+                                      const blocked = isTargetBlocked(t.channelId, t.upstreamModel);
+                                      const pHit = curProbeList
+                                        ? curProbeList.find((x) => x.channelId === t.channelId && x.upstreamModel === t.upstreamModel && (x.accountId || '') === (t.accountId || ''))
+                                          || curProbeList.find((x) => x.channelId === t.channelId && x.upstreamModel === t.upstreamModel)
+                                        : null;
+                                      const innerLbl = INNER_STRAT_LABELS[pool?.loadBalanceStrategy] || pool?.loadBalanceStrategy || 'FEFO';
+                                      const wVal = Math.max(1, Number(t.weight || 1));
+                                      const wPct = Math.round((wVal / curWeightSum) * 100);
+                                      const isWeighted = curRoute.strategy === 'weighted-rr';
+                                      const isDraggable = curTargets.length > 1 && !reorderingKey.value;
+                                      return h('div', {
+                                        key: `${t.channelId}:${t.accountId || ''}:${t.upstreamModel}:${tIdx}`,
+                                        draggable: isDraggable,
+                                        class: wt([
+                                          'cph-rt-pipe-row',
+                                          {
+                                            'is-off': !t.enabled,
+                                            'is-blocked': blocked || (pool && pool.enabledAccounts === 0),
+                                            'is-dragging': dragFromIdx.value === tIdx,
+                                            'is-drag-over': dragOverIdx.value === tIdx && dragFromIdx.value !== tIdx && dragFromIdx.value >= 0,
+                                          },
+                                        ]),
+                                        onDragstart: (ev) => {
+                                          if (!isDraggable) return;
+                                          dragFromIdx.value = tIdx;
+                                          try { ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setData('text/plain', String(tIdx)); } catch {}
+                                        },
+                                        onDragover: (ev) => {
+                                          if (dragFromIdx.value < 0 || dragFromIdx.value === tIdx) return;
+                                          ev.preventDefault();
+                                          dragOverIdx.value = tIdx;
+                                        },
+                                        onDragleave: () => {
+                                          if (dragOverIdx.value === tIdx) dragOverIdx.value = -1;
+                                        },
+                                        onDrop: (ev) => {
+                                          ev.preventDefault();
+                                          const from = dragFromIdx.value;
+                                          dragFromIdx.value = -1;
+                                          dragOverIdx.value = -1;
+                                          if (from >= 0 && from !== tIdx) {
+                                            void reorderTarget(curRoute, { fromIndex: from, toIndex: tIdx }, `已将 P${from + 1} 移动至 P${tIdx + 1}`);
+                                          }
+                                        },
+                                        onDragend: () => {
+                                          dragFromIdx.value = -1;
+                                          dragOverIdx.value = -1;
+                                        },
+                                      }, [
+                                        h('div', { class: 'cph-rt-drag-handle', title: isDraggable ? '拖拽排序' : '' }, isDraggable ? '⋮⋮' : '•'),
+
+                                        h('div', { class: 'cph-rt-pipe-prio' }, [
+                                          h('span', { class: wt(['cph-rt-prio mono', { 'cph-rt-prio-p1': tIdx === 0 && t.enabled }]), title: `第 ${tIdx + 1} 顺位` }, `P${tIdx + 1}`),
+                                          isWeighted
+                                            ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '3px' } }, [
+                                                h('div', { class: 'cph-rt-weight-stepper' }, [
+                                                  h('button', { type: 'button', title: '减小权重（分到更少请求）', 'aria-label': `减小 ${pool?.channelName || t.channelId} 的权重`, disabled: wVal <= 1 || !!reorderingKey.value, onClick: () => reorderTarget(curRoute, { weightIndex: tIdx, weight: wVal - 1 }) }, '−'),
+                                                  h('span', { class: 'mono', style: { 'font-size': '10.5px', padding: '0 2px' } }, `权 ${wVal}`),
+                                                  h('button', { type: 'button', title: '增大权重（分到更多请求）', 'aria-label': `增大 ${pool?.channelName || t.channelId} 的权重`, disabled: wVal >= 20 || !!reorderingKey.value, onClick: () => reorderTarget(curRoute, { weightIndex: tIdx, weight: wVal + 1 }) }, '+'),
+                                                ]),
+                                                h('div', { class: 'cph-rt-wbar', role: 'img', 'aria-label': `约占启用候选流量的 ${wPct}%`, title: `约占启用候选流量的 ${wPct}%` }, [h('div', { style: { width: `${t.enabled ? wPct : 0}%` } })]),
+                                                h('span', { class: 'text-muted tabular', style: { 'font-size': '10.5px' } }, t.enabled ? `约 ${wPct}% 流量` : '停用中，不分流量'),
+                                              ])
+                                            : null,
+                                        ]),
+
+                                        h('div', { class: 'cph-rt-pipe-ch' }, [
+                                          h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'nowrap', 'min-width': '0' } }, [
+                                            h('span', { class: 'ch-badge', style: { width: '20px', height: '20px', 'font-size': '9px', background: br.bg, color: br.color, borderColor: br.border, 'flex-shrink': '0' } }, br.icon || t.channelId.slice(0, 2)),
+                                            h('button', {
+                                              type: 'button',
+                                              class: 'cph-link-btn',
+                                              style: { 'font-weight': '700', 'font-size': '13px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' },
+                                              onClick: () => emit('open-channel', t.channelId, 'accounts'),
+                                            }, pool?.channelName || t.channelId),
+                                            t.maxContextTokens ? h('span', { class: 'cph-ctx-badge is-long' }, fmtCtx(t.maxContextTokens)) : null,
+                                            (() => { const stt = candidateStatus(t, pool, blocked); return h('span', { class: wt(['pill', stt.pill]), style: { 'font-size': '10px', padding: '0 5px' } }, stt.label); })(),
+                                          ]),
+                                          h('div', { class: 'mono', style: { 'font-size': '11.5px', color: 'var(--ink-secondary)', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: t.upstreamModel }, t.upstreamModel),
+                                          h('div', { class: 'cph-rt-reason' }, candidateReason(curRoute, t, tIdx, pool, blocked, wPct)),
+                                        ]),
+
+                                        h('div', { class: 'cph-rt-pipe-stats' }, [
+                                          h('div', { class: 'cph-rt-target-meta tabular' }, [
+                                            h('span', { class: wt(['pill', (pool?.enabledAccounts || 0) > 0 ? 'slate' : 'red']), style: { 'font-size': '10px', padding: '0 5px' } }, `${pool?.enabledAccounts ?? 0} 个账号可用`),
+                                            pool && pool.maxCapTotal > 0
+                                              ? h('span', { class: wt(['pill', pool.inFlightTotal >= pool.maxCapTotal ? 'amber' : 'slate']), style: { 'font-size': '10px', padding: '0 5px' } }, `并发 ${pool.inFlightTotal}/${pool.maxCapTotal}`)
+                                              : null,
+                                            h('span', { class: wt(['pill', pool?.loadBalanceStrategy === 'weighted-rr' ? 'purple' : 'slate']), style: { 'font-size': '10px', padding: '0 5px' } }, `进渠道后选号:${innerLbl}`),
+                                            pool && pool.sunk429Count > 0
+                                              ? h('span', { class: 'pill amber', style: { 'font-size': '10px', padding: '0 5px' } }, `429沉降:${pool.sunk429Count}`)
+                                              : null,
+                                            tele && tele.requests24h > 0
+                                              ? h('span', { class: wt(['pill', tele.successRate24h >= 0.95 ? 'green' : tele.successRate24h >= 0.85 ? 'amber' : 'red']), style: { 'font-size': '10px', padding: '0 5px' } },
+                                                  `${fmtPct(tele.successRate24h)}` + (tele.r429 > 0 ? ` · 429×${tele.r429}` : '') + (tele.avgTtftMs ? ` · ${fmtMs(tele.avgTtftMs)}` : '') + (tele.avgOutputTps ? ` · ${tele.avgOutputTps}t/s` : '')
+                                                )
+                                              : null,
+                                          ]),
+                                          pHit
+                                            ? h('div', { class: wt(['cph-rt-probe-bar', pHit.ok ? 'ok' : 'fail']) },
+                                                pHit.ok ? `✓ HTTP ${pHit.statusCode} · ${pHit.latencyMs}ms${pHit.accountName ? ` · ${pHit.accountName}` : ''}` : `✕ HTTP ${pHit.statusCode} · ${pHit.error || '不可用'}`
+                                              )
+                                            : null,
+                                        ]),
+
+                                        h('div', { class: 'cph-rt-pipe-actions' }, [
+                                          curTargets.length > 1 && tIdx > 0
+                                            ? h('button', { type: 'button', class: 'cph-rt-act-btn pin', title: '一键置顶为 P1（首选）', 'aria-label': `把 ${pool?.channelName || t.channelId} 置顶为首选 P1`, disabled: !!reorderingKey.value, onClick: () => reorderTarget(curRoute, { fromIndex: tIdx, toIndex: 0 }, `已将 ${pool?.channelName || t.channelId} 置顶为 P1`) }, '顶')
+                                            : null,
+                                          curTargets.length > 1
+                                            ? h('button', { type: 'button', class: 'cph-rt-act-btn', title: '上移一位（更靠前）', 'aria-label': `把 ${pool?.channelName || t.channelId} 上移一位`, disabled: tIdx === 0 || !!reorderingKey.value, onClick: () => reorderTarget(curRoute, { fromIndex: tIdx, toIndex: tIdx - 1 }) }, '↑')
+                                            : null,
+                                          curTargets.length > 1
+                                            ? h('button', { type: 'button', class: 'cph-rt-act-btn', title: '下移一位（更靠后）', 'aria-label': `把 ${pool?.channelName || t.channelId} 下移一位`, disabled: tIdx === curTargets.length - 1 || !!reorderingKey.value, onClick: () => reorderTarget(curRoute, { fromIndex: tIdx, toIndex: tIdx + 1 }) }, '↓')
+                                            : null,
+                                          h('button', {
+                                            type: 'button',
+                                            class: wt(['cph-rt-act-btn', t.enabled ? 'on' : 'off']),
+                                            title: t.enabled ? '点击停用这个候选' : '点击启用这个候选', 'aria-label': `${t.enabled ? '停用' : '启用'}候选 ${pool?.channelName || t.channelId}`,
+                                            disabled: !!reorderingKey.value,
+                                            onClick: () => reorderTarget(curRoute, { toggleIndex: tIdx }),
+                                          }, t.enabled ? '已启用' : '已停用'),
+                                        ]),
+                                      ]);
+                                    })
                               ),
+                            ])
+                          : h('section', { class: 'cph-rt-detail', style: { padding: '40px 16px', 'text-align': 'center' } }, [
+                              h('div', { class: 'text-muted' }, '请在左侧选择一条全局路由规则查看与编排顺位'),
                             ]),
-                          ]);
-                        })
-                      ),
+                      ]),
                 ])
 
             // ─── TAB 2: DRY-RUN ROUTE SIMULATOR ───
@@ -1143,7 +1628,7 @@ export function create_GlobalRouterView() {
                     h('div', { class: 'panel-header' }, [
                       h('div', null, [
                         h('div', { class: 'panel-title' }, '路由决策仿真器（零副作用推演）'),
-                        h('div', { class: 'panel-subtitle' }, '输入任意上下文 Token 规模与会话 Key，无损推演当前全局策略 + 舱内选号/账号权重 + 上下文分流 + 冷却过滤的真实落点'),
+                        h('div', { class: 'panel-subtitle' }, '先选路由、填上下文大小，再点「开始推演」。只是预演一遍会落到哪个渠道/账号，不会真的发请求，也不会扣积分。'),
                       ]),
                     ]),
                     h('div', { class: 'panel-body', style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }, [
@@ -1153,7 +1638,7 @@ export function create_GlobalRouterView() {
                           h('select', {
                             class: 'select',
                             value: simRouteId.value,
-                            onChange: (ev) => { simRouteId.value = ev.target.value; void runSimulation(ev.target.value); },
+                            onChange: (ev) => { simRouteId.value = ev.target.value; simResult.value = null; },
                           }, routes.value.map((r) => h('option', { key: r.id, value: r.id }, `${r.unifiedModel} (${stratMeta(r.strategy).short})`))),
                         ]),
                         h('div', { class: 'cph-ratio-field' }, [
@@ -1168,7 +1653,7 @@ export function create_GlobalRouterView() {
                           }),
                         ]),
                         h('div', { class: 'cph-ratio-field' }, [
-                          h('label', { class: 'cph-ratio-lbl' }, '可选 Session Key（验证粘性命中）'),
+                          h('label', { class: 'cph-ratio-lbl' }, '可选 Session Key（验证会话保持命中）'),
                           h('input', {
                             type: 'text',
                             class: 'input mono',
@@ -1185,16 +1670,22 @@ export function create_GlobalRouterView() {
                               key: p.tokens,
                               type: 'button',
                               class: wt(['cph-ratio-chip', { active: Number(simInputTokens.value) === p.tokens }]),
-                              onClick: () => { simInputTokens.value = p.tokens; void runSimulation(); },
+                              onClick: () => { simInputTokens.value = p.tokens; simResult.value = null; },
                             }, p.label)
                           )
                         ),
-                        h('button', { type: 'button', class: 'btn primary sm', disabled: simBusy.value || !simRouteId.value, onClick: () => runSimulation() }, simBusy.value ? '推演中...' : '立即运行仿真'),
+                        h('button', { type: 'button', class: 'btn primary sm', disabled: simBusy.value || !simRouteId.value, onClick: () => runSimulation() }, simBusy.value ? '推演中…' : '开始推演'),
                       ]),
                     ]),
                   ]),
 
-                  simResult.value
+                  simBusy.value
+                    ? h('div', { class: 'cph-rt-skel', 'aria-busy': 'true', 'aria-label': '推演中' }, [
+                        h('div', { class: 'cph-rt-skel-bar', style: { height: '92px' } }),
+                        h('div', { class: 'cph-rt-skel-bar', style: { height: '160px' } }),
+                        h('div', { class: 'text-muted', style: { 'text-align': 'center', 'font-size': '12.5px' } }, '推演中…正在按当前策略排候选顺序。'),
+                      ])
+                    : simResult.value
                     ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
                         h('div', { class: 'cph-ratio-hero-box' }, [
                           h('div', { class: 'cph-ratio-hero-head' }, [
@@ -1203,7 +1694,7 @@ export function create_GlobalRouterView() {
                             h('span', { class: wt(['pill', simResult.value.contextDecision?.mode === 'overflow-long' ? 'purple' : 'slate']) },
                               simResult.value.contextDecision?.mode === 'overflow-long' ? '上下文分流: 1M 长文本档' : '上下文档位: 常规'
                             ),
-                            simResult.value.stickyMatch?.eligible ? h('span', { class: 'pill green' }, `命中粘性会话 (剩余 ${simResult.value.stickyMatch.remainingSec}s)`) : null,
+                            simResult.value.stickyMatch?.eligible ? h('span', { class: 'pill green' }, `命中会话保持 (剩余 ${simResult.value.stickyMatch.remainingSec}s)`) : null,
                           ]),
                           simResult.value.selected
                             ? h('div', null, [
@@ -1226,10 +1717,10 @@ export function create_GlobalRouterView() {
                               h('thead', null, [h('tr', null, [
                                 h('th', { style: { width: '64px' } }, '顺位'),
                                 h('th', null, '渠道 / 上游模型'),
-                                h('th', null, '账号 / 舱内权重'),
-                                h('th', null, '健康分 / 延迟'),
+                                h('th', { title: '进渠道后按账号权重选号；占比 = 该账号权重 ÷ 该渠道总权重' }, '账号 / 选号权重（占比）'),
+                                h('th', { title: '健康分越高越稳；延迟为首字时间，越小越快' }, '健康分 / 首字延迟'),
                                 h('th', null, '成本预估'),
-                                h('th', null, '余额 / 并发'),
+                                h('th', { title: '剩余积分（个）；并发 = 正在跑的请求数 / 上限' }, '剩余积分 / 并发（个）'),
                               ])]),
                               h('tbody', null,
                                 !(simResult.value.rankedCandidates || []).length
@@ -1256,8 +1747,8 @@ export function create_GlobalRouterView() {
                                       ]),
                                       h('td', { class: 'mono' }, [h('span', { class: wt(['pill', c.costTier === 0 ? 'green' : 'slate']) }, c.costLabel)]),
                                       h('td', { class: 'tabular mono' }, [
-                                        h('div', null, c.remainCredits != null ? fmtNum(Math.round(c.remainCredits)) : '—'),
-                                        h('div', { class: 'text-muted', style: { 'font-size': '10.5px' } }, `并发 ${c.inFlight}/${c.effectiveMaxConcurrency}`),
+                                        h('div', null, c.remainCredits != null ? `${fmtNum(Math.round(c.remainCredits))} 积分` : '积分未知'),
+                                        h('div', { class: 'text-muted', style: { 'font-size': '10.5px' } }, `并发 ${c.inFlight}/${c.effectiveMaxConcurrency} 个请求`),
                                       ]),
                                     ]))
                               ),
@@ -1281,16 +1772,25 @@ export function create_GlobalRouterView() {
                             ])
                           : null,
                       ])
-                    : null,
+                    : h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+                        h('div', { class: 'cph-rt-empty-note' }, [
+                          h('div', { style: { 'font-weight': '700', color: 'var(--ink)', 'margin-bottom': '4px' } }, '还没推演'),
+                          '在上面选好路由和上下文大小，点「开始推演」后，这里会显示请求会先落到哪个渠道、哪个账号，以及后面排队的候选顺序。改了参数后旧结果会清空，需要重新点一次。',
+                        ]),
+                      ]),
                 ])
 
             // ─── TAB 3: RUNTIME STICKY + LEARNED CONTEXT + CHANNEL WEIGHT POOLS ───
             : activeTab.value === 'runtime'
               ? h('div', { key: 'tab-runtime', style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
-                  runtime.value.queueStats && h('section', { class: 'panel' }, [
-                    h('div', { class: 'panel-title' }, '排队与限速'),
-                    h('p', { class: 'panel-subtitle' }, `当前排队 ${runtime.value.queuedRequests} / ${runtime.value.maxWaiters} · 最久等待 ${runtime.value.queueStats.oldestMs} ms · 峰值 ${runtime.value.queueStats.peak}`),
-                    h('p', { class: 'panel-subtitle' }, `本次进程启动后：排队后获准 ${runtime.value.queueStats.admitted} 次，平均等待 ${runtime.value.queueStats.admitted ? Math.round(runtime.value.queueStats.waitedMs / runtime.value.queueStats.admitted) + ' ms' : '—'} · 超时 ${runtime.value.queueStats.timedOut} · 队满 ${runtime.value.queueStats.full} · 取消 ${runtime.value.queueStats.cancelled}`),
+                  runtime.value.queueStats && h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
+                    h('div', { class: 'panel-header', style: { padding: '10px 14px' } }, [
+                      h('div', { class: 'panel-title' }, '排队与限速'),
+                    ]),
+                    h('div', { class: 'panel-body', style: { padding: '10px 14px', display: 'flex', 'flex-direction': 'column', gap: '4px' } }, [
+                      h('p', { class: 'panel-subtitle', style: { margin: '0' } }, `当前排队 ${runtime.value.queuedRequests} / ${runtime.value.maxWaiters} · 最久等待 ${runtime.value.queueStats.oldestMs} ms · 峰值 ${runtime.value.queueStats.peak}`),
+                      h('p', { class: 'panel-subtitle', style: { margin: '0' } }, `本次进程启动后：排队后获准 ${runtime.value.queueStats.admitted} 次，平均等待 ${runtime.value.queueStats.admitted ? Math.round(runtime.value.queueStats.waitedMs / runtime.value.queueStats.admitted) + ' ms' : '—'} · 超时 ${runtime.value.queueStats.timedOut} · 队满 ${runtime.value.queueStats.full} · 取消 ${runtime.value.queueStats.cancelled}`),
+                    ]),
                   ]),
                   h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
                     h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
@@ -1302,11 +1802,12 @@ export function create_GlobalRouterView() {
                     h('div', { class: 'table-wrap' }, [
                       h('table', null, [
                         h('thead', null, [h('tr', null, [
-                          h('th', null, '反代专区'),
-                          h('th', null, '舱内选号策略'),
-                          h('th', null, '启用账号 / 总权重'),
-                          h('th', null, '实时并发 / 上限'),
-                          h('th', null, '余额 / 冷却'),
+                          h('th', null, '渠道'),
+                          h('th', { title: '请求进了这个渠道后，用什么规则挑具体账号' }, '进渠道后怎么选账号'),
+                          h('th', { title: '总权重是各账号权重之和；某账号占比 = 它的权重 ÷ 总权重' }, '可用账号（个）/ 权重合计'),
+                          h('th', { title: '该渠道权重合计占全部活跃渠道权重合计的比例，各行合计 100%' }, '权重占比'),
+                          h('th', { title: '正在跑的请求数 / 最多同时跑几个' }, '并发（个请求）/ 上限'),
+                          h('th', { title: '该渠道所有账号剩余积分合计；冷却 = 暂时不能用的账号个数' }, '剩余积分合计 / 冷却中账号（个）'),
                           h('th', null, '操作'),
                         ])]),
                         h('tbody', null,
@@ -1326,12 +1827,13 @@ export function create_GlobalRouterView() {
                                   h('span', { class: wt(['pill', p.loadBalanceStrategy === 'weighted-rr' ? 'purple' : 'blue']) }, INNER_STRAT_LABELS[p.loadBalanceStrategy] || p.loadBalanceStrategy),
                                   p.hasCustomWeights ? h('span', { class: 'pill green', style: { 'margin-left': '4px', 'font-size': '10px' } }, '已设自定义权重') : null,
                                 ]),
-                                h('td', { class: 'tabular mono' }, `${p.enabledAccounts}/${p.totalAccounts} 号 · 总权 ${p.totalWeight}`),
-                                h('td', { class: 'tabular mono' }, `${p.inFlightTotal} / ${p.maxCapTotal}`),
+                                h('td', { class: 'tabular mono' }, `${p.enabledAccounts}/${p.totalAccounts} 个账号 · 权重合计 ${p.totalWeight}`),
+                                h('td', { class: 'tabular mono', title: '占全部活跃渠道权重合计的比例' }, (() => { const pools = channelPools.value.filter((x) => x.totalAccounts > 0); const pcts = largestRemainderPcts(pools.map((x) => Math.max(0, Number(x.totalWeight || 0)))); const ix = pools.findIndex((x) => x.channelId === p.channelId); return (ix >= 0 ? pcts[ix] : 0) + '%'; })()),
+                                h('td', { class: 'tabular mono' }, `${p.inFlightTotal} / ${p.maxCapTotal} 个请求`),
                                 h('td', { class: 'tabular' }, [
-                                  h('span', { class: 'mono' }, p.totalRemainCredits != null ? fmtNum(Math.round(p.totalRemainCredits)) : '—'),
-                                  p.activeCooldownCount > 0 ? h('span', { class: 'pill red', style: { 'margin-left': '6px', 'font-size': '10px' } }, `冷却 ${p.activeCooldownCount}`) : null,
-                                  p.sunk429Count > 0 ? h('span', { class: 'pill amber', style: { 'margin-left': '4px', 'font-size': '10px' } }, `429沉降 ${p.sunk429Count}`) : null,
+                                  h('span', { class: 'mono' }, p.totalRemainCredits != null ? `${fmtNum(Math.round(p.totalRemainCredits))} 积分` : '积分未知'),
+                                  p.activeCooldownCount > 0 ? h('span', { class: 'pill red', style: { 'margin-left': '6px', 'font-size': '10px' } }, `${p.activeCooldownCount} 个账号冷却中`) : h('span', { class: 'text-muted', style: { 'margin-left': '6px', 'font-size': '11px' } }, '无冷却'),
+                                  p.sunk429Count > 0 ? h('span', { class: 'pill amber', style: { 'margin-left': '4px', 'font-size': '10px' } }, `${p.sunk429Count} 个账号因 429 降权`) : null,
                                 ]),
                                 h('td', null, [
                                   h('button', { type: 'button', class: 'cph-ratio-chip accent', onClick: () => emit('open-channel', p.channelId, 'accounts') }, '去配权重 →'),
@@ -1346,8 +1848,8 @@ export function create_GlobalRouterView() {
                   h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
                     h('div', { class: 'panel-header', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
                       h('div', null, [
-                        h('div', { class: 'panel-title' }, `活跃粘性会话 (${filteredSticky.value.length})`),
-                        h('div', { class: 'panel-subtitle' }, '保持多轮 Prompt Cache 命中同一账号，支持按单条解绑或全量清空'),
+                        h('div', { class: 'panel-title' }, `活跃会话保持（${filteredSticky.value.length} 个会话）`),
+                        h('div', { class: 'panel-subtitle' }, '这些会话被粘在同一个账号上（为了命中缓存）；数字是会话个数。解绑后下一次请求会重新挑账号。'),
                       ]),
                       h('div', { class: 'row', style: { gap: '8px' } }, [
                         h('input', {
@@ -1365,15 +1867,15 @@ export function create_GlobalRouterView() {
                     h('div', { class: 'table-wrap' }, [
                       h('table', null, [
                         h('thead', null, [h('tr', null, [
-                          h('th', null, '粘性 Key'),
+                          h('th', null, '会话保持 Key'),
                           h('th', null, '绑定渠道 / 账号'),
                           h('th', null, '上游模型'),
-                          h('th', null, '状态 / 剩余 TTL'),
+                          h('th', { title: '会话保持还剩多久到期' }, '状态 / 还能粘多久'),
                           h('th', null, '操作'),
                         ])]),
                         h('tbody', null,
                           filteredSticky.value.length === 0
-                            ? [h('tr', { key: 'no-st' }, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '当前无活跃粘性会话')])]
+                            ? [h('tr', { key: 'no-st' }, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '当前无活跃会话保持')])]
                             : filteredSticky.value.slice(0, 40).map((s) => h('tr', { key: s.stickyKey }, [
                                 h('td', { class: 'mono', style: { 'font-size': '11.5px', 'max-width': '260px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: s.stickyKey }, s.stickyKey),
                                 h('td', null, `${s.channelName} · ${s.accountName}`),
@@ -1411,21 +1913,59 @@ export function create_GlobalRouterView() {
 
             // ─── TAB 4: PLAYGROUND ───
             : h('div', { key: 'tab-pg' }, [
+                h('section', { class: 'panel cph-rt-model-search', 'aria-label': '搜索并选择要测试的模型' }, [
+                  h('label', { class: 'cph-ratio-lbl', for: 'cph-rt-pg-search' }, '先搜模型，再点选（不用在长下拉里翻）'),
+                  h('input', {
+                    id: 'cph-rt-pg-search',
+                    type: 'search',
+                    class: 'input mono',
+                    style: { 'min-height': '40px' },
+                    placeholder: '输入模型名或渠道名过滤，如 glm / claude…',
+                    value: playgroundSearch.value,
+                    onInput: (ev) => { playgroundSearch.value = ev.target.value; },
+                  }),
+                  h('div', { class: 'text-muted', style: { 'font-size': '12px' }, role: 'status' },
+                    `共 ${filteredPlaygroundOptions.value.allTotal} 个模型（已按模型名去重合并渠道），当前匹配 ${filteredPlaygroundOptions.value.total} 个${filteredPlaygroundOptions.value.total > filteredPlaygroundOptions.value.list.length ? `，先显示前 ${filteredPlaygroundOptions.value.list.length} 个，继续输入可缩小范围` : ''}。当前已选：${playgroundModel.value || '无'}`),
+                  h('div', { class: 'cph-rt-model-list', role: 'listbox', 'aria-label': '模型列表' },
+                    filteredPlaygroundOptions.value.list.length === 0
+                      ? [h('div', { key: 'pg-none', class: 'cph-rt-empty-note' }, '没有匹配的模型，换个关键词试试。')]
+                      : filteredPlaygroundOptions.value.list.map((o) => h('button', {
+                          key: o.id,
+                          type: 'button',
+                          role: 'option',
+                          'aria-selected': playgroundModel.value === o.id ? 'true' : 'false',
+                          'aria-label': `选择模型 ${o.label}`,
+                          disabled: !o.usable,
+                          title: o.usable ? o.label : `${o.label}——没有可用账号，选了也测不了`,
+                          class: wt(['cph-rt-model-opt', { active: playgroundModel.value === o.id }]),
+                          onClick: () => { playgroundModel.value = o.id; },
+                        }, [
+                          h('span', { class: 'cph-rt-model-opt-name' }, o.id),
+                          o.isRoute
+                            ? h('span', { class: 'pill blue', style: { 'font-size': '10px' } }, '全局路由')
+                            : o.accounts > 0
+                              ? h('span', { class: 'pill green', style: { 'font-size': '10px' } }, `${o.accounts} 个账号可用`)
+                              : h('span', { class: 'pill red', style: { 'font-size': '10px' } }, '0 个账号 · 不可用'),
+                          h('span', { class: 'text-muted', style: { 'font-size': '11.5px', 'word-break': 'break-all' } }, o.channels.join(' / ')),
+                        ]))
+                  ),
+                ]),
                 R.components?.ModelPlayground
                   ? h(R.components.ModelPlayground, {
                       modelId: playgroundModel.value,
                       selectedModel: selectedPlaygroundModel.value,
-                      modelOptions: playgroundModelOptions.value,
+                      // 只传过滤后的前 50 个，测试场内部下拉不再是 270 项长列表
+                      modelOptions: filteredPlaygroundOptions.value.list,
                       'onUpdate:modelId': (v) => { playgroundModel.value = v; },
                     })
                   : h('div', { class: 'text-muted', style: { padding: '24px', 'text-align': 'center' } }, '测试场组件未加载'),
-              ]),
+              ])),
           ]),
 
           // ─── ROUTE CREATE / EDIT MODAL ───
           showModal.value
             ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) showModal.value = false; } }, [
-                h('div', { class: 'modal-box', style: { 'max-width': '820px' } }, [
+                h('div', { class: 'modal-box', style: { 'max-width': '880px' } }, [
                   h('div', { class: 'modal-header' }, [
                     h('div', { class: 'modal-title' }, form.value.id ? `编辑全局路由 · ${form.value.unifiedModel}` : '新建全局智能路由'),
                     h('button', { type: 'button', class: 'btn ghost sm', onClick: () => { showModal.value = false; } }, '关闭'),
@@ -1473,7 +2013,7 @@ export function create_GlobalRouterView() {
                   h('div', { class: 'cph-ctx-learned-bar', style: { 'margin-bottom': '12px', 'font-size': '12px', color: 'var(--ink-secondary)' } }, activeStrat.desc),
                   h('div', { class: 'cph-ratio-field-3', style: { 'margin-bottom': '14px' } }, [
                     h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                      h('label', null, '粘性会话 TTL (秒, 0=关)'),
+                      h('label', null, '会话保持 TTL (秒, 0=关)'),
                       h('input', { type: 'number', min: '0', max: '86400', class: 'input tabular', value: form.value.stickyTtlSec, onInput: (ev) => { form.value.stickyTtlSec = Number(ev.target.value); } }),
                     ]),
                     h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
@@ -1486,14 +2026,25 @@ export function create_GlobalRouterView() {
                     ]),
                   ]),
 
-                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '8px' } }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '6px' } }, [
                     h('strong', { style: { 'font-size': '13px' } }, `上游目标顺位 (${form.value.targets.length})`),
                     h('button', { type: 'button', class: 'btn sm', onClick: addTargetRow }, '+ 添加目标渠道'),
                   ]),
-                  h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px', 'max-height': '280px', 'overflow-y': 'auto', 'margin-bottom': '14px' } },
-                    form.value.targets.map((t, idx) => {
+                  form.value.targets.length > 0
+                    ? h('div', { class: 'cph-rt-edit-cols' }, [
+                        h('span', { title: 'P1 先用，失败才轮到后面的' }, '顺位'),
+                        h('span', null, '目标渠道'),
+                        h('span', null, '上游模型'),
+                        h('span', { title: '只在「目标加权轮询」策略下按权重分流量；占比 = 本行权重 ÷ 启用行权重合计。改完点保存才生效' }, '权重（约占流量）'),
+                        h('span', { title: '超过这个 Token 数的请求不会落到这一行，留空不限' }, '上下文上限（Token）'),
+                        h('span', null, '排序 / 删'),
+                      ])
+                    : null,
+                  h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px', 'max-height': '300px', 'overflow-y': 'auto', 'margin-bottom': '14px' } },
+                    (() => { const editPcts = largestRemainderPcts(form.value.targets.filter((x) => x.enabled !== false).map((x) => Math.max(1, Number(x.weight || 1)))); let editPctIdx = 0;
+                    return form.value.targets.map((t, idx) => {
                       const chModels = enabledModelsForChannel(t.channelId);
-                      const wPct = Math.round((Math.max(1, Number(t.weight || 1)) / targetWeightSum) * 100);
+                      const wPct = t.enabled === false ? 0 : editPcts[editPctIdx++];
                       return h('div', { key: t._rid, class: 'cph-rt-edit-row' }, [
                         h('span', { class: 'cph-rt-prio mono' }, `P${idx + 1}`),
                         h('select', {
@@ -1501,7 +2052,7 @@ export function create_GlobalRouterView() {
                           style: { width: '155px', height: '30px', 'font-size': '12px' },
                           value: t.channelId,
                           onChange: (ev) => onTargetChannelChange(t, ev.target.value),
-                        }, sortedChannels.value.map((c) => h('option', { key: c.meta.id, value: c.meta.id }, `${c.meta.name} (${enabledAccountsForChannel(c.meta.id)}号)`))),
+                        }, sortedChannels.value.map((c) => h('option', { key: c.meta.id, value: c.meta.id }, `${c.meta.name}（${enabledAccountsForChannel(c.meta.id) > 0 ? `${enabledAccountsForChannel(c.meta.id)} 个账号可用` : '0 个账号 · 不可用'}）`))),
                         t.channelId === 'custom-api'
                           ? h('select', {
                               key: 'ep-sel',
@@ -1529,23 +2080,28 @@ export function create_GlobalRouterView() {
                               value: t.upstreamModel,
                               onInput: (ev) => { t.upstreamModel = ev.target.value; },
                             }),
-                        h('input', {
-                          type: 'number',
-                          min: '1',
-                          max: '20',
-                          class: 'input mono',
-                          style: { width: '58px', height: '30px', 'font-size': '12px', padding: '0 6px' },
-                          title: `顺位权重 (当前占比 ${wPct}%)`,
-                          value: t.weight,
-                          onInput: (ev) => { t.weight = Math.max(1, Number(ev.target.value) || 1); },
-                        }),
+                        h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '3px', width: '76px' } }, [
+                          h('input', {
+                            type: 'number',
+                            min: '1',
+                            max: '20',
+                            class: 'input mono',
+                            style: { width: '58px', height: '30px', 'font-size': '12px', padding: '0 6px' },
+                            title: `权重 1–20，越大分到的请求越多（当前约占 ${wPct}%）`,
+                            'aria-label': `第 ${idx + 1} 个候选的权重，当前约占 ${wPct}%`,
+                            value: t.weight,
+                            onInput: (ev) => { t.weight = Math.max(1, Math.min(20, Number(ev.target.value) || 1)); },
+                          }),
+                          h('div', { class: 'cph-rt-wbar', role: 'img', 'aria-label': `约占 ${wPct}% 流量` }, [h('div', { style: { width: `${wPct}%` } })]),
+                          h('span', { class: 'text-muted tabular', style: { 'font-size': '10.5px' } }, `约 ${wPct}% · 未保存`),
+                        ]),
                         h('input', {
                           type: 'number',
                           min: '0',
                           step: '10000',
                           class: 'input mono',
                           style: { width: '88px', height: '30px', 'font-size': '11.5px', padding: '0 6px' },
-                          placeholder: '上下文上限',
+                          placeholder: '如 300000',
                           title: '可选：最大上下文 Token 数（如 300000 / 1000000）',
                           value: t.maxContextTokens,
                           onInput: (ev) => { t.maxContextTokens = ev.target.value; },
@@ -1553,10 +2109,10 @@ export function create_GlobalRouterView() {
                         h('div', { class: 'row', style: { gap: '3px', 'flex-wrap': 'nowrap' } }, [
                           h('button', { type: 'button', class: 'cph-ratio-chip', disabled: idx === 0, onClick: () => moveTarget(idx, -1) }, '↑'),
                           h('button', { type: 'button', class: 'cph-ratio-chip', disabled: idx === form.value.targets.length - 1, onClick: () => moveTarget(idx, 1) }, '↓'),
-                          h('button', { type: 'button', class: 'cph-ratio-chip', style: { color: '#DC2626' }, onClick: () => { form.value.targets.splice(idx, 1); } }, '✕'),
+                          h('button', { type: 'button', class: 'cph-ratio-chip', style: { color: '#DC2626' }, onClick: () => removeTargetRow(idx) }, '✕'),
                         ]),
                       ]);
-                    })
+                    }); })()
                   ),
                   h('div', { class: 'row', style: { 'justify-content': 'space-between' } }, [
                     h('label', { class: 'row', style: { gap: '6px', 'font-size': '13px', cursor: 'pointer' } }, [

@@ -500,7 +500,7 @@ export async function signedCodeArtsRequest(doRequest, creds, accountId, opts) {
     throw lastErr || new Error('华为码道上游连接失败');
 }
 
-export function buildCodeArtsAuthorizeUrl({ port, codeChallenge, ticketId, portalHost = CODEARTS_PORTAL_HOST, locale = 'zh-cn', theme = 2, pluginVersion = CODEARTS_PLUGIN_VERSION }) {
+export function buildCodeArtsAuthorizeUrl({ port, codeChallenge, ticketId, portalHost = CODEARTS_PORTAL_HOST, locale = 'zh-cn', theme = 2, pluginVersion = getCodeArtsVersion() }) {
     const params = new URLSearchParams({
         theme: String(theme),
         locale,
@@ -1225,7 +1225,7 @@ export function createCodeArtsChannel(transport) {
                 method: 'POST',
                 headers: baseHeaders,
                 body,
-                disguiseReport: `CodeArtsAgent/${CODEARTS_PLUGIN_VERSION} (${creds.credentialKind === 'aksk' ? 'AK/SK' : 'STS-HMAC'}, sid=${baseHeaders['x-ot-session-id']}, model=${upstreamModel}${req.degraded ? ', degraded' : ''})`,
+                disguiseReport: `CodeArtsAgent/${getCodeArtsVersion()} (${creds.credentialKind === 'aksk' ? 'AK/SK' : 'STS-HMAC'}, sid=${baseHeaders['x-ot-session-id']}, model=${upstreamModel}${req.degraded ? ', degraded' : ''})`,
                 upstreamProtocol: 'openai-chat',
                 // Force upstream streaming so stream-only models like glm-5.3 never hit empty-body HTTP 400
                 forceUpstreamStream: true,

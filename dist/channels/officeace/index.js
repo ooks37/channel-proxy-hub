@@ -64,7 +64,7 @@ const tokenRatesCache = { at: 0, map: new Map() };
 const TOKEN_RATES_TTL_MS = 20 * 60_000;
 
 export function getOfficeAceUserAgent() {
-    const chrome = getDynamicClientVersion('chrome', '159.0.8154.59');
+    const chrome = getDynamicClientVersion('chrome', '159.0.8154.112');
     const major = String(chrome || '159').split('.')[0] || '159';
     return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }

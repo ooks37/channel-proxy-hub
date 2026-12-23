@@ -4,8 +4,8 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 import { isContextLengthError } from '../../core/router/context-window.js';
 export const AUTOCLAW_AUTH_APP_ID = '100003';
 export const AUTOCLAW_AUTH_APP_KEY = '38d2391985e2369a5fb8227d8e6cd5e5';
-export const AUTOCLAW_CN_VERSION = '2.8.1';
-export const AUTOCLAW_INTL_VERSION = '2.8.2';
+export const AUTOCLAW_CN_VERSION = '2.9.0';
+export const AUTOCLAW_INTL_VERSION = '2.9.1';
 export const AUTOCLAW_CHAT_VERSION = AUTOCLAW_CN_VERSION;
 export const AUTOCLAW_USERAPI_VERSION = AUTOCLAW_CN_VERSION;
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
@@ -13,9 +13,8 @@ export function getAutoClawVersion(region = 'cn') {
     return getDynamicClientVersion(region === 'intl' ? 'autoclawIntl' : 'autoclawCn', region === 'intl' ? AUTOCLAW_INTL_VERSION : AUTOCLAW_CN_VERSION);
 }
 export function buildAutoClawDesktopUa(region = 'cn') {
-    const runtime = region === 'intl'
-        ? { chrome: '156.0.8078.129', electron: '45.6.1' }
-        : { chrome: '152.0.7977.130', electron: '44.7.0' };
+    // Verified directly from official AutoClaw-2.9.0-x64-cn.exe & AutoClaw-2.9.1-x64.exe (AutoClaw2.exe)
+    const runtime = { chrome: '152.0.7977.130', electron: '44.7.0' };
     return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AutoClaw/${getAutoClawVersion(region)} Chrome/${runtime.chrome} Electron/${runtime.electron} Safari/537.36`;
 }
 export const AUTOCLAW_DESKTOP_UA = buildAutoClawDesktopUa('cn');
@@ -950,6 +949,55 @@ export function createAutoClawChannel(transport, region) {
                 const code = Number(res.data?.code ?? (res.status >= 200 && res.status < 300 ? 0 : res.status));
                 if (res.status === 401 || AUTH_EXPIRED_CODES.has(code)) {
                     return { success: false, message: 'AutoClaw 登录态已过期 (401)，请刷新令牌或重新登录' };
+                }
+                if (res.status === 404) {
+                    // AutoClaw 2.9+ sunset /autoclaw-proxy/proxy/autoclaw-task-complete; fall back to active 2.9.x login-activity trigger (/userapi/v1/user-info + ledgers_std).
+                    let promo = await queryTodayPromotions(transport, account, cfg, token);
+                    if (!promo.granted && !promo.error) {
+                        try {
+                            await transport.requestJson(account, {
+                                method: 'POST',
+                                url: `${cfg.userapiBaseUrl}/userapi/v1/user-info`,
+                                headers: buildAutoClawSignedHeaders(token, region),
+                                body: { source_id: 'autoclaw', ...(deviceId ? { device_id: deviceId } : {}) },
+                                timeoutMs: 15_000,
+                            });
+                            if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+                                await new Promise((r) => setTimeout(r, 1500));
+                            }
+                            promo = await queryTodayPromotions(transport, account, cfg, token);
+                        }
+                        catch {
+                            // best effort
+                        }
+                    }
+                    const items = [
+                        {
+                            name: '旧版每日签到',
+                            passed: true,
+                            status: '上游已下线(2.9+)',
+                            detail: 'AutoClaw 2.9+ 已移除 autoclaw-task-complete，自动改走登录活跃福利触发',
+                        },
+                        {
+                            name: '登录活动福利',
+                            passed: !promo.error,
+                            status: promo.granted ? `+${promo.points} 积分` : promo.error ? '查询失败' : '今日暂无',
+                            detail: promo.granted
+                                ? promo.entries.map((e) => `${e.description}(+${e.points})`).join('、')
+                                : promo.error || '已触发活跃检测，今日暂无新入账活动奖励',
+                        },
+                    ];
+                    if (promo.error) {
+                        return { success: false, message: `旧版签到接口已下线(404)，活动流水查询失败: ${promo.error}`, data: { sunsetCheckin: true, items } };
+                    }
+                    return {
+                        success: true,
+                        alreadyCompleted: !promo.granted,
+                        message: promo.granted
+                            ? `AutoClaw 2.9+ 已触发登录活跃福利，今日入账 +${promo.points} 积分`
+                            : 'AutoClaw 2.9+ 已下线旧版签到接口，已自动触发登录活跃检测（今日暂无新入账福利）',
+                        data: { sunsetCheckin: true, points: promo.points, entries: promo.entries, items },
+                    };
                 }
                 if (res.status < 200 || res.status >= 300 || code !== 0) {
                     return {

@@ -11,7 +11,7 @@ export const DOUBAO_WORK_AID = '1044603';
 export const DOUBAO_IDENTITY_AID = '582478';
 export const DOUBAO_VERSION_CODE = '20800';
 export const DOUBAO_RUNTIME_VERSION = '3.42.2';
-export const DOUBAO_DEFAULT_PC_VERSION = '3.50.0';
+export const DOUBAO_DEFAULT_PC_VERSION = '3.51.0';
 export const DOUBAO_DEFAULT_MAX_HISTORY_CHARS = 24_000;
 
 export const DOUBAO_ROUTES = Object.freeze({
@@ -35,7 +35,7 @@ export function getDoubaoPcVersion() {
 }
 
 export function getDoubaoUserAgent(isDesktop = false) {
-    const chrome = getDynamicClientVersion('chrome', '159.0.8154.59');
+    const chrome = getDynamicClientVersion('chrome', '159.0.8154.112');
     const major = String(chrome || '159').split('.')[0] || '159';
     const base = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
     return isDesktop ? `${base} Doubao/${getDoubaoPcVersion()}` : base;

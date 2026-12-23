@@ -3,9 +3,13 @@
 // All HTTP calls route through ZYAPI's proxy-enforced transport.
 
 import crypto from 'node:crypto';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 
 export const GATEWAY_WS_PATH = '/ws/service/SpaceNeedleConversationService/operation/ChatBidirectionalStream';
 export const QUICK_APP_VERSION = (process.env.AWS_QUICK_APP_VERSION || '1.2.4660').trim() || '1.2.4660';
+export function getQuickAppVersion() {
+    return getDynamicClientVersion('awsQuick', QUICK_APP_VERSION);
+}
 export const QUICK_SURFACE = (process.env.AWS_QUICK_SURFACE || 'QUICK_WORK_DESKTOP_WINDOWS').trim() || 'QUICK_WORK_DESKTOP_WINDOWS';
 const ENTERPRISE_SCOPE = 'openid profile email';
 
@@ -73,7 +77,7 @@ export function providerFor(provider, tenantUrl) {
     }
 }
 
-export function discoveryURL(provider, stage, region, nonce, port, appVersion = QUICK_APP_VERSION) {
+export function discoveryURL(provider, stage, region, nonce, port, appVersion = getQuickAppVersion()) {
     const surface = encodeURIComponent(`desktop:${nonce}:${port}:${appVersion}`);
     if (isEnterpriseDiscovery(provider)) {
         let base = ENTERPRISE_DISCOVERY[stage] ?? ENTERPRISE_DISCOVERY.prod;
@@ -453,7 +457,7 @@ export class QuickStepError extends Error {
 }
 
 export class QuickLoginFlow {
-    constructor({ provider = 'social', stage = 'prod', region = 'us-east-1', port, appVersion = QUICK_APP_VERSION }) {
+    constructor({ provider = 'social', stage = 'prod', region = 'us-east-1', port, appVersion = getQuickAppVersion() }) {
         this.provider = normalizedProvider(provider);
         this.stage = normalizedStage(stage);
         this.region = String(region ?? '').trim() || 'us-east-1';

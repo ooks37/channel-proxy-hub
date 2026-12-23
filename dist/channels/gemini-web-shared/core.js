@@ -99,7 +99,7 @@ function strVal(...xs) {
 }
 
 export function getGeminiWebBrowserVersion() {
-    return getDynamicClientVersion('chrome', '159.0.8154.59');
+    return getDynamicClientVersion('chrome', '159.0.8154.112');
 }
 
 export function buildGeminiWebUserAgent() {

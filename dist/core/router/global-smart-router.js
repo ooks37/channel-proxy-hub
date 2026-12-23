@@ -688,6 +688,83 @@ export class GlobalSmartRouter {
         this.contextLimits.clear();
         return count;
     }
+    /**
+     * Context-window tiering & Best-Fit Low-Context-First ordering:
+     * 1. Exclude targets whose safeCap < estTokens (overflowed).
+     * 2. Among fitting targets, if context windows are visibly tiered (max >= min * 1.4),
+     *    prioritize smaller-context targets first so short/low-context turns consume low-context
+     *    channels first and preserve large-context (e.g. 1M) channels for long turns!
+     *    Targets within 1.25x of each other (e.g. 1000K vs 1048K) stay in the same tier and
+     *    keep their configured priority order.
+     */
+    _applyContextTiering(enabledTargets, estTokens, reqMaxOut, unifiedModel) {
+        let activeTargets = enabledTargets;
+        let stickyScope = `global:${unifiedModel}`;
+        let mode = 'normal';
+        const overflowed = [];
+        let promotedLowContext = false;
+
+        if (enabledTargets.length > 1) {
+            const fitting = [];
+            for (const t of enabledTargets) {
+                const maxCtx = this.getTargetMaxContextTokens(t);
+                const safeCap = maxCtx ? computeSafeInputBudget(maxCtx, reqMaxOut) : null;
+                if (estTokens > 0 && safeCap !== null && estTokens > safeCap) {
+                    overflowed.push({ target: t, maxContextTokens: maxCtx, safeCap });
+                } else {
+                    fitting.push({ target: t, maxContextTokens: maxCtx || 0, safeCap });
+                }
+            }
+            if (fitting.length > 0) {
+                const knownCaps = fitting.map((f) => f.maxContextTokens).filter((v) => v > 0);
+                const minCap = knownCaps.length > 0 ? Math.min(...knownCaps) : 0;
+                const maxCap = knownCaps.length > 0 ? Math.max(...knownCaps) : 0;
+                const hasTiers = knownCaps.length >= 2 && minCap > 0 && maxCap >= minCap * 1.4;
+
+                if (hasTiers) {
+                    // Bucket into ascending context tiers (ratio > 1.25 starts a new tier)
+                    const sortedCaps = [...new Set(knownCaps)].sort((a, b) => a - b);
+                    const tierAnchors = [sortedCaps[0]];
+                    for (const c of sortedCaps.slice(1)) {
+                        if (c >= tierAnchors[tierAnchors.length - 1] * 1.25) tierAnchors.push(c);
+                    }
+                    const tierOf = (cap) => {
+                        if (!cap || cap <= 0) return tierAnchors.length; // unknown cap treated as largest/fallback
+                        let idx = 0;
+                        for (let i = 0; i < tierAnchors.length; i++) {
+                            if (cap >= tierAnchors[i] * 0.85) idx = i;
+                        }
+                        return idx;
+                    };
+                    const ranked = [...fitting].sort((a, b) => {
+                        const ta = tierOf(a.maxContextTokens);
+                        const tb = tierOf(b.maxContextTokens);
+                        if (ta !== tb) return ta - tb;
+                        return Number(a.target.priority ?? 999) - Number(b.target.priority ?? 999);
+                    });
+                    activeTargets = ranked.map((x, idx) => ({ ...x.target, priority: idx + 1 }));
+                    promotedLowContext = true;
+                } else {
+                    activeTargets = fitting.map((f) => f.target);
+                }
+
+                if (overflowed.length > 0) {
+                    stickyScope = `global:${unifiedModel}:ctx=long`;
+                    mode = 'overflow-long';
+                } else if (promotedLowContext) {
+                    stickyScope = `global:${unifiedModel}:ctx=short`;
+                    mode = 'best-fit-short';
+                }
+            } else if (overflowed.length > 0) {
+                activeTargets = [...overflowed]
+                    .sort((a, b) => (b.maxContextTokens || 0) - (a.maxContextTokens || 0))
+                    .map((o, idx) => ({ ...o.target, priority: idx + 1 }));
+                stickyScope = `global:${unifiedModel}:ctx=long`;
+                mode = 'largest-fallback';
+            }
+        }
+        return { activeTargets, stickyScope, mode, overflowed, promotedLowContext };
+    }
     async acquireRouteLease(requestedModel, context = {}) {
         let route = this.deps.findRoute(requestedModel);
         if (!route) {
@@ -721,52 +798,25 @@ export class GlobalSmartRouter {
             }
             route = { ...route, targets: scopedTargets };
         }
-        let stickyScope = `global:${route.unifiedModel}`;
-        let contextRouting = null;
         const estTokens = Number(context.estimatedInputTokens || 0);
         const reqMaxOut = Number(context.requestedMaxOutputTokens || 4096);
         const enabledNow = route.targets.filter((t) => t.enabled);
-        if (estTokens > 0 && enabledNow.length > 1) {
-            const fitting = [];
-            const overflowed = [];
-            for (const t of enabledNow) {
-                const maxCtx = this.getTargetMaxContextTokens(t);
-                const safeCap = maxCtx ? computeSafeInputBudget(maxCtx, reqMaxOut) : null;
-                if (safeCap !== null && estTokens > safeCap) {
-                    overflowed.push({ target: t, maxContextTokens: maxCtx, safeCap });
-                } else {
-                    fitting.push(t);
-                }
-            }
-            if (overflowed.length > 0 && fitting.length > 0) {
-                route = { ...route, targets: fitting };
-                // Separate sticky tier for long-context overflow so prompt cache stays hot on 1M channels
-                // while shorter turns (e.g. post-/compact) instantly return to FREE P1 short-context channels!
-                stickyScope = `global:${route.unifiedModel}:ctx=long`;
-                contextRouting = {
-                    estimatedInputTokens: estTokens,
-                    skippedCount: overflowed.length,
-                    skippedTargets: overflowed.map((o) => ({
-                        channelId: o.target.channelId,
-                        upstreamModel: o.target.upstreamModel,
-                        maxContextTokens: o.maxContextTokens,
-                    })),
-                    mode: 'overflow-long',
-                };
-            } else if (fitting.length === 0 && overflowed.length > 0) {
-                // Fail-safe: never artificially reject when estimation exceeds all known caps — try largest context first!
-                const reordered = [...overflowed]
-                    .sort((a, b) => (b.maxContextTokens || 0) - (a.maxContextTokens || 0))
-                    .map((o, idx) => ({ ...o.target, priority: idx + 1 }));
-                route = { ...route, targets: reordered };
-                stickyScope = `global:${route.unifiedModel}:ctx=long`;
-                contextRouting = {
-                    estimatedInputTokens: estTokens,
-                    skippedCount: 0,
-                    skippedTargets: [],
-                    mode: 'largest-fallback',
-                };
-            }
+        const tiered = this._applyContextTiering(enabledNow, estTokens, reqMaxOut, route.unifiedModel);
+        let stickyScope = tiered.stickyScope;
+        let contextRouting = null;
+        if (tiered.mode !== 'normal') {
+            route = { ...route, targets: tiered.activeTargets };
+            contextRouting = {
+                estimatedInputTokens: estTokens,
+                skippedCount: tiered.overflowed.length,
+                skippedTargets: tiered.overflowed.map((o) => ({
+                    channelId: o.target.channelId,
+                    upstreamModel: o.target.upstreamModel,
+                    maxContextTokens: o.maxContextTokens,
+                })),
+                mode: tiered.mode,
+                promotedLowContext: tiered.promotedLowContext,
+            };
         }
         const lease = await this.acquireForRoute(route, context, stickyScope);
         if (contextRouting && lease) {
@@ -1388,48 +1438,29 @@ export class GlobalSmartRouter {
             }
             activeTargets.push(t);
         }
-        // Context-window tiering check (mirrors acquireRouteLease)
-        let stickyScope = `global:${route.unifiedModel}`;
-        let contextDecision = { mode: 'normal', estimatedInputTokens: estTokens, skippedForContext: [] };
-        if (estTokens > 0 && activeTargets.length > 1) {
-            const fitting = [];
-            const overflowed = [];
-            for (const t of activeTargets) {
-                const maxCtx = this.getTargetMaxContextTokens(t);
-                const safeCap = maxCtx ? computeSafeInputBudget(maxCtx, reqMaxOut) : null;
-                if (safeCap !== null && estTokens > safeCap) {
-                    overflowed.push({ target: t, maxContextTokens: maxCtx, safeCap });
-                }
-                else {
-                    fitting.push(t);
-                }
-            }
-            if (overflowed.length > 0 && fitting.length > 0) {
-                activeTargets = fitting;
-                stickyScope = `global:${route.unifiedModel}:ctx=long`;
-                contextDecision = {
-                    mode: 'overflow-long',
-                    estimatedInputTokens: estTokens,
-                    skippedForContext: overflowed.map((o) => ({
-                        channelId: o.target.channelId,
-                        upstreamModel: o.target.upstreamModel,
-                        maxContextTokens: o.maxContextTokens,
-                        safeCap: o.safeCap,
-                    })),
-                };
-                for (const o of overflowed) {
-                    skippedTargets.push({
-                        channelId: o.target.channelId,
-                        upstreamModel: o.target.upstreamModel,
-                        priority: o.target.priority,
-                        reason: `上下文溢出 (预估 ${Math.round(estTokens / 1000)}K > 安全阈值 ${Math.round(o.safeCap / 1000)}K / 上限 ${Math.round(o.maxContextTokens / 1000)}K)`,
-                    });
-                }
-            }
-            else if (fitting.length === 0 && overflowed.length > 0) {
-                activeTargets = [...overflowed].sort((a, b) => (b.maxContextTokens || 0) - (a.maxContextTokens || 0)).map((o) => o.target);
-                stickyScope = `global:${route.unifiedModel}:ctx=long`;
-                contextDecision = { mode: 'largest-fallback', estimatedInputTokens: estTokens, skippedForContext: [] };
+        // Context-window tiering & Best-Fit Low-Context-First check (mirrors acquireRouteLease)
+        const tiered = this._applyContextTiering(activeTargets, estTokens, reqMaxOut, route.unifiedModel);
+        let stickyScope = tiered.stickyScope;
+        let contextDecision = {
+            mode: tiered.mode,
+            estimatedInputTokens: estTokens,
+            promotedLowContext: tiered.promotedLowContext,
+            skippedForContext: tiered.overflowed.map((o) => ({
+                channelId: o.target.channelId,
+                upstreamModel: o.target.upstreamModel,
+                maxContextTokens: o.maxContextTokens,
+                safeCap: o.safeCap,
+            })),
+        };
+        if (tiered.mode !== 'normal') {
+            activeTargets = tiered.activeTargets;
+            for (const o of tiered.overflowed) {
+                skippedTargets.push({
+                    channelId: o.target.channelId,
+                    upstreamModel: o.target.upstreamModel,
+                    priority: o.target.priority,
+                    reason: `上下文溢出 (预估 ${Math.round(estTokens / 1000)}K > 安全阈值 ${Math.round(o.safeCap / 1000)}K / 上限 ${Math.round(o.maxContextTokens / 1000)}K)`,
+                });
             }
         }
         // Check sticky hit (read-only)

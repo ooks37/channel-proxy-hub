@@ -50,12 +50,44 @@ function saveLocalOverrides(map) {
 
 function fmtCompactTok(n) {
   const v = Number(n || 0);
-  if (!Number.isFinite(v) || v <= 0) return '0';
-  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
-  if (v >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
-  if (v >= 1e4) return `${(v / 1e4).toFixed(2)}万`;
-  if (v >= 1e3) return `${(v / 1e3).toFixed(2)}K`;
-  return String(Math.round(v));
+  if (!Number.isFinite(v) || v === 0) return '0';
+  const abs = Math.abs(v);
+  const trim = (x, d) => x.toFixed(d).replace(/\.?0+$/, '');
+  if (abs >= 1e8) return trim(v / 1e8, abs >= 1e10 ? 1 : 2) + '亿';
+  if (abs >= 1e4) return trim(v / 1e4, abs >= 1e7 ? 0 : abs >= 1e6 ? 1 : 2) + '万';
+  if (abs >= 1e3) return trim(v / 1e3, 1) + 'K';
+  if (abs >= 1) return trim(v, abs >= 100 ? 0 : 1);
+  return trim(v, 3);
+}
+function cphConfirmDanger(msg) {
+  if (typeof window === 'undefined') return false;
+  const tail = /不可撤销|立即失效/.test(msg) ? '' : '\n\n此操作不可撤销。';
+  return window.confirm(`⚠️ 危险操作，请确认\n\n${msg}${tail}`);
+}
+const CPH_STICKY_OP_STYLE = { position: 'sticky', right: '0', background: 'var(--surface, #fff)', 'z-index': 2, 'box-shadow': '-6px 0 8px -6px rgba(15,23,42,0.28)', 'white-space': 'nowrap' };
+function cphPager(h, { page, total, pageSize = 50, onPage }) {
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  if (total <= pageSize) return null;
+  const cur = Math.min(Math.max(1, page), pages);
+  return h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'justify-content': 'space-between', padding: '10px 2px 2px', 'font-size': '12px' } }, [
+    h('span', { class: 'text-muted' }, `第 ${cur} / ${pages} 页 · 共 ${total} 条 · 每页 ${pageSize} 条 · ← 表格可横向滚动，操作列已固定 →`),
+    h('div', { class: 'row', style: { gap: '6px' } }, [
+      h('button', { type: 'button', class: 'btn sm', disabled: cur <= 1, onClick: () => onPage(cur - 1) }, '上一页'),
+      h('button', { type: 'button', class: 'btn sm', disabled: cur >= pages, onClick: () => onPage(cur + 1) }, '下一页'),
+    ]),
+  ]);
+}
+function cphSkeleton(h, label, rows = 5) {
+  return h('section', { class: 'panel cph-skeleton', 'aria-busy': 'true', 'aria-label': label, style: { padding: '22px' } }, [
+    h('div', { class: 'row', style: { gap: '10px', 'align-items': 'center', 'margin-bottom': '16px' } }, [
+      h('span', { class: 'cph-spinner' }),
+      h('span', { class: 'text-muted', style: { 'font-size': '13px' } }, label),
+    ]),
+    ...Array.from({ length: rows }, (_, i) => h('div', {
+      key: `sk-${i}`, 'aria-hidden': 'true',
+      style: { height: '14px', 'border-radius': '6px', background: 'var(--border)', opacity: String(0.55 - i * 0.09), width: `${92 - i * 13}%`, 'margin-bottom': '10px' },
+    })),
+  ]);
 }
 
 function fmtExactNum(n, maxDec = 2) {
@@ -127,7 +159,7 @@ export function create_CreditTokenRatioTab() {
     emits: ['notify', 'open-channel', 'refresh'],
     setup(props, { emit }) {
       const standaloneData = ref(null);
-      const loadingRatios = ref(false);
+      const loadingRatios = ref(!props.overviewData?.creditTokenRatios); // skeleton until first data, never 0/0
       const savingOverride = ref(false);
 
       // Server-backed overrides (hydrated from overviewData + localStorage fallback)
@@ -180,6 +212,12 @@ export function create_CreditTokenRatioTab() {
       // Audit panel state
       const modelSearch = ref('');
       const sampleScope = ref('selected'); // 'selected' | 'all'
+      const radarPage = ref(1);
+      const matrixPage = ref(1);
+      const modelLimit = ref(30);
+      const auditLimit = ref(20);
+      watch([radarFamily, radarSearch, radarOnlyEnabled, radarSort], () => { radarPage.value = 1; });
+      watch([matrixFilter, matrixSearch, matrixSort], () => { matrixPage.value = 1; });
 
       // Sync server overrides whenever overviewData or standaloneData refreshes
       watch(
@@ -769,6 +807,7 @@ export function create_CreditTokenRatioTab() {
 
       async function clearCalibration(cid) {
         if (!overrides.value[cid]) return;
+        if (!cphConfirmDanger(`确定清除 [${cid}] 的手动校准比例与单价配置吗？清除后恢复系统默认/实测口径。`)) return;
         savingOverride.value = true;
         try {
           const resp = await api(`/api/global/credit-token-ratios/overrides/${encodeURIComponent(cid)}`, {
@@ -881,7 +920,7 @@ export function create_CreditTokenRatioTab() {
       // Summary KPIs
       const kpiSummary = computed(() => {
         const list = mergedChannels.value;
-        const measured = list.filter((c) => c.ratioStatus === 'verified' || c.ratioStatus === 'rule_exact' || Boolean(overrides.value[c.channelId]?.tokensPerCredit));
+        const measured = list.filter((c) => c.ratioStatus === 'verified' || c.ratioStatus === 'rule_exact' || Boolean(overrides.value[c.channelId]?.tokensPerCredit) || Boolean(c.override?.tokensPerCredit));
         const highConfCount = list.filter((c) => c.confidence === 'high' || c.confidence === 'medium' || c.confidence === 'exact').length;
         const overrideCount = Object.values(overrides.value).filter((v) => v && (Number(v.tokensPerCredit) > 0 || v.pricePer1KCredits != null)).length;
         const paidWithTpc = list
@@ -964,6 +1003,9 @@ export function create_CreditTokenRatioTab() {
       }
 
       return () => {
+        if (loadingRatios.value && mergedChannels.value.length === 0) {
+          return cphSkeleton(h, '正在加载各客户端积分/Token 实测比例…', 6);
+        }
         const kpi = kpiSummary.value;
         const sel = selectedChannel.value;
         const selCalc = selectedCalculation.value;
@@ -1660,19 +1702,22 @@ export function create_CreditTokenRatioTab() {
                   h('tr', null, [
                     h('th', { style: { width: '76px' } }, '排名'),
                     h('th', null, '模型 ID / 渠道'),
-                    h('th', null, '官方倍率'),
+                    radarMatches.value.some((r) => r.model.creditsTag || r.channel.billingKind === 'token_1to1') ? h('th', null, '官方倍率') : null,
                     h('th', null, '1M Tokens 实耗'),
                     h('th', null, '折合 ¥ / 1M'),
                     h('th', null, '当前池可跑 / 活跃号'),
-                    h('th', null, '操作'),
+                    h('th', { style: CPH_STICKY_OP_STYLE }, '操作'),
                   ]),
                 ]),
                 h('tbody', null,
                   radarMatches.value.length === 0
                     ? [h('tr', { key: 'radar-empty' }, [h('td', { colspan: '7', class: 'text-muted', style: { 'text-align': 'center', padding: '20px' } }, '暂无匹配的跨渠道模型，可取消勾选「仅看有启用号渠道」或切换模型家族')])]
                     : (() => {
-                        let paidRank = 0;
-                        return radarMatches.value.slice(0, 24).map((row) => {
+                        const showMult = radarMatches.value.some((r) => r.model.creditsTag || r.channel.billingKind === 'token_1to1');
+                        const pages = Math.max(1, Math.ceil(radarMatches.value.length / 50));
+                        const page = Math.min(Math.max(1, radarPage.value), pages);
+                        let paidRank = radarMatches.value.slice(0, (page - 1) * 50).filter((r) => !r.isFree).length;
+                        return radarMatches.value.slice((page - 1) * 50, page * 50).map((row) => {
                           const br = brand(row.channel.channelId);
                           if (!row.isFree) paidRank += 1;
                           const isTopPaid = !row.isFree && paidRank === 1 && row.available;
@@ -1691,11 +1736,11 @@ export function create_CreditTokenRatioTab() {
                               ]),
                             ]),
                           ]),
-                          h('td', { class: 'mono' }, [
+                          showMult ? h('td', { class: 'mono' }, [
                             row.model.creditsTag
                               ? h('span', { class: wt(['pill', row.isFree ? 'green' : 'blue']) }, row.model.creditsTag)
                               : h('span', { class: 'text-muted' }, row.channel.billingKind === 'token_1to1' ? '1:1' : '—'),
-                          ]),
+                          ]) : null,
                           h('td', { class: 'tabular mono' }, [
                             row.isFree
                               ? h('span', { class: 'text-emerald', style: { 'font-weight': '700' } }, '0 积分')
@@ -1723,7 +1768,7 @@ export function create_CreditTokenRatioTab() {
                             ),
                             h('div', { class: 'text-muted', style: { 'font-size': '10.5px' } }, `${row.enabledAccounts} 个启用号`),
                           ]),
-                          h('td', null, [
+                          h('td', { style: CPH_STICKY_OP_STYLE }, [
                             h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'nowrap' } }, [
                               h('button', {
                                 type: 'button',
@@ -1743,6 +1788,7 @@ export function create_CreditTokenRatioTab() {
                 ),
               ]),
             ]),
+            cphPager(h, { page: radarPage.value, total: radarMatches.value.length, pageSize: 50, onPage: (p) => { radarPage.value = p; } }),
           ]),
 
           // ─── ZONE 3: ALL-CLIENTS MATRIX TABLE ───
@@ -1791,10 +1837,10 @@ export function create_CreditTokenRatioTab() {
                     h('th', null, '1M Tokens ≈ 积分'),
                     h('th', null, '单价 & ¥ / 1M'),
                     h('th', null, '当前余量 / 日均回血'),
-                    h('th', null, '倍率 / 操作'),
+                    h('th', { style: CPH_STICKY_OP_STYLE }, '倍率 / 操作'),
                   ]),
                 ]),
-                h('tbody', null, matrixRows.value.map((r) => {
+                h('tbody', null, matrixRows.value.slice((Math.min(Math.max(1, matrixPage.value), Math.max(1, Math.ceil(matrixRows.value.length / 50))) - 1) * 50, Math.min(Math.max(1, matrixPage.value), Math.max(1, Math.ceil(matrixRows.value.length / 50))) * 50).map((r) => {
                   const ch = r.ch;
                   const br = brand(ch.channelId);
                   const isSel = ch.channelId === selectedChannelId.value;
@@ -1869,7 +1915,7 @@ export function create_CreditTokenRatioTab() {
                           ])
                         : null,
                     ]),
-                    h('td', { onClick: (ev) => ev.stopPropagation() }, [
+                    h('td', { style: CPH_STICKY_OP_STYLE, onClick: (ev) => ev.stopPropagation() }, [
                       h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'nowrap' } }, [
                         h('span', { class: 'pill slate mono', style: { 'font-size': '11px' } }, r.multRange),
                         !ch.isFree
@@ -1885,6 +1931,7 @@ export function create_CreditTokenRatioTab() {
                 })),
               ]),
             ]),
+            cphPager(h, { page: matrixPage.value, total: matrixRows.value.length, pageSize: 50, onPage: (p) => { matrixPage.value = p; } }),
           ]),
 
           // ─── ZONE 4: MODEL MULTIPLIERS & SAMPLE AUDIT TRAIL ───
@@ -1927,7 +1974,7 @@ export function create_CreditTokenRatioTab() {
                   h('tbody', null,
                     !filteredSelectedModels.value.length
                       ? [h('tr', { key: 'empty' }, [h('td', { colspan: '4', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '该通道暂未匹配到模型目录')])]
-                      : filteredSelectedModels.value.slice(0, 30).map((m) => {
+                      : filteredSelectedModels.value.slice(0, modelLimit.value).map((m) => {
                           const scale = getModelScaleForChannel(sel, m);
                           const mMetrics = sel ? computeChannelMetricsForWorkload(sel, {
                             cacheFrac: wk.cacheFrac,
@@ -1973,6 +2020,11 @@ export function create_CreditTokenRatioTab() {
                   ),
                 ]),
               ]),
+              filteredSelectedModels.value.length > modelLimit.value
+                ? h('div', { style: { padding: '10px 2px 2px', 'text-align': 'center' } }, [
+                    h('button', { type: 'button', class: 'btn sm', onClick: () => { modelLimit.value += 50; } }, `显示更多（已显示 ${modelLimit.value} / ${filteredSelectedModels.value.length}）`),
+                  ])
+                : null,
             ]),
 
             // Right: Snapshot Interval Audit Trail
@@ -2000,7 +2052,7 @@ export function create_CreditTokenRatioTab() {
                   h('tbody', null,
                     !auditSamples.value.length
                       ? [h('tr', { key: 'no-s' }, [h('td', { colspan: '4', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '尚无对齐的快照与调用区间，跑通请求并刷新余额后将自动采集')])]
-                      : auditSamples.value.slice(0, 20).map((s, idx) =>
+                      : auditSamples.value.slice(0, auditLimit.value).map((s, idx) =>
                           h('tr', { key: `${s.accountId}-${s.endAt}-${idx}` }, [
                             h('td', null, [
                               h('div', { style: { 'font-weight': '600', 'font-size': '12px' } }, `${s.channelName ? s.channelName + ' · ' : ''}${s.accountName}`),
@@ -2033,6 +2085,11 @@ export function create_CreditTokenRatioTab() {
                   ),
                 ]),
               ]),
+              auditSamples.value.length > auditLimit.value
+                ? h('div', { style: { padding: '10px 2px 2px', 'text-align': 'center' } }, [
+                    h('button', { type: 'button', class: 'btn sm', onClick: () => { auditLimit.value += 50; } }, `显示更多（已显示 ${auditLimit.value} / ${auditSamples.value.length}）`),
+                  ])
+                : null,
             ]),
           ]),
         ]);

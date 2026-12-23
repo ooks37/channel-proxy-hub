@@ -85,14 +85,17 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'phanthyLauncher', label: 'Phanthy Code Launcher', channelId: 'phanthy-work', version: CLIENT_VERSION_DEFAULTS.phanthyLauncher.version, autoProbe: true },
     { key: 'chrome', label: 'Chrome Stable', channelId: '*', version: CLIENT_VERSION_DEFAULTS.chrome.version, autoProbe: true },
     // Extended built-in clients so every channel in channel-proxy-hub can be managed & synced
-    { key: 'trae', label: 'Trae 国际 IDE', channelId: 'trae', version: '1.3.0', autoProbe: false },
-    { key: 'loomy', label: '讯飞 Loomy 桌面端', channelId: 'loomy', version: '1.2.0', autoProbe: false },
+    { key: 'trae', label: 'Trae 国际 IDE', channelId: 'trae', version: CLIENT_VERSION_DEFAULTS.trae.version, autoProbe: true },
+    { key: 'loomy', label: '讯飞 Loomy 桌面端', channelId: 'loomy', version: CLIENT_VERSION_DEFAULTS.loomy.version, autoProbe: true },
     { key: 'officeace', label: '果办 OfficeAce', channelId: 'officeace', version: '1.0.0', autoProbe: false },
-    { key: 'stepcode', label: '阶跃星辰 StepCode', channelId: 'stepcode', version: '1.0.0', autoProbe: false },
-    { key: 'kimiWork', label: 'Kimi Work 桌面端', channelId: 'kimi-work', version: '1.0.0', autoProbe: false },
-    { key: 'kiro', label: 'AWS Kiro IDE', channelId: 'kiro', version: '0.5.0', autoProbe: false },
-    { key: 'awsQuick', label: 'Amazon Quick Suite', channelId: 'aws-quick', version: '1.0.0', autoProbe: false },
+    { key: 'stepcode', label: '阶跃星辰 StepCode', channelId: 'stepcode', version: '1.0.1', autoProbe: false },
+    { key: 'kimiWork', label: 'Kimi Work 桌面端', channelId: 'kimi-work', version: '3.2.20', autoProbe: false },
+    { key: 'kimiCodeCli', label: 'Kimi Code CLI', channelId: 'kimi-work', version: CLIENT_VERSION_DEFAULTS.kimiCodeCli.version, autoProbe: true },
+    { key: 'kiro', label: 'AWS Kiro IDE', channelId: 'kiro', version: CLIENT_VERSION_DEFAULTS.kiro.version, autoProbe: true },
+    { key: 'awsQuick', label: 'Amazon Quick Suite', channelId: 'aws-quick', version: '1.2.4660', autoProbe: false },
     { key: 'bohrium', label: 'Bohrium 玻尔·科学空间', channelId: 'bohrium', version: '1.0.0', autoProbe: false },
+    { key: 'openaiJs', label: 'OpenAI JS SDK (ModelScope)', channelId: 'modelscope-cn', version: CLIENT_VERSION_DEFAULTS.openaiJs.version, autoProbe: true },
+    { key: 'aiSdkUtils', label: 'AI SDK Provider Utils (OpenCode)', channelId: 'opencode', version: CLIENT_VERSION_DEFAULTS.aiSdkUtils.version, autoProbe: true },
     { key: 'codex', label: 'OpenAI Codex CLI', channelId: 'codex', version: CLIENT_VERSION_DEFAULTS.codex.version, autoProbe: true },
     { key: 'gemini', label: 'Gemini Web (gemini.google.com)', channelId: 'gemini', version: CLIENT_VERSION_DEFAULTS.gemini.version, autoProbe: false },
     { key: 'geminiCli', label: 'Gemini CLI (CloudCode reference)', channelId: 'antigravity', version: CLIENT_VERSION_DEFAULTS.geminiCli.version, autoProbe: true },
@@ -339,7 +342,7 @@ export class ProtocolSyncManager {
 
     /** A deleted/disabled override that set the live runtime version hands the client back to its baseline. */
     _releaseRuntimeVersion(prev) {
-        if (!prev || !prev.version || !Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, prev.key)) return;
+        if (!prev || !prev.version || (!Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, prev.key) && !BUILTIN_BY_KEY.has(prev.key))) return;
         if (getDynamicClientVersion(prev.key, '') === prev.version) clearDynamicClientVersion(prev.key);
     }
 
@@ -352,7 +355,7 @@ export class ProtocolSyncManager {
         runtimeChannelOverrides.clear();
         for (const entry of Object.values(this._state.clients || {})) {
             if (!entry || entry.enabled === false) continue;
-            if (Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, entry.key) && entry.version) {
+            if ((Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, entry.key) || BUILTIN_BY_KEY.has(entry.key)) && entry.version) {
                 setDynamicClientVersion(entry.key, entry.version, { allowDowngrade: Boolean(entry.allowDowngrade) });
             }
             const cid = String(entry.channelId || '').trim();

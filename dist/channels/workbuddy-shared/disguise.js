@@ -2,16 +2,16 @@ import crypto from 'node:crypto';
 import { generateTraceIds } from '../../core/disguise/fingerprint-store.js';
 import { extractErrorTextAndCode, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
-export const WB_CN_CHAT_UA = 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0';
+export const WB_CN_CHAT_UA = 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0';
 export const WB_INTL_CHAT_UA = 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0';
 export const WB_INTL_CONFIG_UA = 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0';
 export const WB_CHAT_UA = WB_CN_CHAT_UA;
-export const WB_DESKTOP_EVENT_UA = 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0';
-export const WB_GROWTH_CLI_UA = 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0';
-export const WB_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36';
+export const WB_DESKTOP_EVENT_UA = 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0';
+export const WB_GROWTH_CLI_UA = 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0';
+export const WB_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.112 Safari/537.36';
 export const WB_MP_UA = 'Mozilla/5.0 (Linux; Android 14; MicroMessenger/8.0.49 WeChat/0.8.0 MiniProgramEnv/android; wkbrowser xweb)';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
-export const WB_CN_IDE_VERSION = '5.13.1';
+export const WB_CN_IDE_VERSION = '5.13.2';
 export const WB_INTL_IDE_VERSION = '5.12.5';
 export const WB_IDE_VERSION = WB_CN_IDE_VERSION;
 export function getWorkBuddyIdeVersion(edition = 'cn') {
@@ -22,7 +22,7 @@ export function getWorkBuddyChatUa(edition = 'cn') {
     return edition === 'intl' ? `WorkBuddy/${v} workbuddy-ai/${v} CLI/2.181.0` : `WorkBuddy/${v} WorkBuddy/${v} CLI/2.185.0`;
 }
 export function getWorkBuddyWebUa() {
-    const chrome = getDynamicClientVersion('chrome', '159.0.8154.59');
+    const chrome = getDynamicClientVersion('chrome', '159.0.8154.112');
     return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome} Safari/537.36`;
 }
 export function getWorkBuddyGrowthCliUa() {

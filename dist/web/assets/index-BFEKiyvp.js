@@ -1,4 +1,4 @@
-import {createVisibility as createPodVisibility} from './cph-visibility.js?v=1.17.3';
+import {createVisibility as createPodVisibility} from './cph-visibility.js?v=1.20.0';
 (function(){const e=document.createElement("link").relList;if(e&&e.supports&&e.supports("modulepreload"))return;for(const a of document.querySelectorAll('link[rel="modulepreload"]'))n(a);new MutationObserver(a=>{for(const i of a)if(i.type==="childList")for(const o of i.addedNodes)o.tagName==="LINK"&&o.rel==="modulepreload"&&n(o)}).observe(document,{childList:!0,subtree:!0});function t(a){const i={};return a.integrity&&(i.integrity=a.integrity),a.referrerPolicy&&(i.referrerPolicy=a.referrerPolicy),a.crossOrigin==="use-credentials"?i.credentials="include":a.crossOrigin==="anonymous"?i.credentials="omit":i.credentials="same-origin",i}function n(a){if(a.ep)return;a.ep=!0;const i=t(a);fetch(a.href,i)}})();/**
 * @vue/shared v3.5.46
 * (c) 2018-present Yuxi (Evan) You and Vue contributors
@@ -492,17 +492,32 @@ print(resp.choices[0].message.content)`;
               ])
             ])
           ]),
-          yt("nav",{class:"tabs-bar"},[
-            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="keys"}]),onClick:()=>_setTab("keys")},[yt(St,{name:"key",size:14}),yt("span",null,"密钥与接口鉴权"),yt("span",{class:"tab-count"},String(o.value.length))]),
-            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="defaults"}]),onClick:()=>_setTab("defaults")},[yt(St,{name:"settings",size:14}),yt("span",null,"调度、粘性与缓存")]),
-            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="retry"}]),onClick:()=>_setTab("retry")},[yt(St,{name:"refresh",size:14}),yt("span",null,"重试与冷却"),retryCooldownCount.value>0?yt("span",{class:"tab-count",style:{background:"#fee2e2",color:"#b91c1c"}},String(retryCooldownCount.value)):ot("",!0)]),
-            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="guardrails"}]),onClick:()=>_setTab("guardrails")},[yt(St,{name:"shield",size:14}),yt("span",null,"安全护栏与巡检"),yt("span",{class:"tab-count"},String(u.value.length+c.value.length))]),
-            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="system"}]),onClick:()=>_setTab("system")},[yt(St,{name:"server",size:14}),yt("span",null,"备份导入与登录保护")]),
-            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="oss"}]),onClick:()=>_setTab("oss")},[yt(St,{name:"upload",size:14}),yt("span",null,"OSS 备份")]),
-            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="update"}]),onClick:()=>_setTab("update")},[yt(St,{name:"refresh",size:14}),yt("span",null,"在线更新"),updateAheadCount.value>0?yt("span",{class:"tab-count",style:{background:"var(--accent-soft)",color:"var(--accent)"}},`+${updateAheadCount.value}`):ot("",!0)]),
-            yt("button",{type:"button",class:wt(["tab-btn",{active:a.value==="disguise"}]),onClick:()=>_setTab("disguise")},[yt(St,{name:"shield",size:14}),yt("span",null,"伪装监控")]),
-
-          ])
+          (()=>{
+            const _secActive=a.value==="keys"||a.value==="system";
+            const _polActive=a.value==="defaults"||a.value==="retry"||a.value==="guardrails";
+            const _disActive=a.value==="disguise";
+            const _opsActive=a.value==="update"||a.value==="oss";
+            const _subPill=(id,label,badge)=>yt("button",{type:"button",class:wt(["btn sm",a.value===id?"primary":"ghost"]),style:{padding:"4px 10px","font-size":"12px","border-radius":"999px"},onClick:()=>_setTab(id)},[label,badge?yt("span",{class:"tab-count",style:{"margin-left":"4px"}},badge):ot("",!0)]);
+            return yt("div",{style:{display:"flex","flex-direction":"column",gap:"6px"}},[
+              yt("nav",{class:"tabs-bar"},[
+                yt("button",{type:"button",class:wt(["tab-btn",{active:_secActive}]),onClick:()=>_setTab(_secActive?a.value:"keys")},[yt(St,{name:"key",size:14}),yt("span",null,"密钥与安全"),yt("span",{class:"tab-count"},String(o.value.length))]),
+                yt("button",{type:"button",class:wt(["tab-btn",{active:_polActive}]),onClick:()=>_setTab(_polActive?a.value:"defaults")},[yt(St,{name:"settings",size:14}),yt("span",null,"调度与护栏"),retryCooldownCount.value>0?yt("span",{class:"tab-count",style:{background:"#fee2e2",color:"#b91c1c"}},String(retryCooldownCount.value)):ot("",!0)]),
+                yt("button",{type:"button",class:wt(["tab-btn",{active:_disActive}]),onClick:()=>_setTab("disguise")},[yt(St,{name:"shield",size:14}),yt("span",null,"伪装与协议")]),
+                yt("button",{type:"button",class:wt(["tab-btn",{active:_opsActive}]),onClick:()=>_setTab(_opsActive?a.value:"update")},[yt(St,{name:"server",size:14}),yt("span",null,"更新与备份"),updateAheadCount.value>0?yt("span",{class:"tab-count",style:{background:"var(--accent-soft)",color:"var(--accent)"}},`+${updateAheadCount.value}`):ot("",!0)]),
+              ]),
+              _secActive?yt("div",{class:"row",style:{gap:"6px",padding:"2px 0 6px","flex-wrap":"wrap"}},[
+                _subPill("keys","API 密钥与鉴权",String(o.value.length)),
+                _subPill("system","登录保护与本地备份",""),
+              ]):_polActive?yt("div",{class:"row",style:{gap:"6px",padding:"2px 0 6px","flex-wrap":"wrap"}},[
+                _subPill("defaults","调度、粘性与缓存",""),
+                _subPill("retry","重试与冷却",retryCooldownCount.value>0?String(retryCooldownCount.value):""),
+                _subPill("guardrails","安全护栏与告警",String(u.value.length+c.value.length)),
+              ]):_opsActive?yt("div",{class:"row",style:{gap:"6px",padding:"2px 0 6px","flex-wrap":"wrap"}},[
+                _subPill("update","在线更新",updateAheadCount.value>0?`+${updateAheadCount.value}`:""),
+                _subPill("oss","OSS 云备份",""),
+              ]):ot("",!0),
+            ]);
+          })()
         ])
       ]),
       yt("div",{class:"workspace-body"},[
@@ -1403,7 +1418,7 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
     _capiTab=lt("accounts"),_routerTab=lt("routes"),_ovTab=lt("summary"),_creditsTab=lt("quota"),
     _setTab=lt("keys"),_setImportFocus=lt(!1),_routeCount=lt(null),_epCopied=lt(!1),_sponsorOpen=lt(!1),
     o=lt(!1),_navCollapsed=lt(typeof localStorage<"u"&&localStorage.getItem("cph_nav_collapsed")==="1"),
-    _podTreeOpen=lt(typeof localStorage<"u"&&localStorage.getItem("cph_pod_tree_open")==="1"),s=lt([]);
+    _podTreeOpen=lt(typeof localStorage<"u"&&localStorage.getItem("cph_pod_tree_open")==="1"),_showEmptyPods=lt(!1),s=lt([]);
   let l=1;
   const u=lt({passwordEnabled:!1,authenticated:!1}),_ac=lt(!1),_lb=lt(!1),_sp=lt(!1),c=lt(""),f=lt(""),
     d=typeof window<"u"?window.location.host:"";
@@ -1593,7 +1608,7 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
           p("div",null,[p("div",{class:"brand-title",style:{"font-size":"16px"}},"ZYAPI"),p("div",{class:"brand-sub"},"独立反代分舱 · 安全控制台")])
         ],-1)),
         p("div",e1t,[
-          P[15]||(P[15]=p("label",null,"管理员密码 (ADMIN_PASSWORD)",-1)),
+          P[15]||(P[15]=p("label",null,"管理员密码",-1)),
           p("div",{class:"row",style:{gap:"6px","flex-wrap":"nowrap"}},[
             gt(p("input",{"onUpdate:modelValue":P[0]||(P[0]=$=>c.value=$),type:_sp.value?"text":"password",autocomplete:"current-password",class:"input",style:{flex:"1"},placeholder:"请输入管理员密码",onKeyup:ri(m,["enter"])},null,544),[[rm,c.value]]),
             p("button",{type:"button",class:"btn ghost sm",style:{height:"34px",padding:"0 10px"},onClick:()=>{_sp.value=!_sp.value}},k(_sp.value?"隐藏":"显示"),1)
@@ -1687,14 +1702,15 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
           ):ot("",!0),
           _podTreeOpen.value?(
             E(),R("div",{key:"pod-quick-list",class:"nav-subpod-list"},[
-              (E(!0),R(Tt,null,Xt(_sortedPodChs.value,pc=>{
+              (E(!0),R(Tt,null,Xt(_showEmptyPods.value?_sortedPodChs.value:_sortedPodChs.value.filter(pc=>Number((pc.stats&&pc.stats.enabledAccountCount)||0)>0),pc=>{
                 const _en=Number((pc.stats&&pc.stats.enabledAccountCount)||0),_tot=Number((pc.stats&&pc.stats.accountCount)||0),_br=Ee(pc.meta.id),_ren=Boolean(pc.stats&&pc.stats.supportsAutoRefresh);
                 return E(),R("button",{key:pc.meta.id,type:"button",class:wt(["nav-subpod-link",{active:n.value==="pods"&&a.value===pc.meta.id,idle:_en===0}]),title:`${pc.meta.name}（${_en}/${_tot} 启用${_ren?` · 支持自动续期 (${pc.stats.renewableAccountCount||0}/${_tot})`:""}）`,onClick:()=>w(pc.meta.id,n.value==="pods"&&a.value?i.value||"accounts":"accounts")},[
                   p("span",{class:"nav-subpod-dot",style:qe({background:_en>0?_br.color:"var(--muted-light)"})},null,4),
                   p("span",{class:"nav-subpod-link-name"},k(pc.meta.name),1),
                   p("span",{class:wt(["nav-subpod-link-cnt",{live:_en>0}])},k(_en)+"/"+k(_tot),3)
                 ],10,["title"]);
-              }),128))
+              }),128)),
+              _sortedPodChs.value.some(pc=>Number((pc.stats&&pc.stats.enabledAccountCount)||0)===0)?p("button",{type:"button",class:"nav-subpod-link idle",style:{"justify-content":"center","font-size":"11px",opacity:"0.8"},onClick:()=>{_showEmptyPods.value=!_showEmptyPods.value}},_showEmptyPods.value?"收起无号专区":`显示全部 ${_sortedPodChs.value.length} 个专区`,1):ot("",!0)
             ])
           ):ot("",!0),
           p("button",{type:"button",class:wt(["nav-item",{active:n.value==="custom-api"}]),style:{"--item-accent":"#0F766E"},title:"自定义 API（四协议上游 · 单Key代理 · /v1）","data-tip":"自定义 API",onClick:()=>x("custom-api")},[
@@ -1798,4 +1814,4 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
       ):ot("",!0)
     ],2)
   );
-}});globalThis.__CPH_BUNDLE_VER__="1.17.3";globalThis.__CPH_RUNTIME__={openAliyunCaptcha:nm,vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct,ModelPlayground:Ik}};try{const _pro=await import("./cph-pro-views.js?v=1.17.3");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalRouterView:_pro.create_GlobalRouterView(),CreditsHubView:_pro.create_CreditsHubView(),SettingsCacheStickyPanel:_pro.create_SettingsCacheStickyPanel(),SettingsSystemOpsPanel:_pro.create_SettingsSystemOpsPanel(),SettingsOssBackupPanel:_pro.create_SettingsOssBackupPanel(),SettingsUpdatePanel:_pro.create_SettingsUpdatePanel(),SettingsDisguiseWatchPanel:_pro.create_SettingsDisguiseWatchPanel(),AccountCredentialModal:_pro.create_AccountCredentialModal(),fetchNextProxyPreview:_pro.fetchNextProxyPreview,formatAutoProxyLabel:_pro.formatAutoProxyLabel,GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),SettingsRetryPanel:_pro.create_SettingsRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}try{const _st=await import("./cph-pod-studios.js?v=1.17.3");const _reg=_st.createPodStudioRegistry();globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{getPodView:_reg.getPodView,studioIds:_reg.studioIds});}catch(_se){console.error("[CPH-STUDIOS] load failed:",_se);}try{const _av2=await import("./cph-activities-v2.js?v=1.17.3");globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{ActivitiesTabPro:_av2.create_ActivitiesTabProV2()});}catch(_ae){console.error("[CPH-ACT-V2] load failed:",_ae);}const _podVisibility=createPodVisibility(globalThis.__CPH_RUNTIME__.vue,"pods");F3(k1t).mount("#app");
+}});globalThis.__CPH_BUNDLE_VER__="1.20.0";globalThis.__CPH_RUNTIME__={openAliyunCaptcha:nm,vue:{defineComponent:cn,ref:lt,computed:Kt,watch:ji,onMounted:Fa,onUnmounted:Ms,nextTick:nf,openBlock:E,createElementBlock:R,createBlock:dn,createElementVNode:p,createBaseVNode:p,createTextVNode:Et,createCommentVNode:ot,createVNode:yt,toDisplayString:k,Fragment:Tt,renderList:Xt,withDirectives:gt,vModelText:Ot,vModelSelect:je,vModelCheckbox:er,vModelDynamic:rm,normalizeClass:wt,normalizeStyle:qe,withModifiers:He,withKeys:ri,unref:Jt,createStaticVNode:Tl},apiFetch:zt,Icon:St,getChannelBrand:Ee,formatNumber:sr,formatTokens:_cphFmtTok,copyToClipboard:of,formatExpiryCountdown:yv,echartsInit:pc,LinearGradient:Is,calcTps:_cphCalcTps,fmtDebug:_cphFmtDebug,components:{AccountsTab:lV,ModelsTab:G7,ReportsTab:Sut,LogsTab:Kct,ModelPlayground:Ik}};try{const _pro=await import("./cph-pro-views.js?v=1.20.0");globalThis.__CPH_PRO__={GlobalOverviewView:_pro.create_GlobalOverviewView(),GlobalRouterView:_pro.create_GlobalRouterView(),CreditsHubView:_pro.create_CreditsHubView(),SettingsCacheStickyPanel:_pro.create_SettingsCacheStickyPanel(),SettingsSystemOpsPanel:_pro.create_SettingsSystemOpsPanel(),SettingsOssBackupPanel:_pro.create_SettingsOssBackupPanel(),SettingsUpdatePanel:_pro.create_SettingsUpdatePanel(),SettingsDisguiseWatchPanel:_pro.create_SettingsDisguiseWatchPanel(),AccountCredentialModal:_pro.create_AccountCredentialModal(),fetchNextProxyPreview:_pro.fetchNextProxyPreview,formatAutoProxyLabel:_pro.formatAutoProxyLabel,GlobalStickyRetryPanel:_pro.create_GlobalStickyRetryPanel(),SettingsRetryPanel:_pro.create_SettingsRetryPanel(),ChannelPolicyPanel:_pro.create_ChannelPolicyPanel(),CustomApiHubView:_pro.create_CustomApiHubView(),ActivitiesTabPro:_pro.create_ActivitiesTabPro(),AiAssistantView:_pro.create_AiAssistantView()};}catch(_e){console.error("[CPH-PRO] load failed:",_e);}try{const _st=await import("./cph-pod-studios.js?v=1.20.0");const _reg=_st.createPodStudioRegistry();globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{getPodView:_reg.getPodView,studioIds:_reg.studioIds});}catch(_se){console.error("[CPH-STUDIOS] load failed:",_se);}try{const _av2=await import("./cph-activities-v2.js?v=1.20.0");globalThis.__CPH_PRO__=Object.assign(globalThis.__CPH_PRO__||{},{ActivitiesTabPro:_av2.create_ActivitiesTabProV2()});}catch(_ae){console.error("[CPH-ACT-V2] load failed:",_ae);}const _podVisibility=createPodVisibility(globalThis.__CPH_RUNTIME__.vue,"pods");F3(k1t).mount("#app");

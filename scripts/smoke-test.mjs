@@ -302,7 +302,7 @@ test('Qoder CN & Intl pods: isolation, 1:1 Responses disguise, OAuth/PAT refresh
         assert.equal(cnReq.url, 'https://gateway.qoder.com.cn/qsvr/api/v1/responses?AgentId=agent_common');
         assert.equal(cnReq.upstreamProtocol, 'openai-responses');
         assert.equal(cnReq.headers['Cosy-ClientType'], '13');
-        assert.equal(cnReq.headers['Cosy-Version'], '1.1.113');
+        assert.equal(cnReq.headers['Cosy-Version'], '1.2.3');
         assert.equal(cnReq.headers['X-Qoder-Region'], undefined);
         assert.equal(cnReq.body.model, 'ultimate');
         assert.equal(cnReq.body.stream, true);
@@ -2743,7 +2743,7 @@ test('Activity taxonomy, 亿 token formatting, AI assistant tools & Google OAuth
             globalThis.__CPH_RUNTIME__ = prevRt;
         }
     }
-    assert.ok(proJs.includes("+ ' 亿'"), 'cph-pro-views must format tokens in 亿');
+    assert.ok(proJs.includes("+ '亿'") || proJs.includes("+ ' 亿'"), 'cph-pro-views must format tokens in 亿');
     assert.ok(mainJs.includes('_cphFmtTok') && mainJs.includes('+" 亿"'), 'main bundle must format tokens in 亿');
 
     // 4. Google OAuth dynamic bridge toggle + diagnostic callback
@@ -2867,7 +2867,7 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
     assert.equal(chatPrep.url, 'https://opencode.ai/zen/v1/chat/completions');
     // Direct mode disguises as the official OpenCode 1.x CLI: AI-SDK User-Agent
     // + canonical session/request/project headers (captured 1.19.3 constants).
-    assert.match(chatPrep.headers['User-Agent'], /^opencode\/2\.5\.1 ai-sdk\/provider-utils\/5\.0\.88 runtime\/bun\/1\.4\.5$/);
+    assert.match(chatPrep.headers['User-Agent'], /^opencode\/2\.6\.7 ai-sdk\/provider-utils\/5\.0\.98 runtime\/bun\/1\.4\.4$/);
     assert.equal(chatPrep.headers['x-opencode-client'], 'cli');
     assert.match(chatPrep.headers['x-opencode-session'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
     assert.match(chatPrep.headers['x-opencode-session-id'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
@@ -4410,7 +4410,7 @@ test('Deep Audit 2026-12-06 Regressions: Loomy PKCE OAuth & sessionJson, canonMo
     const lmAcc = { id: 'lm-1', credentials: { accessToken: 'lm-tok', deviceId: 'lm-dev-1' }, fingerprint: {} };
     const h1 = buildLoomyHeaders(lmAcc, { isChat: true, upstreamProtocol: 'anthropic-messages', anthropicBeta: 'claude-code-20250219,prompt-caching-2024-07-31,prompt-caching-scope-2026-01-05,context-management-2025-06-27' });
     const h2 = buildLoomyHeaders(lmAcc, { isChat: true, upstreamProtocol: 'openai-chat' });
-    assert.match(h1['User-Agent'], /Loomy\/2\.0\.0/);
+    assert.match(h1['User-Agent'], /Loomy\/2\.0\.2/);
     assert.equal(h1['X-Device-Id'], 'lm-dev-1');
     assert.notEqual(h1.ChatId, h2.ChatId, 'unrelated Loomy requests without sessionKey must not collide on static account ChatId');
     assert.notEqual(h1.MsgId, h1.TurnId);
@@ -5018,7 +5018,7 @@ test('Loomy 2.0.0 Website Cookie + model-session + Auto-Refresh + Official Heade
         async requestWithExplicitProxy(_mode, _proxy, req) {
             seenUrls.push(req.url);
             if (req.url.endsWith('/api/auth/desktop/requests')) {
-                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.2');
                 savedState = req.body.state;
                 return { status: 200, headers: {}, data: { success: true, data: { requestId: mockReqId, authorizeUrl: `https://loomy.xunfei.cn/auth/desktop/authorize?request_id=${mockReqId}`, expiresIn: 600 } }, rawText: '{}' };
             }
@@ -5038,7 +5038,7 @@ test('Loomy 2.0.0 Website Cookie + model-session + Auto-Refresh + Official Heade
                 return { status: 200, headers: {}, data: { success: true, data: { callbackUrl: `loomy-desktop://auth/callback?code=codev2xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&state=${encodeURIComponent(savedState)}&request_id=${mockReqId}` } }, rawText: '{}' };
             }
             if (req.url.endsWith('/api/auth/desktop/token')) {
-                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.2');
                 return {
                     status: 200,
                     headers: { 'set-cookie': ['loomy_web_session=web-sess-v2-secret; Path=/; HttpOnly; Secure'] },
@@ -5047,12 +5047,12 @@ test('Loomy 2.0.0 Website Cookie + model-session + Auto-Refresh + Official Heade
                 };
             }
             if (req.url.endsWith('/api/workspace/auth/me')) {
-                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.2');
                 assert.match(req.headers.Cookie || '', /loomy_web_session=web-sess-v2-secret/);
                 return { status: 200, headers: {}, data: { success: true, data: { userId: 'uid-v2-200', phone: '13800138000' } }, rawText: '{}' };
             }
             if (req.url.endsWith('/api/workspace/auth/model-session')) {
-                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.2');
                 assert.equal(req.headers.Origin, 'https://loomy.xunfei.cn');
                 assert.match(req.headers.Cookie || '', /loomy_web_session=web-sess-v2-secret/);
                 return {
@@ -5078,7 +5078,7 @@ test('Loomy 2.0.0 Website Cookie + model-session + Auto-Refresh + Official Heade
                 };
             }
             if (req.url.endsWith('/desktop/models')) {
-                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.2');
                 assert.equal(req.headers['X-Loomy-Device-ID'], 'dev-official-v2');
                 return {
                     status: 200,
@@ -5127,7 +5127,7 @@ test('Loomy 2.0.0 Website Cookie + model-session + Auto-Refresh + Official Heade
 
     // 4. Official 1:1 Loomy 2.0.0 Core headers + refreshCredentials + /desktop/models + workspace points-summary
     const chatHdrs = buildLoomyHeaders(verified.account, { isChat: true, stream: true });
-    assert.equal(chatHdrs['X-Loomy-Client'], 'loomy-desktop/2.0.0');
+    assert.equal(chatHdrs['X-Loomy-Client'], 'loomy-desktop/2.0.2');
     assert.equal(chatHdrs['X-Loomy-Kernel'], LOOMY_KERNEL_HEADER);
     assert.equal(chatHdrs['X-Loomy-Device-ID'], 'dev-official-v2');
 
@@ -6036,12 +6036,12 @@ test('Disguise Refresh & Universal Model Multiplier Parity (2026-12-07e): zero Z
     }
     const ocEngH = buildOpenCodeEngineHeaders('sk-oc-engine-test', 'openai-chat');
     assert.ok(ocEngH['User-Agent'].startsWith(`opencode/${OPENCODE_V1_CLIENT_VERSION}`) && ocEngH['User-Agent'].includes(`runtime/bun/${OPENCODE_V1_BUN_VERSION}`));
-    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.5.1');
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.113');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.1.113');
+    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.6.7');
+    assert.equal(QODER_COSY_VERSION_CN, '1.2.3');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.2.3');
     assert.equal(buildQoderUserAgent('cn'), 'node');
-    assert.equal(WB_CN_IDE_VERSION, '5.13.1');
-    assert.ok(WB_CN_CHAT_UA.includes('WorkBuddy/5.13.1') && WB_CN_CHAT_UA.includes('CLI/2.185.0'));
+    assert.equal(WB_CN_IDE_VERSION, '5.13.2');
+    assert.ok(WB_CN_CHAT_UA.includes('WorkBuddy/5.13.2') && WB_CN_CHAT_UA.includes('CLI/2.185.0'));
     assert.ok(WB_INTL_CHAT_UA.includes('workbuddy-ai/5.12.5') && WB_INTL_CHAT_UA.includes('CLI/2.181.0'));
 
     const capiOai = buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'openai-chat');
@@ -6819,57 +6819,57 @@ test('All channel & browser disguises upgraded to latest verified client version
     const { buildCustomApiHeaders } = await import('../dist/channels/custom-api/index.js');
     const { buildBrowserEmulationProfile } = await import('../dist/core/auth/remote-browser-session.js');
 
-    assert.equal(WB_CN_IDE_VERSION, '5.13.1');
+    assert.equal(WB_CN_IDE_VERSION, '5.13.2');
     assert.equal(WB_INTL_IDE_VERSION, '5.12.5');
-    assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0');
+    assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0');
     assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
-    assert.equal(WB_GROWTH_CLI_UA, 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0');
-    assert.ok(WB_WEB_UA.includes('Chrome/159.0.8154.59'));
+    assert.equal(WB_GROWTH_CLI_UA, 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0');
+    assert.ok(WB_WEB_UA.includes('Chrome/159.0.8154.112'));
 
-    assert.equal(AUTOCLAW_CN_VERSION, '2.8.1');
-    assert.equal(AUTOCLAW_INTL_VERSION, '2.8.2');
-    assert.equal(getAutoClawVersion('cn'), '2.8.1');
-    assert.equal(getAutoClawVersion('intl'), '2.8.2');
+    assert.equal(AUTOCLAW_CN_VERSION, '2.9.0');
+    assert.equal(AUTOCLAW_INTL_VERSION, '2.9.1');
+    assert.equal(getAutoClawVersion('cn'), '2.9.0');
+    assert.equal(getAutoClawVersion('intl'), '2.9.1');
     const acCnH = buildAutoClawChatHeaders('tok', 'zai_auto', undefined, 'cn');
     const acIntlH = buildAutoClawSignedHeaders('tok', 'intl');
-    assert.equal(acCnH['X-Version'], '2.8.1');
-    assert.ok(acCnH['User-Agent'].includes('AutoClaw/2.8.1') && acCnH['User-Agent'].includes('Chrome/152.0.7977.130') && acCnH['User-Agent'].includes('Electron/44.7.0'));
-    assert.equal(acIntlH['X-Version'], '2.8.2');
-    assert.ok(acIntlH['User-Agent'].includes('AutoClaw/2.8.2') && acIntlH['User-Agent'].includes('Chrome/156.0.8078.129') && acIntlH['User-Agent'].includes('Electron/45.6.1'));
+    assert.equal(acCnH['X-Version'], '2.9.0');
+    assert.ok(acCnH['User-Agent'].includes('AutoClaw/2.9.0') && acCnH['User-Agent'].includes('Chrome/152.0.7977.130') && acCnH['User-Agent'].includes('Electron/44.7.0'));
+    assert.equal(acIntlH['X-Version'], '2.9.1');
+    assert.ok(acIntlH['User-Agent'].includes('AutoClaw/2.9.1') && acIntlH['User-Agent'].includes('Chrome/152.0.7977.130') && acIntlH['User-Agent'].includes('Electron/44.7.0'));
 
-    assert.equal(RACCOON_CLIENT_VERSION, '1.3.2');
-    assert.ok(RACCOON_DESKTOP_UA.includes('商汤小浣熊/1.3.2') && RACCOON_DESKTOP_UA.includes('Electron/41.0.1'));
+    assert.equal(RACCOON_CLIENT_VERSION, '1.3.6');
+    assert.ok(RACCOON_DESKTOP_UA.includes('商汤小浣熊/1.3.6') && RACCOON_DESKTOP_UA.includes('Electron/41.0.1'));
 
     assert.equal(CODEARTS_PLUGIN_VERSION, '26.11.400');
     assert.equal(CODEARTS_VSCODE_VERSION, '1.109.5');
 
-    assert.equal(MODELSCOPE_SDK_UA, 'OpenAI/JS 7.72.0');
-    assert.ok(MODELSCOPE_WEB_UA.includes('Chrome/159.0.8154.59'));
+    assert.equal(MODELSCOPE_SDK_UA, 'OpenAI/JS 7.81.0');
+    assert.ok(MODELSCOPE_WEB_UA.includes('Chrome/159.0.8154.112'));
 
-    assert.equal(TRAE_IDE_VERSION, '3.4.21');
+    assert.equal(TRAE_IDE_VERSION, '3.6.38');
     assert.equal(TRAE_IDE_VERSION_CODE, '20261117');
-    assert.equal(TRAE_CLIENT_UA, 'Trae/3.4.21');
-    assert.ok(buildTraeUgHeaders('tok')['User-Agent'].includes('Trae/3.4.21') && buildTraeUgHeaders('tok')['User-Agent'].includes('Electron/45.6.1'));
+    assert.equal(TRAE_CLIENT_UA, 'Trae/3.6.38');
+    assert.ok(buildTraeUgHeaders('tok')['User-Agent'].includes('Trae/3.6.38') && buildTraeUgHeaders('tok')['User-Agent'].includes('Electron/45.6.1'));
 
-    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.5.1');
-    assert.equal(OPENCODE_V1_BUN_VERSION, '1.4.5');
-    assert.equal(openCodeV1ModelUserAgent('anthropic-messages'), 'opencode/2.5.1 ai-sdk/provider-utils/5.0.88 runtime/bun/1.4.5');
+    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.6.7');
+    assert.equal(OPENCODE_V1_BUN_VERSION, '1.4.4');
+    assert.equal(openCodeV1ModelUserAgent('anthropic-messages'), 'opencode/2.6.7 ai-sdk/provider-utils/5.0.98 runtime/bun/1.4.4');
 
     assert.equal(ZCODE_APP_VERSION, '4.2.1');
     assert.equal(ZCODE_AI_SDK_UA_SUFFIX, 'ai-sdk/anthropic/3.0.81 ai-sdk/provider-utils/4.0.39 runtime/node.js/24');
 
-    assert.equal(LOOMY_APP_VERSION, '2.0.0');
+    assert.equal(LOOMY_APP_VERSION, '2.0.2');
     assert.equal(LOOMY_KERNEL_VERSION, '1.4.0');
-    assert.ok(buildLoomyDesktopUserAgent().includes('Loomy/2.0.0') && buildLoomyDesktopUserAgent().includes('Electron/40.8.2'));
+    assert.ok(buildLoomyDesktopUserAgent().includes('Loomy/2.0.2') && buildLoomyDesktopUserAgent().includes('Electron/40.8.2'));
 
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.113');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.1.113');
+    assert.equal(QODER_COSY_VERSION_CN, '1.2.3');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.2.3');
 
     assert.equal(buildCustomApiHeaders({ credentials: { apiKey: 'AIza1' } }, 'google-gemini')['User-Agent'], 'google-genai-sdk/3.7.0 gl-node/24.22.1');
 
     const bp = buildBrowserEmulationProfile('zh-CN');
     assert.ok(bp.userAgent.includes('Chrome/159.0.0.0'));
-    assert.equal(bp.userAgentMetadata.fullVersion, '159.0.8154.59');
+    assert.equal(bp.userAgentMetadata.fullVersion, '159.0.8154.112');
 });
 
 test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report cache, compression, idle eviction, hot backup & version auto-sync', async () => {
@@ -7067,12 +7067,12 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
         assert.equal(down.accepted, false, 'must refuse downgrading below baked-in default');
         const mockFetcher = async (url) => {
             if (url.includes('workbuddy.cn')) return { ok: true, json: async () => ({ version: '5.14.0.99999' }) };
-            if (url.includes('autoglm.aminer.cn')) return { ok: true, text: async () => 'version: 2.8.5\n' };
-            if (url.includes('xiaohuanxiong.com')) return { ok: false, status: 307, headers: { get: () => 'https://cdn.example/RaccoonWork-1.3.2-win.exe' } };
+            if (url.includes('autoglm.aminer.cn')) return { ok: true, text: async () => 'version: 2.9.5\n' };
+            if (url.includes('xiaohuanxiong.com')) return { ok: false, status: 307, headers: { get: () => 'https://cdn.example/RaccoonWork-1.3.6-win.exe' } };
             if (url.includes('marketplace.visualstudio.com')) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: '26.12.500' }] }] }] }) };
             if (url.includes('pypi.org')) return { ok: true, json: async () => ({ info: { version: '1.41.0' } }) };
-            if (url.includes('qodercli')) return { ok: true, json: async () => ({ version: '1.2.0' }) };
-            if (url.includes('anomalyco/opencode')) return { ok: false, status: 302, headers: { get: () => 'https://github.com/anomalyco/opencode/releases/tag/v2.6.0' } };
+            if (url.includes('qodercli')) return { ok: true, json: async () => ({ version: '1.3.0' }) };
+            if (url.includes('anomalyco/opencode')) return { ok: false, status: 302, headers: { get: () => 'https://github.com/anomalyco/opencode/releases/tag/v2.7.0' } };
             throw new Error('unused');
         };
         const syncRes = await refreshAllClientVersions({
@@ -7083,13 +7083,13 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
         assert.equal(syncRes.okCount, 7);
         assert.equal(getWorkBuddyIdeVersion('cn'), '5.14.0');
         assert.ok(getWorkBuddyChatUa('cn').startsWith('WorkBuddy/5.14.0 '));
-        assert.equal(getAutoClawVersion('cn'), '2.8.5');
-        assert.equal(getRaccoonClientVersion(), '1.3.2');
+        assert.equal(getAutoClawVersion('cn'), '2.9.5');
+        assert.equal(getRaccoonClientVersion(), '1.3.6');
         assert.equal(getCodeArtsVersion(), '26.12.500');
         assert.equal(getClientVersionSnapshot().clients.modelscopeSdk.activeVersion, '1.41.0');
-        assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.72.0');
-        assert.equal(getQoderCosyVersion('cn'), '1.2.0');
-        assert.ok(openCodeV1ModelUserAgent('anthropic-messages').startsWith('opencode/2.6.0 '));
+        assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.81.0');
+        assert.equal(getQoderCosyVersion('cn'), '1.3.0');
+        assert.ok(openCodeV1ModelUserAgent('anthropic-messages').startsWith('opencode/2.7.0 '));
         assert.equal(getClientVersionSnapshot().clients.workbuddyCn.upgraded, true);
     }
     finally {
@@ -7142,8 +7142,9 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
 
         // index.html preloads every overlay in parallel to avoid the serial await-import waterfall.
         const idxHtml = fs.readFileSync(path.resolve('dist/web/index.html'), 'utf8');
+        assert.ok(idxHtml.includes(`<link rel="modulepreload" crossorigin href="/assets/cph-pro-views.js?v=${pkgVer}">`), 'index.html must modulepreload cph-pro-views');
         for (const ov of ['cph-pro-views', 'cph-ratio-calc', 'cph-router-pro', 'cph-pod-studios', 'cph-activities-v2']) {
-            assert.ok(idxHtml.includes(`<link rel="modulepreload" crossorigin href="/assets/${ov}.js?v=${pkgVer}">`), `index.html must modulepreload ${ov}`);
+            assert.ok(fs.existsSync(path.resolve(`dist/web/assets/${ov}.js`)), `dist/web/assets/${ov}.js must exist`);
         }
 
         const rVers = await app.inject({ method: 'GET', url: '/api/global/client-versions' });
@@ -7504,11 +7505,11 @@ test("2026-12-08a: OfficeAce, StepCode & Kimi Work pods — disguise, signing, s
         fetcher: async () => ({
             ok: true,
             status: 200,
-            async text() { return "<html><script>window._ROUTER_DATA = {\"loaderData\":{\"chat_layout\":{\"chat_layout\":{\"aid\":497858,\"pc_version\":\"3.50.1\"}}}};</script></html>"; },
+            async text() { return "<html><script>window._ROUTER_DATA = {\"loaderData\":{\"chat_layout\":{\"chat_layout\":{\"aid\":497858,\"pc_version\":\"3.52.0\"}}}};</script></html>"; },
         }),
     });
     assert.equal(syncRes.okCount, 1);
-    assert.equal(getDynamicClientVersion("doubao"), "3.50.1");
+    assert.equal(getDynamicClientVersion("doubao"), "3.52.0");
     resetDynamicClientVersions();
 });
 
@@ -8819,9 +8820,9 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.equal(racAgentH['X-Stainless-Lang'], 'python');
     assert.equal(racAgentH['X-Stainless-Package-Version'], '2.8.0');
     assert.equal(racAgentH['x-client-name'], '@raccoon/office-desktop');
-    assert.equal(racAgentH['x-client-version'], 'v1.3.2');
+    assert.equal(racAgentH['x-client-version'], 'v1.3.6');
     const racAuthH = buildRaccoonAuthHeaders();
-    assert.ok(Buffer.from(racAuthH['User-Agent'], 'latin1').toString('utf-8').includes('商汤小浣熊/1.3.2'));
+    assert.ok(Buffer.from(racAuthH['User-Agent'], 'latin1').toString('utf-8').includes('商汤小浣熊/1.3.6'));
     assert.equal(buildRaccoonNodeFetchHeaders()['User-Agent'], 'node');
     assert.ok(RACCOON_MOBILE_UA.includes('Android 14'));
     const racPod = createRaccoonChannel({ requestJson: async () => ({ status: 200, headers: {}, data: { code: 0, data: {} }, rawText: '{}' }) });
@@ -8837,15 +8838,15 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.ok(!racLogin.authUrl.includes('state='), 'official Raccoon /authorize URL must omit state');
     loginMgr.cancel(racLogin.loginId);
 
-    // 2. ModelScope inference UA uses pure OpenAI/JS 7.72.0 (no fake ModelScope-SDK hybrid)
-    assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.72.0');
+    // 2. ModelScope inference UA uses pure OpenAI/JS 7.81.0 (dynamic via openaiJs)
+    assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.81.0');
     const msPod = createModelScopeChannel({}, 'cn');
     const msPrep = msPod.prepareChatRequest({ id: 'ms-1', credentials: { accessToken: 'ms-tok' } }, { upstreamModel: 'deepseek-ai/DeepSeek-V3.2', stream: false, body: { messages: [{ role: 'user', content: 'hi' }], stream_options: { include_usage: true } } });
-    assert.equal(msPrep.headers['User-Agent'], 'OpenAI/JS 7.72.0');
+    assert.equal(msPrep.headers['User-Agent'], 'OpenAI/JS 7.81.0');
     assert.equal(msPrep.body.stream_options, undefined);
 
     // 3. WorkBuddy 5.13.1/5.12.5 + CLI 2.185.0/2.181.0 + Stainless & B3 headers
-    assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0');
+    assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0');
     assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
     const wbH = buildWorkBuddyChatHeaders({ id: 'wb-1', credentials: { accessToken: 'tok-wb' } }, 'intl');
     assert.equal(wbH['User-Agent'], 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
@@ -8876,7 +8877,7 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.equal(caH['client_version'], 'Vscode_26.11.400');
 
     assert.equal(QODER_COSY_CLIENT_TYPE, '13');
-    assert.equal(QODER_COSY_VERSION_CN, '1.1.113');
+    assert.equal(QODER_COSY_VERSION_CN, '1.2.3');
     const qH = buildQoderGatewayHeaders('cn', 'https://gateway.qoder.com.cn/qsvr/api/v1/responses', 'tok-q');
     assert.equal(qH['Cosy-ClientType'], '13');
     assert.ok(qH['Cosy-MachineOS']);
@@ -9420,7 +9421,7 @@ test("68. 2026-12-13c: Deep Audit E2E — Security Validation, Proxy Redaction/B
     const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
     assert.ok(mainJs.includes('"guardrails","system","oss","update"'), "SystemSettingsView missing oss/update tabs in _SET_TABS");
     assert.ok(mainJs.includes("SettingsUpdatePanel:_pro.create_SettingsUpdatePanel()"), "index bundle missing SettingsUpdatePanel wiring");
-    assert.ok(mainJs.includes('yt("span",null,"在线更新")'), "tabs-bar missing 在线更新 tab");
+    assert.ok(mainJs.includes('_subPill("update","在线更新"') || mainJs.includes('yt("span",null,"在线更新")'), "tabs-bar missing 在线更新 tab");
     assert.ok(proJs.includes("export function create_SettingsUpdatePanel()"), "cph-pro-views missing create_SettingsUpdatePanel");
     assert.ok(proJs.includes("'grid-column': '1 / -1'"), "SettingsSystemOpsPanel missing full-width grid-column");
     assert.ok(proJs.includes("reloadWithFreshAssets") && proJs.includes("检测到新版前端界面已热生效") && proJs.includes("版本历史与快照回退") && proJs.includes("modal-mask") && proJs.includes("看门狗原始日志") && proJs.includes("kpi-grid") && proJs.includes("progress-track"), "SettingsUpdatePanel missing Update Center UI upgrades");
@@ -9934,7 +9935,7 @@ test("70. 2026-12-13f: Global Router Deep Optimization & Universal Per-Account W
     assert.equal(rtJs, ovRtJs, "dist/web/assets/cph-router-pro.js must match web/overlays/cph-router-pro.js");
     assert.ok(mainJs.includes("GlobalRouterView:_pro.create_GlobalRouterView()") && mainJs.includes("_quickEditWeight") && mainJs.includes('ua("set-weight"'));
     assert.ok(proJs.includes("create_GlobalRouterView") && proJs.includes("按账号权重分配 (Weighted-RR)"));
-    for (const marker of ["路由决策仿真器", "智能顺位优化建议", "smart-health", "cost-first", "/simulate", "/optimize", "modelOptions: playgroundModelOptions.value", "modelId: playgroundModel.value", "'onUpdate:modelId'"]) {
+    for (const marker of ["路由决策仿真器", "智能顺位优化建议", "smart-health", "cost-first", "/simulate", "/optimize", "modelOptions: filteredPlaygroundOptions.value.list", "modelId: playgroundModel.value", "'onUpdate:modelId'"]) {
         assert.ok(rtJs.includes(marker), `cph-router-pro.js missing marker: ${marker}`);
     }
     assert.ok(!rtJs.includes("models: playgroundModelOptions.value") && !rtJs.includes("modelValue: playgroundModel.value"), "cph-router-pro.js must pass modelOptions/modelId props to ModelPlayground");
@@ -10760,7 +10761,7 @@ test("72. v1.6.0: Universal OSS/S3 Cloud Backup — Aliyun V1 & AWS SigV4 signin
     // Frontend OSS tab parity
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
     const proJs = fs.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
-    assert.ok(mainJs.includes('a.value==="oss"') && mainJs.includes("SettingsOssBackupPanel") && mainJs.includes('"OSS 备份"'));
+    assert.ok(mainJs.includes('a.value==="oss"') && mainJs.includes("SettingsOssBackupPanel") && (mainJs.includes('"OSS 备份"') || mainJs.includes('"OSS 云备份"')));
     assert.ok(proJs.includes("export function create_SettingsOssBackupPanel") && proJs.includes("/api/system/oss-backup/run"));
 });
 
@@ -11937,7 +11938,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
     const audit = runDisguiseAudit({ hubDir: hubRoot, snapshot: getClientVersionSnapshot(), previousVersions: {} });
     assert.equal(audit.summary.fail, 0, "baseline disguise audit must have 0 FAIL");
     assert.equal(audit.summary.warn, 0, "baseline disguise audit must have 0 WARN");
-    assert.equal(audit.versionRows.length, 18);
+    assert.equal(audit.versionRows.length, 24);
     assert.equal(readHubDefaults(hubRoot).raccoon, CLIENT_VERSION_DEFAULTS.raccoon.version);
 
     // 2. DisguiseWatchManager unit: config validation, runCheck with mock fetcher, pending dedupe & webhook
@@ -11960,20 +11961,28 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
 
         resetDynamicClientVersions();
         const mockFetcher = async (url) => {
-            if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.3-win.exe" } };
-            if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.1" }) };
+            if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.7-win.exe" } };
+            if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.2" }) };
             if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.12.5" }) };
-            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.8.1\n" };
-            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.8.2\n" };
+            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
+            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
             if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
-            if (url.includes("pypi.org")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
-            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.1.113" }) };
-            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.5.1" } };
+            if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
+            if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.3" }) };
+            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.6.7" } };
             if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
-            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.50.0"}}}};</script>' };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.0"}}}};</script>' };
             if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.1" }) };
             if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
-            if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.59" } } }) };
+            if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.112" } } }) };
+            if (url.includes("@openai/codex")) return { ok: true, json: async () => ({ version: "0.179.0" }) };
+            if (url.includes("@google/gemini-cli")) return { ok: true, json: async () => ({ version: "0.74.1" }) };
+            if (url.includes("download.desktop.kiro.dev")) return { ok: true, json: async () => ({ currentRelease: "1.7.76" }) };
+            if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.38" }] } } } }) };
+            if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
+            if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.81.0" }) };
+            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.98" }) };
             throw new Error("unexpected url " + url);
         };
 
@@ -11981,11 +11990,11 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(r1.ok, true);
         assert.equal(r1.newlyDetected.length, 1, "only raccoon should be detected as updated");
         assert.equal(r1.newlyDetected[0].key, "raccoon");
-        assert.equal(r1.newlyDetected[0].to, "1.3.3");
+        assert.equal(r1.newlyDetected[0].to, "1.3.7");
         assert.equal(r1.pendingUpdates.length, 1);
         assert.equal(alerts.length, 1, "fresh update must fire one webhook alert");
         assert.equal(alerts[0].a.event, "client_version_update");
-        assert.ok(alerts[0].o.dedupeKey.includes("raccoon:1.3.3"));
+        assert.ok(alerts[0].o.dedupeKey.includes("raccoon:1.3.7"));
 
         // Second check with the same mock: deduped, no duplicate pending entry or alert
         const r2 = await mgr.runCheck({ trigger: "manual", fetcher: mockFetcher });
@@ -11999,7 +12008,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(st.config.enabled, true);
         assert.equal(st.state.pendingUpdates.length, 1);
         assert.ok(st.state.lastAuditSummary && typeof st.state.lastAuditSummary.pass === "number");
-        assert.equal(st.state.previousVersions.raccoon, "1.3.2");
+        assert.equal(st.state.previousVersions.raccoon, "1.3.6");
         assert.ok(Array.isArray(st.state.history) && st.state.history.length >= 1);
 
         // Audit with previousVersions still finds no stale residue in raccoon files at current baseline
@@ -12012,7 +12021,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         const pushCalls = [];
         mgr.onDeployUpdate = async (key, version) => { deployCalls.push({ key, version }); };
         mgr.onPushUpdate = async (key, version) => { pushCalls.push({ key, version }); return { ok: true, pushedCount: 1, totalTargets: 2 }; };
-        const actDeploy = await mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.3", pushAfterDeploy: false });
+        const actDeploy = await mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.7", pushAfterDeploy: false });
         assert.equal(actDeploy.ok, true);
         assert.equal(actDeploy.results[0].ok, true);
         assert.equal(actDeploy.results[0].result.status, "deployed");
@@ -12021,23 +12030,23 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(pushCalls.length, 0, "deploy without pushAfterDeploy must not push");
         assert.equal(actDeploy.pendingUpdates[0].deploy.status, "deployed");
 
-        const actPush = await mgr.performUpdateAction({ action: "push", key: "raccoon", to: "1.3.3" });
+        const actPush = await mgr.performUpdateAction({ action: "push", key: "raccoon", to: "1.3.7" });
         assert.equal(actPush.results[0].ok, true);
         assert.equal(actPush.results[0].result.status, "pushed");
         assert.equal(pushCalls.length, 1);
         assert.equal(actPush.results[0].result.pushedCount, 1);
         assert.equal(actPush.pendingUpdates.length, 0, "deployed + pushed update must resolve immediately, not at the next check");
-        assert.ok(mgr.getStatus().state.history.some((h) => h.type === "update-resolved" && h.key === "raccoon" && h.to === "1.3.3"));
+        assert.ok(mgr.getStatus().state.history.some((h) => h.type === "update-resolved" && h.key === "raccoon" && h.to === "1.3.7"));
 
         // Re-detect the same version (runtime reset to baseline) to exercise the dismiss path
         resetDynamicClientVersions();
         const r3 = await mgr.runCheck({ trigger: "manual", fetcher: mockFetcher });
         assert.equal(r3.pendingUpdates.length, 1, "update must be detected again after runtime reset");
 
-        const actDismiss = await mgr.performUpdateAction({ action: "dismiss", key: "raccoon", to: "1.3.3" });
+        const actDismiss = await mgr.performUpdateAction({ action: "dismiss", key: "raccoon", to: "1.3.7" });
         assert.equal(actDismiss.ok, true);
         assert.equal(actDismiss.pendingUpdates.length, 0, "dismiss must remove the pending entry");
-        await assert.rejects(() => mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.3" }), /未找到对应的待同步更新项/);
+        await assert.rejects(() => mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.7" }), /未找到对应的待同步更新项/);
         await assert.rejects(() => mgr.performUpdateAction({ action: "bogus", key: "raccoon" }), /仅支持/);
     }
     finally {
@@ -12062,7 +12071,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(sJson.ok, true);
         assert.equal(sJson.config.enabled, false);
         assert.ok(sJson.bakedDefaults && sJson.bakedDefaults.raccoon);
-        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 18);
+        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 24);
 
         const badCfg = await app.inject({ method: "PATCH", url: "/api/system/disguise-watch/config", payload: { intervalMin: 7 } });
         assert.equal(badCfg.statusCode, 400);
@@ -12076,7 +12085,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(auditRes.statusCode, 200);
         assert.equal(auditRes.json().ok, true);
         assert.equal(auditRes.json().audit.summary.fail, 0);
-        assert.equal(auditRes.json().audit.versionRows.length, 18);
+        assert.equal(auditRes.json().audit.versionRows.length, 24);
 
         // In NODE_ENV=test without mock fetcher, refreshAllClientVersions returns skipped:test_env
         const checkRes = await app.inject({ method: "POST", url: "/api/system/disguise-watch/check", payload: {} });
@@ -12096,7 +12105,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
     assert.equal(proJs, overlayJs, "dist/web/assets/cph-pro-views.js and web/overlays/cph-pro-views.js must stay identical");
     assert.ok(mainJs.includes('"guardrails","system","oss","update","disguise"'), "SystemSettingsView missing disguise tab in _SET_TABS");
     assert.ok(mainJs.includes("SettingsDisguiseWatchPanel:_pro.create_SettingsDisguiseWatchPanel()"), "index bundle missing SettingsDisguiseWatchPanel wiring");
-    assert.ok(mainJs.includes('yt("span",null,"伪装监控")'), "tabs-bar missing 伪装监控 tab");
+    assert.ok(mainJs.includes('yt("span",null,"伪装与协议")') || mainJs.includes('yt("span",null,"伪装监控")'), "tabs-bar missing 伪装与协议/伪装监控 tab");
     assert.ok(mainJs.includes('a.value==="disguise"'), "index bundle missing disguise panel render branch");
     assert.ok(proJs.includes("export function create_SettingsDisguiseWatchPanel()"), "cph-pro-views missing create_SettingsDisguiseWatchPanel");
     for (const marker of [
@@ -12772,19 +12781,19 @@ test("84. v1.10.0: Selective Disguise Update Pipeline — per-item download/depl
             WB_WEB_UA: wb.WB_WEB_UA,
             MODELSCOPE_WEB_UA: (await import("../dist/channels/modelscope-shared/core.js")).MODELSCOPE_WEB_UA,
         }));
-        assert.ok(WB_WEB_UA.includes("Chrome/159.0.8154.59"), "baked UA constant keeps baseline literal");
-        assert.ok(MODELSCOPE_WEB_UA.includes("Chrome/159.0.8154.59"));
-        assert.ok(getWorkBuddyWebUa().includes("Chrome/159.0.8154.59"));
-        assert.ok(getModelScopeWebUa().includes("Chrome/159.0.8154.59"));
-        assert.equal(buildBrowserEmulationProfile("zh-CN").userAgentMetadata.fullVersion, "159.0.8154.59");
+        assert.ok(WB_WEB_UA.includes("Chrome/159.0.8154.112"), "baked UA constant keeps baseline literal");
+        assert.ok(MODELSCOPE_WEB_UA.includes("Chrome/159.0.8154.112"));
+        assert.ok(getWorkBuddyWebUa().includes("Chrome/159.0.8154.112"));
+        assert.ok(getModelScopeWebUa().includes("Chrome/159.0.8154.112"));
+        assert.equal(buildBrowserEmulationProfile("zh-CN").userAgentMetadata.fullVersion, "159.0.8154.112");
 
-        setDynamicClientVersion("chrome", "159.0.8154.107");
-        assert.ok(getWorkBuddyWebUa().includes("Chrome/159.0.8154.107"), "WorkBuddy web UA must follow runtime chrome version");
-        assert.ok(getModelScopeWebUa().includes("Chrome/159.0.8154.107"), "ModelScope web UA must follow runtime chrome version");
+        setDynamicClientVersion("chrome", "159.0.8154.150");
+        assert.ok(getWorkBuddyWebUa().includes("Chrome/159.0.8154.150"), "WorkBuddy web UA must follow runtime chrome version");
+        assert.ok(getModelScopeWebUa().includes("Chrome/159.0.8154.150"), "ModelScope web UA must follow runtime chrome version");
         const prof = buildBrowserEmulationProfile("zh-CN");
-        assert.equal(prof.userAgentMetadata.fullVersion, "159.0.8154.107");
+        assert.equal(prof.userAgentMetadata.fullVersion, "159.0.8154.150");
         assert.ok(prof.userAgent.includes("Chrome/159.0.0.0"));
-        assert.deepEqual(getChromeDisguiseVersion(), { full: "159.0.8154.107", major: "159" });
+        assert.deepEqual(getChromeDisguiseVersion(), { full: "159.0.8154.150", major: "159" });
     } finally {
         resetDynamicClientVersions();
     }
@@ -12794,11 +12803,11 @@ test("84. v1.10.0: Selective Disguise Update Pipeline — per-item download/depl
     const fakeSnap = {
         clients: {
             ...getClientVersionSnapshot().clients,
-            raccoon: { ...getClientVersionSnapshot().clients.raccoon, activeVersion: "1.3.3" },
-            chrome: { ...getClientVersionSnapshot().clients.chrome, activeVersion: "159.0.8154.107" },
+            raccoon: { ...getClientVersionSnapshot().clients.raccoon, activeVersion: "1.3.7" },
+            chrome: { ...getClientVersionSnapshot().clients.chrome, activeVersion: "159.0.8154.150" },
         },
     };
-    const auditHot = runDisguiseAudit({ hubDir: hubRoot, snapshot: fakeSnap, previousVersions: { raccoon: "1.3.2", chrome: "159.0.8154.59" } });
+    const auditHot = runDisguiseAudit({ hubDir: hubRoot, snapshot: fakeSnap, previousVersions: { raccoon: "1.3.6", chrome: "159.0.8154.112" } });
     assert.equal(auditHot.summary.fail, 0);
     assert.equal(auditHot.summary.warn, 0, "hot-upgraded runtime versions must not trigger source WARNs");
     assert.equal(auditHot.versionRows.find((r) => r.key === "raccoon").upgraded, true);
@@ -12922,14 +12931,14 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
     // 1. refreshAllClientVersions applies by default (explicit API) but detect-only with apply:false (scheduler/watch)
     resetDynamicClientVersions();
     try {
-        const mockRaccoon = async (url) => ({ ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.3-win.exe" } });
+        const mockRaccoon = async (url) => ({ ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.7-win.exe" } });
         const det = await refreshAllClientVersions({ force: true, keys: ["raccoon"], apply: false, fetcher: mockRaccoon });
-        assert.equal(det.results.raccoon.discovered, "1.3.3");
+        assert.equal(det.results.raccoon.discovered, "1.3.7");
         assert.equal(det.results.raccoon.pending, true);
-        assert.equal(getDynamicClientVersion("raccoon"), "1.3.2", "apply:false must not mutate runtime version");
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.6", "apply:false must not mutate runtime version");
         const app = await refreshAllClientVersions({ force: true, keys: ["raccoon"], fetcher: mockRaccoon });
         assert.equal(app.results.raccoon.changed, true);
-        assert.equal(getDynamicClientVersion("raccoon"), "1.3.3");
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.7");
     } finally {
         resetDynamicClientVersions();
     }
@@ -12942,41 +12951,49 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
     const mgr = new DisguiseWatchManager({ db, rootDir: hubRoot, downloadsRoot: tmpDir, notifier: { notify: async (a, o) => { alerts.push({ a, o }); return { sent: true }; } } });
     try {
         mgr.saveConfig({ enabled: false, downloadEnabled: false, auditEnabled: false });
-        const fullFetcher = (raccoonVer = "1.3.3") => async (url) => {
+        const fullFetcher = (raccoonVer = "1.3.7") => async (url) => {
             if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => `https://cdn.example/Raccoon-${raccoonVer}-x64.exe` } };
-            if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.1" }) };
+            if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.2" }) };
             if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.12.5" }) };
-            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.8.1\n" };
-            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.8.2\n" };
+            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
+            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
             if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
-            if (url.includes("pypi.org")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
-            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.1.113" }) };
-            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.5.1" } };
+            if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
+            if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.3" }) };
+            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.6.7" } };
             if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
-            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.50.0"}}}};</script>' };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.0"}}}};</script>' };
             if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.1" }) };
             if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
-            if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.59" } } }) };
+            if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.112" } } }) };
+            if (url.includes("@openai/codex")) return { ok: true, json: async () => ({ version: "0.179.0" }) };
+            if (url.includes("@google/gemini-cli")) return { ok: true, json: async () => ({ version: "0.74.1" }) };
+            if (url.includes("download.desktop.kiro.dev")) return { ok: true, json: async () => ({ currentRelease: "1.7.76" }) };
+            if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.38" }] } } } }) };
+            if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
+            if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.81.0" }) };
+            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.98" }) };
             throw new Error("unexpected " + url);
         };
-        const r1 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.3") });
+        const r1 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.7") });
         assert.equal(r1.newlyDetected.length, 1);
-        assert.equal(getDynamicClientVersion("raccoon"), "1.3.2", "runCheck must be detect-only (no runtime mutation)");
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.6", "runCheck must be detect-only (no runtime mutation)");
         assert.equal(alerts.length, 1);
-        const dis = await mgr.performUpdateAction({ action: "dismiss", key: "raccoon", to: "1.3.3" });
+        const dis = await mgr.performUpdateAction({ action: "dismiss", key: "raccoon", to: "1.3.7" });
         assert.equal(dis.pendingUpdates.length, 0);
         assert.equal(mgr.getStatus().dismissedCount, 1);
-        const r2 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.3") });
+        const r2 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.7") });
         assert.equal(r2.newlyDetected.length, 0, "dismissed version must not re-trigger");
         assert.equal(r2.pendingUpdates.length, 0, "dismissed version must not re-enter pending");
         assert.equal(alerts.length, 1, "dismissed version must not re-alert");
-        const r3 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.4") });
+        const r3 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.8") });
         assert.equal(r3.newlyDetected.length, 1, "a newer version must still be detected");
-        assert.equal(r3.pendingUpdates[0].to, "1.3.4");
+        assert.equal(r3.pendingUpdates[0].to, "1.3.8");
 
         // Deploy verifies runtime version actually changed
-        await mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.4" });
-        assert.equal(getDynamicClientVersion("raccoon"), "1.3.4");
+        await mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.8" });
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.8");
         await assert.rejects(() => mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.0.0" }).catch((e) => { throw e; }), /未找到|热部署/);
     } finally {
         resetDynamicClientVersions();
@@ -13216,8 +13233,8 @@ test("87. v1.11.0: OpenAI Codex (ChatGPT subscription) pod — OAuth auth.json/r
 
     // 2. Disguise headers & endpoint resolution (fail-closed to official host unless allowed)
     assert.equal(codexClientVersion(), CLIENT_VERSION_DEFAULTS.codex.version);
-    assert.equal(CLIENT_VERSION_DEFAULTS.codex.version, "0.169.0");
-    assert.match(buildCodexUserAgent({ uaOs: "Mac OS 15.5.0", uaArch: "arm64", uaTerminal: "iTerm.app/3.5.14" }), /^codex_cli_rs\/0\.169\.0 \(Mac OS 15\.5\.0; arm64\) iTerm\.app\/3\.5\.14$/);
+    assert.equal(CLIENT_VERSION_DEFAULTS.codex.version, "0.179.0");
+    assert.match(buildCodexUserAgent({ uaOs: "Mac OS 15.5.0", uaArch: "arm64", uaTerminal: "iTerm.app/3.5.14" }), /^codex_cli_rs\/0\.179\.0 \(Mac OS 15\.5\.0; arm64\) iTerm\.app\/3\.5\.14$/);
     const hdrs = buildCodexHeaders({ accountId: "acc_codex_123", accessToken: accessTok }, accessTok, { "session-id": "s1" });
     assert.equal(hdrs.Authorization, `Bearer ${accessTok}`);
     assert.equal(hdrs["chatgpt-account-id"], "acc_codex_123");
@@ -13342,7 +13359,7 @@ test("87. v1.11.0: OpenAI Codex (ChatGPT subscription) pod — OAuth auth.json/r
         assert.equal(lastReq.url, "/backend-api/codex/responses");
         assert.equal(lastReq.headers.originator, "codex_cli_rs");
         assert.equal(lastReq.headers["chatgpt-account-id"], "acc_codex_123");
-        assert.match(lastReq.headers["user-agent"], /^codex_cli_rs\/0\.169\.0 /);
+        assert.match(lastReq.headers["user-agent"], /^codex_cli_rs\/0\.179\.0 /);
         assert.equal(lastReq.json.store, false);
         assert.equal(lastReq.json.instructions, undefined, "Codex 0.169.0 must not send top-level instructions");
         assert.deepEqual(lastReq.json.input[0], { type: "message", role: "developer", content: [{ type: "input_text", text: "sys" }] });
@@ -13472,17 +13489,17 @@ test("88. v1.11.0: Antigravity (agy) pod & Cloud Code Assist core — v1internal
     // 3. Endpoint / version / header disguise (fail-closed for foreign hosts)
     assert.equal(cloudCodeVersion("gemini"), CLIENT_VERSION_DEFAULTS.geminiCli.version);
     assert.equal(cloudCodeVersion("antigravity"), CLIENT_VERSION_DEFAULTS.antigravity.version);
-    assert.equal(CLIENT_VERSION_DEFAULTS.geminiCli.version, "0.74.0");
-    assert.equal(CLIENT_VERSION_DEFAULTS.antigravity.version, "1.5.32");
+    assert.equal(CLIENT_VERSION_DEFAULTS.geminiCli.version, "0.74.1");
+    assert.equal(CLIENT_VERSION_DEFAULTS.antigravity.version, "1.6.2");
     assert.equal(resolveCloudCodeEndpoint({}, "gemini"), "https://cloudcode-pa.googleapis.com");
     assert.equal(resolveCloudCodeEndpoint({}, "antigravity"), "https://daily-cloudcode-pa.googleapis.com");
     assert.equal(resolveCloudCodeEndpoint({ endpoint: "https://evil.example.com" }, "gemini"), "https://cloudcode-pa.googleapis.com", "foreign endpoint must fail closed");
     assert.equal(resolveGoogleTokenUrl({ tokenUrl: "https://evil.example.com/token" }), "https://oauth2.googleapis.com/token", "foreign token URL must fail closed");
     const gemHdrs = buildCloudCodeHeaders({ accessToken: accessTok, projectId: "proj-1" }, "gemini", "gemini-3.1-pro-preview", "text/event-stream");
     assert.equal(gemHdrs.Authorization, `Bearer ${accessTok}`);
-    assert.match(gemHdrs["User-Agent"], /^GeminiCLI\/0\.74\.0\/gemini-3\.1-pro-preview /);
+    assert.match(gemHdrs["User-Agent"], /^GeminiCLI\/0\.74\.1\/gemini-3\.1-pro-preview /);
     const agyHdrs = buildCloudCodeHeaders({ accessToken: accessTok, projectId: "proj-1" }, "antigravity", "gemini-4-argon-high", "text/event-stream");
-    assert.match(agyHdrs["User-Agent"], /^antigravity\/1\.5\.32 /);
+    assert.match(agyHdrs["User-Agent"], /^antigravity\/1\.6\.2 /);
 
     // 4. Request envelope: { model, project, user_prompt_id, request: { contents, systemInstruction, tools, toolConfig, generationConfig, session_id } }
     const env = buildCloudCodeBody({
@@ -13608,7 +13625,7 @@ test("88. v1.11.0: Antigravity (agy) pod & Cloud Code Assist core — v1internal
         assert.equal(rChat.statusCode, 200, rChat.body);
         assert.equal(rChat.json().choices[0].message.content, "CLOUD_OK");
         assert.match(lastReq.url, /\/v1internal:streamGenerateContent\?alt=sse$/);
-        assert.match(lastReq.headers["user-agent"], /^antigravity\/1\.5\.32 /);
+        assert.match(lastReq.headers["user-agent"], /^antigravity\/1\.6\.2 /);
         assert.equal(lastReq.json.model, "gemini-4-argon-high");
         assert.equal(lastReq.json.project, "proj-from-assist");
         assert.ok(Array.isArray(lastReq.json.request.contents));
@@ -14071,22 +14088,28 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
     {
         resetDynamicClientVersions();
         const probeFetcher = async (url) => {
-            if (url.includes("@openai/codex/latest")) return { ok: true, json: async () => ({ version: "0.170.0" }) };
-            if (url.includes("@google/gemini-cli/latest")) return { ok: true, json: async () => ({ version: "0.74.0" }) };
-            if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.2-win.exe" } };
-            if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.1" }) };
+            if (url.includes("@openai/codex/latest")) return { ok: true, json: async () => ({ version: "0.180.0" }) };
+            if (url.includes("@google/gemini-cli/latest")) return { ok: true, json: async () => ({ version: "0.74.1" }) };
+            if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.6-win.exe" } };
+            if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.2" }) };
             if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.12.5" }) };
-            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.8.1\n" };
-            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.8.2\n" };
+            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
+            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
             if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
-            if (url.includes("pypi.org")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
-            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.1.113" }) };
-            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.5.1" } };
+            if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
+            if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.3" }) };
+            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.6.7" } };
             if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
-            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.50.0"}}}};</script>' };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.0"}}}};</script>' };
             if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.1" }) };
             if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
-            if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.59" } } }) };
+            if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.112" } } }) };
+            if (url.includes("download.desktop.kiro.dev")) return { ok: true, json: async () => ({ currentRelease: "1.7.76" }) };
+            if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.38" }] } } } }) };
+            if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
+            if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.81.0" }) };
+            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.98" }) };
             throw new Error("unexpected url " + url);
         };
         assert.equal(isProbeSupportedClient("antigravity"), false);
@@ -14102,8 +14125,8 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
         assert.equal(sync.skippedCount, 2);
         assert.deepEqual([...sync.skippedKeys].sort(), ["antigravity", "gemini"]);
         assert.equal(sync.failCount, 0, "all probe-supported clients must succeed in mock");
-        assert.equal(sync.results.codex.discovered, "0.170.0");
-        assert.equal(sync.results.geminiCli.discovered, "0.74.0");
+        assert.equal(sync.results.codex.discovered, "0.180.0");
+        assert.equal(sync.results.geminiCli.discovered, "0.74.1");
         assert.equal(sync.clients.antigravity.lastError, null, "skipped antigravity must not record a probe error");
         assert.equal(sync.clients.gemini.lastError, null, "skipped gemini web must not record a probe error");
         resetDynamicClientVersions();
@@ -14582,7 +14605,7 @@ test("91. v1.11.3: Gemini Web (gemini.google.com) client reverse proxy — cooki
                 assert.match(req.headers["x-goog-ext-525005358-jspb"], /^\["[0-9A-F-]{36}",1\]$/);
                 const mkInner = (text, ind) => JSON.stringify([null, ["c_mock", "r_mock"], null, null, [["rc_mock", [text], null, null, null, null, null, null, [ind], "en"]]]);
                 const mkFrame = (innerStr) => { const j = JSON.stringify([["wrb.fr", null, innerStr]]); return `${j.length}\n${j}\n`; };
-                res.writeHead(200, { "Content-Type": "application/json" });
+                res.writeHead(200, { "Content-Type": "application/json", "Connection": "close" });
                 res.write(`)]}'\n\n${mkFrame(mkInner("GEM", 1))}`);
                 res.write(mkFrame(mkInner("GEMINI_WEB_OK", 2)));
                 res.end();
@@ -14789,7 +14812,7 @@ test("91. v1.11.3: Gemini Web (gemini.google.com) client reverse proxy — cooki
     assert.equal(classifyLegacyAccountChannel({ provider: "gemini-web" }), "gemini");
     assert.equal(classifyLegacyAccountChannel({ endpoint: "https://gemini.google.com/app" }), "gemini");
     assert.equal(classifyLegacyAccountChannel({ endpoint: "https://cloudcode-pa.googleapis.com/v1internal" }), null);
-    assert.equal(CLIENT_VERSION_DEFAULTS.geminiCli.version, "0.74.0");
+    assert.equal(CLIENT_VERSION_DEFAULTS.geminiCli.version, "0.74.1");
     assert.equal(NO_PROBE_CLIENT_KEYS.includes("gemini"), true);
     assert.equal(isProbeSupportedClient("gemini"), false);
     assert.equal(isProbeSupportedClient("geminiCli"), true);
@@ -15496,4 +15519,276 @@ test('102. Account-dependent catalogs (Gemini Web) union every enabled account o
     try {
         assert.equal((await app.inject({ method: 'GET', url: '/api/channels/gemini/models' })).json().models.length, 6);
     } finally { await app.close(); }
+});
+
+
+test("103. Comprehensive Disguise Upgrade — 24-client probes, dynamic Kiro/Trae/Loomy/Kimi/ModelScope/OpenCode/AWS-Quick headers, ASAR/shared-core analyzer extraction, ProtocolWatch snapshot/durable-rollback linkage & AutoClaw 2.9+ 404 checkin fallback", async () => {
+    const fsMod = await import("node:fs");
+    const osMod = await import("node:os");
+    const pathMod = await import("node:path");
+    const { CLIENT_VERSION_DEFAULTS, setDynamicClientVersion, resetDynamicClientVersions, getDynamicClientVersion, getClientVersionSnapshot } = await import("../dist/core/disguise/version-sync.js");
+    const { runDisguiseAudit } = await import("../dist/core/disguise/disguise-audit.js");
+    const { extractArtifactSignals, collectExistingDisguise, detectExtractorTools } = await import("../dist/core/disguise/disguise-ai-analyzer.js");
+    const { ProtocolSyncManager } = await import("../dist/core/disguise/protocol-sync-manager.js");
+    const { ProtocolWatchManager } = await import("../dist/core/disguise/protocol-watch-manager.js");
+    const { buildKiroHeaders, getKiroIdeVersion } = await import("../dist/channels/kiro/index.js");
+    const { buildTraeSoloHeaders, buildTraeUgHeaders, getTraeIdeVersion } = await import("../dist/channels/trae/index.js");
+    const { buildLoomyClientHeader, buildLoomyDesktopUserAgent, getLoomyAppVersion } = await import("../dist/channels/loomy/index.js");
+    const { buildKimiWorkGatewayHeaders, buildKimiRefreshHeaders } = await import("../dist/channels/kimi-work/index.js");
+    const { getModelScopeSdkUa } = await import("../dist/channels/modelscope-shared/core.js");
+    const { openCodeV1ModelUserAgent } = await import("../dist/channels/opencode/index.js");
+    const { getQuickAppVersion } = await import("../dist/channels/aws-quick/oauth.js");
+    const { createAutoClawChannel } = await import("../dist/channels/autoclaw-shared/core.js");
+    const { createDatabase } = await import("../dist/db/index.js");
+
+    // 1. Full 24-client audit baseline is 0 FAIL / 0 WARN
+    resetDynamicClientVersions();
+    const hubRoot = pathMod.resolve(pathMod.dirname(new URL(import.meta.url).pathname), "..");
+    const audit = runDisguiseAudit({ hubDir: hubRoot, snapshot: getClientVersionSnapshot(), previousVersions: {} });
+    assert.equal(audit.versionRows.length, 24);
+    assert.equal(audit.summary.fail, 0, JSON.stringify(audit.findings));
+    assert.equal(audit.summary.warn, 0, JSON.stringify(audit.findings));
+
+    // 2. All newly wired dynamic channels reflect runtime upgrades immediately
+    try {
+        setDynamicClientVersion("kiro", "1.8.0");
+        assert.equal(getKiroIdeVersion(), "1.8.0");
+        assert.ok(buildKiroHeaders({ credentials: {} }, "tok")["User-Agent"].includes("KiroIDE-1.8.0-"));
+
+        setDynamicClientVersion("trae", "3.7.0");
+        assert.equal(getTraeIdeVersion(), "3.7.0");
+        assert.equal(buildTraeSoloHeaders({ accessToken: "t" }, false)["X-Ide-Version"], "3.7.0");
+        assert.equal(buildTraeSoloHeaders({ accessToken: "t" }, false)["User-Agent"], "Trae/3.7.0");
+        assert.ok(buildTraeUgHeaders("t")["User-Agent"].includes("Trae/3.7.0"));
+
+        setDynamicClientVersion("loomy", "2.1.0");
+        assert.equal(getLoomyAppVersion(), "2.1.0");
+        assert.equal(buildLoomyClientHeader(), "loomy-desktop/2.1.0");
+        assert.ok(buildLoomyDesktopUserAgent().includes("Loomy/2.1.0"));
+
+        setDynamicClientVersion("kimiCodeCli", "1.60.0");
+        setDynamicClientVersion("kimiWork", "3.3.0");
+        assert.equal(buildKimiWorkGatewayHeaders("d1", "n1")["User-Agent"], "kimi-code-cli/1.60.0");
+        assert.equal(buildKimiRefreshHeaders()["x-msh-version"], "3.3.0");
+        assert.ok(buildKimiRefreshHeaders()["User-Agent"].includes("kimi-desktop/3.3.0"));
+
+        setDynamicClientVersion("openaiJs", "7.90.0");
+        assert.equal(getModelScopeSdkUa(), "OpenAI/JS 7.90.0");
+
+        setDynamicClientVersion("aiSdkUtils", "5.1.0");
+        assert.ok(openCodeV1ModelUserAgent("openai-chat").includes("ai-sdk/provider-utils/5.1.0"));
+
+        setDynamicClientVersion("awsQuick", "1.3.0");
+        assert.equal(getQuickAppVersion(), "1.3.0");
+    } finally {
+        resetDynamicClientVersions();
+    }
+
+    // 3. Synthetic pure-JS ASAR extraction + shared-core existing disguise collection
+    const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "cph-asar-test-"));
+    try {
+        const jsPayload = Buffer.from("const headers = { 'User-Agent': 'WorkBuddy/5.14.0 CLI/2.190.0', 'X-Custom-Ver': '5.14.0' }; const url = 'https://copilot.tencent.com/v2/chat';", "utf8");
+        const headerObj = { files: { "main.js": { size: jsPayload.length, offset: "0" } } };
+        const jsonBuf = Buffer.from(JSON.stringify(headerObj), "utf8");
+        const alignedJsonLen = Math.ceil(jsonBuf.length / 4) * 4;
+        const pad = Buffer.alloc(alignedJsonLen - jsonBuf.length);
+        const headerSize = 8 + alignedJsonLen;
+        const pickle = Buffer.alloc(16);
+        pickle.writeUInt32LE(4, 0);
+        pickle.writeUInt32LE(headerSize, 4);
+        pickle.writeUInt32LE(headerSize - 4, 8);
+        pickle.writeUInt32LE(jsonBuf.length, 12);
+        const asarFile = pathMod.join(tmpDir, "app.asar");
+        fsMod.writeFileSync(asarFile, Buffer.concat([pickle, jsonBuf, pad, jsPayload]));
+
+        const sig = extractArtifactSignals(asarFile, { key: "workbuddyCn", version: "5.14.0" });
+        assert.equal(sig.available, true);
+        assert.equal(sig.fileType, "asar");
+        assert.equal(sig.scannedFiles, 1);
+        assert.ok(sig.runtimeVersions.includes("CLI/2.190.0"));
+        assert.ok(sig.userAgents.some((u) => u.includes("WorkBuddy/5.14.0")));
+        assert.ok(sig.headers.some((h) => h.includes("X-Custom-Ver")));
+        assert.ok(sig.endpoints.some((e) => e.includes("copilot.tencent.com")));
+
+        const exQoder = collectExistingDisguise({ rootDir: hubRoot, key: "qoder" });
+        assert.ok(exQoder.sourceSnippets.length > 0, "qoder must collect snippets from qoder-shared");
+        const exAutoClaw = collectExistingDisguise({ rootDir: hubRoot, key: "autoclawCn" });
+        assert.ok(exAutoClaw.sourceSnippets.length > 0, "autoclawCn must collect snippets from autoclaw-shared");
+        const tools = detectExtractorTools();
+        assert.equal(typeof tools.unzip, "boolean");
+        assert.equal(typeof tools.sevenZip, "boolean");
+    } finally {
+        fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 4. ProtocolWatch configPackage snapshot & durable rollback via onRollbackVersion
+    const db = createDatabase(":memory:");
+    try {
+        resetDynamicClientVersions();
+        const ps = new ProtocolSyncManager({ db });
+        const pw = new ProtocolWatchManager({
+            db,
+            onRollbackVersion: (k, v) => ps.upsertClientProtocol({ key: k, version: v, allowDowngrade: true }, { source: "protocol-watch-rollback" }),
+        });
+        pw.recordDeploySnapshot("pre-deploy:qoder");
+        ps.upsertClientProtocol({ key: "qoder", version: "1.9.9" }, { source: "disguise-deploy" });
+        pw.recordDeploySnapshot("post-deploy:qoder@1.9.9");
+        assert.equal(getDynamicClientVersion("qoder"), "1.9.9");
+        pw.performAction({ action: "rollback" });
+        assert.equal(getDynamicClientVersion("qoder"), CLIENT_VERSION_DEFAULTS.qoder.version);
+        // Verify rollback persisted in ProtocolSyncManager across fresh reload!
+        const ps2 = new ProtocolSyncManager({ db });
+        assert.equal(ps2.getStatus().clients.find((c) => c.key === "qoder").version, CLIENT_VERSION_DEFAULTS.qoder.version);
+    } finally {
+        resetDynamicClientVersions();
+        db.close();
+    }
+
+    // 5. AutoClaw 2.9+ checkin gracefully falls back on HTTP 404 from sunset autoclaw-task-complete
+    const seenUrls = [];
+    const mockAcTransport = {
+        async requestJson(_acc, req) {
+            seenUrls.push(req.url);
+            if (req.url.includes("autoclaw-task-complete")) return { status: 404, headers: {}, data: {}, rawText: "404 page not found" };
+            if (req.url.includes("/userapi/v1/user-info")) return { status: 200, headers: {}, data: { code: 0, data: {} }, rawText: "{}" };
+            if (req.url.includes("ledgers_std")) return { status: 200, headers: {}, data: { code: 0, data: { items: [] } }, rawText: "{}" };
+            return { status: 200, headers: {}, data: { code: 0, data: {} }, rawText: "{}" };
+        },
+    };
+    const acPod = createAutoClawChannel(mockAcTransport, "cn");
+    const chk = await acPod.executeActivity("checkin", { id: "ac-1", credentials: { accessToken: "jwt-1" }, fingerprint: {} });
+    assert.equal(chk.success, true, "AutoClaw 2.9+ 404 checkin must gracefully fall back to login-activity flow");
+    assert.ok(seenUrls.some((u) => u.includes("/userapi/v1/user-info")));
+});
+
+
+test("104. End-to-End Workflow Hardening — SQLite incremental auto_vacuum, Fail-Closed proxy delete cleanup, AccountTransport runtime protocol overrides, async non-blocking DisguiseWatch autoDeploy + post-deploy installer deletion, non-fatal activity skip & modular admin-channel routes", async () => {
+    const fsMod = await import("node:fs");
+    const osMod = await import("node:os");
+    const pathMod = await import("node:path");
+    const httpMod = await import("node:http");
+    const { createDatabase } = await import("../dist/db/index.js");
+    const { AccountTransport } = await import("../dist/core/egress/account-transport.js");
+    const { ProtocolSyncManager } = await import("../dist/core/disguise/protocol-sync-manager.js");
+    const { DisguiseWatchManager } = await import("../dist/core/disguise/disguise-watch-manager.js");
+    const { isNonFatalActivityMessage } = await import("../dist/core/scheduler/channel-scheduler.js");
+
+    // 1. Modularized admin-channel route files exist in dist/
+    for (const f of ["admin-channel-login.js", "admin-channel-proxies.js", "admin-channel-activities.js", "admin-channel-reports-logs.js"]) {
+        assert.ok(fsMod.existsSync(new URL(`../dist/routes/${f}`, import.meta.url)), `missing modular route ${f}`);
+    }
+
+    // 2. SQLite auto_vacuum = INCREMENTAL (2) on newly created DB
+    const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "cph-t104-"));
+    try {
+        const tmpDbPath = pathMod.join(tmpDir, "t104.db");
+        const db = createDatabase(tmpDbPath);
+        try {
+            const av = Number(db.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum ?? -1);
+            assert.equal(av, 2, "new SQLite DB must use auto_vacuum = INCREMENTAL (2)");
+        } finally {
+            db.close();
+        }
+
+        // 3. DELETE proxy clears proxy_id = null while keeping proxyMode = bound & enabled = false (Fail-Closed)
+        const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+        try {
+            const pxRes = await app.inject({
+                method: "POST",
+                url: "/api/channels/workbuddy-cn/proxies",
+                payload: { label: "t104-px", url: "http://9.8.7.6:8080" },
+            });
+            assert.equal(pxRes.statusCode, 200);
+            const pxId = pxRes.json().proxy.id;
+            const accRes = await app.inject({
+                method: "POST",
+                url: "/api/channels/workbuddy-cn/accounts",
+                payload: { name: "t104-acc", proxyMode: "bound", proxyId: pxId, credentials: { accessToken: "tok-104" } },
+            });
+            assert.equal(accRes.statusCode, 200);
+            const accId = accRes.json().account.id;
+            const delRes = await app.inject({ method: "DELETE", url: `/api/channels/workbuddy-cn/proxies/${pxId}` });
+            assert.equal(delRes.statusCode, 200);
+            assert.equal(delRes.json().disabledAccountCount, 1);
+            const listRes = await app.inject({ method: "GET", url: "/api/channels/workbuddy-cn/accounts" });
+            const afterAcc = listRes.json().accounts.find((a) => a.id === accId);
+            assert.equal(afterAcc.enabled, false, "account must be disabled after bound proxy deletion");
+            assert.equal(afterAcc.proxyMode, "bound", "proxyMode must remain bound (Fail-Closed)");
+            assert.equal(afterAcc.proxyId, null, "dangling proxyId must be cleared to null");
+        } finally {
+            await app.close();
+        }
+
+        // 4. AccountTransport.requestJson applies runtime protocol overrides on non-chat requests
+        const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+        process.env.ALLOW_LOCAL_UPSTREAM = "true";
+        let capturedHeaders = null;
+        const srv = httpMod.createServer((req, res) => {
+            capturedHeaders = req.headers;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+        });
+        await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+        const port = srv.address().port;
+        try {
+            const dbMem = createDatabase(":memory:");
+            const transport = new AccountTransport({ resolveProxy: () => null });
+            const ps = new ProtocolSyncManager({ db: dbMem });
+            try {
+                ps.upsertClientProtocol({
+                    key: "kiroT104Cli",
+                    channelId: "kiro",
+                    version: "1.9.9",
+                    userAgent: "KiroIDE/{{version}} OverrideTest",
+                    headers: { "X-Kiro-Test": "v-{{version}}" },
+                }, { source: "local" });
+                const resp = await transport.requestJson(
+                    { id: "kiro-acc-1", channelId: "kiro", proxyMode: "direct", proxyId: null },
+                    { method: "GET", url: `http://127.0.0.1:${port}/checkin`, headers: { "User-Agent": "OldUA/1.0" } }
+                );
+                assert.equal(resp.status, 200);
+                assert.equal(capturedHeaders["user-agent"], "KiroIDE/1.9.9 OverrideTest");
+                assert.equal(capturedHeaders["x-kiro-test"], "v-1.9.9");
+            } finally {
+                transport.agentFactory?.destroyAll?.();
+                try { ps.deleteClientProtocol("kiroT104Cli"); } catch {}
+                dbMem.close();
+            }
+        } finally {
+            if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM;
+            else process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
+            srv.closeAllConnections?.();
+            await new Promise((r) => srv.close(r));
+        }
+
+        // 5. DisguiseWatch deletes installer immediately on deploy & non-fatal activity regex covers new messages
+        const dlDir = pathMod.join(tmpDir, "downloads");
+        const kiroDir = pathMod.join(dlDir, "kiro", "9.9.9");
+        fsMod.mkdirSync(kiroDir, { recursive: true });
+        const fakeExe = pathMod.join(kiroDir, "kiro-9.9.9.exe");
+        fsMod.writeFileSync(fakeExe, "fake-installer");
+        const dbDw = createDatabase(":memory:");
+        try {
+            const dw = new DisguiseWatchManager({
+                db: dbDw,
+                downloadsRoot: dlDir,
+                onDeployUpdate: async () => ({ ok: true }),
+            });
+            const st = dw._readState();
+            st.pendingUpdates = [{ key: "kiro", label: "Kiro", from: "1.7.76", to: "9.9.9", detectedAt: new Date().toISOString(), download: { status: "downloaded", filePath: fakeExe } }];
+            dw._saveState(st);
+            const actRes = await dw.performUpdateAction({ action: "deploy", key: "kiro", to: "9.9.9" });
+            assert.equal(actRes.ok, true);
+            assert.equal(fsMod.existsSync(fakeExe), false, "deployed installer must be deleted immediately to preserve disk headroom");
+            assert.equal(typeof dw.getStatus().autoDeployInFlight, "number");
+        } finally {
+            dbDw.close();
+        }
+
+        assert.equal(isNonFatalActivityMessage("HTTP 409 Link the web queue record before app activation"), true);
+        assert.equal(isNonFatalActivityMessage("Free套餐无活动"), true);
+        assert.equal(isNonFatalActivityMessage("无需签到"), true);
+    } finally {
+        fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
 });

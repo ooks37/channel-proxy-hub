@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { ensureAccountFingerprint } from '../../core/disguise/fingerprint-store.js';
-import { buildZCodeBillingHeaders, buildZCodeIdentityHeaders, decodeJwtUserId, getEffectiveZCodeAppVersion, resolveZCodeJwtToken, setResolvedZCodeAppVersion, updateZCodeEndpointMapping, ZCODE_CLIENT_PLATFORM, ZCODE_LANGUAGE, ZCODE_OS_CATEGORY, ZCODE_OS_VERSION, ZCODE_REGIONS, ZCODE_TIMEZONE, } from './disguise.js';
+import { applyZCodeEndpointMapping, buildZCodeBillingHeaders, buildZCodeIdentityHeaders, decodeJwtUserId, getEffectiveZCodeAppVersion, resolveZCodeJwtToken, setResolvedZCodeAppVersion, updateZCodeEndpointMapping, ZCODE_CLIENT_PLATFORM, ZCODE_LANGUAGE, ZCODE_OS_CATEGORY, ZCODE_OS_VERSION, ZCODE_REGIONS, ZCODE_TIMEZONE, } from './disguise.js';
 import { zcodeCaptchaPool } from './captcha-pool.js';
 const PLAN_FAIL_LABEL = {
     1001: '套餐不存在',
@@ -213,7 +213,7 @@ export class ZCodeActivityRunner {
                 const url = `${this.bases.oauthBase}/releases/electron/manifest?platform=windows-x86_64&device_mid=${encodeURIComponent(fp.deviceMid || '')}&channel=1`;
                 const res = await this.transport.requestJson(account, {
                     method: 'GET',
-                    url,
+                    url: this.mapUrl(url),
                     headers: {
                         Accept: 'application/x-yaml,text/yaml,text/plain,*/*',
                         'X-Platform': 'windows-x86_64',
@@ -235,7 +235,9 @@ export class ZCodeActivityRunner {
         }
         return getEffectiveZCodeAppVersion();
     }
+    mapUrl(url) { return applyZCodeEndpointMapping(this.region, url); }
     async requestJsonWith429Retry(account, opts, allowRetry429 = true) {
+        opts = { ...opts, url: this.mapUrl(opts.url) };
         let res = await this.transport.requestJson(account, opts);
         if (allowRetry429 && res.status === 429) {
             if (!this.isTestEnv)
@@ -271,7 +273,7 @@ export class ZCodeActivityRunner {
             try {
                 const res = await this.transport.requestJson(account, {
                     method: 'POST',
-                    url,
+                    url: this.mapUrl(url),
                     headers: {
                         'Content-Type': 'application/json',
                         'User-Agent': `ZCode/${appVer}`,
@@ -1088,7 +1090,7 @@ export class ZCodeActivityRunner {
             const agentUrl = `${this.bases.oauthBase}/agent/configs?app_version=${encodeURIComponent(appVer)}&platform=${encodeURIComponent(ZCODE_CLIENT_PLATFORM)}`;
             const res = await this.transport.requestJson(account, {
                 method: 'GET',
-                url: agentUrl,
+                url: this.mapUrl(agentUrl),
                 headers,
                 timeoutMs: 10_000,
             });

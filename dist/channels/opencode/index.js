@@ -72,13 +72,14 @@ export function buildOpenCodeEngineUrl(baseUrl, protocol, model = '', stream = t
 // runtime version, and the canonical session/msg-id encodings the Zen free-tier
 // gate fingerprints (ses_ + descending timestamp + base62).
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
-export const OPENCODE_V1_CLIENT_VERSION = '2.5.1';
-export const OPENCODE_V1_BUN_VERSION = '1.4.5';
+export const OPENCODE_V1_CLIENT_VERSION = '2.6.7';
+export const OPENCODE_V1_BUN_VERSION = '1.4.4';
+export const OPENCODE_AI_SDK_UTILS_VERSION = '5.0.98';
 export const OPENCODE_V1_SDK_BY_PROTOCOL = {
-    'openai-chat': '5.0.88',
-    'google-gemini': '5.0.88',
-    'openai-responses': '5.0.88',
-    'anthropic-messages': '5.0.88',
+    'openai-chat': OPENCODE_AI_SDK_UTILS_VERSION,
+    'google-gemini': OPENCODE_AI_SDK_UTILS_VERSION,
+    'openai-responses': OPENCODE_AI_SDK_UTILS_VERSION,
+    'anthropic-messages': OPENCODE_AI_SDK_UTILS_VERSION,
 };
 // Input limits measured against the live upstream (2026-11-28, token-boundary
 // probes through the engine): the catalog metadata for these models is stale.
@@ -146,7 +147,8 @@ export function openCodeAscendingMsgId(nowMs = Date.now()) {
 }
 
 export function openCodeV1ModelUserAgent(protocol) {
-    const sdk = OPENCODE_V1_SDK_BY_PROTOCOL[protocol] || OPENCODE_V1_SDK_BY_PROTOCOL['openai-chat'];
+    const fallbackSdk = OPENCODE_V1_SDK_BY_PROTOCOL[protocol] || OPENCODE_AI_SDK_UTILS_VERSION;
+    const sdk = getDynamicClientVersion('aiSdkUtils', fallbackSdk);
     return `opencode/${getDynamicClientVersion('opencode', OPENCODE_V1_CLIENT_VERSION)} ai-sdk/provider-utils/${sdk} runtime/bun/${OPENCODE_V1_BUN_VERSION}`;
 }
 

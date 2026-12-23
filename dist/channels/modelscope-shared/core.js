@@ -1,17 +1,18 @@
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
-export const MODELSCOPE_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.59 Safari/537.36';
+export const MODELSCOPE_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.112 Safari/537.36';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export function getModelScopeWebUa() {
-    const chrome = getDynamicClientVersion('chrome', '159.0.8154.59');
+    const chrome = getDynamicClientVersion('chrome', '159.0.8154.112');
     return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome} Safari/537.36`;
 }
 // api-inference.modelscope.cn is an OpenAI-compatible endpoint; real callers
 // reach it through the official OpenAI SDK, whose own User-Agent is OpenAI/JS <ver>.
-export const MODELSCOPE_SDK_UA = 'OpenAI/JS 7.72.0';
+export const MODELSCOPE_OPENAI_JS_VERSION = '7.81.0';
+export const MODELSCOPE_SDK_UA = 'OpenAI/JS 7.81.0';
 export function getModelScopeSdkUa() {
-    return MODELSCOPE_SDK_UA;
+    return `OpenAI/JS ${getDynamicClientVersion('openaiJs', MODELSCOPE_OPENAI_JS_VERSION)}`;
 }
 const MODELSCOPE_IMAGE_GEN_IDS = new Set([
     'qwen/qwen-image',

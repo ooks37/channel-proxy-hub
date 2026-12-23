@@ -1,8 +1,67 @@
-import { healthPanel } from './cph-update-health.js?v=1.17.3';
-import { createVisibility } from './cph-visibility.js?v=1.17.3';
+import { healthPanel } from './cph-update-health.js?v=1.20.0';
+import { createVisibility } from './cph-visibility.js?v=1.20.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.17.3';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.17.3';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.20.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.20.0';
+// ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
+const CPH_APP_VERSION = '1.18.5';
+function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }
+// Axis/token unit ladder: 亿 → 万 → K → raw. Never renders a nonzero tick as「0亿」.
+function cphFmtAxis(v) {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || n === 0) return '0';
+  const abs = Math.abs(n);
+  if (abs >= 1e8) return cphTrimNum(n / 1e8, abs >= 1e10 ? 1 : 2) + '亿';
+  if (abs >= 1e4) return cphTrimNum(n / 1e4, abs >= 1e7 ? 0 : abs >= 1e6 ? 1 : 2) + '万';
+  if (abs >= 1e3) return cphTrimNum(n / 1e3, 1) + 'K';
+  if (abs >= 1) return cphTrimNum(n, abs >= 100 ? 0 : 1);
+  return cphTrimNum(n, 3);
+}
+const cphFmtTokSmart = cphFmtAxis;
+function cphConfirmDanger(msg) {
+  if (typeof window === 'undefined') return false;
+  const tail = /不可撤销|立即失效/.test(msg) ? '' : '\n\n此操作不可撤销。';
+  return window.confirm(`⚠️ 危险操作，请确认\n\n${msg}${tail}`);
+}
+function cphSkeleton(h, label, rows = 4) {
+  return h('section', { class: 'panel cph-skeleton', 'aria-busy': 'true', 'aria-label': label, style: { padding: '22px' } }, [
+    h('div', { class: 'row', style: { gap: '10px', 'align-items': 'center', 'margin-bottom': '16px' } }, [
+      h('span', { class: 'cph-spinner' }),
+      h('span', { class: 'text-muted', style: { 'font-size': '13px' } }, label),
+    ]),
+    ...Array.from({ length: rows }, (_, i) => h('div', {
+      key: `sk-${i}`, 'aria-hidden': 'true',
+      style: { height: '14px', 'border-radius': '6px', background: 'var(--border)', opacity: String(0.55 - i * 0.09), width: `${92 - i * 13}%`, 'margin-bottom': '10px' },
+    })),
+  ]);
+}
+const CPH_STICKY_OP_STYLE = { position: 'sticky', right: '0', background: 'var(--surface, #fff)', 'z-index': 2, 'box-shadow': '-6px 0 8px -6px rgba(15,23,42,0.28)', 'white-space': 'nowrap' };
+function cphPager(h, { page, total, pageSize = 50, onPage }) {
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  if (total <= pageSize) return null;
+  const cur = Math.min(Math.max(1, page), pages);
+  return h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'justify-content': 'space-between', padding: '10px 2px 2px', 'font-size': '12px' } }, [
+    h('span', { class: 'text-muted' }, `第 ${cur} / ${pages} 页 · 共 ${total} 条 · 每页 ${pageSize} 条 · ← 表格可横向滚动，操作列已固定 →`),
+    h('div', { class: 'row', style: { gap: '6px' } }, [
+      h('button', { type: 'button', class: 'btn sm', disabled: cur <= 1, onClick: () => onPage(cur - 1) }, '上一页'),
+      h('button', { type: 'button', class: 'btn sm', disabled: cur >= pages, onClick: () => onPage(cur + 1) }, '下一页'),
+    ]),
+  ]);
+}
+function cphFmtDurationSec(sec) {
+  const t = Math.max(0, Math.floor(Number(sec || 0)));
+  const d = Math.floor(t / 86400), hr = Math.floor((t % 86400) / 3600), m = Math.floor((t % 3600) / 60);
+  if (d > 0) return `${d}天${hr}时`;
+  if (hr > 0) return `${hr}时${m}分`;
+  if (m > 0) return `${m}分${t % 60}秒`;
+  return `${t}秒`;
+}
+// 0 samples must not read as 100% success.
+function cphRateText(rate, samples) {
+  if (!samples || Number(samples) <= 0 || rate == null || !Number.isFinite(Number(rate))) return '—';
+  return `${Math.round(Number(rate) * 1000) / 10}%`;
+}
+
 // Auto-heal stale Safari cached main bundle (one-shot per version)
 try{if(typeof window!=='undefined'&&globalThis.__CPH_BUNDLE_VER__!=='20261213f'&&!sessionStorage.getItem('cph_bver_20261213f')){sessionStorage.setItem('cph_bver_20261213f','1');window.location.replace(window.location.pathname+'?_v=20261213f'+window.location.hash);}}catch{}
 export function create_GlobalOverviewView() {
@@ -65,7 +124,7 @@ watch(() => __props.initialTab, (v) => {
   if (v && VALID_TABS.includes(v) && activeTab.value !== v) activeTab.value = v;
 });
 const data = ref(null);
-const loading = ref(false);
+const loading = ref(true); // first frame is skeleton, never 0/empty
 const errorMsg = ref('');
 const syncingQuotas = ref(false);
 const savingSettings = ref(false);
@@ -167,13 +226,7 @@ const fmtShortDate = (ts) => {
   const pad = (n) => String(n).padStart(2, '0');
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 };
-const fmtCompactTok = (n) => {
-  const v = Number(n || 0);
-  if (!Number.isFinite(v) || v <= 0) return '0';
-  if (v >= 1e6) return (v / 1e6).toFixed(2).replace(/\.?0+$/, '') + 'M';
-  if (v >= 1e3) return (v / 1e3).toFixed(v >= 1e5 ? 0 : 1).replace(/\.0$/, '') + 'K';
-  return String(Math.round(v));
-};
+const fmtCompactTok = (n) => cphFmtAxis(n);
 const fmtMs = (ms) => {
   const v = Number(ms || 0);
   if (!Number.isFinite(v) || v <= 0) return '0ms';
@@ -222,10 +275,10 @@ const fmtDuration = (sec) => {
 };
 const fmtRelTime = (ts) => {
   const diff = Math.max(0, Math.floor((Date.now() - Number(ts || 0)) / 1000));
-  if (diff < 60) return diff + 's前';
-  if (diff < 3600) return Math.floor(diff / 60) + 'm前';
-  if (diff < 86400) return Math.floor(diff / 3600) + 'h前';
-  return Math.floor(diff / 86400) + 'd前';
+  if (diff < 60) return diff + '秒前';
+  if (diff < 3600) return Math.floor(diff / 60) + '分钟前';
+  if (diff < 86400) return Math.floor(diff / 3600) + '小时前';
+  return Math.floor(diff / 86400) + '天前';
 };
 const usageTone = (pctVal) => {
   const v = Number(pctVal || 0);
@@ -269,17 +322,7 @@ const pMonth = computed(() => periodsInfo.value.month || {});
 const pPrevMonth = computed(() => periodsInfo.value.prevMonth || {});
 const pPrevMonthSame = computed(() => periodsInfo.value.prevMonthSameDay || {});
 const scopedOv = computed(() => data.value?.scopedOverview || ov.value);
-const fmtTok = (n) => {
-  const v = Number(n || 0);
-  if (!Number.isFinite(v) || v === 0) return '0 亿';
-  const yi = v / 1e8;
-  const abs = Math.abs(v);
-  if (abs >= 1e10) return yi.toFixed(1).replace(/\.0$/, '') + ' 亿';
-  if (abs >= 1e8) return yi.toFixed(2).replace(/\.00$/, '') + ' 亿';
-  if (abs >= 1e6) return yi.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
-  if (abs >= 1e4) return yi.toFixed(4).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
-  return yi.toFixed(6).replace(/0+$/, '').replace(/\.$/, '') + ' 亿';
-};
+const fmtTok = (n) => cphFmtTokSmart(n); // 亿/万/K/原始自动切换，杜绝 0.001亿
 const deltaBadge = (cur, prev, prefix = '') => {
   const c = Number(cur || 0);
   const p = Number(prev || 0);
@@ -343,7 +386,7 @@ const sortedPeriodChannels = computed(() => {
 const maxRankModelTok = computed(() => Math.max(1, ...modelList.value.map((m) => Number(m.totalTokens || 0))));
 const maxRankKeyTok = computed(() => Math.max(1, ...apiKeyList.value.map((k) => Number(k.totalTokens || 0))));
 const maxRankChTok = computed(() => Math.max(1, ...visibleChannels.value.map((c) => Number(getChannelMetrics(c)?.totalTokens || 0))));
-const channelsCount = computed(() => data.value?.channels?.length || 15);
+const channelsCount = computed(() => (data.value ? (data.value.channels?.length || 0) : '…'));
 const stickyList = computed(() => data.value?.stickySessions || []);
 const cooldownList = computed(() => data.value?.activeCooldowns || []);
 const modelList = computed(() => data.value?.byModel || []);
@@ -396,7 +439,7 @@ const liveStats = computed(() => {
   const rows = logRows.value || [];
   const count = rows.length;
   if (!count) {
-    return { count: 0, okRate: 100, errCount: 0, avgLatencyMs: 0, avgTtftMs: 0, avgTps: 0, totalTokens: 0, cachedTokens: 0, cacheRate: 0, failoverCount: 0 };
+    return { count: 0, okRate: null, errCount: 0, avgLatencyMs: 0, avgTtftMs: 0, avgTps: 0, totalTokens: 0, cachedTokens: 0, cacheRate: 0, failoverCount: 0 };
   }
   let ok = 0, latSum = 0, ttftSum = 0, ttftCnt = 0, tpsSum = 0, tpsCnt = 0, inTok = 0, outTok = 0, cacheTok = 0, fo = 0;
   for (const r of rows) {
@@ -430,7 +473,7 @@ const globalRetryNum = computed(() => Number(inlineSettings.value.maxRetries ?? 
 
 const SUB_TABS = computed(() => [
   { id: 'summary', label: '运行总览', icon: 'chart', badge: null },
-  { id: 'live', label: '实时流水', icon: 'log', badge: logTotalCount.value || null },
+  { id: 'live', label: '实时流水', icon: 'log', badge: data.value ? (logTotalCount.value || null) : '…' },
 ]);
 
 function switchTab(id) {
@@ -480,15 +523,7 @@ function renderCharts() {
   const w12 = data.value.weekly12w || [];
   const m12 = data.value.monthly12m || [];
 
-  const compactYAxis = (v) => {
-    const n = Number(v || 0);
-    if (!Number.isFinite(n) || n === 0) return '0';
-    const yi = n / 1e8;
-    const abs = Math.abs(n);
-    if (abs >= 1e8) return yi.toFixed(1).replace(/\.0$/, '') + '亿';
-    if (abs >= 1e6) return yi.toFixed(2).replace(/0+$/, '').replace(/\.$/, '') + '亿';
-    return yi.toFixed(4).replace(/0+$/, '').replace(/\.$/, '') + '亿';
-  };
+  const compactYAxis = cphFmtAxis;
 
   if (activeTab.value === 'summary') {
     if (trendEl.value) {
@@ -503,10 +538,10 @@ function renderCharts() {
             const idx = params?.[0]?.dataIndex ?? 0;
             const p = pts[idx];
             if (!p) return '';
-            const sr = Math.round((p.successRate ?? 1) * 1000) / 10;
+            const sr = cphRateText(p.successRate, p.requests);
             const cr = Math.round((p.cacheHitRate ?? 0) * 1000) / 10;
             return `<div style="font-weight:700;margin-bottom:4px">${p.hourKey}</div>` +
-              `<div>请求：${fmtNum(p.requests)} 次（成功 ${sr}% · 均响 ${p.avgLatencyMs || 0}ms）</div>` +
+              `<div>请求：${fmtNum(p.requests)} 次（成功 ${sr} · 均响 ${p.avgLatencyMs || 0}ms）</div>` +
               `<div>总 Tokens：<strong>${fmtTok(p.totalTokens)}</strong> <span style="color:#64748b;font-size:11px">(${Number(p.totalTokens || 0).toLocaleString()})</span> · 预估积分 ${fmtCredits(p.creditsCost || 0)}</div>` +
               `<div style="font-size:11px;color:#475569">净输入 ${fmtTok(p.uncachedInputTokens)} · 缓存节省 ${fmtTok(p.cachedTokens)} (${cr}%) · 输出 ${fmtTok(p.outputTokens)}</div>`;
           },
@@ -596,10 +631,10 @@ function renderCharts() {
             const p = pts[idx];
             if (!p) return '';
             const title = p.monthKey || (p.rangeLabel ? `周 ${p.startDay} ~ ${p.endDay}` : p.dayKey);
-            const sr = Math.round((p.successRate ?? 1) * 1000) / 10;
+            const sr = cphRateText(p.successRate, p.requests);
             const cr = Math.round((p.cacheHitRate ?? 0) * 1000) / 10;
             return `<div style="font-weight:700;margin-bottom:4px">${title}</div>` +
-              `<div>请求：${fmtNum(p.requests)} 次（成功 ${sr}%） · 积分 ${fmtCredits(p.creditsCost || 0)}</div>` +
+              `<div>请求：${fmtNum(p.requests)} 次（成功 ${sr}） · 积分 ${fmtCredits(p.creditsCost || 0)}</div>` +
               `<div>总 Tokens：<strong>${fmtTok(p.totalTokens)}</strong> <span style="color:#64748b;font-size:11px">(${Number(p.totalTokens || 0).toLocaleString()})</span>（缓命中 ${cr}%）</div>` +
               `<div style="font-size:11px;color:#475569">净输入 ${fmtTok(p.uncachedInputTokens)} · 缓存 ${fmtTok(p.cachedTokens)} · 输出 ${fmtTok(p.outputTokens)}</div>`;
           },
@@ -613,7 +648,7 @@ function renderCharts() {
           axisLabel: { color: '#64748B', fontSize: 11, rotate: gran === 'weekly12' ? 18 : 0 },
         },
         yAxis: [
-          { type: 'value', name: 'Tokens (亿)', nameGap: 12, nameTextStyle: { color: '#64748B', fontSize: 10.5 }, axisLabel: { color: '#64748B', fontSize: 11, formatter: compactYAxis }, splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } } },
+          { type: 'value', name: 'Tokens', nameGap: 12, nameTextStyle: { color: '#64748B', fontSize: 10.5 }, axisLabel: { color: '#64748B', fontSize: 11, formatter: compactYAxis }, splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } } },
           { type: 'value', name: '积分', nameGap: 12, nameTextStyle: { color: '#64748B', fontSize: 10.5 }, axisLabel: { color: '#64748B', fontSize: 11 }, splitLine: { show: false } },
         ],
         series: [
@@ -668,7 +703,7 @@ function renderCharts() {
         axisLabel: { color: '#64748B', fontSize: 11 },
       },
       yAxis: [
-        { type: 'value', name: 'Tokens', axisLabel: { color: '#64748B', fontSize: 11 }, splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } } },
+        { type: 'value', name: 'Tokens', axisLabel: { color: '#64748B', fontSize: 11, formatter: cphFmtAxis }, splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } } },
         { type: 'value', name: '粘性%', max: 100, axisLabel: { color: '#64748B', fontSize: 11, formatter: '{value}%' }, splitLine: { show: false } },
       ],
       series: [
@@ -1048,6 +1083,7 @@ async function copyCurlReplay(row) {
 
 async function saveInlineSettings(isRetryPanel) {
   if (savingSettings.value) return;
+  if (!settingsDirty.value) { emit('notify', '无未保存修改，无需保存'); return; }
   savingSettings.value = true;
   try {
     const payload = {
@@ -1088,6 +1124,7 @@ async function evictSticky(stickyKey) {
 const cacheStats = computed(() => data.value?.cacheStats || { size: 0, hits: 0, misses: 0, stores: 0, hitRate: 0 });
 
 async function clearAllSticky() {
+  if (!cphConfirmDanger('确定清空全部活跃粘性会话吗？进行中的会话将重新选号。')) return;
   try {
     const res = await rt().apiFetch('/api/global-router/sticky', { method: 'DELETE' });
     emit('notify', `已清空 ${res.cleared} 条活跃粘性会话`);
@@ -1098,6 +1135,7 @@ async function clearAllSticky() {
 }
 
 async function clearResponseCache() {
+  if (!cphConfirmDanger('确定清空全部网关响应缓存吗？')) return;
   try {
     const res = await rt().apiFetch('/api/global/cache', { method: 'DELETE' });
     emit('notify', `已清空 ${res.cleared || 0} 条网关响应缓存`);
@@ -1159,6 +1197,7 @@ function exportLogs(fmt) {
 }
 
 async function deduplicateLogs() {
+  if (!cphConfirmDanger('确定合并并删除突发 429 排队产生的冗余流水吗？被删除的流水无法恢复。')) return;
   try {
     const res = await rt().apiFetch('/api/logs/deduplicate', { method: 'POST', body: JSON.stringify({ windowMs: 30000 }) });
     emit('notify', res?.deletedRows > 0 ? `已合并 ${res.groupsMerged} 组突发 429 排队日志，清理 ${res.deletedRows} 条冗余记录` : '当前日志已很干净，无需合并');
@@ -1171,7 +1210,7 @@ async function deduplicateLogs() {
 
 async function clearLogs() {
   const scopeDesc = filters.value.channelId ? `专区 [${filters.value.channelId}] 的` : '全站全部专区的';
-  if (!confirm(`确定清空${scopeDesc}请求流水吗？`)) return;
+  if (!cphConfirmDanger(`确定清空${scopeDesc}请求流水吗？清空后统计与审计记录将一并消失。`)) return;
   try {
     const qs = filters.value.channelId ? `?channelId=${encodeURIComponent(filters.value.channelId)}&type=requests` : '?type=requests';
     const res = await rt().apiFetch(`/api/logs${qs}`, { method: 'DELETE' });
@@ -1271,7 +1310,7 @@ onUnmounted(() => {
   disposeCharts();
 });
 
-const __returned__ = { podVis, visibleChannels, podVisItems, hideBlocked429Preview, deduplicateLogs, logLimit, liveLogs, liveLogsTotal, liveLogsLoading, liveStreaming, liveLastUpdatedAt, detailTab, hasActiveLogFilters, logTotalCount, logTotalPages, logCurrentPage, liveStats, fmtShortTime, fmtShortDate, fmtCompactTok, fmtMs, fmtStrategy, loadLiveLogs, onSearchInput, clearAllFilters, setQuickFilter, changeLogLimit, goFirstLogPage, copyDetailText, CreditTokenRatioTab, selectedPeriod, analyticsChannelId, intradayMode, historyGranularity, rankingTab, channelTableScope, periodsInfo, pMeta, pToday, pYesterday, pWeek, pLast7d, pPrev7d, pMonth, pPrevMonth, pPrevMonthSame, scopedOv, fmtTok, deltaBadge, monthDailyAvgTokens, monthProjectedTokens, PERIOD_LABELS, activePeriodLabel, setGlobalPeriod, effectiveChannelScope, getChannelMetrics, sortedPeriodChannels, maxRankModelTok, maxRankKeyTok, maxRankChTok, srv, runningProactive, copiedHomeEp, fmtBytes, fmtDuration, fmtRelTime, usageTone, goHash, copyHomeV1, triggerProactiveRefresh, sortedChannels, recentPreview, podActiveCount, capiTotalCount, VALID_TABS, LOG_LIMIT, CphIcon, emit, parseHashTab, activeTab, data, loading, errorMsg, syncingQuotas, savingSettings, syncStickyToChannels, clearRetryOverridesOnSave, detailRow, openDetailRow, inFlightList, logOffset, nowTick, filters, inlineSettings, trendEl, dailyEl, cacheChartEl, creditChartEl, creditChartMode, creditChannelFilter, creditSort, filteredAccountList, automationChannels, autoRefreshSec, runningCheckins, togglingAutoCid, runAllCheckins, toggleChannelAutoCheckin, copyCurlReplay, get trendChart() { return trendChart }, set trendChart(v) { trendChart = v }, get dailyChart() { return dailyChart }, set dailyChart(v) { dailyChart = v }, get cacheChart() { return cacheChart }, set cacheChart(v) { cacheChart = v }, get secTimer() { return secTimer }, set secTimer(v) { secTimer = v }, rt, fmtNum, brand, expiryInfo, rowTps, fmtDebug, pct, fmtCredits, fmtTime, parseTrace, ov, channelsCount, stickyList, cooldownList, modelList, accountList, apiKeyList, logRows, failoverInfo, globalRetryNum, SUB_TABS, switchTab, disposeCharts, resizeCharts, CHART_TOOLTIP_STYLE, renderCharts, loadOverview, resetLogQuery, pageLogs, refreshInFlight, abortInFlight, syncAllQuotas, saveInlineSettings, cacheStats, evictSticky, clearAllSticky, clearResponseCache, clearCooldown, exportLogs, clearLogs, onHashChange, ref, computed, watch, onMounted, onUnmounted, nextTick }
+const __returned__ = { podVis, visibleChannels, podVisItems, hideBlocked429Preview, deduplicateLogs, logLimit, liveLogs, liveLogsTotal, liveLogsLoading, liveStreaming, liveLastUpdatedAt, detailTab, hasActiveLogFilters, logTotalCount, logTotalPages, logCurrentPage, liveStats, fmtShortTime, fmtShortDate, fmtCompactTok, fmtMs, fmtStrategy, loadLiveLogs, onSearchInput, clearAllFilters, setQuickFilter, changeLogLimit, goFirstLogPage, copyDetailText, CreditTokenRatioTab, selectedPeriod, analyticsChannelId, intradayMode, historyGranularity, rankingTab, channelTableScope, periodsInfo, pMeta, pToday, pYesterday, pWeek, pLast7d, pPrev7d, pMonth, pPrevMonth, pPrevMonthSame, scopedOv, fmtTok, deltaBadge, monthDailyAvgTokens, monthProjectedTokens, PERIOD_LABELS, activePeriodLabel, setGlobalPeriod, effectiveChannelScope, getChannelMetrics, sortedPeriodChannels, maxRankModelTok, maxRankKeyTok, maxRankChTok, srv, runningProactive, copiedHomeEp, fmtBytes, fmtDuration, fmtRelTime, usageTone, goHash, copyHomeV1, triggerProactiveRefresh, sortedChannels, recentPreview, podActiveCount, capiTotalCount, VALID_TABS, LOG_LIMIT, CphIcon, emit, parseHashTab, activeTab, data, loading, errorMsg, syncingQuotas, savingSettings, settingsDirty, syncStickyToChannels, clearRetryOverridesOnSave, detailRow, openDetailRow, inFlightList, logOffset, nowTick, filters, inlineSettings, trendEl, dailyEl, cacheChartEl, creditChartEl, creditChartMode, creditChannelFilter, creditSort, filteredAccountList, automationChannels, autoRefreshSec, runningCheckins, togglingAutoCid, runAllCheckins, toggleChannelAutoCheckin, copyCurlReplay, get trendChart() { return trendChart }, set trendChart(v) { trendChart = v }, get dailyChart() { return dailyChart }, set dailyChart(v) { dailyChart = v }, get cacheChart() { return cacheChart }, set cacheChart(v) { cacheChart = v }, get secTimer() { return secTimer }, set secTimer(v) { secTimer = v }, rt, fmtNum, brand, expiryInfo, rowTps, fmtDebug, pct, fmtCredits, fmtTime, parseTrace, ov, channelsCount, stickyList, cooldownList, modelList, accountList, apiKeyList, logRows, failoverInfo, globalRetryNum, SUB_TABS, switchTab, disposeCharts, resizeCharts, CHART_TOOLTIP_STYLE, renderCharts, loadOverview, resetLogQuery, pageLogs, refreshInFlight, abortInFlight, syncAllQuotas, saveInlineSettings, cacheStats, evictSticky, clearAllSticky, clearResponseCache, clearCooldown, exportLogs, clearLogs, onHashChange, ref, computed, watch, onMounted, onUnmounted, nextTick }
 Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true })
 return __returned__
 }
@@ -2084,10 +2123,13 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
       ? (_openBlock(), _createElementBlock("div", _hoisted_16, [
           _createElementVNode("section", _hoisted_17, [
             ($setup.loading)
-              ? (_openBlock(), _createElementBlock("div", _hoisted_18, [...(_cache[36] || (_cache[36] = [
-                  _createElementVNode("span", { class: "cph-spinner" }, null, -1 /* CACHED */),
-                  _createElementVNode("span", null, "正在加载全站总览报表...", -1 /* CACHED */)
-                ]))]))
+              ? (_openBlock(), _createElementBlock("div", { class: "cph-skeleton", "aria-busy": "true", style: { padding: "22px", width: "100%" } }, [
+                  _createElementVNode("div", { class: "row", style: { gap: "10px", "align-items": "center", "margin-bottom": "16px" } }, [
+                    _createElementVNode("span", { class: "cph-spinner" }),
+                    _createElementVNode("span", { class: "text-muted" }, "正在加载全站总览报表...")
+                  ]),
+                  ...[92, 79, 66, 53].map((w, i) => _createElementVNode("div", { key: "ov-sk-" + i, "aria-hidden": "true", style: { height: "14px", "border-radius": "6px", background: "var(--border)", opacity: String(0.55 - i * 0.09), width: w + "%", "margin-bottom": "10px" } }))
+                ]))
               : (_openBlock(), _createElementBlock("div", _hoisted_19, [
                   _createElementVNode("div", _hoisted_20, _toDisplayString($setup.errorMsg || '暂无全站统计数据'), 1 /* TEXT */),
                   _createElementVNode("button", {
@@ -2689,7 +2731,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                             })
                                     }, _toDisplayString($setup.brand(ch.channelId).icon), 5),
                                     _createElementVNode("strong", _hoisted_52, _toDisplayString(ch.name), 1),
-                                    _createElementVNode("span", { class: _normalizeClass(["pill", ch.supportsAutoRefresh ? "green" : (ch.channelId === "custom-api" || ch.channelId === "opencode") ? "blue" : "amber"]), style: {"font-size":"10px","padding":"0 5px"}, title: ch.supportsAutoRefresh ? `该渠道支持凭证自动续期（已备续期凭据 ${ch.renewableAccountCount || 0}/${ch.accountCount || 0} 个账号）` : (ch.channelId === "custom-api" || ch.channelId === "opencode") ? "官方静态 API Key 长期有效无需续期" : "不支持后台自动续期（固定 Key 长期有效，Cookie/JWT 过期需手动更新）" }, _toDisplayString(ch.supportsAutoRefresh ? (ch.accountCount > 0 ? `⟳ 可续期 (${ch.renewableAccountCount || 0}/${ch.accountCount})` : "⟳ 可续期") : (ch.channelId === "custom-api" || ch.channelId === "opencode") ? "固定Key" : "固定Key/手动换证"), 11, ["title"])
+                                    _createElementVNode("span", { class: _normalizeClass(["pill", ch.supportsAutoRefresh ? "green" : (["custom-api", "opencode", "modelscope-cn", "modelscope-intl", "stepcode"].includes(ch.channelId)) ? "blue" : "amber"]), style: {"font-size":"10px","padding":"0 5px"}, title: ch.supportsAutoRefresh ? `支持后台自动续期（已备续期凭据 ${ch.renewableAccountCount || 0}/${ch.accountCount || 0} 个账号）` : (["custom-api", "opencode", "modelscope-cn", "modelscope-intl", "stepcode"].includes(ch.channelId)) ? "长期固定 API Key / 匿名引擎，无需续期" : "不支持自动续期（Cookie/Session 过期后需手动重新登录）" }, _toDisplayString(ch.supportsAutoRefresh ? (ch.accountCount > 0 ? `⟳ 可自动续期 (${ch.renewableAccountCount || 0}/${ch.accountCount})` : "⟳ 可自动续期") : (["custom-api", "opencode", "modelscope-cn", "modelscope-intl", "stepcode"].includes(ch.channelId)) ? "长期Key·免续期" : "不可续期·过期重登"), 11, ["title"])
                                   ], 8, _hoisted_51)
                                 ]),
                                 _createElementVNode("td", _hoisted_53, [
@@ -2759,7 +2801,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                             _createElementVNode("div", { class: "cph-live-metrics tabular" }, [
                               _createElementVNode("span", { class: "cph-lm-item" }, [
                                 _createElementVNode("span", { class: "cph-lm-k" }, "本页成功"),
-                                _createElementVNode("strong", { class: _normalizeClass([$setup.liveStats.okRate >= 95 ? "text-emerald" : $setup.liveStats.okRate >= 80 ? "text-amber" : "text-danger"]) }, _toDisplayString($setup.liveStats.okRate) + "%", 3)
+                                _createElementVNode("strong", { class: _normalizeClass([$setup.liveStats.okRate == null ? "text-muted" : $setup.liveStats.okRate >= 95 ? "text-emerald" : $setup.liveStats.okRate >= 80 ? "text-amber" : "text-danger"]) }, $setup.liveStats.okRate == null ? "—（暂无样本）" : _toDisplayString($setup.liveStats.okRate) + "%", 3)
                               ]),
                               _createElementVNode("span", { class: "cph-lm-item" }, [
                                 _createElementVNode("span", { class: "cph-lm-k" }, "均首字"),
@@ -3769,15 +3811,7 @@ const CAPI_PRESETS = [
   { label: 'Ollama 本地', tag: '本地', prefix: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
 ];
 
-function fmtTokCompact(n) {
-  const v = Number(n || 0);
-  if (!Number.isFinite(v) || v === 0) return '0';
-  const abs = Math.abs(v);
-  if (abs >= 1e8) return (v / 1e8).toFixed(2).replace(/\.00$/, '') + ' 亿';
-  if (abs >= 1e6) return (v / 1e6).toFixed(2).replace(/\.?0+$/, '') + 'M';
-  if (abs >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
-  return String(Math.round(v));
-}
+function fmtTokCompact(n) { return cphFmtAxis(n); }
 
 function previewCustomApiUrl(rawBaseUrl, kind) {
   const trimmed = String(rawBaseUrl || '').trim();
@@ -4009,6 +4043,7 @@ return defineComponent({
     }
 
     const loading = ref(true);
+    const loadError = ref('');
     const accounts = ref([]);
     const proxies = ref([]);
     const models = ref([]);
@@ -4251,6 +4286,7 @@ return defineComponent({
     }
 
     async function loadAll() {
+      loadError.value = '';
       try {
         const [aRes, pRes, mRes, rRes] = await Promise.all([
           zt('/api/channels/custom-api/accounts'),
@@ -4276,7 +4312,8 @@ return defineComponent({
         };
         emit('refresh-sidebar');
       } catch (err) {
-        emit('notify', err.message || '加载自定义 API 数据失败');
+        loadError.value = err.message || '加载自定义 API 数据失败';
+        emit('notify', loadError.value, 'error');
       } finally {
         loading.value = false;
       }
@@ -4675,7 +4712,7 @@ return defineComponent({
       }
     }
     async function deleteEndpoint(ep) {
-      if (!confirm(`确定删除自定义 API 端点「${ep.name}」及其 ${ep.keyCount || 0} 把密钥吗？此操作不可撤销。`)) return;
+      if (!cphConfirmDanger(`确定删除自定义 API 端点「${ep.name}」及其 ${ep.keyCount || 0} 把密钥吗？此操作不可撤销。`)) return;
       setBusy(`${ep.id}:del`, true);
       try {
         await zt(`/api/channels/custom-api/accounts/${ep.id}`, { method: 'DELETE' });
@@ -4725,7 +4762,7 @@ return defineComponent({
     async function runBulkAction(action, extra = {}) {
       const ids = Array.from(selectedIds.value);
       if (!ids.length || bulkBusy.value) return;
-      if (action === 'delete' && !confirm(`确定批量删除选中的 ${ids.length} 个端点吗？`)) return;
+      if (action === 'delete' && !cphConfirmDanger(`确定批量删除选中的 ${ids.length} 个端点及其全部密钥吗？`)) return;
       bulkBusy.value = true;
       try {
         const res = await zt('/api/channels/custom-api/accounts/batch', { method: 'POST', body: JSON.stringify({ accountIds: ids, action, ...extra }) });
@@ -4832,6 +4869,8 @@ return defineComponent({
       if (backupBusy.value || !backupImportText.value.trim()) return;
       let parsed;
       try { parsed = JSON.parse(backupImportText.value); } catch (e) { emit('notify', `JSON 格式错误：${e.message}`); return; }
+      const impCount = Array.isArray(parsed?.endpoints) ? parsed.endpoints.length : null;
+      if (!cphConfirmDanger(`确定从备份 JSON 恢复导入${impCount != null ? ` ${impCount} 个` : ''}自定义 API 端点吗？同名端点配置与密钥将被导入内容覆盖/合并，请先确认已导出当前配置备份。`)) return;
       backupBusy.value = true;
       try {
         const res = await zt('/api/channels/custom-api/import-json', { method: 'POST', body: JSON.stringify(parsed) });
@@ -4877,7 +4916,7 @@ return defineComponent({
     }
     async function pruneDeadKeys(accId) {
       if (!accId || keyPoolPruneBusy.value) return;
-      if (!confirm('确定从该端点密钥池中移除最近返回 401/403 鉴权失效的 Key 吗？')) return;
+      if (!cphConfirmDanger('确定从该端点密钥池中移除最近返回 401/403 鉴权失效的 Key 吗？')) return;
       keyPoolPruneBusy.value = true;
       try {
         const res = await zt(`/api/channels/custom-api/accounts/${accId}/prune-dead-keys`, { method: 'POST', body: '{}' });
@@ -4918,7 +4957,7 @@ return defineComponent({
       }
     }
     async function removeSingleKey(accId, k) {
-      if (!confirm(`确定从密钥池中移除 Key #${k.index + 1} (${k.maskedKey}) 吗？`)) return;
+      if (!cphConfirmDanger(`确定从密钥池中移除 Key #${k.index + 1} (${k.maskedKey}) 吗？`)) return;
       keyPoolSingleBusy.value = k.fingerprint;
       try {
         const res = await zt(`/api/channels/custom-api/accounts/${accId}/keys`, { method: 'POST', body: JSON.stringify({ action: 'remove', fingerprint: k.fingerprint }) });
@@ -5116,7 +5155,7 @@ return defineComponent({
         h('div', { class: 'cph-capi-meta-row tabular' }, [
           h('span', null, `并发 ${ep.inFlight || 0}/${ep.maxConcurrency || 10}`),
           h('span', null, `权重 ${ep.weight || 10} · P${ep.priority ?? 100}`),
-          h('span', null, `今日 ${ep.todayRequests || 0}次 (${Math.round((ep.todaySuccessRate ?? 1) * 100)}%) · ${fmtTokCompact(ep.todayTokens)} tok`),
+          h('span', null, `今日 ${ep.todayRequests || 0}次 (${cphRateText(ep.todaySuccessRate, ep.todayRequests)}) · ${fmtTokCompact(ep.todayTokens)} tok`),
           ep.remainCredits != null ? h('span', { class: 'pill green', style: { 'font-size': '10.5px', padding: '0 6px' } }, `余额 ${ep.remainCredits}`) : null,
           ep.dedicatedProxyKeys > 0 ? h('span', { class: 'pill purple', style: { 'font-size': '10.5px', padding: '0 6px', cursor: 'pointer' }, title: '点击管理每把 Key 的独立代理通道', onClick: () => openKeyPoolDrawer(ep.id, false) }, `🌐 独享代理 ${ep.dedicatedProxyKeys}/${ep.keyCount} Key`) : null,
           ep.keyCount > 1 && ep.keyStrategy && ep.keyStrategy !== 'round-robin' ? h('span', { class: 'pill blue', style: { 'font-size': '10.5px', padding: '0 6px', cursor: 'pointer' }, onClick: () => openKeyPoolDrawer(ep.id, false) }, `池:${keyStrategyShort(ep.keyStrategy)}`) : null,
@@ -5239,7 +5278,7 @@ return defineComponent({
                 h('div', { class: 'page-title-row' }, [
                   h('h1', { class: 'page-title' }, '自定义 API 池'),
                   h('span', { class: 'pill', style: { background: '#CCFBF1', color: '#0F766E', 'border-color': '#99F6E4' } }, '四协议统一 /v1'),
-                  h('button', { type: 'button', class: wt(['pill', linkedRoutes.value.length > 0 ? 'green' : 'amber']), style: { cursor: 'pointer', border: '1px solid currentColor' }, title: '跳转全局路由管理', onClick: () => emit('open-router') }, `已入全局路由 ${linkedRoutes.value.length} 条 →`),
+                  h('button', { type: 'button', class: wt(['pill', linkedRoutes.value.length > 0 ? 'green' : 'amber']), style: { cursor: 'pointer', border: '1px solid currentColor' }, title: '跳转全局路由管理', onClick: () => emit('open-router') }, loading.value ? '已入全局路由 … 条 →' : `已入全局路由 ${linkedRoutes.value.length} 条 →`),
                 ]),
                 h('p', { class: 'page-desc' }, '一站式管理官方与三方中转上游：支持 OpenAI / Anthropic / Responses / Gemini 四协议互转、每把 Key 独立派发代理通道与权重日限保护。'),
               ]),
@@ -5258,8 +5297,8 @@ return defineComponent({
             ]),
           ]),
           h('nav', { class: 'tabs-bar' }, [
-            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'accounts' }], onClick: () => setTab('accounts') }, [h(St, { name: 'server', size: 14 }), h('span', null, '端点工作台'), h('span', { class: 'tab-count' }, String(endpoints.value.length))]),
-            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'models' }], onClick: () => setTab('models') }, [h(St, { name: 'cpu', size: 14 }), h('span', null, '模型与路由'), h('span', { class: 'tab-count' }, String(models.value.length))]),
+            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'accounts' }], onClick: () => setTab('accounts') }, [h(St, { name: 'server', size: 14 }), h('span', null, '端点工作台'), h('span', { class: 'tab-count' }, loading.value ? '…' : String(endpoints.value.length))]),
+            h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'models' }], onClick: () => setTab('models') }, [h(St, { name: 'cpu', size: 14 }), h('span', null, '模型与路由'), h('span', { class: 'tab-count' }, loading.value ? '…' : String(models.value.length))]),
             h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'reports' }], onClick: () => setTab('reports') }, [h(St, { name: 'chart', size: 14 }), h('span', null, '调用报表')]),
             h('button', { type: 'button', class: ['tab-btn', { active: tab.value === 'logs' }], onClick: () => setTab('logs') }, [h(St, { name: 'log', size: 14 }), h('span', null, '请求流水')]),
           ]),
@@ -5268,7 +5307,12 @@ return defineComponent({
 
       h('div', { class: 'workspace-body' }, [
         loading.value && endpoints.value.length === 0
-          ? h('div', { class: 'panel', style: { padding: '28px', 'text-align': 'center', display: 'flex', 'align-items': 'center', 'justify-content': 'center', gap: '10px' } }, [h('span', { class: 'cph-spinner' }), h('span', { class: 'text-muted' }, '正在加载自定义 API 工作台…')])
+          ? cphSkeleton(h, '正在加载自定义 API 工作台…', 5)
+          : loadError.value && endpoints.value.length === 0
+            ? h('div', { class: 'panel', style: { padding: '28px', 'text-align': 'center' } }, [
+                h('div', { class: 'text-rose', style: { 'margin-bottom': '10px' } }, loadError.value),
+                h('button', { type: 'button', class: 'btn primary sm', onClick: loadAll }, '重试加载'),
+              ])
           : tab.value === 'accounts'
             ? h('div', null, [
                 h('div', { class: 'cph-capi-grid' }, [
@@ -5292,7 +5336,7 @@ return defineComponent({
                       h('span', null, runtime.value.avgLatencyMs != null ? `${runtime.value.avgLatencyMs}ms` : '—'),
                       h('span', { class: 'pill blue', style: { 'margin-left': '6px', 'font-size': '11px' } }, `今日 ${runtime.value.todayRequests || 0}次`),
                     ]),
-                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11.5px' } }, `消耗 ${fmtTokCompact(runtime.value.todayTokens)} tok · 成功率 ${Math.round((runtime.value.todaySuccessRate ?? 1) * 100)}%`),
+                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11.5px' } }, `消耗 ${fmtTokCompact(runtime.value.todayTokens)} tok · 成功率 ${cphRateText(runtime.value.todaySuccessRate, runtime.value.todayRequests)}`),
                   ]),
                   h('div', { class: 'kpi-card cph-kpi-click', onClick: () => emit('open-router') }, [
                     h('div', { class: 'kpi-label' }, '池内策略 & /v1 路由'),
@@ -6226,13 +6270,14 @@ export function create_ActivitiesTabPro() {
     emits: ['refresh', 'notify'],
     setup(props, { emit }) {
       const subTab = ref('daily_checkin');
-      const loading = ref(false);
+      const loading = ref(true);
       const probing = ref(false);
       const runningKey = ref('');
       const savingCfg = ref(false);
       const latestByAcc = ref({});
       const previewsByAcc = ref({});
       const recentLogs = ref([]);
+      const recentLogLimit = ref(50);
       const supportsPreview = ref(false);
       const selectedAccId = ref('');
       const schedDrafts = ref({});
@@ -6758,7 +6803,7 @@ export function create_ActivitiesTabPro() {
               h('div', { class: 'table-wrap' }, [
                 h('table', null, [
                   h('thead', null, [h('tr', null, [h('th', null, '时间'), h('th', null, '账号'), h('th', null, '活动'), h('th', null, '结果'), h('th', null, '摘要')])]),
-                  h('tbody', null, recentLogs.value.length ? recentLogs.value.slice(0, 25).map((lg) =>
+                  h('tbody', null, recentLogs.value.length ? recentLogs.value.slice(0, recentLogLimit.value).map((lg) =>
                     h('tr', { key: lg.id }, [
                       h('td', { class: 'tabular text-muted', style: { 'font-size': '11.5px', 'white-space': 'nowrap' } }, fmtShortTime(lg.createdAt)),
                       h('td', null, lg.accountName || lg.accountId),
@@ -6766,9 +6811,14 @@ export function create_ActivitiesTabPro() {
                       h('td', null, [h('span', { class: `pill ${lg.success ? 'green' : 'red'}` }, lg.success ? (lg.alreadyCompleted ? '已完成' : '成功') : '失败')]),
                       h('td', { style: { 'font-size': '12px', color: 'var(--ink-secondary)' } }, (lg.rewardSummary ? `[${lg.rewardSummary}] ` : '') + (lg.message || '')),
                     ])
-                  ) : [h('tr', null, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无执行流水')])]),
+                  ) : [h('tr', null, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, loading.value ? '正在加载执行流水…' : '暂无执行流水')])]),
                 ]),
               ]),
+              recentLogs.value.length > recentLogLimit.value
+                ? h('div', { style: { padding: '10px 2px 2px', 'text-align': 'center' } }, [
+                    h('button', { type: 'button', class: 'btn sm', onClick: () => { recentLogLimit.value += 50; } }, `显示更多（已显示 ${recentLogLimit.value} / ${recentLogs.value.length}）`),
+                  ])
+                : null,
             ]),
           ]) : null,
         ]);
@@ -6782,7 +6832,7 @@ export function create_AiAssistantView() {
   const { defineComponent, ref, computed, onMounted, nextTick, createVNode: h } = R.vue;
   const api = R.apiFetch;
   const Icon = R.Icon;
-  const fmtTok = R.formatTokens || ((n) => String(Number(n || 0)));
+  const fmtTok = cphFmtTokSmart;
 
   const QUICK_PROMPTS = [
     '帮我查一下全站所有未领取的一次性活动，列出待领账号并准备领取方案',
@@ -6800,8 +6850,9 @@ export function create_AiAssistantView() {
       const models = ref([]);
       const selectedModelKey = ref(typeof localStorage !== 'undefined' ? (localStorage.getItem(STORAGE_KEY) || '') : '');
       const allowAutoExecute = ref(false);
-      const loadingModels = ref(false);
-      const loadingCatalog = ref(false);
+      const loadingModels = ref(true);
+      const loadingCatalog = ref(true);
+      const modelQuery = ref('');
       const catalog = ref(null);
       const sending = ref(false);
       const inputText = ref('');
@@ -6818,15 +6869,35 @@ export function create_AiAssistantView() {
         },
       ]);
 
-      const selectedModelObj = computed(() => models.value.find((m) => m.key === selectedModelKey.value) || models.value[0] || null);
+      // Dedupe by key, then by label (same model surfaced via several channels/accounts)
+      const dedupedModels = computed(() => {
+        const seenKey = new Set(), seenLabel = new Set(), out = [];
+        for (const m of models.value) {
+          const label = String(m.label || m.model || m.key || '').trim().toLowerCase();
+          if (seenKey.has(m.key) || (label && seenLabel.has(label))) continue;
+          seenKey.add(m.key); if (label) seenLabel.add(label); out.push(m);
+        }
+        return out;
+      });
+      const filteredModels = computed(() => {
+        const q = modelQuery.value.trim().toLowerCase();
+        const list = q
+          ? dedupedModels.value.filter((m) => `${m.label || ''} ${m.model || ''} ${m.channelId || ''}`.toLowerCase().includes(q))
+          : dedupedModels.value;
+        const capped = list.slice(0, 80);
+        const sel = dedupedModels.value.find((m) => m.key === selectedModelKey.value);
+        if (sel && !capped.some((m) => m.key === sel.key)) capped.unshift(sel);
+        return capped;
+      });
+      const selectedModelObj = computed(() => dedupedModels.value.find((m) => m.key === selectedModelKey.value) || dedupedModels.value[0] || null);
 
       async function loadModels() {
         loadingModels.value = true;
         try {
           const res = await api('/api/assistant/models');
           models.value = Array.isArray(res.models) ? res.models : [];
-          if (models.value.length > 0 && !models.value.some((m) => m.key === selectedModelKey.value)) {
-            selectedModelKey.value = models.value[0].key;
+          if (dedupedModels.value.length > 0 && !dedupedModels.value.some((m) => m.key === selectedModelKey.value)) {
+            selectedModelKey.value = dedupedModels.value[0].key;
           }
         } catch (err) {
           emit('notify', err?.message || '加载可用模型失败', 'error');
@@ -6969,18 +7040,37 @@ export function create_AiAssistantView() {
                   ]),
                 ]),
                 h('div', { class: 'header-actions', style: { 'flex-wrap': 'wrap', gap: '8px' } }, [
+                  h('input', {
+                    class: 'input', type: 'search', list: 'cph-ai-model-list',
+                    style: { width: '170px', height: '32px', 'font-size': '12px' },
+                    placeholder: loadingModels.value ? '加载模型中…' : `搜索模型（共 ${dedupedModels.value.length} 个）`,
+                    'aria-label': '搜索模型', value: modelQuery.value,
+                    disabled: loadingModels.value || dedupedModels.value.length === 0,
+                    onInput: (ev) => { modelQuery.value = ev.target.value; },
+                    onChange: (ev) => {
+                      const hit = dedupedModels.value.find((m) => m.label === ev.target.value || m.model === ev.target.value || m.key === ev.target.value);
+                      if (hit) { onModelChange(hit.key); modelQuery.value = ''; }
+                    },
+                  }),
+                  h('datalist', { id: 'cph-ai-model-list' }, dedupedModels.value.map((m) => h('option', { key: m.key, value: m.label }))),
                   h('select', {
                     class: 'input',
-                    style: { width: '270px', height: '32px', 'font-size': '12px' },
+                    style: { width: '230px', height: '32px', 'font-size': '12px' },
                     value: selectedModelObj.value?.key || '',
-                    disabled: loadingModels.value || models.value.length === 0,
+                    disabled: loadingModels.value || dedupedModels.value.length === 0,
+                    'aria-label': '选择模型',
                     onChange: (ev) => onModelChange(ev.target.value),
-                  }, models.value.length
-                    ? models.value.map((m) => h('option', { key: m.key, value: m.key, selected: m.key === (selectedModelObj.value?.key || '') }, m.label))
-                    : [h('option', { value: '' }, loadingModels.value ? '加载模型中...' : '暂无可用模型')]),
-                  h('label', { class: 'row', style: { gap: '5px', cursor: 'pointer', 'font-size': '12px', padding: '4px 9px', border: '1px solid var(--border)', 'border-radius': '8px', background: allowAutoExecute.value ? '#fef3c7' : 'var(--surface)' }, title: '开启后 AI 可不经确认直接执行领取；关闭时先展示确认卡片由您点击执行' }, [
-                    h('input', { type: 'checkbox', checked: allowAutoExecute.value, onChange: (ev) => { allowAutoExecute.value = Boolean(ev.target.checked); } }),
-                    '允许自动执行领取',
+                  }, filteredModels.value.length
+                    ? filteredModels.value.map((m) => h('option', { key: m.key, value: m.key, selected: m.key === (selectedModelObj.value?.key || '') }, m.label))
+                    : [h('option', { value: '' }, loadingModels.value ? '加载模型中...' : (modelQuery.value ? '无匹配模型' : '暂无可用模型'))]),
+                  h('label', { class: 'row', style: { gap: '5px', cursor: 'pointer', 'font-size': '12px', 'font-weight': allowAutoExecute.value ? '700' : '400', padding: '4px 9px', border: `1px solid ${allowAutoExecute.value ? '#f59e0b' : 'var(--border)'}`, 'border-radius': '8px', background: allowAutoExecute.value ? '#fef3c7' : 'var(--surface)', color: allowAutoExecute.value ? '#92400e' : 'inherit' }, title: '开启后 AI 可不经确认直接执行领取；关闭时先展示确认卡片由您点击执行' }, [
+                    h('input', { type: 'checkbox', checked: allowAutoExecute.value, onChange: (ev) => {
+                      const next = Boolean(ev.target.checked);
+                      if (next && !cphConfirmDanger('确定开启「允许自动执行领取」吗？开启后 AI 将不经您逐项确认，直接执行活动领取与定时固化。建议仅在巡检期间临时开启，用完立即关闭。')) { ev.target.checked = false; return; }
+                      allowAutoExecute.value = next;
+                      emit('notify', next ? '⚠️ 已开启自动执行领取：AI 将免确认直接执行' : '已关闭自动执行领取，恢复逐项确认卡片', next ? 'warn' : 'success');
+                    } }),
+                    allowAutoExecute.value ? '⚠️ 自动执行已开启（免确认）' : '允许自动执行领取',
                   ]),
                   h('button', { type: 'button', class: 'btn sm', onClick: () => { void loadModels(); void loadCatalog(); } }, [h(Icon, { name: 'refresh', size: 13 }), ' 刷新']),
                   h('button', { type: 'button', class: 'btn sm ghost', onClick: clearChat }, '清空对话'),
@@ -7146,7 +7236,7 @@ export function create_SettingsRetryPanel() {
     name: 'SettingsRetryPanel',
     emits: ['notify', 'open-pod', 'settings-updated', 'cooldown-count'],
     setup(_props, { emit }) {
-      const loading = ref(false);
+      const loading = ref(true);
       const saving = ref(false);
       const clearing = ref(false);
       const clearOverrides = ref(false);
@@ -7171,8 +7261,10 @@ export function create_SettingsRetryPanel() {
       const recoveryRate = computed(() => {
         const t = Number(failover.value.totalFailovers || 0);
         const r = Number(failover.value.recoveredFailovers || 0);
-        return t > 0 ? Math.round((r / t) * 1000) / 10 : 100;
+        return t > 0 ? Math.round((r / t) * 1000) / 10 : null; // 0 样本不显示 100%
       });
+      const savedSnapshot = ref('');
+      const formDirty = computed(() => savedSnapshot.value !== '' && (JSON.stringify(form.value) !== savedSnapshot.value || clearOverrides.value));
 
       async function loadData(silent = false) {
         if (!silent) loading.value = true;
@@ -7196,6 +7288,7 @@ export function create_SettingsRetryPanel() {
           cooldowns.value = Array.isArray(res?.activeCooldowns) ? res.activeCooldowns : [];
           failover.value = res?.failoverSummary || { totalFailovers: 0, recoveredFailovers: 0, failedRequests: 0, topErrors: [] };
           channels.value = Array.isArray(res?.channels) ? res.channels : [];
+          savedSnapshot.value = JSON.stringify(form.value); clearOverrides.value = false;
           emit('cooldown-count', cooldowns.value.length);
         } catch (err) {
           if (!silent) emit('notify', err?.message || '加载重试与冷却数据失败', 'error');
@@ -7206,6 +7299,7 @@ export function create_SettingsRetryPanel() {
 
       async function saveConfig() {
         if (saving.value) return;
+        if (!formDirty.value) { emit('notify', '无未保存修改，无需保存'); return; }
         saving.value = true;
         const ni = (v, fb) => { const n = Number(v); return v === '' || v == null || !Number.isFinite(n) ? fb : n; };
         try {
@@ -7274,6 +7368,7 @@ export function create_SettingsRetryPanel() {
       return () => {
         const brand = (cid) => rt().getChannelBrand(cid);
         const topErrs = failover.value.topErrors || [];
+        if (loading.value && !savedSnapshot.value) return cphSkeleton(h, '正在加载重试与冷却配置…', 5);
         return h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
           // Action Bar
           h('div', { class: 'cph-compact-bar' }, [
@@ -7283,7 +7378,8 @@ export function create_SettingsRetryPanel() {
             ]),
             h('div', { class: 'row', style: { gap: '8px' } }, [
               h('button', { type: 'button', class: 'btn sm', disabled: loading.value, onClick: () => loadData(false) }, loading.value ? '刷新中...' : '刷新状态'),
-              h('button', { type: 'button', class: 'btn primary sm', disabled: saving.value, onClick: saveConfig }, saving.value ? '保存中...' : '保存重试与冷却配置'),
+              formDirty.value ? h('span', { class: 'pill amber' }, '有未保存修改') : null,
+              h('button', { type: 'button', class: 'btn primary sm', disabled: saving.value || !formDirty.value, title: formDirty.value ? '' : '无修改，无需保存', onClick: saveConfig }, saving.value ? '保存中...' : '保存重试与冷却配置'),
             ]),
           ]),
 
@@ -7296,8 +7392,8 @@ export function create_SettingsRetryPanel() {
             ]),
             h('div', { class: 'kpi-card' }, [
               h('div', { class: 'kpi-label' }, '切号恢复成功率'),
-              h('div', { class: 'kpi-value tabular text-emerald' }, `${recoveryRate.value}%`),
-              h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, `成功兜底 ${failover.value.recoveredFailovers || 0} 次`),
+              h('div', { class: 'kpi-value tabular text-emerald' }, recoveryRate.value == null ? '—' : `${recoveryRate.value}%`),
+              h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, recoveryRate.value == null ? '暂无故障切换样本' : `成功兜底 ${failover.value.recoveredFailovers || 0} 次`),
             ]),
             h('div', { class: 'kpi-card' }, [
               h('div', { class: 'kpi-label' }, '当前冷却中节点'),
@@ -7478,7 +7574,7 @@ export function create_SettingsRetryPanel() {
                         ch.activeCooldownCount > 0 ? h('span', { class: 'pill red', style: { 'margin-left': '5px', 'font-size': '10px' } }, `❄${ch.activeCooldownCount}`) : null,
                       ]),
                       h('td', null, [h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, fmtStrat(ch.loadBalanceStrategy))]),
-                      h('td', { class: 'mono text-muted', style: { 'font-size': '11.5px' } }, Number(ch.sessionAffinityTtlSec || 0) === 0 ? '关闭' : `${ch.sessionAffinityTtlSec}s`),
+                      h('td', { class: 'mono text-muted', style: { 'font-size': '11.5px' } }, Number(ch.sessionAffinityTtlSec || 0) === 0 ? '关闭' : cphFmtDurationSec(ch.sessionAffinityTtlSec)),
                       h('td', null, [
                         h('span', { class: `pill ${hasCustomRetry ? 'amber' : ''}`, style: { 'font-size': '10.5px' } }, hasCustomRetry ? `独立 ${ch.maxRetries} 次` : `继承全局 (${form.value.maxRetries ?? 3})`),
                       ]),
@@ -7523,7 +7619,7 @@ export function create_CreditsHubView() {
       });
 
       const data = ref(null);
-      const loading = ref(false);
+      const loading = ref(true); // skeleton first, never 0/empty
       const errorMsg = ref('');
       const syncingQuotas = ref(false);
       const syncingChannelId = ref('');
@@ -7541,6 +7637,10 @@ export function create_CreditsHubView() {
       const accountSearch = ref('');
       const creditSort = ref('remain-desc'); // 'remain-desc' | 'runnable-desc' | 'expiry-asc' | 'cost24h-desc' | 'req-desc'
       const expandedAccounts = ref({});
+      const accountPage = ref(1);
+      const modelLimit = ref(25);
+      const apiKeyLimit = ref(50);
+      watch([creditChannelFilter, accountStatusFilter, accountSearch, creditSort], () => { accountPage.value = 1; });
 
       // Model attribution controls
       const modelSearch = ref('');
@@ -7550,7 +7650,7 @@ export function create_CreditsHubView() {
       let creditChart = null;
 
       const fmtNum = (n) => (n == null ? '—' : R.formatNumber(n));
-      const fmtTok = (n) => R.formatTokens(n);
+      const fmtTok = (n) => cphFmtTokSmart(n);
       const pct = (v) => `${(Math.max(0, Math.min(1, Number(v || 0))) * 100).toFixed(1)}%`;
       const fmtCredits = (v) => {
         const n = Number(v || 0);
@@ -7558,13 +7658,7 @@ export function create_CreditsHubView() {
         if (Math.abs(n) >= 10000) return fmtNum(Math.round(n));
         return n >= 100 ? n.toFixed(1) : n >= 1 ? n.toFixed(2) : n.toFixed(3);
       };
-      const fmtAxisVal = (val) => {
-        const n = Number(val || 0);
-        if (!Number.isFinite(n)) return '0';
-        if (Math.abs(n) >= 1e8) return `${(n / 1e8).toFixed(2)}亿`;
-        if (Math.abs(n) >= 1e4) return `${(n / 1e4).toFixed(1)}万`;
-        return String(Math.round(n));
-      };
+      const fmtAxisVal = cphFmtAxis; // 亿/万/K/原始，杜绝整排 0亿
       const fmtCompactBalance = (val, billingKind) => {
         if (val == null || !Number.isFinite(Number(val))) return '—';
         const n = Number(val);
@@ -7650,10 +7744,16 @@ export function create_CreditsHubView() {
         let totalRunnableTokens = 0;
         let runnableChannelCount = 0;
         let measuredRatioCount = 0;
-        for (const ch of channels.value) {
+        // Same universe as ratio tab mergedChannels: overview channels ∪ ratio-only channels (fixes 9/28 vs 9/29)
+        const ratioUniverse = [...channels.value];
+        const _seenCh = new Set(ratioUniverse.map((c) => c.channelId));
+        for (const cid of Object.keys(ratioPerChannel.value)) {
+          if (!_seenCh.has(cid)) ratioUniverse.push({ channelId: cid, remainCredits: null });
+        }
+        for (const ch of ratioUniverse) {
           const entry = ratioPerChannel.value[ch.channelId] || {};
           const tpc = getEffectiveTpc(ch.channelId);
-          if (entry.ratioStatus === 'verified' || entry.ratioStatus === 'rule_exact' || Boolean(ratioOverrides.value[ch.channelId]?.tokensPerCredit)) {
+          if (entry.ratioStatus === 'verified' || entry.ratioStatus === 'rule_exact' || Boolean(ratioOverrides.value[ch.channelId]?.tokensPerCredit) || Boolean(entry.override?.tokensPerCredit)) {
             measuredRatioCount++;
           }
           if (tpc != null && Number.isFinite(tpc) && ch.remainCredits != null && Number(ch.remainCredits) > 0) {
@@ -7680,6 +7780,7 @@ export function create_CreditsHubView() {
           totalRunnableTokens,
           runnableChannelCount,
           measuredRatioCount,
+          ratioChannelTotal: ratioUniverse.length,
           dailyAvgTok,
           runwayDays,
           expCr24h,
@@ -8099,6 +8200,13 @@ export function create_CreditsHubView() {
       return () => {
         const km = kpiMetrics.value;
         const fCnt = accountFilterCounts.value;
+        const accTotal = filteredAccountList.value.length;
+        const accPages = Math.max(1, Math.ceil(accTotal / 50));
+        const accPage = Math.min(Math.max(1, accountPage.value), accPages);
+        const pagedAccounts = filteredAccountList.value.slice((accPage - 1) * 50, accPage * 50);
+        const showRunnableCol = filteredAccountList.value.some((a) => a.estRunnableTokens != null);
+        const showExpiryCol = filteredAccountList.value.some((a) => a.expiring24h > 0 || a.expiring7d > 0 || a.nearestExpiryAt);
+        const accColspan = String(5 + (showRunnableCol ? 1 : 0) + (showExpiryCol ? 1 : 0));
 
         return h('div', null, [
           h('header', { class: 'page-header' }, [
@@ -8140,7 +8248,7 @@ export function create_CreditsHubView() {
                 }, [
                   h(R.Icon, { name: 'gift', size: 14 }),
                   h('span', null, '积分与配额监控'),
-                  data.value ? h('span', { class: 'tab-count' }, fmtNum(Math.round(km.creditPoolRemain))) : null,
+                  h('span', { class: 'tab-count' }, data.value ? fmtNum(Math.round(km.creditPoolRemain)) : '…'),
                 ]),
                 h('button', {
                   type: 'button',
@@ -8149,7 +8257,7 @@ export function create_CreditsHubView() {
                 }, [
                   h(R.Icon, { name: 'cpu', size: 14 }),
                   h('span', null, '积分 / Token 性价比与比价'),
-                  data.value ? h('span', { class: 'tab-count' }, `${km.measuredRatioCount}/${channels.value.length || 23}`) : null,
+                  h('span', { class: 'tab-count' }, data.value ? `${km.measuredRatioCount}/${km.ratioChannelTotal}` : '…'),
                 ]),
               ]),
             ]),
@@ -8157,19 +8265,14 @@ export function create_CreditsHubView() {
 
           h('div', { class: 'workspace-body' }, [
             !data.value
-              ? h('section', { class: 'panel' }, [
-                  h('div', { class: 'panel-body', style: { 'text-align': 'center', padding: '40px 16px' } }, [
-                    loading.value
-                      ? h('div', { class: 'row', style: { 'justify-content': 'center', gap: '10px' } }, [
-                          h('span', { class: 'cph-spinner' }),
-                          h('span', { class: 'text-muted' }, '正在加载全站积分、配额与性价比数据...'),
-                        ])
-                      : h('div', null, [
-                          h('div', { class: 'text-rose', style: { 'margin-bottom': '10px' } }, errorMsg.value || '暂无数据'),
-                          h('button', { type: 'button', class: 'btn primary sm', onClick: () => loadData(false) }, '重试加载'),
-                        ]),
-                  ]),
-                ])
+              ? (loading.value
+                  ? cphSkeleton(h, '正在加载全站积分、配额与性价比数据…', 6)
+                  : h('section', { class: 'panel' }, [
+                      h('div', { class: 'panel-body', style: { 'text-align': 'center', padding: '40px 16px' } }, [
+                        h('div', { class: 'text-rose', style: { 'margin-bottom': '10px' } }, errorMsg.value || '暂无数据'),
+                        h('button', { type: 'button', class: 'btn primary sm', onClick: () => loadData(false) }, '重试加载'),
+                      ]),
+                    ]))
               : activeTab.value === 'ratio'
                 ? h('div', { key: 'credits-ratio' }, [
                     h(CreditTokenRatioTab, {
@@ -8422,15 +8525,15 @@ export function create_CreditsHubView() {
                               h('th', null, '专区 / 账号'),
                               h('th', null, '状态 / 套餐 / 积分包'),
                               h('th', null, '官方剩余 / 使用进度'),
-                              h('th', null, '等效可跑 Token'),
-                              h('th', null, '临期额度 / 倒计时'),
+                              showRunnableCol ? h('th', null, '等效可跑 Token') : null,
+                              showExpiryCol ? h('th', null, '临期额度 / 倒计时') : null,
                               h('th', null, '请求 & 消耗 (24h / 累计)'),
-                              h('th', null, '同步 / 操作'),
+                              h('th', { style: CPH_STICKY_OP_STYLE }, '同步 / 操作'),
                             ]),
                           ]),
                           h('tbody', null, filteredAccountList.value.length === 0
-                            ? [h('tr', { key: 'acc-empty' }, [h('td', { colspan: '7', class: 'text-muted', style: { 'text-align': 'center', padding: '24px' } }, '当前筛选条件下暂无匹配账号')])]
-                            : filteredAccountList.value.flatMap((acc) => {
+                            ? [h('tr', { key: 'acc-empty' }, [h('td', { colspan: accColspan, class: 'text-muted', style: { 'text-align': 'center', padding: '24px' } }, '当前筛选条件下暂无匹配账号')])]
+                            : pagedAccounts.flatMap((acc) => {
                                 const b = brand(acc.channelId);
                                 const exp = expiryInfo(acc.nearestExpiryAt);
                                 const hasPkgs = acc.packages.length > 0;
@@ -8484,26 +8587,26 @@ export function create_CreditsHubView() {
                                             ])
                                           : h('span', { class: 'text-muted' }, '待同步'),
                                     ]),
-                                    h('td', { class: 'tabular mono' }, [
+                                    showRunnableCol ? h('td', { class: 'tabular mono' }, [
                                       acc.estRunnableTokens === Infinity
                                         ? h('span', { class: 'pill green' }, '∞ 免费')
                                         : acc.estRunnableTokens != null
                                           ? h('strong', { class: 'text-accent' }, `≈ ${fmtTok(acc.estRunnableTokens)}`)
                                           : h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '待标定'),
-                                    ]),
-                                    h('td', { class: 'tabular' }, [
+                                    ]) : null,
+                                    showExpiryCol ? h('td', { class: 'tabular' }, [
                                       acc.expiring24h > 0
                                         ? h('div', null, [h('span', { class: 'pill red', style: { 'font-size': '10.5px' } }, `24h 临期 ${fmtCompactBalance(acc.expiring24h, acc.billingKind)}`)])
                                         : acc.expiring7d > 0
                                           ? h('div', null, [h('span', { class: 'pill amber', style: { 'font-size': '10.5px' } }, `7d 临期 ${fmtCompactBalance(acc.expiring7d, acc.billingKind)}`)])
                                           : null,
                                       h('div', { class: exp.urgent ? 'text-rose' : 'text-muted', style: { 'font-size': '11.5px', 'margin-top': '2px' } }, exp.text),
-                                    ]),
+                                    ]) : null,
                                     h('td', { class: 'tabular' }, [
-                                      h('div', { style: { 'font-size': '12px' } }, `${acc.requests24h ?? 0} / ${acc.requests ?? 0} (${pct(acc.successRate)})`),
+                                      h('div', { style: { 'font-size': '12px' } }, `${acc.requests24h ?? 0} / ${acc.requests ?? 0} (${cphRateText(acc.successRate, acc.requests)})`),
                                       h('div', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `耗 ${fmtCredits(acc.creditsCost24h)} / ${fmtCredits(acc.creditsCost)}`),
                                     ]),
-                                    h('td', null, [
+                                    h('td', { style: CPH_STICKY_OP_STYLE }, [
                                       h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'nowrap', 'justify-content': 'space-between' } }, [
                                         h('div', { class: 'text-muted', style: { 'font-size': '10.5px', 'line-height': '1.35' } }, [
                                           h('div', null, `调 ${fmtTime(acc.lastUsedAt)}`),
@@ -8522,7 +8625,7 @@ export function create_CreditsHubView() {
 
                                 if (hasPkgs && isOpen) {
                                   rowList.push(h('tr', { key: `${acc.accountId}-pkgs`, class: 'cph-cr-pkg-subrow' }, [
-                                    h('td', { colspan: '7' }, [
+                                    h('td', { colspan: accColspan }, [
                                       h('div', { class: 'cph-cr-pkg-grid' },
                                         acc.packages.map((pkg, pIdx) => {
                                           const pExp = expiryInfo(pkg.expiresAt);
@@ -8549,6 +8652,7 @@ export function create_CreditsHubView() {
                               })),
                         ]),
                       ]),
+                      cphPager(h, { page: accPage, total: accTotal, pageSize: 50, onPage: (p) => { accountPage.value = p; } }),
                     ]),
 
                     // ─── ZONE 5: MODEL & API KEY ATTRIBUTION TABLES (FIXED DATA MAPPING!) ───
@@ -8591,7 +8695,7 @@ export function create_CreditsHubView() {
                             ])]),
                             h('tbody', null, filteredModelList.value.length === 0
                               ? [h('tr', { key: 'm-empty' }, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无模型调用记录')])]
-                              : filteredModelList.value.slice(0, 25).map((m) => {
+                              : filteredModelList.value.slice(0, modelLimit.value).map((m) => {
                                   const br = brand(m.channelId);
                                   const metricVal = modelSort.value === 'tokens' ? Number(m.totalTokens || 0) : modelSort.value === 'requests' ? Number(m.requests || 0) : Number(m.creditsCost || 0);
                                   const shareW = Math.max(4, Math.min(100, (metricVal / modelMaxMetric.value) * 100));
@@ -8601,7 +8705,7 @@ export function create_CreditsHubView() {
                                       h('span', { class: 'pill', style: { background: br.bg, color: br.color, borderColor: br.border, 'font-size': '10px', padding: '0 5px', 'margin-top': '2px' } }, m.channelId),
                                     ]),
                                     h('td', null, m.creditsTag ? h('span', { class: 'pill blue', style: { 'font-size': '10.5px' } }, m.creditsTag) : h('span', { class: 'text-muted' }, '—')),
-                                    h('td', { class: 'tabular', style: { 'font-size': '12px' } }, `${m.requests} (${pct(m.successRate)})`),
+                                    h('td', { class: 'tabular', style: { 'font-size': '12px' } }, `${m.requests} (${cphRateText(m.successRate, m.requests)})`),
                                     h('td', { class: 'tabular mono', style: { 'font-size': '11px' } }, [
                                       h('div', null, `${fmtTok(m.uncachedInputTokens)} / ${fmtTok(m.cachedTokens)} / ${fmtTok(m.outputTokens)}`),
                                       m.cacheHitRate > 0 ? h('div', { class: 'text-emerald', style: { 'font-size': '10px' } }, `缓存 ${pct(m.cacheHitRate)}`) : null,
@@ -8616,6 +8720,11 @@ export function create_CreditsHubView() {
                                 })),
                           ]),
                         ]),
+                        filteredModelList.value.length > modelLimit.value
+                          ? h('div', { style: { padding: '10px 2px 2px', 'text-align': 'center' } }, [
+                              h('button', { type: 'button', class: 'btn sm', onClick: () => { modelLimit.value += 50; } }, `显示更多（已显示 ${modelLimit.value} / ${filteredModelList.value.length}）`),
+                            ])
+                          : null,
                       ]),
 
                       h('section', { class: 'panel', style: { 'margin-bottom': '0' } }, [
@@ -8636,7 +8745,7 @@ export function create_CreditsHubView() {
                             ])]),
                             h('tbody', null, rawApiKeyList.value.length === 0
                               ? [h('tr', { key: 'ak-empty' }, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, '暂无 API Key 调用统计')])]
-                              : rawApiKeyList.value.map((ak) => {
+                              : rawApiKeyList.value.slice(0, apiKeyLimit.value).map((ak) => {
                                   const tokW = Math.max(4, Math.min(100, (Number(ak.totalTokens || 0) / apiKeyMaxTokens.value) * 100));
                                   return h('tr', { key: ak.keyName }, [
                                     h('td', null, [
@@ -8661,6 +8770,11 @@ export function create_CreditsHubView() {
                                 })),
                           ]),
                         ]),
+                        rawApiKeyList.value.length > apiKeyLimit.value
+                          ? h('div', { style: { padding: '10px 2px 2px', 'text-align': 'center' } }, [
+                              h('button', { type: 'button', class: 'btn sm', onClick: () => { apiKeyLimit.value += 50; } }, `显示更多（已显示 ${apiKeyLimit.value} / ${rawApiKeyList.value.length}）`),
+                            ])
+                          : null,
                       ]),
                     ]),
                   ]),
@@ -8690,7 +8804,7 @@ export function create_SettingsCacheStickyPanel() {
     setup(_props, { emit }) {
       const ovData = ref(null);
       const learnedCtx = ref([]);
-      const loading = ref(false);
+      const loading = ref(true);
       const nowTick = ref(Date.now());
       const showModelTable = ref(false);
       const cacheChartEl = ref(null);
@@ -8698,7 +8812,7 @@ export function create_SettingsCacheStickyPanel() {
       let secTimer = null;
 
       const fmtNum = (n) => (n == null ? '—' : R.formatNumber(n));
-      const fmtTok = (n) => R.formatTokens(n);
+      const fmtTok = (n) => cphFmtTokSmart(n);
       const pct = (v) => `${(Math.max(0, Math.min(1, Number(v || 0))) * 100).toFixed(1)}%`;
       const fmtCtx = (tok) => {
         const n = Number(tok || 0);
@@ -8750,7 +8864,7 @@ export function create_SettingsCacheStickyPanel() {
             {
               type: 'value',
               name: 'Tokens',
-              axisLabel: { color: '#64748B', fontSize: 11, formatter: (v) => fmtTok(v) },
+              axisLabel: { color: '#64748B', fontSize: 11, formatter: cphFmtAxis },
               splitLine: { lineStyle: { color: '#EEF2F6', type: 'dashed' } },
             },
             {
@@ -8810,6 +8924,7 @@ export function create_SettingsCacheStickyPanel() {
       }
 
       async function clearResponseCache() {
+        if (!cphConfirmDanger('确定清空全部网关响应缓存吗？')) return;
         try {
           const res = await R.apiFetch('/api/global/cache', { method: 'DELETE' });
           emit('notify', `已清空 ${res.cleared || 0} 条网关响应缓存`);
@@ -8820,6 +8935,7 @@ export function create_SettingsCacheStickyPanel() {
       }
 
       async function clearAllSticky() {
+        if (!cphConfirmDanger('确定清空全部活跃粘性会话吗？进行中的会话将重新选号。')) return;
         try {
           const res = await R.apiFetch('/api/global-router/sticky', { method: 'DELETE' });
           emit('notify', `已清空 ${res.cleared || 0} 条活跃粘性会话`);
@@ -8850,21 +8966,23 @@ export function create_SettingsCacheStickyPanel() {
         disposeChart();
       });
 
-      return () => h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+      return () => (!ovData.value && loading.value)
+        ? cphSkeleton(h, '正在加载缓存与粘性运行态…', 5)
+        : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
         h('div', { class: 'kpi-grid' }, [
           h('div', { class: 'kpi-card' }, [
             h('div', { class: 'kpi-label' }, 'Prompt Cache Token 命中率'),
-            h('div', { class: 'kpi-value text-emerald tabular' }, pct(ov.value.cacheHitRate)),
+            h('div', { class: 'kpi-value text-emerald tabular' }, ov.value.totalInputTokens > 0 ? pct(ov.value.cacheHitRate) : '—'),
             h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } }, `已省 ${fmtTok(ov.value.totalCachedTokens)} / ${fmtTok(ov.value.totalInputTokens)}`),
           ]),
           h('div', { class: 'kpi-card' }, [
             h('div', { class: 'kpi-label' }, '请求级缓存命中占比'),
-            h('div', { class: 'kpi-value text-accent tabular' }, pct(ov.value.cacheRequestHitRate)),
+            h('div', { class: 'kpi-value text-accent tabular' }, ov.value.successRequests > 0 ? pct(ov.value.cacheRequestHitRate) : '—'),
             h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } }, `${ov.value.cachedRequests ?? 0} / ${ov.value.successRequests ?? 0} 次成功请求命中`),
           ]),
           h('div', { class: 'kpi-card' }, [
             h('div', { class: 'kpi-label' }, '会话粘性路由命中率'),
-            h('div', { class: 'kpi-value tabular' }, pct(ov.value.stickyHitRate)),
+            h('div', { class: 'kpi-value tabular' }, ov.value.totalRequests > 0 ? pct(ov.value.stickyHitRate) : '—'),
             h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '4px' } }, `${ov.value.stickyHits ?? 0} / ${ov.value.totalRequests ?? 0} 次固定同号`),
           ]),
           h('div', { class: 'kpi-card' }, [
@@ -9179,7 +9297,7 @@ export function create_SettingsUpdatePanel() {
       const updPreflight = ref(null);
       const updProxies = ref([]);
       const updSnapshots = ref([]);
-      const loadingUpd = ref(false);
+      const loadingUpd = ref(true);
       const checkingUpd = ref(false);
       const runningPreflight = ref(false);
       const applyingUpd = ref(false);
@@ -9206,7 +9324,7 @@ export function create_SettingsUpdatePanel() {
       });
       let pollTimer = null;
       let lastNotifiedJobKey = '';
-      let formDirty = false;
+      const formDirty = ref(false);
 
       const updLocal = computed(() => updStatus.value?.local || {});
       const updConfig = computed(() => updStatus.value?.config || updForm.value);
@@ -9259,7 +9377,7 @@ export function create_SettingsUpdatePanel() {
             badge: { text: '自动回滚保护', cls: 'amber' },
           };
         }
-        const curVerLabel = updStatus.value?.pkgVersion ? `v${updStatus.value.pkgVersion}` : '';
+        const curVerLabel = `v${updStatus.value?.pkgVersion || CPH_APP_VERSION}`; // 接口版本优先，缺失用统一常量
         const remVerLabel = updCheck.value?.remoteVersion ? `v${updCheck.value.remoteVersion}` : '';
         if (updCheck.value?.hasUpdate) {
           const verDiff = curVerLabel && remVerLabel && remVerLabel !== curVerLabel
@@ -9342,7 +9460,7 @@ export function create_SettingsUpdatePanel() {
           autoCheckIntervalMin: Number.isFinite(Number(cfg.autoCheckIntervalMin)) ? Number(cfg.autoCheckIntervalMin) : 360,
           notifyWebhook: cfg.notifyWebhook !== false,
         };
-        formDirty = false;
+        formDirty.value = false;
       }
 
       function notifyIfJobFinished(job) {
@@ -9397,7 +9515,7 @@ export function create_SettingsUpdatePanel() {
         try {
           const st = await R.apiFetch('/api/system/update/status', { timeoutMs: 10000 });
           updStatus.value = st;
-          if (!formDirty) syncFormFromConfig(st.config);
+          if (!formDirty.value) syncFormFromConfig(st.config);
           if (st.lastCheck) {
             updCheck.value = st.lastCheck;
             dispatchUpdateBadge(st.lastCheck);
@@ -9490,6 +9608,7 @@ export function create_SettingsUpdatePanel() {
 
       async function saveUpdateConfigNow() {
         if (savingUpdCfg.value) return;
+        if (!formDirty.value) { emit('notify', '无未保存修改，无需保存'); return; }
         savingUpdCfg.value = true;
         try {
           const payload = {
@@ -9736,10 +9855,8 @@ export function create_SettingsUpdatePanel() {
                     rel: 'noopener noreferrer',
                     class: 'pill blue mono',
                     style: { 'font-size': '10.5px', 'text-decoration': 'none' },
-                  }, `v${updStatus.value?.pkgVersion || '1.0.0'} · Releases ↗`),
-                  updStatus.value?.webBundleVersion
-                    ? h('span', { class: 'pill mono', style: { 'font-size': '10.5px' } }, `UI v${String(updStatus.value.webBundleVersion).replace(/^v/i, '')}`)
-                    : null,
+                  }, `v${updStatus.value?.pkgVersion || CPH_APP_VERSION} · Releases ↗`),
+                  h('span', { class: 'pill mono', style: { 'font-size': '10.5px' } }, `UI v${updStatus.value?.pkgVersion || CPH_APP_VERSION}`),
                   (updLocal.value.dirtyFiles || []).length > 0
                     ? h('span', { class: 'pill amber', style: { 'font-size': '10.5px' } }, `⚠ 工作区有 ${updLocal.value.dirtyFiles.length} 个未提交修改`)
                     : h('span', { class: 'pill green', style: { 'font-size': '10.5px' } }, '工作区干净'),
@@ -9787,7 +9904,7 @@ export function create_SettingsUpdatePanel() {
               h('span', { class: 'pill blue mono', style: { 'font-size': '10px' } }, updLocal.value.branch || 'git'),
             ]),
             h('div', { class: 'kpi-value mono' }, [
-              h('span', null, `v${updStatus.value?.pkgVersion || '1.0.0'}`),
+              h('span', null, loadingUpd.value && !updStatus.value ? '读取中…' : `v${updStatus.value?.pkgVersion || CPH_APP_VERSION}`),
               updLocal.value.shortSha ? h('span', { class: 'kpi-sub' }, updLocal.value.shortSha) : null,
             ]),
             h('div', { class: 'kpi-sub mono' }, updStatus.value ? `${updStatus.value.nodeVersion} · 已运行 ${fmtUptime(updStatus.value.uptimeSec)}` : '读取中...'),
@@ -10165,7 +10282,7 @@ export function create_SettingsUpdatePanel() {
                     type: 'text',
                     class: 'input mono',
                     value: updForm.value.repo,
-                    onInput: (e) => { formDirty = true; updForm.value.repo = e.target.value; },
+                    onInput: (e) => { formDirty.value = true; updForm.value.repo = e.target.value; },
                   }),
                 ]),
                 h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
@@ -10174,7 +10291,7 @@ export function create_SettingsUpdatePanel() {
                     type: 'text',
                     class: 'input mono',
                     value: updForm.value.branch,
-                    onInput: (e) => { formDirty = true; updForm.value.branch = e.target.value; },
+                    onInput: (e) => { formDirty.value = true; updForm.value.branch = e.target.value; },
                   }),
                 ]),
               ]),
@@ -10185,7 +10302,7 @@ export function create_SettingsUpdatePanel() {
                     type: 'text',
                     class: 'input mono',
                     value: updForm.value.remote,
-                    onInput: (e) => { formDirty = true; updForm.value.remote = e.target.value; },
+                    onInput: (e) => { formDirty.value = true; updForm.value.remote = e.target.value; },
                   }),
                 ]),
                 h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
@@ -10193,7 +10310,7 @@ export function create_SettingsUpdatePanel() {
                   h('select', {
                     class: 'select',
                     value: updForm.value.proxyId,
-                    onChange: (e) => { formDirty = true; updForm.value.proxyId = e.target.value; },
+                    onChange: (e) => { formDirty.value = true; updForm.value.proxyId = e.target.value; },
                   }, [
                     h('option', { value: '' }, '直连 GitHub (SSH / 直连)'),
                     ...updProxies.value.map((px) => h('option', { key: px.id, value: px.id }, `${px.label || px.host}${px.exitRegion ? ` · ${px.exitRegion}` : ''}`)),
@@ -10206,7 +10323,7 @@ export function create_SettingsUpdatePanel() {
                   h('select', {
                     class: 'select',
                     value: String(updForm.value.autoCheckIntervalMin),
-                    onChange: (e) => { formDirty = true; updForm.value.autoCheckIntervalMin = Number(e.target.value); },
+                    onChange: (e) => { formDirty.value = true; updForm.value.autoCheckIntervalMin = Number(e.target.value); },
                   }, [
                     h('option', { value: '0' }, '关闭自动巡检（仅手动）'),
                     h('option', { value: '30' }, '每 30 分钟检测一次'),
@@ -10224,7 +10341,7 @@ export function create_SettingsUpdatePanel() {
                     max: 60,
                     class: 'input tabular',
                     value: updForm.value.autoDrainSec,
-                    onInput: (e) => { formDirty = true; updForm.value.autoDrainSec = e.target.value === '' ? '' : Number(e.target.value); },
+                    onInput: (e) => { formDirty.value = true; updForm.value.autoDrainSec = e.target.value === '' ? '' : Number(e.target.value); },
                   }),
                 ]),
               ]),
@@ -10239,7 +10356,7 @@ export function create_SettingsUpdatePanel() {
                     class: wt(['cph-switch', { on: updForm.value.notifyWebhook }]),
                     role: 'switch',
                     'aria-checked': updForm.value.notifyWebhook,
-                    onClick: () => { formDirty = true; updForm.value.notifyWebhook = !updForm.value.notifyWebhook; },
+                    onClick: () => { formDirty.value = true; updForm.value.notifyWebhook = !updForm.value.notifyWebhook; },
                   }, [h('span', { class: 'cph-switch-dot' })]),
                 ]),
                 h('div', { style: { height: '1px', background: 'var(--border-subtle)' } }),
@@ -10253,22 +10370,23 @@ export function create_SettingsUpdatePanel() {
                     class: wt(['cph-switch', { on: updForm.value.runSmokeTest }]),
                     role: 'switch',
                     'aria-checked': updForm.value.runSmokeTest,
-                    onClick: () => { formDirty = true; updForm.value.runSmokeTest = !updForm.value.runSmokeTest; },
+                    onClick: () => { formDirty.value = true; updForm.value.runSmokeTest = !updForm.value.runSmokeTest; },
                   }, [h('span', { class: 'cph-switch-dot' })]),
                 ]),
               ]),
               h('label', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, [
                 h('input', { type: 'checkbox', checked: !!updForm.value.autoInstall, onChange: e => {
-                  if (e.target.checked && !window.confirm('允许服务器自动安装默认仓库 main 分支的新版本并重启？仅空闲、预检通过且不涉及依赖或服务配置变更时执行。')) { e.target.checked = false; return; }
-                  formDirty = true; updForm.value.autoInstall = e.target.checked;
+                  if (e.target.checked && !cphConfirmDanger('确定允许服务器自动安装默认仓库 main 分支的新版本并重启吗？仅空闲、预检通过且不涉及依赖或服务配置变更时执行，保存后生效。')) { e.target.checked = false; return; }
+                  formDirty.value = true; updForm.value.autoInstall = e.target.checked;
                 }}), '空闲时自动安装新版（强制备份与完整测试，不消耗 AI Token）',
               ]),
               h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap' } }, [
                 h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } },
                   updStatus.value?.autoCheckNextAt ? `下次自动巡检：${fmtTimeBj(updStatus.value.autoCheckNextAt)}` : '自动巡检未开启'),
                 h('div', { class: 'row', style: { gap: '6px' } }, [
-                  h('button', { type: 'button', class: 'btn sm', onClick: () => syncFormFromConfig(updStatus.value?.config) }, '还原'),
-                  h('button', { type: 'button', class: 'btn primary sm', disabled: savingUpdCfg.value, onClick: saveUpdateConfigNow }, savingUpdCfg.value ? '保存中...' : '保存更新策略'),
+                  formDirty.value ? h('span', { class: 'pill amber' }, '有未保存修改') : null,
+                  h('button', { type: 'button', class: 'btn sm', disabled: !formDirty.value, onClick: () => syncFormFromConfig(updStatus.value?.config) }, '还原'),
+                  h('button', { type: 'button', class: 'btn primary sm', disabled: savingUpdCfg.value || !formDirty.value, title: formDirty.value ? '' : '无修改，无需保存', onClick: saveUpdateConfigNow }, savingUpdCfg.value ? '保存中...' : '保存更新策略'),
                 ]),
               ]),
             ]),
@@ -10468,11 +10586,11 @@ export function create_SettingsSystemOpsPanel() {
     emits: ['notify'],
     setup(_props, { emit }) {
       const verSnap = ref({ lastFullSyncAt: null, clients: {} });
-      const loadingVer = ref(false);
+      const loadingVer = ref(true);
       const refreshingVer = ref(false);
 
       const snapData = ref({ dir: null, items: [], credentialEncryption: { enabled: false, totalAccounts: 0, encryptedCount: 0, plaintextCount: 0 } });
-      const loadingSnap = ref(false);
+      const loadingSnap = ref(true);
       const creatingSnap = ref(false);
       const migratingEnc = ref(false);
 
@@ -10610,7 +10728,7 @@ export function create_SettingsSystemOpsPanel() {
                 : null,
             ]),
             (snapData.value?.items || []).length === 0
-              ? h('div', { class: 'text-muted', style: { 'font-size': '12px' } }, '暂无本地热备文件，点击右上角「立即生成热备」可马上创建首份一致性快照。')
+              ? h('div', { class: 'text-muted', style: { 'font-size': '12px' } }, loadingSnap.value ? '正在加载热备快照清单…' : '暂无本地热备文件，点击右上角「立即生成热备」可马上创建首份一致性快照。')
               : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } },
                   (snapData.value.items || []).slice(0, 10).map((it) => h('div', {
                     key: it.fileName,
@@ -11069,7 +11187,7 @@ export function create_SettingsOssBackupPanel() {
     name: 'SettingsOssBackupPanel',
     emits: ['notify'],
     setup(_props, { emit }) {
-      const loading = ref(false);
+      const loading = ref(true);
       const saving = ref(false);
       const testing = ref(false);
       const backingUp = ref(false);
@@ -11101,6 +11219,8 @@ export function create_SettingsOssBackupPanel() {
         notifyWebhook: true,
       });
 
+      const savedSnapshot = ref('');
+      const formDirty = computed(() => savedSnapshot.value !== '' && JSON.stringify(form.value) !== savedSnapshot.value);
       const hasSavedSecret = computed(() => Boolean(statusData.value?.config?.hasSecret));
       const maskedSecret = computed(() => statusData.value?.config?.accessKeySecretMasked || '****');
       const isConfigured = computed(() => Boolean(statusData.value?.configured));
@@ -11127,6 +11247,7 @@ export function create_SettingsOssBackupPanel() {
           keepCount: Number.isFinite(Number(c.keepCount)) ? Number(c.keepCount) : 14,
           notifyWebhook: c.notifyWebhook !== false,
         };
+        savedSnapshot.value = JSON.stringify(form.value);
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('cph:oss-status', {
             detail: { enabled: Boolean(c.enabled), configured: Boolean(st?.configured), lastOk: st?.state?.lastBackupOk },
@@ -11197,6 +11318,7 @@ export function create_SettingsOssBackupPanel() {
 
       async function saveConfigNow() {
         if (saving.value) return;
+        if (!formDirty.value) { emit('notify', '无未保存修改，无需保存'); return; }
         saving.value = true;
         try {
           const res = await R.apiFetch('/api/system/oss-backup/config', {
@@ -11290,10 +11412,10 @@ export function create_SettingsOssBackupPanel() {
 
       function askRestore(item) {
         confirmModal.value = {
-          title: '确认从 OSS 云端备份恢复',
+          title: '⚠️ 确认从 OSS 云端备份恢复（将覆盖当前数据）',
           message: `即将从「${item.fileName}」（${fmtSize(item.size)}）热恢复配置、代理、账号与路由数据。恢复前系统会自动创建一份本地 SQLite 安全快照，且不会覆盖当前的 OSS 配置。是否继续？`,
-          confirmText: '确认热恢复',
-          danger: false,
+          confirmText: '⚠️ 确认热恢复',
+          danger: true,
           onConfirm: async () => {
             confirmModal.value = null;
             busyKey.value = `rst:${item.key}`;
@@ -11315,7 +11437,7 @@ export function create_SettingsOssBackupPanel() {
 
       function askDelete(item) {
         confirmModal.value = {
-          title: '删除云端备份文件',
+          title: '⚠️ 删除云端备份文件',
           message: `确定永久删除 OSS 对象「${item.fileName}」？此操作不可撤销。`,
           confirmText: '确认删除',
           danger: true,
@@ -11342,7 +11464,9 @@ export function create_SettingsOssBackupPanel() {
         void loadConfig(true);
       });
 
-      return () => h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
+      return () => (!statusData.value && loading.value)
+        ? cphSkeleton(h, '正在加载 OSS 云备份配置…', 5)
+        : h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '14px' } }, [
         /* 1. Status & Quick Actions Card */
         h('section', { class: 'cph-cfg-card' }, [
           h('div', { class: 'cph-cfg-head' }, [
@@ -11553,7 +11677,7 @@ export function create_SettingsOssBackupPanel() {
               ]),
               h('div', { class: 'row', style: { gap: '8px' } }, [
                 h('button', { type: 'button', class: 'btn sm', disabled: testing.value, onClick: testConnectionNow }, testing.value ? '自检中…' : '测试连接'),
-                h('button', { type: 'button', class: 'btn primary sm', disabled: saving.value, onClick: saveConfigNow }, saving.value ? '保存中…' : '保存 OSS 配置'),
+                h('button', { type: 'button', class: 'btn primary sm', disabled: saving.value || !formDirty.value, title: formDirty.value ? '' : '无修改，无需保存', onClick: saveConfigNow }, saving.value ? '保存中…' : '保存 OSS 配置'),
               ]),
             ]),
             testResult.value
@@ -11889,7 +12013,7 @@ export function create_SettingsDisguiseWatchPanel() {
       }
 
       async function deletePubKey(k) {
-        if (!window.confirm(`确认删除外接密钥「${k.label}」？使用该密钥的下游将无法继续同步。`)) return;
+        if (!cphConfirmDanger(`确认删除外接密钥「${k.label}」？使用该密钥的下游将无法继续同步。`)) return;
         psBusy.value = 'edit';
         try {
           await R.apiFetch(`/api/system/protocol-sync/publish-keys/${encodeURIComponent(k.id)}`, { method: 'DELETE' });
@@ -11973,7 +12097,7 @@ export function create_SettingsDisguiseWatchPanel() {
       }
 
       async function removeUpstream(ups) {
-        if (!window.confirm('确认移除此上游？')) return;
+        if (!cphConfirmDanger('确认移除此上游？移除后将不再从该上游拉取协议更新。')) return;
         psBusy.value = 'edit';
         try {
           await R.apiFetch(`/api/system/protocol-sync/upstreams/${encodeURIComponent(ups.id)}`, { method: 'DELETE' });
@@ -12031,7 +12155,7 @@ export function create_SettingsDisguiseWatchPanel() {
       }
 
       async function removeSubscriber(sub) {
-        if (!window.confirm('确认移除此下游？')) return;
+        if (!cphConfirmDanger('确认移除此下游？移除后将不再向该下游推送协议更新。')) return;
         psBusy.value = 'edit';
         try {
           await R.apiFetch(`/api/system/protocol-sync/subscribers/${encodeURIComponent(sub.id)}`, { method: 'DELETE' });
@@ -12126,7 +12250,7 @@ export function create_SettingsDisguiseWatchPanel() {
       }
 
       async function deleteClientOverride(c) {
-        if (!window.confirm('确认删除自定义配置或恢复默认值？')) return;
+        if (!cphConfirmDanger('确认删除自定义配置或恢复默认值？自定义的版本号、UA 与请求头将被清除。')) return;
         psBusy.value = 'edit';
         try {
           await R.apiFetch(`/api/system/protocol-sync/clients/${encodeURIComponent(c.key)}`, { method: 'DELETE' });
@@ -12710,7 +12834,7 @@ export function create_SettingsDisguiseWatchPanel() {
                           h('span', { class: 'mono', style: { 'font-size': '11.5px', color: 'var(--ink-secondary)' } },
                             psStatus.value?.config?.receiveKeyMasked || '尚未生成接收密钥'),
                           h('button', { type: 'button', class: 'btn sm', disabled: psBusy.value === 'reveal-rx', onClick: revealReceiveKey }, '复制接收密钥'),
-                          h('button', { type: 'button', class: 'btn sm', disabled: psSaving.value, onClick: () => window.confirm('轮换后，原接收密钥立即失效。确认继续？') && savePsConfig({ rotateReceiveKey: true }, {}) }, '轮换密钥'),
+                          h('button', { type: 'button', class: 'btn sm', disabled: psSaving.value, onClick: () => cphConfirmDanger('确定轮换接收密钥吗？轮换后原接收密钥立即失效，下游需更新密钥后才能继续同步。') && savePsConfig({ rotateReceiveKey: true }, {}) }, '轮换密钥'),
                         ]),
                         h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
                           h('input', { type: 'checkbox', checked: psForm.value.autoApplyIncoming !== false, onChange: (ev) => { psForm.value.autoApplyIncoming = ev.target.checked; } }),

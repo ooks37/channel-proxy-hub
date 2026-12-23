@@ -66,6 +66,8 @@ export class DisguiseWatchManager {
         this._running = false;
         this._bgDownloads = new Set();
         this._bgDownloadPromises = new Map();
+        this._bgAutoDeploys = new Set();
+        this._bgAutoDeployPromises = new Map();
     }
 
     _readConfig() {
@@ -168,6 +170,7 @@ export class DisguiseWatchManager {
             ok: true,
             config,
             running: this._running,
+            autoDeployInFlight: this._bgAutoDeploys.size,
             nextRunAt: this._nextRunAt,
             bakedDefaults: Object.fromEntries(Object.entries(CLIENT_VERSION_DEFAULTS).map(([k, v]) => [k, v.version])),
             snapshot,
@@ -333,6 +336,73 @@ export class DisguiseWatchManager {
             }
         })();
         this._bgDownloadPromises.set(id, task);
+        void task;
+    }
+
+    _scheduleBackgroundAutoDeploy(key, to, opts = {}) {
+        const id = `${key}@${to}`;
+        if (this._bgAutoDeploys.has(id)) return;
+        this._bgAutoDeploys.add(id);
+        const task = (async () => {
+            try {
+                const state = this._readState();
+                const p = this._findPending(state, key, to);
+                if (!p) return;
+                if (opts.downloadEnabled) {
+                    await this._downloadOne(p);
+                }
+                if (opts.aiAnalyzeEnabled && this.aiAnalyzer) {
+                    await this._analyzeOne(p);
+                }
+                await this._deployOne(p, { push: Boolean(opts.autoPush), applyAiOverrides: Boolean(opts.aiAnalyzeEnabled) });
+                try {
+                    // Delete installer immediately after deploy (analysis & deploy metadata are persisted in SQLite).
+                    pruneArtifactDownloads(this.downloadsRoot, p.key, []);
+                }
+                catch {
+                    // best-effort
+                }
+                const fresh = this._readState();
+                const idx = (fresh.pendingUpdates || []).findIndex((x) => x.key === key && x.to === to);
+                if (idx >= 0) {
+                    const target = fresh.pendingUpdates[idx];
+                    if (p.download) target.download = p.download;
+                    if (p.analysis) target.analysis = p.analysis;
+                    if (p.deploy) target.deploy = p.deploy;
+                    if (p.push) target.push = p.push;
+                    if (this._isPendingDone(target)) {
+                        fresh.pendingUpdates.splice(idx, 1);
+                        this._pushHistory(fresh, { type: 'update-resolved', key: target.key, from: target.from, to: target.to, note: 'auto-deployed' });
+                    }
+                }
+                this._pushHistory(fresh, {
+                    type: 'update-deployed',
+                    trigger: opts.trigger || 'scheduled',
+                    auto: true,
+                    updates: [{ key: p.key, to: p.to, aiUsed: Boolean(p.analysis?.aiUsed) }],
+                    pushed: Boolean(opts.autoPush),
+                });
+                this._saveState(fresh);
+            }
+            catch (err) {
+                try {
+                    const fresh = this._readState();
+                    const target = this._findPending(fresh, key, to);
+                    if (target) {
+                        target.deploy = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
+                        this._saveState(fresh);
+                    }
+                }
+                catch {
+                    // ignore
+                }
+            }
+            finally {
+                this._bgAutoDeploys.delete(id);
+                this._bgAutoDeployPromises.delete(id);
+            }
+        })();
+        this._bgAutoDeployPromises.set(id, task);
         void task;
     }
 
@@ -528,10 +598,10 @@ export class DisguiseWatchManager {
                 updates: results.filter((r) => r.ok).map((r) => ({ key: r.key, to: r.to })),
                 pushed: Boolean(pushAfterDeploy),
             });
-            // Keep only the deployed version's installer for each key (older ones are dead weight on a near-full disk).
+            // Delete deployed installer immediately after deploy (analysis/deploy reports remain in SQLite).
             for (const r of results.filter((x) => x.ok)) {
                 try {
-                    pruneArtifactDownloads(this.downloadsRoot, r.key, [r.to]);
+                    pruneArtifactDownloads(this.downloadsRoot, r.key, []);
                 }
                 catch {
                     // best-effort
@@ -717,6 +787,7 @@ export class DisguiseWatchManager {
             // _scheduleBackgroundDownload can always find the freshly persisted pending items.
             const useMock = Boolean(opts.fetcher && !opts.downloadWithMock);
             const bgDownloadQueue = [];
+            const bgAutoDeployQueue = [];
             if (cfg.downloadEnabled && !opts.skipDownload) {
                 for (const p of freshlyAdded) {
                     if (useMock) await this._downloadOne(p);
@@ -724,31 +795,38 @@ export class DisguiseWatchManager {
                 }
             }
             if (cfg.autoDeploy && !useMock) {
-                const autoDeployed = [];
-                for (const p of freshlyAdded) {
-                    try {
-                        if (cfg.downloadEnabled && !opts.skipDownload) {
-                            await this._downloadOne(p);
+                if (opts.syncAutoDeploy === true) {
+                    const autoDeployed = [];
+                    for (const p of freshlyAdded) {
+                        try {
+                            if (cfg.downloadEnabled && !opts.skipDownload) {
+                                await this._downloadOne(p);
+                            }
+                            if (cfg.aiAnalyzeEnabled && this.aiAnalyzer) {
+                                await this._analyzeOne(p);
+                            }
+                            await this._deployOne(p, { push: cfg.autoPush, applyAiOverrides: Boolean(cfg.aiAnalyzeEnabled) });
+                            autoDeployed.push({ key: p.key, to: p.to, aiUsed: Boolean(p.analysis?.aiUsed) });
                         }
-                        if (cfg.aiAnalyzeEnabled && this.aiAnalyzer) {
-                            await this._analyzeOne(p);
+                        catch (err) {
+                            p.deploy = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
                         }
-                        await this._deployOne(p, { push: cfg.autoPush, applyAiOverrides: Boolean(cfg.aiAnalyzeEnabled) });
-                        autoDeployed.push({ key: p.key, to: p.to, aiUsed: Boolean(p.analysis?.aiUsed) });
                     }
-                    catch (err) {
-                        p.deploy = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
+                    if (autoDeployed.length > 0) {
+                        this._pushHistory(state, { type: 'update-deployed', trigger, auto: true, updates: autoDeployed, pushed: Boolean(cfg.autoPush) });
+                        for (const d of autoDeployed) {
+                            try {
+                                pruneArtifactDownloads(this.downloadsRoot, d.key, []);
+                            }
+                            catch {
+                                // best-effort
+                            }
+                        }
                     }
                 }
-                if (autoDeployed.length > 0) {
-                    this._pushHistory(state, { type: 'update-deployed', trigger, auto: true, updates: autoDeployed, pushed: Boolean(cfg.autoPush) });
-                    for (const d of autoDeployed) {
-                        try {
-                            pruneArtifactDownloads(this.downloadsRoot, d.key, [d.to]);
-                        }
-                        catch {
-                            // best-effort
-                        }
+                else {
+                    for (const p of freshlyAdded) {
+                        bgAutoDeployQueue.push({ key: p.key, to: p.to });
                     }
                 }
             }
@@ -800,13 +878,25 @@ export class DisguiseWatchManager {
             // Auto deploy/push above may await the network; fold in anything persisted meanwhile.
             this._mergeConcurrentWrites(state, prunedDismissed);
             this._saveState(state);
-            // Schedule background downloads AFTER state is persisted so _findPending() always finds them.
+            // Schedule background auto-deploy / downloads AFTER state is persisted so _findPending() always finds them.
+            const autoDeploySet = new Set(bgAutoDeployQueue.map((q) => `${q.key}@${q.to}`));
+            if (bgAutoDeployQueue.length > 0) {
+                for (const item of bgAutoDeployQueue) {
+                    this._scheduleBackgroundAutoDeploy(item.key, item.to, {
+                        trigger,
+                        downloadEnabled: Boolean(cfg.downloadEnabled && !opts.skipDownload),
+                        aiAnalyzeEnabled: Boolean(cfg.aiAnalyzeEnabled),
+                        autoPush: Boolean(cfg.autoPush),
+                    });
+                }
+            }
             if (cfg.downloadEnabled && !opts.skipDownload && !useMock) {
                 const queuedSet = new Set(bgDownloadQueue.map((q) => `${q.key}@${q.to}`));
                 for (const p of state.pendingUpdates) {
-                    if (!p.download && !queuedSet.has(`${p.key}@${p.to}`)) {
+                    const pid = `${p.key}@${p.to}`;
+                    if (!p.download && !queuedSet.has(pid) && !autoDeploySet.has(pid)) {
                         bgDownloadQueue.push({ key: p.key, to: p.to });
-                        queuedSet.add(`${p.key}@${p.to}`);
+                        queuedSet.add(pid);
                     }
                 }
                 for (const item of bgDownloadQueue) {

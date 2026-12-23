@@ -3,14 +3,21 @@ import { randomDigits } from '../../core/disguise/fingerprint-store.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
-export const TRAE_IDE_VERSION = '3.4.21';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
+export const TRAE_IDE_VERSION = '3.6.38';
+export function getTraeIdeVersion() {
+    return getDynamicClientVersion('trae', TRAE_IDE_VERSION);
+}
+export function getTraeClientUa() {
+    return `Trae/${getTraeIdeVersion()}`;
+}
 export const TRAE_IDE_VERSION_CODE = '20261117';
 export const TRAE_PLUGIN_VERSION = '1.0.0';
 export const TRAE_APP_ID = '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8';
 export const TRAE_DEVICE_BRAND = '83DG';
 export const TRAE_DEVICE_NAME = 'DESKTOP-CPASOLO';
 export const TRAE_OS_VERSION = 'Windows 11 Pro';
-export const TRAE_CLIENT_UA = 'Trae/3.4.21';
+export const TRAE_CLIENT_UA = 'Trae/3.6.38';
 export const TRAE_CHAT_HOST = 'https://trae-api-cn.mchost.guru';
 export const TRAE_UG_HOST = 'https://api.trae.cn';
 export const TRAE_SOLO_CLIENT_ID = 'en1oxy7wnw8j9n';
@@ -39,13 +46,13 @@ export function buildTraeSoloHeaders(identity, stream) {
     const headers = {
         Accept: stream ? 'text/event-stream' : 'application/json',
         'Content-Type': 'application/json',
-        'User-Agent': TRAE_CLIENT_UA,
+        'User-Agent': getTraeClientUa(),
         Authorization: `Cloud-IDE-JWT ${identity.accessToken}`,
         'X-Cloudide-Token': identity.accessToken,
         'X-Ide-Token': identity.accessToken,
         'X-App-Id': TRAE_APP_ID,
         'X-App-Version': 'default',
-        'X-Ide-Version': TRAE_IDE_VERSION,
+        'X-Ide-Version': getTraeIdeVersion(),
         'X-Ide-Version-Code': TRAE_IDE_VERSION_CODE,
         'X-App-Version-Code': TRAE_IDE_VERSION_CODE,
         'X-Ide-Version-Type': 'stable',
@@ -266,7 +273,7 @@ export function buildTraeUgHeaders(accessToken, authScheme = 'jwt', checkinDevic
     const headers = {
         Accept: 'application/json, text/plain, */*',
         'Content-Type': 'application/json',
-        'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Trae/${TRAE_IDE_VERSION} Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36`,
+        'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Trae/${getTraeIdeVersion()} Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36`,
         Authorization: authScheme === 'jwt' ? `Cloud-IDE-JWT ${accessToken}` : `Bearer ${accessToken}`,
         'Package-Type': 'stable',
         'X-User-Region': 'CN',
@@ -383,7 +390,7 @@ export function createTraeChannel(transport) {
                 method: 'POST',
                 headers,
                 body,
-                disguiseReport: `Trae/${TRAE_IDE_VERSION} (${TRAE_IDE_VERSION_CODE}) llm_utils_chat 白名单原生伪装`,
+                disguiseReport: `Trae/${getTraeIdeVersion()} (${TRAE_IDE_VERSION_CODE}) llm_utils_chat 白名单原生伪装`,
                 upstreamProtocol: 'trae-native',
                 forceUpstreamStream: true,
             };
@@ -729,7 +736,7 @@ export function createTraeChannel(transport) {
                         ClientID: clientId,
                         ClientSecret: '',
                         RefreshToken: refreshToken,
-                        IDEVersion: TRAE_IDE_VERSION,
+                        IDEVersion: getTraeIdeVersion(),
                         DeviceInfo: {
                             DeviceID: String(account.credentials.deviceId || account.fingerprint?.deviceId || ''),
                             MachineID: String(account.credentials.machineId || account.fingerprint?.machineId || ''),
@@ -737,7 +744,7 @@ export function createTraeChannel(transport) {
                             DeviceType: 'PC',
                             DeviceName: String(account.fingerprint?.deviceName || TRAE_DEVICE_NAME),
                             DeviceModel: String(account.fingerprint?.deviceModel || TRAE_DEVICE_BRAND),
-                            ClientVersion: TRAE_IDE_VERSION,
+                            ClientVersion: getTraeIdeVersion(),
                             DevicePublicKey: devicePublicKey,
                             DeviceBrand: 'Microsoft',
                             DeviceCPU: '',

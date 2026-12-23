@@ -194,6 +194,7 @@ async function openUpstreamTunnel(proxy, targetHost, targetPort) {
             password: proxy.password ?? undefined,
         },
         command: 'connect',
+        set_tcp_nodelay: true,
         destination: {
             host: targetHost,
             port: targetPort,

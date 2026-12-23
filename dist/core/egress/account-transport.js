@@ -44,7 +44,8 @@ export function tcpPingHost(host, port, timeoutMs = 3500) {
         });
     });
 }
-import { buildAgentForProxyUrl, createSafeDnsLookup, EgressProxyMissingError, EgressProxyUnreachableError, ProxyAgentFactory, } from './proxy-agent-factory.js';
+import { buildAgentForProxyUrl, createSafeDnsLookup, EgressProxyMissingError, EgressProxyUnreachableError, invalidateDnsCache, ProxyAgentFactory, } from './proxy-agent-factory.js';
+import { applyRuntimeProtocolOverrides } from '../disguise/protocol-sync-manager.js';
 export async function* decodeUtf8Stream(source) {
     const decoder = new TextDecoder('utf-8', { fatal: false });
     for await (const chunk of source) {
@@ -99,6 +100,8 @@ function sendRawHttp(urlStr, options, agent, isBoundProxy, proxyLabel) {
         const headerTimeoutMs = options.isStream
             ? (options.headerTimeoutMs ?? 25_000)
             : (options.timeoutMs ?? 60_000);
+        let settled = false;
+        let socketConnected = false;
         const req = mod.request(parsed, {
             method: options.method,
             headers,
@@ -108,9 +111,11 @@ function sendRawHttp(urlStr, options, agent, isBoundProxy, proxyLabel) {
             signal: options.signal,
             ...(Number(options.maxHeaderSize) > 0 ? { maxHeaderSize: Math.min(Math.max(Number(options.maxHeaderSize), 8192), 1024 * 1024) } : {}),
         }, (res) => {
+            settled = true;
             if (options.isStream) {
                 try {
                     req.setTimeout(0);
+                    res.socket?.setTimeout?.(0);
                 }
                 catch {
                     // ignore
@@ -125,6 +130,18 @@ function sendRawHttp(urlStr, options, agent, isBoundProxy, proxyLabel) {
         });
         req.on('socket', (sock) => {
             try {
+                // Disarm any idle free-socket reaper before reusing this socket
+                if (sock._cphIdleTimeoutFn) {
+                    sock.removeListener('timeout', sock._cphIdleTimeoutFn);
+                    delete sock._cphIdleTimeoutFn;
+                    sock.setTimeout(0);
+                }
+                if (sock.connecting) {
+                    sock.once('connect', () => { socketConnected = true; });
+                }
+                else {
+                    socketConnected = true;
+                }
                 sock.setNoDelay(true);
                 sock.setKeepAlive(true, 15_000);
             }
@@ -136,18 +153,26 @@ function sendRawHttp(urlStr, options, agent, isBoundProxy, proxyLabel) {
             req.destroy(new Error(`请求超时 (${headerTimeoutMs}ms)`));
         });
         req.on('error', (err) => {
+            if (settled) return;
+            settled = true;
             if (err.name === 'AbortError' || options.signal?.aborted) {
                 reject(err);
                 return;
             }
             const reusedSocket = Boolean(req.reusedSocket);
+            const neverConnected = !reusedSocket && !socketConnected;
+            if (!isBoundProxy) {
+                invalidateDnsCache(parsed.hostname);
+            }
             if (isBoundProxy) {
                 const wrapped = new EgressProxyUnreachableError(`绑定代理 [${proxyLabel}] 出站失败（Fail-Closed 已阻断，严禁回退直连）: ${err.message}`, err);
                 wrapped._reusedSocket = reusedSocket;
+                wrapped._neverConnected = neverConnected;
                 reject(wrapped);
             }
             else {
                 err._reusedSocket = reusedSocket;
+                err._neverConnected = neverConnected;
                 reject(err);
             }
         });
@@ -211,13 +236,19 @@ async function readAllUtf8(res, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) {
     return Buffer.concat(chunks).toString('utf-8');
 }
 const STALE_SOCKET_ERR_RE = /socket hang up|econnreset|epipe|econnaborted|unexpected eof|ssl routines/i;
+const PRE_CONNECT_RETRY_RE = /econnreset|etimedout|eai_again|enetunreach|ehostunreach|epipe|socket hang up|ssl routines/i;
 function isRetryableStaleKeepAliveError(err, signal) {
     if (!err || signal?.aborted || err.name === 'AbortError')
         return false;
-    if (!err._reusedSocket)
-        return false;
     const rawMsg = `${String(err.message || '')} ${String(err.causeError?.message || '')} ${String(err.code || '')} ${String(err.causeError?.code || '')}`;
-    return STALE_SOCKET_ERR_RE.test(rawMsg);
+    if (err._reusedSocket) {
+        return STALE_SOCKET_ERR_RE.test(rawMsg);
+    }
+    // Safe 1-shot retry when TCP/TLS/SOCKS handshake failed BEFORE the socket ever connected (zero request bytes sent).
+    if (err._neverConnected) {
+        return PRE_CONNECT_RETRY_RE.test(rawMsg);
+    }
+    return false;
 }
 export class AccountTransport {
     agentFactory;
@@ -238,12 +269,21 @@ export class AccountTransport {
         };
     }
     async sendWithStaleSocketRetry(account, options) {
-        const { agent, isBound, proxyLabel } = this.resolveAgentForAccount(account, options.url);
+        const channelId = options.channelId || account?.channelId;
+        let effectiveOptions = options;
+        if (channelId && !options.skipProtocolOverrides) {
+            const probe = { headers: options.headers || {} };
+            applyRuntimeProtocolOverrides(channelId, probe);
+            if (probe.headers !== options.headers) {
+                effectiveOptions = { ...options, headers: probe.headers };
+            }
+        }
+        const { agent, isBound, proxyLabel } = this.resolveAgentForAccount(account, effectiveOptions.url);
         try {
-            return await sendRawHttp(options.url, options, agent, isBound, proxyLabel);
+            return await sendRawHttp(effectiveOptions.url, effectiveOptions, agent, isBound, proxyLabel);
         }
         catch (err) {
-            if (!isRetryableStaleKeepAliveError(err, options.signal)) {
+            if (!isRetryableStaleKeepAliveError(err, effectiveOptions.signal)) {
                 throw err;
             }
             // Flush only idle freeSockets on this account's agent (never touches active streams)
@@ -257,7 +297,7 @@ export class AccountTransport {
                     }
                 }
             }
-            return await sendRawHttp(options.url, options, agent, isBound, proxyLabel);
+            return await sendRawHttp(effectiveOptions.url, effectiveOptions, agent, isBound, proxyLabel);
         }
     }
     async requestJson(account, options) {

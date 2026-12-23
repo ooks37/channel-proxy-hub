@@ -2784,7 +2784,13 @@ export function registerProxyGatewayRoutes(app, deps) {
                 sseHeaders['Access-Control-Allow-Origin'] = '*';
             }
             reply.hijack();
+            try { reply.raw.socket?.setNoDelay?.(true); } catch {}
+            const onRawStreamError = () => {
+                abortController.abort();
+            };
+            reply.raw.once('error', onRawStreamError);
             reply.raw.writeHead(200, sseHeaders);
+            try { reply.raw.flushHeaders?.(); } catch {}
             let lastWriteAt = Date.now();
             const keepaliveMs = Math.max(0, Math.min(120, Number(keepaliveSec || 0))) * 1000;
             if (keepaliveMs >= 5000) {
@@ -2847,6 +2853,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 clearInterval(keepaliveTimer);
                 keepaliveTimer = null;
             }
+            try { reply.raw.off?.('error', onRawStreamError); } catch {}
             deps.router.unregisterInFlightRequest(inFlightId);
             detachPreStreamListeners?.();
             try {

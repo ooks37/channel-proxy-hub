@@ -25,7 +25,7 @@ function strVal(...xs) {
 }
 
 export function codexClientVersion() {
-    return getDynamicClientVersion('codex', '0.169.0') || '0.169.0';
+    return getDynamicClientVersion('codex', '0.179.0') || '0.179.0';
 }
 
 export function decodeCodexJwt(token) {

@@ -20,7 +20,7 @@ const ARTIFACT_DOWNLOADS_IN_FLIGHT = new Set();
 
 /** Probe/download UA follows the runtime (hot-deployed) Chrome disguise version instead of a frozen literal. */
 function getProbeUa() {
-    const v = getDynamicClientVersion('chrome', CLIENT_VERSION_DEFAULTS.chrome?.version) || '159.0.8154.59';
+    const v = getDynamicClientVersion('chrome', CLIENT_VERSION_DEFAULTS.chrome?.version) || '159.0.8154.112';
     return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v} Safari/537.36`;
 }
 
@@ -50,6 +50,12 @@ export const CONSTANT_SPECS = [
     { name: 'ZCODE_APP_VERSION', file: 'src/channels/zcode-shared/disguise.js', key: 'zcode' },
     { name: 'DOUBAO_DEFAULT_PC_VERSION', file: 'src/channels/doubao-shared/index.js', key: 'doubao' },
     { name: 'CODEARTS_PLUGIN_VERSION', file: 'src/channels/codearts/index.js', key: 'codearts' },
+    { name: 'KIRO_IDE_VERSION', file: 'src/channels/kiro/index.js', key: 'kiro' },
+    { name: 'TRAE_IDE_VERSION', file: 'src/channels/trae/index.js', key: 'trae' },
+    { name: 'LOOMY_APP_VERSION', file: 'src/channels/loomy/index.js', key: 'loomy' },
+    { name: 'KIMI_CODE_CLI_VERSION', file: 'src/channels/kimi-work/index.js', key: 'kimiCodeCli' },
+    { name: 'MODELSCOPE_OPENAI_JS_VERSION', file: 'src/channels/modelscope-shared/core.js', key: 'openaiJs' },
+    { name: 'OPENCODE_AI_SDK_UTILS_VERSION', file: 'src/channels/opencode/index.js', key: 'aiSdkUtils' },
 ];
 
 export const FALLBACK_SPECS = [
@@ -57,6 +63,9 @@ export const FALLBACK_SPECS = [
     { name: 'phanthyLauncher fallback', key: 'phanthyLauncher', file: 'src/channels/phanthy-work/crypto.js', pattern: /getDynamicClientVersion\(\s*['"]phanthyLauncher['"]\s*,\s*['"]([0-9.]+)['"]\s*\)/ },
     { name: 'CHROME_DISGUISE_FULL', key: 'chrome', file: 'src/core/auth/remote-browser-session.js', pattern: /CHROME_DISGUISE_FULL\s*=\s*['"]([0-9.]+)['"]/ },
     { name: 'CHROME_DISGUISE_MAJOR', key: 'chrome', file: 'src/core/auth/remote-browser-session.js', pattern: /CHROME_DISGUISE_MAJOR\s*=\s*['"]([0-9]+)['"]/ },
+    { name: 'codex fallback', key: 'codex', file: 'src/channels/codex/auth.js', pattern: /getDynamicClientVersion\(\s*['"]codex['"]\s*,\s*['"]([0-9.]+)['"]\s*\)/ },
+    { name: 'antigravity fallback', key: 'antigravity', file: 'src/channels/cloudcode-shared/core.js', pattern: /getDynamicClientVersion\(\s*['"]antigravity['"]\s*,\s*['"]([0-9.]+)['"]\s*\)/ },
+    { name: 'geminiCli fallback', key: 'geminiCli', file: 'src/channels/cloudcode-shared/core.js', pattern: /getDynamicClientVersion\(\s*['"]geminiCli['"]\s*,\s*['"]([0-9.]+)['"]\s*\)/ },
 ];
 
 export const UA_SPECS = [
@@ -64,6 +73,8 @@ export const UA_SPECS = [
     { name: 'WB_INTL_CHAT_UA', file: 'src/channels/workbuddy-shared/disguise.js', key: 'workbuddyIntl', prefix: 'WorkBuddy/', edition: 'intl' },
     { name: 'MODELSCOPE_WEB_UA', file: 'src/channels/modelscope-shared/core.js', key: 'chrome', prefix: 'Chrome/' },
     { name: 'WB_WEB_UA', file: 'src/channels/workbuddy-shared/disguise.js', key: 'chrome', prefix: 'Chrome/' },
+    { name: 'TRAE_CLIENT_UA', file: 'src/channels/trae/index.js', key: 'trae', prefix: 'Trae/' },
+    { name: 'MODELSCOPE_SDK_UA', file: 'src/channels/modelscope-shared/core.js', key: 'openaiJs', prefix: 'OpenAI/JS ' },
 ];
 
 function readText(file) {
@@ -77,7 +88,7 @@ function readText(file) {
 
 function extractConst(text, name) {
     if (!text) return null;
-    const re = new RegExp(`(?:export\\s+)?const\\s+${name}\\s*=\\s*(?:[^;\\n]*?\\|\\|\\s*)?['"]([^'"]+)['"]`);
+    const re = new RegExp(`(?:export\\s+)?const\\s+${name}\\s*=\\s*[^;\\n]*?['"]([0-9][^'"]*)['"]`);
     const m = re.exec(text);
     return m ? m[1] : null;
 }
@@ -229,6 +240,7 @@ export function runDisguiseAudit(opts = {}) {
     const passCount = versionRows.filter((r) => r.ok).length + constantRows.filter((r) => r.ok).length;
     const failCount = findings.filter((f) => f.level === 'FAIL').length;
     const warnCount = findings.filter((f) => f.level === 'WARN').length;
+    const upgradedRows = versionRows.filter((r) => r.upgraded);
     return {
         generatedAt: new Date().toISOString(),
         hubDir,
@@ -236,7 +248,8 @@ export function runDisguiseAudit(opts = {}) {
         constantRows,
         stale,
         findings,
-        summary: { pass: passCount, fail: failCount, warn: warnCount },
+        upgradedCount: upgradedRows.length,
+        summary: { pass: passCount, fail: failCount, warn: warnCount, upgraded: upgradedRows.length },
     };
 }
 
@@ -297,8 +310,12 @@ export async function resolveArtifactUrl(key, version) {
             }
             case 'opencode': {
                 const d = await fetchJson(`https://api.github.com/repos/anomalyco/opencode/releases/tags/v${version}`);
-                const asset = (d?.assets || [])[0];
-                return asset?.browser_download_url ? { url: asset.browser_download_url, size: asset.size } : { skipped: 'no release assets for tag' };
+                const assets = Array.isArray(d?.assets) ? d.assets : [];
+                const pick = assets.find((a) => /linux[-_.]?(?:x64|amd64).*(?:.tar.gz|.tgz|.zip)$/i.test(a?.name || '') && !/musl|baseline/i.test(a?.name || ''))
+                    || assets.find((a) => /linux[-_.]?(?:x64|amd64).*(?:.tar.gz|.tgz|.zip)$/i.test(a?.name || ''))
+                    || assets.find((a) => /(?:.tar.gz|.tgz|.zip)$/i.test(a?.name || '') && !/.sha256|.sig|.asc$/i.test(a?.name || ''))
+                    || assets[0];
+                return pick?.browser_download_url ? { url: pick.browser_download_url, size: pick.size } : { skipped: 'no release assets for tag' };
             }
             case 'zcode': {
                 const txt = await fetchText('https://zcode.z.ai/api/v1/releases/electron/manifest?platform=windows-x86_64&channel=1', {
@@ -344,6 +361,48 @@ export async function resolveArtifactUrl(key, version) {
                     } catch {}
                 }
                 return { skipped: 'no dist.tarball for gemini-cli package' };
+            }
+            case 'kiro': {
+                const d = await fetchJson('https://prod.download.desktop.kiro.dev/stable/metadata-win32-x64-user-stable.json');
+                const u = d?.releases?.[0]?.updateTo?.url || d?.url;
+                return u ? { url: u } : { skipped: 'no url in kiro metadata' };
+            }
+            case 'trae': {
+                const d = await fetchJson('https://api.trae.ai/icube/api/v1/native/version/trae/latest?platform=win32&arch=x64');
+                const u = d?.data?.manifest?.win32?.versions?.[0]?.url || d?.data?.manifest?.win32?.download?.[0]?.x64;
+                return u ? { url: u } : { skipped: 'no url in trae manifest' };
+            }
+            case 'loomy': {
+                const d = await fetchJson('https://loomyad.xunfei.cn/api/v1/version/latest');
+                const u = d?.data?.downloadUrl || d?.data?.url || d?.data?.winUrl;
+                return u ? { url: u } : { skipped: 'no public installer URL in loomy version JSON' };
+            }
+            case 'kimiCodeCli': {
+                const d = await fetchJson('https://pypi.org/pypi/kimi-cli/json');
+                const u = (d?.urls || []).find((x) => /.tar.gz$/.test(x.filename || ''))?.url || d?.urls?.[0]?.url;
+                return u ? { url: u } : { skipped: 'no sdist url in pypi metadata' };
+            }
+            case 'openaiJs': {
+                const safeVer = validArtifactVersion(version);
+                if (!safeVer) return { skipped: 'invalid version' };
+                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
+                    try {
+                        const d = await fetchJson(`${reg}/openai/${safeVer}`);
+                        if (d?.dist?.tarball) return { url: d.dist.tarball };
+                    } catch {}
+                }
+                return { skipped: 'no dist.tarball for openai package' };
+            }
+            case 'aiSdkUtils': {
+                const safeVer = validArtifactVersion(version);
+                if (!safeVer) return { skipped: 'invalid version' };
+                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
+                    try {
+                        const d = await fetchJson(`${reg}/@ai-sdk/provider-utils/${safeVer}`);
+                        if (d?.dist?.tarball) return { url: d.dist.tarball };
+                    } catch {}
+                }
+                return { skipped: 'no dist.tarball for @ai-sdk/provider-utils package' };
             }
             case 'antigravity':
                 return { skipped: 'no public distribution URL (agy manual binary)' };

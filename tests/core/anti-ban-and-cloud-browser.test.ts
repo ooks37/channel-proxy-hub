@@ -158,7 +158,7 @@ describe('Anti-Ban Hardening, Fail-Closed Proxy Bridge & Gateway Security Regres
       expect(traeGuidance?.headers['User-Agent']).not.toContain('antigravity-cockpit-tools');
 
       // WorkBuddy UA + cache key + telemetry prefix checks
-      expect(WB_WEB_UA).toContain('Chrome/159.0.8154.59');
+      expect(WB_WEB_UA).toContain('Chrome/159.0.8154.112');
       const normNormal = normalizeWorkBuddyOutbound(
         {
           messages: [

@@ -6,6 +6,7 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 import { isContextLengthError } from '../../core/router/context-window.js';
 import {
     QUICK_APP_VERSION,
+    getQuickAppVersion,
     QUICK_SURFACE,
     QuickLoginFlow,
     SOCIAL_DATA_PLANE,
@@ -280,7 +281,7 @@ export function createAwsQuickChannel(transport) {
                     toolCount: turn.allowed.size,
                     messageCount: turn.convo.length,
                 },
-                disguiseReport: `Amazon Quick Desktop ${QUICK_APP_VERSION} · ${QUICK_SURFACE} · ${providerTag}`,
+                disguiseReport: `Amazon Quick Desktop ${getQuickAppVersion()} · ${QUICK_SURFACE} · ${providerTag}`,
                 upstreamProtocol: 'openai-chat',
                 forceUpstreamStream: true,
                 _quickTurn: turn,

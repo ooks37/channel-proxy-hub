@@ -1,0 +1,140 @@
+/* ZYAPI protocol watch panel: three plain-language layers on settings/disguise.
+   1) 现在能不能用  2) 系统自动做了什么  3) 需要你处理. No decorative template styling. */
+(function () {
+  if (typeof document === 'undefined' || window.__CPH_PROTOCOL_WATCH__) return;
+  window.__CPH_PROTOCOL_WATCH__ = true;
+  var busy = false;
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function fmtTime(v) {
+    if (!v) return '尚未检查';
+    var d = new Date(v);
+    return isNaN(d) ? String(v) : d.toLocaleString('zh-CN', { hour12: false });
+  }
+  async function api(path, opts) {
+    var res = await fetch(path, Object.assign({ credentials: 'same-origin', headers: { 'Content-Type': 'application/json' } }, opts || {}));
+    var data = await res.json().catch(function () { return {}; });
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function render(el, st) {
+    var cfg = st.config || {};
+    var sum = (st.layers && st.layers.usable && st.layers.usable.summary) || {};
+    var health = (st.layers && st.layers.usable && st.layers.usable.health) || 'green';
+    var dot = health === 'red' ? '#dc2626' : health === 'yellow' ? '#d97706' : '#15803d';
+    var headline = health === 'red' ? '有上游校验/结构变化，需要你处理'
+      : health === 'yellow' ? '有异常已记录，系统在观察或等待恢复' : '上游接口状态正常';
+    var incidents = (st.layers && st.layers.needsHuman) || [];
+    var audit = (st.layers && st.layers.autoActions && st.layers.autoActions.recentAudit) || [];
+    var channels = (st.layers && st.layers.usable && st.layers.usable.channels) || {};
+    var badChannels = Object.keys(channels).filter(function (k) { return channels[k].status === 'problem' || channels[k].status === 'degraded'; });
+    var act = (st.layers && st.layers.activity) || {};
+    var actSum = act.summary || {};
+    var actBad = Object.keys(act.activities || {}).filter(function (k) { return act.activities[k].status === 'problem'; });
+    var actIncidents = incidents.filter(function (i) { return i.scope === 'activity'; });
+    var inferIncidents = incidents.filter(function (i) { return i.scope !== 'activity'; });
+
+    el.innerHTML =
+      '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">' +
+        '<div><div style="font-size:15px;font-weight:600;color:#0f172a">上游接口状态检查</div>' +
+        '<div style="font-size:12.5px;color:#475569;margin-top:3px">版本落后可自动跟；上游校验方式、接口结构变化只报警，不自动改。</div></div>' +
+        '<button type="button" data-pw="check" style="min-height:34px;padding:0 14px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;cursor:pointer">立即检查</button>' +
+      '</div>' +
+      (st.webhookWarning ? '<div style="margin-top:10px;padding:9px 12px;border:1px solid #fecaca;background:#fef2f2;border-radius:8px;color:#991b1b;font-size:12.5px">' + esc(st.webhookWarning) + '</div>' : '') +
+      '<div style="margin-top:14px;font-size:13px;color:#0f172a"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:' + dot + ';margin-right:7px"></span><b>' + esc(headline) + '</b>' +
+      '<span style="color:#475569"> · 上次检查 ' + esc(fmtTime(st.state && st.state.lastCheckAt)) +
+      (sum.totalRequests != null ? ' · 近' + esc(sum.windowHours || 24) + '小时 ' + esc(sum.totalRequests) + ' 次请求，成功率 ' + (sum.successRate == null ? '无数据' : Math.round(sum.successRate * 100) + '%') : '') +
+      (badChannels.length ? ' · 异常通道：' + esc(badChannels.join('、')) : '') + '</span></div>' +
+
+      '<div style="margin-top:10px;font-size:13px;color:#0f172a"><b>领取/签到状态</b>' +
+      '<span style="color:#475569"> · 全通道覆盖 ' + esc(actSum.channelCoverage || 28) + ' 个通道' +
+      (actSum.total != null ? ' · 近7天活动 ' + esc(actSum.total) + ' 次，成功率 ' + (actSum.successRate == null ? '无数据' : Math.round(actSum.successRate * 100) + '%') : '') +
+      (actBad.length ? ' · 异常活动：' + esc(actBad.join('、')) : ' · 无异常活动') +
+      (actIncidents.length ? ' · 待处理 ' + actIncidents.length + ' 项（见下方）' : '') + '</span></div>' +
+
+      '<div style="margin-top:16px;border-top:1px solid #e2e8f0;padding-top:12px">' +
+        '<div style="font-size:13px;font-weight:600;color:#0f172a">系统自动做了什么</div>' +
+        '<label style="display:flex;gap:8px;align-items:center;margin-top:9px;font-size:13px;color:#334155"><input type="checkbox" data-pw-cfg="enabled" ' + (cfg.enabled ? 'checked' : '') + '> 定时检查（每 ' + esc(cfg.intervalMin || 60) + ' 分钟，先看真实流量，不高频打上游）</label>' +
+        '<label style="display:flex;gap:8px;align-items:center;margin-top:7px;font-size:13px;color:#334155"><input type="checkbox" data-pw-cfg="alertOnly" ' + (cfg.alertOnly ? 'checked' : '') + '> 只报警模式（关掉自动回滚，降级开关）</label>' +
+        '<label style="display:flex;gap:8px;align-items:center;margin-top:7px;font-size:13px;color:#334155"><input type="checkbox" data-pw-cfg="autoRollback" ' + (cfg.autoRollback ? 'checked' : '') + '> 配置更新后成功率骤降时，自动切回上一版配置</label>' +
+        '<div style="font-size:12.5px;color:#475569;margin-top:8px">自动范围：版本号、UA、请求头覆写、模型映射、领取地址候选切换等配置层。鉴权流程、签名算法、加密、接口结构永不自动改。领取/签到与对话请求分开巡检，地址失效多账号或多天才报警，单日未开窗不误报。</div>' +
+        (audit.length ? '<div style="font-size:12.5px;color:#475569;margin-top:6px">最近动作：' + audit.slice(0, 4).map(function (a) { return esc(fmtTime(a.at)) + ' ' + esc(a.type) + (a.channelId ? ' ' + esc(a.channelId) : ''); }).join('；') + '</div>' : '') +
+        '<button type="button" data-pw="rollback" style="margin-top:9px;min-height:32px;padding:0 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;cursor:pointer;font-size:12.5px">回滚到上一版配置</button>' +
+      '</div>' +
+
+      '<div style="margin-top:16px;border-top:1px solid #e2e8f0;padding-top:12px">' +
+        '<div style="font-size:13px;font-weight:600;color:#0f172a">需要你处理' + (incidents.length ? '（' + incidents.length + '）' : '') + '</div>' +
+        (incidents.length ? incidents.map(function (i) {
+          return '<div style="margin-top:10px;padding:11px 12px;border:1px solid ' + (i.needsManual ? '#fecaca' : '#fde68a') + ';border-radius:8px;background:' + (i.needsManual ? '#fff7f7' : '#fffbeb') + '">' +
+            '<div style="font-size:13px;color:#0f172a"><b>' + esc(i.channelId) + '</b> · ' + esc(i.label) + (i.needsManual ? ' · 需人工确认' : ' · 系统观察中') + '</div>' +
+            '<div style="font-size:12.5px;color:#475569;margin-top:4px">发生了什么：近窗口失败 ' + esc(i.evidence && i.evidence.failures) + ' 次，首次 ' + esc(fmtTime(i.firstSeenAt)) + '，最近 ' + esc(fmtTime(i.lastSeenAt)) + (i.evidence && i.evidence.sample ? '，样本：' + esc(i.evidence.sample) : '') + '</div>' +
+            '<div style="font-size:12.5px;color:#475569;margin-top:3px">建议：' + esc(i.suggestion) + '</div>' +
+            '<button type="button" data-pw-resolve="' + esc(i.id) + '" style="margin-top:8px;min-height:30px;padding:0 11px;border:1px solid #cbd5e1;border-radius:7px;background:#fff;cursor:pointer;font-size:12.5px">已处理</button>' +
+            '<button type="button" data-pw-dismiss="' + esc(i.id) + '" style="margin-top:8px;margin-left:7px;min-height:30px;padding:0 11px;border:1px solid #cbd5e1;border-radius:7px;background:#fff;cursor:pointer;font-size:12.5px">忽略</button>' +
+          '</div>';
+        }).join('') : '<div style="font-size:12.5px;color:#475569;margin-top:7px">没有待处理项。</div>') +
+      '</div>';
+
+    el.querySelectorAll('[data-pw-cfg]').forEach(function (box) {
+      box.addEventListener('change', async function () {
+        var patch = {}; patch[box.getAttribute('data-pw-cfg')] = box.checked;
+        try { await api('/api/system/protocol-watch/config', { method: 'PATCH', body: JSON.stringify(patch) }); refresh(el); }
+        catch (e) { box.checked = !box.checked; alert(e.message); }
+      });
+    });
+    var checkBtn = el.querySelector('[data-pw="check"]');
+    if (checkBtn) checkBtn.addEventListener('click', async function () {
+      if (busy) return; busy = true; checkBtn.textContent = '检查中…';
+      try { await api('/api/system/protocol-watch/check', { method: 'POST', body: '{}' }); }
+      catch (e) { alert(e.message); }
+      busy = false; refresh(el);
+    });
+    var rb = el.querySelector('[data-pw="rollback"]');
+    if (rb) rb.addEventListener('click', async function () {
+      if (!confirm('回滚到上一版配置（版本号/UA 等配置层）？')) return;
+      try { await api('/api/system/protocol-watch/action', { method: 'POST', body: JSON.stringify({ action: 'rollback' }) }); refresh(el); }
+      catch (e) { alert(e.message); }
+    });
+    el.querySelectorAll('[data-pw-resolve],[data-pw-dismiss]').forEach(function (btn) {
+      btn.addEventListener('click', async function () {
+        var action = btn.hasAttribute('data-pw-resolve') ? 'resolve' : 'dismiss';
+        var id = btn.getAttribute('data-pw-resolve') || btn.getAttribute('data-pw-dismiss');
+        try { await api('/api/system/protocol-watch/action', { method: 'POST', body: JSON.stringify({ action: action, id: id }) }); refresh(el); }
+        catch (e) { alert(e.message); }
+      });
+    });
+  }
+
+  async function refresh(el) {
+    try { render(el, await api('/api/system/protocol-watch/status')); }
+    catch (e) { el.innerHTML = '<div style="font-size:13px;color:#991b1b">上游接口状态加载失败：' + esc(e.message) + '</div>'; }
+  }
+
+  function mount() {
+    if (!/settings\/disguise/.test(location.hash || '')) return;
+    if (document.getElementById('cph-protocol-watch')) return;
+    var titles = Array.prototype.slice.call(document.querySelectorAll('div,section,h2,h3'));
+    var anchor = titles.find(function (n) { return n.children.length === 0 && /客户端伪装版本监控/.test(n.textContent || ''); });
+    if (!anchor) return;
+    var card = anchor;
+    for (var i = 0; i < 6 && card.parentElement; i++) {
+      card = card.parentElement;
+      if (card.className && /card|panel|cfg/.test(String(card.className))) break;
+    }
+    var el = document.createElement('section');
+    el.id = 'cph-protocol-watch';
+    el.style.cssText = 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:18px 20px;margin:0 0 16px';
+    el.innerHTML = '<div style="font-size:13px;color:#475569">正在加载上游接口状态…</div>';
+    card.parentElement.insertBefore(el, card);
+    refresh(el);
+  }
+
+  new MutationObserver(function () { mount(); }).observe(document.documentElement, { childList: true, subtree: true });
+  window.addEventListener('hashchange', function () { setTimeout(mount, 300); });
+  setTimeout(mount, 800);
+})();

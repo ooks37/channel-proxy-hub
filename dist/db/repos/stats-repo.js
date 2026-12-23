@@ -627,6 +627,10 @@ export class StatsRepo {
             const freePages = Number(this.db.prepare('PRAGMA freelist_count').get()?.freelist_count || 0);
             const totalPages = Number(this.db.prepare('PRAGMA page_count').get()?.page_count || 0);
             const pageBytes = Number(this.db.prepare('PRAGMA page_size').get()?.page_size || 4096);
+            const autoVacMode = Number(this.db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum || 0);
+            if (autoVacMode === 2 && freePages > 64) {
+                this.db.exec('PRAGMA incremental_vacuum(256)');
+            }
             if (freePages > 1024 && totalPages > 0 && freePages / totalPages >= 0.25 && totalPages * pageBytes <= 64 * 1024 * 1024) {
                 this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
                 this.db.exec('VACUUM');

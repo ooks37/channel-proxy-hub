@@ -46,7 +46,7 @@ function getAccountTokenFingerprint(acc) {
 function isActivityAuthFailure(msg) {
     return /\b401\b|\b403\b|APIG\.030[13]|APIG\.0602|STS5\.180[46]|invalid_grant|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|凭据.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
 }
-const NON_FATAL_ACTIVITY_RE = /暂无可领取|未检测到可领取|暂无新的可领|未开放新的|暂未开放|无投放|UMID|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|\b9074\b|仅限|Free 套餐|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|未开启签到|ineligible/i;
+const NON_FATAL_ACTIVITY_RE = /暂无可领取|未检测到可领取|暂无新的可领|未开放新的|暂未开放|无投放|UMID|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|\b9074\b|仅限|Free ?套餐|免费套餐.*无|未开放.*活动|无需签到|Link the web queue record|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|未开启签到|ineligible/i;
 export function isNonFatalActivityMessage(msg) {
     return NON_FATAL_ACTIVITY_RE.test(String(msg || ''));
 }
@@ -486,10 +486,10 @@ export class ChannelScheduler {
                     const dataDir = path.dirname(this.dbPath);
                     Promise.resolve(this.statsRepo.createHotBackup?.(path.join(dataDir, 'backups'), 5, 2))
                         .catch(() => { /* best-effort nightly hot backup */ });
-                    // Prune stale downloaded installer packages in data/disguise-downloads older than 3 days
+                    // Prune stale downloaded installer packages in data/disguise-downloads older than 24 hours
                     try {
                         const dlRoot = path.join(dataDir, 'disguise-downloads');
-                        const dlCutoff = Date.now() - 3 * 86400_000;
+                        const dlCutoff = Date.now() - 24 * 3600_000;
                         const pruneDir = (dir) => {
                             if (!fs.existsSync(dir)) return;
                             for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -1008,6 +1008,7 @@ export class ChannelScheduler {
                     if (res.success && !res.quotaUpdate && actSpec?.category !== 'quota' && actSpec?.category !== 'maintenance' && (!res.alreadyCompleted || Boolean(res.rewardSummary) || needsStaleQuotaSync)) {
                         await this.refreshAccountQuotaBestEffort(channelId, pod, acc);
                     }
+                    const nonFatalSkip = !res.success && isNonFatalActivityMessage(res.message);
                     this.statsRepo.recordActivity({
                         channelId,
                         accountId: acc.id,
@@ -1016,8 +1017,8 @@ export class ChannelScheduler {
                         proxyUrl: safeProxyUrl,
                         activityId,
                         activityName: actSpec?.name ?? activityId,
-                        success: res.success,
-                        alreadyCompleted: res.alreadyCompleted,
+                        success: res.success || nonFatalSkip,
+                        alreadyCompleted: Boolean(res.alreadyCompleted || nonFatalSkip),
                         rewardSummary: res.rewardSummary ?? null,
                         message: res.message,
                         rawDetail: res.data ?? null,

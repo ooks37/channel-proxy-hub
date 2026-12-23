@@ -32,6 +32,7 @@ import { SingleFlightRefreshMutex } from './core/router/single-flight-refresh.js
 import { AccountLimiter } from './core/router/account-limiter.js';
 import { PromptSanitizer } from './core/disguise/prompt-sanitizer.js';
 import { DisguiseWatchManager } from './core/disguise/disguise-watch-manager.js';
+import { ProtocolWatchManager } from './core/disguise/protocol-watch-manager.js';
 import { analyzeAndPlanDisguiseUpgrade } from './core/disguise/disguise-ai-analyzer.js';
 import { CLIENT_VERSION_DEFAULTS } from './core/disguise/version-sync.js';
 import { ProtocolSyncManager } from './core/disguise/protocol-sync-manager.js';
@@ -251,14 +252,28 @@ export async function buildApp(options = {}) {
         db,
         notifier,
     });
+    const protocolWatchManager = new ProtocolWatchManager({
+        db,
+        notifier,
+        getSettings: () => globalSettingsRepo.get(),
+        onRollbackVersion: (key, version) => {
+            try {
+                protocolSyncManager.upsertClientProtocol({ key, version, allowDowngrade: true }, { source: 'protocol-watch-rollback' });
+            } catch {
+                // ignore unknown/custom keys during rollback
+            }
+        },
+    });
     const disguiseWatchManager = new DisguiseWatchManager({
         db,
         rootDir: path.resolve(__dirname, '..'),
         notifier,
         // Explicit selective "deploy" / "ai-upgrade": hot-apply the new version (and optional AI-recommended
-        // userAgent/headers overrides) to the runtime registry (zero restart) and protocol override catalog.
+        // userAgent/headers overrides) to the runtime registry (zero restart) and protocol override catalog,
+        // while keeping ProtocolWatchManager's rollback configPackage in sync before & after every deploy.
         onDeployUpdate: async (key, version, overridePayload = null) => {
             if (key && version) {
+                protocolWatchManager.recordDeploySnapshot(`pre-deploy:${key}`);
                 const patch = { key, version };
                 if (overridePayload && typeof overridePayload === 'object') {
                     if (overridePayload.userAgent) patch.userAgent = overridePayload.userAgent;
@@ -266,6 +281,7 @@ export async function buildApp(options = {}) {
                     if (overridePayload.notes) patch.notes = overridePayload.notes;
                 }
                 protocolSyncManager.upsertClientProtocol(patch, { source: overridePayload ? 'disguise-ai-upgrade' : 'disguise-deploy' });
+                protocolWatchManager.recordDeploySnapshot(`post-deploy:${key}@${version}`);
             }
         },
         // Explicit selective "push/对接": broadcast the newly detected version to downstream nodes.
@@ -284,9 +300,17 @@ export async function buildApp(options = {}) {
         trustProxy: ['127.0.0.1', '::1', '::ffff:127.0.0.1'],
         bodyLimit: 100 * 1024 * 1024,
         keepAliveTimeout: 65_000,
+        // Must strictly exceed keepAliveTimeout (65s) so Nginx keepalive reuse never hits Node 22's default 60s headersTimeout race.
+        headersTimeout: 70_000,
+        // Per-request & SSE idle timeouts are enforced explicitly by proxy-gateway; disable Node's global 300s hard cap.
+        requestTimeout: 0,
         // Hijacked SSE streams are invisible to Fastify; without this, close() waits on them until the 10s force-exit.
         forceCloseConnections: true,
     });
+    if (app.server) {
+        app.server.headersTimeout = 70_000;
+        app.server.requestTimeout = 0;
+    }
     app.addContentTypeParser('multipart/form-data', { parseAs: 'buffer' }, async (req, body) => {
         const ct = String(req.headers['content-type'] || '');
         const form = await new Response(body, { headers: { 'content-type': ct } }).formData();
@@ -605,6 +629,7 @@ export async function buildApp(options = {}) {
         ossBackupManager,
         disguiseWatchManager,
         protocolSyncManager,
+        protocolWatchManager,
     });
     registerAdminChannelRoutes(app, {
         registry,
@@ -825,6 +850,29 @@ export async function buildApp(options = {}) {
         ossBackupManager.startSchedule();
         disguiseWatchManager.startSchedule();
         protocolSyncManager.startSchedule();
+        protocolWatchManager.startSchedule();
+        // One-time protocol-follow enablement (2026-12-22): hourly version patrol +
+        // config-layer auto-deploy, snapshot config package, deploy 3 known pending versions.
+        setTimeout(async () => {
+            try {
+                const done = db.prepare("SELECT value FROM app_meta WHERE key = 'protocol_watch_migration_v1'").get();
+                if (!done) {
+                    disguiseWatchManager.saveConfig({ enabled: true, intervalMin: 60, autoDeploy: true });
+                    const st = protocolWatchManager._readState();
+                    protocolWatchManager.snapshotConfigPackage(st, 'pre-auto-deploy');
+                    protocolWatchManager._save(st);
+                    for (const key of ['raccoon', 'doubao', 'chrome']) {
+                        try { await disguiseWatchManager.performUpdateAction({ action: 'deploy', key, applyOverrides: false }); }
+                        catch (e) { console.error('[protocol-watch] pending deploy', key, e?.message || e); }
+                    }
+                    const st2 = protocolWatchManager._readState();
+                    protocolWatchManager.snapshotConfigPackage(st2, 'post-pending-deploy');
+                    protocolWatchManager._save(st2);
+                    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('protocol_watch_migration_v1', ?)").run(new Date().toISOString());
+                }
+                await protocolWatchManager.runCheck({ trigger: 'boot' });
+            } catch (e) { console.error('[protocol-watch] boot migration failed:', e?.message || e); }
+        }, 5000).unref?.();
     }
     // preClose runs before the HTTP server is closed: stop background work, give in-flight upstream requests
     // a short grace period, then abort the rest so streams end instead of pinning the shutdown.
@@ -832,6 +880,7 @@ export async function buildApp(options = {}) {
         protocolSyncManager.stopSchedule();
         protocolSyncManager.abortInFlightFetches?.();
         disguiseWatchManager.stopSchedule();
+        protocolWatchManager.stopSchedule();
         ossBackupManager.stopSchedule();
         updateManager.stopAutoCheck();
         scheduler.stopAll();
@@ -846,6 +895,7 @@ export async function buildApp(options = {}) {
     app.addHook('onClose', async () => {
         protocolSyncManager.stopSchedule();
         disguiseWatchManager.stopSchedule();
+        protocolWatchManager.stopSchedule();
         ossBackupManager.stopSchedule();
         updateManager.stopAutoCheck();
         scheduler.stopAll();

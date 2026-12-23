@@ -9,7 +9,11 @@ export const LOOMY_DEFAULT_BASE_URL = (process.env.LOOMY_BASE_URL || 'https://lo
 export const LOOMY_AUTH_ORIGIN = (process.env.LOOMY_AUTH_ORIGIN || 'https://loomy.xunfei.cn').replace(/\/+$/, '');
 export const LOOMY_DESKTOP_CLIENT_ID = 'loomy-desktop';
 export const LOOMY_DESKTOP_REDIRECT_URI = 'loomy-desktop://auth/callback';
-export const LOOMY_APP_VERSION = (process.env.LOOMY_APP_VERSION || '2.0.0').trim() || '2.0.0';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
+export const LOOMY_APP_VERSION = (process.env.LOOMY_APP_VERSION || '2.0.2').trim() || '2.0.2';
+export function getLoomyAppVersion() {
+    return getDynamicClientVersion('loomy', LOOMY_APP_VERSION);
+}
 export const LOOMY_KERNEL_VERSION = (process.env.LOOMY_KERNEL_VERSION || '1.4.0').trim() || '1.4.0';
 export const LOOMY_KERNEL_HEADER = `pi/${LOOMY_KERNEL_VERSION}`;
 export const LOOMY_SESSION_TTL_MS = 14 * 86400_000;
@@ -23,9 +27,10 @@ export const LOOMY_CAPTCHA_DEFAULT = {
 const LOOMY_CLIENT_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const LOOMY_DEVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$/;
 
-export function buildLoomyClientHeader(appVer = LOOMY_APP_VERSION) {
-    const v = String(appVer || LOOMY_APP_VERSION).trim();
-    return `loomy-desktop/${LOOMY_CLIENT_VERSION_RE.test(v) ? v : LOOMY_APP_VERSION}`;
+export function buildLoomyClientHeader(appVer) {
+    const fallback = getLoomyAppVersion();
+    const v = String(appVer || fallback).trim();
+    return `loomy-desktop/${LOOMY_CLIENT_VERSION_RE.test(v) ? v : fallback}`;
 }
 
 export function normalizeLoomyDeviceId(value) {
@@ -93,8 +98,9 @@ export function mergeLoomySetCookies(resHeaders, existingCookieHeader = '') {
     };
 }
 
-export function buildLoomyDesktopUserAgent(appVer = LOOMY_APP_VERSION, platform = 'macos') {
-    const v = String(appVer || LOOMY_APP_VERSION).trim() || LOOMY_APP_VERSION;
+export function buildLoomyDesktopUserAgent(appVer, platform = 'macos') {
+    const fallback = getLoomyAppVersion();
+    const v = String(appVer || fallback).trim() || fallback;
     const osToken = String(platform || '').toLowerCase() === 'windows'
         ? 'Windows NT 10.0; Win64; x64'
         : 'Macintosh; Intel Mac OS X 10_15_7';
@@ -102,7 +108,7 @@ export function buildLoomyDesktopUserAgent(appVer = LOOMY_APP_VERSION, platform 
 }
 
 export function buildLoomyWorkspaceHeaders(opts = {}) {
-    const appVer = strVal(opts.appVersion, opts.loomyVersion) || LOOMY_APP_VERSION;
+    const appVer = strVal(opts.appVersion, opts.loomyVersion) || getLoomyAppVersion();
     const method = String(opts.method || 'GET').toUpperCase();
     const cookieHeader = String(opts.cookieHeader || '').trim();
     const headers = {
@@ -419,7 +425,7 @@ export function parseLoomyTokenExchangePayload(rawData, extras = {}) {
         endpoint: extras.endpoint || strVal(d.baseUrl, d.base_url, d.endpoint),
         upstreamProtocol: extras.upstreamProtocol || '',
         deviceId: extras.deviceId || strVal(d.deviceId, d.loomyId, d.loomy_id, nestedSession?.deviceId),
-        appVersion: extras.appVersion || LOOMY_APP_VERSION,
+        appVersion: extras.appVersion || getLoomyAppVersion(),
         updatedAt: Date.now(),
         expiresAt,
     });
@@ -441,7 +447,7 @@ export async function exchangeLoomyModelSession(requestFn, webSessionCookie, opt
         err.code = 'MISSING_WEB_COOKIE';
         throw err;
     }
-    const appVer = strVal(opts.appVersion) || LOOMY_APP_VERSION;
+    const appVer = strVal(opts.appVersion) || getLoomyAppVersion();
     const url = `${LOOMY_AUTH_ORIGIN}/api/workspace/auth/model-session`;
     const runOnce = () => requestFn({
         method: 'POST',
@@ -535,7 +541,7 @@ function stableLoomyUuid(input) {
 
 export function buildLoomyHeaders(account, opts = {}) {
     const token = getLoomyToken(account);
-    const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || LOOMY_APP_VERSION;
+    const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || getLoomyAppVersion();
     const fp = account && typeof account === 'object' ? ensureAccountFingerprint(account) : null;
     const deviceId = strVal(opts.deviceId, account?.credentials?.deviceId, account?.fingerprint?.deviceId, fp?.deviceId);
     const uaPlatform = strVal(opts.platform, account?.fingerprint?.loomyPlatform) || 'macos';
@@ -721,7 +727,7 @@ export function createLoomyChannel(transport) {
             err.code = 'MISSING_WEB_COOKIE';
             throw err;
         }
-        const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || LOOMY_APP_VERSION;
+        const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || getLoomyAppVersion();
         const url = `${LOOMY_AUTH_ORIGIN}/api/workspace/${String(path).replace(/^\/+/, '')}`;
         const res = await transport.requestJson(account, {
             method,
@@ -841,7 +847,7 @@ export function createLoomyChannel(transport) {
             const webCookie = getLoomyWebCookie(account);
             if (!webCookie)
                 return null;
-            const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || LOOMY_APP_VERSION;
+            const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || getLoomyAppVersion();
             const exchanged = await exchangeLoomyModelSession(
                 (req) => transport.requestJson(account, req),
                 webCookie,
@@ -870,7 +876,7 @@ export function createLoomyChannel(transport) {
             const { apiBaseUrl } = resolveLoomyEndpoints(account);
             const cleanModel = stripLoomyModelPrefix(req.upstreamModel || req.model);
             const upstreamProto = resolveUpstreamProtocol(account, req, cleanModel);
-            const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || LOOMY_APP_VERSION;
+            const appVer = strVal(account?.credentials?.appVersion, account?.credentials?.loomyVersion) || getLoomyAppVersion();
             const headers = buildLoomyHeaders(account, {
                 upstreamProtocol: upstreamProto,
                 isChat: true,

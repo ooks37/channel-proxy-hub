@@ -2,7 +2,7 @@
 // profile/usage, api/ws-rpc (get_settings), Gateway /v1/discovery cellHost, and attachment uploads.
 
 import crypto from 'node:crypto';
-import { isGatewayProvider, QUICK_APP_VERSION, QUICK_SURFACE } from './oauth.js';
+import { isGatewayProvider, QUICK_APP_VERSION, getQuickAppVersion, QUICK_SURFACE } from './oauth.js';
 
 export const RECHECK_SECS = 30 * 60;
 const SETTINGS_MS = 2 * 60_000;
@@ -118,7 +118,7 @@ export async function invokeQbs(transport, account, path, method = 'GET', body =
             innerPath: cleanPath,
             _method: method,
             surfaceType: QUICK_SURFACE,
-            appVersion: QUICK_APP_VERSION,
+            appVersion: getQuickAppVersion(),
         });
         const awsId = encodeURIComponent(String(c.awsAccountId || c.aws_account_id || 'default'));
         res = await transport.requestJson(account, {
@@ -139,7 +139,7 @@ export async function invokeQbs(transport, account, path, method = 'GET', body =
                     queryParams: {
                         _method: method,
                         surfaceType: QUICK_SURFACE,
-                        appVersion: QUICK_APP_VERSION,
+                        appVersion: getQuickAppVersion(),
                     },
                     body: body ?? {},
                 },

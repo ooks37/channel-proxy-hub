@@ -95,8 +95,10 @@ function openSqliteEngine(dbPath) {
 }
 
 const SCHEMA_SQL = `
+PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA wal_autocheckpoint = 1000;
 PRAGMA cache_size = -16000;
 PRAGMA temp_store = MEMORY;
 PRAGMA busy_timeout = 5000;

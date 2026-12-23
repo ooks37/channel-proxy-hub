@@ -1787,6 +1787,31 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(status).send({ ok: false, error: err?.message || '执行伪装更新操作失败' });
         }
     });
+
+    app.get('/api/system/protocol-watch/status', async (_req, reply) => {
+        if (!deps.protocolWatchManager) return reply.code(503).send({ error: '上游接口状态模块不可用' });
+        return deps.protocolWatchManager.getStatus();
+    });
+    app.patch('/api/system/protocol-watch/config', async (req, reply) => {
+        if (!deps.protocolWatchManager) return reply.code(503).send({ error: '上游接口状态模块不可用' });
+        try { return { ok: true, ...deps.protocolWatchManager.saveConfig(req.body || {}) }; }
+        catch (err) { return reply.code(400).send({ error: err?.message || '保存失败' }); }
+    });
+    app.post('/api/system/protocol-watch/check', async (_req, reply) => {
+        if (!deps.protocolWatchManager) return reply.code(503).send({ error: '上游接口状态模块不可用' });
+        try { return await deps.protocolWatchManager.runCheck({ trigger: 'manual' }); }
+        catch (err) { return reply.code(502).send({ ok: false, error: err?.message || '检查失败' }); }
+    });
+    app.post('/api/system/protocol-watch/action', async (req, reply) => {
+        if (!deps.protocolWatchManager) return reply.code(503).send({ error: '上游接口状态模块不可用' });
+        try { return deps.protocolWatchManager.performAction(req.body || {}); }
+        catch (err) { return reply.code(Number(err?.statusCode) || 400).send({ ok: false, error: err?.message || '操作失败' }); }
+    });
+    app.patch('/api/system/protocol-watch/endpoints/:channelId', async (req, reply) => {
+        if (!deps.protocolWatchManager) return reply.code(503).send({ error: '上游接口状态模块不可用' });
+        try { return { ok: true, endpoint: deps.protocolWatchManager.saveEndpointConfig(req.params.channelId, req.body || {}) }; }
+        catch (err) { return reply.code(400).send({ ok: false, error: err?.message || '保存失败' }); }
+    });
     // ── 6c. Optional Built-in Protocol Update & External-Key Push/Sync Hub ──
     // External key-authenticated federation endpoints (exempt from admin password; strictly key-verified)
     // Federation endpoints are public (no admin password). Authenticate from headers in onRequest so an

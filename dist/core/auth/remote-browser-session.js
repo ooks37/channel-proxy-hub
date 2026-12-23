@@ -15,7 +15,7 @@ const ACTIVE_FRAME_INTERVAL_MS = 100;
 const IDLE_FRAME_INTERVAL_MS = 450;
 import { getDynamicClientVersion } from '../disguise/version-sync.js';
 const CHROME_DISGUISE_MAJOR = '159';
-const CHROME_DISGUISE_FULL = '159.0.8154.59';
+const CHROME_DISGUISE_FULL = '159.0.8154.112';
 export function getChromeDisguiseVersion() {
     const full = getDynamicClientVersion('chrome', CHROME_DISGUISE_FULL);
     const major = String(full || CHROME_DISGUISE_MAJOR).split('.')[0] || CHROME_DISGUISE_MAJOR;

@@ -8,7 +8,7 @@ export const KIMI_WORK_CONFIG_URL = 'https://www.kimi.com/apiv2/kimi.gateway.con
 export const KIMI_WORK_MEMBER_URL = 'https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats';
 export const KIMI_WORK_REFRESH_URL = 'https://auth.kimi.com/api/account.gateway.v1.AuthService/RefreshToken';
 
-export const KIMI_CODE_CLI_VERSION = '0.36.0';
+export const KIMI_CODE_CLI_VERSION = '1.52.0';
 export const KIMI_DAIMON_VERSION = '0.6.10';
 export const KIMI_DESKTOP_VERSION = '3.2.20';
 export const KIMI_AUTH_VERSION = '3.2.17';
@@ -22,7 +22,7 @@ export const KIMI_WORK_DEFAULT_MODELS = [
 ];
 
 export function getKimiDesktopVersion() {
-    return getDynamicClientVersion('kimiWorkDesktop', KIMI_DESKTOP_VERSION);
+    return getDynamicClientVersion('kimiWork', getDynamicClientVersion('kimiWorkDesktop', KIMI_DESKTOP_VERSION));
 }
 
 export function getKimiCodeCliVersion() {
@@ -61,10 +61,11 @@ export function buildKimiWebApiHeaders() {
 }
 
 export function buildKimiRefreshHeaders() {
+    const ver = getKimiDesktopVersion();
     return {
         ...buildKimiWebApiHeaders(),
-        'x-msh-version': KIMI_AUTH_VERSION,
-        'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) kimi-desktop/${KIMI_AUTH_VERSION} Chrome/150.0.7871.250 Electron/43.7.3 Safari/537.36`,
+        'x-msh-version': ver,
+        'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) kimi-desktop/${ver} Chrome/150.0.7871.250 Electron/43.7.3 Safari/537.36`,
         'X-Language': 'zh-CN',
     };
 }

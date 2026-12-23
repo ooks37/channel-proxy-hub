@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 
 // AWS Kiro (Amazon Q Developer / CodeWhisperer) channel.
 // Protocol modeled after github.com/jwadow/kiro-gateway (AGPL-3.0), reimplemented
@@ -11,7 +12,10 @@ export const KIRO_DEFAULT_REGION = (process.env.KIRO_REGION || 'us-east-1').trim
 export const KIRO_API_HOST_TEMPLATE = (process.env.KIRO_API_HOST_TEMPLATE || 'https://runtime.{region}.kiro.dev').trim();
 export const KIRO_DESKTOP_REFRESH_TEMPLATE = (process.env.KIRO_DESKTOP_REFRESH_TEMPLATE || 'https://prod.{region}.auth.desktop.kiro.dev/refreshToken').trim();
 export const KIRO_SSO_OIDC_TEMPLATE = (process.env.KIRO_SSO_OIDC_TEMPLATE || 'https://oidc.{region}.amazonaws.com/token').trim();
-export const KIRO_IDE_VERSION = (process.env.KIRO_IDE_VERSION || '0.7.45').trim() || '0.7.45';
+export const KIRO_IDE_VERSION = (process.env.KIRO_IDE_VERSION || '1.7.76').trim() || '1.7.76';
+export function getKiroIdeVersion() {
+    return getDynamicClientVersion('kiro', KIRO_IDE_VERSION);
+}
 export const KIRO_MAX_PAYLOAD_BYTES = Number(process.env.KIRO_MAX_PAYLOAD_BYTES || 600_000) || 600_000;
 export const KIRO_TOOL_DESCRIPTION_MAX = Number(process.env.KIRO_TOOL_DESCRIPTION_MAX || 10_000) || 10_000;
 
@@ -205,8 +209,8 @@ export function buildKiroHeaders(account, accessToken) {
         Authorization: `Bearer ${accessToken || ''}`,
         'Content-Type': 'application/x-amz-json-1.0',
         'x-amz-target': 'AmazonCodeWhispererStreamingService.GenerateAssistantResponse',
-        'User-Agent': `aws-sdk-js/1.0.27 ua/2.1 os/win32#10.0.19044 lang/js md/nodejs#22.21.1 api/codewhispererstreaming#1.0.27 m/E KiroIDE-${KIRO_IDE_VERSION}-${fingerprint}`,
-        'x-amz-user-agent': `aws-sdk-js/1.0.27 KiroIDE-${KIRO_IDE_VERSION}-${fingerprint}`,
+        'User-Agent': `aws-sdk-js/1.0.27 ua/2.1 os/win32#10.0.19044 lang/js md/nodejs#22.21.1 api/codewhispererstreaming#1.0.27 m/E KiroIDE-${getKiroIdeVersion()}-${fingerprint}`,
+        'x-amz-user-agent': `aws-sdk-js/1.0.27 KiroIDE-${getKiroIdeVersion()}-${fingerprint}`,
         'x-amzn-codewhisperer-optout': 'true',
         'x-amzn-kiro-agent-mode': 'vibe',
         'amz-sdk-invocation-id': crypto.randomUUID(),
@@ -636,7 +640,7 @@ export function createKiroChannel(transport) {
         const url = useOidc ? endpoints.oidcUrl : endpoints.refreshUrl;
         const headers = {
             'Content-Type': 'application/json',
-            'User-Agent': `KiroIDE-${KIRO_IDE_VERSION}-${endpoints.fingerprint}`,
+            'User-Agent': `KiroIDE-${getKiroIdeVersion()}-${endpoints.fingerprint}`,
         };
         const body = useOidc
             ? {
@@ -714,7 +718,7 @@ export function createKiroChannel(transport) {
                 method: 'POST',
                 headers: buildKiroHeaders(account, endpoints.accessToken),
                 body: payload,
-                disguiseReport: `Kiro IDE ${KIRO_IDE_VERSION} · AWS Q Developer / CodeWhisperer · ${endpoints.region}`,
+                disguiseReport: `Kiro IDE ${getKiroIdeVersion()} · AWS Q Developer / CodeWhisperer · ${endpoints.region}`,
                 upstreamProtocol: 'kiro-native',
                 forceUpstreamStream: true,
                 ...(Object.keys(toolNameMap).length > 0 ? { streamOptions: { toolNameMap } } : {}),

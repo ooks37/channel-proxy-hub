@@ -493,6 +493,8 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                     SELECT channel_id, upstream_model, COUNT(*) as reqs,
                         SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_reqs,
                         SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END) as r429,
+                        SUM(CASE WHEN status_code = 402 THEN 1 ELSE 0 END) as r402,
+                        SUM(CASE WHEN status_code >= 500 THEN 1 ELSE 0 END) as r5xx,
                         SUM(CASE WHEN COALESCE(account_id, '') != 'router-blocked' AND attempts_count > 1 THEN 1 ELSE 0 END) as failovers,
                         ROUND(AVG(CASE WHEN status_code >= 200 AND status_code < 300 THEN ttft_ms END)) as avg_ttft
                     FROM channel_request_logs
@@ -504,8 +506,11 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                     const ok = Number(r.ok_reqs ?? 0);
                     telemetryMap.set(`${r.channel_id}::${String(r.upstream_model || '').toLowerCase()}`, {
                         reqs,
+                        okReqs: ok,
                         okRate: reqs > 0 ? ok / reqs : 1,
                         r429: Number(r.r429 ?? 0),
+                        r402: Number(r.r402 ?? 0),
+                        r5xx: Number(r.r5xx ?? 0),
                         failoverRate: reqs > 0 ? Number(r.failovers ?? 0) / reqs : 0,
                         avgTtftMs: r.avg_ttft != null ? Number(r.avg_ttft) : null,
                     });
@@ -515,11 +520,21 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                 // ignore
             }
         }
+        const FATAL_ERR_RE = /刷新令牌已失效|已吊销|Cookie 已失效|ECONNREFUSED|Fail-Closed|HTTP 402/i;
+        const enabledCtxCaps = (route.targets || [])
+            .filter((t) => t.enabled)
+            .map((t) => deps.router.getTargetMaxContextTokens(t) || 0)
+            .filter((v) => v > 0);
+        const minRouteCtx = enabledCtxCaps.length > 0 ? Math.min(...enabledCtxCaps) : 0;
+        const maxRouteCtx = enabledCtxCaps.length > 0 ? Math.max(...enabledCtxCaps) : 0;
+        const hasContextTiers = enabledCtxCaps.length >= 2 && minRouteCtx > 0 && maxRouteCtx >= minRouteCtx * 1.4;
         const scoredTargets = (route.targets || []).map((t) => {
             const accs = deps.accountRepo.listByChannel(t.channelId).filter((a) => a.enabled && (!t.accountId || a.id === t.accountId));
-            const eligibleCnt = accs.filter((a) => deps.router.isEligibleForModel(a, t.upstreamModel, now)).length;
+            const eligibleAccs = accs.filter((a) => deps.router.isEligibleForModel(a, t.upstreamModel, now));
+            const eligibleCnt = eligibleAccs.length;
             const tele = telemetryMap.get(`${t.channelId}::${String(t.upstreamModel || '').toLowerCase()}`) || null;
             const costEst = deps.router.estimateTargetCost(t, now);
+            const targetCtx = deps.router.getTargetMaxContextTokens(t) || 0;
             let score = 0;
             const reasons = [];
             if (!t.enabled) {
@@ -527,29 +542,71 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                 reasons.push('已停用');
             }
             else {
-                if (eligibleCnt > 0) {
-                    score += 50 + Math.min(20, eligibleCnt * 4);
-                    reasons.push(`${eligibleCnt} 个即时可用号`);
+                // Credit depletion check: if channel tracks credits and all enabled accounts have 0 credits, demote strongly.
+                const creditTracked = accs.filter((a) => typeof a.remainCredits === 'number');
+                const withCredits = creditTracked.filter((a) => a.remainCredits > 0);
+                const allZeroCredits = creditTracked.length > 0 && creditTracked.length === accs.length && withCredits.length === 0;
+                // Fatal account error check (revoked token / dead proxy / refused local engine)
+                const fatalErrCnt = accs.filter((a) => FATAL_ERR_RE.test(String(a.lastError || ''))).length;
+                const healthyCleanCnt = eligibleAccs.filter((a) => {
+                    if (FATAL_ERR_RE.test(String(a.lastError || ''))) return false;
+                    if (typeof a.remainCredits === 'number' && a.remainCredits <= 0) return false;
+                    return true;
+                }).length;
+
+                if (allZeroCredits) {
+                    score -= 90;
+                    reasons.push('全部账号余额耗尽(0积分)');
+                }
+                else if (healthyCleanCnt > 0) {
+                    score += 55 + Math.min(25, healthyCleanCnt * 5);
+                    reasons.push(`${healthyCleanCnt} 个健康有额号`);
+                    // Context-tier preference: prioritize healthy low-context targets for short prompts so large-context pools are preserved
+                    if (hasContextTiers && targetCtx > 0 && targetCtx <= maxRouteCtx * 0.72) {
+                        score += 18;
+                        reasons.push(`低上下文优先利用(${Math.round(targetCtx / 1000)}K)`);
+                    }
+                }
+                else if (eligibleCnt > 0) {
+                    score += 20;
+                    reasons.push(`${eligibleCnt} 个可用号(存在告警)`);
                 }
                 else if (accs.length > 0) {
-                    score += 10;
+                    score -= 40;
                     reasons.push('账号冷却/满载');
                 }
                 else {
                     score -= 200;
                     reasons.push('无启用账号');
                 }
-                if (costEst.tier === 0) {
-                    score += 18;
+
+                if (fatalErrCnt > 0 && accs.length > 0) {
+                    const ratio = fatalErrCnt / accs.length;
+                    score -= Math.round(ratio * 65);
+                    reasons.push(`${fatalErrCnt}/${accs.length} 号存在致命报错`);
+                }
+                if (costEst.tier === 0 && !allZeroCredits && fatalErrCnt < accs.length) {
+                    score += 12;
                     reasons.push('免费通道');
                 }
-                if (tele && tele.reqs >= 3) {
-                    score += tele.okRate * 40;
-                    score -= tele.failoverRate * 25;
-                    if (tele.r429 > 0) score -= Math.min(20, tele.r429 * 2);
-                    if (tele.avgTtftMs != null) score -= Math.min(18, (tele.avgTtftMs / 1000) * 1.2);
-                    reasons.push(`24h 成功 ${(tele.okRate * 100).toFixed(0)}%`);
-                    if (tele.avgTtftMs != null) reasons.push(`TTFT ${(tele.avgTtftMs / 1000).toFixed(1)}s`);
+                if (tele && tele.reqs >= 1) {
+                    if (tele.r402 > 0) {
+                        score -= Math.min(50, tele.r402 * 25);
+                        reasons.push(`24h 出现 ${tele.r402} 次 402 欠费`);
+                    }
+                    if (tele.r5xx > 0 && tele.okReqs === 0) {
+                        score -= Math.min(45, tele.r5xx * 20);
+                        reasons.push(`24h 仅返回 5xx(${tele.r5xx})`);
+                    }
+                    if (tele.reqs >= 3) {
+                        score += tele.okRate * 40;
+                        score -= tele.failoverRate * 25;
+                        if (tele.r429 > 0) score -= Math.min(20, tele.r429 * 2);
+                        if (tele.avgTtftMs != null) score -= Math.min(18, (tele.avgTtftMs / 1000) * 1.2);
+                        if (tele.okReqs >= 10 && tele.okRate >= 0.9) score += 12;
+                        reasons.push(`24h 成功 ${(tele.okRate * 100).toFixed(0)}%(${tele.okReqs}次)`);
+                        if (tele.avgTtftMs != null) reasons.push(`TTFT ${(tele.avgTtftMs / 1000).toFixed(1)}s`);
+                    }
                 }
             }
             return { target: t, score: Math.round(score * 10) / 10, reasons };
@@ -643,6 +700,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             return reply.code(404).send({ error: '全局路由规则不存在' });
         const body = req.body && typeof req.body === 'object' ? req.body : {};
         const targets = (route.targets || []).map((t) => ({ ...t }));
+        let nextStrategy = route.strategy;
         if (typeof body.toggleIndex === 'number' && targets[body.toggleIndex]) {
             const nextEnabled = !targets[body.toggleIndex].enabled;
             if (!nextEnabled && route.enabled && targets.filter((t, i) => (i === body.toggleIndex ? false : t.enabled)).length === 0) {
@@ -650,16 +708,22 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             }
             targets[body.toggleIndex].enabled = nextEnabled;
         }
+        else if (typeof body.weightIndex === 'number' && targets[body.weightIndex] && Number.isFinite(Number(body.weight))) {
+            targets[body.weightIndex].weight = Math.max(1, Math.min(20, Math.round(Number(body.weight))));
+        }
         else if (typeof body.fromIndex === 'number' && typeof body.toIndex === 'number' &&
             targets[body.fromIndex] && targets[body.toIndex] && body.fromIndex !== body.toIndex) {
             const [moved] = targets.splice(body.fromIndex, 1);
             targets.splice(body.toIndex, 0, moved);
         }
+        else if (typeof body.strategy === 'string' && body.strategy.trim()) {
+            nextStrategy = body.strategy.trim();
+        }
         else {
             return reply.code(400).send({ error: '缺少有效的顺位调整参数' });
         }
         const normalized = targets.map((t, idx) => ({ ...t, priority: idx + 1 }));
-        const updated = deps.routerRepo.upsert({ ...route, targets: normalized });
+        const updated = deps.routerRepo.upsert({ ...route, strategy: nextStrategy, targets: normalized });
         deps.responseCache?.clear?.();
         deps.router.clearStickyForRoute?.(updated);
         return { ok: true, route: updated };
