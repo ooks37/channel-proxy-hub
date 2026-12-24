@@ -35,7 +35,7 @@
     var badChannels = Object.keys(channels).filter(function (k) { return channels[k].status === 'problem' || channels[k].status === 'degraded'; });
     var act = (st.layers && st.layers.activity) || {};
     var actSum = act.summary || {};
-    var actBad = Object.keys(act.activities || {}).filter(function (k) { return act.activities[k].status === 'problem'; });
+    var actBad = Object.keys(act.activities || {}).filter(function (k) { return act.activities[k].status === 'problem' || act.activities[k].pendingAccounts > 0; });
     var actIncidents = incidents.filter(function (i) { return i.scope === 'activity'; });
     var inferIncidents = incidents.filter(function (i) { return i.scope !== 'activity'; });
 
@@ -54,7 +54,7 @@
       '<div style="margin-top:10px;font-size:13px;color:#0f172a"><b>领取/签到状态</b>' +
       '<span style="color:#475569"> · 全通道覆盖 ' + esc(actSum.channelCoverage || 28) + ' 个通道' +
       (actSum.total != null ? ' · 近7天活动 ' + esc(actSum.total) + ' 次，成功率 ' + (actSum.successRate == null ? '无数据' : Math.round(actSum.successRate * 100) + '%') : '') +
-      (actBad.length ? ' · 异常活动：' + esc(actBad.join('、')) : ' · 无异常活动') +
+      (actSum.readFailed ? ' · 本轮读取失败，保留上次记录' : actBad.length ? ' · 待核对：' + esc(actBad.join('、')) : actSum.total ? ' · 无异常活动' : ' · 暂无执行记录') +
       (actIncidents.length ? ' · 待处理 ' + actIncidents.length + ' 项（见下方）' : '') + '</span></div>' +
 
       '<div style="margin-top:16px;border-top:1px solid #e2e8f0;padding-top:12px">' +

@@ -1,3 +1,4 @@
+import { refreshCurrentAccount } from '../core/router/single-flight-refresh.js';
 import crypto from 'node:crypto';
 import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
 import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, countHealthyCustomApiKeys, acquireCustomApiKeySlot, releaseCustomApiKeySlot, isCustomApiPoolSaturationError } from '../channels/custom-api/index.js';
@@ -565,7 +566,7 @@ function formatGatewayClientError(protocol, statusCode, rawErr, fallbackMsg = ''
     };
 }
 const gatewayAuthFailMap = new Map();
-let consecutiveGatewayFailCount = 0;
+
 function checkGatewayAuthRateLimit(req) {
     const ip = String(req.ip || req.headers['x-real-ip'] || 'unknown');
     const now = Date.now();
@@ -591,6 +592,8 @@ function recordGatewayAuthFail(req) {
     gatewayAuthFailMap.set(ip, { count: next, resetAt: now + 60_000 });
 }
 export function registerProxyGatewayRoutes(app, deps) {
+    let consecutiveGatewayFailCount = 0;
+    let failureAlertActive = false;
     const safeRecordRequest = (rawEntry, apiKey) => {
         try {
             const { _customApiKey, _skipKeyRecord, ...entry } = rawEntry;
@@ -610,14 +613,23 @@ export function registerProxyGatewayRoutes(app, deps) {
                     });
                 }
             }
-            if (!entry.isTest) {
+            if (!entry.isTest && entry.accountId !== 'gateway-cache') {
                 if (entry.statusCode >= 200 && entry.statusCode < 300) {
+                    if (failureAlertActive) {
+                        failureAlertActive = false;
+                        void deps.notifier?.notify({
+                            event: 'gateway_recovered', level: 'info', targetId: 'global',
+                            title: '网关连续失败已结束',
+                            message: `连续失败 ${consecutiveGatewayFailCount} 次后，网关已收到成功的上游响应。`,
+                        });
+                    }
                     consecutiveGatewayFailCount = 0;
                 }
                 else if (entry.statusCode >= 401 && entry.statusCode !== 404 && entry.statusCode !== 499) {
                     consecutiveGatewayFailCount++;
                     const burstThresh = Math.max(1, Number(deps.globalSettingsRepo?.get?.().alertFailureBurstThreshold ?? 5));
                     if (consecutiveGatewayFailCount >= burstThresh) {
+                        failureAlertActive = true;
                         void deps.notifier?.notify({
                             event: 'gateway_failover_exhausted',
                             level: 'critical',
@@ -629,11 +641,11 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                 }
             }
-            deps.statsRepo.recordRequest(entry);
+            const writeStats = () => deps.statsRepo.recordRequest(entry);
+            if (apiKey && !entry.isTest)
+                deps.apiKeyRepo.recordUsage(apiKey.id, entry.inputTokens + entry.outputTokens, writeStats);
+            else writeStats();
             deps.accountLimiter?.invalidateUsage(entry.accountId);
-            if (apiKey && !entry.isTest) {
-                deps.apiKeyRepo.recordUsage(apiKey.id, entry.inputTokens + entry.outputTokens);
-            }
         }
         catch (err) {
             console.error('[proxy-gateway] recordRequest failed:', err?.message || err);
@@ -770,6 +782,15 @@ export function registerProxyGatewayRoutes(app, deps) {
         return targets;
     };
     async function dispatchRequest(params) {
+        // Hold once across all retries and the full lifetime of a stream.
+        const budget = {};
+        try {
+            return await dispatchWithBudget(params, budget);
+        } finally {
+            budget.hold?.release?.();
+        }
+    }
+    async function dispatchWithBudget(params, budget) {
         const { req, reply, routeSource, forcedChannelId, pinnedAccountId, ignoreModelGate, isTest, protocol, auth, compactionEndpointMode = false, } = params;
         const incomingBody = req.body && typeof req.body === 'object' ? req.body : {};
         let rawBody = incomingBody;
@@ -797,7 +818,7 @@ export function registerProxyGatewayRoutes(app, deps) {
         const customToolNames = protocol === 'responses' ? extractResponsesCustomToolNames(rawBody) : null;
         const anthropicCompactionCfg = protocol === 'anthropic' ? extractAnthropicCompactionConfig(rawBody) : null;
         const hasAnthropicContextEdits = protocol === 'anthropic' && Array.isArray(rawBody.context_management?.edits) && rawBody.context_management.edits.length > 0;
-        const canonicalBody = isImageReq
+        let canonicalBody = isImageReq
             ? rawBody
             : normalizeInboundToCanonicalChat(protocol, rawBody);
         // Optional virtual context suffix (e.g. Claude Code model[1m] / model[200k]) AND thinking suffix (e.g. model:high)
@@ -913,6 +934,8 @@ export function registerProxyGatewayRoutes(app, deps) {
             headers: req.headers,
             settings: globalSettings,
         }));
+        const budgeted = apiKey && !isTest && (apiKey.maxTotalTokens || apiKey.tpmLimit);
+        const cacheGeneration = deps.responseCache?.generation;
         const cacheKey = cacheEligible
             ? deps.responseCache.buildKey({
                 protocol,
@@ -920,6 +943,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 requestedModel,
                 suffixReasoningEffort: suffixReasoningEffort || undefined,
                 upstreamHint: forcedChannelId ? `${forcedChannelId}:${forcedUpstreamModel}` : (matchedRoute?.unifiedModel || 'auto'),
+                budgetScope: budgeted ? apiKey.id : undefined,
                 allowedChannelsKey: allowedChannels ? Array.from(allowedChannels).sort().join(',') : '*',
                 body: rawBody?.text && !canonicalBody?.text ? { ...canonicalBody, text: rawBody.text } : canonicalBody,
             })
@@ -970,6 +994,34 @@ export function registerProxyGatewayRoutes(app, deps) {
                 return;
             }
         }
+        if (budgeted) {
+            const count = Math.max(1, Math.ceil(Number(rawBody.n) || 1));
+            const hold = budget.hold = deps.apiKeyRepo.reserveBudget(apiKey, ctxEst.estInputTokens,
+                isImageReq ? 0 : ctxEst.requestedMaxOutputTokens, count);
+            if (hold.blocked) {
+                if (hold.held) reply.header('Retry-After', '1');
+                reply.header('X-CPH-Limit-Source', 'key-budget').code(429).send(formatProtocolError(protocol,
+                    hold.held ? '密钥剩余预算不足，部分额度正被在途请求占用' : '密钥剩余预算不足以容纳当前请求', 'quota_exceeded'));
+                return;
+            }
+            if (!isImageReq) {
+                ctxEst.requestedMaxOutputTokens = hold.output;
+                const limitBody = (body, field) => {
+                    const copy = { ...body };
+                    for (const name of ['max_tokens', 'max_completion_tokens', 'max_output_tokens']) delete copy[name];
+                    copy[field] = hold.output;
+                    return copy;
+                };
+                const chatField = protocol === 'openai' && rawBody.max_completion_tokens != null ? 'max_completion_tokens' : 'max_tokens';
+                rawBody = limitBody(rawBody, protocol === 'responses' ? 'max_output_tokens' : chatField);
+                canonicalBody = limitBody(canonicalBody, chatField);
+            }
+        }
+        const canStoreResponse = payload => {
+            if (!cacheKey || deps.responseCache.generation !== cacheGeneration) return false;
+            return !budgeted || !(payload?.choices?.some?.(c => c.finish_reason === 'length') ||
+                payload?.stop_reason === 'max_tokens' || payload?.status === 'incomplete');
+        };
         const sessionKey = extractSessionKey(req, rawBody);
         const excludedAccountIds = new Set();
         const concurrencyExcludedIds = new Set();
@@ -994,25 +1046,8 @@ export function registerProxyGatewayRoutes(app, deps) {
             statusCode !== 401 &&
             statusCode !== 408 &&
             statusCode !== 429;
-        const isAccountSelectableForFailover = (channelId, upstreamModel, acc, now) => {
-            if (!acc || !acc.enabled || excludedAccountIds.has(acc.id))
-                return false;
-            if (channelId === 'custom-api' && !matchCustomApiAccountModel(acc, upstreamModel))
-                return false;
-            if (acc.remainCredits !== null && acc.remainCredits <= 0 && !acc.quotaDetail?.unlimited)
-                return false;
-            if (acc.cooldownUntil && acc.cooldownUntil > now)
-                return false;
-            if (deps.router?.isModelBlockedByCooldown?.(acc, upstreamModel, now))
-                return false;
-            const limiter = deps.accountLimiter ?? deps.router?.deps?.accountLimiter;
-            if (limiter) {
-                const canon = deps.router?.canonicalModel?.(channelId, upstreamModel) ?? upstreamModel;
-                if (limiter.evaluate(acc, false, now, canon)?.limited)
-                    return false;
-            }
-            return true;
-        };
+        const isAccountSelectableForFailover = (channelId, upstreamModel, acc, now) =>
+            acc?.channelId === channelId && deps.router.isAvailableForModel(acc, upstreamModel, now, excludedAccountIds);
         const isSameFailedRouteTarget = (t, failedLease) => {
             if (t.upstreamModel === failedLease.upstreamModel || (failedLease.routeTargetModel && t.upstreamModel === failedLease.routeTargetModel))
                 return true;
@@ -1532,6 +1567,17 @@ export function registerProxyGatewayRoutes(app, deps) {
                     clientHeaders: Object.keys(passthroughHeaders).length > 0 ? passthroughHeaders : undefined,
                 });
                 applyRuntimeProtocolOverrides(lease.channelId, p);
+                // Some adapters raise the output limit when adding reasoning. Respect the reservation.
+                if (budget.hold && !isImageReq && p.body && typeof p.body === 'object') {
+                    for (const field of ['max_tokens', 'max_completion_tokens', 'max_output_tokens']) {
+                        if (p.body[field] > budget.hold.output) p.body[field] = budget.hold.output;
+                    }
+                    if (p.body.thinking?.type === 'enabled' && p.body.thinking.budget_tokens >= p.body.max_tokens) {
+                        p.body.thinking = p.body.max_tokens > 1024
+                            ? { ...p.body.thinking, budget_tokens: p.body.max_tokens - 1 }
+                            : { type: 'disabled' };
+                    }
+                }
                 p.effectiveReasoning = effectiveReasoning;
                 if (effectiveReasoning && effectiveReasoning !== 'upstream-default') {
                     p.disguiseReport = `${p.disguiseReport} [思考:${effectiveReasoning}]`;
@@ -1564,56 +1610,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                 if (!pod.refreshCredentials || refreshedAccountIds.has(lease.account.id))
                     return false;
                 refreshedAccountIds.add(lease.account.id);
-                const failedToken = String(lease.account.credentials.accessToken ||
-                    lease.account.credentials.access_token ||
-                    lease.account.credentials.jwt ||
-                    lease.account.credentials.securityToken ||
-                    lease.account.credentials.accessKey ||
-                    lease.account.credentials.cookieHeader ||
-                    lease.account.credentials.cookies ||
-                    '');
                 try {
-                    const res = await deps.refreshMutex.runExclusive(lease.account.id, async () => {
-                        const latest = deps.accountRepo.getById(lease.channelId, lease.account.id);
-                        const latestToken = latest
-                            ? String(latest.credentials.accessToken ||
-                                latest.credentials.access_token ||
-                                latest.credentials.jwt ||
-                                latest.credentials.securityToken ||
-                                latest.credentials.accessKey ||
-                                latest.credentials.cookieHeader ||
-                                latest.credentials.cookies ||
-                                '')
-                            : '';
-                        if (latest && latestToken && latestToken !== failedToken) {
-                            return { account: latest, credentials: latest.credentials, alreadyRotated: true };
-                        }
-                        const refreshed = await pod.refreshCredentials(latest ?? lease.account);
-                        if (refreshed?.credentials) {
-                            const updated = deps.accountRepo.update(lease.channelId, lease.account.id, {
-                                credentials: refreshed.credentials,
-                                cooldownUntil: null,
-                                lastError: null,
-                            }) || { ...(latest ?? lease.account), credentials: refreshed.credentials };
-                            (deps.cooldownRepo?.clearAuthCooldowns ?? deps.cooldownRepo?.clearAccountCooldowns)?.call(deps.cooldownRepo, lease.account.id);
-                            return { account: updated, credentials: updated.credentials, alreadyRotated: false };
-                        }
-                        return null;
-                    });
-                    const ok = Boolean(res && (res === true || res.credentials || res.account));
-                    if (ok) {
-                        // Always sync THIS caller's lease credentials from DB so concurrent single-flight waiters never retry with stale tokens
-                        const freshAcc = deps.accountRepo.getById(lease.channelId, lease.account.id);
-                        if (freshAcc) {
-                            lease.account.credentials = freshAcc.credentials;
-                        }
-                        else if (res && typeof res === 'object' && res.credentials) {
-                            lease.account.credentials = res.credentials;
-                        }
-                    }
-                    return ok;
-                }
-                catch {
+                    const res = await deps.refreshMutex.runExclusive(lease.account.id, () =>
+                        refreshCurrentAccount(deps, lease.channelId, lease.account, fresh => pod.refreshCredentials(fresh)));
+                    const current = deps.accountRepo.getById(lease.channelId, lease.account.id);
+                    if (!current?.enabled || !(res === true || res?.credentials)) return false;
+                    lease.account.credentials = current.credentials;
+                    return true;
+                } catch {
                     return false;
                 }
             };
@@ -1653,52 +1657,21 @@ export function registerProxyGatewayRoutes(app, deps) {
             try {
                 if (typeof pod.ensureReadyForChat === 'function') {
                   try {
-                    const credentialFingerprint = (acc) => {
-                        const c = acc?.credentials || {};
-                        return JSON.stringify([
-                            c.accessToken || c.access_token || c.jwt || c.securityToken || c.accessKey || '',
-                            c.refreshToken || c.refresh_token || '',
-                            c.cookieHeader || c.cookies || '',
-                            c.at || '',
-                            c.lastInitAt || '',
-                        ]);
-                    };
-                    const staleFingerprint = credentialFingerprint(lease.account);
-                    const runReady = async () => {
-                        const fresh = deps.accountRepo.getById(lease.channelId, lease.account.id);
-                        if (!fresh)
-                            return null;
-                        const freshFingerprint = credentialFingerprint(fresh);
-                        // Another concurrent request refreshed/rotated credentials while this call waited for the lock.
-                        if (freshFingerprint !== staleFingerprint && (fresh.credentials?.accessToken || fresh.credentials?.access_token || fresh.credentials?.refreshToken || fresh.credentials?.refresh_token || fresh.credentials?.cookieHeader || fresh.credentials?.cookies || fresh.credentials?.at)) {
-                            return { account: fresh, credentials: fresh.credentials, alreadyRotated: true };
-                        }
-                        const updatedCreds = await pod.ensureReadyForChat(fresh, { signal: abortController.signal });
-                        if (updatedCreds && typeof updatedCreds === 'object') {
-                            const updated = deps.accountRepo.update(lease.channelId, lease.account.id, {
-                                credentials: updatedCreds,
-                                cooldownUntil: null,
-                                lastError: null,
-                            }) || { ...fresh, credentials: updatedCreds };
-                            (deps.cooldownRepo?.clearAuthCooldowns ?? deps.cooldownRepo?.clearAccountCooldowns)?.call(deps.cooldownRepo, lease.account.id);
-                            return { account: updated, credentials: updated.credentials || updatedCreds, alreadyRotated: false };
-                        }
-                        return null;
-                    };
-                    const readyRes = deps.refreshMutex
-                        ? await deps.refreshMutex.runExclusive(lease.account.id, runReady)
-                        : await runReady();
-                    if (readyRes?.credentials && typeof readyRes.credentials === 'object') {
-                        lease.account.credentials = readyRes.credentials;
-                    }
-                    // Always pick up the freshest persisted credentials so concurrent single-flight waiters never keep stale tokens.
-                    const freshAfter = deps.accountRepo.getById(lease.channelId, lease.account.id);
-                    if (freshAfter?.credentials && typeof freshAfter.credentials === 'object') {
-                        lease.account.credentials = freshAfter.credentials;
-                    }
+                    const runReady = () => refreshCurrentAccount(deps, lease.channelId, lease.account, async fresh => ({
+                        credentials: await pod.ensureReadyForChat(fresh, { signal: abortController.signal }),
+                    }));
+                    if (deps.refreshMutex) await deps.refreshMutex.runExclusive(lease.account.id, runReady);
+                    else await runReady();
                   } catch {
                     // Best effort pre-chat bootstrap
                   }
+                  const current = deps.accountRepo.getById(lease.channelId, lease.account.id);
+                  if (!current || (!current.enabled && !isTest)) {
+                      releaseOutcome = { cancelled: true, breakSticky: true };
+                      reply.code(503).send(formatProtocolError(protocol, '账号在准备请求时已停用或删除'));
+                      return;
+                  }
+                  lease.account.credentials = current.credentials;
                 }
                 let prepared = await buildPrepared(false);
                 currentPrepared = prepared;
@@ -2251,7 +2224,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 // ignore db write error
                             }
                         }
-                        if (cacheKey && deps.responseCache) {
+                        if (canStoreResponse(payload)) {
                             deps.responseCache.set(cacheKey, {
                                 payload,
                                 channelId: lease.channelId,
@@ -2557,7 +2530,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         // ignore db write error
                     }
                 }
-                if (cacheKey && deps.responseCache && !isImageReq && res.status >= 200 && res.status < 300) {
+                if (res.status >= 200 && res.status < 300 && canStoreResponse(outPayload)) {
                     deps.responseCache.set(cacheKey, {
                         payload: outPayload,
                         channelId: lease.channelId,
@@ -3013,30 +2986,15 @@ export function registerProxyGatewayRoutes(app, deps) {
             }, apiKey);
         }
     }
+    const exposedModelId = (patterns, id, aliases) => matchesAllowedModelList(patterns, id)
+        ? id : (aliases || []).map(String).find(alias => matchesAllowedModelList(patterns, alias));
     const getUsableAccountsForModel = (cid, modelHint, accountId, now) => {
         const accs = deps.accountRepo
             .listByChannel(cid)
             .filter((a) => a.enabled && (!accountId || a.id === accountId));
         if (!accs.length)
             return [];
-        const matched = cid === 'custom-api'
-            ? accs.filter((a) => Boolean(matchCustomApiAccountModel(a, modelHint)))
-            : accs;
-        const mRec = cid === 'custom-api' ? null : (deps.modelRepo.findAnyByModelOrAlias(cid, modelHint) || deps.modelRepo.findNormalizedMatch?.(cid, modelHint, { includeDisabled: true }));
-        const canonModel = mRec?.upstreamId || modelHint;
-        return matched.filter((a) => {
-            if (a.cooldownUntil && a.cooldownUntil > now)
-                return false;
-            if (a.remainCredits !== null && a.remainCredits <= 0 && !a.quotaDetail?.unlimited)
-                return false;
-            if (deps.cooldownRepo?.isBlocked?.(a.id, canonModel, now))
-                return false;
-            if (canonModel !== modelHint && deps.cooldownRepo?.isBlocked?.(a.id, modelHint, now))
-                return false;
-            if (deps.accountLimiter?.evaluate?.(a, false, now, canonModel)?.limited)
-                return false;
-            return true;
-        });
+        return accs.filter(a => deps.router.isAvailableForModel(a, modelHint, now));
     };
     const isCatalogModelEnabled = (cid, modelHint) => {
         if (cid === 'custom-api')
@@ -3088,9 +3046,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 : candidateTargets.filter((t) => isRouteTargetUsable(t, allowedCh, now));
             if (usableTargets.length === 0)
                 continue;
-            const exposeId = !allowedModelPats || matchesAllowedModelList(allowedModelPats, r.unifiedModel)
-                ? r.unifiedModel
-                : (r.aliases || []).map(String).find((a) => matchesAllowedModelList(allowedModelPats, a));
+            const exposeId = exposedModelId(allowedModelPats, r.unifiedModel, r.aliases);
             if (!exposeId)
                 continue;
             if (!seen.has(exposeId)) {
@@ -3141,11 +3097,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         continue;
                     if (!includeUnusable && !isChannelModelUsable(cid, m, now))
                         continue;
-                    const aliasMatch = allowedModelPats
-                        ? (matchesAllowedModelList(allowedModelPats, m.modelId)
-                            ? m.modelId
-                            : (m.aliases || []).map(String).find((a) => matchesAllowedModelList(allowedModelPats, a)))
-                        : m.modelId;
+                    const aliasMatch = exposedModelId(allowedModelPats, m.modelId, m.aliases);
                     if (!aliasMatch)
                         continue;
                     if (!seen.has(aliasMatch)) {
@@ -3220,7 +3172,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
                 const resolvedCredits = primaryCaps.credits ?? primaryCaps.creditRatio;
                 return {
-                    id: route.unifiedModel,
+                    id: exposedModelId(allowedModelPats, route.unifiedModel, [targetId]),
                     object: 'model',
                     created: Math.floor(route.createdAt / 1000),
                     owned_by: 'zyapi',
@@ -3244,7 +3196,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             if (m && m.enabled && (includeUnusable || isChannelModelUsable(cid, m, now))) {
                 const caps = m.capabilities || {};
                 return {
-                    id: m.modelId,
+                    id: exposedModelId(allowedModelPats, m.modelId, [targetId]),
                     object: 'model',
                     created: Math.floor(Date.now() / 1000),
                     owned_by: cid,
@@ -3368,13 +3320,15 @@ export function registerProxyGatewayRoutes(app, deps) {
         const now = Date.now();
         const models = deps.modelRepo
             .listByChannel(cid)
-            .filter((m) => m.enabled && (includeUnusable || isChannelModelUsable(cid, m, now)) && (!allowedModelPats || matchesAllowedModelList(allowedModelPats, m.modelId) || (m.aliases || []).some((a) => matchesAllowedModelList(allowedModelPats, String(a)))));
+            .filter(m => m.enabled && (includeUnusable || isChannelModelUsable(cid, m, now)))
+            .map(m => ({ m, id: exposedModelId(allowedModelPats, m.modelId, m.aliases) }))
+            .filter(item => item.id);
         return {
             object: 'list',
-            data: models.map((m) => {
+            data: models.map(({ m, id }) => {
                 const caps = m.capabilities || {};
                 return {
-                    id: m.modelId,
+                    id,
                     object: 'model',
                     owned_by: cid,
                     ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName, display_name: m.displayName } : {}),
@@ -3428,7 +3382,7 @@ export function registerProxyGatewayRoutes(app, deps) {
         }
         const caps = m.capabilities || {};
         return {
-            id: m.modelId,
+            id: exposedModelId(allowedModelPats, m.modelId, [targetId]),
             object: 'model',
             owned_by: cid,
             ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName, display_name: m.displayName } : {}),

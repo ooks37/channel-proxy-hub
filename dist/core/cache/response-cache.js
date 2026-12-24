@@ -2,12 +2,14 @@ import crypto from 'node:crypto';
 
 export class GatewayResponseCache {
     entries = new Map();
+    generation = 0;
     hits = 0;
     misses = 0;
     stores = 0;
-    buildKey({ protocol, model, requestedModel, suffixReasoningEffort, upstreamHint, allowedChannelsKey, body }) {
+    buildKey({ protocol, model, requestedModel, suffixReasoningEffort, upstreamHint, allowedChannelsKey, budgetScope, body }) {
         const stablePayload = {
             protocol,
+            budgetScope,
             model: String(model || '').trim().toLowerCase(),
             requestedModel: requestedModel ? String(requestedModel).trim().toLowerCase() : null,
             suffixReasoningEffort: suffixReasoningEffort ? String(suffixReasoningEffort).trim().toLowerCase() : null,
@@ -89,6 +91,7 @@ export class GatewayResponseCache {
     }
     clear() {
         const count = this.entries.size;
+        this.generation++;
         this.entries.clear();
         return count;
     }

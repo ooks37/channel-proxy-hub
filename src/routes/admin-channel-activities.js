@@ -1,5 +1,5 @@
 import { classifyActivity } from '../core/scheduler/activity-catalog.js';
-import { isNonFatalActivityMessage } from '../core/scheduler/channel-scheduler.js';
+import { beforeActivitySend, isNonFatalActivityMessage } from '../core/scheduler/channel-scheduler.js';
 import { redactProxyUrl } from '../core/egress/proxy-agent-factory.js';
 
 export function registerAdminChannelActivityRoutes(app, deps, helpers) {
@@ -169,6 +169,8 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
         const accountIds = Array.isArray(body.accountIds) ? body.accountIds.map((x) => String(x || '').trim()).filter(Boolean) : undefined;
         const onlyPending = Boolean(body.onlyPending);
         const params = body.params && typeof body.params === 'object' ? body.params : {};
+        const lockKey = `${channelId}:${activityId}`;
+        if (deps.scheduler.runningActivities.has(lockKey)) return reply.code(409).send({error:'该活动正在执行，请稍后查看结果'});
         if (!accountId) {
             const results = await deps.scheduler.runBatchActivity(channelId, activityId, params, {
                 ...(accountIds && accountIds.length > 0 ? { onlyAccountIds: accountIds } : {}),
@@ -190,7 +192,8 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                 return false;
             return /\b50[0234]\b|HTTP 5\d\d|请稍后重试|timeout|timed\s*out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|fetch failed|出站失败/i.test(s);
         };
-        const canImmediateRetryAct = actSpec?.category !== 'query' && actSpec?.category !== 'maintenance';
+        const isWrite = classifyActivity(channelId,actSpec).scheduleKind !== 'query';
+        const canImmediateRetryAct = !isWrite && actSpec.category !== 'maintenance';
         const tryRefreshSingle = async () => {
             try {
                 const refreshedRes = await refreshAccountLocked(channelId, pod, account, { requireEnabled: true });
@@ -204,7 +207,9 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
             }
             return false;
         };
+        deps.scheduler.runningActivities.add(lockKey);
         try {
+            deps.scheduler.journal.set(channelId,activityId,[accountId],{state:'running'});
             let res;
             try {
                 res = await pod.executeActivity(activityId, account, params);
@@ -214,7 +219,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                 if (isAuthFailure(firstMsg) && (await tryRefreshSingle())) {
                     res = await pod.executeActivity(activityId, account, params);
                 }
-                else if (canImmediateRetryAct && isTransientCheckin(firstMsg)) {
+                else if ((canImmediateRetryAct || beforeActivitySend(firstMsg)) && isTransientCheckin(firstMsg)) {
                     await new Promise((r) => setTimeout(r, process.env.VITEST || process.env.NODE_ENV === 'test' ? 30 : 1500));
                     res = await pod.executeActivity(activityId, account, params);
                 }
@@ -225,10 +230,16 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
             if (!res.success && isAuthFailure(res.message) && (await tryRefreshSingle())) {
                 res = await pod.executeActivity(activityId, account, params);
             }
-            else if (!res.success && canImmediateRetryAct && isTransientCheckin(res.message)) {
+            else if (!res.success && (canImmediateRetryAct || beforeActivitySend(res.message)) && isTransientCheckin(res.message)) {
                 await new Promise((r) => setTimeout(r, process.env.VITEST || process.env.NODE_ENV === 'test' ? 30 : 1500));
                 res = await pod.executeActivity(activityId, account, params);
             }
+            const current = deps.accountRepo.getById(channelId, accountId);
+            if (!current || (account.enabled && !current.enabled) || JSON.stringify(current.credentials) !== JSON.stringify(account.credentials)) {
+                deps.scheduler.journal.set(channelId,activityId,[accountId],{state:'uncertain'});
+                return reply.code(409).send({error:'账号已变更，原任务结果待核对'});
+            }
+            account = current;
             if (res.updatedCredentials && typeof res.updatedCredentials === 'object') {
                 deps.accountRepo.update(channelId, account.id, { credentials: res.updatedCredentials });
             }
@@ -282,6 +293,9 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                                 qTimer = setTimeout(() => rej(new Error('quota refresh timeout')), 12_000);
                             }),
                         ]);
+                        const latest = deps.accountRepo.getById(channelId,account.id);
+                        if (!latest || (freshAcc.enabled && !latest.enabled) || JSON.stringify(freshAcc.credentials) !== JSON.stringify(latest.credentials))
+                            throw new Error('账号已变更，忽略旧额度查询');
                         if (qRes?.quotaUpdate) {
                             refreshedQuota = qRes.quotaUpdate;
                             const nextRemain = qRes.quotaUpdate.remainCredits !== undefined ? qRes.quotaUpdate.remainCredits : freshAcc.remainCredits;
@@ -298,9 +312,10 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                                 usedCredits: qRes.quotaUpdate.used ?? nextDetail?.used ?? null,
                             });
                         }
+                        deps.scheduler.recordQuotaOutcome(channelId,account,quotaAct,{success:Boolean(refreshedQuota),message:qRes?.message});
                     }
-                    catch {
-                        // best-effort inline quota refresh never breaks activity success
+                    catch (err) {
+                        deps.scheduler.recordQuotaOutcome(channelId,account,quotaAct,{success:false,message:err?.message});
                     }
                     finally {
                         if (qTimer)
@@ -322,6 +337,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                 message: res.message,
                 rawDetail: res.data ?? null,
             });
+            deps.scheduler.finishActivity(channelId,activityId,accountId,res,{uncertain:isWrite && isTransientCheckin(res.message)});
             return { channelId, activityId, accountId, result: res, quotaRefreshed: Boolean(refreshedQuota || res.quotaUpdate) };
         }
         catch (err) {
@@ -350,7 +366,10 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                 success: false,
                 message,
             });
+            deps.scheduler.finishActivity(channelId,activityId,accountId,{success:false,message},{uncertain:isWrite});
             return reply.code(502).send({ channelId, activityId, accountId, result: { success: false, message } });
+        } finally {
+            deps.scheduler.runningActivities.delete(lockKey);
         }
     });
 }

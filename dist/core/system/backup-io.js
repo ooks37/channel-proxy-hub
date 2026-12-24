@@ -69,7 +69,7 @@ export function importFullBackupJson(deps, body) {
                         tpmLimit: k.tpmLimit,
                         maxTotalTokens: k.maxTotalTokens,
                         quotaPeriod: k.quotaPeriod,
-                    });
+                    }, k);
                     existingKeys.add(String(k.keyValue));
                     keysImported++;
                 }

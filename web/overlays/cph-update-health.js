@@ -43,6 +43,13 @@ export function healthPanel(R) {
             h('label', { class: 'watch-bar' }, [h('input', { type: 'checkbox', checked: f.auto, disabled: busy.value, onChange: e => { f.auto = e.target.checked; } }), '巡检发现新版本时自动分析（每批一次）']),
             h('div', { class: 'watch-bar' }, [button('保存分析设置', 'PATCH', !dirty || (!f.modelKey && f.auto)), button(d.running ? '分析中…' : d.eligible ? '分析已检测更新' : '暂无待分析更新', 'POST', dirty || d.running || !d.modelKey || !d.eligible), button('刷新调用数据', 'GET')]),
           ]),
+          d?.activities && section(d.activities.release ? '签到与活动 · 更新后与更新前等长时段' : '签到与活动 · 近 24 小时与前 24 小时', [
+            h('div', {class:'text-muted'}, `本地记录对比，不调用模型。当前时段开始于 ${new Date(d.activities.anchor).toLocaleString()}。`),
+            ...(d.activities.rows.length ? d.activities.rows.map(r => h('div',{key:`${r.channel}:${r.activity}`},[
+              h('strong',null,`${r.channel} / ${r.activity}`),
+              h('div',null,`当前：${r.current ? `${r.current.successes}/${r.current.calls} 成功或已完成` : '尚未执行'} · 上期：${r.previous ? `${r.previous.successes}/${r.previous.calls}` : '无样本'}`),
+            ])) : ['暂无执行记录']),
+          ]),
           d && section('最近分析', d.reports.length ? d.reports.map((r, i) => h('details', { key: r.at, open: i === 0 }, [
             h('summary', { style: { cursor: 'pointer' } }, `${new Date(r.at).toLocaleString()} · ${r.trigger === 'manual' ? '手动' : '版本更新'} · ${r.ok ? '完成' : r.called === false ? '未调用模型' : '未完成'} · ${r.modelKey}`),
             r.updates.length > 0 && h('p', null, r.updates.map(x => `${x.key} ${x.from} → ${x.to}`).join('，')),

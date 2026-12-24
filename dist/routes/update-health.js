@@ -23,6 +23,26 @@ export function metrics(db, now = Date.now()) {
     return [...groups.values()].sort((a, b) => (b.current?.calls || 0) - (a.current?.calls || 0)).slice(0, 40);
 }
 
+// Local-only comparison. Raw activity details, account IDs and model prompts never enter reports.
+export function activityMetrics(db, now = Date.now(), releaseAt = null) {
+    const day = 24 * hour;
+    const anchor = releaseAt > now - day && releaseAt <= now ? releaseAt : now - day;
+    const span = now - anchor;
+    const rows = db.prepare(`SELECT l.channel_id channel,l.activity_id activity,l.created_at >= ? recent,
+        count(*) calls,sum(l.success=1 OR l.already_completed=1) successes
+        FROM channel_activity_logs l JOIN channel_accounts a ON a.id=l.account_id AND a.channel_id=l.channel_id
+        WHERE a.enabled=1 AND l.created_at >= ? AND l.created_at < ?
+        GROUP BY l.channel_id,l.activity_id,recent`).all(anchor,anchor-span,now);
+    const groups = new Map();
+    for (const {channel,activity,recent,calls,successes} of rows) {
+        const id = `${channel}:${activity}`;
+        if (!groups.has(id)) groups.set(id,{channel,activity});
+        groups.get(id)[recent ? 'current':'previous'] = {calls,successes};
+    }
+    return {anchor,span,release:anchor===releaseAt,rows:[...groups.values()].sort((a,b) =>
+        ((b.current?.calls || 0)-(b.current?.successes || 0))-((a.current?.calls || 0)-(a.current?.successes || 0)))};
+}
+
 export function registerUpdateHealth(app, deps, testModel) {
     // Private, never listening. No admin session, browser headers or stored API key needed.
     const runner = Fastify({ logger: false });
@@ -45,7 +65,9 @@ export function registerUpdateHealth(app, deps, testModel) {
     function status() {
         const config = read();
         const { auto, modelKey, reports } = config;
-        return { auto, modelKey, reports, running, models: choices(), rows: metrics(db), at: Date.now(),
+        const at = Date.now();
+        const activities = activityMetrics(db, at, deps.releaseAt?.());
+        return { auto, modelKey, reports, running, models: choices(), rows: metrics(db, at), activities, at,
             eligible: fresh(config.detected || [], config).length };
     }
     function compact(x) {

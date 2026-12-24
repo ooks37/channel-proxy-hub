@@ -520,7 +520,8 @@ export class AccountRepo {
     db;
     channelCache = new Map();
     static CACHE_TTL_MS = 2_000;
-    constructor(db) {
+    constructor(db, onConfigChange) {
+        this.onConfigChange = onConfigChange;
         this.db = db;
     }
     invalidate(channelId = null) {
@@ -606,6 +607,7 @@ export class AccountRepo {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
             .run(id, channelId, input.name.trim() || id, input.enabled === false ? 0 : 1, proxyMode, proxyId, safeMaxConc, safePrio, safeWeight, input.remainCredits ?? null, input.nearestExpiryAt ?? null, encryptCredentialsJson(creds), JSON.stringify(fp), input.quotaDetail ? JSON.stringify(input.quotaDetail) : null, '{}', now, now);
         this.invalidate(channelId);
+        this.onConfigChange?.();
         return this.getById(channelId, id);
     }
     updateProxyBinding(channelId, accountId, proxyMode, proxyId) {
@@ -615,6 +617,7 @@ export class AccountRepo {
          WHERE channel_id = ? AND id = ?`)
             .run(proxyMode, proxyMode === 'bound' ? proxyId : null, Date.now(), channelId, accountId);
         this.invalidate(channelId);
+        this.onConfigChange?.();
         return this.getById(channelId, accountId);
     }
     update(channelId, accountId, patch) {
@@ -660,6 +663,8 @@ export class AccountRepo {
                 ? JSON.stringify(existing.quotaDetail)
                 : null, JSON.stringify(patch.checkinState ?? existing.checkinState), patch.cooldownUntil !== undefined ? patch.cooldownUntil : existing.cooldownUntil, patch.lastError !== undefined ? patch.lastError : existing.lastError, Date.now(), channelId, accountId);
         this.invalidate(channelId);
+        if (patch.credentials !== undefined || patch.enabled !== undefined || patch.proxyId !== undefined || patch.proxyMode !== undefined)
+            this.onConfigChange?.();
         return this.getById(channelId, accountId);
     }
     delete(channelId, accountId) {
@@ -667,6 +672,7 @@ export class AccountRepo {
             .prepare('DELETE FROM channel_accounts WHERE channel_id = ? AND id = ?')
             .run(channelId, accountId);
         this.invalidate(channelId);
+        this.onConfigChange?.();
         return Number(res.changes) > 0;
     }
     /** Startup one-time backfill so existing accounts never rotate random device IDs per request */

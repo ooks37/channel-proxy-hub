@@ -421,11 +421,13 @@ export class ProtocolWatchManager {
       // needs >=2 accounts or >=2 Beijing days, else it is just 未开窗 noise.
       const actSince = Date.now() - 7 * 24 * 3600_000;
       const disabledAccountIds = new Set();
+      const knownAccounts = new Set();
       const channelAccountStats = new Map();
       try {
         const accRows = this.db?.prepare?.('SELECT id, channel_id, enabled FROM channel_accounts')?.all() || [];
         for (const ar of accRows) {
           const cid = String(ar.channel_id || '');
+          knownAccounts.add(`${cid}:${ar.id}`);
           const stAcc = channelAccountStats.get(cid) || { total: 0, enabled: 0 };
           stAcc.total++;
           if (Number(ar.enabled) === 1) stAcc.enabled++;
@@ -434,29 +436,31 @@ export class ProtocolWatchManager {
         }
       } catch { /* ignore if table absent in minimal unit tests */ }
       let actRows = [];
+      let activityReadOk = true;
       try {
         actRows = this.db?.prepare?.(
           `SELECT channel_id, account_id, activity_id, activity_name, success, already_completed, message, created_at
-           FROM channel_activity_logs WHERE created_at >= ? ORDER BY created_at DESC LIMIT 30000`,
+           FROM channel_activity_logs WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT 30000`,
         )?.all(actSince) || [];
-      } catch { actRows = []; }
+      } catch { activityReadOk = false; }
       const byAct = {};
       for (const r of actRows) {
         const accIdStr = String(r.account_id || '');
         const chStat = channelAccountStats.get(String(r.channel_id || ''));
         // Ignore stale failure logs from accounts that have already been disabled (prevents ghost incidents)
-        if (accIdStr && disabledAccountIds.has(accIdStr)) continue;
+        if (accIdStr && (disabledAccountIds.has(accIdStr) || (chStat && !knownAccounts.has(`${r.channel_id}:${accIdStr}`)))) continue;
         if (chStat && chStat.total > 0 && chStat.enabled === 0) continue;
         const key = `${r.channel_id}:${r.activity_id}`;
         const a = byAct[key] || (byAct[key] = {
           channelId: String(r.channel_id), activityId: String(r.activity_id),
           activityName: r.activity_name || r.activity_id, total: 0, ok: 0,
-          recentOkStreak: 0, streakBroken: false,
+          recentOkStreak: 0, streakBroken: false, latestByAccount: new Map(), failedAccounts: new Set(), failedDays: new Set(),
           categories: {}, accounts: new Set(), days: new Set(), sample: null,
         });
         a.total++;
         a.accounts.add(String(r.account_id || ''));
         a.days.add(new Date(Number(r.created_at) + 8 * 3600_000).toISOString().slice(0, 10));
+        if (!a.latestByAccount.has(accIdStr)) a.latestByAccount.set(accIdStr, Boolean(r.success || r.already_completed || !classifyActivityFailure(r.message)));
         if (r.success || r.already_completed) {
           a.ok++;
           if (!a.streakBroken) a.recentOkStreak++;
@@ -465,6 +469,8 @@ export class ProtocolWatchManager {
           const cat = classifyActivityFailure(r.message);
           if (cat) {
             a.streakBroken = true;
+            a.failedAccounts.add(accIdStr);
+            a.failedDays.add(new Date(Number(r.created_at) + 8 * 3600000).toISOString().slice(0,10));
             a.categories[cat] = (a.categories[cat] || 0) + 1;
             if (!a.sample && r.message) a.sample = redact(r.message);
           } else {
@@ -482,17 +488,19 @@ export class ProtocolWatchManager {
         const [dominant, dominantCount] = Object.entries(a.categories).sort((x, y) => y[1] - x[1])[0] || [null, 0];
         // If the most recent >=2 consecutive runs all succeeded, the activity has already recovered
         // (do not let 2-6 day old pre-fix failure logs keep re-opening a resolved incident).
-        const recentlyRecovered = a.recentOkStreak >= 2;
+        const pendingAccounts = [...a.latestByAccount.values()].filter(ok => !ok).length;
+        const tracked = channelAccountStats.has(a.channelId);
+        const recentlyRecovered = a.recentOkStreak >= 2 && (!tracked || !pendingAccounts);
         let problem = !recentlyRecovered && failures >= 3 && dominant && dominantCount >= Math.max(3, failures * 0.5) && rate < 0.8 ? dominant : null;
-        if (problem === 'endpoint_gone' && a.accounts.size < 2 && a.days.size < 2) problem = null;
+        if (problem === 'endpoint_gone' && a.failedAccounts.size < 2 && a.failedDays.size < 2) problem = null;
         const obsKey = `act:${key}`;
         const obs = (state.observations[obsKey] || []).slice(-2);
         obs.push(problem); state.observations[obsKey] = obs;
         const hits = problem ? obs.filter((x) => x === problem).length : 0;
-        const healthy = recentlyRecovered || (a.total >= 3 && rate >= 0.8);
+        const healthy = recentlyRecovered || (a.total >= 3 && rate >= 0.8 && !pendingAccounts);
         activities[key] = {
           channelId: a.channelId, activityId: a.activityId, activityName: a.activityName,
-          total: a.total, ok: a.ok, failures, accounts: a.accounts.size, days: a.days.size,
+          total: a.total, ok: a.ok, failures, pendingAccounts, accounts: a.accounts.size, days: a.days.size,
           successRate: rate == null ? null : Math.round(rate * 1000) / 1000,
           categories: a.categories, dominantCategory: problem,
           status: a.total < 3 ? 'no-traffic' : healthy ? 'healthy' : problem ? 'problem' : 'degraded',
@@ -541,6 +549,8 @@ export class ProtocolWatchManager {
           for (const inc of state.incidents) {
             if (inc.scope === 'activity' && inc.channelId === a.channelId && inc.activityId === a.activityId && inc.status === 'open' && (!inc.needsManual || recentlyRecovered)) {
               inc.status = 'resolved'; inc.resolvedAt = nowIso;
+              void this.notifier?.notify({event:'activity_recovered',level:'info',targetId:inc.id,
+                title:`[${a.channelId}] ${a.activityName} 已恢复`, message:'当前活动最新记录已恢复，无待核实失败账号。'});
               this._audit(state, { type: 'activity-incident-resolved', channelId: a.channelId, activityId: a.activityId, category: inc.category, ...(recentlyRecovered ? { note: 'recent-runs-recovered' } : {}) });
             }
           }
@@ -556,7 +566,7 @@ export class ProtocolWatchManager {
             this._audit(state, { type: 'activity-incident-resolved', channelId: inc.channelId, activityId: inc.activityId, category: inc.category, note: 'all-accounts-disabled' });
           } else {
             const actState = activities[`${inc.channelId}:${inc.activityId}`];
-            if (!actState || actState.failures === 0) {
+            if (activityReadOk && ((actState && actState.failures === 0) || (!actState && actRows.length < 30000))) {
               inc.status = 'resolved';
               inc.resolvedAt = nowIso;
               this._audit(state, { type: 'activity-incident-resolved', channelId: inc.channelId, activityId: inc.activityId, category: inc.category, note: !actState ? 'no-enabled-failures-in-window' : 'non-fatal-cleared' });
@@ -564,8 +574,9 @@ export class ProtocolWatchManager {
           }
         }
       }
-      state.activities = activities;
-      state.activitySummary = {
+      if (activityReadOk) state.activities = activities;
+      state.activitySummary = !activityReadOk ? {...state.activitySummary, readFailed:true} : {
+        readFailed:false, pendingAccountsByActivity:Object.values(activities).reduce((n,a) => n+a.pendingAccounts,0),
         windowDays: 7, activityCount: Object.keys(activities).length,
         channelCoverage: Object.keys(ACTIVITY_ENDPOINT_CATALOG).length,
         total: actTotal, successRate: actTotal ? Math.round((actOk / actTotal) * 1000) / 1000 : null,

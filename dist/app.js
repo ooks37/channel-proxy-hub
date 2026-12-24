@@ -93,18 +93,19 @@ export async function buildApp(options = {}) {
     const dbPath = options.dbPath ?? process.env.DB_PATH ?? path.resolve(process.cwd(), 'data', 'hub.db');
     const db = createDatabase(dbPath);
     initAdminAuthSalt(db);
-    const accountRepo = new AccountRepo(db);
+    const responseCache = new GatewayResponseCache();
+    const invalidateResponses = () => responseCache.clear();
+    const accountRepo = new AccountRepo(db, invalidateResponses);
     accountRepo.backfillMissingFingerprints();
     const proxyRepo = new ProxyRepo(db);
-    const modelRepo = new ModelRepo(db);
+    const modelRepo = new ModelRepo(db, invalidateResponses);
     const configRepo = new ConfigRepo(db);
-    const routerRepo = new RouterRepo(db);
+    const routerRepo = new RouterRepo(db, invalidateResponses);
     const statsRepo = new StatsRepo(db);
     const apiKeyRepo = new ApiKeyRepo(db);
     const globalSettingsRepo = new GlobalSettingsRepo(db);
     const cooldownRepo = new CooldownRepo(db);
     const promptSanitizer = new PromptSanitizer(db);
-    const responseCache = new GatewayResponseCache();
     const accountLimiter = new AccountLimiter(db, (cid, accountId, reason) => {
         accountRepo.update(cid, accountId, {
             enabled: false,
@@ -215,6 +216,11 @@ export async function buildApp(options = {}) {
         cooldownRepo.clearAuthCooldowns(accountId);
     };
     const updateManager = new SystemUpdateManager({
+        getAutomation: () => ({
+            ...scheduler.automationStatus(),
+            backupRunning: ossBackupManager._running,
+            protocolsRunning: protocolWatchManager._running || disguiseWatchManager._running || disguiseWatchManager._bgAutoDeploys.size > 0,
+        }),
         db,
         dbPath,
         rootDir: path.resolve(__dirname, '..'),
@@ -726,7 +732,12 @@ export async function buildApp(options = {}) {
         responseCache,
         isAllowedAdminOrigin,
     });
-    disguiseWatchManager.onNewVersions = registerUpdateHealth(app, { db, registry, accountRepo, modelRepo, routerRepo }, testModel);
+    disguiseWatchManager.onNewVersions = registerUpdateHealth(app, { db, registry, accountRepo, modelRepo, routerRepo,
+        releaseAt: () => {
+            const job = updateManager._readPersistedState();
+            return job?.status === 'succeeded' && job.healthOk && job.targetSha === APP_COMMIT ? job.completedAt : null;
+        },
+    }, testModel);
     // Private in-process runner for AI disguise analysis (reuses live hub routing & fallback without admin cookies)
     const disguiseAiRunner = Fastify({ logger: false });
     disguiseAiRunner.post('/api/test-model', testModel);

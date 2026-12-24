@@ -149,6 +149,9 @@ export class SystemUpdateManager {
         this.dbPath = deps.dbPath || '';
         this.rootDir = path.resolve(deps.rootDir || process.cwd());
         this.router = deps.router || null;
+        this.getAutomation = deps.getAutomation;
+        this.autoDecision = null;
+        this.autoFailures = 0;
         this.proxyRepo = deps.proxyRepo || null;
         this.transport = deps.transport || null;
         this.notifier = deps.notifier || null;
@@ -327,18 +330,29 @@ export class SystemUpdateManager {
         const scheduleNext = (delayMs) => {
             this._autoCheckNextAt = Date.now() + delayMs;
             this._autoCheckTimer = setTimeout(async () => {
+                let retryMs = 0;
                 try {
                     if (!this.activeJob) {
                         const result = await this.checkForUpdates({ silentAuto: true });
-                        if (gen === this._autoCheckGen && cfg.autoInstall) await this.tryAutoInstall(result, gen);
-                    }
+                        if (gen !== this._autoCheckGen) return;
+                        this.autoFailures = 0;
+                        if (cfg.autoInstall) await this.tryAutoInstall(result, gen);
+                        else this.noteDecision('check-only', result.hasUpdate ? '检测到新版，当前仅检查' : '检查完成，当前仅检查');
+                        if (this.autoDecision?.code === 'busy') retryMs = 5 * 60000;
+                    } else retryMs = 5 * 60000;
                 } catch {
-                    // ignore transient auto-check network failures
+                    if (gen !== this._autoCheckGen) return;
+                    this.autoFailures++;
+                    retryMs = Math.min(3600000, 300000 * 2 ** Math.min(4,this.autoFailures-1));
+                    this.noteDecision('check-failed', `巡检失败 ${this.autoFailures} 次，已安排重试`);
+                    if (this.autoFailures === 3 && cfg.notifyWebhook) void this.notifier?.notify({
+                        event:'system_update_check_failed', level:'warn', targetId:'global', title:'连续三次版本巡检失败', message:'请检查仓库、网络与更新代理。',
+                    });
                 }
                 if (gen !== this._autoCheckGen) return;
                 const latestCfg = this.getConfig();
                 if (latestCfg.autoCheckIntervalMin > 0 && this._autoCheckTimer) {
-                    scheduleNext(latestCfg.autoCheckIntervalMin * 60_000);
+                    scheduleNext(Math.min(retryMs || Infinity, latestCfg.autoCheckIntervalMin * 60_000));
                 } else {
                     this._autoCheckNextAt = null;
                 }
@@ -349,23 +363,42 @@ export class SystemUpdateManager {
         scheduleNext(Math.min(intervalMs, 25_000));
     }
 
+    noteDecision(code, message) {
+        this.autoDecision = {code,message,at:Date.now()};
+        return false;
+    }
+    automationState() {
+        const tasks = this.getAutomation?.() || {};
+        const snapshot = this.router?.getRuntimeSnapshot?.();
+        const queued = snapshot?.queuedRequests || 0;
+        const active = Math.max(this.router?.listInFlightRequests?.()?.length || 0,
+            Object.values(snapshot?.inFlightByAccount || {}).reduce((n,v) => n + Number(v), 0));
+        return {...tasks,queued,active,busy:Boolean(tasks.busy || tasks.backupRunning || tasks.protocolsRunning || queued || active)};
+    }
     async tryAutoInstall(result, gen) {
         const cfg = this.getConfig();
+        if (gen !== this._autoCheckGen || !cfg.autoInstall) return false;
+        if (result.dirtyFiles?.length) return this.noteDecision('dirty','本机有未提交改动，已保护现场，请先同步版本');
+        if (!result.hasUpdate) return this.noteDecision('current','未发现可安装的新版本');
+        if (this.automationState().busy) return this.noteDecision('busy','网关、活动、备份或协议更新正忙，稍后再检查');
         const valid = v => /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(v);
         const version = v => v.split('.').map(n => String(Number(n)).padStart(6, '0')).join('');
         if (!cfg.autoInstall || !this._schedulerStarted || !cfg.autoCheckIntervalMin || cfg.repo !== DEFAULT_REPO || cfg.branch !== DEFAULT_BRANCH ||
             !result.hasUpdate || result.source !== 'git' || result.diverged || result.dirtyFiles?.length ||
             !valid(result.remoteVersion) || !valid(result.localVersion) || version(result.remoteVersion) <= version(result.localVersion) ||
             !/^[a-f0-9]{40}$/.test(result.remoteSha) || result.repo !== cfg.repo || result.branch !== cfg.branch ||
-            !this.db || this.activeJob || result.updateMode === 'full-deps') return false;
+            !this.db || this.activeJob || result.updateMode === 'full-deps') return this.noteDecision('manual','来源、版本、分支或依赖变化需要人工核对');
         const key = 'system_auto_attempt_sha';
-        if (this.db.prepare('SELECT value FROM app_meta WHERE key=?').get(key)?.value === result.remoteSha) return false;
+        if (this.db.prepare('SELECT value FROM app_meta WHERE key=?').get(key)?.value === result.remoteSha) return this.noteDecision('attempted','此提交已尝试安装，请查看更新历史');
         const pre = await this.runPreflight();
-        if (!pre.ok || !pre.checks.some(c => c.id === 'disk') || pre.checks.some(c => c.status !== 'ok') || gen !== this._autoCheckGen || this.activeJob || this._checking) return false;
+        if (gen !== this._autoCheckGen) return false;
+        if (this.automationState().busy) return this.noteDecision('busy','预检期间有新任务，延后安装');
+        if (!pre.ok || !pre.checks.some(c => c.id === 'disk') || pre.checks.some(c => c.status !== 'ok') || this.activeJob || this._checking) return this.noteDecision('preflight','更新预检未通过，请检查预检详情');
         const local = this.getLocalGitInfo();
         if (local.branch !== cfg.branch || local.commitSha !== result.localSha || local.dirtyFiles.length || !this.getConfig().autoInstall) return false;
-        this.db.prepare('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)').run(key, result.remoteSha);
         this.startUpdate({ targetSha: result.remoteSha, expectedVersion: result.remoteVersion, automatic: true, runSmokeTest: true });
+        this.db.prepare('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)').run(key, result.remoteSha);
+        this.noteDecision('started', `已启动 v${result.remoteVersion} 更新`);
         return true;
     }
 
@@ -462,7 +495,7 @@ export class SystemUpdateManager {
                 const st = this._execGitSync(['status', '--porcelain', '--untracked-files=no']);
                 dirtyFiles = st ? st.split(/\r?\n/).filter(Boolean).slice(0, 20) : [];
             } catch {
-                dirtyFiles = [];
+                dirtyFiles = ['工作区状态读取失败'];
             }
             return { gitAvailable: true, commitSha, shortSha, commitMessage, commitDate, branch, dirtyFiles };
         } catch (err) {
@@ -664,6 +697,9 @@ export class SystemUpdateManager {
             detail: inFlightCount > 0 ? `当前有 ${inFlightCount} 个活跃流，重启前将排空最多 ${config.autoDrainSec}s` : '当前无在途请求，可立即零影响更新',
         });
 
+        const automation = this.automationState();
+        checks.push({id:'activities',label:'签到、活动与后台任务',status:automation.busy ? 'warn':'ok',
+            detail:automation.busy ? '存在活跃请求、后台任务或三分钟内即将执行的计划' : '当前无冲突的后台任务'});
         const overallOk = checks.every((c) => c.status !== 'error');
         const result = {
             ok: overallOk,
@@ -740,6 +776,8 @@ export class SystemUpdateManager {
             backupCount: backups.count,
             latestBackup: backups.latest,
             autoCheckNextAt: this._autoCheckNextAt,
+            autoDecision: this.autoDecision,
+            automation: this.automationState(),
             local,
             recentCommits: this.getRecentLocalCommits(8),
             config,
@@ -1250,6 +1288,7 @@ export class SystemUpdateManager {
             '--cwd', this.rootDir,
             '--prev-sha', job.previousSha,
             '--target-sha', job.targetSha,
+            '--expected-version', job.expectedVersion || '',
             '--port', String(process.env.PORT || 3065),
             '--host', String(process.env.HOST || '127.0.0.1'),
             '--app-name', String(process.env.name || 'channel-proxy-hub'),
@@ -1313,6 +1352,7 @@ export class SystemUpdateManager {
         const job = {
             id: `upd-${Date.now().toString(36)}`,
             action: 'update',
+            expectedVersion: options.automatic ? options.expectedVersion : null,
             pid: process.pid,
             status: 'running',
             startedAt: Date.now(),
@@ -1396,6 +1436,16 @@ export class SystemUpdateManager {
             if (options.automatic && !job.backupFile) throw new Error('自动更新要求数据库备份成功');
             pushStep('backup', 'ok', bak?.fileName ? `已备份 ${bak.fileName}` : '内存库模式跳过磁盘热备');
 
+            if (options.automatic) {
+                const current = this.getLocalGitInfo();
+                if (current.commitSha !== job.previousSha || current.branch !== config.branch || current.dirtyFiles.length)
+                    throw new Error('备份期间工作区发生变化，已拒绝覆盖');
+            }
+            if (options.automatic && (this.automationState().busy || !this.getConfig().autoInstall)) {
+                this.db.prepare('DELETE FROM app_meta WHERE key=? AND value=?').run('system_auto_attempt_sha',job.targetSha);
+                this.noteDecision('busy','备份期间出现任务或关闭了自动安装，暂缓应用');
+                throw new Error('已暂缓更新，当前工作区未切换');
+            }
             pushStep('apply', 'running', `正在应用提交 ${job.targetShortSha}...`);
             try {
                 await this._execGit(['merge', '--ff-only', job.targetSha], { timeoutMs: 20_000 });
@@ -1426,6 +1476,13 @@ export class SystemUpdateManager {
             await this._verifyUpdatedCode(changedFiles, runFullSmoke);
             pushStep('verify', 'ok', '代码校验与启动自检全部通过');
 
+            if (options.automatic && job.updateMode !== 'frontend-only') {
+                await this._drainInFlight(config.autoDrainSec, pushStep);
+                if (this.automationState().busy || !this.getConfig().autoInstall) {
+                    this.noteDecision('busy','校验期间出现新任务，撤回本次切换');
+                    throw new Error('后台任务或网关忙碌，不执行自动重启');
+                }
+            }
             const newLocal = this.getLocalGitInfo();
             this._recordHistory({
                 id: job.id,
@@ -1453,7 +1510,7 @@ export class SystemUpdateManager {
             }
 
             const drainSec = options.immediate ? 0 : config.autoDrainSec;
-            await this._drainInFlight(drainSec, pushStep);
+            if (!options.automatic) await this._drainInFlight(drainSec, pushStep);
 
             job.status = 'restarting';
             job.restarted = true;
@@ -1475,6 +1532,10 @@ export class SystemUpdateManager {
             pushStep('error', 'error', msg);
             if (appliedToWorktree && job.previousSha) {
                 try {
+                    if (options.automatic) {
+                        const current = this.getLocalGitInfo();
+                        if (current.commitSha !== job.targetSha || current.dirtyFiles.length) throw new Error('检测到额外变更，保留现场，请人工回滚');
+                    }
                     pushStep('rollback', 'running', `校验失败，正在自动还原工作区至 ${job.previousShortSha}...`);
                     await this._execGit(['reset', '--hard', job.previousSha], { timeoutMs: 15_000 });
                     const buildScript = path.join(this.rootDir, 'scripts', 'build-server.mjs');
@@ -1484,6 +1545,9 @@ export class SystemUpdateManager {
                     if (depsInstalled) {
                         pushStep('rollback', 'running', '正在还原旧版生产依赖 (npm ci --omit=dev)...');
                         await this._installProductionDeps(config.proxyId);
+                    }
+                    if (options.automatic && this.autoDecision?.code === 'busy') {
+                        this.db.prepare('DELETE FROM app_meta WHERE key=? AND value=?').run('system_auto_attempt_sha',job.targetSha);
                     }
                     pushStep('rollback', 'ok', `已安全还原至 ${job.previousShortSha}，线上服务未受影响`);
                 } catch (rbErr) {

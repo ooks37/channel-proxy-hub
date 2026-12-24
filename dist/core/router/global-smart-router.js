@@ -559,35 +559,21 @@ export class GlobalSmartRouter {
             return true;
         return this.deps.isModelEnabled(channelId, upstreamModel) !== false;
     }
-    isEligibleForModel(acc, upstreamModel, now, excludeAccountIds) {
-        if (!this.isTargetModelEnabled(acc.channelId, upstreamModel)) {
+    // Discovery and failover include queued candidates, but must never auto-disable an account.
+    isAvailableForModel(acc, upstreamModel, now, excludeAccountIds, dispatch = false) {
+        if (!acc || !this.isTargetModelEnabled(acc.channelId, upstreamModel)) return false;
+        const busy = dispatch ? this.getInFlightCount(acc.id) : 0;
+        if (!isAccountEligible(acc, busy, now, excludeAccountIds)) return false;
+        if (dispatch && (busy >= this.getEffectiveMaxConcurrency(acc, now) || this.getPacingUnlockAt(acc.id, now) > now))
             return false;
-        }
-        if (!isAccountEligible(acc, this.getInFlightCount(acc.id), now, excludeAccountIds)) {
-            return false;
-        }
-        if (this.getInFlightCount(acc.id) >= this.getEffectiveMaxConcurrency(acc, now)) {
-            return false;
-        }
-        if (this.getPacingUnlockAt(acc.id, now) > now) {
-            return false;
-        }
-        if (acc.channelId === 'custom-api' && !matchCustomApiAccountModel(acc, upstreamModel)) {
-            return false;
-        }
+        if (acc.channelId === 'custom-api' && !matchCustomApiAccountModel(acc, upstreamModel)) return false;
         const canon = this.canonicalModel(acc.channelId, upstreamModel);
-        if (hasDepletedModelBucket(acc, upstreamModel, canon, now)) {
+        if (hasDepletedModelBucket(acc, upstreamModel, canon, now) || this.isModelBlockedByCooldown(acc, upstreamModel, now))
             return false;
-        }
-        if (this.isModelBlockedByCooldown(acc, upstreamModel, now)) {
-            return false;
-        }
-        if (this.deps.accountLimiter) {
-            const lim = this.deps.accountLimiter.evaluate(acc, true, now, canon);
-            if (lim.limited)
-                return false;
-        }
-        return true;
+        return !this.deps.accountLimiter?.evaluate(acc, dispatch, now, canon)?.limited;
+    }
+    isEligibleForModel(acc, upstreamModel, now, excludeAccountIds) {
+        return this.isAvailableForModel(acc, upstreamModel, now, excludeAccountIds, true);
     }
     /** Returns true ONLY when the sticky account is healthy/enabled/unblocked and merely saturated at maxConcurrency */
     isStickyBusyOnly(acc, upstreamModel, now, excludeAccountIds) {

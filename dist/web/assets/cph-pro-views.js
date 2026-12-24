@@ -1,8 +1,8 @@
-import { healthPanel } from './cph-update-health.js?v=1.20.0';
-import { createVisibility } from './cph-visibility.js?v=1.20.0';
+import { healthPanel } from './cph-update-health.js?v=1.22.0';
+import { createVisibility } from './cph-visibility.js?v=1.22.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.20.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.20.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.22.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.22.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 const CPH_APP_VERSION = '1.18.5';
 function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }
@@ -10380,6 +10380,18 @@ export function create_SettingsUpdatePanel() {
                   formDirty.value = true; updForm.value.autoInstall = e.target.checked;
                 }}), '空闲时自动安装新版（强制备份与完整测试，不消耗 AI Token）',
               ]),
+              (() => {
+                const st = updStatus.value || {};
+                const a = st.automation || {};
+                const last = st.autoDecision;
+                return h('div', { class:'text-muted', style:{fontSize:'12px',lineHeight:'1.8'} }, [
+                  h('div', null, st.config?.autoInstall ? '自动安装已启用 · 仅在网关和后台任务空闲时切换' : '自动安装未开启 · 不会自动重启项目'),
+                  st.local?.dirtyFiles?.length ? h('div', null, '本地存在未提交修改，自动安装已阻止。请先同步提交，不要强制重置。') : null,
+                  h('div', null, `网关在途 ${a.active || 0} · 排队 ${a.queued || 0} · 定时计划 ${a.scheduled || 0} · 活动执行中 ${a.running || 0} · 准备中 ${a.preparing || 0} · 等待重试 ${a.retries || 0}`),
+                  a.nextAt ? h('div',null,`下次签到或活动：${fmtTimeBj(a.nextAt)}`) : null,
+                  last ? h('div',null,`${fmtTimeBj(last.at)} · ${last.message}`) : null,
+                ]);
+              })(),
               h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap' } }, [
                 h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } },
                   updStatus.value?.autoCheckNextAt ? `下次自动巡检：${fmtTimeBj(updStatus.value.autoCheckNextAt)}` : '自动巡检未开启'),

@@ -22,6 +22,7 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv.slice(2));
 const cwd = path.resolve(args.cwd || process.cwd());
+const expectedVersion = String(args['expected-version'] || '');
 const prevSha = String(args['prev-sha'] || '').trim();
 const targetSha = String(args['target-sha'] || '').trim();
 const port = Number(args.port || 3065) || 3065;
@@ -145,7 +146,10 @@ async function waitForHealth(timeoutMs = healthTimeoutMs, requireOldPidGone = tr
             if (res.ok) {
                 const json = await res.json().catch(() => null);
                 if (json && json.ok) {
-                    if (commitMatches(json.commit, expectedSha)) return true;
+                    const strict = expectedVersion && expectedSha === targetSha;
+                    const matches = strict ? json.service === 'zyapi' && json.version === expectedVersion &&
+                        json.commit === targetSha && Number(json.channels) > 0 : commitMatches(json.commit, expectedSha);
+                    if (matches) return true;
                     lastCommitMismatch = String(json.commit).slice(0, 12);
                 }
             }

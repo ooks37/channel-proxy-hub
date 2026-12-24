@@ -804,10 +804,13 @@ export function create_ActivitiesTabProV2() {
             : null,
 
           /* Live Running / Retry Banner */
+          scheduleStatus.value.recovery ? h('div',{class:'text-muted'},`重启补签 ${fmtBjClock(scheduleStatus.value.recovery.at)} · ${scheduleStatus.value.recovery.activityId} · 成功 ${scheduleStatus.value.recovery.ok}/${scheduleStatus.value.recovery.attempted}`) : null,
+          scheduleStatus.value.review?.length ? h('div',{class:'cph-av2-live-banner'},
+            scheduleStatus.value.review.map((e,i) => h('span',{key:i},`${e.activityId} · ${e.accountName || ""} · ${fmtBjClock(e.at)} · ${{running:'中断待核对',uncertain:'结果未知，请核对后再执行',failed:'执行失败',expired:'重试窗口已结束',exhausted:'重试已用尽'}[e.state] || '待核对'}`))) : null,
           runningList.length > 0 || retryList.length > 0
             ? h('div', { class: 'cph-av2-live-banner' }, [
                 runningList.length > 0 ? h('span', { class: 'pill blue' }, `后台执行中：${runningList.join(', ')}`) : null,
-                ...retryList.map((r) => h('span', { key: r.activityId, class: 'pill amber' }, `退避重试队列：${r.activityId} (${r.accountCount} 号)`)),
+                ...retryList.map((r) => h('span', { key: `${r.activityId}:${r.dueAt}`, class: 'pill amber' }, `退避重试队列：${r.activityId} (${r.accountCount} 号) · ${r.round ? `第 ${r.round} 次` : `等待空闲`} · ${fmtBjClock(r.dueAt)}`)),
               ])
             : null,
 

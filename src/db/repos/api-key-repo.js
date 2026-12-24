@@ -68,6 +68,8 @@ export class ApiKeyRepo {
     db;
     enabledKeysCache = null;
     rateBuckets = new Map();
+    // Same process scope as the gateway's sliding windows. Never persist a dead worker's holds.
+    reservations = new Map();
     static CACHE_TTL_MS = 3_000;
     constructor(db) {
         this.db = db;
@@ -85,13 +87,14 @@ export class ApiKeyRepo {
         const rows = this.db
             .prepare('SELECT * FROM gateway_api_keys ORDER BY created_at ASC')
             .all();
-        return rows.map(mapKeyRow);
+        const now = Date.now();
+        return rows.map(row => this._maybeRolloverQuota(mapKeyRow(row), now));
     }
     getById(id) {
         const row = this.db
             .prepare('SELECT * FROM gateway_api_keys WHERE id = ?')
             .get(id);
-        return row ? mapKeyRow(row) : null;
+        return row ? this._maybeRolloverQuota(mapKeyRow(row), Date.now()) : null;
     }
     /** Timing-safe verification across all enabled keys */
     findMatchingEnabledKey(candidate) {
@@ -244,7 +247,7 @@ export class ApiKeyRepo {
             tpm: b.total,
         };
     }
-    create(input) {
+    create(input, restoredUsage = null) {
         const id = `key-${crypto.randomBytes(6).toString('hex')}`;
         const keyValue = (input.keyValue || '').trim() || `sk-cph-${crypto.randomBytes(18).toString('hex')}`;
         const now = Date.now();
@@ -256,11 +259,17 @@ export class ApiKeyRepo {
         const maxTotalTokens = toOptPosInt(input.maxTotalTokens);
         const quotaPeriod = input.quotaPeriod === 'daily' || input.quotaPeriod === 'monthly' ? input.quotaPeriod : 'never';
         const quotaResetAt = this._nextQuotaResetAt(quotaPeriod, now);
+        // Never import a prior period's usage or a foreign reset schedule.
+        const currentPeriod = quotaPeriod === 'never' || restoredUsage?.quotaResetAt === quotaResetAt;
+        const counter = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
+        const requests = currentPeriod ? counter(restoredUsage?.requestCount) : 0;
+        const tokens = currentPeriod ? counter(restoredUsage?.totalTokens) : 0;
+        const lastUsed = counter(restoredUsage?.lastUsedAt) || null;
         this.db
             .prepare(`INSERT INTO gateway_api_keys
-         (id, name, key_value, enabled, allowed_channels_json, allowed_models_json, expires_at, rpm_limit, tpm_limit, max_total_tokens, quota_period, quota_reset_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-            .run(id, input.name.trim() || '未命名密钥', keyValue, input.enabled === false ? 0 : 1, JSON.stringify(channels), JSON.stringify(models), expiresAt, rpmLimit, tpmLimit, maxTotalTokens, quotaPeriod, quotaResetAt, now, now);
+         (id, name, key_value, enabled, allowed_channels_json, allowed_models_json, expires_at, rpm_limit, tpm_limit, max_total_tokens, quota_period, quota_reset_at, created_at, updated_at, request_count, total_tokens, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .run(id, input.name.trim() || '未命名密钥', keyValue, input.enabled === false ? 0 : 1, JSON.stringify(channels), JSON.stringify(models), expiresAt, rpmLimit, tpmLimit, maxTotalTokens, quotaPeriod, quotaResetAt, now, now, requests, tokens, lastUsed);
         this.invalidate();
         return this.getById(id);
     }
@@ -296,16 +305,44 @@ export class ApiKeyRepo {
         this.invalidate();
         return this.getById(id);
     }
-    recordUsage(id, totalTokens) {
+    // No await between reading the available budget and acquiring the hold.
+    reserveBudget(key, input, requestedOutput, count = 1) {
+        if (!key.maxTotalTokens && !key.tpmLimit) return null;
+        const held = this.reservations.get(key.id) || 0;
+        const remaining = Math.min(
+            key.maxTotalTokens ? key.maxTotalTokens - key.totalTokens : Infinity,
+            key.tpmLimit ? key.tpmLimit - this.getLiveRates(key.id).tpm : Infinity,
+        ) - held;
+        const maxOutput = Math.floor((remaining - input) / count);
+        if (maxOutput < 1) return { blocked: true, held };
+        // An image request has no text output cap; serialize it against the remaining budget.
+        const output = Math.min(maxOutput, requestedOutput || maxOutput);
+        const amount = input + output * count;
+        this.reservations.set(key.id, held + amount);
+        let active = true;
+        return { output, release: () => {
+            if (!active) return;
+            active = false;
+            const left = (this.reservations.get(key.id) || 0) - amount;
+            if (left > 0) this.reservations.set(key.id, left);
+            else this.reservations.delete(key.id);
+        } };
+    }
+    recordUsage(id, totalTokens, writeStats) {
         const t = Math.max(0, Math.round(Number(totalTokens || 0)));
-        this.db
-            .prepare(`UPDATE gateway_api_keys
-         SET request_count = request_count + 1,
-             total_tokens = total_tokens + ?,
-             last_used_at = ?
-         WHERE id = ?`)
-            .run(t, Date.now(), id);
-        this.recordTokenRate(id, t);
+        // Completion determines the billing period, even if a stream crossed midnight.
+        const now = Date.now();
+        this.db.transaction(() => {
+            const row = this.db.prepare('SELECT quota_period, quota_reset_at FROM gateway_api_keys WHERE id = ?').get(id);
+            if (row && row.quota_period !== 'never') {
+                this._maybeRolloverQuota({ id, quotaPeriod: row.quota_period, quotaResetAt: row.quota_reset_at }, now);
+            }
+            writeStats?.();
+            this.db.prepare(`UPDATE gateway_api_keys
+                SET request_count = request_count + 1, total_tokens = total_tokens + ?, last_used_at = ?
+                WHERE id = ?`).run(t, now, id);
+        });
+        this.recordTokenRate(id, t, now);
         this.invalidate();
     }
     delete(id) {

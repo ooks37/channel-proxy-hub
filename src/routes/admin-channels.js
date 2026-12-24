@@ -1,3 +1,4 @@
+import { refreshCurrentAccount } from '../core/router/single-flight-refresh.js';
 import { registerAdminChannelLoginRoutes } from './admin-channel-login.js';
 import { registerAdminChannelProxyRoutes } from './admin-channel-proxies.js';
 import { registerAdminChannelActivityRoutes } from './admin-channel-activities.js';
@@ -259,32 +260,11 @@ export function registerAdminChannelRoutes(app, deps) {
         }, 300);
         timer.unref?.();
     };
-    const getAccountTokenFingerprint = (acc) => String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || acc?.credentials?.securityToken || acc?.credentials?.accessKey || '');
     const refreshAccountLocked = async (channelId, pod, acc, opts) => {
         if (!pod?.refreshCredentials)
             return null;
         const requireEnabled = Boolean(opts?.requireEnabled);
-        const staleTok = getAccountTokenFingerprint(acc);
-        const run = async () => {
-            const fresh = deps.accountRepo.getById(channelId, acc.id);
-            if (!fresh || (requireEnabled && !fresh.enabled))
-                return null;
-            const freshTok = getAccountTokenFingerprint(fresh);
-            if (freshTok && freshTok !== staleTok) {
-                return { account: fresh, credentials: fresh.credentials, alreadyRotated: true };
-            }
-            const r = await pod.refreshCredentials(fresh);
-            if (r?.credentials) {
-                const updated = deps.accountRepo.update(channelId, acc.id, {
-                    credentials: r.credentials,
-                    cooldownUntil: null,
-                    lastError: null,
-                }) || { ...fresh, credentials: r.credentials };
-                (deps.cooldownRepo?.clearAuthCooldowns ?? deps.cooldownRepo?.clearAccountCooldowns)?.call(deps.cooldownRepo, acc.id);
-                return { account: updated, credentials: updated.credentials, alreadyRotated: false };
-            }
-            return null;
-        };
+        const run = () => refreshCurrentAccount(deps, channelId, acc, fresh => pod.refreshCredentials(fresh), requireEnabled);
         const res = deps.refreshMutex ? await deps.refreshMutex.runExclusive(acc.id, run) : await run();
         if (res && typeof res === 'object')
             return res;

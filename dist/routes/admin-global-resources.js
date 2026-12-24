@@ -899,6 +899,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         let failed = 0;
         let idx = 0;
         const workerCount = Math.min(4, Math.max(1, jobs.length));
+        const operation = Symbol('quota-refresh');
+        deps.scheduler.planning.add(operation);
+        try {
         await Promise.all(Array.from({ length: workerCount }, async () => {
             while (idx < jobs.length) {
                 const job = jobs[idx++];
@@ -946,6 +949,10 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                             res = await runQuotaOnce(curAcc);
                         }
                     }
+                    const current = deps.accountRepo.getById(job.cid,curAcc.id);
+                    if (!current || (curAcc.enabled && !current.enabled) || JSON.stringify(current.credentials) !== JSON.stringify(curAcc.credentials))
+                        throw new Error('账号配置已改变，已忽略旧查询结果');
+                    if (res?.updatedCredentials) deps.accountRepo.update(job.cid,curAcc.id,{credentials:res.updatedCredentials});
                     if (res?.quotaUpdate) {
                         const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : curAcc.remainCredits;
                         const nextExpiry = res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : curAcc.nearestExpiryAt;
@@ -987,8 +994,13 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                         message: err?.message || '查询异常',
                     });
                 }
+                finally {
+                    const result = results.at(-1);
+                    if (result?.accountId === job.acc.id) deps.scheduler.recordQuotaOutcome(job.cid,job.acc,job.quotaAct,result);
+                }
             }
         }));
+        } finally { deps.scheduler.planning.delete(operation); }
         return {
             ok: true,
             totalTargets: jobs.length,
@@ -1050,6 +1062,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             if (deps.scheduler?.runBatchActivity) {
                 const batchRes = await deps.scheduler.runBatchActivity(cid, checkinAct.id, {}, {
                     onlyAccountIds: targetIds,
+                    onlyPending,
                     isScheduled: false,
                 });
                 const okCnt = batchRes.filter((r) => r.success).length;

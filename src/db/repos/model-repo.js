@@ -36,10 +36,12 @@ export class ModelRepo {
     db;
     channelCache = new Map();
     static CACHE_TTL_MS = 3_000;
-    constructor(db) {
+    constructor(db, onConfigChange) {
+        this.onConfigChange = onConfigChange;
         this.db = db;
     }
     invalidate(channelId) {
+        this.onConfigChange?.();
         if (channelId)
             this.channelCache.delete(channelId);
         else

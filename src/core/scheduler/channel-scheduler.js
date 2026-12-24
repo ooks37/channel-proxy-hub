@@ -1,3 +1,5 @@
+import { ActivityJournal, beijingDayStart } from './activity-journal.js';
+import { refreshCurrentAccount } from '../router/single-flight-refresh.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,15 +42,15 @@ function isTestEnv() {
 function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
 }
-function getAccountTokenFingerprint(acc) {
-    return String(acc?.credentials?.accessToken || acc?.credentials?.access_token || acc?.credentials?.jwt || acc?.credentials?.securityToken || acc?.credentials?.accessKey || acc?.credentials?.workToken || acc?.credentials?.sessionid || acc?.credentials?.brmToken || acc?.credentials?.apiKey || acc?.credentials?.cookieHeader || '');
-}
 function isActivityAuthFailure(msg) {
     return /\b401\b|\b403\b|APIG\.030[13]|APIG\.0602|STS5\.180[46]|invalid_grant|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|凭据.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
 }
 const NON_FATAL_ACTIVITY_RE = /暂无可领取|未检测到可领取|暂无新的可领|未开放新的|暂未开放|无投放|UMID|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|\b9074\b|仅限|Free ?套餐|免费套餐.*无|未开放.*活动|无需签到|Link the web queue record|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|未开启签到|ineligible/i;
 export function isNonFatalActivityMessage(msg) {
     return NON_FATAL_ACTIVITY_RE.test(String(msg || ''));
+}
+export function beforeActivitySend(msg) {
+    return /proxy connection timed out|connect ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH/i.test(String(msg || ''));
 }
 export function isTransientCheckinFailure(msg) {
     const s = String(msg || '');
@@ -375,7 +377,12 @@ export class ChannelScheduler {
     notifier;
     jobs = new Map();
     retryTimers = new Map();
-    pendingRetryIds = new Map();
+    retryPlans = new Map();
+    planning = new Set();
+    recoveryTimer = null;
+    heartbeatTimer = null;
+    recoveryRunning = false;
+    recovering = new Map();
     proactiveRefreshBackoffUntil = new Map();
     runningActivities = new Set();
     proactiveRefreshJob = null;
@@ -393,6 +400,7 @@ export class ChannelScheduler {
         this.configRepo = configRepo;
         this.proxyRepo = proxyRepo;
         this.statsRepo = statsRepo;
+        this.journal = new ActivityJournal(statsRepo?.db);
         this.refreshMutex = refreshMutex;
         this.globalSettingsRepo = globalSettingsRepo;
         this.cooldownRepo = cooldownRepo;
@@ -411,6 +419,23 @@ export class ChannelScheduler {
         this.stopped = false;
         for (const channelId of CHANNEL_IDS) {
             this.reloadChannel(channelId);
+        }
+        if (!isTestEnv() && this.journal.db) {
+            clearInterval(this.heartbeatTimer);
+            clearTimeout(this.recoveryTimer);
+            const boot = Date.now();
+            const since = this.journal.heartbeat(boot);
+            this.heartbeatTimer = setInterval(() => {
+                try { this.journal.heartbeat(); } catch { console.error('[scheduler] heartbeat write failed'); }
+            }, 60000);
+            this.heartbeatTimer.unref?.();
+            if (since !== null) {
+                this.recoveryTimer = setTimeout(() => {
+                    this.recoveryTimer = null;
+                    void this.recoverMissed(since, boot).catch(() => console.error('[scheduler] recovery failed'));
+                }, 15000);
+                this.recoveryTimer.unref?.();
+            }
         }
         this.startProactiveRefreshKeepalive();
         this.startLogRetentionCleanup();
@@ -625,38 +650,97 @@ export class ChannelScheduler {
             this.proactiveRefreshRunning = false;
         }
     }
-    scheduleDelayedRetry(channelId, activityId, failedAccountIds, retryRound, customDelayMs) {
-        if (this.stopped || !failedAccountIds.length)
-            return;
-        const delays = isTestEnv() ? [25, 50, 75] : RETRY_DELAYS_MS;
-        if (customDelayMs === undefined && retryRound >= delays.length)
-            return;
-        const retryKey = `${channelId}:${activityId}:retry`;
-        const merged = this.pendingRetryIds.get(retryKey) ?? new Set();
-        for (const id of failedAccountIds)
-            merged.add(id);
-        this.pendingRetryIds.set(retryKey, merged);
-        const prev = this.retryTimers.get(retryKey);
-        if (prev) {
-            clearTimeout(prev);
-            this.retryTimers.delete(retryKey);
+    automationStatus(now = Date.now()) {
+        const retries = [...this.retryPlans.values()];
+        const running = this.runningActivities.size;
+        const preparing = this.planning.size + Number(this.recoveryRunning || Boolean(this.recoveryTimer));
+        let nextAt = retries.reduce((v,p) => Math.min(v,p.dueAt), Infinity);
+        for (const {expr, windowMeta} of this.scheduleSpecs.values()) {
+            if (!isWithinScheduleWindow(windowMeta, now) && !isWithinScheduleWindow(windowMeta, now + 180000)) continue;
+            const [next] = computeNextCronRunsMs(expr, 1, now);
+            if (next) nextAt = Math.min(nextAt, next);
         }
-        const jitter = isTestEnv() ? 0 : crypto.randomInt(5_000, 30_000);
-        const waitMs = customDelayMs !== undefined ? customDelayMs : (delays[retryRound] + jitter);
+        return { running, preparing, retries: retries.length, scheduled: this.jobs.size, refreshing: this.proactiveRefreshRunning,
+            nextAt: Number.isFinite(nextAt) ? nextAt : null,
+            busy: Boolean(running || preparing || this.proactiveRefreshRunning || nextAt <= now + 180000) };
+    }
+    scheduleSpecs = new Map();
+    async recoverMissed(since, boot) {
+        if (this.stopped || this.recoveryRunning || since == null) return;
+        this.recoveryRunning = true;
+        try {
+            for (const [jobKey, spec] of this.scheduleSpecs) {
+                if (this.stopped || beijingDayStart(Date.now()) !== beijingDayStart(boot)) break;
+                const {channelId, expr, windowMeta, activityIds} = spec;
+                const cfg = this.configRepo.getOrCreate(channelId);
+                // Only unambiguous minute schedules, not arbitrary high-frequency or calendar rules.
+                if (!/^\d+ +\d+ +\* +\* +(\*|[0-7])$/.test(expr)) continue;
+                const [due] = computeNextCronRunsMs(expr, 1, Math.max(since - 1, cfg.updatedAt || 0));
+                if (!due || due > boot || !isWithinScheduleWindow(windowMeta, due) || !isWithinScheduleWindow(windowMeta)) continue;
+                for (const id of activityIds) {
+                    const act = this.registry[channelId].meta.activities.find(a => a.id === id);
+                    if (!act || classifyActivity(channelId, act).scheduleKind !== 'daily_checkin' || this.stopped || this.scheduleSpecs.get(jobKey) !== spec) continue;
+                    const latest = this.statsRepo.getLatestActivitiesByChannel(channelId);
+                    const ids = this.accountRepo.listByChannel(channelId).filter(a => a.enabled && (!a.createdAt || a.createdAt <= due) &&
+                        (!a.updatedAt || a.updatedAt <= due) && !latest[a.id]?.[id]?.isToday).map(a => a.id);
+                    if (!ids.length) continue;
+                    const results = await this.runBatchActivity(channelId, id, undefined, {isScheduled:true, onlyPending:true, onlyAccountIds:ids, jobKey, expectedSpec:spec});
+                    this.recovering.set(channelId,{at:Date.now(), activityId:id, attempted:results.length, ok:results.filter(r=>r.success).length});
+                }
+            }
+        } finally { this.recoveryRunning = false; }
+    }
+    scheduleDelayedRetry(channelId, activityId, ids, retryRound, customDelayMs, jobKey) {
+        if (this.stopped || !ids.length || (jobKey && !this.scheduleSpecs.has(jobKey))) return;
+        const delays = isTestEnv() ? [25, 50, 75] : RETRY_DELAYS_MS;
+        if (customDelayMs === undefined && retryRound >= delays.length) {
+            this.journal.set(channelId, activityId, ids, {state:'exhausted'});
+            void this.notifier?.notify({event:'activity_retry_exhausted', level:'warn', targetId:`${channelId}:${activityId}`,
+                title:`[${channelId}] 活动重试已结束`, message:`${activityId} 仍有 ${ids.length} 个账号失败，请检查活动记录。`});
+            return;
+        }
+        const delay = customDelayMs ?? delays[retryRound] + (isTestEnv() ? 0 : crypto.randomInt(5000,30000));
+        const dueAt = Date.now() + delay;
+        const spec = this.scheduleSpecs.get(jobKey);
+        if (beijingDayStart(dueAt) !== beijingDayStart(Date.now()) || !isWithinScheduleWindow(spec?.windowMeta, dueAt)) {
+            this.journal.set(channelId,activityId,ids,{state:'expired'});
+            return;
+        }
+        const round = customDelayMs === undefined ? retryRound + 1 : retryRound;
+        this.journal.set(channelId, activityId, ids, {state:'retry', dueAt, round, jobKey, schedule:spec?.signature});
+        this.armRetry({channelId,activityId,ids,round,jobKey,dueAt});
+    }
+    armRetry(plan) {
+        const {channelId,activityId,ids,round,jobKey,dueAt} = plan;
+        const key = `${channelId}:${activityId}:${round}:${dueAt}:${jobKey || ''}`;
+        const spec = this.scheduleSpecs.get(jobKey);
+        const prev = this.retryPlans.get(key);
+        if (prev) { prev.ids = [...new Set([...prev.ids,...ids])]; return; }
+        this.retryPlans.set(key,plan);
         const timer = setTimeout(() => {
-            this.retryTimers.delete(retryKey);
-            const targetIds = Array.from(this.pendingRetryIds.get(retryKey) ?? []);
-            this.pendingRetryIds.delete(retryKey);
-            if (this.stopped || targetIds.length === 0)
-                return;
-            void this.runBatchActivity(channelId, activityId, undefined, {
-                isScheduled: true,
-                onlyAccountIds: targetIds,
-                retryRound: customDelayMs !== undefined ? retryRound : retryRound + 1,
-            });
-        }, waitMs);
+            this.retryTimers.delete(key);
+            this.retryPlans.delete(key);
+            if (this.stopped || (jobKey && (!spec || this.scheduleSpecs.get(jobKey) !== spec)) || !isWithinScheduleWindow(spec?.windowMeta)) return;
+            const targets = this.journal.entries(channelId).filter(e => e.state === 'retry' && e.activityId === activityId && e.dueAt === dueAt && e.jobKey === jobKey && plan.ids.includes(e.accountId)).map(e=>e.accountId);
+            if (!targets.length) return;
+            void this.runBatchActivity(channelId,activityId,undefined,{isScheduled:true,onlyAccountIds:targets,retryRound:round,retryDueAt:dueAt,jobKey,expectedSpec:spec})
+                .catch(() => console.error('[scheduler] retry failed',channelId,activityId));
+        }, Math.max(1,dueAt-Date.now()));
         timer.unref?.();
-        this.retryTimers.set(retryKey, timer);
+        this.retryTimers.set(key,timer);
+    }
+    restoreRetries(channelId) {
+        const rows = this.journal.entries(channelId);
+        const keep = [];
+        for (const row of rows) {
+            if (row.state !== 'retry') { keep.push(row); continue; }
+            const spec = this.scheduleSpecs.get(row.jobKey);
+            if (!spec || row.schedule !== spec.signature || !spec.activityIds.includes(row.activityId) ||
+                !Number.isFinite(row.dueAt) || row.round > RETRY_DELAYS_MS.length || !isWithinScheduleWindow(spec.windowMeta)) continue;
+            keep.push(row);
+            this.armRetry({channelId,activityId:row.activityId,ids:[row.accountId],round:row.round,jobKey:row.jobKey,dueAt:row.dueAt});
+        }
+        if (keep.length !== rows.length) this.journal.save(channelId,keep);
     }
     scheduleActivityCron(key, expr, channelId, activityId, windowMeta = null) {
         const prev = this.jobs.get(key);
@@ -664,7 +748,11 @@ export class ChannelScheduler {
             prev.stop();
             this.jobs.delete(key);
         }
+        const activityIds = key.endsWith(':claim-suite') ? getDailySuiteActivities(this.registry[channelId]).map(a => a.id) : [activityId];
+        const spec = {channelId, expr, windowMeta, activityIds, signature:JSON.stringify([expr,windowMeta?.windowStart,windowMeta?.windowEnd,activityIds])};
+        this.scheduleSpecs.set(key,spec);
         const task = cron.schedule(expr, () => {
+            this.planning.add(key);
             void (async () => {
                 if (windowMeta && !isWithinScheduleWindow(windowMeta, Date.now())) {
                     return;
@@ -678,27 +766,10 @@ export class ChannelScheduler {
                 if (windowMeta && !isWithinScheduleWindow(windowMeta, Date.now())) {
                     return;
                 }
-                await this.runBatchActivity(channelId, activityId, undefined, { isScheduled: true, retryRound: 0 });
-            })();
-        }, { timezone: 'Asia/Shanghai' });
-        this.jobs.set(key, task);
-    }
-    scheduleDailySuiteCron(key, expr, channelId) {
-        const prev = this.jobs.get(key);
-        if (prev) {
-            prev.stop();
-            this.jobs.delete(key);
-        }
-        const task = cron.schedule(expr, () => {
-            void (async () => {
-                if (!isTestEnv()) {
-                    const jitterMs = crypto.randomInt(5_000, 90_000);
-                    await sleep(jitterMs);
-                }
-                if (this.stopped || this.jobs.get(key) !== task)
-                    return;
-                await this.runDailySuite(channelId, { isScheduled: true });
-            })();
+                const opts = { isScheduled: true, retryRound: 0, jobKey:key, expectedSpec:spec };
+                if (key.endsWith(':claim-suite')) await this.runDailySuite(channelId,opts);
+                else await this.runBatchActivity(channelId, activityId, undefined, opts);
+            })().catch(() => console.error('[scheduler] scheduled job failed',key)).finally(() => this.planning.delete(key));
         }, { timezone: 'Asia/Shanghai' });
         this.jobs.set(key, task);
     }
@@ -719,7 +790,7 @@ export class ChannelScheduler {
         if (cfg.autoClaimEnabled && cron.validate(cfg.claimCron)) {
             const suiteActs = getDailySuiteActivities(pod);
             if (suiteActs.length > 0) {
-                this.scheduleDailySuiteCron(`${channelId}:claim-suite`, cfg.claimCron, channelId);
+                this.scheduleActivityCron(`${channelId}:claim-suite`, cfg.claimCron, channelId, '__daily_suite__');
             }
         }
         // Expanded custom scheduled activities (unique key per index, supports optional windowStart/windowEnd)
@@ -730,6 +801,7 @@ export class ChannelScheduler {
                 return;
             this.scheduleActivityCron(`${channelId}:extra:${idx}:${extra.activityId}`, extra.cron, channelId, extra.activityId, extra);
         });
+        this.restoreRetries(channelId);
     }
     async runDailySuite(channelId, opts) {
         const pod = this.registry[channelId];
@@ -749,7 +821,7 @@ export class ChannelScheduler {
             }
             const res = await this.runBatchActivity(channelId, act.id, undefined, {
                 isScheduled: Boolean(opts?.isScheduled),
-                isSuiteStep: true,
+                isSuiteStep: true, jobKey:opts?.jobKey, expectedSpec:opts?.expectedSpec,
                 retryRound: 0,
             });
             allResults.push({ activityId: act.id, activityName: act.name, results: res });
@@ -760,27 +832,7 @@ export class ChannelScheduler {
         if (!pod?.refreshCredentials)
             return null;
         const requireEnabled = opts?.requireEnabled !== false;
-        const staleToken = getAccountTokenFingerprint(acc);
-        const doRefresh = async () => {
-            const fresh = this.accountRepo.getById(channelId, acc.id);
-            if (!fresh || (requireEnabled && !fresh.enabled))
-                return { skippedDisabled: true };
-            const freshToken = getAccountTokenFingerprint(fresh);
-            if (freshToken && freshToken !== staleToken) {
-                return { account: fresh, credentials: fresh.credentials, alreadyRotated: true };
-            }
-            const r = await pod.refreshCredentials(fresh);
-            if (r?.credentials) {
-                const updated = this.accountRepo.update(channelId, acc.id, {
-                    credentials: r.credentials,
-                    cooldownUntil: null,
-                    lastError: null,
-                }) || { ...fresh, credentials: r.credentials };
-                (this.cooldownRepo?.clearAuthCooldowns ?? this.cooldownRepo?.clearAccountCooldowns)?.call(this.cooldownRepo, acc.id);
-                return { account: updated, credentials: updated.credentials, alreadyRotated: false };
-            }
-            return null;
-        };
+        const doRefresh = () => refreshCurrentAccount(this, channelId, acc, fresh => pod.refreshCredentials(fresh), requireEnabled);
         const res = this.refreshMutex
             ? await this.refreshMutex.runExclusive(acc.id, doRefresh)
             : await doRefresh();
@@ -794,6 +846,13 @@ export class ChannelScheduler {
         }
         return null;
     }
+    recordQuotaOutcome(channelId, acc, act, result) {
+        try {
+            this.statsRepo.recordActivity({channelId,accountId:acc.id,accountName:acc.name,proxyId:acc.proxyId ?? null,
+                activityId:act.id,activityName:act.name || act.id,success:Boolean(result?.success),
+                message:result?.success ? '额度已核对' : String(result?.message || '额度核对失败').slice(0,240)});
+        } catch { console.error('[scheduler] quota log failed',channelId); }
+    }
     async refreshAccountQuotaBestEffort(channelId, pod, acc) {
         const quotaAct = pod?.meta?.activities?.find((a) => a.category === 'quota');
         if (!quotaAct)
@@ -801,7 +860,8 @@ export class ChannelScheduler {
         try {
             if (!isTestEnv())
                 await sleep(1500);
-            let fresh = this.accountRepo.getById(channelId, acc.id) || acc;
+            let fresh = this.accountRepo.getById(channelId, acc.id);
+            if (!fresh?.enabled) return null;
             let qRes = await pod.executeActivity(quotaAct.id, fresh, {});
             if (!qRes?.success && isActivityAuthFailure(qRes?.message) && pod.refreshCredentials) {
                 try {
@@ -820,6 +880,8 @@ export class ChannelScheduler {
                     await sleep(1500);
                 qRes = await pod.executeActivity(quotaAct.id, fresh, {});
             }
+            const current = this.accountRepo.getById(channelId, acc.id);
+            if (!current?.enabled || JSON.stringify(current.credentials) !== JSON.stringify(fresh.credentials)) return null;
             if (qRes?.updatedCredentials && typeof qRes.updatedCredentials === 'object') {
                 this.accountRepo.update(channelId, fresh.id, { credentials: qRes.updatedCredentials });
             }
@@ -848,13 +910,25 @@ export class ChannelScheduler {
                         details: { channelId, accountId: fresh.id, remainCredits: nextRemain, threshold },
                     }, { dedupeMs: 6 * 3600_000 });
                 }
+                this.recordQuotaOutcome(channelId, fresh, quotaAct, qRes);
                 return qRes.quotaUpdate;
             }
+            this.recordQuotaOutcome(channelId, fresh, quotaAct, {success:false,message:qRes?.message});
         }
-        catch {
-            // best-effort post-reward quota refresh never breaks activity result
+        catch (err) {
+            this.recordQuotaOutcome(channelId, acc, quotaAct, {success:false,message:err?.message});
         }
         return null;
+    }
+    finishActivity(channelId, activityId, accountId, result, opts = {}) {
+        const pending = !result.success && !result.alreadyCompleted && !isNonFatalActivityMessage(result.message);
+        const scheduled = opts.isScheduled && !this.stopped && (!opts.expectedSpec || this.scheduleSpecs.get(opts.jobKey) === opts.expectedSpec);
+        if (pending && scheduled && !result.data?.captchaRequired && isRetryableScheduledFailure(result.message) &&
+            (!opts.uncertain || beforeActivitySend(result.message) || /\b429\b/.test(result.message))) {
+            this.scheduleDelayedRetry(channelId,activityId,[accountId],opts.retryRound ?? 0,undefined,opts.jobKey);
+        } else {
+            this.journal.set(channelId,activityId,[accountId],pending ? {state:opts.uncertain ? 'uncertain' : 'failed'} : null);
+        }
     }
     async runBatchActivity(channelId, activityId, params, opts) {
         const lockKey = `${channelId}:${activityId}`;
@@ -863,8 +937,9 @@ export class ChannelScheduler {
                 const retryIds = Array.isArray(opts.onlyAccountIds) && opts.onlyAccountIds.length > 0
                     ? opts.onlyAccountIds
                     : this.accountRepo.listByChannel(channelId).filter((a) => a.enabled).map((a) => a.id);
-                if (retryIds.length > 0) {
-                    this.scheduleDelayedRetry(channelId, activityId, retryIds, opts.retryRound ?? 0, isTestEnv() ? 40 : 60_000);
+                const waiting = retryIds.filter(id => !this.journal.entries(channelId).some(e => e.activityId === activityId && e.accountId === id && !(e.state === 'retry' && e.dueAt === opts.retryDueAt)));
+                if (waiting.length > 0) {
+                    this.scheduleDelayedRetry(channelId, activityId, waiting, opts.retryRound ?? 0, isTestEnv() ? 40 : 60_000, opts.jobKey);
                 }
             }
             return [];
@@ -909,18 +984,30 @@ export class ChannelScheduler {
                     return true;
                 });
             }
+            if (opts?.retryDueAt) {
+                const active = new Set(accounts.map(a => a.id));
+                const skipped = this.journal.entries(channelId).filter(e => e.state === 'retry' && e.dueAt === opts.retryDueAt &&
+                    e.activityId === activityId && filterIds?.has(e.accountId) && !active.has(e.accountId));
+                if (skipped.length) this.journal.set(channelId,activityId,skipped.map(e => e.accountId),null);
+            }
             if (opts?.isScheduled && accounts.length > 1) {
                 shuffleInPlace(accounts);
             }
             const results = [];
-            const retryableFailedIds = [];
+            const isWrite = actMeta.scheduleKind !== 'query';
             for (let i = 0; i < accounts.length; i++) {
                 if (this.stopped && opts?.isScheduled)
                     break;
                 if (i > 0 && opts?.isScheduled && !isTestEnv()) {
                     await sleep(2_000 + crypto.randomInt(0, 4_000));
                 }
-                let acc = accounts[i];
+                if (opts?.isScheduled && (this.stopped || (opts.expectedSpec && this.scheduleSpecs.get(opts.jobKey) !== opts.expectedSpec) || !isWithinScheduleWindow(opts.expectedSpec?.windowMeta))) break;
+                let acc = this.accountRepo.getById ? this.accountRepo.getById(channelId, accounts[i].id) : accounts[i];
+                if (!acc?.enabled) continue;
+                const prior = this.journal.entries(channelId).find(e => e.activityId === activityId && e.accountId === acc.id);
+                if (opts?.retryDueAt && (prior?.state !== 'retry' || prior.dueAt !== opts.retryDueAt)) continue;
+                if ((opts?.isScheduled || opts?.onlyPending) && prior && (['running','uncertain'].includes(prior.state) || (prior.state === 'retry' && !opts.retryDueAt))) continue;
+                this.journal.set(channelId,activityId,[acc.id],{state:'running'});
                 const proxy = acc.proxyMode === 'bound' && acc.proxyId ? this.proxyRepo.getById(acc.proxyId) : null;
                 const safeProxyUrl = redactProxyUrl(proxy?.url);
                 const tryRefreshAcc = async () => {
@@ -938,7 +1025,7 @@ export class ChannelScheduler {
                     }
                     return false;
                 };
-                const canImmediateRetry = actSpec?.category !== 'query' && actSpec?.category !== 'maintenance';
+                const canImmediateRetry = !isWrite && actSpec?.category !== 'maintenance';
                 try {
                     let res;
                     try {
@@ -949,7 +1036,7 @@ export class ChannelScheduler {
                         if (isActivityAuthFailure(firstMsg) && (await tryRefreshAcc())) {
                             res = await pod.executeActivity(activityId, acc, params);
                         }
-                        else if (canImmediateRetry && isTransientCheckinFailure(firstMsg)) {
+                        else if ((canImmediateRetry || beforeActivitySend(firstMsg)) && isTransientCheckinFailure(firstMsg)) {
                             await sleep(isTestEnv() ? 30 : 1500 + crypto.randomInt(0, 1000));
                             res = await pod.executeActivity(activityId, acc, params);
                         }
@@ -960,10 +1047,17 @@ export class ChannelScheduler {
                     if (!res.success && isActivityAuthFailure(res.message) && (await tryRefreshAcc())) {
                         res = await pod.executeActivity(activityId, acc, params);
                     }
-                    else if (!res.success && canImmediateRetry && isTransientCheckinFailure(res.message)) {
+                    else if (!res.success && (canImmediateRetry || beforeActivitySend(res.message)) && isTransientCheckinFailure(res.message)) {
                         await sleep(isTestEnv() ? 30 : 1500 + crypto.randomInt(0, 1000));
                         res = await pod.executeActivity(activityId, acc, params);
                     }
+                    const current = this.accountRepo.getById ? this.accountRepo.getById(channelId, acc.id) : acc;
+                    if (!current?.enabled || JSON.stringify(current.credentials) !== JSON.stringify(acc.credentials)) {
+                        this.journal.set(channelId,activityId,[acc.id],{state:'uncertain'});
+                        results.push({accountId:acc.id, success:false, message:'账号已变更，原任务结果待核对'});
+                        continue;
+                    }
+                    acc = current;
                     if (res.updatedCredentials && typeof res.updatedCredentials === 'object') {
                         this.accountRepo.update(channelId, acc.id, { credentials: res.updatedCredentials });
                     }
@@ -1005,9 +1099,6 @@ export class ChannelScheduler {
                     }
                     // Post-reward (or stale-expiry / unknown-balance) quota sync so remainCredits & expiry stay accurate
                     const needsStaleQuotaSync = Boolean((acc.nearestExpiryAt && acc.nearestExpiryAt <= Date.now()) || (acc.remainCredits === null && !acc.quotaDetail?.unlimited));
-                    if (res.success && !res.quotaUpdate && actSpec?.category !== 'quota' && actSpec?.category !== 'maintenance' && (!res.alreadyCompleted || Boolean(res.rewardSummary) || needsStaleQuotaSync)) {
-                        await this.refreshAccountQuotaBestEffort(channelId, pod, acc);
-                    }
                     const nonFatalSkip = !res.success && isNonFatalActivityMessage(res.message);
                     this.statsRepo.recordActivity({
                         channelId,
@@ -1034,8 +1125,10 @@ export class ChannelScheduler {
                             details: { channelId, accountId: acc.id, accountName: acc.name, planId: res.data.planId || null, activityId },
                         }, { dedupeMs: 2 * 3600_000 });
                     }
-                    if (!res.success && opts?.isScheduled && isRetryableScheduledFailure(res.message)) {
-                        retryableFailedIds.push(acc.id);
+                    this.finishActivity(channelId,activityId,acc.id,res,{...opts,uncertain:isWrite && isTransientCheckinFailure(res.message)});
+                    // Commit the reward result before the separate quota request. A failed read never replays a claim.
+                    if (res.success && !res.quotaUpdate && actSpec?.category !== 'quota' && actSpec?.category !== 'maintenance' && (!res.alreadyCompleted || Boolean(res.rewardSummary) || needsStaleQuotaSync)) {
+                        await this.refreshAccountQuotaBestEffort(channelId, pod, acc);
                     }
                     results.push({
                         accountId: acc.id,
@@ -1073,14 +1166,9 @@ export class ChannelScheduler {
                         success: false,
                         message,
                     });
-                    if (opts?.isScheduled && isRetryableScheduledFailure(message)) {
-                        retryableFailedIds.push(acc.id);
-                    }
+                    this.finishActivity(channelId,activityId,acc.id,{success:false,message},{...opts,uncertain:isWrite});
                     results.push({ accountId: acc.id, accountName: acc.name, success: false, message });
                 }
-            }
-            if (opts?.isScheduled && retryableFailedIds.length > 0) {
-                this.scheduleDelayedRetry(channelId, activityId, retryableFailedIds, opts.retryRound ?? 0);
             }
             return results;
         }
@@ -1268,13 +1356,12 @@ export class ChannelScheduler {
         const running = Array.from(this.runningActivities)
             .filter((k) => k.startsWith(prefix))
             .map((k) => k.slice(prefix.length));
-        const pendingRetries = [];
-        for (const [k, ids] of this.pendingRetryIds.entries()) {
-            if (k.startsWith(prefix)) {
-                pendingRetries.push({ activityId: k.slice(prefix.length).replace(/:retry$/, ""), accountCount: ids.size });
-            }
-        }
-        return { now, jobs, running, pendingRetries, taskPlan };
+        const pendingRetries = [...this.retryPlans.values()].filter(p => p.channelId === channelId)
+            .map(p => ({activityId:p.activityId, accountCount:p.ids.length, round:p.round, dueAt:p.dueAt}));
+        const names = new Map(enabledAccounts.map(a => [a.id,a.name]));
+        const review = this.journal.entries(channelId).filter(e => names.has(e.accountId) && e.state !== 'retry' && !running.includes(e.activityId))
+            .map(e => ({activityId:e.activityId,accountName:names.get(e.accountId),at:e.at,state:e.state}));
+        return { now, jobs, running, pendingRetries, taskPlan, recovery:this.recovering.get(channelId) || null, review };
     }
 
     applyRecommendedSchedules(channelId) {
@@ -1376,6 +1463,7 @@ export class ChannelScheduler {
             if (key.startsWith(prefix)) {
                 job.stop();
                 this.jobs.delete(key);
+                this.scheduleSpecs.delete(key);
             }
         }
         for (const [key, timer] of Array.from(this.retryTimers.entries())) {
@@ -1384,14 +1472,17 @@ export class ChannelScheduler {
                 this.retryTimers.delete(key);
             }
         }
-        for (const key of Array.from(this.pendingRetryIds.keys())) {
+        for (const key of Array.from(this.retryPlans.keys())) {
             if (key.startsWith(prefix)) {
-                this.pendingRetryIds.delete(key);
+                this.retryPlans.delete(key);
             }
         }
     }
     stopAll() {
         this.stopped = true;
+        clearInterval(this.heartbeatTimer);
+        clearTimeout(this.recoveryTimer);
+        this.recoveryTimer = null;
         if (this.proactiveRefreshJob) {
             this.proactiveRefreshJob.stop();
             this.proactiveRefreshJob = null;
@@ -1416,6 +1507,7 @@ export class ChannelScheduler {
             clearTimeout(timer);
         }
         this.retryTimers.clear();
-        this.pendingRetryIds.clear();
+        this.retryPlans.clear();
+        this.scheduleSpecs.clear();
     }
 }
