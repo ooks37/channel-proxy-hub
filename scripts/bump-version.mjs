@@ -57,6 +57,11 @@ function replaceVersionInFile(relPath, replacers) {
     return false;
 }
 
+function overlayFiles() {
+    return ['dist/web/assets', 'web/overlays'].flatMap(dir =>
+        fs.readdirSync(path.join(rootDir, dir)).filter(f => /^cph-.*\.js$/.test(f)).map(f => `${dir}/${f}`));
+}
+
 function checkParity() {
     const pkg = readJson('package.json');
     const ver = String(pkg.version || '').trim();
@@ -77,6 +82,8 @@ function checkParity() {
         const webPkg = readJson('web/package.json');
         if (webPkg.version !== ver) errors.push(`web/package.json version (${webPkg.version}) !== ${ver}`);
     }
+    const webLock = readJson('web/package-lock.json');
+    if (webLock.version !== ver || webLock.packages[''].version !== ver) errors.push('web/package-lock.json version mismatch');
     const htmlPath = path.join(rootDir, 'dist/web/index.html');
     if (fs.existsSync(htmlPath)) {
         const html = fs.readFileSync(htmlPath, 'utf8');
@@ -95,7 +102,7 @@ function checkParity() {
             if (m[1] !== ver) errors.push(`dist/web/assets/index-BFEKiyvp.js imports ?v=${m[1]} (expected ${ver})`);
         }
     }
-    for (const rel of ['dist/web/assets/cph-pro-views.js', 'web/overlays/cph-pro-views.js']) {
+    for (const rel of overlayFiles()) {
         const full = path.join(rootDir, rel);
         if (!fs.existsSync(full)) continue;
         const js = fs.readFileSync(full, 'utf8');
@@ -144,6 +151,10 @@ if (fs.existsSync(path.join(rootDir, 'web/package.json'))) {
     writeJson('web/package.json', webPkg);
 }
 
+const webLock = readJson('web/package-lock.json');
+webLock.version = webLock.packages[''].version = nextVer;
+writeJson('web/package-lock.json', webLock);
+
 // 4. Web HTML & JS bundle cache-busters + __CPH_BUNDLE_VER__
 replaceVersionInFile('dist/web/index.html', [
     [/(\.(?:js|css))\?v=[A-Za-z0-9_.-]+/g, `$1?v=${nextVer}`],
@@ -154,7 +165,7 @@ replaceVersionInFile('dist/web/assets/index-BFEKiyvp.js', [
     [/(cph-[a-z0-9-]+\.js)\?v=[A-Za-z0-9_.-]+/g, `$1?v=${nextVer}`],
 ]);
 
-for (const rel of ['dist/web/assets/cph-pro-views.js', 'web/overlays/cph-pro-views.js']) {
+for (const rel of overlayFiles()) {
     replaceVersionInFile(rel, [
         [/(cph-[a-z0-9-]+\.js)\?v=[A-Za-z0-9_.-]+/g, `$1?v=${nextVer}`],
     ]);

@@ -23,6 +23,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify release console assembly
+        run: |
+          npm run build:web
+          git diff --exit-code -- dist/web
+
       - name: Verify src/ syntax and src/ <-> dist/ parity
         run: npm run build:check
 

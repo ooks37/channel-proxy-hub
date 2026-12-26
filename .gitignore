@@ -12,3 +12,5 @@ data/
 *.pem
 *.key
 backups-*/
+
+web/.base-preview/

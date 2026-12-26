@@ -1,17 +1,7 @@
-# Web Console Source
+# Console build
 
-- `src/`: Vue 3 + TypeScript + Vite console shell (`App.vue`, global views, channel pod views, tabs, API client, Aliyun captcha helper).
-- `overlays/`: Standalone unminified Vue 3 runtime overlay modules loaded by `dist/web/assets/` for pro views, bespoke pod studios (23 channels), Activities Workbench v2, and the Credit-to-Token Ratio Calculator:
-  - `cph-pro-views.js`
-  - `cph-pod-studios.js`
-  - `cph-activities-v2.js`
-  - `cph-ratio-calc.js`
+`npm run build:web` (repository root) or `npm run build` (here) assembles the release console without installing Vite. Run it in a build workspace, not on a live server. It validates module syntax and versioned references before replacing `dist/web`. Unknown output files halt the replacement. `npm run build:check` compares a fresh assembly with the tracked output without replacing it.
 
-Build base Vite app:
-
-```bash
-npm install
-npm run build
-```
-
-Note: `dist/web/` is checked into the repository so production servers can run without building the frontend on-box. When editing `overlays/*.js`, sync the updated file into `../dist/web/assets/` and keep cache-buster query versions aligned across `dist/web/index.html`, `dist/web/assets/index-BFEKiyvp.js`, and `dist/web/assets/cph-pro-views.js`.
+- `release/` is the customized legacy shell (HTML template and precompiled JS/CSS). The version placeholder is filled from the root package. This is **not** a source rebuild of the shell.
+- `overlays/` contains the runtime modules, including the login gate. `public/` contains static assets. Edit these inputs, then assemble and test. Use the repository version bump script before releasing changed assets.
+- `src/` and `index.html` are the older Vue base. For preview only, run `npm ci --include=dev` and `npm run build:base` here. Its output goes to `.base-preview/`, never to `dist/web`.

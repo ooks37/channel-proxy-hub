@@ -43,6 +43,9 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         const hJson = h.json();
         assert.equal(hJson.ok, true);
         assert.equal(hJson.channels, 28);
+        assert.equal(hJson.ready, true);
+        assert.equal((await app.inject('/ready')).statusCode, 200);
+        assert.equal((await app.inject('/assets/not-a-real-module.js')).statusCode, 404);
 
         // CSP & security headers present on HTML
         const root = await app.inject({ method: 'GET', url: '/' });
@@ -7141,9 +7144,11 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
         assert.ok(zlib.brotliDecompressSync(rCached.rawPayload).equals(rawOverlay), 'cached br payload must round-trip to the file bytes');
         assert.ok(rCached.rawPayload.length <= rCustom.rawPayload.length, 'cached q11 br should be no larger than streaming q4 br');
 
-        // index.html preloads every overlay in parallel to avoid the serial await-import waterfall.
+        // Preload the pro views only after authentication, from the inert template.
         const idxHtml = fs.readFileSync(path.resolve('dist/web/index.html'), 'utf8');
-        assert.ok(idxHtml.includes(`<link rel="modulepreload" crossorigin href="/assets/cph-pro-views.js?v=${pkgVer}">`), 'index.html must modulepreload cph-pro-views');
+        const [publicHead, gatedAssets] = idxHtml.split('<template id="console-assets">');
+        assert.ok(publicHead.includes('cph-boot.js?') && !/modulepreload|index-.*\.js\?/.test(publicHead));
+        assert.ok(gatedAssets.includes(`<link rel="modulepreload" crossorigin href="/assets/cph-pro-views.js?v=${pkgVer}">`), 'index.html must modulepreload cph-pro-views');
         for (const ov of ['cph-pro-views', 'cph-ratio-calc', 'cph-router-pro', 'cph-pod-studios', 'cph-activities-v2']) {
             assert.ok(fs.existsSync(path.resolve(`dist/web/assets/${ov}.js`)), `dist/web/assets/${ov}.js must exist`);
         }

@@ -442,7 +442,22 @@ export async function buildApp(options = {}) {
             callback(null, { origin: allowed, credentials: allowed });
         },
     });
+    let draining = false;
+    function isReady() {
+        if (draining || !webDistDir || !CHANNEL_IDS.length) return false;
+        try {
+            // Empty accounts/routes are valid on a fresh installation. Check schema, not user data.
+            db.prepare('SELECT id FROM channel_accounts LIMIT 1').get();
+            db.prepare('SELECT id FROM global_model_routes LIMIT 1').get();
+            return requiredWebFiles.length > 1 && requiredWebFiles.every(file => fs.existsSync(file));
+        } catch { return false; }
+    }
+    app.get('/ready', async (_, reply) => {
+        const ready = isReady();
+        return reply.header('Cache-Control', 'no-store').code(ready ? 200 : 503).send({ ready });
+    });
     app.get('/health', async () => ({
+        ready: isReady(),
         ok: true,
         service: 'zyapi',
         version: APP_VERSION,
@@ -741,7 +756,10 @@ export async function buildApp(options = {}) {
     // Private in-process runner for AI disguise analysis (reuses live hub routing & fallback without admin cookies)
     const disguiseAiRunner = Fastify({ logger: false });
     disguiseAiRunner.post('/api/test-model', testModel);
-    app.addHook('preClose', async () => { await disguiseAiRunner.close(); });
+    app.addHook('preClose', async () => {
+        draining = true;
+        await disguiseAiRunner.close();
+    });
     disguiseWatchManager.aiAnalyzer = async (pendingItem, { modelKey = '' } = {}) => {
         const invokeAi = async ({ messages, modelKey: requestedKey }) => {
             const allModels = listAssistantModels({ registry, accountRepo, modelRepo, routerRepo });
@@ -814,6 +832,9 @@ export async function buildApp(options = {}) {
     ];
     const webDistDir = webDistCandidates.find((d) => fs.existsSync(path.join(d, 'index.html')));
     staticAssetRoot = webDistDir || null;
+    const requiredWebFiles = webDistDir ? [path.join(webDistDir, 'index.html'),
+        ...[...fs.readFileSync(path.join(webDistDir, 'index.html'), 'utf8')
+            .matchAll(/"\/assets\/([\w.-]+\.(?:js|css))\?/g)].map(m => path.join(webDistDir, 'assets', m[1]))] : [];
     if (webDistDir && !options.disableScheduler) {
         // Pre-warm the static compression cache sequentially in the background (1 file at a time,
         // off the event loop) so the first visitor after a restart already gets cached br/gzip.
@@ -869,6 +890,7 @@ export async function buildApp(options = {}) {
         app.setNotFoundHandler(async (req, reply) => {
             const urlPath = normalizeRequestPathname(req.url);
             if ((req.method !== 'GET' && req.method !== 'HEAD') ||
+                urlPath.startsWith('/assets/') ||
                 isAdminApiPath(urlPath) ||
                 urlPath.startsWith('/v1/') ||
                 /^\/[^/]+\/v1(?:\/|$)/.test(urlPath)) {
@@ -884,28 +906,7 @@ export async function buildApp(options = {}) {
         disguiseWatchManager.startSchedule();
         protocolSyncManager.startSchedule();
         protocolWatchManager.startSchedule();
-        // One-time protocol-follow enablement (2026-12-22): hourly version patrol +
-        // config-layer auto-deploy, snapshot config package, deploy 3 known pending versions.
-        setTimeout(async () => {
-            try {
-                const done = db.prepare("SELECT value FROM app_meta WHERE key = 'protocol_watch_migration_v1'").get();
-                if (!done) {
-                    disguiseWatchManager.saveConfig({ enabled: true, intervalMin: 60, autoDeploy: true });
-                    const st = protocolWatchManager._readState();
-                    protocolWatchManager.snapshotConfigPackage(st, 'pre-auto-deploy');
-                    protocolWatchManager._save(st);
-                    for (const key of ['raccoon', 'doubao', 'chrome']) {
-                        try { await disguiseWatchManager.performUpdateAction({ action: 'deploy', key, applyOverrides: false }); }
-                        catch (e) { console.error('[protocol-watch] pending deploy', key, e?.message || e); }
-                    }
-                    const st2 = protocolWatchManager._readState();
-                    protocolWatchManager.snapshotConfigPackage(st2, 'post-pending-deploy');
-                    protocolWatchManager._save(st2);
-                    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('protocol_watch_migration_v1', ?)").run(new Date().toISOString());
-                }
-                await protocolWatchManager.runCheck({ trigger: 'boot' });
-            } catch (e) { console.error('[protocol-watch] boot migration failed:', e?.message || e); }
-        }, 5000).unref?.();
+        // startSchedule owns the first staggered check and respects disabled settings.
     }
     // preClose runs before the HTTP server is closed: stop background work, give in-flight upstream requests
     // a short grace period, then abort the rest so streams end instead of pinning the shutdown.

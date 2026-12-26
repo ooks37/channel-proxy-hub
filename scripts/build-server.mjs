@@ -98,6 +98,8 @@ if (checkOnly) {
     if (fs.existsSync(bumpScript) && fs.existsSync(path.join(distDir, 'web', 'index.html'))) {
         execFileSync(process.execPath, [bumpScript, '--check'], { stdio: 'inherit' });
     }
+    const webBuild = path.join(rootDir, 'scripts/build-web.mjs');
+    if (fs.existsSync(webBuild)) execFileSync(process.execPath, [webBuild, '--check'], { stdio: 'inherit' });
     console.log(`[build-server] OK: ${srcFiles.length} modules verified (syntax + src/dist parity).`);
     process.exit(0);
 }

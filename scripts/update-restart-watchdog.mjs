@@ -145,7 +145,7 @@ async function waitForHealth(timeoutMs = healthTimeoutMs, requireOldPidGone = tr
             const res = await fetch(url, { signal: AbortSignal.timeout(2500) });
             if (res.ok) {
                 const json = await res.json().catch(() => null);
-                if (json && json.ok) {
+                if (json && json.ok && json.ready !== false) {
                     const strict = expectedVersion && expectedSha === targetSha;
                     const matches = strict ? json.service === 'zyapi' && json.version === expectedVersion &&
                         json.commit === targetSha && Number(json.channels) > 0 : commitMatches(json.commit, expectedSha);

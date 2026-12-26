@@ -5,7 +5,7 @@ import path from 'node:path';
 export default defineConfig({
   plugins: [vue()],
   build: {
-    outDir: path.resolve(__dirname, '../dist/web'),
+    outDir: path.resolve(__dirname, './.base-preview'),
     emptyOutDir: true,
   },
   server: {
