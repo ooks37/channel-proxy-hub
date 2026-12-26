@@ -59,6 +59,7 @@ export class DisguiseWatchManager {
         this.onDeployUpdate = typeof deps.onDeployUpdate === 'function' ? deps.onDeployUpdate : null;
         this.onPushUpdate = typeof deps.onPushUpdate === 'function' ? deps.onPushUpdate : null;
         this.aiAnalyzer = typeof deps.aiAnalyzer === 'function' ? deps.aiAnalyzer : null;
+        this.reviewFor = deps.reviewFor || (() => null);
         this.isAlertOnly = typeof deps.isAlertOnly === 'function' ? deps.isAlertOnly : null;
         this.onBreakingChangeDetected = typeof deps.onBreakingChangeDetected === 'function' ? deps.onBreakingChangeDetected : null;
         // Whether a push step is still meaningful (publisher on + enabled subscribers). Defaults to "push wired".
@@ -168,6 +169,11 @@ export class DisguiseWatchManager {
         const config = this._readConfig();
         const state = this._readState();
         const snapshot = getClientVersionSnapshot();
+        for (const item of state.pendingUpdates) {
+            item.activeVersion = getDynamicClientVersion(item.key);
+            item.superseded = compareSemver(item.to, item.activeVersion) < 0;
+            item.review = this.reviewFor(item.key);
+        }
         return {
             ok: true,
             config,
@@ -277,7 +283,7 @@ export class DisguiseWatchManager {
     }
 
     async _downloadOne(p) {
-        if (p.download && (p.download.status === 'downloaded' || p.download.status === 'exists')) return p.download;
+        if (p.download?.file && fs.existsSync(p.download.file) && ['downloaded', 'exists'].includes(p.download.status)) return p.download;
         const id = `${p.key}@${p.to}`;
         const inFlight = this._bgDownloadPromises?.get(id);
         if (inFlight) {
@@ -341,6 +347,25 @@ export class DisguiseWatchManager {
         void task;
     }
 
+    _deploymentRecord(p) {
+        return { key: p.key, from: p.deploy?.previousVersion || p.from, to: p.to,
+            aiAttempted: Boolean(p.analysis?.aiAttempted), aiUsed: p.analysis?.aiUsed === true,
+            model: p.analysis?.modelUsed || null, durationMs: p.analysis?.durationMs ?? null,
+            appliedOverrides: Boolean(p.deploy?.appliedAiOverrides),
+            headerKeys: p.deploy?.overrideSummary?.headerKeys || [],
+            changedUserAgent: Boolean(p.deploy?.overrideSummary?.userAgent),
+            pushed: p.push?.status === 'pushed', verification: 'pending' };
+    }
+
+    _autoBlock(p, requireAnalysis) {
+        const review = this.reviewFor(p.key);
+        if (review && review.version !== p.to) return { inherited: true, reason: `v${review.version} 的兼容性审核尚未关闭`, endpointChanges: [], breakingRisk: 'unknown' };
+        if (requireAnalysis && (!p.analysis?.aiUsed || p.analysis.status !== 'analyzed' || !p.analysis.diff)) {
+            return { unverified: true, reason: 'AI 分析未通过，未自动部署。请重新分析或人工核对官方版本。', endpointChanges: [], breakingRisk: 'unknown' };
+        }
+        return this._evaluateAutoDeployBlock(p) || (review ? { inherited: true, reason: '该版本仍需人工审核', endpointChanges: [], breakingRisk: 'unknown' } : null);
+    }
+
     _evaluateAutoDeployBlock(p) {
         const diff = p?.analysis?.diff;
         if (!diff) return null;
@@ -348,12 +373,13 @@ export class DisguiseWatchManager {
         const endpointChanges = Array.isArray(diff.changes)
             ? diff.changes.filter((c) => /^endpoint$/i.test(String(c?.field || '')))
             : [];
-        if (risk !== 'high' && !diff.hasEndpointChanges && endpointChanges.length === 0) return null;
+        if (!diff.requiresManualReview && risk !== 'high' && !diff.hasEndpointChanges && endpointChanges.length === 0) return null;
         const parts = [];
         if (risk === 'high') parts.push('高破坏风险 (breakingRisk=high)');
         if (endpointChanges.length > 0 || diff.hasEndpointChanges) {
             parts.push(`检测到 ${Math.max(1, endpointChanges.length)} 处上游接口 (Endpoint) 变更`);
         }
+        if (!parts.length) parts.push('接口契约需要审核');
         return {
             reason: `已自动拦截热部署：${parts.join('，')}，需人工审核接口兼容性后再手动部署`,
             breakingRisk: risk || 'high',
@@ -378,9 +404,9 @@ export class DisguiseWatchManager {
                 if (opts.aiAnalyzeEnabled && this.aiAnalyzer) {
                     await this._analyzeOne(p);
                 }
-                const block = this._evaluateAutoDeployBlock(p);
+                const block = this._autoBlock(p, opts.aiAnalyzeEnabled);
                 if (block) {
-                    p.deploy = { status: 'blocked_manual_review', reason: block.reason, at: new Date().toISOString() };
+                    p.deploy = { status: block.unverified ? 'unverified' : 'blocked_manual_review', reason: block.reason, at: new Date().toISOString() };
                     try { pruneArtifactDownloads(this.downloadsRoot, p.key, []); } catch { /* best-effort */ }
                     const fresh = this._readState();
                     const target = this._findPending(fresh, key, to);
@@ -390,7 +416,7 @@ export class DisguiseWatchManager {
                         target.deploy = p.deploy;
                     }
                     this._pushHistory(fresh, {
-                        type: 'update-blocked-manual',
+                        type: block.unverified ? 'analysis-unverified' : 'update-blocked-manual',
                         trigger: opts.trigger || 'scheduled',
                         key: p.key,
                         from: p.from,
@@ -400,23 +426,14 @@ export class DisguiseWatchManager {
                         reason: block.reason,
                     });
                     this._saveState(fresh);
-                    try {
-                        this.onBreakingChangeDetected?.({
-                            key: p.key,
-                            label: p.label || CLIENT_VERSION_DEFAULTS[p.key]?.label || p.key,
-                            from: p.from,
-                            to: p.to,
-                            channelId: p.analysis?.existing?.channelId || p.key,
-                            breakingRisk: block.breakingRisk,
-                            endpointChanges: block.endpointChanges,
-                            summary: block.summary,
-                            reason: block.reason,
-                        });
-                    }
-                    catch { /* ignore */ }
+                    if (block.unverified) void this.notifier?.notify({ event: 'client_version_update', targetId: key, level: 'warn',
+                        title: `[${key}] v${to} 等待复核`, message: block.reason });
                     return;
                 }
-                await this._deployOne(p, { push: Boolean(opts.autoPush), applyAiOverrides: Boolean(opts.aiAnalyzeEnabled) });
+                const current = this._readConfig();
+                if (!current.enabled || !current.autoDeploy || this.isAlertOnly?.() ||
+                    current.aiAnalyzeEnabled !== opts.aiAnalyzeEnabled || !this._findPending(this._readState(), key, to)) return;
+                await this._deployOne(p, { push: current.autoPush && opts.autoPush, applyAiOverrides: current.aiAnalyzeEnabled });
                 try {
                     // Delete installer immediately after deploy (analysis & deploy metadata are persisted in SQLite).
                     pruneArtifactDownloads(this.downloadsRoot, p.key, []);
@@ -441,8 +458,8 @@ export class DisguiseWatchManager {
                     type: 'update-deployed',
                     trigger: opts.trigger || 'scheduled',
                     auto: true,
-                    updates: [{ key: p.key, to: p.to, aiUsed: Boolean(p.analysis?.aiUsed) }],
-                    pushed: Boolean(opts.autoPush),
+                    updates: [this._deploymentRecord(p)],
+                    pushed: p.push?.status === 'pushed',
                 });
                 this._saveState(fresh);
             }
@@ -452,7 +469,10 @@ export class DisguiseWatchManager {
                     const target = this._findPending(fresh, key, to);
                     if (target) {
                         target.deploy = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
+                        this._pushHistory(fresh, { type: 'update-action-failed', key, to, action: 'auto-deploy' });
                         this._saveState(fresh);
+                        void this.notifier?.notify({ event: 'client_version_update', targetId: key, level: 'warn',
+                            title: `[${key}] 自动部署未完成`, message: `v${to} 未通过部署，请检查配置和快照记录` });
                     }
                 }
                 catch {
@@ -474,13 +494,16 @@ export class DisguiseWatchManager {
             return p.analysis;
         }
         // Ensure the official package is downloaded first so we can extract its real request signatures
-        if (!p.download || (p.download.status !== 'downloaded' && p.download.status !== 'exists' && p.download.status !== 'skipped')) {
+        if (p.download?.status !== 'skipped' && (!p.download?.file || !fs.existsSync(p.download.file))) {
             await this._downloadOne(p);
         }
         try {
             const cfg = this._readConfig();
             const report = await this.aiAnalyzer(p, { modelKey: modelKey || cfg.aiModelKey || '' });
+            if (!report || typeof report !== 'object') throw new Error('分析未返回有效报告');
             p.analysis = report;
+            const block = report?.aiUsed && this._evaluateAutoDeployBlock(p);
+            if (block && this.reviewFor(p.key)?.version !== p.to) this.onBreakingChangeDetected?.({ ...block, key: p.key, from: p.from, to: p.to, channelId: report.existing?.channelId || p.key });
         }
         catch (err) {
             p.analysis = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
@@ -490,8 +513,14 @@ export class DisguiseWatchManager {
 
     async _deployOne(p, { push = false, applyAiOverrides = true } = {}) {
         const label = p.label || CLIENT_VERSION_DEFAULTS[p.key]?.label || p.key;
-        const aiRec = applyAiOverrides ? p.analysis?.diff?.recommendedOverride : null;
-        const overridePayload = aiRec ? {
+        const previousVersion = getDynamicClientVersion(p.key);
+        if (!/^[0-9]+(?:\.[0-9]+){1,3}(?:[-_][0-9A-Za-z.]{1,16})?$/.test(p.to)) throw new Error('无效目标版本');
+        if (compareSemver(p.to, previousVersion) < 0) throw new Error(`旧版本已被 v${previousVersion} 取代，拒绝降级`);
+        const review = this.reviewFor(p.key);
+        if (review) throw new Error(`v${review.version} 待审核，请先在协议监控中确认兼容性`);
+        if (this.isAlertOnly?.()) throw new Error('仅告警模式不允许部署');
+        const aiRec = applyAiOverrides && p.analysis?.aiUsed === true ? p.analysis?.diff?.recommendedOverride : null;
+        const overridePayload = aiRec && (aiRec.userAgent || Object.keys(aiRec.headers || {}).length) ? {
             userAgent: aiRec.userAgent || undefined,
             headers: aiRec.headers && Object.keys(aiRec.headers).length > 0 ? aiRec.headers : undefined,
             notes: p.analysis?.diff?.notes || p.analysis?.diff?.summary?.slice(0, 200) || undefined,
@@ -510,6 +539,7 @@ export class DisguiseWatchManager {
         }
         p.deploy = {
             status: 'deployed',
+            previousVersion,
             version: p.to,
             at: new Date().toISOString(),
             appliedAiOverrides: Boolean(overridePayload && (overridePayload.userAgent || overridePayload.headers)),
@@ -518,19 +548,26 @@ export class DisguiseWatchManager {
                 headerKeys: overridePayload.headers ? Object.keys(overridePayload.headers) : [],
             } : null,
         };
-        if (push) await this._pushOne(p);
+        if (push) {
+            try { await this._pushOne(p); }
+            catch (err) { p.push = { status: 'error', error: err.message, at: new Date().toISOString() }; }
+        }
+        p.deploy.pushed = p.push?.status === 'pushed';
         void this.notifier?.notify({
             event: 'client_version_deployed',
             level: 'info',
             targetId: p.key,
             title: `[伪装监控] ${label} ${p.from} → ${p.to} 已热部署生效`,
             message: `${label} (${p.key}) 已按管理员选择热部署至 v${p.to}，运行时伪装头已生效${p.deploy.appliedAiOverrides ? '（含 AI 对比覆写请求头）' : ''}（源码基线仍需随下次发版同步）。`,
-            details: { key: p.key, from: p.from, to: p.to, pushed: Boolean(push), appliedAiOverrides: p.deploy.appliedAiOverrides },
+            details: { key: p.key, from: p.from, to: p.to, pushed: p.deploy.pushed, appliedAiOverrides: p.deploy.appliedAiOverrides },
         }, { dedupeKey: `disguise-watch-deploy:${p.key}:${p.to}`, dedupeMs: 5 * 60_000 });
         return p.deploy;
     }
 
     async _pushOne(p) {
+        if (this.reviewFor(p.key) || this.isAlertOnly?.() || getDynamicClientVersion(p.key) !== p.to) {
+            throw new Error('仅允许推送已生效且没有待审事项的当前版本，告警模式不推送');
+        }
         const label = p.label || CLIENT_VERSION_DEFAULTS[p.key]?.label || p.key;
         if (!this.onPushUpdate) {
             p.push = { status: 'skipped', reason: 'protocol_sync_unavailable', at: new Date().toISOString() };
@@ -538,8 +575,9 @@ export class DisguiseWatchManager {
         }
         const res = await this.onPushUpdate(p.key, p.to, p);
         p.push = {
-            status: res?.skipped ? 'skipped' : 'pushed',
-            reason: res?.skipped || null,
+            status: res?.skipped || res?.totalTargets === 0 ? 'skipped' :
+                res?.ok === false || res?.pushedCount < res?.totalTargets ? 'error' : 'pushed',
+            reason: res?.skipped || (res?.totalTargets === 0 ? '无匹配下游' : res?.pushedCount < res?.totalTargets ? '部分或全部下游未收到' : null),
             pushedCount: res?.pushedCount ?? null,
             totalTargets: res?.totalTargets ?? null,
             at: new Date().toISOString(),
@@ -548,7 +586,7 @@ export class DisguiseWatchManager {
             event: 'client_version_pushed',
             level: 'info',
             targetId: p.key,
-            title: `[伪装监控] ${label} v${p.to} 已对接推送下游`,
+            title: `[伪装监控] ${label} v${p.to} 下游推送结果：${p.push.status}`,
             message: res?.skipped
                 ? `${label} (${p.key}) 推送已跳过：${res.skipped}`
                 : `${label} (${p.key}) v${p.to} 已推送给 ${res?.pushedCount ?? 0}/${res?.totalTargets ?? 0} 台下游节点。`,
@@ -595,14 +633,20 @@ export class DisguiseWatchManager {
                 }
                 else if (act === 'analyze') {
                     const r = await this._analyzeOne(p, { modelKey });
-                    results.push({ key: p.key, to: p.to, action: act, ok: r.status === 'analyzed', result: r, download: p.download || null });
+                    results.push({ key: p.key, to: p.to, action: act, ok: r.status === 'analyzed' && r.aiUsed === true, error: r.aiError || r.error, result: r, download: p.download || null });
                 }
                 else if (act === 'deploy') {
-                    const r = await this._deployOne(p, { push: Boolean(pushAfterDeploy), applyAiOverrides: applyOverrides !== false });
+                    const r = await this._deployOne(p, { push: Boolean(pushAfterDeploy), applyAiOverrides: false });
                     results.push({ key: p.key, to: p.to, action: act, ok: true, result: r });
                 }
                 else if (act === 'ai-upgrade') {
                     const analysis = await this._analyzeOne(p, { modelKey });
+                    const block = this._autoBlock(p, true);
+                    if (block) {
+                        p.deploy = { status: block.unverified ? 'unverified' : 'blocked_manual_review', reason: block.reason, at: new Date().toISOString() };
+                        results.push({ key: p.key, to: p.to, action: act, ok: false, error: block.reason });
+                        continue;
+                    }
                     const deploy = await this._deployOne(p, { push: Boolean(pushAfterDeploy), applyAiOverrides: applyOverrides !== false });
                     results.push({
                         key: p.key,
@@ -614,7 +658,7 @@ export class DisguiseWatchManager {
                 }
                 else if (act === 'push') {
                     const r = await this._pushOne(p);
-                    results.push({ key: p.key, to: p.to, action: act, ok: r.status !== 'error', result: r });
+                    results.push({ key: p.key, to: p.to, action: act, ok: r.status !== 'error', error: r.status === 'error' ? r.reason : undefined, result: r });
                 }
                 else if (act === 'dismiss') {
                     results.push({ key: p.key, to: p.to, action: act, ok: true });
@@ -657,8 +701,8 @@ export class DisguiseWatchManager {
         if ((act === 'deploy' || act === 'ai-upgrade') && results.some((r) => r.ok)) {
             this._pushHistory(fresh, {
                 type: act === 'ai-upgrade' ? 'update-ai-upgraded' : 'update-deployed',
-                updates: results.filter((r) => r.ok).map((r) => ({ key: r.key, to: r.to })),
-                pushed: Boolean(pushAfterDeploy),
+                updates: results.filter(r => r.ok).map(r => this._deploymentRecord(targets.find(p => p.key === r.key && p.to === r.to))),
+                pushed: targets.every(p => p.push?.status === 'pushed'),
             });
             // Delete deployed installer immediately after deploy (analysis/deploy reports remain in SQLite).
             for (const r of results.filter((x) => x.ok)) {
@@ -669,6 +713,9 @@ export class DisguiseWatchManager {
                     // best-effort
                 }
             }
+        }
+        for (const failure of results.filter(r => !r.ok)) {
+            this._pushHistory(fresh, { type: 'update-action-failed', action: act, key: failure.key, to: failure.to });
         }
         if (act === 'analyze' && results.some((r) => r.ok)) {
             this._pushHistory(fresh, {
@@ -687,8 +734,8 @@ export class DisguiseWatchManager {
                 updates: results.filter((r) => r.ok).map((r) => ({ key: r.key, to: r.to })),
             });
         }
-        this._saveState(fresh);
-        return { ok: true, action: act, results, pendingUpdates: fresh.pendingUpdates };
+        if (!this._saveState(fresh)) throw new Error('操作状态未保存，请先核对当前配置再重试');
+        return { ok: results.every(r => r.ok), action: act, results, pendingUpdates: fresh.pendingUpdates };
     }
 
     /**
@@ -834,7 +881,7 @@ export class DisguiseWatchManager {
             for (const [id, p] of Array.from(pendingMap.entries())) {
                 const baked = CLIENT_VERSION_DEFAULTS[p.key]?.version || '0.0.0';
                 const runtime = getDynamicClientVersion(p.key, baked);
-                if (compareSemver(p.to, baked) <= 0 || (p.deploy?.status === 'deployed' && compareSemver(p.to, runtime) <= 0)) {
+                if (compareSemver(p.to, baked) <= 0 || (this._isPendingDone(p) && compareSemver(p.to, runtime) <= 0)) {
                     pendingMap.delete(id);
                     state.dismissed = pruneDismissed(state.dismissed, p.key, p.to);
                     prunedDismissed.push(`${p.key}@${p.to}`);
@@ -857,7 +904,7 @@ export class DisguiseWatchManager {
                 }
             }
             const alertOnlyActive = Boolean(this.isAlertOnly?.());
-            if (cfg.autoDeploy && !useMock && !alertOnlyActive) {
+            if (cfg.enabled && cfg.autoDeploy && !useMock && !alertOnlyActive) {
                 if (opts.syncAutoDeploy === true) {
                     const autoDeployed = [];
                     for (const p of freshlyAdded) {
@@ -868,11 +915,11 @@ export class DisguiseWatchManager {
                             if (cfg.aiAnalyzeEnabled && this.aiAnalyzer) {
                                 await this._analyzeOne(p);
                             }
-                            const block = this._evaluateAutoDeployBlock(p);
+                            const block = this._autoBlock(p, cfg.aiAnalyzeEnabled);
                             if (block) {
-                                p.deploy = { status: 'blocked_manual_review', reason: block.reason, at: new Date().toISOString() };
+                                p.deploy = { status: block.unverified ? 'unverified' : 'blocked_manual_review', reason: block.reason, at: new Date().toISOString() };
                                 this._pushHistory(state, {
-                                    type: 'update-blocked-manual',
+                                    type: block.unverified ? 'analysis-unverified' : 'update-blocked-manual',
                                     trigger,
                                     key: p.key,
                                     from: p.from,
@@ -881,31 +928,19 @@ export class DisguiseWatchManager {
                                     endpointChangesCount: block.endpointChanges.length,
                                     reason: block.reason,
                                 });
-                                try {
-                                    this.onBreakingChangeDetected?.({
-                                        key: p.key,
-                                        label: p.label || CLIENT_VERSION_DEFAULTS[p.key]?.label || p.key,
-                                        from: p.from,
-                                        to: p.to,
-                                        channelId: p.analysis?.existing?.channelId || p.key,
-                                        breakingRisk: block.breakingRisk,
-                                        endpointChanges: block.endpointChanges,
-                                        summary: block.summary,
-                                        reason: block.reason,
-                                    });
-                                }
-                                catch { /* ignore */ }
                                 continue;
                             }
-                            await this._deployOne(p, { push: cfg.autoPush, applyAiOverrides: Boolean(cfg.aiAnalyzeEnabled) });
-                            autoDeployed.push({ key: p.key, to: p.to, aiUsed: Boolean(p.analysis?.aiUsed) });
+                            const current = this._readConfig();
+                            if (!current.enabled || !current.autoDeploy || this.isAlertOnly?.() || current.aiAnalyzeEnabled !== cfg.aiAnalyzeEnabled) continue;
+                            await this._deployOne(p, { push: current.autoPush && cfg.autoPush, applyAiOverrides: Boolean(cfg.aiAnalyzeEnabled) });
+                            autoDeployed.push(this._deploymentRecord(p));
                         }
                         catch (err) {
                             p.deploy = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
                         }
                     }
                     if (autoDeployed.length > 0) {
-                        this._pushHistory(state, { type: 'update-deployed', trigger, auto: true, updates: autoDeployed, pushed: Boolean(cfg.autoPush) });
+                        this._pushHistory(state, { type: 'update-deployed', trigger, auto: true, updates: autoDeployed, pushed: autoDeployed.every(d => d.pushed) });
                         for (const d of autoDeployed) {
                             try {
                                 pruneArtifactDownloads(this.downloadsRoot, d.key, []);
@@ -922,16 +957,7 @@ export class DisguiseWatchManager {
                     }
                 }
             }
-            else if (cfg.autoPush && !useMock) {
-                for (const p of freshlyAdded) {
-                    try {
-                        await this._pushOne(p);
-                    }
-                    catch (err) {
-                        p.push = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
-                    }
-                }
-            }
+            // Never publish an uninstalled candidate, even in push-only configurations.
 
             state.pendingUpdates = Array.from(pendingMap.values());
             state.latest = latest;

@@ -269,6 +269,7 @@ export class ProtocolSyncManager {
     constructor(deps = {}) {
         this.db = deps.db || null;
         this.notifier = deps.notifier || null;
+        this.reviewFor = deps.reviewFor || (() => null);
         this.fetcher = deps.fetcher || null;
         this.pushRetryDelaysMs = Array.isArray(deps.pushRetryDelaysMs) ? deps.pushRetryDelaysMs : PUSH_RETRY_DELAYS_MS;
         this._pullTimer = null;
@@ -401,6 +402,8 @@ export class ProtocolSyncManager {
     /** Restore client overrides (including clearing bad userAgent/headers introduced after snapshot). */
     restoreClientOverridesSnapshot(snapshot) {
         if (!snapshot || typeof snapshot !== 'object') return { restored: 0, cleared: 0 };
+        const before = structuredClone(this._state.clients);
+        const removed = [];
         let restored = 0;
         let cleared = 0;
         for (const [key, existing] of Object.entries(this._state.clients || {})) {
@@ -408,7 +411,7 @@ export class ProtocolSyncManager {
             if (!target) {
                 // Only clear overrides introduced by disguise deploys or prior rollbacks; keep unrelated custom probes intact
                 if (existing?.source === 'disguise-ai-upgrade' || existing?.source === 'disguise-deploy' || existing?.source === 'protocol-watch-rollback') {
-                    this._releaseRuntimeVersion(existing);
+                    removed.push(existing);
                     delete this._state.clients[key];
                     cleared++;
                 }
@@ -424,8 +427,12 @@ export class ProtocolSyncManager {
             existing.updatedAt = new Date().toISOString();
             restored++;
         }
+        if (!this._saveState()) {
+            this._state.clients = before;
+            throw new Error('回滚配置写入失败');
+        }
+        for (const entry of removed) this._releaseRuntimeVersion(entry);
         this._syncRuntimeOverrides();
-        this._saveState();
         return { restored, cleared };
     }
 
@@ -677,6 +684,7 @@ export class ProtocolSyncManager {
     // ── Client Protocol CRUD (any built-in or custom client) ──────────────
     upsertClientProtocol(input = {}, opts = {}) {
         const key = sanitizeClientKey(input.key);
+        if (opts.source !== 'protocol-watch-rollback' && this.reviewFor(key)) throw new Error('该客户端有未完成的兼容性审核');
         const builtin = BUILTIN_BY_KEY.get(key);
         const prev = this._state.clients[key] || {};
         const version = String(input.version ?? prev.version ?? builtin?.version ?? '').trim();
@@ -710,9 +718,8 @@ export class ProtocolSyncManager {
             updatedAt: new Date().toISOString(),
             revision: this._state.revision,
         };
+        const oldHistory = this._state.history.slice();
         this._state.clients[key] = entry;
-        if (prev.enabled !== false && entry.enabled === false) this._releaseRuntimeVersion(prev);
-        this._syncRuntimeOverrides();
         this._pushHistory({
             type: 'client-updated',
             source: entry.source,
@@ -720,7 +727,15 @@ export class ProtocolSyncManager {
             version: entry.version,
             channelId: entry.channelId,
         });
-        this._saveState();
+        if (!this._saveState()) {
+            this._state.revision--;
+            this._state.history = oldHistory;
+            if (prev.key) this._state.clients[key] = prev;
+            else delete this._state.clients[key];
+            throw new Error('协议配置写入失败，未应用到运行时');
+        }
+        if (prev.enabled !== false && entry.enabled === false) this._releaseRuntimeVersion(prev);
+        this._syncRuntimeOverrides();
         return entry;
     }
 
@@ -937,7 +952,7 @@ export class ProtocolSyncManager {
         const all = this.listEffectiveClients();
         const overrides = overrideVersions && typeof overrideVersions === 'object' ? overrideVersions : null;
         const items = all.filter((c) => {
-            if (!matchesClientFilter(allowedClients, c.key)) return false;
+            if (!matchesClientFilter(allowedClients, c.key) || this.reviewFor(c.key)) return false;
             if (Array.isArray(onlyKeys) && onlyKeys.length > 0 && !onlyKeys.includes(c.key)) return false;
             return true;
         }).map((c) => ({
@@ -1195,7 +1210,7 @@ export class ProtocolSyncManager {
                 skipped.push({ key: rawKey, reason: 'unchanged' });
                 continue;
             }
-            if (!autoApply) {
+            if (!autoApply || this.reviewFor(rawKey)) {
                 // Selective mode: keep the incoming item as a pending decision for the admin to apply or dismiss.
                 // Only one pending entry per client key is kept: a newer version replaces older ones, an older
                 // version never displaces a newer pending version (prevents apply-order downgrades).

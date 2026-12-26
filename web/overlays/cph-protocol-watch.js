@@ -26,8 +26,8 @@
     var cfg = st.config || {};
     var sum = (st.layers && st.layers.usable && st.layers.usable.summary) || {};
     var health = (st.layers && st.layers.usable && st.layers.usable.health) || 'green';
-    var dot = health === 'red' ? '#dc2626' : health === 'yellow' ? '#d97706' : '#15803d';
-    var headline = health === 'red' ? '有上游校验/结构变化，需要你处理'
+    var dot = health === 'unknown' ? '#64748b' : health === 'red' ? '#dc2626' : health === 'yellow' ? '#d97706' : '#15803d';
+    var headline = health === 'unknown' ? '无正式请求样本，尚未验证' : health === 'red' ? '有待人工复核的事项'
       : health === 'yellow' ? '有异常已记录，系统在观察或等待恢复' : '上游接口状态正常';
     var incidents = (st.layers && st.layers.needsHuman) || [];
     var audit = (st.layers && st.layers.autoActions && st.layers.autoActions.recentAudit) || [];
@@ -39,12 +39,22 @@
     var actIncidents = incidents.filter(function (i) { return i.scope === 'activity'; });
     var inferIncidents = incidents.filter(function (i) { return i.scope !== 'activity'; });
 
+    var verification = (st.state || {}).verification;
+    var labels = { 'no-traffic': '无正式请求', insufficient: '样本不足', healthy: 'HTTP 成功率达标', degraded: '成功率下降', regression: '较升级前显著下降', unmapped: '无对应渠道', 'rolled-back': '已回滚并核对配置', 'verification-error': '验收异常，需复核' };
+    var change = (st.state || {}).configPackage?.change;
     el.innerHTML =
       '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">' +
         '<div><div style="font-size:15px;font-weight:600;color:#0f172a">上游接口状态检查</div>' +
         '<div style="font-size:12.5px;color:#475569;margin-top:3px">版本落后可自动跟；上游校验方式、接口结构变化只报警，不自动改。</div></div>' +
         '<button type="button" data-pw="check" style="min-height:34px;padding:0 14px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;cursor:pointer">立即检查</button>' +
       '</div>' +
+      (verification ? '<div style="margin-top:12px;overflow-wrap:anywhere"><b>最近升级验收 · ' + esc(verification.key) + ' ' + esc(verification.version) + '</b> · ' + esc(labels[verification.status] || verification.status) +
+        (verification.expired ? ' · 观察窗已结束' : '') +
+        (change && change.key === verification.key && verification.status !== 'rolled-back' ? '<div>版本 ' + esc(change.from) + ' → ' + esc(change.to) + ' · UA ' + (change.userAgentChanged ? '有变化' : '未变') + ' · 变更头字段 ' + esc(change.headerKeys.join('、') || '无') + '</div>' : '') +
+        (verification.channels || []).map(function (c) { return '<div>' + esc(c.id) + ' · 正式请求成功数/总数：升级前 ' + esc(c.before.ok) + '/' + esc(c.before.total) + '，升级后 ' + esc(c.after.ok) + '/' + esc(c.after.total) + ' · ' + esc(labels[c.status]) + '</div>'; }).join('') + '</div>' : '') +
+      (st.state?.releases?.length > 1 ? '<details style="margin-top:8px"><summary>其他升级验收记录</summary>' + st.state.releases.slice(1, 13).map(function (r) {
+        return '<div>' + esc(fmtTime(r.at)) + ' · ' + esc(r.change.key) + ' ' + esc(r.change.from) + ' → ' + esc(r.change.to) + ' · ' + esc(labels[r.result?.status] || '待验证') + '</div>';
+      }).join('') + '</details>' : '') +
       (st.webhookWarning ? '<div style="margin-top:10px;padding:9px 12px;border:1px solid #fecaca;background:#fef2f2;border-radius:8px;color:#991b1b;font-size:12.5px">' + esc(st.webhookWarning) + '</div>' : '') +
       '<div style="margin-top:14px;font-size:13px;color:#0f172a"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:' + dot + ';margin-right:7px"></span><b>' + esc(headline) + '</b>' +
       '<span style="color:#475569"> · 上次检查 ' + esc(fmtTime(st.state && st.state.lastCheckAt)) +
@@ -62,7 +72,7 @@
         '<label style="display:flex;gap:8px;align-items:center;margin-top:9px;font-size:13px;color:#334155"><input type="checkbox" data-pw-cfg="enabled" ' + (cfg.enabled ? 'checked' : '') + '> 定时检查（每 ' + esc(cfg.intervalMin || 60) + ' 分钟，先看真实流量，不高频打上游）</label>' +
         '<label style="display:flex;gap:8px;align-items:center;margin-top:7px;font-size:13px;color:#334155"><input type="checkbox" data-pw-cfg="alertOnly" ' + (cfg.alertOnly ? 'checked' : '') + '> 只报警模式（关掉自动回滚，降级开关）</label>' +
         '<label style="display:flex;gap:8px;align-items:center;margin-top:7px;font-size:13px;color:#334155"><input type="checkbox" data-pw-cfg="autoRollback" ' + (cfg.autoRollback ? 'checked' : '') + '> 配置更新后成功率骤降时，自动切回上一版配置</label>' +
-        '<div style="font-size:12.5px;color:#475569;margin-top:8px">自动范围：版本号、UA、请求头覆写、模型映射、领取地址候选切换等配置层。鉴权流程、签名算法、加密、接口结构永不自动改。领取/签到与对话请求分开巡检，地址失效多账号或多天才报警，单日未开窗不误报。</div>' +
+        '<div style="font-size:12.5px;color:#475569;margin-top:8px">自动范围：客户端版本和配置、已配置且通过就绪验证的活动备用地址。鉴权流程、签名算法、加密、接口结构永不自动改。领取/签到与对话请求分开巡检，地址失效多账号或多天才报警，单日未开窗不误报。</div>' +
         (audit.length ? '<div style="font-size:12.5px;color:#475569;margin-top:6px">最近动作：' + audit.slice(0, 4).map(function (a) { return esc(fmtTime(a.at)) + ' ' + esc(a.type) + (a.channelId ? ' ' + esc(a.channelId) : ''); }).join('；') + '</div>' : '') +
         '<button type="button" data-pw="rollback" style="margin-top:9px;min-height:32px;padding:0 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;cursor:pointer;font-size:12.5px">回滚到上一版配置</button>' +
       '</div>' +
@@ -70,12 +80,13 @@
       '<div style="margin-top:16px;border-top:1px solid #e2e8f0;padding-top:12px">' +
         '<div style="font-size:13px;font-weight:600;color:#0f172a">需要你处理' + (incidents.length ? '（' + incidents.length + '）' : '') + '</div>' +
         (incidents.length ? incidents.map(function (i) {
+          var review = ['disguise', 'release'].includes(i.scope);
           return '<div style="margin-top:10px;padding:11px 12px;border:1px solid ' + (i.needsManual ? '#fecaca' : '#fde68a') + ';border-radius:8px;background:' + (i.needsManual ? '#fff7f7' : '#fffbeb') + '">' +
             '<div style="font-size:13px;color:#0f172a"><b>' + esc(i.channelId) + '</b> · ' + esc(i.label) + (i.needsManual ? ' · 需人工确认' : ' · 系统观察中') + '</div>' +
-            '<div style="font-size:12.5px;color:#475569;margin-top:4px">发生了什么：近窗口失败 ' + esc(i.evidence && i.evidence.failures) + ' 次，首次 ' + esc(fmtTime(i.firstSeenAt)) + '，最近 ' + esc(fmtTime(i.lastSeenAt)) + (i.evidence && i.evidence.sample ? '，样本：' + esc(i.evidence.sample) : '') + '</div>' +
+            (review ? '<div>审核版本 ' + esc(i.evidence?.to) + ' · ' + esc(i.evidence?.sample || labels[i.evidence?.status] || '') + '</div>' : '<div style="font-size:12.5px;color:#475569;margin-top:4px">发生了什么：近窗口失败 ' + esc(i.evidence && i.evidence.failures) + ' 次，首次 ' + esc(fmtTime(i.firstSeenAt)) + '，最近 ' + esc(fmtTime(i.lastSeenAt)) + (i.evidence && i.evidence.sample ? '，样本：' + esc(i.evidence.sample) : '') + '</div>' ) +
             '<div style="font-size:12.5px;color:#475569;margin-top:3px">建议：' + esc(i.suggestion) + (i.autoSwitchedTo ? '（已自动切换至 ' + esc(i.autoSwitchedTo) + '）' : '') + '</div>' +
             '<button type="button" data-pw-resolve="' + esc(i.id) + '" style="margin-top:8px;min-height:30px;padding:0 11px;border:1px solid #cbd5e1;border-radius:7px;background:#fff;cursor:pointer;font-size:12.5px">已处理</button>' +
-            '<button type="button" data-pw-dismiss="' + esc(i.id) + '" style="margin-top:8px;margin-left:7px;min-height:30px;padding:0 11px;border:1px solid #cbd5e1;border-radius:7px;background:#fff;cursor:pointer;font-size:12.5px">忽略</button>' +
+            (review ? '' : '<button type="button" data-pw-dismiss="' + esc(i.id) + '" style="margin-top:8px;margin-left:7px;min-height:30px;padding:0 11px;border:1px solid #cbd5e1;border-radius:7px;background:#fff;cursor:pointer;font-size:12.5px">忽略</button>' ) +
           '</div>';
         }).join('') : '<div style="font-size:12.5px;color:#475569;margin-top:7px">没有待处理项。</div>') +
       '</div>' +
@@ -121,7 +132,8 @@
       btn.addEventListener('click', async function () {
         var action = btn.hasAttribute('data-pw-resolve') ? 'resolve' : 'dismiss';
         var id = btn.getAttribute('data-pw-resolve') || btn.getAttribute('data-pw-dismiss');
-        try { await api('/api/system/protocol-watch/action', { method: 'POST', body: JSON.stringify({ action: action, id: id }) }); refresh(el); }
+        if (action === 'resolve' && !confirm('已核对兼容性及验收结果？确认后解除该事项的审核限制。')) return;
+        try { await api('/api/system/protocol-watch/action', { method: 'POST', body: JSON.stringify({ action: action, id: id }) }); refresh(el); document.dispatchEvent(new Event('cph:review-changed')); }
         catch (e) { alert(e.message); }
       });
     });
@@ -129,7 +141,7 @@
       btn.addEventListener('click', async function () {
         var cid = btn.getAttribute('data-pw-ep-edit');
         var cur = btn.getAttribute('data-pw-ep-cands') || '';
-        var val = prompt('输入 ' + cid + ' 的备用 HTTPS 地址（多个用逗号分隔，留空清空）：', cur);
+        var val = prompt('输入 ' + cid + ' 的备用 HTTPS 地址（最多 5 个，逗号分隔；GET 必须返回 JSON ready:true，留空清空）：', cur);
         if (val === null) return;
         var list = val.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
         try { await api('/api/system/protocol-watch/endpoints/' + encodeURIComponent(cid), { method: 'PATCH', body: JSON.stringify({ candidates: list }) }); refresh(el); }
@@ -161,22 +173,20 @@
   function mount() {
     if (!/settings\/disguise/.test(location.hash || '')) return;
     if (document.getElementById('cph-protocol-watch')) return;
-    var titles = Array.prototype.slice.call(document.querySelectorAll('div,section,h2,h3'));
-    var anchor = titles.find(function (n) { return n.children.length === 0 && /客户端伪装版本监控/.test(n.textContent || ''); });
-    if (!anchor) return;
-    var card = anchor;
-    for (var i = 0; i < 6 && card.parentElement; i++) {
-      card = card.parentElement;
-      if (card.className && /card|panel|cfg/.test(String(card.className))) break;
-    }
+    var slot = document.getElementById('cph-protocol-slot');
+    if (!slot) return;
     var el = document.createElement('section');
     el.id = 'cph-protocol-watch';
     el.style.cssText = 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:18px 20px;margin:0 0 16px';
     el.innerHTML = '<div style="font-size:13px;color:#475569">正在加载上游接口状态…</div>';
-    card.parentElement.insertBefore(el, card);
+    slot.appendChild(el);
     refresh(el);
   }
 
+  document.addEventListener('cph:protocol-refresh', function () {
+    var el = document.getElementById('cph-protocol-watch');
+    if (el) refresh(el);
+  });
   new MutationObserver(function () { mount(); }).observe(document.documentElement, { childList: true, subtree: true });
   window.addEventListener('hashchange', function () { setTimeout(mount, 300); });
   setTimeout(mount, 800);

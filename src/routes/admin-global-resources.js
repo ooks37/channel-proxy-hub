@@ -1568,7 +1568,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         const keys = Array.isArray(body.keys) ? body.keys.map(String) : undefined;
         // Explicit admin refresh applies discovered versions to the runtime registry (legacy behavior).
         // Pass detectOnly=true to only observe without touching runtime state.
-        return refreshAllClientVersions({ force: true, keys, apply: body.detectOnly !== true });
+        return refreshAllClientVersions({ force: true, keys, apply: body.detectOnly !== true, reviewFor: key => deps.protocolWatchManager?.reviewFor(key) });
     });
     app.get('/api/backup/snapshots', async () => {
         const credentialEncryption = deps.accountRepo.getCredentialEncryptionStats?.() ?? { enabled: false, totalAccounts: 0, encryptedCount: 0, plaintextCount: 0 };
@@ -1828,7 +1828,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
     });
     app.post('/api/system/protocol-watch/action', async (req, reply) => {
         if (!deps.protocolWatchManager) return reply.code(503).send({ error: '上游接口状态模块不可用' });
-        try { return deps.protocolWatchManager.performAction(req.body || {}); }
+        try { return await deps.protocolWatchManager.performAction(req.body || {}); }
         catch (err) { return reply.code(Number(err?.statusCode) || 400).send({ ok: false, error: err?.message || '操作失败' }); }
     });
     app.patch('/api/system/protocol-watch/endpoints/:channelId', async (req, reply) => {

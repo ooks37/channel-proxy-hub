@@ -465,7 +465,7 @@ export async function refreshAllClientVersions(opts = {}) {
                 if (!ver) {
                     throw new Error('empty_or_invalid_version');
                 }
-                if (opts.apply === false) {
+                if (opts.apply === false || opts.reviewFor?.(key)) {
                     // Detect-only mode: record the discovered version without mutating the runtime registry.
                     const cur = getDynamicClientVersion(key);
                     const pending = compareSemver(ver, cur) > 0;

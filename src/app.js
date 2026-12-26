@@ -256,6 +256,7 @@ export async function buildApp(options = {}) {
     });
     const protocolSyncManager = new ProtocolSyncManager({
         db,
+        reviewFor: key => protocolWatchManager.reviewFor(key),
         notifier,
     });
     const protocolWatchManager = new ProtocolWatchManager({
@@ -263,13 +264,8 @@ export async function buildApp(options = {}) {
         notifier,
         getSettings: () => globalSettingsRepo.get(),
         getOverridesSnapshot: () => protocolSyncManager.getClientOverridesSnapshot(),
-        onRollbackVersion: (key, version) => {
-            try {
-                protocolSyncManager.upsertClientProtocol({ key, version, allowDowngrade: true }, { source: 'protocol-watch-rollback' });
-            } catch {
-                // ignore unknown/custom keys during rollback
-            }
-        },
+        onRollbackVersion: (key, version) => protocolSyncManager.upsertClientProtocol(
+            { key, version, allowDowngrade: true }, { source: 'protocol-watch-rollback' }),
         onRollbackOverrides: (snapshot) => protocolSyncManager.restoreClientOverridesSnapshot(snapshot),
     });
     const disguiseWatchManager = new DisguiseWatchManager({
@@ -277,6 +273,7 @@ export async function buildApp(options = {}) {
         rootDir: path.resolve(__dirname, '..'),
         notifier,
         isAlertOnly: () => protocolWatchManager.isAlertOnly(),
+        reviewFor: key => protocolWatchManager.reviewFor(key),
         onBreakingChangeDetected: (info) => {
             protocolWatchManager.reportExternalIncident({
                 id: `disguise-breaking:${info.key}@${info.to}`,
@@ -301,7 +298,7 @@ export async function buildApp(options = {}) {
         // while keeping ProtocolWatchManager's rollback configPackage in sync before & after every deploy.
         onDeployUpdate: async (key, version, overridePayload = null) => {
             if (key && version) {
-                protocolWatchManager.recordDeploySnapshot(`pre-deploy:${key}`);
+                if (!protocolWatchManager.recordDeploySnapshot(`pre-deploy:${key}`)) throw new Error('未能保存升级前快照，停止部署');
                 const patch = { key, version };
                 if (overridePayload && typeof overridePayload === 'object') {
                     if (overridePayload.userAgent) patch.userAgent = overridePayload.userAgent;
@@ -309,7 +306,7 @@ export async function buildApp(options = {}) {
                     if (overridePayload.notes) patch.notes = overridePayload.notes;
                 }
                 protocolSyncManager.upsertClientProtocol(patch, { source: overridePayload ? 'disguise-ai-upgrade' : 'disguise-deploy' });
-                protocolWatchManager.recordDeploySnapshot(`post-deploy:${key}@${version}`);
+                if (!protocolWatchManager.recordDeploySnapshot(`post-deploy:${key}@${version}`)) throw new Error('配置已写入，但升级后快照异常，请人工核对');
             }
         },
         // Explicit selective "push/对接": broadcast the newly detected version to downstream nodes.

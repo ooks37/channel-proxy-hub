@@ -4,6 +4,7 @@
 // signature algorithm/field-set, encryption and breaking parse changes NEVER auto-apply here;
 // they become pending-repair incidents for a human. Baselines store structure only, no secrets.
 import crypto from 'node:crypto';
+import { verifyRelease } from './release-verification.js';
 import { getClientVersionSnapshot, setDynamicClientVersion } from './version-sync.js';
 import { ACTIVITY_ENDPOINT_CATALOG, allEndpointStates, endpointStateFor, probeEndpoint, rollbackEndpoint, saveEndpointConfig, switchEndpoint, syncActivityEndpointCache } from './activity-endpoints.js';
 
@@ -80,6 +81,7 @@ export class ProtocolWatchManager {
     this.onRollbackVersion = typeof deps.onRollbackVersion === 'function' ? deps.onRollbackVersion : null;
     this.getOverridesSnapshot = typeof deps.getOverridesSnapshot === 'function' ? deps.getOverridesSnapshot : null;
     this.onRollbackOverrides = typeof deps.onRollbackOverrides === 'function' ? deps.onRollbackOverrides : null;
+    this._revision = 0;
     this._timer = null;
     this._nextRunAt = null;
     this._running = false;
@@ -131,7 +133,8 @@ export class ProtocolWatchManager {
     state.history = (state.history || []).slice(0, HISTORY_LIMIT);
     try {
       this.db?.prepare?.('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')?.run(STATE_KEY, JSON.stringify(state));
-    } catch (err) { console.error('[protocol-watch] persist failed:', err?.message || err); }
+      this._revision++;
+    } catch (err) { console.error('[protocol-watch] persist failed:', err?.message || err); throw err; }
   }
 
   _audit(state, entry) {
@@ -146,12 +149,21 @@ export class ProtocolWatchManager {
     } catch { return false; }
   }
 
+  reviewFor(key) {
+    // Read the durable incident directly: unreadable state must not unlock a deployment.
+    const raw = this.db?.prepare('SELECT value FROM app_meta WHERE key=?').get(STATE_KEY)?.value;
+    if (!raw) return null;
+    const inc = JSON.parse(raw).incidents?.find(i => ['disguise', 'release'].includes(i.scope) && i.status === 'open' &&
+      (i.evidence?.key === key || i.id.startsWith(`disguise-breaking:${key}@`)));
+    return inc ? { id: inc.id, version: inc.evidence?.to || inc.id.split('@').pop() } : null;
+  }
+
   getStatus() {
     const config = this._readConfig();
     const state = this._readState();
     const open = state.incidents.filter((i) => i.status === 'open');
     const manual = open.filter((i) => i.needsManual);
-    const health = manual.length ? 'red' : open.length ? 'yellow' : 'green';
+    const health = manual.length ? 'red' : open.length ? 'yellow' : !state.summary?.totalRequests ? 'unknown' : 'green';
     return {
       ok: true, config, running: this._running, nextRunAt: this._nextRunAt,
       webhookConfigured: this.webhookConfigured(),
@@ -236,6 +248,20 @@ export class ProtocolWatchManager {
     try {
       const st = this._readState();
       const pkg = this.snapshotConfigPackage(st, label);
+      if (label.startsWith('post-deploy:')) {
+        const key = label.slice('post-deploy:'.length).split('@')[0];
+        const before = st.previousConfigPackage?.overrides?.[key];
+        const after = pkg.overrides?.[key];
+        pkg.change = { key, from: st.previousConfigPackage?.versions?.[key], to: pkg.versions[key],
+          userAgentChanged: (before?.userAgent || '') !== (after?.userAgent || ''),
+          headerKeys: [...new Set([...Object.keys(before?.headers || {}), ...Object.keys(after?.headers || {})])]
+            .filter(k => before?.headers?.[k] !== after?.headers?.[k]) };
+        st.verification = verifyRelease(this.db, pkg);
+        // Keep a bounded, metadata-only ledger; later unrelated deployments must not
+        // erase a client's observation window. Full rollback stays latest-package only.
+        st.releases = [{ id: pkg.id, label, at: pkg.at, change: pkg.change, result: st.verification },
+          ...(st.releases || []).map(r => r.change.key === key && !r.closedAt ? { ...r, closedAt: pkg.at } : r)].slice(0, 48);
+      }
       this._save(st);
       return pkg;
     } catch {
@@ -284,10 +310,9 @@ export class ProtocolWatchManager {
     if (!prev?.versions) throw new Error('没有可回滚的上一版配置包');
     let overridesRestored = null;
     if (prev.overrides && this.onRollbackOverrides) {
-      try {
-        overridesRestored = this.onRollbackOverrides(prev.overrides);
-      } catch {
-        // best-effort override rollback
+      overridesRestored = this.onRollbackOverrides(prev.overrides);
+      if (this.getOverridesSnapshot && hashOf(this.getOverridesSnapshot()) !== hashOf(prev.overrides)) {
+        throw new Error('回滚后配置与快照不一致，请人工核对');
       }
     }
     const applied = [];
@@ -297,13 +322,21 @@ export class ProtocolWatchManager {
         applied.push(key);
         // Only persist via onRollbackVersion when legacy snapshots lack an overrides map
         if (!prev.overrides) {
-          try { this.onRollbackVersion?.(key, version); } catch { /* best-effort persist */ }
+          this.onRollbackVersion?.(key, version);
         }
       }
+    }
+    const snapshot = getClientVersionSnapshot();
+    if (applied.length !== Object.keys(prev.versions).length || Object.entries(prev.versions).some(([key, v]) => snapshot.clients[key]?.activeVersion !== v)) {
+      throw new Error('回滚版本验收失败');
     }
     const cur = state.configPackage;
     state.configPackage = prev;
     state.previousConfigPackage = cur;
+    state.verification = { ...state.verification, status: 'rolled-back', restoredPackageId: prev.id };
+    for (const r of state.releases || []) {
+      if (r.id === cur?.id && r.at === cur.at) { r.closedAt = new Date().toISOString(); r.result = state.verification; }
+    }
     state.rollbackCooldownUntil = Date.now() + 6 * 3600_000;
     this._audit(state, { type: 'rollback', reason, packageId: prev.id, applied, ...(overridesRestored ? { overridesRestored } : {}) });
     return { rolledBackTo: prev.id, applied, overridesRestored };
@@ -315,6 +348,7 @@ export class ProtocolWatchManager {
     try {
       const cfg = this._readConfig();
       const state = this._readState();
+      const initialState = this._revision;
       const since = Date.now() - cfg.windowHours * 3600_000;
       let rows = [];
       try {
@@ -408,7 +442,7 @@ export class ProtocolWatchManager {
         }
         if (healthy) {
           for (const inc of state.incidents) {
-            if (inc.channelId === ch && inc.status === 'open' && !inc.needsManual) {
+            if (inc.scope !== 'activity' && inc.scope !== 'disguise' && inc.channelId === ch && inc.status === 'open' && !inc.needsManual) {
               inc.status = 'resolved'; inc.resolvedAt = nowIso;
               this._audit(state, { type: 'incident-resolved', channelId: ch, category: inc.category });
             }
@@ -527,6 +561,11 @@ export class ProtocolWatchManager {
             if (canAutoSwitch) {
               const target = ep.candidates.find((c) => c !== ep.active);
               const probe = await probeEndpoint(target);
+              // The only asynchronous boundary: a new deploy or a human decision wins.
+              if (initialState !== this._revision || this._readConfig().alertOnly ||
+                  JSON.stringify(ep) !== JSON.stringify(endpointStateFor(this.db, a.channelId))) {
+                return { ok: false, skipped: 'state-changed' };
+              }
               if (probe.ok) {
                 const sw = switchEndpoint(this.db, a.channelId, target, 'auto-endpoint-gone');
                 incident.autoSwitchedTo = sw.to; incident.needsManual = false;
@@ -583,15 +622,62 @@ export class ProtocolWatchManager {
         openIncidents: state.incidents.filter((i) => i.status === 'open' && i.scope === 'activity').length,
       };
 
-      // Auto-rollback guard: recent config package + broad success collapse.
-      let rollback = null;
-      const pkgAt = state.configPackage?.at ? Date.parse(state.configPackage.at) : 0;
       const overallRate = totalReq ? totalOk / totalReq : null;
-      if (!cfg.alertOnly && cfg.autoRollback && state.previousConfigPackage
-        && pkgAt && Date.now() - pkgAt < 6 * 3600_000
-        && totalReq >= 10 && overallRate !== null && overallRate < 0.5
-        && !(state.rollbackCooldownUntil && Date.now() < state.rollbackCooldownUntil)) {
-        try { rollback = this.rollbackConfigPackage(state, 'auto-success-collapse'); } catch { rollback = null; }
+      let rollback = null;
+      const latest = state.configPackage;
+      const releases = state.releases || [];
+      if (!releases.length && latest?.label?.startsWith('post-deploy:') && state.verification?.status !== 'rolled-back') {
+        releases.push({ id: latest.id, at: latest.at, label: latest.label, change: latest.change || { key: latest.label.slice('post-deploy:'.length).split('@')[0] } });
+        state.releases = releases;
+      }
+      for (const release of releases) {
+        if (release.closedAt) continue;
+        const current = release.id === latest?.id && release.at === latest.at;
+        const pkg = current ? latest : release;
+        try {
+          const check = verifyRelease(this.db, pkg);
+          if (check) {
+            release.result = check;
+            if (check.expired) release.closedAt = nowIso;
+            if (current) state.verification = check;
+            const previous = state.previousConfigPackage;
+            if (current && check.status === 'regression' && !check.expired && !cfg.alertOnly && cfg.autoRollback &&
+                previous?.label === `pre-deploy:${check.key}` && previous.id !== pkg.id &&
+                !(state.rollbackCooldownUntil > Date.now())) {
+              const live = getClientVersionSnapshot().clients;
+              const unchanged = Object.entries(pkg.versions).every(([k, v]) => live[k]?.activeVersion === v) &&
+                (!pkg.overrides || hashOf(this.getOverridesSnapshot?.()) === hashOf(pkg.overrides));
+              if (unchanged) rollback = this.rollbackConfigPackage(state, 'channel-regression');
+              else check.reason = 'configuration-changed';
+            }
+            if (['regression', 'degraded'].includes(check.status) || (check.expired && check.status !== 'healthy')) {
+              const id = `release:${pkg.id}:${pkg.at}`;
+              if (!state.incidents.some(i => i.id === id)) {
+                const label = current && rollback ? '已回滚，需复核' : '升级未通过验收';
+                state.incidents.unshift({ id, scope: 'release', channelId: check.key, category: 'release',
+                  needsManual: true, status: 'open', label, firstSeenAt: nowIso, lastSeenAt: nowIso,
+                  suggestion: '核对正式请求样本和官方接口契约，未验证前不要继续自动升级。',
+                  evidence: { key: check.key, to: check.version, status: check.status } });
+                this._audit(state, { type: 'release-review', id, status: check.status });
+                void this.notifier?.notify({ event: 'protocol_watch_incident', level: 'warn', targetId: id,
+                  title: `[${check.key}] ${label}`, message: `v${check.version}: ${check.status}` });
+              }
+            }
+          }
+        } catch (err) {
+          release.result = { key: pkg.change?.key, status: 'verification-error', at: nowIso };
+          if (current) state.verification = release.result;
+          this._audit(state, { type: 'verification-error', message: redact(err.message) });
+          const id = `verification:${pkg.id}:${pkg.at}`;
+          if (!state.incidents.some(i => i.id === id)) {
+            const key = pkg.change?.key || 'unknown';
+            state.incidents.unshift({ id, scope: 'release', channelId: key, category: 'release', label: '升级验收或回滚失败',
+              firstSeenAt: nowIso, lastSeenAt: nowIso, status: 'open', needsManual: true,
+              evidence: { key, to: pkg.change?.to, status: 'verification-error' }, suggestion: '请核对持久化配置与当前运行版本。' });
+            void this.notifier?.notify({ event: 'protocol_watch_incident', level: 'critical', targetId: id,
+              title: `[${key}] 升级验收异常`, message: '配置验收或回滚未完成，请人工核对。' });
+          }
+        }
       }
 
       state.channels = channels;
@@ -610,12 +696,27 @@ export class ProtocolWatchManager {
     } finally { this._running = false; }
   }
 
+  async switchVerified(channelId, target) {
+    const ep = endpointStateFor(this.db, channelId);
+    const candidate = target || ep.candidates.find(c => c !== ep.active);
+    if (!candidate || !ep.candidates.includes(candidate) || candidate === ep.active) throw new Error('请先配置有效备用地址');
+    const probe = await probeEndpoint(candidate);
+    if (!probe.ok) throw new Error(`备用服务未通过就绪检查：${probe.reason}`);
+    if (JSON.stringify(ep) !== JSON.stringify(endpointStateFor(this.db, channelId))) throw new Error('配置已改变，请重新检查');
+    const state = this._readState();
+    const sw = switchEndpoint(this.db, channelId, candidate, 'manual');
+    this._audit(state, { type: 'endpoint-switch', channelId, from: sw.from, to: sw.to });
+    this._save(state);
+    return { ok: true, action: 'endpoint-switch', status: this.getStatus() };
+  }
+
   performAction({ action, id, channelId, target } = {}) {
     const state = this._readState();
     const act = String(action || '').trim().toLowerCase();
     if (act === 'dismiss' || act === 'resolve') {
       const inc = state.incidents.find((i) => i.id === id && i.status === 'open');
       if (!inc) { const e = new Error('未找到待处理项'); e.statusCode = 404; throw e; }
+      if (act === 'dismiss' && ['disguise', 'release'].includes(inc.scope)) throw new Error('兼容性审核必须明确确认，不能忽略');
       inc.status = act === 'dismiss' ? 'dismissed' : 'resolved';
       inc.resolvedAt = new Date().toISOString();
       this._audit(state, { type: `incident-${inc.status}`, channelId: inc.channelId, category: inc.category });
@@ -624,8 +725,7 @@ export class ProtocolWatchManager {
     } else if (act === 'snapshot') {
       this.snapshotConfigPackage(state, 'manual-snapshot');
     } else if (act === 'endpoint-switch') {
-      const sw = switchEndpoint(this.db, String(channelId || ''), target, 'manual');
-      this._audit(state, { type: 'endpoint-switch', channelId, from: sw.from, to: sw.to });
+      return this.switchVerified(String(channelId || ''), target);
     } else if (act === 'endpoint-rollback') {
       const sw = rollbackEndpoint(this.db, String(channelId || ''));
       this._audit(state, { type: 'endpoint-rollback', channelId, from: sw.from, to: sw.to });

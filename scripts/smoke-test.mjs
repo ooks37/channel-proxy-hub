@@ -1,3 +1,4 @@
+import './release-verification-test.mjs';
 import './automation-regression.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12036,11 +12037,18 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(pushCalls.length, 0, "deploy without pushAfterDeploy must not push");
         assert.equal(actDeploy.pendingUpdates[0].deploy.status, "deployed");
 
+        const partial = await mgr.performUpdateAction({ action: "push", key: "raccoon", to: "1.3.7" });
+        assert.equal(partial.ok, false, 'one of two targets is not full success');
+        assert.equal(partial.results[0].result.pushedCount, 1);
+        assert.equal(partial.pendingUpdates.length, 1, 'a partial push must remain retryable');
+        const retry = await mgr.runCheck({ trigger: 'manual', fetcher: mockFetcher });
+        assert.equal(retry.pendingUpdates.length, 1, 'a scheduled refresh must not erase a failed push');
+        mgr.onPushUpdate = async (key, version) => { pushCalls.push({ key, version }); return { ok: true, pushedCount: 2, totalTargets: 2 }; };
         const actPush = await mgr.performUpdateAction({ action: "push", key: "raccoon", to: "1.3.7" });
         assert.equal(actPush.results[0].ok, true);
         assert.equal(actPush.results[0].result.status, "pushed");
-        assert.equal(pushCalls.length, 1);
-        assert.equal(actPush.results[0].result.pushedCount, 1);
+        assert.equal(pushCalls.length, 2);
+        assert.equal(actPush.results[0].result.pushedCount, 2);
         assert.equal(actPush.pendingUpdates.length, 0, "deployed + pushed update must resolve immediately, not at the next check");
         assert.ok(mgr.getStatus().state.history.some((h) => h.type === "update-resolved" && h.key === "raccoon" && h.to === "1.3.7"));
 
@@ -13169,7 +13177,7 @@ test("86. v1.10.2: Disguise Watch panel redesign — receiver role is connect-on
     // Publisher-only blocks are gated on isPublisher
     assert.ok(proJs.includes("isPublisher.value\n              ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }"), "publisher sections must be gated by isPublisher");
     assert.ok(proJs.includes("isPublisher.value && (!c.pending.deploy || c.pending.deploy.status !== 'deployed')"), "deploy+push button must be gated by isPublisher");
-    assert.ok(proJs.includes("isPublisher.value\n                            ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('push'"), "push-only button must be gated by isPublisher");
+    assert.ok(proJs.includes("isPublisher.value\n                            ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value || !!c.pending.review || c.active !== c.pending.to, onClick: () => runUpdateAction('push'"), "push-only button must require publisher role, no open review and the active version");
     // Receiver block is gated on isReceiver and contains connect-only flow + collapsed advanced settings
     assert.ok(proJs.includes("isReceiver.value\n              ? h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '10px' } }"), "receiver block must be gated by isReceiver");
     for (const marker of ["对接上游协议源", "高级设置", "收起高级设置", "开启接收", "开启发送端", "接收端（对接上游，接收更新）", "发送端（对外签发 Key / 主动推下游）"]) {

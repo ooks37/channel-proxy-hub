@@ -1,3 +1,4 @@
+import { assertSafeOutboundUrl, assertSafeResolvedHost } from '../egress/ssrf-guard.js';
 // Activity (claim/checkin/quota) endpoint catalog + configurable candidate pool.
 // Every channel is listed so protocol-watch coverage has no blind spot: detection
 // runs off channel_activity_logs for ALL channels; address auto-switch only uses
@@ -44,6 +45,8 @@ function validHttps(u) {
       && x.protocol === 'http:'
       && (x.hostname === '127.0.0.1' || x.hostname === 'localhost');
     if (x.protocol !== 'https:' && !allowTestLocalHttp) return null;
+    if (x.username || x.password || x.search || x.hash) return null;
+    assertSafeOutboundUrl(x, { allowLocal: allowTestLocalHttp });
     return x.origin + (x.pathname === '/' ? '' : x.pathname.replace(/\/+$/, ''));
   }
   catch { return null; }
@@ -131,7 +134,9 @@ export function saveEndpointConfig(db, channelId, patch = {}) {
   }
   if (patch.candidates !== undefined) {
     if (!Array.isArray(patch.candidates)) throw new Error('候选地址必须是数组');
-    cur.candidates = patch.candidates.map(validHttps).filter(Boolean).slice(0, 5);
+    const urls = [...new Set(patch.candidates.map(validHttps))];
+    if (urls.includes(null) || urls.length > 5) throw new Error('仅支持最多 5 个有效 HTTPS 地址，不含凭据、参数或片段');
+    cur.candidates = urls;
   }
   all[channelId] = cur; saveAll(db, all);
   return endpointStateFor(db, channelId);
@@ -156,15 +161,28 @@ export function rollbackEndpoint(db, channelId) {
   return switchEndpoint(db, channelId, st.previous, 'rollback');
 }
 
-// Reachability probe for a candidate base: any HTTP response counts as alive
-// (401/403/404 from root is fine); only DNS/TLS/timeout means dead.
+// A plain HTTP response or login page is not a readiness contract.
 export async function probeEndpoint(base, timeoutMs = 6000) {
   const url = validHttps(base);
   if (!url) return { ok: false, reason: 'invalid-url' };
+  let res;
   try {
-    const res = await fetch(url, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+    const parsed = new URL(url);
+    await assertSafeResolvedHost(parsed.hostname, { allowLocal: parsed.protocol === 'http:' });
+    res = await fetch(url, { method: 'GET', redirect: 'manual', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return { ok: false, reason: `HTTP ${res.status}`, status: res.status };
+    if (!/^application\/json(?:;|$)/i.test(res.headers.get('content-type') || '')) return { ok: false, reason: 'not-json' };
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of res.body) {
+      size += chunk.length;
+      if (size > 16384) return { ok: false, reason: 'oversize' };
+      chunks.push(chunk);
+    }
+    const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (data?.ready !== true || data.ok === false || data.error) return { ok: false, reason: 'not-ready' };
     return { ok: true, status: res.status };
   } catch (err) {
-    return { ok: false, reason: String(err?.cause?.code || err?.name || err?.message || err).slice(0, 80) };
-  }
+    return { ok: false, reason: String(err?.cause?.code || err?.name || 'probe-failed').slice(0, 80) };
+  } finally { if (res?.body && !res.bodyUsed) await res.body.cancel().catch(() => {}); }
 }
