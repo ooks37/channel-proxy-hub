@@ -988,6 +988,28 @@ export function create_CreditTokenRatioTab() {
         }
       }
 
+      function matchesPreset(p) {
+        return calcMode.value === 'credits-to-tokens'
+          ? cachePct.value === p.cachePct && outPct.value === p.outPct && reqTokensSize.value === p.reqTokens
+          : mode2CachePct.value === p.cachePct;
+      }
+
+      function percentField(label, model, min, max) {
+        const value = model.value;
+        return h('label', { class: 'cph-ratio-field' }, [
+          h('span', { class: 'cph-ratio-lbl-row' }, [
+            h('span', { class: 'cph-ratio-lbl' }, label),
+            h('span', { class: 'mono cph-percent-value' }, `${value}%`),
+          ]),
+          h('input', {
+            type: 'range', class: 'cph-percent-range', min, max, step: 1, value,
+            'aria-label': label, 'aria-valuetext': `${value}%`,
+            style: { '--fill': `${100 * (value - min) / (max - min)}%` },
+            onInput: ev => { model.value = ev.target.valueAsNumber; },
+          }),
+        ]);
+      }
+
       function applyPreset(p) {
         cachePct.value = p.cachePct;
         outPct.value = p.outPct;
@@ -1249,58 +1271,24 @@ export function create_CreditTokenRatioTab() {
                       // Cache & Output sliders + Scene presets
                       h('div', { class: 'cph-ratio-sliders' }, [
                         h('div', { class: 'cph-ratio-lbl-row', style: { 'margin-bottom': '4px' } }, [
-                          h('span', { class: 'cph-ratio-lbl' }, '快捷场景预设 (联动下方同模型比价)'),
+                          h('span', { class: 'cph-ratio-lbl' }, '场景预设 · 同步下方比价'),
                           h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } },
                             SCENE_PRESETS.map((p) =>
                               h('button', {
                                 key: p.id,
                                 type: 'button',
-                                class: wt(['cph-ratio-chip', {
-                                  active: (calcMode.value === 'credits-to-tokens' ? cachePct.value : mode2CachePct.value) === p.cachePct,
-                                }]),
+                                class: wt(['cph-ratio-chip', { active: matchesPreset(p) }]),
+                                'aria-pressed': matchesPreset(p),
+                                title: p.label,
                                 onClick: () => applyPreset(p),
                               }, p.label.split(' ')[0])
                             )
                           ),
                         ]),
                         h('div', { class: 'cph-ratio-field-grid' }, [
-                          h('div', { class: 'cph-ratio-field' }, [
-                            h('div', { class: 'cph-ratio-lbl-row' }, [
-                              h('label', { class: 'cph-ratio-lbl' }, 'Prompt Cache 命中率'),
-                              h('span', { class: 'mono', style: { 'font-weight': '700', color: 'var(--accent)' } },
-                                `${calcMode.value === 'credits-to-tokens' ? cachePct.value : mode2CachePct.value}%`
-                              ),
-                            ]),
-                            h('input', {
-                              type: 'range',
-                              min: '0',
-                              max: '99',
-                              step: '1',
-                              style: { width: '100%' },
-                              value: calcMode.value === 'credits-to-tokens' ? cachePct.value : mode2CachePct.value,
-                              onInput: (ev) => {
-                                const v = Number(ev.target.value);
-                                if (calcMode.value === 'credits-to-tokens') cachePct.value = v;
-                                else mode2CachePct.value = v;
-                              },
-                            }),
-                          ]),
+                          percentField('缓存命中率', calcMode.value === 'credits-to-tokens' ? cachePct : mode2CachePct, 0, 99),
                           calcMode.value === 'credits-to-tokens'
-                            ? h('div', { class: 'cph-ratio-field' }, [
-                                h('div', { class: 'cph-ratio-lbl-row' }, [
-                                  h('label', { class: 'cph-ratio-lbl' }, '输出 Output 占比'),
-                                  h('span', { class: 'mono', style: { 'font-weight': '700' } }, `${outPct.value}%`),
-                                ]),
-                                h('input', {
-                                  type: 'range',
-                                  min: '1',
-                                  max: '50',
-                                  step: '1',
-                                  style: { width: '100%' },
-                                  value: outPct.value,
-                                  onInput: (ev) => { outPct.value = Number(ev.target.value); },
-                                }),
-                              ])
+                            ? percentField('输出占比', outPct, 1, 50)
                             : h('div', { class: 'cph-ratio-field' }, [
                                 h('label', { class: 'cph-ratio-lbl' }, 'Token 构成拆分'),
                                 h('div', { class: 'cph-ratio-static mono' },

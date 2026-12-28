@@ -9,19 +9,23 @@
     ':root{--muted:#475569;--muted-2:#52657d}',
     'body{font-size:14px}',
     '.text-muted,.muted,.hint,.sub,.desc,.meta,small{font-size:max(12px,1em);color:var(--muted)}',
-    'button,.btn{min-height:36px}',
-    'input,select,textarea{min-height:38px;font-size:14px}',
     'button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #2563eb;outline-offset:2px}',
-    /* tables: horizontal scroll + sticky action column + scroll shadow hint */
+    /* Compact tracks keep their own dimensions. Increase hit area without stretching the thumb. */
+    ':is(.cph-switch,.cph-capi-switch,.cph-st-switch){vertical-align:middle;touch-action:manipulation}',
+    ':is(.cph-switch,.cph-capi-switch,.cph-st-slider)::after{content:"";position:absolute;inset:-6px -2px;border-radius:inherit}',
+    ':is(.cph-switch-dot,.cph-capi-switch-thumb),.cph-st-slider::before{box-shadow:none;flex:none}',
+    '.cph-st-switch input:focus-visible + .cph-st-slider{outline:2px solid var(--accent);outline-offset:3px}',
+    '.cph-st-switch input:disabled + .cph-st-slider,button.cph-switch:disabled{opacity:.5;cursor:not-allowed}',
+    '@media(pointer:coarse){:is(.cph-switch,.cph-capi-switch,.cph-st-slider)::after{inset:-10px -3px}}',
+    '@media(prefers-reduced-motion:reduce){.cph-switch,.cph-capi-switch,.cph-switch-dot,.cph-capi-switch-thumb,.cph-st-slider,.cph-st-slider::before{transition:none}}',
+    /* Table scrolling; only narrow action columns are pinned. */
     '.cph-ux-tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch;position:relative;scrollbar-width:thin}',
-    '.cph-ux-tablewrap::after{content:"← 左右滑动查看更多 →";position:sticky;left:0;display:none;font-size:12px;color:#475569;padding:4px 8px}',
-    '@media(max-width:900px){.cph-ux-tablewrap::after{display:block}}',
-    'table th:last-child,table td:last-child{position:sticky;right:0;background:var(--surface,#fff);box-shadow:-6px 0 8px -6px rgba(15,23,42,.25);z-index:1}',
-    'td,th{max-width:320px}',
     /* truncation: two-line clamp where single-line ellipsis was used in cards */
     '.cph-ux-clamp{display:-webkit-box!important;-webkit-line-clamp:2;-webkit-box-orient:vertical;white-space:normal!important;overflow:hidden}',
     /* empty states */
     '.empty,.empty-state,[class*="empty"]{min-height:120px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;color:#475569;font-size:13px;padding:24px}',
+    '.cph-ux-slow{background:#fffbeb!important;color:#b45309!important;border-color:#fcd34d!important}',
+    '.cph-ux-zero{background:#f1f5f9!important;color:#475569!important;border-color:#cbd5e1!important}',
     /* dangerous buttons stand out and are separated */
     '.cph-ux-danger{background:#fef2f2!important;color:#b91c1c!important;border:1px solid #fecaca!important;font-weight:700}',
     /* login card */
@@ -30,12 +34,7 @@
     '.cph-ux-pwdwrap input{width:100%;padding-right:64px;box-sizing:border-box}',
     '.cph-ux-pwdwrap .cph-ux-show{position:absolute;right:6px;top:50%;transform:translateY(-50%);min-height:32px;padding:2px 10px;font-size:12px}',
     /* mobile drawer + grids + touch targets */
-    '.cph-ux-menu-btn{display:none}',
     '@media(max-width:860px){',
-    ' button,.btn{min-height:42px} input,select,textarea{min-height:42px;font-size:16px}',
-    ' .sidebar{position:fixed!important;left:0;top:0;bottom:0;transform:translateX(-105%);transition:transform .2s ease;z-index:90;box-shadow:0 0 40px rgba(15,23,42,.35)}',
-    ' body.cph-ux-nav-open .sidebar{transform:none}',
-    ' .cph-ux-menu-btn{display:inline-flex;position:fixed;left:12px;bottom:16px;z-index:95;align-items:center;gap:6px;padding:10px 16px;border-radius:999px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-weight:700;box-shadow:0 8px 24px rgba(15,23,42,.25)}',
     ' [class*="kpi-grid"],[class*="card-grid"],[class*="asset-grid"],[class*="target-grid"]{grid-template-columns:1fr 1fr!important}',
     ' [class*="pod-grid"],[class*="channel-grid"]{grid-template-columns:1fr!important}',
     ' main,.main,.content{padding-left:12px!important;padding-right:12px!important}',
@@ -68,6 +67,35 @@
     }
   }, true);
 
+  // The native shell owns the drawer, backdrop and close button.
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('.modal-mask,dialog[open]')) return;
+    var close = document.querySelector('.sidebar.open .nav-mobile-close');
+    if (!close || !close.getClientRects().length) return;
+    close.click();
+    document.querySelector('.mobile-topbar [aria-label="打开导航"]')?.focus();
+  });
+
+  // Observe both the scroll port and its table; either can resize independently.
+  function measureTable(table) {
+    var wrap = table.parentElement;
+    if (!wrap || !wrap.classList.contains('cph-ux-tablewrap')) return;
+    var header = table.tHead && table.tHead.rows[0];
+    var last = header && header.cells[header.cells.length - 1];
+    var overflow = wrap.clientWidth > 0 && table.scrollWidth > wrap.clientWidth + 1;
+    var pin = overflow && last && last.colSpan === 1 && /^(操作|管理|动作|Actions?)$/i.test(last.textContent.trim())
+      && last.offsetWidth <= wrap.clientWidth * 0.45;
+    table.classList.toggle('cph-pin-actions', Boolean(pin));
+    wrap.classList.toggle('cph-scrollable', overflow);
+  }
+  var tableObserver = typeof ResizeObserver === 'function' && new ResizeObserver(function (entries) {
+    entries.forEach(function (entry) {
+      var el = entry.target;
+      if (el.tagName === 'TABLE') measureTable(el);
+      else el.querySelectorAll(':scope > table').forEach(measureTable);
+    });
+  });
+
   function enhance(root) {
     root = root || document;
     // login: hide env var name, password show-toggle inside field, footer info
@@ -98,12 +126,19 @@
     // tables scroll wrapper
     root.querySelectorAll('table').forEach(function (t) {
       var p = t.parentElement;
-      if (p && !p.classList.contains('cph-ux-tablewrap') && getComputedStyle(p).overflowX === 'visible') {
+      if (!p || p === document.body) return;
+      if (!p.classList.contains('cph-ux-tablewrap')) {
+        if (!['visible', 'auto', 'scroll'].includes(getComputedStyle(p).overflowX)) return;
         p.classList.add('cph-ux-tablewrap');
       }
+      if (tableObserver) {
+        tableObserver.observe(p);
+        tableObserver.observe(t);
+      }
+      measureTable(t);
     });
     // tooltips for truncated text + aria labels for icon-only buttons
-    root.querySelectorAll('td,span,div,a').forEach(function (el) {
+    root.querySelectorAll('td,a,.ellipsis,.truncate').forEach(function (el) {
       if (el.children.length === 0 && el.textContent && el.scrollWidth > el.clientWidth + 4 && !el.title) {
         el.title = el.textContent.trim();
       }
@@ -122,17 +157,16 @@
     root.querySelectorAll('.pill,.badge,[class*="tag"]').forEach(function (el) {
       var text = (el.textContent || '').trim();
       var m = text.match(/^(\d+(?:\.\d+)?)\s*(ms|s)$/);
-      if (m) {
-        var ms = m[2] === 's' ? parseFloat(m[1]) * 1000 : parseFloat(m[1]);
-        if (ms > 1000) { el.style.background = '#fffbeb'; el.style.color = '#b45309'; el.style.borderColor = '#fcd34d'; }
-      }
-      if (/^0(\.0+)?\s*积分$/.test(text)) { el.style.background = '#f1f5f9'; el.style.color = '#475569'; el.style.borderColor = '#cbd5e1'; }
+      var ms = m ? Number(m[1]) * (m[2] === 's' ? 1000 : 1) : 0;
+      el.classList.toggle('cph-ux-slow', ms > 1000);
+      el.classList.toggle('cph-ux-zero', /^0(\.0+)?\s*积分$/.test(text));
     });
     // stray login footer must not appear inside the console (e.g. proxy form)
     if (document.querySelector('.sidebar')) root.querySelectorAll('.cph-ux-login-foot').forEach(function (f) { f.remove(); });
     // pod detail: while loading indicator present, hide fake empty state + zero badges
-    var loadingNow = /正在加载|加载中/.test(document.body.textContent || '');
-    root.querySelectorAll('div,section,td,p,span').forEach(function (el) {
+    var pageText = document.body.textContent || '';
+    var loadingNow = /正在加载|加载中/.test(pageText);
+    if (pageText.includes('尚未添加账号')) root.querySelectorAll('div,section,td,p,span').forEach(function (el) {
       if (el.children.length === 0 && /尚未添加账号/.test(el.textContent || '')) {
         var box = el.closest('.panel,.empty,.empty-state,section,div');
         var target = box && box !== document.body ? box : el;
@@ -187,14 +221,6 @@
       if (!el.title && (el.scrollWidth > el.clientWidth + 4 || t.length > 28)) el.title = t;
       if (el.scrollWidth > el.clientWidth + 4 && getComputedStyle(el).whiteSpace === 'nowrap') el.classList.add('cph-ux-clamp');
     });
-    // mobile menu button
-    if (document.querySelector('.sidebar') && !document.querySelector('.cph-ux-menu-btn')) {
-      var mb = document.createElement('button');
-      mb.className = 'cph-ux-menu-btn'; mb.textContent = '☰ 菜单';
-      mb.setAttribute('aria-label', '打开或关闭导航菜单');
-      mb.addEventListener('click', function () { document.body.classList.toggle('cph-ux-nav-open'); });
-      document.body.appendChild(mb);
-    }
     // overview: search + only-abnormal filter for channel cards
     if (/overview/.test(location.hash) && !document.querySelector('.cph-ux-toolbar')) {
       var cards = document.querySelectorAll('[class*="channel-card"],[class*="pod-card"]');
@@ -222,11 +248,27 @@
     if (scheduled) return; scheduled = true;
     requestAnimationFrame(function () { scheduled = false; try { enhance(document); } catch (e) {} });
   }
-  new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
-  if (/proxies/.test(location.hash)) window.__CPH_PROXY_ENTERED__ = Date.now();
+  // Range input updates replace text nodes in many computed results on every frame.
+  // Defer the expensive fallback scan until the input settles, never delay structural changes.
+  var textTimer, firstTextChange = 0;
+  new MutationObserver(function (records) {
+    clearTimeout(textTimer);
+    var structural = records.some(function (record) {
+      return Array.prototype.some.call(record.addedNodes, function (n) { return n.nodeType === 1; }) ||
+        Array.prototype.some.call(record.removedNodes, function (n) { return n.nodeType === 1; });
+    });
+    var now = performance.now();
+    if (structural || (firstTextChange && now - firstTextChange >= 1000)) {
+      firstTextChange = 0;
+      schedule();
+    } else {
+      if (!firstTextChange) firstTextChange = now;
+      textTimer = setTimeout(function () { firstTextChange = 0; schedule(); }, 140);
+    }
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  if (/proxies/.test(location.hash)) { window.__CPH_PROXY_ENTERED__ = Date.now(); setTimeout(schedule, 2050); }
   window.addEventListener('hashchange', function () {
-    if (/proxies/.test(location.hash)) window.__CPH_PROXY_ENTERED__ = Date.now();
-    document.body.classList.remove('cph-ux-nav-open');
+    if (/proxies/.test(location.hash)) { window.__CPH_PROXY_ENTERED__ = Date.now(); setTimeout(schedule, 2050); }
     var bar = document.querySelector('.cph-ux-toolbar'); if (bar) bar.remove();
     schedule();
   });
