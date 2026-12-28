@@ -310,7 +310,7 @@ export function createMoBookChannel(transport) {
             }
             if (!apiKey) throw new Error('书灵墨宝账号缺少 API Key (dcg-...) 或 Cookie (_tk)');
             const upstreamModel = String(req.upstreamModel || req.model || 'deepseek-v4-pro').replace(/^mobook\//i, '').trim();
-            if (req.endpointPath === '/v1/images/generations') {
+            if (req.protocol === 'images') {
                 const mediaBase = baseUrl.replace(/\/v1$/i, '/v3');
                 const imgBody = { ...(req.rawBody || req.body || {}) };
                 delete imgBody.model;

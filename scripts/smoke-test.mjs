@@ -307,7 +307,7 @@ test('Qoder CN & Intl pods: isolation, 1:1 Responses disguise, OAuth/PAT refresh
         assert.equal(cnReq.url, 'https://gateway.qoder.com.cn/qsvr/api/v1/responses?AgentId=agent_common');
         assert.equal(cnReq.upstreamProtocol, 'openai-responses');
         assert.equal(cnReq.headers['Cosy-ClientType'], '13');
-        assert.equal(cnReq.headers['Cosy-Version'], '1.2.3');
+        assert.equal(cnReq.headers['Cosy-Version'], '1.2.6');
         assert.equal(cnReq.headers['X-Qoder-Region'], undefined);
         assert.equal(cnReq.body.model, 'ultimate');
         assert.equal(cnReq.body.stream, true);
@@ -2874,7 +2874,7 @@ test('OpenCode Zen official API pod: enforces official API key, transparent gate
     assert.equal(chatPrep.url, 'https://opencode.ai/zen/v1/chat/completions');
     // Direct mode disguises as the official OpenCode 1.x CLI: AI-SDK User-Agent
     // + canonical session/request/project headers (captured 1.19.3 constants).
-    assert.match(chatPrep.headers['User-Agent'], /^opencode\/2\.6\.7 ai-sdk\/provider-utils\/5\.0\.98 runtime\/bun\/1\.4\.4$/);
+    assert.match(chatPrep.headers['User-Agent'], /^opencode\/2\.6\.7 ai-sdk\/provider-utils\/5\.0\.99 runtime\/bun\/1\.4\.4$/);
     assert.equal(chatPrep.headers['x-opencode-client'], 'cli');
     assert.match(chatPrep.headers['x-opencode-session'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
     assert.match(chatPrep.headers['x-opencode-session-id'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
@@ -6044,12 +6044,12 @@ test('Disguise Refresh & Universal Model Multiplier Parity (2026-12-07e): zero Z
     const ocEngH = buildOpenCodeEngineHeaders('sk-oc-engine-test', 'openai-chat');
     assert.ok(ocEngH['User-Agent'].startsWith(`opencode/${OPENCODE_V1_CLIENT_VERSION}`) && ocEngH['User-Agent'].includes(`runtime/bun/${OPENCODE_V1_BUN_VERSION}`));
     assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.6.7');
-    assert.equal(QODER_COSY_VERSION_CN, '1.2.3');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.2.3');
+    assert.equal(QODER_COSY_VERSION_CN, '1.2.6');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.2.6');
     assert.equal(buildQoderUserAgent('cn'), 'node');
     assert.equal(WB_CN_IDE_VERSION, '5.13.2');
     assert.ok(WB_CN_CHAT_UA.includes('WorkBuddy/5.13.2') && WB_CN_CHAT_UA.includes('CLI/2.185.0'));
-    assert.ok(WB_INTL_CHAT_UA.includes('workbuddy-ai/5.12.5') && WB_INTL_CHAT_UA.includes('CLI/2.181.0'));
+    assert.ok(WB_INTL_CHAT_UA.includes('workbuddy-ai/5.13.4') && WB_INTL_CHAT_UA.includes('CLI/2.181.0'));
 
     const capiOai = buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'openai-chat');
     const capiAnt = buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'anthropic-messages');
@@ -6827,9 +6827,9 @@ test('All channel & browser disguises upgraded to latest verified client version
     const { buildBrowserEmulationProfile } = await import('../dist/core/auth/remote-browser-session.js');
 
     assert.equal(WB_CN_IDE_VERSION, '5.13.2');
-    assert.equal(WB_INTL_IDE_VERSION, '5.12.5');
+    assert.equal(WB_INTL_IDE_VERSION, '5.13.4');
     assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0');
-    assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
+    assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.181.0');
     assert.equal(WB_GROWTH_CLI_UA, 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0');
     assert.ok(WB_WEB_UA.includes('Chrome/159.0.8154.112'));
 
@@ -6850,7 +6850,7 @@ test('All channel & browser disguises upgraded to latest verified client version
     assert.equal(CODEARTS_PLUGIN_VERSION, '26.11.400');
     assert.equal(CODEARTS_VSCODE_VERSION, '1.109.5');
 
-    assert.equal(MODELSCOPE_SDK_UA, 'OpenAI/JS 7.81.0');
+    assert.equal(MODELSCOPE_SDK_UA, 'OpenAI/JS 7.82.1');
     assert.ok(MODELSCOPE_WEB_UA.includes('Chrome/159.0.8154.112'));
 
     assert.equal(TRAE_IDE_VERSION, '3.6.38');
@@ -6860,7 +6860,7 @@ test('All channel & browser disguises upgraded to latest verified client version
 
     assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.6.7');
     assert.equal(OPENCODE_V1_BUN_VERSION, '1.4.4');
-    assert.equal(openCodeV1ModelUserAgent('anthropic-messages'), 'opencode/2.6.7 ai-sdk/provider-utils/5.0.98 runtime/bun/1.4.4');
+    assert.equal(openCodeV1ModelUserAgent('anthropic-messages'), 'opencode/2.6.7 ai-sdk/provider-utils/5.0.99 runtime/bun/1.4.4');
 
     assert.equal(ZCODE_APP_VERSION, '4.2.1');
     assert.equal(ZCODE_AI_SDK_UA_SUFFIX, 'ai-sdk/anthropic/3.0.81 ai-sdk/provider-utils/4.0.39 runtime/node.js/24');
@@ -6869,8 +6869,8 @@ test('All channel & browser disguises upgraded to latest verified client version
     assert.equal(LOOMY_KERNEL_VERSION, '1.4.0');
     assert.ok(buildLoomyDesktopUserAgent().includes('Loomy/2.0.2') && buildLoomyDesktopUserAgent().includes('Electron/40.8.2'));
 
-    assert.equal(QODER_COSY_VERSION_CN, '1.2.3');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.2.3');
+    assert.equal(QODER_COSY_VERSION_CN, '1.2.6');
+    assert.equal(QODER_COSY_VERSION_INTL, '1.2.6');
 
     assert.equal(buildCustomApiHeaders({ credentials: { apiKey: 'AIza1' } }, 'google-gemini')['User-Agent'], 'google-genai-sdk/3.7.0 gl-node/24.22.1');
 
@@ -7094,7 +7094,7 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
         assert.equal(getRaccoonClientVersion(), '1.3.6');
         assert.equal(getCodeArtsVersion(), '26.12.500');
         assert.equal(getClientVersionSnapshot().clients.modelscopeSdk.activeVersion, '1.41.0');
-        assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.81.0');
+        assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.82.1');
         assert.equal(getQoderCosyVersion('cn'), '1.3.0');
         assert.ok(openCodeV1ModelUserAgent('anthropic-messages').startsWith('opencode/2.7.0 '));
         assert.equal(getClientVersionSnapshot().clients.workbuddyCn.upgraded, true);
@@ -8847,18 +8847,18 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.ok(!racLogin.authUrl.includes('state='), 'official Raccoon /authorize URL must omit state');
     loginMgr.cancel(racLogin.loginId);
 
-    // 2. ModelScope inference UA uses pure OpenAI/JS 7.81.0 (dynamic via openaiJs)
-    assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.81.0');
+    // 2. ModelScope inference UA uses pure OpenAI/JS 7.82.1 (dynamic via openaiJs)
+    assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.82.1');
     const msPod = createModelScopeChannel({}, 'cn');
     const msPrep = msPod.prepareChatRequest({ id: 'ms-1', credentials: { accessToken: 'ms-tok' } }, { upstreamModel: 'deepseek-ai/DeepSeek-V3.2', stream: false, body: { messages: [{ role: 'user', content: 'hi' }], stream_options: { include_usage: true } } });
-    assert.equal(msPrep.headers['User-Agent'], 'OpenAI/JS 7.81.0');
+    assert.equal(msPrep.headers['User-Agent'], 'OpenAI/JS 7.82.1');
     assert.equal(msPrep.body.stream_options, undefined);
 
     // 3. WorkBuddy 5.13.1/5.12.5 + CLI 2.185.0/2.181.0 + Stainless & B3 headers
     assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0');
-    assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
+    assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.181.0');
     const wbH = buildWorkBuddyChatHeaders({ id: 'wb-1', credentials: { accessToken: 'tok-wb' } }, 'intl');
-    assert.equal(wbH['User-Agent'], 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
+    assert.equal(wbH['User-Agent'], 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.181.0');
     assert.equal(wbH['Accept'], 'application/json');
     assert.equal(wbH['X-Agent-Runtime'], 'local-agent');
     assert.equal(wbH['X-Agent-Core'], 'agent-cli');
@@ -8886,7 +8886,7 @@ test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () 
     assert.equal(caH['client_version'], 'Vscode_26.11.400');
 
     assert.equal(QODER_COSY_CLIENT_TYPE, '13');
-    assert.equal(QODER_COSY_VERSION_CN, '1.2.3');
+    assert.equal(QODER_COSY_VERSION_CN, '1.2.6');
     const qH = buildQoderGatewayHeaders('cn', 'https://gateway.qoder.com.cn/qsvr/api/v1/responses', 'tok-q');
     assert.equal(qH['Cosy-ClientType'], '13');
     assert.ok(qH['Cosy-MachineOS']);
@@ -11959,39 +11959,39 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
     const mgr = new DisguiseWatchManager({ db, rootDir: hubRoot, downloadsRoot: tmpDir, notifier });
     try {
         const defCfg = mgr.getConfig();
-        assert.equal(defCfg.enabled, false, "disguise watch must be opt-in (disabled by default)");
+        assert.equal(defCfg.enabled, true, "disguise watch must default enabled");
         assert.equal(defCfg.intervalMin, 60);
         assert.throws(() => mgr.saveConfig({ intervalMin: 7 }), /巡检周期仅支持/);
         const saved = mgr.saveConfig({ enabled: true, intervalMin: 30, downloadEnabled: false, notifyWebhook: true });
         assert.equal(saved.config.enabled, true);
         assert.equal(saved.config.intervalMin, 30);
-        assert.equal(defCfg.autoDeploy, false, "autoDeploy must default off (selective)");
-        assert.equal(defCfg.autoPush, false, "autoPush must default off (selective)");
+        assert.equal(defCfg.autoDeploy, true, "autoDeploy must default on");
+        assert.equal(defCfg.autoPush, true, "autoPush must default on");
 
         resetDynamicClientVersions();
         const mockFetcher = async (url) => {
             if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.7-win.exe" } };
             if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.2" }) };
-            if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.12.5" }) };
+            if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.13.4" }) };
             if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
             if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
             if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
             if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
             if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
-            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.3" }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.6" }) };
             if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.6.7" } };
             if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
-            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.0"}}}};</script>' };
-            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.1" }) };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.4"}}}};</script>' };
+            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.3" }) };
             if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
             if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.112" } } }) };
-            if (url.includes("@openai/codex")) return { ok: true, json: async () => ({ version: "0.179.0" }) };
+            if (url.includes("@openai/codex")) return { ok: true, json: async () => ({ version: "0.180.0" }) };
             if (url.includes("@google/gemini-cli")) return { ok: true, json: async () => ({ version: "0.74.1" }) };
             if (url.includes("download.desktop.kiro.dev")) return { ok: true, json: async () => ({ currentRelease: "1.7.76" }) };
             if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.38" }] } } } }) };
             if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
-            if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.81.0" }) };
-            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.98" }) };
+            if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.82.1" }) };
+            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
             throw new Error("unexpected url " + url);
         };
 
@@ -12085,7 +12085,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(sRes.statusCode, 200);
         const sJson = sRes.json();
         assert.equal(sJson.ok, true);
-        assert.equal(sJson.config.enabled, false);
+        assert.equal(sJson.config.enabled, true);
         assert.ok(sJson.bakedDefaults && sJson.bakedDefaults.raccoon);
         assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 24);
 
@@ -12909,8 +12909,8 @@ test("84. v1.10.0: Selective Disguise Update Pipeline — per-item download/depl
         assert.equal(incRes.statusCode, 200);
         assert.equal(incRes.json().ok, true);
         const cfgStatus = (await app.inject({ method: "GET", url: "/api/system/disguise-watch/status" })).json();
-        assert.equal(cfgStatus.config.autoDeploy, false);
-        assert.equal(cfgStatus.config.autoPush, false);
+        assert.equal(cfgStatus.config.autoDeploy, true);
+        assert.equal(cfgStatus.config.autoPush, true);
     } finally {
         await app.close();
     }
@@ -12970,26 +12970,26 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
         const fullFetcher = (raccoonVer = "1.3.7") => async (url) => {
             if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => `https://cdn.example/Raccoon-${raccoonVer}-x64.exe` } };
             if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.2" }) };
-            if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.12.5" }) };
+            if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.13.4" }) };
             if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
             if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
             if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
             if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
             if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
-            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.3" }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.6" }) };
             if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.6.7" } };
             if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
-            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.0"}}}};</script>' };
-            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.1" }) };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.4"}}}};</script>' };
+            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.3" }) };
             if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
             if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.112" } } }) };
-            if (url.includes("@openai/codex")) return { ok: true, json: async () => ({ version: "0.179.0" }) };
+            if (url.includes("@openai/codex")) return { ok: true, json: async () => ({ version: "0.180.0" }) };
             if (url.includes("@google/gemini-cli")) return { ok: true, json: async () => ({ version: "0.74.1" }) };
             if (url.includes("download.desktop.kiro.dev")) return { ok: true, json: async () => ({ currentRelease: "1.7.76" }) };
             if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.38" }] } } } }) };
             if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
-            if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.81.0" }) };
-            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.98" }) };
+            if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.82.1" }) };
+            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
             throw new Error("unexpected " + url);
         };
         const r1 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.7") });
@@ -13249,8 +13249,8 @@ test("87. v1.11.0: OpenAI Codex (ChatGPT subscription) pod — OAuth auth.json/r
 
     // 2. Disguise headers & endpoint resolution (fail-closed to official host unless allowed)
     assert.equal(codexClientVersion(), CLIENT_VERSION_DEFAULTS.codex.version);
-    assert.equal(CLIENT_VERSION_DEFAULTS.codex.version, "0.179.0");
-    assert.match(buildCodexUserAgent({ uaOs: "Mac OS 15.5.0", uaArch: "arm64", uaTerminal: "iTerm.app/3.5.14" }), /^codex_cli_rs\/0\.179\.0 \(Mac OS 15\.5\.0; arm64\) iTerm\.app\/3\.5\.14$/);
+    assert.equal(CLIENT_VERSION_DEFAULTS.codex.version, "0.180.0");
+    assert.match(buildCodexUserAgent({ uaOs: "Mac OS 15.5.0", uaArch: "arm64", uaTerminal: "iTerm.app/3.5.14" }), /^codex_cli_rs\/0\.180\.0 \(Mac OS 15\.5\.0; arm64\) iTerm\.app\/3\.5\.14$/);
     const hdrs = buildCodexHeaders({ accountId: "acc_codex_123", accessToken: accessTok }, accessTok, { "session-id": "s1" });
     assert.equal(hdrs.Authorization, `Bearer ${accessTok}`);
     assert.equal(hdrs["chatgpt-account-id"], "acc_codex_123");
@@ -13375,7 +13375,7 @@ test("87. v1.11.0: OpenAI Codex (ChatGPT subscription) pod — OAuth auth.json/r
         assert.equal(lastReq.url, "/backend-api/codex/responses");
         assert.equal(lastReq.headers.originator, "codex_cli_rs");
         assert.equal(lastReq.headers["chatgpt-account-id"], "acc_codex_123");
-        assert.match(lastReq.headers["user-agent"], /^codex_cli_rs\/0\.179\.0 /);
+        assert.match(lastReq.headers["user-agent"], /^codex_cli_rs\/0\.180\.0 /);
         assert.equal(lastReq.json.store, false);
         assert.equal(lastReq.json.instructions, undefined, "Codex 0.169.0 must not send top-level instructions");
         assert.deepEqual(lastReq.json.input[0], { type: "message", role: "developer", content: [{ type: "input_text", text: "sys" }] });
@@ -14104,28 +14104,28 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
     {
         resetDynamicClientVersions();
         const probeFetcher = async (url) => {
-            if (url.includes("@openai/codex/latest")) return { ok: true, json: async () => ({ version: "0.180.0" }) };
+            if (url.includes("@openai/codex/latest")) return { ok: true, json: async () => ({ version: "0.181.0" }) };
             if (url.includes("@google/gemini-cli/latest")) return { ok: true, json: async () => ({ version: "0.74.1" }) };
             if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.6-win.exe" } };
             if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.2" }) };
-            if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.12.5" }) };
+            if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.13.4" }) };
             if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
             if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
             if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
             if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
             if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
-            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.3" }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.6" }) };
             if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.6.7" } };
             if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
-            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.0"}}}};</script>' };
-            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.1" }) };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.4"}}}};</script>' };
+            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.3" }) };
             if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
             if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.112" } } }) };
             if (url.includes("download.desktop.kiro.dev")) return { ok: true, json: async () => ({ currentRelease: "1.7.76" }) };
             if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.38" }] } } } }) };
             if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
-            if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.81.0" }) };
-            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.98" }) };
+            if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.82.1" }) };
+            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
             throw new Error("unexpected url " + url);
         };
         assert.equal(isProbeSupportedClient("antigravity"), false);
@@ -14141,7 +14141,7 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
         assert.equal(sync.skippedCount, 2);
         assert.deepEqual([...sync.skippedKeys].sort(), ["antigravity", "gemini"]);
         assert.equal(sync.failCount, 0, "all probe-supported clients must succeed in mock");
-        assert.equal(sync.results.codex.discovered, "0.180.0");
+        assert.equal(sync.results.codex.discovered, "0.181.0");
         assert.equal(sync.results.geminiCli.discovered, "0.74.1");
         assert.equal(sync.clients.antigravity.lastError, null, "skipped antigravity must not record a probe error");
         assert.equal(sync.clients.gemini.lastError, null, "skipped gemini web must not record a probe error");
@@ -16677,5 +16677,84 @@ test("108. Magpie 11-Channel Reverse-Proxy Expansion (Muse Code, GitHub Copilot,
         await new Promise((r) => mockSrv.close(r));
         if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
         else delete process.env.ALLOW_LOCAL_UPSTREAM;
+    }
+});
+
+test("109. Default-On Auto-Update & Disguise-Watch Policy, PhanthyWork 0.0.0 URL Fallback & Synced Official Baselines (v1.24.1)", async () => {
+    const { DisguiseWatchManager } = await import("../dist/core/disguise/disguise-watch-manager.js");
+    const { SystemUpdateManager } = await import("../dist/core/system/update-manager.js");
+    const { ProtocolWatchManager } = await import("../dist/core/disguise/protocol-watch-manager.js");
+    const { CLIENT_VERSION_DEFAULTS, refreshAllClientVersions, resetDynamicClientVersions } = await import("../dist/core/disguise/version-sync.js");
+    const { createDatabase } = await import("../dist/db/index.js");
+
+    // 1. Fresh DB enables all automatic update, disguise watch, auto-deploy, auto-push and protocol-watch rollback controls by default
+    const db = createDatabase(":memory:");
+    try {
+        const dw = new DisguiseWatchManager({ db, rootDir: process.cwd() });
+        const dwCfg = dw.getConfig();
+        assert.equal(dwCfg.enabled, true);
+        assert.equal(dwCfg.downloadEnabled, true);
+        assert.equal(dwCfg.auditEnabled, true);
+        assert.equal(dwCfg.aiAnalyzeEnabled, true);
+        assert.equal(dwCfg.autoDeploy, true);
+        assert.equal(dwCfg.autoPush, true);
+        assert.equal(dwCfg.notifyWebhook, true);
+        // Explicit opt-out still persists cleanly
+        dw.saveConfig({ enabled: false, autoDeploy: false, autoPush: false });
+        const dwOff = dw.getConfig();
+        assert.equal(dwOff.enabled, false);
+        assert.equal(dwOff.autoDeploy, false);
+        assert.equal(dwOff.autoPush, false);
+        dw.stopSchedule();
+
+        const su = new SystemUpdateManager({ db, rootDir: process.cwd() });
+        const suCfg = su.getConfig();
+        assert.equal(suCfg.autoCheckIntervalMin, 360);
+        assert.equal(suCfg.autoInstall, true);
+        assert.equal(suCfg.runSmokeTest, true);
+        assert.equal(suCfg.notifyWebhook, true);
+        // Setting interval to 0 gracefully disables autoInstall without throwing; explicit autoInstall:true with interval 0 still throws
+        const paused = su.updateConfig({ autoCheckIntervalMin: 0 });
+        assert.equal(paused.autoInstall, false);
+        assert.throws(() => su.updateConfig({ autoCheckIntervalMin: 0, autoInstall: true }), /自动安装仅限默认仓库/);
+        su.stopAutoCheck();
+
+        const pw = new ProtocolWatchManager({ db });
+        const pwCfg = pw._readConfig();
+        assert.equal(pwCfg.enabled, true);
+        assert.equal(pwCfg.autoRollback, true);
+        assert.equal(pwCfg.alertOnly, false);
+        pw.stopSchedule();
+    } finally {
+        db.close();
+    }
+
+    // 2. Synced 2026-12-28 official client baselines & PhanthyWork paused-manifest 0.0.0 URL fallback
+    assert.equal(CLIENT_VERSION_DEFAULTS.codex.version, "0.180.0");
+    assert.equal(CLIENT_VERSION_DEFAULTS.openaiJs.version, "7.82.1");
+    assert.equal(CLIENT_VERSION_DEFAULTS.qoder.version, "1.2.6");
+    assert.equal(CLIENT_VERSION_DEFAULTS.aiSdkUtils.version, "5.0.99");
+    assert.equal(CLIENT_VERSION_DEFAULTS.workbuddyIntl.version, "5.13.4");
+    assert.equal(CLIENT_VERSION_DEFAULTS.doubao.version, "3.51.4");
+    assert.equal(CLIENT_VERSION_DEFAULTS.phanthyWork.version, "2.56.3");
+
+    resetDynamicClientVersions();
+    try {
+        const res = await refreshAllClientVersions({
+            force: true,
+            keys: ["phanthyWork"],
+            apply: false,
+            fetcher: async () => ({
+                ok: true,
+                json: async () => ({
+                    version: "0.0.0",
+                    url: "https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/releases/work/windows-x64/PhanthyWork-2.56.4-windows-x64-resigned.exe",
+                }),
+            }),
+        });
+        assert.equal(res.results.phanthyWork.ok, true);
+        assert.equal(res.results.phanthyWork.discovered, "2.56.4");
+    } finally {
+        resetDynamicClientVersions();
     }
 });

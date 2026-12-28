@@ -7,6 +7,19 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.24.1] — 2026-12-28
+
+### 全自动更新默认开启、官方客户端伪装基线刷新与新渠道协议修复
+
+- **自动更新与伪装监测全链路默认开启**：
+  - `DisguiseWatchManager` 默认启用 `enabled: true`、`downloadEnabled: true`、`auditEnabled: true`、`aiAnalyzeEnabled: true`、`autoDeploy: true`、`autoPush: true`、`notifyWebhook: true`（启动 45 秒后首次探测，之后每 60 分钟自动巡检；保留高破坏风险 / Endpoint 变更拦截、ProtocolWatch 升级前后快照与自动回滚保护，且尊重管理员手动关闭配置）。
+  - `SystemUpdateManager` 默认启用 `autoInstall: true`（官方 `main` 分支）与 `runSmokeTest: true`（启动 25 秒后首次检查，之后每 360 分钟巡检，空闲且预检/烟雾全绿时自动备份升级），并在巡检回调中实时读取最新配置；前端 `SettingsUpdatePanel` 与 `SettingsDisguiseWatchPanel` 初始表单同步默认开启。
+- **刷新 7 项最新官方客户端伪装基线并修复 PhanthyWork 暂停清单误报**：
+  - 同步官方源最新实测版本：OpenAI Codex CLI `0.179.0 → 0.180.0`、OpenAI JS SDK `7.81.0 → 7.82.1`、Qoder CLI `1.2.3 → 1.2.6`、AI SDK Provider Utils `5.0.98 → 5.0.99`、WorkBuddy 国际版 `5.12.5 → 5.13.4`、豆包 PC `3.51.0 → 3.51.4`、PhanthyWork `2.56.1 → 2.56.3`。
+  - 修复 `version-sync.js`：`sanitizeVersion` 过滤无效 `0.0.0`，`phanthyWork` 在官方更新清单暂停（`version: "0.0.0"`）时自动从安装包 `url` 提取真实版本号。
+- **修复 Magpie 新增渠道网关入参协议字段**：
+  - 修正 `muse`、`github-copilot`、`minimax-shared`、`mobook`、`bailucode`、`factory`、`nous` 读取网关真实字段 `req.rawProtocol` / `req.protocol`（修复原生 Responses / Messages / Embeddings / Images 透传与 Factory Chat→Responses 非流式参数），并补充对应单元测试与烟雾测试第 109 项。
+
 ## [v1.24.0] — 2026-12-28
 
 ### Magpie 生态高价值反代全量扩展（新增 11 个纯 HTTP 独立反代分舱，总渠道数 28 → 39）

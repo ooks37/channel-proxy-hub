@@ -502,7 +502,7 @@ export function createMuseChannel(transport) {
                 throw new Error('Muse Code 账号缺少 apiKey (LLM|...) 或 accessToken (dca:...)');
             }
             const upstreamModel = String(req.upstreamModel || req.model || 'muse-spark-1.3').replace(/^muse\//i, '').trim();
-            const rawBody = req.inboundProtocol === 'openai-responses' && req.rawBody && typeof req.rawBody === 'object'
+            const rawBody = req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object'
                 ? req.rawBody
                 : openAiChatToResponsesBody(req.body || {}, upstreamModel);
             const body = rewriteMuseResponsesBody(rawBody, upstreamModel);

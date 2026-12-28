@@ -219,9 +219,9 @@ export class SystemUpdateManager {
             remote: defaults.remote,
             proxyId: null,
             autoDrainSec: 15,
-            runSmokeTest: false,
+            runSmokeTest: true,
             autoCheckIntervalMin: 360,
-            autoInstall: false,
+            autoInstall: defaults.repo === DEFAULT_REPO && defaults.branch === DEFAULT_BRANCH,
             notifyWebhook: true,
         };
         try {
@@ -238,7 +238,9 @@ export class SystemUpdateManager {
                     if (parsed.autoDrainSec != null && Number.isFinite(Number(parsed.autoDrainSec))) {
                         base.autoDrainSec = Math.max(0, Math.min(60, Math.round(Number(parsed.autoDrainSec))));
                     }
-                    base.autoInstall = parsed.autoInstall === true;
+                    if (parsed.autoInstall !== undefined) {
+                        base.autoInstall = parsed.autoInstall === true;
+                    }
                     if (parsed.runSmokeTest !== undefined) {
                         base.runSmokeTest = Boolean(parsed.runSmokeTest);
                     }
@@ -252,6 +254,9 @@ export class SystemUpdateManager {
             }
         } catch {
             // ignore corrupt meta
+        }
+        if (!base.autoCheckIntervalMin || base.repo !== DEFAULT_REPO || base.branch !== DEFAULT_BRANCH) {
+            base.autoInstall = false;
         }
         return base;
     }
@@ -301,8 +306,12 @@ export class SystemUpdateManager {
             next.autoCheckIntervalMin = mins;
         }
         if (patch.autoInstall !== undefined) next.autoInstall = patch.autoInstall === true;
-        if (next.autoInstall && (!next.autoCheckIntervalMin || next.repo !== DEFAULT_REPO || next.branch !== DEFAULT_BRANCH))
-            throw new Error('自动安装仅限默认仓库 main 分支，请先开启周期检查');
+        if (!next.autoCheckIntervalMin || next.repo !== DEFAULT_REPO || next.branch !== DEFAULT_BRANCH) {
+            if (patch.autoInstall === true) {
+                throw new Error('自动安装仅限默认仓库 main 分支，请先开启周期检查');
+            }
+            next.autoInstall = false;
+        }
         if (patch.notifyWebhook !== undefined) {
             next.notifyWebhook = Boolean(patch.notifyWebhook);
         }
@@ -336,7 +345,8 @@ export class SystemUpdateManager {
                         const result = await this.checkForUpdates({ silentAuto: true });
                         if (gen !== this._autoCheckGen) return;
                         this.autoFailures = 0;
-                        if (cfg.autoInstall) await this.tryAutoInstall(result, gen);
+                        const liveCfg = this.getConfig();
+                        if (liveCfg.autoInstall) await this.tryAutoInstall(result, gen);
                         else this.noteDecision('check-only', result.hasUpdate ? '检测到新版，当前仅检查' : '检查完成，当前仅检查');
                         if (this.autoDecision?.code === 'busy') retryMs = 5 * 60000;
                     } else retryMs = 5 * 60000;
@@ -345,7 +355,7 @@ export class SystemUpdateManager {
                     this.autoFailures++;
                     retryMs = Math.min(3600000, 300000 * 2 ** Math.min(4,this.autoFailures-1));
                     this.noteDecision('check-failed', `巡检失败 ${this.autoFailures} 次，已安排重试`);
-                    if (this.autoFailures === 3 && cfg.notifyWebhook) void this.notifier?.notify({
+                    if (this.autoFailures === 3 && this.getConfig().notifyWebhook) void this.notifier?.notify({
                         event:'system_update_check_failed', level:'warn', targetId:'global', title:'连续三次版本巡检失败', message:'请检查仓库、网络与更新代理。',
                     });
                 }

@@ -75,13 +75,13 @@ export class DisguiseWatchManager {
 
     _readConfig() {
         const defaults = {
-            enabled: false,
+            enabled: true,
             intervalMin: 60,
             downloadEnabled: true,
             auditEnabled: true,
             notifyWebhook: true,
-            autoDeploy: false,
-            autoPush: false,
+            autoDeploy: true,
+            autoPush: true,
             aiAnalyzeEnabled: true,
             aiModelKey: '',
         };
@@ -91,13 +91,13 @@ export class DisguiseWatchManager {
             const parsed = safeJsonParse(row.value, null);
             if (!parsed || typeof parsed !== 'object') return defaults;
             return {
-                enabled: Boolean(parsed.enabled),
+                enabled: parsed.enabled !== false,
                 intervalMin: VALID_INTERVALS.has(Number(parsed.intervalMin)) ? Number(parsed.intervalMin) : defaults.intervalMin,
                 downloadEnabled: parsed.downloadEnabled !== false,
                 auditEnabled: parsed.auditEnabled !== false,
                 notifyWebhook: parsed.notifyWebhook !== false,
-                autoDeploy: Boolean(parsed.autoDeploy),
-                autoPush: Boolean(parsed.autoPush),
+                autoDeploy: parsed.autoDeploy !== false,
+                autoPush: parsed.autoPush !== false,
                 aiAnalyzeEnabled: parsed.aiAnalyzeEnabled !== false,
                 aiModelKey: typeof parsed.aiModelKey === 'string' ? parsed.aiModelKey.trim().slice(0, 120) : '',
             };

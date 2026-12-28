@@ -74,7 +74,7 @@ export function buildOpenCodeEngineUrl(baseUrl, protocol, model = '', stream = t
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 export const OPENCODE_V1_CLIENT_VERSION = '2.6.7';
 export const OPENCODE_V1_BUN_VERSION = '1.4.4';
-export const OPENCODE_AI_SDK_UTILS_VERSION = '5.0.98';
+export const OPENCODE_AI_SDK_UTILS_VERSION = '5.0.99';
 export const OPENCODE_V1_SDK_BY_PROTOCOL = {
     'openai-chat': OPENCODE_AI_SDK_UTILS_VERSION,
     'google-gemini': OPENCODE_AI_SDK_UTILS_VERSION,

@@ -1,8 +1,8 @@
-import { healthPanel } from './cph-update-health.js?v=1.24.0';
-import { createVisibility } from './cph-visibility.js?v=1.24.0';
+import { healthPanel } from './cph-update-health.js?v=1.24.1';
+import { createVisibility } from './cph-visibility.js?v=1.24.1';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.24.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.24.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.24.1';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.24.1';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 const CPH_APP_VERSION = '1.18.5';
 function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }
@@ -9328,9 +9328,9 @@ export function create_SettingsUpdatePanel() {
         remote: 'github',
         proxyId: '',
         autoDrainSec: 15,
-        runSmokeTest: false,
+        runSmokeTest: true,
         autoCheckIntervalMin: 360,
-        autoInstall: false,
+        autoInstall: true,
         notifyWebhook: true,
       });
       let pollTimer = null;
@@ -9466,8 +9466,8 @@ export function create_SettingsUpdatePanel() {
           remote: cfg.remote || 'github',
           proxyId: cfg.proxyId || '',
           autoDrainSec: Number.isFinite(Number(cfg.autoDrainSec)) ? Number(cfg.autoDrainSec) : 15,
-          runSmokeTest: Boolean(cfg.runSmokeTest),
-          autoInstall: cfg.autoInstall === true,
+          runSmokeTest: cfg.runSmokeTest !== false,
+          autoInstall: cfg.autoInstall !== false,
           autoCheckIntervalMin: Number.isFinite(Number(cfg.autoCheckIntervalMin)) ? Number(cfg.autoCheckIntervalMin) : 360,
           notifyWebhook: cfg.notifyWebhook !== false,
         };
@@ -11843,7 +11843,7 @@ export function create_SettingsDisguiseWatchPanel() {
       const auditing = ref(false);
       const actionBusy = ref('');
       const showReceiverAdvanced = ref(false);
-      const form = ref({ enabled: false, intervalMin: 60, downloadEnabled: true, auditEnabled: true, notifyWebhook: true, autoDeploy: false, autoPush: false, aiAnalyzeEnabled: true, aiModelKey: '' });
+      const form = ref({ enabled: true, intervalMin: 60, downloadEnabled: true, auditEnabled: true, notifyWebhook: true, autoDeploy: true, autoPush: true, aiAnalyzeEnabled: true, aiModelKey: '' });
 
       // Protocol Sync Hub (external-key push/pull + extensible all-client protocol catalog)
       const psStatus = ref(null);
@@ -12353,15 +12353,15 @@ export function create_SettingsDisguiseWatchPanel() {
         status.value = st;
         const c = st?.config || {};
         watchDraft.merge({
-          enabled: Boolean(c.enabled),
+          enabled: c.enabled !== false,
           intervalMin: Number.isFinite(Number(c.intervalMin)) ? Number(c.intervalMin) : 60,
           downloadEnabled: c.downloadEnabled !== false,
           auditEnabled: c.auditEnabled !== false,
           notifyWebhook: c.notifyWebhook !== false,
           aiAnalyzeEnabled: c.aiAnalyzeEnabled !== false,
           aiModelKey: c.aiModelKey || '',
-          autoDeploy: Boolean(c.autoDeploy),
-          autoPush: Boolean(c.autoPush),
+          autoDeploy: c.autoDeploy !== false,
+          autoPush: c.autoPush !== false,
         }, saved);
       }
 

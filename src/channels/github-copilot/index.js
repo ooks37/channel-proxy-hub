@@ -352,7 +352,7 @@ export function createGitHubCopilotChannel(transport) {
                 throw new Error('GitHub Copilot 账号缺少可用令牌，请重新授权或刷新凭据');
             }
             const upstreamModel = String(req.upstreamModel || req.model || 'gpt-4.1').replace(/^(?:github-copilot|copilot)\//i, '').trim();
-            const wantResponses = req.inboundProtocol === 'openai-responses' && req.rawBody && typeof req.rawBody === 'object';
+            const wantResponses = req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object';
             const body = wantResponses
                 ? sanitizeNativeResponsesBody({ ...req.rawBody, model: upstreamModel, stream: req.stream !== undefined ? Boolean(req.stream) : true })
                 : { ...(req.body || {}), model: upstreamModel, stream: req.stream !== undefined ? Boolean(req.stream) : true };

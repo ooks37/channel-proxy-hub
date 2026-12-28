@@ -4,8 +4,8 @@ import { buildWorkBuddyChatHeaders } from '../../src/channels/workbuddy-shared/d
 import { createWorkBuddyCnChannel } from '../../src/channels/workbuddy-cn/index.js';
 import { createWorkBuddyIntlChannel } from '../../src/channels/workbuddy-intl/index.js';
 
-describe('Task 4 / M2: WorkBuddy CN & Intl Pods (5.13.2/5.12.5 Disguise, Real Billing, Refresh & Growth)', () => {
-  it('replicates exact CN 5.13.2 and Intl 5.12.5 headers including workbuddy-ai CLI/2.181.0', () => {
+describe('Task 4 / M2: WorkBuddy CN & Intl Pods (5.13.2/5.13.4 Disguise, Real Billing, Refresh & Growth)', () => {
+  it('replicates exact CN 5.13.2 and Intl 5.13.4 headers including workbuddy-ai CLI/2.181.0', () => {
     const cnAcc: any = {
       id: 'workbuddy-cn-1',
       channelId: 'workbuddy-cn',
@@ -28,8 +28,8 @@ describe('Task 4 / M2: WorkBuddy CN & Intl Pods (5.13.2/5.12.5 Disguise, Real Bi
       fingerprint: {},
     };
     const intlHeaders = buildWorkBuddyChatHeaders(intlAcc, 'intl');
-    expect(intlHeaders['User-Agent']).toBe('WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
-    expect(intlHeaders['X-IDE-Version']).toBe('5.12.5');
+    expect(intlHeaders['User-Agent']).toBe('WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.181.0');
+    expect(intlHeaders['X-IDE-Version']).toBe('5.13.4');
     expect(intlHeaders['Origin']).toBeUndefined();
     expect(intlHeaders['X-Domain']).toBe('www.workbuddy.ai');
   });

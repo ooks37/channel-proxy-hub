@@ -11,7 +11,7 @@ export const DOUBAO_WORK_AID = '1044603';
 export const DOUBAO_IDENTITY_AID = '582478';
 export const DOUBAO_VERSION_CODE = '20800';
 export const DOUBAO_RUNTIME_VERSION = '3.42.2';
-export const DOUBAO_DEFAULT_PC_VERSION = '3.51.0';
+export const DOUBAO_DEFAULT_PC_VERSION = '3.51.4';
 export const DOUBAO_DEFAULT_MAX_HISTORY_CHARS = 24_000;
 
 export const DOUBAO_ROUTES = Object.freeze({

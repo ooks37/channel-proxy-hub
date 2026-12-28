@@ -391,7 +391,7 @@ export function createMiniMaxCodeChannel(transport, edition = 'cn') {
             const accessToken = String(creds.accessToken || '').trim();
             if (!accessToken) throw new Error(`${site.name} 账号缺少 accessToken`);
             const upstreamModel = String(req.upstreamModel || req.model || 'MiniMax-M4').replace(/^(?:minimax-code(?:-cn|-intl|-global)?)\//i, '').trim();
-            const rawAnthropic = req.inboundProtocol === 'anthropic-messages' && req.rawBody && typeof req.rawBody === 'object'
+            const rawAnthropic = req.rawProtocol === 'anthropic' && req.rawBody && typeof req.rawBody === 'object'
                 ? sanitizeThirdPartyAnthropicBody({ ...req.rawBody, model: upstreamModel, stream: req.stream !== undefined ? Boolean(req.stream) : true })
                 : openAiChatToAnthropicBody({ ...(req.body || {}), model: upstreamModel, stream: req.stream !== undefined ? Boolean(req.stream) : true }, upstreamModel);
             const sessionId = String(req.stickyKey || crypto.randomUUID());

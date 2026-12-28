@@ -293,7 +293,7 @@ export function createFactoryChannel(transport) {
             const { wire, provider } = inferFactoryWire(upstreamModel);
 
             if (wire === 'anthropic') {
-                const body = req.inboundProtocol === 'anthropic-messages' && req.rawBody && typeof req.rawBody === 'object'
+                const body = req.rawProtocol === 'anthropic' && req.rawBody && typeof req.rawBody === 'object'
                     ? sanitizeThirdPartyAnthropicBody({ ...req.rawBody, model: upstreamModel, stream: req.stream !== undefined ? Boolean(req.stream) : true })
                     : openAiChatToAnthropicBody({ ...(req.body || {}), model: upstreamModel, stream: req.stream !== undefined ? Boolean(req.stream) : true }, upstreamModel);
                 return {
@@ -305,9 +305,9 @@ export function createFactoryChannel(transport) {
                 };
             }
             if (wire === 'responses') {
-                const rawBody = req.inboundProtocol === 'openai-responses' && req.rawBody && typeof req.rawBody === 'object'
+                const rawBody = req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object'
                     ? sanitizeNativeResponsesBody({ ...req.rawBody, model: upstreamModel, stream: req.stream !== undefined ? Boolean(req.stream) : true })
-                    : openAiChatToResponsesBody({ ...(req.body || {}), model: upstreamModel, stream: req.stream !== undefined ? Boolean(req.stream) : true }, upstreamModel);
+                    : openAiChatToResponsesBody(req.body || {}, upstreamModel, req.stream);
                 return {
                     method: 'POST',
                     url: `${base}/api/llm/o/v1/responses`,

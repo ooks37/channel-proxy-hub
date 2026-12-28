@@ -6,20 +6,20 @@ const PROBE_TIMEOUT_MS = 12_000;
 
 export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     workbuddyCn: { version: '5.13.2', label: 'WorkBuddy 国内版', source: 'https://www.workbuddy.cn/v2/update' },
-    workbuddyIntl: { version: '5.12.5', label: 'WorkBuddy 国际版', source: 'https://www.workbuddy.ai/v2/update' },
+    workbuddyIntl: { version: '5.13.4', label: 'WorkBuddy 国际版', source: 'https://www.workbuddy.ai/v2/update' },
     autoclawCn: { version: '2.9.0', label: 'AutoClaw 国内版', source: 'https://autoglm.aminer.cn/.../latest.yml' },
     autoclawIntl: { version: '2.9.1', label: 'AutoClaw 国际版', source: 'https://autoglm-public-oss.z.ai/.../latest.yml' },
     raccoon: { version: '1.3.6', label: 'Raccoon 小浣熊', source: 'https://www.xiaohuanxiong.com/download/catalog' },
     codearts: { version: '26.11.400', label: 'CodeArts 插件', source: 'VS Code Marketplace (HuaweiCloud.vscode-codebot)' },
     modelscopeSdk: { version: '1.40.3', label: 'ModelScope SDK', source: 'https://pypi.org/pypi/modelscope/json' },
-    qoder: { version: '1.2.3', label: 'Qoder CLI', source: 'https://registry.npmmirror.com/@qoder-ai/qodercli/latest' },
+    qoder: { version: '1.2.6', label: 'Qoder CLI', source: 'https://registry.npmmirror.com/@qoder-ai/qodercli/latest' },
     opencode: { version: '2.6.7', label: 'OpenCode CLI', source: 'https://github.com/anomalyco/opencode/releases/latest' },
     zcode: { version: '4.2.1', label: 'ZCode Desktop', source: 'https://zcode.z.ai/api/v1/releases/electron/manifest' },
-    doubao: { version: '3.51.0', label: '豆包 / 豆包工作 PC', source: 'https://www.doubao.com/chat/ (_ROUTER_DATA pc_version)' },
-    phanthyWork: { version: '2.56.1', label: 'PhanthyWork 桌面端', source: 'https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/releases/work/updater-v3/windows-x86_64.json' },
+    doubao: { version: '3.51.4', label: '豆包 / 豆包工作 PC', source: 'https://www.doubao.com/chat/ (_ROUTER_DATA pc_version)' },
+    phanthyWork: { version: '2.56.3', label: 'PhanthyWork 桌面端', source: 'https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/releases/work/updater-v3/windows-x86_64.json' },
     phanthyLauncher: { version: '0.4.4', label: 'Phanthy Code Launcher', source: 'https://registry.npmmirror.com/phanthy-code-launcher/latest' },
     chrome: { version: '159.0.8154.112', label: 'Chrome Stable', source: 'chrome-for-testing last-known-good-versions' },
-    codex: { version: '0.179.0', label: 'OpenAI Codex CLI', source: 'https://registry.npmjs.org/@openai/codex/latest' },
+    codex: { version: '0.180.0', label: 'OpenAI Codex CLI', source: 'https://registry.npmjs.org/@openai/codex/latest' },
     gemini: { version: '1.0.0', label: 'Gemini Web (gemini.google.com)', source: 'manual (web build label cfb2h synced per account at init)' },
     geminiCli: { version: '0.74.1', label: 'Gemini CLI (legacy CloudCode reference)', source: 'https://registry.npmjs.org/@google/gemini-cli/latest' },
     antigravity: { version: '1.6.2', label: 'Antigravity CLI (agy)', source: 'manual (agy 1.6.2 binary)' },
@@ -27,8 +27,8 @@ export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     trae: { version: '3.6.38', label: 'Trae 国际 IDE', source: 'https://api.trae.ai/icube/api/v1/native/version/trae/latest' },
     loomy: { version: '2.0.2', label: '讯飞 Loomy 桌面端', source: 'https://loomyad.xunfei.cn/api/v1/version/latest' },
     kimiCodeCli: { version: '1.52.0', label: 'Kimi Code CLI', source: 'https://pypi.org/pypi/kimi-cli/json' },
-    openaiJs: { version: '7.81.0', label: 'OpenAI JS SDK (ModelScope)', source: 'https://registry.npmmirror.com/openai/latest' },
-    aiSdkUtils: { version: '5.0.98', label: 'AI SDK Provider Utils (OpenCode)', source: 'https://registry.npmmirror.com/@ai-sdk/provider-utils/latest' },
+    openaiJs: { version: '7.82.1', label: 'OpenAI JS SDK (ModelScope)', source: 'https://registry.npmmirror.com/openai/latest' },
+    aiSdkUtils: { version: '5.0.99', label: 'AI SDK Provider Utils (OpenCode)', source: 'https://registry.npmmirror.com/@ai-sdk/provider-utils/latest' },
 });
 
 // Clients without any public upstream version source (manual-only binaries). They remain in
@@ -63,7 +63,7 @@ export function compareSemver(a, b) {
 
 function sanitizeVersion(raw) {
     const v = String(raw || '').trim().replace(/^v/i, '');
-    return SAFE_VERSION_RE.test(v) ? v : null;
+    return SAFE_VERSION_RE.test(v) && compareSemver(v, '0.0.0') > 0 ? v : null;
 }
 
 export function getDynamicClientVersion(key, fallback) {
@@ -293,7 +293,10 @@ export async function probeVersion(key, fetcher) {
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        return sanitizeVersion(data?.version);
+        const direct = sanitizeVersion(data?.version);
+        if (direct) return direct;
+        const m = /PhanthyWork-(\d+\.\d+\.\d+)/i.exec(String(data?.url || ''));
+        return m?.[1] ? sanitizeVersion(m[1]) : null;
     }
     if (key === 'phanthyLauncher') {
         for (const pUrl of [

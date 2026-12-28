@@ -64,6 +64,54 @@ describe('Magpie Reverse-Proxy Channel Expansion (11 pods)', () => {
     }
   });
 
+  const transport = { requestJson: vi.fn() } as any;
+  it.each([
+    ['Muse', createMuseChannel(transport), { apiKey: 'LLM|111|abc' }],
+    ['Copilot', createGitHubCopilotChannel(transport), { accessToken: 'test' }],
+    ['Factory', createFactoryChannel(transport), { apiKey: 'fk-test' }],
+    ['Bailu', createBailuCodeChannel(transport), { apiKey: 'sk-test' }],
+  ] as const)('%s preserves native Responses input using gateway fields', async (_, pod, credentials) => {
+    const input = [{ type: 'message', role: 'user', content: 'native input' }];
+    const prep = await pod.prepareChatRequest({ id: 'test', credentials } as any, {
+      protocol: 'responses', rawProtocol: 'responses', model: 'gpt-5.2-codex',
+      rawBody: { input }, body: { messages: [] }, stream: false,
+    });
+    expect(prep.url).toMatch(/\/responses$/);
+    expect(prep.body).toMatchObject({ input, stream: false });
+  });
+
+  it.each([
+    ['MiniMax CN', createMiniMaxCodeChannel(transport, 'cn')],
+    ['MiniMax Intl', createMiniMaxCodeChannel(transport, 'intl')],
+    ['Factory', createFactoryChannel(transport)],
+  ] as const)('%s preserves native Messages parameters', async (_, pod) => {
+    const prep = await pod.prepareChatRequest({ id: 'test', credentials: { accessToken: 'test' } } as any, {
+      protocol: 'anthropic', rawProtocol: 'anthropic', model: 'claude-sonnet-4-6', stream: false,
+      rawBody: { max_tokens: 721, messages: [{ role: 'user', content: 'hello' }] }, body: { messages: [] },
+    });
+    expect(prep.body).toMatchObject({ max_tokens: 721, stream: false });
+  });
+
+  it.each([
+    ['Bailu', createBailuCodeChannel(transport)],
+    ['Nous', createNousChannel(transport)],
+  ] as const)('%s routes embeddings without chat parameters', async (_, pod) => {
+    const prep = await pod.prepareChatRequest({ id: 'test', credentials: { apiKey: 'sk-test', accessToken: 'test' } } as any, {
+      protocol: 'embeddings', rawProtocol: 'embeddings', model: 'embed', rawBody: { input: ['one', 'two'] },
+    });
+    expect(prep.url).toMatch(/\/embeddings$/);
+    expect(prep.body).toEqual({ input: ['one', 'two'], model: 'embed' });
+  });
+
+  it('Factory honors non-streaming Chat when converting to Responses after a protocol override', async () => {
+    const prep = await createFactoryChannel(transport).prepareChatRequest({ id: 'test', credentials: { apiKey: 'fk-test' } } as any, {
+      protocol: 'responses', rawProtocol: 'openai', model: 'gpt-5.2-codex', stream: false,
+      body: { messages: [{ role: 'user', content: 'converted' }] }, rawBody: { messages: [] },
+    });
+    expect(prep.body.stream).toBe(false);
+    expect(prep.body.input[0].content[0].text).toBe('converted');
+  });
+
   it('Muse Code: parses auth.json/LLM|/dca:, rewrites Responses body, signs contributor headers, parses 5h/7d quota', async () => {
     const p1 = parseMuseAuthInput(JSON.stringify({
       providers: { meta: { access_token: 'dca:tok123', api_key: 'LLM|987654|secret', user_email: 'dev@meta.test' } },
@@ -211,7 +259,7 @@ describe('Magpie Reverse-Proxy Channel Expansion (11 pods)', () => {
     const mbPod = createMoBookChannel({ requestJson: vi.fn() } as any);
     const mbImg = await mbPod.prepareChatRequest(
       { id: 'mb-1', credentials: { apiKey: 'dcg-test' } } as any,
-      { endpointPath: '/v1/images/generations', model: 'mobook-img', rawBody: { model: 'mobook-img', prompt: 'a cat' } },
+      { protocol: 'images', rawProtocol: 'images', model: 'mobook-img', rawBody: { model: 'mobook-img', prompt: 'a cat' } },
     );
     expect(mbImg.url).toBe('https://model-gateway.shuwenda.com/v3/images/generations');
     expect(mbImg.body.model).toBeUndefined();
@@ -234,7 +282,7 @@ describe('Magpie Reverse-Proxy Channel Expansion (11 pods)', () => {
     const blPod = createBailuCodeChannel({ requestJson: vi.fn() } as any);
     const blMsg = await blPod.prepareChatRequest(
       { id: 'bl-1', credentials: { apiKey: 'sk-bailu' } } as any,
-      { inboundProtocol: 'anthropic-messages', model: 'claude-sonnet-4-6', upstreamModel: 'claude-sonnet-4-6', rawBody: { model: 'claude-sonnet-4-6', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] } },
+      { protocol: 'anthropic', rawProtocol: 'anthropic', model: 'claude-sonnet-4-6', upstreamModel: 'claude-sonnet-4-6', rawBody: { model: 'claude-sonnet-4-6', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] } },
     );
     expect(blMsg.url).toBe('https://bailucode.com/openapi/v1/messages');
     expect(blMsg.upstreamProtocol).toBe('anthropic-messages');

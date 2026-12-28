@@ -270,7 +270,7 @@ export function buildDesktopInferenceProofHeaders({
 }
 
 export function getPhanthyDesktopVersion() {
-    return getDynamicClientVersion('phanthyWork', '2.56.1');
+    return getDynamicClientVersion('phanthyWork', '2.56.3');
 }
 
 export function getPhanthyLauncherVersion() {

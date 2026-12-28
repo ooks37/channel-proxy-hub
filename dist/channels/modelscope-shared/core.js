@@ -9,8 +9,8 @@ export function getModelScopeWebUa() {
 }
 // api-inference.modelscope.cn is an OpenAI-compatible endpoint; real callers
 // reach it through the official OpenAI SDK, whose own User-Agent is OpenAI/JS <ver>.
-export const MODELSCOPE_OPENAI_JS_VERSION = '7.81.0';
-export const MODELSCOPE_SDK_UA = 'OpenAI/JS 7.81.0';
+export const MODELSCOPE_OPENAI_JS_VERSION = '7.82.1';
+export const MODELSCOPE_SDK_UA = 'OpenAI/JS 7.82.1';
 export function getModelScopeSdkUa() {
     return `OpenAI/JS ${getDynamicClientVersion('openaiJs', MODELSCOPE_OPENAI_JS_VERSION)}`;
 }

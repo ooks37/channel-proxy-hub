@@ -245,7 +245,7 @@ export function createNousChannel(transport) {
             if (!accessToken) throw new Error('Nous Portal 账号缺少 accessToken');
             const baseUrl = normalizeNousInferenceUrl(creds.baseUrl);
             const upstreamModel = String(req.upstreamModel || req.model || 'Hermes-4-70B').replace(/^(?:nous|nous-portal)\//i, '').trim();
-            const isEmbeddings = req.endpointPath === '/v1/embeddings';
+            const isEmbeddings = req.protocol === 'embeddings';
             return {
                 method: 'POST',
                 url: `${baseUrl}${isEmbeddings ? '/embeddings' : '/chat/completions'}`,

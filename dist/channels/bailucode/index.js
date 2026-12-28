@@ -222,7 +222,7 @@ export function createBailuCodeChannel(transport) {
             const baseUrl = normalizeBailuBaseUrl(creds.baseUrl);
             const upstreamModel = String(req.upstreamModel || req.model || 'claude-sonnet-4-6').replace(/^bailucode\//i, '').trim();
 
-            if (req.endpointPath === '/v1/embeddings') {
+            if (req.protocol === 'embeddings') {
                 return {
                     method: 'POST',
                     url: `${baseUrl}/embeddings`,
@@ -231,7 +231,7 @@ export function createBailuCodeChannel(transport) {
                     upstreamProtocol: 'openai-chat',
                 };
             }
-            if (req.inboundProtocol === 'anthropic-messages') {
+            if (req.rawProtocol === 'anthropic') {
                 const body = req.rawBody && typeof req.rawBody === 'object'
                     ? sanitizeThirdPartyAnthropicBody({ ...req.rawBody, model: upstreamModel, stream: req.stream !== undefined ? Boolean(req.stream) : true })
                     : openAiChatToAnthropicBody({ ...(req.body || {}), model: upstreamModel, stream: req.stream !== undefined ? Boolean(req.stream) : true }, upstreamModel);
@@ -249,7 +249,7 @@ export function createBailuCodeChannel(transport) {
                     upstreamProtocol: 'anthropic-messages',
                 };
             }
-            if (req.inboundProtocol === 'openai-responses' && req.rawBody && typeof req.rawBody === 'object') {
+            if (req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object') {
                 return {
                     method: 'POST',
                     url: `${baseUrl}/responses`,
