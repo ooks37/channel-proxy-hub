@@ -26,6 +26,17 @@ import { createBohriumChannel } from './bohrium/index.js';
 import { createCodexChannel } from './codex/index.js';
 import { createGeminiChannel } from './gemini/index.js';
 import { createAntigravityChannel } from './antigravity/index.js';
+import { createMuseChannel } from './muse/index.js';
+import { createGitHubCopilotChannel } from './github-copilot/index.js';
+import { createMiniMaxCodeCnChannel } from './minimax-code-cn/index.js';
+import { createMiniMaxCodeIntlChannel } from './minimax-code-intl/index.js';
+import { createMoBookChannel } from './mobook/index.js';
+import { createMeooChannel } from './meoo/index.js';
+import { createBailuCodeChannel } from './bailucode/index.js';
+import { createOpenDesignChannel } from './opendesign/index.js';
+import { createClineChannel } from './cline/index.js';
+import { createFactoryChannel } from './factory/index.js';
+import { createNousChannel } from './nous/index.js';
 import { createCustomApiChannel } from './custom-api/index.js';
 export function createChannelRegistry(transport) {
     const raw = {
@@ -56,6 +67,17 @@ export function createChannelRegistry(transport) {
         codex: createCodexChannel(transport),
         gemini: createGeminiChannel(transport),
         antigravity: createAntigravityChannel(transport),
+        muse: createMuseChannel(transport),
+        'github-copilot': createGitHubCopilotChannel(transport),
+        'minimax-code-cn': createMiniMaxCodeCnChannel(transport),
+        'minimax-code-intl': createMiniMaxCodeIntlChannel(transport),
+        mobook: createMoBookChannel(transport),
+        meoo: createMeooChannel(transport),
+        bailucode: createBailuCodeChannel(transport),
+        opendesign: createOpenDesignChannel(transport),
+        cline: createClineChannel(transport),
+        factory: createFactoryChannel(transport),
+        nous: createNousChannel(transport),
         'custom-api': createCustomApiChannel(transport),
     };
     for (const pod of Object.values(raw)) {

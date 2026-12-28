@@ -2859,7 +2859,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const latencyMs = Date.now() - startMs;
                 const adaptedResData = (prepared.responseAdapter === 'gemini-imagen' || prepared.responseAdapter === 'gemini-inline-image')
                     ? adaptGeminiImageResponseToOpenAi(prepared.responseAdapter, res.data)
-                    : res.data;
+                    : (prepared.responseAdapter === 'unwrap-data-envelope' && res.data && typeof res.data === 'object' && Array.isArray(res.data.data?.choices))
+                        ? res.data.data
+                        : res.data;
                 const usage = extractUsageTokens(adaptedResData);
                 const outputTps = computeOutputTps(usage.output, latencyMs, latencyMs);
                 const outPayload = adaptedResData && typeof adaptedResData === 'object' && !Array.isArray(adaptedResData) && !isNonChatReq

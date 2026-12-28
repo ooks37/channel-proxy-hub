@@ -97,7 +97,7 @@ export function registerAdminChannelLoginRoutes(app, deps, helpers) {
                 commitAutoProxyIfNeeded(resolvedPx);
             }
             if (result.account) {
-                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
+                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity', 'muse', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo', 'bailucode', 'opendesign', 'cline', 'factory', 'nous'].includes(channelId)) {
                     triggerBestEffortChannelModelSync(channelId, result.account.id);
                 }
                 triggerBestEffortQuotaProbe(channelId, result.account.id);
@@ -398,6 +398,47 @@ export function registerAdminChannelLoginRoutes(app, deps, helpers) {
             const safeMsg = String(err?.message || 'PhanthyWork 短信验证码登录失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
             console.warn(`[PhanthyWorkLogin] sms/verify failed: ${safeMsg}`);
             return reply.code(400).send({ error: err?.message || 'PhanthyWork 短信验证码登录失败' });
+        }
+    });
+    app.post('/api/channels/mobook/login/sms/send', async (req, reply) => {
+        const body = req.body || {};
+        let resolvedPx = null;
+        try {
+            resolvedPx = resolveRequestedProxy('mobook', body, { advance: false });
+            const res = await deps.loginManager.sendMoBookSmsLogin({
+                proxyMode: resolvedPx.proxyMode,
+                proxyId: resolvedPx.proxyId,
+                phone: String(body.phone || ''),
+                accountName: body.accountName ? String(body.accountName) : undefined,
+            });
+            commitAutoProxyIfNeeded(resolvedPx);
+            return res;
+        }
+        catch (err) {
+            const rotated = rotateAutoProxyOnRetryableFailure(resolvedPx, err);
+            return reply.code(err?.statusCode || 400).send({
+                error: err?.message || '发送书灵墨宝短信验证码失败',
+                ...(rotated ? { proxyRotated: true } : {}),
+            });
+        }
+    });
+    app.post('/api/channels/mobook/login/sms/verify', async (req, reply) => {
+        const body = req.body || {};
+        try {
+            const res = await deps.loginManager.verifyMoBookSmsLogin({
+                loginId: String(body.loginId || ''),
+                code: String(body.code || ''),
+                accountName: body.accountName ? String(body.accountName) : undefined,
+            });
+            triggerBestEffortChannelModelSync('mobook', res.account.id);
+            triggerBestEffortQuotaProbe('mobook', res.account.id);
+            return {
+                session: res.session,
+                account: deps.accountRepo.toPublicAccount(res.account),
+            };
+        }
+        catch (err) {
+            return reply.code(400).send({ error: err?.message || '书灵墨宝短信验证码登录失败' });
         }
     });
     app.post('/api/channels/autoclaw-intl/login/oauth-captcha-config', async (req, reply) => {

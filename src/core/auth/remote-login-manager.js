@@ -28,6 +28,16 @@ import { buildKiroTokenCredentials } from '../../channels/kiro/index.js';
 import { QuickLoginFlow, buildAwsQuickTokenCredentials } from '../../channels/aws-quick/index.js';
 import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, getPhanthyWebLoginUa, buildNextActionMultipartBody, buildPhanthyAuthorizeUrl, discoverPhanthyLoginConfig, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, formatCookieHeader, generatePhanthyPkcePair, maskPhanthyPhone, mergeSetCookieHeader, normalizePhanthyPhone, parseNextActionFlightPayload, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation, resolvePhanthyBaseUrl } from '../../channels/phanthy-work/index.js';
 import { BOHRIUM_DESKTOP_LOGIN_URL, BOHRIUM_INTL_LOGIN_URL, bootstrapBohriumAccount, parseBohriumSessionInput, resolveBohriumBaseUrl } from '../../channels/bohrium/index.js';
+import { initMuseDeviceLogin, mintMuseApiKey, parseMuseAuthInput, pollMuseDeviceLogin } from '../../channels/muse/index.js';
+import { exchangeCopilotToken, initCopilotDeviceLogin, parseCopilotAuthInput, pollCopilotDeviceLogin } from '../../channels/github-copilot/index.js';
+import { initMiniMaxDeviceLogin, parseMiniMaxAuthInput, pollMiniMaxDeviceLogin } from '../../channels/minimax-shared/index.js';
+import { fetchMoBookApiKey, parseMoBookAuthInput, sendMoBookSms, verifyMoBookSms } from '../../channels/mobook/index.js';
+import { ensureMeooProjectAk, initMeooDeviceLogin, parseMeooAuthInput, pollMeooDeviceLogin } from '../../channels/meoo/index.js';
+import { parseBailuCodeAuthInput } from '../../channels/bailucode/index.js';
+import { initOpenDesignDeviceLogin, parseOpenDesignAuthInput, pollOpenDesignDeviceLogin } from '../../channels/opendesign/index.js';
+import { initClineDeviceLogin, parseClineAuthInput, pollClineDeviceLogin } from '../../channels/cline/index.js';
+import { fetchFactoryWhoami, initFactoryDeviceLogin, parseFactoryAuthInput, pollFactoryDeviceLogin } from '../../channels/factory/index.js';
+import { initNousDeviceLogin, parseNousAuthInput, pollNousDeviceLogin } from '../../channels/nous/index.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 /**
  * Guard against legacy/shared UI state leaking OpenCode Zen's default baseUrl
@@ -482,7 +492,10 @@ export class RemoteLoginManager {
             const incomingExtraKey = channelId === 'officeace' ? String(creds.accountId || creds.modelAppKey || '').trim()
                 : (channelId === 'doubao' || channelId === 'doubao-work') ? String(creds.sessionid || '').trim()
                     : channelId === 'stepcode' ? String(creds.apiKey || '').trim()
-                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(creds.accountUuid || creds.email || creds.refreshToken || '').trim() : channelId === 'bohrium' ? String(creds.uid || creds.apiKey || creds.brmToken || '').trim() : channelId === 'codex' ? String(creds.chatgptUserId || creds.accountId || creds.email || creds.refreshToken || '').trim() : channelId === 'antigravity' ? String(creds.email || creds.projectId || creds.refreshToken || '').trim() : channelId === 'gemini' ? String(creds.psid || extractCookieValue(creds.cookieHeader || '', '__Secure-1PSID') || creds.email || '').trim() : '';
+                        : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(creds.accountUuid || creds.email || creds.refreshToken || '').trim() : channelId === 'bohrium' ? String(creds.uid || creds.apiKey || creds.brmToken || '').trim() : channelId === 'codex' ? String(creds.chatgptUserId || creds.accountId || creds.email || creds.refreshToken || '').trim() : channelId === 'antigravity' ? String(creds.email || creds.projectId || creds.refreshToken || '').trim() : channelId === 'gemini' ? String(creds.psid || extractCookieValue(creds.cookieHeader || '', '__Secure-1PSID') || creds.email || '').trim()
+                            : ['muse', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo', 'bailucode', 'opendesign', 'cline', 'factory', 'nous'].includes(channelId)
+                                ? String(creds.email || creds.login || creds.username || creds.apiKey || creds.runtimeKey || creds.controlKey || creds.tk || creds.refreshToken || creds.accessToken || '').trim()
+                                : '';
             if (incomingUid || incomingPhone || incomingAk || incomingOcKey || incomingExtraKey) {
                 const existing = this.accountRepo.listByChannel(channelId).find((acc) => {
                     const c = acc.credentials || {};
@@ -493,7 +506,10 @@ export class RemoteLoginManager {
                     const accExtraKey = channelId === 'officeace' ? String(c.accountId || c.modelAppKey || '').trim()
                         : (channelId === 'doubao' || channelId === 'doubao-work') ? String(c.sessionid || '').trim()
                             : channelId === 'stepcode' ? String(c.apiKey || '').trim()
-                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(c.accountUuid || c.email || c.refreshToken || '').trim() : channelId === 'bohrium' ? String(c.uid || c.apiKey || c.brmToken || '').trim() : channelId === 'codex' ? String(c.chatgptUserId || c.accountId || c.email || c.refreshToken || '').trim() : channelId === 'antigravity' ? String(c.email || c.projectId || c.refreshToken || '').trim() : channelId === 'gemini' ? String(c.psid || extractCookieValue(c.cookieHeader || '', '__Secure-1PSID') || c.email || '').trim() : '';
+                                : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(c.accountUuid || c.email || c.refreshToken || '').trim() : channelId === 'bohrium' ? String(c.uid || c.apiKey || c.brmToken || '').trim() : channelId === 'codex' ? String(c.chatgptUserId || c.accountId || c.email || c.refreshToken || '').trim() : channelId === 'antigravity' ? String(c.email || c.projectId || c.refreshToken || '').trim() : channelId === 'gemini' ? String(c.psid || extractCookieValue(c.cookieHeader || '', '__Secure-1PSID') || c.email || '').trim()
+                                    : ['muse', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo', 'bailucode', 'opendesign', 'cline', 'factory', 'nous'].includes(channelId)
+                                        ? String(c.email || c.login || c.username || c.apiKey || c.runtimeKey || c.controlKey || c.tk || c.refreshToken || c.accessToken || '').trim()
+                                        : '';
                     if (incomingUid && accUid)
                         return incomingUid === accUid;
                     if (!incomingUid && incomingPhone && accPhone)
@@ -930,7 +946,7 @@ export class RemoteLoginManager {
         }
     }
     async handleDirectTokenMode(input, loginId, defaultName, now, expiresAt, proxy = null) {
-        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.brmToken || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || (input.channelId === 'aws-quick' ? (input.idToken || input.refreshToken) : '') || (input.channelId === 'kiro' || input.channelId === 'phanthy-work' || input.channelId === 'codex' || input.channelId === 'antigravity' ? input.refreshToken : '') || '').trim();
+        const rawToken = (input.accessToken || input.apiKey || input.jwt || input.brmToken || input.sessionJson || input.cookieHeader || input.modelAppKey || input.workToken || (input.channelId === 'aws-quick' ? (input.idToken || input.refreshToken) : '') || (['kiro', 'phanthy-work', 'codex', 'antigravity', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'cline', 'factory', 'nous'].includes(input.channelId) ? input.refreshToken : '') || '').trim();
         if (!rawToken) {
             throw new Error('请输入有效的访问令牌 / API Key / JWT');
         }
@@ -1338,6 +1354,196 @@ export class RemoteLoginManager {
                 derivedName = credentials.nickname || `Bohrium-${credentials.uid}`;
             }
             maxConcurrency = 8;
+        }
+        else if (input.channelId === 'muse') {
+            const parsed = parseMuseAuthInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                apiKey: input.apiKey || (rawToken.startsWith('LLM|') ? rawToken : ''),
+                accessToken: input.accessToken || (rawToken.startsWith('dca:') ? rawToken : ''),
+                baseUrl: sanitizeForeignBaseUrl(input.baseUrl || input.endpoint || '', 'muse'),
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('Meta Muse Code 必须提供 LLM| Key、dca: Token 或 ~/.config/muse/auth.json');
+            }
+            credentials = parsed.credentials;
+            if (credentials.accessToken && !credentials.apiKey) {
+                try {
+                    const doReq = (opts) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, opts);
+                    const minted = await mintMuseApiKey(doReq, credentials.accessToken);
+                    credentials = { ...credentials, apiKey: minted.apiKey, baseUrl: minted.baseUrl, ...(minted.email ? { email: minted.email } : {}), ...(minted.tierName ? { tierName: minted.tierName } : {}) };
+                } catch {}
+            }
+            if (!input.accountName?.trim() && derivedName === defaultName && (credentials.email || credentials.uid)) {
+                derivedName = credentials.email ? `Muse-${credentials.email}` : `Muse-${credentials.uid}`;
+            }
+            maxConcurrency = 8;
+        }
+        else if (input.channelId === 'github-copilot') {
+            const parsed = parseCopilotAuthInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                refreshToken: input.refreshToken || input.accessToken || (!rawToken.startsWith('{') ? rawToken : ''),
+                enterpriseUrl: input.domain || input.endpoint || '',
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('GitHub Copilot 必须提供 GitHub OAuth Token (gho_/ghu_) 或 OAuth JSON');
+            }
+            credentials = parsed.credentials;
+            if (credentials.refreshToken && !credentials.accessToken) {
+                try {
+                    const doReq = (opts) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, opts);
+                    const ex = await exchangeCopilotToken(doReq, credentials.refreshToken, credentials.enterpriseUrl || '');
+                    credentials = { ...credentials, accessToken: ex.accessToken, expiresAt: ex.expiresAt, copilotBase: ex.copilotBase };
+                } catch {}
+            }
+            if (!input.accountName?.trim() && derivedName === defaultName && credentials.login) {
+                derivedName = `Copilot-${credentials.login}`;
+            }
+            maxConcurrency = 4;
+        }
+        else if (input.channelId === 'minimax-code-cn' || input.channelId === 'minimax-code-intl') {
+            const parsed = parseMiniMaxAuthInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                accessToken: input.accessToken || (!rawToken.startsWith('{') ? rawToken : ''),
+                refreshToken: input.refreshToken || '',
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('MiniMax Code 必须提供 accessToken 或 refreshToken JSON');
+            }
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim() && derivedName === defaultName && (credentials.email || credentials.uid)) {
+                derivedName = `MiniMax-${credentials.email || String(credentials.uid).slice(-6)}`;
+            }
+            maxConcurrency = 4;
+        }
+        else if (input.channelId === 'mobook') {
+            const parsed = parseMoBookAuthInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                cookieHeader: input.cookieHeader || (rawToken.includes('_tk=') ? rawToken : ''),
+                apiKey: input.apiKey || (/^dcg-/i.test(rawToken) ? rawToken : ''),
+                uid: input.uid || '',
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('书灵墨宝必须提供 API Key (dcg-...) 或完整 Cookie (_tk=...; _uid=...)');
+            }
+            credentials = parsed.credentials;
+            if (credentials.tk && !credentials.apiKey) {
+                try {
+                    const doReq = (opts) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, opts);
+                    const got = await fetchMoBookApiKey(doReq, credentials);
+                    credentials = { ...credentials, apiKey: got.apiKey, baseUrl: got.baseUrl };
+                } catch {}
+            }
+            if (!input.accountName?.trim() && derivedName === defaultName && (credentials.phone || credentials.uid)) {
+                derivedName = `墨宝-${credentials.phone ? credentials.phone.slice(-4) : credentials.uid}`;
+            }
+            maxConcurrency = 4;
+        }
+        else if (input.channelId === 'meoo') {
+            const parsed = parseMeooAuthInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                apiKey: input.apiKey || (/^meoo_ak_/i.test(rawToken) ? rawToken : ''),
+                projectAk: !rawToken.startsWith('{') && !/^meoo_ak_/i.test(rawToken) ? rawToken : '',
+                cookieHeader: input.cookieHeader || '',
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('秒悟 Meoo 必须提供个人 AK (meoo_ak_...)、项目 AK 或含 apiKey 的 JSON');
+            }
+            credentials = parsed.credentials;
+            if (credentials.apiKey && !credentials.projectAk) {
+                try {
+                    const doReq = (opts) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, opts);
+                    const got = await ensureMeooProjectAk(doReq, credentials);
+                    credentials = { ...credentials, projectAk: got.projectAk, ...(got.project ? { project: got.project } : {}), ...(got.uid ? { uid: got.uid } : {}) };
+                } catch {}
+            }
+            if (!input.accountName?.trim() && derivedName === defaultName && (credentials.username || credentials.uid)) {
+                derivedName = `Meoo-${credentials.username || credentials.uid}`;
+            }
+            maxConcurrency = 4;
+        }
+        else if (input.channelId === 'bailucode') {
+            const parsed = parseBailuCodeAuthInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                apiKey: input.apiKey || (/^sk-/i.test(rawToken) ? rawToken : ''),
+                cookieHeader: input.cookieHeader || (!rawToken.startsWith('{') && !/^sk-/i.test(rawToken) ? rawToken : ''),
+                baseUrl: sanitizeForeignBaseUrl(input.baseUrl || input.endpoint || '', 'bailucode'),
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('白鹿 BAILU 必须提供 API Key (sk-...) 或通行证 Cookie');
+            }
+            credentials = parsed.credentials;
+            maxConcurrency = 4;
+        }
+        else if (input.channelId === 'opendesign') {
+            const parsed = parseOpenDesignAuthInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                apiKey: input.apiKey || (!rawToken.startsWith('{') ? rawToken : ''),
+                workspaceId: input.projectId || '',
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('Open Design 必须提供 runtimeKey (sk-amr-...) 或 controlKey (vela_ctrl_...)');
+            }
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim() && derivedName === defaultName && credentials.email) {
+                derivedName = `OpenDesign-${credentials.email}`;
+            }
+            maxConcurrency = 4;
+        }
+        else if (input.channelId === 'cline') {
+            const parsed = parseClineAuthInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                apiKey: input.apiKey || (!rawToken.startsWith('{') && !input.refreshToken ? rawToken : ''),
+                accessToken: input.accessToken || '',
+                refreshToken: input.refreshToken || '',
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('Cline 必须提供 API Key 或 WorkOS OAuth 凭据');
+            }
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim() && derivedName === defaultName && credentials.email) {
+                derivedName = `Cline-${credentials.email}`;
+            }
+            maxConcurrency = 4;
+        }
+        else if (input.channelId === 'factory') {
+            const parsed = parseFactoryAuthInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                apiKey: input.apiKey || (/^fk-/i.test(rawToken) ? rawToken : ''),
+                accessToken: input.accessToken || (!rawToken.startsWith('{') && !/^fk-/i.test(rawToken) ? rawToken : ''),
+                refreshToken: input.refreshToken || '',
+                orgId: input.orgId || '',
+                region: input.region || '',
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('Factory Droid 必须提供 API Key (fk-...) 或 WorkOS OAuth 凭据');
+            }
+            credentials = parsed.credentials;
+            try {
+                const doReq = (opts) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, opts);
+                const who = await fetchFactoryWhoami(doReq, credentials);
+                if (who) {
+                    if (who.orgId && !credentials.orgId) credentials.orgId = who.orgId;
+                    if (who.email && !credentials.email) credentials.email = who.email;
+                    if (who.region === 'eu') credentials.region = 'eu';
+                }
+            } catch {}
+            if (!input.accountName?.trim() && derivedName === defaultName && credentials.email) {
+                derivedName = `Factory-${credentials.email}`;
+            }
+            maxConcurrency = 4;
+        }
+        else if (input.channelId === 'nous') {
+            const parsed = parseNousAuthInput({
+                sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
+                accessToken: input.accessToken || (!rawToken.startsWith('{') ? rawToken : ''),
+                refreshToken: input.refreshToken || '',
+                baseUrl: sanitizeForeignBaseUrl(input.baseUrl || input.endpoint || '', 'nous'),
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('Nous Portal 必须提供 OAuth accessToken / refreshToken JSON');
+            }
+            credentials = parsed.credentials;
+            maxConcurrency = 4;
         }
                 else if (input.channelId === 'custom-api') {
             const baseUrl = String(input.baseUrl || input.endpoint || '').trim();
@@ -2129,6 +2335,15 @@ export class RemoteLoginManager {
         }
         if (input.channelId === 'kiro') {
             return this.startKiroOidcLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (['muse', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'meoo', 'opendesign', 'cline', 'factory', 'nous'].includes(input.channelId)) {
+            return this.startMagpieDeviceLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'mobook') {
+            throw new Error('书灵墨宝短信登录请使用 /api/channels/mobook/login/sms/send 与 /verify，或切换为粘贴 Cookie / API Key');
+        }
+        if (input.channelId === 'bailucode') {
+            throw new Error('白鹿 BAILU 请直接切换为「令牌/凭据直录」，粘贴 API Key (sk-...) 或通行证 Cookie');
         }
         if (input.channelId === 'autoclaw-cn') {
             throw new Error('AutoClaw 国内版请使用短信验证码登录 (/login/sms/send + /login/sms/verify) 或切换为手动粘贴 JWT');
@@ -6398,6 +6613,263 @@ export class RemoteLoginManager {
             }
         }, pollMs);
         session._internal.timer = timer;
+    }
+    async startMagpieDeviceLogin(input, loginId, defaultName, now, _expiresAt, exitLabel, proxy) {
+        const cid = input.channelId;
+        const doReq = (opts) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, opts);
+        let flow = null;
+        let label = cid;
+        if (cid === 'muse') {
+            flow = await initMuseDeviceLogin(doReq);
+            label = 'Meta Muse Code';
+        } else if (cid === 'github-copilot') {
+            flow = await initCopilotDeviceLogin(doReq, input.domain || input.endpoint || '');
+            label = 'GitHub Copilot';
+        } else if (cid === 'minimax-code-cn' || cid === 'minimax-code-intl') {
+            flow = await initMiniMaxDeviceLogin(doReq, cid === 'minimax-code-intl' ? 'intl' : 'cn');
+            label = cid === 'minimax-code-intl' ? 'MiniMax Code 国际版' : 'MiniMax Code 国内版';
+        } else if (cid === 'meoo') {
+            flow = await initMeooDeviceLogin(doReq);
+            label = '秒悟 Meoo';
+        } else if (cid === 'opendesign') {
+            flow = await initOpenDesignDeviceLogin(doReq);
+            label = 'Open Design Cloud';
+        } else if (cid === 'cline') {
+            flow = await initClineDeviceLogin(doReq);
+            label = 'Cline';
+        } else if (cid === 'factory') {
+            flow = await initFactoryDeviceLogin(doReq);
+            label = 'Factory Droid';
+        } else if (cid === 'nous') {
+            flow = await initNousDeviceLogin(doReq);
+            label = 'Nous Portal';
+        } else {
+            throw new Error(`不支持设备码授权的渠道: ${cid}`);
+        }
+        const session = {
+            loginId,
+            channelId: cid,
+            mode: 'poll',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: flow.authUrl,
+            ...(flow.userCode ? { userCode: flow.userCode } : {}),
+            exitLabel,
+            hint: flow.userCode
+                ? `请在浏览器打开授权链接并输入/确认设备码 ${flow.userCode}，授权通过后 ${label} 账号将自动入库…`
+                : `请在浏览器打开授权链接并确认登录，授权通过后 ${label} 账号将自动入库…`,
+            createdAt: now,
+            expiresAt: flow.expiresAt || (now + 10 * 60_000),
+            _internal: { flow, label },
+        };
+        this.sessions.set(loginId, session);
+        this.startMagpieDevicePolling(session, proxy);
+        await this.maybeLaunchCloudBrowser(input, session);
+        return this.publicSession(session);
+    }
+    startMagpieDevicePolling(session, proxy) {
+        const cid = session.channelId;
+        const intervalMs = Math.max(2500, Number(session._internal?.flow?.intervalMs) || 5000);
+        const timer = setInterval(async () => {
+            if (session.status !== 'pending') { this.stopTimer(session); return; }
+            if (Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                session.status = 'failed';
+                session.error = `${session._internal?.label || cid} 设备码授权已超时，请重新发起`;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '授权超时');
+                return;
+            }
+            if (!session._internal || session._internal.polling) return;
+            session._internal.polling = true;
+            try {
+                const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
+                const flow = session._internal.flow;
+                let pollRes = { status: 'pending' };
+                if (cid === 'muse') pollRes = await pollMuseDeviceLogin(doReq, flow.deviceCode);
+                else if (cid === 'github-copilot') pollRes = await pollCopilotDeviceLogin(doReq, flow.deviceCode, flow.enterpriseUrl || '');
+                else if (cid === 'minimax-code-cn' || cid === 'minimax-code-intl') pollRes = await pollMiniMaxDeviceLogin(doReq, cid === 'minimax-code-intl' ? 'intl' : 'cn', flow);
+                else if (cid === 'meoo') pollRes = await pollMeooDeviceLogin(doReq, flow.sessionId);
+                else if (cid === 'opendesign') pollRes = await pollOpenDesignDeviceLogin(doReq, flow);
+                else if (cid === 'cline') pollRes = await pollClineDeviceLogin(doReq, flow.deviceCode);
+                else if (cid === 'factory') pollRes = await pollFactoryDeviceLogin(doReq, flow.deviceCode);
+                else if (cid === 'nous') pollRes = await pollNousDeviceLogin(doReq, flow.deviceCode);
+
+                if (pollRes.status === 'pending' || pollRes.status === 'slow_down') return;
+                if (pollRes.status === 'failed' || pollRes.status === 'expired') {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = pollRes.error || `${session._internal?.label || cid} 授权失败`;
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, '授权失败');
+                    return;
+                }
+                if (pollRes.status !== 'approved') return;
+
+                this.stopTimer(session);
+                let creds = {};
+                let finalName = session.accountName;
+                let maxConcurrency = 4;
+                if (cid === 'muse') {
+                    const minted = await mintMuseApiKey(doReq, pollRes.accessToken);
+                    creds = {
+                        accessToken: pollRes.accessToken,
+                        apiKey: minted.apiKey,
+                        baseUrl: minted.baseUrl,
+                        ...(minted.email ? { email: minted.email } : {}),
+                        ...(minted.fullName ? { fullName: minted.fullName } : {}),
+                        ...(minted.tierName ? { tierName: minted.tierName } : {}),
+                    };
+                    if (finalName.startsWith('muse-') && (minted.email || minted.fullName)) finalName = `Muse-${minted.email || minted.fullName}`;
+                    maxConcurrency = 8;
+                } else if (cid === 'github-copilot') {
+                    const ex = await exchangeCopilotToken(doReq, pollRes.refreshToken, flow.enterpriseUrl || '').catch(() => null);
+                    creds = {
+                        refreshToken: pollRes.refreshToken,
+                        ...(ex?.accessToken ? { accessToken: ex.accessToken, expiresAt: ex.expiresAt, copilotBase: ex.copilotBase } : {}),
+                        ...(flow.enterpriseUrl ? { enterpriseUrl: flow.enterpriseUrl } : {}),
+                    };
+                } else if (cid === 'minimax-code-cn' || cid === 'minimax-code-intl') {
+                    creds = {
+                        accessToken: pollRes.accessToken,
+                        refreshToken: pollRes.refreshToken,
+                        expiresAt: pollRes.expiresAt,
+                        ...(pollRes.uid ? { uid: pollRes.uid, userId: pollRes.uid } : {}),
+                    };
+                    if (finalName.startsWith('minimax-') && pollRes.uid) finalName = `MiniMax-${String(pollRes.uid).slice(-6)}`;
+                } else if (cid === 'meoo') {
+                    creds = {
+                        apiKey: pollRes.apiKey,
+                        ...(pollRes.userId ? { uid: pollRes.userId, userId: pollRes.userId } : {}),
+                        ...(pollRes.username ? { username: pollRes.username } : {}),
+                    };
+                    const got = await ensureMeooProjectAk(doReq, creds).catch(() => null);
+                    if (got?.projectAk) creds = { ...creds, projectAk: got.projectAk, ...(got.project ? { project: got.project } : {}) };
+                    if (finalName.startsWith('meoo-') && (pollRes.username || pollRes.userId)) finalName = `Meoo-${pollRes.username || pollRes.userId}`;
+                } else if (cid === 'opendesign') {
+                    creds = {
+                        runtimeKey: pollRes.runtimeKey,
+                        controlKey: pollRes.controlKey,
+                        ...(pollRes.email ? { email: pollRes.email } : {}),
+                        ...(pollRes.uid ? { uid: pollRes.uid } : {}),
+                    };
+                    if (finalName.startsWith('opendesign-') && pollRes.email) finalName = `OpenDesign-${pollRes.email}`;
+                } else if (cid === 'cline') {
+                    creds = {
+                        accessToken: pollRes.accessToken,
+                        refreshToken: pollRes.refreshToken,
+                        expiresAt: pollRes.expiresAt,
+                        ...(pollRes.uid ? { uid: pollRes.uid } : {}),
+                        ...(pollRes.email ? { email: pollRes.email } : {}),
+                    };
+                    if (finalName.startsWith('cline-') && pollRes.email) finalName = `Cline-${pollRes.email}`;
+                } else if (cid === 'factory') {
+                    creds = {
+                        accessToken: pollRes.accessToken,
+                        refreshToken: pollRes.refreshToken,
+                        ...(pollRes.orgId ? { orgId: pollRes.orgId } : {}),
+                        ...(pollRes.email ? { email: pollRes.email } : {}),
+                    };
+                    const who = await fetchFactoryWhoami(doReq, creds).catch(() => null);
+                    if (who?.orgId) creds.orgId = who.orgId;
+                    if (who?.email) creds.email = who.email;
+                    if (who?.region === 'eu') creds.region = 'eu';
+                    if (finalName.startsWith('factory-') && creds.email) finalName = `Factory-${creds.email}`;
+                } else if (cid === 'nous') {
+                    creds = {
+                        accessToken: pollRes.accessToken,
+                        refreshToken: pollRes.refreshToken,
+                        expiresAt: pollRes.expiresAt,
+                        baseUrl: pollRes.baseUrl,
+                        ...(pollRes.uid ? { uid: pollRes.uid } : {}),
+                    };
+                }
+
+                const account = this.upsertAccountByIdentity(cid, {
+                    name: finalName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency,
+                    credentials: creds,
+                });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, `${cid} 授权登录成功`);
+                this.onAccountCreated?.(cid, account.id);
+            } catch (err) {
+                if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
+                    this.stopTimer(session);
+                    session.status = 'failed';
+                    session.error = err?.message || String(err);
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, '代理异常');
+                }
+            } finally {
+                if (session._internal) session._internal.polling = false;
+            }
+        }, intervalMs);
+        session._internal.timer = timer;
+    }
+    async sendMoBookSmsLogin(input) {
+        const effMode = input.proxyMode === 'bound' || input.proxyId ? 'bound' : 'direct';
+        const proxy = this.resolveProxyStrict('mobook', effMode, effMode === 'bound' ? input.proxyId : null);
+        const doReq = (opts) => this.transport.requestWithExplicitProxy(effMode, proxy, opts);
+        const sent = await sendMoBookSms(doReq, input.phone);
+        const loginId = `login-mobook-sms-${crypto.randomBytes(6).toString('hex')}`;
+        const now = Date.now();
+        const session = {
+            loginId,
+            channelId: 'mobook',
+            mode: 'sms',
+            proxyMode: effMode,
+            proxyId: effMode === 'bound' ? input.proxyId : null,
+            accountName: (input.accountName || '').trim() || `墨宝-${sent.mobileNo.slice(-4)}`,
+            status: 'pending',
+            hint: `短信验证码已发送至 ${sent.mobileNo.slice(0, 3)}****${sent.mobileNo.slice(-4)}`,
+            createdAt: now,
+            expiresAt: now + 5 * 60_000,
+            _internal: { phone: sent.mobileNo },
+        };
+        this.sessions.set(loginId, session);
+        return this.publicSession(session);
+    }
+    async verifyMoBookSmsLogin(input) {
+        const session = this.sessions.get(String(input.loginId || ''));
+        if (!session || session.channelId !== 'mobook' || session.status !== 'pending') {
+            throw new Error('找不到有效的书灵墨宝短信登录会话或已过期，请重新发送验证码');
+        }
+        const proxy = this.resolveProxyStrict('mobook', session.proxyMode, session.proxyId);
+        const doReq = (opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts);
+        const res = await verifyMoBookSms(doReq, session._internal.phone, input.code);
+        let apiKey = '';
+        let baseUrl = '';
+        try {
+            const got = await fetchMoBookApiKey(doReq, { tk: res.tk, uid: res.uid });
+            apiKey = got.apiKey;
+            baseUrl = got.baseUrl;
+        } catch {}
+        const account = this.upsertAccountByIdentity('mobook', {
+            name: (input.accountName || '').trim() || session.accountName,
+            proxyMode: session.proxyMode,
+            proxyId: session.proxyId,
+            maxConcurrency: 4,
+            credentials: {
+                tk: res.tk,
+                uid: res.uid,
+                phone: res.phone,
+                deviceToken: res.deviceToken,
+                ...(apiKey ? { apiKey } : {}),
+                ...(baseUrl ? { baseUrl } : {}),
+            },
+        });
+        session.status = 'completed';
+        session.accountId = account.id;
+        session._internal = undefined;
+        this.onAccountCreated?.('mobook', account.id);
+        return { session: this.publicSession(session), account };
     }
     async shutdown() {
         for (const session of this.sessions.values()) {

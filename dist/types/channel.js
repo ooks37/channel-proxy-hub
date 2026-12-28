@@ -26,6 +26,17 @@ export const CHANNEL_IDS = [
     'codex',
     'gemini',
     'antigravity',
+    'muse',
+    'github-copilot',
+    'minimax-code-cn',
+    'minimax-code-intl',
+    'mobook',
+    'meoo',
+    'bailucode',
+    'opendesign',
+    'cline',
+    'factory',
+    'nous',
     'custom-api',
 ];
 export function isChannelId(value) {

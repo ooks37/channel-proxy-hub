@@ -31,6 +31,36 @@ import { parseGeminiWebSessionInput } from '../channels/gemini-web-shared/core.j
 import { parseAwsQuickCredentialsInput } from '../channels/aws-quick/index.js';
 import { parsePhanthyWorkSessionInput } from '../channels/phanthy-work/index.js';
 import { parseBohriumSessionInput } from '../channels/bohrium/index.js';
+import { parseMuseAuthInput } from '../channels/muse/index.js';
+import { parseCopilotAuthInput } from '../channels/github-copilot/index.js';
+import { parseMiniMaxAuthInput } from '../channels/minimax-shared/index.js';
+import { parseMoBookAuthInput } from '../channels/mobook/index.js';
+import { parseMeooAuthInput } from '../channels/meoo/index.js';
+import { parseBailuCodeAuthInput } from '../channels/bailucode/index.js';
+import { parseOpenDesignAuthInput } from '../channels/opendesign/index.js';
+import { parseClineAuthInput } from '../channels/cline/index.js';
+import { parseFactoryAuthInput } from '../channels/factory/index.js';
+import { parseNousAuthInput } from '../channels/nous/index.js';
+
+const MAGPIE_CRED_PARSERS = {
+    muse: { parse: parseMuseAuthInput, err: 'Meta Muse Code 账号必须提供 LLM| Key、dca: Token 或 auth.json' },
+    'github-copilot': { parse: parseCopilotAuthInput, err: 'GitHub Copilot 账号必须提供 GitHub OAuth Token (gho_/ghu_)' },
+    'minimax-code-cn': { parse: parseMiniMaxAuthInput, err: 'MiniMax Code 国内版账号必须提供 accessToken 或 refreshToken' },
+    'minimax-code-intl': { parse: parseMiniMaxAuthInput, err: 'MiniMax Code 国际版账号必须提供 accessToken 或 refreshToken' },
+    mobook: { parse: parseMoBookAuthInput, err: '书灵墨宝账号必须提供 API Key (dcg-...) 或 Cookie (_tk=...; _uid=...)' },
+    meoo: { parse: parseMeooAuthInput, err: '秒悟 Meoo 账号必须提供个人 AK (meoo_ak_...) 或项目 AK' },
+    bailucode: { parse: parseBailuCodeAuthInput, err: '白鹿 BAILU 账号必须提供 API Key (sk-...) 或通行证 Cookie' },
+    opendesign: { parse: parseOpenDesignAuthInput, err: 'Open Design 账号必须提供 runtimeKey (sk-amr-...) 或 controlKey (vela_ctrl_...)' },
+    cline: { parse: parseClineAuthInput, err: 'Cline 账号必须提供 API Key 或 WorkOS OAuth 凭据' },
+    factory: { parse: parseFactoryAuthInput, err: 'Factory Droid 账号必须提供 API Key (fk-...) 或 WorkOS OAuth 凭据' },
+    nous: { parse: parseNousAuthInput, err: 'Nous Portal 账号必须提供 OAuth accessToken 或 refreshToken' },
+};
+const AUTO_SYNC_MODEL_CHANNELS = new Set([
+    'opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro',
+    'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity',
+    'muse', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo',
+    'bailucode', 'opendesign', 'cline', 'factory', 'nous',
+]);
 import { CHANNEL_INVITE_SUPPORT } from '../core/auth/remote-login-manager.js';
 import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
 import {
@@ -2838,6 +2868,18 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || 'Bohrium 凭据解析失败' });
             }
         }
+        if (MAGPIE_CRED_PARSERS[channelId]) {
+            try {
+                const parsed = MAGPIE_CRED_PARSERS[channelId].parse(rawCreds);
+                if (!parsed.hasCredential) {
+                    return reply.code(400).send({ error: MAGPIE_CRED_PARSERS[channelId].err });
+                }
+                for (const k of Object.keys(rawCreds)) delete rawCreds[k];
+                Object.assign(rawCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || `${channelId} 凭据解析失败` });
+            }
+        }
         if (channelId === 'loomy') {
             try {
                 const parsedLoomy = parseLoomySessionInput(rawCreds);
@@ -2907,7 +2949,7 @@ export function registerAdminChannelRoutes(app, deps) {
             materializeCustomApiSeedModels(updated);
             triggerBestEffortCustomApiModelSync(updated.id);
         }
-        else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
+        else if (AUTO_SYNC_MODEL_CHANNELS.has(channelId)) {
             triggerBestEffortChannelModelSync(channelId, updated.id);
         }
         triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -3204,6 +3246,15 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || 'Bohrium 凭据解析失败' });
             }
         }
+        if (MAGPIE_CRED_PARSERS[channelId] && nextCreds && body.credentials && typeof body.credentials === 'object') {
+            try {
+                const parsed = MAGPIE_CRED_PARSERS[channelId].parse(nextCreds);
+                delete nextCreds.sessionJson;
+                Object.assign(nextCreds, parsed.credentials);
+            } catch (err) {
+                return reply.code(400).send({ error: err?.message || `${channelId} 凭据解析失败` });
+            }
+        }
         if (channelId === 'loomy' && nextCreds && body.credentials && typeof body.credentials === 'object') {
             try {
                 const hasJsonInput = ['sessionJson', 'session_json', 'accessToken', 'access_token', 'session', 'token'].some((k) => typeof body.credentials[k] === 'string' && body.credentials[k].trim().startsWith('{'));
@@ -3494,6 +3545,13 @@ export function registerAdminChannelRoutes(app, deps) {
             }
             return { ...rawCreds, ...parsed.credentials };
         }
+        if (MAGPIE_CRED_PARSERS[channelId]) {
+            const parsed = MAGPIE_CRED_PARSERS[channelId].parse(rawCreds);
+            if (!parsed.hasCredential) {
+                throw new Error(MAGPIE_CRED_PARSERS[channelId].err);
+            }
+            return { ...rawCreds, ...parsed.credentials };
+        }
         if (channelId === 'loomy') {
             const parsed = parseLoomySessionInput(rawCreds);
             if (!parsed.credentials.accessToken && !parsed.credentials.webSessionCookie) {
@@ -3689,7 +3747,7 @@ export function registerAdminChannelRoutes(app, deps) {
                         clearCustomApiKeyCooldowns(dupAcc.id);
                         materializeCustomApiSeedModels(upd);
                     }
-                    else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
+                    else if (AUTO_SYNC_MODEL_CHANNELS.has(channelId)) {
                         triggerBestEffortChannelModelSync(channelId, upd.id);
                     }
                     triggerBestEffortQuotaProbe(channelId, upd.id);
@@ -3852,7 +3910,7 @@ export function registerAdminChannelRoutes(app, deps) {
     const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
         deps.scheduler.triggerOneTimeActivitiesForAccount?.(cid, aid);
-        if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(cid)) {
+        if (AUTO_SYNC_MODEL_CHANNELS.has(cid)) {
             triggerBestEffortChannelModelSync(cid, aid);
         }
         triggerBestEffortQuotaProbe(cid, aid);

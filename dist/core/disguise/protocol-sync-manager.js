@@ -104,6 +104,17 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'modelscopeIntl', label: 'ModelScope 国际版', channelId: 'modelscope-intl', version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: false },
     { key: 'qoderIntl', label: 'Qoder 国际版', channelId: 'qoder-intl', version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: false },
     { key: 'zcodeIntl', label: 'ZCode 国际版', channelId: 'zcode-intl', version: CLIENT_VERSION_DEFAULTS.zcode.version, autoProbe: false },
+    { key: 'muse', label: 'Meta Muse Code', channelId: 'muse', version: '0.1.0', autoProbe: false },
+    { key: 'githubCopilot', label: 'GitHub Copilot', channelId: 'github-copilot', version: '0.68.0', autoProbe: false },
+    { key: 'minimaxCodeCn', label: 'MiniMax Code 国内版', channelId: 'minimax-code-cn', version: '1.0.0', autoProbe: false },
+    { key: 'minimaxCodeIntl', label: 'MiniMax Code 国际版', channelId: 'minimax-code-intl', version: '1.0.0', autoProbe: false },
+    { key: 'mobook', label: '书灵墨宝 MoBook', channelId: 'mobook', version: '1.0.0', autoProbe: false },
+    { key: 'meoo', label: '秒悟 Meoo', channelId: 'meoo', version: '1.0.0', autoProbe: false },
+    { key: 'bailucode', label: '白鹿 BAILU', channelId: 'bailucode', version: '1.0.0', autoProbe: false },
+    { key: 'opendesign', label: 'Open Design Cloud', channelId: 'opendesign', version: '0.1.4', autoProbe: false },
+    { key: 'cline', label: 'Cline', channelId: 'cline', version: '3.15.0', autoProbe: false },
+    { key: 'factory', label: 'Factory Droid', channelId: 'factory', version: '1.39.0', autoProbe: false },
+    { key: 'nous', label: 'Nous Portal', channelId: 'nous', version: '1.0.0', autoProbe: false },
 ]);
 
 const BUILTIN_BY_KEY = new Map(BUILTIN_CLIENT_CATALOG.map((c) => [c.key, c]));

@@ -223,6 +223,24 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
         const expMsBr = rawExpBr > 0 ? (rawExpBr < 1e11 ? rawExpBr * 1000 : rawExpBr) : decodeJwtIatAndExp(brmToken).expMs;
         return Boolean(expMsBr && expMsBr - now <= 7 * 86400_000);
     }
+    if (channelId === 'github-copilot') {
+        if (!refreshToken) return false;
+        const rawExpCp = Number(account.credentials?.expiresAt ?? 0);
+        if (!accessToken) return true;
+        return Boolean(!rawExpCp || rawExpCp - now <= 5 * 60_000);
+    }
+    if (channelId === 'minimax-code-cn' || channelId === 'minimax-code-intl' || channelId === 'cline' || channelId === 'factory' || channelId === 'nous') {
+        if (!refreshToken) return false;
+        if (channelId === 'factory' && account.credentials?.apiKey) return false;
+        if (channelId === 'cline' && account.credentials?.apiKey) return false;
+        const rawExpO = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
+        const expMsO = rawExpO > 0 ? (rawExpO < 1e11 ? rawExpO * 1000 : rawExpO) : decodeJwtIatAndExp(accessToken).expMs;
+        if (!accessToken) return true;
+        return Boolean(expMsO && expMsO - now <= 5 * 60_000);
+    }
+    if (channelId === 'muse') {
+        return Boolean(account.credentials?.accessToken && !account.credentials?.apiKey);
+    }
     if (channelId === 'loomy') {
         const webCookie = String(account.credentials?.webSessionCookie || account.credentials?.web_session_cookie || account.credentials?.cookie || '').trim();
         if (!webCookie)

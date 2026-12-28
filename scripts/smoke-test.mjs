@@ -43,7 +43,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 28);
+        assert.equal(hJson.channels, 39);
         assert.equal(hJson.ready, true);
         assert.equal((await app.inject('/ready')).statusCode, 200);
         assert.equal((await app.inject('/assets/not-a-real-module.js')).statusCode, 404);
@@ -64,7 +64,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 28);
+        assert.equal(ovJson.channels.length, 39);
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'kiro'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'aws-quick'));
@@ -16548,6 +16548,133 @@ test("107. Full OpenAI/GPT multimodal & ecosystem compatibility: Responses image
     } finally {
         await app.close();
         await new Promise((r) => srv.close(r));
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_UPSTREAM;
+    }
+});
+
+test("108. Magpie 11-Channel Reverse-Proxy Expansion (Muse Code, GitHub Copilot, MiniMax Code CN/Intl, MoBook, Meoo, BailuCode, OpenDesign, Cline, Factory, Nous)", async () => {
+    const fsMod = await import("node:fs");
+    const httpMod = await import("node:http");
+    const newChannels = [
+        "muse",
+        "github-copilot",
+        "minimax-code-cn",
+        "minimax-code-intl",
+        "mobook",
+        "meoo",
+        "bailucode",
+        "opendesign",
+        "cline",
+        "factory",
+        "nous",
+    ];
+
+    // 1. Web bundle brand badges, userCode UI, canonical prefixes & no key:791
+    const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    const routerProJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-router-pro.js", import.meta.url), "utf8");
+    for (const cid of newChannels) {
+        assert.ok(mainJs.includes(`${cid}:`) || mainJs.includes(`"${cid}":`), `main bundle missing brand badge for ${cid}`);
+        assert.ok(mainJs.includes(`${cid}\\/`), `main bundle missing canonical prefix for ${cid}`);
+        assert.ok(routerProJs.includes(`'${cid}/'`), `cph-router-pro missing canonical prefix for ${cid}`);
+    }
+    assert.ok(mainJs.includes("cph-ucode") && mainJs.includes("magpie-tok"), "main bundle missing device userCode box or magpie token form");
+    assert.ok(!mainJs.includes("key:791"), "duplicate dead token branch key:791 must not exist");
+
+    // 2. Live Fastify server + Mock Muse Responses SSE upstream
+    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    process.env.ALLOW_LOCAL_UPSTREAM = "true";
+    const seenMuseHeaders = [];
+    const seenMuseBodies = [];
+    const mockSrv = httpMod.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            if (req.url === "/v1/responses") {
+                seenMuseHeaders.push(req.headers);
+                seenMuseBodies.push(JSON.parse(raw));
+                res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+                res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "resp_muse_1", model: "muse-spark-1.3-contributor" } })}\n\n`);
+                res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello from Meta Muse!" })}\n\n`);
+                res.write(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_muse_1", status: "completed", usage: { input_tokens: 12, output_tokens: 6 } } })}\n\n`);
+                res.end();
+                return;
+            }
+            if (req.url === "/muse-code/models") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({
+                    data: [
+                        { id: "muse-wonder-1.0", metadata: { "muse-code": { name: "Muse Wonder 1.0", modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: 1007997, output: 128000 } } } },
+                    ],
+                }));
+                return;
+            }
+            res.writeHead(404);
+            res.end("not found");
+        });
+    });
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const mockPort = mockSrv.address().port;
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        // Overview lists all 39 channels including all 11 new ones with loginModes & defaultModels
+        const ov = await app.inject({ method: "GET", url: "/api/global/overview" });
+        assert.equal(ov.statusCode, 200);
+        const chans = ov.json().channels;
+        assert.equal(chans.length, 39);
+        for (const cid of newChannels) {
+            const c = chans.find((x) => x.channelId === cid);
+            assert.ok(c, `overview missing channel ${cid}`);
+            const metaRes = await app.inject({ method: "GET", url: `/api/channels/${cid}` });
+            assert.equal(metaRes.statusCode, 200, `overview failed for ${cid}`);
+            const meta = metaRes.json().meta;
+            assert.ok(Array.isArray(meta.loginModes) && meta.loginModes.length >= 1, `${cid} missing loginModes`);
+            assert.ok(Array.isArray(meta.defaultModels) && meta.defaultModels.length >= 1, `${cid} missing defaultModels`);
+        }
+
+        // Create Muse account pointing at local mock upstream and send OpenAI Chat completion through /muse/v1/chat/completions
+        const addRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/muse/accounts",
+            payload: {
+                name: "Muse-Mock",
+                proxyMode: "direct",
+                credentials: {
+                    apiKey: "LLM|555|testkey",
+                    baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+                },
+            },
+        });
+        assert.equal(addRes.statusCode, 200, addRes.body);
+
+        const chatRes = await app.inject({
+            method: "POST",
+            url: "/muse/v1/chat/completions",
+            payload: {
+                model: "muse-spark-1.3-contributor",
+                stream: false,
+                messages: [{ role: "user", content: "hi muse" }],
+            },
+        });
+        assert.equal(chatRes.statusCode, 200, chatRes.body);
+        const cj = chatRes.json();
+        assert.equal(cj.choices?.[0]?.message?.content, "Hello from Meta Muse!");
+        assert.equal(seenMuseHeaders.length, 1);
+        assert.equal(seenMuseHeaders[0]["x-api-version"], "1.0.0");
+        assert.equal(seenMuseHeaders[0]["x-client-id"], "tbh:cli");
+        assert.equal(seenMuseHeaders[0]["x-tbh-contributor-mode"], "1");
+        assert.equal(seenMuseBodies[0].model, "muse-spark-1.3-contributor");
+        assert.ok(Array.isArray(seenMuseBodies[0].include) && seenMuseBodies[0].include.includes("reasoning.encrypted_content"));
+
+        // Model sync on Muse works against mock /muse-code/models
+        const syncRes = await app.inject({ method: "POST", url: "/api/channels/muse/models/sync", payload: {} });
+        assert.equal(syncRes.statusCode, 200, syncRes.body);
+        assert.ok(syncRes.json().syncedCount >= 1 || syncRes.json().models?.length >= 1);
+    } finally {
+        await app.close();
+        mockSrv.closeAllConnections?.();
+        await new Promise((r) => mockSrv.close(r));
         if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
         else delete process.env.ALLOW_LOCAL_UPSTREAM;
     }

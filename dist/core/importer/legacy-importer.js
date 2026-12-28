@@ -5,6 +5,16 @@ import { parseLoomySessionInput } from '../../channels/loomy/index.js';
 import { parseCodexAuthInput } from '../../channels/codex/index.js';
 import { parseCloudCodeAuthInput } from '../../channels/cloudcode-shared/core.js';
 import { parseGeminiWebSessionInput } from '../../channels/gemini-web-shared/core.js';
+import { parseMuseAuthInput } from '../../channels/muse/index.js';
+import { parseCopilotAuthInput } from '../../channels/github-copilot/index.js';
+import { parseMiniMaxAuthInput } from '../../channels/minimax-shared/index.js';
+import { parseMoBookAuthInput } from '../../channels/mobook/index.js';
+import { parseMeooAuthInput } from '../../channels/meoo/index.js';
+import { parseBailuCodeAuthInput } from '../../channels/bailucode/index.js';
+import { parseOpenDesignAuthInput } from '../../channels/opendesign/index.js';
+import { parseClineAuthInput } from '../../channels/cline/index.js';
+import { parseFactoryAuthInput } from '../../channels/factory/index.js';
+import { parseNousAuthInput } from '../../channels/nous/index.js';
 function getLegacyCredFingerprint(creds) {
     if (!creds || typeof creds !== 'object')
         return '';
@@ -134,6 +144,39 @@ export function classifyLegacyAccountChannel(raw) {
     }
     if (provider === 'codex' || provider === 'chatgpt' || provider === 'openai-codex' || endpoint.includes('chatgpt.com/backend-api/codex') || Boolean(raw.chatgptAccountId || nested.chatgptAccountId || raw.accountId && raw.refreshToken)) {
         return 'codex';
+    }
+    if (provider === 'muse' || provider === 'muse-code' || endpoint.includes('api.meta.ai')) {
+        return 'muse';
+    }
+    if (provider === 'github-copilot' || provider === 'copilot' || endpoint.includes('githubcopilot.com')) {
+        return 'github-copilot';
+    }
+    if (provider === 'minimax-code-intl' || provider === 'minimax-code-global' || endpoint.includes('agent.minimax.io')) {
+        return 'minimax-code-intl';
+    }
+    if (provider === 'minimax-code' || provider === 'minimax-code-cn' || endpoint.includes('agent.minimax.cn')) {
+        return 'minimax-code-cn';
+    }
+    if (provider === 'mobook' || endpoint.includes('shuwenda.com') || endpoint.includes('mobook.me')) {
+        return 'mobook';
+    }
+    if (provider === 'meoo' || endpoint.includes('meoo.host') || endpoint.includes('meoo.com')) {
+        return 'meoo';
+    }
+    if (provider === 'bailucode' || provider === 'bailu' || endpoint.includes('bailucode.com')) {
+        return 'bailucode';
+    }
+    if (provider === 'opendesign' || provider === 'open-design' || endpoint.includes('open-design.ai')) {
+        return 'opendesign';
+    }
+    if (provider === 'cline' || endpoint.includes('api.cline.bot')) {
+        return 'cline';
+    }
+    if (provider === 'factory' || provider === 'factory-droid' || endpoint.includes('api.factory.ai') || endpoint.includes('api.eu.factory.ai')) {
+        return 'factory';
+    }
+    if (provider === 'nous' || provider === 'nous-portal' || endpoint.includes('nousresearch.com')) {
+        return 'nous';
     }
     if (provider === 'codearts' ||
         provider === 'codearts-agent' ||
@@ -293,6 +336,28 @@ function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, e
         try {
             const parsedWeb = parseGeminiWebSessionInput(merged);
             Object.assign(credentials, parsedWeb.credentials);
+        }
+        catch {
+            // fallback to copied keys
+        }
+    }
+    const magpieParsers = {
+        muse: parseMuseAuthInput,
+        'github-copilot': parseCopilotAuthInput,
+        'minimax-code-cn': parseMiniMaxAuthInput,
+        'minimax-code-intl': parseMiniMaxAuthInput,
+        mobook: parseMoBookAuthInput,
+        meoo: parseMeooAuthInput,
+        bailucode: parseBailuCodeAuthInput,
+        opendesign: parseOpenDesignAuthInput,
+        cline: parseClineAuthInput,
+        factory: parseFactoryAuthInput,
+        nous: parseNousAuthInput,
+    };
+    if (magpieParsers[targetChannel]) {
+        try {
+            const parsedM = magpieParsers[targetChannel](merged);
+            if (parsedM?.credentials) Object.assign(credentials, parsedM.credentials);
         }
         catch {
             // fallback to copied keys

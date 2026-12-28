@@ -7,6 +7,22 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.24.0] — 2026-12-28
+
+### Magpie 生态高价值反代全量扩展（新增 11 个纯 HTTP 独立反代分舱，总渠道数 28 → 39）
+
+- **Meta Muse Code（`muse` · Meta One）**：完整适配 Meta OIDC 设备码授权（`auth.meta.com` → `dca:` → `/muse-code/key` 签发 `LLM|` Key）及静态 Key / `auth.json` 直录；原生 OpenAI Responses API（`api.meta.ai/v1/responses`）与 `muse-wonder-1.0` / `muse-spark-1.3`（1M 上下文）动态模型目录；自动 `x-tbh-contributor-mode`、`tool_choice` 与 `custom` 工具转换及 5h/7d 订阅窗口额度查询。
+- **GitHub Copilot（`github-copilot`）**：支持 GitHub.com 与 GitHub Enterprise 设备码授权及 OAuth Token 直录，自动换取并续期 Copilot 推理短令牌，支持 OpenAI Chat / Responses 双协议、`X-Initiator` / `Copilot-Vision-Request` 识别、实时 `/models` 与月度 Premium 请求额度查询。
+- **MiniMax Code 国内版 & 国际版（`minimax-code-cn` / `minimax-code-intl`）**：支持官方 PKCE OAuth 设备码授权与自动续期、原生 Anthropic Messages 协议（含 `Accept-Encoding: identity` 真流式）、官方 MD5 签名账号接口、**每日签到领免费积分**与积分/M Plan 窗口查询。
+- **书灵墨宝（`mobook`）**：支持手机号短信验证码（独立 `deviceToken` 不顶掉网页端）、Cookie（`_tk`/`_uid`）与 `dcg-` Key 登录，覆盖 Qwen4 / Kimi-K3.1 / GLM-5.4 / DeepSeek-V4 / MiniMax-M4，支持原生 `/v1/images/generations` 生图、动态墨滴倍率同步与**每日签到领墨滴**。
+- **秒悟（`meoo`）**：支持官方 CLI 设备授权自动复用项目 AK（及个人 AK / Cookie 直录），提供 OpenAI 兼容网关、实时模型目录、积分及 7 天过期批次查询与**每日登录积分签到**。
+- **白鹿 BAILU（`bailucode`）**：单 Key 原生支持 Chat / Messages / Responses / Embeddings 四接口，配合白鹿通行证 Cookie 支持自动取 Key、通行证 Token/定向包额度读取与每日签到。
+- **Open Design Cloud（`opendesign`）**：支持 CLI 设备码授权自动获取 `controlKey` + `runtimeKey`，接入 Design Plan 实时模型目录（内置输出上限保护）及 5h/7d 信用窗口与美元钱包余额查询。
+- **Cline（`cline`）**：支持 WorkOS 设备码授权（自动 `/auth/register` + `/auth/refresh`）与 API Key 直录，接入 `cline-free/*` 免费模型、ClinePass 与按量模型，自动解包非流式 `{ data }` 响应并支持 USD 余额与周期限额查询。
+- **Factory Droid（`factory`）**：支持 WorkOS 设备码授权（美/欧区域与 `whoami` 组织自动识别）与 `fk-` Key，按模型族自动分流 `/api/llm/a/v1/messages`（Anthropic）、`/api/llm/o/v1/responses`（OpenAI）与 `/api/llm/o/v1/chat/completions`（Core 开源模型），含 5h/7d/30d Standard/Core 限额追踪。
+- **Nous Portal（`nous`）**：支持 Hermes CLI 设备码授权与轮换 Refresh Token 自动续期，直连 `inference-api.nousresearch.com/v1` 并实时同步模型目录。
+- **控制台与测试升级**：Web 控制台新增 11 个渠道品牌徽章、通用设备授权码展示与一键复制面板、渠道专属令牌直录表单及全链路规范化前缀同步；新增 `tests/channels/magpie-channels.test.ts` 与烟雾测试第 108 项。
+
 ## [v1.23.0] — 2026-12-28
 
 ### OpenAI / GPT 多模态与生态接口全量兼容

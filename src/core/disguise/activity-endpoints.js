@@ -31,6 +31,17 @@ export const ACTIVITY_ENDPOINT_CATALOG = {
   codex: { primary: 'https://chatgpt.com', note: '额度探测' },
   gemini: { primary: 'https://gemini.google.com', note: '额度探测' },
   antigravity: { primary: 'https://daily-cloudcode-pa.googleapis.com', note: '额度探测' },
+  muse: { primary: 'https://api.meta.ai', note: 'Muse Code 额度探测' },
+  'github-copilot': { primary: 'https://api.github.com', note: 'Copilot 配额探测' },
+  'minimax-code-cn': { primary: 'https://agent.minimaxi.com', note: '每日签到/积分/M Plan' },
+  'minimax-code-intl': { primary: 'https://agent.minimax.io', note: '每日签到/Credits/M Plan' },
+  mobook: { primary: 'https://api-gateway.shuwenda.com', note: '每日签到/墨滴余额' },
+  meoo: { primary: 'https://meoo.com', note: '每日登录积分/余额' },
+  bailucode: { primary: 'https://bailucode.com', note: '每日签到/通行证额度' },
+  opendesign: { primary: 'https://amr-api.open-design.ai', note: 'Design Plan 额度探测' },
+  cline: { primary: 'https://api.cline.bot', note: 'Cline 余额与限额' },
+  factory: { primary: 'https://api.factory.ai', note: 'Factory 订阅限额' },
+  nous: { primary: 'https://inference-api.nousresearch.com', note: 'Nous 模型与连通探测' },
   'custom-api': { primary: null, note: '用户自配地址，日志巡检覆盖' },
 };
 

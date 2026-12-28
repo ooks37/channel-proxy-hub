@@ -414,6 +414,131 @@ export function evaluateAccountRenewal(acc) {
             tokenExpiresAt: hasBrm ? tokenExpiresAt : null,
         };
     }
+    if (channelId === 'muse') {
+        const hasDca = Boolean(str('accessToken'));
+        const hasKey = Boolean(str('apiKey'));
+        return {
+            channelSupportsRefresh: true,
+            renewable: hasDca,
+            status: hasDca ? 'renewable' : (hasKey ? 'permanent' : 'missing_material'),
+            badge: hasDca ? '可重签·Muse' : (hasKey ? '静态 LLM Key' : '缺少凭据'),
+            method: hasDca ? 'Meta OIDC + 自动签发 LLM Key' : '静态 Model API Key',
+            detail: hasDca
+                ? '已含 Meta dca: 令牌，401/403 时自动调用 /muse-code/key 重新签发 LLM| Key 并读取 5h/7d 额度'
+                : '仅保存静态 LLM| Key（对话正常；使用 OIDC 设备码登录可解锁 5h/7d 额度与自动重签）',
+            tokenExpiresAt: null,
+        };
+    }
+    if (channelId === 'github-copilot') {
+        return {
+            channelSupportsRefresh: true,
+            renewable: Boolean(refreshToken),
+            status: refreshToken ? 'renewable' : 'missing_material',
+            badge: refreshToken ? '可续期·GitHub' : '仅短期令牌',
+            method: refreshToken ? 'GitHub OAuth -> Copilot 短令牌' : 'Copilot 短期令牌',
+            detail: refreshToken
+                ? '已含 GitHub OAuth Token，后台自动换取 Copilot 推理短令牌并查询月度 Premium 请求配额'
+                : '缺少 GitHub OAuth Token，无法自动续期短令牌',
+            tokenExpiresAt,
+        };
+    }
+    if (channelId === 'minimax-code-cn' || channelId === 'minimax-code-intl') {
+        return {
+            channelSupportsRefresh: true,
+            renewable: Boolean(refreshToken),
+            status: refreshToken ? 'renewable' : 'missing_material',
+            badge: refreshToken ? '可续期·OAuth' : '仅访问Token',
+            method: 'MiniMax Code PKCE OAuth',
+            detail: refreshToken
+                ? '已含 refresh_token，到期前自动轮换刷新并支持每日签到与积分查询'
+                : '缺少 refresh_token，过期后需重新设备码登录',
+            tokenExpiresAt,
+        };
+    }
+    if (channelId === 'mobook') {
+        const hasTk = Boolean(str('tk'));
+        const hasKey = Boolean(str('apiKey'));
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: (hasTk || hasKey) ? 'permanent' : 'missing_material',
+            badge: hasTk ? '会话+Key' : (hasKey ? '纯 API Key' : '缺少凭据'),
+            method: hasTk ? 'MoBook _tk 会话 + 网关 Key' : 'MoBook 网关 Key',
+            detail: hasTk
+                ? '已含 _tk 会话，支持自动换取 dcg- Key、每日签到领墨滴与余额查询'
+                : '纯 dcg- API Key 模式：模型推理与生图正常，配置 _tk/_uid Cookie 可开启签到与余额查询',
+            tokenExpiresAt: null,
+        };
+    }
+    if (channelId === 'meoo') {
+        const hasAk = Boolean(str('apiKey'));
+        const hasPak = Boolean(str('projectAk'));
+        const hasCookie = Boolean(str('cookieHeader'));
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: (hasAk || hasPak) ? 'permanent' : 'missing_material',
+            badge: hasCookie ? 'AK+Cookie' : (hasAk ? '个人 AK' : (hasPak ? '项目 AK' : '缺少凭据')),
+            method: 'Meoo CLI 个人/项目 AK',
+            detail: hasCookie
+                ? '已配 AK + 网页 Cookie，支持模型推理、积分批次与每日登录积分签到'
+                : '已配 AK，支持模型推理与积分查询（补充网页 Cookie 可开启每日登录积分签到）',
+            tokenExpiresAt: null,
+        };
+    }
+    if (channelId === 'bailucode') {
+        const hasCookie = Boolean(str('cookieHeader'));
+        const hasKey = Boolean(str('apiKey'));
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: (hasKey || hasCookie) ? 'permanent' : 'missing_material',
+            badge: hasCookie ? 'Key+通行证' : (hasKey ? 'API Key' : '缺少凭据'),
+            method: 'BAILU API Key',
+            detail: hasCookie
+                ? '已配 API Key 与白鹿通行证 Cookie，支持多协议推理、额度查询与签到'
+                : '纯 API Key 模式：支持 Chat/Messages/Responses/Embeddings（补充通行证 Cookie 可查额度）',
+            tokenExpiresAt: null,
+        };
+    }
+    if (channelId === 'opendesign') {
+        const hasCtrl = Boolean(str('controlKey'));
+        const hasRt = Boolean(str('runtimeKey'));
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: (hasCtrl || hasRt) ? 'permanent' : 'missing_material',
+            badge: hasCtrl ? 'CLI 双键' : (hasRt ? 'Runtime Key' : '缺少凭据'),
+            method: 'Open Design CLI Key',
+            detail: hasCtrl
+                ? '已配 controlKey + runtimeKey，长期有效并支持 5h/7d Design Plan 额度查询'
+                : '仅配置 runtimeKey（推理正常；设备码登录可同时读取 5h/7d 额度）',
+            tokenExpiresAt: null,
+        };
+    }
+    if (channelId === 'cline' || channelId === 'factory' || channelId === 'nous') {
+        const hasKey = Boolean(str('apiKey'));
+        if (refreshToken) {
+            return {
+                channelSupportsRefresh: true,
+                renewable: true,
+                status: 'renewable',
+                badge: '可续期·OAuth',
+                method: `${channelId} OAuth RefreshToken`,
+                detail: '已含 OAuth refresh_token，到期前后台单飞自动续期',
+                tokenExpiresAt,
+            };
+        }
+        return {
+            channelSupportsRefresh: !hasKey,
+            renewable: false,
+            status: hasKey ? 'permanent' : 'missing_material',
+            badge: hasKey ? 'API Key' : '缺RefreshToken',
+            method: hasKey ? '静态 API Key' : '仅短期 Token',
+            detail: hasKey ? '静态 API Key 长期有效' : '缺少 refresh_token，请通过设备码重新登录以启用自动续期',
+            tokenExpiresAt: hasKey ? null : tokenExpiresAt,
+        };
+    }
     if (channelId === 'codearts') {
         const securityToken = str('securityToken', 'security_token', 'securitytoken');
         const explicitKind = str('credentialKind', 'credential_kind').toLowerCase();
