@@ -1,8 +1,8 @@
-import { healthPanel } from './cph-update-health.js?v=1.24.1';
-import { createVisibility } from './cph-visibility.js?v=1.24.1';
+import { healthPanel } from './cph-update-health.js?v=1.24.2';
+import { createVisibility } from './cph-visibility.js?v=1.24.2';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.24.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.24.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.24.2';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.24.2';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 const CPH_APP_VERSION = '1.18.5';
 function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }
@@ -9458,6 +9458,9 @@ export function create_SettingsUpdatePanel() {
         reconnectCount.value = 0;
       }
 
+      function canAutoInstall(form) {
+        return Number(form.autoCheckIntervalMin) > 0 && form.repo.trim() === 'ooks37/channel-proxy-hub' && form.branch.trim() === 'main';
+      }
       function syncFormFromConfig(cfg) {
         if (!cfg) return;
         updForm.value = {
@@ -9629,7 +9632,7 @@ export function create_SettingsUpdatePanel() {
             proxyId: updForm.value.proxyId ? String(updForm.value.proxyId).trim() : null,
             autoDrainSec: updForm.value.autoDrainSec === '' || updForm.value.autoDrainSec == null ? 15 : Number(updForm.value.autoDrainSec),
             runSmokeTest: Boolean(updForm.value.runSmokeTest),
-            autoInstall: updForm.value.autoInstall === true,
+            autoInstall: canAutoInstall(updForm.value) && updForm.value.autoInstall === true,
             autoCheckIntervalMin: Number(updForm.value.autoCheckIntervalMin ?? 360),
             notifyWebhook: Boolean(updForm.value.notifyWebhook),
           };
@@ -10386,10 +10389,10 @@ export function create_SettingsUpdatePanel() {
                 ]),
               ]),
               h('label', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, [
-                h('input', { type: 'checkbox', checked: !!updForm.value.autoInstall, onChange: e => {
+                h('input', { type: 'checkbox', disabled: !canAutoInstall(updForm.value), checked: canAutoInstall(updForm.value) && !!updForm.value.autoInstall, onChange: e => {
                   if (e.target.checked && !cphConfirmDanger('确定允许服务器自动安装默认仓库 main 分支的新版本并重启吗？仅空闲、预检通过且不涉及依赖或服务配置变更时执行，保存后生效。')) { e.target.checked = false; return; }
                   formDirty.value = true; updForm.value.autoInstall = e.target.checked;
-                }}), '空闲时自动安装新版（强制备份与完整测试，不消耗 AI Token）',
+                }}), '空闲时自动安装新版（仅默认仓库 main 分支且开启定时检查时可用，强制备份与完整测试）',
               ]),
               (() => {
                 const st = updStatus.value || {};
@@ -10400,6 +10403,7 @@ export function create_SettingsUpdatePanel() {
                   st.local?.dirtyFiles?.length ? h('div', null, '本地存在未提交修改，自动安装已阻止。请先同步提交，不要强制重置。') : null,
                   h('div', null, `网关在途 ${a.active || 0} · 排队 ${a.queued || 0} · 定时计划 ${a.scheduled || 0} · 活动执行中 ${a.running || 0} · 准备中 ${a.preparing || 0} · 等待重试 ${a.retries || 0}`),
                   a.nextAt ? h('div',null,`下次签到或活动：${fmtTimeBj(a.nextAt)}`) : null,
+                  h('div', null, `本次启动后最近自动检测成功：${st.lastAutoCheckAt ? fmtTimeBj(st.lastAutoCheckAt) : '暂无记录'} · 连续执行异常 ${st.autoFailures ?? 0} 次`),
                   last ? h('div',null,`${fmtTimeBj(last.at)} · ${last.message}`) : null,
                 ]);
               })(),
@@ -12314,15 +12318,22 @@ export function create_SettingsDisguiseWatchPanel() {
           const pending = pendingMap.get(key) || null;
           const baked = info.defaultVersion;
           const active = info.activeVersion;
-          const upstream = live?.version || active;
+          const upstream = live?.version || null;
+          const deployed = pending?.to === active && pending?.deploy?.status === 'deployed';
           let stateLabel = '已对齐';
           let tone = 'green';
           if (!live && !pending) { stateLabel = '未巡检'; tone = 'slate'; }
           else if (live && live.skipped) { stateLabel = '无公开源'; tone = ''; }
           else if (live && live.ok === false) { stateLabel = '探测异常'; tone = 'red'; }
-          else if (pending) { stateLabel = pending.review ? '待审核' : pending.superseded ? '已被替代' : pending.deploy?.status === 'unverified' ? '未验证' : '待同步'; tone = 'amber'; }
+          else if (pending?.review) { stateLabel = '待审核'; tone = 'amber'; }
+          else if (pending?.superseded) { stateLabel = '已被替代'; tone = 'slate'; }
+          else if (deployed && pending.push?.status === 'error') { stateLabel = '已生效，推送失败'; tone = 'amber'; }
+          else if (deployed) { stateLabel = '已生效'; tone = 'green'; }
+          else if (pending?.deploy?.status === 'error') { stateLabel = '部署失败'; tone = 'red'; }
+          else if (pending?.deploy?.status === 'blocked_manual_review') { stateLabel = '需人工复核'; tone = 'amber'; }
+          else if (pending) { stateLabel = pending.deploy?.status === 'unverified' ? '未验证' : '待同步'; tone = 'amber'; }
           else if (live?.dismissed && live.updated) { stateLabel = '已忽略'; tone = 'slate'; }
-          else if (live && live.updated && live.version !== active) { stateLabel = '有更新'; tone = 'blue'; }
+          else if (upstream && upstream !== active) { stateLabel = live.updated ? '有更新' : '版本不一致'; tone = 'blue'; }
           else if (active !== baked) { stateLabel = '已热升级'; tone = 'blue'; }
           return {
             key,
@@ -12628,11 +12639,14 @@ export function create_SettingsDisguiseWatchPanel() {
                       h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, c.label),
                       h('span', { class: wt(['pill', c.tone]), style: { 'font-size': '10.5px' } }, c.stateLabel),
                     ]),
-                    h('div', { class: 'mono', style: { 'font-size': '12px', 'margin-top': '4px', color: 'var(--ink)' } }, `内置 v${c.baked}${c.active !== c.baked ? ` · 生效 v${c.active}` : ''}`),
+                    h('div', { class: 'mono', style: { 'font-size': '12px', 'margin-top': '4px', color: 'var(--ink)' } }, `生效 v${c.active} · 内置 v${c.baked}`),
                     h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
                       c.live
-                        ? (c.live.skipped ? '无公开版本探测源（手动/协议同步维护）' : (c.live.ok === false ? `探测失败：${c.live.error || '未知错误'}` : `官方最新 v${c.live.version} · 检测于 ${fmtTimeBj(c.live.checkedAt)}${c.live.dismissed ? ' · 已忽略提醒' : ''}`))
+                        ? (c.live.skipped ? '无公开版本探测源（手动/协议同步维护）' : (c.live.ok === false ? `探测失败：${c.live.error || '未知错误'}` : `检测版本 v${c.live.version} · 检测于 ${fmtTimeBj(c.live.checkedAt)}${c.live.dismissed ? ' · 已忽略提醒' : ''}`))
                         : '尚未探测'),
+                    c.live?.ok === false && h('div', { class: 'text-muted' }, `连续失败 ${c.live.consecutiveFailures ?? 1} 次 · ${c.live.lastSuccessAt ? `上次成功 ${fmtTimeBj(c.live.lastSuccessAt)}，当时 v${c.live.version}` : '暂无成功时间记录'}`),
+                    c.pending?.deploy?.status === 'error' && h('div', { class: 'watch-alert' }, c.pending.deploy.error || '部署未完成，请查看操作记录'),
+                    c.pending && c.pending.to !== c.active && !c.pending.superseded && !c.pending.deploy && h('div', { class: 'muted' }, status.value.alertOnly ? '仅告警，不自动部署' : !status.value.config.enabled ? '定时巡检已关闭' : !status.value.config.autoDeploy ? '自动部署已关闭' : `待处理版本 v${c.pending.to}`),
                     c.pending?.review ? h('div', { class: 'muted' }, `v${c.pending.review.version} 仍待审核，当前 v${c.active}。请在上游接口状态中复核。`) : null,
                     c.pending?.deploy?.reason && !c.pending.review ? h('div', { class: 'muted' }, c.pending.deploy.reason) : null,
                     c.pending && c.pending.download
@@ -13180,6 +13194,16 @@ export function create_SettingsDisguiseWatchPanel() {
             !syncView && lastRead.value && h('span', { class: 'text-muted' }, '读取于 ' + fmtTimeBj(lastRead.value)),
             edit.dirty.value && h('button', { class: 'btn sm', disabled: busy.value, onClick: edit.discard }, '放弃未保存修改'),
           ]),
+          !syncView && view.value !== 'health' && status.value?.state && (() => {
+            const { state, nextRunAt, stateSaveFailed } = status.value;
+            const summary = state.lastCheckSummary;
+            const outcome = !summary ? '暂无结果' : summary.failed ? '巡检中断' : `${summary.partial ? '部分检测' : '最近检测'}：成功 ${summary.okCount}，失败 ${summary.failCount}，跳过 ${summary.skippedCount}`;
+            return h('div', { class: 'text-muted', style: { fontSize: '12px' } }, [
+              `${outcome} · 最近全量成功：${state.lastSuccessAt ? fmtTimeBj(state.lastSuccessAt) : '暂无记录'} · 连续异常 ${state.consecutiveFailures ?? 0} 轮`,
+              nextRunAt ? ` · 下次巡检：${fmtTimeBj(nextRunAt)}` : '',
+              stateSaveFailed && h('div', { class: 'watch-alert', role: 'alert' }, '状态保存失败，当前显示的可能是旧记录。'),
+            ]);
+          })(),
           view.value !== 'health' && error && h('div', { role: 'alert', class: 'watch-alert' }, `${error}。${data ? '当前保留上次数据，' : ''}请刷新重试。`),
           view.value === 'health' ? h(Health) : data ? h('fieldset', { key: view.value, disabled: busy.value || !!error, 'aria-label': tabs.find(([id]) => id === view.value)[1] }, [content()])
             : !error && h('div', { role: 'status' }, '正在读取配置…'),

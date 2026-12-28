@@ -6,6 +6,11 @@ import { assertBackupHeadroom, runOnlineSqliteBackup } from './sqlite-backup.js'
 
 const execFileAsync = promisify(execFile);
 
+function validateUpdateFlags(config) {
+    for (const key of ['autoInstall', 'runSmokeTest', 'notifyWebhook']) {
+        if (config[key] !== undefined && typeof config[key] !== 'boolean') throw new Error(`${key} 必须为布尔值`);
+    }
+}
 const CONFIG_META_KEY = 'system_update_config';
 const HISTORY_META_KEY = 'system_update_history';
 const DEFAULT_REPO = 'ooks37/channel-proxy-hub';
@@ -152,6 +157,7 @@ export class SystemUpdateManager {
         this.getAutomation = deps.getAutomation;
         this.autoDecision = null;
         this.autoFailures = 0;
+        this.lastAutoCheckAt = null;
         this.proxyRepo = deps.proxyRepo || null;
         this.transport = deps.transport || null;
         this.notifier = deps.notifier || null;
@@ -225,35 +231,31 @@ export class SystemUpdateManager {
             notifyWebhook: true,
         };
         try {
-            const row = this.db?.prepare?.('SELECT value FROM app_meta WHERE key = ?')?.get(CONFIG_META_KEY);
-            if (row?.value) {
+            const row = this.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(CONFIG_META_KEY);
+            if (row) {
                 const parsed = JSON.parse(row.value);
-                if (parsed && typeof parsed === 'object') {
-                    if (typeof parsed.repo === 'string' && isValidGitHubRepo(parsed.repo.trim())) base.repo = parsed.repo.trim();
-                    if (typeof parsed.branch === 'string' && isValidGitBranch(parsed.branch.trim())) base.branch = parsed.branch.trim();
-                    if (typeof parsed.remote === 'string' && VALID_REMOTE_RE.test(parsed.remote.trim())) base.remote = parsed.remote.trim();
-                    if (parsed.proxyId === null || (typeof parsed.proxyId === 'string' && parsed.proxyId.trim())) {
-                        base.proxyId = parsed.proxyId ? parsed.proxyId.trim() : null;
-                    }
-                    if (parsed.autoDrainSec != null && Number.isFinite(Number(parsed.autoDrainSec))) {
-                        base.autoDrainSec = Math.max(0, Math.min(60, Math.round(Number(parsed.autoDrainSec))));
-                    }
-                    if (parsed.autoInstall !== undefined) {
-                        base.autoInstall = parsed.autoInstall === true;
-                    }
-                    if (parsed.runSmokeTest !== undefined) {
-                        base.runSmokeTest = Boolean(parsed.runSmokeTest);
-                    }
-                    if (parsed.autoCheckIntervalMin != null && VALID_AUTO_CHECK_MINS.has(Number(parsed.autoCheckIntervalMin))) {
-                        base.autoCheckIntervalMin = Number(parsed.autoCheckIntervalMin);
-                    }
-                    if (parsed.notifyWebhook !== undefined) {
-                        base.notifyWebhook = Boolean(parsed.notifyWebhook);
-                    }
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('更新配置格式异常');
+                validateUpdateFlags(parsed);
+                if (parsed.repo !== undefined) base.repo = parsed.repo.trim();
+                if (parsed.branch !== undefined) base.branch = parsed.branch.trim();
+                if (parsed.remote !== undefined) base.remote = parsed.remote.trim();
+                if (!isValidGitHubRepo(base.repo) || !isValidGitBranch(base.branch) || !VALID_REMOTE_RE.test(base.remote)) {
+                    throw new Error('更新来源配置异常');
                 }
+                if (typeof parsed.proxyId === 'string' && parsed.proxyId.trim()) base.proxyId = parsed.proxyId.trim();
+                if (parsed.autoDrainSec != null && Number.isFinite(Number(parsed.autoDrainSec))) {
+                    base.autoDrainSec = Math.max(0, Math.min(60, Math.round(Number(parsed.autoDrainSec))));
+                }
+                if (parsed.autoCheckIntervalMin !== undefined) {
+                    base.autoCheckIntervalMin = Number(parsed.autoCheckIntervalMin);
+                    if (!VALID_AUTO_CHECK_MINS.has(base.autoCheckIntervalMin)) throw new Error('检查周期异常');
+                }
+                base.autoInstall = parsed.autoInstall ?? base.autoInstall;
+                base.runSmokeTest = parsed.runSmokeTest ?? base.runSmokeTest;
+                base.notifyWebhook = parsed.notifyWebhook ?? base.notifyWebhook;
             }
         } catch {
-            // ignore corrupt meta
+            return { ...base, ...defaults, autoCheckIntervalMin: 0, autoInstall: false, notifyWebhook: false };
         }
         if (!base.autoCheckIntervalMin || base.repo !== DEFAULT_REPO || base.branch !== DEFAULT_BRANCH) {
             base.autoInstall = false;
@@ -262,6 +264,7 @@ export class SystemUpdateManager {
     }
 
     updateConfig(patch = {}) {
+        validateUpdateFlags(patch);
         const cur = this.getConfig();
         const next = { ...cur };
         if (patch.repo !== undefined) {
@@ -344,10 +347,12 @@ export class SystemUpdateManager {
                     if (!this.activeJob) {
                         const result = await this.checkForUpdates({ silentAuto: true });
                         if (gen !== this._autoCheckGen) return;
-                        this.autoFailures = 0;
+                        this.lastAutoCheckAt = result.checkedAt || Date.now();
                         const liveCfg = this.getConfig();
                         if (liveCfg.autoInstall) await this.tryAutoInstall(result, gen);
                         else this.noteDecision('check-only', result.hasUpdate ? '检测到新版，当前仅检查' : '检查完成，当前仅检查');
+                        if (gen !== this._autoCheckGen) return;
+                        this.autoFailures = 0;
                         if (this.autoDecision?.code === 'busy') retryMs = 5 * 60000;
                     } else retryMs = 5 * 60000;
                 } catch {
@@ -405,7 +410,8 @@ export class SystemUpdateManager {
         if (this.automationState().busy) return this.noteDecision('busy','预检期间有新任务，延后安装');
         if (!pre.ok || !pre.checks.some(c => c.id === 'disk') || pre.checks.some(c => c.status !== 'ok') || this.activeJob || this._checking) return this.noteDecision('preflight','更新预检未通过，请检查预检详情');
         const local = this.getLocalGitInfo();
-        if (local.branch !== cfg.branch || local.commitSha !== result.localSha || local.dirtyFiles.length || !this.getConfig().autoInstall) return false;
+        if (local.branch !== cfg.branch || local.commitSha !== result.localSha || local.dirtyFiles.length) return this.noteDecision('changed', '预检期间工作区发生变化，已停止安装');
+        if (!this.getConfig().autoInstall) return this.noteDecision('paused', '自动安装已暂停，请检查更新配置');
         this.startUpdate({ targetSha: result.remoteSha, expectedVersion: result.remoteVersion, automatic: true, runSmokeTest: true });
         this.db.prepare('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)').run(key, result.remoteSha);
         this.noteDecision('started', `已启动 v${result.remoteVersion} 更新`);
@@ -787,6 +793,8 @@ export class SystemUpdateManager {
             latestBackup: backups.latest,
             autoCheckNextAt: this._autoCheckNextAt,
             autoDecision: this.autoDecision,
+            autoFailures: this.autoFailures,
+            lastAutoCheckAt: this.lastAutoCheckAt,
             automation: this.automationState(),
             local,
             recentCommits: this.getRecentLocalCommits(8),

@@ -31,6 +31,9 @@
       : health === 'yellow' ? '有异常已记录，系统在观察或等待恢复' : '上游接口状态正常';
     var incidents = (st.layers && st.layers.needsHuman) || [];
     var audit = (st.layers && st.layers.autoActions && st.layers.autoActions.recentAudit) || [];
+    var rollbacks = ((st.state && st.state.audit) || audit).filter(function (a) {
+      return a && (a.type === 'rollback' || a.type === 'endpoint-rollback');
+    }).slice(0, 5);
     var channels = (st.layers && st.layers.usable && st.layers.usable.channels) || {};
     var badChannels = Object.keys(channels).filter(function (k) { return channels[k].status === 'problem' || channels[k].status === 'degraded'; });
     var act = (st.layers && st.layers.activity) || {};
@@ -73,6 +76,11 @@
         '<label style="display:flex;gap:8px;align-items:center;margin-top:7px;font-size:13px;color:#334155"><input type="checkbox" data-pw-cfg="alertOnly" ' + (cfg.alertOnly ? 'checked' : '') + '> 只报警模式（关掉自动回滚，降级开关）</label>' +
         '<label style="display:flex;gap:8px;align-items:center;margin-top:7px;font-size:13px;color:#334155"><input type="checkbox" data-pw-cfg="autoRollback" ' + (cfg.autoRollback ? 'checked' : '') + '> 配置更新后成功率骤降时，自动切回上一版配置</label>' +
         '<div style="font-size:12.5px;color:#475569;margin-top:8px">自动范围：客户端版本和配置、已配置且通过就绪验证的活动备用地址。鉴权流程、签名算法、加密、接口结构永不自动改。领取/签到与对话请求分开巡检，地址失效多账号或多天才报警，单日未开窗不误报。</div>' +
+        (rollbacks.length ? '<details><summary>最近回滚记录</summary>' + rollbacks.map(function (a) {
+          var label = a.type === 'endpoint-rollback' ? '活动地址回滚 · ' + a.channelId :
+            (a.reason === 'channel-regression' ? '渠道异常自动回滚' : '手动回滚') + ' · 配置包 ' + a.packageId;
+          return '<div>' + esc(fmtTime(a.at)) + ' · ' + esc(label) + '</div>';
+        }).join('') + '</details>' : '') +
         (audit.length ? '<div style="font-size:12.5px;color:#475569;margin-top:6px">最近动作：' + audit.slice(0, 4).map(function (a) { return esc(fmtTime(a.at)) + ' ' + esc(a.type) + (a.channelId ? ' ' + esc(a.channelId) : ''); }).join('；') + '</div>' : '') +
         '<button type="button" data-pw="rollback" style="margin-top:9px;min-height:32px;padding:0 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;cursor:pointer;font-size:12.5px">回滚到上一版配置</button>' +
       '</div>' +

@@ -9,6 +9,12 @@ import path from 'node:path';
 import { CLIENT_VERSION_DEFAULTS, getClientVersionSnapshot, refreshAllClientVersions, compareSemver, setDynamicClientVersion, getDynamicClientVersion } from './version-sync.js';
 import { runDisguiseAudit, downloadArtifact, resolveArtifactUrl, CONSTANT_SPECS, pruneArtifactDownloads } from './disguise-audit.js';
 
+const WATCH_FLAGS = ['enabled', 'downloadEnabled', 'auditEnabled', 'notifyWebhook', 'autoDeploy', 'autoPush', 'aiAnalyzeEnabled'];
+function validateWatchFlags(config) {
+    for (const key of WATCH_FLAGS) {
+        if (config[key] !== undefined && typeof config[key] !== 'boolean') throw new Error(`${key} 必须为布尔值`);
+    }
+}
 const CONFIG_META_KEY = 'disguise_watch_config_v1';
 const STATE_META_KEY = 'disguise_watch_state_v1';
 const VALID_INTERVALS = new Set([5, 15, 30, 60, 120, 360, 720, 1440]);
@@ -86,24 +92,22 @@ export class DisguiseWatchManager {
             aiModelKey: '',
         };
         try {
-            const row = this.db?.prepare?.('SELECT value FROM app_meta WHERE key = ?')?.get(CONFIG_META_KEY);
-            if (!row?.value) return defaults;
-            const parsed = safeJsonParse(row.value, null);
-            if (!parsed || typeof parsed !== 'object') return defaults;
-            return {
-                enabled: parsed.enabled !== false,
-                intervalMin: VALID_INTERVALS.has(Number(parsed.intervalMin)) ? Number(parsed.intervalMin) : defaults.intervalMin,
-                downloadEnabled: parsed.downloadEnabled !== false,
-                auditEnabled: parsed.auditEnabled !== false,
-                notifyWebhook: parsed.notifyWebhook !== false,
-                autoDeploy: parsed.autoDeploy !== false,
-                autoPush: parsed.autoPush !== false,
-                aiAnalyzeEnabled: parsed.aiAnalyzeEnabled !== false,
-                aiModelKey: typeof parsed.aiModelKey === 'string' ? parsed.aiModelKey.trim().slice(0, 120) : '',
-            };
+            const row = this.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(CONFIG_META_KEY);
+            if (!row) return defaults;
+            const parsed = JSON.parse(row.value);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('监测配置格式异常');
+            validateWatchFlags(parsed);
+            const config = { ...defaults };
+            for (const key of WATCH_FLAGS) config[key] = parsed[key] ?? defaults[key];
+            if (VALID_INTERVALS.has(Number(parsed.intervalMin))) config.intervalMin = Number(parsed.intervalMin);
+            if (typeof parsed.aiModelKey === 'string') config.aiModelKey = parsed.aiModelKey.trim().slice(0, 120);
+            return config;
         }
         catch {
-            return defaults;
+            // Only a successful lookup with no row is a fresh installation.
+            const paused = { ...defaults };
+            for (const key of WATCH_FLAGS) paused[key] = false;
+            return paused;
         }
     }
 
@@ -111,6 +115,8 @@ export class DisguiseWatchManager {
         const fallback = {
             lastCheckAt: null,
             lastCheckSummary: null,
+            lastSuccessAt: null,
+            consecutiveFailures: 0,
             lastAuditAt: null,
             lastAuditSummary: null,
             latest: {},
@@ -178,6 +184,8 @@ export class DisguiseWatchManager {
             ok: true,
             config,
             running: this._running,
+            stateSaveFailed: Boolean(this._lastSaveError),
+            alertOnly: Boolean(this.isAlertOnly?.()),
             autoDeployInFlight: this._bgAutoDeploys.size,
             nextRunAt: this._nextRunAt,
             bakedDefaults: Object.fromEntries(Object.entries(CLIENT_VERSION_DEFAULTS).map(([k, v]) => [k, v.version])),
@@ -189,9 +197,11 @@ export class DisguiseWatchManager {
     }
 
     saveConfig(patch = {}) {
-        const cur = this._readConfig();
-        const next = { ...cur };
-        if (patch.enabled !== undefined) next.enabled = Boolean(patch.enabled);
+        validateWatchFlags(patch);
+        const next = this._readConfig();
+        for (const key of WATCH_FLAGS) {
+            if (patch[key] !== undefined) next[key] = patch[key];
+        }
         if (patch.intervalMin !== undefined) {
             const n = Number(patch.intervalMin);
             if (!VALID_INTERVALS.has(n)) {
@@ -199,12 +209,6 @@ export class DisguiseWatchManager {
             }
             next.intervalMin = n;
         }
-        if (patch.downloadEnabled !== undefined) next.downloadEnabled = Boolean(patch.downloadEnabled);
-        if (patch.auditEnabled !== undefined) next.auditEnabled = Boolean(patch.auditEnabled);
-        if (patch.notifyWebhook !== undefined) next.notifyWebhook = Boolean(patch.notifyWebhook);
-        if (patch.autoDeploy !== undefined) next.autoDeploy = Boolean(patch.autoDeploy);
-        if (patch.autoPush !== undefined) next.autoPush = Boolean(patch.autoPush);
-        if (patch.aiAnalyzeEnabled !== undefined) next.aiAnalyzeEnabled = Boolean(patch.aiAnalyzeEnabled);
         if (patch.aiModelKey !== undefined) next.aiModelKey = String(patch.aiModelKey || '').trim().slice(0, 120);
         this.db?.prepare?.('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')?.run(CONFIG_META_KEY, JSON.stringify(next));
         // Restart timer to apply new enabled/interval immediately
@@ -806,6 +810,7 @@ export class DisguiseWatchManager {
         try {
             const cfg = this._readConfig();
             const trigger = opts.trigger || 'manual';
+            if (trigger === 'scheduled' && !cfg.enabled) return { ok: false, skipped: 'disabled' };
             const t0 = Date.now();
 
             let syncRes;
@@ -818,6 +823,8 @@ export class DisguiseWatchManager {
                 const errState = this._readState();
                 this._pushHistory(errState, { type: 'check-error', trigger, error: err?.message || String(err) });
                 errState.lastCheckAt = new Date().toISOString();
+                errState.lastCheckSummary = { trigger, failed: true, durationMs: Date.now() - t0 };
+                errState.consecutiveFailures = (Number(errState.consecutiveFailures) || 0) + 1;
                 this._saveState(errState);
                 throw err;
             }
@@ -836,6 +843,12 @@ export class DisguiseWatchManager {
             const dismissedMap = normalizeDismissed(state.dismissed);
             for (const [key, def] of Object.entries(CLIENT_VERSION_DEFAULTS)) {
                 const r = results[key] || {};
+                const previous = state.latest[key];
+                // No sample (e.g. a concurrent partial refresh) is not a failed probe.
+                if (!results[key]) {
+                    if (previous) latest[key] = previous;
+                    continue;
+                }
                 const discovered = r.discovered || null;
                 const skipped = Boolean(r.skipped);
                 const ok = skipped ? true : Boolean(r.ok);
@@ -843,7 +856,10 @@ export class DisguiseWatchManager {
                 // "Update" = newer than the baked baseline AND not already active at runtime.
                 const updated = Boolean(discovered && compareSemver(discovered, def.version) > 0 && compareSemver(discovered, runtimeVer) > 0);
                 latest[key] = {
-                    version: discovered || state.latest?.[key]?.version || null,
+                    version: discovered || previous?.version || null,
+                    lastSuccessAt: !skipped && ok && discovered ? nowIso : previous?.lastSuccessAt ??
+                        (previous?.ok && !previous.skipped && previous.version ? previous.checkedAt : null),
+                    consecutiveFailures: skipped || ok ? 0 : (Number(previous?.consecutiveFailures) || 0) + 1,
                     ok,
                     ...(skipped ? { skipped: r.skipped } : {}),
                     error: ok ? null : (r.error || 'probe_failed'),
@@ -973,6 +989,14 @@ export class DisguiseWatchManager {
                 newlyDetected: freshlyAdded.map((e) => ({ key: e.key, from: e.from, to: e.to })),
             };
 
+            const fullCheck = Object.keys(results).length === Object.keys(CLIENT_VERSION_DEFAULTS).length;
+            state.lastCheckSummary.partial = !fullCheck;
+            if (fullCheck && state.lastCheckSummary.okCount > 0 && !state.lastCheckSummary.failCount) {
+                state.lastSuccessAt = nowIso;
+                state.consecutiveFailures = 0;
+            } else if (fullCheck && state.lastCheckSummary.failCount) {
+                state.consecutiveFailures = (Number(state.consecutiveFailures) || 0) + 1;
+            }
             if (freshlyAdded.length > 0) {
                 this._pushHistory(state, {
                     type: 'update-detected',
