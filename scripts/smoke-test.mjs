@@ -1399,7 +1399,7 @@ test('Protocol passthrough, SSE parallel tool/usage parity, multipart image edit
         callIdx++;
         let parsed = {};
         try { parsed = JSON.parse(raw || '{}'); } catch {}
-        capturedBodies.push({ url: req.url, body: parsed });
+        capturedBodies.push({ url: req.url, contentType: req.headers['content-type'] || '', raw, body: parsed });
         if (req.url === '/v1/messages') {
             res.writeHead(200, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: `anth-${callIdx}` }], usage: { input_tokens: 10, output_tokens: 5 } }));
@@ -1539,7 +1539,7 @@ test('Protocol passthrough, SSE parallel tool/usage parity, multipart image edit
             else delete process.env.ALLOW_LOCAL_PROXY;
         }
 
-        // Multipart /v1/images/edits upload
+        // Multipart /v1/images/edits upload -> preserves genuine multipart/form-data binary payload for OpenAI/custom-api upstreams
         const form = new FormData();
         form.append('model', 'gpt-img');
         form.append('prompt', 'add hat');
@@ -1552,8 +1552,10 @@ test('Protocol passthrough, SSE parallel tool/usage parity, multipart image edit
             payload: rawBuf,
         });
         assert.equal(imgEditRes.statusCode, 200);
-        const imgSent = capturedBodies.find((b) => b.url === '/v1/images/edits').body;
-        assert.match(String(imgSent.image || ''), /^data:image\/png;base64,/);
+        const imgSentRec = capturedBodies.find((b) => b.url === '/v1/images/edits');
+        assert.match(String(imgSentRec.contentType || ''), /^multipart\/form-data;\s*boundary=/i);
+        assert.ok(imgSentRec.raw.includes('PNG_BYTES'), 'multipart binary file bytes must be preserved');
+        assert.ok(imgSentRec.raw.includes('name="model"\r\n\r\ngpt-img'), 'multipart model field must be forwarded');
 
         // Clear cooldown with model: '*' clears account cooldown & lastError
         await app.inject({ method: 'PATCH', url: `/api/channels/custom-api/accounts/${oaiAcc.id}`, payload: { lastError: 'old error', cooldownUntil: Date.now() + 60_000 } });
@@ -16147,5 +16149,406 @@ test("106. Functional Disconnection Audit Fixes — live AccountTransport activi
         assert.equal(pwRec.getStatus().layers.activity.incidents.length, 0, "recovered AutoClaw & non-fatal 409 Phanthy must not open activity incidents");
     } finally {
         dbRec.close();
+    }
+});
+
+test("107. Full OpenAI/GPT multimodal & ecosystem compatibility: Responses image_generation/web_search, Chat/Gemini images+audio, multipart edits, streaming images, audio/embeddings/moderations/rerank/videos/files, custom-api auto protocol & Codex vision", async () => {
+    const { parseOpenAiSseStream, parseOpenAiResponsesSseStream, parseGeminiSseStream } = await import("../dist/core/protocol/stream-translator.js");
+    const { openAiChatToGeminiBody } = await import("../dist/channels/opencode/index.js");
+    const { CODEX_DEFAULT_MODELS } = await import("../dist/channels/codex/index.js");
+    const { openAiChatToResponsesBody } = await import("../dist/channels/codex/body.js");
+
+    // 1. Codex vision capability & web_search_options mapping
+    assert.equal(CODEX_DEFAULT_MODELS[0].capabilities.vision, true, "Codex models must advertise vision=true");
+    const codexSearchBody = openAiChatToResponsesBody({
+        messages: [{ role: "user", content: "latest news" }],
+        web_search_options: { search_context_size: "medium" },
+    }, "gpt-5.5", true);
+    assert.ok(codexSearchBody.tools?.some((t) => t.type === "web_search"), "web_search_options must map to Responses web_search tool");
+
+    // 2. Gemini body builder forwards modalities, image_config & googleSearch
+    const gemBody = openAiChatToGeminiBody({
+        model: "gemini-2.5-flash-image",
+        messages: [{ role: "user", content: "draw a fox" }],
+        image_config: { aspect_ratio: "16:9" },
+        tools: [{ type: "web_search" }],
+    }, "gemini-2.5-flash-image");
+    assert.deepEqual(gemBody.generationConfig?.responseModalities, ["TEXT", "IMAGE"]);
+    assert.equal(gemBody.generationConfig?.imageConfig?.aspectRatio, "16:9");
+    assert.ok(gemBody.tools?.some((t) => t.googleSearch));
+
+    // 3. Unit stream parsers: Gemini inlineData image, Chat delta.images/audio/annotations, Responses image_generation_call & web_search_call
+    const gemImgEvents = [];
+    for await (const ev of parseGeminiSseStream([
+        `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "Here:" }, { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }] }, finishReason: "STOP" }] })}\n\n`,
+    ])) gemImgEvents.push(ev);
+    assert.equal(gemImgEvents.find((e) => e.type === "image")?.b64Json, "iVBORw0KGgo=");
+
+    const chatMultiEvents = [];
+    for await (const ev of parseOpenAiSseStream([
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { images: [{ type: "image_url", image_url: { url: "data:image/png;base64,QUJD" } }], audio: { id: "aud_1", data: "UklGRg==", transcript: "hi" }, annotations: [{ type: "url_citation", url: "https://example.com" }] }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
+    ])) chatMultiEvents.push(ev);
+    assert.equal(chatMultiEvents.find((e) => e.type === "image")?.url, "data:image/png;base64,QUJD");
+    assert.equal(chatMultiEvents.find((e) => e.type === "audio")?.transcript, "hi");
+    assert.equal(chatMultiEvents.find((e) => e.type === "annotation")?.annotation?.url, "https://example.com");
+
+    const respBuiltinEvents = [];
+    for await (const ev of parseOpenAiResponsesSseStream([
+        `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", item: { id: "ws_1", type: "web_search_call", status: "in_progress" } })}\n\n`,
+        `event: response.web_search_call.searching\ndata: ${JSON.stringify({ type: "response.web_search_call.searching", item_id: "ws_1" })}\n\n`,
+        `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: { id: "ws_1", type: "web_search_call", status: "completed" } })}\n\n`,
+        `event: response.image_generation_call.partial_image\ndata: ${JSON.stringify({ type: "response.image_generation_call.partial_image", item_id: "ig_1", partial_image_index: 0, partial_image_b64: "UEFSVA==" })}\n\n`,
+        `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: { id: "ig_1", type: "image_generation_call", status: "completed", result: "RklOQUw=", revised_prompt: "A glowing cat" } })}\n\n`,
+        `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_u1", status: "completed", output: [], usage: { input_tokens: 15, output_tokens: 25 } } })}\n\n`,
+    ])) respBuiltinEvents.push(ev);
+    assert.ok(respBuiltinEvents.some((e) => e.type === "responses_item" && e.item?.type === "web_search_call" && e.eventType === "response.output_item.done"));
+    assert.ok(respBuiltinEvents.some((e) => e.type === "image" && e.partial === true && e.b64Json === "UEFSVA=="));
+    assert.ok(respBuiltinEvents.some((e) => e.type === "image" && !e.partial && e.b64Json === "RklOQUw="));
+
+    // 4. Full E2E gateway verification with mock OpenAI + Gemini servers
+    const seenReqs = [];
+    const srv = http.createServer(async (req, res) => {
+        const chunks = [];
+        for await (const ch of req) chunks.push(ch);
+        const buf = Buffer.concat(chunks);
+        const raw = buf.toString("utf8");
+        const ct = String(req.headers["content-type"] || "");
+        let json = null;
+        if (ct.includes("json")) {
+            try { json = JSON.parse(raw); } catch {}
+        }
+        seenReqs.push({ method: req.method, url: req.url, ct, raw, json, auth: req.headers.authorization || req.headers["x-api-key"] || req.headers["x-goog-api-key"] || "" });
+
+        // Gemini Imagen :predict
+        if (req.url === "/v1beta/models/imagen-3.0-generate-002:predict") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ predictions: [{ bytesBase64Encoded: "SU1BR0VOX0I2NA==", mimeType: "image/png" }] }));
+            return;
+        }
+        // Gemini native image :generateContent
+        if (req.url === "/v1beta/models/gemini-2.5-flash-image:generateContent") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({
+                candidates: [{ content: { parts: [{ text: "Painted sunset" }, { inlineData: { mimeType: "image/png", data: "R0VNSU5JX0lNRw==" } }] }, finishReason: "STOP" }],
+                usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 30 },
+            }));
+            return;
+        }
+        // OpenAI Responses with image_generation_call + web_search_call + annotation
+        if (req.url === "/v1/responses") {
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            res.write(`event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", item: { id: "ws_live", type: "web_search_call", status: "in_progress" } })}\n\n`);
+            res.write(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: { id: "ws_live", type: "web_search_call", status: "completed" } })}\n\n`);
+            res.write(`event: response.image_generation_call.partial_image\ndata: ${JSON.stringify({ type: "response.image_generation_call.partial_image", item_id: "ig_live", partial_image_index: 0, partial_image_b64: "UEFSVElBTA==" })}\n\n`);
+            res.write(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: { id: "ig_live", type: "image_generation_call", status: "completed", result: "RklOQUxfSU1H", revised_prompt: "Neon Tokyo cat" } })}\n\n`);
+            res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", item_id: "msg_live", delta: "Done!" })}\n\n`);
+            res.write(`event: response.output_text.annotation.added\ndata: ${JSON.stringify({ type: "response.output_text.annotation.added", item_id: "msg_live", annotation_index: 0, annotation: { type: "url_citation", url: "https://openai.com", title: "OpenAI" } })}\n\n`);
+            res.write(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_live", status: "completed", output: [], usage: { input_tokens: 20, output_tokens: 40 } } })}\n\n`);
+            res.end();
+            return;
+        }
+        // OpenAI Chat returning multimodal image + audio
+        if (req.url === "/v1/chat/completions") {
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            res.write(`data: ${JSON.stringify({ id: "c1", choices: [{ index: 0, delta: { content: "Here is your image", images: [{ type: "image_url", image_url: { url: "data:image/png;base64,Q0hBVF9JTUc=" } }] }, finish_reason: null }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+            res.end("data: [DONE]\n\n");
+            return;
+        }
+        // Anthropic native passthrough under auto mode
+        if (req.url === "/v1/messages") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ id: "msg_auto", type: "message", role: "assistant", content: [{ type: "text", text: "AUTO_ANTH_OK" }], usage: { input_tokens: 5, output_tokens: 3 } }));
+            return;
+        }
+        // Streaming /v1/images/generations (gpt-image-1 stream: true)
+        if (req.url === "/v1/images/generations" && json?.stream) {
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            res.write(`event: image_generation.partial_image\ndata: ${JSON.stringify({ type: "image_generation.partial_image", b64_json: "UEFSVA==", partial_image_index: 0 })}\n\n`);
+            res.write(`event: image_generation.completed\ndata: ${JSON.stringify({ type: "image_generation.completed", b64_json: "Q09NUExFVEU=" })}\n\n`);
+            res.end();
+            return;
+        }
+        if (req.url === "/v1/images/generations") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ created: 1700000000, data: [{ b64_json: "U1lOQ19JTUc=" }], usage: { input_tokens: 10, output_tokens: 100, total_tokens: 110 } }));
+            return;
+        }
+        if (req.url === "/v1/images/variations") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ created: 1700000000, data: [{ b64_json: "VkFSX0lNRw==" }] }));
+            return;
+        }
+        if (req.url === "/v1/audio/speech") {
+            res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Disposition": 'attachment; filename="speech.mp3"' });
+            res.end(Buffer.from("ID3_MP3_BINARY_DATA"));
+            return;
+        }
+        if (req.url === "/v1/audio/transcriptions" || req.url === "/v1/audio/translations") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ text: req.url.endsWith("translations") ? "translated text" : "transcribed text" }));
+            return;
+        }
+        if (req.url === "/v1/embeddings") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ object: "list", data: [{ object: "embedding", index: 0, embedding: [0.1, 0.2] }], model: json?.model, usage: { prompt_tokens: 9, total_tokens: 9 } }));
+            return;
+        }
+        if (req.url === "/v1/moderations") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ id: "modr-1", model: json?.model, results: [{ flagged: false }] }));
+            return;
+        }
+        if (req.url === "/v1/rerank") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ results: [{ index: 0, relevance_score: 0.99 }] }));
+            return;
+        }
+        if (req.url === "/v1/videos" && req.method === "POST") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ id: "video_sora_99", object: "video", status: "queued", model: json?.model || "sora-2" }));
+            return;
+        }
+        if (req.url === "/v1/videos/video_sora_99" && req.method === "GET") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ id: "video_sora_99", object: "video", status: "completed" }));
+            return;
+        }
+        if (req.url === "/v1/videos/video_sora_99/content" && req.method === "GET") {
+            res.writeHead(200, { "Content-Type": "video/mp4" });
+            res.end(Buffer.from("MP4_VIDEO_BYTES"));
+            return;
+        }
+        if (req.url === "/v1/files" && req.method === "POST") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ id: "file-abc123", object: "file", filename: "doc.txt", bytes: 5 }));
+            return;
+        }
+        if (req.url === "/v1/files/file-abc123/content" && req.method === "GET") {
+            res.writeHead(200, { "Content-Type": "application/octet-stream" });
+            res.end(Buffer.from("HELLO"));
+            return;
+        }
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: `unexpected ${req.method} ${req.url}` } }));
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    process.env.ALLOW_LOCAL_UPSTREAM = "true";
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        // Endpoint 1: custom-api with upstreamProtocol: 'auto' (full OpenAI/GPT proxy!)
+        const autoAcc = (await app.inject({
+            method: "POST",
+            url: "/api/channels/custom-api/accounts",
+            payload: {
+                name: "gpt-full-auto",
+                enabled: true,
+                credentials: {
+                    baseUrl: `http://127.0.0.1:${port}/v1`,
+                    apiKey: "sk-auto-1",
+                    upstreamProtocol: "auto",
+                    supportedModels: "gpt-*,tts-*,whisper-*,text-embedding-*,omni-moderation-*,bge-reranker-*,sora-*,claude-*",
+                },
+            },
+        })).json().account;
+        // Endpoint 2: custom-api with upstreamProtocol: 'google-gemini' for Imagen & Gemini native image gen
+        const gemAcc = (await app.inject({
+            method: "POST",
+            url: "/api/channels/custom-api/accounts",
+            payload: {
+                name: "gemini-native-img",
+                enabled: true,
+                credentials: {
+                    baseUrl: `http://127.0.0.1:${port}/v1beta`,
+                    apiKey: "AIzaTestImg",
+                    upstreamProtocol: "google-gemini",
+                    supportedModels: "imagen-*,gemini-2.5-flash-image",
+                },
+            },
+        })).json().account;
+        assert.ok(autoAcc?.id && gemAcc?.id);
+
+        // 4a. Responses SSE with built-in image_generation_call + web_search_call + annotation
+        const rRespSse = await app.inject({
+            method: "POST",
+            url: "/v1/responses",
+            payload: {
+                model: "gpt-5.4",
+                stream: true,
+                input: "search & draw a neon cat",
+                tools: [{ type: "web_search" }, { type: "image_generation" }],
+            },
+        });
+        assert.equal(rRespSse.statusCode, 200, rRespSse.body);
+        assert.ok(rRespSse.body.includes("response.image_generation_call.partial_image"), "Responses SSE must forward partial_image");
+        assert.ok(rRespSse.body.includes("RklOQUxfSU1H"), "Responses SSE must preserve image_generation_call.result");
+        assert.ok(rRespSse.body.includes("web_search_call"), "Responses SSE must preserve web_search_call");
+        assert.ok(rRespSse.body.includes("url_citation"), "Responses SSE must preserve annotations");
+
+        // 4b. Responses non-streaming JSON preserves image_generation_call & web_search_call & annotations
+        const rRespJson = await app.inject({
+            method: "POST",
+            url: "/v1/responses",
+            payload: { model: "gpt-5.4", stream: false, input: "draw", tools: [{ type: "image_generation" }] },
+        });
+        assert.equal(rRespJson.statusCode, 200, rRespJson.body);
+        const rj = rRespJson.json();
+        assert.equal(rj.output.find((it) => it.type === "image_generation_call")?.result, "RklOQUxfSU1H");
+        assert.ok(rj.output.some((it) => it.type === "web_search_call"));
+        assert.equal(rj.output.find((it) => it.type === "message")?.content?.[0]?.annotations?.[0]?.url, "https://openai.com");
+
+        // 4c. Auto protocol routes /v1/chat/completions -> /v1/chat/completions (preserving delta.images!) and /v1/messages -> /v1/messages
+        const rChatImg = await app.inject({
+            method: "POST",
+            url: "/v1/chat/completions",
+            payload: { model: "gpt-4o-image", stream: true, messages: [{ role: "user", content: "draw" }] },
+        });
+        assert.equal(rChatImg.statusCode, 200, rChatImg.body);
+        assert.ok(rChatImg.body.includes("Q0hBVF9JTUc="), "Chat SSE must preserve delta.images");
+
+        const rAutoAnth = await app.inject({
+            method: "POST",
+            url: "/v1/messages",
+            payload: { model: "claude-sonnet-4", stream: false, max_tokens: 64, messages: [{ role: "user", content: "hi" }] },
+        });
+        assert.equal(rAutoAnth.statusCode, 200, rAutoAnth.body);
+        assert.equal(rAutoAnth.json().content?.[0]?.text, "AUTO_ANTH_OK");
+
+        // 4d. Streaming /v1/images/generations (gpt-image-1 stream:true) & non-stream JSON
+        const rImgStream = await app.inject({
+            method: "POST",
+            url: "/v1/images/generations",
+            payload: { model: "gpt-image-1", prompt: "cyber cat", stream: true },
+        });
+        assert.equal(rImgStream.statusCode, 200, rImgStream.body);
+        assert.match(String(rImgStream.headers["content-type"] || ""), /text\/event-stream/);
+        assert.ok(rImgStream.body.includes("image_generation.partial_image") && rImgStream.body.includes("Q09NUExFVEU="));
+
+        const rImgJson = await app.inject({
+            method: "POST",
+            url: "/v1/images/generations",
+            payload: { model: "gpt-image-1", prompt: "cyber cat" },
+        });
+        assert.equal(rImgJson.statusCode, 200, rImgJson.body);
+        assert.equal(rImgJson.json().data?.[0]?.b64_json, "U1lOQ19JTUc=");
+
+        // 4e. Gemini native Imagen & gemini-2.5-flash-image via OpenAI /v1/images/generations & /v1/images/edits
+        const rImagen = await app.inject({
+            method: "POST",
+            url: "/v1/images/generations",
+            payload: { model: "imagen-3.0-generate-002", prompt: "mountain", size: "1792x1024" },
+        });
+        assert.equal(rImagen.statusCode, 200, rImagen.body);
+        assert.equal(rImagen.json().data?.[0]?.b64_json, "SU1BR0VOX0I2NA==");
+
+        const rGemImg = await app.inject({
+            method: "POST",
+            url: "/v1/images/generations",
+            payload: { model: "gemini-2.5-flash-image", prompt: "sunset" },
+        });
+        assert.equal(rGemImg.statusCode, 200, rGemImg.body);
+        assert.equal(rGemImg.json().data?.[0]?.b64_json, "R0VNSU5JX0lNRw==");
+        assert.equal(rGemImg.json().data?.[0]?.revised_prompt, "Painted sunset");
+
+        // 4f. /v1/images/variations (multipart)
+        const varForm = new FormData();
+        varForm.append("model", "gpt-image-1");
+        varForm.append("image", new Blob([Buffer.from("VAR_SRC")], { type: "image/png" }), "src.png");
+        const varReq = new Request("http://localhost/v1/images/variations", { method: "POST", body: varForm });
+        const rVar = await app.inject({
+            method: "POST",
+            url: "/v1/images/variations",
+            headers: { "content-type": varReq.headers.get("content-type") },
+            payload: Buffer.from(await varReq.arrayBuffer()),
+        });
+        assert.equal(rVar.statusCode, 200, rVar.body);
+        assert.equal(rVar.json().data?.[0]?.b64_json, "VkFSX0lNRw==");
+
+        // 4g. /v1/audio/speech (binary MP3 passthrough), /v1/audio/transcriptions & /v1/audio/translations (multipart)
+        const rTts = await app.inject({
+            method: "POST",
+            url: "/v1/audio/speech",
+            payload: { model: "tts-1", voice: "alloy", input: "hello" },
+        });
+        assert.equal(rTts.statusCode, 200);
+        assert.match(String(rTts.headers["content-type"] || ""), /audio\/mpeg/);
+        assert.equal(rTts.rawPayload.toString("utf8"), "ID3_MP3_BINARY_DATA");
+
+        const sttForm = new FormData();
+        sttForm.append("model", "whisper-1");
+        sttForm.append("file", new Blob([Buffer.from("WAV_BYTES")], { type: "audio/wav" }), "voice.wav");
+        const sttReq = new Request("http://localhost/v1/audio/transcriptions", { method: "POST", body: sttForm });
+        const rStt = await app.inject({
+            method: "POST",
+            url: "/v1/audio/transcriptions",
+            headers: { "content-type": sttReq.headers.get("content-type") },
+            payload: Buffer.from(await sttReq.arrayBuffer()),
+        });
+        assert.equal(rStt.statusCode, 200, rStt.body);
+        assert.equal(rStt.json().text, "transcribed text");
+        assert.ok(seenReqs.find((x) => x.url === "/v1/audio/transcriptions")?.raw.includes("WAV_BYTES"));
+
+        const trForm = new FormData();
+        trForm.append("model", "whisper-1");
+        trForm.append("file", new Blob([Buffer.from("WAV_BYTES")], { type: "audio/wav" }), "voice.wav");
+        const trReq = new Request("http://localhost/v1/audio/translations", { method: "POST", body: trForm });
+        const rTr = await app.inject({
+            method: "POST",
+            url: "/v1/audio/translations",
+            headers: { "content-type": trReq.headers.get("content-type") },
+            payload: Buffer.from(await trReq.arrayBuffer()),
+        });
+        assert.equal(rTr.statusCode, 200, rTr.body);
+        assert.equal(rTr.json().text, "translated text");
+
+        // 4h. /v1/embeddings, /v1/moderations (default model), /v1/rerank
+        const rEmb = await app.inject({ method: "POST", url: "/v1/embeddings", payload: { model: "text-embedding-3-small", input: "hello" } });
+        assert.equal(rEmb.statusCode, 200, rEmb.body);
+        assert.deepEqual(rEmb.json().data?.[0]?.embedding, [0.1, 0.2]);
+
+        const rMod = await app.inject({ method: "POST", url: "/v1/moderations", payload: { input: "hello" } });
+        assert.equal(rMod.statusCode, 200, rMod.body);
+        assert.equal(rMod.json().results?.[0]?.flagged, false);
+
+        const rRerank = await app.inject({ method: "POST", url: "/v1/rerank", payload: { model: "bge-reranker-v2", query: "q", documents: ["a"] } });
+        assert.equal(rRerank.statusCode, 200, rRerank.body);
+        assert.equal(rRerank.json().results?.[0]?.relevance_score, 0.99);
+
+        // 4i. /v1/videos create -> resource-affinity GET status & binary /content download
+        const rVidCreate = await app.inject({ method: "POST", url: "/v1/videos", payload: { model: "sora-2", prompt: "ocean wave" } });
+        assert.equal(rVidCreate.statusCode, 200, rVidCreate.body);
+        assert.equal(rVidCreate.json().id, "video_sora_99");
+        const rVidGet = await app.inject({ method: "GET", url: "/v1/videos/video_sora_99" });
+        assert.equal(rVidGet.statusCode, 200, rVidGet.body);
+        assert.equal(rVidGet.json().status, "completed");
+        const rVidBin = await app.inject({ method: "GET", url: "/v1/videos/video_sora_99/content" });
+        assert.equal(rVidBin.statusCode, 200);
+        assert.match(String(rVidBin.headers["content-type"] || ""), /video\/mp4/);
+        assert.equal(rVidBin.rawPayload.toString("utf8"), "MP4_VIDEO_BYTES");
+
+        // 4j. /v1/files multipart upload -> resource-affinity binary /content download
+        const fileForm = new FormData();
+        fileForm.append("purpose", "assistants");
+        fileForm.append("file", new Blob([Buffer.from("HELLO")], { type: "text/plain" }), "doc.txt");
+        const fileReq = new Request("http://localhost/v1/files", { method: "POST", body: fileForm });
+        const rFileUp = await app.inject({
+            method: "POST",
+            url: "/v1/files",
+            headers: { "content-type": fileReq.headers.get("content-type") },
+            payload: Buffer.from(await fileReq.arrayBuffer()),
+        });
+        assert.equal(rFileUp.statusCode, 200, rFileUp.body);
+        assert.equal(rFileUp.json().id, "file-abc123");
+        const rFileBin = await app.inject({ method: "GET", url: "/v1/files/file-abc123/content" });
+        assert.equal(rFileBin.statusCode, 200);
+        assert.equal(rFileBin.rawPayload.toString("utf8"), "HELLO");
+    } finally {
+        await app.close();
+        await new Promise((r) => srv.close(r));
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_UPSTREAM;
     }
 });

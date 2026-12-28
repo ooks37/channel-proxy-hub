@@ -215,8 +215,7 @@ function unwrapCompressedStream(res) {
     return res.pipe(decoder);
 }
 const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
-async function readAllUtf8(res, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) {
-    const stream = unwrapCompressedStream(res);
+export async function readAllBuffer(stream, maxBytes = 64 * 1024 * 1024) {
     const chunks = [];
     let total = 0;
     for await (const chunk of stream) {
@@ -225,7 +224,6 @@ async function readAllUtf8(res, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) {
         if (maxBytes > 0 && total > maxBytes) {
             try {
                 stream.destroy?.();
-                res.destroy?.();
             }
             catch {
                 // ignore
@@ -234,7 +232,22 @@ async function readAllUtf8(res, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) {
         }
         chunks.push(buf);
     }
-    return Buffer.concat(chunks).toString('utf-8');
+    return Buffer.concat(chunks);
+}
+async function readAllUtf8(res, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) {
+    const stream = unwrapCompressedStream(res);
+    try {
+        return (await readAllBuffer(stream, maxBytes)).toString('utf-8');
+    }
+    catch (err) {
+        try {
+            res.destroy?.();
+        }
+        catch {
+            // ignore
+        }
+        throw err;
+    }
 }
 const STALE_SOCKET_ERR_RE = /socket hang up|econnreset|epipe|econnaborted|unexpected eof|ssl routines/i;
 const PRE_CONNECT_RETRY_RE = /econnreset|etimedout|eai_again|enetunreach|ehostunreach|epipe|socket hang up|ssl routines/i;
@@ -307,7 +320,7 @@ export class AccountTransport {
     }
     async requestJson(account, options) {
         const res = await this.sendWithStaleSocketRetry(account, options);
-        const rawText = await readAllUtf8(res);
+        const rawText = await readAllUtf8(res, options.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES);
         let data = null;
         if (rawText.trim()) {
             try {
@@ -322,6 +335,26 @@ export class AccountTransport {
             headers: res.headers,
             data,
             rawText,
+        };
+    }
+    async requestRaw(account, options) {
+        const res = await this.sendWithStaleSocketRetry(account, {
+            ...options,
+            isStream: true,
+            headerTimeoutMs: options.headerTimeoutMs ?? options.timeoutMs ?? 60_000,
+            timeoutMs: options.timeoutMs ?? 300_000,
+        });
+        const status = res.statusCode ?? 0;
+        if (status < 200 || status >= 300) {
+            const rawErrorText = await readAllUtf8(res, 2 * 1024 * 1024);
+            return { status, headers: res.headers, stream: null, rawRes: res, rawErrorText };
+        }
+        return {
+            status,
+            headers: res.headers,
+            stream: unwrapCompressedStream(res),
+            rawRes: res,
+            rawErrorText: '',
         };
     }
     async requestStream(account, options) {

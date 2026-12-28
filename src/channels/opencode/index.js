@@ -659,12 +659,41 @@ export function openAiChatToGeminiBody(chatBody, model = '') {
         const budgetMap = { minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 24576 };
         genCfg.thinkingConfig = { includeThoughts: true, thinkingBudget: budgetMap[eff] ?? 8192 };
     }
+    // Forward multimodal output modalities (e.g. modalities: ['text', 'image'] for Gemini image generation)
+    const rawMods = Array.isArray(chatBody.modalities) ? chatBody.modalities : Array.isArray(chatBody.response_modalities) ? chatBody.response_modalities : null;
+    if (rawMods && rawMods.length > 0) {
+        const mappedMods = Array.from(new Set(rawMods
+            .map((x) => String(x || '').trim().toUpperCase())
+            .filter((x) => x === 'TEXT' || x === 'IMAGE' || x === 'AUDIO')));
+        if (mappedMods.length > 0) {
+            genCfg.responseModalities = mappedMods;
+        }
+    }
+    else if (/(?:gemini.*image|nano-banana)/i.test(modelStr)) {
+        genCfg.responseModalities = ['TEXT', 'IMAGE'];
+    }
+    const rawImgCfg = chatBody.image_config || chatBody.imageConfig;
+    if (rawImgCfg && typeof rawImgCfg === 'object' && !Array.isArray(rawImgCfg)) {
+        const imgCfg = {};
+        if (rawImgCfg.aspectRatio || rawImgCfg.aspect_ratio)
+            imgCfg.aspectRatio = String(rawImgCfg.aspectRatio || rawImgCfg.aspect_ratio);
+        if (rawImgCfg.imageSize || rawImgCfg.image_size)
+            imgCfg.imageSize = String(rawImgCfg.imageSize || rawImgCfg.image_size);
+        if (Object.keys(imgCfg).length > 0)
+            genCfg.imageConfig = imgCfg;
+    }
     if (Object.keys(genCfg).length > 0) {
         out.generationConfig = genCfg;
     }
     if (Array.isArray(chatBody.tools) && chatBody.tools.length > 0) {
         const decls = [];
+        let wantsGoogleSearch = false;
         for (const t of chatBody.tools) {
+            const rawType = String(t?.type || '').trim().toLowerCase();
+            if (rawType === 'web_search' || rawType === 'web_search_preview' || rawType === 'google_search') {
+                wantsGoogleSearch = true;
+                continue;
+            }
             if (t?.type === 'function' && t.function?.name) {
                 decls.push({
                     name: String(t.function.name),
@@ -673,9 +702,17 @@ export function openAiChatToGeminiBody(chatBody, model = '') {
                 });
             }
         }
-        if (decls.length > 0) {
-            out.tools = [{ functionDeclarations: decls }];
+        const gemTools = [];
+        if (decls.length > 0)
+            gemTools.push({ functionDeclarations: decls });
+        if (wantsGoogleSearch)
+            gemTools.push({ googleSearch: {} });
+        if (gemTools.length > 0) {
+            out.tools = gemTools;
         }
+    }
+    else if (chatBody.web_search_options && typeof chatBody.web_search_options === 'object') {
+        out.tools = [{ googleSearch: {} }];
     }
     if (chatBody.tool_choice !== undefined && out.tools) {
         const tc = chatBody.tool_choice;

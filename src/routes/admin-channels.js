@@ -1026,8 +1026,8 @@ export function registerAdminChannelRoutes(app, deps) {
                     errors.push(`第 ${i + 1} 行格式无法识别（需要包含 http(s):// 地址与 API Key）`);
                     continue;
                 }
-                if (!['openai-chat', 'anthropic-messages', 'openai-responses', 'google-gemini'].includes(upstreamProtocol)) {
-                    upstreamProtocol = /anthropic/i.test(upstreamProtocol) ? 'anthropic-messages' : /response/i.test(upstreamProtocol) ? 'openai-responses' : /gemini|google/i.test(upstreamProtocol) ? 'google-gemini' : 'openai-chat';
+                if (!['auto', 'openai-chat', 'anthropic-messages', 'openai-responses', 'google-gemini'].includes(upstreamProtocol)) {
+                    upstreamProtocol = /^auto$/i.test(upstreamProtocol) ? 'auto' : /anthropic/i.test(upstreamProtocol) ? 'anthropic-messages' : /response/i.test(upstreamProtocol) ? 'openai-responses' : /gemini|google/i.test(upstreamProtocol) ? 'google-gemini' : 'openai-chat';
                 }
                 const itemPx = pickBatchProxy();
                 if (itemPx.error) {
@@ -1066,7 +1066,7 @@ export function registerAdminChannelRoutes(app, deps) {
             if (keys.length === 0) {
                 return reply.code(400).send({ error: '请至少输入一个 API Key' });
             }
-            const upstreamProtocol = ['openai-chat', 'anthropic-messages', 'openai-responses', 'google-gemini'].includes(body.upstreamProtocol)
+            const upstreamProtocol = ['auto', 'openai-chat', 'anthropic-messages', 'openai-responses', 'google-gemini'].includes(body.upstreamProtocol)
                 ? body.upstreamProtocol
                 : 'openai-chat';
             const authStyle = ['auto', 'bearer', 'x-api-key', 'x-goog-api-key', 'raw'].includes(body.authStyle) ? body.authStyle : 'auto';
@@ -1282,7 +1282,7 @@ export function registerAdminChannelRoutes(app, deps) {
         if (keys.length === 0 && existingAcc) {
             keys = parseCustomApiKeys(existingAcc.credentials?.apiKey || existingAcc.credentials?.accessToken || '');
         }
-        const reqProto = ['openai-chat', 'anthropic-messages', 'openai-responses', 'google-gemini'].includes(body.upstreamProtocol)
+        const reqProto = ['auto', 'openai-chat', 'anthropic-messages', 'openai-responses', 'google-gemini'].includes(body.upstreamProtocol)
             ? body.upstreamProtocol
             : (/\/messages\b|anthropic/i.test(baseUrl) ? 'anthropic-messages' : /\/responses\b/i.test(baseUrl) ? 'openai-responses' : /generativelanguage\.googleapis\.com|generateContent/i.test(baseUrl) ? 'google-gemini' : 'openai-chat');
         const reqAuth = ['auto', 'bearer', 'x-api-key', 'x-goog-api-key', 'raw'].includes(body.authStyle) ? body.authStyle : 'auto';
@@ -1834,7 +1834,7 @@ export function registerAdminChannelRoutes(app, deps) {
                     baseUrl,
                     apiKey: uniqKeys.join('\n'),
                     _keyProfiles: keyProfiles,
-                    upstreamProtocol: ['openai-chat', 'anthropic-messages', 'openai-responses', 'google-gemini'].includes(it.upstreamProtocol) ? it.upstreamProtocol : 'openai-chat',
+                    upstreamProtocol: ['auto', 'openai-chat', 'anthropic-messages', 'openai-responses', 'google-gemini'].includes(it.upstreamProtocol) ? it.upstreamProtocol : 'openai-chat',
                     authStyle: ['auto', 'bearer', 'x-api-key', 'x-goog-api-key', 'raw'].includes(it.authStyle) ? it.authStyle : 'auto',
                     keyStrategy: ['round-robin', 'weighted-rr', 'least-latency', 'priority', 'random'].includes(it.keyStrategy) ? it.keyStrategy : 'round-robin',
                     supportedModels: String(it.supportedModels || ''),
@@ -2046,7 +2046,9 @@ export function registerAdminChannelRoutes(app, deps) {
             replyText = parsed.slice(0, 800);
         }
         const rawProtoPreview = String(acc.credentials?.upstreamProtocol || 'openai-chat').trim();
-        const upProtoPreview = rawProtoPreview === 'anthropic-messages' || rawProtoPreview === 'openai-responses' || rawProtoPreview === 'google-gemini' ? rawProtoPreview : 'openai-chat';
+        const upProtoPreview = rawProtoPreview === 'auto'
+            ? (testProtocol === 'responses' ? 'openai-responses' : testProtocol === 'anthropic' ? 'anthropic-messages' : 'openai-chat')
+            : (rawProtoPreview === 'anthropic-messages' || rawProtoPreview === 'openai-responses' || rawProtoPreview === 'google-gemini' ? rawProtoPreview : 'openai-chat');
         const mappedPrev = resolveCustomApiMappedModel(acc, chosenModel);
         let resolvedUrlPreview = '';
         try { resolvedUrlPreview = buildCustomApiUrl(acc.credentials?.baseUrl || acc.credentials?.endpoint, upProtoPreview, mappedPrev, false); } catch {}

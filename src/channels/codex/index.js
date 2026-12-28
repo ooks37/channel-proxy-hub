@@ -50,7 +50,7 @@ export const CODEX_DEFAULT_MODELS = [
     aliases: [`codex/${id}`, `chatgpt/${id}`],
     capabilities: {
         chat: true,
-        vision: false,
+        vision: true,
         tools: true,
         reasoning,
         protocols: ['chat', 'responses', 'messages'],
@@ -118,8 +118,13 @@ function normalizeRemoteModel(raw) {
     if (raw.supported_in_api === false)
         return null;
     const efforts = Array.isArray(raw.supported_reasoning_levels)
-        ? raw.supported_reasoning_levels.map(String).filter((x) => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(x))
+        ? raw.supported_reasoning_levels
+            .map((x) => (x && typeof x === 'object' ? String(x.effort || x.level || '') : String(x || '')))
+            .filter((x) => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(x))
         : undefined;
+    const vision = Array.isArray(raw.input_modalities) && raw.input_modalities.length > 0
+        ? raw.input_modalities.some((x) => String(x || '').toLowerCase().includes('image'))
+        : true;
     return {
         modelId: slug,
         upstreamId: slug,
@@ -127,7 +132,7 @@ function normalizeRemoteModel(raw) {
         aliases: [`codex/${slug}`, `chatgpt/${slug}`],
         capabilities: {
             chat: true,
-            vision: false,
+            vision,
             tools: true,
             reasoning: true,
             protocols: ['chat', 'responses', 'messages'],

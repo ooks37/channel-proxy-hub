@@ -7,6 +7,18 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.23.0] — 2026-12-28
+
+### OpenAI / GPT 多模态与生态接口全量兼容
+
+- **OpenAI Responses 内置工具全链路保留**：`parseOpenAiResponsesSseStream`、`formatCanonicalToResponsesSse` 与 `aggregateCanonicalStreamToJson` 全面支持 `image_generation_call`（含流式 `response.image_generation_call.partial_image`、最终 `result` Base64 与 `revised_prompt`）、`web_search_call`、`code_interpreter_call`、`file_search_call`、`mcp_call` 及 `url_citation` 等 `annotations`；`openGatedCanonicalStream` 放行纯生图/内置工具流，不再误报 `502 上游返回空流`；跨协议调用 Responses 上游生图时自动转出 `message.images`（Chat）或 Markdown 图片（Anthropic）。
+- **OpenAI Chat / Gemini 原生多模态输出兼容**：`parseOpenAiSseStream` 支持 `delta.images` / `message.images`、数组形态 `content`（`image_url` / `output_image`）、`delta.audio` 与 `annotations`；`parseGeminiSseStream` 支持 `inlineData` 图像/音频输出；`openAiChatToGeminiBody` 透传 `modalities`（`responseModalities`）、`image_config` 与 `web_search`（`googleSearch`），并对 `gemini-*-image*` / `nano-banana*` 自动开启 `["TEXT","IMAGE"]`。
+- **标准 `multipart/form-data` 二进制透传与流式生图**：`src/core/protocol/multipart.js` + `app.js` 保留原始多部分文件二进制流并在转发时安全重写 `model` 字段，彻底修复 `/v1/images/edits` 发往 OpenAI / GPT / NewAPI 反代时的格式不兼容问题（同时完整兼容魔搭 ModelScope 的 JSON 异步生图）；`/v1/images/generations` 支持 `stream: true` SSE 流式出图，并兼容 Google Gemini 原生 `:predict`（Imagen 3/4）与 `:generateContent`（Gemini Image）到标准 OpenAI 图像格式转换。
+- **补齐 OpenAI 生态非对话端点（全局 `/v1/*` 与分舱 `/:channelId/v1/*`）**：新增 `/v1/images/variations`、`/v1/audio/speech`（二进制音频流直通）、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/embeddings`、`/v1/moderations`、`/v1/rerank`、`/v1/videos`（含 `/:id`、`/:id/content`、`/:id/remix`）、`/v1/files`（含 `/:id`、`/:id/content`）及 `/v1/responses/:id`（查询/删除/取消/输入项），内置有界 `resourceAffinityMap` 自动把后续 GET/下载固定到创建资源的同一账号与 Key。
+- **`custom-api` 全协议自动透传模式 & 控制台升级**：新增 `upstreamProtocol: 'auto'`，单端点按入站协议原样透传 `/chat/completions`、`/responses`、`/messages` 及全部生图/语音/向量/视频/文件接口；更新预设（`OpenAI 全协议`、`NewAPI / OneAPI`）、5 列协议选择卡片与模型能力识别（`/v1/models` 新增 `supports_image_generation`）。
+- **`codex`（ChatGPT 订阅）能力修复**：修正默认与远端同步模型 `vision: true`（`/v1/models` 正确暴露 `supports_images: true`），`openAiChatToResponsesBody` 自动映射 `web_search_options` → `{ type: "web_search" }`。
+- **测试覆盖**：新增烟雾测试第 107 项，全面覆盖上述流式/非流式、二进制、多部分表单、Gemini 图像适配与资源亲和链路（75 项单测 + 121 项烟雾全绿）。
+
 ## [v1.22.0] — 2026-12-24
 
 包含 v1.21.0 网关一致性修复及 v1.22.0 自动更新、活动调度升级。

@@ -8,7 +8,28 @@ import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js
 import { applyAnthropicContextManagementPreEdits, buildAnthropicCompactionChatBody, buildAnthropicPostCompactionBody, estimateAnthropicInputTokens, extractAnthropicCompactionConfig, extractResponsesCustomToolNames, hasResponsesCompactionTrigger, isOfficialAnthropicEndpoint, normalizeInboundToCanonicalChat, } from '../core/protocol/canonical.js';
 import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, inferJsonErrorStatus, openGatedCanonicalStream, parseUpstreamStreamToCanonical, StreamIdleTimeoutError, UpstreamStreamError, withIdleStallGuard, } from '../core/protocol/stream-translator.js';
 import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core/protocol/modelscope-images.js';
+import { readAllBuffer } from '../core/egress/account-transport.js';
+import { adaptGeminiImageResponseToOpenAi } from '../core/protocol/multipart.js';
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
+const NON_CHAT_PROTOCOLS = new Set([
+    'images',
+    'images-edits',
+    'images-variations',
+    'audio-speech',
+    'audio-transcriptions',
+    'audio-translations',
+    'embeddings',
+    'moderations',
+    'rerank',
+    'videos',
+    'files',
+    'responses-resource',
+]);
+const RESOURCE_OPTIONAL_MODEL_PROTOCOLS = new Set(['videos', 'files', 'responses-resource']);
+const DEFAULT_MODEL_BY_PROTOCOL = {
+    'images-variations': 'dall-e-2',
+    moderations: 'omni-moderation-latest',
+};
 import { parseUpstreamQuotaCooldownMs } from '../core/router/quota-cooldown.js';
 import { parseContextSuffix, estimateInboundInputTokens, isContextLengthError, parseContextLimitFromError } from '../core/router/context-window.js';
 import { applyRuntimeProtocolOverrides } from '../core/disguise/protocol-sync-manager.js';
@@ -89,12 +110,15 @@ function buildRedactedDebugReq(prepared, inboundSnapshot = null) {
     if (inboundSnapshot)
         doc.inbound = { ...inboundSnapshot };
     if (prepared) {
+        const safePreparedBody = Buffer.isBuffer(prepared.body)
+            ? `[binary ${prepared.body.length} bytes (${prepared.headers?.['Content-Type'] || prepared.headers?.['content-type'] || 'application/octet-stream'})]`
+            : prepared.body;
         doc.upstream = {
             method: prepared.method,
             url: redactSecretsInText(prepared.url, 2048),
             protocol: prepared.upstreamProtocol ?? 'openai-chat',
             headers: redactHeaders(prepared.headers || {}),
-            body: prepared.body,
+            body: safePreparedBody,
         };
     }
     let out = redactSecretsInText(safeJsonStringify(doc, 65536), 0);
@@ -199,6 +223,10 @@ function extractReconstructedFromJson(protocol, data) {
             else if ((item.type === 'compaction' || item.type === 'context_compaction') && typeof item.encrypted_content === 'string') {
                 textParts.push(`[compaction item len=${item.encrypted_content.length}]`);
             }
+            else if (item.type === 'image_generation_call') {
+                const desc = typeof item.revised_prompt === 'string' && item.revised_prompt ? item.revised_prompt.slice(0, 160) : 'image';
+                textParts.push(`[image_generation_call: ${desc}]`);
+            }
         }
         return {
             text: textParts.join('') || (typeof data.output_text === 'string' ? data.output_text : ''),
@@ -220,6 +248,8 @@ function extractReconstructedFromJson(protocol, data) {
             text: typeof msg.content === 'string' ? msg.content : '',
             reasoning: typeof msg.reasoning_content === 'string' ? msg.reasoning_content : (typeof msg.reasoning === 'string' ? msg.reasoning : ''),
             toolCalls,
+            ...(Array.isArray(msg.images) && msg.images.length > 0 ? { imagesCount: msg.images.length } : {}),
+            ...(msg.audio ? { hasAudio: true } : {}),
             finishReason: data.choices[0].finish_reason ?? 'stop',
         };
     }
@@ -594,6 +624,44 @@ function recordGatewayAuthFail(req) {
 export function registerProxyGatewayRoutes(app, deps) {
     let consecutiveGatewayFailCount = 0;
     let failureAlertActive = false;
+    const resourceAffinityMap = new Map();
+    const RESOURCE_AFFINITY_TTL_MS = 24 * 3600_000;
+    const rememberResourceAffinity = (kind, id, info) => {
+        const k = `${String(kind || '').trim()}:${String(id || '').trim()}`;
+        if (!kind || !id || !info?.channelId || !info?.accountId)
+            return;
+        if (resourceAffinityMap.size >= 4096) {
+            const now = Date.now();
+            for (const [ek, ev] of resourceAffinityMap.entries()) {
+                if (now - ev.createdAt > RESOURCE_AFFINITY_TTL_MS)
+                    resourceAffinityMap.delete(ek);
+            }
+            if (resourceAffinityMap.size >= 4096) {
+                const oldestKey = resourceAffinityMap.keys().next().value;
+                if (oldestKey)
+                    resourceAffinityMap.delete(oldestKey);
+            }
+        }
+        resourceAffinityMap.set(k, {
+            channelId: info.channelId,
+            accountId: info.accountId,
+            keyIndex: Number.isInteger(info.keyIndex) ? info.keyIndex : undefined,
+            createdAt: Date.now(),
+        });
+    };
+    const lookupResourceAffinity = (kind, id) => {
+        if (!kind || !id)
+            return null;
+        const k = `${String(kind || '').trim()}:${String(id || '').trim()}`;
+        const hit = resourceAffinityMap.get(k);
+        if (!hit)
+            return null;
+        if (Date.now() - hit.createdAt > RESOURCE_AFFINITY_TTL_MS) {
+            resourceAffinityMap.delete(k);
+            return null;
+        }
+        return hit;
+    };
     const safeRecordRequest = (rawEntry, apiKey) => {
         try {
             const { _customApiKey, _skipKeyRecord, ...entry } = rawEntry;
@@ -791,7 +859,7 @@ export function registerProxyGatewayRoutes(app, deps) {
         }
     }
     async function dispatchWithBudget(params, budget) {
-        const { req, reply, routeSource, forcedChannelId, pinnedAccountId, ignoreModelGate, isTest, protocol, auth, compactionEndpointMode = false, } = params;
+        const { req, reply, routeSource, forcedChannelId: rawForcedChannelId, pinnedAccountId: rawPinnedAccountId, ignoreModelGate, isTest, protocol, auth, compactionEndpointMode = false, upstreamSubpath = '', resourceKind = '', resourceId = '', httpMethod = '', } = params;
         const incomingBody = req.body && typeof req.body === 'object' ? req.body : {};
         let rawBody = incomingBody;
         if (compactionEndpointMode && protocol === 'responses') {
@@ -808,17 +876,45 @@ export function registerProxyGatewayRoutes(app, deps) {
                 rawBody = { ...incomingBody, input: baseInput, stream: false };
             }
         }
-        const requestedModel = String(rawBody.model || '').trim();
-        if (!requestedModel) {
-            reply.code(400).send(formatProtocolError(protocol, '请求体缺少 model 字段', 'invalid_request_error'));
-            return;
+        let forcedChannelId = rawForcedChannelId;
+        let pinnedAccountId = rawPinnedAccountId;
+        let preferredKeyIndex = undefined;
+        const apiKey = auth?.apiKey ?? null;
+        const allowedChannels = apiKey && apiKey.allowedChannels.length > 0 ? new Set(apiKey.allowedChannels) : undefined;
+        if (resourceKind && resourceId && !pinnedAccountId) {
+            const aff = lookupResourceAffinity(resourceKind, resourceId);
+            if (aff && (!forcedChannelId || forcedChannelId === aff.channelId) && (!allowedChannels || allowedChannels.has(aff.channelId))) {
+                const affAcc = deps.accountRepo.getById(aff.channelId, aff.accountId);
+                if (affAcc?.enabled) {
+                    forcedChannelId = aff.channelId;
+                    pinnedAccountId = aff.accountId;
+                    preferredKeyIndex = aff.keyIndex;
+                }
+            }
         }
-        const isImageReq = protocol === 'images' || protocol === 'images-edits';
+        const queryModel = typeof req.query?.model === 'string' ? req.query.model.trim() : '';
+        const headerModel = typeof req.headers['x-cph-model'] === 'string' ? req.headers['x-cph-model'].trim() : '';
+        let requestedModel = String(rawBody.model || queryModel || headerModel || DEFAULT_MODEL_BY_PROTOCOL[protocol] || '').trim();
+        const isResourceOptionalModel = RESOURCE_OPTIONAL_MODEL_PROTOCOLS.has(protocol);
+        if (!requestedModel) {
+            if (isResourceOptionalModel) {
+                if (!forcedChannelId) {
+                    forcedChannelId = 'custom-api';
+                }
+            }
+            else {
+                reply.code(400).send(formatProtocolError(protocol, '请求体缺少 model 字段', 'invalid_request_error'));
+                return;
+            }
+        }
+        const statModelLabel = requestedModel || protocol;
+        const isImageReq = protocol === 'images' || protocol === 'images-edits' || protocol === 'images-variations';
+        const isNonChatReq = NON_CHAT_PROTOCOLS.has(protocol);
         const isResponsesCompactionV2 = protocol === 'responses' && (compactionEndpointMode || hasResponsesCompactionTrigger(rawBody));
         const customToolNames = protocol === 'responses' ? extractResponsesCustomToolNames(rawBody) : null;
         const anthropicCompactionCfg = protocol === 'anthropic' ? extractAnthropicCompactionConfig(rawBody) : null;
         const hasAnthropicContextEdits = protocol === 'anthropic' && Array.isArray(rawBody.context_management?.edits) && rawBody.context_management.edits.length > 0;
-        let canonicalBody = isImageReq
+        let canonicalBody = isNonChatReq
             ? rawBody
             : normalizeInboundToCanonicalChat(protocol, rawBody);
         // Optional virtual context suffix (e.g. Claude Code model[1m] / model[200k]) AND thinking suffix (e.g. model:high)
@@ -826,7 +922,7 @@ export function registerProxyGatewayRoutes(app, deps) {
         let lookupModel = requestedModel;
         let suffixReasoningEffort = '';
         let clientContextTag = '';
-        if (!isImageReq) {
+        if (!isNonChatReq) {
             const modelExists = (mStr) => forcedChannelId
                 ? Boolean(deps.modelRepo.findAnyByModelOrAlias(forcedChannelId, mStr)) ||
                     (forcedChannelId === 'custom-api' && hasEnabledCustomApiMatch(mStr))
@@ -842,18 +938,16 @@ export function registerProxyGatewayRoutes(app, deps) {
             suffixReasoningEffort = resolved.suffixReasoningEffort;
             clientContextTag = resolved.clientContextTag;
         }
-        const ctxEst = !isImageReq
+        const ctxEst = !isNonChatReq
             ? estimateInboundInputTokens(protocol, rawBody, canonicalBody)
             : { estInputTokens: 0, requestedMaxOutputTokens: 0 };
         // Enforce API Key model allowlist scope (supports wildcard globs like deepseek-*)
-        const apiKey = auth?.apiKey ?? null;
-        if (apiKey && !matchesAllowedModelList(apiKey.allowedModels, requestedModel, (suffixReasoningEffort || clientContextTag) ? lookupModel : undefined)) {
+        if (apiKey && requestedModel && !matchesAllowedModelList(apiKey.allowedModels, requestedModel, (suffixReasoningEffort || clientContextTag) ? lookupModel : undefined)) {
             reply
                 .code(403)
                 .send(formatProtocolError(protocol, `当前 API Key (${apiKey.name}) 未授权调用模型 "${requestedModel}"`, 'permission_error'));
             return;
         }
-        const allowedChannels = apiKey && apiKey.allowedChannels.length > 0 ? new Set(apiKey.allowedChannels) : undefined;
         if (forcedChannelId && allowedChannels && !allowedChannels.has(forcedChannelId)) {
             reply
                 .code(403)
@@ -918,14 +1012,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                     ? matchedRoute.maxRetries
                     : globalSettings.maxRetries);
         const configuredRetries = params.analysisOnly ? 0 : Math.max(0, Math.min(15, Number(rawMaxRetries ?? 3)));
-        const clientWantsStream = isImageReq || compactionEndpointMode ? false : Boolean(rawBody.stream);
+        const clientWantsStream = compactionEndpointMode ? false : Boolean(rawBody.stream);
         const incomingReqId = typeof req.headers['x-request-id'] === 'string'
             ? req.headers['x-request-id'].trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 48)
             : '';
         const cphRequestId = incomingReqId || `cph_${crypto.randomBytes(6).toString('hex')}`;
         reply.header('X-CPH-Request-Id', cphRequestId);
         const streamKeepaliveSec = Math.max(0, Math.min(120, Number(globalSettings.streamKeepaliveSec ?? 15)));
-        const cacheEligible = !isResponsesCompactionV2 && !anthropicCompactionCfg && !hasAnthropicContextEdits && Boolean(deps.responseCache?.isCacheable({
+        const cacheEligible = !isNonChatReq && !isResponsesCompactionV2 && !anthropicCompactionCfg && !hasAnthropicContextEdits && Boolean(deps.responseCache?.isCacheable({
             protocol,
             isImageReq,
             isTest,
@@ -997,14 +1091,14 @@ export function registerProxyGatewayRoutes(app, deps) {
         if (budgeted) {
             const count = Math.max(1, Math.ceil(Number(rawBody.n) || 1));
             const hold = budget.hold = deps.apiKeyRepo.reserveBudget(apiKey, ctxEst.estInputTokens,
-                isImageReq ? 0 : ctxEst.requestedMaxOutputTokens, count);
+                isNonChatReq ? 0 : ctxEst.requestedMaxOutputTokens, count);
             if (hold.blocked) {
                 if (hold.held) reply.header('Retry-After', '1');
                 reply.header('X-CPH-Limit-Source', 'key-budget').code(429).send(formatProtocolError(protocol,
                     hold.held ? '密钥剩余预算不足，部分额度正被在途请求占用' : '密钥剩余预算不足以容纳当前请求', 'quota_exceeded'));
                 return;
             }
-            if (!isImageReq) {
+            if (!isNonChatReq) {
                 ctxEst.requestedMaxOutputTokens = hold.output;
                 const limitBody = (body, field) => {
                     const copy = { ...body };
@@ -1470,10 +1564,10 @@ export function registerProxyGatewayRoutes(app, deps) {
             const captureMode = globalSettings.debugCaptureMode ?? 'all';
             const shouldCaptureDebug = (isErr) => captureMode === 'all' || (captureMode === 'errors-only' && isErr);
             const inboundSnapshot = buildRedactedInboundSnapshot(req, rawBody, protocol);
-            const sanitized = !isImageReq && deps.promptSanitizer
+            const sanitized = !isNonChatReq && deps.promptSanitizer
                 ? deps.promptSanitizer.sanitizeChatBody(canonicalBody, lease.channelId)
                 : { body: canonicalBody, hitCount: 0 };
-            const sanitizedRaw = !isImageReq && (protocol === 'anthropic' || protocol === 'responses') && deps.promptSanitizer?.sanitizeNativeBody
+            const sanitizedRaw = !isNonChatReq && (protocol === 'anthropic' || protocol === 'responses') && deps.promptSanitizer?.sanitizeNativeBody
                 ? deps.promptSanitizer.sanitizeNativeBody(rawBody, lease.channelId, protocol)
                 : { body: rawBody, hitCount: 0 };
             let activeBodyOverride = null;
@@ -1519,9 +1613,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const reasoningPolicy = rawPolicy === 'override' || rawPolicy === 'passthrough' ? rawPolicy : 'default';
                 const clientReasoningDesc = describeClientReasoning(outboundBody);
                 const clientSpecifiedReasoning = Boolean(clientReasoningDesc);
-                let effectiveReasoning = isImageReq ? '' : 'upstream-default';
+                let effectiveReasoning = isNonChatReq ? '' : 'upstream-default';
                 let applyReasoningOverrideToRaw = false;
-                if (!isImageReq && !effOverrides?.skipReasoningOverride) {
+                if (!isNonChatReq && !effOverrides?.skipReasoningOverride) {
                     if (suffixReasoningEffort) {
                         const nextBody = { ...outboundBody, reasoning_effort: suffixReasoningEffort };
                         delete nextBody.reasoning;
@@ -1559,6 +1653,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                     applyReasoningOverrideToRaw,
                     stream: clientWantsStream,
                     protocol,
+                    httpMethod: httpMethod || req.method,
+                    upstreamSubpath,
+                    multipartParts: req._multipartParts,
+                    ...(preferredKeyIndex != null ? { keyIndex: preferredKeyIndex } : {}),
                     degraded: degradedMode,
                     modelCapabilities: modelRec?.capabilities,
                     stickyKey: sessionKey,
@@ -1568,7 +1666,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 });
                 applyRuntimeProtocolOverrides(lease.channelId, p);
                 // Some adapters raise the output limit when adding reasoning. Respect the reservation.
-                if (budget.hold && !isImageReq && p.body && typeof p.body === 'object') {
+                if (budget.hold && !isNonChatReq && p.body && typeof p.body === 'object' && !Buffer.isBuffer(p.body)) {
                     for (const field of ['max_tokens', 'max_completion_tokens', 'max_output_tokens']) {
                         if (p.body[field] > budget.hold.output) p.body[field] = budget.hold.output;
                     }
@@ -1952,15 +2050,306 @@ export function registerProxyGatewayRoutes(app, deps) {
                     scheduleRetry(imgErrKind);
                     continue;
                 }
+                // ── Path A2: Raw Passthrough for Non-Chat OpenAI Endpoints (Images / Audio / Embeddings / Videos / Files / Streaming Images) ──
+                if (isNonChatReq && prepared.rawPassthrough && typeof deps.transport.requestRaw === 'function' && lease.channelId !== 'modelscope-cn' && lease.channelId !== 'modelscope-intl') {
+                    if (typeof pod.signPreparedRequest === 'function') {
+                        prepared = pod.signPreparedRequest(lease.account, prepared);
+                        currentPrepared = prepared;
+                    }
+                    syncEffectiveProxyInfo(prepared);
+                    syncCustomKeySlot(prepared);
+                    let rawRes = await deps.transport.requestRaw(getEffTransportAccount(prepared), {
+                        method: prepared.method,
+                        url: prepared.url,
+                        headers: prepared.headers,
+                        body: prepared.body,
+                        headerTimeoutMs: effReqTimeoutMs,
+                        timeoutMs: effReqTimeoutMs,
+                        signal: abortController.signal,
+                    });
+                    absorbUpstreamCookies(rawRes?.headers);
+                    if (rawRes.status < 200 || rawRes.status >= 300) {
+                        const parseRawErr = (raw) => {
+                            try { return JSON.parse(raw || '{}'); } catch { return raw || ''; }
+                        };
+                        let parsedErr = parseRawErr(rawRes.rawErrorText);
+                        let errKind = pod.classifyUpstreamError(rawRes.status, parsedErr);
+                        if (errKind === 'token_expired' && (await tryRefreshToken())) {
+                            prepared = await buildPrepared(false);
+                            currentPrepared = prepared;
+                            syncEffectiveProxyInfo(prepared);
+                            syncCustomKeySlot(prepared);
+                            rawRes = await deps.transport.requestRaw(getEffTransportAccount(prepared), {
+                                method: prepared.method,
+                                url: prepared.url,
+                                headers: prepared.headers,
+                                body: prepared.body,
+                                headerTimeoutMs: effReqTimeoutMs,
+                                timeoutMs: effReqTimeoutMs,
+                                signal: abortController.signal,
+                            });
+                            absorbUpstreamCookies(rawRes?.headers);
+                        }
+                        if (rawRes.status < 200 || rawRes.status >= 300) {
+                            parsedErr = parseRawErr(rawRes.rawErrorText);
+                            errKind = pod.classifyUpstreamError(rawRes.status, parsedErr);
+                            const errSnippet = String(rawRes.rawErrorText || '').slice(0, 300);
+                            const attemptLatencyMs = Date.now() - startMs;
+                            attemptsTrace.push({
+                                attempt: attempt + 1,
+                                channelId: lease.channelId,
+                                accountId: lease.account.id,
+                                accountName: lease.account.name,
+                                proxyLabel,
+                                statusCode: rawRes.status,
+                                latencyMs: attemptLatencyMs,
+                                error: errSnippet,
+                                stickyHit: lease.stickyHit,
+                            });
+                            const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
+                                Number(prepared.totalKeys || 1) > 1 &&
+                                (errKind === 'quota_limited' || errKind === 'concurrency_limited' || errKind === 'token_expired' || errKind === 'transient');
+                            if (lease.channelId === 'custom-api' && prepared?.selectedKey && !willMarkCustomKeyPool) {
+                                recordCustomApiKeyResult(lease.account.id, prepared.selectedKey, {
+                                    ok: false,
+                                    latencyMs: attemptLatencyMs,
+                                    statusCode: rawRes.status,
+                                    errorMsg: errSnippet,
+                                    model: lease.upstreamModel,
+                                });
+                            }
+                            pendingFailureRecord = {
+                                channelId: lease.channelId,
+                                accountId: lease.account.id,
+                                proxyId: effectiveProxyId,
+                                proxyLabel,
+                                model: statModelLabel,
+                                upstreamModel: lease.upstreamModel || statModelLabel,
+                                routeSource,
+                                statusCode: rawRes.status,
+                                inputTokens: 0,
+                                outputTokens: 0,
+                                cachedTokens: 0,
+                                latencyMs: attemptLatencyMs,
+                                apiKeyId: apiKey?.id ?? null,
+                                apiKeyName: auth?.keyLabel ?? null,
+                                isTest,
+                                stickyHit: lease.stickyHit,
+                                attemptsCount: attemptsTrace.length,
+                                creditMultiplier: resolveCreditMultiplier(lease),
+                                trace: [...attemptsTrace],
+                                disguiseReport: prepared.disguiseReport,
+                                _customApiKey: prepared?.selectedKey || undefined,
+                                _skipKeyRecord: true,
+                                errorMsg: errSnippet,
+                                outputTps: null,
+                                debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                                debugResJson: shouldCaptureDebug(true) ? buildRedactedDebugRes(rawRes.status, parsedErr) : null,
+                            };
+                            if (isFatal4xxError(rawRes.status, errKind) &&
+                                !(attempt + 1 < maxAttempts && hasRouteFailoverCandidate(lease, rawRes.status, errKind))) {
+                                safeRecordRequest(pendingFailureRecord, apiKey);
+                                pendingFailureRecord = null;
+                                releaseOutcome = { cancelled: true, breakSticky: true };
+                                const clientErr = formatGatewayClientError(protocol, rawRes.status, parsedErr, errSnippet, 0);
+                                exposeHeaders(reply.code(clientErr.status), attemptsTrace.length).send(clientErr.body);
+                                return;
+                            }
+                            rememberRetry(rawRes.status, rawRes.headers);
+                            excludeChannelIfScopedFatal(lease, rawRes.status, errKind, errSnippet);
+                            if (shouldRotateCustomKeyInPlace(lease, prepared, rawRes.status, errKind, errSnippet, false, parsedErr, rawRes.headers)) {
+                                const normErr = formatGatewayClientError(protocol, rawRes.status || 502, parsedErr, errSnippet, 0);
+                                lastErrorStatus = normErr.status;
+                                lastErrorBody = normErr.body;
+                                releaseOutcome = { cancelled: true, breakSticky: true };
+                                if (!shouldRetryError(rawRes.status, errKind, attempt, lease, errSnippet, true))
+                                    break;
+                                scheduleRetry(errKind);
+                                continue;
+                            }
+                            excludedAccountIds.add(lease.account.id);
+                            if (errKind === 'concurrency_limited')
+                                concurrencyExcludedIds.add(lease.account.id);
+                            maybeCascadeFailingChannel(lease, rawRes.status, errKind);
+                            const normLastErr = formatGatewayClientError(protocol, rawRes.status || 502, parsedErr, errSnippet, 0);
+                            lastErrorStatus = normLastErr.status;
+                            lastErrorBody = normLastErr.body;
+                            releaseOutcome = buildFailureReleaseOutcome(pod, rawRes.status, errKind, parsedErr, rawRes.headers, errSnippet);
+                            if (!shouldRetryError(rawRes.status, errKind, attempt, lease, errSnippet))
+                                break;
+                            scheduleRetry(errKind);
+                            continue;
+                        }
+                    }
+                    const rawCt = String(rawRes.headers?.['content-type'] || '').toLowerCase();
+                    const isJsonResp = (rawCt.includes('application/json') || rawCt.includes('+json')) && !rawCt.includes('text/event-stream');
+                    if (isJsonResp) {
+                        const rawBuf = await readAllBuffer(rawRes.stream, 64 * 1024 * 1024);
+                        const rawText = rawBuf.toString('utf8');
+                        let parsedData = null;
+                        try { parsedData = JSON.parse(rawText); } catch { parsedData = null; }
+                        const latencyMs = Date.now() - startMs;
+                        const usage = extractUsageTokens(parsedData);
+                        if ((protocol === 'videos' || protocol === 'files' || protocol === 'responses-resource') && typeof parsedData?.id === 'string' && parsedData.id) {
+                            const affKind = protocol === 'responses-resource' ? 'responses' : protocol;
+                            rememberResourceAffinity(affKind, parsedData.id, {
+                                channelId: lease.channelId,
+                                accountId: lease.account.id,
+                                keyIndex: prepared.selectedKeyIndex,
+                            });
+                        }
+                        attemptsTrace.push({
+                            attempt: attempt + 1,
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            accountName: lease.account.name,
+                            proxyLabel,
+                            statusCode: rawRes.status,
+                            latencyMs,
+                            stickyHit: lease.stickyHit,
+                        });
+                        safeRecordRequest({
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            proxyId: effectiveProxyId,
+                            proxyLabel,
+                            model: statModelLabel,
+                            upstreamModel: lease.upstreamModel || statModelLabel,
+                            routeSource,
+                            statusCode: rawRes.status,
+                            inputTokens: usage.input,
+                            outputTokens: usage.output,
+                            cachedTokens: usage.cached,
+                            latencyMs,
+                            ttftMs: latencyMs,
+                            outputTps: null,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            stickyHit: lease.stickyHit,
+                            attemptsCount: attemptsTrace.length,
+                            creditMultiplier: resolveCreditMultiplier(lease),
+                            trace: [...attemptsTrace],
+                            disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
+                            errorMsg: null,
+                            debugReqJson: shouldCaptureDebug(false) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                            debugResJson: shouldCaptureDebug(false) ? buildRedactedDebugRes(rawRes.status, parsedData ?? rawText.slice(0, 4096)) : null,
+                        }, apiKey);
+                        if (lease.account.lastError) {
+                            try { deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null }); } catch {}
+                        }
+                        exposeHeaders(reply.code(rawRes.status), attemptsTrace.length).send(parsedData ?? rawText);
+                        return;
+                    }
+                    // Binary audio/video/image or SSE stream (e.g. /v1/audio/speech, /v1/images/generations stream:true, /v1/videos/:id/content)
+                    leaseTransferredToStream = true;
+                    const ttftMs = Date.now() - startMs;
+                    const isSseRaw = rawCt.includes('text/event-stream');
+                    const outHeaders = {
+                        'Content-Type': String(rawRes.headers?.['content-type'] || 'application/octet-stream'),
+                        'X-Content-Type-Options': 'nosniff',
+                        'Referrer-Policy': 'strict-origin-when-cross-origin',
+                        'Access-Control-Allow-Origin': '*',
+                        'Access-Control-Expose-Headers': 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts',
+                        'X-CPH-Request-Id': cphRequestId,
+                        'X-CPH-Channel': lease.channelId,
+                        'X-CPH-Account': encodeURIComponent(lease.account.name),
+                        'X-CPH-Proxy': encodeURIComponent(proxyLabel),
+                        'X-CPH-Upstream-Model': encodeURIComponent(lease.upstreamModel || statModelLabel),
+                        'X-CPH-Sticky': lease.stickyHit ? 'hit' : 'miss',
+                        'X-CPH-Attempts': String(attemptsTrace.length + 1),
+                    };
+                    if (isSseRaw) {
+                        outHeaders['Cache-Control'] = 'no-cache, no-transform';
+                        outHeaders['Connection'] = 'keep-alive';
+                        outHeaders['X-Accel-Buffering'] = 'no';
+                    }
+                    if (rawRes.headers?.['content-disposition']) {
+                        outHeaders['Content-Disposition'] = String(rawRes.headers['content-disposition']);
+                    }
+                    if (!rawRes.headers?.['content-encoding'] && rawRes.headers?.['content-length']) {
+                        outHeaders['Content-Length'] = String(rawRes.headers['content-length']);
+                    }
+                    let transferredBytes = 0;
+                    let pipeErr = null;
+                    const capturedSlot = activeCustomKeySlot;
+                    activeCustomKeySlot = null;
+                    try {
+                        reply.hijack();
+                        try { reply.raw.socket?.setNoDelay?.(true); } catch {}
+                        reply.raw.writeHead(rawRes.status, outHeaders);
+                        try { reply.raw.flushHeaders?.(); } catch {}
+                        for await (const chunk of rawRes.stream) {
+                            if (reply.raw.destroyed || abortController.signal.aborted)
+                                break;
+                            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                            transferredBytes += buf.length;
+                            if (!reply.raw.write(buf)) {
+                                await new Promise((r) => reply.raw.once('drain', r));
+                            }
+                        }
+                    }
+                    catch (err) {
+                        if (!clientDisconnected && !abortController.signal.aborted) {
+                            pipeErr = err?.message || String(err);
+                        }
+                    }
+                    finally {
+                        deps.router.unregisterInFlightRequest(inFlightId);
+                        detachPreStreamListeners();
+                        try {
+                            if (!reply.raw.writableEnded)
+                                reply.raw.end();
+                        } catch {}
+                        if (capturedSlot)
+                            releaseCustomApiKeySlot(capturedSlot);
+                        const totalLatency = Date.now() - startMs;
+                        const wasAborted = !pipeErr && Boolean(clientDisconnected || abortController.signal.aborted);
+                        const finalCode = pipeErr ? 502 : (wasAborted ? 499 : rawRes.status);
+                        deps.router.releaseLease(lease, pipeErr
+                            ? { failed: true, cooldownMs: 15_000, reason: pipeErr.slice(0, 120), breakSticky: true }
+                            : (wasAborted ? { cancelled: true, clientAborted: true } : { success: true, latencyMs: totalLatency, ttftMs }));
+                        safeRecordRequest({
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            proxyId: effectiveProxyId,
+                            proxyLabel,
+                            model: statModelLabel,
+                            upstreamModel: lease.upstreamModel || statModelLabel,
+                            routeSource,
+                            statusCode: finalCode,
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cachedTokens: 0,
+                            latencyMs: totalLatency,
+                            ttftMs,
+                            outputTps: null,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            stickyHit: lease.stickyHit,
+                            attemptsCount: attemptsTrace.length + 1,
+                            creditMultiplier: resolveCreditMultiplier(lease),
+                            trace: [...attemptsTrace, { attempt: attemptsTrace.length + 1, channelId: lease.channelId, accountId: lease.account.id, accountName: lease.account.name, proxyLabel, statusCode: finalCode, latencyMs: totalLatency, error: pipeErr, stickyHit: lease.stickyHit }],
+                            disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
+                            errorMsg: pipeErr || (wasAborted ? '客户端中途断开连接' : null),
+                            debugReqJson: shouldCaptureDebug(Boolean(pipeErr)) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                            debugResJson: shouldCaptureDebug(Boolean(pipeErr)) ? buildRedactedDebugRes(finalCode, { rawPassthrough: true, contentType: rawCt, bytesTransferred: transferredBytes }) : null,
+                        }, apiKey);
+                    }
+                    return;
+                }
                 // ── Path B: Unified Streaming / Translated / Stream-Aggregated Pipeline ─
-                const needsCrossProtocolTranslation = !isImageReq &&
+                const needsCrossProtocolTranslation = !isNonChatReq &&
                     ((protocol === 'anthropic' && upstreamProto !== 'anthropic-messages') ||
                         (protocol === 'openai' && upstreamProto !== 'openai-chat') ||
                         protocol === 'responses');
-                const needsAnthropicPostProcess = !isImageReq &&
+                const needsAnthropicPostProcess = !isNonChatReq &&
                     protocol === 'anthropic' &&
                     (anthropicCompactionMode || Boolean(prefixCompactionBlock) || appliedAnthropicEdits.length > 0);
-                const useStreamPipeline = !isImageReq &&
+                const useStreamPipeline = !isNonChatReq &&
                     (clientWantsStream || Boolean(prepared.forceUpstreamStream) || needsCrossProtocolTranslation || needsAnthropicPostProcess);
                 if (useStreamPipeline) {
                     prepared = streamPrepared(prepared);
@@ -2287,7 +2676,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         return true;
                     if (r.data.error)
                         return true;
-                    const hasCompletion = Boolean(r.data.choices || r.data.content || r.data.output || r.data.data);
+                    const hasCompletion = Boolean(r.data.choices || r.data.content || r.data.output || r.data.data || r.data.candidates || r.data.predictions || r.data.results);
                     if (!hasCompletion && typeof r.data.error_code === 'string' && r.data.error_code.trim())
                         return true;
                     if (!hasCompletion && r.data.code != null) {
@@ -2468,11 +2857,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                 }
                 const latencyMs = Date.now() - startMs;
-                const usage = extractUsageTokens(res.data);
+                const adaptedResData = (prepared.responseAdapter === 'gemini-imagen' || prepared.responseAdapter === 'gemini-inline-image')
+                    ? adaptGeminiImageResponseToOpenAi(prepared.responseAdapter, res.data)
+                    : res.data;
+                const usage = extractUsageTokens(adaptedResData);
                 const outputTps = computeOutputTps(usage.output, latencyMs, latencyMs);
-                const outPayload = res.data && typeof res.data === 'object' && !Array.isArray(res.data) && !isImageReq
-                    ? { ...res.data, model: requestedModel }
-                    : res.data ?? res.rawText;
+                const outPayload = adaptedResData && typeof adaptedResData === 'object' && !Array.isArray(adaptedResData) && !isNonChatReq
+                    ? { ...adaptedResData, model: requestedModel }
+                    : adaptedResData ?? res.rawText;
                 const reconstructed = extractReconstructedFromJson(protocol, outPayload);
                 attemptsTrace.push({
                     attempt: attempt + 1,
@@ -3070,6 +3462,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     ...(primaryCaps.maxInputTokens ? { max_input_tokens: primaryCaps.maxInputTokens, context_window: primaryCaps.maxInputTokens } : {}),
                     ...(primaryCaps.maxOutputTokens ? { max_output_tokens: primaryCaps.maxOutputTokens } : {}),
                     ...(typeof primaryCaps.vision === 'boolean' ? { supports_images: primaryCaps.vision } : {}),
+                    ...(primaryCaps.imageGeneration || primaryCaps.image ? { supports_image_generation: true } : {}),
                     ...(typeof primaryCaps.reasoning === 'boolean' ? { supports_reasoning: primaryCaps.reasoning } : {}),
                     ...(typeof primaryCaps.tools === 'boolean' ? { supports_tool_call: primaryCaps.tools } : {}),
                 });
@@ -3113,6 +3506,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens, context_window: caps.maxInputTokens } : {}),
                             ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
                             ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
+                            ...(caps.imageGeneration || caps.image ? { supports_image_generation: true } : {}),
                             ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
                             ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
                         });
@@ -3181,6 +3575,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     ...(primaryCaps.maxInputTokens ? { max_input_tokens: primaryCaps.maxInputTokens, context_window: primaryCaps.maxInputTokens } : {}),
                     ...(primaryCaps.maxOutputTokens ? { max_output_tokens: primaryCaps.maxOutputTokens } : {}),
                     ...(typeof primaryCaps.vision === 'boolean' ? { supports_images: primaryCaps.vision } : {}),
+                    ...(primaryCaps.imageGeneration || primaryCaps.image ? { supports_image_generation: true } : {}),
                     ...(typeof primaryCaps.reasoning === 'boolean' ? { supports_reasoning: primaryCaps.reasoning } : {}),
                     ...(typeof primaryCaps.tools === 'boolean' ? { supports_tool_call: primaryCaps.tools } : {}),
                 };
@@ -3205,6 +3600,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens, context_window: caps.maxInputTokens } : {}),
                     ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
                     ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
+                    ...(caps.imageGeneration || caps.image ? { supports_image_generation: true } : {}),
                     ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
                     ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
                 };
@@ -3269,6 +3665,102 @@ export function registerProxyGatewayRoutes(app, deps) {
             return;
         await dispatchRequest({ req, reply, routeSource: 'global', protocol: 'images-edits', auth });
     });
+    const rawQuerySuffix = (req) => {
+        const rawUrl = String(req.url || '');
+        const qi = rawUrl.indexOf('?');
+        return qi >= 0 ? rawUrl.slice(qi) : '';
+    };
+    const registerOpenAiExtendedRoutes = (prefix, isChannelScoped) => {
+        const handleExtended = async (req, reply, opts) => {
+            let forcedChannelId;
+            let auth;
+            if (isChannelScoped) {
+                const cid = String(req.params.channelId || '');
+                if (!isChannelId(cid))
+                    return reply.code(404).send({ error: `未知专区: ${cid}` });
+                auth = enforceChannelKey(cid, req, reply);
+                if (!auth.ok)
+                    return;
+                forcedChannelId = cid;
+            }
+            else {
+                auth = authenticateGlobalGateway(req, reply);
+                if (!auth.ok)
+                    return;
+            }
+            await dispatchRequest({
+                req,
+                reply,
+                routeSource: isChannelScoped ? 'channel' : 'global',
+                forcedChannelId,
+                protocol: opts.protocol,
+                upstreamSubpath: opts.upstreamSubpath || '',
+                resourceKind: opts.resourceKind || '',
+                resourceId: opts.resourceId || '',
+                httpMethod: req.method,
+                auth,
+            });
+        };
+        app.post(`${prefix}/images/variations`, (req, reply) => handleExtended(req, reply, { protocol: 'images-variations' }));
+        app.post(`${prefix}/audio/speech`, (req, reply) => handleExtended(req, reply, { protocol: 'audio-speech' }));
+        app.post(`${prefix}/audio/transcriptions`, (req, reply) => handleExtended(req, reply, { protocol: 'audio-transcriptions' }));
+        app.post(`${prefix}/audio/translations`, (req, reply) => handleExtended(req, reply, { protocol: 'audio-translations' }));
+        app.post(`${prefix}/embeddings`, (req, reply) => handleExtended(req, reply, { protocol: 'embeddings' }));
+        app.post(`${prefix}/moderations`, (req, reply) => handleExtended(req, reply, { protocol: 'moderations' }));
+        app.post(`${prefix}/rerank`, (req, reply) => handleExtended(req, reply, { protocol: 'rerank' }));
+        // OpenAI Sora Videos API
+        app.post(`${prefix}/videos`, (req, reply) => handleExtended(req, reply, { protocol: 'videos', resourceKind: 'videos', upstreamSubpath: rawQuerySuffix(req) }));
+        app.get(`${prefix}/videos`, (req, reply) => handleExtended(req, reply, { protocol: 'videos', resourceKind: 'videos', upstreamSubpath: rawQuerySuffix(req) }));
+        app.get(`${prefix}/videos/:videoId`, (req, reply) => {
+            const vid = encodeURIComponent(String(req.params.videoId || ''));
+            return handleExtended(req, reply, { protocol: 'videos', resourceKind: 'videos', resourceId: String(req.params.videoId || ''), upstreamSubpath: `/${vid}${rawQuerySuffix(req)}` });
+        });
+        app.delete(`${prefix}/videos/:videoId`, (req, reply) => {
+            const vid = encodeURIComponent(String(req.params.videoId || ''));
+            return handleExtended(req, reply, { protocol: 'videos', resourceKind: 'videos', resourceId: String(req.params.videoId || ''), upstreamSubpath: `/${vid}${rawQuerySuffix(req)}` });
+        });
+        app.get(`${prefix}/videos/:videoId/content`, (req, reply) => {
+            const vid = encodeURIComponent(String(req.params.videoId || ''));
+            return handleExtended(req, reply, { protocol: 'videos', resourceKind: 'videos', resourceId: String(req.params.videoId || ''), upstreamSubpath: `/${vid}/content${rawQuerySuffix(req)}` });
+        });
+        app.post(`${prefix}/videos/:videoId/remix`, (req, reply) => {
+            const vid = encodeURIComponent(String(req.params.videoId || ''));
+            return handleExtended(req, reply, { protocol: 'videos', resourceKind: 'videos', resourceId: String(req.params.videoId || ''), upstreamSubpath: `/${vid}/remix${rawQuerySuffix(req)}` });
+        });
+        // OpenAI Files API
+        app.post(`${prefix}/files`, (req, reply) => handleExtended(req, reply, { protocol: 'files', resourceKind: 'files', upstreamSubpath: rawQuerySuffix(req) }));
+        app.get(`${prefix}/files`, (req, reply) => handleExtended(req, reply, { protocol: 'files', resourceKind: 'files', upstreamSubpath: rawQuerySuffix(req) }));
+        app.get(`${prefix}/files/:fileId`, (req, reply) => {
+            const fid = encodeURIComponent(String(req.params.fileId || ''));
+            return handleExtended(req, reply, { protocol: 'files', resourceKind: 'files', resourceId: String(req.params.fileId || ''), upstreamSubpath: `/${fid}${rawQuerySuffix(req)}` });
+        });
+        app.delete(`${prefix}/files/:fileId`, (req, reply) => {
+            const fid = encodeURIComponent(String(req.params.fileId || ''));
+            return handleExtended(req, reply, { protocol: 'files', resourceKind: 'files', resourceId: String(req.params.fileId || ''), upstreamSubpath: `/${fid}${rawQuerySuffix(req)}` });
+        });
+        app.get(`${prefix}/files/:fileId/content`, (req, reply) => {
+            const fid = encodeURIComponent(String(req.params.fileId || ''));
+            return handleExtended(req, reply, { protocol: 'files', resourceKind: 'files', resourceId: String(req.params.fileId || ''), upstreamSubpath: `/${fid}/content${rawQuerySuffix(req)}` });
+        });
+        // OpenAI Responses resource endpoints (retrieve / delete / cancel / input_items)
+        app.get(`${prefix}/responses/:responseId`, (req, reply) => {
+            const rid = encodeURIComponent(String(req.params.responseId || ''));
+            return handleExtended(req, reply, { protocol: 'responses-resource', resourceKind: 'responses', resourceId: String(req.params.responseId || ''), upstreamSubpath: `/${rid}${rawQuerySuffix(req)}` });
+        });
+        app.delete(`${prefix}/responses/:responseId`, (req, reply) => {
+            const rid = encodeURIComponent(String(req.params.responseId || ''));
+            return handleExtended(req, reply, { protocol: 'responses-resource', resourceKind: 'responses', resourceId: String(req.params.responseId || ''), upstreamSubpath: `/${rid}${rawQuerySuffix(req)}` });
+        });
+        app.post(`${prefix}/responses/:responseId/cancel`, (req, reply) => {
+            const rid = encodeURIComponent(String(req.params.responseId || ''));
+            return handleExtended(req, reply, { protocol: 'responses-resource', resourceKind: 'responses', resourceId: String(req.params.responseId || ''), upstreamSubpath: `/${rid}/cancel${rawQuerySuffix(req)}` });
+        });
+        app.get(`${prefix}/responses/:responseId/input_items`, (req, reply) => {
+            const rid = encodeURIComponent(String(req.params.responseId || ''));
+            return handleExtended(req, reply, { protocol: 'responses-resource', resourceKind: 'responses', resourceId: String(req.params.responseId || ''), upstreamSubpath: `/${rid}/input_items${rawQuerySuffix(req)}` });
+        });
+    };
+    registerOpenAiExtendedRoutes('/v1', false);
     // ── 2. Real-Pipeline Interactive Model Tester (Admin Console API) ───
     const testModel = async (req, reply, analysisOnly = false) => {
         const body = req.body || {};
@@ -3336,6 +3828,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens, context_window: caps.maxInputTokens } : {}),
                     ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
                     ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
+                    ...(caps.imageGeneration || caps.image ? { supports_image_generation: true } : {}),
                     ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
                     ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
                 };
@@ -3473,5 +3966,6 @@ export function registerProxyGatewayRoutes(app, deps) {
             return;
         await dispatchRequest({ req, reply, routeSource: 'channel', forcedChannelId: cid, protocol: 'images-edits', auth });
     });
+    registerOpenAiExtendedRoutes('/:channelId/v1', true);
     return (req, reply) => testModel(req, reply, true);
 }

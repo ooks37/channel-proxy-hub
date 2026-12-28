@@ -1,8 +1,8 @@
-import { healthPanel } from './cph-update-health.js?v=1.22.2';
-import { createVisibility } from './cph-visibility.js?v=1.22.2';
+import { healthPanel } from './cph-update-health.js?v=1.23.0';
+import { createVisibility } from './cph-visibility.js?v=1.23.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.22.2';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.22.2';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.23.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.23.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 const CPH_APP_VERSION = '1.18.5';
 function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }
@@ -1067,7 +1067,16 @@ async function copyCurlReplay(row) {
     const rawUrl = String(parsed?.inbound?.url || '');
     const rawProto = String(parsed?.inbound?.protocol || '').toLowerCase();
     if (rawUrl.includes('/images/edits')) { subPath = '/v1/images/edits'; protoTag = 'images'; }
+    else if (rawUrl.includes('/images/variations')) { subPath = '/v1/images/variations'; protoTag = 'images'; }
     else if (rawUrl.includes('/images/generations') || (!bodyObj.messages && !bodyObj.input && bodyObj.prompt)) { subPath = '/v1/images/generations'; protoTag = 'images'; }
+    else if (rawUrl.includes('/audio/speech')) { subPath = '/v1/audio/speech'; protoTag = 'audio'; }
+    else if (rawUrl.includes('/audio/transcriptions')) { subPath = '/v1/audio/transcriptions'; protoTag = 'audio'; }
+    else if (rawUrl.includes('/audio/translations')) { subPath = '/v1/audio/translations'; protoTag = 'audio'; }
+    else if (rawUrl.includes('/embeddings')) { subPath = '/v1/embeddings'; protoTag = 'embeddings'; }
+    else if (rawUrl.includes('/moderations')) { subPath = '/v1/moderations'; protoTag = 'moderations'; }
+    else if (rawUrl.includes('/rerank')) { subPath = '/v1/rerank'; protoTag = 'rerank'; }
+    else if (rawUrl.includes('/videos')) { subPath = '/v1/videos'; protoTag = 'videos'; }
+    else if (rawUrl.includes('/files')) { subPath = '/v1/files'; protoTag = 'files'; }
     else if (rawProto === 'anthropic' || rawUrl.includes('/v1/messages')) { subPath = '/v1/messages'; protoTag = 'anthropic'; }
     else if (rawProto === 'responses' || rawUrl.includes('/v1/responses') || bodyObj.input !== undefined) { subPath = '/v1/responses'; protoTag = 'responses'; }
   } catch {}
@@ -3794,7 +3803,7 @@ const CAPI_STICKY_OPTS = [
 ];
 const CAPI_PRESETS = [
   { label: 'DeepSeek', tag: '官方', prefix: 'DeepSeek', baseUrl: 'https://api.deepseek.com', proto: 'openai-chat', auth: 'bearer', models: 'deepseek-*' },
-  { label: 'OpenAI', tag: '官方', prefix: 'OpenAI', baseUrl: 'https://api.openai.com/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: 'OpenAI 全协议', tag: '官方', prefix: 'OpenAI', baseUrl: 'https://api.openai.com/v1', proto: 'auto', auth: 'bearer', models: '' },
   { label: 'Anthropic', tag: '原生', prefix: 'Anthropic', baseUrl: 'https://api.anthropic.com', proto: 'anthropic-messages', auth: 'x-api-key', models: 'claude-*' },
   { label: 'OpenAI Responses', tag: 'Resp', prefix: 'OpenAI-Resp', baseUrl: 'https://api.openai.com/v1', proto: 'openai-responses', auth: 'bearer', models: '' },
   { label: 'OpenRouter', tag: '聚合', prefix: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
@@ -3807,7 +3816,7 @@ const CAPI_PRESETS = [
   { label: 'Gemini 原生', tag: 'Google', prefix: 'Gemini-Native', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', proto: 'google-gemini', auth: 'x-goog-api-key', models: 'gemini-*' },
   { label: 'Gemini 兼容', tag: 'Google', prefix: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', proto: 'openai-chat', auth: 'bearer', models: 'gemini-*' },
   { label: 'Groq', tag: '极速', prefix: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
-  { label: 'NewAPI / OneAPI', tag: '中转', prefix: 'NewAPI', baseUrl: 'https://your-relay.example.com/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
+  { label: 'NewAPI / OneAPI', tag: '中转', prefix: 'NewAPI', baseUrl: 'https://your-relay.example.com/v1', proto: 'auto', auth: 'bearer', models: '' },
   { label: 'Ollama 本地', tag: '本地', prefix: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
 ];
 
@@ -3819,7 +3828,7 @@ function previewCustomApiUrl(rawBaseUrl, kind) {
   const rawOverride = trimmed.endsWith('#');
   const withoutHash = rawOverride ? trimmed.slice(0, -1) : trimmed;
   const isGem = kind === 'google-gemini';
-  const suffix = isGem ? '/models/<model>:streamGenerateContent?alt=sse' : kind === 'anthropic-messages' ? '/messages' : kind === 'openai-responses' ? '/responses' : kind === 'models' ? '/models' : '/chat/completions';
+  const suffix = kind === 'auto' ? '/{chat/completions|responses|images/*|audio/*}' : isGem ? '/models/<model>:streamGenerateContent?alt=sse' : kind === 'anthropic-messages' ? '/messages' : kind === 'openai-responses' ? '/responses' : kind === 'models' ? '/models' : '/chat/completions';
   let parsed;
   try {
     parsed = new URL(withoutHash);
@@ -5115,7 +5124,7 @@ return defineComponent({
     onMounted(loadAll);
 
     const latTone = (ms) => (ms == null ? '' : ms <= 280 ? 'green' : ms <= 800 ? 'amber' : 'red');
-    const protoBadge = (p) => p === 'anthropic-messages' ? 'Anthropic' : p === 'openai-responses' ? 'Responses' : p === 'google-gemini' ? 'Gemini' : 'OpenAI';
+    const protoBadge = (p) => p === 'auto' ? '全协议' : p === 'anthropic-messages' ? 'Anthropic' : p === 'openai-responses' ? 'Responses' : p === 'google-gemini' ? 'Gemini' : 'OpenAI';
     const keyStrategyShort = (s) => (CAPI_KEY_STRATEGIES.find((x) => x.value === s)?.short) || '轮询';
     const epHealthDot = (ep) => !ep.enabled ? 'off' : (ep.lastError || (ep.keyCount > 0 && ep.healthyKeys === 0)) ? 'err' : ep.cooledKeys > 0 ? 'warn' : 'ok';
 
@@ -5510,6 +5519,7 @@ return defineComponent({
                   h('div', { class: 'field' }, [
                     h('label', null, '上游协议'),
                     h('select', { class: 'select', value: studioForm.value.upstreamProtocol, onChange: (ev) => { studioForm.value.upstreamProtocol = ev.target.value; } }, [
+                      h('option', { value: 'auto' }, '全协议自动透传 (Chat / Responses / 生图 / 语音 / 视频)'),
                       h('option', { value: 'openai-chat' }, 'OpenAI 兼容 (/chat/completions)'),
                       h('option', { value: 'anthropic-messages' }, 'Anthropic 原生 (/v1/messages)'),
                       h('option', { value: 'openai-responses' }, 'OpenAI Responses (/v1/responses)'),
@@ -5595,8 +5605,9 @@ return defineComponent({
                 ]) : null,
 
                 h('div', { class: 'field' }, [
-                  h('label', null, '上游协议格式（网关自动兼容入站 OpenAI / Anthropic / Responses 无损互转）'),
-                  h('div', { class: 'cph-capi-proto-grid cph-capi-proto-4' }, [
+                  h('label', null, '上游协议格式（全协议自动可按入站原生透传 Chat / Responses / Messages / 生图 / 语音 / 视频）'),
+                  h('div', { class: 'cph-capi-proto-grid cph-capi-proto-5' }, [
+                    { v: 'auto', t: '全协议自动', s: 'Chat/Resp/图/音/视' },
                     { v: 'openai-chat', t: 'OpenAI Chat', s: '/chat/completions' },
                     { v: 'anthropic-messages', t: 'Anthropic 原生', s: '/v1/messages' },
                     { v: 'openai-responses', t: 'Responses', s: '/v1/responses' },

@@ -11,6 +11,97 @@ export class UpstreamStreamError extends Error {
     }
 }
 const MAX_NON_SSE_BYTES = 2 * 1024 * 1024;
+const RESPONSES_BUILTIN_TOOL_ITEM_TYPES = new Set([
+    'image_generation_call',
+    'web_search_call',
+    'file_search_call',
+    'code_interpreter_call',
+    'mcp_call',
+    'mcp_list_tools',
+    'mcp_approval_request',
+    'local_shell_call',
+    'computer_call',
+    'tool_search_call',
+]);
+const RESPONSES_PASSTHROUGH_SSE_EVENTS = new Set([
+    'response.image_generation_call.in_progress',
+    'response.image_generation_call.generating',
+    'response.image_generation_call.completed',
+    'response.web_search_call.in_progress',
+    'response.web_search_call.searching',
+    'response.web_search_call.completed',
+    'response.file_search_call.in_progress',
+    'response.file_search_call.searching',
+    'response.file_search_call.completed',
+    'response.code_interpreter_call.in_progress',
+    'response.code_interpreter_call.interpreting',
+    'response.code_interpreter_call.completed',
+    'response.code_interpreter_call_code.delta',
+    'response.code_interpreter_call_code.done',
+    'response.mcp_call.in_progress',
+    'response.mcp_call.completed',
+    'response.mcp_call.failed',
+    'response.mcp_call_arguments.delta',
+    'response.mcp_call_arguments.done',
+    'response.mcp_list_tools.in_progress',
+    'response.mcp_list_tools.completed',
+    'response.mcp_list_tools.failed',
+]);
+function imageFormatToMime(fmt) {
+    const f = String(fmt || '').trim().toLowerCase();
+    if (f === 'jpeg' || f === 'jpg' || f === 'image/jpeg')
+        return 'image/jpeg';
+    if (f === 'webp' || f === 'image/webp')
+        return 'image/webp';
+    if (f === 'gif' || f === 'image/gif')
+        return 'image/gif';
+    if (f.startsWith('image/'))
+        return f;
+    return 'image/png';
+}
+function buildImageEventUrl(ev) {
+    if (typeof ev?.url === 'string' && ev.url)
+        return ev.url;
+    if (typeof ev?.b64Json === 'string' && ev.b64Json)
+        return `data:${ev.mimeType || 'image/png'};base64,${ev.b64Json}`;
+    return '';
+}
+function extractImageEventB64(ev) {
+    if (typeof ev?.b64Json === 'string' && ev.b64Json)
+        return ev.b64Json;
+    if (typeof ev?.url === 'string') {
+        const m = /^data:[^;,]+(?:;[^,]*?)?;base64,(.+)$/s.exec(ev.url);
+        if (m)
+            return m[1];
+    }
+    return '';
+}
+function normalizeOpenAiImagePart(part) {
+    if (!part || typeof part !== 'object')
+        return null;
+    const rawUrl = typeof part.image_url === 'string'
+        ? part.image_url
+        : typeof part.image_url?.url === 'string'
+            ? part.image_url.url
+            : typeof part.url === 'string'
+                ? part.url
+                : '';
+    const rawB64 = typeof part.b64_json === 'string'
+        ? part.b64_json
+        : typeof part.data === 'string'
+            ? part.data
+            : '';
+    if (!rawUrl && !rawB64)
+        return null;
+    const mimeType = imageFormatToMime(part.mime_type || part.mimeType || part.output_format);
+    return {
+        type: 'image',
+        url: rawUrl || `data:${mimeType};base64,${rawB64}`,
+        ...(rawB64 ? { b64Json: rawB64 } : {}),
+        mimeType,
+        ...(typeof part.revised_prompt === 'string' && part.revised_prompt ? { revisedPrompt: part.revised_prompt } : {}),
+    };
+}
 export function inferJsonErrorStatus(obj, msg) {
     const hwCode = typeof obj?.error_code === 'string' ? obj.error_code.trim() : '';
     if (hwCode) {
@@ -246,6 +337,53 @@ export async function* parseOpenAiSseStream(chunks, options = {}) {
                 yield { type: 'text', text: delta.content };
             }
         }
+        else if (Array.isArray(delta.content)) {
+            for (const part of delta.content) {
+                if (typeof part === 'string' && part) {
+                    sawRealContent = true;
+                    yield { type: 'text', text: part };
+                }
+                else if (part && typeof part === 'object') {
+                    if ((part.type === 'text' || part.type === 'output_text') && typeof part.text === 'string' && part.text) {
+                        sawRealContent = true;
+                        yield { type: 'text', text: part.text };
+                    }
+                    else if (part.type === 'image_url' || part.type === 'output_image' || part.type === 'image' || part.image_url || part.b64_json) {
+                        const imgEv = normalizeOpenAiImagePart(part);
+                        if (imgEv) {
+                            sawRealContent = true;
+                            yield imgEv;
+                        }
+                    }
+                }
+            }
+        }
+        if (Array.isArray(delta.images)) {
+            for (const img of delta.images) {
+                const imgEv = normalizeOpenAiImagePart(img);
+                if (imgEv) {
+                    sawRealContent = true;
+                    yield imgEv;
+                }
+            }
+        }
+        if (delta.audio && typeof delta.audio === 'object') {
+            sawRealContent = true;
+            yield {
+                type: 'audio',
+                ...(delta.audio.id ? { id: String(delta.audio.id) } : {}),
+                ...(typeof delta.audio.data === 'string' ? { data: delta.audio.data } : {}),
+                ...(typeof delta.audio.transcript === 'string' ? { transcript: delta.audio.transcript } : {}),
+                ...(delta.audio.expires_at != null ? { expiresAt: delta.audio.expires_at } : {}),
+            };
+        }
+        if (Array.isArray(delta.annotations)) {
+            for (const ann of delta.annotations) {
+                if (ann && typeof ann === 'object') {
+                    yield { type: 'annotation', annotation: ann };
+                }
+            }
+        }
         if (Array.isArray(delta.tool_calls)) {
             for (const tc of delta.tool_calls) {
                 sawRealContent = true;
@@ -315,6 +453,45 @@ export async function* parseOpenAiSseStream(chunks, options = {}) {
                 }
                 if (typeof msgObj.content === 'string' && msgObj.content) {
                     yield { type: 'text', text: msgObj.content };
+                }
+                else if (Array.isArray(msgObj.content)) {
+                    for (const part of msgObj.content) {
+                        if (typeof part === 'string' && part) {
+                            yield { type: 'text', text: part };
+                        }
+                        else if (part && typeof part === 'object') {
+                            if ((part.type === 'text' || part.type === 'output_text') && typeof part.text === 'string' && part.text) {
+                                yield { type: 'text', text: part.text };
+                            }
+                            else {
+                                const imgEv = normalizeOpenAiImagePart(part);
+                                if (imgEv)
+                                    yield imgEv;
+                            }
+                        }
+                    }
+                }
+                if (Array.isArray(msgObj.images)) {
+                    for (const img of msgObj.images) {
+                        const imgEv = normalizeOpenAiImagePart(img);
+                        if (imgEv)
+                            yield imgEv;
+                    }
+                }
+                if (msgObj.audio && typeof msgObj.audio === 'object') {
+                    yield {
+                        type: 'audio',
+                        ...(msgObj.audio.id ? { id: String(msgObj.audio.id) } : {}),
+                        ...(typeof msgObj.audio.data === 'string' ? { data: msgObj.audio.data } : {}),
+                        ...(typeof msgObj.audio.transcript === 'string' ? { transcript: msgObj.audio.transcript } : {}),
+                        ...(msgObj.audio.expires_at != null ? { expiresAt: msgObj.audio.expires_at } : {}),
+                    };
+                }
+                if (Array.isArray(msgObj.annotations)) {
+                    for (const ann of msgObj.annotations) {
+                        if (ann && typeof ann === 'object')
+                            yield { type: 'annotation', annotation: ann };
+                    }
                 }
                 if (Array.isArray(msgObj.tool_calls)) {
                     for (let idx = 0; idx < msgObj.tool_calls.length; idx++) {
@@ -698,6 +875,38 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
     const reasoningStreamedItems = new Set();
     const toolArgsStreamedItems = new Set();
     const compactionEmittedIds = new Set();
+    const builtinDoneIds = new Set();
+    const emittedAnnotationKeys = new Set();
+    const emitAnnotationOnce = function* (ann, meta = null) {
+        if (!ann || typeof ann !== 'object')
+            return;
+        const key = JSON.stringify(ann);
+        if (emittedAnnotationKeys.has(key))
+            return;
+        emittedAnnotationKeys.add(key);
+        yield { type: 'annotation', annotation: ann, ...(meta || {}) };
+    };
+    const emitBuiltinDoneOnce = function* (item) {
+        if (!item || typeof item !== 'object' || !RESPONSES_BUILTIN_TOOL_ITEM_TYPES.has(item.type))
+            return;
+        const itemKey = String(item.id || item.call_id || `${item.type}:${builtinDoneIds.size}`);
+        if (builtinDoneIds.has(itemKey))
+            return;
+        builtinDoneIds.add(itemKey);
+        yield { type: 'responses_item', eventType: 'response.output_item.done', item };
+        if (item.type === 'image_generation_call' && typeof item.result === 'string' && item.result) {
+            const mimeType = imageFormatToMime(item.output_format);
+            yield {
+                type: 'image',
+                id: String(item.id || ''),
+                b64Json: item.result,
+                url: `data:${mimeType};base64,${item.result}`,
+                mimeType,
+                revisedPrompt: typeof item.revised_prompt === 'string' ? item.revised_prompt : '',
+                fromResponsesItem: true,
+            };
+        }
+    };
     const processLine = function* (rawLine) {
         const line = rawLine.replace(/\r$/, '');
         if (!line) {
@@ -741,10 +950,40 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             yield { type: 'text', text: obj.delta };
             return;
         }
+        if (evType === 'response.output_text.annotation.added' && obj?.annotation && typeof obj.annotation === 'object') {
+            yield* emitAnnotationOnce(obj.annotation, {
+                itemId: obj.item_id ? String(obj.item_id) : undefined,
+                contentIndex: obj.content_index ?? 0,
+                annotationIndex: obj.annotation_index ?? 0,
+            });
+            return;
+        }
+        if (evType === 'response.image_generation_call.partial_image' && typeof obj?.partial_image_b64 === 'string' && obj.partial_image_b64) {
+            const mimeType = imageFormatToMime(obj.output_format);
+            yield {
+                type: 'image',
+                partial: true,
+                partialIndex: Number(obj.partial_image_index ?? 0) || 0,
+                id: String(obj.item_id || ''),
+                b64Json: obj.partial_image_b64,
+                mimeType,
+                fromResponsesItem: true,
+                rawEvent: obj,
+            };
+            return;
+        }
+        if (RESPONSES_PASSTHROUGH_SSE_EVENTS.has(evType)) {
+            yield { type: 'responses_item', eventType: evType, rawEvent: obj };
+            return;
+        }
         if ((evType === 'response.reasoning_summary_text.delta' || evType === 'response.reasoning_text.delta') && typeof obj?.delta === 'string') {
             if (obj?.item_id)
                 reasoningStreamedItems.add(String(obj.item_id));
             yield { type: 'reasoning', text: obj.delta };
+            return;
+        }
+        if (evType === 'response.output_item.added' && obj?.item && RESPONSES_BUILTIN_TOOL_ITEM_TYPES.has(obj.item.type)) {
+            yield { type: 'responses_item', eventType: 'response.output_item.added', item: obj.item };
             return;
         }
         if (evType === 'response.output_item.added' && (obj?.item?.type === 'function_call' || obj?.item?.type === 'custom_tool_call')) {
@@ -788,13 +1027,25 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
         if (evType === 'response.output_item.done' && obj?.item && typeof obj.item === 'object') {
             const item = obj.item;
             const itemId = String(item.id || item.call_id || '');
-            if (item.type === 'message' && Array.isArray(item.content) && (!itemId || !textStreamedItems.has(itemId))) {
-                const txt = item.content.map((c) => (c?.type === 'refusal' ? String(c.refusal || '') : String(c?.text || ''))).join('');
-                if (txt) {
-                    if (itemId)
-                        textStreamedItems.add(itemId);
-                    yield { type: 'text', text: txt };
+            if (item.type === 'message' && Array.isArray(item.content)) {
+                if (!itemId || !textStreamedItems.has(itemId)) {
+                    const txt = item.content.map((c) => (c?.type === 'refusal' ? String(c.refusal || '') : String(c?.text || ''))).join('');
+                    if (txt) {
+                        if (itemId)
+                            textStreamedItems.add(itemId);
+                        yield { type: 'text', text: txt };
+                    }
                 }
+                for (const c of item.content) {
+                    if (Array.isArray(c?.annotations)) {
+                        for (const ann of c.annotations) {
+                            yield* emitAnnotationOnce(ann);
+                        }
+                    }
+                }
+            }
+            else if (RESPONSES_BUILTIN_TOOL_ITEM_TYPES.has(item.type)) {
+                yield* emitBuiltinDoneOnce(item);
             }
             else if (item.type === 'reasoning' && (!itemId || !reasoningStreamedItems.has(itemId))) {
                 const parts = Array.isArray(item.summary) && item.summary.length > 0 ? item.summary : Array.isArray(item.content) ? item.content : [];
@@ -861,6 +1112,26 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                             };
                         }
                     }
+                    else if (item && RESPONSES_BUILTIN_TOOL_ITEM_TYPES.has(item.type)) {
+                        yield* emitBuiltinDoneOnce(item);
+                    }
+                    else if (item?.type === 'message' && Array.isArray(item.content)) {
+                        const mId = String(item.id || '');
+                        if (!mId || !textStreamedItems.has(mId)) {
+                            const txt = item.content.map((c) => (c?.type === 'refusal' ? String(c.refusal || '') : String(c?.text || ''))).join('');
+                            if (txt) {
+                                if (mId)
+                                    textStreamedItems.add(mId);
+                                yield { type: 'text', text: txt };
+                            }
+                        }
+                        for (const c of item.content) {
+                            if (Array.isArray(c?.annotations)) {
+                                for (const ann of c.annotations)
+                                    yield* emitAnnotationOnce(ann);
+                            }
+                        }
+                    }
                 }
             }
             const u = extractUsage(obj?.response?.usage || obj?.usage);
@@ -906,7 +1177,13 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                     else if (item?.type === 'message' && Array.isArray(item.content)) {
                         for (const c of item.content) {
                             if (typeof c?.text === 'string' && c.text) yield { type: 'text', text: c.text };
+                            if (Array.isArray(c?.annotations)) {
+                                for (const ann of c.annotations) yield* emitAnnotationOnce(ann);
+                            }
                         }
+                    }
+                    else if (item && RESPONSES_BUILTIN_TOOL_ITEM_TYPES.has(item.type)) {
+                        yield* emitBuiltinDoneOnce(item);
                     }
                     else if (item?.type === 'function_call' || item?.type === 'custom_tool_call') {
                         const isCustom = item.type === 'custom_tool_call';
@@ -983,6 +1260,25 @@ export async function* parseGeminiSseStream(chunks) {
                     name: String(p.functionCall.name || 'tool'),
                     argumentsDelta: typeof args === 'string' ? args : JSON.stringify(args),
                 };
+            }
+            const inline = p.inlineData || p.inline_data;
+            if (inline && typeof inline.data === 'string' && inline.data) {
+                const mime = String(inline.mimeType || inline.mime_type || 'image/png');
+                if (mime.startsWith('image/')) {
+                    yield {
+                        type: 'image',
+                        b64Json: inline.data,
+                        mimeType: mime,
+                        url: `data:${mime};base64,${inline.data}`,
+                    };
+                }
+                else if (mime.startsWith('audio/')) {
+                    yield {
+                        type: 'audio',
+                        data: inline.data,
+                        format: mime,
+                    };
+                }
             }
         }
         if (obj.usageMetadata && typeof obj.usageMetadata === 'object') {
@@ -2510,10 +2806,18 @@ export function parseUpstreamStreamToCanonical(upstreamProtocol, chunks, options
 export async function openGatedCanonicalStream(source) {
     const iter = source[Symbol.asyncIterator]();
     const buffered = [];
+    const isContentEvent = (e) => e.type === 'text' ||
+        e.type === 'reasoning' ||
+        e.type === 'tool_call' ||
+        e.type === 'image' ||
+        e.type === 'audio' ||
+        e.type === 'responses_item' ||
+        e.type === 'compaction' ||
+        e.type === 'anthropic_compaction';
     while (true) {
         const next = await iter.next();
         if (next.done) {
-            if (buffered.some((e) => e.type === 'text' || e.type === 'reasoning' || e.type === 'tool_call' || e.type === 'compaction' || e.type === 'anthropic_compaction')) {
+            if (buffered.some(isContentEvent)) {
                 break;
             }
             throw new UpstreamStreamError('上游返回空流（未产生任何内容）', 502);
@@ -2531,7 +2835,7 @@ export async function openGatedCanonicalStream(source) {
             throw new UpstreamStreamError(ev.message, ev.statusCode ?? 502, ev.rawPayload ?? null);
         }
         buffered.push(ev);
-        if (ev.type === 'text' || ev.type === 'reasoning' || ev.type === 'tool_call' || ev.type === 'compaction' || ev.type === 'anthropic_compaction') {
+        if (isContentEvent(ev)) {
             break;
         }
     }
@@ -2602,7 +2906,7 @@ export async function* formatCanonicalToOpenAiSse(events, requestedModel, onUsag
             onUsage?.({ ...usage });
             continue;
         }
-        if (!sentRole && (ev.type === 'text' || ev.type === 'reasoning' || ev.type === 'tool_call')) {
+        if (!sentRole && (ev.type === 'text' || ev.type === 'reasoning' || ev.type === 'tool_call' || (ev.type === 'image' && !ev.partial) || ev.type === 'audio')) {
             sentRole = true;
             yield emitChunk({ role: 'assistant' });
         }
@@ -2611,6 +2915,29 @@ export async function* formatCanonicalToOpenAiSse(events, requestedModel, onUsag
         }
         else if (ev.type === 'text') {
             yield emitChunk({ content: ev.text });
+        }
+        else if (ev.type === 'image' && !ev.partial) {
+            const imgUrl = buildImageEventUrl(ev);
+            if (imgUrl) {
+                yield emitChunk({ images: [{ type: 'image_url', image_url: { url: imgUrl } }] });
+            }
+        }
+        else if (ev.type === 'audio') {
+            const audioDelta = {};
+            if (ev.id)
+                audioDelta.id = ev.id;
+            if (typeof ev.data === 'string')
+                audioDelta.data = ev.data;
+            if (typeof ev.transcript === 'string')
+                audioDelta.transcript = ev.transcript;
+            if (ev.expiresAt != null)
+                audioDelta.expires_at = ev.expiresAt;
+            if (Object.keys(audioDelta).length > 0) {
+                yield emitChunk({ audio: audioDelta });
+            }
+        }
+        else if (ev.type === 'annotation' && ev.annotation) {
+            yield emitChunk({ annotations: [ev.annotation] });
         }
         else if (ev.type === 'tool_call') {
             sawToolCall = true;
@@ -2977,6 +3304,28 @@ export async function* formatCanonicalToAnthropicSse(events, requestedModel, onU
                 delta: { type: 'text_delta', text: ev.text },
             });
         }
+        else if (ev.type === 'image' && !ev.partial) {
+            const imgUrl = buildImageEventUrl(ev);
+            if (imgUrl) {
+                const md = `\n![image](${imgUrl})\n`;
+                if (openBlockType !== 'text') {
+                    for (const f of flushAllBufferedTools())
+                        yield f;
+                    openBlockType = 'text';
+                    openBlockIdx = nextBlockIdx++;
+                    yield sse('content_block_start', {
+                        type: 'content_block_start',
+                        index: openBlockIdx,
+                        content_block: { type: 'text', text: '' },
+                    });
+                }
+                yield sse('content_block_delta', {
+                    type: 'content_block_delta',
+                    index: openBlockIdx,
+                    delta: { type: 'text_delta', text: md },
+                });
+            }
+        }
         else if (ev.type === 'thinking_signature') {
             if (ev.signature) {
                 if (openBlockType !== 'thinking') {
@@ -3148,14 +3497,26 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
     let textIdx = -1;
     let textClosed = false;
     let currentText = '';
+    let currentAnnotations = [];
     let allText = '';
     let finishReason = 'stop';
     const toolMap = new Map();
     const indexToToolKey = new Map();
     let nextToolSeq = 0;
+    const builtinOutIdxById = new Map();
+    const builtinAddedIds = new Set();
+    const builtinDoneIds = new Set();
     const finalOutputEntries = [];
     const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify({ type: event, sequence_number: seqNum++, ...data })}\n\n`;
     const isCustomToolName = (name, isNativeCustom) => Boolean(isNativeCustom || (name && customToolNames?.has(name)));
+    const allocBuiltinOutIdx = (id) => {
+        const key = String(id || `bi_${nextOutputIndex}`);
+        if (builtinOutIdxById.has(key))
+            return builtinOutIdxById.get(key);
+        const idx = nextOutputIndex++;
+        builtinOutIdxById.set(key, idx);
+        return idx;
+    };
     const closeReasoningIfOpen = () => {
         if (reasoningIdx < 0 || reasoningClosed)
             return [];
@@ -3187,12 +3548,14 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
         if (textIdx < 0 || textClosed)
             return [];
         textClosed = true;
+        const anns = [...currentAnnotations];
+        currentAnnotations = [];
         const msgDone = {
             id: msgItemId,
             type: 'message',
             role: 'assistant',
             status: 'completed',
-            content: [{ type: 'output_text', text: currentText, annotations: [] }],
+            content: [{ type: 'output_text', text: currentText, annotations: anns }],
         };
         finalOutputEntries.push({ outIdx: textIdx, item: msgDone });
         return [
@@ -3206,7 +3569,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                 item_id: msgItemId,
                 output_index: textIdx,
                 content_index: 0,
-                part: { type: 'output_text', text: currentText, annotations: [] },
+                part: { type: 'output_text', text: currentText, annotations: anns },
             }),
             sse('response.output_item.done', { output_index: textIdx, item: msgDone }),
         ];
@@ -3326,6 +3689,110 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                 content_index: 0,
                 delta: ev.text,
             });
+        }
+        else if (ev.type === 'annotation' && ev.annotation) {
+            currentAnnotations.push(ev.annotation);
+            if (textIdx >= 0 && !textClosed) {
+                yield sse('response.output_text.annotation.added', {
+                    item_id: msgItemId,
+                    output_index: textIdx,
+                    content_index: 0,
+                    annotation_index: currentAnnotations.length - 1,
+                    annotation: ev.annotation,
+                });
+            }
+        }
+        else if (ev.type === 'responses_item') {
+            if (ev.eventType === 'response.output_item.added' && ev.item) {
+                for (const frame of closeReasoningIfOpen())
+                    yield frame;
+                for (const frame of closeTextIfOpen())
+                    yield frame;
+                const itemId = String(ev.item.id || ev.item.call_id || `bi_${nextOutputIndex}`);
+                const outIdx = allocBuiltinOutIdx(itemId);
+                if (!builtinAddedIds.has(itemId)) {
+                    builtinAddedIds.add(itemId);
+                    yield sse('response.output_item.added', { output_index: outIdx, item: ev.item });
+                }
+            }
+            else if (ev.eventType === 'response.output_item.done' && ev.item) {
+                for (const frame of closeReasoningIfOpen())
+                    yield frame;
+                for (const frame of closeTextIfOpen())
+                    yield frame;
+                const itemId = String(ev.item.id || ev.item.call_id || `bi_${nextOutputIndex}`);
+                const outIdx = allocBuiltinOutIdx(itemId);
+                if (!builtinAddedIds.has(itemId)) {
+                    builtinAddedIds.add(itemId);
+                    yield sse('response.output_item.added', {
+                        output_index: outIdx,
+                        item: { ...ev.item, status: 'in_progress' },
+                    });
+                }
+                if (!builtinDoneIds.has(itemId)) {
+                    builtinDoneIds.add(itemId);
+                    yield sse('response.output_item.done', { output_index: outIdx, item: ev.item });
+                    finalOutputEntries.push({ outIdx, item: ev.item });
+                }
+            }
+            else if (ev.rawEvent && ev.eventType) {
+                const rawCopy = { ...ev.rawEvent };
+                delete rawCopy.type;
+                delete rawCopy.sequence_number;
+                const itemId = String(rawCopy.item_id || '');
+                if (itemId) {
+                    rawCopy.output_index = allocBuiltinOutIdx(itemId);
+                }
+                yield sse(ev.eventType, rawCopy);
+            }
+        }
+        else if (ev.type === 'image') {
+            if (ev.partial && ev.b64Json) {
+                const itemId = String(ev.id || `ig_${crypto.randomBytes(6).toString('hex')}`);
+                const outIdx = allocBuiltinOutIdx(itemId);
+                if (!builtinAddedIds.has(itemId)) {
+                    for (const frame of closeReasoningIfOpen())
+                        yield frame;
+                    for (const frame of closeTextIfOpen())
+                        yield frame;
+                    builtinAddedIds.add(itemId);
+                    yield sse('response.output_item.added', {
+                        output_index: outIdx,
+                        item: { id: itemId, type: 'image_generation_call', status: 'generating', result: null },
+                    });
+                }
+                yield sse('response.image_generation_call.partial_image', {
+                    item_id: itemId,
+                    output_index: outIdx,
+                    partial_image_index: ev.partialIndex ?? 0,
+                    partial_image_b64: ev.b64Json,
+                });
+            }
+            else if (!ev.fromResponsesItem) {
+                // Cross-protocol image (from Gemini or OpenAI Chat) -> emit native image_generation_call item
+                for (const frame of closeReasoningIfOpen())
+                    yield frame;
+                for (const frame of closeTextIfOpen())
+                    yield frame;
+                const itemId = String(ev.id || `ig_${crypto.randomBytes(8).toString('hex')}`);
+                const outIdx = allocBuiltinOutIdx(itemId);
+                const b64OrUrl = extractImageEventB64(ev) || buildImageEventUrl(ev);
+                if (b64OrUrl) {
+                    const igItem = {
+                        id: itemId,
+                        type: 'image_generation_call',
+                        status: 'completed',
+                        result: b64OrUrl,
+                        ...(ev.revisedPrompt ? { revised_prompt: ev.revisedPrompt } : {}),
+                    };
+                    yield sse('response.output_item.added', {
+                        output_index: outIdx,
+                        item: { id: itemId, type: 'image_generation_call', status: 'in_progress', result: null },
+                    });
+                    yield sse('response.output_item.done', { output_index: outIdx, item: igItem });
+                    finalOutputEntries.push({ outIdx, item: igItem });
+                }
+            }
         }
         else if (ev.type === 'tool_call') {
             if (ev.argumentsDelta)
@@ -3553,6 +4020,14 @@ async function* tapCanonicalEvents(events, capture) {
                     capture.text += ev.text;
                 else if (ev.type === 'reasoning')
                     capture.reasoning += ev.text;
+                else if (ev.type === 'image' && !ev.partial)
+                    capture.imagesCount = (capture.imagesCount || 0) + 1;
+                else if (ev.type === 'audio')
+                    capture.hasAudio = true;
+                else if (ev.type === 'responses_item' && ev.eventType === 'response.output_item.done' && ev.item?.type) {
+                    capture.builtinItems = capture.builtinItems || [];
+                    capture.builtinItems.push(ev.item.type);
+                }
                 else if (ev.type === 'finish' && ev.reason)
                     capture.finishReason = ev.reason;
                 else if (ev.type === 'tool_call') {
@@ -3733,6 +4208,11 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
         : (Array.isArray(options?.customToolNames) ? new Set(options.customToolNames) : null);
     const toolCallsList = [];
     const indexToEntry = new Map();
+    const collectedImages = [];
+    const collectedResponsesItems = [];
+    const collectedResponsesItemIds = new Set();
+    const collectedAnnotations = [];
+    let collectedAudio = null;
     for await (const ev of events) {
         if (ev.type === 'error') {
             throw new UpstreamStreamError(ev.message, ev.statusCode ?? 502, ev.rawPayload ?? null);
@@ -3741,6 +4221,30 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
             content += ev.text;
         else if (ev.type === 'reasoning')
             reasoning += ev.text;
+        else if (ev.type === 'image' && !ev.partial)
+            collectedImages.push(ev);
+        else if (ev.type === 'audio') {
+            if (!collectedAudio) {
+                collectedAudio = { id: ev.id || '', data: '', transcript: '', expires_at: ev.expiresAt ?? undefined };
+            }
+            if (ev.id)
+                collectedAudio.id = ev.id;
+            if (typeof ev.data === 'string')
+                collectedAudio.data += ev.data;
+            if (typeof ev.transcript === 'string')
+                collectedAudio.transcript += ev.transcript;
+            if (ev.expiresAt != null)
+                collectedAudio.expires_at = ev.expiresAt;
+        }
+        else if (ev.type === 'annotation' && ev.annotation)
+            collectedAnnotations.push(ev.annotation);
+        else if (ev.type === 'responses_item' && ev.eventType === 'response.output_item.done' && ev.item) {
+            const k = String(ev.item.id || ev.item.call_id || `${ev.item.type}:${collectedResponsesItems.length}`);
+            if (!collectedResponsesItemIds.has(k)) {
+                collectedResponsesItemIds.add(k);
+                collectedResponsesItems.push(ev.item);
+            }
+        }
         else if (ev.type === 'anthropic_compaction' && ev.content)
             anthropicCompactionParts.push(ev.content);
         else if (ev.type === 'context_management' && Array.isArray(ev.appliedEdits))
@@ -3810,6 +4314,9 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
         text: content,
         reasoning,
         toolCalls: toolCalls.map(({ id, name, arguments: args, isCustomTool }) => ({ id, name, arguments: args, ...(isCustomTool ? { isCustomTool: true } : {}) })),
+        ...(collectedImages.length > 0 ? { imagesCount: collectedImages.length } : {}),
+        ...(collectedResponsesItems.length > 0 ? { builtinItems: collectedResponsesItems.map((it) => it.type) } : {}),
+        ...(collectedAudio ? { hasAudio: true } : {}),
         finishReason,
     };
     if (clientProtocol === 'anthropic') {
@@ -3860,8 +4367,17 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
         for (const rt of redactedThinkingBlocks) {
             blocks.push({ type: 'redacted_thinking', data: rt });
         }
-        if (content || (toolCalls.length === 0 && blocks.length === 0))
-            blocks.push({ type: 'text', text: content });
+        if (content || collectedImages.length > 0 || (toolCalls.length === 0 && blocks.length === 0)) {
+            const imgMd = collectedImages
+                .map((img) => {
+                const u = buildImageEventUrl(img);
+                return u ? `![image](${u})` : '';
+            })
+                .filter(Boolean)
+                .join('\n\n');
+            const fullText = imgMd ? (content ? `${content}\n\n${imgMd}` : imgMd) : content;
+            blocks.push({ type: 'text', text: fullText });
+        }
         for (const tc of toolCalls) {
             let parsedInput = {};
             try {
@@ -3970,13 +4486,30 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                 summary: [{ type: 'summary_text', text: reasoning }],
             });
         }
-        if (content || toolCalls.length === 0) {
+        for (const bi of collectedResponsesItems) {
+            output.push(bi);
+        }
+        for (const img of collectedImages) {
+            if (img.fromResponsesItem)
+                continue;
+            const b64OrUrl = extractImageEventB64(img) || buildImageEventUrl(img);
+            if (b64OrUrl) {
+                output.push({
+                    id: img.id || `ig_${crypto.randomBytes(8).toString('hex')}`,
+                    type: 'image_generation_call',
+                    status: 'completed',
+                    result: b64OrUrl,
+                    ...(img.revisedPrompt ? { revised_prompt: img.revisedPrompt } : {}),
+                });
+            }
+        }
+        if (content || (toolCalls.length === 0 && output.length === 0)) {
             output.push({
                 id: `msg_${crypto.randomBytes(10).toString('hex')}`,
                 type: 'message',
                 role: 'assistant',
                 status: 'completed',
-                content: [{ type: 'output_text', text: content, annotations: [] }],
+                content: [{ type: 'output_text', text: content, annotations: collectedAnnotations }],
             });
         }
         for (const tc of toolCalls) {
@@ -4033,6 +4566,31 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
     };
     if (reasoning)
         message.reasoning_content = reasoning;
+    if (collectedImages.length > 0) {
+        const imgs = collectedImages
+            .map((img) => {
+            const u = buildImageEventUrl(img);
+            return u ? { type: 'image_url', image_url: { url: u } } : null;
+        })
+            .filter(Boolean);
+        if (imgs.length > 0)
+            message.images = imgs;
+    }
+    if (collectedAudio) {
+        const audioOut = {};
+        if (collectedAudio.id)
+            audioOut.id = collectedAudio.id;
+        if (collectedAudio.data)
+            audioOut.data = collectedAudio.data;
+        if (collectedAudio.transcript)
+            audioOut.transcript = collectedAudio.transcript;
+        if (collectedAudio.expires_at != null)
+            audioOut.expires_at = collectedAudio.expires_at;
+        if (Object.keys(audioOut).length > 0)
+            message.audio = audioOut;
+    }
+    if (collectedAnnotations.length > 0)
+        message.annotations = collectedAnnotations;
     if (toolCalls.length > 0) {
         message.tool_calls = toolCalls.map((tc) => ({
             id: tc.id,

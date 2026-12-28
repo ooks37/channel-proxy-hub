@@ -86,20 +86,28 @@ export function openAiChatToResponsesBody(chatBody, model, stream = true) {
     const out = { model, input, stream: Boolean(stream) };
     if (sysParts.length > 0)
         out.instructions = sysParts.join('\n\n');
+    const tools = [];
     if (Array.isArray(chatBody?.tools) && chatBody.tools.length > 0) {
-        out.tools = chatBody.tools.map((t) => {
+        for (const t of chatBody.tools) {
             if (t?.type === 'function' && t.function) {
-                return {
+                tools.push({
                     type: 'function',
                     name: t.function.name,
                     description: t.function.description || '',
                     parameters: t.function.parameters || { type: 'object', properties: {} },
                     ...(t.function.strict !== undefined ? { strict: t.function.strict } : {}),
-                };
+                });
             }
-            return t;
-        });
+            else if (t && typeof t === 'object') {
+                tools.push(t);
+            }
+        }
     }
+    if (chatBody?.web_search_options && typeof chatBody.web_search_options === 'object' && !tools.some((t) => String(t?.type || '').startsWith('web_search'))) {
+        tools.push({ type: 'web_search' });
+    }
+    if (tools.length > 0)
+        out.tools = tools;
     if (chatBody?.tool_choice !== undefined) {
         const tc = chatBody.tool_choice;
         if (tc && typeof tc === 'object' && tc.type === 'function' && tc.function?.name)

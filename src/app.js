@@ -341,8 +341,10 @@ export async function buildApp(options = {}) {
         const form = await new Response(body, { headers: { 'content-type': ct } }).formData();
         const out = {};
         const images = [];
+        const rawParts = [];
         for (const [k, v] of form.entries()) {
             if (typeof v === 'string') {
+                rawParts.push({ name: k, isFile: false, value: v });
                 if (k === 'n') {
                     const num = Number(v);
                     out[k] = Number.isFinite(num) ? num : v;
@@ -353,16 +355,21 @@ export async function buildApp(options = {}) {
             }
             else if (v && typeof v.arrayBuffer === 'function') {
                 const buf = Buffer.from(await v.arrayBuffer());
-                const mime = v.type || 'image/png';
-                const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
-                if (k === 'image' || k === 'image[]') {
-                    images.push(dataUrl);
-                }
-                else if (k === 'mask') {
-                    out.mask = dataUrl;
+                const isImageField = k === 'image' || k === 'image[]' || k === 'mask';
+                const mime = v.type || (isImageField ? 'image/png' : 'application/octet-stream');
+                const filename = typeof v.name === 'string' && v.name ? v.name : (isImageField ? 'image.png' : 'upload.bin');
+                rawParts.push({ name: k, isFile: true, filename, contentType: mime, buffer: buf });
+                if (isImageField) {
+                    const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+                    if (k === 'image' || k === 'image[]') {
+                        images.push(dataUrl);
+                    }
+                    else {
+                        out.mask = dataUrl;
+                    }
                 }
                 else {
-                    out[k] = dataUrl;
+                    out[k] = `[file:${filename} (${buf.length}B ${mime})]`;
                 }
             }
         }
@@ -372,6 +379,7 @@ export async function buildApp(options = {}) {
         else if (images.length > 1) {
             out.image = images;
         }
+        req._multipartParts = rawParts;
         return out;
     });
     const explicitCorsOrigins = new Set(String(process.env.ADMIN_CORS_ORIGINS || '')

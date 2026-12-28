@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { isOfficialAnthropicEndpoint, openAiChatToAnthropicBody, sanitizeNativeResponsesBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
+import { buildMultipartFormData, openAiSizeToGeminiAspectRatio, parseBase64DataUrl } from '../../core/protocol/multipart.js';
 import { openAiChatToGeminiBody } from '../opencode/index.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { isPoolOrConcurrencyRateLimitText, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
@@ -731,18 +732,92 @@ export function resolveCustomApiMappedModel(account, requestedModel) {
     return requestedModel;
 }
 
-export function buildCustomApiUrl(rawBaseUrl, kind, model = '', stream = false) {
+const CUSTOM_API_KIND_SUFFIX_MAP = {
+    'openai-chat': '/chat/completions',
+    'anthropic-messages': '/messages',
+    'openai-responses': '/responses',
+    images: '/images/generations',
+    'images-edits': '/images/edits',
+    'images-variations': '/images/variations',
+    'audio-speech': '/audio/speech',
+    'audio-transcriptions': '/audio/transcriptions',
+    'audio-translations': '/audio/translations',
+    embeddings: '/embeddings',
+    moderations: '/moderations',
+    rerank: '/rerank',
+    videos: '/videos',
+    files: '/files',
+    'responses-resource': '/responses',
+    models: '/models',
+};
+const CUSTOM_API_STRIP_SUFFIXES = [
+    '/chat/completions',
+    '/messages',
+    '/responses',
+    '/images/generations',
+    '/images/edits',
+    '/images/variations',
+    '/audio/speech',
+    '/audio/transcriptions',
+    '/audio/translations',
+    '/embeddings',
+    '/moderations',
+    '/rerank',
+    '/videos',
+    '/files',
+    '/models',
+];
+const CUSTOM_API_NON_CHAT_PROTOCOLS = new Set([
+    'images',
+    'images-edits',
+    'images-variations',
+    'audio-speech',
+    'audio-transcriptions',
+    'audio-translations',
+    'embeddings',
+    'moderations',
+    'rerank',
+    'videos',
+    'files',
+    'responses-resource',
+]);
+
+export function buildCustomApiUrl(rawBaseUrl, kind, model = '', stream = false, subpath = '') {
     const trimmed = String(rawBaseUrl || '').trim();
     if (!trimmed) {
         throw new Error('自定义 API 端点缺少 Base URL，请先在账号设置中填写接口地址');
     }
     const rawOverride = trimmed.endsWith('#');
     const withoutHash = rawOverride ? trimmed.slice(0, -1) : trimmed;
-    const isGem = kind === 'google-gemini';
+    const isGem = kind === 'google-gemini' || kind === 'google-gemini-predict';
     const cleanModel = encodeURIComponent(String(model || '').trim().replace(/^models\//i, ''));
-    const gemSuffix = isGem
-        ? (stream ? `/models/${cleanModel}:streamGenerateContent` : `/models/${cleanModel}:generateContent`)
-        : '';
+    const gemSuffix = kind === 'google-gemini-predict'
+        ? `/models/${cleanModel}:predict`
+        : kind === 'google-gemini'
+            ? (stream ? `/models/${cleanModel}:streamGenerateContent` : `/models/${cleanModel}:generateContent`)
+            : '';
+    let subPathPart = '';
+    let subQueryPart = '';
+    if (typeof subpath === 'string' && subpath) {
+        const qIdx = subpath.indexOf('?');
+        if (qIdx >= 0) {
+            subPathPart = subpath.slice(0, qIdx);
+            subQueryPart = subpath.slice(qIdx + 1);
+        }
+        else {
+            subPathPart = subpath;
+        }
+        if (subPathPart && !subPathPart.startsWith('/'))
+            subPathPart = `/${subPathPart}`;
+    }
+    const mergeSearch = (baseSearch, extraQuery) => {
+        if (!extraQuery)
+            return baseSearch;
+        if (!baseSearch)
+            return `?${extraQuery}`;
+        return `${baseSearch}&${extraQuery}`;
+    };
+    const baseSuffix = isGem ? gemSuffix : `${CUSTOM_API_KIND_SUFFIX_MAP[kind] || '/chat/completions'}${subPathPart}`;
     let parsed;
     try {
         parsed = new URL(withoutHash);
@@ -751,34 +826,19 @@ export function buildCustomApiUrl(rawBaseUrl, kind, model = '', stream = false) 
         const clean = withoutHash.replace(/\/+$/, '');
         if (rawOverride && kind !== 'models')
             return clean;
-        const suffix = isGem ? gemSuffix : kind === 'anthropic-messages' ? '/messages' : kind === 'openai-responses' ? '/responses' : kind === 'images' ? '/images/generations' : kind === 'images-edits' ? '/images/edits' : kind === 'models' ? '/models' : '/chat/completions';
         const verPref = /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(clean) ? clean : (isGem ? `${clean}/v1beta` : `${clean}/v1`);
-        return `${verPref}${suffix}${isGem && stream ? '?alt=sse' : ''}`;
+        const qs = isGem && kind === 'google-gemini' && stream ? '?alt=sse' : (subQueryPart ? `?${subQueryPart}` : '');
+        return `${verPref}${baseSuffix}${qs}`;
     }
-    const search = parsed.search || '';
+    const search = mergeSearch(parsed.search || '', subQueryPart);
     const pathname = parsed.pathname.replace(/\/+$/, '');
-    if (rawOverride && kind !== 'models') {
+    if (rawOverride && kind !== 'models' && !subPathPart) {
         return `${parsed.origin}${pathname}${search}`;
     }
-    const endpointSuffixes = [
-        '/chat/completions',
-        '/messages',
-        '/responses',
-        '/images/generations',
-        '/images/edits',
-        '/models',
-    ];
-    let rootPath = pathname.replace(/\/models\/[^/]+:(?:stream)?generateContent$/i, '');
-    for (const suf of endpointSuffixes) {
+    let rootPath = pathname.replace(/\/models\/[^/]+:(?:(?:stream)?generateContent|predict)$/i, '');
+    for (const suf of CUSTOM_API_STRIP_SUFFIXES) {
         if (rootPath.toLowerCase().endsWith(suf)) {
-            if (
-                (kind === 'openai-chat' && suf === '/chat/completions') ||
-                (kind === 'anthropic-messages' && suf === '/messages') ||
-                (kind === 'openai-responses' && suf === '/responses') ||
-                (kind === 'images' && suf === '/images/generations') ||
-                (kind === 'images-edits' && suf === '/images/edits') ||
-                (kind === 'models' && suf === '/models')
-            ) {
+            if (!subPathPart && CUSTOM_API_KIND_SUFFIX_MAP[kind] === suf) {
                 return `${parsed.origin}${pathname}${search}`;
             }
             rootPath = rootPath.slice(0, -suf.length).replace(/\/+$/, '');
@@ -788,23 +848,12 @@ export function buildCustomApiUrl(rawBaseUrl, kind, model = '', stream = false) 
     const hasVersion = /\/v\d+(?:beta\d*|alpha\d*)?(?:\/openai)?$/i.test(rootPath);
     const prefix = hasVersion ? rootPath : (isGem ? `${rootPath}/v1beta` : `${rootPath}/v1`);
     if (isGem) {
-        const q = stream
+        const q = kind === 'google-gemini' && stream
             ? (search ? (search.includes('alt=') ? search : `${search}&alt=sse`) : '?alt=sse')
             : search;
         return `${parsed.origin}${prefix}${gemSuffix}${q}`;
     }
-    const suffix = kind === 'anthropic-messages'
-        ? '/messages'
-        : kind === 'openai-responses'
-            ? '/responses'
-            : kind === 'images'
-                ? '/images/generations'
-                : kind === 'images-edits'
-                    ? '/images/edits'
-                    : kind === 'models'
-                        ? '/models'
-                        : '/chat/completions';
-    return `${parsed.origin}${prefix}${suffix}${search}`;
+    return `${parsed.origin}${prefix}${baseSuffix}${search}`;
 }
 
 export function parseCustomHeaders(raw) {
@@ -1057,16 +1106,31 @@ function inferCapabilitiesFromRemoteModel(m) {
     const low = id.toLowerCase();
     const maxInput = Number(m?.context_length ?? m?.max_input_tokens ?? m?.context_window ?? m?.input_token_limit ?? 0) || undefined;
     const maxOutput = Number(m?.max_output_tokens ?? m?.max_completion_tokens ?? m?.output_token_limit ?? 0) || undefined;
-    const isImage = /dall-e|gpt-image|flux|sdxl|imagen|kolors|cogview|image-gen/i.test(low);
-    const isReasoning = /o1|o3|o4|reasoner|r1|thinking|qwq|claude-3-7|claude-sonnet-4|claude-opus-4|gemini-2\.5|gemini-3|glm-5/i.test(low);
-    const isVision = /vision|4o|4\.1|4\.5|gpt-5|claude-3|claude-sonnet|claude-opus|gemini|qvq|vl/i.test(low) ||
-        Boolean(m?.architecture?.input_modalities?.includes?.('image'));
+    const outModalities = Array.isArray(m?.architecture?.output_modalities)
+        ? m.architecture.output_modalities.map((x) => String(x || '').toLowerCase())
+        : [];
+    const isImageOnly = /dall-e|gpt-image|flux|sdxl|imagen|kolors|cogview|image-gen|recraft|ideogram|seedream|jimeng|wanx|qwen-image/i.test(low);
+    const isChatAndImage = /gemini.*image|nano-banana|gpt-4o-image|gpt-4o-all/i.test(low) || outModalities.includes('image');
+    const isAudioOnly = /^(?:tts-|whisper|gpt-4o-(?:mini-)?transcribe|gpt-4o-mini-tts)/i.test(low);
+    const isEmbedding = /embedding|^bge-|^text-embedding/i.test(low);
+    const isVideo = /^(?:sora|veo|kling|runway|luma)/i.test(low);
+    const isModeration = /moderation/i.test(low);
+    const isRerank = /rerank/i.test(low);
+    const isNonChatDedicated = (isImageOnly && !isChatAndImage) || isAudioOnly || isEmbedding || isVideo || isModeration || isRerank;
+    const isReasoning = !isNonChatDedicated && /o1|o3|o4|reasoner|r1|thinking|qwq|claude-3-7|claude-sonnet-4|claude-opus-4|gemini-2\.5|gemini-3|glm-5|gpt-5|gpt-6/i.test(low);
+    const isVision = !isNonChatDedicated && (/vision|4o|4\.1|4\.5|gpt-5|gpt-6|claude-3|claude-sonnet|claude-opus|gemini|qvq|vl/i.test(low) ||
+        Boolean(m?.architecture?.input_modalities?.includes?.('image')));
     return {
-        chat: !isImage,
-        tools: !isImage,
+        chat: !isNonChatDedicated,
+        tools: !isNonChatDedicated,
         vision: isVision,
         reasoning: isReasoning,
-        ...(isImage ? { image: true, imageGeneration: true } : {}),
+        ...(isImageOnly || isChatAndImage ? { image: true, imageGeneration: true } : {}),
+        ...(isAudioOnly || /audio/i.test(low) ? { audio: true } : {}),
+        ...(isEmbedding ? { embedding: true } : {}),
+        ...(isVideo ? { video: true } : {}),
+        ...(isModeration ? { moderation: true } : {}),
+        ...(isRerank ? { rerank: true } : {}),
         ...(maxInput ? { maxInputTokens: maxInput } : {}),
         ...(maxOutput ? { maxOutputTokens: maxOutput } : {}),
         syncedAt: Date.now(),
@@ -1157,9 +1221,11 @@ export function createCustomApiChannel(transport) {
                     type: 'select',
                     default: 'openai-chat',
                     options: [
+                        { label: '全协议自动透传 (Chat / Responses / Messages / 生图 / 语音 / 视频)', value: 'auto' },
                         { label: 'OpenAI 兼容 (/chat/completions)', value: 'openai-chat' },
                         { label: 'Anthropic 原生 (/v1/messages)', value: 'anthropic-messages' },
                         { label: 'OpenAI Responses (/v1/responses)', value: 'openai-responses' },
+                        { label: 'Google Gemini 原生 (/v1beta/models/*)', value: 'google-gemini' },
                     ],
                 },
                 {
@@ -1195,13 +1261,21 @@ export function createCustomApiChannel(transport) {
         },
         prepareChatRequest(account, req) {
             const rawProto = String(account.credentials?.upstreamProtocol || 'openai-chat').trim();
-            const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' || rawProto === 'google-gemini'
-                ? rawProto
-                : 'openai-chat';
-            const mappedModel = resolveCustomApiMappedModel(account, req.upstreamModel);
-            const isImg = req.protocol === 'images' || req.protocol === 'images-edits';
-            const kind = isImg ? req.protocol : upstreamProto;
-            const url = buildCustomApiUrl(account.credentials?.baseUrl || account.credentials?.endpoint, kind, mappedModel, Boolean(req.stream));
+            const isAutoProto = rawProto === 'auto';
+            const upstreamProto = isAutoProto
+                ? (req.rawProtocol === 'responses'
+                    ? 'openai-responses'
+                    : req.rawProtocol === 'anthropic'
+                        ? 'anthropic-messages'
+                        : 'openai-chat')
+                : (rawProto === 'anthropic-messages' || rawProto === 'openai-responses' || rawProto === 'google-gemini'
+                    ? rawProto
+                    : 'openai-chat');
+            const mappedModel = req.upstreamModel ? resolveCustomApiMappedModel(account, req.upstreamModel) : '';
+            const isNonChat = CUSTOM_API_NON_CHAT_PROTOCOLS.has(req.protocol);
+            const isImg = req.protocol === 'images' || req.protocol === 'images-edits' || req.protocol === 'images-variations';
+            const baseUrl = account.credentials?.baseUrl || account.credentials?.endpoint;
+            const kind = isNonChat ? req.protocol : upstreamProto;
             const pickedKey = req?.keyIndex != null && Number.isInteger(Number(req.keyIndex))
                 ? pickSpecificCustomApiKey(account, Number(req.keyIndex))
                 : pickCustomApiKey(account, { model: mappedModel });
@@ -1240,7 +1314,6 @@ export function createCustomApiChannel(transport) {
                 }
                 return targetObj;
             };
-            const headers = buildCustomApiHeaders(account, upstreamProto, req.clientHeaders, pickedKey.key, !isImg && Boolean(req.stream));
             const lblPart = pickedKey.label ? `(${pickedKey.label})` : '';
             const keyTag = pickedKey.total > 1 ? ` · Key #${pickedKey.index + 1}/${pickedKey.total}${lblPart}` : (lblPart ? ` · ${pickedKey.label}` : '');
             const keyMeta = {
@@ -1253,6 +1326,125 @@ export function createCustomApiChannel(transport) {
                 totalKeys: pickedKey.total,
                 healthyKeysRemaining: pickedKey.healthyRemaining,
             };
+            // Gemini native image generation / editing (/v1/images/generations & /v1/images/edits)
+            if ((req.protocol === 'images' || req.protocol === 'images-edits') && upstreamProto === 'google-gemini') {
+                const gemHeaders = buildCustomApiHeaders(account, 'google-gemini', req.clientHeaders, pickedKey.key, false);
+                const aspectRatio = openAiSizeToGeminiAspectRatio(req.body?.size || req.body?.aspect_ratio);
+                if (req.protocol === 'images' && /^imagen/i.test(mappedModel)) {
+                    const predUrl = buildCustomApiUrl(baseUrl, 'google-gemini-predict', mappedModel, false);
+                    const sampleCount = Math.max(1, Math.min(4, Number(req.body?.n || 1) || 1));
+                    return {
+                        url: predUrl,
+                        method: 'POST',
+                        headers: gemHeaders,
+                        body: {
+                            instances: [{ prompt: String(req.body?.prompt || '') }],
+                            parameters: {
+                                sampleCount,
+                                ...(aspectRatio ? { aspectRatio } : {}),
+                            },
+                        },
+                        disguiseReport: `自定义 API 直连 [Google Imagen → ${mappedModel}${keyTag}]`,
+                        upstreamProtocol: 'google-gemini',
+                        responseAdapter: 'gemini-imagen',
+                        ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
+                        ...keyMeta,
+                    };
+                }
+                const gemUrl = buildCustomApiUrl(baseUrl, 'google-gemini', mappedModel, false);
+                const parts = [];
+                if (req.protocol === 'images-edits') {
+                    const mpFiles = Array.isArray(req.multipartParts)
+                        ? req.multipartParts.filter((p) => p && p.isFile && p.buffer && (p.name === 'image' || p.name === 'image[]' || p.name === 'mask'))
+                        : [];
+                    if (mpFiles.length > 0) {
+                        for (const f of mpFiles) {
+                            parts.push({ inlineData: { mimeType: f.contentType || 'image/png', data: f.buffer.toString('base64') } });
+                        }
+                    }
+                    else {
+                        const rawImgs = Array.isArray(req.body?.image) ? req.body.image : (req.body?.image ? [req.body.image] : []);
+                        for (const rawImg of rawImgs) {
+                            const parsed = parseBase64DataUrl(rawImg);
+                            if (parsed)
+                                parts.push({ inlineData: parsed });
+                        }
+                    }
+                }
+                parts.push({ text: String(req.body?.prompt || 'Generate an image') });
+                return {
+                    url: gemUrl,
+                    method: 'POST',
+                    headers: gemHeaders,
+                    body: {
+                        contents: [{ role: 'user', parts }],
+                        generationConfig: {
+                            responseModalities: ['TEXT', 'IMAGE'],
+                            ...(aspectRatio ? { imageConfig: { aspectRatio } } : {}),
+                        },
+                    },
+                    disguiseReport: `自定义 API 直连 [Google Gemini Image → ${mappedModel}${keyTag}]`,
+                    upstreamProtocol: 'google-gemini',
+                    responseAdapter: 'gemini-inline-image',
+                    ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
+                    ...keyMeta,
+                };
+            }
+            if (isNonChat) {
+                const method = String(req.httpMethod || 'POST').toUpperCase();
+                const nonChatUrl = buildCustomApiUrl(baseUrl, kind, mappedModel, false, req.upstreamSubpath || '');
+                const wantsSse = Boolean(req.stream);
+                const nonChatHeaders = buildCustomApiHeaders(account, 'openai-chat', req.clientHeaders, pickedKey.key, wantsSse);
+                let outBody;
+                if (method === 'GET' || method === 'DELETE') {
+                    delete nonChatHeaders['Content-Type'];
+                    nonChatHeaders.Accept = '*/*';
+                    outBody = undefined;
+                }
+                else if (Array.isArray(req.multipartParts) && req.multipartParts.length > 0) {
+                    const mp = buildMultipartFormData(req.multipartParts, mappedModel ? { model: mappedModel } : {});
+                    nonChatHeaders['Content-Type'] = mp.contentType;
+                    nonChatHeaders.Accept = wantsSse ? 'text/event-stream' : '*/*';
+                    outBody = mp.body;
+                }
+                else {
+                    if (req.protocol === 'audio-speech') {
+                        nonChatHeaders.Accept = '*/*';
+                    }
+                    else if (wantsSse) {
+                        nonChatHeaders.Accept = 'text/event-stream';
+                    }
+                    outBody = req.body && typeof req.body === 'object'
+                        ? { ...req.body, ...(mappedModel ? { model: mappedModel } : {}) }
+                        : req.body;
+                }
+                const protoTag = req.protocol === 'images' || req.protocol === 'images-edits' || req.protocol === 'images-variations'
+                    ? 'Images'
+                    : req.protocol.startsWith('audio-')
+                        ? 'Audio'
+                        : req.protocol === 'embeddings'
+                            ? 'Embeddings'
+                            : req.protocol === 'videos'
+                                ? 'Videos'
+                                : req.protocol === 'files'
+                                    ? 'Files'
+                                    : req.protocol === 'responses-resource'
+                                        ? 'Responses'
+                                        : req.protocol;
+                return {
+                    url: nonChatUrl,
+                    method,
+                    headers: nonChatHeaders,
+                    body: outBody,
+                    disguiseReport: `自定义 API 直连 [${protoTag}${mappedModel ? ` → ${mappedModel}` : ''}${keyTag}]`,
+                    upstreamProtocol: 'openai-chat',
+                    rawPassthrough: true,
+                    ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
+                    ...keyMeta,
+                };
+            }
+            const url = buildCustomApiUrl(baseUrl, kind, mappedModel, Boolean(req.stream));
+            const headers = buildCustomApiHeaders(account, upstreamProto, req.clientHeaders, pickedKey.key, !isImg && Boolean(req.stream));
             if (!isImg && upstreamProto === 'google-gemini') {
                 const gemBody = applyExtraBody(openAiChatToGeminiBody({ ...req.body, model: mappedModel }, mappedModel));
                 return {
@@ -1264,17 +1456,6 @@ export function createCustomApiChannel(transport) {
                     upstreamProtocol: 'google-gemini',
                     forceUpstreamStream: true,
                     ...(timeoutMsOverride ? { timeoutMsOverride } : {}),
-                    ...keyMeta,
-                };
-            }
-            if (isImg) {
-                return {
-                    url,
-                    method: 'POST',
-                    headers,
-                    body: { ...req.body, model: mappedModel },
-                    disguiseReport: `自定义 API 直连 [Images → ${mappedModel}${keyTag}]`,
-                    upstreamProtocol: 'openai-chat',
                     ...keyMeta,
                 };
             }
@@ -1731,7 +1912,7 @@ export function createCustomApiChannel(transport) {
             const out = [];
             const seen = new Set();
             for (const m of list) {
-                if (upstreamProto === 'google-gemini' && Array.isArray(m?.supportedGenerationMethods) && !m.supportedGenerationMethods.includes('generateContent'))
+                if (upstreamProto === 'google-gemini' && Array.isArray(m?.supportedGenerationMethods) && !m.supportedGenerationMethods.includes('generateContent') && !m.supportedGenerationMethods.includes('predict'))
                     continue;
                 const id = String(m?.id || m?.model || m?.name || '').trim().replace(/^models\//i, '');
                 if (!id || seen.has(id.toLowerCase()))

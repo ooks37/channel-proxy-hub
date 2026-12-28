@@ -1032,6 +1032,7 @@ input[type="checkbox"]{width:15px;height:15px;accent-color:var(--accent);cursor:
 
 /* Custom API Deep Upgrade v2: Per-Key Proxy Command Center & 4-Protocol Grid */
 .cph-capi-proto-4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.cph-capi-proto-5{grid-template-columns:repeat(5,minmax(0,1fr))}
 .cph-key-chip.muted{opacity:.55;background:var(--surface-subtle);color:var(--muted);border-style:dashed}
 .cph-capi-kp-modal{max-width:960px;width:96vw;max-height:90vh;display:flex;flex-direction:column}
 .cph-capi-kp-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;padding:8px 10px;border-radius:9px;background:var(--surface-subtle);border:1px solid var(--border)}
@@ -1048,7 +1049,7 @@ input[type="checkbox"]{width:15px;height:15px;accent-color:var(--accent);cursor:
 .cph-inline-link:hover{color:#115e59}
 .cph-kp-inline-edit{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:4px}
 @media(max-width:768px){
-  .cph-capi-proto-4{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cph-capi-proto-4,.cph-capi-proto-5{grid-template-columns:repeat(2,minmax(0,1fr))}
   .cph-capi-kp-bar{flex-direction:column;align-items:stretch}
   .cph-kp-proxy-sel{max-width:none}
 }

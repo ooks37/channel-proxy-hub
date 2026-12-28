@@ -976,13 +976,24 @@ export function responsesBodyToOpenAiChat(body) {
                 continue;
             }
             flushToolCalls();
-            if (item.type === 'local_shell_call' || item.type === 'web_search_call' || item.type === 'tool_search_call' || item.type === 'image_generation_call') {
+            if (item.type === 'local_shell_call' || item.type === 'web_search_call' || item.type === 'tool_search_call' || item.type === 'image_generation_call' || item.type === 'code_interpreter_call' || item.type === 'file_search_call' || item.type === 'mcp_call') {
                 flushToolImages();
-                const detail = JSON.stringify(item.action ?? item.arguments ?? item.result ?? {}).slice(0, 1500);
-                messages.push({
-                    role: 'assistant',
-                    content: `[${item.type}] ${detail}`,
-                });
+                if (item.type === 'image_generation_call') {
+                    const summary = typeof item.revised_prompt === 'string' && item.revised_prompt.trim()
+                        ? item.revised_prompt.trim().slice(0, 600)
+                        : 'generated image';
+                    messages.push({
+                        role: 'assistant',
+                        content: `[image_generation_call] ${summary}`,
+                    });
+                }
+                else {
+                    const detail = JSON.stringify(item.action ?? item.arguments ?? item.code ?? item.queries ?? {}).slice(0, 1500);
+                    messages.push({
+                        role: 'assistant',
+                        content: `[${item.type}] ${detail}`,
+                    });
+                }
                 continue;
             }
             if (item.type === 'local_shell_call_output' || item.type === 'tool_search_output') {
