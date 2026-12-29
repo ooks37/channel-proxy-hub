@@ -25,6 +25,12 @@ function redactEndpointBaseUrl(rawUrl) {
             .replace(/([?&](?:api_?key|key|token|access_token|secret|auth|password|sig|signature)=)[^&\s]+/gi, '$1***');
     }
 }
+const VALID_ROUTE_STRATEGIES = new Set(['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr', 'smart-health', 'cost-first']);
+function staleRoute(route, body) {
+    return body.expectedUpdatedAt !== undefined && Number(body.expectedUpdatedAt) !== route.updatedAt;
+}
+const conflict = reply => reply.code(409).send({ error: '路由已被其他操作修改，请刷新后重新编辑，原配置未被覆盖' });
+
 export function registerAdminGlobalRouterRoutes(app, deps) {
     const enrichStickySessions = (rawList) => {
         const now = Date.now();
@@ -278,7 +284,6 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         if (routeEnabled && !targets.some((t) => t.enabled)) {
             return reply.code(400).send({ error: '启用的全局路由至少需要配置一个启用状态的目标渠道' });
         }
-        const VALID_ROUTE_STRATEGIES = new Set(['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr', 'smart-health', 'cost-first']);
         const strategy = typeof body.strategy === 'string' && VALID_ROUTE_STRATEGIES.has(body.strategy)
             ? body.strategy
             : 'channel-then-expiry';
@@ -351,6 +356,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             return reply.code(404).send({ error: '全局路由规则不存在' });
         }
         const patch = req.body && typeof req.body === 'object' ? req.body : {};
+        if (staleRoute(existing, patch)) return conflict(reply);
         const merged = {
             ...existing,
             ...patch,
@@ -483,6 +489,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         if (!route)
             return reply.code(404).send({ error: '全局路由规则不存在' });
         const body = req.body && typeof req.body === 'object' ? req.body : {};
+        if (staleRoute(route, body)) return conflict(reply);
         const now = Date.now();
         const cutoff24h = now - 24 * 3600_000;
         const dbRef = deps.statsRepo?.db;
@@ -699,6 +706,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         if (!route)
             return reply.code(404).send({ error: '全局路由规则不存在' });
         const body = req.body && typeof req.body === 'object' ? req.body : {};
+        if (staleRoute(route, body)) return conflict(reply);
         const targets = (route.targets || []).map((t) => ({ ...t }));
         let nextStrategy = route.strategy;
         if (typeof body.toggleIndex === 'number' && targets[body.toggleIndex]) {
@@ -717,6 +725,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             targets.splice(body.toIndex, 0, moved);
         }
         else if (typeof body.strategy === 'string' && body.strategy.trim()) {
+            if (!VALID_ROUTE_STRATEGIES.has(body.strategy.trim())) return reply.code(400).send({ error: '未知路由策略' });
             nextStrategy = body.strategy.trim();
         }
         else {

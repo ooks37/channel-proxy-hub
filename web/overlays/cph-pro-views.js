@@ -1,8 +1,8 @@
-import { healthPanel } from './cph-update-health.js?v=1.24.4';
-import { createVisibility } from './cph-visibility.js?v=1.24.4';
+import { healthPanel } from './cph-update-health.js?v=1.25.0';
+import { createVisibility } from './cph-visibility.js?v=1.25.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.24.4';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.24.4';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.25.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.25.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 const CPH_APP_VERSION = '1.18.5';
 function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }
@@ -4182,19 +4182,19 @@ return defineComponent({
     const strategyMeta = computed(() => CAPI_STRATEGIES.find((s) => s.value === cfg.value.loadBalanceStrategy) || CAPI_STRATEGIES[0]);
 
     const filteredEndpoints = computed(() => {
-      const q = searchQ.value.trim().toLowerCase();
+      const words = searchQ.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
       const now = Date.now();
       return endpoints.value.filter((ep) => {
         if (filterStatus.value === 'enabled' && !ep.enabled) return false;
         if (filterStatus.value === 'disabled' && ep.enabled) return false;
         if (filterStatus.value === 'issue' && !(ep.lastError || ep.cooledKeys > 0 || (ep.cooldownUntil && ep.cooldownUntil > now))) return false;
         if (filterStatus.value === 'bound' && ep.proxyMode !== 'bound') return false;
-        if (q) {
+        if (words.length) {
           const hay = [
             ep.name, ep.baseUrl, ep.upstreamProtocol, ep.proxyLabel, ep.supportedModels, ep.modelMapping,
             ...(ep.discoveredModels || []),
           ].join(' ').toLowerCase();
-          if (!hay.includes(q)) return false;
+          if (!words.every(word => hay.includes(word))) return false;
         }
         return true;
       });
@@ -4230,7 +4230,13 @@ return defineComponent({
       const add = (m) => { const s = String(m || '').trim(); if (s && !set.has(s.toLowerCase())) { set.add(s.toLowerCase()); out.push(s); } };
       for (const m of (preDetectResult.value?.models || preDetectResult.value?.sampleModels || [])) add(m);
       for (const m of (studioForm.value.existingDiscovered || [])) add(m);
-      return out.slice(0, 80);
+      return out;
+    });
+    const modelQuery = ref('');
+    const modelLimit = ref(48);
+    const visibleModels = computed(() => {
+      const words = modelQuery.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+      return studioCandidateModels.value.filter(id => words.every(w => id.toLowerCase().includes(w)));
     });
     const mappingSandboxResult = computed(() => evalLocalMappingSandbox(
       studioForm.value.supportedModels,
@@ -4249,9 +4255,11 @@ return defineComponent({
         out.push({
           id: clean,
           src: src || '目录',
-          routed: linkedRoutes.value.some((r) =>
-            r.unifiedModel.toLowerCase() === clean.toLowerCase() ||
-            (r.targets || []).some((t) => t.channelId === 'custom-api' && String(t.upstreamModel).toLowerCase() === clean.toLowerCase() && (!pubAccountId.value || !t.accountId || t.accountId === pubAccountId.value))
+          routed: linkedRoutes.value.some(r =>
+            String(r.unifiedModel).toLowerCase() === effectiveUnifiedName(clean).toLowerCase() &&
+            (r.targets || []).some(t => t.channelId === 'custom-api' &&
+              String(t.upstreamModel).toLowerCase() === clean.toLowerCase() &&
+              (t.accountId || '') === (pubPinAccount.value ? pubAccountId.value : ''))
           ),
         });
       };
@@ -4350,6 +4358,31 @@ return defineComponent({
       }
     }
 
+    let studioBaseline = '';
+    let detectionId = 0;
+    function startStudio() {
+      studioBaseline = JSON.stringify(studioForm.value);
+      modelQuery.value = '';
+      modelLimit.value = 48;
+      studioOpen.value = true;
+    }
+    function closeStudio() {
+      if (studioSaving.value) return false;
+      if ((curlPasteText.value.trim() || JSON.stringify(studioForm.value) !== studioBaseline) &&
+          !window.confirm('端点配置尚未保存，确定放弃修改？')) return false;
+      studioOpen.value = false;
+      return true;
+    }
+    watch(studioOpen, open => {
+      if (open) return;
+      detectionId++;
+      detectingPre.value = false;
+      preDetectResult.value = null;
+      curlPasteText.value = '';
+      studioBaseline = '';
+      studioForm.value.apiKeysText = '';
+      studioForm.value.fleetText = '';
+    }, { flush: 'sync' });
     function openCreateStudio(mode = 'single', preset = null) {
       studioIsEdit.value = false;
       studioMode.value = mode;
@@ -4390,7 +4423,7 @@ return defineComponent({
         autoPublish: true,
         fleetText: '',
       };
-      studioOpen.value = true;
+      startStudio();
     }
 
     function openEditStudio(ep, startTab = 'conn') {
@@ -4431,7 +4464,7 @@ return defineComponent({
         autoPublish: false,
         fleetText: '',
       };
-      studioOpen.value = true;
+      startStudio();
     }
 
     function applyStudioPreset(pr) {
@@ -4472,6 +4505,15 @@ return defineComponent({
       emit('notify', '已自动解析填入接口地址、协议与 API Key，可直接一键探测');
     }
 
+    // A reply belongs only to the form and connection settings that initiated it.
+    watch(() => {
+      const f = studioForm.value;
+      return [f.id, f.baseUrl, f.apiKeysText, f.apiKeyMode, f.proxyMode, f.proxyId, f.headerRows, f.balanceEndpoint, f.authStyle, f.upstreamProtocol];
+    }, () => {
+      detectionId++;
+      detectingPre.value = false;
+      preDetectResult.value = null;
+    }, { deep: true, flush: 'sync' });
     async function runPrecheckDetect() {
       if (detectingPre.value) return;
       const f = studioForm.value;
@@ -4479,6 +4521,7 @@ return defineComponent({
         emit('notify', '请先填写 Base URL / 接口地址');
         return;
       }
+      const seq = ++detectionId;
       detectingPre.value = true;
       preDetectResult.value = null;
       try {
@@ -4498,13 +4541,15 @@ return defineComponent({
             proxyId: f.proxyMode === 'bound' ? f.proxyId : null,
           }),
         });
+        if (seq !== detectionId) return;
         preDetectResult.value = res;
         emit('notify', res.ok ? `探测连通 (${res.latencyMs}ms · 发现 ${res.modelsCount} 个模型)` : `探测异常：${res.message}`);
       } catch (err) {
+        if (seq !== detectionId) return;
         preDetectResult.value = { ok: false, message: err.message || '探测失败' };
         emit('notify', err.message || '探测失败');
       } finally {
-        detectingPre.value = false;
+        if (seq === detectionId) detectingPre.value = false;
       }
     }
 
@@ -4513,6 +4558,7 @@ return defineComponent({
       if (!r) return;
       if (r.detectedProtocol) studioForm.value.upstreamProtocol = r.detectedProtocol;
       if (r.detectedAuthStyle) studioForm.value.authStyle = r.detectedAuthStyle;
+      preDetectResult.value = r; // Applying this result should keep its model list available.
       emit('notify', `已应用推荐协议 ${r.detectedProtocol} · 鉴权 ${r.detectedAuthStyle}`);
     }
 
@@ -4525,6 +4571,29 @@ return defineComponent({
     }
     function isModelInSupported(modelId) {
       return String(studioForm.value.supportedModels || '').split(/[,，;\r\n]+/).some((x) => x.trim().toLowerCase() === modelId.toLowerCase());
+    }
+
+    async function publishCreatedEndpoints(ids) {
+      // Only the endpoints from this create operation, never the historical shared catalog.
+      const candidates = new Map();
+      let failures = 0;
+      for (const id of ids) {
+        const sync = await zt(`/api/channels/custom-api/accounts/${encodeURIComponent(id)}/sync-models`, { method: 'POST', body: '{}' }).catch(() => null);
+        if (!sync) { failures++; continue; }
+        for (const model of sync.discoveredModels || []) {
+          const name = String(model).trim();
+          if (name && !name.includes('*')) candidates.set(name.toLowerCase(), name);
+        }
+      }
+      const note = failures ? ` · ${failures} 个端点同步失败，请手动重试` : '';
+      if (!candidates.size) return ' · 没有可自动发布的模型' + note;
+      const models = [...candidates.values()].slice(0, 40);
+      const result = await zt('/api/channels/custom-api/publish-to-router', {
+        method: 'POST', body: JSON.stringify({ models, mode: 'create-or-append' }),
+      }).catch(() => null);
+      if (!result) return ' · 自动发布失败，端点已保存，请手动发布' + note;
+      const more = candidates.size > models.length ? ` · 另有 ${candidates.size - models.length} 个可手动发布` : '';
+      return ` · 已发布 ${result.createdCount + result.appendedCount} · 跳过 ${result.skippedCount || 0}${more}${note}`;
     }
 
     async function submitStudio() {
@@ -4551,17 +4620,10 @@ return defineComponent({
                 apiKeysText: f.apiKeysText,
               };
           const res = await zt('/api/channels/custom-api/accounts/batch', { method: 'POST', body: JSON.stringify(payload) });
-          let pubNote = '';
-          if (f.autoPublish && res.createdCount > 0) {
-            await zt('/api/channels/custom-api/models/sync', { method: 'POST', body: '{}' }).catch(() => null);
-            const mRes = await zt('/api/channels/custom-api/models').catch(() => ({ models: [] }));
-            const cand = (mRes.models || []).filter((m) => m.enabled && m.modelId && !String(m.modelId).includes('*')).map((m) => m.modelId).slice(0, 40);
-            if (cand.length) {
-              const pr = await zt('/api/channels/custom-api/publish-to-router', { method: 'POST', body: JSON.stringify({ models: cand, mode: 'create-or-append' }) }).catch(() => null);
-              if (pr) pubNote = ` · 已发布 ${pr.createdCount + pr.appendedCount} 模型到 /v1`;
-            }
-          }
-          emit('notify', `批量导入成功：创建 ${res.createdCount} 个端点${pubNote}`);
+          const pubNote = f.autoPublish ? await publishCreatedEndpoints((res.accounts || []).map(a => a.id)) : '';
+          const skipped = Number(res.skippedCount || 0);
+          const failed = res.errors?.length || 0;
+          emit('notify', `批量导入：创建 ${res.createdCount} 个端点 · 跳过 ${skipped} · 错误 ${failed}${pubNote}`);
           studioOpen.value = false;
           await loadAll();
         } catch (err) {
@@ -4612,21 +4674,8 @@ return defineComponent({
               credentials: creds,
             }),
           });
-          let pubNote = '';
           const newId = res?.account?.id;
-          if (f.autoPublish && newId) {
-            const syncRes = await zt(`/api/channels/custom-api/accounts/${newId}/sync-models`, { method: 'POST', body: '{}' }).catch(() => null);
-            const disc = Array.isArray(syncRes?.discoveredModels) ? syncRes.discoveredModels : [];
-            const sup = f.supportedModels.split(/[,，;\r\n]+/).map((x) => x.trim()).filter((x) => x && !x.includes('*'));
-            const cand = Array.from(new Set([...disc, ...sup])).slice(0, 40);
-            if (cand.length > 0) {
-              const pr = await zt('/api/channels/custom-api/publish-to-router', {
-                method: 'POST',
-                body: JSON.stringify({ accountId: newId, pinAccount: false, models: cand, mode: 'create-or-append' }),
-              }).catch(() => null);
-              if (pr) pubNote = ` · 已发布 ${pr.createdCount + pr.appendedCount} 模型到 /v1`;
-            }
-          }
+          const pubNote = f.autoPublish && newId ? await publishCreatedEndpoints([newId]) : '';
           emit('notify', `端点「${cleanName}」创建成功${pubNote}`);
         } else {
           const credsPatch = {
@@ -4641,7 +4690,7 @@ return defineComponent({
           const setOrClear = (k, val) => {
             const s = String(val ?? '').trim();
             if (s) credsPatch[k] = s;
-            else clearKeys.push(k);
+            else { credsPatch[k] = ''; clearKeys.push(k); }
           };
           setOrClear('supportedModels', f.supportedModels);
           setOrClear('modelMapping', mappingStr);
@@ -4768,14 +4817,16 @@ return defineComponent({
       if (!flag) { selectedIds.value = new Set(); return; }
       selectedIds.value = new Set(filteredEndpoints.value.map((e) => e.id));
     }
+    const visibleSelection = computed(() => filteredEndpoints.value.filter(ep => selectedIds.value.has(ep.id)).map(ep => ep.id));
     async function runBulkAction(action, extra = {}) {
-      const ids = Array.from(selectedIds.value);
-      if (!ids.length || bulkBusy.value) return;
+      const ids = visibleSelection.value;
+      if (!ids.length) return emit('notify', '当前筛选中没有选中的端点');
+      if (bulkBusy.value) return;
       if (action === 'delete' && !cphConfirmDanger(`确定批量删除选中的 ${ids.length} 个端点及其全部密钥吗？`)) return;
       bulkBusy.value = true;
       try {
         const res = await zt('/api/channels/custom-api/accounts/batch', { method: 'POST', body: JSON.stringify({ accountIds: ids, action, ...extra }) });
-        emit('notify', `批量操作已完成（影响 ${res.affected || ids.length} 个端点）`);
+        emit('notify', `批量操作已完成（影响 ${res.affected ?? ids.length} 个端点）`);
         selectedIds.value = new Set();
         await loadAll();
       } catch (err) {
@@ -5031,6 +5082,13 @@ return defineComponent({
       }
     }
 
+    function switchPublishSource(id) {
+      pubAccountId.value = id;
+      pubPinAccount.value = Boolean(id);
+      pubSelected.value = new Set();
+      pubAliasMap.value = {};
+      pubSearch.value = '';
+    }
     function openPublishModal(accId = '') {
       pubAccountId.value = accId;
       pubPinAccount.value = Boolean(accId);
@@ -5039,12 +5097,13 @@ return defineComponent({
       pubAliasMap.value = {};
       const initial = new Set();
       for (const m of pubAvailableModels.value.slice(0, 30)) if (!m.routed) initial.add(m.id);
-      if (initial.size === 0) for (const m of pubAvailableModels.value.slice(0, 15)) initial.add(m.id);
+
       pubSelected.value = initial;
       showPublish.value = true;
     }
     async function syncInPublish() {
       if (pubSyncing.value || endpoints.value.length === 0) return;
+      const source = pubAccountId.value;
       pubSyncing.value = true;
       try {
         const res = pubAccountId.value
@@ -5052,9 +5111,9 @@ return defineComponent({
           : await zt('/api/channels/custom-api/models/sync', { method: 'POST', body: '{}' });
         emit('notify', `已拉取 ${res.fetchedCount || 0} 个模型（新增 ${res.addedCount || 0}）`);
         await loadAll();
-        const nextSet = new Set(pubSelected.value);
-        for (const m of pubAvailableModels.value.slice(0, 30)) if (!m.routed) nextSet.add(m.id);
-        pubSelected.value = nextSet;
+        if (!showPublish.value || source !== pubAccountId.value) return;
+        const available = new Set(pubAvailableModels.value.map(m => m.id));
+        pubSelected.value = new Set([...pubSelected.value].filter(id => available.has(id)));
       } catch (err) {
         emit('notify', `同步模型失败：${err.message}`);
       } finally {
@@ -5069,7 +5128,12 @@ return defineComponent({
     }
     async function submitPublish() {
       const picked = Array.from(pubSelected.value);
-      if (!picked.length || pubBusy.value) return;
+      if (!picked.length || pubBusy.value || pubSyncing.value) return;
+      const available = new Set(pubAvailableModels.value.map(m => m.id));
+      if (picked.some(id => !available.has(id))) return emit('notify', '模型目录已变化，请重新选择');
+      const shown = new Set(pubFilteredModels.value.map(m => m.id));
+      const hidden = picked.filter(id => !shown.has(id)).length;
+      if (hidden && !window.confirm(`已选 ${picked.length} 个模型，其中 ${hidden} 个不在当前筛选中。确定全部发布？`)) return;
       pubBusy.value = true;
       try {
         const payloadModels = picked.map((up) => ({ upstreamModel: up, unifiedModel: effectiveUnifiedName(up) }));
@@ -5093,7 +5157,7 @@ return defineComponent({
     }
     function selectPubFilter(kind) {
       if (kind === 'none') { pubSelected.value = new Set(); return; }
-      const s = new Set(pubSelected.value);
+      const s = new Set();
       for (const m of pubFilteredModels.value) {
         if (kind === 'all' || (kind === 'unrouted' && !m.routed)) s.add(m.id);
       }
@@ -5365,7 +5429,7 @@ return defineComponent({
                     ].map((f) => h('button', { key: f.id, type: 'button', class: ['seg-btn', { active: filterStatus.value === f.id }], onClick: () => { filterStatus.value = f.id; } }, [h('span', null, f.l), h('span', { class: 'seg-count' }, String(f.c))]))),
                     h('div', { class: 'search-box', style: { 'min-width': '180px' } }, [
                       h(St, { name: 'search', size: 13, class: 'search-icon' }),
-                      h('input', { class: 'input', style: { height: '30px', 'font-size': '12px' }, placeholder: '搜索端点 / 域名 / 模型…', value: searchQ.value, onInput: (ev) => { searchQ.value = ev.target.value; } }),
+                      h('input', { class: 'input', style: { height: '30px', 'font-size': '12px' }, type: 'search', 'aria-label': '搜索端点，空格分隔多个关键词', placeholder: '端点 / 域名 / 模型…', value: searchQ.value, onInput: (ev) => { searchQ.value = ev.target.value; } }),
                     ]),
                   ]),
                   h('div', { class: 'cph-capi-toolbar-right' }, [
@@ -5399,7 +5463,8 @@ return defineComponent({
 
                 bulkMode.value && selectedIds.value.size > 0 ? h('div', { class: 'cph-capi-bulk-bar' }, [
                   h('div', { class: 'row', style: { gap: '8px' } }, [
-                    h('span', { class: 'pill blue' }, `已选 ${selectedIds.value.size} 个端点`),
+                    h('span', { class: 'pill blue' }, `当前选中 ${visibleSelection.value.length} 个端点`),
+                    selectedIds.value.size > visibleSelection.value.length ? h('span', { class: 'text-muted' }, `另有 ${selectedIds.value.size - visibleSelection.value.length} 个已隐藏，不参与操作`) : null,
                     h('button', { type: 'button', class: 'btn ghost sm', onClick: () => selectAllFiltered(true) }, '全选当前'),
                     h('button', { type: 'button', class: 'btn ghost sm', onClick: () => selectAllFiltered(false) }, '清空'),
                   ]),
@@ -5408,11 +5473,11 @@ return defineComponent({
                       h('option', { value: '__direct__' }, '批量设为：直连'),
                       ...proxies.value.map((px) => h('option', { key: px.id, value: px.id }, `绑代理：${px.label}`)),
                     ]),
-                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value, onClick: () => runBulkAction('bind-proxy', { proxyMode: bulkProxyVal.value === '__direct__' ? 'direct' : 'bound', proxyId: bulkProxyVal.value === '__direct__' ? null : bulkProxyVal.value }) }, '应用代理'),
-                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value, onClick: () => runBulkAction('enable') }, '批量启用'),
-                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value, onClick: () => runBulkAction('disable') }, '批量停用'),
-                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value, onClick: () => runBulkAction('clear-cooldown') }, '批量解冻'),
-                    h('button', { type: 'button', class: 'btn danger sm', disabled: bulkBusy.value, onClick: () => runBulkAction('delete') }, '批量删除'),
+                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value || !visibleSelection.value.length, onClick: () => runBulkAction('bind-proxy', { proxyMode: bulkProxyVal.value === '__direct__' ? 'direct' : 'bound', proxyId: bulkProxyVal.value === '__direct__' ? null : bulkProxyVal.value }) }, '应用代理'),
+                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value || !visibleSelection.value.length, onClick: () => runBulkAction('enable') }, '批量启用'),
+                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value || !visibleSelection.value.length, onClick: () => runBulkAction('disable') }, '批量停用'),
+                    h('button', { type: 'button', class: 'btn sm', disabled: bulkBusy.value || !visibleSelection.value.length, onClick: () => runBulkAction('clear-cooldown') }, '批量解冻'),
+                    h('button', { type: 'button', class: 'btn danger sm', disabled: bulkBusy.value || !visibleSelection.value.length, onClick: () => runBulkAction('delete') }, '批量删除'),
                   ]),
                 ]) : null,
 
@@ -5491,7 +5556,7 @@ return defineComponent({
       ]),
 
       /* MODAL 1: Unified Add / Edit / Batch Endpoint Studio */
-      studioOpen.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) studioOpen.value = false; } }, [
+      studioOpen.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) closeStudio(); } }, [
         h('div', { class: 'modal-box cph-capi-studio-modal' }, [
           h('div', { class: 'modal-header' }, [
             h('div', { class: 'row', style: { gap: '10px', 'flex-wrap': 'wrap' } }, [
@@ -5501,7 +5566,7 @@ return defineComponent({
                 h('button', { type: 'button', class: ['seg-btn', { active: studioMode.value === 'batch' }], onClick: () => { studioMode.value = 'batch'; } }, '批量导入'),
               ]) : null,
             ]),
-            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { studioOpen.value = false; } }, [h(St, { name: 'close', size: 16 })]),
+            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: closeStudio }, [h(St, { name: 'close', size: 16 })]),
           ]),
 
           h('div', { class: 'cph-capi-studio-body' }, [
@@ -5557,7 +5622,7 @@ return defineComponent({
               ]),
               h('label', { class: 'row', style: { cursor: 'pointer', gap: '8px', 'font-size': '12.5px', 'font-weight': '600' } }, [
                 h('input', { type: 'checkbox', checked: studioForm.value.autoPublish, onChange: (ev) => { studioForm.value.autoPublish = ev.target.checked; } }),
-                h('span', null, '导入后自动同步模型并发布到 /v1 全局路由'),
+                h('span', null, '仅同步本次导入的端点，最多自动发布 40 个模型到 /v1'),
               ]),
             ]) :
 
@@ -5664,7 +5729,7 @@ return defineComponent({
                   studioIsEdit.value && studioForm.value.apiKeyMode === 'keep'
                     ? h('div', { class: 'cph-capi-key-keep-box' }, [
                         h('span', { class: 'mono text-muted', style: { 'font-size': '11.5px', flex: '1', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' } }, studioForm.value.existingMaskedKeys.length ? `已存：${studioForm.value.existingMaskedKeys.join(', ')}` : '已存密钥保持不变'),
-                        h('button', { type: 'button', class: 'btn sm', onClick: () => { const id = studioForm.value.id; studioOpen.value = false; openKeyPoolDrawer(id, false); } }, '打开密钥池单把管理 →'),
+                        h('button', { type: 'button', class: 'btn sm', onClick: () => { const id = studioForm.value.id; if (closeStudio()) openKeyPoolDrawer(id, false); } }, '打开密钥池单把管理 →'),
                       ])
                     : h('textarea', {
                         class: 'textarea mono',
@@ -5709,7 +5774,7 @@ return defineComponent({
 
                 !studioIsEdit.value ? h('label', { class: 'row', style: { cursor: 'pointer', gap: '8px', 'margin-top': '10px', 'font-size': '12.5px', 'font-weight': '600' } }, [
                   h('input', { type: 'checkbox', checked: studioForm.value.autoPublish, onChange: (ev) => { studioForm.value.autoPublish = ev.target.checked; } }),
-                  h('span', null, '保存后自动同步远端模型并发布到 /v1 全局路由（推荐）'),
+                  h('span', null, '保存后同步远端模型，最多自动发布 40 个到 /v1'),
                 ]) : null,
               ]) :
 
@@ -5724,8 +5789,13 @@ return defineComponent({
                   ]),
                   h('input', { class: 'input mono', value: studioForm.value.supportedModels, onInput: (ev) => { studioForm.value.supportedModels = ev.target.value; }, placeholder: '例如 deepseek-*, claude-sonnet-4-6（留空表示接受全部模型）' }),
                   studioCandidateModels.value.length > 0 ? h('div', { style: { 'margin-top': '6px' } }, [
-                    h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-bottom': '4px' } }, `已发现模型（点击勾选限定，共 ${studioCandidateModels.value.length} 个）：`),
-                    h('div', { class: 'cph-capi-model-chips', style: { 'max-height': '88px', 'overflow-y': 'auto' } }, studioCandidateModels.value.slice(0, 36).map((mId) => h('button', {
+                    h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap', marginBottom: '6px' } }, [
+                      h('input', { type: 'search', class: 'input', style: { flex: '1 1 155px', height: '30px' }, placeholder: '搜索发现的模型', 'aria-label': '搜索发现的模型', value: modelQuery.value,
+                        onInput: ev => { modelQuery.value = ev.target.value; modelLimit.value = 48; } }),
+                      h('span', { class: 'text-muted' }, `匹配 ${visibleModels.value.length} / ${studioCandidateModels.value.length}`),
+                      visibleModels.value.length > modelLimit.value ? h('button', { type: 'button', class: 'btn sm', onClick: () => { modelLimit.value += 48; } }, '显示更多') : null,
+                    ]),
+                    h('div', { class: 'cph-capi-model-chips', style: { maxHeight: '150px', overflowY: 'auto' } }, visibleModels.value.slice(0, modelLimit.value).map((mId) => h('button', {
                       key: mId,
                       type: 'button',
                       class: wt(['cph-capi-mchip mono', { picked: isModelInSupported(mId) }]),
@@ -5841,7 +5911,7 @@ return defineComponent({
           ]),
 
           h('div', { class: 'cph-capi-studio-foot' }, [
-            h('button', { type: 'button', class: 'btn', onClick: () => { studioOpen.value = false; } }, '取消'),
+            h('button', { type: 'button', class: 'btn', onClick: closeStudio }, '取消'),
             h('button', { type: 'button', class: 'btn primary', disabled: studioSaving.value, onClick: submitStudio },
               studioSaving.value ? '正在保存…' : (studioIsEdit.value ? '保存修改' : studioMode.value === 'batch' ? (batchMode.value === 'fleet' ? '批量导入多供应商' : batchMode.value === 'merge' ? `创建多 Key 池 (${parsedStudioKeys.value.length})` : `拆分导入 ${parsedStudioKeys.value.length} 个端点`) : (studioForm.value.autoPublish ? '保存并接入 /v1' : '创建端点'))),
           ]),
@@ -6095,18 +6165,18 @@ return defineComponent({
       ]) : null,
 
       /* MODAL 4: Upgraded Publish to Router (/v1) Modal with Alias/Prefix */
-      showPublish.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) showPublish.value = false; } }, [
+      showPublish.value ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget && !pubBusy.value) showPublish.value = false; } }, [
         h('div', { class: 'modal-box', style: { 'max-width': '720px' } }, [
           h('div', { class: 'modal-header' }, [
             h('div', { class: 'modal-title' }, '同步并发布自定义 API 模型到 /v1 全局路由'),
-            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', onClick: () => { showPublish.value = false; } }, [h(St, { name: 'close', size: 16 })]),
+            h('button', { type: 'button', class: 'btn ghost icon-only', 'aria-label': '关闭', disabled: pubBusy.value, onClick: () => { showPublish.value = false; } }, [h(St, { name: 'close', size: 16 })]),
           ]),
           h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'margin-bottom': '10px' } }, [
-            h('select', { class: 'select', style: { flex: '1', 'min-width': '200px' }, value: pubAccountId.value, onChange: (ev) => { pubAccountId.value = ev.target.value; pubPinAccount.value = Boolean(ev.target.value); } }, [
+            h('select', { class: 'select', style: { flex: '1', 'min-width': '200px' }, value: pubAccountId.value, disabled: pubSyncing.value || pubBusy.value, onChange: ev => switchPublishSource(ev.target.value) }, [
               h('option', { value: '' }, '所有自定义 API 端点汇聚列表'),
               ...endpoints.value.map((a) => h('option', { key: a.id, value: a.id }, a.name)),
             ]),
-            h('button', { type: 'button', class: 'btn sm', disabled: pubSyncing.value || endpoints.value.length === 0, onClick: syncInPublish }, [h(St, { name: 'refresh', size: 13 }), pubSyncing.value ? ' 拉取中…' : ' 拉取远端 /models']),
+            h('button', { type: 'button', class: 'btn sm', disabled: pubBusy.value || pubSyncing.value || endpoints.value.length === 0, onClick: syncInPublish }, [h(St, { name: 'refresh', size: 13 }), pubSyncing.value ? ' 拉取中…' : ' 拉取远端 /models']),
           ]),
           h('div', { class: 'cph-capi-form-grid-3', style: { 'margin-bottom': '10px' } }, [
             h('div', { class: 'field', style: { margin: 0 } }, [
@@ -6130,7 +6200,7 @@ return defineComponent({
           h('div', { class: 'row', style: { gap: '6px', 'margin-bottom': '8px', 'flex-wrap': 'wrap' } }, [
             h('input', { class: 'input mono', style: { flex: '1', 'min-width': '160px' }, placeholder: '过滤模型名…', value: pubSearch.value, onInput: (ev) => { pubSearch.value = ev.target.value; } }),
             h('button', { type: 'button', class: 'btn sm', onClick: () => selectPubFilter('unrouted') }, '仅选未入路由'),
-            h('button', { type: 'button', class: 'btn sm', onClick: () => selectPubFilter('all') }, '全选'),
+            h('button', { type: 'button', class: 'btn sm', onClick: () => selectPubFilter('all') }, '全选当前'),
             h('button', { type: 'button', class: 'btn sm', onClick: () => selectPubFilter('none') }, '清空'),
             h('span', { class: 'pill blue' }, `已选 ${pubSelected.value.size}`),
           ]),
@@ -6159,8 +6229,8 @@ return defineComponent({
                 }),
           ]),
           h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px', 'margin-top': '12px' } }, [
-            h('button', { type: 'button', class: 'btn', onClick: () => { showPublish.value = false; } }, '取消'),
-            h('button', { type: 'button', class: 'btn primary', disabled: pubBusy.value || pubSelected.value.size === 0, onClick: submitPublish }, pubBusy.value ? '发布中…' : `确认发布 ${pubSelected.value.size} 个模型到 /v1`),
+            h('button', { type: 'button', class: 'btn', disabled: pubBusy.value, onClick: () => { showPublish.value = false; } }, '取消'),
+            h('button', { type: 'button', class: 'btn primary', disabled: pubBusy.value || pubSyncing.value || pubSelected.value.size === 0, onClick: submitPublish }, pubBusy.value ? '发布中…' : `确认发布 ${pubSelected.value.size} 个模型到 /v1`),
           ]),
         ]),
       ]) : null,

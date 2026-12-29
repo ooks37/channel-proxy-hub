@@ -928,13 +928,14 @@ export class AccountRepo {
                     }
                 }
                 if (parsedObj) {
-                    const cleanObj = {};
-                    for (const [hk, hv] of Object.entries(parsedObj)) {
-                        const hl = String(hk).toLowerCase();
-                        const hsv = hv == null ? '' : typeof hv === 'string' ? hv : JSON.stringify(hv);
-                        cleanObj[hk] = /(auth|key|token|secret|pass|cookie|bearer|signature)/i.test(hl) ? redactStr(hsv) : hv;
-                    }
-                    summary[k] = JSON.stringify(cleanObj);
+                    summary[k] = JSON.stringify(parsedObj, (key, value) => {
+                        if (!/(auth|key|token|secret|pass|cookie|bearer|signature)/i.test(key)) return value;
+                        return redactStr(value == null ? '' : typeof value === 'string' ? value : JSON.stringify(value));
+                    });
+                    continue;
+                }
+                if (k === 'extraBodyJson') {
+                    summary[k] = '****';
                     continue;
                 }
             }

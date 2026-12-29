@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { buildSmoothWeightedOrder, getEffectiveNearestExpiryAt, getShortTermExpiringInfo, isAccountEligible, sortEligibleAccounts } from './account-selector.js';
-import { matchCustomApiAccountModel, getCustomApiMatchTier, getCustomApiWeight, getCustomApiLatencyMs } from '../../channels/custom-api/index.js';
+import { resolveCustomApiMappedModel, matchCustomApiAccountModel, getCustomApiMatchTier, getCustomApiWeight, getCustomApiLatencyMs } from '../../channels/custom-api/index.js';
 import { computeSafeInputBudget, ContextLimitLearner } from './context-window.js';
 const MAX_WAITERS = 256;
 const ADAPTIVE_CAP_IDLE_RESET_MS = 5 * 60_000;
@@ -1410,6 +1410,10 @@ export class GlobalSmartRouter {
         const skippedTargets = [];
         let activeTargets = [];
         for (const t of allTargets) {
+            if (route.enabled === false) {
+                skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: '全局路由已停用' });
+                continue;
+            }
             if (!t.enabled) {
                 skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: '目标顺位已停用' });
                 continue;
@@ -1477,7 +1481,7 @@ export class GlobalSmartRouter {
             const allAccs = this.deps.listChannelAccounts(t.channelId).filter((a) => !pinnedAcc || a.id === pinnedAcc);
             const enabledAccs = allAccs.filter((a) => a.enabled);
             if (enabledAccs.length === 0) {
-                skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: allAccs.length > 0 ? '该渠道账号已全部停用' : '该渠道暂无账号' });
+                skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: pinnedAcc ? (allAccs.length ? '指定端点已停用' : '指定端点不存在') : (allAccs.length > 0 ? '该渠道账号已全部停用' : '该渠道暂无账号') });
                 continue;
             }
             const eligibleAccs = enabledAccs.filter((a) => this.isEligibleForModel(a, t.upstreamModel, now));
@@ -1530,6 +1534,7 @@ export class GlobalSmartRouter {
                 rankedCandidates.push({
                     channelId: t.channelId,
                     targetAccountId: t.accountId || '',
+                    ...(t.channelId === 'custom-api' ? { mappedModel: resolveCustomApiMappedModel(acc, t.upstreamModel) } : {}),
                     upstreamModel: t.upstreamModel,
                     targetPriority: t.priority,
                     targetWeight: Math.max(1, Number(t.weight ?? 1)),
@@ -1604,7 +1609,7 @@ export class GlobalSmartRouter {
             });
         }
         const selected = stickyMatch?.eligible
-            ? rankedCandidates.find((c) => c.accountId === stickyMatch.accountId && c.channelId === stickyMatch.channelId) || rankedCandidates[0] || null
+            ? rankedCandidates.find((c) => c.accountId === stickyMatch.accountId && c.channelId === stickyMatch.channelId && c.upstreamModel === stickyMatch.upstreamModel) || rankedCandidates[0] || null
             : (rankedCandidates[0] || null);
         return {
             routeId: route.id,

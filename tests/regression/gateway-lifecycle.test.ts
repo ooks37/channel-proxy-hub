@@ -57,6 +57,103 @@ async function fixture(upstreamProtocol = 'openai-chat') {
 }
 
 describe('Gateway lifecycle', () => {
+  it('does not restore stale settings when a delayed model sync finishes after an edit', async () => {
+    const f = await fixture();
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const received = new Promise<void>(resolve => { started = resolve; });
+    const server = http.createServer(async (_, res) => {
+      started();
+      await gate;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({data:[{id:'demo-x'}]}));
+    });
+    try {
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+      const port = (server.address() as {port:number}).port;
+      const path = `${base}/accounts/${f.account.id}`;
+      const patch = (credentials:any) => f.call(path, {credentials}, undefined, 'PATCH');
+      await patch({baseUrl:`http://127.0.0.1:${port}`});
+      const sync = Promise.resolve(f.call(`${path}/sync-models`, {}));
+      await received;
+      await patch({supportedModels:'only-new'});
+      release();
+      expect((await sync).statusCode).toBe(502);
+      expect((await f.call(`${base}/runtime`)).json().endpoints[0].supportedModels).toBe('only-new');
+    } finally { release(); server.closeAllConnections(); server.close(); await f.close(); }
+  });
+
+  it('keeps masked header and body secrets during edits, honors clearing and redacts exports', async () => {
+    const f = await fixture();
+    try {
+      const path = `${base}/accounts/${f.account.id}`;
+      const marker = 'test-private-marker';
+      const creds = {customHeaders:JSON.stringify({'X-Token':marker}), extraBodyJson:JSON.stringify({secret:marker, nested:{token:marker}}),
+        balanceEndpoint:`https://example.invalid/usage?token=${marker}`};
+      await f.call(path, {credentials:creds}, undefined, 'PATCH');
+      const masked = (await f.call(`${base}/export`)).json().endpoints[0];
+      expect(JSON.stringify(masked)).not.toContain(marker);
+      const updated = {customHeaders:JSON.stringify({...JSON.parse(masked.customHeaders), Region:'local'}),
+        extraBodyJson:JSON.stringify({...JSON.parse(masked.extraBodyJson), temperature:0.3}), supportedModels:''};
+      await f.call(path, {credentials:updated, clearCredentialKeys:['supportedModels']}, undefined, 'PATCH');
+      const full = (await f.call(`${base}/export?includeSecrets=1`)).json().endpoints[0];
+      expect(JSON.parse(full.customHeaders)).toEqual({'X-Token':marker, Region:'local'});
+      expect(JSON.parse(full.extraBodyJson)).toEqual({secret:marker,nested:{token:marker},temperature:0.3});
+      expect(full.supportedModels).toBe('');
+    } finally { await f.close(); }
+  });
+
+  it('preflights all endpoint pins before publishing and protects stale route edits', async () => {
+    const f = await fixture();
+    try {
+      const publish = `${base}/publish-to-router`;
+      const routes = '/api/global-router/routes';
+      const model = { unifiedModel: 'probe-pin', upstreamModel: 'demo-x', accountId: f.account.id };
+      expect((await f.call(publish, {pinAccount:true, models:['missing-pin']})).statusCode).toBe(400);
+      expect((await f.call(publish, {models:[model, {...model, accountId:'deleted'}]})).statusCode).toBe(400);
+      expect((await f.call(routes)).json().routes.some((r:any) => r.unifiedModel === model.unifiedModel)).toBe(false);
+      const route = (await f.call(publish, {models:[model]})).json().touched[0];
+      expect(route.targets[0].accountId).toBe(f.account.id);
+      expect((await f.call(publish, {models:[model]})).json().skippedCount).toBe(1);
+      const path = `${routes}/${route.id}`;
+      const stale = {expectedUpdatedAt:route.updatedAt};
+      const update = (await f.call(`${path}/reorder-targets`, {...stale, weightIndex:0, weight:5})).json();
+      expect(update.route.updatedAt).toBeGreaterThan(route.updatedAt);
+      expect((await f.call(`${path}/reorder-targets`, {...stale, weightIndex:0, weight:9})).statusCode).toBe(409);
+      expect((await f.call(`${path}/optimize`, {...stale, apply:true})).statusCode).toBe(409);
+      expect((await f.call(path, {...stale, enabled:false}, undefined, 'PUT')).statusCode).toBe(409);
+      expect((await f.call(`${path}/reorder-targets`, {strategy:'unknown'})).statusCode).toBe(400);
+      const legacy = (await f.call(path, {displayName:'compatible'}, undefined, 'PUT')).json().route;
+      expect(legacy.targets[0].weight).toBe(5);
+      expect(legacy.enabled).toBe(true);
+    } finally { await f.close(); }
+  });
+
+  it('simulates the actual model mapping and forwards through the selected endpoint', async () => {
+    const f = await fixture();
+    try {
+      const patch = {credentials:{modelMapping:'demo-x=vendor/demo-v2'}};
+      expect((await f.call(`${base}/accounts/${f.account.id}`, patch, undefined, 'PATCH')).statusCode).toBe(200);
+      const route = (await f.call(`${base}/publish-to-router`, {
+        accountId:f.account.id, pinAccount:true, models:[{unifiedModel:'mapped-test',upstreamModel:'demo-x'}],
+      })).json().touched[0];
+      const sim = () => f.call(`/api/global-router/routes/${route.id}/simulate`, {});
+      const selected = (await sim()).json().selected;
+      expect(selected).toMatchObject({accountId:f.account.id, mappedModel:'vendor/demo-v2'});
+      const k = await f.key({});
+      const response = await f.call('/v1/chat/completions', {model:'mapped-test', messages:[{role:'user',content:'test'}]}, k);
+      expect(response.statusCode).toBe(200);
+      expect(f.received.at(-1).model).toBe(selected.mappedModel);
+      await f.call(`${base}/accounts/${f.account.id}`, {enabled:false}, undefined, 'PATCH');
+      const disabled = (await sim()).json();
+      expect(disabled.selected).toBeNull();
+      expect(disabled.skippedTargets[0].reason).toContain('停用');
+      await f.call(`/api/global-router/routes/${route.id}`, {enabled:false}, undefined, 'PUT');
+      expect((await sim()).json().skippedTargets[0].reason).toBe('全局路由已停用');
+    } finally { await f.close(); }
+  });
+
   it('round trips alias-only IDs through discovery, detail and chat without granting the original name', async () => {
     const f = await fixture();
     try {

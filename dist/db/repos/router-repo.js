@@ -116,7 +116,7 @@ export class RouterRepo {
             this.db
                 .prepare(`UPDATE global_model_routes SET
             unified_model = ?, display_name = ?, aliases_json = ?, strategy = ?,
-            sticky_ttl_sec = ?, queue_timeout_ms = ?, max_retries = ?, enabled = ?, targets_json = ?, updated_at = ?
+            sticky_ttl_sec = ?, queue_timeout_ms = ?, max_retries = ?, enabled = ?, targets_json = ?, updated_at = MAX(updated_at + 1, ?)
            WHERE id = ?`)
                 .run(trimmedModel, (input.displayName || trimmedModel).trim(), JSON.stringify(dedupedAliases), input.strategy ?? 'channel-then-expiry', safeSticky, safeQueue, safeRetries, input.enabled === false ? 0 : 1, JSON.stringify(sortedTargets), now, id);
             this.invalidate();

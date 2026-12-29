@@ -307,6 +307,39 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         return null;
     };
+    // A masked value echoed by the editor is a placeholder, not a replacement secret.
+    const mergeMaskedFields = (account, field, incoming) => {
+        if (!account || !incoming || !account.credentials?.[field]) return incoming;
+        const parse = field === 'customHeaders' ? parseCustomHeaders : JSON.parse;
+        try {
+            const masked = parse(deps.accountRepo.toPublicAccount(account).credentialsSummary[field]);
+            const saved = parse(account.credentials[field]);
+            const next = parse(incoming);
+            let restored = false;
+            const restore = (target, publicValue, original) => {
+                if (!target || typeof target !== 'object' || !publicValue || !original) return;
+                for (const key of Object.keys(target)) {
+                    if (!Object.hasOwn(original, key) || !Object.hasOwn(publicValue, key)) continue;
+                    if (target[key] === publicValue[key] && publicValue[key] !== original[key]) {
+                        target[key] = original[key];
+                        restored = true;
+                    } else if (field === 'extraBodyJson') restore(target[key], publicValue[key], original[key]);
+                }
+            };
+            restore(next, masked, saved);
+            return restored ? JSON.stringify(next) : incoming;
+        } catch { return incoming; }
+    };
+    // A delayed catalog request must never roll back an edit or recreate a deleted endpoint.
+    const saveCustomCatalog = (snapshot, models) => {
+        const current = deps.accountRepo.getById('custom-api', snapshot.id);
+        const settings = ({ _discoveredModels, ...rest }) => JSON.stringify(rest);
+        if (!current || settings(current.credentials) !== settings(snapshot.credentials)) {
+            throw new Error('端点配置已变化，已忽略过期的模型列表，请重新同步');
+        }
+        const discovered = models.map(m => String(m.modelId || '').trim()).filter(Boolean).slice(0, 500);
+        deps.accountRepo.update('custom-api', current.id, { credentials: { ...current.credentials, _discoveredModels: discovered } });
+    };
     const syncChannelRemoteModels = async (channelId, requestedAccountId) => {
         const pod = deps.registry[channelId];
         if (!pod.syncModels) {
@@ -332,13 +365,8 @@ export function registerAdminChannelRoutes(app, deps) {
             for (const cand of syncTargets) {
                 try {
                     const list = await pod.syncModels(cand);
+                    if (channelId === 'custom-api') saveCustomCatalog(cand, list);
                     okAccounts.push(cand);
-                    try {
-                        const disc = list.map((m) => String(m.modelId || '').trim()).filter(Boolean).slice(0, 500);
-                        deps.accountRepo.update('custom-api', cand.id, {
-                            credentials: { ...(cand.credentials || {}), _discoveredModels: disc },
-                        });
-                    } catch {}
                     for (const rm of list) {
                         const k = String(rm.modelId || '').toLowerCase();
                         if (k && !merged.has(k)) {
@@ -362,15 +390,9 @@ export function registerAdminChannelRoutes(app, deps) {
         for (const cand of candidates) {
             try {
                 chosen = cand;
-                remoteModels = await pod.syncModels(cand);
-                if (channelId === 'custom-api') {
-                    try {
-                        const disc = remoteModels.map((m) => String(m.modelId || '').trim()).filter(Boolean).slice(0, 500);
-                        deps.accountRepo.update('custom-api', cand.id, {
-                            credentials: { ...(cand.credentials || {}), _discoveredModels: disc },
-                        });
-                    } catch {}
-                }
+                const fetched = await pod.syncModels(cand);
+                if (channelId === 'custom-api') saveCustomCatalog(cand, fetched);
+                remoteModels = fetched;
                 break;
             }
             catch (err) {
@@ -1318,7 +1340,7 @@ export function registerAdminChannelRoutes(app, deps) {
             ? body.upstreamProtocol
             : (/\/messages\b|anthropic/i.test(baseUrl) ? 'anthropic-messages' : /\/responses\b/i.test(baseUrl) ? 'openai-responses' : /generativelanguage\.googleapis\.com|generateContent/i.test(baseUrl) ? 'google-gemini' : 'openai-chat');
         const reqAuth = ['auto', 'bearer', 'x-api-key', 'x-goog-api-key', 'raw'].includes(body.authStyle) ? body.authStyle : 'auto';
-        const effectiveHeaders = body.customHeaders !== undefined ? String(body.customHeaders || '') : String(existingAcc?.credentials?.customHeaders || '');
+        const effectiveHeaders = body.customHeaders !== undefined ? mergeMaskedFields(existingAcc, 'customHeaders', String(body.customHeaders || '')) : String(existingAcc?.credentials?.customHeaders || '');
         const virtualAcc = {
             id: '__detect_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
             channelId: 'custom-api',
@@ -1773,7 +1795,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 proxyMode: acc.proxyMode,
                 proxyId: acc.proxyId,
                 proxyLabel: epPx ? epPx.label : '',
-                baseUrl: String(acc.credentials?.baseUrl || ''),
+                baseUrl: includeSecrets ? String(acc.credentials?.baseUrl || '') : String(pub.credentialsSummary?.baseUrl || ''),
                 upstreamProtocol: String(acc.credentials?.upstreamProtocol || 'openai-chat'),
                 authStyle: String(acc.credentials?.authStyle || 'auto'),
                 keyStrategy: String(acc.credentials?.keyStrategy || 'round-robin'),
@@ -1781,9 +1803,9 @@ export function registerAdminChannelRoutes(app, deps) {
                 modelMapping: String(acc.credentials?.modelMapping || ''),
                 customHeaders: includeSecrets ? String(acc.credentials?.customHeaders || '') : String(pub.credentialsSummary?.customHeaders || ''),
                 weight: String(acc.credentials?.weight || '10'),
-                balanceEndpoint: String(acc.credentials?.balanceEndpoint || ''),
+                balanceEndpoint: includeSecrets ? String(acc.credentials?.balanceEndpoint || '') : String(pub.credentialsSummary?.balanceEndpoint || ''),
                 timeoutMs: String(acc.credentials?.timeoutMs || ''),
-                extraBodyJson: String(acc.credentials?.extraBodyJson || ''),
+                extraBodyJson: includeSecrets ? String(acc.credentials?.extraBodyJson || '') : String(pub.credentialsSummary?.extraBodyJson || ''),
                 extraBodyMode: String(acc.credentials?.extraBodyMode || 'default'),
                 stripFields: String(acc.credentials?.stripFields || ''),
                 keys,
@@ -2116,6 +2138,14 @@ export function registerAdminChannelRoutes(app, deps) {
             : 'channel-then-expiry';
         const pinAccount = Boolean(body.pinAccount);
         const defaultAccId = body.accountId ? String(body.accountId).trim() : '';
+        // Validate the entire batch before creating a model or touching a route.
+        const publicationTarget = obj => String(obj?.accountId || '').trim() || (pinAccount ? defaultAccId : '');
+        for (const id of new Set(items.map(publicationTarget))) {
+            if (pinAccount && !id) return reply.code(400).send({ error: '精确绑定需要选择端点' });
+            if (id && !deps.accountRepo.getById('custom-api', id)) {
+                return reply.code(400).send({ error: '绑定端点已不存在，请刷新后重新选择' });
+            }
+        }
         const mode = body.mode === 'create-only' ? 'create-only' : 'create-or-append';
         const targetWeight = Math.max(1, Math.min(20, Math.round(Number(body.weight || 1) || 1)));
         let createdCount = 0;
@@ -2128,7 +2158,7 @@ export function registerAdminChannelRoutes(app, deps) {
             const upstreamModel = String(obj.upstreamModel || obj.modelId || unifiedModel).trim();
             if (!unifiedModel || !upstreamModel)
                 continue;
-            const targetAccId = (obj.accountId ? String(obj.accountId).trim() : (pinAccount ? defaultAccId : '')) || undefined;
+            const targetAccId = publicationTarget(obj) || undefined;
             if (!deps.modelRepo.getById('custom-api', upstreamModel)) {
                 deps.modelRepo.upsert('custom-api', {
                     modelId: upstreamModel,
@@ -3273,6 +3303,11 @@ export function registerAdminChannelRoutes(app, deps) {
             }
             catch (err) {
                 return reply.code(400).send({ error: err?.message || 'Loomy Session JSON 解析失败' });
+            }
+        }
+        if (channelId === 'custom-api' && nextCreds) {
+            for (const field of ['customHeaders', 'extraBodyJson']) {
+                if (body.credentials[field] && nextCreds[field]) nextCreds[field] = mergeMaskedFields(existing, field, nextCreds[field]);
             }
         }
         const credsChanged = Boolean(nextCreds && JSON.stringify(nextCreds) !== JSON.stringify(existing.credentials));

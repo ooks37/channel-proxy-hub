@@ -1,5 +1,5 @@
 /* ZYAPI Flagship Global Router Command Center (v3 — Master-Detail Workbench, Drag-Reorder Pipeline, Telemetry & Dry-Run Simulator) */
-import { createVisibility } from './cph-visibility.js?v=1.24.4';
+import { createVisibility } from './cph-visibility.js?v=1.25.0';
 
 const ROUTE_STRATEGIES = [
   { value: 'channel-then-expiry', short: '顺位 · 舱内策略', label: '按渠道顺位优先（舱内尊重各分舱选号/权重策略）', pill: 'blue', desc: '按 P1→P2→P3 顺位逐级兜底；进入目标分舱后自动执行该分舱配置的选号策略（如按账号权重 Weighted-RR / FEFO / 低延迟）。' , plain: '先用 P1，P1 不行才用 P2，依次往后兜底。' },
@@ -462,13 +462,29 @@ export function create_GlobalRouterView() {
         return list.some((m) => String(m || '').toLowerCase() === low);
       }
 
+      const endpointIndex = computed(() => new Map(customApiEndpoints.value.map(ep => [ep.id, ep])));
+      const pinnedEndpoint = t => t.channelId === 'custom-api' && t.accountId ? endpointIndex.value.get(t.accountId) : null;
+      const invalidPin = t => t.channelId === 'custom-api' && t.accountId && !pinnedEndpoint(t)?.enabled;
+      const endpointLabel = t => {
+        if (!t.accountId) return '全部匹配端点';
+        const ep = pinnedEndpoint(t);
+        return ep ? `${ep.name}${ep.enabled ? '' : '（已停用）'}` : '绑定端点不存在';
+      };
+      const endpointModels = computed(() => {
+        const byId = new Map();
+        for (const ep of customApiEndpoints.value) {
+          const ids = [...(ep.discoveredModels || []), ...String(ep.supportedModels || '').split(/[,，;\n]+/)];
+          byId.set(ep.id, [...new Set(ids.map(m => String(m).trim()).filter(m => m && !m.includes('*')))]);
+        }
+        return byId;
+      });
       function routeHasWarning(r) {
         if (!r.enabled) return false;
         const enabledT = (r.targets || []).filter((t) => t.enabled);
         if (enabledT.length === 0) return true;
         const st = getRouteStat(r);
         if (st.requests24h >= 5 && st.successRate24h != null && st.successRate24h < 0.9) return true;
-        return enabledT.some((t) => enabledAccountsForChannel(t.channelId) === 0 || isTargetBlocked(t.channelId, t.upstreamModel));
+        return enabledT.some((t) => invalidPin(t) || enabledAccountsForChannel(t.channelId) === 0 || isTargetBlocked(t.channelId, t.upstreamModel));
       }
 
       const kpiMetrics = computed(() => {
@@ -500,19 +516,20 @@ export function create_GlobalRouterView() {
       });
 
       const filteredRoutes = computed(() => {
-        const q = routeSearch.value.trim().toLowerCase();
+        const words = routeSearch.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
         return routes.value.filter((r) => {
           if (routeStrategyFilter.value && r.strategy !== routeStrategyFilter.value) return false;
           if (routeStatusFilter.value === 'enabled' && !r.enabled) return false;
           if (routeStatusFilter.value === 'warn' && !routeHasWarning(r)) return false;
-          if (!q) return true;
+          if (routeStatusFilter.value === 'disabled' && r.enabled) return false;
+          if (!words.length) return true;
           const hay = [
             r.unifiedModel,
             r.displayName,
             ...(r.aliases || []),
-            ...(r.targets || []).flatMap((t) => [t.channelId, getPool(t.channelId)?.channelName || '', t.upstreamModel]),
+            ...(r.targets || []).flatMap((t) => [t.channelId, getPool(t.channelId)?.channelName || '', t.upstreamModel, pinnedEndpoint(t)?.name, pinnedEndpoint(t)?.baseUrl]),
           ].join(' ').toLowerCase();
-          return hay.includes(q);
+          return words.every(word => hay.includes(word));
         });
       });
 
@@ -601,10 +618,13 @@ export function create_GlobalRouterView() {
         }
       }, { immediate: true });
 
+      let loadSeq = 0;
       async function loadData(silent = false) {
+        const seq = ++loadSeq;
         if (!silent) loading.value = true;
         try {
           const res = await R.apiFetch('/api/global-router/routes');
+          if (seq !== loadSeq) return;
           routes.value = res.routes || [];
           runtime.value = res.runtime || { inFlightByAccount: {}, activeStickySessions: 0, queuedRequests: 0 };
           channelPools.value = res.channelPools || [];
@@ -624,8 +644,7 @@ export function create_GlobalRouterView() {
         } catch (err) {
           if (!silent) emit('notify', err?.message || '加载全局路由数据失败', 'error');
         } finally {
-          loading.value = false;
-          loadedOnce.value = true;
+          if (seq === loadSeq) { loading.value = false; loadedOnce.value = true; }
         }
       }
 
@@ -662,6 +681,12 @@ export function create_GlobalRouterView() {
         }
       }
 
+      let initialRoute = '';
+      function closeRouteEditor() {
+        if (savingRoute.value) return;
+        if (JSON.stringify(form.value) !== initialRoute && !window.confirm('路由修改尚未保存，确定放弃？')) return;
+        showModal.value = false;
+      }
       function openCreate(presetGroupKey = '') {
         quickPickKey.value = presetGroupKey;
         form.value = {
@@ -693,6 +718,7 @@ export function create_GlobalRouterView() {
             customMode: firstCh === 'custom-api',
           });
         }
+        initialRoute = JSON.stringify(form.value);
         showModal.value = true;
       }
 
@@ -700,6 +726,7 @@ export function create_GlobalRouterView() {
         quickPickKey.value = '';
         form.value = {
           id: r.id,
+          expectedUpdatedAt: r.updatedAt,
           unifiedModel: r.unifiedModel,
           displayName: r.displayName || r.unifiedModel,
           aliasesText: (r.aliases || []).join(', '),
@@ -720,6 +747,7 @@ export function create_GlobalRouterView() {
             customMode: t.channelId === 'custom-api' || !isModelInChannelCatalog(t.channelId, t.upstreamModel),
           })),
         };
+        initialRoute = JSON.stringify(form.value);
         showModal.value = true;
       }
 
@@ -826,6 +854,8 @@ export function create_GlobalRouterView() {
           emit('notify', '对外统一模型名不能为空', 'warn');
           return;
         }
+        const incomplete = form.value.targets.findIndex(t => !t.channelId || (t.upstreamModel && !t.upstreamModel.trim()));
+        if (incomplete >= 0) return emit('notify', `请补全或删除目标 P${incomplete + 1}，避免保存时丢失该行`, 'warn');
         const cleanedTargets = form.value.targets
           .map((t, idx) => ({
             channelId: t.channelId,
@@ -855,6 +885,7 @@ export function create_GlobalRouterView() {
           const aliases = Array.from(new Set(form.value.aliasesText.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean)));
           const payload = {
             id: form.value.id || undefined,
+            expectedUpdatedAt: form.value.expectedUpdatedAt,
             unifiedModel,
             displayName: form.value.displayName.trim() || unifiedModel,
             aliases,
@@ -887,7 +918,7 @@ export function create_GlobalRouterView() {
         try {
           await R.apiFetch(`/api/global-router/routes/${encodeURIComponent(r.id)}`, {
             method: 'PUT',
-            body: JSON.stringify({ enabled: !r.enabled }),
+            body: JSON.stringify({ enabled: !r.enabled, expectedUpdatedAt: r.updatedAt }),
           });
           emit('notify', `路由 [${r.unifiedModel}] 已${r.enabled ? '停用' : '启用'}`);
           await loadData(true);
@@ -946,7 +977,7 @@ export function create_GlobalRouterView() {
           const r = optModal.value.route;
           await R.apiFetch(`/api/global-router/routes/${encodeURIComponent(r.id)}/optimize`, {
             method: 'POST',
-            body: JSON.stringify({ apply: true }),
+            body: JSON.stringify({ apply: true, expectedUpdatedAt: r.updatedAt }),
           });
           optModal.value = null;
           emit('notify', `已应用 [${r.unifiedModel}] 智能顺位与队列优化`);
@@ -957,23 +988,32 @@ export function create_GlobalRouterView() {
         }
       }
 
+      let simulationSeq = 0;
+      watch([simRouteId, simInputTokens, simSessionKey], () => {
+        simulationSeq++;
+        simResult.value = null;
+        simBusy.value = false;
+      }, { flush: 'sync' });
       async function runSimulation(targetRouteId = null) {
         const rid = targetRouteId || simRouteId.value;
         if (!rid) return;
         simRouteId.value = rid;
+        const seq = ++simulationSeq;
         simBusy.value = true;
         try {
-          simResult.value = await R.apiFetch(`/api/global-router/routes/${encodeURIComponent(rid)}/simulate`, {
+          const result = await R.apiFetch(`/api/global-router/routes/${encodeURIComponent(rid)}/simulate`, {
             method: 'POST',
             body: JSON.stringify({
               estimatedInputTokens: Math.max(0, Number(simInputTokens.value || 0)),
               sessionKey: simSessionKey.value.trim(),
             }),
           });
+          if (seq === simulationSeq) simResult.value = result;
         } catch (err) {
+          if (seq !== simulationSeq) return;
           emit('notify', `仿真推演失败：${err?.message}`, 'error');
         } finally {
-          simBusy.value = false;
+          if (seq === simulationSeq) simBusy.value = false;
         }
       }
 
@@ -1037,7 +1077,7 @@ export function create_GlobalRouterView() {
         try {
           await R.apiFetch(`/api/global-router/routes/${encodeURIComponent(r.id)}/reorder-targets`, {
             method: 'POST',
-            body: JSON.stringify(payload),
+            body: JSON.stringify({ ...payload, expectedUpdatedAt: r.updatedAt }),
           });
           if (toastMsg) emit('notify', toastMsg);
           await loadData(true);
@@ -1077,7 +1117,7 @@ export function create_GlobalRouterView() {
 
       const onKeyDown = (ev) => {
         if (ev.key === 'Escape') {
-          if (showModal.value) showModal.value = false;
+          if (showModal.value) closeRouteEditor();
           else if (optModal.value) optModal.value = null;
           else if (showSnippet.value) showSnippet.value = false;
         }
@@ -1315,7 +1355,7 @@ export function create_GlobalRouterView() {
                                 type: 'text',
                                 class: 'input',
                                 style: { flex: '1', height: '30px', 'font-size': '12px', padding: '0 9px' },
-                                placeholder: '搜模型 / 别名 / 渠道...',
+                                placeholder: '模型 / 别名 / 渠道 / 端点', 'aria-label': '搜索路由，空格分隔多个关键词',
                                 value: routeSearch.value,
                                 onInput: (ev) => { routeSearch.value = ev.target.value; },
                               }),
@@ -1332,6 +1372,7 @@ export function create_GlobalRouterView() {
                               h('div', { class: 'cph-seg-sm', style: { flex: '1' } }, [
                                 ['all', `全部 ${routes.value.length}`],
                                 ['enabled', `启用 ${km.enabledRoutes}`],
+                                ['disabled', `停用 ${routes.value.length - km.enabledRoutes}`],
                                 ['warn', `告警 ${km.warnRoutes}`],
                               ].map(([id, lbl]) => h('button', {
                                 key: id,
@@ -1352,6 +1393,11 @@ export function create_GlobalRouterView() {
                             ]),
                           ]),
 
+                          routeSearch.value || routeStrategyFilter.value || routeStatusFilter.value !== 'all'
+                            ? h('div', { class: 'row', style: { justifyContent: 'space-between', padding: '4px 10px' } }, [
+                                h('span', { class: 'text-muted' }, `匹配 ${filteredRoutes.value.length} / ${routes.value.length}`),
+                                h('button', { type: 'button', class: 'btn ghost sm', onClick: () => { routeSearch.value = ''; routeStrategyFilter.value = ''; routeStatusFilter.value = 'all'; } }, '清除筛选'),
+                              ]) : null,
                           h('div', { class: 'cph-rt-rail-list' },
                             filteredRoutes.value.length === 0
                               ? [h('div', { key: 'no-match', class: 'text-muted', style: { 'text-align': 'center', padding: '24px 10px', 'font-size': '12px' } }, '无匹配路由规则')]
@@ -1488,10 +1534,10 @@ export function create_GlobalRouterView() {
                                       const br = brand(t.channelId);
                                       const pool = getPool(t.channelId);
                                       const tele = getTargetTele(t.channelId, t.upstreamModel);
-                                      const blocked = isTargetBlocked(t.channelId, t.upstreamModel);
+                                      const blocked = !!invalidPin(t) || isTargetBlocked(t.channelId, t.upstreamModel);
                                       const pHit = curProbeList
                                         ? curProbeList.find((x) => x.channelId === t.channelId && x.upstreamModel === t.upstreamModel && (x.accountId || '') === (t.accountId || ''))
-                                          || curProbeList.find((x) => x.channelId === t.channelId && x.upstreamModel === t.upstreamModel)
+                                          || (!t.accountId && curProbeList.find((x) => x.channelId === t.channelId && x.upstreamModel === t.upstreamModel))
                                         : null;
                                       const innerLbl = INNER_STRAT_LABELS[pool?.loadBalanceStrategy] || pool?.loadBalanceStrategy || 'FEFO';
                                       const wVal = Math.max(1, Number(t.weight || 1));
@@ -1564,15 +1610,16 @@ export function create_GlobalRouterView() {
                                               onClick: () => emit('open-channel', t.channelId, 'accounts'),
                                             }, pool?.channelName || t.channelId),
                                             t.maxContextTokens ? h('span', { class: 'cph-ctx-badge is-long' }, fmtCtx(t.maxContextTokens)) : null,
-                                            (() => { const stt = candidateStatus(t, pool, blocked); return h('span', { class: wt(['pill', stt.pill]), style: { 'font-size': '10px', padding: '0 5px' } }, stt.label); })(),
+                                            (() => { const stt = t.enabled && invalidPin(t) ? { label: pinnedEndpoint(t) ? '端点已停用' : '端点不存在', pill: 'red' } : candidateStatus(t, pool, blocked); return h('span', { class: wt(['pill', stt.pill]), style: { 'font-size': '10px', padding: '0 5px' } }, stt.label); })(),
                                           ]),
                                           h('div', { class: 'mono', style: { 'font-size': '11.5px', color: 'var(--ink-secondary)', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: t.upstreamModel }, t.upstreamModel),
-                                          h('div', { class: 'cph-rt-reason' }, candidateReason(curRoute, t, tIdx, pool, blocked, wPct)),
+                                          t.channelId === 'custom-api' ? h('div', { class: 'text-muted', style: { overflowWrap: 'anywhere' } }, endpointLabel(t)) : null,
+                                          h('div', { class: 'cph-rt-reason' }, t.enabled && invalidPin(t) ? '请编辑配置，重新选择可用端点或停用此目标。' : candidateReason(curRoute, t, tIdx, pool, blocked, wPct)),
                                         ]),
 
                                         h('div', { class: 'cph-rt-pipe-stats' }, [
                                           h('div', { class: 'cph-rt-target-meta tabular' }, [
-                                            h('span', { class: wt(['pill', (pool?.enabledAccounts || 0) > 0 ? 'slate' : 'red']), style: { 'font-size': '10px', padding: '0 5px' } }, `${pool?.enabledAccounts ?? 0} 个账号可用`),
+                                            h('span', { class: wt(['pill', (pool?.enabledAccounts || 0) > 0 ? 'slate' : 'red']), style: { 'font-size': '10px', padding: '0 5px' } }, `${pool?.enabledAccounts ?? 0} 个账号可用${t.accountId ? "（全渠道）" : ""}`),
                                             pool && pool.maxCapTotal > 0
                                               ? h('span', { class: wt(['pill', pool.inFlightTotal >= pool.maxCapTotal ? 'amber' : 'slate']), style: { 'font-size': '10px', padding: '0 5px' } }, `并发 ${pool.inFlightTotal}/${pool.maxCapTotal}`)
                                               : null,
@@ -1699,7 +1746,7 @@ export function create_GlobalRouterView() {
                           simResult.value.selected
                             ? h('div', null, [
                                 h('div', { class: 'cph-ratio-hero-num' }, `${simResult.value.selected.channelName} → ${simResult.value.selected.accountName}`),
-                                h('div', { class: 'cph-ratio-hero-sub mono' }, `上游模型: ${simResult.value.selected.upstreamModel} · 舱内策略: ${INNER_STRAT_LABELS[simResult.value.selected.channelStrategy] || simResult.value.selected.channelStrategy} · 账号权重: ${simResult.value.selected.accountWeight} (占 ${simResult.value.selected.accountWeightSharePct}%)`),
+                                h('div', { class: 'cph-ratio-hero-sub mono' }, `上游模型: ${simResult.value.selected.mappedModel || simResult.value.selected.upstreamModel} · 舱内策略: ${INNER_STRAT_LABELS[simResult.value.selected.channelStrategy] || simResult.value.selected.channelStrategy} · 账号权重: ${simResult.value.selected.accountWeight} (占 ${simResult.value.selected.accountWeightSharePct}%)`),
                                 h('div', { class: 'cph-ratio-hero-meta tabular' }, `健康分 ${simResult.value.selected.healthScore} · 实时并发 ${simResult.value.selected.inFlight}/${simResult.value.selected.effectiveMaxConcurrency} · 预估成本 ${simResult.value.selected.costLabel}`),
                               ])
                             : h('div', { class: 'text-rose', style: { 'font-size': '13px', 'margin-top': '4px' } }, '所有顺位均被过滤或不可用，请查看下方跳过原因明细'),
@@ -1729,7 +1776,7 @@ export function create_GlobalRouterView() {
                                       h('td', null, [h('span', { class: wt(['cph-ratio-rank-badge', { top1: idx === 0 }]) }, idx === 0 ? '首落点' : `#${idx + 1}`)]),
                                       h('td', null, [
                                         h('div', { style: { 'font-weight': '600' } }, c.channelName),
-                                        h('div', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `${c.upstreamModel} · P${c.targetPriority}`),
+                                        h('div', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `${c.upstreamModel}${c.mappedModel && c.mappedModel !== c.upstreamModel ? ' → ' + c.mappedModel : ''} · P${c.targetPriority}`),
                                       ]),
                                       h('td', null, [
                                         h('div', { style: { 'font-weight': '600' } }, c.accountName),
@@ -1964,11 +2011,11 @@ export function create_GlobalRouterView() {
 
           // ─── ROUTE CREATE / EDIT MODAL ───
           showModal.value
-            ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) showModal.value = false; } }, [
+            ? h('div', { class: 'modal-mask', onClick: (ev) => { if (ev.target === ev.currentTarget) closeRouteEditor(); } }, [
                 h('div', { class: 'modal-box', style: { 'max-width': '880px' } }, [
                   h('div', { class: 'modal-header' }, [
                     h('div', { class: 'modal-title' }, form.value.id ? `编辑全局路由 · ${form.value.unifiedModel}` : '新建全局智能路由'),
-                    h('button', { type: 'button', class: 'btn ghost sm', onClick: () => { showModal.value = false; } }, '关闭'),
+                    h('button', { type: 'button', class: 'btn ghost sm', onClick: closeRouteEditor }, '关闭'),
                   ]),
                   !form.value.id && discoveredModelGroups.value.length > 0
                     ? h('div', { class: 'field', style: { 'margin-bottom': '12px' } }, [
@@ -2044,9 +2091,14 @@ export function create_GlobalRouterView() {
                     (() => { const editPcts = largestRemainderPcts(form.value.targets.filter((x) => x.enabled !== false).map((x) => Math.max(1, Number(x.weight || 1)))); let editPctIdx = 0;
                     return form.value.targets.map((t, idx) => {
                       const chModels = enabledModelsForChannel(t.channelId);
+                      const suggestions = t.channelId === 'custom-api' && endpointModels.value.get(t.accountId);
+                      const listId = `cph-ep-models-${t._rid}`;
                       const wPct = t.enabled === false ? 0 : editPcts[editPctIdx++];
                       return h('div', { key: t._rid, class: 'cph-rt-edit-row' }, [
-                        h('span', { class: 'cph-rt-prio mono' }, `P${idx + 1}`),
+                        h('label', { class: 'row', title: '启用或暂停此目标，保存后生效' }, [
+                          h('input', { type: 'checkbox', 'aria-label': `启用目标 P${idx + 1}`, checked: t.enabled !== false, onChange: ev => { t.enabled = ev.target.checked; } }),
+                          h('span', { class: 'cph-rt-prio mono' }, `P${idx + 1}`),
+                        ]),
                         h('select', {
                           class: 'select',
                           style: { width: '155px', height: '30px', 'font-size': '12px' },
@@ -2062,7 +2114,8 @@ export function create_GlobalRouterView() {
                               onChange: (ev) => { t.accountId = ev.target.value; },
                             }, [
                               h('option', { value: '' }, '全部匹配端点'),
-                              ...customApiEndpoints.value.map((ep) => h('option', { key: ep.id, value: ep.id }, ep.name)),
+                              t.accountId && !pinnedEndpoint(t) ? h('option', { value: t.accountId }, '绑定端点不存在') : null,
+                              ...customApiEndpoints.value.map((ep) => h('option', { key: ep.id, value: ep.id }, ep.enabled ? ep.name : `${ep.name}（已停用）`)),
                             ])
                           : null,
                         !t.customMode && chModels.length > 0
@@ -2076,10 +2129,12 @@ export function create_GlobalRouterView() {
                               type: 'text',
                               class: 'input mono',
                               style: { flex: '1', 'min-width': '140px', height: '30px', 'font-size': '12px' },
-                              placeholder: '上游模型名',
+                              list: suggestions?.length ? listId : undefined,
+                              placeholder: suggestions?.length ? '输入或选择端点模型' : '上游模型名',
                               value: t.upstreamModel,
                               onInput: (ev) => { t.upstreamModel = ev.target.value; },
                             }),
+                        suggestions?.length ? h('datalist', { id: listId }, suggestions.map(m => h('option', { key: m, value: m }))) : null,
                         h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '3px', width: '76px' } }, [
                           h('input', {
                             type: 'number',
@@ -2092,8 +2147,8 @@ export function create_GlobalRouterView() {
                             value: t.weight,
                             onInput: (ev) => { t.weight = Math.max(1, Math.min(20, Number(ev.target.value) || 1)); },
                           }),
-                          h('div', { class: 'cph-rt-wbar', role: 'img', 'aria-label': `约占 ${wPct}% 流量` }, [h('div', { style: { width: `${wPct}%` } })]),
-                          h('span', { class: 'text-muted tabular', style: { 'font-size': '10.5px' } }, `约 ${wPct}% · 未保存`),
+                          form.value.strategy === 'weighted-rr' ? h('div', { class: 'cph-rt-wbar', role: 'img', 'aria-label': `约占 ${wPct}% 流量` }, [h('div', { style: { width: `${wPct}%` } })]) : null,
+                          h('span', { class: 'text-muted tabular', style: { 'font-size': '10.5px' } }, !t.enabled ? '已停用' : form.value.strategy === 'weighted-rr' ? `约 ${wPct}%` : '仅加权生效'),
                         ]),
                         h('input', {
                           type: 'number',
@@ -2120,7 +2175,7 @@ export function create_GlobalRouterView() {
                       '启用该全局路由规则',
                     ]),
                     h('div', { class: 'row', style: { gap: '8px' } }, [
-                      h('button', { type: 'button', class: 'btn sm', onClick: () => { showModal.value = false; } }, '取消'),
+                      h('button', { type: 'button', class: 'btn sm', onClick: closeRouteEditor }, '取消'),
                       h('button', { type: 'button', class: 'btn primary sm', disabled: savingRoute.value, onClick: saveRoute }, savingRoute.value ? '保存中...' : '保存路由'),
                     ]),
                   ]),
