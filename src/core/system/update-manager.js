@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -192,7 +193,7 @@ export class SystemUpdateManager {
                 timeout: opts.timeoutMs ?? 45_000,
                 maxBuffer: 4 * 1024 * 1024,
             });
-            return { stdout: String(stdout || '').trim(), stderr: String(stderr || '').trim() };
+            return { stdout: args.some(arg => /^-[a-z]*z$/.test(arg)) ? String(stdout) : String(stdout || '').trim(), stderr: String(stderr || '').trim() };
         } catch (err) {
             throw new Error(formatExecError(err, `git ${args[0] || ''} 执行失败`));
         }
@@ -922,6 +923,78 @@ export class SystemUpdateManager {
         }
     }
 
+    // Compare actual bytes, not just commit IDs or Git's cached file timestamps.
+    async _trackedDrift(sha, indexSha = sha) {
+        const { stdout } = await this._execGit(['ls-tree', '-rz', '--full-tree', sha]);
+        const changes = [];
+        const rows = stdout.split('\0').filter(Boolean);
+        const digest = createHash('sha256');
+        const checkedDirs = new Set();
+        for (const row of rows) {
+            const tab = row.indexOf('\t');
+            const [mode, type, oid] = row.slice(0, tab).split(' ');
+            const file = row.slice(tab + 1);
+            if (type !== 'blob' || !['100644', '100755'].includes(mode)) throw new Error(`不支持的仓库条目：${file}`);
+            const full = path.join(this.rootDir, file);
+            for (let dir = path.dirname(full); dir !== this.rootDir && !checkedDirs.has(dir); dir = path.dirname(dir)) {
+                const st = fs.lstatSync(dir, {throwIfNoEntry:false});
+                if (st && !st.isDirectory()) throw new Error(`请先处理异常目录：${file}`);
+                checkedDirs.add(dir);
+            }
+            let actual = 'missing';
+            try {
+                const stat = await fs.promises.lstat(full);
+                if (!stat.isFile()) throw new Error(`请先处理非普通文件：${file}`);
+                const hash = createHash(oid.length === 64 ? 'sha256' : 'sha1').update(`blob ${stat.size}\0`);
+                for await (const chunk of fs.createReadStream(full)) hash.update(chunk);
+                actual = hash.digest('hex');
+                if (process.platform !== 'win32' && Boolean(stat.mode & 0o100) !== (mode === '100755')) actual += ':mode';
+            } catch (err) {
+                if (err.code !== 'ENOENT') throw err;
+            }
+            if (actual !== oid) {
+                changes.push(file);
+                digest.update(JSON.stringify([file, actual]));
+            }
+        }
+        const staged = (await this._execGit(['diff', '--cached', '--no-renames', '--name-only', '-z', indexSha])).stdout.split('\0').filter(Boolean);
+        if (staged.length) {
+            digest.update((await this._execGit(['write-tree'])).stdout);
+            changes.push(...staged);
+        }
+        return { files: [...new Set(changes)], count: rows.length, fingerprint: digest.update(sha).digest('hex') };
+    }
+
+    async _guardUpdatePaths(from, to) {
+        const paths = async sha => new Set((await this._execGit(['ls-tree', '-rz', '--name-only', sha])).stdout.split('\0').filter(Boolean));
+        const before = await paths(from);
+        const stagedAdds = (await this._execGit(['diff', '--cached', '--name-only', '--no-renames', '--diff-filter=A', '-z', from])).stdout;
+        if (stagedAdds) throw new Error('存在本地新增的暂存文件，请先提交或移出暂存区');
+        const removed = (await this._execGit(['diff', '--cached', '--name-only', '--no-renames', '--diff-filter=D', '-z', from])).stdout;
+        for (const file of removed.split('\0').filter(Boolean)) {
+            if (fs.lstatSync(path.join(this.rootDir, file), {throwIfNoEntry:false})) throw new Error(`暂存删除后重新创建的文件需手动处理：${file}`);
+        }
+        const after = await paths(to);
+        for (const file of new Set([...before, ...after])) {
+            if (/^(?:data|node_modules|logs|backups)(?:\/|$)|(?:^|\/)\.env(?:\.|$)/i.test(file))
+                throw new Error(`目标包含受保护路径，已中止：${file}`);
+            if (before.has(file) || !after.has(file)) continue;
+            let dir = this.rootDir;
+            for (const part of file.split('/')) {
+                dir = path.join(dir, part);
+                const st = fs.lstatSync(dir, {throwIfNoEntry:false});
+                if (!st) break;
+                if (!st.isDirectory() || dir === path.join(this.rootDir, file))
+                    throw new Error(`未跟踪文件与新版本冲突，请先移出：${file}`);
+            }
+        }
+    }
+
+    async _updateMode(files, drift, from, to) {
+        if (drift.some(f => f === 'package.json' || f === 'package-lock.json')) return 'full-deps';
+        return this._refineUpdateMode(classifyUpdateMode(files), from, to);
+    }
+
     async _checkForUpdatesImpl(opts = {}) {
         const config = this.getConfig();
         const local = this.getLocalGitInfo();
@@ -943,9 +1016,8 @@ export class SystemUpdateManager {
                 const proxyEnv = this._buildProxyEnvForGit(config.proxyId);
                 const { target: fetchTarget } = this._resolveFetchTarget(config);
                 await this._execGit(['fetch', '--quiet', fetchTarget, config.branch], { env: proxyEnv, timeoutMs: 30_000 });
-                const ref = 'FETCH_HEAD';
-                const { stdout: shaOut } = await this._execGit(['rev-parse', ref]);
-                remoteSha = shaOut.trim();
+                const { stdout: shaOut } = await this._execGit(['rev-parse', 'FETCH_HEAD']);
+                const ref = remoteSha = shaOut.trim();
                 try {
                     const { stdout: pkgRaw } = await this._execGit(['show', `${ref}:package.json`]);
                     const parsedPkg = JSON.parse(pkgRaw);
@@ -962,7 +1034,7 @@ export class SystemUpdateManager {
                     } catch {
                         localAheadCount = 0;
                     }
-                    if (aheadCount > 0) {
+                    if (aheadCount > 0 || localAheadCount > 0) {
                         const { stdout: logOut } = await this._execGit(['log', `${local.commitSha}..${ref}`, '-n', '15', '--format=%H\t%h\t%cI\t%an\t%s']);
                         commits = logOut
                             .split(/\r?\n/)
@@ -996,6 +1068,7 @@ export class SystemUpdateManager {
                     }
                 }
             } catch (err) {
+                if (remoteSha) throw err;
                 gitFetchErr = formatExecError(err);
             }
         }
@@ -1097,6 +1170,15 @@ export class SystemUpdateManager {
             }
         }
 
+        const drift = local.gitAvailable ? await this._trackedDrift(local.commitSha) : {files: [], count: 0};
+        const needsRepair = drift.files.length > 0;
+        const localFiles = new Set(drift.files);
+        changedFiles = [...new Set([...changedFiles, ...drift.files])];
+        const stats = new Map(changedFileStats.map(item => [item.file, item]));
+        changedFileStats = changedFiles.map(file => ({
+            ...(stats.get(file) || { file, category: categorizeChangedFile(file), additions: 0, deletions: 0 }),
+            localDrift: localFiles.has(file),
+        }));
         const categoryCounts = { frontend: 0, backend: 0, channel: 0, deps: 0, docs: 0 };
         let totalAdditions = 0;
         let totalDeletions = 0;
@@ -1106,9 +1188,9 @@ export class SystemUpdateManager {
             totalDeletions += item.deletions || 0;
         }
 
-        const hasUpdate = Boolean(remoteSha && local.commitSha && remoteSha !== local.commitSha && aheadCount > 0);
-        const diverged = Boolean(aheadCount > 0 && localAheadCount > 0);
-        const updateMode = hasUpdate ? await this._refineUpdateMode(classifyUpdateMode(changedFiles), local.commitSha, remoteSha) : 'up-to-date';
+        const hasUpdate = Boolean(remoteSha && local.commitSha && (needsRepair || (remoteSha !== local.commitSha && (aheadCount > 0 || localAheadCount > 0))));
+        const diverged = localAheadCount > 0;
+        const updateMode = hasUpdate ? await this._updateMode(changedFiles, drift.files, local.commitSha, remoteSha) : 'up-to-date';
         const now = Date.now();
         const result = {
             checkedAt: now,
@@ -1130,18 +1212,19 @@ export class SystemUpdateManager {
             updateMode,
             commits,
             changedFilesCount: changedFiles.length,
-            changedFiles: changedFiles.slice(0, 80),
-            changedFileStats: changedFileStats.slice(0, 80),
+            changedFiles, changedFileStats,
+            needsRepair, driftCount: drift.files.length, checkedFiles: drift.count,
+            driftFingerprint: drift.fingerprint,
             categoryCounts,
             totalAdditions,
             totalDeletions,
             canApplyInPlace: local.gitAvailable,
-            dirtyFiles: local.dirtyFiles,
+            dirtyFiles: needsRepair ? drift.files : local.dirtyFiles,
         };
         this.lastCheck = result;
 
         // Optional Webhook notification when background auto-check discovers a new commit (deduped per remoteSha)
-        if (opts.silentAuto && hasUpdate && config.notifyWebhook && this.notifier && this._lastNotifiedSha !== remoteSha) {
+        if (opts.silentAuto && hasUpdate && aheadCount > 0 && config.notifyWebhook && this.notifier && this._lastNotifiedSha !== remoteSha) {
             this._lastNotifiedSha = remoteSha;
             const verPair = result.remoteVersion && result.remoteVersion !== localVersion
                 ? `v${localVersion} → v${result.remoteVersion}`
@@ -1361,7 +1444,7 @@ export class SystemUpdateManager {
             err.statusCode = 400;
             throw err;
         }
-        if (local.dirtyFiles.length > 0 && !options.allowDirty) {
+        if (local.dirtyFiles.length > 0 && !options.repairFingerprint) {
             const err = new Error(`工作区存在未提交的本地修改 (${local.dirtyFiles.slice(0, 3).join(', ')})，已取消更新防止覆盖`);
             err.statusCode = 409;
             throw err;
@@ -1414,7 +1497,15 @@ export class SystemUpdateManager {
             job.targetSha = targetSha.trim();
             job.targetShortSha = job.targetSha.slice(0, 7);
 
-            if (job.targetSha === job.previousSha) {
+            const drift = await this._trackedDrift(job.previousSha);
+            const repair = drift.files.length > 0;
+            if (repair && (options.automatic || options.repairFingerprint !== drift.fingerprint))
+                throw new Error('本地文件存在差异，请重新检查并确认修复');
+            if (job.targetSha !== this._execGitSync(['rev-parse', 'FETCH_HEAD']))
+                throw new Error('远端版本已变化，请重新检查后再对齐');
+            if (options.repairFingerprint && options.repairFingerprint !== drift.fingerprint)
+                throw new Error('检查后的文件状态发生变化，请重新检查');
+            if (job.targetSha === job.previousSha && !repair) {
                 job.updateMode = 'up-to-date';
                 job.status = 'succeeded';
                 job.completedAt = Date.now();
@@ -1433,8 +1524,9 @@ export class SystemUpdateManager {
             }
             // --no-renames: a file moved out of src/ must list BOTH paths, otherwise it is misclassified as frontend-only.
             const { stdout: diffOut } = await this._execGit(['diff', '--no-renames', '--name-only', `${job.previousSha}..${job.targetSha}`]);
-            const changedFiles = diffOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-            job.updateMode = await this._refineUpdateMode(classifyUpdateMode(changedFiles), job.previousSha, job.targetSha);
+            const changedFiles = [...new Set([...diffOut.split(/\r?\n/).filter(Boolean), ...drift.files])];
+            job.updateMode = await this._updateMode(changedFiles, drift.files, job.previousSha, job.targetSha);
+            await this._guardUpdatePaths(job.previousSha, job.targetSha);
             if (options.automatic) {
                 const pkg = JSON.parse(this._execGitSync(['show', `${job.targetSha}:package.json`]));
                 if (pkg.version !== options.expectedVersion || this._execGitSync(['status', '--porcelain', '--untracked-files=no']))
@@ -1444,7 +1536,7 @@ export class SystemUpdateManager {
                 for (const file of ['scripts/smoke-test.mjs', 'scripts/build-server.mjs', 'dist/app.js', 'scripts/update-restart-watchdog.mjs'])
                     this._execGitSync(['cat-file', '-e', `${job.targetSha}:${file}`]);
             }
-            pushStep('fetch', 'ok', `发现新版本 ${job.targetShortSha}（变更 ${changedFiles.length} 个文件，模式：${job.updateMode}）`);
+            pushStep('fetch', 'ok', `同步目标 ${job.targetShortSha}（变更 ${changedFiles.length} 个文件，模式：${job.updateMode}）`);
 
             // Hot backup only after fetch succeeded and a new commit is about to be applied: a failed fetch or an
             // up-to-date / rejected update no longer leaves a useless pre-update snapshot behind.
@@ -1454,25 +1546,34 @@ export class SystemUpdateManager {
             if (options.automatic && !job.backupFile) throw new Error('自动更新要求数据库备份成功');
             pushStep('backup', 'ok', bak?.fileName ? `已备份 ${bak.fileName}` : '内存库模式跳过磁盘热备');
 
-            if (options.automatic) {
-                const current = this.getLocalGitInfo();
-                if (current.commitSha !== job.previousSha || current.branch !== config.branch || current.dirtyFiles.length)
-                    throw new Error('备份期间工作区发生变化，已拒绝覆盖');
-            }
             if (options.automatic && (this.automationState().busy || !this.getConfig().autoInstall)) {
                 this.db.prepare('DELETE FROM app_meta WHERE key=? AND value=?').run('system_auto_attempt_sha',job.targetSha);
                 this.noteDecision('busy','备份期间出现任务或关闭了自动安装，暂缓应用');
                 throw new Error('已暂缓更新，当前工作区未切换');
             }
-            pushStep('apply', 'running', `正在应用提交 ${job.targetShortSha}...`);
-            try {
-                await this._execGit(['merge', '--ff-only', job.targetSha], { timeoutMs: 20_000 });
-            } catch (ffErr) {
-                if (options.forceReset) {
-                    await this._execGit(['reset', '--hard', job.targetSha], { timeoutMs: 20_000 });
-                } else {
-                    throw new Error(`无法 fast-forward 合并（本地分支与远端分叉）：${redactSensitiveText(ffErr?.message || String(ffErr))}`);
-                }
+            const current = this.getLocalGitInfo();
+            const fresh = await this._trackedDrift(job.previousSha);
+            if (current.commitSha !== job.previousSha || current.branch !== config.branch || fresh.fingerprint !== drift.fingerprint || (current.dirtyFiles.length && !repair))
+                throw new Error('备份期间工作区发生变化，请重新检查');
+            await this._guardUpdatePaths(job.previousSha, job.targetSha);
+            if (repair || options.forceReset) {
+                if (repair && (await this._execGit(['ls-files', '-v', '-z'])).stdout.split('\0').some(row => row && !row.startsWith('H ')))
+                    throw new Error('索引存在忽略或冲突标记，请先恢复普通 Git 索引');
+                const backupRef = `refs/cph-backups/${job.id}`;
+                const env = { GIT_AUTHOR_NAME: 'Updater', GIT_AUTHOR_EMAIL: 'updater@localhost', GIT_COMMITTER_NAME: 'Updater', GIT_COMMITTER_EMAIL: 'updater@localhost' };
+                const snapshot = repair ? (await this._execGit(['stash', 'create', job.id], {env})).stdout : '';
+                if (repair && (!snapshot || (await this._trackedDrift(snapshot, `${snapshot}^2`)).files.length))
+                    throw new Error('代码备份未能完整覆盖本地差异，已停止更新');
+                await this._execGit(['update-ref', backupRef, snapshot || job.previousSha, '']);
+                job.codeBackupRef = backupRef;
+                if (snapshot) job.stashSha = snapshot;
+                pushStep('backup', 'ok', `本地代码已备份至 ${backupRef}`);
+            }
+            pushStep('apply', 'running', `正在对齐目标提交 ${job.targetShortSha}...`);
+            if (repair || options.forceReset) {
+                await this._execGit(['reset', '--hard', job.targetSha], {timeoutMs: 30_000});
+            } else {
+                await this._execGit(['merge', '--ff-only', '--no-overwrite-ignore', job.targetSha], {timeoutMs: 30_000});
             }
             appliedToWorktree = true;
             const { stdout: headNow } = await this._execGit(['rev-parse', 'HEAD']);
@@ -1492,7 +1593,10 @@ export class SystemUpdateManager {
             const runFullSmoke = options.runSmokeTest !== undefined ? Boolean(options.runSmokeTest) : Boolean(config.runSmokeTest);
             pushStep('verify', 'running', runFullSmoke ? '正在执行语法校验、独立启动自检与完整 Smoke 门禁...' : '正在执行语法校验与独立内存启动自检...');
             await this._verifyUpdatedCode(changedFiles, runFullSmoke);
-            pushStep('verify', 'ok', '代码校验与启动自检全部通过');
+            const verified = await this._trackedDrift(job.targetSha);
+            if (verified.files.length || this._execGitSync(['rev-parse', 'HEAD']) !== job.targetSha)
+                throw new Error(`更新后仍与目标提交不一致：${verified.files.slice(0, 3).join(', ')}`);
+            pushStep('verify', 'ok', `已逐文件核验 ${verified.count} 个受版本控制的文件，启动自检通过`);
 
             if (options.automatic && job.updateMode !== 'frontend-only') {
                 await this._drainInFlight(config.autoDrainSec, pushStep);
@@ -1512,6 +1616,7 @@ export class SystemUpdateManager {
                 commitMessage: newLocal.commitMessage,
                 updateMode: job.updateMode,
                 backupFile: job.backupFile,
+                codeBackupRef: job.codeBackupRef,
                 durationMs: Date.now() - job.startedAt,
                 at: Date.now(),
             });
@@ -1564,6 +1669,7 @@ export class SystemUpdateManager {
                         pushStep('rollback', 'running', '正在还原旧版生产依赖 (npm ci --omit=dev)...');
                         await this._installProductionDeps(config.proxyId);
                     }
+                    if (job.stashSha) await this._execGit(['stash', 'apply', '--index', job.stashSha]);
                     if (options.automatic && this.autoDecision?.code === 'busy') {
                         this.db.prepare('DELETE FROM app_meta WHERE key=? AND value=?').run('system_auto_attempt_sha',job.targetSha);
                     }

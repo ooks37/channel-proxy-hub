@@ -1,9 +1,9 @@
-import { AddRoute } from './cph-add-route.js?v=1.25.1';
-import { healthPanel } from './cph-update-health.js?v=1.25.1';
-import { createVisibility } from './cph-visibility.js?v=1.25.1';
+import { AddRoute } from './cph-add-route.js?v=1.25.2';
+import { healthPanel } from './cph-update-health.js?v=1.25.2';
+import { createVisibility } from './cph-visibility.js?v=1.25.2';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.25.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.25.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.25.2';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.25.2';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 const CPH_APP_VERSION = '1.18.5';
 function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }
@@ -9469,7 +9469,17 @@ export function create_SettingsUpdatePanel() {
         }
         const curVerLabel = `v${updStatus.value?.pkgVersion || CPH_APP_VERSION}`; // 接口版本优先，缺失用统一常量
         const remVerLabel = updCheck.value?.remoteVersion ? `v${updCheck.value.remoteVersion}` : '';
+        if (updCheck.value?.needsRepair) return {
+          accent: 'var(--amber)', tint: 'var(--amber-bg)', iconKind: 'warn',
+          title: `已比对 ${updCheck.value.checkedFiles} 个受管文件，发现 ${updCheck.value.driftCount} 个本地差异`,
+          badge: { text: '待修复', cls: 'amber' },
+        };
         if (updCheck.value?.hasUpdate) {
+          if (updCheck.value.diverged) return {
+            accent: 'var(--amber)', tint: 'var(--amber-bg)', iconKind: 'warn',
+            title: `本地有 ${updCheck.value.localAheadCount} 个独有提交，需确认是否对齐远端`,
+            badge: { text: '待确认', cls: 'amber' },
+          };
           const verDiff = curVerLabel && remVerLabel && remVerLabel !== curVerLabel
             ? `${curVerLabel} → ${remVerLabel} · +${updCheck.value.aheadCount} 提交`
             : `${updCheck.value.localShortSha} → ${updCheck.value.remoteShortSha} · +${updCheck.value.aheadCount} 提交`;
@@ -9561,6 +9571,8 @@ export function create_SettingsUpdatePanel() {
         const key = `${job.id}:${job.status}`;
         if (key === lastNotifiedJobKey) return;
         if (job.status === 'succeeded') {
+          updCheck.value = null;
+          forceResetDiverged.value = false;
           lastNotifiedJobKey = key;
           dispatchUpdateBadge({ hasUpdate: false, aheadCount: 0 });
           emit('notify', job.action === 'rollback'
@@ -9684,9 +9696,11 @@ export function create_SettingsUpdatePanel() {
           updCheck.value = res;
           dispatchUpdateBadge(res);
           await loadUpdateStatus(true);
-          if (res.hasUpdate) {
+          if (res.needsRepair) {
+            emit('notify', `发现 ${res.driftCount} 个本地文件差异，请核对后修复`, 'warn');
+          } else if (res.hasUpdate) {
             const m = updateModeMeta(res.updateMode);
-            emit('notify', `发现 ${res.aheadCount} 个新提交 (${res.remoteShortSha}) · ${m.label}`);
+            emit('notify', res.diverged ? `本地有 ${res.localAheadCount} 个独有提交，需确认是否对齐` : `发现 ${res.aheadCount} 个新提交 (${res.remoteShortSha}) · ${m.label}`);
           } else if (res.localAheadCount > 0) {
             emit('notify', `本地分支领先 GitHub ${res.localAheadCount} 个提交 (${res.localShortSha})`);
           } else {
@@ -9758,7 +9772,7 @@ export function create_SettingsUpdatePanel() {
         try {
           const res = await R.apiFetch('/api/system/update/apply', {
             method: 'POST',
-            body: JSON.stringify({ targetSha: chk.remoteSha, forceReset: Boolean(forceResetFlag) }),
+            body: JSON.stringify({ targetSha: chk.remoteSha, forceReset: Boolean(forceResetFlag), repairFingerprint: chk.needsRepair ? chk.driftFingerprint : undefined }),
             timeoutMs: 15000,
           });
           if (res?.job) {
@@ -9786,21 +9800,22 @@ export function create_SettingsUpdatePanel() {
           return;
         }
         const m = updateModeMeta(chk.updateMode);
-        if (chk.updateMode === 'frontend-only' && !forceResetDiverged.value) {
+        if (chk.updateMode === 'frontend-only' && !chk.needsRepair && !forceResetDiverged.value) {
           void executeApplyUpdate(chk, false);
           return;
         }
         confirmModal.value = {
-          title: `确认热更新至 ${chk.remoteShortSha}`,
+          title: chk.needsRepair ? `确认修复并同步至 ${chk.remoteShortSha}` : `确认热更新至 ${chk.remoteShortSha}`,
           subtitle: `共 ${chk.aheadCount} 个新提交，变更 ${chk.changedFilesCount} 个文件（+${chk.totalAdditions || 0} / -${chk.totalDeletions || 0}）· ${m.label}`,
           bullets: [
+            ...(chk.needsRepair ? [`将备份并覆盖 ${chk.driftCount} 个本地差异文件，保留数据库、环境配置和未跟踪文件。`] : []),
             '自动生成 SQLite 更新前一致性热备（保留最新 5 份）',
             '拉取代码并执行语法校验 + 独立内存启动自检（失败立即还原，零影响）',
-            '排空当前在途流后由独立看门狗平滑重启，30 秒内探活异常自动回滚',
+            ...(chk.updateMode !== 'frontend-only' ? ['排空在途请求后平滑重启，探活异常自动回滚'] : []),
             ...(forceResetDiverged.value ? ['⚠ 已勾选强制对齐（git reset --hard），本地未推送提交将被重置'] : []),
           ],
-          confirmText: m.btn,
-          danger: Boolean(forceResetDiverged.value),
+          confirmText: chk.needsRepair ? '备份并修复全部差异' : m.btn,
+          danger: Boolean(chk.needsRepair || forceResetDiverged.value),
           onConfirm: () => {
             confirmModal.value = null;
             void executeApplyUpdate(chk, Boolean(chk.diverged && forceResetDiverged.value));
@@ -9983,7 +9998,7 @@ export function create_SettingsUpdatePanel() {
                     class: 'btn primary sm',
                     disabled: applyingUpd.value || isJobBusy.value || !updCheck.value.canApplyInPlace || (updCheck.value.diverged && !forceResetDiverged.value),
                     onClick: applyUpdateNow,
-                  }, applyingUpd.value || isJobBusy.value ? '更新中...' : modeInfo.value.btn)
+                  }, applyingUpd.value || isJobBusy.value ? '更新中...' : updCheck.value.needsRepair ? '修复并同步全部差异' : modeInfo.value.btn)
                 : null,
             ]),
           ]),
@@ -10013,7 +10028,7 @@ export function create_SettingsUpdatePanel() {
               h('span', { style: { color: updCheck.value?.hasUpdate ? 'var(--accent)' : 'var(--ink)' } },
                 !updCheck.value
                   ? '尚未检测'
-                  : updCheck.value.hasUpdate
+                  : updCheck.value.needsRepair ? `${updCheck.value.driftCount} 个差异` : updCheck.value.hasUpdate
                     ? (updCheck.value.remoteVersion && updCheck.value.remoteVersion !== updStatus.value?.pkgVersion
                       ? `v${updCheck.value.remoteVersion}`
                       : `+${updCheck.value.aheadCount} 新提交`)
@@ -10280,7 +10295,7 @@ export function create_SettingsUpdatePanel() {
                         checked: forceResetDiverged.value,
                         onChange: (e) => { forceResetDiverged.value = Boolean(e.target.checked); },
                       }),
-                      h('span', null, `⚠ 本地分支含 ${updCheck.value.localAheadCount} 个未推送提交，已与远端分叉；勾选以强制对齐 GitHub 目标版本（git reset --hard）`),
+                      h('span', null, `⚠ 本地分支含 ${updCheck.value.localAheadCount} 个远端没有的提交；勾选以强制对齐 GitHub 目标版本（git reset --hard）`),
                     ])
                   : null,
 
@@ -10338,7 +10353,7 @@ export function create_SettingsUpdatePanel() {
                           h('span', { class: wt(['pill', CAT_META[f.category]?.cls || '']), style: { 'font-size': '9.5px', padding: '1px 6px', 'flex-shrink': '0' } }, CAT_META[f.category]?.label || '其他'),
                           h('span', { class: 'mono', style: { color: 'var(--ink)', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: f.file }, f.file),
                         ]),
-                        (f.additions || f.deletions)
+                        f.localDrift ? h('span', { class: 'text-muted' }, '本地差异') : (f.additions || f.deletions)
                           ? h('span', { class: 'mono tabular', style: { 'flex-shrink': '0', 'font-size': '11px' } }, [
                               h('span', { style: { color: 'var(--emerald)', 'margin-right': '4px' } }, `+${f.additions}`),
                               h('span', { style: { color: 'var(--rose)' } }, `-${f.deletions}`),
@@ -10479,7 +10494,7 @@ export function create_SettingsUpdatePanel() {
                 const last = st.autoDecision;
                 return h('div', { class:'text-muted', style:{fontSize:'12px',lineHeight:'1.8'} }, [
                   h('div', null, st.config?.autoInstall ? '自动安装已启用 · 仅在网关和后台任务空闲时切换' : '自动安装未开启 · 不会自动重启项目'),
-                  st.local?.dirtyFiles?.length ? h('div', null, '本地存在未提交修改，自动安装已阻止。请先同步提交，不要强制重置。') : null,
+                  st.local?.dirtyFiles?.length ? h('div', null, '自动安装已暂停。请检查更新，核对差异后手动备份并修复。') : null,
                   h('div', null, `网关在途 ${a.active || 0} · 排队 ${a.queued || 0} · 定时计划 ${a.scheduled || 0} · 活动执行中 ${a.running || 0} · 准备中 ${a.preparing || 0} · 等待重试 ${a.retries || 0}`),
                   a.nextAt ? h('div',null,`下次签到或活动：${fmtTimeBj(a.nextAt)}`) : null,
                   h('div', null, `本次启动后最近自动检测成功：${st.lastAutoCheckAt ? fmtTimeBj(st.lastAutoCheckAt) : '暂无记录'} · 连续执行异常 ${st.autoFailures ?? 0} 次`),

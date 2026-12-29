@@ -1725,6 +1725,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             const job = deps.updateManager.startUpdate({
                 ...(body.targetSha ? { targetSha: String(body.targetSha) } : {}),
                 forceReset: body.forceReset === true,
+                repairFingerprint: typeof body.repairFingerprint === 'string' ? body.repairFingerprint : undefined,
                 immediate: body.immediate === true,
             });
             return { ok: true, job };

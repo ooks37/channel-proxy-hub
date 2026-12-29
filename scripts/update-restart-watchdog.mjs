@@ -226,6 +226,11 @@ if (args.daemonized !== 'true' && process.env.CPH_WATCHDOG_NO_FORK !== '1') {
                     try { execFileSync('git', ['checkout', '--', 'package-lock.json'], { cwd, env, timeout: 10_000, stdio: 'pipe' }); } catch { /* ignore */ }
                 }
             }
+            const { stashSha, codeBackupRef } = readState();
+            if (stashSha && /^[0-9a-f]{40}$/.test(stashSha) && /^refs\/cph-backups\/upd-[a-z0-9]+$/.test(codeBackupRef)) {
+                const saved = execFileSync('git', ['rev-parse', codeBackupRef], {cwd, env, encoding:'utf8'}).trim();
+                if (saved === stashSha) execFileSync('git', ['stash', 'apply', '--index', saved], {cwd, env, timeout: 15000, stdio:'pipe'});
+            }
             const rbMethod = triggerProcessRestart();
             const recovered = await waitForHealth(healthTimeoutMs, false, prevSha);
             appendStep('auto_rollback', recovered ? 'ok' : 'error', recovered
