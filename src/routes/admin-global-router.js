@@ -1,7 +1,7 @@
 import { CHANNEL_IDS, isChannelId } from '../types/channel.js';
 import { normalizeModelKey } from '../db/repos/model-repo.js';
 import { getEffectiveNearestExpiryAt, getShortTermExpiringInfo } from '../core/router/account-selector.js';
-import { getCustomApiKeyCount, getCustomApiWeight, getCustomApiLatencyMs } from '../channels/custom-api/index.js';
+import { matchCustomApiAccountModel, customApiModelCatalog, getCustomApiKeyCount, getCustomApiWeight, getCustomApiLatencyMs } from '../channels/custom-api/index.js';
 function redactEndpointBaseUrl(rawUrl) {
     const s = String(rawUrl || '').trim();
     if (!s)
@@ -154,7 +154,8 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                     if (m.enabled === false)
                         continue;
                     const uKey = m.upstreamId || m.modelId;
-                    const allBlocked = enabled.every((a) => Boolean((a.cooldownUntil && a.cooldownUntil > now) || deps.cooldownRepo?.isBlocked?.(a.id, uKey, now)));
+                    const matching = cid === 'custom-api' ? enabled.filter(a => matchCustomApiAccountModel(a, uKey)) : enabled;
+                    const allBlocked = matching.length > 0 && matching.every((a) => Boolean((a.cooldownUntil && a.cooldownUntil > now) || deps.cooldownRepo?.isBlocked?.(a.id, uKey, now)));
                     if (allBlocked) {
                         blocked.push(uKey);
                         if (m.modelId && m.modelId !== uKey)
@@ -221,6 +222,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             baseUrl: redactEndpointBaseUrl(a.credentials?.baseUrl || ''),
             supportedModels: String(a.credentials?.supportedModels || ''),
             modelMapping: String(a.credentials?.modelMapping || ''),
+            catalog: customApiModelCatalog(a),
             discoveredModels: Array.isArray(a.credentials?._discoveredModels) ? a.credentials._discoveredModels : [],
         }));
         return {
@@ -254,12 +256,18 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             const accId = typeof t?.accountId === 'string' && t.accountId.trim() ? t.accountId.trim() : undefined;
             let upstreamModel = String(t.upstreamModel || unifiedModel).trim() || unifiedModel;
             const targetEnabled = t.enabled !== false;
+            if (routeEnabled && targetEnabled && cid === 'custom-api') {
+                const ep = accId && deps.accountRepo.getById(cid, accId);
+                if (accId && (!ep || !matchCustomApiAccountModel(ep, upstreamModel)))
+                    return reply.code(400).send({ error: `目标 P${idx + 1} 的端点不存在或不支持模型 ${upstreamModel}` });
+                if (deps.modelRepo.findAnyByModelOrAlias(cid, upstreamModel)?.enabled === false)
+                    return reply.code(400).send({ error: `自定义 API 模型 ${upstreamModel} 已停用` });
+            }
             if (routeEnabled && targetEnabled && cid !== 'custom-api' && deps.modelRepo) {
                 const chModels = deps.modelRepo.listByChannel(cid);
                 if (chModels.length > 0) {
                     const matched = deps.modelRepo.findAnyByModelOrAlias(cid, upstreamModel) ||
-                        deps.modelRepo.findNormalizedMatch?.(cid, upstreamModel) ||
-                        (unifiedModel !== upstreamModel ? deps.modelRepo.findNormalizedMatch?.(cid, unifiedModel) : null);
+                        deps.modelRepo.findNormalizedMatch?.(cid, upstreamModel);
                     if (!matched || matched.enabled === false) {
                         const sample = chModels.filter((m) => m.enabled !== false).slice(0, 6).map((m) => m.upstreamId || m.modelId).join(', ');
                         return reply.code(400).send({
@@ -388,7 +396,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
         if (req.headers.cookie) headers.cookie = String(req.headers.cookie);
         const results = await Promise.all(targets.map(async (t) => {
-            const accs = deps.accountRepo.listByChannel(t.channelId).filter((a) => a.enabled && (!t.accountId || a.id === t.accountId));
+            const accs = deps.router.accountsForTarget(t).filter(a => a.enabled && (t.channelId !== 'custom-api' || matchCustomApiAccountModel(a, t.upstreamModel)));
             if (accs.length === 0) {
                 return {
                     channelId: t.channelId,
@@ -536,7 +544,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         const maxRouteCtx = enabledCtxCaps.length > 0 ? Math.max(...enabledCtxCaps) : 0;
         const hasContextTiers = enabledCtxCaps.length >= 2 && minRouteCtx > 0 && maxRouteCtx >= minRouteCtx * 1.4;
         const scoredTargets = (route.targets || []).map((t) => {
-            const accs = deps.accountRepo.listByChannel(t.channelId).filter((a) => a.enabled && (!t.accountId || a.id === t.accountId));
+            const accs = deps.router.accountsForTarget(t).filter(a => a.enabled && (t.channelId !== 'custom-api' || matchCustomApiAccountModel(a, t.upstreamModel)));
             const eligibleAccs = accs.filter((a) => deps.router.isEligibleForModel(a, t.upstreamModel, now));
             const eligibleCnt = eligibleAccs.length;
             const tele = telemetryMap.get(`${t.channelId}::${String(t.upstreamModel || '').toLowerCase()}`) || null;

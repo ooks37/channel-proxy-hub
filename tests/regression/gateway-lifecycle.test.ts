@@ -104,6 +104,43 @@ describe('Gateway lifecycle', () => {
     } finally { await f.close(); }
   });
 
+  it('lists concrete models and mapping aliases separately for each endpoint', async () => {
+    const f = await fixture();
+    try {
+      await f.call(`${base}/accounts/${f.account.id}`, {credentials:{
+        supportedModels:'demo-x,other-*', modelMapping:'short=provider/long,alias-*=provider/*',
+      }}, undefined, 'PATCH');
+      const info = (await f.call('/api/global-router/routes')).json();
+      expect(info.customApiEndpoints.find((e:any) => e.id === f.account.id).catalog).toEqual([
+        {modelId:'demo-x', mappedModel:'demo-x'}, {modelId:'short', mappedModel:'provider/long'},
+      ]);
+    } finally { await f.close(); }
+  });
+
+  it('quick-add pins a known endpoint and appends the actual pod mapping without duplicates', async () => {
+    const f = await fixture();
+    try {
+      const custom = `${base}/publish-to-router`;
+      const payload = {quickAdd:true, pinAccount:true, accountId:f.account.id,
+        models:[{unifiedModel:'demo-x', upstreamModel:'demo-x'}]};
+      expect((await f.call(custom, {...payload, accountId:'missing'})).statusCode).toBe(409);
+      expect((await f.call(custom, {...payload, models:[{upstreamModel:'wrong'}]})).statusCode).toBe(409);
+      const route = (await f.call(custom, payload)).json().touched[0];
+      expect(route.targets[0].accountId).toBe(f.account.id);
+      expect((await f.call(custom, payload)).json().skippedCount).toBe(1);
+      const pod = '/api/channels/workbuddy-intl';
+      await f.call(`${pod}/models`, {modelId:'demo-x', upstreamId:'provider-x', enabled:true});
+      const publish = (upstreamModel:string) => f.call(`${pod}/publish-to-router`, {
+        quickAdd:true, models:[{unifiedModel:'demo-x', upstreamModel}],
+      });
+      expect((await publish('stale')).statusCode).toBe(409);
+      const updated = (await publish('provider-x')).json().touched[0];
+      expect(updated.id).toBe(route.id);
+      expect(updated.targets).toEqual([route.targets[0], expect.objectContaining({priority:2, upstreamModel:'provider-x'})]);
+      expect((await publish('provider-x')).json().skippedCount).toBe(1);
+    } finally { await f.close(); }
+  });
+
   it('preflights all endpoint pins before publishing and protects stale route edits', async () => {
     const f = await fixture();
     try {
@@ -145,12 +182,28 @@ describe('Gateway lifecycle', () => {
       const response = await f.call('/v1/chat/completions', {model:'mapped-test', messages:[{role:'user',content:'test'}]}, k);
       expect(response.statusCode).toBe(200);
       expect(f.received.at(-1).model).toBe(selected.mappedModel);
+      expect(decodeURIComponent(response.headers['x-cph-upstream-model'] as string)).toBe(selected.mappedModel);
       await f.call(`${base}/accounts/${f.account.id}`, {enabled:false}, undefined, 'PATCH');
       const disabled = (await sim()).json();
       expect(disabled.selected).toBeNull();
       expect(disabled.skippedTargets[0].reason).toContain('停用');
       await f.call(`/api/global-router/routes/${route.id}`, {enabled:false}, undefined, 'PUT');
       expect((await sim()).json().skippedTargets[0].reason).toBe('全局路由已停用');
+    } finally { await f.close(); }
+  });
+
+  it('rejects an unsupported pin and hides disabled targets from discovery and dispatch', async () => {
+    const f = await fixture();
+    try {
+      const route = (upstreamModel:string) => f.call('/api/global-router/routes',{unifiedModel:'test-pin',queueTimeoutMs:0,
+        targets:[{channelId:'custom-api',accountId:f.account.id,upstreamModel,priority:1,enabled:true}]});
+      expect((await route('other')).statusCode).toBe(400);
+      expect((await route('demo-x')).statusCode).toBe(200);
+      await f.call(`${base}/models`,{modelId:'demo-x',enabled:false});
+      const key = await f.key({});
+      expect((await f.call('/v1/models/test-pin',undefined,key)).statusCode).toBe(404);
+      expect((await f.call('/v1/chat/completions',{model:'test-pin',messages:[{role:'user',content:'hello'}]},key)).statusCode).toBeGreaterThanOrEqual(400);
+      expect(f.received).toHaveLength(0);
     } finally { await f.close(); }
   });
 

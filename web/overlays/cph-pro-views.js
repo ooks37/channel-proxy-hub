@@ -1,8 +1,9 @@
-import { healthPanel } from './cph-update-health.js?v=1.25.0';
-import { createVisibility } from './cph-visibility.js?v=1.25.0';
+import { AddRoute } from './cph-add-route.js?v=1.25.1';
+import { healthPanel } from './cph-update-health.js?v=1.25.1';
+import { createVisibility } from './cph-visibility.js?v=1.25.1';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.25.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.25.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.25.1';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.25.1';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 const CPH_APP_VERSION = '1.18.5';
 function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }
@@ -4245,6 +4246,7 @@ return defineComponent({
       mappingSandboxInput.value
     ));
 
+    const endpointByIdForQuickAdd = computed(() => endpoints.value.find(ep => ep.id === pubAccountId.value));
     const pubAvailableModels = computed(() => {
       const set = new Set();
       const out = [];
@@ -4266,6 +4268,7 @@ return defineComponent({
       if (pubAccountId.value) {
         const ep = endpoints.value.find((x) => x.id === pubAccountId.value);
         if (ep) {
+          if (ep.catalog) { for (const m of ep.catalog) add(m.modelId, ep.name); return out; }
           for (const d of (ep.discoveredModels || [])) add(d, ep.name);
           for (const s of String(ep.supportedModels || '').split(/[,，;\r\n]+/)) add(s, '限定模型');
           for (const p of String(ep.modelMapping || '').split(/[,;\r\n]+/)) { const eq = p.indexOf('='); if (eq > 0) add(p.slice(0, eq), '映射别名'); }
@@ -4582,14 +4585,14 @@ return defineComponent({
         if (!sync) { failures++; continue; }
         for (const model of sync.discoveredModels || []) {
           const name = String(model).trim();
-          if (name && !name.includes('*')) candidates.set(name.toLowerCase(), name);
+          if (name && !name.includes('*')) candidates.set(JSON.stringify([id, name.toLowerCase()]), { accountId: id, unifiedModel: name, upstreamModel: name });
         }
       }
       const note = failures ? ` · ${failures} 个端点同步失败，请手动重试` : '';
       if (!candidates.size) return ' · 没有可自动发布的模型' + note;
       const models = [...candidates.values()].slice(0, 40);
       const result = await zt('/api/channels/custom-api/publish-to-router', {
-        method: 'POST', body: JSON.stringify({ models, mode: 'create-or-append' }),
+        method: 'POST', body: JSON.stringify({ models, pinAccount: true, mode: 'create-or-append' }),
       }).catch(() => null);
       if (!result) return ' · 自动发布失败，端点已保存，请手动发布' + note;
       const more = candidates.size > models.length ? ` · 另有 ${candidates.size - models.length} 个可手动发布` : '';
@@ -5192,9 +5195,17 @@ return defineComponent({
     const keyStrategyShort = (s) => (CAPI_KEY_STRATEGIES.find((x) => x.value === s)?.short) || '轮询';
     const epHealthDot = (ep) => !ep.enabled ? 'off' : (ep.lastError || (ep.keyCount > 0 && ep.healthyKeys === 0)) ? 'err' : ep.cooledKeys > 0 ? 'warn' : 'ok';
 
+    function renderQuickAdd(ep, modelId) {
+      const model = models.value.find(m => m.modelId === modelId) || { modelId };
+      const added = linkedRoutes.value.some(r => r.unifiedModel.toLowerCase() === modelId.toLowerCase() &&
+        r.targets.some(t => t.channelId === 'custom-api' && t.accountId === ep.id && t.upstreamModel === modelId));
+      return h(AddRoute, { channel: 'custom-api', model, endpoints: [ep], added,
+        onNotify: msg => emit('notify', msg), onRefresh: loadAll });
+    }
+
     function renderEndpointCard(ep) {
       const ks = Array.isArray(ep.keyStatuses) ? ep.keyStatuses : [];
-      const disc = Array.isArray(ep.discoveredModels) ? ep.discoveredModels : [];
+      const disc = ep.catalog?.map(m => m.modelId) ?? ep.discoveredModels ?? [];
       const mapCount = parseMappingRows(ep.modelMapping).length;
       const dot = epHealthDot(ep);
       const isSel = selectedIds.value.has(ep.id);
@@ -5253,15 +5264,12 @@ return defineComponent({
           h('button', { type: 'button', class: 'cph-key-chip add', title: '向该端点密钥池追加新 Key（不覆盖旧 Key）', onClick: () => openKeyPoolDrawer(ep.id, true) }, '+ 加 Key'),
         ]),
         disc.length > 0 ? h('div', { class: 'cph-capi-model-chips' }, [
-          ...disc.slice(0, 5).map((mId) => h('button', {
-            key: mId,
-            type: 'button',
-            class: 'cph-capi-mchip mono',
-            title: `点击立即实测模型 ${mId}`,
-            onClick: () => openTestModal(ep, '', mId),
-          }, mId)),
+          ...disc.slice(0, 5).map(mId => h('span', { key: mId, class: 'row', style: { gap: '3px', maxWidth: '100%', flexWrap: 'wrap' } }, [
+            h('button', { type: 'button', class: 'cph-capi-mchip mono', title: `点击立即实测模型 ${mId}`, onClick: () => openTestModal(ep, '', mId) }, mId),
+            renderQuickAdd(ep, mId),
+          ])),
           disc.length > 5 ? h('button', { type: 'button', class: 'cph-capi-mchip more', onClick: () => openPublishModal(ep.id) }, `+${disc.length - 5} 模型`) : null,
-        ]) : h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, ep.supportedModels ? `限定模型范围：${ep.supportedModels}` : '模型范围：通配全部（点击下方「模型」可拉取上游清单）'),
+        ]) : h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, ep.supportedModels ? `限定模型范围：${ep.supportedModels}` : '暂无具体模型，点击「模型」拉取端点清单'),
         ep.lastError ? h('div', { class: 'cph-capi-err-bar' }, [
           h('span', { class: 'cph-capi-err-text', title: ep.lastError }, `⚠ ${ep.lastError}`),
           h('button', { type: 'button', class: 'btn sm', style: { height: '22px', 'font-size': '11px', padding: '0 7px', 'flex-shrink': '0' }, onClick: () => clearKeyPoolCooldown(ep.id) }, '清错解冻'),
@@ -5548,7 +5556,7 @@ return defineComponent({
                       ]);
                     })) : h('div', { class: 'panel-body text-muted', style: { 'font-size': '12.5px' } }, '尚未将自定义 API 模型发布到全局 /v1 路由，点击右上角「选取模型发布到 /v1」即可一键配置。'),
                   ]),
-                  comps.ModelsTab ? h(comps.ModelsTab, { channelMeta: meta.value, models: models.value, accounts: accounts.value, onRefresh: loadAll, onNotify: (m) => emit('notify', m) }) : null,
+                  comps.ModelsTab ? h(comps.ModelsTab, { routeEndpoints: endpoints.value, channelMeta: meta.value, models: models.value, accounts: accounts.value, onRefresh: loadAll, onNotify: (m) => emit('notify', m) }) : null,
                 ])
               : tab.value === 'reports'
                 ? (comps.ReportsTab ? h(comps.ReportsTab, { channelId: 'custom-api', onNotify: (m) => emit('notify', m) }) : null)
@@ -5781,13 +5789,13 @@ return defineComponent({
               studioTab.value === 'models' ? h('div', null, [
                 h('div', { class: 'field' }, [
                   h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px', gap: '6px', 'flex-wrap': 'wrap' } }, [
-                    h('label', { style: { margin: 0 } }, '限定支持模型（留空 = 通配全部模型，逗号分隔，支持 *）'),
+                    h('label', { style: { margin: 0 } }, '限定支持模型（留空按同步目录，显式填 * 允许全部）'),
                     h('div', { class: 'row', style: { gap: '4px', 'flex-wrap': 'wrap' } }, [
-                      h('button', { type: 'button', class: 'cph-capi-pchip', onClick: () => { studioForm.value.supportedModels = ''; } }, '清空(全通配)'),
+                      h('button', { type: 'button', class: 'cph-capi-pchip', onClick: () => { studioForm.value.supportedModels = ''; } }, '清空限制'),
                       ...['deepseek-*', 'claude-*', 'gpt-*', 'glm-*', 'gemini-*'].map((pat) => h('button', { key: pat, type: 'button', class: 'cph-capi-pchip mono', onClick: () => toggleSupportedModelChip(pat) }, pat)),
                     ]),
                   ]),
-                  h('input', { class: 'input mono', value: studioForm.value.supportedModels, onInput: (ev) => { studioForm.value.supportedModels = ev.target.value; }, placeholder: '例如 deepseek-*, claude-sonnet-4-6（留空表示接受全部模型）' }),
+                  h('input', { class: 'input mono', value: studioForm.value.supportedModels, onInput: (ev) => { studioForm.value.supportedModels = ev.target.value; }, placeholder: '例如 deepseek-*, claude-sonnet-4-6（未同步且无映射时留空才通配）' }),
                   studioCandidateModels.value.length > 0 ? h('div', { style: { 'margin-top': '6px' } }, [
                     h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap', marginBottom: '6px' } }, [
                       h('input', { type: 'search', class: 'input', style: { flex: '1 1 155px', height: '30px' }, placeholder: '搜索发现的模型', 'aria-label': '搜索发现的模型', value: modelQuery.value,
@@ -6215,6 +6223,7 @@ return defineComponent({
                       h('span', { class: 'mono', style: { overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap', 'font-size': '12px' }, title: m.id }, m.id),
                       m.routed ? h('span', { class: 'pill green', style: { 'font-size': '10px', padding: '0 5px', 'flex-shrink': '0' } }, '已入路由') : null,
                     ]),
+                    pubAccountId.value && pubPinAccount.value && effectiveUnifiedName(m.id) === m.id && endpointByIdForQuickAdd.value ? renderQuickAdd(endpointByIdForQuickAdd.value, m.id) : null,
                     checked ? h('div', { class: 'row', style: { gap: '5px', 'flex-shrink': '0' } }, [
                       h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, '→ /v1'),
                       h('input', {

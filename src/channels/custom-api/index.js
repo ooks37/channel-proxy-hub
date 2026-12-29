@@ -674,7 +674,18 @@ export function matchCustomApiAccountModel(account, modelName) {
     if (discovered.some((d) => String(d || '').trim().toLowerCase() === lowTarget)) {
         return 'discovered';
     }
+    // An explicit '*' opts into passthrough. A synced catalog (including an
+    // empty one) must never turn a different endpoint into a fallback.
+    if (!supported.length && (Array.isArray(account?.credentials?._discoveredModels) || mapping.size))
+        return false;
     return 'wildcard';
+}
+
+// A blank legacy endpoint is not a declaration of support for an arbitrary
+// global model. Direct requests and explicitly selected endpoints are separate.
+export function hasCustomApiModelRules(account) {
+    const c = account?.credentials;
+    return Array.isArray(c?._discoveredModels) || parseSupportedModels(c?.supportedModels).length > 0 || parseModelMapping(c?.modelMapping).size > 0;
 }
 
 export function getCustomApiMatchTier(account, modelName) {
@@ -709,6 +720,15 @@ export function extractCustomApiSeedModels(account) {
         add(aliasKey, `${aliasKey} → ${targetId}`, aliasKey);
     }
     return out;
+}
+
+export function customApiModelCatalog(a) {
+    const filter = parseSupportedModels(a.credentials?.supportedModels);
+    return [...new Set([
+        ...extractCustomApiSeedModels(a).map(m => m.modelId),
+        ...(Array.isArray(a.credentials?._discoveredModels) ? a.credentials._discoveredModels : []),
+    ])].filter(id => typeof id === 'string' && id.trim() && !id.includes('*') && (!filter.length || matchCustomApiAccountModel(a, id)))
+        .map(id => ({ modelId: id, mappedModel: resolveCustomApiMappedModel(a, id) }));
 }
 
 export function resolveCustomApiMappedModel(account, requestedModel) {
@@ -1240,7 +1260,7 @@ export function createCustomApiChannel(transport) {
                         { label: 'Authorization: <key>（无 Bearer 前缀）', value: 'raw' },
                     ],
                 },
-                { key: 'supportedModels', label: '限定支持模型（逗号分隔，支持 * 通配，留空表示通配全部）', type: 'text', required: false, placeholder: '如 deepseek-* 或 gpt-4o, claude-sonnet-4-6（留空=所有模型）' },
+                { key: 'supportedModels', label: '限定支持模型（逗号分隔，支持 * 通配，留空按同步目录，未配置且未同步时通配）', type: 'text', required: false, placeholder: '如 deepseek-* 或 gpt-4o, claude-sonnet-4-6（* = 所有模型）' },
                 { key: 'modelMapping', label: '模型名映射（可选，格式 alias=upstream）', type: 'text', required: false, placeholder: '如 claude-sonnet-4-6=anthropic/claude-sonnet-4' },
                 { key: 'customHeaders', label: '自定义请求头 JSON（可选）', type: 'text', required: false, placeholder: '{"HTTP-Referer":"https://example.com","X-Title":"MyApp"}' },
                 { key: 'weight', label: '轮询权重（1-100，用于加权轮询，默认 10）', type: 'text', default: '10', required: false, placeholder: '10' },
@@ -1317,6 +1337,7 @@ export function createCustomApiChannel(transport) {
             const lblPart = pickedKey.label ? `(${pickedKey.label})` : '';
             const keyTag = pickedKey.total > 1 ? ` · Key #${pickedKey.index + 1}/${pickedKey.total}${lblPart}` : (lblPart ? ` · ${pickedKey.label}` : '');
             const keyMeta = {
+                resolvedModel: mappedModel,
                 selectedKey: pickedKey.key,
                 selectedKeyIndex: pickedKey.index,
                 selectedKeyFingerprint: pickedKey.fingerprint || '',
@@ -1889,10 +1910,11 @@ export function createCustomApiChannel(transport) {
             try {
                 const { res } = await fetchModelsWithKeyRotation(account, upstreamProto, baseUrl, 20_000);
                 if (res.status === 401 || res.status === 403) {
-                    throw new Error(`同步模型鉴权失败 (HTTP ${res.status}): ${res.data?.error?.message || res.data?.message || 'API Key 无效'}`);
+                    throw Object.assign(new Error(`同步模型鉴权失败 (HTTP ${res.status})，请检查端点凭据和访问权限`), { statusCode: res.status });
                 }
                 if (res.status >= 200 && res.status < 300) {
-                    list = Array.isArray(res.data?.data) ? res.data.data : Array.isArray(res.data?.models) ? res.data.models : Array.isArray(res.data) ? res.data : [];
+                    list = [res.data?.data, res.data?.models, res.data].find(Array.isArray);
+                    if (!list) throw Object.assign(new Error('远端 /models 未返回有效的模型列表'), { invalidCatalog: true });
                 }
                 else if (supportedFilter.length === 0 && mapping.size === 0) {
                     const prevDiscovered = Array.isArray(account?.credentials?._discoveredModels) ? account.credentials._discoveredModels : [];
@@ -1905,7 +1927,7 @@ export function createCustomApiChannel(transport) {
                 }
             }
             catch (err) {
-                if (supportedFilter.length === 0 && mapping.size === 0)
+                if (err?.invalidCatalog || err?.statusCode === 401 || err?.statusCode === 403 || (supportedFilter.length === 0 && mapping.size === 0))
                     throw err;
             }
 
@@ -1914,7 +1936,7 @@ export function createCustomApiChannel(transport) {
             for (const m of list) {
                 if (upstreamProto === 'google-gemini' && Array.isArray(m?.supportedGenerationMethods) && !m.supportedGenerationMethods.includes('generateContent') && !m.supportedGenerationMethods.includes('predict'))
                     continue;
-                const id = String(m?.id || m?.model || m?.name || '').trim().replace(/^models\//i, '');
+                const id = String(typeof m === 'string' ? m : m?.id || m?.model || m?.name || '').trim().replace(/^models\//i, '');
                 if (!id || seen.has(id.toLowerCase()))
                     continue;
                 if (supportedFilter.length > 0 && !supportedFilter.some((pat) => globMatch(pat, id)))
@@ -1928,6 +1950,8 @@ export function createCustomApiChannel(transport) {
                     capabilities: inferCapabilitiesFromRemoteModel(m),
                 });
             }
+            if (list.length && !out.length && !supportedFilter.length && !mapping.size)
+                throw new Error('远端 /models 没有可识别的模型 ID，已保留原目录');
             // Also materialize explicit non-wildcard supportedModels & mapping keys so users can click-test them immediately
             // Keep upstreamId equal to modelId so per-account modelMapping runs inside prepareChatRequest without breaking multi-endpoint routing
             for (const pat of supportedFilter) {
@@ -1935,6 +1959,7 @@ export function createCustomApiChannel(transport) {
                     continue;
                 seen.add(pat.toLowerCase());
                 out.push({
+                    localSeed: true,
                     modelId: pat,
                     upstreamId: pat,
                     displayName: pat,
@@ -1947,6 +1972,7 @@ export function createCustomApiChannel(transport) {
                     continue;
                 seen.add(aliasKey);
                 out.push({
+                    localSeed: true,
                     modelId: aliasKey,
                     upstreamId: aliasKey,
                     displayName: `${aliasKey} → ${targetId}`,

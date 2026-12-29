@@ -1,7 +1,7 @@
 import { refreshCurrentAccount } from '../core/router/single-flight-refresh.js';
 import crypto from 'node:crypto';
 import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
-import { matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, countHealthyCustomApiKeys, acquireCustomApiKeySlot, releaseCustomApiKeySlot, isCustomApiPoolSaturationError } from '../channels/custom-api/index.js';
+import { hasCustomApiModelRules, matchCustomApiAccountModel, recordCustomApiLatency, recordCustomApiKeyResult, markCustomApiKeyFailed, countHealthyCustomApiKeys, acquireCustomApiKeySlot, releaseCustomApiKeySlot, isCustomApiPoolSaturationError } from '../channels/custom-api/index.js';
 import { matchesAllowedModelList } from '../db/repos/api-key-repo.js';
 import { NoAvailableAccountError, } from '../core/router/global-smart-router.js';
 import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js';
@@ -827,13 +827,13 @@ export function registerProxyGatewayRoutes(app, deps) {
         }
         return { ok: true, apiKey: null, keyLabel: `channel:${channelId}` };
     };
-    const hasEnabledCustomApiMatch = (modelName) => {
+    const hasEnabledCustomApiMatch = (modelName, requireDeclaration = false) => {
         const reg = deps.modelRepo.findAnyByModelOrAlias('custom-api', modelName);
         if (reg && !reg.enabled)
             return false;
         return deps.accountRepo
             .listByChannel('custom-api')
-            .some((a) => a.enabled && Boolean(matchCustomApiAccountModel(a, modelName)));
+            .some((a) => a.enabled && (!requireDeclaration || hasCustomApiModelRules(a)) && Boolean(matchCustomApiAccountModel(a, modelName)));
     };
     const buildFallbackTargetsForModel = (requestedModel) => {
         const targets = [];
@@ -844,7 +844,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 targets.push({ channelId: cid, upstreamModel: m.upstreamId, priority: prio++, enabled: true });
             }
         }
-        if (!targets.some((t) => t.channelId === 'custom-api') && hasEnabledCustomApiMatch(requestedModel)) {
+        if (!targets.some((t) => t.channelId === 'custom-api') && hasEnabledCustomApiMatch(requestedModel, true)) {
             targets.push({ channelId: 'custom-api', upstreamModel: requestedModel, priority: prio++, enabled: true });
         }
         return targets;
@@ -971,7 +971,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             if (!hint)
                 return null;
             return deps.modelRepo.findAnyByModelOrAlias(cid, hint) ||
-                deps.modelRepo.findNormalizedMatch?.(cid, hint, { includeDisabled }) ||
+                (cid !== 'custom-api' && deps.modelRepo.findNormalizedMatch?.(cid, hint, { includeDisabled })) ||
                 null;
         };
         let forcedUpstreamModel = lookupModel;
@@ -1665,6 +1665,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                     clientHeaders: Object.keys(passthroughHeaders).length > 0 ? passthroughHeaders : undefined,
                 });
                 applyRuntimeProtocolOverrides(lease.channelId, p);
+                // Keep routing/cooldown keys stable; report the model actually sent separately.
+                if (lease.channelId === 'custom-api' || lease.channelId === 'raccoon') {
+                    lease.outboundModel = p.resolvedModel || (typeof p.body?.model === 'string' ? p.body.model : '') || lease.upstreamModel;
+                }
                 // Some adapters raise the output limit when adding reasoning. Respect the reservation.
                 if (budget.hold && !isNonChatReq && p.body && typeof p.body === 'object' && !Buffer.isBuffer(p.body)) {
                     for (const field of ['max_tokens', 'max_completion_tokens', 'max_output_tokens']) {
@@ -1726,7 +1730,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     .header('X-CPH-Channel', lease.channelId)
                     .header('X-CPH-Account', encodeURIComponent(lease.account.name))
                     .header('X-CPH-Proxy', encodeURIComponent(proxyLabel))
-                    .header('X-CPH-Upstream-Model', encodeURIComponent(lease.upstreamModel))
+                    .header('X-CPH-Upstream-Model', encodeURIComponent(lease.outboundModel || lease.upstreamModel))
                     .header('X-CPH-Sticky', lease.stickyHit ? 'hit' : 'miss')
                     .header('X-CPH-Attempts', String(attemptsCount))
                     .header('Access-Control-Expose-Headers', 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache,X-CPH-Context-Est,X-CPH-Context-Routed');
@@ -1995,6 +1999,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     const latencyMs = Date.now() - startMs;
                     attemptsTrace.push({
                         attempt: attempt + 1,
+                        routeModel: lease.routeTargetModel || lease.upstreamModel,
+                        outboundModel: lease.outboundModel || lease.upstreamModel,
                         channelId: lease.channelId,
                         accountId: lease.account.id,
                         accountName: lease.account.name,
@@ -2119,6 +2125,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                             const attemptLatencyMs = Date.now() - startMs;
                             attemptsTrace.push({
                                 attempt: attempt + 1,
+                                routeModel: lease.routeTargetModel || lease.upstreamModel,
+                                outboundModel: lease.outboundModel || lease.upstreamModel,
                                 channelId: lease.channelId,
                                 accountId: lease.account.id,
                                 accountName: lease.account.name,
@@ -2222,6 +2230,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                         }
                         attemptsTrace.push({
                             attempt: attempt + 1,
+                            routeModel: lease.routeTargetModel || lease.upstreamModel,
+                            outboundModel: lease.outboundModel || lease.upstreamModel,
                             channelId: lease.channelId,
                             accountId: lease.account.id,
                             accountName: lease.account.name,
@@ -2278,7 +2288,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         'X-CPH-Channel': lease.channelId,
                         'X-CPH-Account': encodeURIComponent(lease.account.name),
                         'X-CPH-Proxy': encodeURIComponent(proxyLabel),
-                        'X-CPH-Upstream-Model': encodeURIComponent(lease.upstreamModel || statModelLabel),
+                        'X-CPH-Upstream-Model': encodeURIComponent(lease.outboundModel || lease.upstreamModel || statModelLabel),
                         'X-CPH-Sticky': lease.stickyHit ? 'hit' : 'miss',
                         'X-CPH-Attempts': String(attemptsTrace.length + 1),
                     };
@@ -2353,7 +2363,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             stickyHit: lease.stickyHit,
                             attemptsCount: attemptsTrace.length + 1,
                             creditMultiplier: resolveCreditMultiplier(lease),
-                            trace: [...attemptsTrace, { attempt: attemptsTrace.length + 1, channelId: lease.channelId, accountId: lease.account.id, accountName: lease.account.name, proxyLabel, statusCode: finalCode, latencyMs: totalLatency, error: pipeErr, stickyHit: lease.stickyHit }],
+                            trace: [...attemptsTrace, { attempt: attemptsTrace.length + 1, routeModel: lease.routeTargetModel || lease.upstreamModel, outboundModel: lease.outboundModel || lease.upstreamModel, channelId: lease.channelId, accountId: lease.account.id, accountName: lease.account.name, proxyLabel, statusCode: finalCode, latencyMs: totalLatency, error: pipeErr, stickyHit: lease.stickyHit }],
                             disguiseReport: prepared.disguiseReport,
                             _customApiKey: prepared?.selectedKey || undefined,
                             errorMsg: pipeErr || (wasAborted ? '客户端中途断开连接' : null),
@@ -2415,6 +2425,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                             const errSnippet = String(upstreamRes.rawErrorText || '').slice(0, 300);
                             attemptsTrace.push({
                                 attempt: attempt + 1,
+                                routeModel: lease.routeTargetModel || lease.upstreamModel,
+                                outboundModel: lease.outboundModel || lease.upstreamModel,
                                 channelId: lease.channelId,
                                 accountId: lease.account.id,
                                 accountName: lease.account.name,
@@ -2587,6 +2599,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                         const outputTps = computeOutputTps(usage.output, latencyMs, ttftMs);
                         attemptsTrace.push({
                             attempt: attempt + 1,
+                            routeModel: lease.routeTargetModel || lease.upstreamModel,
+                            outboundModel: lease.outboundModel || lease.upstreamModel,
                             channelId: lease.channelId,
                             accountId: lease.account.id,
                             accountName: lease.account.name,
@@ -2645,7 +2659,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             deps.responseCache.set(cacheKey, {
                                 payload,
                                 channelId: lease.channelId,
-                                upstreamModel: lease.upstreamModel,
+                                upstreamModel: lease.outboundModel || lease.upstreamModel,
                                 usage,
                             }, { ttlSec: globalSettings.responseCacheTtlSec, maxEntries: globalSettings.responseCacheMaxEntries });
                         }
@@ -2790,6 +2804,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                         const errSnippet = res.rawText.slice(0, 300);
                         attemptsTrace.push({
                             attempt: attempt + 1,
+                            routeModel: lease.routeTargetModel || lease.upstreamModel,
+                            outboundModel: lease.outboundModel || lease.upstreamModel,
                             channelId: lease.channelId,
                             accountId: lease.account.id,
                             accountName: lease.account.name,
@@ -2902,6 +2918,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const reconstructed = extractReconstructedFromJson(protocol, outPayload);
                 attemptsTrace.push({
                     attempt: attempt + 1,
+                    routeModel: lease.routeTargetModel || lease.upstreamModel,
+                    outboundModel: lease.outboundModel || lease.upstreamModel,
                     channelId: lease.channelId,
                     accountId: lease.account.id,
                     accountName: lease.account.name,
@@ -2960,7 +2978,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     deps.responseCache.set(cacheKey, {
                         payload: outPayload,
                         channelId: lease.channelId,
-                        upstreamModel: lease.upstreamModel,
+                        upstreamModel: lease.outboundModel || lease.upstreamModel,
                         usage,
                     }, { ttlSec: globalSettings.responseCacheTtlSec, maxEntries: globalSettings.responseCacheMaxEntries });
                 }
@@ -3023,6 +3041,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
                 attemptsTrace.push({
                     attempt: attempt + 1,
+                    routeModel: lease.routeTargetModel || lease.upstreamModel,
+                    outboundModel: lease.outboundModel || lease.upstreamModel,
                     channelId: lease.channelId,
                     accountId: lease.account.id,
                     accountName: lease.account.name,
@@ -3166,14 +3186,18 @@ export function registerProxyGatewayRoutes(app, deps) {
                 'X-Accel-Buffering': 'no',
                 'X-Content-Type-Options': 'nosniff',
                 'Referrer-Policy': 'strict-origin-when-cross-origin',
-                'Access-Control-Expose-Headers': 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning',
+                'Access-Control-Expose-Headers': 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Context-Est,X-CPH-Context-Routed',
                 ...(cphRequestId ? { 'X-CPH-Request-Id': cphRequestId } : {}),
                 'X-CPH-Channel': lease.channelId,
                 'X-CPH-Account': encodeURIComponent(lease.account.name),
                 'X-CPH-Proxy': encodeURIComponent(proxyLabel),
-                'X-CPH-Upstream-Model': encodeURIComponent(lease.upstreamModel),
+                'X-CPH-Upstream-Model': encodeURIComponent(lease.outboundModel || lease.upstreamModel),
                 'X-CPH-Sticky': lease.stickyHit ? 'hit' : 'miss',
                 'X-CPH-Attempts': String(priorAttempts.length + 1),
+                ...(lease.contextRouting ? {
+                    'X-CPH-Context-Est': String(lease.contextRouting.estimatedInputTokens),
+                    'X-CPH-Context-Routed': lease.contextRouting.skippedCount ? `${lease.contextRouting.mode}:skip-${lease.contextRouting.skippedCount}` : lease.contextRouting.mode,
+                } : {}),
                 ...(effectiveReasoning ? { 'X-CPH-Reasoning': encodeURIComponent(effectiveReasoning) } : {}),
             };
             if (isApiPath) {
@@ -3304,6 +3328,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                 ...priorAttempts,
                 {
                     attempt: priorAttempts.length + 1,
+                    routeModel: lease.routeTargetModel || lease.upstreamModel,
+                    outboundModel: lease.outboundModel || lease.upstreamModel,
                     channelId: lease.channelId,
                     accountId: lease.account.id,
                     accountName: lease.account.name,
@@ -3419,16 +3445,12 @@ export function registerProxyGatewayRoutes(app, deps) {
     const exposedModelId = (patterns, id, aliases) => matchesAllowedModelList(patterns, id)
         ? id : (aliases || []).map(String).find(alias => matchesAllowedModelList(patterns, alias));
     const getUsableAccountsForModel = (cid, modelHint, accountId, now) => {
-        const accs = deps.accountRepo
-            .listByChannel(cid)
-            .filter((a) => a.enabled && (!accountId || a.id === accountId));
-        if (!accs.length)
-            return [];
-        return accs.filter(a => deps.router.isAvailableForModel(a, modelHint, now));
+        return deps.router.accountsForTarget({channelId: cid, accountId, upstreamModel: modelHint})
+            .filter(a => deps.router.isAvailableForModel(a, modelHint, now));
     };
     const isCatalogModelEnabled = (cid, modelHint) => {
         if (cid === 'custom-api')
-            return true;
+            return deps.modelRepo.findAnyByModelOrAlias(cid, modelHint)?.enabled !== false;
         const catalog = deps.modelRepo.listByChannel(cid);
         if (!catalog.length)
             return true;
@@ -3506,13 +3528,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                 });
             }
         }
-        const disabledRouteKeys = new Set();
+        const reservedRouteKeys = new Set();
         for (const r of allRoutes) {
-            if (!r.enabled) {
-                disabledRouteKeys.add(String(r.unifiedModel || '').trim().toLowerCase());
-                for (const al of r.aliases || [])
-                    disabledRouteKeys.add(String(al || '').trim().toLowerCase());
-            }
+            for (const name of [r.unifiedModel, ...(r.aliases || [])])
+                reservedRouteKeys.add(name.trim().toLowerCase());
         }
         // Fall back to scanning channel catalogs with usable accounts when no global routes exist (or caller explicitly asks ?includeChannels=1)
         if (includeChannels || allRoutes.length === 0 || (list.length === 0 && allRoutes.some((r) => r.enabled))) {
@@ -3524,12 +3543,12 @@ export function registerProxyGatewayRoutes(app, deps) {
                 for (const m of deps.modelRepo.listByChannel(cid)) {
                     if (!m.enabled)
                         continue;
-                    if (!includeChannels && disabledRouteKeys.has(String(m.modelId || '').trim().toLowerCase()))
+                    if (!includeChannels && reservedRouteKeys.has(String(m.modelId || '').trim().toLowerCase()))
                         continue;
                     if (!includeUnusable && !isChannelModelUsable(cid, m, now))
                         continue;
                     const aliasMatch = exposedModelId(allowedModelPats, m.modelId, m.aliases);
-                    if (!aliasMatch)
+                    if (!aliasMatch || (!includeChannels && reservedRouteKeys.has(aliasMatch.toLowerCase())))
                         continue;
                     if (!seen.has(aliasMatch)) {
                         seen.add(aliasMatch);
@@ -3644,7 +3663,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 };
             }
         }
-        if ((!allowedCh || allowedCh.has('custom-api')) && (includeUnusable ? hasEnabledCustomApiMatch(lookupId) : getUsableAccountsForModel('custom-api', lookupId, undefined, now).length > 0)) {
+        if ((!allowedCh || allowedCh.has('custom-api')) && (includeUnusable ? hasEnabledCustomApiMatch(lookupId, true) : getUsableAccountsForModel('custom-api', lookupId, undefined, now).some(hasCustomApiModelRules))) {
             return {
                 id: targetId,
                 object: 'model',

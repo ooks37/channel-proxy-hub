@@ -1,3 +1,4 @@
+import { AddRoute } from './cph-add-route.js?v=1.25.1';
 /* ZYAPI Bespoke Pod Studio Views (OpenCode Zen / ModelScope Studio / Huawei CodeArts Console) */
 /* Breaks out of the legacy ChannelPodView template with domain-native architectures */
 
@@ -1587,7 +1588,7 @@ export function create_OpenCodePodView() {
                                   onClick: () => { playgroundModelId.value = m.modelId; playgroundOpen.value = true; },
                                 }, [h(Icon, { name: 'play', size: 11 }), ' 流式实测']),
                                 h('button', { type: 'button', class: 'btn ghost sm', onClick: () => openTestModal('', m.modelId) }, [h(Icon, { name: 'zap', size: 11 }), ' 快测']),
-                                h('button', { type: 'button', class: 'btn ghost sm', onClick: () => openPublish(m.modelId) }, [h(Icon, { name: 'route', size: 11 }), ' /v1']),
+                                h(AddRoute, { channel: 'opencode', model: m, onNotify: msg => emit('notify', msg), onRefresh: () => loadAll(true) }),
                                 h('button', { type: 'button', class: 'btn ghost sm text-rose', style: { 'margin-left': 'auto' }, onClick: () => deleteModel(m) }, [h(Icon, { name: 'trash', size: 11 })]),
                               ]),
                             ]);
@@ -2439,7 +2440,7 @@ export function create_ModelScopePodView() {
                             h('span', { class: 'text-muted', style: { 'font-size': '11px' } }, (m.capabilities?.credits || '每日免费额度') + (Number(m.capabilities?.maxInputTokens) > 0 ? ` · ${Math.round(Number(m.capabilities.maxInputTokens) / 1000)}K` : '')),
                             h('div', { class: 'row', style: { gap: '4px', 'margin-left': 'auto' } }, [
                               h('button', { type: 'button', class: 'btn sm', onClick: () => { playgroundModelId.value = m.modelId; playgroundOpen.value = true; } }, [h(Icon, { name: 'play', size: 11 }), cat === 'image' ? ' 生图测' : ' 对话测']),
-                              h('button', { type: 'button', class: 'btn ghost sm', onClick: () => openPublish(m.modelId) }, [h(Icon, { name: 'route', size: 11 }), ' /v1']),
+                              h(AddRoute, { channel: cid.value, model: m, onNotify: msg => emit('notify', msg), onRefresh: () => loadAll(true) }),
                             ]),
                           ]),
                         ]);
@@ -3183,7 +3184,7 @@ export function create_CodeArtsPodView() {
                             : null,
                           h('div', { class: 'cph-st-model-foot' }, [
                             h('button', { type: 'button', class: 'btn sm', onClick: () => { playgroundModelId.value = m.modelId; playgroundOpen.value = true; } }, [h(Icon, { name: 'play', size: 11 }), ' 流式实测']),
-                            h('button', { type: 'button', class: 'btn ghost sm', onClick: () => openPublish(m.modelId) }, [h(Icon, { name: 'route', size: 11 }), ' 发布 /v1']),
+                            h(AddRoute, { channel: 'codearts', model: m, onNotify: msg => emit('notify', msg), onRefresh: () => loadAll(true) }),
                           ]),
                         ]);
                       })),

@@ -248,6 +248,9 @@ export function createRaccoonChannel(transport) {
             if (['deepseek-v4-flash-1017', 'deepseek-v4-flash', 'deepseek-v4.1-flash', 'deepseek v4 flash 1017', 'sn-deepseek-v4-1-flash-1017'].includes(lowerCanonical)) {
                 canonicalModel = 'sn-deepseek-v4-1-flash-1017-p';
             }
+            else if (['sn-deepseek-v4-1-flash-1214', 'sn-kimi-k3-2-flash', 'sn-sensenova-6-8-flash-lite', 'sn-sensenova-6-9-flash'].includes(lowerCanonical)) {
+                canonicalModel = `${lowerCanonical}-p`;
+            }
             else if (['glm-5.3', 'zaicoding_glm-5.3', 'glm-5-3', 'sn-glm-5-3'].includes(lowerCanonical)) {
                 canonicalModel = 'sn-glm-5-3-p';
             }
@@ -326,7 +329,7 @@ export function createRaccoonChannel(transport) {
                 return 'concurrency_limited';
             if (status === 429 || status === 402)
                 return 'quota_limited';
-            if (status === 401)
+            if (status === 401 || rawCode === 200003)
                 return 'token_expired';
             const msg = typeof body === 'string' ? body.toLowerCase() : JSON.stringify(body ?? '').toLowerCase();
             if (msg.includes('param model unsupport') || msg.includes('model unsupport')) {
@@ -717,7 +720,9 @@ export function createRaccoonChannel(transport) {
                 timeoutMs: 15_000,
             });
             if (res.status < 200 || res.status >= 300 || (res.data?.code !== undefined && Number(res.data.code) !== 0)) {
-                throw new Error(`同步小浣熊模型目录失败 (HTTP ${res.status}${res.data?.code !== undefined ? `, code=${res.data.code}` : ''})`);
+                const error = new Error(`同步小浣熊模型目录失败 (HTTP ${res.status}${res.data?.code !== undefined ? `, code=${res.data.code}` : ''})`);
+                if (Number(res.data?.code) === 200003) error.code = 'TOKEN_EXPIRED';
+                throw error;
             }
             const root = res.data?.data && typeof res.data.data === 'object' ? res.data.data : res.data ?? {};
             const allCategories = Array.isArray(root.categories) ? root.categories : [];

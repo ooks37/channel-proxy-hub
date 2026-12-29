@@ -162,7 +162,6 @@ export async function buildApp(options = {}) {
                     { channelId: 'raccoon', upstreamModel: 'sn-deepseek-v4-1-flash-1017', priority: 1, enabled: true },
                     { channelId: 'workbuddy-cn', upstreamModel: 'deepseek-v4.1-flash', priority: 2, enabled: true },
                     { channelId: 'workbuddy-intl', upstreamModel: 'deepseek-v4.1-flash', priority: 3, enabled: true },
-                    { channelId: 'modelscope-cn', upstreamModel: 'deepseek-ai/DeepSeek-V3.2', priority: 4, enabled: true },
                 ],
             });
         }
@@ -170,24 +169,31 @@ export async function buildApp(options = {}) {
     }
     const refreshMutex = new SingleFlightRefreshMutex();
     const notifier = new WebhookNotifier({ getSettings: () => globalSettingsRepo.get() });
+    const resolveCanonicalModel = (cid, model) => {
+        if (cid === 'custom-api') return model; // per-endpoint mapping runs after selection
+        const exact = modelRepo.findAnyByModelOrAlias(cid, model);
+        return exact?.upstreamId || modelRepo.findNormalizedMatch(cid, model)?.upstreamId || model;
+    };
+    const lookupModel = (cid, model) => modelRepo.findAnyByModelOrAlias(cid, model) ||
+        (cid !== 'custom-api' ? modelRepo.findNormalizedMatch(cid, model, { includeDisabled: true }) : null);
     const router = new GlobalSmartRouter({
         getGlobalSettings: () => globalSettingsRepo.get(),
         findRoute: (model) => routerRepo.findByModelOrAlias(model),
         findAnyRoute: (model) => routerRepo.findAnyByModelOrAlias(model),
         listChannelAccounts: (cid) => accountRepo.listByChannel(cid),
         getChannelConfig: (cid) => configRepo.getOrCreate(cid),
-        resolveCanonicalModel: (cid, model) => { const ex = modelRepo.findAnyByModelOrAlias(cid, model); return (ex && ex.enabled ? ex.upstreamId : null) || modelRepo.findNormalizedMatch?.(cid, model)?.upstreamId || ex?.upstreamId || model; },
+        resolveCanonicalModel,
         isModelEnabled: (cid, model) => {
-            const m = modelRepo.findAnyByModelOrAlias(cid, model) || modelRepo.findNormalizedMatch?.(cid, model, { includeDisabled: true });
+            const m = lookupModel(cid, model);
             return m ? m.enabled !== false : true;
         },
         resolveModelContextLimit: (cid, model) => {
-            const m = modelRepo.findAnyByModelOrAlias(cid, model) || modelRepo.findNormalizedMatch?.(cid, model, { includeDisabled: true });
+            const m = lookupModel(cid, model);
             const cap = Number(m?.capabilities?.maxInputTokens || 0);
             return Number.isFinite(cap) && cap > 0 ? cap : null;
         },
         resolveModelMultiplier: (cid, model) => {
-            const m = modelRepo.findAnyByModelOrAlias(cid, model) || modelRepo.findNormalizedMatch?.(cid, model, { includeDisabled: true });
+            const m = lookupModel(cid, model);
             const raw = m?.capabilities?.credits ?? m?.capabilities?.creditRatio ?? null;
             if (raw == null) return null;
             const s = String(raw).trim().toLowerCase();
@@ -205,7 +211,7 @@ export async function buildApp(options = {}) {
         notifier,
     });
     accountLimiter.setRuntimeHooks({
-        resolveCanonicalModel: (cid, model) => { const ex = modelRepo.findAnyByModelOrAlias(cid, model); return (ex && ex.enabled ? ex.upstreamId : null) || modelRepo.findNormalizedMatch?.(cid, model)?.upstreamId || ex?.upstreamId || model; },
+        resolveCanonicalModel,
         getInFlightCount: (accId, modelScope, cid) => router.getInFlightCountForModel(accId, modelScope, cid),
     });
     const scheduler = new ChannelScheduler(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier);

@@ -162,8 +162,9 @@ export function computeSafeInputBudget(maxInputTokens, requestedMaxOutputTokens 
     const cap = Number(maxInputTokens || 0);
     if (!Number.isFinite(cap) || cap <= 0) return null;
     const safetyRatioCap = Math.floor(cap * 0.92);
-    const outReserve = Math.min(Math.max(2048, Number(requestedMaxOutputTokens || 4096)), Math.floor(cap * 0.12));
-    return Math.max(4096, Math.min(safetyRatioCap, cap - outReserve));
+    // Reserve the requested output even for large generations (e.g. 100K on 512K).
+    const outReserve = Math.max(1, Number(requestedMaxOutputTokens || 4096));
+    return Math.max(0, Math.min(safetyRatioCap, cap - outReserve));
 }
 
 export class ContextLimitLearner {

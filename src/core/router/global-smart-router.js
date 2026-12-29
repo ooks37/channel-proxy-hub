@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { buildSmoothWeightedOrder, getEffectiveNearestExpiryAt, getShortTermExpiringInfo, isAccountEligible, sortEligibleAccounts } from './account-selector.js';
-import { resolveCustomApiMappedModel, matchCustomApiAccountModel, getCustomApiMatchTier, getCustomApiWeight, getCustomApiLatencyMs } from '../../channels/custom-api/index.js';
+import { hasCustomApiModelRules, resolveCustomApiMappedModel, matchCustomApiAccountModel, getCustomApiMatchTier, getCustomApiWeight, getCustomApiLatencyMs } from '../../channels/custom-api/index.js';
 import { computeSafeInputBudget, ContextLimitLearner } from './context-window.js';
 const MAX_WAITERS = 256;
 const ADAPTIVE_CAP_IDLE_RESET_MS = 5 * 60_000;
@@ -552,10 +552,15 @@ export class GlobalSmartRouter {
             return true;
         return false;
     }
+    accountsForTarget(target) {
+        const accounts = this.deps.listChannelAccounts(target.channelId);
+        const pin = String(target.accountId || '').trim();
+        if (pin) return accounts.filter(a => a.id === pin);
+        if (target.channelId !== 'custom-api' || !target.upstreamModel || accounts.length < 2) return accounts;
+        return accounts.filter(hasCustomApiModelRules);
+    }
     isTargetModelEnabled(channelId, upstreamModel) {
-        if (channelId === 'custom-api')
-            return true;
-        if (!this.deps.isModelEnabled)
+        if (!upstreamModel || !this.deps.isModelEnabled)
             return true;
         return this.deps.isModelEnabled(channelId, upstreamModel) !== false;
     }
@@ -658,13 +663,13 @@ export class GlobalSmartRouter {
         if (!target) return null;
         const explicit = Number(target.maxContextTokens || 0);
         if (Number.isFinite(explicit) && explicit > 0) return Math.round(explicit);
-        const learned = this.contextLimits.getLearnedLimit(target.channelId, target.upstreamModel, target.accountId || '');
+        const learned = this.contextLimits.getLearnedLimit(target.channelId, target.channelId === 'custom-api' ? target.upstreamModel : this.canonicalModel(target.channelId, target.upstreamModel), target.accountId || '');
         const catalog = this.deps.resolveModelContextLimit?.(target.channelId, target.upstreamModel) ?? null;
         if (learned && catalog) return Math.min(learned, catalog);
         return learned || catalog || null;
     }
     recordContextOverflow(channelId, upstreamModel, estInputTokens, errText = '', accountId = '') {
-        return this.contextLimits.recordOverflow(channelId, upstreamModel, estInputTokens, errText, accountId);
+        return this.contextLimits.recordOverflow(channelId, channelId === 'custom-api' || !upstreamModel ? upstreamModel : this.canonicalModel(channelId, upstreamModel), estInputTokens, errText, accountId);
     }
     listLearnedContextLimits() {
         return this.contextLimits.listAll();
@@ -690,7 +695,7 @@ export class GlobalSmartRouter {
         const overflowed = [];
         let promotedLowContext = false;
 
-        if (enabledTargets.length > 1) {
+        if (enabledTargets.length > 0) {
             const fitting = [];
             for (const t of enabledTargets) {
                 const maxCtx = this.getTargetMaxContextTokens(t);
@@ -742,6 +747,7 @@ export class GlobalSmartRouter {
                     mode = 'best-fit-short';
                 }
             } else if (overflowed.length > 0) {
+                // Estimates are advisory; if nothing fits, let the largest provider decide.
                 activeTargets = [...overflowed]
                     .sort((a, b) => (b.maxContextTokens || 0) - (a.maxContextTokens || 0))
                     .map((o, idx) => ({ ...o.target, priority: idx + 1 }));
@@ -786,7 +792,7 @@ export class GlobalSmartRouter {
         }
         const estTokens = Number(context.estimatedInputTokens || 0);
         const reqMaxOut = Number(context.requestedMaxOutputTokens || 4096);
-        const enabledNow = route.targets.filter((t) => t.enabled);
+        const enabledNow = route.targets.filter((t) => t.enabled && this.isTargetModelEnabled(t.channelId, t.upstreamModel));
         const tiered = this._applyContextTiering(enabledNow, estTokens, reqMaxOut, route.unifiedModel);
         let stickyScope = tiered.stickyScope;
         let contextRouting = null;
@@ -794,8 +800,8 @@ export class GlobalSmartRouter {
             route = { ...route, targets: tiered.activeTargets };
             contextRouting = {
                 estimatedInputTokens: estTokens,
-                skippedCount: tiered.overflowed.length,
-                skippedTargets: tiered.overflowed.map((o) => ({
+                skippedCount: tiered.mode === 'largest-fallback' ? 0 : tiered.overflowed.length,
+                skippedTargets: tiered.mode === 'largest-fallback' ? [] : tiered.overflowed.map((o) => ({
                     channelId: o.target.channelId,
                     upstreamModel: o.target.upstreamModel,
                     maxContextTokens: o.maxContextTokens,
@@ -842,10 +848,7 @@ export class GlobalSmartRouter {
         for (const t of enabledTargets) {
             if (!this.isTargetModelEnabled(t.channelId, t.upstreamModel))
                 continue;
-            const pinnedAcc = t.accountId ? String(t.accountId).trim() : '';
-            for (const acc of this.deps.listChannelAccounts(t.channelId)) {
-                if (pinnedAcc && acc.id !== pinnedAcc)
-                    continue;
+            for (const acc of this.accountsForTarget(t)) {
                 if (!acc.enabled || excludeAccountIds?.has(acc.id))
                     continue;
                 if (t.channelId === 'custom-api' && !matchCustomApiAccountModel(acc, t.upstreamModel))
@@ -884,10 +887,7 @@ export class GlobalSmartRouter {
         for (const t of enabledTargets) {
             if (!this.isTargetModelEnabled(t.channelId, t.upstreamModel))
                 continue;
-            const pinnedAcc = t.accountId ? String(t.accountId).trim() : '';
-            for (const acc of this.deps.listChannelAccounts(t.channelId)) {
-                if (pinnedAcc && acc.id !== pinnedAcc)
-                    continue;
+            for (const acc of this.accountsForTarget(t)) {
                 if (!acc.enabled || excludeAccountIds?.has(acc.id))
                     continue;
                 if (t.channelId === 'custom-api' && !matchCustomApiAccountModel(acc, t.upstreamModel))
@@ -1009,6 +1009,7 @@ export class GlobalSmartRouter {
         let enabledAccounts = 0;
         let disabledAccounts = 0;
         let disabledModelTargets = 0;
+        let unsupported = 0;
         let busyCount = 0;
         let zeroCredits = 0;
         let limiterBlocked = 0;
@@ -1020,15 +1021,13 @@ export class GlobalSmartRouter {
                 disabledModelTargets++;
                 continue;
             }
-            const pinnedTargetAcc = t.accountId ? String(t.accountId).trim() : '';
-            for (const acc of this.deps.listChannelAccounts(t.channelId)) {
-                if (pinnedTargetAcc && acc.id !== pinnedTargetAcc)
-                    continue;
+            for (const acc of this.accountsForTarget(t)) {
                 if (!acc.enabled) {
                     disabledAccounts++;
                     continue;
                 }
                 if (t.channelId === 'custom-api' && !matchCustomApiAccountModel(acc, t.upstreamModel)) {
+                    unsupported++;
                     continue;
                 }
                 enabledAccounts++;
@@ -1068,7 +1067,8 @@ export class GlobalSmartRouter {
         const parts = [];
         let retryAfterSec;
         if (enabledAccounts === 0) {
-            if (disabledModelTargets > 0 && disabledAccounts === 0) {
+            if (unsupported) parts.push(`${unsupported} 个端点不支持目标模型，请检查同步目录或模型映射`);
+            else if (disabledModelTargets > 0 && disabledAccounts === 0) {
                 parts.push(`${disabledModelTargets} 个目标模型已在对应专区停用`);
             }
             else {
@@ -1115,11 +1115,8 @@ export class GlobalSmartRouter {
         const collectCandidates = () => {
             const list = [];
             for (const target of enabledTargets) {
-                const pinnedAcc = target.accountId ? String(target.accountId).trim() : '';
-                const accs = this.deps.listChannelAccounts(target.channelId);
+                const accs = this.accountsForTarget(target);
                 for (const acc of accs) {
-                    if (pinnedAcc && acc.id !== pinnedAcc)
-                        continue;
                     if (this.isEligibleForModel(acc, target.upstreamModel, now, excludeAccountIds)) {
                         const canon = this.canonicalModel(target.channelId, target.upstreamModel);
                         list.push({
@@ -1164,7 +1161,7 @@ export class GlobalSmartRouter {
                     ? null
                     : enabledTargets.find((t) => t.channelId === sticky.channelId && t.upstreamModel === sticky.upstreamModel && (!t.accountId || t.accountId === sticky.accountId));
                 if (target) {
-                    const accounts = this.deps.listChannelAccounts(sticky.channelId);
+                    const accounts = this.accountsForTarget(target);
                     const acc = accounts.find((a) => a.id === sticky.accountId);
                     if (acc && this.isEligibleForModel(acc, target.upstreamModel, now, excludeAccountIds) && allowStickyForExpiringStrategy(target, acc)) {
                         const canon = this.canonicalModel(target.channelId, target.upstreamModel);
@@ -1228,11 +1225,8 @@ export class GlobalSmartRouter {
         if (route.strategy === 'global-expiry-first') {
             const candidates = [];
             for (const target of enabledTargets) {
-                const pinnedAcc = target.accountId ? String(target.accountId).trim() : '';
-                const accs = this.deps.listChannelAccounts(target.channelId);
+                const accs = this.accountsForTarget(target);
                 for (const acc of accs) {
-                    if (pinnedAcc && acc.id !== pinnedAcc)
-                        continue;
                     if (this.isEligibleForModel(acc, target.upstreamModel, now, excludeAccountIds)) {
                         const canon = this.canonicalModel(target.channelId, target.upstreamModel);
                         candidates.push({
@@ -1304,10 +1298,8 @@ export class GlobalSmartRouter {
                 .map((x) => x.target);
             let sunkFallback = null;
             for (const target of costOrdered) {
-                const pinnedAcc = target.accountId ? String(target.accountId).trim() : '';
-                const accs = this.deps
-                    .listChannelAccounts(target.channelId)
-                    .filter((a) => (!pinnedAcc || a.id === pinnedAcc) && this.isEligibleForModel(a, target.upstreamModel, now, excludeAccountIds));
+                const accs = this.accountsForTarget(target)
+                    .filter((a) => this.isEligibleForModel(a, target.upstreamModel, now, excludeAccountIds));
                 if (accs.length === 0)
                     continue;
                 const cCfg = this.deps.getChannelConfig?.(target.channelId);
@@ -1344,9 +1336,8 @@ export class GlobalSmartRouter {
         let sunkFallback = null;
         for (const target of orderedTargets) {
             const pinnedAcc = target.accountId ? String(target.accountId).trim() : '';
-            let accs = this.deps
-                .listChannelAccounts(target.channelId)
-                .filter((a) => (!pinnedAcc || a.id === pinnedAcc) && this.isEligibleForModel(a, target.upstreamModel, now, excludeAccountIds));
+            let accs = this.accountsForTarget(target)
+                .filter((a) => this.isEligibleForModel(a, target.upstreamModel, now, excludeAccountIds));
             if (accs.length === 0)
                 continue;
             const cCfg = this.deps.getChannelConfig?.(target.channelId);
@@ -1435,7 +1426,7 @@ export class GlobalSmartRouter {
             mode: tiered.mode,
             estimatedInputTokens: estTokens,
             promotedLowContext: tiered.promotedLowContext,
-            skippedForContext: tiered.overflowed.map((o) => ({
+            skippedForContext: tiered.mode === 'largest-fallback' ? [] : tiered.overflowed.map((o) => ({
                 channelId: o.target.channelId,
                 upstreamModel: o.target.upstreamModel,
                 maxContextTokens: o.maxContextTokens,
@@ -1444,7 +1435,7 @@ export class GlobalSmartRouter {
         };
         if (tiered.mode !== 'normal') {
             activeTargets = tiered.activeTargets;
-            for (const o of tiered.overflowed) {
+            for (const o of tiered.mode === 'largest-fallback' ? [] : tiered.overflowed) {
                 skippedTargets.push({
                     channelId: o.target.channelId,
                     upstreamModel: o.target.upstreamModel,
@@ -1461,7 +1452,7 @@ export class GlobalSmartRouter {
             const sticky = this.stickyMap.get(`${effScope}::${sessionKey}`) || this.stickyMap.get(`${stickyScope}::${sessionKey}`);
             if (sticky && sticky.expiresAt > now) {
                 const target = activeTargets.find((t) => t.channelId === sticky.channelId && t.upstreamModel === sticky.upstreamModel && (!t.accountId || t.accountId === sticky.accountId));
-                const acc = target ? this.deps.listChannelAccounts(sticky.channelId).find((a) => a.id === sticky.accountId) : null;
+                const acc = target ? this.accountsForTarget(target).find((a) => a.id === sticky.accountId) : null;
                 const eligible = Boolean(acc && target && this.isEligibleForModel(acc, target.upstreamModel, now));
                 stickyMatch = {
                     found: true,
@@ -1478,7 +1469,7 @@ export class GlobalSmartRouter {
         const rankedCandidates = [];
         for (const t of activeTargets) {
             const pinnedAcc = t.accountId ? String(t.accountId).trim() : '';
-            const allAccs = this.deps.listChannelAccounts(t.channelId).filter((a) => !pinnedAcc || a.id === pinnedAcc);
+            const allAccs = this.accountsForTarget(t);
             const enabledAccs = allAccs.filter((a) => a.enabled);
             if (enabledAccs.length === 0) {
                 skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: pinnedAcc ? (allAccs.length ? '指定端点已停用' : '指定端点不存在') : (allAccs.length > 0 ? '该渠道账号已全部停用' : '该渠道暂无账号') });
@@ -1486,10 +1477,12 @@ export class GlobalSmartRouter {
             }
             const eligibleAccs = enabledAccs.filter((a) => this.isEligibleForModel(a, t.upstreamModel, now));
             if (eligibleAccs.length === 0) {
+                let unsupportedCnt = 0;
                 let cdCnt = 0;
                 let zeroCnt = 0;
                 let busyCnt = 0;
                 for (const a of enabledAccs) {
+                    if (t.channelId === 'custom-api' && !matchCustomApiAccountModel(a, t.upstreamModel)) { unsupportedCnt++; continue; }
                     const canon = this.canonicalModel(t.channelId, t.upstreamModel);
                     if ((a.cooldownUntil && a.cooldownUntil > now) || this.isModelBlockedByCooldown(a, t.upstreamModel, now))
                         cdCnt++;
@@ -1499,6 +1492,7 @@ export class GlobalSmartRouter {
                         busyCnt++;
                 }
                 const parts = [];
+                if (unsupportedCnt) parts.push(`${unsupportedCnt} 个端点不支持此模型`);
                 if (cdCnt > 0) parts.push(`${cdCnt}号冷却`);
                 if (zeroCnt > 0) parts.push(`${zeroCnt}号无余量/模型桶耗尽`);
                 if (busyCnt > 0) parts.push(`${busyCnt}号并发满载`);
@@ -1519,6 +1513,7 @@ export class GlobalSmartRouter {
             const curCursor = this.channelCursors.get(t.channelId) ?? 0;
             const sortedAccs = this.apply429SinkSort(sortEligibleAccounts(eligibleAccs, innerStrategy, this.inFlight, curCursor, now, selectorExtra), t.upstreamModel, now);
             const costEst = this.estimateTargetCost(t, now);
+            const maxContextTokens = this.getTargetMaxContextTokens(t);
             for (const acc of sortedAccs) {
                 const canon = this.canonicalModel(t.channelId, t.upstreamModel);
                 const sunk = Boolean(this.deps.cooldownRepo?.isIn429Sink(acc.id, canon, now) || (canon !== t.upstreamModel && this.deps.cooldownRepo?.isIn429Sink(acc.id, t.upstreamModel, now)));
@@ -1533,6 +1528,8 @@ export class GlobalSmartRouter {
                 };
                 rankedCandidates.push({
                     channelId: t.channelId,
+                    maxContextTokens,
+                    safeInputBudget: computeSafeInputBudget(maxContextTokens, reqMaxOut),
                     targetAccountId: t.accountId || '',
                     ...(t.channelId === 'custom-api' ? { mappedModel: resolveCustomApiMappedModel(acc, t.upstreamModel) } : {}),
                     upstreamModel: t.upstreamModel,

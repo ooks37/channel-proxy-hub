@@ -75,6 +75,8 @@ import {
     clearCustomApiKeyCooldowns,
     clearSingleCustomApiKeyCooldown,
     extractCustomApiSeedModels,
+    matchCustomApiAccountModel,
+    customApiModelCatalog,
     buildCustomApiUrl,
     buildCustomApiHeaders,
     parseCustomHeaders,
@@ -337,7 +339,7 @@ export function registerAdminChannelRoutes(app, deps) {
         if (!current || settings(current.credentials) !== settings(snapshot.credentials)) {
             throw new Error('端点配置已变化，已忽略过期的模型列表，请重新同步');
         }
-        const discovered = models.map(m => String(m.modelId || '').trim()).filter(Boolean).slice(0, 500);
+        const discovered = models.filter(m => !m.localSeed).map(m => String(m.modelId || '').trim()).filter(Boolean);
         deps.accountRepo.update('custom-api', current.id, { credentials: { ...current.credentials, _discoveredModels: discovered } });
     };
     const syncChannelRemoteModels = async (channelId, requestedAccountId) => {
@@ -398,7 +400,7 @@ export function registerAdminChannelRoutes(app, deps) {
             catch (err) {
                 lastSyncErr = err;
                 const msg = String(err?.message || err);
-                if (/\b401\b|\b403\b|unauthorized|expired/i.test(msg) && pod.refreshCredentials) {
+                if ((err?.code === 'TOKEN_EXPIRED' || /\b401\b|\b403\b|unauthorized|expired/i.test(msg)) && pod.refreshCredentials) {
                     try {
                         const refreshedRes = await refreshAccountLocked(channelId, pod, cand);
                         if (refreshedRes?.account) {
@@ -424,9 +426,14 @@ export function registerAdminChannelRoutes(app, deps) {
         let prunedCount = 0;
         for (const rm of remoteModels) {
             const key = rm.modelId.toLowerCase();
-            const prev = existingMap.get(key);
+            // Keep the local ID, aliases and manual limits when the provider toggles only its -p suffix.
+            const alternate = channelId === 'raccoon' && key.startsWith('sn-') ? (key.endsWith('-p') ? key.slice(0, -2) : key + '-p') : null;
+            const prev = existingMap.get(key) || (alternate && !remoteIdSet.has(alternate) && existingMap.get(alternate));
+            if (prev) remoteIdSet.add(prev.modelId.toLowerCase());
             if (prev) {
                 const mergedAliases = Array.from(new Set([...(prev.aliases || []), ...(rm.aliases || [])]));
+                if (alternate && prev.upstreamId.toLowerCase() === alternate && !remoteIdSet.has(alternate) && !mergedAliases.includes(prev.upstreamId))
+                    mergedAliases.push(prev.upstreamId);
                 const prevCaps = prev.capabilities || {};
                 const keepCustomCredits = Boolean(prevCaps.customCredits && prevCaps.credits);
                 const keepCustomCaps = Boolean(prevCaps.customCapabilities);
@@ -499,7 +506,7 @@ export function registerAdminChannelRoutes(app, deps) {
         }
         // Prune legacy / retired upstream models that are no longer in the active catalog (keep user-manual entries)
         // For custom-api, only prune when syncing ALL endpoints with 0 endpoint failures so partial sync never drops sibling models!
-        const safeToPrune = remoteModels.length > 0 && !(channelId === 'custom-api' && (requestedAccountId || hasFailedTargets));
+        const safeToPrune = remoteModels.length > 0 && !hasFailedTargets && !(requestedAccountId && (channelId === 'custom-api' || pod.meta.unionModelSync));
         if (safeToPrune) {
             for (const prev of existing) {
                 if (!remoteIdSet.has(prev.modelId.toLowerCase()) && !prev.capabilities?.manual) {
@@ -826,6 +833,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 todayAvgLatencyMs: Math.round(Number(st?.today_lat ?? 0)),
                 allRequests: Number(st?.all_req ?? 0),
                 allTokens: Number(st?.all_tok ?? 0),
+                catalog: customApiModelCatalog(acc),
                 discoveredModels: discModels,
             };
         });
@@ -1289,7 +1297,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return {
                 ok: true,
                 account: deps.accountRepo.toPublicAccount(freshAcc),
-                discoveredModels: Array.isArray(freshAcc.credentials?._discoveredModels) ? freshAcc.credentials._discoveredModels : [],
+                discoveredModels: customApiModelCatalog(freshAcc).map(m => m.modelId),
                 ...syncRes,
             };
         }
@@ -2138,13 +2146,28 @@ export function registerAdminChannelRoutes(app, deps) {
             : 'channel-then-expiry';
         const pinAccount = Boolean(body.pinAccount);
         const defaultAccId = body.accountId ? String(body.accountId).trim() : '';
-        // Validate the entire batch before creating a model or touching a route.
         const publicationTarget = obj => String(obj?.accountId || '').trim() || (pinAccount ? defaultAccId : '');
+        if (body.quickAdd) {
+            const model = items[0]?.upstreamModel;
+            const ep = defaultAccId && deps.accountRepo.getById('custom-api', defaultAccId);
+            if (items.length !== 1 || !ep?.enabled || !pinAccount || publicationTarget(items[0]) !== ep.id ||
+                !customApiModelCatalog(ep).some(m => m.modelId === model) || deps.modelRepo.getById('custom-api', model)?.enabled === false)
+                return reply.code(409).send({ error: '端点或模型不可用，请刷新模型列表后重试' });
+        }
+        // Validate the entire batch before creating a model or touching a route.
         for (const id of new Set(items.map(publicationTarget))) {
             if (pinAccount && !id) return reply.code(400).send({ error: '精确绑定需要选择端点' });
             if (id && !deps.accountRepo.getById('custom-api', id)) {
                 return reply.code(400).send({ error: '绑定端点已不存在，请刷新后重新选择' });
             }
+        }
+        for (const item of items) {
+            const id = publicationTarget(item);
+            const model = String(typeof item === 'string' ? item : item?.upstreamModel || item?.modelId || item?.unifiedModel || '').trim();
+            if (model && id && !matchCustomApiAccountModel(deps.accountRepo.getById('custom-api', id), model))
+                return reply.code(400).send({ error: `所选端点未声明模型 ${model}，请先同步或更新端点限制` });
+            if (model && deps.modelRepo.findAnyByModelOrAlias('custom-api', model)?.enabled === false)
+                return reply.code(400).send({ error: `自定义 API 模型 ${model} 已停用` });
         }
         const mode = body.mode === 'create-only' ? 'create-only' : 'create-or-append';
         const targetWeight = Math.max(1, Math.min(20, Math.round(Number(body.weight || 1) || 1)));
@@ -2529,6 +2552,11 @@ export function registerAdminChannelRoutes(app, deps) {
         const body = req.body || {};
         const items = Array.isArray(body.models) ? body.models : [];
         if (items.length === 0) return reply.code(400).send({ error: '请先选择至少一个要发布到 /v1 全局路由的模型' });
+        if (body.quickAdd) {
+            const model = deps.modelRepo.getById(channelId, String(items[0]?.unifiedModel || ''));
+            if (items.length !== 1 || !model?.enabled || (model.upstreamId || model.modelId) !== items[0]?.upstreamModel)
+                return reply.code(409).send({ error: '模型已停用或映射已变化，请刷新后重试' });
+        }
         const strategy = ['channel-then-expiry', 'expiring-then-channel', 'global-expiry-first', 'balance-first', 'weighted-rr', 'smart-health', 'cost-first'].includes(body.strategy)
             ? body.strategy
             : 'channel-then-expiry';
