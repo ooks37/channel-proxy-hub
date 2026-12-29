@@ -293,6 +293,8 @@ export function registerAdminChannelRoutes(app, deps) {
     const refreshAccountLocked = async (channelId, pod, acc, opts) => {
         if (!pod?.refreshCredentials)
             return null;
+        // Background probes cannot establish that a WorkBuddy login has expired.
+        if (channelId === 'workbuddy-cn' && !opts?.explicitRefresh) return null;
         const requireEnabled = Boolean(opts?.requireEnabled);
         const run = () => refreshCurrentAccount(deps, channelId, acc, fresh => pod.refreshCredentials(fresh), requireEnabled);
         const res = deps.refreshMutex ? await deps.refreshMutex.runExclusive(acc.id, run) : await run();
@@ -3333,7 +3335,7 @@ export function registerAdminChannelRoutes(app, deps) {
             return reply.code(400).send({ error: `${pod.meta.name} 不支持在线刷新令牌（请直接重新登录或更新凭证）` });
         }
         try {
-            const res = await refreshAccountLocked(channelId, pod, acc);
+            const res = await refreshAccountLocked(channelId, pod, acc, { explicitRefresh: true });
             if (!res?.account) {
                 return reply.code(400).send({ error: '刷新令牌失败（可能缺少 refreshToken 或上游已吊销该会话）' });
             }

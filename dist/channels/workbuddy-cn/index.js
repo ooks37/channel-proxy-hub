@@ -40,7 +40,35 @@ function buildGrowthHeaders(account, override) {
     }
     return headers;
 }
+function isRiskBlock(status, body) {
+    if (typeof body === 'string') {
+        try { body = JSON.parse(body); } catch { /* plain upstream error */ }
+    }
+    if ([body?.code, body?.error?.code, body?.error_code].some(code => String(code).trim() === '11140'))
+        return true;
+    const message = typeof body === 'string' ? body : body?.error?.message ?? body?.message ?? body?.msg;
+    return status === 403 && /异常行为|检测到异常操作|触发风控/.test(message ?? '');
+}
+
 export function createWorkBuddyCnChannel(transport) {
+    let pauseUntil = 0;
+    // Never retain a copy of the refresh secret in the rejection cache.
+    const revoked = new Map();
+    function classifyChatError(status, body) {
+        if (!isRiskBlock(status, body)) {
+            let payload = body;
+            if (typeof body === 'string') {
+                try { payload = JSON.parse(body); } catch { /* gateway text */ }
+            }
+            const code = String(payload?.code ?? payload?.error?.code ?? '');
+            if (code === '12153') return 'session_revoked';
+            const kind = classifyWorkBuddyError(status, payload);
+            if (kind === 'token_expired' && code !== '10112') return 'auth_unconfirmed';
+            return kind;
+        }
+        pauseUntil = Date.now() + 10 * 60_000;
+        return 'risk_blocked';
+    }
     return {
         meta: {
             id: 'workbuddy-cn',
@@ -99,6 +127,8 @@ export function createWorkBuddyCnChannel(transport) {
                 forceUpstreamStream: true,
             };
         },
+        chatPauseMs: () => Math.max(0, pauseUntil - Date.now()),
+        classifyChatError,
         classifyUpstreamError: classifyWorkBuddyError,
         getUpstreamCooldownMs: getWorkBuddyCooldownMs,
         async executeActivity(activityId, account) {
@@ -1471,7 +1501,19 @@ export function createWorkBuddyCnChannel(transport) {
             return out;
         },
         async refreshCredentials(account) {
-            return refreshWorkBuddyCredentials(transport, account, 'cn');
+            const token = String(account.credentials.refreshToken || '').trim();
+            if (!token) return null;
+            const key = crypto.createHash('sha256').update(token).digest('hex');
+            if (revoked.has(key)) throw Object.assign(new Error(revoked.get(key)), { code: 'WB_SESSION_REVOKED' });
+            try {
+                return await refreshWorkBuddyCredentials(transport, account, 'cn');
+            } catch (err) {
+                if (err.code === 'WB_SESSION_REVOKED') {
+                    if (revoked.size >= 4096) revoked.delete(revoked.keys().next().value);
+                    revoked.set(key, err.message);
+                }
+                throw err;
+            }
         },
         async syncModels(account) {
             return syncWorkBuddyModels(transport, account, 'cn');

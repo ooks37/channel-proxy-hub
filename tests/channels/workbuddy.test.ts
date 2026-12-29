@@ -5,6 +5,45 @@ import { createWorkBuddyCnChannel } from '../../src/channels/workbuddy-cn/index.
 import { createWorkBuddyIntlChannel } from '../../src/channels/workbuddy-intl/index.js';
 
 describe('Task 4 / M2: WorkBuddy CN & Intl Pods (5.13.2/5.13.4 Disguise, Real Billing, Refresh & Growth)', () => {
+  it('distinguishes gateway rejections from expiry and stops replaying a revoked refresh token', async () => {
+    const requestJson = vi.fn()
+      .mockResolvedValueOnce({ status: 401, rawText: '<html>Unauthorized</html>' })
+      .mockResolvedValueOnce({ status: 401, data: { code: 12153 } })
+      .mockResolvedValueOnce({ status: 200, data: { data: { accessToken: 'renewed' } } });
+    const cn = createWorkBuddyCnChannel({ requestJson } as any);
+    const account = { credentials: { accessToken: 'current', refreshToken: 'first', expiresAt: 1 } } as any;
+    expect(cn.classifyChatError(401, '<html>Unauthorized</html>')).toBe('auth_unconfirmed');
+    expect(cn.classifyChatError(403, {})).toBe('auth_unconfirmed');
+    expect(cn.classifyChatError(401, { error: { code: '12153' } })).toBe('session_revoked');
+    expect(cn.classifyChatError(401, '{"code":10112}')).toBe('token_expired');
+    await expect(cn.refreshCredentials(account)).rejects.toMatchObject({ code: 'WB_REFRESH_UNCONFIRMED' });
+    for (let n = 0; n < 2; n++) {
+      await expect(cn.refreshCredentials(account)).rejects.toThrow('refresh token revoked');
+    }
+    expect(requestJson).toHaveBeenCalledTimes(2);
+    expect(account.credentials.accessToken).toBe('current');
+    account.credentials.refreshToken = 'replacement';
+    const result = await cn.refreshCredentials(account);
+    expect(result?.credentials).toMatchObject({ accessToken: 'renewed', expiresAt: null });
+  });
+
+  it('pauses CN chat only for explicit risk signals and expires without traffic', () => {
+    vi.useFakeTimers();
+    try {
+      const cn = createWorkBuddyCnChannel({} as any);
+      expect(cn.classifyChatError(403, { code: 10112 })).toBe('token_expired');
+      expect(cn.classifyChatError(429, {})).toBe('quota_limited');
+      expect(cn.chatPauseMs()).toBe(0);
+      for (const body of [{ code: 11140 }, '{"error":{"code":"11140"}}', '检测到异常行为']) {
+        expect(cn.classifyChatError(403, body)).toBe('risk_blocked');
+        expect(cn.chatPauseMs()).toBe(600000);
+        vi.advanceTimersByTime(600001);
+        expect(cn.chatPauseMs()).toBe(0);
+      }
+      expect(createWorkBuddyIntlChannel({} as any).classifyUpstreamError(403, { code: 11140 })).toBe('token_expired');
+    } finally { vi.useRealTimers(); }
+  });
+
   it('replicates exact CN 5.13.2 and Intl 5.13.4 headers including workbuddy-ai CLI/2.181.0', () => {
     const cnAcc: any = {
       id: 'workbuddy-cn-1',

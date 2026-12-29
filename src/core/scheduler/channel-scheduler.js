@@ -606,7 +606,8 @@ export class ChannelScheduler {
                         continue;
                     }
                     try {
-                        const result = await this.refreshAccountLocked(channelId, pod, latestAcc, { requireEnabled: true });
+                        if (channelId === 'workbuddy-cn' && !shouldProactivelyRefreshAccount(channelId, latestAcc)) continue;
+                        const result = await this.refreshAccountLocked(channelId, pod, latestAcc, { requireEnabled: true, explicitRefresh: true });
                         if (result?.skippedDisabled) {
                             continue;
                         }
@@ -849,6 +850,8 @@ export class ChannelScheduler {
     async refreshAccountLocked(channelId, pod, acc, opts) {
         if (!pod?.refreshCredentials)
             return null;
+        // Background probes cannot establish that a WorkBuddy login has expired.
+        if (channelId === 'workbuddy-cn' && !opts?.explicitRefresh) return null;
         const requireEnabled = opts?.requireEnabled !== false;
         const doRefresh = () => refreshCurrentAccount(this, channelId, acc, fresh => pod.refreshCredentials(fresh), requireEnabled);
         const res = this.refreshMutex
