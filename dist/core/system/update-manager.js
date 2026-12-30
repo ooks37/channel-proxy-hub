@@ -177,7 +177,8 @@ export class SystemUpdateManager {
     _execGitSync(args, timeoutMs = 8_000) {
         return execFileSync('git', args, {
             cwd: this.rootDir,
-            env: this._gitEnv,
+            // Status polling must not refresh the index while a checkout holds the write lock.
+            env: args[0] === 'status' ? { ...this._gitEnv, GIT_OPTIONAL_LOCKS: '0' } : this._gitEnv,
             timeout: timeoutMs,
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],
