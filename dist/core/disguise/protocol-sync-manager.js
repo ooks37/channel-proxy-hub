@@ -100,7 +100,6 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'gemini', label: 'Gemini Web (gemini.google.com)', channelId: 'gemini', version: CLIENT_VERSION_DEFAULTS.gemini.version, autoProbe: false },
     { key: 'geminiCli', label: 'Gemini CLI (CloudCode reference)', channelId: 'antigravity', version: CLIENT_VERSION_DEFAULTS.geminiCli.version, autoProbe: true },
     { key: 'antigravity', label: 'Antigravity CLI (agy)', channelId: 'antigravity', version: CLIENT_VERSION_DEFAULTS.antigravity.version, autoProbe: false },
-    { key: 'doubaoWork', label: '豆包工作桌面版', channelId: 'doubao-work', version: CLIENT_VERSION_DEFAULTS.doubao.version, autoProbe: false },
     { key: 'modelscopeIntl', label: 'ModelScope 国际版', channelId: 'modelscope-intl', version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: false },
     { key: 'qoderIntl', label: 'Qoder 国际版', channelId: 'qoder-intl', version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: false },
     { key: 'zcodeIntl', label: 'ZCode 国际版', channelId: 'zcode-intl', version: CLIENT_VERSION_DEFAULTS.zcode.version, autoProbe: false },
@@ -117,6 +116,8 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'nous', label: 'Nous Portal', channelId: 'nous', version: '1.0.0', autoProbe: false },
 ]);
 
+// Work is a channel of the same desktop client, not a second release. Never widen a legacy channel-only override.
+const retiredClient = key => key === 'doubaoWork' || key === 'doubao-work';
 const BUILTIN_BY_KEY = new Map(BUILTIN_CLIENT_CATALOG.map((c) => [c.key, c]));
 
 // Runtime in-memory channel override registry (queried on every outbound gateway request with zero DB hit)
@@ -385,7 +386,7 @@ export class ProtocolSyncManager {
     _syncRuntimeOverrides() {
         runtimeChannelOverrides.clear();
         for (const entry of Object.values(this._state.clients || {})) {
-            if (!entry || entry.enabled === false) continue;
+            if (!entry || entry.enabled === false || retiredClient(entry.key)) continue;
             if ((Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, entry.key) || BUILTIN_BY_KEY.has(entry.key)) && entry.version) {
                 setDynamicClientVersion(entry.key, entry.version, { allowDowngrade: Boolean(entry.allowDowngrade) });
             }
@@ -517,6 +518,7 @@ export class ProtocolSyncManager {
                 key: b.key,
                 label: b.label,
                 channelId: b.channelId,
+                channelIds: b.channelIds || [b.channelId],
                 version: activeVer,
                 builtinVersion: b.version,
                 builtin: true,
@@ -534,6 +536,7 @@ export class ProtocolSyncManager {
             });
         }
         for (const [key, custom] of Object.entries(this._state.clients || {})) {
+            if (retiredClient(key)) continue;
             const base = merged.get(key);
             merged.set(key, {
                 ...(base || {
@@ -715,6 +718,7 @@ export class ProtocolSyncManager {
     // ── Client Protocol CRUD (any built-in or custom client) ──────────────
     upsertClientProtocol(input = {}, opts = {}) {
         const key = sanitizeClientKey(input.key);
+        if (retiredClient(key)) throw new Error('豆包工作与豆包共用 doubao 客户端，不能创建独立版本');
         if (opts.source !== 'protocol-watch-rollback' && this.reviewFor(key)) throw new Error('该客户端有未完成的兼容性审核');
         const builtin = BUILTIN_BY_KEY.get(key);
         const prev = this._state.clients[key] || {};
@@ -1211,6 +1215,10 @@ export class ProtocolSyncManager {
             const rawKey = String(item.key || '').trim();
             if (!rawKey || !/^[A-Za-z][A-Za-z0-9_-]{1,48}$/.test(rawKey)) {
                 skipped.push({ key: rawKey, reason: 'invalid_key' });
+                continue;
+            }
+            if (retiredClient(rawKey)) {
+                skipped.push({ key: rawKey, reason: 'shared_client_doubao' });
                 continue;
             }
             if (!matchesClientFilter(filter, rawKey)) {

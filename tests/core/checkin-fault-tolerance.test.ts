@@ -136,10 +136,12 @@ describe('Check-in & activity full-day fault tolerance', () => {
       f.stats.recordActivity({ channelId: 'workbuddy-cn', accountId: f.acc.id, accountName: f.acc.name, activityId: 'checkin', activityName: '每日签到', success: false, message: '请求超时 (20000ms)', createdAt: morning });
       f.scheduler.journal.set('workbuddy-cn', 'checkin', [f.acc.id], { state: 'exhausted' });
 
-      // 2) reauth-acc failed with 401 at 09:06, then user re-logged in at 11:00 (updated_at > morning)
+      // 2) reauth-acc failed with 401 at 09:06, then user actually changed credentials at 11:00
       f.stats.recordActivity({ channelId: 'workbuddy-cn', accountId: accReauth.id, accountName: accReauth.name, activityId: 'checkin', activityName: '每日签到', success: false, message: 'HTTP 401: Unauthorized', createdAt: morning });
       f.scheduler.journal.set('workbuddy-cn', 'checkin', [accReauth.id], { state: 'failed' });
-      f.db.prepare('UPDATE channel_accounts SET updated_at = ? WHERE id = ?').run(morning + 2 * 3600_000, accReauth.id);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(morning + 2 * 3600_000);
+      try { f.accounts.update('workbuddy-cn', accReauth.id, { credentials: { accessToken: 'renewed' } }); }
+      finally { clock.mockRestore(); }
       f.accounts.invalidate();
 
       // 3) dead-auth failed with permanent APIG.0301 and was NOT re-logged in
@@ -193,5 +195,58 @@ describe('Check-in & activity full-day fault tolerance', () => {
       f.scheduler.stopAll();
       f.db.close();
     }
+  });
+});
+
+
+describe('recovery guardrails', () => {
+  it('only catches up on changed credentials, not a new balance, and skips repeat writes', async () => {
+    const f = makeFixture();
+    const day = beijingDayStart(Date.now());
+    const now = day + 13 * 3600_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const key = 'workbuddy-cn';
+      f.stats.recordActivity({ channelId: key, accountId: f.acc.id, accountName: 'fixture', activityId: 'checkin', activityName: 'checkin', success: false, message: 'HTTP 401', createdAt: now-3600000 });
+      const sweep = () => f.scheduler.runDailyCatchupSweep({ now, recoveryOnly: true });
+      f.accounts.update(key, f.acc.id, { remainCredits: 5, credentials: f.acc.credentials });
+      await sweep();
+      expect(f.pod.executeActivity).not.toHaveBeenCalled();
+      f.accounts.update(key, f.acc.id, { credentials: { accessToken: 'renewed' } });
+      f.accounts.update(key, f.acc.id, { lastError: null });
+      f.pod.executeActivity.mockResolvedValue({ success:false, alreadyCompleted:true, message:'done' });
+      await sweep(); await sweep();
+      expect(f.pod.executeActivity).toHaveBeenCalledTimes(1);
+      expect(f.scheduler.journal.entries(key)).toHaveLength(0);
+    } finally { clock.mockRestore(); f.scheduler.stopAll(); f.db.close(); }
+  });
+  it('skips captcha even if the response also reports a transient failure', async () => {
+    const f = makeFixture();
+    try {
+      f.pod.executeActivity.mockResolvedValue({success:false,message:'HTTP 503',data:{captchaRequired:true}});
+      await f.scheduler.runBatchActivity('workbuddy-cn','checkin',{}, {isScheduled:true});
+      await f.scheduler.runDailyCatchupSweep({force:true});
+      expect(f.pod.executeActivity).toHaveBeenCalledTimes(1);
+      expect(f.scheduler.journal.entries('workbuddy-cn')[0].state).toBe('captcha_required');
+    } finally { f.scheduler.stopAll(); f.db.close(); }
+  });
+  it('isolates failures by job and does not duplicate a successful daily check-in', async () => {
+    const f = makeFixture();
+    const warn = vi.spyOn(console,'error').mockImplementation(()=>{});
+    try {
+      const specs = f.scheduler.scheduleSpecs;
+      const good = specs.get('workbuddy-cn:checkin');
+      specs.clear();
+      specs.set('bad', {...good,channelId:'bad'});
+      specs.set('workbuddy-cn:checkin',good);
+      f.scheduler.registry.bad = f.pod;
+      vi.spyOn(f.stats,'getLatestActivitiesByChannel').mockImplementationOnce(()=>{throw Error('unavailable')});
+      const sweep = await f.scheduler.runDailyCatchupSweep({ now: beijingDayStart(Date.now())+13*3600000,recoveryOnly:true });
+      expect(sweep.ok).toBe(false);
+      expect(sweep.results[1]).toMatchObject({ok:1,attempted:1});
+      delete f.scheduler.registry.bad;
+      await f.scheduler.runDailyCatchupSweep({force:true});
+      expect(f.pod.executeActivity.mock.calls.filter(c=>c[0]==='checkin')).toHaveLength(1);
+    } finally { warn.mockRestore(); f.scheduler.stopAll(); f.db.close(); }
   });
 });

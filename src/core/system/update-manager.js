@@ -196,6 +196,7 @@ export class SystemUpdateManager {
             });
             return { stdout: args.some(arg => /^-[a-z]*z$/.test(arg)) ? String(stdout) : String(stdout || '').trim(), stderr: String(stderr || '').trim() };
         } catch (err) {
+            if (err.killed && args[0] === 'fetch') throw new Error('git fetch timeout');
             throw new Error(formatExecError(err, `git ${args[0] || ''} 执行失败`));
         }
     }
@@ -355,7 +356,7 @@ export class SystemUpdateManager {
                         else this.noteDecision('check-only', result.hasUpdate ? '检测到新版，当前仅检查' : '检查完成，当前仅检查');
                         if (gen !== this._autoCheckGen) return;
                         this.autoFailures = 0;
-                        if (this.autoDecision?.code === 'busy') retryMs = 5 * 60000;
+                        if (['busy', 'preflight', 'fetch-retry'].includes(this.autoDecision?.code)) retryMs = 5 * 60000;
                     } else retryMs = 5 * 60000;
                 } catch {
                     if (gen !== this._autoCheckGen) return;
@@ -414,10 +415,19 @@ export class SystemUpdateManager {
         const local = this.getLocalGitInfo();
         if (local.branch !== cfg.branch || local.commitSha !== result.localSha || local.dirtyFiles.length) return this.noteDecision('changed', '预检期间工作区发生变化，已停止安装');
         if (!this.getConfig().autoInstall) return this.noteDecision('paused', '自动安装已暂停，请检查更新配置');
-        this.startUpdate({ targetSha: result.remoteSha, expectedVersion: result.remoteVersion, automatic: true, runSmokeTest: true });
+        // Persist the claim before launching I/O. Only a confirmed pre-write transport failure may release it.
         this.db.prepare('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)').run(key, result.remoteSha);
+        let job;
+        try {
+            job = this.startUpdate({ targetSha: result.remoteSha, expectedVersion: result.remoteVersion, automatic: true, runSmokeTest: true });
+        } catch (err) {
+            this.db.prepare('DELETE FROM app_meta WHERE key=? AND value=?').run(key, result.remoteSha);
+            throw err;
+        }
         this.noteDecision('started', `已启动 v${result.remoteVersion} 更新`);
-        return true;
+        if (job?.completion) await job.completion;
+        if (job?.status === 'failed' && this.autoDecision?.code === 'started') this.noteDecision('failed', '安装未完成，已保留失败记录');
+        return job?.status !== 'failed';
     }
 
     stopAutoCheck() {
@@ -1472,7 +1482,8 @@ export class SystemUpdateManager {
         };
         this.activeJob = job;
         this._writePersistedState(job);
-        void this._executeUpdateJob(job, config, options);
+        const completion = this._executeUpdateJob(job, config, options);
+        if (options.automatic) Object.defineProperty(job, 'completion', { value: completion });
         return job;
     }
 
@@ -1487,7 +1498,24 @@ export class SystemUpdateManager {
             pushStep('fetch', 'running', `正在从 GitHub (${config.repo}@${config.branch}) 拉取最新代码...`);
             const proxyEnv = this._buildProxyEnvForGit(config.proxyId);
             const fetchTarget = options.automatic ? `https://github.com/${DEFAULT_REPO}.git` : this._resolveFetchTarget(config).target;
-            await this._execGit(['fetch', '--quiet', fetchTarget, config.branch], { env: proxyEnv, timeoutMs: 45_000 });
+            try {
+                await this._execGit(['fetch', '--quiet', fetchTarget, config.branch], { env: proxyEnv, timeoutMs: 45_000 });
+            } catch (err) {
+                // Never replay a failed checkout, build, smoke gate or restart.
+                if (options.automatic && /timed? ?out|timeout|could not resolve|connection (?:reset|refused)|HTTP (?:429|5\d\d)|error: (?:429|5\d\d)|early EOF|network is unreachable/i.test(err.message)) {
+                    const k = 'system_auto_fetch_retries';
+                    this.db.transaction(() => {
+                        const prev = JSON.parse(this.db.prepare('SELECT value FROM app_meta WHERE key=?').get(k)?.value || '{}');
+                        const count = prev.sha === options.targetSha ? Number(prev.count) + 1 : 1;
+                        if (count <= 3) {
+                            this.db.prepare('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)').run(k, JSON.stringify({ sha: options.targetSha, count }));
+                            this.db.prepare('DELETE FROM app_meta WHERE key=? AND value=?').run('system_auto_attempt_sha', options.targetSha);
+                            this.noteDecision('fetch-retry', `拉取中断，工作区未切换，将复查后重试 (${count}/3)`);
+                        }
+                    });
+                }
+                throw err;
+            }
             if (options.automatic && this._execGitSync(['rev-parse', 'FETCH_HEAD']) !== options.targetSha)
                 throw new Error('远端版本已变化，停止本轮自动安装');
 

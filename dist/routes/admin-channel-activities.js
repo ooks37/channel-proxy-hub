@@ -284,7 +284,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                     checkinState: {
                         ...account.checkinState,
                         lastRunAt: Date.now(),
-                        lastSuccess: res.success,
+                        lastSuccess: res.success && !res.data?.skipped,
                         lastMessage: res.message,
                     },
                 });
@@ -295,7 +295,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
             }
             let refreshedQuota = null;
             const quotaStaleOrMissing = account.remainCredits === null || (account.nearestExpiryAt != null && account.nearestExpiryAt <= Date.now());
-            if (res.success && !res.quotaUpdate && actSpec?.category !== 'quota' && actSpec?.category !== 'maintenance' && (!res.alreadyCompleted || Boolean(res.rewardSummary) || quotaStaleOrMissing)) {
+            if (res.success && !res.data?.skipped && !res.quotaUpdate && actSpec?.category !== 'quota' && actSpec?.category !== 'maintenance' && (!res.alreadyCompleted || Boolean(res.rewardSummary) || quotaStaleOrMissing)) {
                 const quotaAct = pod.meta.activities.find((a) => a.category === 'quota');
                 if (quotaAct) {
                     let qTimer = null;
@@ -345,7 +345,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                 proxyUrl: proxy?.url ? redactProxyUrl(proxy.url) : null,
                 activityId,
                 activityName: actSpec?.name ?? activityId,
-                success: res.success,
+                success: res.success && !res.data?.skipped,
                 alreadyCompleted: res.alreadyCompleted,
                 rewardSummary: res.rewardSummary ?? null,
                 message: res.message,

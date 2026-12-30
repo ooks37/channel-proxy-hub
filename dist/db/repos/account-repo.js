@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { randomDesktopDeviceName, randomDesktopModel, randomDigits, randomScreenResolution, } from '../../core/disguise/fingerprint-store.js';
 import { getEffectiveNearestExpiryAt } from '../../core/router/account-selector.js';
 import { decryptCredentialsJson, encryptCredentialsJson, isCredentialEncryptionEnabled, isEncryptedCredentialsString } from '../../core/security/credential-crypto.js';
@@ -761,6 +762,13 @@ export class AccountRepo {
         const safePrio = patch.priority != null && Number.isFinite(Number(patch.priority))
             ? Number(patch.priority)
             : existing.priority;
+        // Ordinary balance, proxy and error writes also advance updated_at. They are not a new login.
+        const checkinState = { ...(patch.checkinState ?? existing.checkinState) };
+        if (patch.credentials && !isDeepStrictEqual(patch.credentials, existing.credentials)) {
+            checkinState.credentialsChangedAt = Date.now();
+        } else if (existing.checkinState?.credentialsChangedAt) {
+            checkinState.credentialsChangedAt = existing.checkinState.credentialsChangedAt;
+        } else delete checkinState.credentialsChangedAt;
         const rawNextWeight = patch.weight !== undefined
             ? patch.weight
             : (channelId === 'custom-api' && patch.credentials?.weight !== undefined ? patch.credentials.weight : existing.weight);
@@ -786,7 +794,7 @@ export class AccountRepo {
                 : null
             : existing.quotaDetail
                 ? JSON.stringify(existing.quotaDetail)
-                : null, JSON.stringify(patch.checkinState ?? existing.checkinState), patch.cooldownUntil !== undefined ? patch.cooldownUntil : existing.cooldownUntil, patch.lastError !== undefined ? patch.lastError : existing.lastError, Date.now(), channelId, accountId);
+                : null, JSON.stringify(checkinState), patch.cooldownUntil !== undefined ? patch.cooldownUntil : existing.cooldownUntil, patch.lastError !== undefined ? patch.lastError : existing.lastError, Date.now(), channelId, accountId);
         this.invalidate(channelId);
         if (patch.credentials !== undefined || patch.enabled !== undefined || patch.proxyId !== undefined || patch.proxyMode !== undefined)
             this.onConfigChange?.();

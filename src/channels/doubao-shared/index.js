@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getDynamicClientVersion, setDynamicClientVersion } from '../../core/disguise/version-sync.js';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
 
@@ -642,9 +642,7 @@ export async function readDoubaoWebContext(doRequest, creds) {
     const webId = isValidDoubaoDeviceId(layout?.launchCore?.web_id);
     const appId = String(layout?.aid || DOUBAO_WEB_AID);
     const pcVersion = typeof layout?.pc_version === 'string' && layout.pc_version.trim() ? layout.pc_version.trim() : getDoubaoPcVersion();
-    if (pcVersion) {
-        setDynamicClientVersion('doubao', pcVersion);
-    }
+    // Session observations must not mutate the shared, release-managed version.
     const setCookies = res.headers?.['set-cookie'] || [];
     const cookieHeader = mergeCookieHeaders(creds.cookieHeader || '', setCookies);
     return {
@@ -944,6 +942,7 @@ export async function runDoubaoWorkCheckin(doRequest, creds) {
             alreadyCompleted: true,
             message: '当前为网页版 Cookie（aid=497858），跳过桌面端签到接口以防触发 710010702 活动风控；对话与模型同步完全正常',
             rewardSummary: '网页态跳过',
+            data: { skipped: true, reason: 'web_only' },
         };
     }
 
@@ -988,7 +987,7 @@ export async function runDoubaoWorkCheckin(doRequest, creds) {
         }
     }
     if (lpCode === 710010702) {
-        return { success: true, alreadyCompleted: true, message: '当前账号暂无可用签到活动（710010702）', rewardSummary: '无活动' };
+        return { success: true, alreadyCompleted: true, message: '当前账号暂无可用签到活动（710010702）', rewardSummary: '无活动', data: { skipped: true, reason: 'no_campaign' } };
     }
 
     // Step 3: Fallback to campaign detail/list + item reward claim (verified in 3294798852/magpie-doubao-work)
@@ -1079,9 +1078,7 @@ export async function initDoubaoQrLogin(doRequest) {
                 const parsed = JSON.parse(m[1].trim().replace(/;$/, ''));
                 const layout = parsed?.loaderData?.chat_layout?.chat_layout || {};
                 webId = isValidDoubaoDeviceId(layout?.launchCore?.web_id);
-                if (typeof layout?.pc_version === 'string' && layout.pc_version.trim()) {
-                    setDynamicClientVersion('doubao', layout.pc_version.trim());
-                }
+
             } catch {}
         }
     } catch {

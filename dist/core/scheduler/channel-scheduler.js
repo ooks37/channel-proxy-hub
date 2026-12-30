@@ -475,6 +475,14 @@ export class ChannelScheduler {
         }
         this.startProactiveRefreshKeepalive();
         this.startDailyCatchupMonitor();
+        // Recover eligible missed daily jobs and renewed sessions without waiting for the next large sweep.
+        clearInterval(this.dailyRecoveryTimer);
+        if (!isTestEnv()) {
+            this.dailyRecoveryTimer = setInterval(() => {
+                void this.runDailyCatchupSweep({ recoveryOnly: true }).catch(() => console.error('[scheduler] daily recovery failed'));
+            }, 10 * 60_000);
+            this.dailyRecoveryTimer.unref?.();
+        }
         this.startLogRetentionCleanup();
         this.startProxyHealthMonitor();
         this.startClientVersionSync();
@@ -491,7 +499,7 @@ export class ChannelScheduler {
             }
         }, { timezone: 'Asia/Shanghai' });
     }
-    async runDailyCatchupSweep({ now = Date.now(), channelIds = null, force = false } = {}) {
+    async runDailyCatchupSweep({ now = Date.now(), channelIds = null, force = false, recoveryOnly = false } = {}) {
         if (this.stopped || this.catchupRunning) return { ok: false, skipped: this.stopped ? 'stopped' : 'running', results: [] };
         this.catchupRunning = true;
         const summary = [];
@@ -500,71 +508,89 @@ export class ChannelScheduler {
             const dayStart = beijingDayStart(now);
             for (const [jobKey, spec] of this.scheduleSpecs) {
                 if (this.stopped) break;
-                const { channelId, expr, windowMeta, activityIds } = spec;
-                if (allowChannels && !allowChannels.has(channelId)) continue;
-                if (windowMeta && !isWithinScheduleWindow(windowMeta, now)) continue;
-                if (!force) {
-                    // Wait until this schedule's first trigger of the current Beijing day has already passed
-                    const [firstDueToday] = computeNextCronRunsMs(expr, 1, dayStart - 60_000, windowMeta);
-                    if (!firstDueToday || firstDueToday > now || beijingDayStart(firstDueToday) !== dayStart) continue;
-                }
-                const pod = this.registry[channelId];
-                if (!pod) continue;
-                const latestByAcc = this.statsRepo?.getLatestActivitiesByChannel?.(channelId) || {};
-                const enabledAccounts = this.accountRepo.listByChannel(channelId).filter((a) => a.enabled);
-                if (!enabledAccounts.length) continue;
-
-                for (const activityId of activityIds) {
-                    if (this.stopped || this.scheduleSpecs.get(jobKey) !== spec) break;
-                    const act = (pod.meta?.activities || []).find((a) => a.id === activityId);
-                    if (!act) continue;
-                    const meta = classifyActivity(channelId, act);
-                    const isDailyCatchupTarget = meta.scheduleKind === 'daily_checkin'
-                        || (meta.scheduleKind === 'scheduled_recurring' && meta.frequency === 'daily');
-                    if (!isDailyCatchupTarget) continue;
-
-                    const journalRows = this.journal.entries(channelId, now);
-                    const eligibleIds = [];
-                    for (const acc of enabledAccounts) {
-                        const last = latestByAcc?.[acc.id]?.[activityId];
-                        if (last && (last.isTodaySuccess || (last.isToday && last.success))) continue;
-                        const prior = journalRows.find((e) => e.activityId === activityId && e.accountId === acc.id);
-                        if (prior && (prior.state === 'running' || prior.state === 'uncertain')) continue;
-                        if (!force && prior?.state === 'retry' && Number(prior.dueAt) > now) continue;
-                        if (last?.isToday && !last.success) {
-                            const msg = String(last.message || '');
-                            if (/\b3007\b|验证码|captcha/i.test(msg)) continue;
-                            if (isActivityAuthFailure(msg)) {
-                                const credsRenewed = Number(acc.updatedAt || 0) > Number(last.createdAt || 0);
-                                if (PERMANENT_AUTH_REVOKED_RE.test(msg) && !credsRenewed) continue;
-                                if (!credsRenewed && !pod.refreshCredentials) continue;
-                            }
-                        }
-                        eligibleIds.push(acc.id);
+                try {
+                    const { channelId, expr, windowMeta, activityIds } = spec;
+                    if (allowChannels && !allowChannels.has(channelId)) continue;
+                    if (windowMeta && !isWithinScheduleWindow(windowMeta, now)) continue;
+                    if (!force) {
+                        // Wait until this schedule's first trigger of the current Beijing day has already passed
+                        const [firstDueToday] = computeNextCronRunsMs(expr, 1, dayStart - 60_000, windowMeta);
+                        if (!firstDueToday || firstDueToday > now || beijingDayStart(firstDueToday) !== dayStart) continue;
+                        if (recoveryOnly && now - firstDueToday < 2 * 60_000) continue;
                     }
-                    if (!eligibleIds.length) continue;
-                    // Clear stale terminal failed/exhausted/expired journal markers so catch-up executes cleanly
-                    const clearable = eligibleIds.filter((id) => {
-                        const p = journalRows.find((e) => e.activityId === activityId && e.accountId === id);
-                        return p && ['failed', 'exhausted', 'expired', 'retry'].includes(p.state);
-                    });
-                    if (clearable.length) this.journal.set(channelId, activityId, clearable, null);
+                    const pod = this.registry[channelId];
+                    if (!pod) continue;
+                    const latestByAcc = this.statsRepo?.getLatestActivitiesByChannel?.(channelId) || {};
+                    const enabledAccounts = this.accountRepo.listByChannel(channelId).filter((a) => a.enabled);
+                    if (!enabledAccounts.length) continue;
 
-                    const res = await this.runBatchActivity(channelId, activityId, undefined, {
-                        isScheduled: true,
-                        onlyPending: true,
-                        onlyAccountIds: eligibleIds,
-                        retryRound: 0,
-                        jobKey,
-                        expectedSpec: spec,
-                    });
-                    const okCount = res.filter((r) => r.success).length;
-                    const entry = { channelId, activityId, at: Date.now(), attempted: res.length, ok: okCount };
-                    this.catchupStats.set(channelId, entry);
-                    summary.push(entry);
+                    for (const activityId of activityIds) {
+                        if (this.stopped || this.scheduleSpecs.get(jobKey) !== spec) break;
+                        const act = (pod.meta?.activities || []).find((a) => a.id === activityId);
+                        if (!act) continue;
+                        const meta = classifyActivity(channelId, act);
+                        const isDailyCatchupTarget = meta.scheduleKind === 'daily_checkin'
+                            || (meta.scheduleKind === 'scheduled_recurring' && meta.frequency === 'daily');
+                        if (!isDailyCatchupTarget || (recoveryOnly && meta.scheduleKind !== 'daily_checkin')) continue;
+
+                        const journalRows = this.journal.entries(channelId, now);
+                        const eligibleIds = [];
+                        for (const acc of enabledAccounts) {
+                            const last = latestByAcc?.[acc.id]?.[activityId];
+                            if (last && (last.isTodaySuccess || (last.isToday && last.success))) continue;
+                            const prior = journalRows.find((e) => e.activityId === activityId && e.accountId === acc.id);
+                            if (prior && (prior.state === 'running' || prior.state === 'uncertain')) continue;
+                            if (!force && prior?.state === 'retry' && Number(prior.dueAt) > now) continue;
+                            if (last?.isToday && last.alreadyCompleted) continue;
+                            if (prior?.state === 'captcha_required') continue;
+                            if (recoveryOnly && prior?.state === 'retry') continue;
+                            if (recoveryOnly && !last?.isToday && prior) continue;
+                            if (last?.isToday && !last.success) {
+                                const msg = String(last.message || '');
+                                if (last.rawDetail?.captchaRequired || /\b3007\b|验证码|captcha/i.test(msg)) continue;
+                                if (isActivityAuthFailure(msg)) {
+                                    const credsRenewed = Number(acc.checkinState?.credentialsChangedAt || 0) > Number(last.createdAt || 0);
+                                    if (recoveryOnly && !credsRenewed) continue;
+                                    if (PERMANENT_AUTH_REVOKED_RE.test(msg) && !credsRenewed) continue;
+                                    if (!credsRenewed) {
+                                        if (!pod.refreshCredentials) continue;
+                                        // A 401 is not a transport failure. Do not resend an unchanged rejected session.
+                                        try {
+                                            const renewed = await this.refreshAccountLocked(channelId, pod, acc, { requireEnabled: true });
+                                            if (!renewed?.account || JSON.stringify(renewed.account.credentials) === JSON.stringify(acc.credentials)) continue;
+                                        } catch { continue; }
+                                    }
+                                } else if (recoveryOnly) continue;
+                            }
+                            eligibleIds.push(acc.id);
+                        }
+                        if (!eligibleIds.length || this.stopped || this.scheduleSpecs.get(jobKey) !== spec) continue;
+                        // Clear stale terminal failed/exhausted/expired journal markers so catch-up executes cleanly
+                        const clearable = eligibleIds.filter((id) => {
+                            const p = journalRows.find((e) => e.activityId === activityId && e.accountId === id);
+                            return p && ['failed', 'exhausted', 'expired', 'retry'].includes(p.state);
+                        });
+                        if (clearable.length) this.journal.set(channelId, activityId, clearable, null);
+
+                        const res = await this.runBatchActivity(channelId, activityId, undefined, {
+                            isScheduled: true,
+                            onlyPending: true,
+                            onlyAccountIds: eligibleIds,
+                            retryRound: 0,
+                            jobKey,
+                            expectedSpec: spec,
+                        });
+                        const okCount = res.filter((r) => r.success && !r.data?.skipped).length;
+                        const entry = { channelId, activityId, at: Date.now(), attempted: res.length, ok: okCount };
+                        this.catchupStats.set(channelId, entry);
+                        summary.push(entry);
+                    }
+                } catch {
+                    summary.push({ channelId: spec.channelId, error: 'schedule_failed' });
+                    console.error('[scheduler] isolated catchup failure', spec.channelId);
                 }
             }
-            return { ok: true, results: summary };
+            return { ok: !summary.some(row => row.error), results: summary };
         }
         finally {
             this.catchupRunning = false;
@@ -866,7 +892,7 @@ export class ChannelScheduler {
         const timer = setTimeout(() => {
             this.retryTimers.delete(key);
             this.retryPlans.delete(key);
-            if (this.stopped || (jobKey && (!spec || this.scheduleSpecs.get(jobKey) !== spec)) || !isWithinScheduleWindow(spec?.windowMeta)) return;
+            if (beijingDayStart(dueAt) !== beijingDayStart(Date.now()) || this.stopped || (jobKey && (!spec || this.scheduleSpecs.get(jobKey) !== spec)) || !isWithinScheduleWindow(spec?.windowMeta)) return;
             const targets = this.journal.entries(channelId).filter(e => e.state === 'retry' && e.activityId === activityId && e.dueAt === dueAt && e.jobKey === jobKey && plan.ids.includes(e.accountId)).map(e=>e.accountId);
             if (!targets.length) return;
             void this.runBatchActivity(channelId,activityId,undefined,{isScheduled:true,onlyAccountIds:targets,retryRound:round,retryDueAt:dueAt,jobKey,expectedSpec:spec})
@@ -1075,7 +1101,7 @@ export class ChannelScheduler {
             (!opts.uncertain || beforeActivitySend(result.message) || isDefiniteRetryableFailure(result.message))) {
             this.scheduleDelayedRetry(channelId,activityId,[accountId],opts.retryRound ?? 0,undefined,opts.jobKey);
         } else {
-            this.journal.set(channelId,activityId,[accountId],pending ? {state:opts.uncertain ? 'uncertain' : 'failed'} : null);
+            this.journal.set(channelId,activityId,[accountId],pending ? {state:result.data?.captchaRequired ? 'captcha_required' : opts.uncertain ? 'uncertain' : isActivityAuthFailure(result.message) ? 'auth_required' : 'failed'} : null);
         }
     }
     async runBatchActivity(channelId, activityId, params, opts) {
@@ -1113,6 +1139,7 @@ export class ChannelScheduler {
                     const last = latestByAcc?.[a.id]?.[activityId];
                     if (!last)
                         return true;
+                    if (last.isToday && last.alreadyCompleted) return false;
                     // One-time activities: once permanently succeeded, always skip on scheduled or onlyPending runs
                     if (actMeta.scheduleKind === 'one_time' || ONE_TIME_ACTIVITY_IDS.has(activityId)) {
                         if (last.everSucceeded || (last.success && last.alreadyCompleted)) {
@@ -1154,16 +1181,18 @@ export class ChannelScheduler {
                 if (!acc?.enabled) continue;
                 const prior = this.journal.entries(channelId).find(e => e.activityId === activityId && e.accountId === acc.id);
                 if (opts?.retryDueAt && (prior?.state !== 'retry' || prior.dueAt !== opts.retryDueAt)) continue;
-                if ((opts?.isScheduled || opts?.onlyPending) && prior && (['running','uncertain'].includes(prior.state) || (prior.state === 'retry' && !opts.retryDueAt))) continue;
+                if ((opts?.isScheduled || opts?.onlyPending) && prior && (['running','uncertain','captcha_required'].includes(prior.state) || (prior.state === 'retry' && !opts.retryDueAt))) continue;
                 this.journal.set(channelId,activityId,[acc.id],{state:'running'});
                 const proxy = acc.proxyMode === 'bound' && acc.proxyId ? this.proxyRepo.getById(acc.proxyId) : null;
                 const safeProxyUrl = redactProxyUrl(proxy?.url);
+                let triedRefresh = false;
                 const tryRefreshAcc = async () => {
-                    if (!pod.refreshCredentials)
+                    if (triedRefresh || !pod.refreshCredentials)
                         return false;
+                    triedRefresh = true;
                     try {
                         const refreshed = await this.refreshAccountLocked(channelId, pod, acc, { requireEnabled: true });
-                        if (refreshed?.account) {
+                        if (refreshed?.account && JSON.stringify(refreshed.account.credentials) !== JSON.stringify(acc.credentials)) {
                             acc = refreshed.account;
                             return true;
                         }
@@ -1196,16 +1225,17 @@ export class ChannelScheduler {
                             throw firstErr;
                         }
                     }
-                    if (!res.success && isActivityAuthFailure(res.message) && (await tryRefreshAcc())) {
+                    if (!res.success && !res.alreadyCompleted && !res.data?.captchaRequired && isActivityAuthFailure(res.message) && (await tryRefreshAcc())) {
                         res = await pod.executeActivity(activityId, acc, params);
                     }
-                    else if (!res.success && (canImmediateRetry || beforeActivitySend(res.message) || isDefiniteRetryableFailure(res.message)) && isTransientCheckinFailure(res.message)) {
+                    else if (!res.success && !res.alreadyCompleted && !res.data?.captchaRequired && (canImmediateRetry || beforeActivitySend(res.message) || isDefiniteRetryableFailure(res.message)) && isTransientCheckinFailure(res.message)) {
                         if (beforeActivitySend(res.message)) {
                             try { this.agentFactory?.evictAccount?.(acc.id); } catch { /* ignore */ }
                         }
                         await sleep(isTestEnv() ? 30 : 1500 + crypto.randomInt(0, 1000));
                         res = await pod.executeActivity(activityId, acc, params);
                     }
+                    if (res.alreadyCompleted && !res.data?.captchaRequired && !res.success) res = { ...res, success: true };
                     const current = this.accountRepo.getById ? this.accountRepo.getById(channelId, acc.id) : acc;
                     if (!current?.enabled || JSON.stringify(current.credentials) !== JSON.stringify(acc.credentials)) {
                         this.journal.set(channelId,activityId,[acc.id],{state:'uncertain'});
@@ -1247,7 +1277,7 @@ export class ChannelScheduler {
                             checkinState: {
                                 ...acc.checkinState,
                                 lastRunAt: Date.now(),
-                                lastSuccess: res.success,
+                                lastSuccess: res.success && !res.data?.skipped,
                                 lastMessage: res.message,
                             },
                         });
@@ -1263,7 +1293,7 @@ export class ChannelScheduler {
                         proxyUrl: safeProxyUrl,
                         activityId,
                         activityName: actSpec?.name ?? activityId,
-                        success: res.success || nonFatalSkip,
+                        success: !res.data?.skipped && (res.success || nonFatalSkip),
                         alreadyCompleted: Boolean(res.alreadyCompleted || nonFatalSkip),
                         rewardSummary: res.rewardSummary ?? null,
                         message: res.message,
@@ -1284,13 +1314,14 @@ export class ChannelScheduler {
                     const uncertainRes = isWrite && !definiteRetryableRes && !isIdempotentDaily && isTransientCheckinFailure(res.message);
                     this.finishActivity(channelId,activityId,acc.id,res,{...opts,uncertain:uncertainRes});
                     // Commit the reward result before the separate quota request. A failed read never replays a claim.
-                    if (res.success && !res.quotaUpdate && actSpec?.category !== 'quota' && actSpec?.category !== 'maintenance' && (!res.alreadyCompleted || Boolean(res.rewardSummary) || needsStaleQuotaSync)) {
+                    if (res.success && !res.data?.skipped && !res.quotaUpdate && actSpec?.category !== 'quota' && actSpec?.category !== 'maintenance' && (!res.alreadyCompleted || Boolean(res.rewardSummary) || needsStaleQuotaSync)) {
                         await this.refreshAccountQuotaBestEffort(channelId, pod, acc);
                     }
                     results.push({
                         accountId: acc.id,
                         accountName: acc.name,
-                        success: res.success,
+                        success: res.success && !res.data?.skipped,
+                        skipped: Boolean(res.data?.skipped),
                         message: res.message,
                         rewardSummary: res.rewardSummary,
                         data: res.data,
@@ -1324,7 +1355,7 @@ export class ChannelScheduler {
                         message,
                     });
                     const definiteRetryableErr = beforeActivitySend(message) || isDefiniteRetryableFailure(message);
-                    this.finishActivity(channelId,activityId,acc.id,{success:false,message},{...opts,uncertain:isWrite && !definiteRetryableErr});
+                    this.finishActivity(channelId,activityId,acc.id,{success:false,message},{...opts,uncertain:isWrite && !definiteRetryableErr && !isActivityAuthFailure(message)});
                     results.push({ accountId: acc.id, accountName: acc.name, success: false, message });
                 }
             }
@@ -1638,6 +1669,7 @@ export class ChannelScheduler {
     }
     stopAll() {
         this.stopped = true;
+        clearInterval(this.dailyRecoveryTimer);
         clearInterval(this.heartbeatTimer);
         clearTimeout(this.recoveryTimer);
         this.recoveryTimer = null;

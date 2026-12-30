@@ -323,6 +323,7 @@ export function create_ActivitiesTabProV2() {
             ? { state: 'done', short: fmtBjClock(last.createdAt).replace('今日 ', ''), label: '正常', cls: 'green', detail: last.rewardSummary || last.message, ts: last.createdAt }
             : { state: 'failed', short: '失败', label: '失败', cls: 'red', detail: last.message, ts: last.createdAt };
         }
+        if (last?.isToday && (last.rawDetail?.skipped || ['网页态跳过', '无活动'].includes(last.rewardSummary))) return { state: 'ineligible', short: '跳过', label: last.rewardSummary || '暂不可签', cls: '', detail: last.message, ts: last.createdAt };
         const todayAlreadySucceeded = Boolean(last && (last.isTodaySuccess || (last.isToday && last.success)));
         if (prev && prev.checkedAt && (!last || !last.isToday || prev.checkedAt >= last.createdAt)) {
           if (prev.status === 'completed') return { state: 'done', short: '已完成', label: prev.label || '今日已完成', cls: 'green', detail: prev.detail || '', ts: prev.checkedAt };
@@ -805,11 +806,11 @@ export function create_ActivitiesTabProV2() {
 
           /* Live Running / Retry Banner */
           h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'margin-bottom': '6px' } },
-            '全天容错策略：超时/网络/5xx 立即重试 1 次 + 7 轮递进退避（5m → 4h，跨午夜前 23:40 末次补签）+ 每日 12:30 / 16:30 / 20:30 / 22:30 自动兜底补签' +
+            '全天容错策略：超时/网络/5xx 立即重试 1 次 + 7 轮递进退避（5m → 4h，跨午夜前 23:40 末次补签）+ 每日 12:30 / 16:30 / 20:30 / 22:30 自动兜底补签；每 10 分钟核对漏签和重新登录的账号' +
             (scheduleStatus.value.catchup ? ` · 最近兜底 ${fmtBjClock(scheduleStatus.value.catchup.at)} (${scheduleStatus.value.catchup.activityId} ${scheduleStatus.value.catchup.ok}/${scheduleStatus.value.catchup.attempted})` : '')),
           scheduleStatus.value.recovery ? h('div',{class:'text-muted'},`重启补签 ${fmtBjClock(scheduleStatus.value.recovery.at)} · ${scheduleStatus.value.recovery.activityId} · 成功 ${scheduleStatus.value.recovery.ok}/${scheduleStatus.value.recovery.attempted}`) : null,
           scheduleStatus.value.review?.length ? h('div',{class:'cph-av2-live-banner'},
-            scheduleStatus.value.review.map((e,i) => h('span',{key:i},`${e.activityId} · ${e.accountName || ""} · ${fmtBjClock(e.at)} · ${{running:'中断待核对',uncertain:'结果未知，请核对后再执行',failed:'执行失败',expired:'重试窗口已结束',exhausted:'重试已用尽'}[e.state] || '待核对'}`))) : null,
+            scheduleStatus.value.review.map((e,i) => h('span',{key:i},`${e.activityId} · ${e.accountName || ""} · ${fmtBjClock(e.at)} · ${{captcha_required:'等待人工验证',auth_required:'登录失效，更新凭据后自动补签',running:'中断待核对',uncertain:'结果未知，请核对后再执行',failed:'执行失败',expired:'重试窗口已结束',exhausted:'重试已用尽'}[e.state] || '待核对'}`))) : null,
           runningList.length > 0 || retryList.length > 0
             ? h('div', { class: 'cph-av2-live-banner' }, [
                 runningList.length > 0 ? h('span', { class: 'pill blue' }, `后台执行中：${runningList.join(', ')}`) : null,
@@ -1211,7 +1212,7 @@ export function create_ActivitiesTabProV2() {
                               h('td', { class: 'tabular text-muted', style: { 'font-size': '11.5px', 'white-space': 'nowrap' } }, fmtBjClock(lg.createdAt)),
                               h('td', { style: { 'font-weight': '600', 'font-size': '12.5px', 'white-space': 'nowrap' } }, lg.accountName || lg.accountId),
                               h('td', { style: { 'font-size': '12px', 'white-space': 'nowrap' } }, lg.activityName || lg.activityId),
-                              h('td', null, [h('span', { class: `pill ${lg.success ? 'green' : 'red'}` }, lg.success ? (lg.alreadyCompleted ? '已签跳过' : '成功') : '失败')]),
+                              h('td', null, [h('span', { class: `pill ${lg.success ? 'green' : 'red'}` }, lg.rawDetail?.skipped || ['网页态跳过', '无活动'].includes(lg.rewardSummary) ? '跳过' : lg.success ? (lg.alreadyCompleted ? '已签跳过' : '成功') : '失败')]),
                               h('td', { style: { 'max-width': '420px', 'font-size': '12px', color: 'var(--ink-secondary)', cursor: 'pointer' }, onClick: () => { expandedLogId.value = expanded ? null : lg.id; } }, [
                                 lg.rewardSummary ? h('span', { class: 'pill green', style: { 'font-size': '10.5px', 'margin-right': '6px' } }, lg.rewardSummary) : null,
                                 h('span', { style: expanded ? { 'white-space': 'pre-wrap', 'word-break': 'break-word' } : {} }, expanded ? (lg.message || '') : String(lg.message || '').slice(0, 90) + (String(lg.message || '').length > 90 ? '…' : '')),
