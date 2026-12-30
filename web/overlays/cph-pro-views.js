@@ -1,9 +1,9 @@
-import { AddRoute } from './cph-add-route.js?v=1.26.1';
-import { healthPanel } from './cph-update-health.js?v=1.26.1';
-import { createVisibility } from './cph-visibility.js?v=1.26.1';
+import { AddRoute } from './cph-add-route.js?v=1.26.2';
+import { healthPanel } from './cph-update-health.js?v=1.26.2';
+import { createVisibility } from './cph-visibility.js?v=1.26.2';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.26.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.26.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.26.2';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.26.2';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 const CPH_APP_VERSION = '1.18.5';
 function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }
@@ -12416,7 +12416,10 @@ export function create_SettingsDisguiseWatchPanel() {
           const deployed = pending?.to === active && pending?.deploy?.status === 'deployed';
           let stateLabel = '已对齐';
           let tone = 'green';
-          if (!live && !pending) { stateLabel = '未巡检'; tone = 'slate'; }
+          if (pending?.deploy?.status === 'rollback_failed') { stateLabel = '回滚未确认'; tone = 'red'; }
+          else if (pending?.deploy?.status === 'verification_pending') { stateLabel = '已写入，待验收'; tone = 'amber'; }
+          else if (pending?.iteration?.phase === 'exhausted') { stateLabel = '重试已耗尽'; tone = 'red'; }
+          else if (!live && !pending) { stateLabel = '未巡检'; tone = 'slate'; }
           else if (live && live.skipped) { stateLabel = '无公开源'; tone = ''; }
           else if (live && live.ok === false) { stateLabel = '探测异常'; tone = 'red'; }
           else if (pending?.review) { stateLabel = '待审核'; tone = 'amber'; }
@@ -12449,9 +12452,9 @@ export function create_SettingsDisguiseWatchPanel() {
         return clientRows.value.filter(c => (!q || [c.label, c.key, c.active, c.baked, c.live?.version].join(' ').toLowerCase().includes(q)) &&
           (filter.value === 'all' || (filter.value === 'pending' ? c.pending : c.stateLabel === filter.value)));
       });
-      const eventLabels = { 'analysis-unverified': '分析未通过', 'update-blocked-manual': '待人工审核', 'update-action-failed': '操作未完成', 'update-ai-upgraded': 'AI 分析后部署', 'update-analyzed': '分析完成', 'update-detected': '发现更新', 'update-resolved': '已同步', 'update-superseded': '新版取代旧待审', 'update-dismissed': '已忽略', 'update-deployed': '已部署', 'update-pushed': '已推送', 'canary-rollback-retry': '金丝雀回滚降级重试', 'rollback-recovery-queued': '流量回滚后排队重试', 'version-quarantined': '异常版本已隔离', 'check-error': '巡检失败' };
+      const eventLabels = { 'traffic-verified': '正式流量验收通过', rollback_failed: '回滚未确认', verification_pending: '等待验收', push_failed: '下游未确认', 'analysis-unverified': '分析未通过', 'update-blocked-manual': '待人工审核', 'update-action-failed': '操作未完成', 'update-ai-upgraded': 'AI 分析后部署', 'update-analyzed': '分析完成', 'update-detected': '发现更新', 'update-resolved': '已同步', 'update-superseded': '新版取代旧待审', 'update-dismissed': '已忽略', 'update-deployed': '已部署', 'update-pushed': '已推送', 'canary-rollback-retry': '金丝雀回滚降级重试', 'rollback-recovery-queued': '流量回滚后待审核', 'version-quarantined': '异常版本已隔离', 'check-error': '巡检失败' };
       const strategyLabels = { 'full-ai-override': 'AI 完整适配', 'version-only-safe': '纯版本安全降级', 'version-only-canary': '纯版本金丝雀验证' };
-      const canaryLabels = { passed: '实网金丝雀通过', offline_verified: '离线配置校验通过', inconclusive: '探活待实时观察', failed: '金丝雀未通过已回滚' };
+      const canaryLabels = { passed: '实网金丝雀通过', offline_verified: '离线配置校验通过', inconclusive: '探活待实时观察', failed: '金丝雀未通过' };
       const auditSummary = computed(() => status.value?.state?.lastAuditSummary || null);
       const auditFindings = computed(() => status.value?.state?.latestAudit?.findings || []);
       const historyRows = computed(() => status.value?.state?.history || []);
@@ -12765,6 +12768,7 @@ export function create_SettingsDisguiseWatchPanel() {
                         ? (c.live.skipped ? '无公开版本探测源（手动/协议同步维护）' : (c.live.ok === false ? `探测失败：${c.live.error || '未知错误'}` : `检测版本 v${c.live.version} · 检测于 ${fmtTimeBj(c.live.checkedAt)}${c.live.dismissed ? ' · 已忽略提醒' : ''}`))
                         : '尚未探测'),
                     c.live?.ok === false && h('div', { class: 'text-muted' }, `连续失败 ${c.live.consecutiveFailures ?? 1} 次 · ${c.live.lastSuccessAt ? `上次成功 ${fmtTimeBj(c.live.lastSuccessAt)}，当时 v${c.live.version}` : '暂无成功时间记录'}`),
+                    c.pending?.deploy?.reason && h('div', { class: 'watch-alert' }, c.pending.deploy.reason),
                     c.pending?.deploy?.status === 'error' && h('div', { class: 'watch-alert' }, c.pending.deploy.error || '部署未完成，请查看操作记录'),
                     c.pending && c.pending.to !== c.active && !c.pending.superseded && !c.pending.deploy && h('div', { class: 'muted' }, status.value.alertOnly ? '仅告警，不自动部署' : !status.value.config.enabled ? '定时巡检已关闭' : !status.value.config.autoDeploy ? '自动部署已关闭' : `待处理版本 v${c.pending.to}`),
                     c.pending?.review ? h('div', { class: 'muted' }, `v${c.pending.review.version} 仍待审核，当前 v${c.active}。请在上游接口状态中复核。`) : null,
@@ -12872,7 +12876,7 @@ export function create_SettingsDisguiseWatchPanel() {
                   h('div', { class: 'cph-cfg-sub' }, '持久化记录各客户端成功收敛、自动降级自愈、金丝雀回滚与异常版本隔离，供后续 AI 分析与重试策略参考'),
                 ]),
                 h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
-                  h('span', { class: 'pill green', style: { 'font-size': '11px' } }, `已收敛 ${experience.value.metrics?.totalConverged ?? 0}`),
+                  h('span', { class: 'pill green', style: { 'font-size': '11px' } }, `最近 25 条事件中探活通过 ${experience.value.metrics?.recentPassed ?? 0}`),
                   h('span', { class: 'pill slate', style: { 'font-size': '11px' } }, `自动修复 ${experience.value.metrics?.totalAutoHealed ?? 0}`),
                   h('span', { class: wt(['pill', (experience.value.metrics?.totalRollbacks ?? 0) > 0 ? 'amber' : 'slate']), style: { 'font-size': '11px' } }, `回滚 ${experience.value.metrics?.totalRollbacks ?? 0}`),
                   h('span', { class: wt(['pill', (experience.value.metrics?.quarantinedCount ?? 0) > 0 ? 'red' : 'slate']), style: { 'font-size': '11px' } }, `已隔离 ${experience.value.metrics?.quarantinedCount ?? 0}`),
@@ -12898,8 +12902,8 @@ export function create_SettingsDisguiseWatchPanel() {
                       style: { 'justify-content': 'space-between', gap: '8px', padding: '5px 10px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '12px', 'flex-wrap': 'wrap' },
                     }, [
                       h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
-                        h('span', { class: wt(['pill', ev.type === 'converged' ? 'green' : ev.type === 'rollback' || ev.type === 'quarantined' ? 'red' : 'amber']), style: { 'font-size': '10.5px' } },
-                          ev.type === 'converged' ? '已收敛' : ev.type === 'rollback' ? '已回滚' : ev.type === 'quarantined' ? '已隔离' : '失败记录'),
+                        h('span', { class: wt(['pill', ev.type === 'converged' && ev.canaryStatus === 'passed' ? 'green' : ev.type === 'rollback' || ev.type === 'quarantined' ? 'red' : 'amber']), style: { 'font-size': '10.5px' } },
+                          ev.type === 'converged' ? (ev.canaryStatus === 'passed' ? '探活通过' : '未确认') : ev.type === 'rollback' ? '已回滚' : ev.type === 'quarantined' ? '已隔离' : '失败记录'),
                         h('span', { style: { color: 'var(--ink-secondary)' } },
                           `${ev.key}${ev.to ? ' v' + ev.to : ''}${ev.strategy ? ' · ' + (strategyLabels[ev.strategy] || ev.strategy) : ''}${ev.canaryStatus ? ' · ' + (canaryLabels[ev.canaryStatus] || ev.canaryStatus) : ''}${ev.reason ? ' · ' + ev.reason : ''}`),
                       ]),

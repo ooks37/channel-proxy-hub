@@ -109,6 +109,7 @@ export class DisguiseWatchManager {
         this.notifier = deps.notifier || null;
         this.experienceStore = deps.experienceStore || new UpgradeExperienceStore({ db: this.db });
         this.onDeployUpdate = typeof deps.onDeployUpdate === 'function' ? deps.onDeployUpdate : null;
+        this.isAcceptedRelease = deps.isAcceptedRelease || null;
         this.onVerifyDeploy = typeof deps.onVerifyDeploy === 'function' ? deps.onVerifyDeploy : null;
         this.onRollbackDeploy = typeof deps.onRollbackDeploy === 'function' ? deps.onRollbackDeploy : null;
         this.onRecordCanary = typeof deps.onRecordCanary === 'function' ? deps.onRecordCanary : null;
@@ -186,9 +187,9 @@ export class DisguiseWatchManager {
         };
         try {
             const row = this.db?.prepare?.('SELECT value FROM app_meta WHERE key = ?')?.get(STATE_META_KEY);
-            if (!row?.value) return fallback;
+            if (!row) return fallback;
             const parsed = safeJsonParse(row.value, null);
-            if (!parsed || typeof parsed !== 'object') return fallback;
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('升级任务状态损坏');
             return {
                 ...fallback,
                 ...parsed,
@@ -199,8 +200,8 @@ export class DisguiseWatchManager {
                 history: Array.isArray(parsed.history) ? parsed.history.slice(0, HISTORY_LIMIT) : [],
             };
         }
-        catch {
-            return fallback;
+        catch (err) {
+            throw new Error('升级任务状态不可读，已停止写入', { cause: err });
         }
     }
 
@@ -368,7 +369,7 @@ export class DisguiseWatchManager {
      * Items that can still be pushed stay listed so the admin keeps the push action.
      */
     _isPendingDone(p) {
-        if (p?.deploy?.status !== 'deployed') return false;
+        if (p?.deploy?.status !== 'deployed' || p.push?.status === 'error') return false;
         const dl = p.download?.status;
         const dlDone = !dl ? !this._readConfig().downloadEnabled : (dl === 'downloaded' || dl === 'exists' || dl === 'skipped' || dl === 'error');
         if (!dlDone) return false;
@@ -559,7 +560,7 @@ export class DisguiseWatchManager {
         const kept = [];
         for (const p of list) {
             const best = bestByKey.get(p.key);
-            if (p.deploy?.status !== 'deployed' && best && best !== p && compareSemver(p.to, best.to) < 0) {
+            if (!['rollback_failed', 'deployed'].includes(p.deploy?.status) && best && best !== p && compareSemver(p.to, best.to) < 0) {
                 changed = true;
                 this._pushHistory(state, { type: 'update-superseded', key: p.key, from: p.from, to: p.to, supersededBy: best.to });
                 continue;
@@ -579,7 +580,7 @@ export class DisguiseWatchManager {
 
     _isRetryablePending(p, now = Date.now(), { force = false } = {}) {
         if (!p?.key || !p?.to) return false;
-        if (p.deploy?.status === 'deployed') return false;
+        if (['deployed', 'rollback_failed', 'verification_pending'].includes(p.deploy?.status)) return false;
         const active = getDynamicClientVersion(p.key);
         if (active && compareSemver(p.to, active) <= 0) return false;
         if (this._bgAutoDeploys.has(`${p.key}@${p.to}`)) return false;
@@ -588,7 +589,7 @@ export class DisguiseWatchManager {
         const it = p.iteration;
         const attempts = Number(it?.attempts) || 0;
         const maxAttempts = Number(it?.maxAttempts) || MAX_AUTONOMOUS_ATTEMPTS;
-        if (!force && attempts >= maxAttempts) return false;
+        if (attempts >= maxAttempts) return false;
         if (!force && it?.nextRetryAt && Date.parse(it.nextRetryAt) > now) return false;
         // Skip permanent no-artifact items that are NOT eligible for version-only canary verification
         if (p.analysis?.skippedReason === 'no_artifact' && p.download?.status === 'skipped' && !this._isVersionOnlyCanaryEligible(p)) {
@@ -609,8 +610,29 @@ export class DisguiseWatchManager {
         const cfg = this._readConfig();
         if (!cfg.enabled || !cfg.autoDeploy || this.isAlertOnly?.()) return [];
         const state = this._readState();
-        if (this._supersedeStalePending(state)) {
-            this._saveState(state);
+        let changed = this._supersedeStalePending(state);
+        for (const p of state.pendingUpdates || []) {
+            if (p.deploy?.status === 'verification_pending' && getDynamicClientVersion(p.key) === p.to &&
+                this.isAcceptedRelease?.(p.key, p.to)) {
+                // Retire the observation only; this is not permission to publish downstream.
+                p.deploy.status = 'traffic_verified';
+                p.iteration.phase = 'traffic_verified';
+                this._pushHistory(state, { type: 'traffic-verified', key: p.key, to: p.to });
+                changed = true;
+            }
+            if (p.iteration?.phase !== 'running' || this._bgAutoDeploys.has(`${p.key}@${p.to}`)) continue;
+            const it = p.iteration;
+            if (getDynamicClientVersion(p.key) === p.to) {
+                p.deploy = { status: 'verification_pending', reason: '进程中断，配置已写入但验收未确认', at: new Date().toISOString() };
+                Object.assign(it, { phase: 'verification_pending', nextRetryAt: null });
+            } else if (it.attempts >= it.maxAttempts) {
+                Object.assign(it, { phase: 'exhausted', nextRetryAt: null });
+            } else it.phase = 'retrying';
+            changed = true;
+        }
+        if (changed) {
+            state.pendingUpdates = state.pendingUpdates.filter(p => p.deploy?.status !== 'traffic_verified');
+            if (!this._saveState(state)) return [];
         }
         const now = Date.now();
         const queued = [];
@@ -649,11 +671,11 @@ export class DisguiseWatchManager {
             };
             const it = this._ensureIteration(entry);
             it.strategy = 'version-only-safe';
-            it.phase = 'rolled_back_retrying';
+            it.phase = 'needs_review';
             it.lastFailureCategory = 'live_regression';
             it.lastError = reason;
-            it.nextRetryAt = new Date(Date.now() + nextRetryDelayMs(Math.max(1, it.attempts))).toISOString();
-            entry.deploy = { status: 'rolled_back_retrying', reason: `实时流量回归已回滚，下轮将降级为纯版本号安全模式重试`, at: new Date().toISOString() };
+            it.nextRetryAt = null;
+            entry.deploy = { status: 'rolled_back_retrying', reason: `正式流量回归已回滚，兼容性审核关闭前暂停恢复`, at: new Date().toISOString() };
             if (!existing) state.pendingUpdates.unshift(entry);
             this._pushHistory(state, { type: 'rollback-recovery-queued', key, from: entry.from, to, strategy: 'version-only-safe', reason });
             this._saveState(state);
@@ -669,7 +691,7 @@ export class DisguiseWatchManager {
     async _executeAutonomousItem(p, opts = {}) {
         const started = Date.now();
         const it = this._ensureIteration(p);
-        it.attempts = (Number(it.attempts) || 0) + 1;
+        if (!opts.attemptReserved) it.attempts = (Number(it.attempts) || 0) + 1;
         it.nextRetryAt = null;
         const attemptNo = it.attempts;
         const prevError = it.lastError || null;
@@ -746,6 +768,10 @@ export class DisguiseWatchManager {
         it.strategy = effectiveStrategy;
 
         const criticalResult = await this._withDeployLock(async () => {
+            // Settings may have changed while waiting behind another release.
+            const live = this._readConfig();
+            if (this.isAlertOnly?.() || (!opts.manualOverride && (!live.enabled || !live.autoDeploy ||
+                live.aiAnalyzeEnabled !== current.aiAnalyzeEnabled))) return { aborted: true };
             it.phase = 'deploying';
             await this._deployOne(p, { push: false, applyAiOverrides });
             try { pruneArtifactDownloads(this.downloadsRoot, p.key, []); } catch { /* best-effort */ }
@@ -764,7 +790,12 @@ export class DisguiseWatchManager {
                     canary = { status: 'inconclusive', summary: `金丝雀执行异常：${err?.message || err}`, channels: [], at: new Date().toISOString() };
                 }
                 p.deploy.canary = canary;
-                try { this.onRecordCanary?.(p.key, p.to, canary); } catch { /* best-effort */ }
+                let recorded = true;
+                try { recorded = this.onRecordCanary?.(p.key, p.to, canary) !== false; }
+                catch { recorded = false; }
+                if (!recorded && canary?.status !== 'failed') {
+                    canary = p.deploy.canary = { status: 'inconclusive', summary: '验证结果无法持久化' };
+                }
 
                 if (canary?.status === 'failed') {
                     const hadOverrides = Boolean(p.deploy?.appliedAiOverrides);
@@ -773,7 +804,7 @@ export class DisguiseWatchManager {
                     if (typeof this.onRollbackDeploy === 'function') {
                         try {
                             const rbRes = await this.onRollbackDeploy(p.key, p.to, `canary-failed: ${canary.summary}`);
-                            rbOk = Boolean(rbRes?.rolledBack !== false);
+                            rbOk = rbRes?.rolledBack === true && getDynamicClientVersion(p.key) === p.deploy.previousVersion;
                         }
                         catch {
                             rbOk = false;
@@ -785,9 +816,21 @@ export class DisguiseWatchManager {
             return { failed: false, canary };
         });
 
+        if (criticalResult.aborted) return { outcome: 'aborted' };
         const canary = criticalResult.canary;
         if (criticalResult.failed) {
             const { hadOverrides, rbOverrideSummary, rbOk } = criticalResult;
+            if (!rbOk) {
+                const reason = '验证失败且回滚未确认，已暂停重试，请核对当前运行配置';
+                Object.assign(it, { phase: 'rollback_failed', lastFailureCategory: 'rollback_failed', lastError: reason, nextRetryAt: null });
+                Object.assign(p.deploy, { status: 'rollback_failed', rolledBack: false, reason });
+                this._recordIterationAttempt(p, { phase: 'rollback', outcome: 'rollback_failed', error: reason });
+                this.experienceStore?.recordFailure?.({ key: p.key, from: p.from, to: p.to, phase: 'rollback', category: 'rollback_failed', reason, attempt: attemptNo });
+                this.experienceStore?.quarantineVersion?.(p.key, p.to, reason);
+                try { this.onBreakingChangeDetected?.({ key: p.key, from: p.from, to: p.to, channelId: p.key, reason, breakingRisk: 'high' }); }
+                catch { /* keep the rollback failure even if the incident store is unavailable */ }
+                return { outcome: 'rollback_failed', canary };
+            }
             this.experienceStore?.recordRollback?.({
                 key: p.key,
                 from: p.deploy?.previousVersion || p.from,
@@ -847,13 +890,28 @@ export class DisguiseWatchManager {
             return { outcome: 'quarantined', canary };
         }
 
-        // 7. Push downstream ONLY after canary passed / did not fail!
-        if (current.autoPush && opts.autoPush) {
+        // A local write is not an acceptance receipt. Never publish an uncertain release.
+        if (canary?.status !== 'passed' || getDynamicClientVersion(p.key) !== p.to) {
+            const reason = canary?.status === 'offline_verified' ? '仅完成离线检查，未通过在线验收' : '缺少明确的在线验收结果';
+            Object.assign(it, { phase: 'verification_pending', nextRetryAt: null, lastError: reason });
+            Object.assign(p.deploy, { status: 'verification_pending', reason });
+            this._recordIterationAttempt(p, { phase: it.phase, outcome: it.phase, canaryStatus: canary?.status || 'none' });
+            return { outcome: it.phase, canary };
+        }
+        const publish = this._readConfig();
+        if (publish.enabled && publish.autoDeploy && publish.autoPush && opts.autoPush && this._pushPossible() && !this.isAlertOnly?.()) {
             try { await this._pushOne(p); }
             catch (err) { p.push = { status: 'error', error: err.message, at: new Date().toISOString() }; }
             p.deploy.pushed = p.push?.status === 'pushed';
         }
 
+        if (p.push?.status === 'error') {
+            const reason = p.push.error || p.push.reason || '下游未确认接收';
+            Object.assign(it, { phase: 'push_failed', lastFailureCategory: 'push_failed', lastError: reason, nextRetryAt: null });
+            this._recordIterationAttempt(p, { phase: 'push', outcome: 'push_failed', error: reason });
+            this.experienceStore?.recordFailure?.({ key: p.key, from: p.from, to: p.to, phase: 'push', category: 'push_failed', reason, attempt: attemptNo });
+            return { outcome: it.phase, canary };
+        }
         it.phase = 'converged';
         it.lastFailureCategory = null;
         it.lastError = null;
@@ -890,8 +948,23 @@ export class DisguiseWatchManager {
                 const state = this._readState();
                 const p = this._findPending(state, key, to);
                 if (!p) return;
-                const res = await this._executeAutonomousItem(p, opts);
-                if (res.outcome === 'aborted') return;
+                const it = this._ensureIteration(p);
+                if (it.attempts >= it.maxAttempts || ['rollback_failed', 'verification_pending', 'deployed'].includes(p.deploy?.status)) return;
+                // Reserve the attempt before the first await. A crash or thrown callback consumes the budget too.
+                it.attempts++;
+                it.phase = 'running';
+                it.nextRetryAt = new Date(Date.now() + nextRetryDelayMs(it.attempts)).toISOString();
+                if (!this._saveState(state)) return;
+                const res = await this._executeAutonomousItem(p, { ...opts, attemptReserved: true });
+                if (res.outcome === 'aborted') {
+                    const st = this._readState();
+                    const live = this._findPending(st, key, to);
+                    if (live?.iteration?.phase === 'running' && live.iteration.attempts === it.attempts) {
+                        Object.assign(live.iteration, { phase: 'paused', attempts: it.attempts - 1, nextRetryAt: null });
+                        this._saveState(st);
+                    }
+                    return;
+                }
 
                 const fresh = this._readState();
                 const idx = (fresh.pendingUpdates || []).findIndex((x) => x.key === key && x.to === to);
@@ -923,9 +996,9 @@ export class DisguiseWatchManager {
                     }
                     return;
                 }
-                if (res.outcome === 'rolled_back_retrying' || res.outcome === 'quarantined') {
+                if (res.outcome !== 'deployed') {
                     this._pushHistory(fresh, {
-                        type: res.outcome === 'quarantined' ? 'version-quarantined' : 'canary-rollback-retry',
+                        type: res.outcome === 'quarantined' ? 'version-quarantined' : res.outcome === 'rolled_back_retrying' ? 'canary-rollback-retry' : res.outcome,
                         trigger: opts.trigger || 'scheduled',
                         key: p.key,
                         from: p.from,
@@ -1022,6 +1095,7 @@ export class DisguiseWatchManager {
         const review = this.reviewFor(p.key);
         if (review) throw new Error(`v${review.version} 待审核，请先在协议监控中确认兼容性`);
         if (this.isAlertOnly?.()) throw new Error('仅告警模式不允许部署');
+        if (p.deploy?.status === 'rollback_failed') throw new Error('回滚结果尚未确认，暂停部署');
         const aiRec = applyAiOverrides && p.analysis?.aiUsed === true ? p.analysis?.diff?.recommendedOverride : null;
         const overridePayload = aiRec && (aiRec.userAgent || Object.keys(aiRec.headers || {}).length) ? {
             userAgent: aiRec.userAgent || undefined,
@@ -1060,15 +1134,15 @@ export class DisguiseWatchManager {
             event: 'client_version_deployed',
             level: 'info',
             targetId: p.key,
-            title: `[伪装监控] ${label} ${p.from} → ${p.to} 已热部署生效`,
-            message: `${label} (${p.key}) 已按管理员选择热部署至 v${p.to}，运行时伪装头已生效${p.deploy.appliedAiOverrides ? '（含 AI 对比覆写请求头）' : ''}（源码基线仍需随下次发版同步）。`,
+            title: `[伪装监控] ${label} ${p.from} → ${p.to} 已写入本地配置`,
+            message: `${label} (${p.key}) 本地版本已切换至 v${p.to}，不代表业务验收通过${p.deploy.appliedAiOverrides ? '（含 AI 对比覆写请求头）' : ''}（源码基线仍需随下次发版同步）。`,
             details: { key: p.key, from: p.from, to: p.to, pushed: p.deploy.pushed, appliedAiOverrides: p.deploy.appliedAiOverrides },
         }, { dedupeKey: `disguise-watch-deploy:${p.key}:${p.to}`, dedupeMs: 5 * 60_000 });
         return p.deploy;
     }
 
     async _pushOne(p) {
-        if (this.reviewFor(p.key) || this.isAlertOnly?.() || getDynamicClientVersion(p.key) !== p.to) {
+        if (['verification_pending', 'rollback_failed'].includes(p.deploy?.status) || this.reviewFor(p.key) || this.isAlertOnly?.() || getDynamicClientVersion(p.key) !== p.to) {
             throw new Error('仅允许推送已生效且没有待审事项的当前版本，告警模式不推送');
         }
         const label = p.label || CLIENT_VERSION_DEFAULTS[p.key]?.label || p.key;
@@ -1077,21 +1151,25 @@ export class DisguiseWatchManager {
             return p.push;
         }
         const res = await this.onPushUpdate(p.key, p.to, p);
+        const skipped = res?.ok === true && res.totalTargets === 0 && !res.pendingCount;
+        const confirmed = res?.ok === true && Number.isInteger(res.totalTargets) && res.totalTargets > 0 &&
+            res.pushedCount === res.totalTargets && (res.pendingCount ?? 0) === 0 && !res.skipped &&
+            (res.results === undefined || (Array.isArray(res.results) &&
+                res.results.filter(r => r && !r.skipped && r.ok === true && r.appliedCount === 1 && r.confirmed !== false).length === res.totalTargets));
         p.push = {
-            status: res?.skipped || res?.totalTargets === 0 ? 'skipped' :
-                res?.ok === false || res?.pushedCount < res?.totalTargets ? 'error' : 'pushed',
-            reason: res?.skipped || (res?.totalTargets === 0 ? '无匹配下游' : res?.pushedCount < res?.totalTargets ? '部分或全部下游未收到' : null),
+            status: skipped ? 'skipped' : confirmed ? 'pushed' : 'error',
+            reason: skipped ? '无匹配下游' : confirmed ? null : res?.skipped || (res?.pendingCount ? '下游已收到，尚未应用' : '缺少完整下游应用回执'),
             pushedCount: res?.pushedCount ?? null,
             totalTargets: res?.totalTargets ?? null,
             at: new Date().toISOString(),
         };
         void this.notifier?.notify({
             event: 'client_version_pushed',
-            level: 'info',
+            level: p.push.status === 'error' ? 'warn' : 'info',
             targetId: p.key,
             title: `[伪装监控] ${label} v${p.to} 下游推送结果：${p.push.status}`,
-            message: res?.skipped
-                ? `${label} (${p.key}) 推送已跳过：${res.skipped}`
+            message: p.push.reason
+                ? `${label} (${p.key})：${p.push.reason}`
                 : `${label} (${p.key}) v${p.to} 已推送给 ${res?.pushedCount ?? 0}/${res?.totalTargets ?? 0} 台下游节点。`,
             details: { key: p.key, version: p.to, result: res || null },
         }, { dedupeKey: `disguise-watch-push:${p.key}:${p.to}`, dedupeMs: 5 * 60_000 });
@@ -1135,6 +1213,10 @@ export class DisguiseWatchManager {
         }
         const results = [];
         for (const p of targets) {
+            if (p.deploy?.status === 'rollback_failed' && ['retry', 'deploy', 'ai-upgrade', 'push'].includes(act)) {
+                results.push({ key: p.key, to: p.to, action: act, ok: false, error: '回滚结果待核对' });
+                continue;
+            }
             try {
                 if (act === 'download') {
                     const r = await this._downloadOne(p);
@@ -1145,8 +1227,8 @@ export class DisguiseWatchManager {
                     results.push({ key: p.key, to: p.to, action: act, ok: r.status === 'analyzed' && r.aiUsed === true, error: r.aiError || r.error, result: r, download: p.download || null });
                 }
                 else if (act === 'deploy') {
-                    const r = await this._deployOne(p, { push: Boolean(pushAfterDeploy), applyAiOverrides: false });
-                    results.push({ key: p.key, to: p.to, action: act, ok: true, result: r });
+                    const r = await this._withDeployLock(() => this._deployOne(p, { push: Boolean(pushAfterDeploy), applyAiOverrides: false }));
+                    results.push({ key: p.key, to: p.to, action: act, ok: !pushAfterDeploy || p.push?.status !== 'error', result: r });
                 }
                 else if (act === 'ai-upgrade') {
                     const analysis = await this._analyzeOne(p, { modelKey });
@@ -1156,12 +1238,12 @@ export class DisguiseWatchManager {
                         results.push({ key: p.key, to: p.to, action: act, ok: false, error: block.reason });
                         continue;
                     }
-                    const deploy = await this._deployOne(p, { push: Boolean(pushAfterDeploy), applyAiOverrides: applyOverrides !== false });
+                    const deploy = await this._withDeployLock(() => this._deployOne(p, { push: Boolean(pushAfterDeploy), applyAiOverrides: applyOverrides !== false }));
                     results.push({
                         key: p.key,
                         to: p.to,
                         action: act,
-                        ok: deploy.status === 'deployed',
+                        ok: deploy.status === 'deployed' && (!pushAfterDeploy || p.push?.status !== 'error'),
                         result: { download: p.download || null, analysis, deploy, push: p.push || null },
                     });
                 }
@@ -1170,6 +1252,7 @@ export class DisguiseWatchManager {
                     results.push({ key: p.key, to: p.to, action: act, ok: r.status !== 'error', error: r.status === 'error' ? r.reason : undefined, result: r });
                 }
                 else if (act === 'retry') {
+                    if (p.deploy?.status === 'rollback_failed' || this.reviewFor(p.key)) throw new Error('审核或回滚尚未确认，不能重试');
                     this.experienceStore?.clearQuarantine?.(p.key, p.to);
                     const it = this._ensureIteration(p);
                     if (it.attempts >= it.maxAttempts) it.attempts = 0;
@@ -1306,7 +1389,8 @@ export class DisguiseWatchManager {
                     analysis: newer(p.analysis, f.analysis) || undefined,
                     deploy: newer(p.deploy, f.deploy) || undefined,
                     push: newer(p.push, f.push) || undefined,
-                    iteration: p.iteration || f.iteration || undefined,
+                    iteration: (f.iteration?.attempts || 0) > (p.iteration?.attempts || 0) ||
+                        (f.deploy && (!p.deploy || f.deploy.at > p.deploy.at)) ? f.iteration : p.iteration || f.iteration || undefined,
                 };
             });
         const seen = new Set((state.history || []).map((h) => JSON.stringify(h)));
@@ -1429,6 +1513,7 @@ export class DisguiseWatchManager {
             for (const [id, p] of Array.from(pendingMap.entries())) {
                 const baked = CLIENT_VERSION_DEFAULTS[p.key]?.version || '0.0.0';
                 const runtime = getDynamicClientVersion(p.key, baked);
+                if (p.deploy?.status === 'rollback_failed') continue;
                 if (compareSemver(p.to, baked) <= 0 || (this._isPendingDone(p) && compareSemver(p.to, runtime) <= 0)) {
                     pendingMap.delete(id);
                     state.dismissed = pruneDismissed(state.dismissed, p.key, p.to);
@@ -1568,7 +1653,7 @@ export class DisguiseWatchManager {
 
             // Auto deploy/push above may await the network; fold in anything persisted meanwhile.
             this._mergeConcurrentWrites(state, prunedDismissed);
-            this._saveState(state);
+            if (!this._saveState(state)) throw new Error('巡检结果未保存，暂停调度');
             // Schedule background auto-deploy / downloads AFTER state is persisted so _findPending() always finds them.
             const autoDeploySet = new Set(bgAutoDeployQueue.map((q) => `${q.key}@${q.to}`));
             if (bgAutoDeployQueue.length > 0) {

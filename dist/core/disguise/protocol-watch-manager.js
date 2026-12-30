@@ -82,6 +82,7 @@ export class ProtocolWatchManager {
     this.getOverridesSnapshot = typeof deps.getOverridesSnapshot === 'function' ? deps.getOverridesSnapshot : null;
     this.onRollbackOverrides = typeof deps.onRollbackOverrides === 'function' ? deps.onRollbackOverrides : null;
     this.onAutoRollback = typeof deps.onAutoRollback === 'function' ? deps.onAutoRollback : null;
+    this.withReleaseTransaction = deps.withReleaseTransaction || ((_key, fn) => fn());
     this._revision = 0;
     this._timer = null;
     this._nextRunAt = null;
@@ -97,10 +98,12 @@ export class ProtocolWatchManager {
 
   _readConfig() {
     const defaults = { enabled: true, intervalMin: 60, alertOnly: false, autoRollback: true, windowHours: 24 };
+    const paused = { ...defaults, enabled: false, alertOnly: true, autoRollback: false };
     try {
       const row = this.db?.prepare?.('SELECT value FROM app_meta WHERE key = ?')?.get(CONFIG_KEY);
       const p = parse(row?.value, null);
-      if (!p || typeof p !== 'object') return defaults;
+      if (!row) return defaults;
+      if (!p || typeof p !== 'object' || Array.isArray(p) || ['enabled', 'autoRollback', 'alertOnly'].some(k => k in p && typeof p[k] !== 'boolean')) return paused;
       return {
         enabled: p.enabled !== false,
         intervalMin: VALID_INTERVALS.has(Number(p.intervalMin)) ? Number(p.intervalMin) : 60,
@@ -108,7 +111,7 @@ export class ProtocolWatchManager {
         autoRollback: p.autoRollback !== false,
         windowHours: [6, 12, 24, 72].includes(Number(p.windowHours)) ? Number(p.windowHours) : 24,
       };
-    } catch { return defaults; }
+    } catch { return paused; }
   }
 
   _readState() {
@@ -120,13 +123,14 @@ export class ProtocolWatchManager {
     try {
       const row = this.db?.prepare?.('SELECT value FROM app_meta WHERE key = ?')?.get(STATE_KEY);
       const p = parse(row?.value, null);
-      if (!p || typeof p !== 'object') return fb;
+      if (!row) return fb;
+      if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error('协议巡检状态损坏，已停止写入');
       return { ...fb, ...p,
         channels: p.channels || {}, baselines: p.baselines || {}, candidates: p.candidates || {},
         observations: p.observations || {}, incidents: Array.isArray(p.incidents) ? p.incidents : [],
         audit: Array.isArray(p.audit) ? p.audit.slice(0, AUDIT_LIMIT) : [],
         history: Array.isArray(p.history) ? p.history.slice(0, HISTORY_LIMIT) : [] };
-    } catch { return fb; }
+    } catch (err) { throw new Error('协议巡检状态不可读，已停止写入', { cause: err }); }
   }
 
   _save(state) {
@@ -162,6 +166,8 @@ export class ProtocolWatchManager {
   getStatus() {
     const config = this._readConfig();
     const state = this._readState();
+    // Per-release rollback material is private; do not expose it through the status API.
+    for (const r of state.releases || []) delete r.restorePoint;
     const open = state.incidents.filter((i) => i.status === 'open');
     const manual = open.filter((i) => i.needsManual);
     const health = manual.length ? 'red' : open.length ? 'yellow' : !state.summary?.totalRequests ? 'unknown' : 'green';
@@ -248,20 +254,29 @@ export class ProtocolWatchManager {
   recordDeploySnapshot(label = 'auto-deploy') {
     try {
       const st = this._readState();
+      const pre = st.configPackage;
       const pkg = this.snapshotConfigPackage(st, label);
       if (label.startsWith('post-deploy:')) {
         const key = label.slice('post-deploy:'.length).split('@')[0];
-        const before = st.previousConfigPackage?.overrides?.[key];
+        const matched = pre?.label === `pre-deploy:${key}` && pre.versions?.[key] && pkg.versions[key] === label.split('@')[1];
+        const before = matched ? pre.overrides?.[key] : null;
         const after = pkg.overrides?.[key];
-        pkg.change = { key, from: st.previousConfigPackage?.versions?.[key], to: pkg.versions[key],
+        pkg.change = { key, from: matched ? pre.versions[key] : null, to: pkg.versions[key],
           userAgentChanged: (before?.userAgent || '') !== (after?.userAgent || ''),
           headerKeys: [...new Set([...Object.keys(before?.headers || {}), ...Object.keys(after?.headers || {})])]
             .filter(k => before?.headers?.[k] !== after?.headers?.[k]) };
         st.verification = verifyRelease(this.db, pkg);
-        // Keep a bounded, metadata-only ledger; later unrelated deployments must not
-        // erase a client's observation window. Full rollback stays latest-package only.
-        st.releases = [{ id: pkg.id, label, at: pkg.at, change: pkg.change, result: st.verification },
-          ...(st.releases || []).map(r => r.change.key === key && !r.closedAt ? { ...r, closedAt: pkg.at } : r)].slice(0, 48);
+        // Persist only this client's previous value. Never replay unrelated settings.
+        const restorePoint = matched && pre.overrides && pkg.overrides && pre.id !== pkg.id ? {
+          version: pre.versions[key], override: before ?? null, expected: hashOf(after ?? null),
+        } : null;
+        const older = st.releases || [];
+        for (const r of older) {
+          if (r.change?.key === key && !r.closedAt) r.closedAt = pkg.at;
+          if (r.closedAt) delete r.restorePoint;
+        }
+        st.releases = [{ id: pkg.id, label, at: pkg.at, change: pkg.change, result: st.verification, restorePoint },
+          ...older.filter(r => !r.closedAt), ...older.filter(r => r.closedAt)].slice(0, 48);
       }
       this._save(st);
       return pkg;
@@ -332,6 +347,68 @@ export class ProtocolWatchManager {
     }
     this._save(state);
     return incident;
+  }
+
+  rollbackRelease(state, release, reason) {
+    // Stage metadata separately so a failed commit leaves the in-flight patrol untouched.
+    const draft = structuredClone(state);
+    const target = draft.releases.find(r => r.id === release.id && r.at === release.at && r.label === release.label);
+    const result = this.withReleaseTransaction(release.change.key, () => {
+      const receipt = this._restoreRelease(draft, target, reason);
+      if (receipt.rolledBack) this._save(draft);
+      return receipt;
+    });
+    if (result.rolledBack) {
+      Object.assign(state, { configPackage: draft.configPackage, previousConfigPackage: null,
+        verification: draft.verification, audit: draft.audit });
+      Object.assign(release, target);
+      delete release.restorePoint;
+    }
+    return result;
+  }
+
+  _restoreRelease(state, release, reason) {
+    const key = release.change.key;
+    const point = release.restorePoint;
+    const live = getClientVersionSnapshot().clients;
+    const overrides = this.getOverridesSnapshot?.();
+    if (!point || release.closedAt || !overrides || !this.onRollbackOverrides ||
+        live[key]?.activeVersion !== release.change.to || hashOf(overrides[key] ?? null) !== point.expected) {
+      return { rolledBack: false, reason: 'configuration-changed' };
+    }
+    if (point.override) overrides[key] = point.override;
+    else delete overrides[key];
+    this.onRollbackOverrides(overrides, key);
+    if (hashOf(this.getOverridesSnapshot()) !== hashOf(overrides) ||
+        !setDynamicClientVersion(key, point.version, { allowDowngrade: true }).accepted) {
+      throw new Error('单客户端配置恢复验收失败');
+    }
+    const restored = getClientVersionSnapshot().clients;
+    if (Object.keys(live).some(k => restored[k]?.activeVersion !== (k === key ? point.version : live[k].activeVersion))) {
+      throw new Error('单客户端版本恢复验收失败');
+    }
+    release.closedAt = new Date().toISOString();
+    release.result = { ...release.result, status: 'rolled-back' };
+    delete release.restorePoint;
+    if (state.configPackage?.id === release.id && state.configPackage.at === release.at) state.verification = release.result;
+    // Old global snapshots could resurrect the failed release. Other clients retain their own points.
+    this.snapshotConfigPackage(state, `restored:${key}`);
+    state.previousConfigPackage = null;
+    this._audit(state, { type: 'rollback', key, reason, packageId: release.id, applied: [key] });
+    return { rolledBack: true, key, applied: [key] };
+  }
+
+  isAcceptedRelease(key, version) {
+    const release = this._readState().releases?.find(r => r.change?.key === key);
+    return release?.change?.to === version && release.result?.status === 'healthy' &&
+      release.result?.expired === true && !this.reviewFor(key);
+  }
+
+  rollbackCanary(key, version) {
+    const state = this._readState();
+    const release = state.releases?.find(r => !r.closedAt && r.label === `post-deploy:${key}@${version}`);
+    if (!release) return { rolledBack: false, reason: 'snapshot-mismatch' };
+    return this.rollbackRelease(state, release, 'canary');
   }
 
   rollbackConfigPackage(state, reason = 'manual') {
@@ -661,14 +738,14 @@ export class ProtocolWatchManager {
       }
       for (const release of releases) {
         if (release.closedAt) continue;
-        const current = release.id === latest?.id && release.at === latest.at;
+        const current = release.id === latest?.id && release.at === latest.at && release.label === latest.label;
         const pkg = current ? latest : release;
         try {
           const check = verifyRelease(this.db, pkg);
           if (check) {
             const canary = release.canary || (current ? latest?.canary : null) || null;
             if (canary) check.canary = canary;
-            const zeroFailures = (check.channels || []).every((c) => (c.after?.failed || 0) === 0);
+            const zeroFailures = (check.channels || []).every(c => c.after?.ok === c.after?.total);
             const canaryVerified = Boolean(canary && (canary.status === 'passed' || canary.status === 'offline_verified') && zeroFailures);
             const noEnabledAccounts = channelAccountStats.size > 0
               && check.channels.length > 0
@@ -681,34 +758,36 @@ export class ProtocolWatchManager {
               }
             }
             release.result = check;
-            if (check.expired) release.closedAt = nowIso;
-            if (current) state.verification = check;
+            if (check.expired) { release.closedAt = nowIso; delete release.restorePoint; }
+            if (current || (state.verification?.packageId === check.packageId && state.verification?.at === check.at)) state.verification = check;
             const previous = state.previousConfigPackage;
-            if (current && check.status === 'regression' && !check.expired && !cfg.alertOnly && cfg.autoRollback &&
-                previous?.label === `pre-deploy:${check.key}` && previous.id !== pkg.id &&
-                !(state.rollbackCooldownUntil > Date.now())) {
-              const live = getClientVersionSnapshot().clients;
-              const unchanged = Object.entries(pkg.versions).every(([k, v]) => live[k]?.activeVersion === v) &&
-                (!pkg.overrides || hashOf(this.getOverridesSnapshot?.()) === hashOf(pkg.overrides));
-              if (unchanged) {
-                rollback = this.rollbackConfigPackage(state, 'channel-regression');
-                try {
-                  this.onAutoRollback?.({
-                    key: check.key,
-                    from: pkg.change?.from || previous?.versions?.[check.key] || '',
-                    to: check.version,
-                    reason: 'channel-regression',
-                    overrideSummary: pkg.change ? { userAgent: pkg.change.userAgentChanged ? 'changed' : '', headerKeys: pkg.change.headerKeys || [] } : null,
-                  });
-                } catch { /* best-effort */ }
+            let restored = false;
+            if (check.status === 'regression' && !check.expired && !cfg.alertOnly && cfg.autoRollback) {
+              if (release.restorePoint) {
+                const result = this.rollbackRelease(state, release, 'channel-regression');
+                if (result.rolledBack) { rollback = result; restored = true; }
+                else check.reason = result.reason;
+              } else if ((!Object.hasOwn(release, 'restorePoint') || !this.getOverridesSnapshot) && current && previous?.label === `pre-deploy:${check.key}` && previous.id !== pkg.id &&
+                         !(state.rollbackCooldownUntil > Date.now())) {
+                // Legacy packages have only a global snapshot: require full equality.
+                const live = getClientVersionSnapshot().clients;
+                if (Object.entries(pkg.versions).every(([k, v]) => live[k]?.activeVersion === v) &&
+                    (!pkg.overrides || hashOf(this.getOverridesSnapshot?.()) === hashOf(pkg.overrides))) {
+                  rollback = this.rollbackConfigPackage(state, 'channel-regression');
+                  restored = true;
+                } else check.reason = 'configuration-changed';
               }
-              else check.reason = 'configuration-changed';
+              if (restored) {
+                this.onAutoRollback?.({ key: check.key, from: pkg.change?.from || previous?.versions?.[check.key] || '',
+                  to: check.version, reason: 'channel-regression',
+                  overrideSummary: pkg.change ? { userAgent: pkg.change.userAgentChanged ? 'changed' : '', headerKeys: pkg.change.headerKeys || [] } : null });
+              }
             }
             const okStatuses = new Set(['healthy', 'canary-verified', 'offline-verified', 'no-enabled-accounts']);
             if (['regression', 'degraded'].includes(check.status) || (check.expired && !okStatuses.has(check.status))) {
               const id = `release:${pkg.id}:${pkg.at}`;
               if (!state.incidents.some(i => i.id === id)) {
-                const label = current && rollback ? '已回滚，需复核' : '升级未通过验收';
+                const label = restored ? '已回滚，需复核' : '升级未通过验收';
                 state.incidents.unshift({ id, scope: 'release', channelId: check.key, category: 'release',
                   needsManual: true, status: 'open', label, firstSeenAt: nowIso, lastSeenAt: nowIso,
                   suggestion: '核对正式请求样本和官方接口契约，未验证前不要继续自动升级。',

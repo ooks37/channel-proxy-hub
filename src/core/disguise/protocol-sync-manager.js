@@ -288,6 +288,25 @@ export class ProtocolSyncManager {
         this._syncRuntimeOverrides();
     }
 
+    // SQLite transactions do not undo process-local maps. Only synchronous writes belong here.
+    withReleaseTransaction(key, fn) {
+        const before = structuredClone(this._state);
+        const version = getDynamicClientVersion(key);
+        try {
+            return this.db.transaction(() => {
+                const result = fn();
+                if (typeof result?.then === 'function') throw new Error('发布事务不能包含异步操作');
+                return result;
+            });
+        } catch (err) {
+            this._state = before;
+            this._syncRuntimeOverrides();
+            if (version) setDynamicClientVersion(key, version, { allowDowngrade: true });
+            else clearDynamicClientVersion(key);
+            throw err;
+        }
+    }
+
     _defaultState() {
         return {
             config: {
@@ -411,13 +430,14 @@ export class ProtocolSyncManager {
     }
 
     /** Restore client overrides (including clearing bad userAgent/headers introduced after snapshot). */
-    restoreClientOverridesSnapshot(snapshot) {
+    restoreClientOverridesSnapshot(snapshot, onlyKey = null) {
         if (!snapshot || typeof snapshot !== 'object') return { restored: 0, cleared: 0 };
         const before = structuredClone(this._state.clients);
         const removed = [];
         let restored = 0;
         let cleared = 0;
         for (const [key, existing] of Object.entries(this._state.clients || {})) {
+            if (onlyKey && key !== onlyKey) continue;
             const target = snapshot[key];
             if (!target) {
                 // Only clear overrides introduced by disguise deploys or prior rollbacks; keep unrelated custom probes intact
@@ -1100,7 +1120,8 @@ export class ProtocolSyncManager {
                 name: sub.name,
                 ok: true,
                 status: r.status,
-                appliedCount: Number(r.parsed?.appliedCount ?? payload.clients.length),
+                confirmed: r.parsed?.ok === true && r.parsed?.appliedCount === payload.clients.length && !r.parsed?.pendingCount,
+                appliedCount: Number(r.parsed?.appliedCount ?? 0),
                 pendingCount: Number(r.parsed?.pendingCount ?? 0) || 0,
                 attempts,
                 latencyMs,

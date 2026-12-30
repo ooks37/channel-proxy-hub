@@ -14,9 +14,9 @@ export function verifyRelease(db, pkg, now = Date.now()) {
   const span = Math.min(now - at, WINDOW);
   const result = { key, version, packageId: pkg.id, at: pkg.at, expired: now - at >= WINDOW, channels: [] };
   const query = db.prepare(`SELECT count(*) AS total,
-    count(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 END) AS ok,
-    count(CASE WHEN status_code IN (404,410) OR status_code >= 500 THEN 1 END) AS failed
-    FROM channel_request_logs WHERE channel_id=? AND created_at>=? AND created_at<? AND COALESCE(is_test,0)=0`);
+    count(CASE WHEN status_code BETWEEN 200 AND 299 AND trim(COALESCE(error_msg,'')) = '' THEN 1 END) AS ok,
+    count(CASE WHEN status_code IN (404,410) OR status_code >= 500 OR (status_code BETWEEN 200 AND 299 AND trim(COALESCE(error_msg,'')) <> '') THEN 1 END) AS failed
+    FROM channel_request_logs WHERE channel_id=? AND account_id <> 'router-blocked' AND created_at>=? AND created_at<? AND COALESCE(is_test,0)=0`);
   for (const id of new Set(ids)) {
     const before = query.get(id, at - span, at);
     const after = query.get(id, at, at + span);

@@ -276,7 +276,8 @@ export async function buildApp(options = {}) {
         getOverridesSnapshot: () => protocolSyncManager.getClientOverridesSnapshot(),
         onRollbackVersion: (key, version) => protocolSyncManager.upsertClientProtocol(
             { key, version, allowDowngrade: true }, { source: 'protocol-watch-rollback' }),
-        onRollbackOverrides: (snapshot) => protocolSyncManager.restoreClientOverridesSnapshot(snapshot),
+        withReleaseTransaction: (key, fn) => protocolSyncManager.withReleaseTransaction(key, fn),
+        onRollbackOverrides: (snapshot, key) => protocolSyncManager.restoreClientOverridesSnapshot(snapshot, key),
         onAutoRollback: (info) => disguiseWatchManager?.handleLiveRollback?.(info),
     });
     disguiseWatchManager = new DisguiseWatchManager({
@@ -309,7 +310,7 @@ export async function buildApp(options = {}) {
         // userAgent/headers overrides) to the runtime registry (zero restart) and protocol override catalog,
         // while keeping ProtocolWatchManager's rollback configPackage in sync before & after every deploy.
         onDeployUpdate: async (key, version, overridePayload = null) => {
-            if (key && version) {
+            if (key && version) protocolSyncManager.withReleaseTransaction(key, () => {
                 if (!protocolWatchManager.recordDeploySnapshot(`pre-deploy:${key}`)) throw new Error('未能保存升级前快照，停止部署');
                 const patch = { key, version };
                 if (overridePayload && typeof overridePayload === 'object') {
@@ -318,19 +319,14 @@ export async function buildApp(options = {}) {
                     if (overridePayload.notes) patch.notes = overridePayload.notes;
                 }
                 protocolSyncManager.upsertClientProtocol(patch, { source: overridePayload ? 'disguise-ai-upgrade' : 'disguise-deploy' });
-                if (!protocolWatchManager.recordDeploySnapshot(`post-deploy:${key}@${version}`)) throw new Error('配置已写入，但升级后快照异常，请人工核对');
-            }
+                const saved = protocolWatchManager.recordDeploySnapshot(`post-deploy:${key}@${version}`);
+                if (saved?.versions?.[key] !== version) throw new Error('升级后快照验收失败，取消本次写入');
+            });
         },
+        isAcceptedRelease: (key, version) => protocolWatchManager.isAcceptedRelease(key, version),
         onVerifyDeploy: async (key, version) => verifyDeployedClient({ key, version, registry, accountRepo }),
         onRecordCanary: (key, version, canary) => protocolWatchManager.recordReleaseCanary(key, version, canary),
-        onRollbackDeploy: async (key) => {
-            const st = protocolWatchManager._readState();
-            if (st.previousConfigPackage?.label !== `pre-deploy:${key}`) {
-                return { rolledBack: false, reason: 'snapshot-mismatch' };
-            }
-            protocolWatchManager.performAction({ action: 'rollback' });
-            return { rolledBack: true };
-        },
+        onRollbackDeploy: async (key, version) => protocolWatchManager.rollbackCanary(key, version),
         // Explicit selective "push/对接": broadcast the newly detected version to downstream nodes.
         // Push does NOT bypass deploy: local runtime version is only mutated when the admin explicitly deploys.
         canPush: () => protocolSyncManager.hasPushTargets(),

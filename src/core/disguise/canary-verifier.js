@@ -165,7 +165,7 @@ export async function verifyDeployedClient({ key, version, registry, accountRepo
             durationMs: Date.now() - started,
         };
     }
-    if (passed.length > 0) {
+    if (passed.length > 0 && channels.every(c => c.status === 'passed' || c.status === 'no_enabled_accounts')) {
         return {
             status: 'passed',
             summary: `实网金丝雀探活通过（${passed.map((c) => `${c.id}/${c.probe}`).join('、')}）`,

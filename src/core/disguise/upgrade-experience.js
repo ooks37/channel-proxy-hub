@@ -126,7 +126,7 @@ export class UpgradeExperienceStore {
         c.lastConvergedAt = at;
         if (!appliedOverrides) c.lastRollbackHadOverrides = false;
         state.metrics.totalConverged = (Number(state.metrics.totalConverged) || 0) + 1;
-        if (rec.attempt > 1 || rec.strategy === 'version-only-safe') {
+        if (rec.attempt > 1) {
             state.metrics.totalAutoHealed = (Number(state.metrics.totalAutoHealed) || 0) + 1;
         }
         // Clear any quarantine for this key at or below the converged version
@@ -274,6 +274,10 @@ export class UpgradeExperienceStore {
     getSummary() {
         const state = this._read();
         const byClient = {};
+        // Legacy counters mixed offline checks and inconclusive outcomes. Only count
+        // explicitly confirmed receipts in the retained event window, never rewrite history.
+        const recentEvents = (state.recentEvents || []).slice(0, 25);
+        const recentPassed = recentEvents.filter(e => e.type === 'converged' && e.canaryStatus === 'passed').length;
         for (const [key, c] of Object.entries(state.clients || {})) {
             byClient[key] = {
                 successCount: (c.successes || []).length,
@@ -288,11 +292,11 @@ export class UpgradeExperienceStore {
         return {
             metrics: {
                 ...state.metrics,
-                quarantinedCount: quarantined.length,
+                recentPassed, quarantinedCount: quarantined.length,
             },
             quarantined,
             byClient,
-            recentEvents: (state.recentEvents || []).slice(0, 25),
+            recentEvents,
         };
     }
 }
